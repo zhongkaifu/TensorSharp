@@ -104,6 +104,7 @@ namespace
         std::int64_t gate_expert, down_expert;
         std::int32_t H, F, T, routes, experts, gate_row, down_row, ids_ld, activation;
         float limit;
+        std::int32_t again, pad;
     };
 
     id<MTLDevice> g_device;
@@ -311,11 +312,13 @@ namespace
             }
             id<MTLBuffer> in = buffer(x.data(), x.size() * sizeof(float)), h = buffer(nullptr, std::int64_t(T) * H * 2), scale = buffer(nullptr, T * 4),
                           id = buffer(ids.data(), ids.size() * sizeof(std::int32_t)), w = buffer(share.data(), share.size() * sizeof(float)),
-                          counts = buffer(nullptr, blocks * E * 4), tiles = buffer(nullptr, (entries / 32 + E + 1) * 12), grids = buffer(nullptr, 24),
-                          order = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 4),
+                          counts = buffer(nullptr, blocks * E * 4), tiles = buffer(nullptr, (entries / 32 + E + 1) * 12), grids = buffer(nullptr, 36),
+                          order = buffer(nullptr, entries * 4), peak = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 4),
                           y = buffer(nullptr, theirs.size() * sizeof(float));
             const Args a{ (std::int64_t) ggml_row_size(gate_type, H) * F, (std::int64_t) ggml_row_size(down_type, F) * H, H, F, T, kRoutes, E,
-                          (std::int32_t) ggml_row_size(gate_type, H), (std::int32_t) ggml_row_size(down_type, F), kRoutes, 0, 0.0f };
+                          (std::int32_t) ggml_row_size(gate_type, H), (std::int32_t) ggml_row_size(down_type, F), kRoutes, 0, 0.0f, 0, 0 };
+            Args again = a;
+            again.again = 1;
             const double ms = timed(check, ^{
                 Pass p;
                 for (int i = 0; i < chain; i++)
@@ -326,11 +329,13 @@ namespace
                     p.groups(blocks, 1024);
                     p.set(0, "tsg_pe_tiles", a, { counts, tiles, grids });
                     p.groups(1, 1024);
-                    p.set(0, "tsg_pe_sort", a, { id, counts, order });
+                    p.set(0, "tsg_pe_sort", a, { id, counts, order, peak });
                     p.groups(blocks, 1024);
-                    p.set(gate_type, "tsg_pe_gated", a, { h, scale, wg, wu, tiles, order, inner });
+                    p.set(gate_type, "tsg_pe_gated", a, { h, scale, wg, wu, tiles, order, inner, peak, grids });
                     p.tiled(grids, 0);
-                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, products });
+                    p.set(gate_type, "tsg_pe_gated", again, { h, scale, wg, wu, tiles, order, inner, peak, grids });
+                    p.tiled(grids, 24);
+                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, peak, products });
                     p.tiled(grids, 12);
                     p.set(0, "tsg_pe_sum", a, { products, w, i % 2 != 0 ? in : y });
                     [p.enc dispatchThreads:MTLSizeMake(H / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, H / 4), 1, 1)];

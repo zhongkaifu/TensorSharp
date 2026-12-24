@@ -38,8 +38,9 @@ namespace
         std::int64_t gate_expert, down_expert;
         std::int32_t H, F, T, routes, experts, gate_row, down_row, ids_ld, activation;
         float limit;
+        std::int32_t again = 0, pad = 0;
     };
-    static_assert(sizeof(Args) == 56, "TsgPeArgs");
+    static_assert(sizeof(Args) == 64, "TsgPeArgs");
 
     struct State
     {
@@ -156,7 +157,7 @@ namespace
     {
         std::int64_t blocks;
         std::size_t bytes = 0;
-        std::size_t out, halves, scale, counts, tiles, grids, order, inner, products;
+        std::size_t out, halves, scale, counts, tiles, grids, order, peak, inner, products;
         Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts)
         {
             const std::int64_t entries = T * routes;
@@ -171,8 +172,9 @@ namespace
             scale = take(T * 4);
             counts = take(blocks * experts * 4);
             tiles = take((entries / kTileRows + experts + 1) * 12);
-            grids = take(2 * 12);
+            grids = take(3 * 12);
             order = take(entries * 4);
+            peak = take(entries * 4);
             inner = take(entries * F * 2);
             products = take(entries * H * 4);
         }
@@ -280,7 +282,7 @@ bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wai
             const Kernels k = kernels(s, gate->type, down->type);
             const Place own = place(node), rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
             const Place halves = own.at(l.halves), scale = own.at(l.scale), counts = own.at(l.counts), tiles = own.at(l.tiles), grids = own.at(l.grids),
-                        order = own.at(l.order), inner = own.at(l.inner), products = own.at(l.products);
+                        order = own.at(l.order), peak = own.at(l.peak), inner = own.at(l.inner), products = own.at(l.products);
 
             id<MTLCommandBuffer> shared = wait ? nil : (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
             id<MTLCommandBuffer> cb = shared != nil ? shared : [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
@@ -291,11 +293,17 @@ bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wai
             groups(enc, l.blocks, kBlock);
             set(enc, k.tiles, a, { counts, tiles, grids });
             groups(enc, 1, kBlock);
-            set(enc, k.sort, a, { picks, counts, order });
+            set(enc, k.sort, a, { picks, counts, order, peak });
             groups(enc, l.blocks, kBlock);
-            set(enc, k.gated, a, { halves, scale, wg, wu, tiles, order, inner });
-            tiled(enc, grids);
-            set(enc, k.down, a, { inner, wd, tiles, order, products });
+            const auto gated = [&](std::int32_t again, std::size_t grid) {
+                Args b = a;
+                b.again = again;
+                set(enc, k.gated, b, { halves, scale, wg, wu, tiles, order, inner, peak, grids });
+                tiled(enc, grids.at(grid));
+            };
+            gated(0, 0);
+            gated(1, 24);   // of no tiles, unless values left a half's range
+            set(enc, k.down, a, { inner, wd, tiles, order, peak, products });
             tiled(enc, grids.at(12));
             set(enc, k.sum, a, { products, shares, own });
             [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H / 4), static_cast<NSUInteger>(T), 1)

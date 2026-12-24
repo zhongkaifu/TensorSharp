@@ -26,6 +26,11 @@ M5 Pro (20 GPU cores), ggml v1.3.0, 8 routes a row, GPU ms a layer (ggml-metal -
 0.6% of the result: ggml-metal rounds a Q4_K scale to a half before it multiplies the codes by it, the tiles after
 (`MetalPromptExpertTests` compares both with sums in F64).
 
+Halves end at 65,504 and lose bits below 6e-5, in ggml-metal's expert products as in the tiles: ggml-metal gives infinity, or zero,
+for rows of about 100 (their products pass the limit), 1e5 or 1e-6. The tiles divide such rows and products by a power of two and
+multiply back. Real rows stay far inside: over prompts of 0.5K and 8K tokens the largest value of a row was 21 in Qwen4-35B-A3B and
+37 in Gemma 4 26B-A4B, and the largest value between two products 304 and 299.
+
 Time the kernels alone on the machine and in chains. A launch of a few milliseconds runs below the clock the GPU reaches in a
 model's step, which flatters the kernel that waits for memory less: launched one at a time the same layers measured 1.65 to
 1.87 times ggml-metal's speed.

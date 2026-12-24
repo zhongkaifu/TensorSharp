@@ -343,32 +343,46 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>A row whose values pass a half's range keeps its precision, and one that holds an infinity gives no finite result;
-    /// the rows beside them keep their bits.</summary>
+    /// <summary>Rows whose values, or whose products between an expert's matrices, lie outside a half's range keep their precision.
+    /// ggml-metal's expert products read both as halves, so that the same rows come out infinite, not a number or zero. The rows beside
+    /// them keep their bits, and one that holds an infinity gives no finite result.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
-    public void RowsPastAHalfsRangeKeepTheirPrecision()
+    public void RowsOutsideAHalfsRangeKeepTheirPrecision()
     {
         if (!KernelsRun()) return;
         const int h = 512, rows = 100, routes = 8;
         (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
         float[] plain = Rows(9, h, rows, 2);
-        // Clamped, so that the rows the down product reads stay within a half's range (ggml-metal's kernels need them there too).
-        foreach ((Gate gate, int[] rare, float factor) in new[] { (Gate.ClampedSwiglu, new[] { 3, 41, 77 }, 1e6f), (Gate.Swiglu, new[] { 7 }, float.PositiveInfinity) })
-        {
-            var layer = new Layer(gate, Q8, Q8, h, 256, 24);
-            float[] x = (float[])plain.Clone();
-            foreach (int t in rare) for (int i = 0; i < (float.IsFinite(factor) ? h : 1); i++) x[t * h + i] *= factor;
-            float[] y = layer.Run(true, x, ids, weights, routes), before = layer.Run(true, plain, ids, weights, routes);
-            for (int t = 0; t < rows; t++)
-                if (!rare.Contains(t)) Assert.True(Same(y.AsSpan(t * h, h), before.AsSpan(t * h, h)), $"{gate}, row {t}");
-            if (float.IsFinite(factor))
+        // Values of about 1e-6 to 1e-1 (their products about the square of that), products of about 1e5 and 1e6, values of about 1e5 and 1e6
+        // (their products 1e10 and more).
+        (int Row, float Factor)[] rare = [(3, 5e-7f), (18, 5e-6f), (29, 5e-5f), (40, 5e-3f), (52, 5e-2f), (41, 120), (63, 400), (77, 5e4f), (99, 5e5f)];
+        float[] x = (float[])plain.Clone();
+        foreach ((int t, float factor) in rare) for (int i = 0; i < h; i++) x[t * h + i] *= factor;
+        foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
+            foreach (Gate gate in new[] { Gate.Swiglu, Gate.Geglu, Gate.ClampedSwiglu })
             {
-                double error = layer.Errors(x, ids, weights, routes, rare, y)[0];
-                output.WriteLine($"rows of {factor:E0}: {error:E2} of the result");
-                Assert.True(error < 1.5e-3, $"{error:E2}");
+                var layer = new Layer(gate, format, format, h, 256, 24);
+                float[] own = layer.Run(true, x, ids, weights, routes), ggml = layer.Run(false, x, ids, weights, routes),
+                    before = layer.Run(true, plain, ids, weights, routes);
+                for (int t = 0; t < rows; t++)
+                    if (!rare.Any(r => r.Row == t)) Assert.True(Same(own.AsSpan(t * h, h), before.AsSpan(t * h, h)), $"{gate}, format {format}, row {t}");
+                foreach ((int t, float factor) in rare)
+                {
+                    double[] error = layer.Errors(x, ids, weights, routes, [t], own, ggml);
+                    output.WriteLine($"{gate}, format {format}, a row times {factor:E0}: {error[0]:E2} of the result (ggml-metal {error[1]:E2})");
+                    // A clamp cuts the products to its limit but not the rounding errors of the gate and up products, which are of their
+                    // size before it: 2.1e-3 at a factor of 120 (ggml-metal's as well), up to 1e-2 past it with exact sums of halves.
+                    double most = gate == Gate.ClampedSwiglu && factor > 1 ? 2e-2 : 1.5e-3;
+                    Assert.True(error[0] < most, $"{gate}, format {format}, a row times {factor:E0}: {error[0]:E2}");
+                }
             }
-            else Assert.DoesNotContain(y.AsSpan(rare[0] * h, h).ToArray(), float.IsFinite);
-        }
+
+        var last = new Layer(Gate.Swiglu, Q8, Q8, h, 256, 24);
+        x = (float[])plain.Clone();
+        x[7 * h] = float.PositiveInfinity;
+        float[] y = last.Run(true, x, ids, weights, routes), all = last.Run(true, plain, ids, weights, routes);
+        Assert.DoesNotContain(y.AsSpan(7 * h, h).ToArray(), float.IsFinite);
+        for (int t = 0; t < rows; t++) if (t != 7) Assert.True(Same(y.AsSpan(t * h, h), all.AsSpan(t * h, h)), $"row {t} beside an infinity");
     }
 
     /// <summary>A decode or verification step keeps ggml-metal's kernels, and so do a layer of three routes a row, whose products the

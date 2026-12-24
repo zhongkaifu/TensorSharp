@@ -14,8 +14,10 @@
 // kernel_moe_reduce_f32's weighted sum): each weight is ggml's dequantized F32 value rounded once to half, a row's values are
 // rounded to halves, the sums are F32 over 32 inputs at a time in the inputs' order, and every step after them rounds as ggml's
 // does. The results are the same bits, with two exceptions. ggml-metal decodes Q4_K with a scale it rounds to half first, which
-// loses bits (relative error 4e-3 to 7e-3 of a layer's output; 3e-4 to 5e-4 here). And a row whose largest value passes 2^15 is
-// divided by a power of two before it is rounded, and its products multiplied back.
+// loses bits (relative error 4e-3 to 7e-3 of a layer's output; 3e-4 to 5e-4 here). And values that a half does not hold with all
+// its bits are divided by a power of two before they are rounded, and their products multiplied back: a row x whose largest value lies
+// outside [2^-4, 2^15], and a route's activation(gate x) * (up x) where it passes 2^15 or its row lies below 2^-4 (its size is about the
+// square of the row's). ggml-metal's halves become infinities there, or lose their bits.
 //
 // Compiled once a weight format (TSG_PE_FMT: the ggml type's number; 0: the kernels that read no weights), with the tensor-API
 // prelude (tsm/tsm_embed.cmake -DMPP=1).
@@ -34,10 +36,19 @@ struct TsgPeArgs
     int ids_ld;                      // ids between rows
     int activation;                  // 0 silu(gate) * up, 1 gelu(gate) * up (ggml's tanh form)
     float limit;                     // a clamped SwiGLU's (0: none)
+    int again;                       // tsg_pe_gated's second pass
+    int pad;
 };
 
 // A tile: up to 32 entries of one expert, `first` its first place in the sorted entries.
 struct TsgPeTile { int expert, first, rows; };
+
+// The power of two that values whose largest is m are divided by before they become halves: 0 while m lies in [2^-4, 2^15] or is an
+// infinity; outside, the one that brings it to [2^14, 2^15).
+static inline int tsg_pe_shift(float m)
+{
+    return (m >= 0.0625f && m <= 32768.0f) || m == 0.0f || m > 3.4e38f ? 0 : max(ilogb(m) - 14, -100);
+}
 
 #if TSG_PE_FMT == 0
 
@@ -57,8 +68,7 @@ kernel void tsg_pe_half_rows(constant TsgPeArgs& a [[buffer(0)]], device const f
     if (lane == 0) part[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = 0; i < 8; ++i) m = fmax(m, part[i]);
-    int shift = 0;
-    if (m > 32768.0f && m <= 3.0e38f) shift = ilogb(m) - 14;
+    const int shift = tsg_pe_shift(m);
     if (tid == 0) scale[t] = ldexp(1.0f, shift);
     device half* o = h + long(t) * a.H;
     if (shift == 0) for (int e = tid; e < a.H; e += 256) o[e] = half(row[e]);
@@ -80,7 +90,7 @@ kernel void tsg_pe_count(constant TsgPeArgs& a [[buffer(0)]], device const int* 
 }
 
 // One threadgroup of 1,024 threads, a thread an expert: counts[block][e] becomes the place of the block's first entry of e, and the
-// tiles are listed with the grids of the two passes over them.
+// tiles are listed with the grids of the passes over them.
 kernel void tsg_pe_tiles(constant TsgPeArgs& a [[buffer(0)]], device uint* counts [[buffer(1)]], device TsgPeTile* tiles [[buffer(2)]],
                          device uint* grids [[buffer(3)]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
@@ -102,14 +112,16 @@ kernel void tsg_pe_tiles(constant TsgPeArgs& a [[buffer(0)]], device uint* count
     }
     if (tid == 1023)
     {
-        // indirect grids: (tiles, columns of the gate and up / 32), (tiles, columns of the down product / 64)
+        // indirect grids: (tiles, columns of the gate and up / 32), (tiles, columns of the down product / 64), and the first again for
+        // tsg_pe_gated's second pass, empty until the first one asks for it
         grids[0] = tile + n; grids[1] = uint(a.F + 31) / 32; grids[2] = 1;
         grids[3] = tile + n; grids[4] = uint(a.H + 63) / 64; grids[5] = 1;
+        grids[6] = 0; grids[7] = grids[1]; grids[8] = 1;
     }
 }
 
 kernel void tsg_pe_sort(constant TsgPeArgs& a [[buffer(0)]], device const int* ids [[buffer(1)]], device const uint* counts [[buffer(2)]],
-                        device int* entry [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
+                        device int* entry [[buffer(3)]], device uint* peak [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
                         ushort tid [[thread_index_in_threadgroup]])
 {
     threadgroup short id[TSG_PE_BLOCK];
@@ -120,7 +132,9 @@ kernel void tsg_pe_sort(constant TsgPeArgs& a [[buffer(0)]], device const int* i
     if (e < 0) return;
     uint rank = 0;
     for (int j = 0; j < int(tid); ++j) rank += id[j] == e;
-    entry[counts[long(tg) * a.experts + e] + rank] = i;
+    const uint place = counts[long(tg) * a.experts + e] + rank;
+    entry[place] = i;
+    peak[place] = 0;
 }
 
 // A row's routes, each times its weight, added in their order with one rounding a route: ggml-metal's kernel_moe_reduce_f32.
@@ -375,16 +389,20 @@ static inline ushort2 tsg_pe_quad_at(ushort lane, ushort i)
 }
 
 // The experts' gate and up products and the activation between them for every entry, kept as the half rows the down products read:
-// h[p, n] for the entry at place p of the sorted entries (as ggml-metal's down product reads them: rounded to half, not scaled).
-// Simdgroup 0 the gate and simdgroup 1 the up product of the same 32 columns. Grid (tiles, F / 32), 64 threads.
+// h[p, n] for the entry at place p of the sorted entries. Simdgroup 0 the gate and simdgroup 1 the up product of the same 32
+// columns. Grid (tiles, F / 32), 64 threads.
+// Where an entry's values pass 2^15, or come from a row that was scaled up, the pass leaves the largest of them in peak[p] and a grid
+// for a second pass over the tiles, which rounds these entries' values again, divided as tsg_pe_shift(peak[p]) has it.
 kernel void tsg_pe_gated(constant TsgPeArgs& a [[buffer(0)]], device const half* x [[buffer(1)]], device const float* scale [[buffer(2)]],
                          device const uchar* gate [[buffer(3)]], device const uchar* up [[buffer(4)]], device const TsgPeTile* tiles [[buffer(5)]],
-                         device const int* entry [[buffer(6)]], device half* h [[buffer(7)]], threadgroup float2* scales [[threadgroup(0)]],
+                         device const int* entry [[buffer(6)]], device half* h [[buffer(7)]], device atomic_uint* peak [[buffer(8)]],
+                         device atomic_uint* grids [[buffer(9)]], threadgroup float2* scales [[threadgroup(0)]],
                          uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]])
 {
     const TsgPeTile t = tiles[tg.x];
     const int col0 = int(tg.y) * TSG_PE_C;
+    if (a.again && !simd_any(int(lane) < t.rows && atomic_load_explicit(&peak[t.first + min(int(lane), t.rows - 1)], memory_order_relaxed) != 0)) return;
     device const half* src[8];
 #pragma unroll
     for (ushort i = 0; i < 8; ++i)
@@ -414,16 +432,31 @@ kernel void tsg_pe_gated(constant TsgPeArgs& a [[buffer(0)]], device const half*
         const ushort2 at = tsg_pe_sum_at(lane, 4 * (i & 3));
         const int row = (i >> 2) * TSG_PE_FR + at.y;
         if (row >= t.rows) continue;
-        const float k = scale[entry[t.first + row] / a.routes];
-        *(device half4*) (h + long(t.first + row) * a.F + col0 + at.x) =
-            half4(tsg_pe_gated(gates[(row * TSG_PE_C + at.x) / 4] * k, tsg_pe_quad(sums, i) * k, a.activation, a.limit));
+        const int p = t.first + row;
+        const float k = scale[entry[p] / a.routes];
+        const float4 v = tsg_pe_gated(gates[(row * TSG_PE_C + at.x) / 4] * k, tsg_pe_quad(sums, i) * k, a.activation, a.limit);
+        device half4* kept = (device half4*) (h + long(p) * a.F + col0 + at.x);
+        if (a.again)
+        {
+            const uint largest = atomic_load_explicit(&peak[p], memory_order_relaxed);
+            if (largest != 0) *kept = half4(v * ldexp(1.0f, -tsg_pe_shift(as_type<float>(largest))));
+            continue;
+        }
+        *kept = half4(v);
+        const float2 m = max(fabs(v.xy), fabs(v.zw));
+        const float largest = max(m.x, m.y);
+        if (largest > 32768.0f || k < 1.0f)
+        {
+            atomic_fetch_max_explicit(&peak[p], as_type<uint>(largest), memory_order_relaxed);
+            atomic_store_explicit(&grids[6], atomic_load_explicit(&grids[0], memory_order_relaxed), memory_order_relaxed);
+        }
     }
 }
 
 // The down products of every entry: y[entry, n]. Grid (tiles, H / 64), 64 threads.
 kernel void tsg_pe_down(constant TsgPeArgs& a [[buffer(0)]], device const half* h [[buffer(1)]], device const uchar* down [[buffer(2)]],
-                        device const TsgPeTile* tiles [[buffer(3)]], device const int* entry [[buffer(4)]], device float* y [[buffer(5)]],
-                        threadgroup float2* scales [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                        device const TsgPeTile* tiles [[buffer(3)]], device const int* entry [[buffer(4)]], device const uint* peak [[buffer(5)]],
+                        device float* y [[buffer(6)]], threadgroup float2* scales [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                         ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]])
 {
     const TsgPeTile t = tiles[tg.x];
@@ -444,7 +477,10 @@ kernel void tsg_pe_down(constant TsgPeArgs& a [[buffer(0)]], device const half* 
         const ushort2 at = tsg_pe_sum_at(lane, 4 * (i & 3));
         const int row = (i >> 2) * TSG_PE_FR + at.y;
         if (row >= t.rows) continue;
-        *(device float4*) (y + long(entry[t.first + row]) * a.H + col0 + at.x) = tsg_pe_quad(sums, i);
+        const uint largest = peak[t.first + row];
+        float4 v = tsg_pe_quad(sums, i);
+        if (largest != 0) v *= ldexp(1.0f, tsg_pe_shift(as_type<float>(largest)));
+        *(device float4*) (y + long(entry[t.first + row]) * a.H + col0 + at.x) = v;
     }
 }
 #endif
