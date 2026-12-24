@@ -1184,10 +1184,11 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   row's cost is tried again once its evidence is old, instead of being kept for good by never being verified.
 - **The window** is the one whose expected accepted drafts most exceed the tokens its extra time is worth:
   `sum of P(first j drafts all accepted), j < w` minus `rate x (cost(w) - cost(1))`, where the rate is the tokens per
-  unit of table time the requests have been decoding at, never under plain decoding's. Steps that verified a copy
-  (prompt lookup, below) do not count towards that rate: a copy makes its tokens several times as fast as the drafter,
-  but only while it lasts, and a row saves a token that the drafter would otherwise make. Counted in, they priced every
-  row of the drafter out for a few dozen steps after a copy had ended. No window pays: the anchor alone.
+  unit of table time the requests have been decoding at, never under plain decoding's. A lone request's steps that
+  verified a copy (prompt lookup, below) do not count towards that rate: a copy makes its tokens several times as fast
+  as the drafter, but only while it lasts, and a row saves a token that the drafter would otherwise make. Counted in,
+  they priced every row of the drafter out for a few dozen steps after a copy had ended. Several requests' steps count
+  whole. No window pays: the anchor alone.
 - **Few widths.** A width is a graph of its own, which `ggml_cuda` builds on its first step in a 256-key bucket of the KV
   cache and records on its second; the table prices the steps after that. The windows offered there are therefore 2, 4, 8
   and 16 rows, and 2, 3, 5, 8 and 16 for a lone Qwen4 request with DFlash2: its windows used to take ten widths, and on an

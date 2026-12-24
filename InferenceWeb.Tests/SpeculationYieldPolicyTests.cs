@@ -109,6 +109,11 @@ public class SpeculationYieldPolicyTests
         for (int i = 0; i < 100; i++) charged.RecordStep(1, tokens: 16, window: 16, draftTokens: 0);
         Assert.Equal(1, Choose(charged, 0.4, proposals: 7));
         Assert.Equal(15, Choose(charged, 0.97, proposals: 15));
+        // Of several sequences the copy's tokens are made in the same time as the others': the step counts whole.
+        double before = policy.TokensPerTick(2);
+        for (int i = 0; i < 100; i++) policy.RecordStep(2, tokens: 18, window: 16, draftTokens: 0, copied: true);
+        Assert.True(policy.TokensPerTick(2) > before);
+        Assert.Equal(drafting, policy.TokensPerTick(1));
     }
 
     [Fact]
