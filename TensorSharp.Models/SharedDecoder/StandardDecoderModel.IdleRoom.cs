@@ -31,6 +31,8 @@ namespace TensorSharp.Models
         /// <summary>What making room may cost the conversations the prefix cache keeps.</summary>
         private enum ConversationLoss
         {
+            /// <summary>Nothing: only what belongs to no conversation goes.</summary>
+            None,
             /// <summary>Their device copies, where the host has room for their rows: their next turns upload them again.</summary>
             DeviceCopies,
             /// <summary>Where the host has no room for the rows, the oldest conversations themselves: their next turns prefill
@@ -148,10 +150,11 @@ namespace TensorSharp.Models
                 IdleRoomStages[3]++;
                 deficit = shortBy();
             }
-            if (deficit <= 0 || !DropsIdleSlotMirrors || _retainedSlots is not { Count: > 0 }) return Math.Max(0, deficit);
+            if (deficit <= 0 || loss == ConversationLoss.None || !DropsIdleSlotMirrors || _retainedSlots is not { Count: > 0 })
+                return Math.Max(0, deficit);
 
             int moved = 0, released = 0;
-            long movedBytes = 0, releasedBytes = 0;
+            long movedBytes = 0, releasedBytes = 0, started = System.Diagnostics.Stopwatch.GetTimestamp();
             List<KeyValuePair<string, Slot>> byUse = _retainedSlots.OrderBy(kv => kv.Key == keepKey).ThenBy(kv => kv.Value.RetainedAt).ToList();
             int oldest = 0;
             foreach (var (key, slot) in byUse)
@@ -189,7 +192,7 @@ namespace TensorSharp.Models
                 var said = new List<string>(2);
                 if (moved > 0) said.Add($"{moved} kept conversation{(moved == 1 ? "" : "s")} moved to the host ({Mib(movedBytes)} MiB; their next turns upload them)");
                 if (released > 0) said.Add($"{released} kept conversation{(released == 1 ? "" : "s")} released ({Mib(releasedBytes)} MiB, the host has no room for more; their next turns prefill again)");
-                Console.Error.WriteLine($"[{Config.Architecture}] device memory short{(before < long.MaxValue ? $" by {Mib(before)} MiB" : "")} for {what}: {string.Join(", ", said)}.");
+                Console.Error.WriteLine($"[{Config.Architecture}] device memory short{(before < long.MaxValue ? $" by {Mib(before)} MiB" : "")} for {what}: {string.Join(", ", said)}, in {(long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds} ms.");
             }
             return Math.Max(0, deficit);
 
@@ -214,9 +217,11 @@ namespace TensorSharp.Models
                 ? GiveBackIdleDeviceMemory(shortBy, ConversationLoss.Conversations, what, keepKey) : deficit;
         }
 
-        /// <summary>The device memory the kept conversations hold, <paramref name="keepKey"/>'s aside.</summary>
-        private long KeptDeviceBytes(string keepKey = null)
-            => _retainedSlots?.Sum(kv => kv.Key == keepKey ? 0 : DeviceCopyBytes(kv.Value)) ?? 0;
+        /// <summary>The device memory the kept conversations hold, <paramref name="keepKey"/>'s and <paramref name="except"/>
+        /// aside.</summary>
+        private long KeptDeviceBytes(string keepKey = null, Slot except = null)
+            => _retainedSlots?.Sum(kv => kv.Key == keepKey || ReferenceEquals(kv.Value, except) ? 0
+                : RetainedPayloadBytesForTests?.Invoke(kv.Key) ?? DeviceCopyBytes(kv.Value)) ?? 0;
 
         private Slot LargestPooledSlotOnDevice()
         {

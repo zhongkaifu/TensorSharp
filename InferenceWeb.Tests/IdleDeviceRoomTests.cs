@@ -280,6 +280,37 @@ public sealed class IdleDeviceRoomTests : IDisposable
         Assert.Equal(expected, Continue(model, "next"));
     }
 
+    /// <summary>An optional checkpoint's copy takes what belongs to no conversation, then conversations only where that reaches its
+    /// room, and never one whose rows are on the host already: that one's going frees nothing on the device. Declined, it costs
+    /// none, and the prefix cache gives up none to ask again.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AnOptionalCheckpointCostsNoConversationForNothing()
+    {
+        using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
+        var sink = new RecordingPayloadSink();
+        var cache = (IPrefixCacheModel)model;
+        cache.AttachPrefixCache(sink);
+        foreach (string key in new[] { "k0", "k1" }) Finish(model, key);
+        model.DeviceMemoryProbe = () => (OnDevice(model) <= 1 ? 8 * GB : 16 * MB, 16 * GB);
+        Prompt(model, "run", reserve: 4096);
+        Assert.Equal(0, model.RetainedDeviceBytesForTests("k0"));
+
+        // Out of reach of what k1 holds: declined, both kept.
+        model.RetainedPayloadBytesForTests = _ => MB;
+        model.DeviceMemoryProbe = () => (16 * MB, 16 * GB);
+        Assert.True(cache.MakesRoomForCaptures);
+        Assert.False(cache.TryCaptureCopy("run", "declined", out _));
+        Assert.Equal(1, model.CheckpointsDeclinedForRoom);
+        Assert.Empty(sink.Reports);
+
+        // Within reach: k1 goes, not the older k0, whose rows are on the host.
+        model.RetainedPayloadBytesForTests = _ => 4 * GB;
+        model.DeviceMemoryProbe = () => (OnDevice(model) == 0 ? 8 * GB : 16 * MB, 16 * GB);
+        Assert.True(cache.TryCaptureCopy("run", "taken", out _));
+        Assert.Equal(new[] { ("k1", InvalidationReason.NativeSlotReclaimed) }, sink.Reports);
+        Assert.Equal(new[] { "k0", "taken" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+    }
+
     // ---------------------------------------------------------------- refused
 
     /// <summary>A lone request whose slot the device has no memory for, with everything idle given back, is refused before any of

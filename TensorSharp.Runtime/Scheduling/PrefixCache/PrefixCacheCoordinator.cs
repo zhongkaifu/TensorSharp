@@ -740,7 +740,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // to a file or kept past its request whole, so it keeps its own.
             bool shareRows = !publicBoundary && !explicitBoundary;
             bool captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
-            if (!captured && ReleaseOldestScopedPayload())
+            if (!captured && !_cacheModel.MakesRoomForCaptures && ReleaseOldestScopedPayload())
                 captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
             if (!captured) return;
             published = Publish(node, key, footprint, length, PayloadOrigin.CaptureCopy, promptLogits);

@@ -787,23 +787,32 @@ namespace TensorSharp.Models
         /// conversations other than the source are released, the oldest first; a needed one is made as before. Unchecked,
         /// the copy was made on a full device, or allocated and zero-filled on the host before its device copies were
         /// refused: a 157K-token prompt of Qwen4-35B-A3B beside two earlier conversations spent 3-7 s between its first and
-        /// second token on the copy, and 4-22 s on one it then declined.
+        /// second token on the copy, and 4-22 s on one it then declined. Where device copies are mirrors of host tensors, what
+        /// belongs to no conversation goes first, and conversations only where that reaches the room, those whose rows are on the
+        /// host already left alone: their going would free nothing on the device.
         /// </summary>
         private bool RoomForUnmanagedSlotCopy(Slot source, int capacityTokens, bool mayEvict, bool needed)
         {
             // A needed copy's room is made from idle state (MakeRoomForClone) and it is tried whatever comes of that.
             if (needed || !AdmitsSlotsByDeviceMemory || !_mesh.IsSingleDevice) return true;
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
-            if (_slotPool?.Exists(p => p.Capacity >= capacity) == true) return true;
+            if (_slotPool?.Exists(p => p.Capacity >= capacity && !p.DeviceCopiesDropped) == true) return true;
             long bytes = SlotDeviceBytes(capacity);
             if (bytes <= 0) return true;
-            bool Fits() => DeviceMemoryProbe() is not { } m || m.Free >= bytes + SlotHeadroom(m.Total) + GgmlReservedBytes;
+            long Short() => DeviceMemoryProbe() is { } m ? Math.Max(0, bytes + SlotHeadroom(m.Total) + GgmlReservedBytes - m.Free) : 0;
+            bool Fits() => Short() <= 0;
             if (Fits()) return true;
-            if (mayEvict && _retainedSlots != null)
+            bool mirrors = DropsIdleSlotMirrors;
+            long deficit = mirrors ? GiveBackIdleDeviceMemory(Short, ConversationLoss.None, "a shared-prefix or prompt-end checkpoint") : 0;
+            if (mirrors && deficit <= 0) return true;
+            // (A test's stand-in for the device names what its conversations hold, or their going reaches any room.)
+            bool reaches = !mirrors || (!ReferenceEquals(DeviceMemoryProbe, GgmlDeviceMemory) && RetainedPayloadBytesForTests == null)
+                || KeptDeviceBytes(except: source) >= deficit;
+            if (mayEvict && _retainedSlots != null && reaches)
             {
                 foreach (var (key, slot) in _retainedSlots.OrderBy(kv => kv.Value.RetainedAt).ToList())
                 {
-                    if (ReferenceEquals(slot, source) || InAnyShare(slot)) continue;
+                    if (ReferenceEquals(slot, source) || InAnyShare(slot) || (mirrors && DeviceCopyBytes(slot) <= 0)) continue;
                     _retainedSlots.Remove(key);
                     DisposeSlot(slot);
                     _prefixCacheSink?.OnPayloadInvalidated(key, InvalidationReason.NativeSlotReclaimed);
