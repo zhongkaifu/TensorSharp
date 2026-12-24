@@ -429,10 +429,12 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// Run the warm-up encodes the startup load deferred, as a request's media preparation runs its encodes: registered
-        /// as a use of the model (an unload waits for it), under the model's media lock. Requests go first: it waits
-        /// <paramref name="settle"/> (what arrived as the port opened is then in the engine), and then for a moment when the
-        /// engine has nothing running or queued and nobody waits for the lock, up to <paramref name="patience"/> (a host
-        /// that is never idle that long runs them between steps instead). A request with media that arrives first does the
+        /// as a use of the model (an unload waits for it), under the model's media lock. Requests go first: it waits until
+        /// for <paramref name="settle"/> the engine has had nothing running or queued, finished nothing and nobody has waited
+        /// for the lock, so that a client's first requests, one after another, do not meet it, up to
+        /// <paramref name="patience"/> (a host that is never idle that long runs them between steps instead). (An encode of
+        /// 0.5 s begun a second after the port opened held up one of the first two requests in each of three measured starts
+        /// of Qwen4-35B-A3B.) A request with media that arrives first does the
         /// same setup itself; a text request needs none of it. Returns how many ran; 0 with no model or nothing pending.
         /// Never throws: a warm-up that fails is logged, and the first media request then reports the failure as its own.
         /// </summary>
@@ -453,14 +455,22 @@ namespace TensorSharp.Server
             bool inUse = false, taken = false;
             try
             {
-                System.Threading.Thread.Sleep(settle ?? TimeSpan.FromSeconds(1));
+                TimeSpan quiet = settle ?? TimeSpan.FromSeconds(2);
+                var idleFor = new System.Diagnostics.Stopwatch();   // runs from the first idle look after a busy one
+                long finished = 0;
                 // The model is held (an unload waits for a use) only once the lock is this thread's: not while it waits.
                 while (!taken && watch.Elapsed < wait)
                 {
                     if (!ReferenceEquals(Model, model)) return 0;
-                    bool idle = TensorSharp.Runtime.Scheduling.GpuLockWaiters.Count(preparationLock) == 0
-                        && (!_engineHost.TryGetLiveStats(out int processing, out int waiting, out _) || processing + waiting == 0);
-                    if (idle)
+                    bool busy = TensorSharp.Runtime.Scheduling.GpuLockWaiters.Count(preparationLock) != 0;
+                    if (_engineHost.TryGetLiveStats(out int processing, out int waiting, out long completed))
+                    {
+                        busy |= processing + waiting != 0 || completed != finished;
+                        finished = completed;
+                    }
+                    if (busy) idleFor.Reset();
+                    else idleFor.Start();
+                    if (!busy && idleFor.Elapsed >= quiet)
                     {
                         if (!model.TryEnterUse()) return 0;
                         inUse = true;

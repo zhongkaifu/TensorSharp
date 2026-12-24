@@ -244,6 +244,47 @@ public sealed class DeferredMediaWarmUpTests : IDisposable
         Assert.Equal(1, model.WarmUps);
     }
 
+    /// <summary>Requests one after another: the warm-up begins a whole quiet stretch after the last of them, not in the first
+    /// idle instant between two.</summary>
+    [Fact]
+    public void TheWarmUpWaitsForAQuietStretchAfterTheLastRequest()
+    {
+        using ModelService service = Service(out Func<TowerModel> loaded);
+        service.DeferStartupMediaWarmUps = true;
+        service.LoadStartupModel(WriteMinimalGguf("m.gguf"), WriteMinimalGguf("p.gguf"), "cpu");
+        TowerModel model = loaded();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        TimeSpan ranAt = default, lastRequest = default, settle = TimeSpan.FromMilliseconds(700);
+        model.OnWarmUp = () => ranAt = clock.Elapsed;
+        using var holding = new ManualResetEventSlim();
+        // One request holds the media lock for longer than the stretch, another waits for it meanwhile.
+        var first = new Thread(() =>
+        {
+            lock (model.MediaPreparationLock)
+            {
+                holding.Set();
+                Thread.Sleep(1000);
+            }
+        });
+        first.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(30)));
+        var second = new Thread(() =>
+        {
+            TensorSharp.Runtime.Scheduling.GpuLockWaiters.EnterBetweenSteps(model.MediaPreparationLock);
+            lastRequest = clock.Elapsed;
+            Monitor.Exit(model.MediaPreparationLock);
+        });
+        second.Start();
+        while (TensorSharp.Runtime.Scheduling.GpuLockWaiters.Count(model.MediaPreparationLock) == 0) Thread.Sleep(1);
+
+        Assert.Equal(1, service.RunDeferredMediaWarmUps(settle, patience: TimeSpan.FromSeconds(30)));
+        first.Join();
+        second.Join();
+        Assert.Equal(1, model.WarmUps);
+        // (It looks every 50 ms: the stretch may count from the look before the lock changed hands.)
+        Assert.True(ranAt - lastRequest >= settle - TimeSpan.FromMilliseconds(150), $"began {(ranAt - lastRequest).TotalMilliseconds:F0} ms after the last request");
+    }
+
     [Fact]
     public void AWarmUpThatFailsLeavesTheHostServingAndLaterLoadsWarmInside()
     {
