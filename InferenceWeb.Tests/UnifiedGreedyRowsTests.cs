@@ -19,6 +19,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using Xunit;
 using Xunit.Abstractions;
@@ -46,18 +47,29 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
 
     private const int Requests = 8;
 
-    /// <summary>The step's traffic: every request greedy, every request sampling, seven greedy and one sampling, and greedy
-    /// requests in three groups of suppressed tokens.</summary>
-    public static TheoryData<string> Traffic => new() { "all-greedy", "all-sampling", "seven-plus-one", "suppression-groups" };
+    /// <summary>The step's traffic: every request greedy, every request sampling, seven greedy and one sampling, greedy
+    /// requests in three groups of suppressed tokens, and greedy requests one of which opens a tool call on its way.</summary>
+    public static TheoryData<string> Traffic => new() { "all-greedy", "all-sampling", "seven-plus-one", "suppression-groups", "one-opens-a-call" };
 
     private const int SampledRequest = 3;
 
-    private static SamplingConfig Sampling(string traffic, int i)
+    /// <summary>The token of <see cref="SampledRequest"/>'s reply that opens the call: the grammar holds the ones after it.</summary>
+    private const int CallOpensAt = 3;
+
+    private static SamplingConfig Sampling(string traffic, int i, int vocab = 0)
     {
         bool sampled = traffic == "all-sampling" || (traffic == "seven-plus-one" && i == SampledRequest);
-        return sampled
+        var config = sampled
             ? new SamplingConfig { Temperature = 0.9f, TopK = 40, TopP = 0.95f, RepetitionPenalty = 1f, Seed = 1234 + i, IgnoreEos = true, StopRepetition = false }
             : new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, RepetitionPenalty = 1f, IgnoreEos = true, StopRepetition = false };
+        if (traffic == "one-opens-a-call" && i == SampledRequest)
+        {
+            // Token id is the text (id), so the third ")" ends the third token; from there on, even ids alone.
+            var tokens = new SpeculativeRuntimeChecks.IdTokenizer(vocab);
+            var cache = new GrammarMaskCache(Grammar.Parse("root ::= (\"(\" [0-9]* [02468] \")\")*"), GrammarTokenVocabulary.ForTokenizer(tokens));
+            config.Grammar = GrammarConstraint.OnDemand(Task.FromResult<GrammarMaskCache?>(cache), tokens, Enumerable.Repeat(")", CallOpensAt).ToArray());
+        }
+        return config;
     }
 
     /// <summary>The suppression groups: five requests suppress the vocabulary's first third, two the second third, one nothing
@@ -73,7 +85,7 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
     /// <summary>The requests that draw from the device in a greedy-rows step of <paramref name="traffic"/> (the largest group).</summary>
     private static string[] DeviceRequests(string traffic) => traffic switch
     {
-        "seven-plus-one" => Enumerable.Range(0, Requests).Where(i => i != SampledRequest).Select(i => "r" + i).ToArray(),
+        "seven-plus-one" or "one-opens-a-call" => Enumerable.Range(0, Requests).Where(i => i != SampledRequest).Select(i => "r" + i).ToArray(),
         "suppression-groups" => new[] { "r0", "r2", "r4", "r5", "r7" },
         _ => Array.Empty<string>(),
     };
@@ -104,7 +116,7 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
         var requests = new SequenceState[Requests];
         for (int i = 0; i < Requests; i++)
         {
-            requests[i] = new SequenceState("r" + i, Prompt(i, vocab), maxNew, cfg.BlockSize, Sampling(traffic, i));
+            requests[i] = new SequenceState("r" + i, Prompt(i, vocab), maxNew, cfg.BlockSize, Sampling(traffic, i, vocab));
             requests[i].SuppressedTokens = Suppressed(traffic, i, vocab);
         }
         var handles = requests.Select(r => engine.SubmitRequest(r)).ToArray();
@@ -116,6 +128,8 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
             Assert.Null(r.Error);
             Assert.Equal(maxNew, r.OutputTokens.Count);
         }
+        if (traffic == "one-opens-a-call")
+            Assert.All(requests[SampledRequest].OutputTokens.Skip(CallOpensAt), id => Assert.Equal(0, id % 2));
         inspect?.Invoke(engine);
         return requests;
     }
@@ -159,8 +173,17 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
             Assert.Equal(traffic == "all-greedy", on.GreedyForwards.Count > 0);
             return;
         }
-        // Every decode step runs as one greedy-rows forward of all eight requests (they decode in lock step).
-        Assert.True(rowForwards.Count >= maxNew - 1, $"{rowForwards.Count} greedy-rows forwards for {maxNew} tokens");
+        // Every decode step runs as one greedy-rows forward of all eight requests (they decode in lock step); where one of them
+        // opens a call, from the step that forwards the marker's last token, and every step before it picks all on the device.
+        int apart = maxNew - (traffic == "one-opens-a-call" ? CallOpensAt : 1);
+        Assert.True(rowForwards.Count >= apart, $"{rowForwards.Count} greedy-rows forwards for {maxNew} tokens");
+        if (traffic == "one-opens-a-call")
+        {
+            Assert.Equal(CallOpensAt - 1, on.GreedyForwards.Count - rowForwards.Count);
+            SequenceState[] free = await Serve(new UnifiedOnlyOracle { GreedyIds = true }, "all-greedy", maxNew, Configuration(greedyRows: true));
+            Assert.Equal(free[SampledRequest].OutputTokens.Take(CallOpensAt), rowsOn[SampledRequest].OutputTokens.Take(CallOpensAt));
+            Assert.NotEqual(free[SampledRequest].OutputTokens, rowsOn[SampledRequest].OutputTokens);
+        }
         string suppressed = traffic == "suppression-groups" ? string.Join(",", Suppressed(traffic, 0, on.Config.VocabSize)!) : "";
         Assert.All(rowForwards, f => Assert.Equal(string.Join(",", device) + "|" + suppressed, f));
     }
