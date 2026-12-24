@@ -186,12 +186,18 @@ namespace TensorSharp.Runtime.Speculative
         private sealed class Rate { public double Tokens, Ticks; }
         private readonly Dictionary<int, Rate> _rates = new();
 
-        /// <summary>A step of <paramref name="lanes"/> sequences emitted <paramref name="tokens"/> tokens with a window of
+        /// <summary>
+        /// A step of <paramref name="lanes"/> sequences emitted <paramref name="tokens"/> tokens with a window of
         /// <paramref name="window"/> rows and a draft of <paramref name="draftTokens"/> tokens: the rate a window's time is
-        /// priced at, in the table's time.</summary>
-        public void RecordStep(int lanes, int tokens, int window, int draftTokens, int draftLanes = 1)
+        /// priced at, in the table's time. A step that verified a copy of the context (<paramref name="copied"/>) is left
+        /// out: the copy makes its tokens several times as fast as the drafter, only as long as it lasts, and what a row
+        /// can save is a token that the drafter, or plain decoding, makes otherwise. Priced at the copy's rate, no proposal
+        /// of the drafter was worth a row for a few dozen steps after a copy had ended: Qwen4's DFlash2 on an A40 made 18
+        /// passes in a row for nothing at the end of an edited file.
+        /// </summary>
+        public void RecordStep(int lanes, int tokens, int window, int draftTokens, int draftLanes = 1, bool copied = false)
         {
-            if (tokens <= 0 || Costs == null)
+            if (tokens <= 0 || copied || Costs == null)
                 return;
             if (!_rates.TryGetValue(lanes, out Rate? r))
                 _rates.Add(lanes, r = new Rate());
@@ -200,9 +206,9 @@ namespace TensorSharp.Runtime.Speculative
         }
 
         /// <summary>
-        /// Tokens a tick: what a tick of a step of <paramref name="lanes"/> sequences is worth. The rate recent steps
-        /// decoded at, in the table's time, and never less than plain decoding's (one token a sequence per one-row step),
-        /// which is always to be had.
+        /// Tokens a tick: what a tick of a step of <paramref name="lanes"/> sequences is worth. The rate the recent steps
+        /// without a copy decoded at (<see cref="RecordStep"/>), in the table's time, and never less than plain decoding's
+        /// (one token a sequence per one-row step), which is always to be had.
         /// </summary>
         public double TokensPerTick(int lanes)
         {

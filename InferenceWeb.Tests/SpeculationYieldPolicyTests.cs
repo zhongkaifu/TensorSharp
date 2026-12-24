@@ -90,6 +90,28 @@ public class SpeculationYieldPolicyTests
     }
 
     [Fact]
+    public void ACopysRate_PricesNeitherTheDraftersRows_NorTheCopysOwn()
+    {
+        // A row costs 10% of a step. The drafter's steps make 2 tokens in 1.3 steps of time, so a row is worth 0.15 tokens.
+        var policy = Measured(row: 10_000, widest: 16);
+        for (int i = 0; i < 100; i++) policy.RecordStep(1, tokens: 2, window: 4, draftTokens: 0);
+        double drafting = policy.TokensPerTick(1);
+        double ticksPerMicro = System.Diagnostics.Stopwatch.Frequency / 1e6;
+        Assert.Equal(2.0 / (Step * 1.3 * ticksPerMicro), drafting, 12);
+        // A copy then makes 16 tokens in 2.5 steps. At that rate a row would cost 0.64 tokens: the text after the copy would
+        // verify none of the drafter's proposals until the copy had decayed out of the rate, and the copy itself would give
+        // up its last rows for a chance of 3% a token that it ends.
+        for (int i = 0; i < 100; i++) policy.RecordStep(1, tokens: 16, window: 16, draftTokens: 0, copied: true);
+        Assert.Equal(drafting, policy.TokensPerTick(1));
+        Assert.Equal(3, Choose(policy, 0.4, proposals: 7));      // 0.4 and 0.16 of a token pay, 0.064 does not
+        Assert.Equal(16, Choose(policy, 0.97, proposals: 15));
+        var charged = Measured(row: 10_000, widest: 16);
+        for (int i = 0; i < 100; i++) charged.RecordStep(1, tokens: 16, window: 16, draftTokens: 0);
+        Assert.Equal(1, Choose(charged, 0.4, proposals: 7));
+        Assert.Equal(15, Choose(charged, 0.97, proposals: 15));
+    }
+
+    [Fact]
     public void Costs_OfACountNotMeasured_AreReadOffTheMeasuredOnes()
     {
         var table = new SpeculationCostTable();

@@ -4554,7 +4554,7 @@ namespace TensorSharp.Runtime.Scheduling
                 askedDrafts = Math.Max(askedDrafts, ctxs[i].Exec.StepDraftTokens);
                 if (ctxs[i].Exec.StepDraftTokens > 0) draftLanes++;
             }
-            policy?.RecordStep(n, kept.Sum(), window, askedDrafts, draftLanes);
+            policy?.RecordStep(n, kept.Sum(), window, askedDrafts, draftLanes, copied: anyLookup || suffix);
             if (batchGovernor != null)
             {
                 batchGovernor.Requests = requestIds;
