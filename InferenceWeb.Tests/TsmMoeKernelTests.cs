@@ -483,13 +483,15 @@ public sealed class TsmMoeKernelTests
     /// gemm_f16 / gr_epi_down / gemm_hc_up): each stream's RMS norm times gamma, the down projection and the injection
     /// weights in one GEMM, silu(down / hc), and the up projection whose epilogue mixes the streams by their sigmoid
     /// gates. Weights in the types Flash Next's come in (Q8_0 down / up and BF16 injection, as TS_Q4E_HC_Q8 makes them;
-    /// F16 / F32 too), rows past a 64-row tile. Measured on an M5 Pro: within 3.1e-4 of the unrounded double reference
-    /// (fp16's rounding of the operands), and within 0.6-2.3e-4 of one that rounds xn, the weights and silu(down) to fp16
-    /// where the kernels do (the matrix units' accumulation order); the injection weights within 3.2e-5 of it.</summary>
+    /// F16 / F32 too), rows past a 64-row tile and past the 1,024 that share the read's scratch. Measured on an M5 Pro:
+    /// within 3.1e-4 of the unrounded double reference (fp16's rounding of the operands), and within 0.6-2.3e-4 of one
+    /// that rounds xn, the weights and silu(down) to fp16 where the kernels do (the matrix units' accumulation order); the
+    /// injection weights within 3.2e-5 of it.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData((int)SyntheticGguf.GgmlType.Q8_0, (int)SyntheticGguf.GgmlType.BF16, (int)SyntheticGguf.GgmlType.Q8_0, 40)]
     [InlineData((int)SyntheticGguf.GgmlType.Q8_0, (int)SyntheticGguf.GgmlType.BF16, (int)SyntheticGguf.GgmlType.Q8_0, 133)]
     [InlineData((int)SyntheticGguf.GgmlType.F16, (int)SyntheticGguf.GgmlType.F32, (int)SyntheticGguf.GgmlType.BF16, 70)]
+    [InlineData((int)SyntheticGguf.GgmlType.Q8_0, (int)SyntheticGguf.GgmlType.BF16, (int)SyntheticGguf.GgmlType.Q8_0, 1100)]
     public void HcRead_AnswersAsTheDoublePrecisionReference(int downTypeId, int injectTypeId, int upTypeId, int rows)
     {
         const int n = 256, hc = 4, lr = 64, wide = n * hc;
