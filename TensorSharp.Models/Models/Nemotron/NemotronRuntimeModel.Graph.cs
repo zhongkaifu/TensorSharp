@@ -204,6 +204,10 @@ namespace TensorSharp.Models
         /// <summary>Nemotron applies its experts' NVFP4 scales in its own recipe (the up's before ReLU^2).</summary>
         protected override bool SharedMoeEmission => false;
 
+        /// <summary>ggml-cuda's fusions get their allocation dependencies (the routing kernel, the experts' weighted sum), and its
+        /// norms write the 8-bit rows the products behind them read.</summary>
+        protected override bool GgmlCudaBackendFusions => true;
+
         /// <summary>A feed-forward layer's block over its normed rows [hidden, rows]: the routed experts, or the dense ReLU^2 FFN.</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x)
             => _layerExperts[layer] > 0 ? EmitExperts(step, layer, x) : EmitReluSquaredFfn(step, layer, x, "ffn_up.weight", "ffn_down.weight");
@@ -243,16 +247,8 @@ namespace TensorSharp.Models
             int forced = EmitForcedRoutes(step, layer, k, experts);                                                 // tests
             int selected = forced >= 0 ? forced : step.Op(GraphOp.TopK, stackalloc[] { selection }, stackalloc long[] { k });   // [K, rows]
             EmitDeviceRoutes(step, layer, selected, selection, k, experts);                                         // tests
-            int weights = step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, experts, rows), selected), k, rows);
-            if (_expertWeightsNorm)
-            {
-                int sum = step.Op(GraphOp.Clamp, stackalloc[] { step.Op(GraphOp.SumRows, weights) }, default,
-                    stackalloc[] { 6.103515625e-5f, float.PositiveInfinity });                                       // [1, rows]
-                weights = step.Op(GraphOp.Div, weights, sum);
-            }
-            if (_expertWeightsScale != 1f)
-                weights = step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { _expertWeightsScale });
-            weights = step.Reshape(weights, 1, k, rows);
+            int weights = EmitRouteWeights(step, probs, selected, experts, k, _expertWeightsNorm, _expertWeightsScale);  // [1, K, rows]
+            PlaceRoutesBeforeExperts(step, weights);
             int downScale = ExpertScales(step, layer, "ffn_down_exps.scale", selected, k, rows);
             if (downScale >= 0) weights = step.Op(GraphOp.Mul, weights, downScale);
 
@@ -280,15 +276,7 @@ namespace TensorSharp.Models
                 // operands, its scale joining the route's weight.
                 int down = UnnormalizedExpertsProduct(step, LayerName(layer, "ffn_down_exps.weight"), act, selected, out int scale); // [width, K, rows]
                 if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);
-                down = step.Op(GraphOp.Mul, down, weights);
-                long rowBytes = width * F;
-                output = -1;
-                for (int j = 0; j < k; j++)
-                {
-                    int slice = step.View2(down, width, rows, rowBytes * k, j * rowBytes);
-                    output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
-                }
-                output = step.Cont(output);
+                output = EmitExpertSum(step, down, weights, scales: -1, width, k);
             }
             if (latent) output = step.MatMul(latentOut, output);
             return shared >= 0 ? step.Op(GraphOp.Add, output, shared) : output;
@@ -304,8 +292,7 @@ namespace TensorSharp.Models
             string name = LayerName(layer, suffix);
             if (!_weights.TryGetValue(name, out Tensor vector)) return -1;
             int table = step.Reshape(step.Weight(name), 1, vector.ElementCount());                                     // [1, E]
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                                 // the top-k views its sort
-            return step.Reshape(step.Op(GraphOp.GetRows, table, ids), 1, k, rows);
+            return step.Reshape(step.Op(GraphOp.GetRows, table, FlatRoutes(step, selected, k)), 1, k, rows);
         }
     }
 }

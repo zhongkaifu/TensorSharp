@@ -231,6 +231,10 @@ namespace TensorSharp.Models
         /// <summary>Gemma 4 scales its experts' output itself (ffn_down_exps.scale).</summary>
         protected override bool SharedMoeEmission => false;
 
+        /// <summary>ggml-cuda's fusions get their allocation dependencies (the routing kernel, the experts' weighted sum), and its
+        /// norms write the 8-bit rows the products behind them read.</summary>
+        protected override bool GgmlCudaBackendFusions => true;
+
         protected override int EmitFeedForward(GraphStep step, int layer, int x) => EmitFeedForward(step, layer, x, -1);
 
         private int EmitGegluFfn(GraphStep step, int layer, int x)
@@ -285,15 +289,12 @@ namespace TensorSharp.Models
             int forced = EmitForcedRoutes(step, layer, k, experts);                                                 // tests
             int selected = forced >= 0 ? forced : step.Op(GraphOp.TopK, stackalloc[] { probs }, stackalloc long[] { k });   // [K, rows]
             EmitDeviceRoutes(step, layer, selected, probs, k, experts);                                             // tests
-            int picked = step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, experts, rows), selected), k, rows);
-            int weights = step.Op(GraphOp.Div, picked, step.Op(GraphOp.SumRows, picked));
-            weights = step.Reshape(weights, 1, k, rows);
+            int weights = EmitRouteWeights(step, probs, selected, experts, k, normalize: true, scale: 1f);          // [1, K, rows]
+            PlaceRoutesBeforeExperts(step, weights);
             if (scaled)
             {
                 int table = step.Reshape(step.Weight(expertScale), 1, scales.ElementCount());                    // [1, E]
-                // The top-k is a view of its sort: copied before it is flattened.
-                int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);
-                int each = step.Op(GraphOp.GetRows, table, ids);                                                  // [1, K rows]
+                int each = step.Op(GraphOp.GetRows, table, FlatRoutes(step, selected, k));                        // [1, K rows]
                 weights = step.Op(GraphOp.Mul, weights, step.Reshape(each, 1, k, rows));
             }
 
@@ -318,15 +319,7 @@ namespace TensorSharp.Models
             }
             int down = UnnormalizedExpertsProduct(step, downName, act, selected, out int scale);                   // [n, K, rows]
             if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);
-            down = step.Op(GraphOp.Mul, down, weights);
-            long rowBytes = hidden * F;
-            int output = -1;
-            for (int j = 0; j < k; j++)
-            {
-                int slice = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
-                output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
-            }
-            output = step.Op(GraphOp.Cont, output);
+            int output = EmitExpertSum(step, down, weights, scales: -1, hidden, k);
             if (region) step.EndFused(stackalloc[] { output });
             return output;
         }

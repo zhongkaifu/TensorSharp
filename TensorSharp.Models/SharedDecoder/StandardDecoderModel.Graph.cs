@@ -5384,21 +5384,84 @@ namespace TensorSharp.Models
                 int ranked = router.SelectionBias != null ? step.Op(GraphOp.Add, probs, EmitSelectionBias(step, layer, router)) : probs;
                 selected = step.Op(GraphOp.TopK, stackalloc[] { ranked }, stackalloc long[] { k });     // [K, rows]
             }
-            weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, ExpertCountOf(layer), rows), selected); // [1, K, rows]
             // A drafter stage's one expert a row keeps its weight (the legacy DSpark's rule).
-            if (NormalizeExpertWeights && (k > 1 || layer < Config.NumLayers))
+            weights = EmitRouteWeights(step, probs, selected, ExpertCountOf(layer), k,
+                NormalizeExpertWeights && (k > 1 || layer < Config.NumLayers), router.WeightScale);
+        }
+
+        /// <summary>
+        /// The weights [1, K, rows] of the routes <paramref name="selected"/> [K, rows]: their scores in <paramref name="probs"/>
+        /// [E, rows], over their sum (at least 2^-14) when <paramref name="normalize"/>, times <paramref name="scale"/>. This is
+        /// llama.cpp's build_moe_ffn chain node for node, with its closing scale: with the scores and the top K in front of it
+        /// ggml-metal and ggml-cuda run it as one kernel (topk_moe), where <see cref="PlaceRoutesBeforeExperts"/> keeps it whole.
+        /// Neither the clamp nor a scale of 1 changes a value of a softmax router (K of its weights sum far above the clamp); the
+        /// scale also keeps the chain's last node the one a host-expert pause pins.
+        /// </summary>
+        private protected static int EmitRouteWeights(GraphStep step, int probs, int selected, int experts, int k, bool normalize, float scale)
+        {
+            int rows = step.Rows;
+            int weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, experts, rows), selected);        // [1, K, rows]
+            if (normalize)
             {
-                // llama.cpp's build_moe_ffn chain with its closing scale, which ggml-metal runs as one kernel with the
-                // softmax and top-k. Neither the clamp nor the scale changes a value (K of the softmax weights sum far
-                // above the clamp); the scale also keeps the chain's last node the one a host-expert pause pins.
                 int picked = step.Reshape(weights, k, rows);
                 int sum = step.Op(GraphOp.Clamp, stackalloc[] { step.Op(GraphOp.SumRows, picked) }, default,
                     stackalloc[] { 6.103515625e-5f, float.PositiveInfinity });                              // [1, rows]
-                weights = step.Op(GraphOp.Scale, stackalloc[] { step.Reshape(step.Op(GraphOp.Div, picked, sum), 1, k, rows) }, default,
-                    stackalloc[] { router.WeightScale });
+                return step.Op(GraphOp.Scale, stackalloc[] { step.Reshape(step.Op(GraphOp.Div, picked, sum), 1, k, rows) }, default,
+                    stackalloc[] { scale });
             }
-            else if (router.WeightScale != 1f)
-                weights = step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { router.WeightScale });
+            return scale != 1f ? step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { scale }) : weights;
+        }
+
+        /// <summary>The routes <paramref name="selected"/> [K, rows] as one row of ids [K rows], to gather from a per-expert table.
+        /// The top-K is a view of its sort: several rows are copied out of it first, one row (a decode token) is contiguous.</summary>
+        private protected static int FlatRoutes(GraphStep step, int selected, int k)
+            => step.Reshape(step.Rows == 1 ? selected : step.Op(GraphOp.Cont, selected), (long)k * step.Rows);
+
+        /// <summary>
+        /// On the GGML backends, the routing chain that ends in <paramref name="weights"/> enters the ggml graph here, before the
+        /// experts that read its routes: a graph expanded from its outputs places the experts' products between the top-K and the
+        /// weights' gather (it visits a product before the weights that scale it), which breaks the chain ggml-metal and ggml-cuda
+        /// fuse into one routing kernel (softmax or sigmoid, bias, top-K, gather, normalize, scale: ggml's topk_moe). llama.cpp's
+        /// build_moe_ffn expands its weights the same way. Effects reach the graph in program order; the node is read anyway.
+        /// </summary>
+        private protected void PlaceRoutesBeforeExperts(GraphStep step, int weights)
+        {
+            if (IsGgmlBackend && !RoutingFusionOrderDisabledForTests) step.Effect(weights);
+        }
+
+        /// <summary>
+        /// The routed experts' outputs <paramref name="down"/> [width, K, rows] summed by their weights [1, K, rows] (each output by
+        /// its outer scale <paramref name="scales"/> [1, K, rows] first, where the layer has them; -1: none), in the routes' order:
+        /// [width, rows]. One region an executor may run as one kernel (<see cref="GraphFusion.MoeWeightedReduce"/>,
+        /// <paramref name="fusedProjection"/> its parameter); on ggml_cuda and ggml_metal the nodes enter the graph in the order
+        /// ggml fuses (the product, the routes' views, the additions: ggml-cuda's moe_weighted_reduction).
+        /// </summary>
+        private protected int EmitExpertSum(GraphStep step, int down, int weights, int scales, long width, int k, int fusedProjection = 0)
+        {
+            int rows = step.Rows;
+            step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
+                ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
+                fusedProjection != 0 ? stackalloc long[] { fusedProjection } : default);
+            if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
+            down = step.Op(GraphOp.Mul, down, weights);
+            long rowBytes = width * 4L;
+            // Expand the views before the adds so ggml can fuse the weighted expert sum.
+            // CUDA can also fuse the add chain when the weighted reduction doesn't match.
+            bool orderReduction = (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && k is >= 2 and <= 8;
+            Span<int> slices = k <= 8 ? stackalloc int[k] : new int[k];
+            for (int j = 0; j < k; j++)
+            {
+                slices[j] = step.View2(down, width, rows, rowBytes * k, j * rowBytes);
+                if (orderReduction) step.Effect(slices[j]);
+            }
+            int output = slices[0];
+            for (int j = 1; j < k; j++)
+                output = step.Op(GraphOp.Add, output, slices[j]);
+            if (orderReduction) step.Effect(output);
+            // One route's output is a view of the product, several routes' sum a tensor of its own.
+            if (k == 1) output = step.Cont(output);
+            step.EndFused(stackalloc[] { output });
+            return output;
         }
 
         /// <summary>
@@ -5490,12 +5553,7 @@ namespace TensorSharp.Models
             }
             EmitRouter(step, layer, x, logits, router, out int selected, out int weights);
             if (selectRegion) step.EndFused(stackalloc[] { selected, weights });
-            // On the GGML backends the routing weights enter the ggml graph here, before the experts that read the routes:
-            // a graph expanded from its outputs places the experts' products between the top-K and the weights' gather
-            // (it visits a product before the weights that scale it), which breaks the chain ggml-metal and ggml-cuda fuse
-            // into one routing kernel (softmax, top-K, gather, normalize, scale: ggml's topk_moe). llama.cpp's build_moe_ffn
-            // expands its weights the same way. Effects reach the graph in program order; the node is read anyway.
-            if (IsGgmlBackend && !RoutingFusionOrderDisabledForTests) step.Effect(weights);
+            PlaceRoutesBeforeExperts(step, weights);
 
             int output;
             if (hosted)
@@ -5575,27 +5633,7 @@ namespace TensorSharp.Models
                     || !Mesh.IsSingleDevice || step.Rank >= 0 || LayerSplitGroup != null || LayerPlacement != null
                     || AnyExpertLayerOffloaded()))
                     fusedProjection = 0;
-                step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
-                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
-                    fusedProjection != 0 ? stackalloc long[] { fusedProjection } : default);
-                if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
-                down = step.Op(GraphOp.Mul, down, weights);
-                long rowBytes = hidden * 4L;
-                // Expand the views before the adds so ggml can fuse the weighted expert sum.
-                // CUDA can also fuse the add chain when the weighted reduction doesn't match.
-                bool orderReduction = (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && k is >= 2 and <= 8;
-                Span<int> slices = k <= 8 ? stackalloc int[k] : new int[k];
-                for (int j = 0; j < k; j++)
-                {
-                    slices[j] = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
-                    if (orderReduction) step.Effect(slices[j]);
-                }
-                output = slices[0];
-                for (int j = 1; j < k; j++)
-                    output = step.Op(GraphOp.Add, output, slices[j]);
-                if (orderReduction) step.Effect(output);
-                output = step.Cont(output);
-                step.EndFused(stackalloc[] { output });
+                output = EmitExpertSum(step, down, weights, scales, hidden, k, fusedProjection);
                 if (region) step.EndFused(stackalloc[] { output });
             }
 
@@ -5685,7 +5723,7 @@ namespace TensorSharp.Models
         private int GatheredExpertMatrices(GraphStep step, string name, int selected, int k)
         {
             int rows = step.Rows;
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
+            int ids = FlatRoutes(step, selected, k);                                                       // I32 [K rows]
             var (ne0, ne1, experts) = ExactExpertShape(step, name);
             int table = step.Reshape(step.Experts(name), ne0 * ne1, experts);
             return step.Reshape(step.Op(GraphOp.GetRows, table, ids), ne0, ne1, k, rows);
@@ -5729,7 +5767,7 @@ namespace TensorSharp.Models
                     step.Reshape(logits, 1, _numExperts, rows));                                                 // [1, E, rows]
                 return step.Op(GraphOp.GetRows, table, selected);                                              // [1, K, rows]
             }
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                            // the top-K views its sort
+            int ids = FlatRoutes(step, selected, k);
             return step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(step.Weight(name), 1, _numExperts), ids), 1, k, rows);
         }
 
