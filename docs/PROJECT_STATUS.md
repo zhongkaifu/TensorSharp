@@ -137,6 +137,16 @@ CUDA results are committed. See the [Bonsai2 card](models/bonsai2.md).
 
 The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse Spark, loading split GGUFs from any shard, native skill discovery and the latest MiniMax-H3 work are newer than `v2026.10.11`, as described above. Knowledge collections and active-turn steering are included in that tag; the entries below retain compatibility and measured-performance history from earlier work.
 
+- **Gemma 4 E2B and E4B read images under the publisher's masks (2026-12-23).** Their image and video-frame rows now
+  attend causally, as the reference implementation does for checkpoints whose config has
+  `use_bidirectional_attention: null`; they used to read every other media row of the prompt on every layer. On 42
+  program-scored picture, frame-sequence, audio and video questions in 3 variants each, Gemma 4 E4B Q8_0 answers 117 of
+  126 where it answered 109, against llama.cpp b13665's 118 on the same files (M5 Pro, `ggml_metal`), and every
+  still-image answer is llama.cpp's; time to first token and the 258 tokens an image takes are unchanged. Image answers
+  on E2B and E4B change after upgrading, and a prefix cache written by an earlier build is not reused for them. The
+  12B, 26B-A4B and 31B keep their masks: the reference's were measured for them too (12B 116 against 113, 26B-A4B 112
+  against 118 of 120), see [Gemma 4, "How image rows attend"](models/gemma4.md#how-image-rows-attend). Text-only
+  requests are unaffected.
 - **Leftovers of the removed engines deleted (2026-12-23).** Code that only the deleted per-model engines called is gone:
   per-op native kernels and their exports (the fused per-layer kernels, the chunked gated delta-net, the training and
   gradient ops, the single-frame MiniMax-H3 VAE encoder), the per-op tensor-parallel helpers, the MLX per-op entry points

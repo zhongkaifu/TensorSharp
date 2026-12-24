@@ -243,16 +243,21 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- steps of at most MaxSequenceStepRows rows
 
         /// <summary>
-        /// A forward of more rows than a ring holds beside its window, as consecutive steps of
+        /// A forward of more rows than a ring holds beside its window, as consecutive steps of at most
         /// <see cref="MaxSequenceStepRows"/> rows (each <paramref name="run"/>(piece, wants its logits)): queued media rows go
         /// with the piece that holds them, a staged position table is consumed piece by piece (BeginRotaryPositions), and a
         /// speculating request's follow of its prompt holds for every piece. Returns the last piece's result.
+        /// <para>Where the family's masks open each block of vision rows for itself (<see cref="MediaAttention.SlidingLayers"/>),
+        /// a block stays in one piece: its rows read each other within their forward only, so a piece that would end inside a
+        /// block ends before it. (A block of more rows than a step carries is split, each part a block of its own: Gemma 4's
+        /// images are at most 280 rows, its rings' steps 512.)</para>
         /// </summary>
         private float[] InRingSteps(int[] tokens, bool wantLogits, Func<int[], bool, float[]> run, bool overlapSteps = false)
         {
             int step = _maxSequenceStepRows;
             var media = _pendingMedia.ToArray();
             _pendingMedia.Clear();
+            bool[] blocks = MediaAttentionInEffect == MediaAttention.SlidingLayers ? VisionRowsOf(media, tokens.Length) : null;
             bool follow = _followPlainPrompt;
             float[] result = null;
             // A plain prompt's pieces overlap on the device (IGraphExecutor.OverlapSteps): each piece's run returns with its work
@@ -265,13 +270,13 @@ namespace TensorSharp.Models
             }
             try
             {
-                for (int at = 0; at < tokens.Length; at += step)
+                for (int at = 0, n; at < tokens.Length; at += n)
                 {
-                    int n = Math.Min(step, tokens.Length - at);
-                    foreach (var (rows, offset) in media)
+                    n = PieceRows(blocks, at, Math.Min(step, tokens.Length - at));
+                    foreach (var (rows, offset, vision) in media)
                     {
                         int from = Math.Max(offset, at), to = Math.Min(offset + (int)rows.Sizes[0], at + n);
-                        if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at));
+                        if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at, vision));
                     }
                     _followPlainPrompt = follow;
                     if (media.Length == 0 && at + n < tokens.Length)
@@ -282,9 +287,37 @@ namespace TensorSharp.Models
             finally
             {
                 overlap?.Dispose();
-                foreach (var (rows, _) in media) rows.Dispose();
+                foreach (var (rows, _, _) in media) rows.Dispose();
             }
             return result;
+        }
+
+        /// <summary>The vision rows of a forward of <paramref name="rows"/> rows that carries <paramref name="media"/>, or null
+        /// without any.</summary>
+        private static bool[] VisionRowsOf((Tensor Rows, int Offset, bool Vision)[] media, int rows)
+        {
+            bool[] vision = null;
+            foreach (var (span, offset, isVision) in media)
+            {
+                if (!isVision) continue;
+                vision ??= new bool[rows];
+                for (int i = 0; i < span.Sizes[0] && offset + i < rows; i++) vision[offset + i] = true;
+            }
+            return vision;
+        }
+
+        /// <summary>
+        /// The rows of a forward's piece that starts at row <paramref name="at"/> and may carry <paramref name="rows"/> rows,
+        /// given the forward's vision rows <paramref name="vision"/> (null: none): <paramref name="rows"/>, or fewer so that the
+        /// piece ends before the block of vision rows its last row would split (rows end - 1 and end both in one run). A block
+        /// that starts at the piece's first row and does not fit is split at <paramref name="rows"/>.
+        /// </summary>
+        internal static int PieceRows(bool[] vision, int at, int rows)
+        {
+            int end = at + rows;
+            if (vision == null || end >= vision.Length) return rows;
+            while (end > at && vision[end - 1] && vision[end]) end--;
+            return end > at ? end - at : rows;
         }
 
         /// <summary>The prompt piece after the one about to run: rows [<paramref name="at"/>, + <paramref name="count"/>) of

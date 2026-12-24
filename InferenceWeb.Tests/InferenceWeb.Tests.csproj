@@ -46,6 +46,7 @@
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacyReal/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacySynthetic/*.json" />
     <EmbeddedResource Include="Fixtures/Gemma4/LegacySynthetic/*.json" />
+    <EmbeddedResource Include="Fixtures/Gemma4/MediaAttention/*.json" />
     <EmbeddedResource Include="Fixtures/Nemotron/LegacySynthetic/*.json" />
     <EmbeddedResource Include="Fixtures/GptOss/LegacySynthetic/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/Vision/*.json" />

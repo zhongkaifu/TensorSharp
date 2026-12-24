@@ -53,7 +53,7 @@ namespace TensorSharp.Models
             int rows = step.Rows;
             float scale = MathF.Sqrt(Config.HiddenSize);
             int h;
-            if (step.MediaRows is { } media)
+            if (step.InjectedRows is { } media)
             {
                 var column = new float[rows];
                 for (int i = 0; i < rows; i++) column[i] = media[i] ? 1f : scale;

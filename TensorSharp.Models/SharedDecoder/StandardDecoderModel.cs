@@ -934,7 +934,7 @@ namespace TensorSharp.Models
         private void BeginEmbeddingStep(int[] tokens)
         {
             StepTokens = tokens;
-            _mediaRows = null;   // the media rows a forward opens its masks for are its own (InjectMedia)
+            _visionRows = null;   // the vision rows a forward opens its masks for are its own (InjectMedia)
             _injectedRows = null;
         }
 

@@ -139,7 +139,8 @@ A block runs as a prompt prefill and then one canvas step per denoising step:
 
 1. `PrefillPrompt(promptTokens)` writes the prompt into the runtime's cache as a causal
    prompt (sliding-window layers clip it; an image's soft tokens attend each other on those
-   layers only, each image apart). Each layer's output takes its `enc_layer_output_scale`.
+   layers only, each image apart and inside the window). Each layer's output takes its
+   `enc_layer_output_scale`.
    The next block's prompt extends this one, so only its new rows are prefilled.
 2. `DecodeCanvas(canvasTokens, scBuffer, scUse, prevTempInv)` (or `DecodeCanvasSampled`)
    runs the canvas as one graph of block rows after the prompt: every canvas row reads every

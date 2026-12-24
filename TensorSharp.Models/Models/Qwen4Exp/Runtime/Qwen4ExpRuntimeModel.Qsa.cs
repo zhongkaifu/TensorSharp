@@ -359,7 +359,7 @@ namespace TensorSharp.Models
             int selection = 0;
             if ((capabilities?.SparsePrefillSelectedCells == true || capabilities?.SparseDecodeSelectedCells == true)
                 && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded()
-                && !step.RecurrentSnapshots && SlidingWindow(layer) <= 0 && !step.BlockRows && step.MediaRows == null)
+                && !step.RecurrentSnapshots && SlidingWindow(layer) <= 0 && !step.BlockRows && step.VisionRows == null)
             {
                 if (capabilities.SparsePrefillSelectedCells && !step.IsDecode && step.Counts[s] > SmallChunkRows)
                     selection = SparsePrefillSelectedCellsFlag;
@@ -409,7 +409,7 @@ namespace TensorSharp.Models
             int pools = (keys + ratio - 1) / ratio;
             bool canViewKeys = kvType == GraphFormat.F16 && d == 128 && heads == 4 && ratio == 4
                 && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded()
-                && step.FloorOf(s) == 0 && !step.BlockRows && step.PositionTable < 0 && step.MediaRows == null;
+                && step.FloorOf(s) == 0 && !step.BlockRows && step.PositionTable < 0 && step.VisionRows == null;
             // A verify scores the pooled rows directly in the slot's cache, as Strata does. Unfinished or rejected
             // blocks stay invisible to each query. The fixed view can replay as the window advances across pool boundaries.
             var capabilities = GraphExecutor?.Capabilities;

@@ -321,7 +321,7 @@ namespace TensorSharp.Models
                     _cacheSeqLen = payload[0];
                     return true;
                 case NodeControlMedia:
-                    TakeNodeMedia(payload[0], payload[1]);
+                    TakeNodeMedia(payload[0], payload[1], payload[2] != 0);
                     return true;
                 case SpecControlGraphVerify:
                 {

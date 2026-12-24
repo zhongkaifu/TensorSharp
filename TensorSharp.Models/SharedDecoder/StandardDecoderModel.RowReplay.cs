@@ -122,7 +122,7 @@ namespace TensorSharp.Models
                 step.ReplayKeep = staged.Keep;
                 return;
             }
-            if (PlanCallReplay(step.Slots, step.Counts, step.Starts, request, step.MediaRows != null || step.InjectedRows != null
+            if (PlanCallReplay(step.Slots, step.Counts, step.Starts, request, step.VisionRows != null || step.InjectedRows != null
                     || step.BlockRows || step.PositionTable >= 0, step.IsDecode) is not { } plan)
                 return;
             if (from != 0 || to != Config.NumLayers || !head)

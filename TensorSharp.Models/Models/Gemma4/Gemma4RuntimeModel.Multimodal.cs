@@ -16,8 +16,8 @@ namespace TensorSharp.Models
     /// SigLIP / unified, <see cref="Gemma4AudioEncoder"/>), loaded from the mmproj (or, for the vision tower, a HuggingFace
     /// shard); the family's expansion, on the injector's shared machinery, turns each <c>&lt;|image&gt;</c> /
     /// <c>&lt;|audio&gt;</c> into its soft-token span (<see cref="Gemma4MultimodalPrompt.ProcessGemma4History"/>), and the rows enter the forward through <see cref="StandardDecoderModel.QueueMedia"/>, written over their placeholder rows
-    /// before the stream input's sqrt(n_embd) scale skips them; the rows of one forward attend each other in both directions
-    /// (<see cref="MediaAttendsBidirectionally"/>).
+    /// before the stream input's sqrt(n_embd) scale skips them; they attend as the checkpoint's masks say
+    /// (<see cref="Gemma4DecoderModel.MediaRowAttention"/>).
     /// </summary>
     internal sealed partial class Gemma4RuntimeModel : IVisionCapableModel, IAudioCapableModel, IAudioEncoderLoader, IMultimodalPromptExpander,
         IGemma4MediaTowers
@@ -48,7 +48,9 @@ namespace TensorSharp.Models
 
         public void SetVisionEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
 
-        public void SetAudioEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
+        /// <summary>Audio soft tokens are no block of the reference's masks (its blocks are runs of image and video tokens,
+        /// transformers' <c>get_block_sequence_ids_for_mask</c>).</summary>
+        public void SetAudioEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition, vision: false);
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
             IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)

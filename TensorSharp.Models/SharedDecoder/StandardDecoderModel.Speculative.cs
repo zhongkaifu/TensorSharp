@@ -331,8 +331,9 @@ namespace TensorSharp.Models
         }
 
         /// <summary>A forward of more rows than the sliding-window rings hold beside their window (a prompt through a speculating
-        /// context), in steps of <see cref="MaxSequenceStepRows"/> rows: every row's logits land at its row (allLogitsRows), else
-        /// the last step's. Drafter features of such a forward are refused (no step captures them all).</summary>
+        /// context), in steps of at most <see cref="MaxSequenceStepRows"/> rows, a block of vision rows the masks open whole in
+        /// one of them (<see cref="InRingSteps"/>): every row's logits land at its row (allLogitsRows), else the last step's.
+        /// Drafter features of such a forward are refused (no step captures them all).</summary>
         private void SpecForwardInRingSteps(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
         {
             if (hAllOut != null)
@@ -341,15 +342,16 @@ namespace TensorSharp.Models
             int vocab = Config.VocabSize, step = _maxSequenceStepRows;
             var media = _pendingMedia.ToArray();
             _pendingMedia.Clear();
+            bool[] blocks = MediaAttentionInEffect == MediaAttention.SlidingLayers ? VisionRowsOf(media, tokens.Length) : null;
             try
             {
-                for (int at = 0; at < tokens.Length; at += step)
+                for (int at = 0, n; at < tokens.Length; at += n)
                 {
-                    int n = Math.Min(step, tokens.Length - at);
-                    foreach (var (rows, offset) in media)
+                    n = PieceRows(blocks, at, Math.Min(step, tokens.Length - at));
+                    foreach (var (rows, offset, vision) in media)
                     {
                         int from = Math.Max(offset, at), to = Math.Min(offset + (int)rows.Sizes[0], at + n);
-                        if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at));
+                        if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at, vision));
                     }
                     bool last = at + n == tokens.Length;
                     var piece = new float[(allLogitsRows ? n : 1) * (long)vocab];
@@ -362,7 +364,7 @@ namespace TensorSharp.Models
             }
             finally
             {
-                foreach (var (rows, _) in media) rows.Dispose();
+                foreach (var (rows, _, _) in media) rows.Dispose();
             }
         }
 

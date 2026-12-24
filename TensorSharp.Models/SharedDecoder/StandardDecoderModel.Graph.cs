@@ -692,6 +692,23 @@ namespace TensorSharp.Models
         /// <summary>Tests: when set, every attention op a traced step emits adds its ip here (GraphStep.FlashAttention).</summary>
         internal List<long[]> AttentionIpForTests { get; set; }
 
+        /// <summary>Tests: every attention a traced step emits adds the mask its rows read, before the family narrows it
+        /// (<see cref="EmitAttentionMask"/>): see <see cref="AttentionMaskTrace"/>.</summary>
+        internal List<AttentionMaskTrace> AttentionMasksForTests { get; set; }
+
+        /// <summary>Tests: <see cref="GraphStep.OpenMediaRows"/>.</summary>
+        internal static void OpenMediaRowsForTests(ushort[] mask, int width, int start, int count, bool[] rows, MediaAttention attention,
+            bool fullAttention, Func<int, int> column)
+            => GraphStep.OpenMediaRows(mask, width, start, count, rows, attention, fullAttention, column);
+
+        /// <summary>One sequence's attention mask in <paramref name="Layer"/> (<see cref="AttentionMasksForTests"/>): rows at
+        /// positions <paramref name="RowStart"/> on over <paramref name="Keys"/> key columns (column j: position
+        /// <paramref name="FirstPosition"/> + j, or a ring's cell j where <paramref name="Ring"/> is not 0), and the F16 values
+        /// [Keys, Rows] row by row (0: the row reads the key); null for a causal mask an executor takes as its pattern
+        /// (<see cref="GraphCapabilities.StructuralCausalMasks"/>: row q reads the keys up to its own position).</summary>
+        internal readonly record struct AttentionMaskTrace(int Layer, int Sequence, int FirstPosition, int Ring, int RowStart, int Rows,
+            int Keys, ushort[] Values);
+
         /// <summary>Set while a prompt entry point that forwards through <see cref="RunSequence"/> or
         /// <see cref="SpecForward"/> runs (<see cref="ForwardRefillCore"/>, <see cref="SpecForwardPrompt"/>): its chunks are
         /// prompt tokens.</summary>
@@ -2014,8 +2031,7 @@ namespace TensorSharp.Models
             object extraLayout = null;
             // A row replay over the stages (RowReplay): the stage holding the replay layer cuts the rows, the later ones run the
             // kept rows only (a hybrid placement's stages too: each stage's ranks cut alike).
-            (int[] Starts, int[] Keep)? replay = PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
-                || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
+            (int[] Starts, int[] Keep)? replay = PlanStagedRowReplay(slots, counts, starts, request, CarriesMedia(rows, slots.Length) || _blockRowsStep);
             try
             {
                 // A node of a multi-node pipeline that does not embed: its first stage takes the previous node's hand-off
@@ -2545,7 +2561,9 @@ namespace TensorSharp.Models
             bool advance = replayable && advancing != null && !deviceOutputs && DecodeStepsAdvance
                 && !DecodeAdvanceDisabled && (StepAdapter == null || AppliesTextLoraInGraphs) && GraphExecutor.Capabilities.Replays
                 && counts.Length > 0 && counts[0] >= 1
-                && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots);
+                && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots)
+                // (Not the forward that carries media rows: a kept step's masks and stream input are another forward's.)
+                && !CarriesMedia(rows, slots.Length);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
             if (StepAdapter != null) replayShape += StepLoraKey;
             if (advance)
@@ -2568,8 +2586,8 @@ namespace TensorSharp.Models
                     string floored = attentionFloors == null ? $"{attentionFloor > 0}" : string.Concat(Array.ConvertAll(attentionFloors, f => f > 0 ? '1' : '0'));
                     kind = $"{rows}|{slots.Length}|{snapshots}|{floored}|{emit.Method.MetadataToken}|{string.Join(",", counts)}|{shape}|{EmissionVariant(counts, starts)}" +
                         RingWrapVariant(counts, starts) + RowReplayVariant(slots, counts, starts) + (FloatProductsForTests ? "|f32" : "") +
-                        // A family that tells a forward's media rows from its token rows (StreamInputReadsMediaRows) emits them apart.
-                        (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "");
+                        // The forward that carries media rows emits them apart (its stream input, its masks' open cells).
+                        (CarriesMedia(rows, slots.Length) ? "|media" : "");
                     // A decode step that could advance runs as the recorded program instead, so it is kept for the next
                     // step to advance (a streamed step keeps nothing: decode would re-emit every node of every step).
                     if (_streamedKinds.Contains(kind) && !advance)
@@ -3637,7 +3655,7 @@ namespace TensorSharp.Models
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
                           $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
-                          RowReplayVariant(slots, counts, starts) + (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
+                          RowReplayVariant(slots, counts, starts) + (CarriesMedia(rows, slots.Length) ? "|media" : "") +
                           // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
                           $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
@@ -4029,7 +4047,7 @@ namespace TensorSharp.Models
             foreach (int c in counts) replayable &= c <= SmallChunkRows;
             // A decode step one position on from the last runs as it advanced, without a trace (TryAdvanceDecode's rule).
             bool advance = replayable && DecodeStepsAdvance && !DecodeAdvanceDisabled && StepAdapter == null && request.PositionTable == null
-                && !request.RecurrentSnapshots && Array.TrueForAll(counts, c => c == 1);
+                && !request.RecurrentSnapshots && Array.TrueForAll(counts, c => c == 1) && !CarriesMedia(rows, slots.Length);
             if (!advance && Array.TrueForAll(counts, c => c == 1))
                 RefuseAdvance(!replayable ? "the plans do not replay" : !DecodeStepsAdvance ? "the family's steps do not advance"
                     : request.PositionTable != null ? "a position table" : request.RecurrentSnapshots ? "recurrent snapshots" : "advancing is off");
@@ -4766,6 +4784,7 @@ namespace TensorSharp.Models
                     int mask = step.RingBandMask(ring, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, ring, new AttentionKeys(-1, ring, start, count),
                         DeviceBand(step, band, d, kvType)));
+                    step.TraceAttentionMask(layer, s, mask, ring, new AttentionKeys(-1, ring, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, ring);
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kWin, vWin, m, ring, new AttentionKeys(-1, ring, start, count), scale);
                     if (fa < 0)
@@ -4796,6 +4815,7 @@ namespace TensorSharp.Models
                     int mask = step.BandCausalMask(first, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
                         new AttentionKeys(first, 0, start, count), 0));
+                    step.TraceAttentionMask(layer, s, mask, start + count - first, new AttentionKeys(first, 0, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, start + count - first);
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kAttn, vAttn, m, start + count - first, new AttentionKeys(first, 0, start, count), scale);
                     if (fa < 0) fa = step.FlashAttention(qPerm, kAttn, vAttn, m, scale, promptChunk: promptChunk, sinks: sinks);
@@ -4852,6 +4872,7 @@ namespace TensorSharp.Models
                     AttentionRowViews rowViews = RowViewsOf(count, capacity, stepRows, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, keys, new AttentionKeys(first, 0, start, count),
                         capacity ? DeviceBand(step, band, d, kvType) : 0, rowViews));
+                    step.TraceAttentionMask(layer, s, mask, keys, new AttentionKeys(first, 0, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, keys);
                     if (batchDense)
                     {
@@ -4902,6 +4923,7 @@ namespace TensorSharp.Models
                     int mask = band > 0 ? step.BandCausalMask(first, start, count, s, band) : step.CausalMask(start, count, s);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
                         new AttentionKeys(first, 0, start, count), 0));
+                    step.TraceAttentionMask(layer, s, mask, start + count - first, new AttentionKeys(first, 0, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, start + count - first);
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kAttn, vAttn, m, start + count - first, new AttentionKeys(first, 0, start, count), scale);
                     if (fa < 0) fa = step.FlashAttention(qPerm, kAttn, vAttn, m, scale, promptChunk: promptChunk, sinks: sinks);
@@ -5043,6 +5065,7 @@ namespace TensorSharp.Models
                 int qPerm = step.Permute(qs, 0, 2, 1, 3);
                 // A pruned step's row (PrunesKvSharedRows) reads the last row of the mask its source made for every row.
                 int sourceMask = step.RowsPruned ? step.LastMaskRow(kv.Mask, kv.Keys, step.UnprunedCounts[s], s) : kv.Mask;
+                if (!step.RowsPruned) step.TraceAttentionMask(layer, s, sourceMask, kv.Keys, kv.Layout);
                 int m = EmitAttentionMask(step, layer, x, s, sourceMask, kv.Keys);
                 int fa = EmitAttentionCore(step, layer, x, s, qPerm, kv.K, kv.V, m, kv.Keys, kv.Layout, scale);
                 if (fa < 0)
@@ -5122,7 +5145,8 @@ namespace TensorSharp.Models
         /// mask is classified from its host values, and a recorded step then cannot replay the band's moving floor).</summary>
         private int DeviceBand(GraphStep step, int band, int headDim, int kvType)
             => band > 0 && GraphExecutor.Capabilities.BandMasksOnDevice && Array.TrueForAll(step.Counts, c => c <= MaxAdvancedWindowRows)
-               && GraphExecutor.AttendsCapacityWindows(headDim, kvType) ? band : 0;
+               // (Not a step whose vision rows open cells of the band's masks: a band alone does not say them.)
+               && step.VisionRows == null && GraphExecutor.AttendsCapacityWindows(headDim, kvType) ? band : 0;
 
         /// <summary>The first cache cell a sliding-window layer's rows continuing at <paramref name="start"/> read: the bucket of
         /// <paramref name="stepRows"/> cells below the first row's window (positions (start - window, start]), so every position
@@ -5903,8 +5927,9 @@ namespace TensorSharp.Models
                 Counts = counts;
                 Starts = starts;
                 IsDecode = decode;
-                MediaRows = model.MediaRowsOfStep(rows, slots.Length);
+                VisionRows = model.VisionRowsOfStep(rows, slots.Length);
                 InjectedRows = model.InjectedRowsOfStep(rows, slots.Length);
+                CarriesMedia = VisionRows != null || InjectedRows != null;
                 BlockRows = model._blockRowsStep;
             }
 
@@ -5912,18 +5937,25 @@ namespace TensorSharp.Models
             /// <see cref="RunBlockRows"/>), and a sliding-window layer's rows all read the window of the sequence's first row.</summary>
             internal bool BlockRows { get; }
 
-            /// <summary>The step's media rows that attend each other in both directions (MediaAttendsBidirectionally), one
+            /// <summary>The step's rows whose masks <see cref="MediaRowAttention"/> opens (vision rows, or every media row), one
             /// sequence's, or null (also once the rows are pruned, <see cref="PruneToLastRows"/>).</summary>
-            internal bool[] MediaRows { get; private set; }
+            internal bool[] VisionRows { get; private set; }
+
+            /// <summary>The step is the forward that carries media rows (<see cref="VisionRows"/> or <see cref="InjectedRows"/>
+            /// when it was made): what it emits follows them, so it is never run again at other positions
+            /// (<see cref="Advanceable"/>).</summary>
+            internal bool CarriesMedia { get; }
 
             /// <summary>The step's media rows for the family's stream input (StreamInputReadsMediaRows), one sequence's, or
             /// null.</summary>
             internal bool[] InjectedRows { get; private set; }
 
             /// <summary>Open, in a mask of sequence <paramref name="sequence"/>'s rows [<paramref name="width"/>, count], the cells
-            /// between two media rows of this step (<see cref="MediaRows"/>); <paramref name="column"/> maps a key position to its
-            /// column (-1: not in the mask).</summary>
-            /// <param name="fullAttention">The mask is a full-attention layer's (<see cref="MediaOpensFullAttentionLayers"/>).</param>
+            /// the step's media rows read past the causal pattern (<see cref="VisionRows"/>, <see cref="MediaAttention"/>), or a
+            /// block step's (<see cref="BlockRows"/>); <paramref name="column"/> maps a key position to its column (-1: not in
+            /// the mask).</summary>
+            /// <param name="fullAttention">The mask is a full-attention layer's; else a sliding-window layer's, whose band is
+            /// already in it.</param>
             private void OpenMediaCells(ushort[] mask, int width, int start, int count, int sequence, Func<int, int> column, bool fullAttention)
             {
                 if (BlockRows)
@@ -5937,31 +5969,63 @@ namespace TensorSharp.Models
                     }
                     return;
                 }
-                if (MediaRows == null || sequence > 0 || (fullAttention && !_m.MediaOpensFullAttentionLayers)) return;
-                bool apart = _m.MediaSpansAttendApart;
-                for (int q = 0; q < count; q++)
+                if (VisionRows == null || sequence > 0) return;
+                OpenMediaRows(mask, width, start, count, VisionRows, _m.MediaAttentionInEffect, fullAttention, column);
+            }
+
+            /// <summary>
+            /// Open, in a mask [<paramref name="width"/>, <paramref name="count"/>] of rows at positions <paramref name="start"/> on
+            /// that already holds its layer's causal pattern (a sliding-window layer's with its band), the cells
+            /// <paramref name="attention"/> adds for the marked rows <paramref name="rows"/>.
+            /// <see cref="MediaAttention.SlidingLayers"/>: on a sliding layer, for each block (a run of consecutive marked rows),
+            /// the later rows of the query's block: AND(sliding_window, OR(causal, blockwise)) leaves the keys before the query
+            /// to the band, and a later key is inside every window. <see cref="MediaAttention.EveryLayerJointly"/>: every marked
+            /// row for every marked row, on both layer kinds.
+            /// </summary>
+            internal static void OpenMediaRows(ushort[] mask, int width, int start, int count, bool[] rows,
+                MediaAttention attention, bool fullAttention, Func<int, int> column)
+            {
+                if (attention == MediaAttention.EveryLayerJointly)
                 {
-                    if (!MediaRows[q]) continue;
                     for (int k = 0; k < count; k++)
                     {
-                        if (!MediaRows[k] || (apart && !SameMediaRun(q, k))) continue;
+                        if (!rows[k]) continue;
                         int c = column(start + k);
-                        if (c >= 0 && c < width) mask[q * width + c] = 0;
+                        if (c < 0 || c >= width) continue;
+                        for (int q = 0; q < count; q++)
+                            if (rows[q]) mask[q * width + c] = 0;
                     }
+                    return;
+                }
+                if (attention != MediaAttention.SlidingLayers || fullAttention) return;
+                for (int from = 0; from < count; from++)
+                {
+                    if (!rows[from]) continue;
+                    int to = from + 1;
+                    while (to < count && rows[to]) to++;
+                    // The block's rows [from, to): each later key's column, for the rows before it.
+                    for (int k = from + 1; k < to; k++)
+                    {
+                        int c = column(start + k);
+                        if (c < 0 || c >= width) continue;
+                        for (int q = from; q < k; q++) mask[q * width + c] = 0;
+                    }
+                    from = to;
                 }
             }
 
-            /// <summary>Whether media rows <paramref name="a"/> and <paramref name="b"/> of this step stand in one run of media rows
-            /// (<see cref="MediaSpansAttendApart"/>: one image's soft tokens).</summary>
-            private bool SameMediaRun(int a, int b)
-            {
-                for (int i = Math.Min(a, b); i <= Math.Max(a, b); i++)
-                    if (!MediaRows[i]) return false;
-                return true;
-            }
+            /// <summary>Whether a full-attention layer's mask of this step opens cells past the causal pattern (block rows, or
+            /// media rows that read each other on every layer): such a mask has host values, never an executor's causal pattern.</summary>
+            private bool OpensFullAttentionCells => BlockRows || (VisionRows != null && _m.MediaAttentionInEffect == MediaAttention.EveryLayerJointly);
 
-            /// <summary>Whether a mask of this step opens cells past the causal pattern (media rows or block rows).</summary>
-            private bool OpensCells => MediaRows != null || BlockRows;
+            /// <summary>Tests: the mask sequence <paramref name="sequence"/> reads in <paramref name="layer"/>
+            /// (<see cref="AttentionMasksForTests"/>).</summary>
+            internal void TraceAttentionMask(int layer, int sequence, int mask, int keys, AttentionKeys layout)
+            {
+                if (_m.AttentionMasksForTests is not { } traces) return;
+                ushort[] values = _maskValues != null && _maskValues.TryGetValue(mask, out ushort[] kept) ? kept : null;
+                traces.Add(new AttentionMaskTrace(layer, sequence, layout.FirstPosition, layout.Ring, layout.RowStart, layout.Rows, keys, values));
+            }
 
             internal Slot[] Slots { get; }
 
@@ -6055,7 +6119,7 @@ namespace TensorSharp.Models
                 First = first;
                 Counts = counts;
                 Starts = starts;
-                MediaRows = null;
+                VisionRows = null;
                 InjectedRows = null;
                 SetPositions(positions);
                 RowsPruned = true;
@@ -6436,7 +6500,7 @@ namespace TensorSharp.Models
             }
 
             internal bool UsesStructuralCausalMask(int count)
-                => count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells;
+                => count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensFullAttentionCells;
 
             /// <summary>An F16 causal mask [window, count] of sequence <paramref name="sequence"/>: row q sees cache rows 0 ..
             /// start + q. A prompt chunk's (more rows than a verify window: never replayed, advanced or recorded) goes to an
@@ -6781,7 +6845,7 @@ namespace TensorSharp.Models
             private readonly List<InputMeta> _inputMeta = new();
 
             /// <summary>Every input follows positions in a known way, so the step can be run again one position on.</summary>
-            internal bool Advanceable => !_inputMeta.Exists(m => m.Kind == InputKind.Opaque);
+            internal bool Advanceable => !CarriesMedia && !_inputMeta.Exists(m => m.Kind == InputKind.Opaque);
 
             /// <summary>The executor fuses regions at any row count (<see cref="GraphCapabilities.RegionsAtAnyWidth"/>): a family
             /// marks its prompt-width regions for decode rows too.</summary>
