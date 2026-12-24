@@ -142,37 +142,46 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>The sequences a step of cost key <paramref name="lanes"/> serves.</summary>
         private static int Sequences(int lanes) => Math.Max(1, Math.Abs(lanes));
 
-        /// <summary>The ticks a step of <paramref name="lanes"/> sequences takes to verify <paramref name="rows"/> rows each
-        /// (the table's time for that many rows in all); infinite where the device cannot verify that many.</summary>
-        public double StepCost(int lanes, int rows) => Costs == null ? 0 : Costs.StepTicks(Sequences(lanes) * Math.Max(1, rows));
+        /// <summary>The ticks a step of <paramref name="lanes"/> sequences takes to verify <paramref name="rows"/> rows each:
+        /// the table's time for that count of sequences where it measured steps of several (read off the measured counts),
+        /// else for that many rows in all of one sequence; infinite where the device cannot verify that many.</summary>
+        public double StepCost(int lanes, int rows) => Costs == null ? 0 : Costs.StepTicks(Sequences(lanes), Math.Max(1, rows));
 
         /// <summary>The ticks a draft pass asked for <paramref name="tokens"/> tokens takes. Where the table holds no draft
         /// time, a per-token drafter's step is taken to cost <see cref="PriorRowShare"/> of a one-row step and a block
         /// nothing past its first token.</summary>
-        public double DraftCost(int tokens)
+        public double DraftCost(int tokens) => DraftCost(1, tokens);
+
+        /// <summary>The ticks the draft passes of <paramref name="sequences"/> sequences take, each asked for
+        /// <paramref name="tokens"/> tokens: one pass for all of them where the table measured it, else a pass each.</summary>
+        public double DraftCost(int sequences, int tokens)
         {
-            if (Costs == null || tokens <= 0)
+            if (Costs == null || tokens <= 0 || sequences <= 0)
                 return 0;
-            double measured = Costs.DraftTicks(tokens);
+            double measured = Costs.DraftTicks(sequences, tokens);
             if (measured > 0)
                 return measured;
             double unit = Costs.StepTicks(1) * PriorRowShare;
-            return Costs.DraftsPerToken ? unit * tokens : unit;
+            return (Costs.DraftsPerToken ? unit * tokens : unit) * sequences;
         }
 
-        /// <summary>What a step that verified <paramref name="window"/> rows a sequence and asked its drafters for
-        /// <paramref name="draftTokens"/> tokens (0: no pass ran) is priced at: the table's times, whatever the clock read.
-        /// It is what the governor judges and what the rate is counted in.</summary>
-        public long ModeledStepTicks(int lanes, int window, int draftTokens)
+        /// <summary>What a step that verified <paramref name="window"/> rows a sequence and asked the drafters of
+        /// <paramref name="draftLanes"/> of its sequences for <paramref name="draftTokens"/> tokens (0: no pass ran) is
+        /// priced at: the table's times, whatever the clock read. It is what the governor judges and what the rate is
+        /// counted in.</summary>
+        public long ModeledStepTicks(int lanes, int window, int draftTokens, int draftLanes = 1)
         {
             double step = StepCost(lanes, window);
             if (double.IsInfinity(step)) step = StepCost(lanes, 1) * Math.Max(1, window);
-            return (long)Math.Round(step + DraftCost(draftTokens));
+            return (long)Math.Round(step + DraftCost(draftLanes, draftTokens));
         }
 
         /// <summary>What a plain decode step of one sequence is priced at (the table's; the one-row verify step's where the
         /// plain step was not measured).</summary>
         public long ModeledPlainTicks => Costs == null ? 0 : (long)Math.Round(Costs.PlainTicks);
+
+        /// <summary>What the plain decode step of <paramref name="sequences"/> sequences together is priced at.</summary>
+        public long ModeledPlainStepTicks(int sequences) => Costs == null ? 0 : (long)Math.Round(Costs.PlainStepTicks(sequences));
 
         private sealed class Rate { public double Tokens, Ticks; }
         private readonly Dictionary<int, Rate> _rates = new();
@@ -180,14 +189,14 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>A step of <paramref name="lanes"/> sequences emitted <paramref name="tokens"/> tokens with a window of
         /// <paramref name="window"/> rows and a draft of <paramref name="draftTokens"/> tokens: the rate a window's time is
         /// priced at, in the table's time.</summary>
-        public void RecordStep(int lanes, int tokens, int window, int draftTokens)
+        public void RecordStep(int lanes, int tokens, int window, int draftTokens, int draftLanes = 1)
         {
             if (tokens <= 0 || Costs == null)
                 return;
             if (!_rates.TryGetValue(lanes, out Rate? r))
                 _rates.Add(lanes, r = new Rate());
             r.Tokens = r.Tokens * RateDecay + tokens;
-            r.Ticks = r.Ticks * RateDecay + ModeledStepTicks(lanes, window, draftTokens);
+            r.Ticks = r.Ticks * RateDecay + ModeledStepTicks(lanes, window, draftTokens, draftLanes);
         }
 
         /// <summary>
@@ -408,7 +417,8 @@ namespace TensorSharp.Runtime.Speculative
             double step = StepCost(lanes, window);
             if (plain <= 0 || rate <= 0 || window < 1 || double.IsInfinity(step))
                 return;
-            double worth = accepted - (Math.Max(0, step - plain) / Sequences(lanes) + DraftCost(draftTokens)) * rate;
+            // (One sequence's proposals against its share of the step's rows and of the sequences' draft pass.)
+            double worth = accepted - (Math.Max(0, step - plain) + DraftCost(Sequences(lanes), draftTokens)) / Sequences(lanes) * rate;
             int n = ++_drafterWorthSamples;
             _drafterWorth += (worth - _drafterWorth) * Math.Max(WorthBlend, 1.0 / n);
         }
@@ -424,7 +434,8 @@ namespace TensorSharp.Runtime.Speculative
         /// window): the count K whose best window (the expected accepted drafts of k &lt;= K proposals, by position, less
         /// the tokens that window's verify rows are worth) exceeds by most the tokens a draft of K is worth. At least 1:
         /// whether to draft at all is the governor's verdict. <paramref name="windowOf"/> maps 1 + k rows to the window
-        /// the trunk would run for them.
+        /// the trunk would run for them. In a step of several sequences it is one sequence's plan: its expected drafts
+        /// against its share of the rows every sequence then verifies and of the pass that drafts for all of them.
         /// </summary>
         public int PlanDraftTokens(DraftSource source, int lanes, int maxTokens, bool perToken, Func<int, int>? windowOf = null)
         {
@@ -432,7 +443,9 @@ namespace TensorSharp.Runtime.Speculative
                 return Math.Max(1, maxTokens);
             double plain = StepCost(lanes, 1);
             double rate = TokensPerTick(lanes);
-            double draftOne = DraftCost(1);
+            int sequences = Sequences(lanes);
+            double share = 1.0 / sequences;
+            double draftOne = DraftCost(sequences, 1);
             double running = 1.0, expected = 0, bestWindowWorth = 0, bestWorth = double.NegativeInfinity;
             int best = 1;
             for (int k = 1; k <= maxTokens && k < MaxRows; k++)
@@ -443,9 +456,9 @@ namespace TensorSharp.Runtime.Speculative
                 double step = StepCost(lanes, window);
                 if (double.IsInfinity(step))
                     break;
-                bestWindowWorth = Math.Max(bestWindowWorth, expected - Math.Max(0, step - plain) * rate);
+                bestWindowWorth = Math.Max(bestWindowWorth, expected - Math.Max(0, step - plain) * share * rate);
                 // What asking for k costs past asking for one.
-                double worth = bestWindowWorth - Math.Max(0, DraftCost(k) - draftOne) * rate;
+                double worth = bestWindowWorth - Math.Max(0, DraftCost(sequences, k) - draftOne) * share * rate;
                 // Equal worth: a pass that makes its tokens at once asks for the more (they cost nothing, and this step's
                 // confidences may make them worth verifying), a chain for the fewer.
                 if (perToken ? worth > bestWorth + 1e-9 : worth >= bestWorth - 1e-9)

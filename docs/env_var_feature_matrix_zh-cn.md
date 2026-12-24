@@ -304,7 +304,8 @@ n-gram），Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其�
 | `TS_QWEN_VISION_DUMP` | Qwen-VL 视觉塔（Qwen 3.5 / 3.8、Qwen3-VL、MiniMax-H3） | 将每张图像（每个视频帧对）的投影行（int32 个数 + float32 值）写入该目录，供 `eng/validation/compare-vision-embeddings.py` 比较 | 未设置 | 未注册 | 否 |
 | `TS_QWEN_VISION_WARMUP` | Qwen-VL 视觉塔 | `0` 跳过 GPU 后端加载投影器时的空白帧编码（约 0.4 s；第一张图像或第一段视频随后承担视觉塔一次性的设备初始化） | 开 | 未注册 | 否 |
 | `TS_QWEN_VISION_BATCH_PATCHES` | Qwen-VL 视觉塔（视频） | 每个程序堆叠的视频帧对 patch 数（`0`：每个程序一对） | `8192` | 未注册 | 否 |
-| `TENSORSHARP_SPEC_COSTS_DIR` | 共享解码运行时上的投机解码 | 投机成本表目录（`<model>-<hash>.json`：按行数的验证步耗时、按 token 数的草稿耗时、普通解码步耗时）。每个（模型、草稿器、后端、机器、构建）在加载时测量一次，之后的启动直接读取。默认 `~/.cache/tensorsharp/spec-costs`（遵循 `XDG_CACHE_HOME`）。A/B 的每个分支应使用各自的目录；重定向 `HOME` 而未设置它的启动器每次启动都会重新测量 | 用户缓存 | 未注册 | 否 |
+| `TENSORSHARP_SPEC_COSTS_DIR` | 共享解码运行时上的投机解码 | 投机成本表目录（`<model>-<hash>.json`：按行数的验证步耗时、按 token 数的草稿耗时、普通解码步耗时，以及 2、4、8、16 条并行序列（不超过 `TS_SCHED_MAX_RUNNING_SEQS`）的同类耗时）。每个（模型、草稿器、后端、机器、GPU 设备名、构建）在加载时测量一次，之后的启动直接读取。默认 `~/.cache/tensorsharp/spec-costs`（遵循 `XDG_CACHE_HOME`）。A/B 的每个分支应使用各自的目录；重定向 `HOME` 而未设置它的启动器每次启动都会重新测量 | 用户缓存 | 未注册 | 否 |
+| `TS_SPEC_TRUNK_WINDOW` | 成本表下的投机解码，多请求并行的步 | `1` 时每个请求获得主干自身的验证窗口（16 行），取代路由专家模型按固定行预算平分的份额；窗口由成本表约束。默认关闭：在成本表计入验证形状切换与上下文长度之前，Qwen4-35B-A3B 在 4 到 8 个并行请求下实测比行预算慢 | 关闭 | 未注册 | 否 |
 | `TS_SPEC_LOOKUP` | 成本调节器下的投机解码（统一步骤） | `0` 关闭草稿器之外的提示查找提议（请求末尾 token 最长的更早出现之后的那些 token）。用于 A/B 测量 | 开 | 未注册 | 否 |
 | `TS_SPEC_ADAPTIVE` | 投机解码（所有草稿器） | `0` 关闭成本调节器，于是起草不再与普通 baseline 做对比、也永远不会被暂停；同时关闭按实测成本决策的策略（由投机成本表决定草稿宽度、验证窗口与提示查找），改用草稿器自身的窗口与门限。用于 A/B 测量：调节器每一轮的 baseline 步骤都是普通 decode，它们并不免费 | 开 | 未注册 | 否 |
 | `TS_GGML_LOG_DEBUG` | GGML 后端 | `1` 把 ggml 的 DEBUG 日志通道透传出来而不是丢弃。它承载 CUDA 后端的 "CUDA graph warmup complete" / "reset" 这两行，而这是唯一能看出一张图是否真的被 CUDA graph 捕获的途径 | 关 | 未注册 | 否 |

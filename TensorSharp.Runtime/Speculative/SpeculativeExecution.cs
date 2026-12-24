@@ -437,6 +437,14 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         public bool ParkedOnPlainDecode => _yield != null && Governor.Enabled && Governor.IsParked && CanParkOnPlainDecode;
 
+        /// <summary>Under <see cref="Yield"/>: whether this request can take a step on the plain decode path while its
+        /// drafter is parked and be picked up afterwards (<see cref="CatchUp"/>). A step of several requests whose
+        /// governor has parked them decodes there when every one of them can.</summary>
+        public bool CanParkOnPlainStep => _yield != null && CanParkOnPlainDecode;
+
+        /// <summary>A step of several requests ran with this request's drafter parked by their governor.</summary>
+        internal void NoteBatchParkedStep() => Stats.ParkedSteps++;
+
         /// <summary>Whether this request's drafter picks up after plain decode steps it did not see (so a park can run
         /// them): a lookup, or a per-token head without state of its own.</summary>
         private bool CanParkOnPlainDecode

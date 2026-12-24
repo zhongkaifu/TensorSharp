@@ -216,6 +216,12 @@ public partial class SpeculativeExecutionTests
         public long PlainCost { get; set; }
         /// <summary>Verify widths (rows in all) the fake's device cannot run.</summary>
         public HashSet<int> UnavailableRows { get; } = new();
+        /// <summary>Counts of sequences whose steps the fake's table holds as measured (<see cref="SpeculationCostTable.Batches"/>):
+        /// a verify of n sequences at what the fake's clock charges it, their plain step at <see cref="PlainCost"/>.</summary>
+        public int[] MeasuredSequences { get; set; } = Array.Empty<int>();
+        /// <summary>The trunk's own window for several sequences (0: the budget window of <see cref="BatchedSpecWindow"/>).</summary>
+        public int TrunkVerifyRows { get; set; }
+        public int BatchedSpecTrunkWindow(int sequences) => TrunkVerifyRows > 0 ? TrunkVerifyRows : BatchedSpecWindow(sequences);
         private SpeculationCostTable _costs;
         public SpeculationCostTable SpecCostTable
         {
@@ -235,6 +241,14 @@ public partial class SpeculativeExecutionTests
                 }
                 else if (DraftCost > 0)
                     for (int k = 1; k <= 8; k++) table.DraftMicros[k] = Micros(DraftCost * k);
+                foreach (int sequences in MeasuredSequences)
+                {
+                    var batch = new SpeculationCostTable.Batch(sequences);
+                    if (PlainCost > 0) batch.PlainMicros = Micros(PlainCost);
+                    for (int rows = 1; rows <= 16; rows++)
+                        batch.StepMicros[rows] = Micros(VerifyCost + VerifyRowCost * (rows - 1) * sequences + CommitCost);
+                    table.Batches.Add(batch);
+                }
                 return _costs = table;
             }
         }

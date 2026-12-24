@@ -324,4 +324,123 @@ public class SpeculationYieldPolicyTests
         }
         return accepted;
     }
+
+    private static SpeculationCostTable LaneTable()
+    {
+        // One sequence: 10 ms and 1 ms a row more. Two sequences: 12 ms and 3 ms for a row each more; four: 16 ms and 4 ms.
+        var table = new SpeculationCostTable { Identity = "lanes", PlainMicros = 9_000 };
+        for (int rows = 1; rows <= SpeculationCostTable.MaxRows; rows++)
+            table.StepMicros[rows] = 10_000 + 1_000 * (rows - 1);
+        table.DraftMicros[4] = 2_000;
+        var two = new SpeculationCostTable.Batch(2) { PlainMicros = 11_000 };
+        var four = new SpeculationCostTable.Batch(4) { PlainMicros = 13_000 };
+        foreach (int rows in new[] { 1, 2, 4 })
+        {
+            two.StepMicros[rows] = 12_000 + 3_000 * (rows - 1);
+            four.StepMicros[rows] = 16_000 + 4_000 * (rows - 1);
+        }
+        four.DraftMicros[4] = 5_000;
+        table.Batches.Add(two);
+        table.Batches.Add(four);
+        return table;
+    }
+
+    private static double Ms(double ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>A step of several sequences is priced at what was measured for that many: at a measured count its own
+    /// times (by rows a sequence, read between and past the measured widths as one sequence's are), between two counts on
+    /// their line, past the largest on the slope of the two largest. The plain step and the draft pass likewise.</summary>
+    [Fact]
+    public void CostTable_PricesAStepOfSeveralSequencesFromTheCountsItMeasured()
+    {
+        SpeculationCostTable table = LaneTable();
+        Assert.Equal(13.0, Ms(table.StepTicks(1, 4)), 6);
+        Assert.Equal(15.0, Ms(table.StepTicks(2, 2)), 6);
+        Assert.Equal(18.0, Ms(table.StepTicks(2, 3)), 6);            // between the measured widths of two sequences
+        Assert.Equal(27.0, Ms(table.StepTicks(2, 6)), 6);            // past the widest, on the slope of the widest two
+        Assert.Equal(14.0, Ms(table.StepTicks(3, 1)), 6);            // between two and four sequences
+        Assert.Equal(20.0, Ms(table.StepTicks(4, 2)), 6);
+        Assert.Equal(24.0, Ms(table.StepTicks(8, 1)), 6);            // past four sequences: 2 ms a sequence, as from two to four
+        Assert.Equal(30.0, Ms(table.StepTicks(8, 2)), 6);
+        Assert.Equal(9.0, Ms(table.PlainStepTicks(1)), 6);
+        Assert.Equal(12.0, Ms(table.PlainStepTicks(3)), 6);
+        Assert.Equal(15.0, Ms(table.PlainStepTicks(6)), 6);
+        // The pass that drafts for four was measured; for two it is read between one sequence's and four's.
+        Assert.Equal(5.0, Ms(table.DraftTicks(4, 4)), 6);
+        Assert.Equal(3.0, Ms(table.DraftTicks(2, 4)), 6);
+
+        // A width the device could not verify for four sequences is never chosen for four or more, and is for fewer.
+        table.Batches[1].StepMicros[4] = SpeculationCostTable.Unavailable;
+        Assert.True(double.IsInfinity(table.StepTicks(4, 4)) && double.IsInfinity(table.StepTicks(4, 5)) && double.IsInfinity(table.StepTicks(6, 4)));
+        Assert.False(double.IsInfinity(table.StepTicks(2, 4)));
+        Assert.False(double.IsInfinity(table.StepTicks(4, 2)));
+
+        // A table of one sequence's steps alone: that many rows in all of one sequence, a pass a sequence.
+        var single = new SpeculationCostTable { Identity = "single" };
+        for (int rows = 1; rows <= SpeculationCostTable.MaxRows; rows++)
+            single.StepMicros[rows] = 10_000 + 1_000 * (rows - 1);
+        single.DraftMicros[4] = 2_000;
+        Assert.Equal(17.0, Ms(single.StepTicks(4, 2)), 6);
+        Assert.Equal(13.0, Ms(single.PlainStepTicks(4)), 6);
+        Assert.Equal(8.0, Ms(single.DraftTicks(4, 4)), 6);
+    }
+
+    /// <summary>The measured counts of sequences are kept with the table: a later launch reads the same steps of several.</summary>
+    [Fact]
+    public void CostTable_KeepsItsStepsOfSeveralSequencesOnDisk()
+    {
+        string dir = Directory.CreateTempSubdirectory("ts-spec-lanes-").FullName;
+        try
+        {
+            SpeculationCostTable table = LaneTable();
+            string path = SpeculationCostTable.PathFor(dir, table.Identity)!;
+            Assert.True(table.TrySave(path));
+            SpeculationCostTable read = SpeculationCostTable.TryLoad(path, table.Identity)!;
+            Assert.NotNull(read);
+            Assert.Equal(2, read.Batches.Count);
+            for (int b = 0; b < 2; b++)
+            {
+                Assert.Equal(table.Batches[b].Sequences, read.Batches[b].Sequences);
+                Assert.Equal(table.Batches[b].PlainMicros, read.Batches[b].PlainMicros);
+                Assert.Equal(table.Batches[b].StepMicros, read.Batches[b].StepMicros);
+                Assert.Equal(table.Batches[b].DraftMicros, read.Batches[b].DraftMicros);
+            }
+            Assert.Contains("4 sequences", read.Describe());
+            // A table written in the format before steps of several sequences were measured is measured again.
+            File.WriteAllText(path, File.ReadAllText(path).Replace($"\"version\": {SpeculationCostTable.FormatVersion}", "\"version\": 1"));
+            Assert.Null(SpeculationCostTable.TryLoad(path, table.Identity));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    /// <summary>
+    /// The policy's choices for a step of several sequences read the times measured for that many. Four sequences whose
+    /// rows are cheap beside their step verify the wide window that one sequence's table, read as sixteen rows of one
+    /// sequence, would have priced out; and one sequence's plan weighs its own drafts against its share of the rows.
+    /// </summary>
+    [Fact]
+    public void Policy_SizesAStepOfSeveralSequencesFromTheirMeasuredSteps()
+    {
+        // One sequence: 10 ms, and 5 ms a row more (a row is half a step). Four sequences: 12 ms and 0.4 ms for a row each more.
+        var table = new SpeculationCostTable { Identity = "cheap-batches" };
+        for (int rows = 1; rows <= SpeculationCostTable.MaxRows; rows++)
+            table.StepMicros[rows] = 10_000 + 5_000 * (rows - 1);
+        var policy = new SpeculationYieldPolicy { Costs = table };
+        int[] candidates = [2, 3, 4, 5];
+        // Four sequences, each expected to keep 0.5 of a first draft, 0.25 of a second, ...
+        double Expected(int window) => 4 * (1 - Math.Pow(0.5, window - 1));
+        Assert.Equal(1, policy.ChooseWindow(4, candidates, Expected));     // sixteen rows of one sequence: nothing pays
+
+        var four = new SpeculationCostTable.Batch(4) { PlainMicros = 11_000 };
+        for (int rows = 1; rows <= 5; rows++)
+            four.StepMicros[rows] = 12_000 + 400 * (rows - 1);
+        table.Batches.Add(four);
+        Assert.Equal(12.4, Ms(policy.StepCost(4, 2)), 6);
+        Assert.Equal(11.0, Ms(policy.ModeledPlainStepTicks(4)), 3);
+        Assert.True(policy.ChooseWindow(4, candidates, Expected) >= 4, "cheap measured rows: a wide window");
+        // A per-token chain for four: its plan charges one sequence a quarter of the step's rows and of the pass.
+        table.DraftsPerToken = true;
+        table.DraftMicros[1] = 300;
+        Assert.True(policy.PlanDraftTokens(DraftSource.Speculator, 4, 8, perToken: true) >= 2);
+    }
 }
