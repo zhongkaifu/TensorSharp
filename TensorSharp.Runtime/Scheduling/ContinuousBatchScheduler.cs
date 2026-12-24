@@ -354,21 +354,6 @@ namespace TensorSharp.Runtime.Scheduling
                 throw ex;
             }
 
-            // A group of media rows that read one another is computed in one step or not at all (KeepMediaGroupsWhole):
-            // one no step can carry is refused here rather than cut, or left waiting for a budget that never comes.
-            int mediaGroup = MediaStepPlanner.LargestGroup(seq.MediaSpans, MediaStepPolicyInEffect);
-            if (mediaGroup > _cfg.MaxNumBatchedTokens)
-            {
-                var ex = new InvalidOperationException(
-                    $"Media of request {seq.RequestId} cannot be prefilled: {mediaGroup} of its prompt tokens are media rows " +
-                    "this model reads together in one step (they attend one another), but a step carries at most " +
-                    $"{_cfg.MaxNumBatchedTokens} tokens. Raise TS_SCHED_MAX_BATCHED_TOKENS to at least {mediaGroup}.");
-                seq.Status = SequenceStatus.FinishedError;
-                seq.FinishReason = "error";
-                seq.Error = ex;
-                throw ex;
-            }
-
             var node = _waiting.AddLast(seq);
             _waitingIndex[seq.RequestId] = node;
             seq.Status = SequenceStatus.Waiting;
@@ -837,9 +822,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// rows depend on its last). A text-only prompt, and a model whose media rows are causal, keep
         /// <paramref name="want"/>.
         /// <para>A step that starts at a group takes it whole. One larger than what the step has left is given the room
-        /// when the step carries no other prompt work yet (past the mixed-step bound and the few rows the step's decodes
-        /// took; <see cref="Submit"/> refused a group no step carries), and otherwise waits for the next step, where it
-        /// goes first. It is never cut.</para>
+        /// when the step carries no other prompt work yet: past the mixed-step bound, the rows the step's decodes took and,
+        /// for a group no whole step's budget holds, <see cref="SchedulerConfig.MaxNumBatchedTokens"/> (the budget chooses a
+        /// step's size, and a model declares only groups it runs in one forward; said once). Otherwise it waits for the next
+        /// step, where it goes first. It is never cut.</para>
         /// </summary>
         private int KeepMediaGroupsWhole(SequenceState seq, int want, ref int tokenBudget, int mixedPrefillLeft, SchedulerOutput output)
         {
@@ -849,13 +835,28 @@ namespace TensorSharp.Runtime.Scheduling
             int room = Math.Max(want, Math.Min(tokenBudget, mixedPrefillLeft));
             int tokens = MediaStepPlanner.StepTokens(seq.MediaSpans, policy, seq.NumComputedTokens, want, room, out int needed);
             if (needed == 0) return tokens;
-            if (needed <= _cfg.MaxNumBatchedTokens && !output.ScheduledWork.Exists(work => work.IsPrefill))
+            if (!output.ScheduledWork.Exists(work => work.IsPrefill))
             {
+                if (needed > _cfg.MaxNumBatchedTokens) WarnMediaGroupPastBudgetOnce(seq, needed);
                 tokenBudget = Math.Max(tokenBudget, needed);
                 return needed;
             }
             LogMediaGroupWait(seq, needed, room);
             return 0;
+        }
+
+        private bool _mediaGroupPastBudgetWarned;
+
+        private void WarnMediaGroupPastBudgetOnce(SequenceState seq, int needed)
+        {
+            if (_mediaGroupPastBudgetWarned)
+                return;
+            _mediaGroupPastBudgetWarned = true;
+            _logger.LogWarning(
+                "{EngineRequestId}: its next {Needed} prompt tokens are media rows the model reads together in one step, and " +
+                "TS_SCHED_MAX_BATCHED_TOKENS allows a step {Budget}. They are computed in one step all the same, the only " +
+                "prompt work of theirs: cut, they would be read wrong. (Said once; later ones run the same way.)",
+                seq.RequestId, needed, _cfg.MaxNumBatchedTokens);
         }
 
         private string? _mediaGroupWaitLoggedFor;
