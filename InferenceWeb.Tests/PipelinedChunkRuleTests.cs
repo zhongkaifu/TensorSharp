@@ -156,7 +156,7 @@ public sealed class PipelinedChunkRuleTests : IDisposable
             Architecture = "qwen3vlmoe", PreTokenizer = "qwen2", IncludeMistralControlTokens = false, IncludeQkNorms = true,
             RopeBase = 10000f, LayerCount = 4, MoeExperts = 4, MoeTopK = 2,
         }.Write(Path.Combine(_dir, "qwen3vl.gguf")), backend, 1, null, stages),
-        "gemma4" => new Gemma4RuntimeModel(new Gemma4DenseSyntheticModelBuilder().Write(Path.Combine(_dir, "gemma4.gguf")), backend, 1, null, stages),
+        "gemma4" => new Gemma4RuntimeModel(new Gemma4DenseSyntheticModelBuilder { FloatWeights = true }.Write(Path.Combine(_dir, "gemma4.gguf")), backend, 1, null, stages),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -208,7 +208,9 @@ public sealed class PipelinedChunkRuleTests : IDisposable
     /// <summary>How far cutting a prompt at all moves the logits (relative L2): 1e-4, the bound of the other prompt rounds; 1e-2 for
     /// Qwen4's fixture, which ONE device cuts with up to 6.4e-3 between its chunks and the prompt as one step (three prompts,
     /// chunks of 4 to 37 rows, 2026-12-24): a last-bit difference of an attention sum rounds an int8 activation the other way, and
-    /// the random weights carry it on. The stages themselves change no bit.</summary>
+    /// the random weights carry it on. The stages themselves change no bit. (Gemma 4's fixture has float weights here for that
+    /// reason: with its quantized ones a cut moved one device's logits by 7e-3 on AVX2 and by 5e-3 on ARM64, but by less than 1e-4
+    /// on AVX-512.)</summary>
     private static double CutTolerance(string family) => family == "qwen4" ? 1e-2 : 1e-4;
 
     /// <summary>The same measured where the test runs: twice the most ONE device's logits move between running

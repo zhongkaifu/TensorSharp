@@ -44,6 +44,15 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
     /// get_rows reads Q8_0 in the graph, Q5_K is gathered on the host, and MLX repacks both formats.</summary>
     public int PleTableType { get; init; } = (int)GgmlType.Q8_0;
 
+    /// <summary>F32 instead of the Q4_0 and Q8_0 weights (but not of the per-layer token table, which is only read). For a test that
+    /// judges how far the logits move when a prompt is cut elsewhere: a CPU product with quantized weights rounds each activation to
+    /// 8 bits, so a last-bit difference can round one the other way, and the random weights carry that to 5e-3 or more of the logits
+    /// on one instruction set (AVX2, ARM64) and to nothing on another (AVX-512).</summary>
+    public bool FloatWeights { get; init; }
+
+    private Tensor Eight(Tensor x) => FloatWeights ? x : Q8(x);
+    private Tensor Four(string name, float scale, params int[] dims) => FloatWeights ? Gen(name, scale, dims) : Blocks(name, GgmlType.Q4_0, scale, dims);
+
     private Tensor PleTable(Tensor x) => PleTableType switch
     {
         (int)GgmlType.Q8_0 => Q8(x),
@@ -86,11 +95,11 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
             ropeFreqs[i] = i < ropeFreqs.Length / 4 ? 1f : 1e30f;
         var t = new List<Tensor>
         {
-            Q8(Gen("token_embd.weight", 0.05f, Hidden, Vocab)),
+            Eight(Gen("token_embd.weight", 0.05f, Hidden, Vocab)),
             GenAround("output_norm.weight", 1f, 0.1f, Hidden),
             new Tensor { Name = "rope_freqs.weight", Dims = new[] { (ulong)ropeFreqs.Length }, Data = ropeFreqs },
             PleTable(Gen("per_layer_token_embd.weight", 0.05f, PleDim * layers, Vocab)),
-            Q8(Gen("per_layer_model_proj.weight", 0.06f, Hidden, PleDim * layers)),
+            Eight(Gen("per_layer_model_proj.weight", 0.06f, Hidden, PleDim * layers)),
             GenAround("per_layer_proj_norm.weight", 1f, 0.1f, PleDim),
         };
         for (int l = 0; l < layers; l++)
@@ -112,23 +121,23 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
             }
             else
             {
-                t.Add(Blocks(p + "attn_q.weight", GgmlType.Q4_0, 0.06f, Hidden, NumHeads * hd));
-                t.Add(Blocks(p + "attn_k.weight", GgmlType.Q4_0, 0.06f, Hidden, KvHeads * hd));
-                t.Add(Blocks(p + "attn_v.weight", GgmlType.Q4_0, 0.06f, Hidden, KvHeads * hd));
+                t.Add(Four(p + "attn_q.weight", 0.06f, Hidden, NumHeads * hd));
+                t.Add(Four(p + "attn_k.weight", 0.06f, Hidden, KvHeads * hd));
+                t.Add(Four(p + "attn_v.weight", 0.06f, Hidden, KvHeads * hd));
             }
             // Gemma attends at scale 1 after the q/k norms; E4B-like small k_norm keeps the
             // scores at a few units, so attention mixes many positions instead of one.
             t.Add(GenAround(p + "attn_q_norm.weight", 1f, 0.05f, hd));
             t.Add(GenAround(p + "attn_k_norm.weight", 0.12f, 0.01f, hd));
-            t.Add(Blocks(p + "attn_output.weight", GgmlType.Q4_0, 0.04f, NumHeads * hd, Hidden));
+            t.Add(Four(p + "attn_output.weight", 0.04f, NumHeads * hd, Hidden));
             t.Add(GenAround(p + "post_attention_norm.weight", 1f, 0.1f, Hidden));
             t.Add(GenAround(p + "ffn_norm.weight", 1f, 0.1f, Hidden));
-            t.Add(Blocks(p + "ffn_gate.weight", GgmlType.Q4_0, 0.06f, Hidden, Ff));
-            t.Add(Blocks(p + "ffn_up.weight", GgmlType.Q4_0, 0.06f, Hidden, Ff));
-            t.Add(Blocks(p + "ffn_down.weight", GgmlType.Q4_0, 0.06f, Ff, Hidden));
+            t.Add(Four(p + "ffn_gate.weight", 0.06f, Hidden, Ff));
+            t.Add(Four(p + "ffn_up.weight", 0.06f, Hidden, Ff));
+            t.Add(Four(p + "ffn_down.weight", 0.06f, Ff, Hidden));
             t.Add(GenAround(p + "post_ffw_norm.weight", 0.3f, 0.03f, Hidden));
-            t.Add(Q8(Gen(p + "inp_gate.weight", 0.06f, Hidden, PleDim)));
-            t.Add(Q8(Gen(p + "proj.weight", 0.06f, PleDim, Hidden)));
+            t.Add(Eight(Gen(p + "inp_gate.weight", 0.06f, Hidden, PleDim)));
+            t.Add(Eight(Gen(p + "proj.weight", 0.06f, PleDim, Hidden)));
             t.Add(GenAround(p + "post_norm.weight", 0.3f, 0.03f, Hidden));
             t.Add(new Tensor { Name = p + "layer_output_scale.weight", Dims = new[] { 1UL }, Data = new[] { Pattern[l] ? 0.95f : 0.9f } });
         }
