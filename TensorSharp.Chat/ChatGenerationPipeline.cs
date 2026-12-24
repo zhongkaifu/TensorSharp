@@ -2254,7 +2254,9 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// Whether every parser of this turn is told what the prompt ended with before the
-        /// first piece: a Gemma 4 prompt that opened the thought channel, or any tail of a
+        /// first piece: a prompt that opened the answer
+        /// (<see cref="ChatProtocol.DirectAnswerGenerationSuffix"/>, or the header it ends with),
+        /// a Gemma 4 prompt that opened the thought channel, or any tail of a
         /// template whose thinking-off replies may reason past a closed block
         /// (<see cref="ChatProtocol.ThinkingOffReplyMayReason"/>), where the tail rather than
         /// the request's flag says whether the block is open. Not the latter when
@@ -2268,7 +2270,7 @@ namespace TensorSharp.Server
         {
             if (string.IsNullOrEmpty(recordedSuffix))
                 return false;
-            if (recordedSuffix == ChatProtocolRegistry.For(arch)?.DirectAnswerGenerationSuffix)
+            if (ChatProtocolRegistry.For(arch)?.DirectAnswerGenerationSuffix?.EndsWith(recordedSuffix, StringComparison.Ordinal) == true)
                 return true;
             if (arch == "gemma4")
                 return recordedSuffix.EndsWith("<|channel>thought\n", StringComparison.Ordinal);
@@ -2523,7 +2525,8 @@ namespace TensorSharp.Server
             ITokenizer tokenizer, List<int> promptTokens, string arch, bool enableThinking, string chatTemplate = null)
         {
             string suffix = KVCachePromptRenderer.GetAssistantGenerationSuffix(arch, enableThinking, chatTemplate);
-            string directAnswerSuffix = ChatProtocolRegistry.For(arch)?.DirectAnswerGenerationSuffix;
+            ChatProtocol protocol = ChatProtocolRegistry.For(arch);
+            string directAnswerSuffix = protocol?.DirectAnswerGenerationSuffix;
             // DiffusionGemma renders through the same channel-priming template family.
             bool gemma = arch == "gemma4" || arch == "diffusion-gemma" || arch == "diffusion_gemma";
             if ((!gemma && string.IsNullOrEmpty(suffix) && string.IsNullOrEmpty(directAnswerSuffix))
@@ -2533,8 +2536,16 @@ namespace TensorSharp.Server
             {
                 int take = Math.Min(promptTokens.Count, 64);
                 string tail = tokenizer.Decode(promptTokens.GetRange(promptTokens.Count - take, take));
-                if (!string.IsNullOrEmpty(directAnswerSuffix) && tail.EndsWith(directAnswerSuffix, StringComparison.Ordinal))
-                    return directAnswerSuffix;
+                if (!string.IsNullOrEmpty(directAnswerSuffix))
+                {
+                    if (tail.EndsWith(directAnswerSuffix, StringComparison.Ordinal))
+                        return directAnswerSuffix;
+                    // A template that opens the answer itself writes only the last header.
+                    string anchor = protocol.TemplateAssistantHeaderAnchor;
+                    int header = string.IsNullOrEmpty(anchor) ? -1 : directAnswerSuffix.LastIndexOf(anchor, StringComparison.Ordinal);
+                    if (header >= 0 && tail.EndsWith(directAnswerSuffix[header..], StringComparison.Ordinal))
+                        return directAnswerSuffix[(header + anchor.Length)..];
+                }
                 if (gemma)
                 {
                     // A publisher template may prime a channel, and older tracked

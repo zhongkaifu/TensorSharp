@@ -250,12 +250,14 @@ public sealed class MuseThinkingTransitionTests
         Assert.Null(muse.ThinkingBudget);
     }
 
-    [Fact]
-    public void DirectAnswerPromptSuffixDoesNotCountVisibleAnswerTokens()
+    [Theory]
+    [InlineData("muse-glimmer")]
+    [InlineData("muse-glimmer-1.5")]
+    public void DirectAnswerPromptSuffixDoesNotCountVisibleAnswerTokens(string architecture)
     {
         var tokenizer = new PieceTokenizer();
-        var config = ChatGenerationPipeline.WithThinkingBudget(SamplingConfig.Greedy, tokenizer, "muse-glimmer", 1,
-            out bool installed, enableThinking: false, generationSuffix: " to=user<|message|>");
+        var config = ChatGenerationPipeline.WithThinkingBudget(SamplingConfig.Greedy, tokenizer, architecture, 1,
+            out bool installed, enableThinking: false, generationSuffix: ChatProtocolRegistry.For(architecture)!.DirectAnswerGenerationSuffix);
         Assert.True(installed);
         var sampler = new TokenSampler(config);
         Assert.False(sampler.TryGetForcedThinkingToken(Enumerable.Repeat(Answer, 20).ToList(), out _));

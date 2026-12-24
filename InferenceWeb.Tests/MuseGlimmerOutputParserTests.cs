@@ -173,6 +173,43 @@ public class MuseGlimmerOutputParserTests
         Assert.Equal("hello", call.Arguments["text"]);
     }
 
+    /// <summary>
+    /// The reply continues the message whose header the prompt's end completed, whatever the prompt wrote before that header (a
+    /// closed reasoning message, or the whole tail a caller hands over); a bare assistant marker leaves the header to the model.
+    /// </summary>
+    [Theory]
+    [InlineData(" to=user<|message|>", "Hi.<|eot|>", "Hi.", "")]
+    [InlineData(" to=self<|message|><|eom|><|start|>assistant to=user<|message|>", "Hi.<|eot|>", "Hi.", "")]
+    [InlineData("to=self?<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>", "Hi.<|eot|>", "Hi.", "")]
+    [InlineData(" to=self<|message|>", "Plan.<|eom|><|start|>assistant to=user<|message|>Hi.<|eot|>", "Hi.", "Plan.")]
+    [InlineData(" to=self<|message|><|eom|><|start|>assistant", " to=user<|message|>Hi.<|eot|>", "Hi.", "")]
+    [InlineData("How are you?<|eot|><|start|>assistant", " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi.<|eot|>", "Hi.", "Plan.")]
+    [InlineData("", " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi.<|eot|>", "Hi.", "Plan.")]
+    [InlineData(null, " to=user<|message|>Hi.<|eot|>", "Hi.", "")]
+    public void TheReplyContinuesTheMessageThePromptOpened(string? promptEnd, string reply, string content, string thinking)
+    {
+        foreach (string architecture in new[] { "muse-glimmer", "muse-spark", "muse-glimmer-1.5" })
+            foreach (int size in new[] { 1, 3, 1000 })
+            {
+                IOutputParser parser = OutputParserFactory.Create(architecture);
+                parser.Init(false, null);
+                parser.SetGenerationPromptSuffix(promptEnd);
+                Assert.Equal(promptEnd == " to=self<|message|>", parser.IsThinkingChannelOpen);
+                var text = new StringBuilder();
+                var reasoning = new StringBuilder();
+                for (int at = 0; at < reply.Length; at += size)
+                {
+                    ParsedOutput parsed = parser.Add(reply.Substring(at, Math.Min(size, reply.Length - at)), done: false);
+                    if (at == 0 && size == 1 && promptEnd?.EndsWith("to=user<|message|>", StringComparison.Ordinal) == true)
+                        Assert.Equal("H", parsed.Content);
+                    text.Append(parsed.Content);
+                    reasoning.Append(parsed.Thinking);
+                }
+                ParsedOutput last = parser.Add(string.Empty, done: true);
+                Assert.Equal((content, thinking), (text.Append(last.Content).ToString(), reasoning.Append(last.Thinking).ToString()));
+            }
+    }
+
     // ---- Headerless replies (campaign 2026-09-16, B6) -----------------------------
     //
     // A structured-output grammar armed from token 0 forbids the " to=user<|message|>"
