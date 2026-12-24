@@ -5003,6 +5003,12 @@ namespace TensorSharp.Runtime.Scheduling
                 }
                 // Else: model can't snapshot; the previous owner's state is
                 // lost. (This path forces re-prefill on the next admission.)
+
+                // A continuation of the live cache ends here: the owner comes back from its
+                // blocks (or recomputes), at the position its next step was planned for. Still
+                // claiming the live cache, it was sent back to position 0, where its next
+                // decode step forwarded the token it had drawn as the prompt's first.
+                _currentOwner.UsesLiveCacheContinuation = false;
             }
 
             // Swap in the new owner. Resetting the model cache discards whatever
