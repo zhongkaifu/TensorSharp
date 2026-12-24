@@ -587,6 +587,13 @@ them to finish; alone, a request whose slot the device has no memory for is refu
 the bytes it needs and the bytes free before any of its prompt runs (HTTP 507 on the
 server), and the next request runs normally.
 
+A step whose graph finds no memory takes back the same things, and with them the verify
+buffers that running requests keep from one window to the next, and runs again. A
+speculative verify that still finds none is declined: its requests decode plainly from the
+state before the window, and until they have ended verifies keep to half that window's rows,
+all requests together. Every further refusal in a row doubles the requests that have to end
+before as many together try the whole window again.
+
 A request's pictures and recordings ask for room the same way, whatever the family's
 encoder: where the device has less free than a slot's headroom before they are encoded, and
 again when the encoder finds no memory for its graph. The cached states of the conversation

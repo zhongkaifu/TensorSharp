@@ -49,7 +49,10 @@ namespace TensorSharp.Models
         private TaskCompletionSource _slotLeft = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private void NoteSlotLeft()
-            => Interlocked.Exchange(ref _slotLeft, new(TaskCreationOptions.RunContinuationsAsynchronously))?.TrySetResult();
+        {
+            if (_verifyRoomWait > 0) _verifyRoomWait--;
+            Interlocked.Exchange(ref _slotLeft, new(TaskCreationOptions.RunContinuationsAsynchronously))?.TrySetResult();
+        }
 
         internal override void EnsureRoomForEncoder(MediaRoomRequest request)
         {

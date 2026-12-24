@@ -192,6 +192,35 @@ public sealed class IdleDeviceRoomTests : IDisposable
     }
 
     [GgmlFact(BackendType.GgmlCuda)]
+    public void ARunningReplysStepReleasesOnlyTheConversationsItNeedsOnCuda() => AssertStepReleasesOldest(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ARunningReplysStepReleasesOnlyTheConversationsItNeedsOnVulkan() => AssertStepReleasesOldest(BackendType.GgmlVulkan);
+
+    /// <summary>A lone request's next token finds no memory for its graph while kept conversations hold the device and the host has
+    /// no room for their rows: the least recently used ones go, as many as the step lacks, and the reply goes on to the logits of
+    /// one with room. Tried only with what the host could take, the step failed and the request with it.</summary>
+    private void AssertStepReleasesOldest(BackendType backend)
+    {
+        List<int[]> expected = Reference(backend);
+        using Qwen35RuntimeModel model = Create(backend);
+        var sink = new RecordingPayloadSink();
+        model.AttachPrefixCache(sink);
+        foreach (string key in new[] { "k0", "k1", "k2" }) Finish(model, key);
+        Prompt(model, "lone");
+        StandardDecoderModel.HostMemoryAvailableForTests.Value = 64 * MB;
+        model.DeviceMemoryProbe = () => (OnDevice(model) <= 2 ? 8 * GB : 16 * MB, 16 * GB);
+        int refused = 0;
+        model.GraphAllocationFailureForTests = (_, _) => OnDevice(model) > 2 && ++refused > 0;
+
+        Assert.Equal(expected, Continue(model, "lone"));
+
+        Assert.Equal(2, refused);   // the step, and once more with what the host could take given back
+        Assert.Equal(new[] { ("k0", InvalidationReason.NativeSlotReclaimed) }, sink.Reports);
+        Assert.Equal(new[] { "k1", "k2" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
     public void ACheckpointWhoseFileIsStillToBeWrittenIsReleasedLastOnCuda() => AssertCheckpointWithoutFileReleasedLast(BackendType.GgmlCuda);
 
     [GgmlFact(BackendType.GgmlVulkan)]

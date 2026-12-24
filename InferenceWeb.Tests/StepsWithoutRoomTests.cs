@@ -52,6 +52,92 @@ public sealed class StepsWithoutRoomTests : IDisposable
         Assert.Equal(expected, actual);
     }
 
+    [Fact]
+    public void AVerifyWithoutRoomGivesItsBuffersBack() => AssertDeclinedVerifyMakesRoom(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AVerifyWithoutRoomGivesItsBuffersBackOnCuda() => AssertDeclinedVerifyMakesRoom(BackendType.GgmlCuda);
+
+    /// <summary>A declined verify leaves no window's buffers behind, and the same requests are not asked for one as wide again: eight
+    /// rows found no room, so four in all from here on.</summary>
+    private void AssertDeclinedVerifyMakesRoom(BackendType backend) => Run(backend, (model, positions) =>
+    {
+        var verifier = (IBatchedSpeculativeTarget)model;
+        Assert.True(verifier.BatchedSpecWindow(1) > 4 && verifier.BatchedSpecWindow(2) >= 4);
+        Assert.True(model.RunningWindowBufferBytesForTests > 0, "the committed window left no buffers");
+        model.GraphAllocationFailureForTests = (_, snapshots) => snapshots;
+
+        Assert.False(verifier.TryBatchedSpecVerify(Ids, positions, 4, [60, 61, 62, 63, 70, 71, 72, 73], new int[8], features: null!));
+
+        Assert.Equal(0, model.RunningWindowBufferBytesForTests);
+        Assert.Equal((2, 4), (verifier.BatchedSpecWindow(2), verifier.BatchedSpecWindow(1)));
+    });
+
+    /// <summary>Once the requests of a verify without room have ended, the next ones take their whole window again. Refused again, as
+    /// many requests together wait for twice as many to end before they try (fewer do not), and a verify that ran ends that.</summary>
+    [Fact]
+    public void TheNextRequestsVerifyAtTheirWholeWindow()
+    {
+        using Qwen4ExpRuntimeModel model = Create(BackendType.Cpu);
+        var verifier = (IBatchedSpeculativeTarget)model;
+        (int, int) Windows() => (verifier.BatchedSpecWindow(2), verifier.BatchedSpecWindow(1));
+        (int, int) whole = Windows();
+        void Refused()
+        {
+            int[] positions = Start(model);
+            model.GraphAllocationFailureForTests = (_, snapshots) => snapshots;
+            Assert.False(verifier.TryBatchedSpecVerify(Ids, positions, 2, [60, 61, 70, 71], new int[4], features: null!));
+            model.GraphAllocationFailureForTests = null;
+            Assert.Equal((0, 2), Windows());
+        }
+        void End(params string[] ids)
+        {
+            foreach (string id in ids) model.OnSequenceReleased(id);
+        }
+
+        Refused();
+        End("a");
+        Assert.Equal((0, 2), Windows());
+        End("b");
+        Assert.Equal(whole, Windows());
+
+        Refused();
+        End("a", "b");
+        Assert.Equal((0, whole.Item2), Windows());
+        Start(model);
+        End("a", "b");
+        Assert.Equal(whole, Windows());
+
+        int[] at = Start(model);
+        Assert.True(verifier.TryBatchedSpecVerify(Ids, at, 2, [60, 61, 70, 71], new int[4], features: null!));
+        verifier.CommitBatchedSpecVerify(Ids, at, [1, 1]);
+        End("a", "b");
+        Refused();
+        End("a", "b");
+        Assert.Equal(whole, Windows());
+    }
+
+    [Fact]
+    public void APlainStepTakesTheVerifyBuffersOfRunningRequests() => AssertPlainStepTakesVerifyBuffers(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void APlainStepTakesTheVerifyBuffersOfRunningRequestsOnCuda() => AssertPlainStepTakesVerifyBuffers(BackendType.GgmlCuda);
+
+    /// <summary>A plain step finds no memory while running requests keep a committed window's buffers: it takes them and runs, to
+    /// the logits of a run with room.</summary>
+    private void AssertPlainStepTakesVerifyBuffers(BackendType backend)
+    {
+        List<int[]> expected = Run(backend, (_, _) => { });
+        int refused = 0;
+        List<int[]> actual = Run(backend, (model, _) =>
+        {
+            Assert.True(model.RunningWindowBufferBytesForTests > 0, "the committed window left no buffers");
+            model.GraphAllocationFailureForTests = (_, _) => model.RunningWindowBufferBytesForTests > 0 && ++refused > 0;
+        });
+        Assert.Equal(1, refused);
+        Assert.Equal(expected, actual);
+    }
+
     /// <summary>Both prompts, a verified window of which each request keeps a row, <paramref name="then"/>, and three plain steps:
     /// their logits' bits.</summary>
     private List<int[]> Run(BackendType backend, Action<Qwen4ExpRuntimeModel, int[]> then)
