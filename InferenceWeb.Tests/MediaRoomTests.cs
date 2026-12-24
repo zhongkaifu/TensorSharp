@@ -209,12 +209,16 @@ public sealed class MediaRoomTests : IDisposable
     [GgmlFact(BackendType.GgmlCuda)]
     public Task APictureAloneTakesTheRoomItsRunWasRefusedOnCuda() => AssertRoomMade(BackendType.GgmlCuda, 600 * MB, Refused(1200));
 
+    // (ggml_vulkan keeps 1 GB of this device free beside the slots, twice what ggml_cuda does: with 600 MB free the room is made first there.)
     [GgmlFact(BackendType.GgmlVulkan)]
-    public Task APictureAloneTakesTheRoomItsRunWasRefusedOnVulkan() => AssertRoomMade(BackendType.GgmlVulkan, 600 * MB, Refused(1200));
+    public Task APictureAloneTakesTheOldestConversationsRoomBeforeItsRunOnVulkan() => AssertRoomMade(BackendType.GgmlVulkan, 600 * MB, Refused(1200));
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public Task APictureAloneTakesTheRoomItsRunWasRefusedOnVulkan() => AssertRoomMade(BackendType.GgmlVulkan, 1100 * MB, Refused(1400));
 
     /// <summary>The device is full of three finished conversations and no request runs: the picture is encoded once the copies of the
-    /// oldest went to the host, as many as it needs - before its encoder ran where the device has less free than a run's
-    /// scratch, else on the encoder's refusal - and answered as on a device with room; every conversation resumes afterwards.</summary>
+    /// oldest went to the host, as many as it needs - before its encoder ran where the device has less free than is kept free
+    /// beside the slots, else on the encoder's refusal - and answered as on a device with room; every conversation resumes afterwards.</summary>
     private async Task AssertRoomMade(BackendType backend, long free, string failure)
     {
         List<int> expected = await Reference(backend);
@@ -233,7 +237,8 @@ public sealed class MediaRoomTests : IDisposable
             return failure;
         };
         Prepared turn = host.Prepare("picture", "p");
-        Assert.Equal(free < 128 * MB ? 0 : 1, failures);
+        long keptFree = backend == BackendType.GgmlCuda ? 512 * MB : GB;   // StandardDecoderModel.SlotHeadroom of 16 GB
+        Assert.Equal(free < keptFree ? 0 : 1, failures);
         Assert.Equal((2, 0, 0), (host.Model.IdleRoomStages[4], host.Model.IdleRoomStages[5], host.Model.MediaWaits));
         full = false;
         Assert.Equal(expected, (await host.Answer(turn)).Reply);
