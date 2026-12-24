@@ -9,12 +9,28 @@
 // page-cache check. Called on a thread of its own when the load starts (GgmlBasicOps.OpenCudaContexts), the two overlap; a
 // thread that needs the device meanwhile waits in the driver for the same context.
 //
-// Only the CUDA runtime is called: ggml's backend and its settings are initialized where they were, by the thread that loads.
+// Only the CUDA runtime is called: ggml's backend is initialized where it was, by the thread that loads. What that thread
+// writes to the environment on the way it writes before (TSGgml_PrepareCudaEnvironment): the C library's environment may not
+// be written while another thread, here one in the driver, may be reading it.
+#include "ggml_ops_cuda_launch_policy.h"
 #include "ggml_ops_internal.h"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdlib>
+
+// Every environment variable this library sets for ggml-cuda on one device, now: the calls that would set them later find them
+// set. A value the user gave stays. (Tensor parallelism sets more, for ggml-cuda's collectives and NCCL: no device is opened
+// ahead of it.)
+TSG_EXPORT void TSGgml_PrepareCudaEnvironment()
+{
+    try { (void)tsg::configure_cuda_launch_policy(); }
+    catch (...) {}
+#if !defined(_WIN32)
+    (void)setenv("GGML_CUDA_REGISTER_HOST", "1", 0);   // the gate TSGgml_RegisterPinnedHostBuffer opens
+#endif
+}
 
 // Open the contexts of `devices` (CUDA's own numbering). Returns how many are open; a device that cannot be (none visible, no
 // memory for a context) is left to the load's own first call, which reports it.

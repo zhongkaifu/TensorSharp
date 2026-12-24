@@ -39,17 +39,15 @@ namespace TensorSharp.Models
             Write(path, library, GgmlBasicOps.CudaKernelsUsed());
         }
 
-        /// <summary>Load the kernels an earlier start listed on each of <paramref name="devices"/>, on this thread; returns how
+        /// <summary>Load the kernels an earlier start listed on CUDA device <paramref name="device"/>, on this thread; returns how
         /// many (0 without a list). Never throws.</summary>
-        internal static int LoadAhead(ReadOnlySpan<int> devices)
+        internal static int LoadAhead(int device)
         {
             if (RecordPath is not { } path || LibraryStamp(AppContext.BaseDirectory) is not { } library
                 || Read(path, library) is not { Length: > 0 } kernels)
                 return 0;
-            int loaded = 0;
             using (StartupTimeline.Begin("kernels of earlier starts loaded (beside the load)"))
-                foreach (int device in devices) loaded += GgmlBasicOps.LoadCudaKernels(device, kernels);
-            return loaded;
+                return GgmlBasicOps.LoadCudaKernels(device, kernels);
         }
 
         /// <summary>What tells one native library file from another, or null where the host's directory has none (it was loaded

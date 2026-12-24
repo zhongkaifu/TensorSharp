@@ -5,8 +5,6 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.GGML;
@@ -15,48 +13,55 @@ using TensorSharp.Runtime;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// The devices of a load, opened beside the part of it that needs none. A CUDA device's context takes the driver 0.25-0.6 s,
-    /// which the load met at its first CUDA call, after about as long spent on file headers, the tokenizer and the page-cache
+    /// The CUDA device of a load, opened beside the part of it that needs none. A device's context takes the driver 0.15-0.3 s,
+    /// which a load met at its first CUDA call, after about as long spent on file headers, the tokenizer and the page-cache
     /// check. <see cref="OpenAhead"/> starts it on a thread of its own when the load starts; what needs the device sooner waits
     /// in the driver for the same context. The thread then loads the kernels an earlier start used (<see cref="StartupKernels"/>).
     /// </summary>
+    /// <remarks>Only for a load on one device, the first visible: tensor parallelism and a layer split over several set up
+    /// their devices, and the environment NCCL and ggml-cuda read, on the loading thread as before.</remarks>
     public static class LoadDevices
     {
-        private static readonly HashSet<int> s_opened = new();
+        private static readonly object s_lock = new();
+        private static Task s_opening;   // null: not begun
 
         /// <summary>
-        /// Start opening the contexts of the devices a load on <paramref name="backend"/> with <paramref name="placement"/> uses
-        /// (null: one device), those this process has not opened yet. Dispose the result when the load is over, whichever way:
-        /// it waits for the thread, so that no load ends, and no refused one exits, inside the driver. Never throws: a device
-        /// that cannot be opened, or a list that names none, is reported by the load itself.
+        /// Start opening the device a load on <paramref name="backend"/> with <paramref name="placement"/> (null: what the
+        /// environment names) uses, once a process. Dispose the result when the load is over, whichever way: it waits for the
+        /// thread, one an earlier call started too, so that no load ends, and no refused one exits, inside the driver. Never throws: a device that cannot be opened is reported by the
+        /// load itself.
         /// </summary>
         public static IDisposable OpenAhead(BackendType backend, ModelPlacementOptions placement)
         {
-            if (backend != BackendType.GgmlCuda) return Nothing.Instance;
-            int[] devices = DevicesToOpen(placement);
-            if (devices.Length == 0) return Nothing.Instance;
-            return new Opening(Task.Factory.StartNew(() =>
+            if (backend != BackendType.GgmlCuda || !UsesTheFirstDevice(placement)) return Nothing.Instance;
+            lock (s_lock)
             {
-                using (StartupTimeline.Begin("device contexts opened (beside the load)"))
-                    GgmlBasicOps.OpenCudaContexts(devices);
-                StartupKernels.LoadAhead(devices);
-            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                if (s_opening == null)
+                {
+                    // Here, not there: from now on that thread may be reading the environment.
+                    GgmlBasicOps.PrepareCudaEnvironment();
+                    s_opening = Task.Factory.StartNew(static () =>
+                    {
+                        using (StartupTimeline.Begin("device context opened (beside the load)"))
+                            GgmlBasicOps.OpenCudaContexts(new[] { 0 });
+                        StartupKernels.LoadAhead(0);
+                    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                }
+                return s_opening.IsCompleted ? Nothing.Instance : new Opening(s_opening);
+            }
         }
 
-        /// <summary>The devices of <paramref name="placement"/> that no earlier call has been given.</summary>
-        internal static int[] DevicesToOpen(ModelPlacementOptions placement)
+        /// <summary>Whether <paramref name="placement"/> is one device, unnamed: the first visible one.</summary>
+        internal static bool UsesTheFirstDevice(ModelPlacementOptions placement)
         {
-            int[] devices;
-            try
-            {
-                placement ??= ModelPlacementOptions.Default;
-                devices = placement.TpDegree > 1 ? placement.DeviceIds(placement.TpDegree, collectives: true)
-                    : placement.LayerSplitDegree > 1 ? placement.DeviceIds(placement.LayerSplitDegree, collectives: false)
-                    : new[] { 0 };
-            }
-            catch (ArgumentException) { return Array.Empty<int>(); }
-            lock (s_opened) return devices.Where(s_opened.Add).ToArray();
+            try { placement ??= ModelPlacementOptions.FromEnvironment(); }
+            catch (ArgumentException) { return false; }   // (the load reports it)
+            return placement.TpDegree <= 1 && placement.LayerSplitDegree <= 1 && !placement.NamesDistributedGroup
+                && string.IsNullOrEmpty(placement.TpDevices) && string.IsNullOrEmpty(placement.LayerSplitDevices);
         }
+
+        /// <summary>Whether an opening was begun and is over (tests).</summary>
+        internal static bool OpeningIsOver { get { lock (s_lock) return s_opening?.IsCompleted == true; } }
 
         private sealed class Opening(Task task) : IDisposable
         {

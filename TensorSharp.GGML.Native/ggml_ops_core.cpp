@@ -4248,6 +4248,8 @@ TSG_EXPORT int TSGgml_OpenCudaContexts(const int* devices, int count)
     return 0;
 }
 
+TSG_EXPORT void TSGgml_PrepareCudaEnvironment() {}
+
 // tsg_cuda_kernels_ahead.cu
 TSG_EXPORT int TSGgml_CudaKernelsUsed(std::int64_t* offsets, int capacity)
 {

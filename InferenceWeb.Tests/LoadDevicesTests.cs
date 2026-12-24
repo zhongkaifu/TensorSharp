@@ -12,22 +12,19 @@ using Xunit;
 
 namespace InferenceWeb.Tests;
 
-/// <summary>A load's devices opened beside the part of it that needs none (LoadDevices): which ones, each once a process, and
-/// never an error of its own.</summary>
+/// <summary>A load's device opened beside the part of it that needs none (LoadDevices): for a load on the first device only, once
+/// a process, and never an error of its own.</summary>
 public sealed class LoadDevicesTests
 {
-    // Ordinals no machine of ours has, so that the process-wide set of opened devices never meets another test's.
     [Fact]
-    public void APlacementsDevicesAreOpenedOnce()
+    public void OnlyALoadOnTheFirstDeviceOpensItAhead()
     {
-        var ranks = new ModelPlacementOptions { TpDegree = 2, TpDevices = "901,902", LayerSplitDevices = "903,904" };
-        Assert.Equal(new[] { 901, 902 }, LoadDevices.DevicesToOpen(ranks));
-        Assert.Empty(LoadDevices.DevicesToOpen(ranks));
-        // Another load on one device they share and one of its own: only its own is new.
-        Assert.Equal(new[] { 905 }, LoadDevices.DevicesToOpen(new ModelPlacementOptions { LayerSplitDegree = 2, LayerSplitDevices = "902,905" }));
-        // A list the load will refuse names nothing to open here.
-        Assert.Empty(LoadDevices.DevicesToOpen(new ModelPlacementOptions { TpDegree = 3, TpDevices = "906" }));
-        Assert.Empty(LoadDevices.DevicesToOpen(new ModelPlacementOptions { TpDegree = 2, TpDevices = "907,x" }));
+        Assert.True(LoadDevices.UsesTheFirstDevice(new ModelPlacementOptions()));
+        Assert.False(LoadDevices.UsesTheFirstDevice(new ModelPlacementOptions { TpDegree = 2 }));
+        Assert.False(LoadDevices.UsesTheFirstDevice(new ModelPlacementOptions { LayerSplitDegree = 2 }));
+        Assert.False(LoadDevices.UsesTheFirstDevice(new ModelPlacementOptions { TpDevices = "1" }));
+        Assert.False(LoadDevices.UsesTheFirstDevice(new ModelPlacementOptions { LayerSplitDevices = "1" }));
+        Assert.False(LoadDevices.UsesTheFirstDevice(new ModelPlacementOptions { DistributedNodeId = "0", DistributedPeers = "127.0.0.1:9" }));
     }
 
     [Theory]
@@ -38,9 +35,19 @@ public sealed class LoadDevicesTests
     [InlineData(BackendType.GgmlCuda)]
     public void OpeningNeverThrows(BackendType backend)
     {
-        // On ggml_cuda the devices do not exist: the driver refuses them and nothing is said here.
-        using (LoadDevices.OpenAhead(backend, new ModelPlacementOptions { LayerSplitDegree = 2, LayerSplitDevices = "911,912" })) { }
-        using (LoadDevices.OpenAhead(backend, null)) { }
+        // On ggml_cuda without a device the driver refuses, and nothing is said here.
+        using (LoadDevices.OpenAhead(backend, new ModelPlacementOptions { TpDegree = 2, TpDevices = "911,912" })) { }
+        using (LoadDevices.OpenAhead(backend, new ModelPlacementOptions())) { }
+    }
+
+    /// <summary>A load asks for a device that is being opened already: it waits for that opening.</summary>
+    [Fact]
+    public void ALaterLoadWaitsForAnOpeningUnderWay()
+    {
+        IDisposable first = LoadDevices.OpenAhead(BackendType.GgmlCuda, new ModelPlacementOptions());
+        using (LoadDevices.OpenAhead(BackendType.GgmlCuda, new ModelPlacementOptions())) { }
+        Assert.True(LoadDevices.OpeningIsOver);
+        first.Dispose();
     }
 
     [CudaFact(GgmlBackend = BackendType.GgmlCuda)]

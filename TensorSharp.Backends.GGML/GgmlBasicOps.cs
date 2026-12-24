@@ -1255,6 +1255,14 @@ namespace TensorSharp.GGML
             }
         }
 
+        /// <summary>Make the environment variables this library sets for ggml-cuda on one device, before another thread is in the
+        /// driver (tsg_cuda_contexts.cu). Nothing without CUDA or without the native library.</summary>
+        public static void PrepareCudaEnvironment()
+        {
+            try { GgmlNative.TSGgml_PrepareCudaEnvironment(); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+        }
+
         /// <summary>Open the CUDA contexts of <paramref name="devices"/> (CUDA's own numbering) on the calling thread, without
         /// initializing a backend (tsg_cuda_contexts.cu): the driver's work the first CUDA call of a load otherwise waits for.
         /// Returns how many are open; 0 without CUDA or without the native library. A device that cannot be opened is left to
