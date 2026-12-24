@@ -210,4 +210,60 @@ public sealed class DeferredMediaWarmUpTests : IDisposable
         Assert.Equal(1, model.WarmUps);
         Assert.False(unloadedInside);
     }
+
+    [Fact]
+    public void AMediaRequestPreparingItsEncodesGoesFirst()
+    {
+        using ModelService service = Service(out Func<TowerModel> loaded);
+        service.DeferStartupMediaWarmUps = true;
+        service.LoadStartupModel(WriteMinimalGguf("m.gguf"), WriteMinimalGguf("p.gguf"), "cpu");
+        TowerModel model = loaded();
+        using var holding = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // A request's media preparation holds the model's media lock while it encodes (and so sets the tower up itself).
+        var request = new Thread(() =>
+        {
+            lock (model.MediaPreparationLock)
+            {
+                holding.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        });
+        request.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(30)));
+
+        // Its patience runs out while the request still encodes: it then waits for the lock, between steps.
+        var warmUp = Task.Run(() => service.RunDeferredMediaWarmUps(settle: TimeSpan.Zero, patience: TimeSpan.FromMilliseconds(200)));
+        Assert.False(warmUp.Wait(TimeSpan.FromMilliseconds(800)));
+        Assert.Equal(0, model.WarmUps);
+        release.Set();
+
+        Assert.True(warmUp.Wait(TimeSpan.FromSeconds(30)));
+        Assert.True(request.Join(TimeSpan.FromSeconds(30)));
+        Assert.Equal(1, warmUp.Result);
+        Assert.Equal(1, model.WarmUps);
+    }
+
+    [Fact]
+    public void AWarmUpThatFailsLeavesTheHostServingAndLaterLoadsWarmInside()
+    {
+        using ModelService service = Service(out Func<TowerModel> loaded);
+        service.DeferStartupMediaWarmUps = true;
+        service.LoadStartupModel(WriteMinimalGguf("m.gguf"), WriteMinimalGguf("p.gguf"), "cpu");
+        TowerModel model = loaded();
+        model.OnWarmUp = () => throw new InvalidOperationException("no device memory for the blank frame");
+
+        // Logged, not thrown: the first media request sets the encoder up (and reports a failure) itself.
+        Assert.Equal(0, service.RunDeferredMediaWarmUps(settle: TimeSpan.Zero, patience: TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, model.PendingMediaWarmUps);
+        Assert.False(model.DefersMediaWarmUps);
+
+        // The model was released (an unload does not wait for a use that ended) and the next companion warms in its load.
+        model.OnWarmUp = null;
+        model.MultimodalInjector.LoadProjectors(WriteMinimalGguf("p2.gguf"));
+        Assert.Equal(1, model.WarmUps);
+        var unload = System.Diagnostics.Stopwatch.StartNew();
+        service.UnloadModel();
+        Assert.True(unload.Elapsed < TimeSpan.FromSeconds(1.5), $"the unload took {unload.Elapsed.TotalSeconds:F1} s");
+    }
 }

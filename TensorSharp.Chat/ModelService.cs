@@ -474,8 +474,6 @@ namespace TensorSharp.Server
                 int ran;
                 using (TensorSharp.Runtime.StartupTimeline.Begin("companion warm-ups (after ready)"))
                     ran = ReferenceEquals(Model, model) ? model.RunMediaWarmUps() : 0;
-                // The host has run what it deferred: a companion this model loads from here on warms inside its load.
-                model.DefersMediaWarmUps = false;
                 _logger.LogInformation(LogEventIds.HostConfiguration,
                     "Companion warm-up after ready: {Count} encoder(s) in {ElapsedMs:F1} ms (waited {WaitedMs:F0} ms for an idle moment)",
                     ran, watch.Elapsed.TotalMilliseconds - waitedMs, waitedMs);
@@ -489,6 +487,9 @@ namespace TensorSharp.Server
             }
             finally
             {
+                // The host has run what it deferred (or tried: a failed warm-up is the first media request's to report): a
+                // companion this model loads from here on warms inside its load.
+                if (taken) model.DefersMediaWarmUps = false;
                 if (taken) System.Threading.Monitor.Exit(preparationLock);
                 if (inUse) model.ExitUse();
             }

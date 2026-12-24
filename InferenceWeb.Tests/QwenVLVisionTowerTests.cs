@@ -110,6 +110,43 @@ public sealed class QwenVLVisionTowerTests : IDisposable
     public void DirectCudaBf16TowerMatchesTheReference()
         => AssertMatchesReference(new CudaAllocator(0), BackendType.Cuda, WideBf16, mergerErf: true, qwenImage: false, tolerance: 5e-3);
 
+    // ================================================================ warm-up
+
+    /// <summary>
+    /// A host may run the tower's blank warm-up encode after it answers (the server's startup load defers it), so a media
+    /// request can come before it, and the warm-up after that request: an image is encoded to the same bits either way.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void GgmlCudaImageIsTheSameBeforeAndAfterTheWarmUp()
+        => AssertWarmUpLeavesEncodesUnchanged(() => Ggml(GgmlBackendType.Cuda), BackendType.GgmlCuda, Wide);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void GgmlMetalImageIsTheSameBeforeAndAfterTheWarmUp()
+        => AssertWarmUpLeavesEncodesUnchanged(() => Ggml(GgmlBackendType.Metal), BackendType.GgmlMetal, Wide);
+
+    private void AssertWarmUpLeavesEncodesUnchanged(Func<IAllocator> allocator, BackendType backend, QwenVLSyntheticMmprojBuilder.Spec spec)
+    {
+        string path = Mmproj(spec, $"warm-{backend}");
+        float[] pixels = Pixels(3), next = Pixels(4);
+        float[] warmedImage, warmedPair;
+        using (var warmed = new QwenVLVisionTower(path, allocator(), backend, mergerGeluErf: true, blockGeluErf: false,
+                   qwenImage21Companion: false, executor: null))
+        {
+            warmed.WarmUp();
+            using (Tensor image = warmed.Encode(pixels, Height, Width)) warmedImage = Values(image);
+            using (Tensor pair = warmed.Encode(pixels, next, Height, Width)) warmedPair = Values(pair);
+        }
+
+        using var cold = new QwenVLVisionTower(path, allocator(), backend, mergerGeluErf: true, blockGeluErf: false,
+            qwenImage21Companion: false, executor: null);
+        // The request that came first: the tower sets itself up in its own encode.
+        using (Tensor image = cold.Encode(pixels, Height, Width)) Assert.Equal(warmedImage, Values(image));
+        // The deferred warm-up runs after it; later encodes are unchanged.
+        cold.WarmUp();
+        using (Tensor image = cold.Encode(pixels, Height, Width)) Assert.Equal(warmedImage, Values(image));
+        using (Tensor pair = cold.Encode(pixels, next, Height, Width)) Assert.Equal(warmedPair, Values(pair));
+    }
+
     /// <summary>
     /// BFloat16ProductsAsF16 holds each BF16 product weight as the F16 of the same value (BF16's 7-bit mantissa fits F16's 10;
     /// a value below F16's normal range takes the nearest subnormal), and leaves the other tensors as they were; off, the
