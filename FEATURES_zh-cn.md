@@ -422,9 +422,17 @@ DiffusionGemma、LTX 2.5、Wan 2.1/2.2 与 MiniMax-H3 仅支持单设备。
 - **MiniMax-M3.1：** 命名空间 XML——`]<]minimax[>[<tool_call>` 内每次调用一个 `]<]minimax[>[<invoke name="NAME">`，每个参数一个 `]<]minimax[>[<key>value]<]minimax[>[</key>` 元素（嵌套对象与数组为嵌套元素）。参数类型像 llama.cpp 的 `peg-minimax-m3` 解析器一样按声明的 JSON Schema 推断。在 `/v1/chat/completions` 上，`tool_choice` 为 `required` 或指定函数时由一个在 `</mm:think>` 之后生效的语法强制，`parallel_tool_calls: false` 只允许一次调用；`auto` 与 `none` 不受约束
 - **GPT OSS（Harmony）：** 工具以 TypeScript namespace 形式声明在 developer 消息中，调用通过 commentary channel 输出：`<|channel|>commentary to=functions.NAME <|constrain|>json<|message|>{args}<|call|>`
 - **DeepSeek V4.1：** *带空格的* DSML —— `<｜DSML｜ calls>` 与 `<｜DSML｜ invoke name="tool">`（不是已移除的 DeepSeek V4 的无空格格式）。在 `/v1/chat/completions` 上，声明的工具由请求级语法强制约束：`tool_choice` 的 `auto` / `required` / `none` / 指定函数，以及 `parallel_tool_calls: false`，都在 token 层面生效；字符串可用 `string="false"` 以 JSON 形式无损传递；不支持的 schema 断言在生成之前以 HTTP 400 拒绝，而不是被悄悄丢弃
-- **GLM 5.x：** 逐参数标签的 XML —— `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>`，函数名以裸文本紧跟在开标签之后，每个参数是自成一组的 `<arg_key>` / `<arg_value>`（模板里用 `tojson` 渲染过的值会被解析回数字、数组与对象）
+- **GLM 5.x：** 逐参数标签的 XML —— `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>`，函数名以裸文本紧跟在开标签之后，每个参数是自成一组的 `<arg_key>` / `<arg_value>`（声明为字符串的参数取标签之间的原文；未声明类型时，模板里用 `tojson` 渲染过的值会被解析回数字、数组与对象）
 
 输出解析器（`OutputParser.cs`）会自动从模型原始输出中提取工具调用，与架构无关。Mistral 3、Hunyuan Dense 与 DiffusionGemma 不渲染工具声明；DiffusionGemma 会以 HTTP 400 拒绝携带工具的请求。
+
+**参数类型以工具声明的 schema 为准。** 这些格式大多没有自己的类型语法：Qwen 的模板把布尔值写成 `True`，GLM 与 ATEM 直接写出不带引号的字符串，Gemma 会写 `{id:12345}`。因此每个模型家族的解析器都按请求中声明的参数 schema 为每个参数定型（[`ToolArgumentTyping.cs`](TensorSharp.Runtime/ToolArgumentTyping.cs)），支持类型列表、`enum`、`const`、`anyOf` / `oneOf` 与本地 `$ref`：
+
+- 允许**字符串**的参数保留模型写出的原文，`2026`、`true`、`null` 以及（纯字符串参数的）`[1, 2]` 都仍是字符串，与 llama.cpp 一致；与数组或对象类型组成联合类型时，格式正确的 JSON 数组或对象即为该容器
+- 不允许字符串时，**布尔值**不区分大小写（`True`、`FALSE`），**整数**与**数字**从数字文本读取（也接受 `+7`、`"5"`，整数还接受 `5.0`），schema 允许 null 时 `null` / `None` 即为 null
+- **数组**与**对象**从 JSON 或 Python 字面量（`['a', 'b']`、`{'deep': True}`）读取，其成员按嵌套的 schema 定型；`enum` 或 `const` 列出的值即为该值
+- 在自带 JSON 类型的调用格式中（JSON 调用体、Python 调用列表、Harmony、DSML 的 `string` 属性），类型不被 schema 允许的值按同样的规则转换：整数参数的 `"5"` 变为 `5`，字符串参数的 `5` 变为 `"5"`
+- 无法转换为声明类型的值按模型写出的样子原样传给工具，绝不丢弃；没有声明类型的参数仍按外观解读（看起来像 JSON 的文本按 JSON，其余为字符串）
 
 在 HTTP API 上，工具调用以各协议自己的形状返回：`tool_calls`（Chat Completions、Ollama）、`function_call` 输出项（Responses；每个调用配一条 `function_call_output` 发回），以及由 `tool_result` 块回答的 `tool_use` 块（Anthropic Messages）。
 

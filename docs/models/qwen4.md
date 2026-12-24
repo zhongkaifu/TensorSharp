@@ -673,6 +673,12 @@ recognizes Qwen4's template separately from Flash Next's. It uses compact
 `role: "tool"` turns and preserves prior assistant reasoning as the template
 specifies.
 
+The template writes a scalar argument with Python's `str`, so the model writes
+`<parameter=recursive>` `True` for a boolean. Arguments are typed by the tool's
+declared schema: that call reaches the client as `"recursive": true`, and a
+string parameter keeps text such as `2026` or `true` as a string
+([rules](../../FEATURES.md#tool-calling--function-calling)).
+
 On `/v1/chat/completions`, setting `tool_choice` to `"required"` or a named
 function activates the [XML tool grammar](../../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs).
 It restricts calls to the client's declared functions from the first token with
