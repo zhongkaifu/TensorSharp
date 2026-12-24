@@ -101,6 +101,17 @@ public sealed class MediaRoomTests : IDisposable
         /// <summary>What the encoder's next runs fail with (null: they run).</summary>
         public Func<string?>? EncoderFails { set => Model.VisionEncoder.Graph.RunFailureForTests = value!; }
 
+        /// <summary>Every step takes a few milliseconds longer, so that a running reply outlasts what the test does beside it on any
+        /// device (1,500 steps of this model end within half a second on a fast one).</summary>
+        public bool SlowSteps
+        {
+            set => Model.ForwardAllocationFailureForTests = !value ? null : (_, _) =>
+            {
+                Thread.Sleep(2);
+                return false;
+            };
+        }
+
         /// <summary>A kept state's copies are 4 GB of the stand-in device, so what the device lacks is theirs to give.</summary>
         public void LargeConversations() => Model.RetainedPayloadBytesForTests = key => Model.RetainedDeviceBytesForTests(key) > 0 ? 4 * GB : 0;
 
@@ -310,6 +321,7 @@ public sealed class MediaRoomTests : IDisposable
         }
 
         SequenceState run = Running(Reply);
+        host.SlowSteps = true;
         InferenceRequestHandle running = host.Engine.SubmitRequest(run);
         await foreach (int _ in running.Tokens.ReadAllAsync()) break;
         Assert.Equal(0, Deficit());
@@ -325,6 +337,7 @@ public sealed class MediaRoomTests : IDisposable
         await Waits(2);
         Assert.True(Deficit() > 0, "a slot admitted now would take the room the picture waits for");
         Assert.False(running.Completion.IsCompleted, "the running request ended before the picture waited for it");
+        host.SlowSteps = false;
         await running.Completion.WaitAsync(TimeSpan.FromMinutes(2));
 
         Prepared turn = await picture.WaitAsync(TimeSpan.FromMinutes(1));
@@ -378,6 +391,7 @@ public sealed class MediaRoomTests : IDisposable
         using (var host = new Host(this, BackendType.GgmlCuda, coldTower: true))
         {
             SequenceState run = Running(Reply);
+            host.SlowSteps = true;
             InferenceRequestHandle running = host.Engine.SubmitRequest(run);
             await foreach (int _ in running.Tokens.ReadAllAsync()) break;
             int media = -1;   // the running request finds the room its own slot asks for
@@ -395,6 +409,7 @@ public sealed class MediaRoomTests : IDisposable
             }
             Assert.Equal(0, host.TowerBytes);
             Assert.False(running.Completion.IsCompleted, "the running request ended before the picture waited for it");
+            host.SlowSteps = false;
             await running.Completion.WaitAsync(TimeSpan.FromMinutes(2));
             Assert.Equal(alone, run.OutputTokens);
             Assert.Equal(expected, (await host.Answer(await picture.WaitAsync(TimeSpan.FromMinutes(1)))).Reply);
