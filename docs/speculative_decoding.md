@@ -1192,6 +1192,10 @@ requests takes the same windows and writes the same text at every launch. Two bu
 holds the build), so the arms of an A/B each measure their own: point each arm's launches at one directory of its own
 with `TENSORSHARP_SPEC_COSTS_DIR`, or a launcher that redirects `HOME` measures at every launch.
 
+A request's stats line says which of the two sized it (`sizing=cost-table` or `sizing=window-gate`) and how much of
+it prompt lookup carried (`lookupSteps`, `lookupAccepted`: the verify steps whose proposal was a lookup's and the
+tokens accepted from them).
+
 What keeps the constants: an explicit `--spec-pmin` (that gate, exactly, and the speculator's window),
 `TS_SPEC_ADAPTIVE=0`, a timing-free profile, a load without warm-up or a placement the calibration does not run on
 (several devices, an executor that does not replay plans), and the single-sequence path. An explicit `--spec-draft`

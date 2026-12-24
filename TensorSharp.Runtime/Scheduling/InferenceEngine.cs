@@ -1631,14 +1631,15 @@ namespace TensorSharp.Runtime.Scheduling
             using (span)
             {
                 _logger.LogInformation(
-                    "Speculative decoding stats for {EngineRequestId}: drafted={Drafted} accepted={Accepted} acceptance={Acceptance:P0} verifySteps={VerifySteps} plainSteps={PlainSteps} rollbacks={Rollbacks} | phaseMs draft={DraftMs:F0} verify={VerifyMs:F0} commit={CommitMs:F0} snapshot={SnapshotMs:F0} rollback={RollbackMs:F0} catchUp={CatchUpMs:F0} plain={PlainMs:F0} | perVerifyMs draft={DraftPerVerify:F1} verify={VerifyPerVerify:F1} commit={CommitPerVerify:F1} catchUp={CatchUpPerVerify:F1} | governor plain={GovPlain:F1}ms/tok spec={GovSpec:F1}ms/tok wins={GovWins} losses={GovLosses} parked={GovParked} | speculator name={Speculator} window={DraftWindow}",
+                    "Speculative decoding stats for {EngineRequestId}: drafted={Drafted} accepted={Accepted} acceptance={Acceptance:P0} verifySteps={VerifySteps} plainSteps={PlainSteps} rollbacks={Rollbacks} | phaseMs draft={DraftMs:F0} verify={VerifyMs:F0} commit={CommitMs:F0} snapshot={SnapshotMs:F0} rollback={RollbackMs:F0} catchUp={CatchUpMs:F0} plain={PlainMs:F0} | perVerifyMs draft={DraftPerVerify:F1} verify={VerifyPerVerify:F1} commit={CommitPerVerify:F1} catchUp={CatchUpPerVerify:F1} | governor plain={GovPlain:F1}ms/tok spec={GovSpec:F1}ms/tok wins={GovWins} losses={GovLosses} parked={GovParked} | speculator name={Speculator} window={DraftWindow} sizing={Sizing} lookupSteps={LookupSteps} lookupAccepted={LookupAccepted}",
                     seq.RequestId, st.TokensDrafted, st.TokensAccepted, st.AcceptanceRate,
                     st.VerifySteps, st.PlainSteps, st.RollbackSteps,
                     st.DraftMs, st.VerifyMs, st.CommitMs, st.SnapshotMs, st.RollbackMs, st.CatchUpMs, st.PlainMs,
                     st.PerVerifyStep(st.DraftMs), st.PerVerifyStep(st.VerifyMs), st.PerVerifyStep(st.CommitMs),
                     st.PerVerifyStep(st.CatchUpMs),
                     st.PlainMsPerToken, st.SpecMsPerToken, st.GovernorWins, st.GovernorLosses, st.GovernorParkedSteps,
-                    st.Speculator ?? "unknown", st.DraftWindow);
+                    st.Speculator ?? "unknown", st.DraftWindow, st.SizedFromCostTable ? "cost-table" : "window-gate",
+                    st.LookupSteps, st.LookupAccepted);
             }
         }
 

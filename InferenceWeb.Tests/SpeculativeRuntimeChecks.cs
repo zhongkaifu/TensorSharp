@@ -101,8 +101,11 @@ internal static class SpeculativeRuntimeChecks
     /// context's logits recomputed by one prompt forward over the tokens both streams agree on: on ggml's GPU kernels a
     /// verify window's rows, plain decoding's batched rows and a prompt's rows each take other products, which round apart
     /// in the last bits, and a synthetic checkpoint's near-tied logits then pick either token.</param>
+    /// <param name="governed">The cost governor stays on (a trunk with a cost table: its verdicts and the windows follow
+    /// the table and the requests, not the machine's timing).</param>
     public static async Task AssertEngineSpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation,
-        string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null)
+        string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null, bool governed = false,
+        Action<BatchedVerifyRecord> verifyObserver = null, List<SequenceState> served = null)
     {
         prompts ??= EnginePrompts;
         foreach (int concurrent in new[] { 1, prompts.Length })
@@ -110,7 +113,8 @@ internal static class SpeculativeRuntimeChecks
             int[][] chosen = prompts.Take(concurrent).ToArray();
             int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null);
             int verified = 0;
-            int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps);
+            int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps, served, governed: governed,
+                verifyObserver: verifyObserver);
             for (int r = 0; r < chosen.Length; r++)
                 AssertPartsOnlyAtANearTie(create, chosen[r], plain[r], drafted[r], maxNew, nearTie,
                     $"{label} x{concurrent}: request {r}", log);
@@ -734,7 +738,7 @@ internal static class SpeculativeRuntimeChecks
     private static async Task<int[][]> ServeAsync(Func<ModelBase> create, int[][] prompts, SpeculationOptions speculation,
         int maxNew, Action<int> verifySteps, List<SequenceState> served = null, Action<StandardDecoderModel> inspect = null,
         Func<SamplingConfig> sampling = null, List<InferenceCompletion> completions = null,
-        Action<BatchedVerifyRecord> verifyObserver = null)
+        Action<BatchedVerifyRecord> verifyObserver = null, bool governed = false)
     {
         using ModelBase model = create();
         var cfg = new SchedulerConfig
@@ -746,7 +750,8 @@ internal static class SpeculativeRuntimeChecks
             BlockSize = 16,
             EnablePrefixCaching = false,
             // The streams and drafts these checks compare must not hang on the cost governor's timing of the machine's steps.
-            Speculation = speculation is null ? new SpeculationOptions { Enabled = false } : speculation with { GovernorDisabledForTests = true },
+            Speculation = speculation is null ? new SpeculationOptions { Enabled = false }
+                : governed ? speculation : speculation with { GovernorDisabledForTests = true },
         };
         using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
         engine.SpecVerifyObserverForTests = verifyObserver;

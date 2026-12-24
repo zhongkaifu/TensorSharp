@@ -92,7 +92,9 @@ public partial class SpeculativeExecutionTests
         Assert.Matches(@"^Speculative decoding stats for \S+: drafted=\d+ accepted=\d+ acceptance=", line);
         Assert.EndsWith($"| governor plain={stats.PlainMsPerToken:F1}ms/tok spec={stats.SpecMsPerToken:F1}ms/tok "
             + $"wins={stats.GovernorWins} losses={stats.GovernorLosses} parked={stats.GovernorParkedSteps} "
-            + $"| speculator name={expected} window={stats.DraftWindow}", line);
+            + $"| speculator name={expected} window={stats.DraftWindow} "
+            + $"sizing={(stats.SizedFromCostTable ? "cost-table" : "window-gate")} "
+            + $"lookupSteps={stats.LookupSteps} lookupAccepted={stats.LookupAccepted}", line);
     }
 
     [Fact]

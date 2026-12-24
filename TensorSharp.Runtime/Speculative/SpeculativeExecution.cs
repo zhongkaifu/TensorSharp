@@ -332,6 +332,7 @@ namespace TensorSharp.Runtime.Speculative
             {
                 Governor.Yield.Costs ??= costs;
                 _yield = Governor.Yield;
+                Stats.SizedFromCostTable = true;
                 if (!options.MaxDraftTokensExplicit)
                 {
                     k = speculator.ScoredDraftCapacity;
@@ -1203,6 +1204,11 @@ namespace TensorSharp.Runtime.Speculative
                 Stats.VerifySteps++;
                 Stats.TokensDrafted += k;
                 Stats.TokensAccepted += accepted;
+                if (_yield != null && source == DraftSource.Lookup)
+                {
+                    Stats.LookupSteps++;
+                    Stats.LookupAccepted += accepted;
+                }
                 Telemetry.TensorSharpMetrics.SpeculativeTokensDrafted.Add(k, _architectureTag, _speculatorTag);
                 Telemetry.TensorSharpMetrics.SpeculativeTokensAccepted.Add(accepted, _architectureTag, _speculatorTag);
                 RecordAcceptedLength(k, accepted);
