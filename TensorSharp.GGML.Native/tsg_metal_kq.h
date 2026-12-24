@@ -29,8 +29,8 @@ bool metal_kq_available(ggml_backend* backend);
 
 // Whether the route takes a product of routed experts (ggml_mul_mat_id): a stack of experts [K, N] of this ggml type with
 // `row_bytes` between an expert's rows, `routes` of them a row, `rows` rows: a rule fixed at build time over the product's
-// shape alone. Measured on an M5 Pro (eng/metal-kquant-bench): Q5_K rows of at most 512 columns from one row on (1.8-2.5x
-// ggml-metal's kernel), wider ones from five (1.1-1.2x), Q6_K rows of at most 512 columns from three (1.2-1.4x); Q4_K and
+// shape alone. Measured on an M5 Pro (eng/metal-kquant-bench): Q5_K rows of at most 512 columns from one row on (2.0-2.4x
+// ggml-metal's kernel), wider ones from five (1.1-1.2x), Q6_K rows of at most 512 columns from three (1.2-1.6x); Q4_K and
 // Q8_0 gain nothing.
 bool metal_kq_takes_experts(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t routes, std::int64_t rows);
 

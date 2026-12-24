@@ -25,12 +25,18 @@ ggml-metal's kernel:
 
 | Rows (pairs a distinct expert) | 1 (1.0) | 2 (1.3) | 3 (1.5) | 4 (1.6) | 5 (1.8) | 8 (2.0) | 16 (1.6) | 16 (2.8) |
 |---|---|---|---|---|---|---|---|---|
-| Q5_K [512, 2048] (a down projection) | 2.1x | 2.1x | 2.2x | 2.2x | 2.3x | 2.3x | 2.3x | 2.4x |
-| Q6_K [512, 2048] | 0.96x | 1.1x | 1.2x | 1.2x | 1.3x | 1.4x | 1.3x | 1.6x |
-| Q5_K [2048, 512] (gate, up) | 1.0x | 0.95x | 1.0x | 1.1x | 1.1x | 1.15x | 1.1x | 1.2x |
+| Q5_K [512, 2048] (a down projection) | 2.1x | 2.0x | 2.2x | 2.2x | 2.3x | 2.3x | 2.3x | 2.4x |
+| Q6_K [512, 2048] | 0.95x | 1.1x | 1.2x | 1.2x | 1.3x | 1.4x | 1.3x | 1.6x |
+| Q5_K [2048, 512] (gate, up) | 0.95x | 0.95x | 1.0x | 1.1x | 1.1x | 1.15x | 1.1x | 1.2x |
 
 The kernels take the shapes and row counts where that pays for a node of its own in the graph: Q5_K rows of at most 512
-columns always, wider ones from 5 rows, Q6_K rows of at most 512 columns from 3 rows (`metal_kq_takes_experts`).
+columns always, wider ones from 5 rows, Q6_K rows of at most 512 columns from 3 rows (`metal_kq_takes_experts`). In the model
+(Qwen4-35B-A3B UD-Q4_K_XL, verify steps of a fixed width, one build with `TS_METAL_MOE_GROUPED=0` and without it, median ms):
+
+| Rows of the step | 2 | 3 | 4 | 5 | 8 |
+|---|---|---|---|---|---|
+| ggml-metal's kernels | 20.9 | 23.7 | 26.7 | 28.7 | 36.9 |
+| TensorSharp's | 20.4 | 22.9 | 25.1 | 26.8 | 33.7 |
 
 What did not pay, on the same bench:
 
