@@ -711,6 +711,11 @@ namespace tsg
     // ggml_ops_core.cpp so ~200 call sites do not each carry the lock.
     bool host_read_barrier_drain();
 
+    // ggml_ops_unwritten_pages.cpp: the bytes lie in one of the managed allocator's anonymous mappings and no page of them has
+    // ever been touched, so they are zero. False where that is not known (and off Linux).
+    bool never_written(const void* data, std::size_t bytes);
+
+
     inline bool host_read_barrier()
     {
         if (g_pending_gpu_work.idle())

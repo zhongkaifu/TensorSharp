@@ -1212,6 +1212,15 @@ namespace TensorSharp.GGML
             GgmlNative.AddmmQuantBatch(resultView, m1View, weightData, ggmlType, ne0, rawBytes, batchCount, weightOffsets, weightNe1Arr);
         }
 
+        /// <summary>Whether <paramref name="bytes"/> at <paramref name="data"/> lie in memory a pool of this library mapped and
+        /// nothing has touched any page of them since: they are zero, and a device copy of them is made of zeros without reading
+        /// them (ggml_ops_unwritten_pages.cpp). False where that is not known, and off Linux.</summary>
+        public static bool NeverWritten(IntPtr data, long bytes)
+        {
+            try { return GgmlNative.TSGgml_NeverWritten(data, bytes) == 1; }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { return false; }
+        }
+
         /// <summary>The CUDA kernels this process has used so far, each by a number that names it in every process running the same
         /// native library file (tsg_cuda_kernels_ahead.cu), in the order of their first use; empty without CUDA, without the
         /// native library, and where the toolkit does not tell.</summary>

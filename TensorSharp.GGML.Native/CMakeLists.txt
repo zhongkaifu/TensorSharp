@@ -460,6 +460,7 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_host_table.cpp
     ggml_ops_moe_expert_io.cpp
     ggml_ops_direct_read.cpp
+    ggml_ops_unwritten_pages.cpp
     ggml_ops_weight_files.cpp
     ggml_ops_buffer_reuse.cpp
     ggml_ops_embeddings.cpp
