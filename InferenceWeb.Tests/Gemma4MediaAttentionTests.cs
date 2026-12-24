@@ -8,7 +8,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
@@ -203,6 +205,56 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
             // happened to end (the rows of a step read one another) are not these, and are not continued either.
             Assert.Contains($"|img=Joint{StandardDecoderModel.RingStepRows}", a4b.KVStateFingerprint);
         }
+    }
+
+    /// <summary>A prefix file that an earlier build saved is not read, under either policy. Its identity is this build's
+    /// without the term that names the masks, and each of the three places that carry the identity refuses it alone: the
+    /// file's name, the header the store compares and the payload the model compares. (Such a file holds no media row in any
+    /// case: only the prompt before its first media span is ever saved, see RadixHolderEngineTests.)</summary>
+    [Theory]
+    [InlineData(true)]    // E2B, E4B
+    [InlineData(false)]   // 12B, 26B-A4B, 31B
+    public void APrefixFileOfAnEarlierBuildIsNotRead(bool perLayerEmbeddings)
+    {
+        int[] tokens = Enumerable.Range(0, 40).Select(i => 3 + i % 20).ToArray();
+        using Gemma4RuntimeModel model = Create(Fixture(perLayerEmbeddings, 32), BackendType.Cpu);
+        var slots = (IBatchedPagedModel)model;
+        slots.BindSequenceCache("a");
+        model.Forward(tokens);
+        Assert.True(slots.TryCheckpointActiveCache("shared"));
+        slots.RestorePrimaryCache();
+        using var exported = new MemoryStream();
+        Assert.True(slots.TryExportRetainedCache("shared", exported));
+
+        string identity = model.GetPrefixCacheCapabilities().NamespaceFingerprint;
+        string earlier = Regex.Replace(identity, @"\|img=[^|]*", "");
+        Assert.NotEqual(identity, earlier);
+        byte[] file = exported.ToArray(), old = WithIdentity(file, identity, earlier);
+        Assert.True(slots.TryImportRetainedCache("own", new MemoryStream(file)), "the model refused its own file");
+        Assert.False(slots.TryImportRetainedCache("old", new MemoryStream(old)), "an earlier build's payload was read");
+
+        var store = new PrefixCheckpointFileStore(Path.Combine(_dir, "prefix"), "weights");
+        Assert.True(store.Save(earlier, tokens, payload => payload.Write(old)));
+        Assert.False(store.TryOpen(identity, tokens, out _), "an earlier build's file was found");
+        string path = store.PathFor(identity, tokens);
+        File.Move(store.PathFor(earlier, tokens), path);
+        Assert.False(store.TryOpen(identity, tokens, out _), "an earlier build's file was opened under this build's name");
+        Assert.False(File.Exists(path), "a file of another identity was kept under this build's name");
+    }
+
+    /// <summary>A checkpoint payload with the identity it carries (after the magic and the format) replaced.</summary>
+    private static byte[] WithIdentity(byte[] payload, string from, string to)
+    {
+        using var reader = new BinaryReader(new MemoryStream(payload), Encoding.UTF8);
+        byte[] head = reader.ReadBytes(2 * sizeof(int));
+        Assert.Equal(from, reader.ReadString());
+        using var changed = new MemoryStream();
+        using var writer = new BinaryWriter(changed, Encoding.UTF8);
+        writer.Write(head);
+        writer.Write(to);
+        writer.Write(reader.ReadBytes(payload.Length));
+        writer.Flush();
+        return changed.ToArray();
     }
 
     /// <summary>What a checkpoint's masks ask of everything that cuts its prompts into forwards (the scheduler's prefill
