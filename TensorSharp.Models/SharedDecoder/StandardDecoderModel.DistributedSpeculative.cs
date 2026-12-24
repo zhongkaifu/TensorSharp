@@ -318,6 +318,7 @@ namespace TensorSharp.Models
                 case SpecControlRewind:
                     if (payload[0] < 0 || payload[0] > _cacheSeqLen)
                         throw new InvalidOperationException($"Rewind to {payload[0]} of {_cacheSeqLen} rows.");
+                    NoteActiveRewind(payload[0]);
                     _cacheSeqLen = payload[0];
                     return true;
                 case NodeControlMedia:

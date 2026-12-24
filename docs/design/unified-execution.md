@@ -1793,15 +1793,21 @@ best of two runs), prefill tok/s for a 1,024- and an 8,192-token prompt:
   chunks between the stages go through the stages they still miss and the rest of the prompt pipelines on in chunks of half the
   rows or fewer (`FinishInNarrowerChunks`); no stage runs a row twice, so recurrent states stay right. Down to 256 rows, then
   idle conversations are given up once, then the request fails as a step without memory does. Not over nodes, with experts on
-  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1).
+  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). The engine serves such a prompt again later from
+  its start, unless the wavefronts before that one took the place of something its first rows read: recurrent states have moved
+  on, and a sliding window's ring may hold the prompt's rows in the cells of the conversation's rows before it (Gemma 4's test
+  model: 3.4e-2 to 9.5e-2 away, without a message). That request ends as in the next point (`MayRunRowsAgain`).
 * A step that passes the stages one after another (a short prompt, a decode step, a draft window's verify) and finds no memory
-  on a later stage repeats that stage alone, twice, with more given up each time. It cannot go back to its first stage where
-  the model keeps recurrent states: those of the stages before have moved on, and the step repeated on them gave other logits
-  without a message (Qwen4's test model: up to 5.9e-2 away). So where the third try fails too, the step ends there: its slots are
-  marked (`Slot.StatesAhead`), no caller repeats it (`MayRunAgain`), `DeviceMemoryExhaustedException.RowsRun` names their
-  requests with -1, and the engine ends those requests with the memory's error (HTTP 507 on the server), keeps nothing of
-  them for later turns, and lets the other requests go on. A tensor-parallel group's stage (`--tp` with `--layer-split`) ends
-  the step at its first shortage. A model without such states repeats the step as before.
+  on a later stage repeats that stage alone, twice, with more given up each time. A prompt or decode step cannot go back to its
+  first stage where the model keeps recurrent states: those of the stages before have moved on, and the step repeated on them
+  gave other logits without a message (Qwen4's test model: up to 5.9e-2 away). So where the third try fails too, the step ends
+  there: its slots are marked (`Slot.StatesAhead`), no caller repeats it (`MayRunAgain`), `DeviceMemoryExhaustedException.RowsRun`
+  names their requests with -1, and the engine ends those requests with the memory's error (HTTP 507 on the server), keeps
+  nothing of them for later turns, and lets the other requests go on. A tensor-parallel group's stage (`--tp` with
+  `--layer-split`) ends the step at its first shortage. A model without such states repeats the step as before, and so does a
+  verify of two or more rows on any model: it reads the recurrent states and writes its rows' into the window's own buffers (kept
+  while a stage repeats, since the commit reads what the stages before wrote), so it runs again from its first stage and,
+  refused again, is declined: its requests decode plainly.
 * The steps: a model whose lone prompts pipeline asks the scheduler for steps of 8,192 tokens (`ISoloPrefillBudgetModel`,
   Muse Spark's rule: a remainder of at most 2,048 joins the step before it), since the stages fill and drain once a step.
   It keeps the scheduler's steps once a prompt was followed (the engine speculates or feeds a DFlash ring: those steps do not

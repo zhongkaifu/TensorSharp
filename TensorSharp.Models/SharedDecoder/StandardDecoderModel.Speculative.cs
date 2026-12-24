@@ -494,6 +494,7 @@ namespace TensorSharp.Models
             if (length < 0 || length > _cacheSeqLen)
                 throw new ArgumentOutOfRangeException(nameof(length), $"rewind to {length} of {_cacheSeqLen}");
             MirrorRewind(length);
+            NoteActiveRewind(length);
             _cacheSeqLen = length;
             if (length < _draftFollowed) _draftFollowed = -1;
         }

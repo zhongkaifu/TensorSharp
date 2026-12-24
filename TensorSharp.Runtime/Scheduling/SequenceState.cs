@@ -255,6 +255,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         public ISequenceStepDriver? StepDriver { get; init; }
 
+        /// <summary>Whether what the request has said cannot be computed again from its tokens: its <see cref="StepDriver"/> chose the
+        /// slots, whose rows are not kept. Such a request does not give its slot or its blocks back for others to run.</summary>
+        internal bool ReplyCannotBeRecomputed => StepDriver != null && OutputTokens.Count > 0;
+
         /// <summary>The final hidden row (after the final norm) of the most recent forward's last row, when the request's
         /// <see cref="StepDriver"/> asked for it; null otherwise.</summary>
         public float[]? LastHidden { get; internal set; }

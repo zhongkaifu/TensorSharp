@@ -33,12 +33,25 @@ namespace TensorSharp.Models
             public Tensor[][] K;   // [layer][rank]; null rows for layers another node owns or recurrent layers
             public Tensor[][] V;
             public int Capacity;
-            public int Length;
+            public int Length
+            {
+                get => _length;
+                set
+                {
+                    _length = value;
+                    Reached = value == 0 ? 0 : Math.Max(Reached, value);
+                }
+            }
+            private int _length;
+            /// <summary>The end of the furthest row written since the slot was last empty, kept or not: past <see cref="Length"/> where
+            /// a rewind, refused draft rows or a step that ended without memory left it. A sliding window's ring holds the rows before
+            /// this, not before the length, so a rewind asks for this one (<see cref="RingsKeepTruncation"/>).</summary>
+            public int Reached;
             public int Touched = int.MaxValue;     // positions its writes reached since its last zero (see _cacheTouched)
             public RecurrentState[][] Recurrent;   // [layer][rank]; hybrid stacks only
             /// <summary>A step over several stages ended for want of device memory on a later one, after earlier ones had moved the
-            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/>: no step may run on it again
-            /// (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
+            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/> or written its rings' rows from before it over: no
+            /// step may run on it again (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
             public bool StatesAhead;
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
@@ -368,6 +381,7 @@ namespace TensorSharp.Models
             V = _cacheV,
             Capacity = _cacheCapacity,
             Length = _cacheSeqLen,
+            Reached = Math.Max(_cacheReached, _cacheSeqLen),
             Touched = _cacheTouched,
             Recurrent = _recurrentPrimary,
             DeviceDirty = _cacheDeviceDirty,
@@ -386,6 +400,7 @@ namespace TensorSharp.Models
             _cacheV = slot.V;
             _cacheCapacity = slot.Capacity;
             _cacheSeqLen = slot.Length;
+            _cacheReached = slot.Reached;
             _cacheTouched = slot.Touched;
             _recurrentPrimary = slot.Recurrent;
             _cacheDeviceDirty = slot.DeviceDirty;
@@ -1479,13 +1494,22 @@ namespace TensorSharp.Models
         private bool StatesAhead(string requestId) => TryGetSlot(requestId, out Slot slot) && slot.StatesAhead;
 
         /// <summary>The recurrent states of these slots have moved past their lengths, and the step ended there. False where they keep
-        /// none: the step may run again from its start.</summary>
-        private static bool MarkStatesAhead(IEnumerable<Slot> slots)
+        /// none, or only what each position wrote in its own place (<see cref="StatesRewindByPosition"/>): the step, whose rows the
+        /// rings hold beside the ones they read, may run again from its start.</summary>
+        private bool MarkStatesAhead(IEnumerable<Slot> slots)
         {
+            if (!_anyRecurrent || StatesRewindByPosition) return false;
             bool any = false;
             foreach (Slot slot in slots) any |= slot.StatesAhead |= slot.Recurrent != null;
             return any;
         }
+
+        /// <summary>Whether the rows of a sequence that ran, [<paramref name="start"/>, <paramref name="end"/>), may run again: not on
+        /// recurrent states that took them in, nor where a ring (a sliding window's K/V, a state addressed by position) holds them in
+        /// the places of the positions before <paramref name="start"/> that they read.</summary>
+        private bool MayRunRowsAgain(int start, int end)
+            => end == start || ((!_anyRecurrent || StatesRewindByPosition)
+                && (start == 0 || (RingsKeepTruncation(end, start) && (!_anyRecurrent || LayerStatesKeepTruncation(end, start)))));
 
         /// <summary>Whether a step of these requests that found no device memory for a graph may run again from its start: not where an
         /// earlier stage has moved their recurrent states on already (<see cref="Slot.StatesAhead"/>) - run again on those, the step
@@ -2016,6 +2040,11 @@ namespace TensorSharp.Models
         /// <summary>A graph's build found no device memory for its compute buffer (ggml_ops_graph_builder.cpp).</summary>
         private protected static bool IsGraphAllocationFailure(Exception ex)
             => ex.Message.Contains("failed to allocate the graph's compute memory", StringComparison.Ordinal);
+
+        /// <summary>Whether a graph that failed may have run some of its layers: one that found no memory ran none, but for a layer whose
+        /// experts are on the host, which asks for its part when its turn comes (ggml_ops_moe.cpp names the layer).</summary>
+        private protected static bool MayHaveRunInPart(Exception ex)
+            => !IsGraphAllocationFailure(ex) || ex.Message.Contains("(layer ", StringComparison.Ordinal);
 
         /// <summary>Forwards over several requests that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedForwardAllocationFailures { get; set; }

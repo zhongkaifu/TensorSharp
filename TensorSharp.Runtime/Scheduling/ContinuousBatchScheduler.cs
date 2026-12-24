@@ -1110,14 +1110,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// needy sequence is itself the newest it simply waits a step with its blocks
         /// intact, and the older sequences finish and free theirs. Letting the newest
         /// preempt the oldest turned a full pool into a livelock of long prefills
-        /// preempting each other at 14-20k computed tokens.</summary>
+        /// preempting each other at 14-20k computed tokens.
+        /// One whose reply cannot be computed again (<see cref="SequenceState.ReplyCannotBeRecomputed"/>,
+        /// speech) is never preempted and may preempt any other.</summary>
         private bool TryPreemptForBlocks(SequenceState needyForBlocks, int extraTokens, SchedulerOutput output)
         {
             SequenceState? victim = null;
-            long victimRank = VictimRank(needyForBlocks);
+            long victimRank = needyForBlocks.ReplyCannotBeRecomputed ? long.MinValue : VictimRank(needyForBlocks);
             foreach (var s in _runningOrder)
             {
-                if (ReferenceEquals(s, needyForBlocks)) continue;
+                if (ReferenceEquals(s, needyForBlocks) || s.ReplyCannotBeRecomputed) continue;
                 // Work already emitted for this iteration must retain its block
                 // table until the executor consumes the plan. Preempting it here
                 // would leave a stale ScheduledWork entry pointing at a reset

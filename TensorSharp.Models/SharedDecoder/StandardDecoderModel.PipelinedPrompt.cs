@@ -29,6 +29,9 @@ namespace TensorSharp.Models
         /// <summary>Wavefronts the pipelined prompts ran (a test seam: 0 when every prompt ran chunk after chunk).</summary>
         internal int PipelinedWavefronts { get; private set; }
 
+        /// <summary>The rows of pipelined prompts whose first stage has run, over the model's life.</summary>
+        private long _pipelinedRowsBegun;
+
         /// <summary>
         /// Whether the plain prompt rows [0, <paramref name="count"/>) of a refill run pipelined over the whole-layer stages
         /// (<see cref="TryRunPipelinedPrompt"/>): local stages on one executor that runs several devices' plans together (the
@@ -214,11 +217,18 @@ namespace TensorSharp.Models
                 EnsureSlotCapacity(slots[i], required, wanted: WantedCells(requestIds[i], required));
                 pieces.Add(new PipelinedPrompt(chunks[i], chunks[i].Length - 1, starts[i], slots[i]));
             }
-            long wavefronts = PipelinedWavefronts;
+            long before = _pipelinedRowsBegun;
             try { RunPipelinedChunks(pieces); }
-            catch (Exception) when (PipelinedWavefronts > wavefronts)
+            catch (Exception) when (_pipelinedRowsBegun > before)
             {
-                MarkStatesAhead(pieces.ConvertAll(piece => piece.Bound));
+                // The rows that ran, the prompts in their order: may they run again from each prompt's start?
+                long ran = _pipelinedRowsBegun - before;
+                foreach (PipelinedPrompt piece in pieces)
+                {
+                    int rows = (int)Math.Min(piece.Count, ran);
+                    ran -= rows;
+                    piece.Bound.StatesAhead |= !MayRunRowsAgain(piece.BaseStart, piece.BaseStart + rows);
+                }
                 throw;
             }
             var rest = new int[n][];
@@ -424,7 +434,14 @@ namespace TensorSharp.Models
                             GraphBuilds++;
                             Lap(ref buildTicks);
                         }
-                        RunWavefront(steps, plans, first);
+                        int begun = t < chunks ? Math.Min(chunk, prompts[pieceOf[t].Prompt].Count - pieceOf[t].From) : 0;
+                        _pipelinedRowsBegun += begun;
+                        try { RunWavefront(steps, plans, first); }
+                        catch (Exception ex) when (!MayHaveRunInPart(ex))
+                        {
+                            _pipelinedRowsBegun -= begun;
+                            throw;
+                        }
                         Lap(ref runTicks);
                         GraphRuns += n;
                         PipelinedWavefronts++;
@@ -513,7 +530,7 @@ namespace TensorSharp.Models
         /// stages keep their rows on their devices for the next (HandOffStage), so no stage's run waits for its device; where
         /// rows pass through the host, each earlier stage runs while the later ones' work is queued (the first stage first,
         /// the second had started only once the first's rows were back).</summary>
-        private void RunWavefront(GraphStep[] steps, CachedGraph[] plans, int first)
+        private void RunWavefrontPlans(GraphStep[] steps, CachedGraph[] plans, int first)
         {
             string error = null;
             bool ok = true;
@@ -559,6 +576,19 @@ namespace TensorSharp.Models
             }
             if (!ok)
                 throw new InvalidOperationException($"{Config.Architecture} pipelined prompt wavefront (stages {first}-{first + plans.Length - 1}) failed: {error}");
+        }
+
+        /// <summary><see cref="RunWavefrontPlans"/>, whose rows count as written (<see cref="NoteRowsWritten"/>) unless nothing ran.</summary>
+        private void RunWavefront(GraphStep[] steps, CachedGraph[] plans, int first)
+        {
+            bool ran = true;
+            try { RunWavefrontPlans(steps, plans, first); }
+            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            finally
+            {
+                if (ran)
+                    foreach (GraphStep step in steps) NoteRowsWritten(step.Slots, step.Starts, step.Counts);
+            }
         }
     }
 }

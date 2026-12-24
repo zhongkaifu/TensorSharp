@@ -59,12 +59,12 @@ public sealed class MediaRoomTests : IDisposable
 
         /// <param name="coldTower">The tower's warm-up is left to the host, as a server leaves it: its weights go to the device with
         /// the first picture (a family without a warm-up, Gemma 4 for one, places them so everywhere).</param>
-        public Host(MediaRoomTests test, BackendType backend, bool coldTower = false)
+        public Host(MediaRoomTests test, BackendType backend, bool coldTower = false, SyntheticGguf.GgmlType weights = SyntheticGguf.GgmlType.BF16)
         {
             _test = test;
             using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-            string text = Path.Combine(test._dir, "q35-pictures.gguf"), tower = Path.Combine(test._dir, "tower.gguf");
-            if (!File.Exists(text)) new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, ImageTokens = true }.Write(text);
+            string text = Path.Combine(test._dir, $"q35-pictures-{weights}.gguf"), tower = Path.Combine(test._dir, "tower.gguf");
+            if (!File.Exists(text)) new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, ImageTokens = true, WeightType = weights }.Write(text);
             if (!File.Exists(tower))
                 QwenVLSyntheticMmprojBuilder.Write(tower, new QwenVLSyntheticMmprojBuilder.Spec
                 {
@@ -137,11 +137,11 @@ public sealed class MediaRoomTests : IDisposable
 
         /// <summary>The media half of a turn with a picture after <paramref name="text"/> tokens in <paramref name="scope"/>'s
         /// conversation, as the server runs it: on the request's thread, with the compute lock held.</summary>
-        public Prepared Prepare(string scope, string id, CancellationToken cancel = default, int text = 9, int picture = 7)
+        public Prepared Prepare(string scope, string id, CancellationToken cancel = default, int text = 9, int picture = 7, params int[] after)
         {
             var history = new List<ChatMessage> { new() { Role = "user", Content = "Describe.", ImagePaths = new() { _test.Picture(picture) } } };
             List<int> prompt = Next(scope, Enumerable.Range(0, text).Select(i => 60 + i % 9).Append(Qwen35DenseSyntheticModelBuilder.VisionStart)
-                .Append(Qwen35DenseSyntheticModelBuilder.ImagePad).Append(Qwen35DenseSyntheticModelBuilder.VisionEnd).Concat(Enumerable.Range(70, 11)));
+                .Append(Qwen35DenseSyntheticModelBuilder.ImagePad).Append(Qwen35DenseSyntheticModelBuilder.VisionEnd).Concat(Enumerable.Range(70, 11)).Concat(after));
             GpuLockWaiters.Enter(Model.GpuComputeLock);
             lock (Model.GpuComputeLock)
             {
@@ -197,11 +197,11 @@ public sealed class MediaRoomTests : IDisposable
     }
 
     /// <summary>A request that runs beside the picture for <paramref name="reply"/> steps.</summary>
-    private static SequenceState Running(int reply)
+    private static SequenceState Running(int reply, string id = "run")
     {
         SamplingConfig untilTheLimit = SamplingConfig.Greedy;
         untilTheLimit.IgnoreEos = true;
-        return new("run", Enumerable.Range(50, 40).ToList(), reply, 16, untilTheLimit, cacheScope: "run");
+        return new(id, Enumerable.Range(50, 40).ToList(), reply, 16, untilTheLimit, cacheScope: id);
     }
 
     /// <summary>What the picture's turn answers on a device with room, after <paramref name="before"/> in its conversation.</summary>
@@ -478,6 +478,79 @@ public sealed class MediaRoomTests : IDisposable
         lock (host.Model.GpuComputeLock) Assert.Equal(After("text", refused: false), After("p", refused: true));
     }
 
+
+    /// <summary>A step of a picture's prompt that goes on into the tokens of its reply (a request that gave its slot back computes them
+    /// together) gives the logits of the same tokens as one longer prompt, and so does the token after it, bit for bit.</summary>
+    [Theory]
+    [InlineData(0)]    // the prompt and the reply in one step
+    [InlineData(5)]    // from the text before the picture
+    [InlineData(20)]   // from within its rows
+    public void APicturesReplyComputedAgainGivesTheLogitsOfALongerPrompt(int from)
+    {
+        using var host = new Host(this, TestGates.PinnedGgmlBackend);
+        int[] said = { 91, 64, 90, 55, 43 };
+        Prepared reply = host.Prepare("picture", "reply"), prompt = host.Prepare("picture", "prompt", after: said);
+        Assert.Equal(reply.Tokens.Concat(said), prompt.Tokens);
+        Assert.InRange(from, 0, reply.Spans[0].End - 1);
+        float[][] Logits(string id)
+        {
+            host.Model.EnsureSequenceSlot(id, 256);
+            float[] last = Array.Empty<float>();
+            foreach ((int start, int end) in new[] { (0, from), (from, prompt.Tokens.Count) })
+            {
+                if (start == end) continue;
+                Assert.True(host.Model.MultimodalInjector.QueuePromptEmbeddingsForSlice(start, end - start, id));
+                last = (float[])host.Model.ForwardUnifiedMedia(id, prompt.Tokens.GetRange(start, end - start).ToArray(), start).Clone();
+            }
+            var next = new float[1][];
+            Assert.True(host.Model.TryForwardUnified(new[] { id }, new[] { new[] { 77 } }, new[] { prompt.Tokens.Count }, next));
+            return new[] { last, (float[])next[0].Clone() };
+        }
+        lock (host.Model.GpuComputeLock) Assert.Equal(Logits("prompt"), Logits("reply"));
+    }
+
+    /// <summary>A reply to a picture runs beside others and no step of them finds memory: the picture's request, the youngest, gives its slot
+    /// back and computes its prompt and what it said again once another has finished. Finds that no memory either, beside a reply that
+    /// still runs, it waits for that one too. Each token of it is drawn from the logits it is drawn from where there is memory, but for
+    /// what a row's K/V in F16 takes from the rows it is computed with.</summary>
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(7, 1)]
+    [InlineData(4, 2)]
+    public async Task APicturesReplyThatGaveItsSlotBackGoesOnAsItWas(int after, int times)
+    {
+        const int Reply = 12;
+        async Task<(float[][] Logits, int Preemptions)> Serve(bool full)
+        {
+            using var host = new Host(this, TestGates.PinnedGgmlBackend, weights: SyntheticGguf.GgmlType.F32);
+            SequenceState[] others = Enumerable.Range(1, times).Select(i => Running(40 * i, $"run{i}")).ToArray();
+            Prepared turn = host.Prepare("picture", "p");
+            var largest = new SamplingConfig { Temperature = 1f, TopK = 1, TopP = 1f, RepetitionPenalty = 1f, IgnoreEos = true };   // (drawn from the logits)
+            var picture = new SequenceState("p", turn.Tokens, Reply, 16, largest, mediaSpans: turn.Spans, cacheScope: "picture");
+            var logits = new float[Reply][];
+            host.Engine.ScheduledForTests = _ =>
+            {
+                if (picture.LastLogits is { } row && picture.NumComputedTokens >= turn.Tokens.Count)
+                    logits[picture.NumComputedTokens - turn.Tokens.Count] = (float[])row.Clone();
+            };
+            if (full)
+                host.Model.ForwardAllocationFailureForTests = (ids, counts) => picture.OutputTokens.Count >= after && host.Model.RunningSlotCountForTests > 1
+                    && (picture.PreemptionCount == 0 ? counts.All(c => c == 1) : picture.PreemptionCount < times && ids.Contains("p"));
+            InferenceRequestHandle[] running = others.Select(r => host.Engine.SubmitRequest(r)).ToArray();
+            foreach (InferenceRequestHandle handle in running)
+                await foreach (int _ in handle.Tokens.ReadAllAsync()) break;
+            await host.Finish(picture);
+            foreach (InferenceRequestHandle handle in running) await handle.Completion.WaitAsync(TimeSpan.FromMinutes(2));
+            Assert.Equal(Reply, picture.OutputTokens.Count);
+            return (logits, picture.PreemptionCount);
+        }
+        var plain = await Serve(full: false);
+        var again = await Serve(full: true);
+        Assert.Equal((0, times), (plain.Preemptions, again.Preemptions));
+        double[] apart = plain.Logits.Zip(again.Logits, (x, y) => Math.Sqrt(x.Zip(y, (a, b) => (double)(a - b) * (a - b)).Sum() / x.Sum(a => (double)a * a))).ToArray();
+        // (Relative L2, measured on ggml's CPU backend: at most 5.4e-5, and 4.6e-2 to 6.4e-2 where the step's rows took a text's positions.)
+        Assert.All(apart, distance => Assert.InRange(distance, 0, 1e-3));
+    }
 
     /// <summary>The picture is encoded, and a step of its prompt - the text before it, its own rows - finds no memory for its graph: the
     /// finished conversations' copies make its room; beside a running request it gives its slot back, once, and is answered when that
