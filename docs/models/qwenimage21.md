@@ -1096,9 +1096,15 @@ NVIDIA RTX 4000 Ada, 20 GB, driver 580, `ggml_cuda`:
 - **VAE decoding.** The whole-VAE graph now runs on Metal as well as CUDA.
   It decodes 1024×1024 in 5.0 s on the M5 Pro, where the per-convolution path took
   13.0 s and sd.cpp takes 7.1 s. At 2048×2048 it takes 24.9 s instead of 85.3 s, with
-  a 45 GB peak memory footprint instead of 64 GB. It never runs on Vulkan, where
-  F16 cooperative-matrix operands overflow in the decoder; Vulkan and `ggml_cpu`
-  decode per convolution on the device.
+  a 45 GB peak memory footprint instead of 64 GB. Since 2026-12 it runs on Vulkan
+  too: NVIDIA Vulkan's F16 cooperative-matrix operands overflow on the decoder's
+  activations, so there each convolution of the graph divides its input by a
+  bound computed on the device and multiplies the result back. On an A40 a
+  1024×1024 decode on `ggml_vulkan` went from 37.8 s to 3.3 s (the same picture
+  at 72.65 dB PSNR, largest difference one level). `ggml_cpu` decodes per
+  convolution. On `ggml_cuda` the decoder's weights are now read during the
+  denoise: the decode stage of a fresh process went from 2.9-3.8 s to 1.55-1.8 s
+  ([details](../perf/qwen-image21-cuda.md#vae-execution)).
 - **Why the CUDA images differ more.** On the CUDA machine, sd.cpp keeps the
   transformer on the GPU and runs out of memory for a whole-image decode, then
   retries with 256×256 tiles (11.5–13.2 s). Its wall times include that retry.

@@ -171,6 +171,69 @@ INT8 one, which rounds each weight row and each token's activations to 8 bits
 ([MiniMax-H3](../models/minimax-h3.md#long-clips-on-ggml_cuda)). ComfyUI's INT8 Qwen-Image-2.1
 makes the same picture in 7.6 s on that GPU.
 
+### Against stable-diffusion.cpp on the same GGUF (2026-12)
+
+Clean sizing of the default step against stable-diffusion.cpp
+`master-1288-addada6` on the same files and settings (Qwen-Image-2.1-Turbo
+Q5_K_S, 1024x1024, 8 steps; a fresh process a run, a quiet box, ggml `1b7fc2e9`
+unchanged), before the work below:
+
+| | A40 | RTX PRO 4000 Blackwell |
+|---|---:|---:|
+| TensorSharp, cached step | 0.954-0.964 s | 1.02-1.05 s |
+| stable-diffusion.cpp, step | 0.877 s | 0.908 s |
+| TensorSharp with every product on ggml's MMQ (`TS_H3_CUBLAS_MATMUL=0`) | 0.995 s | 1.016 s |
+| TensorSharp with ggml's flash attention (`TS_H3_CUDNN_ATTENTION=0`) | 1.088 s | 1.18 s |
+| TensorSharp without CUDA graphs (`GGML_CUDA_DISABLE_GRAPHS=1`) | 0.963 s | 1.018 s |
+
+stable-diffusion.cpp multiplies quantized weights on ggml's MMQ; its lead is in
+fused elementwise kernels of its own ggml build and in attention, not in the
+products. A profiled Blackwell step (1,051 ms; a profiled step is within 3% of
+an unprofiled one in a quiet box, so the per-node launch cost is not the lever
+there): weight products 688 ms, cuDNN attention 97 ms, elementwise 259 ms
+(MUL 94, CONCAT 35, GLU 34, ADD 33, copies 23, NORM 16, RMS_NORM 13).
+
+Three exact changes in the shared lowering took a part of the elementwise
+share; the files written are the same, byte for byte, on both cards (Turbo,
+base Q4_K_M, and the MiniMax-H3 families that share the code):
+
+- a product on the BF16 route whose input is a SwiGLU reads the `[gate | value]`
+  rows in the route's narrowing pass: no GLU node, no `[ffn, rows]` F32
+  intermediate (`wide_swiglu_product`);
+- `ADD(base, MUL(update, gate))` with a `[hidden, 1]` gate is one segment node
+  (`fold_gated_residual`; `TS_DIT_SEGMENT_NODES=0` keeps the two ops);
+- on `ggml_cuda` the emitter makes the four pairs of modulation rows once and
+  multiplies the norm's own result, so ggml-cuda runs each NORM and its MUL by
+  a vector as one kernel.
+
+| Qwen-Image-2.1-Turbo 1024x1024 (n = 3 each, rotated) | A40 | RTX PRO 4000 Blackwell |
+|---|---:|---:|
+| cached step before | 0.960-0.963 s | 1.019-1.048 s |
+| cached step after | 0.917-0.919 s | 0.976-1.006 s |
+| whole request before / after | 16.8-18.0 / 14.2-14.9 s | 15.0-17.4 / 13.0-15.0 s |
+| stable-diffusion.cpp, step / request | 0.878 s / 12.3 s | 0.912 s / 11.4 s |
+
+The request's gain is mostly the VAE and text-encoder work below. The base
+Q4_K_M file: 0.935 -> 0.886 s a step on the A40, 1.011 -> 0.959 s on the
+Blackwell. MiniMax-H3-Image
+(1024x1024, 6 steps) and MiniMax-H3 video (384x256x22) have no same-file step
+gap on either card: 0.60-0.61 against 0.646 s and 0.45-0.47 against 0.455 s on
+the A40, 0.69-0.70 against 0.709 s and 0.462 against 0.465 s on the Blackwell.
+
+**Routing Q5_K was measured and is not registered.** The route has a Q5_K form
+(`tsg_cuda_q5k_gemm_bf16`, `GgmlWideTokenRoutes.Q5K`, route flag 8) with unit
+tests, and on random operands its product is closer to the exact one than ggml's
+kernel (2.3e-3 against 3.6-3.9e-3 relative). On the Turbo file it changes the
+picture, so it was held to the F32 arm (`TS_H3_CUDA_F32_PRODUCTS=1`, which now
+also runs Q4_K, Q5_K, Q6_K and Q8_0 products as exact F32; `QwenImage21DenoiserAB
+--out` / `--against`). Blackwell, relative L2 of a step's velocity from the F32
+arm, steps 1 / 2 / 3: default 1.68e-2 / 3.11e-2 / 1.70e-2; every product on
+MMQ 3.20e-2 / 5.42e-2 / 1.90e-2; Q5_K routed 4.85e-2 / 3.61e-2 / 4.92e-2. The
+final picture moved the other way (31.53 -> 35.95 dB to the F32 arm's picture),
+and the route is worth about 2% of a Blackwell step (per product at 4,096 rows
+it is 1.00-1.07x ggml's kernel there, 1.15-1.18x with the power-of-two guard's
+two passes it removes; `eng/validation/DitWideProductBench`), so it stays off.
+
 ## VAE execution
 
 The CUDA Qwen-Image-2.1 VAE can emit its complete encoder or decoder into the
@@ -195,13 +258,13 @@ claim persistent CUDA graph replay. Allocation or unsupported-op failures fall
 back to the existing per-convolution path. Non-finite fused outputs also trigger
 that fallback, and non-finite final RGBA is rejected before pixel conversion.
 
-On CUDA and Metal the VAE always takes the whole-VAE graph, falling back only as
+On CUDA, Metal and Vulkan the VAE always takes the whole-VAE graph, falling back only as
 described above. The switches that selected the per-convolution path instead
 (`TS_QWEN21_VAE_FUSED=0`, `TS_QWEN_VAE_FUSED=0`, `TS_QWEN_VAE_GPU=0`) were removed,
 as was `TS_QWEN21_VAE_TRACE`, which reported fused execution or per-convolution
-tensor statistics. The per-convolution path still runs on `ggml_cpu` and
-`ggml_vulkan`, so a per-convolution baseline now comes from another backend (the
-companion probe's `vae` on `Cpu`) and includes that backend's rounding.
+tensor statistics. The per-convolution path still runs on `ggml_cpu`, so a
+per-convolution baseline now comes from another backend (the companion probe's
+`vae` on `Cpu`) and includes that backend's rounding.
 Qwen-Image-2.1 uses cuDNN automatically when its runtime is available.
 `TS_VAE_CUDNN_CONV=0` disables it; `1` explicitly enables it. Other VAEs retain
 their existing opt-in behavior.
@@ -224,6 +287,72 @@ Q4_K_M DiT, one 1253x836 reference edited at 1248x832 and 40 steps: VAE encode
 3.6 s to 1.9 s and peak footprint 16.2 to 14.3 GB in the CLI; the edited image is
 63.2 dB PSNR from the per-convolution result (mean absolute difference 0.03 of
 a level). Text-to-image is unaffected (pixel-identical before and after).
+
+### The whole graph on Vulkan
+
+Until 2026-12 `ggml_vulkan` ran per convolution. NVIDIA Vulkan multiplies F32
+matrices through F16 cooperative-matrix operands (accumulating in F32), so an
+activation above 65504 becomes infinity whatever the graph requests, and only the
+per-convolution path rescaled for it: it downloaded each feature map, read its
+peak on the host and scaled by a power of two. A 1024x1024 decode took 34-45 s on
+an A40 that way, most of it transfers.
+
+The graph now bounds each convolution's input on the device
+(`vae_half_safe_input` in `ggml_ops_qwen_image.cpp`): the input is divided by
+`max(1, |x|_2 / 16384)`, computed from its own L2 norm (no element exceeds the
+norm, so no scaled value exceeds 16384), and the result is multiplied back
+before the bias; the convolution is linear, so this is the same product. The
+squares are summed in three levels (rows, columns, channels) so that no F32 sum
+runs over more than a row, a column or the channels: one flat sum of 150 M
+squares stops growing at 2^24 terms. Typical scaled values stay near 1, far
+inside F16's range in both directions.
+
+NVIDIA A40, Qwen-Image-2.1-Turbo Q5_K_S, 1024x1024, `--backend ggml_vulkan`,
+fresh process:
+
+| | VAE decode | Whole request | Host peak (RSS) |
+|---|---:|---:|---:|
+| per convolution (before) | 37.8 s | 64.0 s | 19.3 GB |
+| whole graph | 3.3 s | 28.1 s | 6.5 GB |
+
+The two pictures agree at 72.65 dB PSNR (largest difference one level, 11,027
+of 1,048,576 pixels). `QwenImage21VaeGraphTests` holds the graph to the managed
+path on each pinned backend on a tiny VAE with the released layout, with inputs
+at ordinary scale and past 1e5, and checks that the graph itself ran (a refused
+graph falls back, which a comparison of values alone would pass).
+
+### Decoder weights during the denoise
+
+`QwenImageVaeGraph` used to prepare both directions when the VAE was first
+used: every weight of the encoder and the decoder was read into a managed
+array, sliced on one thread and copied to the buffer the device binds, inside
+the first decode's time (text-to-image never needs the encoder's 79 M values).
+Each direction is now built at its first use, its weights are read once,
+straight from the file into those buffers and in parallel
+(`IFloatTensorDirectStore`), and the pipeline starts the decoder's host
+preparation on a worker when the denoise begins (`IVaeCodec.PrepareDecode`;
+only for a plan that keeps every component resident). The decode's values are
+unchanged.
+
+| Qwen-Image-2.1-Turbo 1024x1024, fresh process | decode stage before | after | stable-diffusion.cpp |
+|---|---:|---:|---:|
+| RTX PRO 4000 Blackwell | 3.3-3.8 s | 1.8 s | 1.31 s |
+| A40 | 2.9-3.2 s | 1.55 s | 1.45-1.71 s |
+
+The anonymous host peak of the request fell from 3.2 to 1.6-1.7 GB. What is
+left on the Blackwell is the cuDNN FMA F32 convolutions themselves (1.4 s of
+the 1.65 s graph; stable-diffusion.cpp decodes with F16 convolutions).
+
+### Text encoder weights
+
+The fused text-encoder trunk bound its 5 GB of projections one by one while its
+graph was built, one pageable copy after another from one thread, inside the
+first prompt's encode. They now go through the GGML executor's bulk uploader
+before the first encode (`QwenImageTextEncoder.PreloadFusedWeights`). A40,
+Turbo 1024x1024, fresh processes: the text stage 2.48-2.74 -> 1.58-1.87 s
+(n = 3 each); no change on the Blackwell (1.0-1.1 s), where the stage is not
+upload-bound. stable-diffusion.cpp reports 0.68-0.90 s for a stage that does not
+include loading.
 
 ## Reference-image vision encoder
 
