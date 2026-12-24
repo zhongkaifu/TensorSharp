@@ -429,8 +429,14 @@ namespace TensorSharp.Server
         public int RunDeferredMediaWarmUps(TimeSpan? settle = null, TimeSpan? patience = null)
         {
             ModelBase model = Model;
-            if (model == null || model.PendingMediaWarmUps == 0)
+            if (model == null)
                 return 0;
+            if (model.PendingMediaWarmUps == 0)
+            {
+                // Nothing was deferred: from here on a companion this model loads warms inside its load.
+                model.DefersMediaWarmUps = false;
+                return 0;
+            }
             var watch = System.Diagnostics.Stopwatch.StartNew();
             TimeSpan wait = patience ?? TimeSpan.FromSeconds(30);
             object preparationLock = model.MediaPreparationLock;
@@ -468,6 +474,8 @@ namespace TensorSharp.Server
                 int ran;
                 using (TensorSharp.Runtime.StartupTimeline.Begin("companion warm-ups (after ready)"))
                     ran = ReferenceEquals(Model, model) ? model.RunMediaWarmUps() : 0;
+                // The host has run what it deferred: a companion this model loads from here on warms inside its load.
+                model.DefersMediaWarmUps = false;
                 _logger.LogInformation(LogEventIds.HostConfiguration,
                     "Companion warm-up after ready: {Count} encoder(s) in {ElapsedMs:F1} ms (waited {WaitedMs:F0} ms for an idle moment)",
                     ran, watch.Elapsed.TotalMilliseconds - waitedMs, waitedMs);

@@ -136,6 +136,11 @@ public sealed class DeferredMediaWarmUpTests : IDisposable
         Assert.Equal(1, model.WarmUps);
         Assert.Equal(0, service.RunDeferredMediaWarmUps(settle: TimeSpan.Zero, patience: TimeSpan.FromSeconds(5)));
         Assert.Equal(1, model.WarmUps);
+
+        // What this model loads after the host ran its deferred batch warms inside the load again.
+        model.MultimodalInjector.LoadProjectors(WriteMinimalGguf("p2.gguf"));
+        Assert.Equal(2, model.WarmUps);
+        Assert.Equal(0, model.PendingMediaWarmUps);
     }
 
     [Fact]
