@@ -197,6 +197,8 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         }
         Assert.Single(Directory.GetFiles(costs, "*.json"));
         Assert.Contains(SpeculationCostTable.BuildId, table.Identity);
+        // (The processor, where a host's name was: another container on the same kind of machine finds the table.)
+        Assert.StartsWith(StandardDecoderModel.SpecCostProcessor(), table.Identity.Split('|')[5]);
 
         // Every window the trunk takes on this executor is timed, the plain step too, and the drafter's passes.
         Assert.True(table.PlainMicros > 0);

@@ -7,7 +7,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 
+using TensorSharp.Cuda;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
@@ -118,18 +121,63 @@ public abstract partial class StandardDecoderModel
         }
     }
 
-    /// <summary>The device part of a table's key: the machine, the devices its GPU backends were limited to, and the
+    /// <summary>The device part of a table's key: the processor, the devices its GPU backends were limited to, and the
     /// name of each device the model runs on (a host with different cards keeps a table for each: the same build and
-    /// model on its other card costs differently).</summary>
+    /// model on its other card costs differently). Not the host's name: a container gets a new one at every start, and
+    /// would measure again beside the table it had kept on a volume.</summary>
     private string SpecCostDevice()
     {
-        string device = Environment.MachineName;
-        foreach (string name in new[] { "CUDA_VISIBLE_DEVICES", "GGML_VK_VISIBLE_DEVICES" })
-            if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } visible)
-                device += $"/{name}={visible}";
         var context = GgmlDeviceContext;
-        return device + SpecCostDeviceNames(context?.BackendType.ToString(), context?.DeviceIds,
-            id => TensorSharp.GGML.GgmlBasicOps.GetGpuDeviceDescription(context.BackendType, id));
+        string devices = _allocator is CudaAllocator cuda
+            ? SpecCostDeviceNames("Cuda", [cuda.DeviceId], id => CudaDevice.GetDevice(id).Name)
+            : SpecCostDeviceNames(context?.BackendType.ToString(), context?.DeviceIds,
+                id => TensorSharp.GGML.GgmlBasicOps.GetGpuDeviceDescription(context.BackendType, id));
+        return SpecCostDevice(SpecCostProcessor(), Environment.GetEnvironmentVariable, devices);
+    }
+
+    /// <summary><see cref="SpecCostDevice()"/> of its parts: all that a key knows of the host.</summary>
+    internal static string SpecCostDevice(string processor, Func<string, string> variable, string devices)
+    {
+        string device = processor;
+        foreach (string name in new[] { "CUDA_VISIBLE_DEVICES", "GGML_VK_VISIBLE_DEVICES" })
+            if (variable(name) is { Length: > 0 } visible)
+                device += $"/{name}={visible}";
+        return device + devices;
+    }
+
+    /// <summary>The processor: its architecture, its name where the system gives one, and the threads this process may use.</summary>
+    internal static string SpecCostProcessor()
+    {
+        string name = null;
+        try
+        {
+            if (OperatingSystem.IsLinux()) name = ProcessorInCpuInfo(File.ReadLines("/proc/cpuinfo"));
+            else if (OperatingSystem.IsWindows()) name = Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER");
+            else name = CpuWorkerPool.MacProcessorName();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return $"{RuntimeInformation.ProcessArchitecture}{(string.IsNullOrWhiteSpace(name) ? "" : "=" + name.Trim())} x{Environment.ProcessorCount}";
+    }
+
+    /// <summary>The processor in the lines of /proc/cpuinfo: its model name, or where the kernel gives none (ARM64) the
+    /// implementer and part number of each kind of core. Empty where it gives neither.</summary>
+    internal static string ProcessorInCpuInfo(IEnumerable<string> lines)
+    {
+        string implementer = "";
+        var cores = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (string line in lines)
+        {
+            int colon = line.IndexOf(':');
+            if (colon < 0) continue;
+            string value = line[(colon + 1)..].Trim();
+            switch (line[..colon].Trim())
+            {
+                case "model name": return value;
+                case "CPU implementer": implementer = value; break;
+                case "CPU part": cores.Add($"{implementer}/{value}"); break;
+            }
+        }
+        return string.Join('+', cores);
     }
 
     /// <summary>"/backend:index=name" for each device (the index alone where the backend gives no name); empty without devices.</summary>

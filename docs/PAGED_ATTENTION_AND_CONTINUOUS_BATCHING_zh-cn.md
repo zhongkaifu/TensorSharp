@@ -351,6 +351,41 @@ Hunyuan Dense 没有实现投机主干，对任何算法（包括 n-gram）都�
 前缀缓存；Qwen 3.5 家族的 NextN 头会在复用前缀之后重启自己的私有缓存（见
 [Arming after a reused KV prefix](speculative_decoding.md#arming-after-a-reused-kv-prefix)，英文）。
 
+### 投机成本表与首次启动
+
+投机步起草多少、验证多少行，由一张实测的成本表决定（`SpeculationCostTable`，见
+[Windows and drafts from measured cost](speculative_decoding.md#windows-and-drafts-from-measured-cost)，英文）：各行数的验证步、
+草稿过程、普通解码步，以及 2、4、8、16 条序列同时运行的步各需多少时间。模型与其草稿器在某个设备上首次启动时测量一次并写入磁盘，
+之后的启动直接读取。`config/` 中的预设在一张 A40 上（`ggml_cuda`，模型文件已在页缓存中；从启动到 `/health` 首次应答；四次启动的中位数，
+Qwen4-35B-A3B 需要测量时为五次，26B-A4B 读取成本表时为一次）：
+
+| 模型 | 测量 | 就绪（需要测量） | 就绪（读取成本表） |
+|---|---|---|---|
+| Gemma 4 E4B Q8_0 | 2.9 秒 | 5.8 秒 | 2.7 秒 |
+| Gemma 4 26B-A4B UD-Q4_K_XL | 3.3 秒 | 7.1 秒 | 3.7 秒 |
+| Qwen4-35B-A3B UD-Q4_K_XL，DFlash2 | 8.2 秒 | 13.0 秒 | 4.8 秒 |
+
+某个构建的第一次启动还要多 1.2 到 2.7 秒（每个模型两到三次启动）：它还要编译启动所用的方法，并为之后的启动记录下来。
+
+每张表是一个约 2 KB 的 JSON 文件 `<model>-<hash>.json`，位于 `TENSORSHARP_SPEC_COSTS_DIR` 或 `~/.cache/tensorsharp/spec-costs/`
+（遵循 `XDG_CACHE_HOME`）。它的键包含模型文件、架构、草稿器、后端、处理器与进程可用的线程数、`CUDA_VISIBLE_DEVICES`、模型所用每个 GPU 的名称、
+调度器同时运行的最大序列数（`TS_SCHED_MAX_RUNNING_SEQS`）以及构建；其中任何一项不同（例如更新 TensorSharp 之后），启动时都会重新测量
+并另存一个文件。加载日志会写明是哪种情况：`Speculation costs: measured in N ms, written to PATH` 或 `Speculation costs: read PATH`。
+删除该文件即可重新测量。
+
+**在容器中**，主目录每次启动都是新的，因此每次启动都会测量。请把成本表的目录放在服务器用户可写的挂载上：新建的命名卷属于 root，而
+`TensorSharp.Server.Host/Dockers` 的镜像以 uid 1000 运行。启动所用方法与 CUDA 内核的记录也可以放到同一个挂载上
+（`TENSORSHARP_JIT_PROFILE_DIR`；默认在服务器二进制旁，也就是容器自己的可写层里）：
+
+```bash
+docker run ... -v /srv/tensorsharp-cache:/cache \
+  -e TENSORSHARP_SPEC_COSTS_DIR=/cache/spec-costs -e TENSORSHARP_JIT_PROFILE_DIR=/cache/jit-profiles ...
+```
+
+同一镜像在同类机器上的下一个容器会直接读取它们：键中不含主机名，而每个容器都会得到新的主机名。以上由代码得出，尚未在容器中实际验证。
+目录不可写时，只是每次启动各自测量（加载日志中为 `not written: this launch only`）。`TS_SPEC_ADAPTIVE=0` 跳过测量，同时也放弃了它的用途：
+按实测成本选择的窗口与草稿长度，以及成本调节器。
+
 ## 模型状态
 
 `--no-continuous-batching`（`TS_SCHED_DISABLE_BATCHED=1`）会让所有模型都走按序列路径。
