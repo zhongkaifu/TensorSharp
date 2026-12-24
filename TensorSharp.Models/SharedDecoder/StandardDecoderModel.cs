@@ -830,7 +830,10 @@ namespace TensorSharp.Models
                 // Families reshape loaded weights here, while every host copy still exists:
                 // residency below may release them (direct and GGML CUDA preloads).
                 PrepareLoadedWeights();
-                TensorSharp.Runtime.StartupTimeline.Lap("weights: family reshapes");
+                // The bytes of what was fused, here and by the family, all together; a device that takes them from the files
+                // leaves them there (UploadDeviceWeights).
+                if (!UploadsFusedWeightsFromTheFiles) CompleteFusionCopies();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: family reshapes, fused bytes");
                 if (!multiDevice)
                     ApplyModelAlignedKvCacheDefault(_quantWeights);
                 if (_mesh.TensorParallel > 1)
@@ -962,8 +965,8 @@ namespace TensorSharp.Models
 
         private void FuseProjections()
         {
-            // The fusions' bytes are read together, by several workers, or left in the files for the device's upload to read
-            // (ModelBase.BeginFusionCopies).
+            // The fusions' bytes are read together, by several workers, once the family has reshaped its weights too, or left in
+            // the files for the device's upload to read (ModelBase.BeginFusionCopies).
             BeginFusionCopies();
             try
             {
@@ -985,8 +988,6 @@ namespace TensorSharp.Models
                 AbandonFusionCopies();
                 throw;
             }
-            if (!UploadsFusedWeightsFromTheFiles)
-                CompleteFusionCopies();
 
             _qkvFused = new bool[TotalLayers];
             _gateUpFused = new bool[TotalLayers];

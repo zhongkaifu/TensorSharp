@@ -178,12 +178,13 @@ namespace TensorSharp.Models
             return stacks.ToArray();
         }
 
-        /// <summary>The file-backed weights besides the routed experts and the host-only tables (what the shared loader uploads).</summary>
+        /// <summary>The weights besides the routed experts and the host-only tables that the shared loader uploads from the
+        /// files, those fused out of several of their parts included.</summary>
         private long NonExpertDeviceBytes()
         {
             long bytes = 0;
             foreach (var (name, q) in _quantWeights)
-                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && q.IsFileBacked) bytes += q.RawBytes;
+                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && (q.IsFileBacked || q.IsUnfilled)) bytes += q.RawBytes;
             return bytes;
         }
 
