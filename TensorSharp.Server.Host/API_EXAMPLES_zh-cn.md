@@ -928,6 +928,14 @@ DeepSeek V4.1、MiniMax-M3、LFM3 与使用 Qwen4 模板的模型在解码时用
 
 将 assistant 的 `tool_calls` 与一条 `{"role": "tool", "tool_call_id": "...", "content": "..."}` 消息追加到 messages，即可继续工具循环。
 
+`"stream": true` 时，模型一写出调用名，调用就会打开：一个 `tool_calls` 增量，含 `index`、`id`、`type` 与
+`function.name`，`arguments` 为空。调用完整后，同一 `index` 的第二个增量一次性给出完整的 `arguments` 字符串，
+已按工具的 schema 定型（参数不逐段流出）。在调用名之后被截断（`max_tokens`）或无法解析的调用保留空的 `arguments`
+（不是 JSON），也不会使 `finish_reason` 成为 `tool_calls`（被 token 预算截断的调用以 `length` 结束流）：只有参数能解析时
+才执行调用。这样的调用可以原样放回后续请求的历史中：空的 `arguments` 按无参数读取。
+DeepSeek V4.1（DSML）、MiniMax M3 与 Inkling 2 的调用要等整个调用块或消息完整后才能读取，因此仍像以前一样，每个调用
+以一个同时含名称与参数的增量送达。
+
 ### 自带工具的智能体客户端（pi、Codex、opencode）
 
 [pi](https://pi.dev) 这类编码智能体会发送自己的工具（`read`、`bash`、`edit`、`write`）并自行执行。这类请求与 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 上的所有请求一样（无论是否自带工具），只用客户端自己的消息与工具渲染：
@@ -1092,6 +1100,12 @@ curl -X POST http://localhost:5000/v1/responses \
 `arguments` 必须是 JSON 对象（按返回时的文本形式）；`output` 为字符串或 `input_text` 片段数组。其他非消息条目
 （`item_reference`、内置工具调用）会被跳过，并在服务端日志中记录警告。`text.format` 不能与 `reasoning` 或
 `tools` 同时使用（HTTP 400）。
+
+流式响应在模型写出调用名时立即添加 `function_call` 条目（`response.output_item.added`，`status: "in_progress"`，
+带 `name` 与 `call_id`，`arguments` 为空）。调用完整后，它收到一个含完整参数的
+`response.function_call_arguments.delta`、`response.function_call_arguments.done` 和 `response.output_item.done`
+（`status: "completed"`）。在调用名之后被截断的调用以 `status: "incomplete"`、`arguments` 为空的条目结束，
+所在响应为 `incomplete`。
 
 消息项同样接受媒体内容片段：`{"type": "input_image", "image_url": "data:image/...;base64,..."}`、
 `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`。支持 Chat Completions
@@ -1475,7 +1489,9 @@ curl -N http://localhost:5000/v1/messages \
 事件依次为 `message_start`、`content_block_start`、若干 `content_block_delta`（`text_delta`）、`content_block_stop`、
 带 `stop_reason` 与 `usage` 的 `message_delta`，最后是 `message_stop`（完整示例见[英文版](API_EXAMPLES.md#streaming)）。
 推理以 `thinking` 块流出（`thinking_delta` 事件，在 `content_block_stop` 之前有一个 `signature_delta`）；每个工具调用是
-一个 `tool_use` 块，其 `input` 以一个 `input_json_delta` 送达。`ping` 事件让空闲的流保持连接。`message_start` 在第一段
+一个 `tool_use` 块：模型一写出调用名，块就开始（`content_block_start` 带工具的 `name` 与 `id`），调用完整后
+其完整 `input` 以一个 `input_json_delta` 送达。在调用名之后被截断的调用是一个没有 input 的块，消息的 `stop_reason`
+此时为 `max_tokens` 而不是 `tool_use`。`ping` 事件让空闲的流保持连接。`message_start` 在第一段
 输出就绪时才发送，因此超出上下文的提示仍返回 HTTP 400；此后发生的失败以 `event: error`
 （`{"type": "error", "error": {"type": "api_error", ...}}`）结束流。
 

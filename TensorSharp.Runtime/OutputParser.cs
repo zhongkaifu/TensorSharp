@@ -263,6 +263,18 @@ namespace TensorSharp.Runtime
         public string? ToolCallName { get; set; }
 
         /// <summary>
+        /// The name of the call the model is writing, set on every result from the moment the
+        /// call's own syntax has fixed it until the call ends: if the call completes, it is
+        /// the next entry of <see cref="ToolCalls"/> and carries exactly this name. A stream
+        /// that shows a call's name before its arguments (the API routes) opens the call on
+        /// it. <see cref="ToolCallName"/> is a progress hint and may be a guess; this is set
+        /// only where name and call cannot come apart and everything written before the call
+        /// has been returned. A parser that cannot promise that leaves it null, and its calls
+        /// surface whole, as before. The call may still never complete (cut off, unreadable).
+        /// </summary>
+        public string? ToolCallStarted { get; set; }
+
+        /// <summary>
         /// Answer text that EARLIER results returned as <see cref="Content"/> and that
         /// turned out to be reasoning. Empty unless the consumer called
         /// <see cref="IOutputParser.AcceptRetractions"/>. It is always the exact end of
@@ -813,6 +825,10 @@ namespace TensorSharp.Runtime
                                 _toolReportedChars = reportable;
                             }
                             result.ToolCallName ??= ToolCallNameFrom(buf);
+                            // Not for a call inside a reply that is still undecided: the text
+                            // before it is held, and may yet prove to be reasoning.
+                            if (_toolOrigin != State.Undecided)
+                                result.ToolCallStarted ??= StartedCallName(buf);
                         }
                         break;
                 }
@@ -1241,6 +1257,32 @@ namespace TensorSharp.Runtime
             return m.Success ? m.Groups[1].Value : null;
         }
 
+        /// <summary>
+        /// <see cref="ParsedOutput.ToolCallStarted"/>: the name the completed call will carry,
+        /// read where <see cref="ParseToolCalls"/> will read it. The XML form names the call in
+        /// <c>&lt;function=NAME&gt;</c> at the start of the body; the JSON form when
+        /// <c>"name"</c> is the object's first member (<see cref="ToolCallFromJson"/> takes the
+        /// first); a Python call list in its first call. Any other body has no name until it
+        /// is complete.
+        /// </summary>
+        private static string? StartedCallName(string body)
+        {
+            ReadOnlySpan<char> text = body.AsSpan().TrimStart();
+            if (text.StartsWith(XmlCallOpen, StringComparison.Ordinal))
+            {
+                int close = text.IndexOf('>');
+                if (close < 0) return null;
+                ReadOnlySpan<char> name = text.Slice(XmlCallOpen.Length, close - XmlCallOpen.Length).Trim();
+                return name.Length > 0 ? name.ToString() : null;
+            }
+            Match m = JsonToolNameRe.Match(body);
+            if (m.Success)
+                // An escape would make the written text differ from the name it spells.
+                return m.Groups[1].Value.Contains('\\') ? null : m.Groups[1].Value;
+            m = PythonicToolNameRe.Match(body);
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
         private static readonly Regex PythonicToolNameRe = new(
             @"^\s*\[?\s*([A-Za-z_][\w.\-]*)\s*\(",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -1305,12 +1347,17 @@ namespace TensorSharp.Runtime
 
         private ToolCall? ToolCallFromJson(JsonElement element)
         {
-            if (element.ValueKind != JsonValueKind.Object
-                || !element.TryGetProperty("name", out var nameEl)
-                || nameEl.ValueKind != JsonValueKind.String)
+            if (element.ValueKind != JsonValueKind.Object) return null;
+            // The first "name" member, should the model repeat the key: the one a stream has
+            // already shown (StartedCallName).
+            JsonElement nameEl = default;
+            foreach (var member in element.EnumerateObject())
             {
-                return null;
+                if (!member.NameEquals("name")) continue;
+                nameEl = member.Value;
+                break;
             }
+            if (nameEl.ValueKind != JsonValueKind.String) return null;
             string? name = nameEl.GetString();
             if (string.IsNullOrEmpty(name)) return null;
 
@@ -1798,6 +1845,8 @@ namespace TensorSharp.Runtime
                                 _toolReportedChars = reportable;
                             }
                             result.ToolCallName ??= ToolCallNameFrom(buf);
+                            // call:NAME{ is where ParseGemma4ToolCall reads the name too.
+                            result.ToolCallStarted ??= ToolCallNameFrom(buf);
                         }
                         break;
                 }
@@ -2233,7 +2282,12 @@ namespace TensorSharp.Runtime
             result.Thinking = thinkingSb.ToString();
             result.ToolCallText = toolTextSb.ToString();
             if (IsToolCall())
+            {
+                // The header names the call, and BuildToolCall reads the name from it too.
                 result.ToolCallName = _currentRecipient!.Substring(FunctionPrefix.Length);
+                if (result.ToolCallName.Length > 0)
+                    result.ToolCallStarted = result.ToolCallName;
+            }
             if (toolCalls.Count > 0)
                 result.ToolCalls = toolCalls;
             return result;
@@ -2629,6 +2683,8 @@ namespace TensorSharp.Runtime
 
         private readonly bool _hasCommentaryChannel;
         private readonly ToolArgumentTyper _argumentTyper = new();
+        // ParsedOutput.ToolCallStarted of the call message being read.
+        private string? _startedCall;
 
         public MuseGlimmerOutputParser() : this(hasCommentaryChannel: false) { }
 
@@ -2662,6 +2718,7 @@ namespace TensorSharp.Runtime
         public void Init(bool enableThinking, List<ToolFunction>? tools)
         {
             _argumentTyper.Reset(tools);
+            _startedCall = null;
             _buffer.Clear();
             _toolArgs.Clear();
             _state = MState.ParsingHeader;
@@ -2835,7 +2892,14 @@ namespace TensorSharp.Runtime
             result.Thinking = thinkingSb.ToString();
             result.ToolCallText = toolTextSb.ToString();
             if (IsToolCall())
+            {
                 result.ToolCallName = _currentRecipient;
+                // The call is named by its invoke element when it has one (BuildAtemToolCall),
+                // which a call opens with: until that is written the name is not final.
+                if (_startedCall == null && _toolArgs.Length <= MaxInvokeNameSearch)
+                    _startedCall = AtemInvokeName(_toolArgs.ToString());
+                result.ToolCallStarted = _startedCall;
+            }
             if (toolCalls.Count > 0)
                 result.ToolCalls = toolCalls;
             return result;
@@ -2913,6 +2977,21 @@ namespace TensorSharp.Runtime
             }
             _toolArgs.Clear();
             _currentRecipient = null;
+            _startedCall = null;
+        }
+
+        // The invoke element opens the call's body; a body this long without one has none.
+        private const int MaxInvokeNameSearch = 512;
+
+        /// <summary>The name in the body's first <c>&lt;atem:invoke name="..."&gt;</c>, once it is complete.</summary>
+        private static string? AtemInvokeName(string body)
+        {
+            const string invokeOpen = "<atem:invoke name=\"";
+            int inv = body.IndexOf(invokeOpen, StringComparison.Ordinal);
+            if (inv < 0) return null;
+            int nameStart = inv + invokeOpen.Length;
+            int nameEnd = body.IndexOf('"', nameStart);
+            return nameEnd > nameStart ? body.Substring(nameStart, nameEnd - nameStart) : null;
         }
 
         /// <summary>
@@ -2932,15 +3011,7 @@ namespace TensorSharp.Runtime
         internal static ToolCall? BuildAtemToolCall(string recipient, string body, int index,
             ToolArgumentTyper? typer = null)
         {
-            string name = recipient;
-            const string invokeOpen = "<atem:invoke name=\"";
-            int inv = body.IndexOf(invokeOpen, StringComparison.Ordinal);
-            if (inv >= 0)
-            {
-                int nameStart = inv + invokeOpen.Length;
-                int nameEnd = body.IndexOf('"', nameStart);
-                if (nameEnd > nameStart) name = body.Substring(nameStart, nameEnd - nameStart);
-            }
+            string name = AtemInvokeName(body) ?? recipient;
             if (string.IsNullOrEmpty(name)) return null;
 
             var args = new Dictionary<string, object?>();
@@ -3270,6 +3341,15 @@ namespace TensorSharp.Runtime
                             ParseGlmToolCall(buf, toolCalls);
                             _buffer.Clear();
                             _state = State.Content;
+                        }
+                        else
+                        {
+                            // The name ends where the first argument begins, which is also
+                            // where ParseGlmToolCall reads it.
+                            int startedNameEnd = buf.IndexOf("<arg_key>", StringComparison.Ordinal);
+                            string startedName = startedNameEnd > 0 ? buf.Substring(0, startedNameEnd).Trim() : string.Empty;
+                            if (startedName.Length > 0)
+                                result.ToolCallStarted = startedName;
                         }
                         break;
                     }

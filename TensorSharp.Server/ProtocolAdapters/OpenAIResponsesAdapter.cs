@@ -630,6 +630,84 @@ public sealed partial class OpenAIResponsesAdapter
             reasoningText.Clear();
         }
 
+        // The answer so far ends where another item begins (a function call the model has
+        // started): text after that item opens a new message, as reasoning does.
+        async Task CloseMessageAsync(string status = "completed")
+        {
+            if (messageItemId == null)
+                return;
+            string text = messageText.ToString();
+            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.output_text.done",
+                OpenAIResponsesFactory.OutputTextDone(messageItemId, messageIndex, 0, text), ctx.RequestAborted).ConfigureAwait(false);
+            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.content_part.done",
+                OpenAIResponsesFactory.ContentPartDone(messageItemId, messageIndex, 0, text), ctx.RequestAborted).ConfigureAwait(false);
+            object item = OpenAIResponsesFactory.OutputMessageItem(messageItemId, text, status);
+            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.output_item.done",
+                OpenAIResponsesFactory.OutputItemDone(messageIndex, item), ctx.RequestAborted).ConfigureAwait(false);
+            closedItems.Add(messageIndex, item);
+            messageItemId = null;
+            messageText.Clear();
+        }
+
+        // A function call's item is added when the model has written the call's name and
+        // completed, with its arguments as one delta, when the call is (StreamedToolCalls).
+        var streamedCalls = new StreamedToolCalls(OpenAIResponsesFactory.NewCallId);
+        string? callItemId = null;
+        int callIndex = -1;
+
+        async Task OpenCallAsync(StreamedToolCall opened)
+        {
+            await CloseReasoningAsync().ConfigureAwait(false);
+            await CloseMessageAsync().ConfigureAwait(false);
+            callItemId = OpenAIResponsesFactory.NewFunctionCallItemId();
+            callIndex = outputIndex++;
+            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.output_item.added",
+                OpenAIResponsesFactory.OutputItemAdded(callIndex,
+                    OpenAIResponsesFactory.FunctionCallItem(callItemId, opened.Id, opened.Name, "", "in_progress")),
+                ctx.RequestAborted).ConfigureAwait(false);
+        }
+
+        // The open call's end: its arguments, or (cut off, unreadable) an incomplete item
+        // with none, which nothing can run.
+        async Task CloseCallAsync(StreamedToolCall closed)
+        {
+            if (callItemId == null)
+            {
+                if (closed.Step == StreamedToolCallStep.Arguments)
+                    toolCalls.Add(closed.Call!);
+                return;
+            }
+            object item;
+            if (closed.Step == StreamedToolCallStep.Arguments)
+            {
+                string arguments = OpenAIResponsesFactory.ArgumentsJson(closed.Call!);
+                await SseWriter.WriteNamedEventAsync(ctx.Response, "response.function_call_arguments.delta",
+                    OpenAIResponsesFactory.FunctionCallArgumentsDelta(callItemId, callIndex, arguments), ctx.RequestAborted).ConfigureAwait(false);
+                await SseWriter.WriteNamedEventAsync(ctx.Response, "response.function_call_arguments.done",
+                    OpenAIResponsesFactory.FunctionCallArgumentsDone(callItemId, callIndex, arguments), ctx.RequestAborted).ConfigureAwait(false);
+                item = OpenAIResponsesFactory.FunctionCallItem(callItemId, closed.Id, closed.Call!);
+            }
+            else
+                item = OpenAIResponsesFactory.FunctionCallItem(callItemId, closed.Id, closed.Name, "", "incomplete");
+            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.output_item.done",
+                OpenAIResponsesFactory.OutputItemDone(callIndex, item), ctx.RequestAborted).ConfigureAwait(false);
+            closedItems.Add(callIndex, item);
+            callItemId = null;
+        }
+
+        async Task EmitParsedAsync(ParsedOutput parsed, bool truncated = false)
+        {
+            StreamedToolCalls.Steps callSteps = streamedCalls.Observe(parsed, truncated);
+            if (callSteps.Closed is { } closedCall)
+                await CloseCallAsync(closedCall).ConfigureAwait(false);
+            foreach (StreamedToolCall whole in callSteps.Whole)
+                toolCalls.Add(whole.Call!);
+            await EmitReasoningAsync(parsed.Thinking).ConfigureAwait(false);
+            await EmitDeltaAsync(parsed.Content).ConfigureAwait(false);
+            if (callSteps.Opened is { } openedCall)
+                await OpenCallAsync(openedCall).ConfigureAwait(false);
+        }
+
         await foreach (var update
             in _svc.ChatStreamWithSkillsAsync(inferenceMessages, maxOutputTokens, ctx.RequestAborted, samplingConfig, tools, enableThinking, skillPlan, skillLogger, lora).ConfigureAwait(false))
         {
@@ -670,11 +748,7 @@ public sealed partial class OpenAIResponsesAdapter
 
                 if (parser != null)
                 {
-                    var parsed = parser.Add(update.Piece, false);
-                    if (parsed.ToolCalls != null && parsed.ToolCalls.Count > 0)
-                        toolCalls.AddRange(parsed.ToolCalls);
-                    await EmitReasoningAsync(parsed.Thinking).ConfigureAwait(false);
-                    await EmitDeltaAsync(parsed.Content).ConfigureAwait(false);
+                    await EmitParsedAsync(parser.Add(update.Piece, false)).ConfigureAwait(false);
                     continue;
                 }
 
@@ -719,11 +793,10 @@ public sealed partial class OpenAIResponsesAdapter
         }
         else if (parser != null && !sawParsedUpdate)
         {
-            var finalParsed = parser.Add("", true);
-            if (finalParsed.ToolCalls != null && finalParsed.ToolCalls.Count > 0)
-                toolCalls.AddRange(finalParsed.ToolCalls);
-            await EmitReasoningAsync(finalParsed.Thinking).ConfigureAwait(false);
-            await EmitDeltaAsync(finalParsed.Content).ConfigureAwait(false);
+            await EmitParsedAsync(parser.Add("", true), FinishReasonMapper.IsTruncated(pipelineFinishReason)).ConfigureAwait(false);
+            // A call still open at the end of the reply was cut off.
+            if (streamedCalls.Finish() is { } cutOff)
+                await CloseCallAsync(cutOff).ConfigureAwait(false);
         }
 
         if (knowledgeAnswer != null)
@@ -732,18 +805,7 @@ public sealed partial class OpenAIResponsesAdapter
         // Reasoning still open at the end was cut short with the response when it is incomplete.
         await CloseReasoningAsync(itemStatus).ConfigureAwait(false);
 
-        if (messageItemId != null)
-        {
-            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.output_text.done",
-                OpenAIResponsesFactory.OutputTextDone(messageItemId, messageIndex, 0, messageText.ToString()), ctx.RequestAborted).ConfigureAwait(false);
-            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.content_part.done",
-                OpenAIResponsesFactory.ContentPartDone(messageItemId, messageIndex, 0, messageText.ToString()), ctx.RequestAborted).ConfigureAwait(false);
-
-            var finishedItem = OpenAIResponsesFactory.OutputMessageItem(messageItemId, messageText.ToString(), itemStatus);
-            await SseWriter.WriteNamedEventAsync(ctx.Response, "response.output_item.done",
-                OpenAIResponsesFactory.OutputItemDone(messageIndex, finishedItem), ctx.RequestAborted).ConfigureAwait(false);
-            closedItems.Add(messageIndex, finishedItem);
-        }
+        await CloseMessageAsync(itemStatus).ConfigureAwait(false);
         output.AddRange(closedItems.Values);
 
         foreach (var call in toolCalls)

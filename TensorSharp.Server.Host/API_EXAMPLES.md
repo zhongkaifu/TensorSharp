@@ -1003,6 +1003,15 @@ When the model emits a tool call the response uses OpenAI-style fields:
 
 Append the assistant `tool_calls` plus a follow-up `{"role": "tool", "tool_call_id": "...", "content": "..."}` message to continue the loop.
 
+With `"stream": true` a call opens as soon as the model has written its name: one `tool_calls` delta with
+`index`, `id`, `type` and `function.name` and empty `arguments`. When the call is complete, a second delta for the
+same `index` carries the whole `arguments` string at once, typed by the tool's schema (arguments are not streamed
+piece by piece). A call cut off after its name (`max_tokens`) or left unreadable keeps empty `arguments`, which is not
+JSON, and does not make the `finish_reason` `tool_calls` (a call cut off by the budget ends the stream with
+`length`): run a call only when its arguments parse. Such a call may be sent back in the history as it was received:
+empty `arguments` are read as no arguments. DeepSeek V4.1 (DSML), MiniMax M3 and Inkling 2 calls are read only when
+their whole block or message is complete, so each is one delta with name and arguments, as before.
+
 ### Agent clients that run their own tools (pi, Codex, opencode)
 
 A coding agent such as [pi](https://pi.dev) sends its own tools (`read`, `bash`,
@@ -1226,6 +1235,12 @@ then one `function_call_output` per call:
 of `input_text` parts. Other item types without a message (`item_reference`, built-in tool calls) are
 skipped with a warning in the server log. `text.format` cannot be combined with `reasoning` or
 `tools` (HTTP 400).
+
+A stream adds a `function_call` item (`response.output_item.added`, `status: "in_progress"`, its `name` and
+`call_id`, empty `arguments`) as soon as the model has written the call's name. When the call is complete it gets
+one `response.function_call_arguments.delta` with the whole arguments, `response.function_call_arguments.done` and
+`response.output_item.done` (`status: "completed"`). A call cut off after its name ends as an item with
+`status: "incomplete"` and empty `arguments`, in a response that is `incomplete`.
 
 Message items take media content parts as well: `{"type": "input_image", "image_url":
 "data:image/...;base64,..."}`, `{"type": "input_audio", "input_audio": {"data": "<base64>",
@@ -1678,8 +1693,10 @@ data: {"type":"message_stop"}
 ```
 
 Reasoning streams as a `thinking` block (`thinking_delta` events, then a `signature_delta` before its
-`content_block_stop`); each tool call is a `tool_use` block whose `input` arrives as one
-`input_json_delta`. `ping` events keep an idle stream open. `message_start` is sent when the first output
+`content_block_stop`); each tool call is a `tool_use` block that starts (`content_block_start` with the
+tool's `name` and `id`) as soon as the model has written the name, and whose whole `input` arrives as one
+`input_json_delta` when the call is complete. A call cut off after its name is a block with no input, and the
+message's `stop_reason` is then `max_tokens`, not `tool_use`. `ping` events keep an idle stream open. `message_start` is sent when the first output
 is ready, so a prompt that does not fit the context is still an HTTP 400; a failure after that ends the
 stream with `event: error` (`{"type": "error", "error": {"type": "api_error", ...}}`).
 

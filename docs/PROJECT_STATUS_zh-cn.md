@@ -5,6 +5,7 @@
 ## `main` 相对 v2026.12.09 的变化
 
 - **[工具调用参数](../FEATURES_zh-cn.md#工具调用--函数调用)** 在每个模型家族的解析器中都按工具声明的 schema 定型。Qwen4 写出的 `<parameter=recursive>` `True` 现在以 `true` 到达客户端，而不是字符串 `"True"`；字符串参数中的数字仍是字符串。
+- **[流式工具调用](../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)** 在模型写出调用名时立即打开（Chat Completions 的 `tool_calls` 增量、Responses 的 `function_call` 条目、Messages 的 `tool_use` 块）；调用结束时完整的、已定型的参数一次性送达。工具调用轮次的第一个增量不再等待整个调用生成完毕。在调用名之后被截断的调用保留空参数，回复不会以工具调用结束。
 - **[Muse-Glimmer 1.5 30B](models/muse-glimmer_zh-cn.md)** 接受文本、图像和带时间信息的视频帧。[INT4 预设](../config/muse-glimmer-1.5-30b.json)包含投影器与 DFlash 2 草稿模型，TensorAgent 的 32 GB 档条目可分别选装这两个文件。测试条件见 [M5 Pro 与 RTX A5000 对比报告](perf/muse-glimmer-1.5-comparison_zh-cn.md)。
 - **[DeepSeek V4.1 Flash 1214](models/deepseek41_zh-cn.md#运行-1214-预设)** 替换了 TensorAgent 中旧的 DeepSeek 条目。七分片 UD-Q2_K_XL 预设已有[四张 A40 上的 CUDA 验证](https://github.com/zhongkaifu/TensorSharp/pull/494)和[单张 A40 上使用主机专家的 Vulkan 文本测试](https://github.com/zhongkaifu/TensorSharp/pull/497)。旧版 1017 基准使用了不同权重。[GLM-5.3-Flash](models/glm_zh-cn.md) 各后端现已统一使用共享解码运行时，包括多节点 `ggml_cuda`。
 - **[CLI 与服务端默认设置](../USAGE_zh-cn.md)** 在 macOS 上选择 `ggml_metal`，Windows 和 Linux 上若构建与设备均支持 CUDA 则优先选择 `ggml_cuda`，否则使用 `ggml_cpu`。普通文本生成可用 `--max-tokens` 限制输出长度，未设上限时可持续到模型停止或上下文用满。`--max-context` 指定上下文硬上限，优先于 `MAX_CONTEXT`。

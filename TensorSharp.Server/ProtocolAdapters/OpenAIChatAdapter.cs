@@ -778,6 +778,9 @@ public sealed partial class OpenAIChatAdapter
 
         IOutputParser? parser = null;
         bool sawToolCall = false;
+        // A call's name is written when the model has written it, its arguments when the
+        // call is complete (StreamedToolCalls).
+        var streamedCalls = new StreamedToolCalls(OpenAIResponseFactory.NewToolCallId);
         // Set once the skills loop hands over pre-parsed pieces, so the structured
         // flush below does not run a parser over text that has already been through
         // one.
@@ -857,12 +860,13 @@ public sealed partial class OpenAIChatAdapter
                 if (parser != null)
                 {
                     var parsed = parser.Add(piece, false);
-                    if (parsed.ToolCalls != null && parsed.ToolCalls.Count > 0)
+                    StreamedToolCalls.Steps callSteps = streamedCalls.Observe(parsed);
+                    if (callSteps.CompletedAny)
                     {
                         sawToolCall = true;
                         spoken?.EndOfRound();
                         await SseWriter.WriteEventAsync(ctx.Response,
-                            OpenAIResponseFactory.ToolCallsChunk(requestId, _svc.LoadedModelName, parsed.ToolCalls),
+                            OpenAIResponseFactory.ToolCallDeltasChunk(requestId, _svc.LoadedModelName, CompletedCalls(callSteps)),
                             ctx.RequestAborted).ConfigureAwait(false);
                     }
                     // Stream the model's reasoning ("analysis"/thinking channel)
@@ -878,16 +882,17 @@ public sealed partial class OpenAIChatAdapter
                             ctx.RequestAborted).ConfigureAwait(false);
                     }
                     string emitContent = parsed.Content ?? "";
-                    if (emitContent.Length == 0)
-                        continue;
-                    string chunkContent = emitContent;
-                    if (jsonObjectFilter != null)
+                    if (emitContent.Length > 0)
                     {
-                        chunkContent = jsonObjectFilter.Feed(chunkContent);
-                        if (chunkContent.Length == 0)
-                            continue;
+                        string chunkContent = jsonObjectFilter != null ? jsonObjectFilter.Feed(emitContent) : emitContent;
+                        if (chunkContent.Length > 0)
+                            await EmitContentAsync(chunkContent).ConfigureAwait(false);
                     }
-                    await EmitContentAsync(chunkContent).ConfigureAwait(false);
+                    // The call the model has begun: its name now, its arguments when it is complete.
+                    if (callSteps.Opened is { } opened)
+                        await SseWriter.WriteEventAsync(ctx.Response,
+                            OpenAIResponseFactory.ToolCallDeltasChunk(requestId, _svc.LoadedModelName, new[] { opened }),
+                            ctx.RequestAborted).ConfigureAwait(false);
                     continue;
                 }
 
@@ -914,11 +919,14 @@ public sealed partial class OpenAIChatAdapter
             if (parser != null && !preParsed)
             {
                 var finalParsed = parser.Add("", true);
-                if (finalParsed.ToolCalls != null && finalParsed.ToolCalls.Count > 0)
+                // A call the reply was cut off in gets no arguments, and the finish reason
+                // below is not "tool_calls" on its account.
+                StreamedToolCalls.Steps finalSteps = streamedCalls.Observe(finalParsed, FinishReasonMapper.IsTruncated(update.FinishReason));
+                if (finalSteps.CompletedAny)
                 {
                     sawToolCall = true;
                     await SseWriter.WriteEventAsync(ctx.Response,
-                        OpenAIResponseFactory.ToolCallsChunk(requestId, _svc.LoadedModelName, finalParsed.ToolCalls),
+                        OpenAIResponseFactory.ToolCallDeltasChunk(requestId, _svc.LoadedModelName, CompletedCalls(finalSteps)),
                         ctx.RequestAborted).ConfigureAwait(false);
                 }
 
@@ -962,6 +970,16 @@ public sealed partial class OpenAIChatAdapter
             await SseWriter.WriteDoneSentinelAsync(ctx.Response, ctx.RequestAborted).ConfigureAwait(false);
             await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The calls a parser result completed, in order: the arguments of the one that was open, then whole calls.</summary>
+    private static List<StreamedToolCall> CompletedCalls(StreamedToolCalls.Steps steps)
+    {
+        var completed = new List<StreamedToolCall>(steps.Whole.Count + 1);
+        if (steps.Closed is { Step: StreamedToolCallStep.Arguments } arguments)
+            completed.Add(arguments);
+        completed.AddRange(steps.Whole);
+        return completed;
     }
 
     /// <summary>A whole spoken reply's content spoken (after the text is complete): its <c>message.audio</c>, or null when
