@@ -138,16 +138,17 @@ public partial class QwenXmlToolGrammarTests
     }
 
     /// <summary>What the grammar cannot help: a reply that never writes <c>&lt;tool_call&gt;</c> starts none, as on
-    /// llama.cpp's server. Qwen4 wrote both forms in place of a call, and the client gets them as text.</summary>
+    /// llama.cpp's server. Qwen4 wrote both forms in place of a call. The parser still reads a complete invoke block as the
+    /// call it is (<see cref="InvokeFormToolCallTests"/>); the other form reaches the client as text.</summary>
     [Theory]
     [InlineData("I'll look.\n\n<note>\n<parameter=text>\na\n</parameter>\n</function>\n</tool_call>")]
-    [InlineData("<function_calls>\n<invoke name=\"note\">\n<parameter name=\"text\">a</parameter>\n</invoke>\n</function_calls>")]
-    public void Auto_AReplyThatNeverOpensACallIsNotHeld(string reply)
+    [InlineData("<function_calls>\n<invoke name=\"note\">\n<parameter name=\"text\">a</parameter>\n</invoke>\n</function_calls>", "note {\"text\":\"a\"}")]
+    public void Auto_AReplyThatNeverOpensACallIsNotHeld(string reply, params string[] calls)
     {
         GrammarConstraint constraint = Auto(Desk);
         Assert.Equal(-1, FirstRejected(constraint, Tokens, reply));
         Assert.True(constraint.IsIdle && constraint.IsComplete);
-        Assert.Empty(Parsed("qwen4exp", Desk, reply).Calls);
+        Assert.Equal(calls, Parsed("qwen4exp", Desk, reply).Calls);
     }
 
     [Theory]
