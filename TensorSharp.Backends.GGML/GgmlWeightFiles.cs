@@ -31,7 +31,8 @@ namespace TensorSharp.GGML
     /// <paramref name="FileOffset"/>: contiguous (<paramref name="SourceRow"/> 0), or rows of <paramref name="RowBytes"/> each
     /// <paramref name="SourceRow"/> bytes apart in the file (a column slice of a row-major weight). The pieces of one
     /// <paramref name="Group"/> are served by one read of the file range they span (every tensor-parallel rank's slice of one
-    /// expert: its bytes read once and cut for each rank); a group spans at most 256 MiB of one file.</summary>
+    /// expert: its bytes read once and cut for each rank); a group of several pieces spans at most 256 MiB of one file, one of a
+    /// single contiguous piece (a part of a fused weight) may be any length.</summary>
     public readonly record struct GgmlWeightFilePiece(int Item, int Path, long FileOffset, long TensorOffset, long Length,
         long SourceRow, long RowBytes, long Group);
 

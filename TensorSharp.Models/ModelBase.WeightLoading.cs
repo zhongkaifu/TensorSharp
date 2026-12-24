@@ -580,9 +580,20 @@ namespace TensorSharp.Models
             EnsureQuantBackendAvailable();
 
             var deviceWeights = new List<GgmlWeightFile>();
+            var pieces = new List<GgmlWeightFilePiece>();
             var names = new List<string>();
             var filePaths = new List<string>();
             var filePathIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+            int PathOf(GgufFile file)
+            {
+                string path = file.FilePaths[0];
+                if (!filePathIndex.TryGetValue(path, out int index))
+                {
+                    filePathIndex[path] = index = filePaths.Count;
+                    filePaths.Add(path);
+                }
+                return index;
+            }
             foreach (var kv in _quantWeights)
             {
                 string weightName = kv.Key;
@@ -618,32 +629,41 @@ namespace TensorSharp.Models
                 // whichever rank is active when their layer runs, so they distribute across the GPUs for free.
                 int rank = LayerSplitDegree > 1 ? PreloadRankForWeight(weightName) : 0;
                 IntPtr cacheKey = qw.EnsureDeviceCacheKey();
-                // All together (GgmlWeightFiles): the weights the model files hold as they are straight from the files, in
-                // contiguous per-thread ranges, the mapping never touched; one no file holds as it is (projections fused at
-                // load, a converted copy) from its host bytes, by the same readers. Those went one at a time from this
-                // thread: Gemma 4 E4B's 2.4 GiB of fused projections took 0.6 s of an A40 VM's start.
+                // All together (GgmlWeightFiles): the weights the model files hold as they are, and the parts of those fused at
+                // load, straight from the files, in contiguous per-thread ranges, the mapping never touched; one no file holds
+                // (a converted copy) from its host bytes, by the same readers. The fused ones were copied together in host
+                // memory first and uploaded one at a time from this thread: 0.3 + 0.6 s of an A40 VM's start for Gemma 4 E4B's
+                // 2.4 GiB of them.
+                IntPtr host = qw.HostAddress;
                 int pathIndex = -1;
                 long offset = 0;
-                GgufFile file = null;
-                bool inFile = qw.IsFileBacked && _gguf != null && _gguf.TryResolveMapped(qw.Data, qw.RawBytes, out file, out offset);
-                if (inFile)
+                bool packed = false;
+                if (qw.IsFileBacked && _gguf != null && _gguf.TryResolveMapped(host, qw.RawBytes, out GgufFile file, out offset))
                 {
-                    string path = file.FilePaths[0];
-                    if (!filePathIndex.TryGetValue(path, out pathIndex))
+                    pathIndex = PathOf(file);
+                    packed = ReadsPackedInt4(weightName, qw);
+                }
+                else if (!ShouldRetainCudaHostQuantWeight(weightName) && qw.TryGetFileRanges(_gguf, out var ranges))
+                {
+                    pathIndex = GgmlWeightFile.Pieced;
+                    long at = 0;
+                    foreach (var (part, partOffset, partBytes) in ranges)
                     {
-                        filePathIndex[path] = pathIndex = filePaths.Count;
-                        filePaths.Add(path);
+                        pieces.Add(new GgmlWeightFilePiece(deviceWeights.Count, PathOf(part), partOffset, at, partBytes, 0, 0, pieces.Count));
+                        at += partBytes;
                     }
                 }
-                deviceWeights.Add(new GgmlWeightFile(cacheKey, qw.Data, qw.RawBytes, qw.GgmlType, qw.Ne0, qw.Ne1, 1, rank,
-                    pathIndex, offset, inFile && ReadsPackedInt4(weightName, qw)));
+                else
+                    host = qw.Data;
+                deviceWeights.Add(new GgmlWeightFile(cacheKey, host, qw.RawBytes, qw.GgmlType, qw.Ne0, qw.Ne1, 1, rank,
+                    pathIndex, offset, packed));
                 names.Add(weightName);
             }
 
             _cudaQuantWeightsPrepared = true;
             if (deviceWeights.Count > 0)
             {
-                _deferredWeightFiles = new DeferredWeightFiles(deviceWeights, names, filePaths);
+                _deferredWeightFiles = new DeferredWeightFiles(deviceWeights, pieces, names, filePaths);
                 // A family that uploads more weights after its plan (a runtime family's routed experts) sends these with them,
                 // as one batch: its plan counts them as pending (DeferredWeightFileBytes).
                 if (!DefersWeightFileUpload)
@@ -651,6 +671,7 @@ namespace TensorSharp.Models
                 return;
             }
 
+            CompleteFusionCopies();
             bool mapped = false;
             foreach (QuantizedWeight qw in _quantWeights.Values)
                 if (qw.HasExternalHostView) { mapped = true; break; }
@@ -659,8 +680,9 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The weights the GGML preload has bound to no device yet (see <see cref="DefersWeightFileUpload"/>): ranges of
-        /// the model files, and the host copies no file holds.</summary>
-        private sealed record DeferredWeightFiles(List<GgmlWeightFile> Weights, List<string> Names, List<string> Paths);
+        /// the model files, weights fused out of several of them (<paramref name="Pieces"/>), and host copies no file holds.</summary>
+        private sealed record DeferredWeightFiles(List<GgmlWeightFile> Weights, List<GgmlWeightFilePiece> Pieces, List<string> Names,
+            List<string> Paths);
 
         private DeferredWeightFiles _deferredWeightFiles;
 
@@ -712,8 +734,9 @@ namespace TensorSharp.Models
                 weights.Add(w with { Path = path });
             }
             int first = deferred?.Weights.Count ?? 0;
-            GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(weights, paths, WeightFileReaderCount, HostMappedWeightBytes(),
-                Config?.Architecture ?? _backend.ToString());
+            GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(weights,
+                (IReadOnlyList<GgmlWeightFilePiece>)deferred?.Pieces ?? Array.Empty<GgmlWeightFilePiece>(), paths, WeightFileReaderCount,
+                HostMappedWeightBytes(), Config?.Architecture ?? _backend.ToString());
             if (deferred != null)
             {
                 long preloadedBytes = 0;
@@ -736,6 +759,8 @@ namespace TensorSharp.Models
                     if (!ShouldRetainCudaHostQuantWeight(weightName))
                         qw.ReleaseHostData();
                 }
+                // What the host serves (an offloaded layer's fused projections) reads its bytes while the files are mapped.
+                CompleteFusionCopies();
                 bool mapped = false;
                 foreach (QuantizedWeight qw in _quantWeights.Values)
                     if (qw.HasExternalHostView) { mapped = true; break; }
@@ -1464,42 +1489,46 @@ namespace TensorSharp.Models
                 return false;
             }
 
-            // While a load's fusions are batched, a copy out of the file's mapping is only listed (CompleteFusionCopies).
-            if (_fusionCopies != null && QuantizedWeight.TryConcatDeferred(weights, _fusionCopies, out fused))
+            // While a load's fusions are batched, a weight fused out of the file's mapping has no bytes of its own yet
+            // (CompleteFusionCopies).
+            if (_unfilledFusions != null && QuantizedWeight.TryConcatDeferred(weights, out fused))
+            {
+                _unfilledFusions.Add(fused);
                 return true;
+            }
             fused = QuantizedWeight.ConcatOrCreateCopy(weights);
             return true;
         }
 
-        /// <summary>The copies the fusions of an open batch listed instead of making (source, bytes, destination), or null
-        /// outside a batch.</summary>
-        private List<(IntPtr Source, long Bytes, IntPtr Destination)> _fusionCopies;
+        /// <summary>The weights an open batch fused without reading their bytes, or null outside a batch.</summary>
+        private List<QuantizedWeight> _unfilledFusions;
 
         /// <summary>
         /// Batch the fusion copies from here to <see cref="CompleteFusionCopies"/>: a fused projection whose sources lie
-        /// apart in the file is made over its buffer at once and its bytes are copied when the batch completes, all the
-        /// batch's copies by several workers. Nothing may read a fused weight's bytes in between (the fusion passes only
-        /// rename and record them). Gemma 4 E4B Q8_0 joins 24 Q/K/V triples and 42 gate/up pairs, 2.8 GB: copied one after
-        /// another they took 1.8 s of a 3.6 s decoder load (RTX PRO 4000 host, warm page cache), each copy faulting its
-        /// fresh pages in on one thread.
+        /// apart in the file is made without its bytes, which are read when the batch completes, all the batch's by several
+        /// workers (or by whoever asks for one weight's before that: <see cref="QuantizedWeight.Data"/>). Gemma 4 E4B Q8_0
+        /// joins 24 Q/K/V triples and 42 gate/up pairs, 2.8 GB: copied one after another they took 1.8 s of a 3.6 s decoder
+        /// load (RTX PRO 4000 host, warm page cache), each copy faulting its fresh pages in on one thread. A load that
+        /// uploads its weights from the files (<see cref="UploadDeferredWeightFiles"/>) keeps the batch open until then: a
+        /// weight its device took straight from the file is never copied at all.
         /// </summary>
-        protected void BeginFusionCopies() => _fusionCopies ??= new List<(IntPtr Source, long Bytes, IntPtr Destination)>();
+        protected void BeginFusionCopies() => _unfilledFusions ??= new List<QuantizedWeight>();
 
-        /// <summary>Close the batch without making its copies (the load failed while fusing).</summary>
-        protected void AbandonFusionCopies() => _fusionCopies = null;
+        /// <summary>Close the batch without reading its weights' bytes (the load failed while fusing).</summary>
+        protected void AbandonFusionCopies() => _unfilledFusions = null;
 
-        /// <summary>Make the copies listed since <see cref="BeginFusionCopies"/> and close the batch
-        /// (<see cref="QuantizedWeight.CompleteDeferredCopies"/>). A failed copy fails the load (the fused weights then hold
-        /// partial bytes; the model is disposed).</summary>
+        /// <summary>Read the bytes of the weights fused since <see cref="BeginFusionCopies"/> that still need them and close
+        /// the batch (<see cref="QuantizedWeight.FillAll"/>). A failed read fails the load.</summary>
         protected void CompleteFusionCopies()
         {
-            List<(IntPtr Source, long Bytes, IntPtr Destination)> copies = _fusionCopies;
-            _fusionCopies = null;
-            if (copies == null || copies.Count == 0)
+            List<QuantizedWeight> fused = _unfilledFusions;
+            _unfilledFusions = null;
+            if (fused == null || fused.Count == 0)
                 return;
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            long total = QuantizedWeight.CompleteDeferredCopies(_gguf, copies);
-            TensorSharp.Runtime.StartupTimeline.Add("fused projections: copied", started, total);
+            long total = QuantizedWeight.FillAll(fused);
+            if (total > 0)
+                TensorSharp.Runtime.StartupTimeline.Add("fused projections: copied", started, total);
         }
 
         /// <summary>

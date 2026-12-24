@@ -962,7 +962,8 @@ namespace TensorSharp.Models
 
         private void FuseProjections()
         {
-            // The copies the fusions need are listed and made together, by several workers (ModelBase.BeginFusionCopies).
+            // The fusions' bytes are read together, by several workers, or left in the files for the device's upload to read
+            // (ModelBase.BeginFusionCopies).
             BeginFusionCopies();
             try
             {
@@ -984,7 +985,8 @@ namespace TensorSharp.Models
                 AbandonFusionCopies();
                 throw;
             }
-            CompleteFusionCopies();
+            if (!UploadsFusedWeightsFromTheFiles)
+                CompleteFusionCopies();
 
             _qkvFused = new bool[TotalLayers];
             _gateUpFused = new bool[TotalLayers];

@@ -31,10 +31,31 @@ namespace TensorSharp.Models
     public partial class QuantizedWeight : IDisposable, TensorSharp.Graph.IGraphWeight
     {
         private IntPtr _data;
+        private IntPtr _cacheKey;
         private GCHandle _cacheKeyHandle;
 
-        public IntPtr Data => _data;
-        public IntPtr CacheKey { get; private set; }
+        /// <summary>The weight's bytes in host memory (zero once they are released). A fused weight that has not read them from
+        /// its file yet (<see cref="TryConcatDeferred"/>) does now.</summary>
+        public IntPtr Data
+        {
+            get
+            {
+                if (IsUnfilled) Fill();
+                return _data;
+            }
+        }
+
+        /// <summary>The key of the weight's device copies: a key of its own once <see cref="EnsureDeviceCacheKey"/> made one, the
+        /// address of its bytes before that (which whoever takes the key may read: an unfilled weight is filled).</summary>
+        public IntPtr CacheKey
+        {
+            get
+            {
+                if (!_ownsCacheKeyHandle && IsUnfilled) Fill();
+                return _cacheKey;
+            }
+            private set => _cacheKey = value;
+        }
         public int GgmlType { get; }
         public long Ne0 { get; }
         public long Ne1 { get; }
@@ -260,47 +281,12 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// <see cref="ConcatOrCreateCopy"/> for sources that are all views of a GGUF's mapping and are not adjacent there, with
-        /// the copy left to the caller: the fused weight over a buffer of its own, and each source's bytes listed in
-        /// <paramref name="copies"/> (source, bytes, destination) to be copied before anything reads the weight. A load joins
-        /// many projections one after another, each a copy of tens of MB out of the page cache into fresh pages; listed, they
-        /// are copied by several workers at once (<c>ModelBase.CompleteFusionCopies</c>). False, nothing made, where a source
-        /// is not such a view (a buffer of its own goes when the source is disposed, before the copy would run).
+        /// Make <paramref name="copies"/> (source, bytes, destination) out of a GGUF's mapping: by positional reads of
+        /// <paramref name="file"/> (its page cache, whatever the mapping's page advice says) where every source lies in one of
+        /// its mappings, else by plain copies; in pieces of 4 MB that up to 8 workers take in turn (one for every 16 MB, at most
+        /// the processors the process may use). Returns the bytes copied. <paramref name="workers"/> 0: that default.
         /// </summary>
-        public static bool TryConcatDeferred(QuantizedWeight[] weights, List<(IntPtr Source, long Bytes, IntPtr Destination)> copies,
-            out QuantizedWeight fused)
-        {
-            fused = null;
-            if (weights == null || weights.Length == 0 || copies == null)
-                return false;
-            long totalBytes = 0, totalNe1 = 0;
-            foreach (QuantizedWeight weight in weights)
-            {
-                if (weight == null || !weight.HasHostData || weight._ownsBuffer || weight._ownerToken is not GgufFile
-                    || weight.GgmlType != weights[0].GgmlType || weight.Ne0 != weights[0].Ne0)
-                    return false;
-                totalBytes += weight.RawBytes;
-                totalNe1 += weight.Ne1;
-            }
-            IntPtr fusedPtr = AllocateBuffer(totalBytes);
-            long offset = 0;
-            foreach (QuantizedWeight weight in weights)
-            {
-                copies.Add((weight.Data, weight.RawBytes, fusedPtr + (nint)offset));
-                offset += weight.RawBytes;
-            }
-            fused = new QuantizedWeight(fusedPtr, totalBytes, weights[0].GgmlType, weights[0].Ne0, totalNe1);
-            return true;
-        }
-
-        /// <summary>
-        /// Make the copies <see cref="TryConcatDeferred"/> listed: by positional reads of <paramref name="file"/> (its page
-        /// cache, whatever the mapping's page advice says) where every source lies in one of its mappings, else by plain
-        /// copies; in pieces of 4 MB that up to 8 workers take in turn (one for every 16 MB, at most the processors the
-        /// process may use). Returns the bytes copied. <paramref name="workers"/> 0: that default.
-        /// </summary>
-        public static unsafe long CompleteDeferredCopies(GgufFile file, IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> copies,
-            int workers = 0)
+        private static unsafe long CopyOut(GgufFile file, IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> copies, int workers)
         {
             ArgumentNullException.ThrowIfNull(copies);
             long total = 0;
@@ -363,7 +349,7 @@ namespace TensorSharp.Models
                 _cacheKeyHandle.Free();
                 _ownsCacheKeyHandle = false;
             }
-            CacheKey = _data;
+            CacheKey = Data;
         }
 
         /// <summary>
@@ -385,6 +371,7 @@ namespace TensorSharp.Models
             if (_data == IntPtr.Zero)
                 return;
 
+            ForgetSources();
             IntPtr currentData = _data;
             try { UnregisterBonsaiCacheKey(currentData); }
             finally

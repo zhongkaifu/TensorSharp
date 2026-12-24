@@ -241,10 +241,14 @@ public sealed class DenseTensorReadsTests : IDisposable
         AssertSameBits(Reference(file, file.Tensors["v.conv.weight"]), ValuesOf(loaded.Get("v.conv.weight").Dense), "v.conv.weight");
     }
 
+    /// <param name="workers">0 and more: filled together by that many (0: the default); -1: by asking for the bytes; -2: by
+    /// asking for the key that is their address.</param>
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(4)]
+    [InlineData(-1)]
+    [InlineData(-2)]
     public unsafe void DeferredFusionCopiesGiveTheBytesOfTheImmediateCopy(int workers)
     {
         using var file = new GgufFile(WriteFile());
@@ -257,26 +261,46 @@ public sealed class DenseTensorReadsTests : IDisposable
             return QuantizedWeight.CreateExternalView(pointer, file.GetTensorByteCount(info), (int)info.Type, (long)info.Shape[0], (long)info.Shape[1], file);
         }
         QuantizedWeight[] sources = { View("v.fuse.c.weight"), View("v.fuse.a.weight"), View("v.fuse.b.weight") };
-        var copies = new List<(IntPtr Source, long Bytes, IntPtr Destination)>();
-
         Assert.False(QuantizedWeight.TryCreateConcatenatedView(out _, sources));
-        Assert.True(QuantizedWeight.TryConcatDeferred(sources, copies, out QuantizedWeight deferred));
-        Assert.Equal(sources.Length, copies.Count);
-        long copied = QuantizedWeight.CompleteDeferredCopies(file, copies, workers);
+        Assert.True(QuantizedWeight.TryConcatDeferred(sources, out QuantizedWeight deferred));
+        Assert.True(QuantizedWeight.TryConcatDeferred(sources, out QuantizedWeight released));
         using QuantizedWeight immediate = QuantizedWeight.ConcatOrCreateCopy(sources);
         using (deferred)
         {
-            Assert.Equal(immediate.RawBytes, copied);
+            Assert.True(deferred.IsUnfilled);
+            Assert.True(deferred.HasHostData);
             Assert.Equal(immediate.RawBytes, deferred.RawBytes);
             Assert.Equal(immediate.Ne0, deferred.Ne0);
             Assert.Equal(immediate.Ne1, deferred.Ne1);
             Assert.Equal(immediate.GgmlType, deferred.GgmlType);
+            // Until it is filled its bytes are ranges of the file, one after another in the weight.
+            Assert.True(deferred.TryGetFileRanges(file, out var ranges));
+            Assert.Equal(sources.Select(s => s.RawBytes), ranges.Select(r => r.Bytes));
+            Assert.Equal(sources.Select(s => (s.Data, s.RawBytes)), ranges.Select(r => (file.MappingsMade()[0].Base + (nint)r.Offset, r.Bytes)));
+            // Weights fused together are filled together; one whose bytes something asks for first fills itself.
+            if (workers >= 0) Assert.Equal(immediate.RawBytes, QuantizedWeight.FillAll(new[] { deferred, immediate }, workers));
+            else if (workers == -2) Assert.Equal(deferred.HostAddress, deferred.CacheKey);
             Assert.True(new ReadOnlySpan<byte>((void*)deferred.Data, checked((int)deferred.RawBytes))
                 .SequenceEqual(new ReadOnlySpan<byte>((void*)immediate.Data, checked((int)immediate.RawBytes))));
+            Assert.False(deferred.IsUnfilled);
+            Assert.False(deferred.TryGetFileRanges(file, out _));
+            Assert.Equal(0, QuantizedWeight.FillAll(new[] { deferred, immediate }, workers));
         }
+        // A key of its own (a device copy's) does not stand for the bytes: it is given without reading them. One released
+        // unfilled never reads them.
+        IntPtr key = released.EnsureDeviceCacheKey();
+        Assert.NotEqual(released.HostAddress, key);
+        Assert.Equal(key, released.CacheKey);
+        Assert.True(released.IsUnfilled);
+        released.ReleaseHostData();
+        Assert.False(released.HasHostData);
+        Assert.False(released.IsUnfilled);
+        Assert.Equal(IntPtr.Zero, released.Data);
+        Assert.Equal(0, QuantizedWeight.FillAll(new[] { released }, workers));
+        released.Dispose();
         // A source that owns its bytes would be gone before a deferred copy ran: it is copied at once instead.
         using var owned = new QuantizedWeight(file.ReadTensorData(file.Tensors["v.fuse.a.weight"]), (int)GgmlTensorType.Q8_0, 64, 2500);
-        Assert.False(QuantizedWeight.TryConcatDeferred(new[] { owned, sources[2] }, copies, out _));
+        Assert.False(QuantizedWeight.TryConcatDeferred(new[] { owned, sources[2] }, out _));
         foreach (QuantizedWeight source in sources) source.Dispose();
     }
 

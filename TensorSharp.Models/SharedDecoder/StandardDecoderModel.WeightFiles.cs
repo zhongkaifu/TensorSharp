@@ -106,6 +106,13 @@ namespace TensorSharp.Models
         /// <summary>Tensor parallelism has its own residency (nothing deferred there).</summary>
         private protected override bool DefersWeightFileUpload => _mesh != null && _mesh.TensorParallel == 1;
 
+        /// <summary>Whether a discrete GGML device takes this load's fused projections straight from the parts of the files they
+        /// are made of (<see cref="ModelBase.PrepareCudaQuantizedWeightsForInference"/>): their host copies are then made only
+        /// for what is left on the host. Tensor parallelism cuts them on the host; a device that shares the host's memory reads
+        /// the host copy itself.</summary>
+        private bool UploadsFusedWeightsFromTheFiles
+            => DefersWeightFileUpload && (_backend == BackendType.GgmlCuda || DiscreteGgmlVulkan);
+
         private void UploadDeviceWeightsCore()
         {
             // What the prefetch reached is in the page cache; the upload reads the rest (a prefetch still reading would read

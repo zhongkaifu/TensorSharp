@@ -104,7 +104,8 @@ static_assert(sizeof(TSGgmlFileWeight) == 88, "TSGgmlFileWeight must match the m
 // (`source_row` 0) or as rows of `row_bytes` each `source_row` bytes apart in the file (a column slice of a row-major
 // weight: a tensor-parallel rank's input columns). The pieces of one `group` are served by ONE read of the file range
 // they span (every rank's slice of an expert: its rows read once, cut for each rank), so a group spans at most
-// kGroupBytes and one file.
+// kGroupBytes and one file; a single contiguous piece (a part of a weight fused at load) is read as a file weight's
+// range is, whatever its length.
 struct TSGgmlFilePiece
 {
     std::int32_t item;
@@ -619,9 +620,19 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                 last = std::max(last, static_cast<std::uint64_t>(p.file_offset) + piece_span(p));
                 any = any || upload_of[static_cast<std::size_t>(p.item)] != SIZE_MAX;
             }
-            if (last - first > kGroupBytes)
+            const bool whole = end - k == 1 && pieces[k].source_row == 0;
+            if (!whole && last - first > kGroupBytes)
                 throw std::runtime_error(std::string(name) + ": a group of pieces spans " + std::to_string(last - first) + " bytes");
-            if (any)
+            if (any && whole)
+            {
+                const TSGgmlFilePiece& p = pieces[k];
+                const std::size_t length = static_cast<std::size_t>(p.length);
+                for (std::size_t at = 0; at < length; at += kJobBytes)
+                    jobs.push_back({ upload_of[static_cast<std::size_t>(p.item)], static_cast<std::size_t>(p.tensor_offset) + at,
+                        std::min(kJobBytes, length - at), p.path, first + at });
+                file_bytes += length;
+            }
+            else if (any)
             {
                 Job job{ SIZE_MAX, 0, static_cast<std::size_t>(last - first), pieces[k].path, first, k, end };
                 jobs.push_back(job);
