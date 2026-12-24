@@ -276,7 +276,7 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --max-tokens 512
+  --config config/qwen4-35b-a3b.json
 ```
 
 NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需启用 CUDA。

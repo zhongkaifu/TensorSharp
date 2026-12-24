@@ -75,7 +75,7 @@ Set the build options for your platform (see [Pick a backend](#pick-a-backend)).
 Host the same model as a server: a browser chat at <http://localhost:5000> plus Ollama-, OpenAI- and Anthropic-compatible APIs.
 
 ```bash
-dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --max-tokens 512
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --max-tokens 4096
 ```
 
 > The server listens on `0.0.0.0:5000` with no built-in authentication or TLS; keep it behind a firewall or an authenticated HTTPS reverse proxy.

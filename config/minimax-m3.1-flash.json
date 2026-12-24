@@ -11,7 +11,7 @@
     "root": "${modelRoot}/minimax-m3.1-flash"
   },
   "backend": "ggml_cuda",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0,
   "top-k": 1,
   "top-p": 1,

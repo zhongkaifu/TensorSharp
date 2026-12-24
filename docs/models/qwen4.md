@@ -379,7 +379,7 @@ Serve browser chat and the OpenAI/Ollama-compatible APIs:
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --max-tokens 512
+  --config config/qwen4-35b-a3b.json
 ```
 
 On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`. Its source build needs
