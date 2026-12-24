@@ -33,6 +33,9 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
     public const int SharedKvLayers = 2;
     public const int SlidingWindow = 208;
 
+    /// <summary>The sliding-window layers' window (default <see cref="SlidingWindow"/>, the frozen fixtures').</summary>
+    public int Window { get; init; } = SlidingWindow;
+
     /// <summary>Sliding (true) or global (false) per layer; layers 6 (local) and 7 (global) share
     /// the K/V of layers 4 and 5.</summary>
     public static readonly bool[] Pattern = { true, true, false, true, true, false, true, false };
@@ -67,7 +70,7 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
             new U32 { Key = $"{a}.attention.key_length", V = GlobalHeadDim },
             new U32 { Key = $"{a}.attention.value_length", V = GlobalHeadDim },
             new F32 { Key = $"{a}.final_logit_softcapping", V = 30f },
-            new U32 { Key = $"{a}.attention.sliding_window", V = SlidingWindow },
+            new U32 { Key = $"{a}.attention.sliding_window", V = (uint)Window },
             new U32 { Key = $"{a}.attention.shared_kv_layers", V = SharedKvLayers },
             new U32 { Key = $"{a}.embedding_length_per_layer_input", V = PleDim },
             new BoolArray { Key = $"{a}.attention.sliding_window_pattern", V = Pattern },

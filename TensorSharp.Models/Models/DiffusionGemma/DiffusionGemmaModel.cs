@@ -114,10 +114,10 @@ namespace TensorSharp.Models
 
         private protected override string FamilyNote => ", block diffusion";
 
-        /// <summary>An image's soft tokens attend each other on the sliding-window layers only, each image apart (vLLM's
-        /// gemma4_mm); the global layers stay causal over them.</summary>
-        protected override bool MediaOpensFullAttentionLayers => false;
-        protected override bool MediaSpansAttendApart => true;
+        /// <summary>An image's soft tokens attend each other on the sliding-window layers only, each image apart and inside
+        /// the window (vLLM's diffusion_gemma on its gemma4_mm masks: HF's (causal OR blockwise) AND sliding_window); the
+        /// global layers stay causal over them. The checkpoint's own, whatever its per-layer embeddings say.</summary>
+        protected override MediaAttention MediaRowAttention => MediaAttention.SlidingLayers;
 
         /// <summary>A prompt's rows take the encoder scalar, the canvas's (block rows) the decoder one.</summary>
         private protected override float LayerOutputScale(GraphStep step, int layer)

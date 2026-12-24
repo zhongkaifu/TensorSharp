@@ -37,8 +37,8 @@ namespace TensorSharp.Models
     /// <item><c>layer_output_scale</c> on each layer's output; the embedded rows times sqrt(n_embd) (media rows as they come);
     /// the head (<c>output</c>, or <c>token_embd</c> tied) softcapped at <c>final_logit_softcapping</c>.</item>
     /// </list>
-    /// Media soft tokens (images, video frames, audio) attend each other in both directions within their forward
-    /// (<see cref="MediaAttendsBidirectionally"/>).
+    /// Media soft tokens (images, video frames, audio) enter the stream as their towers made them; how they attend follows
+    /// the checkpoint (<see cref="MediaRowAttention"/>).
     /// The recipe is shared: <see cref="Gemma4RuntimeModel"/> (the autoregressive checkpoints, with the gemma4-assistant
     /// drafter and the audio tower) and <see cref="DiffusionGemmaModel"/> (the block-diffusion checkpoint on the same backbone)
     /// derive from it.
@@ -133,7 +133,13 @@ namespace TensorSharp.Models
             Console.WriteLine($"  RoPE local base={localBase} dims={localRopeDims}; global base={Config.RopeBase} dims={globalRopeDims}" +
                 (factors != null ? $" ({factors.Count(f => f == 1f)} of {factors.Length} pairs rotated by rope_freqs)" : "") +
                 $"; window={_window}; Softcap={_softcap}; PLE={_pleDim}" +
-                (_numExperts > 0 ? $"; MoE {_numExperts} experts, top-{_expertsUsed}" : ""));
+                (_numExperts > 0 ? $"; MoE {_numExperts} experts, top-{_expertsUsed}" : "") +
+                "; image rows attend " + MediaRowAttention switch
+                {
+                    MediaAttention.Causal => "causally",
+                    MediaAttention.SlidingLayers => "their image's later rows on sliding-window layers",
+                    _ => "every media row of their forward on every layer",
+                });
 
             InitializeDecoder(defaultHead, defaultHead, string.Create(CultureInfo.InvariantCulture,
                 $"gemma4|{Config.NumHeads}|{string.Join(",", _kvHeads)}|{_localHeadDim}|{_globalHeadDim}|{Config.Eps:R}|{localBase:R}|{Config.RopeBase:R}|" +
@@ -206,7 +212,35 @@ namespace TensorSharp.Models
 
         protected override bool RequiresGraphs => true;
         protected override RotarySpec GraphRotary => _localRope;
-        protected override bool MediaAttendsBidirectionally => true;
+        protected override bool StreamInputReadsMediaRows => true;
+
+        /// <summary>
+        /// The masks over an image's (or a video frame's) soft tokens follow the checkpoint. The publisher's implementation
+        /// reads <c>text_config.use_bidirectional_attention</c> (transformers <c>modeling_gemma4.py</c>,
+        /// <c>Gemma4Model.forward</c> and <c>create_masks_for_vision_model</c>):
+        /// <list type="bullet">
+        /// <item><c>null</c> (E2B, E4B): causal, as text, on every layer. TensorSharp does the same
+        /// (<see cref="StandardDecoderModel.MediaAttention.Causal"/>): Gemma 4 E4B Q8_0 then answers 117 of 126 program-scored
+        /// image and video questions where it answered 109 under the masks below, llama.cpp b13665 118, and every still-image
+        /// answer is llama.cpp's (M5 Pro, ggml_metal).</item>
+        /// <item><c>"vision"</c> (12B, 26B-A4B, 31B): each image's rows also read the later rows of their own image on the
+        /// sliding-window layers, inside the window; the full-attention layers stay causal
+        /// (<see cref="StandardDecoderModel.MediaAttention.SlidingLayers"/>). These checkpoints keep TensorSharp's earlier
+        /// masks instead (<see cref="StandardDecoderModel.MediaAttention.EveryLayerJointly"/>: every media row of a forward for
+        /// every other, on every layer), which is no reference's mask. Measured on the same 120 questions (M5 Pro,
+        /// ggml_metal, QAT UD-Q4_K_XL files): 26B-A4B 118 with them, 112 under the reference's masks (llama.cpp b13665
+        /// 111; the difference is in questions about a sequence of frames); 12B 113 with them, 116 under the reference's
+        /// (llama.cpp 113), and 36 with causal masks, so its rows must read their image. Following the reference there is
+        /// this one line.</item>
+        /// </list>
+        /// A GGUF does not carry the key. The published configs give <c>null</c> to exactly the checkpoints with per-layer
+        /// input embeddings (<c>hidden_size_per_layer_input</c> 256: E2B, E4B) and <c>"vision"</c> to those without (0: 12B,
+        /// 26B-A4B, 31B), and the GGUF keeps that as <c>embedding_length_per_layer_input</c> with the
+        /// <c>per_layer_token_embd</c> table, so the per-layer embeddings decide (llama.cpp tells the two by the projector's
+        /// width, 1536 or 2560, which names the same two checkpoints).
+        /// </summary>
+        protected override MediaAttention MediaRowAttention => _pleDim > 0 ? MediaAttention.Causal : MediaAttention.EveryLayerJointly;
+
         protected override int LayerKeyDim(int layer) => _isLocal[layer] ? _localHeadDim : _globalHeadDim;
         protected override int LayerValueDim(int layer) => _isLocal[layer] ? _localHeadDim : _globalHeadDim;
         protected override int LayerKvHeads(int layer) => _kvHeads[layer];
@@ -226,7 +260,10 @@ namespace TensorSharp.Models
         protected override string FingerprintExtras => _isLocal == null ? "|gemma4" :
             string.Create(CultureInfo.InvariantCulture,
                 $"|gemma4|swa={_window}:{LayerBits(_isLocal)}|hd={_localHeadDim}/{_globalHeadDim}|kv={string.Join(",", _kvHeads)}" +
-                $"|src={string.Join(",", _kvSource)}|rope={_localRope.Dims}@{_localRope.FreqBase:R},{_globalRope.Dims}@{_globalRope.FreqBase:R}|ple={_pleDim}");
+                $"|src={string.Join(",", _kvSource)}|rope={_localRope.Dims}@{_localRope.FreqBase:R},{_globalRope.Dims}@{_globalRope.FreqBase:R}|ple={_pleDim}")
+            // The masks an image's rows were cached under, where they are not the ones every Gemma 4 checkpoint used to attend
+            // under (rows cached by such a build are then not these).
+            + (MediaRowAttention == MediaAttention.EveryLayerJointly ? "" : $"|img={MediaRowAttention}");
 
         /// <summary>The Q/K norms and the per-layer-embedding weights are read whole on every rank.</summary>
         protected override IEnumerable<string> ReplicatedLayerWeights(int layer)

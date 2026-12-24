@@ -16,12 +16,14 @@ namespace TensorSharp.Models
     /// </summary>
     public abstract partial class StandardDecoderModel
     {
-        private readonly List<(Tensor Rows, int Offset)> _pendingMedia = new();
+        private readonly List<(Tensor Rows, int Offset, bool Vision)> _pendingMedia = new();
 
         /// <summary>Queue <paramref name="embeddings"/> [rows, hidden] for the next forward, written at
         /// its row <paramref name="insertPosition"/>; the forward takes ownership. A family with a media
         /// tower exposes this as its <c>IVisionCapableModel.SetVisionEmbeddings</c>.</summary>
-        protected void QueueMedia(Tensor embeddings, int insertPosition)
+        /// <param name="vision">The rows are an image's or a video frame's soft tokens: a block of the family's masks
+        /// (<see cref="MediaAttention.SlidingLayers"/>). False for rows that are no block (Gemma 4's audio soft tokens).</param>
+        protected void QueueMedia(Tensor embeddings, int insertPosition, bool vision = true)
         {
             ArgumentNullException.ThrowIfNull(embeddings);
             RefuseMediaOffFirstStage();
@@ -30,15 +32,17 @@ namespace TensorSharp.Models
                     $"{Config.Architecture}: media embeddings are [{string.Join(", ", embeddings.Sizes.ToArray())}], the decoder takes rows of {Config.HiddenSize}.",
                     nameof(embeddings));
             if (insertPosition < 0) throw new ArgumentOutOfRangeException(nameof(insertPosition));
-            // A node of a multi-node pipeline as graphs: every node takes the span's place and length (each node's steps, prompt
-            // chunks and row replay calls follow the forward's media), and the node that embeds takes its rows (NodePipeline).
-            MirrorNodeMedia(embeddings, insertPosition);
-            _pendingMedia.Add((embeddings, insertPosition));
+            // A node of a multi-node pipeline as graphs: every node takes the span's place, length and kind (each node's steps,
+            // prompt chunks, masks and row replay calls follow the forward's media), and the node that embeds takes its rows
+            // (NodePipeline).
+            MirrorNodeMedia(embeddings, insertPosition, vision);
+            _pendingMedia.Add((embeddings, insertPosition, vision));
         }
 
         /// <summary><see cref="QueueMedia"/> for tests of the runtime's own media handling (families expose it through their
         /// multimodal interfaces).</summary>
-        internal void QueueMediaForTests(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
+        internal void QueueMediaForTests(Tensor embeddings, int insertPosition, bool vision = true)
+            => QueueMedia(embeddings, insertPosition, vision);
 
         /// <summary>True while media embeddings wait for the forward that holds their rows (prompts are
         /// then not chunked, so the offsets stay the injector's).</summary>
@@ -61,26 +65,50 @@ namespace TensorSharp.Models
         /// Default: nothing.</summary>
         protected virtual void OnMediaInjected(int absoluteStart) { }
 
-        /// <summary>
-        /// Whether media rows attend each other in both directions within the forward that carries them (Gemma 4's soft tokens:
-        /// query q reads key k iff k is causally visible inside q's window, or q and k are both media rows of this forward;
-        /// llama.cpp's mtmd non-causal image spans). The graph masks of such a forward open those cells; earlier forwards' media
-        /// rows are reached causally only. Default: no (causal, as text).
-        /// </summary>
-        protected virtual bool MediaAttendsBidirectionally => false;
+        /// <summary>How a forward's media rows attend, past the causal pattern every row attends under. A block is one run of
+        /// consecutive vision rows of the forward (<see cref="QueueMedia"/>): an image's or a video frame's soft tokens between
+        /// its begin and end markers (transformers' <c>get_block_sequence_ids_for_mask</c>). Rows of a later forward attend
+        /// causally under every policy.</summary>
+        protected internal enum MediaAttention
+        {
+            /// <summary>As text: causal on every layer (transformers' Gemma 4 with <c>use_bidirectional_attention = null</c>:
+            /// E2B and E4B).</summary>
+            Causal,
 
-        /// <summary>Whether a forward's media rows open the masks of the full-attention layers too, not only the sliding-window
-        /// layers' (<see cref="MediaAttendsBidirectionally"/>). Gemma 4: yes. DiffusionGemma keeps its global layers causal over
-        /// an image (vLLM's gemma4_mm). Default: yes.</summary>
-        protected virtual bool MediaOpensFullAttentionLayers => true;
+            /// <summary>On the sliding-window layers a vision row also reads the later rows of its own block; the window still
+            /// bounds the keys before it, the full-attention layers stay causal, and rows that are not vision rows (text, audio
+            /// soft tokens) are causal (transformers' <c>create_masks_for_vision_model</c> for
+            /// <c>use_bidirectional_attention = "vision"</c>: sliding layers AND(sliding_window, OR(causal, blockwise)), full
+            /// layers causal; llama.cpp's LLAMA_NON_CAUSAL_TYPE_SWA_ONLY; vLLM's gemma4_mm).</summary>
+            SlidingLayers,
 
-        /// <summary>Whether each run of a forward's media rows (one image's soft tokens) attends only itself in both directions,
-        /// not every media row of the forward (<see cref="MediaAttendsBidirectionally"/>). Default: no.</summary>
-        protected virtual bool MediaSpansAttendApart => false;
+            /// <summary>Every media row of the forward (images, frames and audio alike) reads every other one, on every layer
+            /// and whatever a sliding layer's window: no reference's mask (the blocks are not apart, the full-attention layers
+            /// are open), and which rows share a forward follows how the runtime cut the prompt.</summary>
+            EveryLayerJointly,
+        }
 
-        /// <summary>The media rows of the forward being run (set when its media are injected, cleared when the next forward
-        /// embeds), for <see cref="MediaAttendsBidirectionally"/>: row i of the forward is a media row; null without media.</summary>
-        private bool[] _mediaRows;
+        /// <summary>How the media rows of a forward attend (<see cref="MediaAttention"/>); a block is read within the forward
+        /// that carries it (a prompt with pending media is not chunked, and a forward the rings take in steps keeps a block in
+        /// one step, <see cref="InRingSteps"/>), and earlier forwards' media rows are reached causally only. Default: causal,
+        /// as text.</summary>
+        protected virtual MediaAttention MediaRowAttention => MediaAttention.Causal;
+
+        /// <summary>The checkpoint's <see cref="MediaRowAttention"/> (tests).</summary>
+        internal MediaAttention MediaRowAttentionForTests => MediaRowAttention;
+
+        /// <summary>Tests: the policy the forwards run under instead of the checkpoint's own (the masks of a policy on a
+        /// fixture whose checkpoint does not select it); null: the checkpoint's.</summary>
+        internal MediaAttention? MediaRowAttentionOverrideForTests { get; set; }
+
+        /// <summary>The policy in effect.</summary>
+        private MediaAttention MediaAttentionInEffect => MediaRowAttentionOverrideForTests ?? MediaRowAttention;
+
+        /// <summary>The rows of the forward being run whose masks <see cref="MediaRowAttention"/> opens (set when its media are
+        /// injected, cleared when the next forward embeds): row i of the forward is a vision row, or, under
+        /// <see cref="MediaAttention.EveryLayerJointly"/>, any media row; null without any, and under
+        /// <see cref="MediaAttention.Causal"/>.</summary>
+        private bool[] _visionRows;
 
         /// <summary>
         /// Whether the family's stream input (<see cref="EmitStreamInput"/>) tells a forward's media rows from its token rows,
@@ -89,8 +117,8 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool StreamInputReadsMediaRows => false;
 
-        /// <summary>The media rows of the forward being run, for <see cref="StreamInputReadsMediaRows"/> (as
-        /// <see cref="_mediaRows"/>), or null.</summary>
+        /// <summary>The media rows of the forward being run (vision and audio alike), for
+        /// <see cref="StreamInputReadsMediaRows"/> (set and cleared as <see cref="_visionRows"/>), or null.</summary>
         private bool[] _injectedRows;
 
         /// <summary>The media rows of a step of <paramref name="rows"/> rows of <paramref name="sequences"/> sequences for its
@@ -98,23 +126,39 @@ namespace TensorSharp.Models
         private bool[] InjectedRowsOfStep(int rows, int sequences)
             => _injectedRows != null && sequences == 1 && _injectedRows.Length == rows ? _injectedRows : null;
 
-        /// <summary>The media rows a step of <paramref name="rows"/> rows of <paramref name="sequences"/> sequences opens its masks
-        /// for (<see cref="MediaAttendsBidirectionally"/>), or null.</summary>
-        private bool[] MediaRowsOfStep(int rows, int sequences)
-            => _mediaRows != null && sequences == 1 && _mediaRows.Length == rows ? _mediaRows : null;
+        /// <summary>The vision rows a step of <paramref name="rows"/> rows of <paramref name="sequences"/> sequences opens its masks
+        /// for (<see cref="MediaRowAttention"/>), or null.</summary>
+        private bool[] VisionRowsOfStep(int rows, int sequences)
+            => _visionRows != null && sequences == 1 && _visionRows.Length == rows ? _visionRows : null;
+
+        /// <summary>Whether a step of <paramref name="rows"/> rows of <paramref name="sequences"/> sequences is the forward that
+        /// carries the queued media rows: its masks or its stream input follow them, row by row, so it is traced for itself,
+        /// neither run as a kept decode step moved on to its positions nor kept for a later step to move
+        /// (<see cref="GraphStep.CarriesMedia"/>).</summary>
+        private bool CarriesMedia(int rows, int sequences)
+            => VisionRowsOfStep(rows, sequences) != null || InjectedRowsOfStep(rows, sequences) != null;
 
         private unsafe void InjectMedia(Tensor hidden, int absoluteStart)
         {
             if (_pendingMedia.Count == 0) return;
             OnMediaInjected(absoluteStart);
             int dim = Config.HiddenSize, rows = (int)hidden.Sizes[0];
-            if (MediaAttendsBidirectionally || StreamInputReadsMediaRows)
+            MediaAttention attention = MediaAttentionInEffect;
+            if (attention != MediaAttention.Causal || StreamInputReadsMediaRows)
             {
-                var mediaRows = new bool[rows];
-                foreach (var (media, offset) in _pendingMedia)
-                    for (int i = 0; i < media.Sizes[0] && offset + i < rows; i++) mediaRows[offset + i] = true;
-                if (MediaAttendsBidirectionally) _mediaRows = mediaRows;
-                if (StreamInputReadsMediaRows) _injectedRows = mediaRows;
+                bool[] mediaRows = StreamInputReadsMediaRows ? new bool[rows] : null, visionRows = null;
+                foreach (var (media, offset, vision) in _pendingMedia)
+                {
+                    bool opens = attention == MediaAttention.EveryLayerJointly || (vision && attention == MediaAttention.SlidingLayers);
+                    if (opens) visionRows ??= new bool[rows];
+                    for (int i = 0; i < media.Sizes[0] && offset + i < rows; i++)
+                    {
+                        if (mediaRows != null) mediaRows[offset + i] = true;
+                        if (opens) visionRows[offset + i] = true;
+                    }
+                }
+                _visionRows = visionRows;
+                _injectedRows = mediaRows;
             }
             // A node that does not embed holds no rows of the forward (its stages take the previous node's stream): only the
             // media rows' places count there.
@@ -126,7 +170,7 @@ namespace TensorSharp.Models
             float* destination = GetFloatPtr(hidden);
             try
             {
-                foreach (var (media, offset) in _pendingMedia)
+                foreach (var (media, offset, _) in _pendingMedia)
                 {
                     int count = (int)media.Sizes[0];
                     if (offset + count > rows)
@@ -145,7 +189,7 @@ namespace TensorSharp.Models
 
         private void DropPendingMedia()
         {
-            foreach (var (media, _) in _pendingMedia) media.Dispose();
+            foreach (var (media, _, _) in _pendingMedia) media.Dispose();
             _pendingMedia.Clear();
         }
     }
