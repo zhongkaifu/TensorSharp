@@ -169,7 +169,17 @@ bool metal_gdn_decode_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 // In the graph's stream (tsg_metal_stream.h), else a command buffer of its own.
                 id<MTLCommandBuffer> shared = wait ? nil : (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
                 id<MTLCommandBuffer> cb = shared != nil ? shared : [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                struct Encoding
+                {
+                    id<MTLComputeCommandEncoder> enc;
+                    ~Encoding() { end(); }   // a failure's way out, too: Metal aborts the process over an encoder released open
+                    void end()
+                    {
+                        if (enc != nil) [enc endEncoding];
+                        enc = nil;
+                    }
+                } encoding{ [cb computeCommandEncoder] };
+                id<MTLComputeCommandEncoder> enc = encoding.enc;
                 const Table table = leaves(enc, batch);
                 if (d->kind == TSG_GDN_DECODE_CONVS)
                 {
@@ -227,7 +237,7 @@ bool metal_gdn_decode_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 }
                 else
                     throw std::runtime_error("delta-net decode: a node of kind " + std::to_string(d->kind));
-                [enc endEncoding];
+                encoding.end();
                 if (shared != nil)
                 {
                     tsg::metal_stream_encoded(1);

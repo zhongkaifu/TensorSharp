@@ -71,7 +71,8 @@ namespace
         std::map<Shape, id<MTLLibrary>> libraries;
         std::map<std::tuple<Shape, std::string, int>, id<MTLComputePipelineState>> pipelines;   // by kernel and nsg
         id<MTLBuffer> parts = nil;                 // the attentions' partial results, one node's at a time
-        std::vector<id<MTLBuffer>> retired;        // smaller ones a queued graph may still read
+        std::vector<id<MTLBuffer>> retired;        // smaller ones that the graph which outgrew them may still read
+        long graph = 0;                            // the stream's graph they belong to
         // The open encoder of consecutive nodes, in the graph's stream or a command buffer of its own (open).
         id<MTLCommandBuffer> open = nil, last = nil;
         id<MTLComputeCommandEncoder> encoder = nil;
@@ -291,10 +292,18 @@ namespace
         a.tmp_seq = static_cast<std::uint64_t>(heads * kParts * (dv + 2)) * sizeof(float);
         a.heads = static_cast<std::int32_t>(heads);
         const std::size_t need = static_cast<std::size_t>(a.tmp_seq) * static_cast<std::size_t>(batch.n);
+        // The stream's command buffers retain nothing, and its next graph begins after the last one ended (metal_stream_begin).
+        if (const long graph = tsg::metal_stream_graph(); graph != 0 && graph != s.graph)
+        {
+            s.retired.clear();
+            s.graph = graph;
+        }
         if (s.parts == nil || s.parts.length < need)
         {
+            // At least twice the size: requests that arrive one after another do not each leave a buffer behind.
+            const std::size_t room = std::max<std::size_t>(need, s.parts != nil ? 2 * s.parts.length : 0);
             if (s.parts != nil) s.retired.push_back(s.parts);
-            s.parts = [s.device newBufferWithLength:need options:MTLResourceStorageModePrivate];
+            s.parts = [s.device newBufferWithLength:room options:MTLResourceStorageModePrivate];
             if (s.parts == nil) throw std::runtime_error(std::string(kWho) + ": no device memory for its partial results");
         }
         const ggml_metal_buffer_id q_id = tsg::metal::bytes_of(q, kWho), y_id = tsg::metal::bytes_of(node, kWho);
