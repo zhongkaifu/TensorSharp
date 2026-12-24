@@ -375,8 +375,10 @@ public sealed class NemotronHThinkingOffReasoningTests
         Assert.False(ChatGenerationPipeline.AnnouncesGenerationSuffix("gemma4", null, "<|channel>thought\n<channel|>"));
     }
 
+    /// <summary>The opening is recorded for the turn's own replay (the next prompt puts it back in front of the
+    /// reply's tokens); the parsers are not told, so a ChatML reply reads as it always has.</summary>
     [Fact]
-    public void NemotronChatMl_RecordsAndAnnouncesNothing_SoItParsesByteForByteAsBefore()
+    public void NemotronChatMl_AnnouncesNothing_SoItParsesByteForByteAsBefore()
     {
         var tokenizer = new CharTokenizer();
         var renderer = new KVCachePromptRenderer(new GgufPromptRenderer());
@@ -386,7 +388,7 @@ public sealed class NemotronHThinkingOffReasoningTests
         Assert.EndsWith(Closed, tokenizer.Decode(prompt));
 
         string suffix = ChatGenerationPipeline.RecordedGenerationSuffix(tokenizer, prompt, "nemotron_h", false, ChatMlTemplate);
-        Assert.Equal(string.Empty, suffix);
+        Assert.Equal(Closed, suffix);
         Assert.False(ChatGenerationPipeline.AnnouncesGenerationSuffix("nemotron_h", ChatMlTemplate, suffix));
         Assert.Null(CliPromptTail(ChatMlTemplate, tokenizer, prompt));
 

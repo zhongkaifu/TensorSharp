@@ -872,7 +872,6 @@ public class KVCachePromptRendererTests
     {
         Assert.Equal(string.Empty, KVCachePromptRenderer.GetAssistantGenerationSuffix("mistral3", false));
         Assert.Equal(string.Empty, KVCachePromptRenderer.GetAssistantGenerationSuffix("gptoss", false));
-        Assert.Equal(string.Empty, KVCachePromptRenderer.GetAssistantGenerationSuffix("nemotron_h", false));
         Assert.Equal(string.Empty, KVCachePromptRenderer.GetAssistantGenerationSuffix(null, false));
     }
 
