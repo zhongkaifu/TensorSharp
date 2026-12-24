@@ -15,8 +15,19 @@ namespace TensorSharp.Runtime
     {
         public DeepSeek41OutputParser() { }
 
-        internal static bool TryParseParameters(string body, out Dictionary<string, object?> arguments)
+        /// <summary>
+        /// The parameters of one invoke. The model marks each value as a string
+        /// (<c>string="true"</c>, or no attribute) or as JSON (<c>string="false"</c>); the tool's
+        /// declared schema (<paramref name="typer"/>, <paramref name="tool"/>) settles what the
+        /// mark got wrong: a marked string that spells the declared type (<c>5</c>, <c>True</c>)
+        /// becomes it, JSON where a string is declared becomes its text, and a value marked
+        /// JSON that is not JSON is read as the declared type instead of losing the whole call.
+        /// </summary>
+        internal static bool TryParseParameters(string body, out Dictionary<string, object?> arguments,
+            ToolArgumentTyper? typer = null, string? tool = null)
         {
+            typer ??= new ToolArgumentTyper();
+            tool ??= string.Empty;
             const string dsmlOpen = "<｜DSML｜ parameter name=\"";
             const string plainOpen = "<parameter name=\"";
             const string dsmlClose = "</｜DSML｜ parameter>";
@@ -63,17 +74,26 @@ namespace TensorSharp.Runtime
                     value.Contains("<｜DSML｜ invoke", StringComparison.Ordinal))
                     return false;
 
-                object? parsed = value;
-                if (!isString)
+                object? parsed;
+                if (isString)
+                    parsed = typer.TypeString(tool, key, value);
+                else
                 {
                     try
                     {
                         using var document = JsonDocument.Parse(value);
-                        parsed = ChatMlOutputParser.JsonElementToObject(document.RootElement);
+                        parsed = typer.TypeJson(tool, key, document.RootElement);
                     }
                     catch (JsonException)
                     {
-                        return false;
+                        // Not JSON. With a schema the text is still a value of the declared
+                        // type (True, None) or the declared string; without one, no call.
+                        switch (typer.TypeText(tool, key, value, out parsed))
+                        {
+                            case ToolTextTyping.Value: break;
+                            case ToolTextTyping.Text: parsed = value; break;
+                            default: return false;
+                        }
                     }
                 }
                 if (!arguments.TryAdd(key, parsed))

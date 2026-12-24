@@ -40,6 +40,7 @@ namespace TensorSharp.Runtime
         private string _kind = "";
         private string _name = "";
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         public bool HasThinkingSupport => true;
         public bool HasToolSupport => true;
@@ -56,6 +57,7 @@ namespace TensorSharp.Runtime
             _kind = "";
             _name = "";
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
         }
 
         public ParsedOutput Add(string text, bool done)
@@ -187,7 +189,7 @@ namespace TensorSharp.Runtime
         {
             if (_kind == "invoke_tool_json")
             {
-                ToolCall? call = BuildCall(_name, _toolBody.ToString());
+                ToolCall? call = BuildCall(_name, _toolBody.ToString(), _argumentTyper);
                 if (call != null)
                 {
                     call.Index = _callIndex++;
@@ -201,7 +203,7 @@ namespace TensorSharp.Runtime
 
         /// <summary>A call body <c>{"name": .., "args": {..}}</c> (or <c>"arguments"</c>); the header's name when the
         /// body names none. A body that is not JSON still surfaces the call, with no arguments.</summary>
-        internal static ToolCall? BuildCall(string headerName, string body)
+        internal static ToolCall? BuildCall(string headerName, string body, ToolArgumentTyper? typer = null)
         {
             string name = headerName;
             var args = new Dictionary<string, object?>();
@@ -215,7 +217,9 @@ namespace TensorSharp.Runtime
                         name = n.GetString()!;
                     if ((root.TryGetProperty("args", out JsonElement a) || root.TryGetProperty("arguments", out a)) && a.ValueKind == JsonValueKind.Object)
                         foreach (JsonProperty p in a.EnumerateObject())
-                            args[p.Name] = ChatMlOutputParser.JsonElementToObject(p.Value);
+                            args[p.Name] = typer != null
+                                ? typer.TypeJson(name, p.Name, p.Value)
+                                : ChatMlOutputParser.JsonElementToObject(p.Value);
                 }
             }
             catch (JsonException)
