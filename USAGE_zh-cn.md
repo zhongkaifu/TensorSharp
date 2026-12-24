@@ -836,7 +836,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--upload-quota-mb <N>` | 上传目录的总预算——客户端上传、解码出的附件与生成的产物（编辑后的图像、视频）。会超出预算的请求在任何模型计算之前就被拒绝。默认：关闭。环境变量：`TS_UPLOAD_QUOTA_MB`。 |
 | `--upload-ttl-hours <N>` | 删除上传目录中早于此小时数的文件（可带小数）。默认：关闭，因为聊天会话按路径引用附件，之后可能还会用到；服务端对不受信任的客户端开放时再启用。环境变量：`TS_UPLOAD_TTL_HOURS`。 |
 | `--no-prefix-cache` | 关闭运行时的 Radix 前缀复用（它会设置 `TS_SCHED_PREFIX_CACHE=0`），也不在对外服务之前准备所有会话共享的那段提示词，不在两次启动之间保留它。默认情况下服务端会在启动时把这段提示词前向一次并保存结果，于是一个进程的第一条消息与其他消息代价相同（在一个 agent 配置上实测 21.8s → 0.7s），之后的启动会恢复它。文件保存在二进制文件旁的 `prefix-cache/<model>/` 中，每个模型最多两个；`TENSORSHARP_PREFIX_CACHE_DIR` 可以改变根目录。 |
-| `--prefill-chunk-size <N>` | 混合 prefill+decode 步中每个请求的 prefill 上限，使活跃输出流更频繁地轮到 GPU（默认：`256`）；仅有 prefill 时仍会公平用满设备 token 预算。环境变量：`TS_SCHED_PREFILL_CHUNK`。 |
+| `--prefill-chunk-size <N>` | 每个处理中的 prompt 为同时有 decode 的步增加的 prompt token 数，使活跃输出流更频繁地轮到 GPU（默认：`256`）。各 prompt 依次使用该步的 prompt token，剩余最少的优先；没有 decode 的步按同样顺序把全部 token 预算交给它们。环境变量：`TS_SCHED_PREFILL_CHUNK`。 |
 | `--spec` / `--no-spec` | 启用投机解码（默认关闭）。`--spec` 是内嵌在主干检查点里的草稿器（Qwen 3.6、Qwen 3.8 27B、[Qwen4 Unsloth UD-Q4_K_XL](docs/models/qwen4_zh-cn.md)、GLM 5.2 与 GLM-5.3 的 NextN 块）以及 `--spec-type ngram` 的显式开关。只有前者会加载额外权重。以独立 GGUF 发布的草稿器只需 `--draft-model` 即可启用，显式的 `--no-spec` 则对两者都是否决。共享解码运行时还支持[并发请求的投机解码](docs/speculative_decoding.md#concurrent-requests)。草稿头每步最多提议 `--spec-draft` 个 token，主干网络用一次批量前向完成验证；起草与验证均由该请求自己的采样器（含惩罚项）驱动，输出与标准 decode 一致（验证与 decode kernel 的浮点差异足以翻转的近平局处除外，见[贪心一致性的实际含义](docs/speculative_decoding.md#what-greedy-parity-delivers)）。[Gemma 4 的独立草稿头](docs/models/gemma4_zh-cn.md#123-运行时上的草稿器)支持各个图执行器，张量并行下可改用 n-gram。`--spec` 不会关闭 Radix 前缀复用。GLM-5.3-Flash（`glm5next`）在共享解码运行时上用自带的 NextN 头起草，只在运行用它起草时加载该块，也接受 `--spec --spec-type ngram`；部分被拒时，其 KDA 状态由各验证行保存的输入提交（默认窗口 3）。跨节点时由运行最后一个阶段的驱动节点起草。环境变量：`TS_SPEC`。 |
 | `--spec-type <name>` | 投机算法：`auto`（默认）/ `draft-head` / `block` / `ngram`。它从不开启投机——`--spec-draft` 与 `--spec-pmin` 也不会——因此要与 `--spec`（或 `--draft-model`）搭配；两者都没有且未设置 `TS_SPEC` 时，服务端会在启动时打印一条 WARNING，说明投机保持关闭。`ngram` 不需要任何训练权重——它在上文里找最近几个 token 曾经出现过的位置，把当时紧随其后的内容拿来当草稿，因此凡是答案大量引用输入的场景都很强。需要模型在当前设备布局下支持草稿验证。环境变量：`TS_SPEC_TYPE`。 |
 | `--spec-draft <N>` | 每个投机步最多起草的 token 数（默认 `8`；块级草稿器会把它夹到自己训练时的块大小以内，在那里默认也是该块大小）。在 GGML 后端上对 Qwen 3.5 显式传入的值请保持 7 或更小：九行验证批在已移除的 `Qwen35Model` 上偏离普通贪心解码，共享运行时尚未重测。环境变量：`TS_SPEC_DRAFT`。 |
@@ -940,7 +940,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | `TS_SCHED_DISABLE_BATCHED` | `1` 会即使模型实现了 `IBatchedPagedModel`，也强制回退到按序列 KV 交换。CLI 快捷方式是 `--no-continuous-batching`。 |
 | `TS_SCHED_MAX_BATCHED_TOKENS` | 调度器每步 token 预算（默认：`4096`）。 |
 | `TS_SCHED_MAX_RUNNING_SEQS` | 同时在执行的最大序列数（默认：`16`）。 |
-| `TS_SCHED_PREFILL_CHUNK` | 混合 prefill+decode 步中每请求的 prefill 上限（默认：`256`）；仅 prefill 的步骤会公平用满批 token 预算。 |
+| `TS_SCHED_PREFILL_CHUNK` | 每个处理中的 prompt 为同时有 decode 的步增加的 prompt token 数（默认：`256`）；各 prompt 依次使用一步的 prompt token，剩余最少的优先（没有 decode 的步：全部批 token 预算）。 |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | SOLO（无争用）prompt 全新部分（start_pos = 0）的 prefill 分块大小——单个无争用请求会以大分块走融合 prefill 路径（默认：`8192`，受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束）。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark：8192 token，可超过 `TS_SCHED_MAX_BATCHED_TOKENS`——在未设置该变量时自行决定步长；设置了该变量则按上述方式生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。 |
 | `TS_SCHED_NUM_BLOCKS` | 引擎块池的物理块数（默认：`256`）。 |
 | `TS_SCHED_BLOCK_SIZE` | 引擎侧每块的 token 数（默认：只靠页面做跨请求复用的家族，即 Hunyuan Dense 与 Mistral 3，为 `16`；其余为 `256`）。 |

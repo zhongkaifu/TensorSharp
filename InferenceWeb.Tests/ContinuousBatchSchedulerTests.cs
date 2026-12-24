@@ -115,83 +115,195 @@ public class ContinuousBatchSchedulerTests
         Assert.All(seqs, s => Assert.Equal(SequenceStatus.Running, s.Status));
     }
 
-    [Fact]
-    public void Scheduler_PrefillOnlyContention_FirstComeFirstServedUsesWholeBudget()
+    /// <summary>The prompt-order tests' configuration: 32 tokens a step, 8 a prompt beside decodes.</summary>
+    private static SchedulerConfig PromptOrderConfig(int batched = 32, int mixedBudget = 0) => new()
     {
-        // With no decode in flight the oldest prompt takes the whole budget, so it
-        // finishes (and starts streaming) first instead of every prompt of a burst
-        // finishing together at the end; leftover budget flows to the next prompt.
-        var cfg = new SchedulerConfig
+        MaxNumBatchedTokens = batched,
+        MaxNumRunningSequences = 4,
+        MaxPrefillChunkSize = 8,
+        SoloPrefillChunkSize = 32,
+        NumBlocks = 256,
+        BlockSize = BlockSize,
+        EnablePrefixCaching = false,
+        DecodeQuantumTokens = 1,
+        MixedStepPrefillBudget = mixedBudget,
+    };
+
+    /// <summary>What the executor does with a step: every prompt advances by its tokens, every decoder by the one it drew.</summary>
+    private static void Advance(SchedulerOutput step)
+    {
+        foreach (var work in step.ScheduledWork)
         {
-            MaxNumBatchedTokens = 32,
-            MaxNumRunningSequences = 4,
-            MaxPrefillChunkSize = 8,
-            SoloPrefillChunkSize = 32,
-            NumBlocks = 32,
-            BlockSize = BlockSize,
-            EnablePrefixCaching = false,
-            DecodeQuantumTokens = 1,
-            PrefillOnlyFirstComeFirstServed = true,
-        };
-        var pool = NewPool(cfg.NumBlocks);
-        var sched = new ContinuousBatchScheduler(cfg, pool, NullLogger.Instance);
-        var first = NewSequence("prefill-a", promptLen: 64, maxNew: 4);
-        var second = NewSequence("prefill-b", promptLen: 64, maxNew: 4);
-        var shortOne = NewSequence("prefill-c", promptLen: 12, maxNew: 4);
+            if (!work.IsPrefill) work.Sequence.AppendOutputToken(1);
+            work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+        }
+    }
+
+    private static (string Id, int Tokens)[] PromptWorkOf(SchedulerOutput step)
+        => step.ScheduledWork.Where(w => w.IsPrefill).Select(w => (w.Sequence.RequestId, w.NumScheduledTokens)).ToArray();
+
+    [Fact]
+    public void Scheduler_PromptsThatArriveTogetherTakeTheWholeBudgetInTurn()
+    {
+        // Two long prompts are the shape of parallel research/document requests. With no decode in flight each step's whole
+        // budget goes to them, the first one until it is done: it is answered after its own tokens instead of after both
+        // prompts', and the second one no later than an even share would have answered it.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        var first = NewSequence("a", promptLen: 48, maxNew: 4);
+        var second = NewSequence("b", promptLen: 48, maxNew: 4);
         sched.Submit(first);
         sched.Submit(second);
 
         var step = sched.Schedule();
-        Assert.Single(step.ScheduledWork);
+        Assert.Equal(new[] { ("a", 32) }, PromptWorkOf(step));
+        // The second prompt holds no blocks before its turn.
+        Assert.Equal(1, sched.WaitingCount);
+        Advance(step);
+        // The step that finishes the first takes no part of the second, which would hold back the first one's token.
+        step = sched.Schedule();
+        Assert.Equal(new[] { ("a", 16) }, PromptWorkOf(step));
+        Advance(step);
+        Assert.Equal(48, first.NumComputedTokens);
+        step = sched.Schedule();
         Assert.Same(first, step.ScheduledWork[0].Sequence);
-        Assert.Equal(cfg.MaxNumBatchedTokens, step.ScheduledWork[0].NumScheduledTokens);
-
-        // A prompt shorter than the budget leaves the rest to the next one.
-        var cfg2 = cfg;
-        var sched2 = new ContinuousBatchScheduler(cfg2, NewPool(cfg2.NumBlocks), NullLogger.Instance);
-        sched2.Submit(shortOne);
-        var tail = NewSequence("prefill-d", promptLen: 64, maxNew: 4);
-        sched2.Submit(tail);
-        var mixed = sched2.Schedule();
-        Assert.Equal(2, mixed.ScheduledWork.Count);
-        Assert.Equal(12, mixed.ScheduledWork[0].NumScheduledTokens);
-        Assert.Equal(cfg.MaxNumBatchedTokens, mixed.ScheduledWork.Sum(work => work.NumScheduledTokens));
+        Assert.Equal(new[] { ("b", 8) }, PromptWorkOf(step));
     }
 
     [Fact]
-    public void Scheduler_PrefillOnlyContention_EvenSplitUsesWholeTokenBudgetFairly()
+    public void Scheduler_AStepFinishesAsManyPromptsAsItCan()
     {
-        // Two long prompts are the shape produced by parallel research/document
-        // requests before either reaches its first tool call.  A fixed 8-token
-        // per-request cap schedules only 16 of the available 32 tokens and makes
-        // both prefills take twice as many model forwards.  With no decode in
-        // flight, enlarging both chunks evenly consumes the otherwise-idle budget.
-        var cfg = new SchedulerConfig
-        {
-            MaxNumBatchedTokens = 32,
-            MaxNumRunningSequences = 4,
-            MaxPrefillChunkSize = 8,
-            SoloPrefillChunkSize = 32,
-            NumBlocks = 32,
-            BlockSize = BlockSize,
-            EnablePrefixCaching = false,
-            DecodeQuantumTokens = 1,
-        };
-        var pool = NewPool(cfg.NumBlocks);
-        var sched = new ContinuousBatchScheduler(cfg, pool, NullLogger.Instance);
-        var first = NewSequence("prefill-a", promptLen: 64, maxNew: 4);
-        var second = NewSequence("prefill-b", promptLen: 64, maxNew: 4);
-        sched.Submit(first);
-        sched.Submit(second);
+        // Short prompts that arrive together share one step, whatever a longer one before them in the queue still needs.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("long", promptLen: 200, maxNew: 4));
+        foreach (string id in new[] { "a", "b", "c" }) sched.Submit(NewSequence(id, promptLen: 10, maxNew: 4));
+        Assert.Equal(new[] { ("a", 10), ("b", 10), ("c", 10) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    [Fact]
+    public void Scheduler_TheShortestRemainingPromptGoesFirst()
+    {
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("long", promptLen: 100, maxNew: 4));
+        sched.Submit(NewSequence("short", promptLen: 12, maxNew: 4));
+        sched.Submit(NewSequence("middle", promptLen: 30, maxNew: 4));
 
         var step = sched.Schedule();
+        Assert.Equal(new[] { ("short", 12) }, PromptWorkOf(step));
+        Advance(step);
 
-        Assert.Equal(2, step.ScheduledWork.Count);
-        Assert.All(step.ScheduledWork, work => Assert.True(work.IsPrefill));
-        Assert.Equal(cfg.MaxNumBatchedTokens,
-            step.ScheduledWork.Sum(work => work.NumScheduledTokens));
-        Assert.All(step.ScheduledWork,
-            work => Assert.Equal(cfg.MaxNumBatchedTokens / 2, work.NumScheduledTokens));
+        // "short" decodes from here on. The step beside it carries 8 tokens a prompt in flight, 16 in all, and the prompt
+        // with the least left takes them first.
+        step = sched.Schedule();
+        Assert.False(step.ScheduledWork[0].IsPrefill);
+        Assert.Equal(new[] { ("middle", 16) }, PromptWorkOf(step));
+        Advance(step);
+        step = sched.Schedule();
+        Assert.Equal(new[] { ("middle", 14), ("long", 2) }, PromptWorkOf(step));
+        Advance(step);
+
+        // A prompt that arrives later and is shorter than what is left of the long one goes before it.
+        sched.Submit(NewSequence("later", promptLen: 9, maxNew: 4));
+        step = sched.Schedule();
+        Assert.Equal(2, step.ScheduledWork.Count(w => !w.IsPrefill));
+        Assert.Equal(new[] { ("later", 9), ("long", 7) }, PromptWorkOf(step));
+    }
+
+    [Fact]
+    public void Scheduler_APromptThatHasBegunIsNotStoppedForOneItPassedOver()
+    {
+        // Four prompts of one length, give or take a token, arrive together. The shortest goes first, though it arrived last,
+        // and keeps its place to its end (its last tokens past a checkpoint boundary, say), however many tokens it passes the
+        // others over by. The next shortest follows; the first one to arrive, passed over by both, goes before the last.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        foreach (var (id, length) in new[] { ("first", 103), ("b", 101), ("c", 102), ("shortest", 100) })
+            sched.Submit(NewSequence(id, promptLen: length, maxNew: 4));
+        var order = new List<string>();
+        for (int i = 0; i < 40 && order.Distinct().Count() < 4; i++)
+        {
+            var step = sched.Schedule();
+            order.AddRange(PromptWorkOf(step).Select(w => w.Id));
+            Advance(step);
+            foreach (var work in step.ScheduledWork)
+                if (work.Sequence.NumComputedTokens >= work.Sequence.PromptTokens.Count)
+                    sched.NotifyStop(work.Sequence, SequenceStatus.FinishedStopped, "stop", step);
+        }
+        Assert.Equal(new[] { "shortest", "b", "first", "c" }, order.Distinct());
+        // Each in one run of its own: 32 tokens a step, the last step what is left.
+        Assert.Equal(new[] { 4, 4, 4, 1 }, order.GroupBy(id => id).Select(g => g.Count()));
+        Assert.Equal(order, order.OrderBy(id => order.IndexOf(id)));
+    }
+
+    /// <summary>
+    /// A stream of short prompts passes a long one over by no more than twice its own tokens (and the step they came in): then
+    /// it goes first until it is done, and the later arrivals wait. Without a decode in flight and beside one alike.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Scheduler_ShorterArrivalsDelayALongPromptByNoMoreThanTwiceItsLength(bool besideADecode)
+    {
+        SchedulerConfig cfg = PromptOrderConfig(batched: 16);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(256), NullLogger.Instance);
+        if (besideADecode)
+        {
+            sched.Submit(NewSequence("decoder", promptLen: 2, maxNew: 500));
+            Advance(sched.Schedule());
+        }
+        var longPrompt = NewSequence("long", promptLen: 60, maxNew: 4);
+        sched.Submit(longPrompt);
+        int arrivals = 0, passed = 0, steps = 0;
+        while (longPrompt.NumComputedTokens < 60)
+        {
+            Assert.True(++steps < 200, $"the long prompt starves: {longPrompt.NumComputedTokens} of 60 tokens after {passed} of later prompts");
+            // Two more short prompts at every step: more than a step computes, so the short ones never run out.
+            for (int i = 0; i < 2; i++) sched.Submit(NewSequence($"short-{arrivals++}", promptLen: 10, maxNew: 1));
+            var step = sched.Schedule();
+            if (besideADecode) Assert.Contains(step.ScheduledWork, w => w.Sequence.RequestId == "decoder" && w.NumScheduledTokens == 1);
+            passed += step.ScheduledWork.Where(w => w.IsPrefill && w.Sequence != longPrompt).Sum(w => w.NumScheduledTokens);
+            Advance(step);
+            foreach (var work in step.ScheduledWork)
+                if (work.Sequence.RequestId.StartsWith("short-", StringComparison.Ordinal) && work.Sequence.NumComputedTokens >= 10)
+                    sched.NotifyStop(work.Sequence, SequenceStatus.FinishedStopped, "stop", step);
+        }
+        Assert.InRange(passed, 60, 2 * 60 + cfg.MaxNumBatchedTokens);
+    }
+
+    [Fact]
+    public void Scheduler_AStepBesideDecodesCarriesAsManyPromptTokensHoweverManyPromptsTakeThem()
+    {
+        // Every decoding request waits for the whole step: three prompts beside it add 8 tokens each, as when every one of
+        // them ran its own 8, and the first one takes them all until it is done.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        var decoder = NewSequence("decoder", promptLen: 4, maxNew: 64);
+        sched.Submit(decoder);
+        Advance(sched.Schedule());
+        foreach (string id in new[] { "a", "b", "c" }) sched.Submit(NewSequence(id, promptLen: 48, maxNew: 64));
+
+        var expected = new[]
+        {
+            new[] { ("a", 24) }, new[] { ("a", 24) },              // three prompts in flight: 24 tokens a step
+            new[] { ("b", 16) }, new[] { ("b", 16) }, new[] { ("b", 16) },   // two: 16
+            new[] { ("c", 8) },                                    // one: 8
+        };
+        foreach (var prompts in expected)
+        {
+            var step = sched.Schedule();
+            Assert.Same(decoder, step.ScheduledWork[0].Sequence);
+            Assert.All(step.ScheduledWork.Where(w => !w.IsPrefill), w => Assert.Equal(1, w.NumScheduledTokens));
+            Assert.Equal(prompts, PromptWorkOf(step));
+            Advance(step);
+        }
+    }
+
+    [Fact]
+    public void Scheduler_AHigherPriorityPromptGoesFirst()
+    {
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("short", promptLen: 10, maxNew: 4));
+        var urgent = NewSequence("urgent", promptLen: 40, maxNew: 4);
+        urgent.Priority = 1;
+        sched.Submit(urgent);
+        Assert.Equal(new[] { ("urgent", 32) }, PromptWorkOf(sched.Schedule()));
     }
 
     [Fact]
@@ -306,74 +418,33 @@ public class ContinuousBatchSchedulerTests
         }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Scheduler_MixedStepPrefillBudget_BoundsAllPromptsBesideDecodes(bool firstComeFirstServed)
+    [Fact]
+    public void Scheduler_MixedStepPrefillBudget_BoundsAllPromptsBesideDecodes()
     {
-        // Every decoding sequence waits for the whole step, so the mixed budget bounds the
-        // prompt tokens of ALL prefilling sequences together. First-come-first-served keeps it
-        // on the prompt it served; otherwise it rotates to the next prompt.
-        var cfg = new SchedulerConfig
-        {
-            MaxNumBatchedTokens = 32,
-            MaxNumRunningSequences = 4,
-            MaxPrefillChunkSize = 8,
-            SoloPrefillChunkSize = 32,
-            NumBlocks = 64,
-            BlockSize = BlockSize,
-            EnablePrefixCaching = false,
-            DecodeQuantumTokens = 1,
-            MixedStepPrefillBudget = 8,
-            MixedStepPrefillFirstComeFirstServed = firstComeFirstServed,
-        };
-        var sched = new ContinuousBatchScheduler(cfg, NewPool(cfg.NumBlocks), NullLogger.Instance);
+        // Every decoding sequence waits for the whole step, so the mixed budget bounds the prompt tokens of ALL prompts
+        // together; it stays with the prompt it served until that one is done.
+        SchedulerConfig cfg = PromptOrderConfig(mixedBudget: 8);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(256), NullLogger.Instance);
         var decoder = NewSequence("decoding", promptLen: 4, maxNew: 32);
-        var first = NewSequence("prefill-a", promptLen: 64, maxNew: 4);
-        var second = NewSequence("prefill-b", promptLen: 64, maxNew: 4);
         sched.Submit(decoder);
-        sched.Submit(first);
-        sched.Submit(second);
+        Advance(sched.Schedule());
+        sched.Submit(NewSequence("a", promptLen: 12, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 64, maxNew: 4));
 
-        void Advance(SchedulerOutput step)
-        {
-            foreach (var work in step.ScheduledWork)
-            {
-                if (!work.IsPrefill)
-                    work.Sequence.AppendOutputToken(1);
-                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-            }
-        }
-
-        // Nothing decodes yet: the prompts share the whole budget as before.
-        var opening = sched.Schedule();
-        Assert.Equal(3, opening.ScheduledWork.Count);
-        Advance(opening);
-
-        var served = new List<string>();
-        for (int round = 0; round < 2; round++)
+        foreach (var prompts in new[] { new[] { ("a", 8) }, new[] { ("a", 4), ("b", 4) }, new[] { ("b", 8) } })
         {
             var step = sched.Schedule();
             Assert.Contains(step.ScheduledWork, work => ReferenceEquals(work.Sequence, decoder) && !work.IsPrefill);
-            var prompt = Assert.Single(step.ScheduledWork, work => work.IsPrefill);
-            Assert.Equal(cfg.MixedStepPrefillBudget, prompt.NumScheduledTokens);
-            served.Add(prompt.Sequence.RequestId);
+            Assert.Equal(prompts, PromptWorkOf(step));
             Advance(step);
         }
-        if (firstComeFirstServed)
-            Assert.Equal(served[0], served[1]);
-        else
-            Assert.NotEqual(served[0], served[1]);
     }
 
     [Fact]
-    public void Scheduler_ActiveDecodeSharesConstrainedPrefillBudgetAcrossSteps()
+    public void Scheduler_ActiveDecodeLeavesTheRestOfASmallBudgetToThePrompts()
     {
-        // After reserving one token for an active decode, this configuration has
-        // nine prefill tokens for three 4-token-cap prompts.  A fixed traversal
-        // gives the tail request 1 token forever (4/4/1 each step).  Rotating the
-        // constrained order, or equivalently splitting it fairly, gives every
-        // prompt nine tokens after three steps without delaying the decode.
+        // After reserving one token for an active decode, this configuration has nine prompt tokens for three prompts
+        // whose chunks beside a decode would take twelve: the step carries nine, whoever takes them.
         var cfg = new SchedulerConfig
         {
             MaxNumBatchedTokens = 10,
@@ -385,47 +456,25 @@ public class ContinuousBatchSchedulerTests
             EnablePrefixCaching = false,
             DecodeQuantumTokens = 1,
         };
-        var pool = NewPool(cfg.NumBlocks);
-        var sched = new ContinuousBatchScheduler(cfg, pool, NullLogger.Instance);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(cfg.NumBlocks), NullLogger.Instance);
         var decoder = NewSequence("decoding", promptLen: 4, maxNew: 32);
         sched.Submit(decoder);
-        var initial = sched.Schedule();
-        decoder.AdvanceComputedTokens(Assert.Single(initial.ScheduledWork).NumScheduledTokens);
+        Advance(sched.Schedule());
+        var prompts = Enumerable.Range(0, 3).Select(i => NewSequence($"prompt-{i}", promptLen: 18, maxNew: 4)).ToArray();
+        foreach (var prompt in prompts) sched.Submit(prompt);
 
-        var prefills = Enumerable.Range(0, 3)
-            .Select(i => NewSequence($"prefill-{i}", promptLen: 64, maxNew: 4))
-            .ToArray();
-        foreach (var prefill in prefills)
-            sched.Submit(prefill);
-
-        var scheduledByPrompt = prefills.ToDictionary(seq => seq.RequestId, _ => 0);
-        for (int round = 0; round < prefills.Length; round++)
+        for (int round = 0; round < 6 && !prompts.All(p => p.NumComputedTokens >= 18); round++)
         {
             var step = sched.Schedule();
             Assert.Same(decoder, step.ScheduledWork[0].Sequence);
             Assert.False(step.ScheduledWork[0].IsPrefill);
             Assert.Equal(1, step.ScheduledWork[0].NumScheduledTokens);
-            Assert.Equal(
-                cfg.MaxNumBatchedTokens - 1,
-                step.ScheduledWork.Where(work => work.IsPrefill)
-                    .Sum(work => work.NumScheduledTokens));
-
-            foreach (var work in step.ScheduledWork)
-            {
-                if (ReferenceEquals(work.Sequence, decoder))
-                {
-                    decoder.AppendOutputToken(round + 1);
-                    decoder.AdvanceComputedTokens(work.NumScheduledTokens);
-                }
-                else
-                {
-                    scheduledByPrompt[work.Sequence.RequestId] += work.NumScheduledTokens;
-                    work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-                }
-            }
+            if (round < 2) Assert.Equal(new[] { ("prompt-0", 9) }, PromptWorkOf(step));
+            Assert.True(step.ScheduledWork.Sum(work => work.NumScheduledTokens) <= cfg.MaxNumBatchedTokens);
+            Advance(step);
         }
-
-        Assert.All(prefills, prefill => Assert.Equal(9, scheduledByPrompt[prefill.RequestId]));
+        Assert.True(prompts[0].NumComputedTokens >= 18);
+        Assert.True(prompts[1].NumComputedTokens > prompts[2].NumComputedTokens);
     }
 
     [Fact]

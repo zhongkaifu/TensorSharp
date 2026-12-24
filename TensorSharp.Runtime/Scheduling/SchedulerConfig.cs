@@ -25,45 +25,25 @@ namespace TensorSharp.Runtime.Scheduling
         /// to vLLM's <c>max_num_seqs</c>. Default 16.</summary>
         public int MaxNumRunningSequences { get; init; } = 16;
 
-        /// <summary>Maximum number of new prefill tokens to schedule per
-        /// sequence in a mixed prefill+decode step. This bounds the time an
-        /// already-streaming request waits behind one long-prompt forward.
-        /// When every active request is still prefilling, the scheduler instead
-        /// hands out the complete <see cref="MaxNumBatchedTokens"/> budget (see
-        /// <see cref="PrefillOnlyFirstComeFirstServed"/>) so the accelerator is not
-        /// left half idle. Default 256. Overridable via <c>TS_SCHED_PREFILL_CHUNK</c>
+        /// <summary>Prompt tokens each prompt in flight adds to a step that
+        /// also decodes: with N prompts (running or with a place to be admitted) such a
+        /// step carries up to N times this many, which the prompts take in turn, the one
+        /// with the least left first. This bounds the time an already-streaming request
+        /// waits behind one step's prompt rows. When no request decodes, the prompts take
+        /// the complete <see cref="MaxNumBatchedTokens"/> budget in the same order.
+        /// Default 256. Overridable via <c>TS_SCHED_PREFILL_CHUNK</c>
         /// or <c>--prefill-chunk-size</c>.</summary>
         public int MaxPrefillChunkSize { get; init; } = 256;
 
         /// <summary>
-        /// How a step with no decode in flight shares its budget among prompts.
-        /// False (default): an even share per prompt, so a burst of prompts finishes
-        /// prefill together and decodes in shared steps. True: first come, first
-        /// served - the oldest prompt takes as much of the budget as it can use and
-        /// later prompts the rest. Measured on Qwen3.8-27B with four 18K-token image
-        /// prompts, first-come-first-served lost (27.8 s against 17.4 s): the first
-        /// prompt to finish then decoded one token per step beside the next prompt's
-        /// prefill chunk. Env: <c>TS_SCHED_PREFILL_FCFS=1</c>.
-        /// </summary>
-        public bool PrefillOnlyFirstComeFirstServed { get; init; }
-
-        /// <summary>
-        /// Prompt tokens a step that also decodes may carry across ALL its prefilling
-        /// sequences; 0 (default) bounds only each sequence, by
-        /// <see cref="MaxPrefillChunkSize"/>. Every decoding sequence waits for the whole
+        /// Prompt tokens a step that also decodes may carry across ALL its prompts;
+        /// 0 (default) bounds them only by the prompts in flight, at
+        /// <see cref="MaxPrefillChunkSize"/> each. Every decoding sequence waits for the whole
         /// step, so two prompts' chunks beside the decodes doubled their per-round latency
         /// (Qwen3.8-27B agent lanes: ~650 ms rounds against ~350 ms with one chunk).
         /// Env: <c>TS_SCHED_MIXED_PREFILL_TOKENS</c> (0 turns the bound off).
         /// </summary>
         public int MixedStepPrefillBudget { get; init; }
-
-        /// <summary>
-        /// With <see cref="MixedStepPrefillBudget"/>, give a mixed step's prompt budget to
-        /// the oldest prefilling sequence until its prompt is done (what Velox does)
-        /// instead of rotating it between prompts, so the first prompt starts decoding
-        /// sooner. Env: <c>TS_SCHED_MIXED_PREFILL_FCFS=1</c>.
-        /// </summary>
-        public bool MixedStepPrefillFirstComeFirstServed { get; init; }
 
         /// <summary>Per-step prefill token cap used ONLY when there is no GPU
         /// contention — i.e. at most one sequence is in the system (running +
@@ -184,9 +164,7 @@ namespace TensorSharp.Runtime.Scheduling
             MaxNumBatchedTokens = MaxNumBatchedTokens,
             MaxNumRunningSequences = MaxNumRunningSequences,
             MaxPrefillChunkSize = MaxPrefillChunkSize,
-            PrefillOnlyFirstComeFirstServed = PrefillOnlyFirstComeFirstServed,
             MixedStepPrefillBudget = MixedStepPrefillBudget,
-            MixedStepPrefillFirstComeFirstServed = MixedStepPrefillFirstComeFirstServed,
             // Assigned in this order: the copy keeps whether the size was chosen.
             SoloPrefillChunkSize = soloPrefillChunk ?? SoloPrefillChunkSize,
             SoloPrefillChunkSizeChosen = soloPrefillChunk.HasValue || SoloPrefillChunkSizeChosen,
@@ -211,9 +189,7 @@ namespace TensorSharp.Runtime.Scheduling
                 MaxNumBatchedTokens = ReadInt("TS_SCHED_MAX_BATCHED_TOKENS", 4096),
                 MaxNumRunningSequences = ReadInt("TS_SCHED_MAX_RUNNING_SEQS", 16),
                 MaxPrefillChunkSize = ReadInt("TS_SCHED_PREFILL_CHUNK", 256),
-                PrefillOnlyFirstComeFirstServed = ReadBool("TS_SCHED_PREFILL_FCFS", false),
                 MixedStepPrefillBudget = ReadInt("TS_SCHED_MIXED_PREFILL_TOKENS", 0),
-                MixedStepPrefillFirstComeFirstServed = ReadBool("TS_SCHED_MIXED_PREFILL_FCFS", false),
                 NumBlocks = ReadInt("TS_SCHED_NUM_BLOCKS", 256),
                 BlockSize = ReadInt("TS_SCHED_BLOCK_SIZE", 0),
                 EnablePrefixCaching = ReadBool("TS_SCHED_PREFIX_CACHE", true),
