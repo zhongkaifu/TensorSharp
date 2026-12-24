@@ -1156,9 +1156,11 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   with its drafter on a device (`StandardDecoderModel.SpecCosts.cs`, part of the load warm-up: a throwaway pooled slot,
   a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows, five passes each of which the first
   two build and record the plan, the drafter's passes through the speculator itself), and written to
-  `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`. Its key holds the model files, the
-  architecture, the drafter, the backend, the machine, the name of each GPU the model runs on (a host with different
-  cards keeps a table for each), the most sequences the scheduler runs at once and the build. Later launches read it (the load line
+  `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`
+  ([What measuring them costs a start](#what-measuring-them-costs-a-start)). Its key holds the model files, the
+  architecture, the drafter, the backend, the processor and the threads the process may use, `CUDA_VISIBLE_DEVICES`, the
+  name of each GPU the model runs on (a host with different cards keeps a table for each), the most sequences the
+  scheduler runs at once and the build. Later launches read it (the load line
   `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
   again. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
   with DFlash2 on an M5 Pro (`ggml_metal`): plain step 17.0 ms; verify 17.1 / 22.8 / 25.6 / 28.6 / 30.8 / 33.4 / 36.2 /
@@ -1223,6 +1225,42 @@ What keeps the constants: an explicit `--spec-pmin` (that gate, exactly, and the
 `TS_SPEC_ADAPTIVE=0`, a timing-free profile, a load without warm-up or a placement the calibration does not run on
 (several devices, an executor that does not replay plans), and the single-sequence path. An explicit `--spec-draft`
 stays the cap inside which the policy chooses.
+
+### What measuring them costs a start
+
+The first start of a model with its drafter on a device waits for the measurement; the later ones read the file. The
+presets of `config/` on an A40 (`ggml_cuda`, files in the page cache; from the launch to the first `/health` that
+answers; medians of four starts, five for Qwen4-35B-A3B measuring, one for 26B-A4B reading its table):
+
+| Model | The measurement | Ready, measuring | Ready, reading the table |
+|---|---|---|---|
+| Gemma 4 E4B Q8_0 | 2.9 s | 5.8 s | 2.7 s |
+| Gemma 4 26B-A4B UD-Q4_K_XL | 3.3 s | 7.1 s | 3.7 s |
+| Qwen4-35B-A3B UD-Q4_K_XL, DFlash2 | 8.2 s | 13.0 s | 4.8 s |
+
+The very first start of a build took another 1.2 to 2.7 s (two or three starts a model): it also compiles, and records
+for the starts after it, the methods that a start runs.
+
+A table is one JSON file of about 2 KB, `<model>-<hash>.json` (`XDG_CACHE_HOME` is honoured for the default directory).
+A start whose key differs measures again and keeps a file of its own: after an update of TensorSharp, with another
+drafter, GPU, processor or `TS_SCHED_MAX_RUNNING_SEQS`. The load line says which it was: `Speculation costs: measured in
+N ms, written to PATH` or `Speculation costs: read PATH`.
+
+**In a container** the home directory is new at every start, so every start measures. Keep the tables in a directory on
+a mount that the server's user can write: a new named volume belongs to root, and the images of
+`TensorSharp.Server.Host/Dockers` run as uid 1000. The record of the methods and CUDA kernels a start uses can go to the
+same mount (`TENSORSHARP_JIT_PROFILE_DIR`; beside the server binary otherwise, so in the container's own layer):
+
+```bash
+docker run ... -v /srv/tensorsharp-cache:/cache \
+  -e TENSORSHARP_SPEC_COSTS_DIR=/cache/spec-costs -e TENSORSHARP_JIT_PROFILE_DIR=/cache/jit-profiles ...
+```
+
+The next container of the same image on the same kind of machine reads them: the key does not hold the host name, which
+is new for each container. This follows from the code; it was not tried in a container. A directory that cannot be
+written only means that each start measures for itself (`not written: this launch only` in the load line).
+`TS_SPEC_ADAPTIVE=0` starts without the measurement, and gives up what it is for: the measured windows and drafts, and
+the governor.
 
 ## Stops inside a verify window
 

@@ -424,6 +424,15 @@ prefix cache on; a Qwen 3.5-family NextN head restarts its private cache after a
 reused prefix (see
 [Arming after a reused KV prefix](speculative_decoding.md#arming-after-a-reused-kv-prefix)).
 
+### Speculation cost tables and the first start
+
+How much a speculative step drafts and verifies is chosen from a measured cost table (`SpeculationCostTable`,
+[Windows and drafts from measured cost](speculative_decoding.md#windows-and-drafts-from-measured-cost)). The first
+start of a model with its drafter on a device measures it (2.9 s for Gemma 4 E4B, 3.3 s for Gemma 4 26B-A4B and 8.2 s
+for Qwen4-35B-A3B on an A40) and later starts read it from `TENSORSHARP_SPEC_COSTS_DIR` or
+`~/.cache/tensorsharp/spec-costs/`. In a container with a fresh home every start measures, unless that directory is on a
+mount: [What measuring them costs a start](speculative_decoding.md#what-measuring-them-costs-a-start).
+
 ## Model Status
 
 `--no-continuous-batching` (`TS_SCHED_DISABLE_BATCHED=1`) forces every model onto
