@@ -408,7 +408,9 @@ namespace TensorSharp.Runtime
 
         private void Parse()
         {
-            using var reader = new BinaryReader(_stream, Encoding.UTF8, leaveOpen: true);
+            // Through one large buffer, not a stream call a value: a 262,144-token vocabulary is 1.3 million of them, and a load
+            // opens the header more than once (HeaderReader).
+            var reader = new HeaderReader(_stream);
 
             uint magic = reader.ReadUInt32();
             if (magic != 0x46554747) // "GGUF" in little-endian
@@ -454,7 +456,9 @@ namespace TensorSharp.Runtime
                 Tensors[info.Name] = info;
             }
 
-            long pos = _stream.Position;
+            long pos = reader.Position;
+            // The reader ran ahead of what it handed out: the stream is left where the table ends, as a reader a value did.
+            _stream.Position = pos;
             int alignment = 32;
             if (Metadata.TryGetValue("general.alignment", out var a))
                 alignment = Convert.ToInt32(a);
@@ -907,7 +911,7 @@ namespace TensorSharp.Runtime
         /// </summary>
         private byte[] _stringScratch = new byte[256];
 
-        private string ReadString(BinaryReader reader)
+        private string ReadString(HeaderReader reader)
         {
             ulong len = reader.ReadUInt64();
             if (len > int.MaxValue)
@@ -919,15 +923,218 @@ namespace TensorSharp.Runtime
             {
                 // Only a string longer than any before it grows the buffer, so only then is
                 // its length checked against the file before it sizes the allocation.
-                if (n > reader.BaseStream.Length - reader.BaseStream.Position)
+                if (n > reader.Length - reader.Position)
                     throw new InvalidDataException($"GGUF string length {len} runs past the end of the file");
                 _stringScratch = new byte[Math.Max(n, _stringScratch.Length * 2)];
             }
-            reader.BaseStream.ReadExactly(_stringScratch, 0, n);
+            reader.ReadExactly(_stringScratch.AsSpan(0, n));
             return Encoding.UTF8.GetString(_stringScratch, 0, n);
         }
 
-        private object ReadValue(BinaryReader reader, GgufValueType type)
+        /// <summary>
+        /// The header's values out of one buffer of the stream's bytes, read little-endian as GGUF stores them. A
+        /// <see cref="BinaryReader"/> over the file's stream paid a stream call a value: Gemma 4's header (262,144 tokens with
+        /// their scores and types, 6 MB) took 130-180 ms to parse on an EPYC 7443, and a start parses it three times (the
+        /// checks before the load, the factory's probe, the model's own). Reads past the end of the file throw
+        /// <see cref="EndOfStreamException"/>, as the stream's did.
+        /// </summary>
+        private sealed class HeaderReader
+        {
+            private readonly Stream _stream;
+            private readonly byte[] _buffer = new byte[1 << 20];
+            private long _bufferStart;
+            private int _at, _end;
+
+            public HeaderReader(Stream stream)
+            {
+                _stream = stream;
+                Length = stream.Length;
+                _bufferStart = stream.Position;
+            }
+
+            /// <summary>The file's length.</summary>
+            public long Length { get; }
+
+            /// <summary>Where the next value is read from.</summary>
+            public long Position => _bufferStart + _at;
+
+            /// <summary>At least <paramref name="count"/> bytes (at most a buffer) ready at <see cref="_at"/>.</summary>
+            private void Need(int count)
+            {
+                if (_end - _at >= count) return;
+                int kept = _end - _at;
+                if (kept > 0) Buffer.BlockCopy(_buffer, _at, _buffer, 0, kept);
+                _bufferStart += _at;
+                _at = 0;
+                _end = kept;
+                while (_end < count)
+                {
+                    int read = _stream.Read(_buffer, _end, _buffer.Length - _end);
+                    if (read <= 0) throw new EndOfStreamException();
+                    _end += read;
+                }
+            }
+
+            private ReadOnlySpan<byte> Take(int count)
+            {
+                Need(count);
+                var span = new ReadOnlySpan<byte>(_buffer, _at, count);
+                _at += count;
+                return span;
+            }
+
+            public byte ReadByte() => Take(1)[0];
+            public sbyte ReadSByte() => (sbyte)Take(1)[0];
+            public ushort ReadUInt16() => BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
+            public short ReadInt16() => BinaryPrimitives.ReadInt16LittleEndian(Take(2));
+            public uint ReadUInt32() => BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
+            public int ReadInt32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+            public ulong ReadUInt64() => BinaryPrimitives.ReadUInt64LittleEndian(Take(8));
+            public long ReadInt64() => BinaryPrimitives.ReadInt64LittleEndian(Take(8));
+            public float ReadSingle() => BinaryPrimitives.ReadSingleLittleEndian(Take(4));
+            public double ReadDouble() => BinaryPrimitives.ReadDoubleLittleEndian(Take(8));
+
+            /// <summary>Continue at <paramref name="position"/> (at or past <see cref="Position"/>, inside the file).</summary>
+            public void Seek(long position)
+            {
+                if (position < Position || position > Length)
+                    throw new EndOfStreamException();
+                long ahead = position - Position;
+                if (ahead <= _end - _at)
+                {
+                    _at += (int)ahead;
+                    return;
+                }
+                _stream.Position = position;
+                _bufferStart = position;
+                _at = _end = 0;
+            }
+
+            /// <summary>The next <paramref name="destination"/>.Length bytes: what the buffer holds, then the stream's.</summary>
+            public void ReadExactly(Span<byte> destination)
+            {
+                while (!destination.IsEmpty)
+                {
+                    if (_at == _end)
+                    {
+                        // Nothing buffered: a read at least a buffer long goes straight to its destination.
+                        if (destination.Length >= _buffer.Length)
+                        {
+                            int read = _stream.Read(destination);
+                            if (read <= 0) throw new EndOfStreamException();
+                            _bufferStart += _at + read;
+                            _at = _end = 0;
+                            destination = destination.Slice(read);
+                            continue;
+                        }
+                        Need(1);
+                    }
+                    int count = Math.Min(destination.Length, _end - _at);
+                    new ReadOnlySpan<byte>(_buffer, _at, count).CopyTo(destination);
+                    _at += count;
+                    destination = destination.Slice(count);
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------- string arrays shared by a load's opens
+
+        /// <summary>String arrays from this many values are kept for the next open of the same file.</summary>
+        private const ulong SharedStringArrayMinimum = 4096;
+
+        /// <summary>How long a kept array waits for the next open of its file.</summary>
+        private static readonly TimeSpan SharedStringArrayLife = TimeSpan.FromSeconds(30);
+
+        private static readonly Dictionary<(string Path, long Length, long WriteTicks, long Start), (string[] Values, long End, long KeptAt)> s_sharedStringArrays = new();
+
+        /// <summary>The file as the shared arrays know it: its full path, length and last write (a file that changed is
+        /// another file).</summary>
+        private (string Path, long Length, long WriteTicks, long Start) SharedArrayKey(long start)
+        {
+            _identity ??= (Path.GetFullPath(_path), _stream.Length, File.GetLastWriteTimeUtc(_path).Ticks);
+            return (_identity.Value.Path, _identity.Value.Length, _identity.Value.WriteTicks, start);
+        }
+
+        private (string Path, long Length, long WriteTicks)? _identity;
+
+        /// <summary>
+        /// A large string array (a vocabulary, its merges) that another open of this same file read within the last half
+        /// minute: a copy of it (callers own what they are given) and where the array ends in the file. A model's start opens
+        /// its file three times (the checks before the load, the factory's probe, the model's own), and Gemma 4's header holds
+        /// 262,144 tokens and 514,653 merges: 777K strings made, and two or three collections, at every open (55-60 ms on an
+        /// M5 Pro, 130-180 ms on an EPYC 7443), where a copy of the array is a millisecond.
+        /// </summary>
+        private bool TryTakeSharedStringArray(long start, ulong count, out string[]? values, out long end)
+        {
+            values = null;
+            end = 0;
+            long now = Environment.TickCount64;
+            lock (s_sharedStringArrays)
+            {
+                if (!s_sharedStringArrays.TryGetValue(SharedArrayKey(start), out var kept)
+                    || now - kept.KeptAt > (long)SharedStringArrayLife.TotalMilliseconds || (ulong)kept.Values.LongLength != count)
+                    return false;
+                values = (string[])kept.Values.Clone();
+                end = kept.End;
+                return true;
+            }
+        }
+
+        private void KeepSharedStringArray(long start, long end, string[] values)
+        {
+            long now = Environment.TickCount64;
+            lock (s_sharedStringArrays)
+            {
+                // What waited too long goes (the next open of that file reads its strings again), and a few files' arrays at
+                // most wait at a time.
+                List<(string, long, long, long)>? stale = null;
+                foreach (var entry in s_sharedStringArrays)
+                    if (now - entry.Value.KeptAt > (long)SharedStringArrayLife.TotalMilliseconds)
+                        (stale ??= new()).Add(entry.Key);
+                if (stale != null)
+                    foreach (var key in stale) s_sharedStringArrays.Remove(key);
+                if (s_sharedStringArrays.Count >= 8) s_sharedStringArrays.Clear();
+                s_sharedStringArrays[SharedArrayKey(start)] = ((string[])values.Clone(), end, now);
+                // Nothing may hold them for good: gone after their life even when no file is opened again.
+                if (s_sharedStringArrayPurge == null)
+                    s_sharedStringArrayPurge = new System.Threading.Timer(static _ => PurgeSharedStringArrays(), null,
+                        SharedStringArrayLife + TimeSpan.FromSeconds(1), System.Threading.Timeout.InfiniteTimeSpan);
+                else
+                    s_sharedStringArrayPurge.Change(SharedStringArrayLife + TimeSpan.FromSeconds(1), System.Threading.Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        private static System.Threading.Timer? s_sharedStringArrayPurge;
+
+        private static void PurgeSharedStringArrays()
+        {
+            long now = Environment.TickCount64;
+            lock (s_sharedStringArrays)
+            {
+                List<(string, long, long, long)>? stale = null;
+                foreach (var entry in s_sharedStringArrays)
+                    if (now - entry.Value.KeptAt > (long)SharedStringArrayLife.TotalMilliseconds)
+                        (stale ??= new()).Add(entry.Key);
+                if (stale != null)
+                    foreach (var key in stale) s_sharedStringArrays.Remove(key);
+                if (s_sharedStringArrays.Count > 0)
+                    s_sharedStringArrayPurge?.Change(SharedStringArrayLife, System.Threading.Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        /// <summary>Tests: the arrays waiting for another open of their file.</summary>
+        internal static int SharedStringArraysForTests
+        {
+            get { lock (s_sharedStringArrays) return s_sharedStringArrays.Count; }
+        }
+
+        /// <summary>Tests: forget the waiting arrays (the next open of any file reads its strings).</summary>
+        internal static void ForgetSharedStringArraysForTests()
+        {
+            lock (s_sharedStringArrays) s_sharedStringArrays.Clear();
+        }
+
+        private object ReadValue(HeaderReader reader, GgufValueType type)
         {
             switch (type)
             {
@@ -949,7 +1156,7 @@ namespace TensorSharp.Runtime
             }
         }
 
-        private object ReadArray(BinaryReader reader)
+        private object ReadArray(HeaderReader reader)
         {
             var elemType = (GgufValueType)reader.ReadUInt32();
             ulong count = reader.ReadUInt64();
@@ -963,7 +1170,7 @@ namespace TensorSharp.Runtime
                 GgufValueType.Uint32 or GgufValueType.Int32 or GgufValueType.Float32 => 4,
                 _ => 8,
             };
-            if (count > (ulong)((reader.BaseStream.Length - reader.BaseStream.Position) / elementBytes))
+            if (count > (ulong)((reader.Length - reader.Position) / elementBytes))
                 throw new InvalidDataException($"GGUF array of {count} {elemType} values runs past the end of the file");
 
             switch (elemType)
@@ -971,67 +1178,86 @@ namespace TensorSharp.Runtime
                 case GgufValueType.Uint32:
                 {
                     var arr = new uint[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadUInt32();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadUInt32();
                     return arr;
                 }
                 case GgufValueType.Int32:
                 {
                     var arr = new int[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadInt32();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadInt32();
                     return arr;
                 }
                 case GgufValueType.Float32:
                 {
                     var arr = new float[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadSingle();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadSingle();
                     return arr;
                 }
                 case GgufValueType.String:
                 {
+                    // A vocabulary or its merges, already read from this file a moment ago (the load's other opens of it):
+                    // a copy of that array, the reader moved past the strings.
+                    long arrayStart = reader.Position;
+                    if (count >= SharedStringArrayMinimum && TryTakeSharedStringArray(arrayStart, count, out string[]? shared, out long arrayEnd))
+                    {
+                        reader.Seek(arrayEnd);
+                        return shared!;
+                    }
                     var arr = new string[count];
                     for (ulong i = 0; i < count; i++) arr[i] = ReadString(reader);
+                    if (count >= SharedStringArrayMinimum) KeepSharedStringArray(arrayStart, reader.Position, arr);
                     return arr;
                 }
                 case GgufValueType.Uint8:
                 {
                     var arr = new byte[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadByte();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadByte();
                     return arr;
                 }
                 case GgufValueType.Int8:
                 {
                     var arr = new sbyte[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadSByte();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadSByte();
                     return arr;
                 }
                 case GgufValueType.Uint16:
                 {
                     var arr = new ushort[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadUInt16();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadUInt16();
                     return arr;
                 }
                 case GgufValueType.Int16:
                 {
                     var arr = new short[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadInt16();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadInt16();
                     return arr;
                 }
                 case GgufValueType.Uint64:
                 {
                     var arr = new ulong[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadUInt64();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadUInt64();
                     return arr;
                 }
                 case GgufValueType.Int64:
                 {
                     var arr = new long[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadInt64();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadInt64();
                     return arr;
                 }
                 case GgufValueType.Float64:
                 {
                     var arr = new double[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = reader.ReadDouble();
+                    if (BitConverter.IsLittleEndian) reader.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    else for (ulong i = 0; i < count; i++) arr[i] = reader.ReadDouble();
                     return arr;
                 }
                 case GgufValueType.Bool:
