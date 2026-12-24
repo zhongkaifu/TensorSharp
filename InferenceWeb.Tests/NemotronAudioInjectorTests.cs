@@ -30,8 +30,11 @@ public sealed class NemotronAudioInjectorTests
             using var aExpected = encoder.Encode(aMel.mel, aMel.frames, aMel.validFrames);
             using var bExpected = encoder.Encode(bMel.mel, bMel.frames, bMel.validFrames);
             // The shared runtime's model with only what the injector reads: the tokenizer, the hidden size the queued rows
-            // must have, the audio tower, and the runtime's media queue (the list the test inspects).
+            // must have, the audio tower, the backend it runs on (asked for device room before a clip is encoded), and the
+            // runtime's media queue (the list the test inspects).
             var model = (NemotronRuntimeModel)RuntimeHelpers.GetUninitializedObject(typeof(NemotronRuntimeModel));
+            typeof(ModelBase).GetField("<ExecutionPlan>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(model, new BackendExecutionPlan(BackendType.Cpu));
             typeof(ModelBase).GetProperty(nameof(ModelBase.Tokenizer))!.SetValue(model, new SentinelTokenizer());
             typeof(ModelBase).GetField("<Config>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(model, new ModelConfig { Architecture = "nemotron_h", HiddenSize = encoder.ProjectionDim });
