@@ -240,7 +240,7 @@ namespace TensorSharp.Models
 
         private void SpecForwardCall(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
         {
-            if (tokens.Length > _maxSequenceStepRows)
+            if (RunsInPieces(tokens.Length))
             {
                 SpecForwardInRingSteps(tokens, hAllOut, logitsOut, allLogitsRows);
                 return;
@@ -337,9 +337,12 @@ namespace TensorSharp.Models
         private void SpecForwardInRingSteps(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
         {
             if (hAllOut != null)
-                throw new NotSupportedException($"{Config.Architecture}: drafter features of a {tokens.Length}-row forward, which its " +
-                    $"sliding-window ring caches take in steps of {_maxSequenceStepRows} rows.");
-            int vocab = Config.VocabSize, step = _maxSequenceStepRows;
+                throw new NotSupportedException(tokens.Length > _maxSequenceStepRows
+                    ? $"{Config.Architecture}: drafter features of a {tokens.Length}-row forward, which its " +
+                      $"sliding-window ring caches take in steps of {_maxSequenceStepRows} rows."
+                    : $"{Config.Architecture}: drafter features of a {tokens.Length}-row forward whose media rows lie across a " +
+                      $"line of their {MediaJointRows}-row grid, which takes it in steps.");
+            int vocab = Config.VocabSize, step = _maxSequenceStepRows, grid = PendingMediaGrid, origin = _cacheSeqLen;
             var media = _pendingMedia.ToArray();
             _pendingMedia.Clear();
             bool[] blocks = MediaAttentionInEffect == MediaAttention.SlidingLayers ? VisionRowsOf(media, tokens.Length) : null;
@@ -348,6 +351,8 @@ namespace TensorSharp.Models
                 for (int at = 0, n; at < tokens.Length; at += n)
                 {
                     n = PieceRows(blocks, at, Math.Min(step, tokens.Length - at));
+                    RefuseSplitBlock(blocks, at, n, step);
+                    if (grid > 0) n = Math.Min(n, grid - (origin + at) % grid);
                     foreach (var (rows, offset, vision) in media)
                     {
                         int from = Math.Max(offset, at), to = Math.Min(offset + (int)rows.Sizes[0], at + n);

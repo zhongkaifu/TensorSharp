@@ -99,9 +99,9 @@ namespace TensorSharp.Runtime.Scheduling
         private int ClampReuseToMedia(int lcp, SequenceState seq, IReadOnlyList<PromptMediaSpan> cachedSpans)
         {
             int clamped = PromptMediaSpans.ClampReusablePrefix(
-                lcp, seq.MediaSpans, cachedSpans, _model.SupportsReuseAcrossMediaSpan);
+                lcp, seq.MediaSpans, cachedSpans, _model.SupportsReuseAcrossMediaSpan, _model.MediaStepPolicy);
             if (!_model.SupportsReuseAcrossMediaSpan && !_mediaSpanReuseClampWarned
-                && clamped < PromptMediaSpans.ClampReusablePrefix(lcp, seq.MediaSpans, cachedSpans))
+                && clamped < PromptMediaSpans.ClampReusablePrefix(lcp, seq.MediaSpans, cachedSpans, groups: _model.MediaStepPolicy))
             {
                 // A model limit, not a content difference: say so once, because every
                 // turn after an image now re-prefills from that image.
@@ -3547,7 +3547,8 @@ namespace TensorSharp.Runtime.Scheduling
         private int UsableDraftContext(KeptDraftContext kept, SequenceState seq, int known, int reused, int window)
         {
             int prefix = DraftContextRegistry.CommonPrefix(kept, seq.TokenAt, known);
-            prefix = PromptMediaSpans.ClampReusablePrefix(prefix, seq.MediaSpans, kept.Media, _model.SupportsReuseAcrossMediaSpan);
+            prefix = PromptMediaSpans.ClampReusablePrefix(prefix, seq.MediaSpans, kept.Media, _model.SupportsReuseAcrossMediaSpan,
+                _model.MediaStepPolicy);
             if (!ScopeAllows(kept.Scope, seq.CacheScope))
                 prefix = Math.Min(prefix, seq.SharedPrefixTokens);
             prefix = Math.Min(prefix, reused);
@@ -5526,7 +5527,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // position table for exactly its prompt tokens, so a forward that ran on
                 // into generated tokens would carry a position table shorter than itself.
                 if (start < promptTokens)
-                    n = Math.Min(n, promptTokens - start);
+                    n = ReplayPromptTokens(seq, start, Math.Min(n, promptTokens - start));
                 var tokens = new int[n];
                 for (int i = 0; i < n; i++)
                     tokens[i] = seq.TokenAt(start + i);
@@ -5550,6 +5551,18 @@ namespace TensorSharp.Runtime.Scheduling
                 start += n;
             }
             seq.LastLogits = pendingLogits ?? (lastLogits != null ? (float[])lastLogits.Clone() : null);
+        }
+
+        /// <summary>The prompt tokens a replay forward of <paramref name="seq"/> takes from <paramref name="start"/>, of
+        /// the <paramref name="want"/> its chunk allows: as the scheduler's steps, it ends inside no group of media rows the
+        /// model reads together (<see cref="MediaStepPlanner.StepTokens"/>; a group's first rows computed without its last
+        /// stay wrong in the cache). The prompt's end bounds it: every group lies inside the prompt.</summary>
+        private int ReplayPromptTokens(SequenceState seq, int start, int want)
+        {
+            if (seq.MediaSpans.Count == 0) return want;
+            int tokens = MediaStepPlanner.StepTokens(seq.MediaSpans, _model.MediaStepPolicy, start, want,
+                seq.PromptTokens.Count - start, out _);
+            return tokens > 0 ? tokens : want;
         }
 
         /// <summary>For each newly-full block, extract its content into the

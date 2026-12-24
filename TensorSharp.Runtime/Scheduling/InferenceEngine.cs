@@ -107,6 +107,15 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 TelemetryArchitecture = string.IsNullOrEmpty(architecture) ? "unknown" : architecture,
             };
+            // Media rows that read rows after them bound where a prompt may be cut (IModelArchitecture.MediaStepPolicy); read
+            // at every plan, as the model declares it then.
+            _scheduler.SetMediaStepPolicy(() => model.MediaStepPolicy);
+            if (model.MediaStepPolicy is { CutsAnywhere: false } mediaSteps)
+                _logger.LogInformation(
+                    "Prompts with media: no prefill step ends inside a group of media rows this model reads together " +
+                    "({Policy}); a step that reaches such a group takes it whole, past the prefill chunk beside decode steps, " +
+                    "so a request answers the same alone and beside others",
+                    mediaSteps);
             int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
             int alonePrefill = (model as IUnifiedBatchModel)?.PromptStepsAloneChunk ?? 0;
             if (canonicalPrefill > 0)
@@ -269,6 +278,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>The engine's step executor (tests).</summary>
         internal BatchExecutor ExecutorForTests => _executor;
+
+        /// <summary>Tests: the engine's scheduler (its step plan's seams).</summary>
+        internal ContinuousBatchScheduler SchedulerForTests => _scheduler;
 
         // Requests being prepared for submission (BeginPreparation), and the signal each one's end raises.
         private int _preparing;

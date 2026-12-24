@@ -157,7 +157,7 @@ namespace TensorSharp.Runtime.Scheduling
             while (start < target)
             {
                 int n = Math.Min(chunk, target - start);
-                if (start < promptTokens) n = Math.Min(n, promptTokens - start);
+                if (start < promptTokens) n = ReplayPromptTokens(seq, start, Math.Min(n, promptTokens - start));
                 var tokens = new int[n];
                 for (int i = 0; i < n; i++) tokens[i] = seq.TokenAt(start + i);
                 long started = Stopwatch.GetTimestamp();

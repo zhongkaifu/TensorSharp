@@ -45,11 +45,18 @@ namespace TensorSharp.Runtime.Scheduling
         /// media span are not reproduced exactly by continuing a cache (see
         /// <see cref="IModelArchitecture.SupportsReuseAcrossMediaSpan"/>): the prefix
         /// then stops at the first span either side has.</param>
+        /// <param name="groups">The model's <see cref="IModelArchitecture.MediaStepPolicy"/>: where
+        /// media rows read rows after them, the prefix also ends inside no group of either
+        /// side (<see cref="MediaStepPlanner.ClampReusablePrefix(IReadOnlyList{PromptMediaSpan}, MediaStepPolicy, int)"/>).
+        /// The cached rows of a group the cache's own later rows completed read those rows, not
+        /// the new prompt's; the rows of a group the new prompt completes were cached without
+        /// its later rows. Either way the group is computed again from its start.</param>
         public static int ClampReusablePrefix(
             int reusableTokens,
             IReadOnlyList<PromptMediaSpan> target,
             IReadOnlyList<PromptMediaSpan> cached,
-            bool allowReuseAcrossSpans = true)
+            bool allowReuseAcrossSpans = true,
+            MediaStepPolicy groups = default)
         {
             if (reusableTokens <= 0)
                 return Math.Max(0, reusableTokens);
@@ -60,6 +67,8 @@ namespace TensorSharp.Runtime.Scheduling
                 // whole, so repeat until nothing moves (spans need not be sorted).
                 int next = ClampOneSide(result, target, cached, allowReuseAcrossSpans);
                 next = ClampOneSide(next, cached, target, allowReuseAcrossSpans);
+                next = MediaStepPlanner.ClampReusablePrefix(target, groups, next);
+                next = MediaStepPlanner.ClampReusablePrefix(cached, groups, next);
                 if (next == result)
                     return result;
                 result = next;

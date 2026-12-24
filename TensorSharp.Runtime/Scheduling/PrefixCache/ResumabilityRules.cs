@@ -89,6 +89,13 @@ internal sealed class ResumabilityRules
                 x = spans[0].Start;
                 reasons |= ClampReasons.MediaAcrossSpan;
             }
+            // Media rows that read rows after them (PrefixCacheCapabilities.MediaSteps): not inside a group of the request.
+            int grouped = MediaStepPlanner.ClampReusablePrefix(spans, Caps.MediaSteps, x);
+            if (grouped < x)
+            {
+                x = grouped;
+                reasons |= ClampReasons.Media;
+            }
         }
         return Math.Max(0, x);
     }

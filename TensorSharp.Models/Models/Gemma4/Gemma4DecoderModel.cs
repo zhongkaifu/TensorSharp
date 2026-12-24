@@ -138,7 +138,7 @@ namespace TensorSharp.Models
                 {
                     MediaAttention.Causal => "causally",
                     MediaAttention.SlidingLayers => "their image's later rows on sliding-window layers",
-                    _ => "every media row of their forward on every layer",
+                    _ => "every media row of their prompt step on every layer (a media prompt's steps lie on a fixed grid of positions)",
                 });
 
             InitializeDecoder(defaultHead, defaultHead, string.Create(CultureInfo.InvariantCulture,
@@ -226,8 +226,9 @@ namespace TensorSharp.Models
         /// <item><c>"vision"</c> (12B, 26B-A4B, 31B): each image's rows also read the later rows of their own image on the
         /// sliding-window layers, inside the window; the full-attention layers stay causal
         /// (<see cref="StandardDecoderModel.MediaAttention.SlidingLayers"/>). These checkpoints keep TensorSharp's earlier
-        /// masks instead (<see cref="StandardDecoderModel.MediaAttention.EveryLayerJointly"/>: every media row of a forward for
-        /// every other, on every layer), which is no reference's mask. Measured on the same 120 questions (M5 Pro,
+        /// masks instead (<see cref="StandardDecoderModel.MediaAttention.EveryLayerJointly"/>: every media row of a step for
+        /// every other, on every layer, the steps of a media prompt on a fixed grid of positions so that a request answers
+        /// the same alone and beside others), which is no reference's mask. Measured on the same 120 questions (M5 Pro,
         /// ggml_metal, QAT UD-Q4_K_XL files): 26B-A4B 118 with them, 112 under the reference's masks (llama.cpp b13665
         /// 111; the difference is in questions about a sequence of frames); 12B 113 with them, 116 under the reference's
         /// (llama.cpp 113), and 36 with causal masks, so its rows must read their image. Following the reference there is
@@ -261,9 +262,10 @@ namespace TensorSharp.Models
             string.Create(CultureInfo.InvariantCulture,
                 $"|gemma4|swa={_window}:{LayerBits(_isLocal)}|hd={_localHeadDim}/{_globalHeadDim}|kv={string.Join(",", _kvHeads)}" +
                 $"|src={string.Join(",", _kvSource)}|rope={_localRope.Dims}@{_localRope.FreqBase:R},{_globalRope.Dims}@{_globalRope.FreqBase:R}|ple={_pleDim}")
-            // The masks an image's rows were cached under, where they are not the ones every Gemma 4 checkpoint used to attend
-            // under (rows cached by such a build are then not these).
-            + (MediaRowAttention == MediaAttention.EveryLayerJointly ? "" : $"|img={MediaRowAttention}");
+            // The masks an image's rows were cached under. Under EveryLayerJointly also the grid their steps are cut on: a
+            // build that cut a media prompt where its scheduler's steps happened to end cached rows that read other rows
+            // than these do (they are then not continued).
+            + (MediaRowAttention == MediaAttention.EveryLayerJointly ? $"|img=Joint{MediaJointRows}" : $"|img={MediaRowAttention}");
 
         /// <summary>The Q/K norms and the per-layer-embedding weights are read whole on every rank.</summary>
         protected override IEnumerable<string> ReplicatedLayerWeights(int layer)

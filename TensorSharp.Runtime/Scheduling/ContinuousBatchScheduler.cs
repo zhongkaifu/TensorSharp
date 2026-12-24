@@ -109,6 +109,21 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Let <paramref name="policy"/> size a lone prompt's prefill steps.</summary>
         public void SetSoloPrefillPolicy(ISoloPrefillBudgetModel? policy) => _soloPrefillPolicy = policy;
 
+        // The model's media step policy (IModelArchitecture.MediaStepPolicy), read at every plan; null for a model that
+        // was never asked (no group: a prompt is cut anywhere).
+        private Func<MediaStepPolicy>? _mediaStepPolicy;
+
+        /// <summary>
+        /// Let <paramref name="policy"/> (the model's <see cref="IModelArchitecture.MediaStepPolicy"/>) bound where a
+        /// prompt with media may be cut: no prefill step then ends inside a group of media rows that read one another,
+        /// whatever cap, share or boundary sized the step (<see cref="KeepMediaGroupsWhole"/>). The rows such a group's
+        /// first rows are computed with are then the same for a lone request (one large step) and for one prefilled in
+        /// small steps beside other requests' decode steps.
+        /// </summary>
+        public void SetMediaStepPolicy(Func<MediaStepPolicy>? policy) => _mediaStepPolicy = policy;
+
+        private MediaStepPolicy MediaStepPolicyInEffect => _mediaStepPolicy?.Invoke() ?? MediaStepPolicy.Any;
+
         internal int CanonicalPrefillChunk { get; private set; }
 
         internal void SetCanonicalPrefillChunk(int tokens)
@@ -339,6 +354,21 @@ namespace TensorSharp.Runtime.Scheduling
                 throw ex;
             }
 
+            // A group of media rows that read one another is computed in one step or not at all (KeepMediaGroupsWhole):
+            // one no step can carry is refused here rather than cut, or left waiting for a budget that never comes.
+            int mediaGroup = MediaStepPlanner.LargestGroup(seq.MediaSpans, MediaStepPolicyInEffect);
+            if (mediaGroup > _cfg.MaxNumBatchedTokens)
+            {
+                var ex = new InvalidOperationException(
+                    $"Media of request {seq.RequestId} cannot be prefilled: {mediaGroup} of its prompt tokens are media rows " +
+                    "this model reads together in one step (they attend one another), but a step carries at most " +
+                    $"{_cfg.MaxNumBatchedTokens} tokens. Raise TS_SCHED_MAX_BATCHED_TOKENS to at least {mediaGroup}.");
+                seq.Status = SequenceStatus.FinishedError;
+                seq.FinishReason = "error";
+                seq.Error = ex;
+                throw ex;
+            }
+
             var node = _waiting.AddLast(seq);
             _waitingIndex[seq.RequestId] = node;
             seq.Status = SequenceStatus.Waiting;
@@ -462,7 +492,7 @@ namespace TensorSharp.Runtime.Scheduling
                     prefillCandidatesRemaining, soloPrefillCap);
                 if (noContention) SoloPrefillStep(seq, promptUncomputed, ref cap, ref tokenBudget);
                 int desired = Math.Min(promptUncomputed, cap);
-                int want = PrefillTokensForStep(seq, desired, promptUncomputed, tokenBudget, mixedPrefillLeft);
+                int want = PrefillTokensForStep(seq, desired, promptUncomputed, ref tokenBudget, mixedPrefillLeft, output);
                 if (want <= 0)
                 {
                     _nextPrefillRequestId = MixedPrefillResumePoint(seq, firstPrefillServed, firstPrefillTokens, mixedPrefillLeft);
@@ -605,7 +635,7 @@ namespace TensorSharp.Runtime.Scheduling
                         Math.Max(1, prefillCandidatesRemaining), soloPrefillCap);
                     if (noContention) SoloPrefillStep(seq, promptUncomputed, ref cap, ref tokenBudget);
                     desired = Math.Min(promptUncomputed, cap);
-                    want = PrefillTokensForStep(seq, desired, promptUncomputed, tokenBudget, mixedPrefillLeft);
+                    want = PrefillTokensForStep(seq, desired, promptUncomputed, ref tokenBudget, mixedPrefillLeft, output);
                 }
                 if (want <= 0) break;
 
@@ -783,15 +813,62 @@ namespace TensorSharp.Runtime.Scheduling
             return Math.Max(1, evenShare);
         }
 
-        private int PrefillTokensForStep(SequenceState seq, int desired, int promptUncomputed, int tokenBudget, int mixedPrefillLeft)
+        private int PrefillTokensForStep(SequenceState seq, int desired, int promptUncomputed, ref int tokenBudget, int mixedPrefillLeft,
+            SchedulerOutput output)
         {
             int available = Math.Min(tokenBudget, mixedPrefillLeft);
+            int want;
             if (CanonicalPrefillChunk > 0)
-                return desired <= available ? desired : 0;
+                want = desired <= available ? desired : 0;
+            else
+            {
+                want = RunTinyRemainder(seq, Math.Min(desired, available), desired, tokenBudget);
+                want = AlignRecurrentPrefillBoundary(seq, want, promptUncomputed);
+                want = AlignSharedPrefixBoundary(seq, want);
+            }
+            return KeepMediaGroupsWhole(seq, want, ref tokenBudget, mixedPrefillLeft, output);
+        }
 
-            int want = RunTinyRemainder(seq, Math.Min(desired, available), desired, tokenBudget);
-            want = AlignRecurrentPrefillBoundary(seq, want, promptUncomputed);
-            return AlignSharedPrefixBoundary(seq, want);
+        /// <summary>
+        /// The last word on a prefill step's size: a step of <paramref name="want"/> tokens that would end inside a group
+        /// of media rows the model reads together (<see cref="SetMediaStepPolicy"/>) ends where the group starts, or runs
+        /// on through it (<see cref="MediaStepPlanner.StepTokens"/>), whatever sized it before: the cap beside decode
+        /// steps, an even share, a checkpoint boundary inside the group (no state is checkpointed there: the group's first
+        /// rows depend on its last). A text-only prompt, and a model whose media rows are causal, keep
+        /// <paramref name="want"/>.
+        /// <para>A step that starts at a group takes it whole. One larger than what the step has left is given the room
+        /// when the step carries no other prompt work yet (past the mixed-step bound and the few rows the step's decodes
+        /// took; <see cref="Submit"/> refused a group no step carries), and otherwise waits for the next step, where it
+        /// goes first. It is never cut.</para>
+        /// </summary>
+        private int KeepMediaGroupsWhole(SequenceState seq, int want, ref int tokenBudget, int mixedPrefillLeft, SchedulerOutput output)
+        {
+            if (want <= 0 || seq.MediaSpans.Count == 0) return want;
+            MediaStepPolicy policy = MediaStepPolicyInEffect;
+            if (policy.CutsAnywhere) return want;
+            int room = Math.Max(want, Math.Min(tokenBudget, mixedPrefillLeft));
+            int tokens = MediaStepPlanner.StepTokens(seq.MediaSpans, policy, seq.NumComputedTokens, want, room, out int needed);
+            if (needed == 0) return tokens;
+            if (needed <= _cfg.MaxNumBatchedTokens && !output.ScheduledWork.Exists(work => work.IsPrefill))
+            {
+                tokenBudget = Math.Max(tokenBudget, needed);
+                return needed;
+            }
+            LogMediaGroupWait(seq, needed, room);
+            return 0;
+        }
+
+        private string? _mediaGroupWaitLoggedFor;
+
+        private void LogMediaGroupWait(SequenceState seq, int needed, int room)
+        {
+            if (string.Equals(_mediaGroupWaitLoggedFor, seq.RequestId, StringComparison.Ordinal))
+                return;
+            _mediaGroupWaitLoggedFor = seq.RequestId;
+            _logger.LogInformation(
+                "{EngineRequestId}: its next {Needed} prompt tokens are media rows the model reads together in one step; this " +
+                "step has room for {Room} beside the prompt work it already carries, so they wait for the next step (never cut).",
+                seq.RequestId, needed, room);
         }
 
         /// <summary>Move the prefill that received only a partial quantum last

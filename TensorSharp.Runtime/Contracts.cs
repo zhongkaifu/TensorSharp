@@ -150,6 +150,15 @@ namespace TensorSharp.Runtime
         bool SupportsReuseAcrossMediaSpan => true;
 
         /// <summary>
+        /// Which rows of a prompt's media one forward must hold together (<see cref="Scheduling.MediaStepPolicy"/>): none
+        /// for a model whose media rows attend causally, as text (the default, and every model without media). A model
+        /// whose media rows read rows after them declares the groups those rows form; the scheduler's prefill steps, the
+        /// executor's replays and the prefix a request continues from then end inside none of them, alone or beside other
+        /// requests (<see cref="Scheduling.MediaStepPlanner"/>).
+        /// </summary>
+        Scheduling.MediaStepPolicy MediaStepPolicy => default;
+
+        /// <summary>
         /// Whether a prompt of <paramref name="promptTokens"/> tokens whose media span
         /// lies in the part still to prefill may continue a reused prefix, i.e. prefill
         /// that media at a non-zero start position and still match a fresh prefill. True

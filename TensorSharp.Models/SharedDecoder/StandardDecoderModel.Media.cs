@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using TensorSharp.Runtime.Scheduling;
 
 namespace TensorSharp.Models
 {
@@ -82,9 +83,12 @@ namespace TensorSharp.Models
             /// layers causal; llama.cpp's LLAMA_NON_CAUSAL_TYPE_SWA_ONLY; vLLM's gemma4_mm).</summary>
             SlidingLayers,
 
-            /// <summary>Every media row of the forward (images, frames and audio alike) reads every other one, on every layer
-            /// and whatever a sliding layer's window: no reference's mask (the blocks are not apart, the full-attention layers
-            /// are open), and which rows share a forward follows how the runtime cut the prompt.</summary>
+            /// <summary>Every media row of a step (images, frames and audio alike) reads every other one, on every layer and
+            /// whatever a sliding layer's window: no reference's mask (the blocks are not apart, the full-attention layers
+            /// are open). Which rows share a step is fixed by the prompt: a forward that carries media is cut on a grid of
+            /// <see cref="MediaJointRows"/> rows over absolute positions (<see cref="InRingSteps"/>), and the scheduler ends
+            /// no prefill step between the media rows of one window of it (<see cref="MediaStepPolicy"/>), so the rows that
+            /// read one another are the same for a lone request and for one prefilled beside others.</summary>
             EveryLayerJointly,
         }
 
@@ -103,6 +107,45 @@ namespace TensorSharp.Models
 
         /// <summary>The policy in effect.</summary>
         private MediaAttention MediaAttentionInEffect => MediaRowAttentionOverrideForTests ?? MediaRowAttention;
+
+        /// <summary>
+        /// The rows of a window of the grid <see cref="MediaAttention.EveryLayerJointly"/> reads media rows within: the rows
+        /// a ring step carries (<see cref="RingStepRowsInUse"/>), which is where a lone prompt's forward was always cut when
+        /// it started at position 0 on rings. On the grid the cut no longer moves with where a forward starts (a prefix
+        /// reused from the cache, a step the scheduler ended earlier beside other requests), and a context its rings hold
+        /// whole is cut the same way.
+        /// </summary>
+        internal int MediaJointRows => RingStepRowsInUse;
+
+        /// <summary>
+        /// What the masks ask of everything that cuts a prompt into forwards (<see cref="IModelArchitecture.MediaStepPolicy"/>):
+        /// nothing where media rows are causal; a block's span in one forward under <see cref="MediaAttention.SlidingLayers"/>
+        /// (a forward that ended inside an image would leave its first rows computed without its last, and the K/V rows
+        /// stay); the media rows of one grid window in one forward under <see cref="MediaAttention.EveryLayerJointly"/>.
+        /// The planner knows a span's positions, not its kind, so under the first an audio clip's span is kept whole too
+        /// (its rows are causal: harmless).
+        /// </summary>
+        public override MediaStepPolicy MediaStepPolicy => MediaAttentionInEffect switch
+        {
+            MediaAttention.SlidingLayers => MediaStepPolicy.WholeSpans,
+            MediaAttention.EveryLayerJointly => MediaStepPolicy.JointWindows(MediaJointRows),
+            _ => MediaStepPolicy.Any,
+        };
+
+        /// <summary>The grid a forward that carries the queued media is cut on (<see cref="MediaJointRows"/>), or 0: no
+        /// media queued, or masks that do not read media rows jointly.</summary>
+        private int PendingMediaGrid
+            => _pendingMedia.Count > 0 && MediaAttentionInEffect == MediaAttention.EveryLayerJointly ? MediaJointRows : 0;
+
+        /// <summary>Whether a forward of <paramref name="rows"/> rows from the cache's end runs as pieces
+        /// (<see cref="InRingSteps"/>): more rows than a ring step carries, or queued media rows across a line of their
+        /// grid.</summary>
+        private bool RunsInPieces(int rows)
+        {
+            if (rows > _maxSequenceStepRows) return true;
+            int grid = PendingMediaGrid;
+            return grid > 0 && _cacheSeqLen % grid + rows > grid;
+        }
 
         /// <summary>The rows of the forward being run whose masks <see cref="MediaRowAttention"/> opens (set when its media are
         /// injected, cleared when the next forward embeds): row i of the forward is a vision row, or, under
