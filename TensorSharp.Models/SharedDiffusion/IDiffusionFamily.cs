@@ -169,6 +169,16 @@ namespace TensorSharp.Models.SharedDiffusion
 
         /// <summary>A reduced decode whose longer side is at most about <paramref name="maxSide"/> pixels.</summary>
         RgbImage Preview(LatentTensor latent, int maxSide);
+
+        /// <summary>
+        /// The host-only work that makes ready what the next <see cref="Decode"/> would otherwise read first (the decoder's
+        /// weights from disk, in the form its graph binds), or null when there is none (the default). The pipeline calls
+        /// this on its own thread when the denoise begins, where the residency plan keeps the VAE beside the denoiser, and
+        /// runs the returned work on a worker thread while the denoiser computes on the device; the decode that follows
+        /// waits for it. So whatever needs the pipeline's thread (creating the codec's objects, a backend check) belongs in
+        /// the call, and the work itself makes no device or backend call.
+        /// </summary>
+        Action PrepareDecode() => null;
     }
 
     /// <summary>

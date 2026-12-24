@@ -42,6 +42,31 @@ namespace TensorSharp.Models.QwenImage
         /// <summary>Logical row-major shape (outermost dim first) of a named tensor.</summary>
         public long[] Shape(string name) => _src.TensorShape(name);
 
+        /// <summary>The named tensor's element count.</summary>
+        public long Elements(string name)
+        {
+            long n = 1;
+            foreach (long d in _src.TensorShape(name)) n *= d;
+            return n;
+        }
+
+        /// <summary>The named tensor as F32 (<see cref="Get"/>'s values) written into caller memory of exactly
+        /// <paramref name="elements"/> floats, straight from the file where the store reads that way
+        /// (<see cref="IFloatTensorDirectStore"/>) and never cached: the whole-VAE graph keeps its own copy of each weight,
+        /// so it reads each once. Callable from several threads at once.</summary>
+        public unsafe void Read(string name, float* destination, long elements)
+        {
+            if (_src is IFloatTensorDirectStore direct)
+            {
+                direct.ReadFloat32(name, destination, elements);
+                return;
+            }
+            float[] values = _src.ReadFloat32(name);
+            if (values.LongLength != elements)
+                throw new ArgumentException($"VAE weight {name} has {values.LongLength} values, expected {elements}.");
+            fixed (float* v = values) Buffer.MemoryCopy(v, destination, elements * sizeof(float), elements * sizeof(float));
+        }
+
         private readonly Dictionary<string, float[]> _slices = new();
         private readonly Dictionary<string, PackedPanels> _packed = new();
 

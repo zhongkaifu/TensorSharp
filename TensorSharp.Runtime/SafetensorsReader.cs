@@ -16,6 +16,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace TensorSharp.Runtime
 {
@@ -34,6 +35,19 @@ namespace TensorSharp.Runtime
 
         /// <summary>Logical shape of the named tensor (row-major, outermost dim first). Empty if absent.</summary>
         long[] TensorShape(string name);
+    }
+
+    /// <summary>
+    /// An <see cref="IFloatTensorStore"/> that converts a tensor straight into the caller's memory: a weight destined for a
+    /// stable unmanaged buffer (a device graph binds it by address) is read once, with no managed array of the same size
+    /// made and copied on the way. Safe to call from several threads at once on different destinations.
+    /// </summary>
+    public interface IFloatTensorDirectStore : IFloatTensorStore
+    {
+        /// <summary>Converts the named tensor to F32 into <paramref name="destination"/>, which holds exactly
+        /// <paramref name="elements"/> floats (the tensor's element count; anything else throws). The values are
+        /// <see cref="IFloatTensorStore.ReadFloat32"/>'s.</summary>
+        unsafe void ReadFloat32(string name, float* destination, long elements);
     }
 
     /// <summary>safetensors element type. See https://github.com/huggingface/safetensors. </summary>
@@ -76,7 +90,7 @@ namespace TensorSharp.Runtime
     /// BF16/F16/F64/integer tensors to F32 on the fly (BF16 via a vectorised top-16-bit widen, which is
     /// bit-identical to the canonical numpy <c>(u16&lt;&lt;16).view(f32)</c> upcast).
     /// </summary>
-    public sealed class SafetensorsFile : IFloatTensorStore, IDisposable
+    public sealed class SafetensorsFile : IFloatTensorDirectStore, IDisposable
     {
         public string Path { get; }
         public Dictionary<string, SafetensorTensorInfo> Tensors { get; } = new(StringComparer.Ordinal);
@@ -207,6 +221,17 @@ namespace TensorSharp.Runtime
             }
         }
 
+        /// <summary>The named tensor converted to F32 straight from the memory-mapped blob into
+        /// <paramref name="destination"/> (<see cref="IFloatTensorDirectStore"/>).</summary>
+        public unsafe void ReadFloat32(string name, float* destination, long elements)
+        {
+            var info = GetInfo(name);
+            if (elements != info.NumElements)
+                throw new ArgumentException($"safetensors tensor {name} holds {info.NumElements} elements, not {elements}.", nameof(elements));
+            EnsureMappedView();
+            ConvertToFloat32(info.Dtype, _mappedBase + DataOffset + info.Begin, destination, elements);
+        }
+
         /// <summary>Pointer to the tensor's raw mmap bytes (valid only while this file is not disposed).
         /// Convenient for zero-copy upload of already-F32/-F16/-BF16 weights.</summary>
         public unsafe bool TryGetTensorDataPointer(SafetensorTensorInfo info, out IntPtr dataPtr)
@@ -318,19 +343,29 @@ namespace TensorSharp.Runtime
 
         private static string Stringify(long[] shape) => "[" + string.Join(",", shape) + "]";
 
+        private readonly object _mapLock = new();
+
         private unsafe void EnsureMappedView()
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_mappedBase != null) return;
-            _mappedFile ??= MemoryMappedFile.CreateFromFile(_mappedStream!, null, 0, MemoryMappedFileAccess.Read,
-                HandleInheritability.None, leaveOpen: true);
-            _mappedView ??= _mappedFile.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-            byte* viewPtr = null;
-            _mappedView.SafeMemoryMappedViewHandle.AcquirePointer(ref viewPtr);
-            viewPtr += _mappedView.PointerOffset;
-            _mappedBase = viewPtr;
-            _mappedPointerAcquired = true;
+            if (Volatile.Read(ref _mappedBaseSet)) return;
+            // The first reader maps the file; readers on other threads (IFloatTensorDirectStore) wait for it.
+            lock (_mapLock)
+            {
+                if (_mappedBase != null) return;
+                _mappedFile ??= MemoryMappedFile.CreateFromFile(_mappedStream!, null, 0, MemoryMappedFileAccess.Read,
+                    HandleInheritability.None, leaveOpen: true);
+                _mappedView ??= _mappedFile.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                byte* viewPtr = null;
+                _mappedView.SafeMemoryMappedViewHandle.AcquirePointer(ref viewPtr);
+                viewPtr += _mappedView.PointerOffset;
+                _mappedBase = viewPtr;
+                _mappedPointerAcquired = true;
+                Volatile.Write(ref _mappedBaseSet, true);
+            }
         }
+
+        private bool _mappedBaseSet;
 
         public unsafe void Dispose()
         {
@@ -356,7 +391,7 @@ namespace TensorSharp.Runtime
     /// <c>*.safetensors</c>, and routes by tensor name to the owning shard. Implements
     /// <see cref="IFloatTensorStore"/> so it is a drop-in weight source.
     /// </summary>
-    public sealed class SafetensorsModel : IFloatTensorStore, IDisposable
+    public sealed class SafetensorsModel : IFloatTensorDirectStore, IDisposable
     {
         private readonly List<SafetensorsFile> _files = new();
         private readonly Dictionary<string, SafetensorsFile> _byName = new(StringComparer.Ordinal);
@@ -428,6 +463,10 @@ namespace TensorSharp.Runtime
         public float[] ReadFloat32(string name) =>
             (_byName.TryGetValue(name, out var f) ? f : throw new KeyNotFoundException($"safetensors tensor not found: {name}"))
                 .ReadFloat32(name);
+
+        public unsafe void ReadFloat32(string name, float* destination, long elements) =>
+            (_byName.TryGetValue(name, out var f) ? f : throw new KeyNotFoundException($"safetensors tensor not found: {name}"))
+                .ReadFloat32(name, destination, elements);
 
         public long[] TensorShape(string name) =>
             _byName.TryGetValue(name, out var f) ? f.TensorShape(name) : Array.Empty<long>();

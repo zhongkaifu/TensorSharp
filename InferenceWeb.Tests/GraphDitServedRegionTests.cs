@@ -191,7 +191,7 @@ public sealed class GraphDitServedRegionTests(ITestOutputHelper output)
 
     /// <summary>Random Q6_K blocks for a [inRows, outRows] weight (ggml's block_q6_K: 128 bytes of low nibbles, 64 of high
     /// bit pairs, 16 int8 scales, half d) and their values, as ggml's dequantize_row_q6_K reads them.</summary>
-    private static (byte[] Bytes, float[] Values) Q6K(Random rng, int inRows, int outRows)
+    internal static (byte[] Bytes, float[] Values) Q6K(Random rng, int inRows, int outRows)
     {
         const int Qk = 256, Block = 210;
         int blocks = inRows / Qk * outRows;
