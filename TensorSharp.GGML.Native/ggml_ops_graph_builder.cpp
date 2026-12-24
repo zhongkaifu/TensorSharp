@@ -6387,6 +6387,95 @@ namespace
         }
     }
 
+#if defined(TSG_GGML_USE_METAL)
+    // Calls visit(tensor, written) for every tensor one of the nodes of several sequences reaches through its object
+    // (tsg_metal_gdn.h, tsg_metal_decode_attn.h) instead of a source; false for any other node.
+    template <typename Visit>
+    bool visit_sequence_memory(const ggml_tensor* node, const Visit& visit)
+    {
+        const int kind = owned_kind(node);
+        const void* object = kind != 0 ? static_cast<const tsg_dsv4_fused_desc*>(
+            reinterpret_cast<const ggml_custom_op_params*>(node->op_params)->userdata)->object : nullptr;
+        if (kind == TSG_GDN_DECODE_CONVS || kind == TSG_GDN_DECODE_SCANS)
+        {
+            const auto& b = *static_cast<const tsg_metal_gdn_batch*>(object);
+            for (int i = 0; i < b.n; i++) visit(b.leaf[i], true);
+        }
+        else if (kind == TSG_METAL_DECODE_ATTENTION)
+        {
+            const auto& b = *static_cast<const tsg_decode_attn_batch*>(object);
+            for (int i = 0; i < b.n; i++)
+                for (const ggml_tensor* t : { b.lane[i].k, b.lane[i].v, b.lane[i].mask }) visit(t, false);
+        }
+        else if (kind == TSG_METAL_DECODE_KV_STORE)
+        {
+            const auto& b = *static_cast<const tsg_decode_kv_batch*>(object);
+            for (int i = 0; i < b.n; i++)
+            {
+                visit(b.lane[i].k, true);
+                visit(b.lane[i].v, true);
+                visit(b.lane[i].cell, false);
+            }
+        }
+        else if (kind == TSG_METAL_DECODE_ROW_WRITES || kind == TSG_METAL_DECODE_ROW_READS)
+        {
+            const auto& b = *static_cast<const tsg_decode_row_batch*>(object);
+            for (int i = 0; i < b.n; i++)
+            {
+                visit(b.lane[i].cache, kind == TSG_METAL_DECODE_ROW_WRITES);
+                visit(b.lane[i].cells, false);
+            }
+        }
+        else return false;
+        return true;
+    }
+
+    // While one lives, a node that reads or writes what an earlier node of several sequences writes, or writes what it reads,
+    // names that node as a source. ggml's optimizer sees what a node touches by its sources and result alone, and moves a node
+    // ahead of those it shares nothing with: a product over a cache went ahead of the store of the step's own row there.
+    class SequenceNodeOrder
+    {
+    public:
+        explicit SequenceNodeOrder(TsgGraph* g)
+        {
+            if (g->metal_gdn_batches.empty() && g->metal_attn_batches.empty() && g->metal_kv_batches.empty() && g->metal_row_batches.empty()) return;
+            struct Last { ggml_tensor* node; int at; };
+            std::unordered_map<const ggml_tensor*, Last> writers, readers;   // of a tensor's memory, among the nodes so far
+            auto memory = [](const ggml_tensor* t) { return t->view_src != nullptr ? t->view_src : t; };
+            for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
+            {
+                ggml_tensor* node = ggml_graph_node(g->graph, i);
+                if (visit_sequence_memory(node, [&](const ggml_tensor* t, bool written) { (written ? writers : readers)[memory(t)] = { node, i }; }))
+                    continue;
+                // The optimizer moves no custom node, and a view touches no memory.
+                if (node->op == GGML_OP_CUSTOM || ggml_op_is_empty(node->op) || node->src[kSlot] != nullptr) continue;
+                Last last{ nullptr, -1 };
+                auto behind = [&](const std::unordered_map<const ggml_tensor*, Last>& nodes, const ggml_tensor* t) {
+                    const auto it = nodes.find(memory(t));
+                    if (it != nodes.end() && it->second.at > last.at) last = it->second;
+                };
+                for (const ggml_tensor* src : node->src)
+                    if (src != nullptr) behind(writers, src);
+                behind(writers, node);
+                behind(readers, node);
+                if (last.node == nullptr) continue;
+                node->src[kSlot] = last.node;   // the last of them suffices: they keep their own order
+                ordered_.push_back(node);
+            }
+        }
+        ~SequenceNodeOrder()
+        {
+            for (ggml_tensor* node : ordered_) node->src[kSlot] = nullptr;
+        }
+        SequenceNodeOrder(const SequenceNodeOrder&) = delete;
+        SequenceNodeOrder& operator=(const SequenceNodeOrder&) = delete;
+
+    private:
+        static constexpr int kSlot = GGML_MAX_SRC - 1;
+        std::vector<ggml_tensor*> ordered_;
+    };
+#endif
+
     bool build(TsgGraph* g)
     {
         drop_unread_host_moe(g);
@@ -6505,7 +6594,13 @@ namespace
         if (!g->int4_weights.empty() && g->host_moe.empty()) gather_products_of_one_input(g->graph);
         // Before allocation: reordering after lifetime planning would invalidate the alias plan (and a
         // reorder would move nodes across a pause).
-        if (g->reorder && g->host_moe.empty()) optimize_graph_for_metal(g->ctx, g->graph);
+        if (g->reorder && g->host_moe.empty())
+        {
+#if defined(TSG_GGML_USE_METAL)
+            const SequenceNodeOrder order(g);
+#endif
+            optimize_graph_for_metal(g->ctx, g->graph);
+        }
         // ggml-cuda's fusions (the routed experts' weighted sum, its top-k MoE and GLU products) on a family's request
         // (GraphProgram.BackendFusions): the backend's optimizer hook asks for the allocation dependencies that keep a fused
         // kernel's inputs apart from its output; without them a prompt step's allocator reused the route weights' memory for

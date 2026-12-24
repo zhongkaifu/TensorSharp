@@ -155,13 +155,66 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>ggml's optimizer moves a node ahead of those it shares no operand with, and a node of several sequences names
+    /// their caches in its object alone: a product over a cache still reads the rows the same graph stores there.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(GraphFusion.BatchedDecodeKvStores)]
+    [InlineData(GraphFusion.SequenceRowWrites)]
+    public void AReorderedGraphReadsACacheBehindItsStore(GraphFusion kind)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        const int dim = 32, cells = 8, sequences = 3, cell = 5;
+        using var graph = new Graph(reorder: true);
+        int stored = kind == GraphFusion.BatchedDecodeKvStores ? 2 : 1;   // rows a sequence: K and V, or one
+        // The rows are made by the graph: their store waits for them, and the optimizer looks for nodes to run meanwhile.
+        var rows = new int[stored];
+        for (int c = 0; c < stored; c++)
+        {
+            float[] values = Enumerable.Range(0, dim * sequences).Select(i => (float)(1 + (i + c) % 7)).ToArray();
+            rows[c] = graph.Op(GgmlGraphOp.Scale, [graph.Input(GgmlType.F32, stored == 2 ? [dim, 1, sequences] : [dim, sequences], values, sizeof(float))], [], [2f]);
+        }
+        var operands = new List<int>(rows);
+        var caches = new int[sequences * stored];
+        for (int s = 0; s < sequences; s++)
+        {
+            for (int c = 0; c < stored; c++) operands.Add(caches[s * stored + c] = graph.State(new Half[dim * cells], dim, cells, 1));
+            operands.Add(graph.Input(GgmlType.I64, [1], new long[] { cell }, sizeof(long)));
+        }
+        Assert.True(graph.Native.FusedBegin((int)kind, operands.ToArray(), stored == 2 ? [] : [0L], []), "the region runs as a kernel");
+        int effect = -1;
+        for (int s = 0; s < sequences; s++)
+            for (int c = 0; c < stored; c++)
+            {
+                int row = graph.Op(GgmlGraphOp.View, [rows[c]], [3, dim, 1, 1, 1, dim * 4, dim * 4, 0, (long)s * dim * 4]);
+                if (effect >= 0) graph.Native.Effect(effect);
+                effect = graph.Op(GgmlGraphOp.SetRows, [caches[s * stored + c], row, operands[stored + s * (stored + 1) + stored]], []);
+            }
+        graph.Native.FusedEnd([effect]);
+        graph.Native.Effect(effect);
+        // Each cell's product with ones: the stored row's sum in one of them, the empty cache's zeros in the others.
+        int ones = graph.Input(GgmlType.F32, [dim, 1], Enumerable.Repeat(1f, dim).ToArray(), sizeof(float));
+        float[][] sums = caches.Select(cache => graph.Output(graph.Op(GgmlGraphOp.MulMat, [cache, ones], []), cells)).ToArray();
+        graph.Run();
+        for (int s = 0; s < sequences; s++)
+            for (int c = 0; c < stored; c++)
+            {
+                float expected = 2f * Enumerable.Range(s * dim, dim).Sum(i => 1 + (i + c) % 7);
+                Assert.Equal(Enumerable.Range(0, cells).Select(t => t == cell ? expected : 0f), sums[s * stored + c]);
+            }
+    }
+
     /// <summary>A model's decode steps of several requests give every request the bits its sequences' own ops give, with the
     /// regions served: four query heads a key/value head (Mistral 3); Gemma 4 with sliding-window layers past their rings'
-    /// first lap and layers that attend another layer's cache; Qwen 3.8 with delta-net layers and sparse attention layers that
-    /// pool their indexer keys, below the budget from which they select (their attention is dense) and past it.</summary>
+    /// first lap and layers that attend another layer's cache; Muse Glimmer, LFM3 and Inkling 2, whose graphs ggml reorders
+    /// (Inkling 2's own attention reads the caches in products); Qwen 3.8, reordered too, with delta-net layers and sparse
+    /// attention layers that pool their indexer keys, below the budget from which they select (their attention is dense) and
+    /// past it.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("mistral3")]
     [InlineData("gemma4")]
+    [InlineData("glimmer")]
+    [InlineData("lfm3")]
+    [InlineData("inkling2")]
     [InlineData("qwen4exp")]
     [InlineData("qwen4exp, selecting")]
     public void AModelsBatchedDecodeKeepsEveryRequestsBits(string family)
@@ -174,12 +227,15 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
             path = family switch
             {
                 "gemma4" => new Gemma4DenseSyntheticModelBuilder().Write(path),
+                "glimmer" => new MuseGlimmerSyntheticModelBuilder().Write(path),
+                "lfm3" => new Lfm3SyntheticModelBuilder { HeadDimension = 64 }.Write(path),
+                "inkling2" => new Inkling2SyntheticModelBuilder { HeadDim = 32, Looped = false }.Write(path),
                 "qwen4exp" => Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: 4096),
                 "qwen4exp, selecting" => Qwen4ExpSyntheticModelBuilder.Write(path),
                 _ => new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", KeyLength = 64 }.Write(path),
             };
             var kinds = new List<GraphFusion> { GraphFusion.BatchedDecodeKvStores };
-            if (family != "qwen4exp, selecting") kinds.Add(GraphFusion.BatchedDenseDecodeAttention);
+            if (family is not ("qwen4exp, selecting" or "inkling2")) kinds.Add(GraphFusion.BatchedDenseDecodeAttention);
             if (family.StartsWith("qwen4exp", StringComparison.Ordinal))
                 kinds.AddRange([GraphFusion.DeltaNetDecodeConvs, GraphFusion.DeltaNetDecodeScans, GraphFusion.SequenceRowWrites, GraphFusion.SequenceRowReads]);
             GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
@@ -240,7 +296,7 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
     }
 
     /// <summary>A replayable native graph with its pinned inputs, states and outputs.</summary>
-    private sealed class Graph : IDisposable
+    private sealed class Graph(bool reorder = false) : IDisposable
     {
         private readonly List<GCHandle> _pins = [];
         private readonly List<nint> _states = [];
@@ -248,7 +304,7 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
         private readonly List<nint> _data = [];
         private readonly List<long> _bytes = [];
 
-        public GgmlGraph Native { get; } = new(4096, replayable: true);
+        public GgmlGraph Native { get; } = new(4096, replayable: true, reorder);
 
         private nint Pin(Array values)
         {
