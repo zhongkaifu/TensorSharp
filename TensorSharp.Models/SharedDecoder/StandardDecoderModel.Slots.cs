@@ -37,8 +37,8 @@ namespace TensorSharp.Models
             public int Touched = int.MaxValue;     // positions its writes reached since its last zero (see _cacheTouched)
             public RecurrentState[][] Recurrent;   // [layer][rank]; hybrid stacks only
             /// <summary>A step over several stages ended for want of device memory on a later one, after earlier ones had moved the
-            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/>: no step may run on it again
-            /// (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
+            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/> or written its rings' rows from before it over: no
+            /// step may run on it again (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
             public bool StatesAhead;
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
@@ -1487,6 +1487,13 @@ namespace TensorSharp.Models
             return any;
         }
 
+        /// <summary>Whether the rows of a sequence that ran, [<paramref name="start"/>, <paramref name="end"/>), may run again: not on
+        /// recurrent states that took them in, nor where a ring (a sliding window's K/V, a state addressed by position) holds them in
+        /// the places of the positions before <paramref name="start"/> that they read.</summary>
+        private bool MayRunRowsAgain(int start, int end)
+            => end == start || ((!_anyRecurrent || StatesRewindByPosition)
+                && (start == 0 || (RingsKeepTruncation(end, start) && (!_anyRecurrent || LayerStatesKeepTruncation(end, start)))));
+
         /// <summary>Whether a step of these requests that found no device memory for a graph may run again from its start: not where an
         /// earlier stage has moved their recurrent states on already (<see cref="Slot.StatesAhead"/>) - run again on those, the step
         /// gave other logits without a message.</summary>
@@ -2016,6 +2023,11 @@ namespace TensorSharp.Models
         /// <summary>A graph's build found no device memory for its compute buffer (ggml_ops_graph_builder.cpp).</summary>
         private protected static bool IsGraphAllocationFailure(Exception ex)
             => ex.Message.Contains("failed to allocate the graph's compute memory", StringComparison.Ordinal);
+
+        /// <summary>Whether a graph that failed may have run some of its layers: one that found no memory ran none, but for a layer whose
+        /// experts are on the host, which asks for its part when its turn comes (ggml_ops_moe.cpp names the layer).</summary>
+        private protected static bool MayHaveRunInPart(Exception ex)
+            => !IsGraphAllocationFailure(ex) || ex.Message.Contains("(layer ", StringComparison.Ordinal);
 
         /// <summary>Forwards over several requests that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedForwardAllocationFailures { get; set; }

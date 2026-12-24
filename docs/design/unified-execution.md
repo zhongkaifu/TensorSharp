@@ -1793,7 +1793,10 @@ best of two runs), prefill tok/s for a 1,024- and an 8,192-token prompt:
   chunks between the stages go through the stages they still miss and the rest of the prompt pipelines on in chunks of half the
   rows or fewer (`FinishInNarrowerChunks`); no stage runs a row twice, so recurrent states stay right. Down to 256 rows, then
   idle conversations are given up once, then the request fails as a step without memory does. Not over nodes, with experts on
-  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1).
+  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). The engine serves such a prompt again later from
+  its start, unless the wavefronts before that one took the place of something its first rows read: recurrent states have moved
+  on, and a sliding window's ring may hold the prompt's rows in the cells of the conversation's rows before it (Gemma 4's test
+  model: 3.4e-2 to 9.5e-2 away, without a message). That request ends as in the next point (`MayRunRowsAgain`).
 * A step that passes the stages one after another (a short prompt, a decode step, a draft window's verify) and finds no memory
   on a later stage repeats that stage alone, twice, with more given up each time. A prompt or decode step cannot go back to its
   first stage where the model keeps recurrent states: those of the stages before have moved on, and the step repeated on them
