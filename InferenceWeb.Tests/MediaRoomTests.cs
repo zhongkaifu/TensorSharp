@@ -8,16 +8,18 @@
 // Device room for a request's pictures (StandardDecoderModel.MediaRoom.cs): an encoder the device has no memory for gets it from what
 // no running request uses, the oldest conversations' copies last and never the ones of the conversation the picture's request
 // continues; beside a running request that holds the memory it waits for that one to finish; and a picture that would not fit
-// beside no other request is refused with the numbers - and the same for the prompt step that runs an encoded picture's rows. The
-// device's readings, the encoder's and the step's failures are stand-ins, the
-// conversations, their copies and the encodes are real. Gemma 4 26B-A4B on a 24 GB card answered 38 of 38 picture requests sent eight
-// at a time with a bare HTTP 500, the card full of finished conversations.
+// beside no other request is refused with the numbers - and the same for the prompt step that runs an encoded picture's rows, and
+// for the encoder's weights, which go to the device with the first picture after the load. The device's readings, the encoder's and
+// the step's failures are stand-ins, the conversations, their copies and the encodes are real. Gemma 4 26B-A4B on a 24 GB card
+// answered 38 of 38 picture requests sent eight at a time with a bare HTTP 500, the card full of finished conversations.
 using ImageMagick;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using InferenceWeb.Tests.PrefixCache.Fakes;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
+using TensorSharp.Models.Graph;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
@@ -55,7 +57,9 @@ public sealed class MediaRoomTests : IDisposable
         private readonly MediaRoomTests _test;
         private readonly Dictionary<string, List<int>> _seen = new();
 
-        public Host(MediaRoomTests test, BackendType backend)
+        /// <param name="coldTower">The tower's warm-up is left to the host, as a server leaves it: its weights go to the device with
+        /// the first picture (a family without a warm-up, Gemma 4 for one, places them so everywhere).</param>
+        public Host(MediaRoomTests test, BackendType backend, bool coldTower = false)
         {
             _test = test;
             using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
@@ -68,6 +72,7 @@ public sealed class MediaRoomTests : IDisposable
                 });
             Model = new Qwen35RuntimeModel(text, backend, 1, null, 1);
             Model.DeviceMemoryProbe = () => (64 * GB, 64 * GB);
+            Model.DefersMediaWarmUps = coldTower;
             Model.LoadVisionEncoder(tower);
             Engine = new InferenceEngine(Model, new SchedulerConfig
             {
@@ -81,6 +86,17 @@ public sealed class MediaRoomTests : IDisposable
 
         /// <summary>The kept states with copies on the device. Read under the compute lock: beside a step the store changes.</summary>
         public int OnDevice => Model.RetainedPayloadKeys.Count(k => Model.RetainedDeviceBytesForTests(k) > 0);
+
+        /// <summary>The device bytes the tower's weights take.</summary>
+        public long TowerBytes
+        {
+            get
+            {
+                NetworkWeights weights = Model.VisionEncoder.Graph.Weights;
+                return weights.Names.Select(weights.Get).Select(w => w.Quantized?.Data ?? TensorComputePrimitives.GetStoragePointer(w.Dense)).Distinct()
+                    .Sum(data => Math.Max(0, GgmlBasicOps.CachedBufferBytes(data)));
+            }
+        }
 
         /// <summary>What the encoder's next runs fail with (null: they run).</summary>
         public Func<string?>? EncoderFails { set => Model.VisionEncoder.Graph.RunFailureForTests = value!; }
@@ -110,9 +126,9 @@ public sealed class MediaRoomTests : IDisposable
 
         /// <summary>The media half of a turn with a picture after <paramref name="text"/> tokens in <paramref name="scope"/>'s
         /// conversation, as the server runs it: on the request's thread, with the compute lock held.</summary>
-        public Prepared Prepare(string scope, string id, CancellationToken cancel = default, int text = 9)
+        public Prepared Prepare(string scope, string id, CancellationToken cancel = default, int text = 9, int picture = 7)
         {
-            var history = new List<ChatMessage> { new() { Role = "user", Content = "Describe.", ImagePaths = new() { _test.Picture() } } };
+            var history = new List<ChatMessage> { new() { Role = "user", Content = "Describe.", ImagePaths = new() { _test.Picture(picture) } } };
             List<int> prompt = Next(scope, Enumerable.Range(0, text).Select(i => 60 + i % 9).Append(Qwen35DenseSyntheticModelBuilder.VisionStart)
                 .Append(Qwen35DenseSyntheticModelBuilder.ImagePad).Append(Qwen35DenseSyntheticModelBuilder.VisionEnd).Concat(Enumerable.Range(70, 11)));
             GpuLockWaiters.Enter(Model.GpuComputeLock);
@@ -157,13 +173,13 @@ public sealed class MediaRoomTests : IDisposable
 
     private sealed record Prepared(string Id, string Scope, List<int> Tokens, IReadOnlyList<PromptMediaSpan> Spans);
 
-    private string Picture()
+    private string Picture(int seed)
     {
-        string path = Path.Combine(_dir, "picture.png");
+        string path = Path.Combine(_dir, $"picture-{seed}.png");
         if (File.Exists(path)) return path;
         const uint width = 160, height = 96;
         var rgb = new byte[width * height * 3];
-        new Random(7).NextBytes(rgb);
+        new Random(seed).NextBytes(rgb);
         using var image = new MagickImage(rgb, new PixelReadSettings(width, height, StorageType.Char, "RGB"));
         image.Write(path, MagickFormat.Png);
         return path;
@@ -314,7 +330,115 @@ public sealed class MediaRoomTests : IDisposable
         Assert.Equal((2, 0), (host.Model.MediaWaits, host.Model.IdleRoomStages[5]));
     }
 
+    // ---------------------------------------------------------------- the encoder's weights
+
+    /// <summary>The tower's weights go to the device with the first picture after the load, and their room is made before any of them
+    /// goes: from a finished conversation; beside a running request that leaves too little the picture waits with none placed, and
+    /// the running reply is the one it gives alone (placed at once, they took its next step's memory and the reply ended there);
+    /// alone on a device they do not fit, one byte short, the refusal names them. A picture that finds them there asks for none.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public async Task TheFirstPictureMakesItsTowersWeightsRoomBeforeTheyArePlaced()
+    {
+        const int Reply = 1500;
+        const long Headroom = 512 * MB;   // what a slot leaves free of a 16 GB ggml_cuda device
+        List<int> expected, alone;
+        long weights;
+        using (var roomy = new Host(this, BackendType.GgmlCuda, coldTower: true))
+        {
+            Assert.Equal(0, roomy.TowerBytes);
+            expected = (await roomy.Answer(roomy.Prepare("picture", "reference"))).Reply;
+            weights = roomy.TowerBytes;
+            Assert.True(weights > 0, "no weight of the tower went to the device");
+            SequenceState reference = Running(Reply);
+            await roomy.Finish(reference);
+            alone = reference.OutputTokens.ToList();
+        }
+
+        using (var host = new Host(this, BackendType.GgmlCuda, coldTower: true))
+        {
+            await host.Turn("a", 40, 0);
+            int kept = host.OnDevice;
+            host.LargeConversations();
+            host.Model.DeviceMemoryProbe = () => (host.OnDevice == kept ? Headroom + weights - 1 : 8 * GB, 16 * GB);
+            Prepared first = host.Prepare("picture", "first");
+            Assert.Equal((1, 0, 0), (host.Model.IdleRoomStages[4], host.Model.IdleRoomStages[5], host.Model.MediaWaits));
+            Assert.Equal(weights, host.TowerBytes);
+            host.Model.DeviceMemoryProbe = () => (Headroom, 16 * GB);
+            host.Prepare("other", "second", picture: 8);
+            Assert.Equal(1, host.Model.IdleRoomStages[4]);
+            host.Model.DeviceMemoryProbe = () => (64 * GB, 64 * GB);
+            Assert.Equal(expected, (await host.Answer(first)).Reply);
+        }
+
+        using (var host = new Host(this, BackendType.GgmlCuda, coldTower: true))
+        {
+            SequenceState run = Running(Reply);
+            InferenceRequestHandle running = host.Engine.SubmitRequest(run);
+            await foreach (int _ in running.Tokens.ReadAllAsync()) break;
+            int media = -1;   // the running request finds the room its own slot asks for
+            host.Model.DeviceMemoryProbe = () => (Environment.CurrentManagedThreadId == media && host.Model.RunningSlotCountForTests > 0
+                ? Headroom + weights - 1 : 8 * GB, 16 * GB);
+            Task<Prepared> picture = Task.Run(() =>
+            {
+                media = Environment.CurrentManagedThreadId;
+                return host.Prepare("picture", "beside");
+            });
+            for (int i = 0; host.Model.MediaWaits == 0; i++)
+            {
+                Assert.True(i < 6000 && !picture.IsCompleted, "the picture does not wait");
+                await Task.Delay(5);
+            }
+            Assert.Equal(0, host.TowerBytes);
+            Assert.False(running.Completion.IsCompleted, "the running request ended before the picture waited for it");
+            await running.Completion.WaitAsync(TimeSpan.FromMinutes(2));
+            Assert.Equal(alone, run.OutputTokens);
+            Assert.Equal(expected, (await host.Answer(await picture.WaitAsync(TimeSpan.FromMinutes(1)))).Reply);
+            Assert.Equal((1, weights), (host.Model.MediaWaits, host.TowerBytes));
+        }
+
+        using (var host = new Host(this, BackendType.GgmlCuda, coldTower: true))
+        {
+            long free = 128 * MB + weights - 1;
+            host.Model.DeviceMemoryProbe = () => (free, 16 * GB);
+            var refused = Assert.Throws<DeviceMemoryExhaustedException>(() => host.Prepare("picture", "refused"));
+            Assert.Equal((free + 1, free), (refused.NeededBytes, refused.FreeBytes));
+            Assert.Contains("are the encoder's weights", refused.Message);
+            Assert.Equal(0, host.TowerBytes);
+            free++;
+            Prepared turn = host.Prepare("picture", "fits");
+            host.Model.DeviceMemoryProbe = () => (64 * GB, 64 * GB);
+            Assert.Equal(expected, (await host.Answer(turn)).Reply);
+        }
+    }
+
     // ---------------------------------------------------------------- the prompt step of an encoded picture
+
+    /// <summary>A picture's rows that found no memory leave their slot as it was, the M-RoPE delta they would have given it included: the
+    /// text that runs in their place gives the logits it gives where no picture was tried.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void APicturesRefusedStepLeavesTheSlotsPositionsAsTheyWere()
+    {
+        using var host = new Host(this, BackendType.GgmlCuda);
+        Prepared turn = host.Prepare("picture", "p");
+        (int start, int end) = (turn.Spans[0].Start, turn.Spans[0].End);
+        int[] Tokens(int from, int to) => turn.Tokens.GetRange(from, to - from).ToArray();
+        float[] After(string id, bool refused)
+        {
+            host.Model.EnsureSequenceSlot(id, 256);
+            host.Model.ForwardUnifiedMedia(id, Tokens(0, start), 0);
+            if (refused)
+            {
+                Assert.True(host.Model.MultimodalInjector.QueuePromptEmbeddingsForSlice(start, end - start, "p"));
+                host.Model.ForwardAllocationFailureForTests = (_, _) => true;
+                var ex = Assert.Throws<DeviceMemoryExhaustedException>(() => host.Model.ForwardUnifiedMedia(id, Tokens(start, end), start));
+                Assert.Equal(0, ex.RowsRun![id]);
+                host.Model.ForwardAllocationFailureForTests = null;
+            }
+            return host.Model.ForwardUnifiedMedia(id, Tokens(end, turn.Tokens.Count), start);
+        }
+        lock (host.Model.GpuComputeLock) Assert.Equal(After("text", refused: false), After("p", refused: true));
+    }
+
 
     /// <summary>The picture is encoded, and a step of its prompt - the text before it, its own rows - finds no memory for its graph: the
     /// finished conversations' copies make its room; beside a running request it gives its slot back, once, and is answered when that

@@ -600,7 +600,9 @@ twice; only a request alone on the device ends with the error.
 A request's pictures and recordings ask for room the same way, whatever the family's
 encoder: where the device has less free than a slot's headroom before they are encoded, and
 again when the encoder finds no memory for its graph. The cached states of the conversation
-the request continues are never released for it. Where running requests hold the memory the
+the request continues are never released for it. An encoder's weights go to the device with
+the first media it encodes; their room is asked for before any of them goes, and beside
+running requests they leave a slot's headroom free. Where running requests hold the memory the
 media wait for one of them to finish, and a slot admitted meanwhile leaves that room free;
 media whose encoder finds no memory with no other request running are refused with the same
 HTTP 507. The prompt step that runs the encoded rows does the same when it finds no memory for
