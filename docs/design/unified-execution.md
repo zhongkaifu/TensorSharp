@@ -1788,13 +1788,12 @@ best of two runs), prefill tok/s for a 1,024- and an 8,192-token prompt:
   on `ggml_cuda` chooses them by its step's cost, and three families have measured numbers of their own (**Mixtures: chunks
   by the step's cost** below); on direct CUDA its own lone
   prompt step (the activations the device's room holds, at most 2,048 rows) unless `TS_PIPELINED_CHUNK` is set. A step
-  pipelines from two chunks on.
+  pipelines from two chunks on. `TS_PREFILL_CHUNK` (2,048) remains the chunk of a refill run one after another.
 * A wavefront that finds no device memory: every stage's graph is allocated before any computes, so nothing of it ran. The
   chunks between the stages go through the stages they still miss and the rest of the prompt pipelines on in chunks of half the
   rows or fewer (`FinishInNarrowerChunks`); no stage runs a row twice, so recurrent states stay right. Down to 256 rows, then
   idle conversations are given up once, then the request fails as a step without memory does. Not over nodes, with experts on
-  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). `TS_PREFILL_CHUNK` (2,048) remains the chunk of
-  a refill run one after another.
+  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1).
 * A step that passes the stages one after another (a short prompt, a decode step, a draft window's verify) and finds no memory
   on a later stage repeats that stage alone, twice, with more given up each time. It cannot go back to its first stage where
   the model keeps recurrent states: those of the stages before have moved on, and the step repeated on them gave other logits
