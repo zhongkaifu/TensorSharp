@@ -296,7 +296,8 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
     /// A request that adopted a cached prefix at admission and finds no room to grow that slot to its reservation beside a
     /// running request waits for it and is then served exactly; it had failed instead (only a request that had computed nothing
     /// waited): five concurrent Qwen4-35B-A3B thinking requests on a 24 GB A5000 with every expert resident each cloned the
-    /// server's cached 3,357-token shared prompt, found no memory to grow it, and all failed with HTTP 500.
+    /// server's cached 3,357-token shared prompt, found no memory to grow it, and all failed with HTTP 500. A conversation's own
+    /// state, donated to its next turn, is reused after the wait: it had gone with the slot the waiting request gave back.
     /// </summary>
     [Fact]
     public async Task ARequestThatAdoptedAPrefixWaitsForRoomInsteadOfFailing()
@@ -330,6 +331,8 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         await Task.WhenAll(runnerHandle.Completion, adopterHandle.Completion).WaitAsync(TimeSpan.FromSeconds(20));
         await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
         Assert.True(model.AdoptedWaits > 0, "the adopter never adopted the cached prefix beside the running request");
+        // Its conversation's state waited in the prefix cache, not in the slot it gave back: nothing was prefilled twice.
+        Assert.Equal(prefix.Count, (await adopterHandle.Completion).PrefixCacheReusedTokens);
         Assert.Null(runner.Error);
         Assert.Null(adopter.Error);
         Assert.Equal(Expected(runner.PromptTokens, 48), runner.OutputTokens);

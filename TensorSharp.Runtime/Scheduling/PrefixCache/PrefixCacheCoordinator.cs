@@ -490,6 +490,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                     // recreate the immediate allocate/copy cycle this avoids.
                     if (!donate && reservation > 0) sequence.PrefillReservationTaken = true;
                     if (donate) _tree.DetachEndState(node, ReleaseReason.Rollback, enqueue: false);
+                    sequence.HoldsDonatedState = donate;
                     if (length < payload.Footprint.Tokens) pendingTruncation(sequence, length);
                 }
                 foreach (KvBlock block in shared)

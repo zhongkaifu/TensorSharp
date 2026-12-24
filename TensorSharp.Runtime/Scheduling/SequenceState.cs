@@ -425,6 +425,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// which for a request continuing an adopted cache is not at token zero.</summary>
         internal bool PrefillReservationTaken { get; set; }
 
+        /// <summary>The slot this request adopted at admission is its conversation's kept state itself, donated by the prefix
+        /// cache, not a copy of it (until the executor hands it back, BatchExecutor.HandBackAdoptedState, or preempts it).</summary>
+        internal bool HoldsDonatedState { get; set; }
+
         /// <summary>Cumulative NextN/MTP speculative-decoding counters for this
         /// request, attached by the executor when speculation arms. Null when
         /// the sequence never ran speculatively. Diagnostic only; the engine
@@ -538,6 +542,7 @@ namespace TensorSharp.Runtime.Scheduling
             // continuation claim is stale (its blocks were freed and the model's live
             // cache has since moved on), so drop it and let admission re-decide.
             UsesLiveCacheContinuation = false;
+            HoldsDonatedState = false;
             // And it reserves its K/V again on its first chunk back: the cache it ran in
             // may have been released with it.
             PrefillReservationTaken = false;
