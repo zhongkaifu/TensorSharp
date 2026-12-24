@@ -76,8 +76,10 @@ namespace TensorSharp.Models
             AgreeDistributedWarmupSetting(prefillWarmupEnabled ? 1 : 0, "prefill enabled");
 
             long decodeStart = Stopwatch.GetTimestamp();
-            Forward(new[] { safeToken });
-            ResetKVCache();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("one-token forward"))
+                Forward(new[] { safeToken });
+            using (TensorSharp.Runtime.StartupTimeline.Begin("cache reset"))
+                ResetKVCache();
             double decodeMs = (Stopwatch.GetTimestamp() - decodeStart) * 1000.0 / Stopwatch.Frequency;
             Console.WriteLine($"    Decode warmup: {decodeMs:F1} ms");
 
@@ -208,8 +210,10 @@ namespace TensorSharp.Models
                 {
                     Console.WriteLine($"    Prefill warmup ({warmupLength} tokens): starting...");
                     long prefillStart = Stopwatch.GetTimestamp();
-                    ForwardRefill(warmupPrompt);
-                    Forward(new[] { safeToken });
+                    using (TensorSharp.Runtime.StartupTimeline.Begin($"prompt forward ({warmupLength} tokens)"))
+                        ForwardRefill(warmupPrompt);
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("one-token forward after the prompt"))
+                        Forward(new[] { safeToken });
                     double prefillMs = (Stopwatch.GetTimestamp() - prefillStart) * 1000.0 / Stopwatch.Frequency;
                     Console.WriteLine($"    Prefill warmup ({warmupLength} tokens): completed in {prefillMs:F1} ms");
                 }
@@ -251,7 +255,8 @@ namespace TensorSharp.Models
                 }
             }
 
-            WarmUpMultimodalKernels();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("media kernels"))
+                WarmUpMultimodalKernels();
 
             }
             finally { _inWarmup = false; }
@@ -261,6 +266,56 @@ namespace TensorSharp.Models
 
         public virtual void WarmUpMultimodalKernels()
         {
+        }
+
+        private readonly List<Action> _mediaWarmUps = new();
+
+        /// <summary>
+        /// A host that warms the companions up after it is ready sets this before it loads the projector: a companion's
+        /// one-time device setup (<see cref="AddMediaWarmUp"/>: a tower's blank encode, which uploads its weights and loads
+        /// its kernels) then waits for <see cref="RunMediaWarmUps"/> instead of running inside the load. Off (the default),
+        /// it runs where it is added, as it always did. The setup is nothing a text request needs, and a media request that
+        /// arrives before it has run does the same work itself: Qwen4-35B-A3B's vision tower spent 2.3 s of a 14.5 s start
+        /// on an A40 host in that encode.
+        /// </summary>
+        public bool DefersMediaWarmUps { get; set; }
+
+        /// <summary>The companions' warm-ups that wait for <see cref="RunMediaWarmUps"/>.</summary>
+        public int PendingMediaWarmUps
+        {
+            get { lock (_mediaWarmUps) return _mediaWarmUps.Count; }
+        }
+
+        /// <summary>
+        /// A companion's one-time device setup, for the family that loads it: run now, or kept for
+        /// <see cref="RunMediaWarmUps"/> where the host defers them (<see cref="DefersMediaWarmUps"/>). A warm-up that may
+        /// outlive its companion (the projector loaded again) checks that it still is the model's.
+        /// </summary>
+        protected void AddMediaWarmUp(Action warmUp)
+        {
+            ArgumentNullException.ThrowIfNull(warmUp);
+            if (!DefersMediaWarmUps)
+            {
+                warmUp();
+                return;
+            }
+            lock (_mediaWarmUps) _mediaWarmUps.Add(warmUp);
+        }
+
+        /// <summary>
+        /// Run the deferred companion warm-ups, each once; returns how many ran. The caller holds
+        /// <see cref="MediaPreparationLock"/>, as a request's media preparation does (the warm-ups drive the encoders).
+        /// </summary>
+        public int RunMediaWarmUps()
+        {
+            Action[] pending;
+            lock (_mediaWarmUps)
+            {
+                pending = _mediaWarmUps.ToArray();
+                _mediaWarmUps.Clear();
+            }
+            foreach (Action warmUp in pending) warmUp();
+            return pending.Length;
         }
 
         private void AgreeDistributedWarmupSetting(int value, string setting)

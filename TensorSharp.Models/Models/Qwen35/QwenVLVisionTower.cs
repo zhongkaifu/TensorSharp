@@ -171,6 +171,7 @@ namespace TensorSharp.Models
                     // BF16 weights, the products had rounded the activations to BF16 (1.5e-2 from the F32 tower, where the per-op
                     // tower's F32 copies gave 2.8e-3); the F32 copies there avoid that too.
                     BFloat16ProductsAsF16 = backend is BackendType.GgmlCuda or BackendType.Mlx,
+                    ReadsFirst = name => name is PatchKernel or PatchKernel1,   // (AddPatchKernels)
                 };
                 if (miniMaxH3)
                 {

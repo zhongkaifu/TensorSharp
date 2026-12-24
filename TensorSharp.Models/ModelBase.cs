@@ -523,6 +523,7 @@ namespace TensorSharp.Models
                 session.Release();
                 throw new ArgumentException($"A {backend} model cannot run on a {session.Backend} backend session.", nameof(backend));
             }
+            TensorSharp.Runtime.StartupTimeline.Lap("backend session (device context)");
             _backendSession = session;
             // A group this model was handed (a host-built local group, a multi-node group) is retired with the session, by its
             // last owner: two models on one session each disposed it when they were, so the first one tore the communicator,
@@ -571,6 +572,7 @@ namespace TensorSharp.Models
             }
             else
                 _externalModelFilePaths = Array.AsReadOnly(new[] { System.IO.Path.GetFullPath(ggufPath) });
+            TensorSharp.Runtime.StartupTimeline.Lap("model file mapped");
         }
 
         /// <summary>
@@ -4116,6 +4118,7 @@ namespace TensorSharp.Models
             }
             ModelPlacementOptions previous = t_creatingPlacement;
             t_creatingPlacement = placement;
+            using IDisposable devices = LoadDevices.OpenAhead(backend, placement);
             try
             {
                 return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion, speculation);
@@ -4179,10 +4182,12 @@ namespace TensorSharp.Models
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
             // alone. Either file is loaded under the same one decision below.
+            TensorSharp.Runtime.StartupTimeline.LapStart();
             ModelArchitectureDescriptor architecture = ModelArchitectureRegistry.ResolveSafetensors(ggufPath);
             using SafetensorsFile header = architecture != null ? new SafetensorsFile(ggufPath) : null;
             using GgufFile probe = architecture == null ? new GgufFile(ggufPath) : null;
             architecture ??= ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
+            TensorSharp.Runtime.StartupTimeline.Lap("model file header read, architecture resolved");
 
             // One decision for the load (D07): placement and expert offload, refused here or printed and kept on the model.
             ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree,
@@ -4194,7 +4199,9 @@ namespace TensorSharp.Models
             var context = new ModelCreateContext(probe?.FilePaths[0] ?? ggufPath, backend, probe, plan.TpDegree, tpGroup, draftModelPath,
                 plan.LayerSplitDegree) { SafetensorsProbe = header, Diffusion = diffusion, Speculation = speculation };
             architecture.ApplyNativeTunables?.Invoke(context);
+            TensorSharp.Runtime.StartupTimeline.Lap("load plan");
             ModelBase model = architecture.Factory(context);
+            TensorSharp.Runtime.StartupTimeline.Lap("model construction, the rest");
             model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
             model.VerifyTensorParallelShardedWeights(architecture.Id);
             return model;

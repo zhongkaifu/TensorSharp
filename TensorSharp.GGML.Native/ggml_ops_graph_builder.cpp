@@ -6641,7 +6641,12 @@ namespace
                     {
                         // An overlapped step still running may read the device copy this rewrites (TSGgml_GraphOverlapSteps).
                         host_read_barrier();
-                        ggml_backend_tensor_set(leaf.tensor, resolve_upload_source(leaf.data), 0, leaf.bytes);
+                        const void* source = resolve_upload_source(leaf.data);
+                        // A state nothing has written yet, a new slot's cache: its zeros are made on the device.
+                        if (leaf.role == LEAF_STATE && leaf.bytes >= 64 * 1024 && never_written(source, leaf.bytes))
+                            ggml_backend_tensor_memset(leaf.tensor, 0, 0, leaf.bytes);
+                        else
+                            ggml_backend_tensor_set(leaf.tensor, source, 0, leaf.bytes);
                     }
                     fresh_weights |= needs_upload && leaf.bytes >= 4096;
                     leaf.uploaded = false;

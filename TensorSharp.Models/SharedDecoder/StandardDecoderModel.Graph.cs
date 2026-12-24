@@ -1959,6 +1959,8 @@ namespace TensorSharp.Models
             CachedGraph graph;
             StepOutputs outputs;
             bool owned;
+            long stepStart = StepPhaseLog ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            _stepTraceTicks = _stepBuildTicks = _stepRunTicks = 0;
             try
             {
                 graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
@@ -2007,9 +2009,24 @@ namespace TensorSharp.Models
                 LastHidden = outputs.LastHiddenAt > 0 ? graph.Outputs[outputs.LastHiddenAt - 1] : null,
                 RowLogits = outputs.RowLogitsAt > 0 ? graph.Outputs[outputs.RowLogitsAt - 1] : null,
             };
+            long disposeStart = StepPhaseLog ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (owned) graph.Dispose();
+            if (StepPhaseLog)
+            {
+                long end = System.Diagnostics.Stopwatch.GetTimestamp();
+                static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Console.Error.WriteLine($"[graph] rows={rows} seqs={counts.Length} replayable={replayable} kept={!owned} " +
+                    $"trace={Ms(_stepTraceTicks):F1} build={Ms(_stepBuildTicks):F1} run={Ms(_stepRunTicks):F1} " +
+                    $"dispose={Ms(end - disposeStart):F1} total={Ms(end - stepStart):F1} ms");
+            }
             return true;
         }
+
+        /// <summary>TS_SCHED_STEP_LOG=1 (the scheduler's step log) also prints where each graph step's time went: its trace,
+        /// its build, its run and the release of a graph that is not kept.</summary>
+        private static readonly bool StepPhaseLog =
+            string.Equals(Environment.GetEnvironmentVariable("TS_SCHED_STEP_LOG"), "1", StringComparison.Ordinal);
+        private long _stepTraceTicks, _stepBuildTicks, _stepRunTicks;
 
         /// <summary>
         /// A step over whole-layer stages on this process's devices: each stage's layers are one graph
@@ -2634,10 +2651,25 @@ namespace TensorSharp.Models
                 }
                 if (graph == null)
                 {
+                    bool timed = StepPhaseLog || _inWarmup;
+                    long traceStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record: true)
                         { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
                     outputs = emit(step);
+                    long buildStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     graph = step.Build(replayable, reorder: replayable && GraphConcurrencyReorder);
+                    if (timed)
+                    {
+                        long built = System.Diagnostics.Stopwatch.GetTimestamp();
+                        _stepTraceTicks += buildStart - traceStart;
+                        _stepBuildTicks += built - buildStart;
+                        // The warm-up's steps, in the start-up timeline: what their first trace, build and run cost.
+                        if (_inWarmup)
+                        {
+                            TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: traced", traceStart + (built - buildStart));
+                            TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: built", buildStart);
+                        }
+                    }
                     GraphBuilds++;
                     if (replayable)
                     {
@@ -2676,8 +2708,11 @@ namespace TensorSharp.Models
                     foreach (Slot slot in slots) slot.DeviceDirty = true;
                     return graph;
                 }
+                long runStart = StepPhaseLog || _inWarmup ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 if (!step.Run(graph.Plan))
                     throw new InvalidOperationException($"{Config.Architecture} graph step failed: {graph.Plan.LastError}");
+                if (StepPhaseLog) _stepRunTicks += System.Diagnostics.Stopwatch.GetTimestamp() - runStart;
+                if (_inWarmup) TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: run", runStart);
                 GraphRuns++;
                 if (kind != null && _streamedKinds.Add(kind))
                 {

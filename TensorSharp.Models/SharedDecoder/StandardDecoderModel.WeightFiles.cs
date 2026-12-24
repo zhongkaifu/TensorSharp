@@ -38,9 +38,9 @@ namespace TensorSharp.Models
             var ranges = new List<(IntPtr Pointer, long Bytes)>();
             long bytes = 0;
             for (int l = 0; l < Config.NumLayers; l++)
-                if (_moeLayer[l] && TryGetLayerExperts(l, out var gate, out var up, out var down))
-                    foreach (StackedExpertWeights w in new[] { gate, up, down })
-                        if (w != null && w.IsExternalView)
+                if (_moeLayer[l])
+                    foreach (var (_, w) in LayerExpertStacks(l))
+                        if (w.IsExternalView)
                         {
                             ranges.Add((w.Data, w.TotalRawBytes));
                             bytes += w.TotalRawBytes;
@@ -93,6 +93,9 @@ namespace TensorSharp.Models
         /// split uploads the experts of its own layers to its own devices so too (S10b, D91): bound by the first step instead,
         /// GLM-5.3 Flash UD-Q3_K_XL over two nodes of two A40s took 46-80 s of the warm-up's first decode step and kept 65 GB of
         /// the model's mapped pages resident on every node for its life (the legacy's node: 1.9 GB peak).
+        /// A layer's stacks under whichever names its family stores them (<see cref="ModelBase.LayerExpertStacks"/>): a
+        /// family of fused [gate | up] stacks (Gemma 4, Inkling 2) was passed over, and Gemma 4 26B-A4B's 12 GiB of experts were
+        /// bound by the warm-up's first step (2.4 of its 2.9 s on an RTX PRO 4000 host).
         /// </summary>
         private void UploadDeviceWeights()
         {
@@ -102,6 +105,13 @@ namespace TensorSharp.Models
 
         /// <summary>Tensor parallelism has its own residency (nothing deferred there).</summary>
         private protected override bool DefersWeightFileUpload => _mesh != null && _mesh.TensorParallel == 1;
+
+        /// <summary>Whether a discrete GGML device takes this load's fused projections straight from the parts of the files they
+        /// are made of (<see cref="ModelBase.PrepareCudaQuantizedWeightsForInference"/>): their host copies are then made only
+        /// for what is left on the host. Tensor parallelism cuts them on the host; a device that shares the host's memory reads
+        /// the host copy itself.</summary>
+        private bool UploadsFusedWeightsFromTheFiles
+            => DefersWeightFileUpload && (_backend == BackendType.GgmlCuda || DiscreteGgmlVulkan);
 
         private void UploadDeviceWeightsCore()
         {
@@ -133,11 +143,11 @@ namespace TensorSharp.Models
             // they were read through the mapping then: GLM-5.3 Flash --spec, 3.8 GiB of model pages in the process for its life).
             for (int l = 0; l < _moeLayer.Length; l++)
             {
-                if (!_moeLayer[l] || IsExpertLayerOffloaded(l) || !TryGetLayerExperts(l, out var gate, out var up, out var down))
+                if (!_moeLayer[l] || IsExpertLayerOffloaded(l))
                     continue;
-                foreach ((string kind, StackedExpertWeights w) in new[] { ("gate", gate), ("up", up), ("down", down) })
+                foreach ((string stackName, StackedExpertWeights w) in LayerExpertStacks(l))
                 {
-                    if (w == null || w.Data == IntPtr.Zero || w.TotalRawBytes <= 0) continue;
+                    if (w.Data == IntPtr.Zero || w.TotalRawBytes <= 0) continue;
                     int path = -1;
                     long offset = 0;
                     if (w.IsExternalView)
@@ -152,7 +162,7 @@ namespace TensorSharp.Models
                         }
                     }
                     weights.Add(new GgmlWeightFile(w.Data, w.Data, w.TotalRawBytes, w.GgmlType, w.PerExpertNe0, w.PerExpertNe1, w.NumExperts,
-                        PreloadRankForWeight($"blk.{l}.ffn_{kind}_exps.weight"), path, offset));
+                        PreloadRankForWeight(stackName), path, offset));
                 }
             }
         }
@@ -161,19 +171,20 @@ namespace TensorSharp.Models
         /// <paramref name="layer"/>, gate, up and down; empty for a layer without them.</summary>
         internal (IntPtr Data, long Bytes)[] LayerExpertStacksForTests(int layer)
         {
-            if (!_moeLayer[layer] || !TryGetLayerExperts(layer, out var gate, out var up, out var down)) return Array.Empty<(IntPtr, long)>();
+            if (!_moeLayer[layer]) return Array.Empty<(IntPtr, long)>();
             var stacks = new List<(IntPtr, long)>();
-            foreach (StackedExpertWeights w in new[] { gate, up, down })
-                if (w != null && w.Data != IntPtr.Zero) stacks.Add((w.Data, w.TotalRawBytes));
+            foreach (var (_, w) in LayerExpertStacks(layer))
+                if (w.Data != IntPtr.Zero) stacks.Add((w.Data, w.TotalRawBytes));
             return stacks.ToArray();
         }
 
-        /// <summary>The file-backed weights besides the routed experts and the host-only tables (what the shared loader uploads).</summary>
+        /// <summary>The weights besides the routed experts and the host-only tables that the shared loader uploads from the
+        /// files, those fused out of several of their parts included.</summary>
         private long NonExpertDeviceBytes()
         {
             long bytes = 0;
             foreach (var (name, q) in _quantWeights)
-                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && q.IsFileBacked) bytes += q.RawBytes;
+                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && (q.IsFileBacked || q.IsUnfilled)) bytes += q.RawBytes;
             return bytes;
         }
 
@@ -185,9 +196,9 @@ namespace TensorSharp.Models
             foreach (var (name, q) in _quantWeights)
                 if (IsHostOnlyWeight(name) && q.IsFileBacked) bytes += q.RawBytes;
             for (int l = 0; l < Config.NumLayers; l++)
-                if (_moeLayer[l] && IsExpertLayerOffloaded(l) && TryGetLayerExperts(l, out var gate, out var up, out var down))
-                    foreach (StackedExpertWeights w in new[] { gate, up, down })
-                        if (w != null && w.IsExternalView) bytes += w.TotalRawBytes;
+                if (_moeLayer[l] && IsExpertLayerOffloaded(l))
+                    foreach (var (_, w) in LayerExpertStacks(l))
+                        if (w.IsExternalView) bytes += w.TotalRawBytes;
             return bytes;
         }
     }

@@ -133,7 +133,13 @@ namespace TensorSharp.Models
                 int[][] rows = new int[sources.Length][];
                 int total = 0;
                 for (int i = 0; i < sources.Length; i++) { rows[i] = rowsOf[i](rankOffset + r); total += rows[i].Length; }
-                if (sameQuant)
+                // One device takes every row in the order the file holds them: the four end to end, as a load's other fusions
+                // (a view where they lie so in the file, else read with the batch: ModelBase.BeginFusionCopies). Copied here
+                // instead, Qwen4-35B-A3B's 30 layers, 0.8 GB, took 0.6-1.0 s of its load.
+                if (sameQuant && ranks == 1 && AreWholeSources(quant, rows)
+                    && TryCreateFusedQuantizedWeight(out QuantizedWeight whole, quant))
+                    packedQuant[r] = whole;
+                else if (sameQuant)
                     packedQuant[r] = CopyQuantRows(quant, rows, total);
                 else if (ranks > 1 && hidden % 32 == 0)
                     packedQuant[r] = RequantRows(quant, dense, rows, total, hidden);
@@ -155,6 +161,18 @@ namespace TensorSharp.Models
                 if (_quantWeights.Remove(sources[i], out var q)) q.Dispose();
                 if (_weights.Remove(sources[i], out var d)) d.Dispose();
             }
+        }
+
+        /// <summary>Whether <paramref name="rows"/> names every row of every source, in order.</summary>
+        private static bool AreWholeSources(QuantizedWeight[] sources, int[][] rows)
+        {
+            for (int i = 0; i < sources.Length; i++)
+            {
+                if (rows[i].Length != sources[i].Ne1) return false;
+                for (int k = 0; k < rows[i].Length; k++)
+                    if (rows[i][k] != k) return false;
+            }
+            return true;
         }
 
         private static unsafe QuantizedWeight CopyQuantRows(QuantizedWeight[] sources, int[][] rows, int total)

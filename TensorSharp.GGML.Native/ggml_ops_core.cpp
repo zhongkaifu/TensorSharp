@@ -4130,6 +4130,30 @@ TSG_EXPORT void TSGgml_ClearOffloadableState()
     }
 }
 
+#if !defined(TSG_GGML_USE_CUDA)
+// A build without CUDA has no contexts to open (tsg_cuda_contexts.cu) and no kernels to load.
+TSG_EXPORT int TSGgml_OpenCudaContexts(const int* devices, int count)
+{
+    (void)devices; (void)count;
+    return 0;
+}
+
+TSG_EXPORT void TSGgml_PrepareCudaEnvironment() {}
+
+// tsg_cuda_kernels_ahead.cu
+TSG_EXPORT int TSGgml_CudaKernelsUsed(std::int64_t* offsets, int capacity)
+{
+    (void)offsets; (void)capacity;
+    return 0;
+}
+
+TSG_EXPORT int TSGgml_LoadCudaKernels(int device, const std::int64_t* offsets, int count)
+{
+    (void)device; (void)offsets; (void)count;
+    return 0;
+}
+#endif
+
 namespace
 {
 #if defined(TSG_GGML_USE_CUDA)

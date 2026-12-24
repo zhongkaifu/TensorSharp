@@ -945,6 +945,73 @@ namespace TensorSharp.GGML
             GgmlNative.GetRowsQuant(resultView, weightData, ggmlType, ne0, ne1, rawBytes, indexTensor);
         }
 
+        /// <summary>Whether <paramref name="bytes"/> at <paramref name="data"/> lie in memory a pool of this library mapped and
+        /// nothing has touched any page of them since: they are zero, and a device copy of them is made of zeros without reading
+        /// them (ggml_ops_unwritten_pages.cpp). False where that is not known, and off Linux.</summary>
+        public static bool NeverWritten(IntPtr data, long bytes)
+        {
+            try { return GgmlNative.TSGgml_NeverWritten(data, bytes) == 1; }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { return false; }
+        }
+
+        /// <summary>The CUDA kernels this process has used so far, each by a number that names it in every process running the same
+        /// native library file (tsg_cuda_kernels_ahead.cu), in the order of their first use; empty without CUDA, without the
+        /// native library, and where the toolkit does not tell.</summary>
+        public static unsafe long[] CudaKernelsUsed()
+        {
+            try
+            {
+                int count = GgmlNative.TSGgml_CudaKernelsUsed(null, 0);
+                if (count <= 0) return Array.Empty<long>();
+                var kernels = new long[count];
+                fixed (long* k = kernels) count = Math.Min(count, GgmlNative.TSGgml_CudaKernelsUsed(k, kernels.Length));
+                return kernels.AsSpan(0, count).ToArray();
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return Array.Empty<long>();
+            }
+        }
+
+        /// <summary>Put <paramref name="kernels"/> (<see cref="CudaKernelsUsed"/>, of the same library file) on CUDA device
+        /// <paramref name="device"/> on the calling thread, before anything launches them; returns how many are there. A number
+        /// that names no kernel is passed over.</summary>
+        public static unsafe int LoadCudaKernels(int device, ReadOnlySpan<long> kernels)
+        {
+            try
+            {
+                fixed (long* k = kernels) return kernels.Length == 0 ? 0 : GgmlNative.TSGgml_LoadCudaKernels(device, k, kernels.Length);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return 0;
+            }
+        }
+
+        /// <summary>Make the environment variables this library sets for ggml-cuda on one device, before another thread is in the
+        /// driver (tsg_cuda_contexts.cu). Nothing without CUDA or without the native library.</summary>
+        public static void PrepareCudaEnvironment()
+        {
+            try { GgmlNative.TSGgml_PrepareCudaEnvironment(); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+        }
+
+        /// <summary>Open the CUDA contexts of <paramref name="devices"/> (CUDA's own numbering) on the calling thread, without
+        /// initializing a backend (tsg_cuda_contexts.cu): the driver's work the first CUDA call of a load otherwise waits for.
+        /// Returns how many are open; 0 without CUDA or without the native library. A device that cannot be opened is left to
+        /// the call that needs it, which reports it.</summary>
+        public static unsafe int OpenCudaContexts(ReadOnlySpan<int> devices)
+        {
+            try
+            {
+                fixed (int* d = devices) return devices.Length == 0 ? 0 : GgmlNative.TSGgml_OpenCudaContexts(d, devices.Length);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return 0;
+            }
+        }
+
         /// <summary>
         /// See <see cref="GgmlNative.PreloadQuantizedWeight"/>: returns false when
         /// the weight exceeds the device's single-buffer size limit and must stay

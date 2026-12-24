@@ -219,7 +219,9 @@ namespace TensorSharp.Models
             if (string.IsNullOrWhiteSpace(mmProjPath))
                 return;
 
-            (_model as IVisionCapableModel)?.LoadVisionEncoder(mmProjPath);
+            if (_model is IVisionCapableModel sees)
+                using (TensorSharp.Runtime.StartupTimeline.Begin("vision tower"))
+                    sees.LoadVisionEncoder(mmProjPath);
 
             // A HuggingFace `.safetensors` vision shard is a vision tower and nothing
             // else: only an mmproj GGUF ever carries an audio tower beside the image
@@ -228,9 +230,13 @@ namespace TensorSharp.Models
             // for a family that merely also KNOWS how to read audio (Gemma 4).
             if (!IsSafetensorsProjector(mmProjPath))
             {
-                (_model as IAudioEncoderLoader)?.LoadAudioEncoder(mmProjPath);
+                if (_model is IAudioEncoderLoader hears)
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("audio encoder"))
+                        hears.LoadAudioEncoder(mmProjPath);
                 // A speaking LLM's speech decoder lives in its mmproj too (LFM3-Omni's a.gen.*).
-                (_model as TensorSharp.Models.Audio.ISpeechOutputLoader)?.LoadSpeechOutput(mmProjPath);
+                if (_model is TensorSharp.Models.Audio.ISpeechOutputLoader speaks)
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("speech decoder"))
+                        speaks.LoadSpeechOutput(mmProjPath);
             }
         }
 
