@@ -68,6 +68,10 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         internal bool GovernorDisabledForTests { get; init; }
 
+        /// <summary>Tests: no prompt-lookup proposals beside the drafter (a fixture whose stream repeats would be served
+        /// by them alone).</summary>
+        internal bool LookupDisabledForTests { get; init; }
+
         /// <summary>Default draft window: 8. A confidence gate stops drafting at
         /// the first low-confidence token, so a longer window only extends
         /// confident streaks - measured 1.21x vs 1.08x (window 4) on

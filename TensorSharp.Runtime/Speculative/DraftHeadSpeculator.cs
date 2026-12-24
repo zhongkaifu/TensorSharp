@@ -128,7 +128,7 @@ namespace TensorSharp.Runtime.Speculative
 
         public int Propose(in DraftContext ctx, List<int> draftOut)
         {
-            try { return ProposeDrafts(ctx, draftOut); }
+            try { return ProposeDrafts(ctx, draftOut, MinDraftProb, null); }
             catch (DraftHeadUnavailableException)
             {
                 // The head gave the step up (no device memory) and restarts past its rows: what it drafted stands.
@@ -137,11 +137,32 @@ namespace TensorSharp.Runtime.Speculative
             }
         }
 
-        private int ProposeDrafts(in DraftContext ctx, List<int> draftOut)
+        /// <summary>Each drafted token costs a head pass.</summary>
+        public bool DraftsPerToken => true;
+
+        /// <summary>A chain is as long as it is asked to be: the shared default window where the trunk's preferred one is
+        /// shorter (the caller plans the length from measured cost, within the trunk's hard limit).</summary>
+        public int ScoredDraftCapacity => Math.Max(MaxDraftTokens, SpeculationOptions.DefaultMaxDraftTokens);
+
+        /// <summary>The chain before the gate: every step's token and its confidence (the top-1 probability over the
+        /// head's ten largest logits), <see cref="DraftContext.MaxTokens"/> steps, which the caller planned.</summary>
+        public int ProposeScored(in DraftContext ctx, List<int> draftOut, List<float> confidenceOut)
+        {
+            try { return ProposeDrafts(ctx, draftOut, 0f, confidenceOut); }
+            catch (DraftHeadUnavailableException)
+            {
+                _hasPend = false;
+                while (confidenceOut.Count > draftOut.Count) confidenceOut.RemoveAt(confidenceOut.Count - 1);
+                while (confidenceOut.Count < draftOut.Count) confidenceOut.Add(float.NaN);
+                return draftOut.Count;
+            }
+        }
+
+        private int ProposeDrafts(in DraftContext ctx, List<int> draftOut, float gate, List<float>? confidenceOut)
         {
             float[] hIn = ctx.CarryHidden ?? throw new ArgumentException("A learned draft head requires carry hidden state.", nameof(ctx));
             if (_head.SupportsDraftChain && ctx.AdjustLogits == null && ctx.MaxTokens >= 1)
-                return ProposeChain(ctx, hIn, draftOut);
+                return ProposeChain(ctx, hIn, draftOut, gate, confidenceOut);
             float[] hOut = _hA;
             int tokIn = ctx.LastToken;
             int first = 0;
@@ -177,9 +198,10 @@ namespace TensorSharp.Runtime.Speculative
                         return 0;
                     ctx.AdjustLogits?.Invoke(_logits, draftOut);
                     int d0 = ArgmaxWithTopKConfidence(_logits, _vocab, out float p0);
-                    if (p0 < MinDraftProb)
+                    if (p0 < gate)
                         return 0;
                     draftOut.Add(d0);
+                    confidenceOut?.Add(p0);
                     tokIn = d0;
                     float[] nx = ReferenceEquals(hOut, _hA) ? _hB : _hA;
                     hIn = hOut;
@@ -197,10 +219,11 @@ namespace TensorSharp.Runtime.Speculative
                 ctx.AdjustLogits?.Invoke(_logits, draftOut);
 
                 int d = ArgmaxWithTopKConfidence(_logits, _vocab, out float p);
-                if (p < MinDraftProb)
+                if (p < gate)
                     break;
 
                 draftOut.Add(d);
+                confidenceOut?.Add(p);
                 tokIn = d;
                 // Chain the head's hidden output into the next draft step,
                 // ping-ponging so neither buffer is read and written at once.
@@ -219,7 +242,7 @@ namespace TensorSharp.Runtime.Speculative
         /// The whole draft window in one head call (<see cref="IDraftHead.DraftChain"/>): the stashed catch-up folded in as
         /// <see cref="Propose"/> folds it, the drafts kept up to the first one below <see cref="MinDraftProb"/>.
         /// </summary>
-        private int ProposeChain(in DraftContext ctx, float[] hIn, List<int> draftOut)
+        private int ProposeChain(in DraftContext ctx, float[] hIn, List<int> draftOut, float gate, List<float>? confidenceOut)
         {
             ChainInputs(ctx.LastToken, ctx.Position, hIn, out int[] tokens, out float[] hRows, out int start);
             _hasPend = false;
@@ -228,8 +251,8 @@ namespace TensorSharp.Runtime.Speculative
                 _chainIds = new int[ctx.MaxTokens];
                 _chainProbs = new float[ctx.MaxTokens];
             }
-            int steps = _head.DraftChain(tokens, hRows, start, ctx.MaxTokens, _chainIds, _chainProbs, MinDraftProb);
-            return KeepChain(_chainIds, _chainProbs, steps, draftOut);
+            int steps = _head.DraftChain(tokens, hRows, start, ctx.MaxTokens, _chainIds, _chainProbs, gate);
+            return KeepChain(_chainIds, _chainProbs, steps, draftOut, gate, confidenceOut);
         }
 
         /// <summary>
@@ -265,13 +288,14 @@ namespace TensorSharp.Runtime.Speculative
         }
 
         /// <summary>A chain's drafts up to the first one below <see cref="MinDraftProb"/>.</summary>
-        private int KeepChain(int[] ids, float[] probs, int steps, List<int> draftOut)
+        private static int KeepChain(int[] ids, float[] probs, int steps, List<int> draftOut, float gate, List<float>? confidenceOut)
         {
             for (int i = 0; i < steps; i++)
             {
-                if (probs[i] < MinDraftProb)
+                if (probs[i] < gate)
                     break;
                 draftOut.Add(ids[i]);
+                confidenceOut?.Add(probs[i]);
             }
             return draftOut.Count;
         }
@@ -292,9 +316,14 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>Batched step, second half: the pass ran this sequence's chain (<paramref name="steps"/> steps), so the
         /// stash it folded is taken; the drafts are kept up to the first one below <see cref="MinDraftProb"/>.</summary>
         public int AcceptChain(int[] ids, float[] probs, int steps, List<int> draftOut)
+            => AcceptChain(ids, probs, steps, draftOut, null);
+
+        /// <summary><see cref="AcceptChain(int[], float[], int, List{int})"/>; with <paramref name="confidenceOut"/> every
+        /// step is kept, ungated, with its confidence (the caller chooses how many to verify).</summary>
+        public int AcceptChain(int[] ids, float[] probs, int steps, List<int> draftOut, List<float>? confidenceOut)
         {
             _hasPend = false;
-            return KeepChain(ids, probs, steps, draftOut);
+            return KeepChain(ids, probs, steps, draftOut, confidenceOut == null ? MinDraftProb : 0f, confidenceOut);
         }
 
         public void Commit(int[] tokens, float[]? hRows, int startPos)

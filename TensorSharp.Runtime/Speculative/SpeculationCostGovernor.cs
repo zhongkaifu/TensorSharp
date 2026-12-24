@@ -67,7 +67,19 @@ namespace TensorSharp.Runtime.Speculative
         /// reads the long-run evidence as well, which holds every plain sample so far.
         /// </summary>
         private const int WideWinCalibrationPlainSteps = 1;
-        private int PlainStepsThisRound => _wideWin ? WideWinCalibrationPlainSteps : CalibrationPlainSteps;
+        private int PlainStepsThisRound => PlainKnown ? 0 : _wideWin ? WideWinCalibrationPlainSteps : CalibrationPlainSteps;
+
+        /// <summary>
+        /// What a plain decode step costs a token, in ticks, where the owner knows it without sampling: the cost table's
+        /// plain step of the steps this governor judges (0: unknown, sampled). A round then takes no baseline steps.
+        /// Every plain step a winning round runs gives up the tokens a speculative step would have made in its time, a
+        /// plain step between speculative ones is the dearest kind there is (ggml-cuda records its graph again), and the
+        /// table already holds what the step would measure.
+        /// </summary>
+        public double KnownPlainTicksPerToken { get; set; }
+
+        private bool PlainKnown => Modeled && KnownPlainTicksPerToken > 0;
+        private double KnownPlainMs => KnownPlainTicksPerToken * 1000.0 / Stopwatch.Frequency;
 
         /// <summary>
         /// A win is WIDE when speculation costs at most 1/this of plain decoding a token, on the round and on the long-run
@@ -211,13 +223,33 @@ namespace TensorSharp.Runtime.Speculative
         /// acceptance and four times a plain step's cost parks after ~7, one barely over the margin after ~11.
         /// </summary>
         private const double EvidenceDecay = 0.97;
-        private double _evSpecTicks, _evSpecTokens, _evPlainTicks, _evPlainTokens;
+        private double _evSpecTicks, _evSpecTokens, _evPlainTicks, _evPlainTokens, _evSpecSteps;
 
         private void AddSpecEvidence(long ticks, int tokens)
         {
             _evSpecTicks = _evSpecTicks * EvidenceDecay + ticks;
             _evSpecTokens = _evSpecTokens * EvidenceDecay + tokens;
+            _evSpecSteps = _evSpecSteps * EvidenceDecay + 1;
         }
+
+        /// <summary>
+        /// How much slower than plain decoding the long-run evidence may read before speculation is parked on it. The
+        /// probe's margin (<see cref="SpecWinMargin"/>) is a tolerance for eight noisy steps; the evidence holds more, and
+        /// an estimate's error shrinks with the square root of its samples, so its tolerance does too: 15% at eight steps,
+        /// 7% at the thirty-three the decay keeps. A drafter that stays a tenth slower than plain decoding was inside the
+        /// probe's margin for good.
+        /// </summary>
+        private double EvidenceMargin
+            => !Modeled ? _winMargin
+                : 1 + (_winMargin - 1) * Math.Sqrt(_probeSpecSteps / Math.Max(_probeSpecSteps, _evSpecSteps));
+
+        /// <summary>
+        /// Whether the steps recorded here are priced by the cost table (<see cref="Yield"/> has one: the unified step
+        /// under the measured-cost policy) rather than timed. Only then do the narrower evidence tolerance and the steady
+        /// plain price apply: on table time a verdict is the same at every launch, where on the clock a narrower margin
+        /// would only flip more verdicts with the noise. Without a table the governor judges exactly as it did.
+        /// </summary>
+        private bool Modeled => Yield.Costs != null;
 
         private void AddPlainEvidence(long ticks, int tokens)
         {
@@ -226,7 +258,8 @@ namespace TensorSharp.Runtime.Speculative
         }
 
         private double EvidenceSpecMs => _evSpecTokens > 0 ? _evSpecTicks * 1000.0 / Stopwatch.Frequency / _evSpecTokens : 0;
-        private double EvidencePlainMs => _evPlainTokens > 0 ? _evPlainTicks * 1000.0 / Stopwatch.Frequency / _evPlainTokens : 0;
+        private double EvidencePlainMs
+            => PlainKnown ? KnownPlainMs : _evPlainTokens > 0 ? Steady(_evPlainTicks * 1000.0 / Stopwatch.Frequency / _evPlainTokens) : 0;
 
         /// <summary>
         /// Measure speculation against plain decoding at runtime and skip drafting
@@ -237,6 +270,15 @@ namespace TensorSharp.Runtime.Speculative
         /// free).
         /// </summary>
         public bool Enabled { get; set; } = DefaultEnabled;
+
+        /// <summary>
+        /// The measured-cost policy that sizes the speculation this governor allows: how many tokens to draft and how many
+        /// rows to verify, from the step costs and the acceptance it records (<see cref="SpeculationYieldPolicy"/>). It
+        /// lives here because it is shared exactly as the governor is (one per executor and drafter profile) and is read
+        /// only while the governor is <see cref="Enabled"/>: a profile that must not follow the clock (TS_SPEC_ADAPTIVE=0,
+        /// a timing-free greedy schedule) keeps the speculator's own window and gate.
+        /// </summary>
+        public SpeculationYieldPolicy Yield { get; } = new();
         public string SelectionSource { get; internal set; } = "legacy-default";
 
         internal static readonly string? AdaptiveEnvironmentSnapshot = Environment.GetEnvironmentVariable("TS_SPEC_ADAPTIVE");
@@ -270,6 +312,8 @@ namespace TensorSharp.Runtime.Speculative
                 _consecutiveLosses = 1;
             // Samples of the previous request's text say nothing about this one.
             ResetRound();
+            _plainRecentCount = _plainRecentHead = 0;
+            Yield.NewRequest();
         }
 
         /// <summary>
@@ -277,13 +321,17 @@ namespace TensorSharp.Runtime.Speculative
         /// concurrent interlude serves it on the batched or serial fused path - still
         /// elapse a park or a hold, so a resumed context does not start a fresh round.
         /// </summary>
-        public void NoteExternalPlainSteps(int steps)
+        public void NoteExternalPlainSteps(int steps, long elapsedTicks = 0)
         {
             if (!Enabled || steps <= 0)
                 return;
             int parked = Math.Min(steps, _parkedRemaining);
             _parkedRemaining -= parked;
             ParkedSteps += parked;
+            // Timed, they are what plain decoding costs: the baseline's best samples (a parked request's own decode steps).
+            if (elapsedTicks > 0)
+                for (int i = 0; i < steps; i++)
+                    RecordPlainSample(elapsedTicks / steps, _anchorTokens);
             _recheckRemaining = Math.Max(0, _recheckRemaining - (steps - parked));
         }
 
@@ -295,7 +343,8 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>Measured ms per emitted token for the current round, plain
         /// side. 0 until the round has a sample.</summary>
-        public double PlainMsPerToken { get; private set; }
+        public double PlainMsPerToken => PlainKnown ? KnownPlainMs : _plainMsPerToken;
+        private double _plainMsPerToken;
 
         /// <summary>Measured ms per emitted token for the current round,
         /// speculative side. 0 until the round has a sample.</summary>
@@ -353,7 +402,7 @@ namespace TensorSharp.Runtime.Speculative
                     {
                         // Judged on the long-run evidence the window has just been added to, not on the window alone.
                         SpecMsPerToken = EvidenceSpecMs;
-                        if (SpecMsPerToken > EvidencePlainMs * _winMargin)
+                        if (SpecMsPerToken > EvidencePlainMs * EvidenceMargin)
                         {
                             // The win stopped being one: park with the usual backoff.
                             _specWins = false;
@@ -421,9 +470,9 @@ namespace TensorSharp.Runtime.Speculative
 
             // A win on either the round (worst sample trimmed) or the long-run evidence: a short re-probe that lands on
             // an unlucky stretch does not overrule the steps before it, and a real loss shows in both.
-            double plainMs = MsPerToken(_plainTicks, _plainTokens);
+            double plainMs = PlainKnown ? KnownPlainMs : Steady(MsPerToken(_plainTicks, _plainTokens));
             _specWins = specMs <= plainMs * _winMargin
-                || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * _winMargin);
+                || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * EvidenceMargin);
             if (_specWins) Wins++; else Losses++;
             _consecutiveLosses = _specWins ? 0 : _consecutiveLosses + 1;
             _parkedRemaining = _specWins
@@ -445,13 +494,54 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         private void RecordPlainSample(long elapsedTicks, int tokensEmitted)
         {
+            elapsedTicks = SteadyPlainTicks(elapsedTicks, tokensEmitted);
             if (!_plainFirstSkipped) { _plainFirstSkipped = true; return; }
             _plainTicks += elapsedTicks;
             _plainTokens += tokensEmitted;
             _plainSamples++;
             AddPlainEvidence(elapsedTicks, tokensEmitted);
-            PlainMsPerToken = MsPerToken(_plainTicks, _plainTokens);
+            _plainMsPerToken = Steady(MsPerToken(_plainTicks, _plainTokens));
         }
+
+        /// <summary>
+        /// Plain decoding is priced at what it costs when it runs steadily, which is what parking buys: the cheapest of the
+        /// last <see cref="PlainFloorWindow"/> plain steps (a token), with <see cref="PlainFloorSlack"/> of slack. A plain
+        /// step taken between speculative ones is dearer than that wherever changing the step's shape costs something
+        /// (ggml-cuda records a graph again from its second run in a row): Gemma 4 E4B and 26B-A4B on an RTX PRO 4000
+        /// measured such steps at 19.5 and 8.4 ms a token where plain decoding takes 10.2 and 6.2, and against that price
+        /// drafting that lost a third of the speed read as a win. A calibration run's last steps and every parked run are
+        /// steady, so the price is found by the first verdict; a new request starts it over (its context is another length).
+        /// </summary>
+        private const int PlainFloorWindow = 16;
+        private const double PlainFloorSlack = 1.05;
+        private readonly double[] _plainRecent = new double[PlainFloorWindow];
+        private int _plainRecentCount, _plainRecentHead;
+
+        private long SteadyPlainTicks(long elapsedTicks, int tokensEmitted)
+        {
+            if (!Modeled)
+                return elapsedTicks;
+            _plainRecent[_plainRecentHead] = (double)elapsedTicks / tokensEmitted;
+            _plainRecentHead = (_plainRecentHead + 1) % PlainFloorWindow;
+            if (_plainRecentCount < PlainFloorWindow) _plainRecentCount++;
+            return (long)Math.Min(elapsedTicks, Math.Ceiling(SteadyPlainTicksPerToken * PlainFloorSlack * tokensEmitted));
+        }
+
+        private double SteadyPlainTicksPerToken
+        {
+            get
+            {
+                double floor = double.MaxValue;
+                for (int i = 0; i < _plainRecentCount; i++) floor = Math.Min(floor, _plainRecent[i]);
+                return floor;
+            }
+        }
+
+        /// <summary>A plain cost a token as verdicts read it: no more than steady plain decoding's (samples taken before
+        /// the steady price was seen are in the sums it was averaged from).</summary>
+        private double Steady(double plainMs)
+            => !Modeled || _plainRecentCount == 0 ? plainMs
+                : Math.Min(plainMs, SteadyPlainTicksPerToken * PlainFloorSlack * 1000.0 / Stopwatch.Frequency);
 
         /// <summary>
         /// Drop every verdict and start measuring from scratch. A park decided on
@@ -468,11 +558,12 @@ namespace TensorSharp.Runtime.Speculative
             _winHold = WinRecheckInterval;
             _wideWin = false;
             Wins = Losses = ParkedSteps = 0;
-            _evSpecTicks = _evSpecTokens = _evPlainTicks = _evPlainTokens = 0;
+            _evSpecTicks = _evSpecTokens = _evPlainTicks = _evPlainTokens = _evSpecSteps = 0;
+            _plainRecentCount = _plainRecentHead = 0;
             // A fresh governor has measured nothing; leaving the last run's
             // rates behind would make a per-turn log report numbers from the
             // previous turn's context length.
-            PlainMsPerToken = SpecMsPerToken = 0;
+            _plainMsPerToken = SpecMsPerToken = 0;
         }
 
         private void ResetRound()

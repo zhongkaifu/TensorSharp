@@ -499,6 +499,7 @@ namespace TensorSharp.Models
             WarmVerifyWidths();
             WarmDFlashFollowProducts();
             WarmPooledSlot();
+            LoadOrCalibrateSpeculationCosts();
             WarmConfiguredSpeculativeVerifier();
         }
 
