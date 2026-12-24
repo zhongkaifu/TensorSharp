@@ -157,6 +157,11 @@ public sealed class PipelinedChunkRuleTests : IDisposable
             RopeBase = 10000f, LayerCount = 4, MoeExperts = 4, MoeTopK = 2,
         }.Write(Path.Combine(_dir, "qwen3vl.gguf")), backend, 1, null, stages),
         "gemma4" => new Gemma4RuntimeModel(new Gemma4DenseSyntheticModelBuilder { FloatWeights = true }.Write(Path.Combine(_dir, "gemma4.gguf")), backend, 1, null, stages),
+        "qwen35" => new Qwen35RuntimeModel(new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "qwen35.gguf")), backend, 1, null, stages),
+        "nemotron" => new NemotronRuntimeModel(new NemotronSyntheticModelBuilder { Layout = "SMAMSMAM" }.Write(Path.Combine(_dir, "nemotron.gguf")), backend, 1, null, stages),
+        "lfm3" => new Lfm3RuntimeModel(new Lfm3SyntheticModelBuilder { UntiedOutput = true }.Write(Path.Combine(_dir, "lfm3.gguf")), backend, 1, null, stages),
+        "glm53flash" => (StandardDecoderModel)GlmDsaArchitecture.CreateRuntimeModel(Glm5NextGoldens.WriteFixture("g5n", _dir), backend, layerSplitDegree: stages),
+        "raon" => new RaonRuntimeModel(new RaonSyntheticModelBuilder().Write(Path.Combine(_dir, "raon.gguf")), backend, layerSplitDegree: stages),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -572,6 +577,70 @@ public sealed class PipelinedChunkRuleTests : IDisposable
         var narrow = Serve(shortage: true);
         Assert.Equal(family != "qwen3vl", narrow.Ended);
         AssertBits(roomy.Rows, narrow.Rows, $"{family} over {stages} stages, {kind}: the last stage short {tries} times");
+    }
+
+    /// <summary>Every family with recurrent states that runs over stages, and how often the last stage of its verify finds no memory:
+    /// once or twice.</summary>
+    public static TheoryData<string, int, string> VerifiesWithoutMemory()
+    {
+        var cases = new TheoryData<string, int, string>();
+        foreach (string refused in new[] { "a try", "two tries" })
+        {
+            foreach (string family in new[] { "qwen4", "qwen35", "nemotron", "lfm3", "glm53flash", "raon" }) cases.Add(family, 2, refused);
+            cases.Add("qwen4", 3, refused);
+        }
+        return cases;
+    }
+
+    /// <summary>
+    /// A draft window's verify whose last stage finds no memory and runs again. The stages before it have written their rows' recurrent
+    /// states into the window's buffers, where the commit takes the kept rows' from. Freed for the stage's room, they were missing at the
+    /// commit, which skipped those stages: other logits and no message. Every logit is that of a run with room.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(VerifiesWithoutMemory))]
+    public void AVerifyWithoutMemoryLeavesTheStatesItsWindowReads(string family, int stages, string refused)
+    {
+        string[] ids = { "a", "b" };
+        int refusals = refused == "a try" ? 1 : 2;
+        List<float[]> Serve(bool shortage)
+        {
+            using StandardDecoderModel model = Open(family, BackendType.Cpu, stages);
+            var verifier = (IBatchedSpeculativeTarget)model;
+            int[][] prompts = { Known(Tokens(20, 5)), Known(Tokens(13, 6)) };
+            int[] Known(int[] tokens) => Array.ConvertAll(tokens, t => t % model.Config.VocabSize);
+            var all = new List<float[]>();
+            int[] at = new int[ids.Length];
+            void Step(params int[][] rows)
+            {
+                var logits = new float[ids.Length][];
+                Assert.True(model.TryForwardUnified(ids, rows, (int[])at.Clone(), logits));
+                all.AddRange(logits.Select(l => (float[])l.Clone()));
+                for (int i = 0; i < at.Length; i++) at[i] += rows[i].Length;
+            }
+            bool Verify(int window, params int[] kept)
+            {
+                var logits = new float[2 * window * model.Config.VocabSize];
+                if (!verifier.TryBatchedSpecVerifyLogits(ids, (int[])at.Clone(), window, Enumerable.Range(60, 2 * window).ToArray(), logits, null!)) return false;
+                all.Add(logits);
+                verifier.CommitBatchedSpecVerify(ids, (int[])at.Clone(), kept);
+                for (int i = 0; i < at.Length; i++) at[i] += kept[i];
+                return true;
+            }
+            foreach (string id in ids) model.EnsureSequenceSlot(id, 96);
+            Step(prompts);
+            // (The slots of a running speculation hold their last window's buffers. The next one is wider: a window of the same rows runs in
+            // the graphs of this one, which have their memory.)
+            Assert.True(Verify(3, 1, 3));
+            int graphs = 0, short_ = 0;
+            if (shortage) model.GraphAllocationFailureForTests = (_, snapshots) => snapshots && ++graphs >= stages && short_ < refusals && ++short_ > 0;
+            Assert.True(Verify(4, 2, 3));
+            Assert.Equal(shortage ? refusals : 0, short_);
+            model.GraphAllocationFailureForTests = null;
+            for (int step = 0; step < 3; step++) Step(new[] { 9 + step }, new[] { 30 + step });
+            return all;
+        }
+        AssertBits(Serve(shortage: false), Serve(shortage: true), $"{family} over {stages} stages, its verify's last stage refused {refused}");
     }
 
     /// <summary>

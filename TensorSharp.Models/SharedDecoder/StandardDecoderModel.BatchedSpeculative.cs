@@ -86,13 +86,15 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Gives back the verify buffers of the running requests, none of which awaits its commit (a plain step or a declined
-        /// verify calls this; a commit reads them): a request's next verify allocates its own again. The bytes freed.</summary>
-        private long ReleaseSettledWindowBuffers()
+        /// verify calls this; a commit reads them): a request's next verify allocates its own again. Not those of
+        /// <paramref name="verifying"/>, the slots of a verify that runs again from a later stage: the stages before it wrote their
+        /// rows' states there already, for its commit. The bytes freed.</summary>
+        private long ReleaseSettledWindowBuffers(Slot[] verifying = null)
         {
             if (_verifyRows > 1) return 0;   // the bound request's window is pending, and its slot object does not say so
             long freed = 0;
             foreach (Slot slot in RunningSlots())
-                if (slot.VerifyRows <= 1) freed += ReleaseWindowBuffers(slot);
+                if (slot.VerifyRows <= 1 && !Holds(verifying, slot)) freed += ReleaseWindowBuffers(slot);
             return freed;
         }
 

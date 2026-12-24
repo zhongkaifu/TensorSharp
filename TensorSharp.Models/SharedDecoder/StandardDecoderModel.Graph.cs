@@ -2225,7 +2225,7 @@ namespace TensorSharp.Models
                                     spent[done]?.Dispose();
                                     spent[done] = null;
                                 }
-                                ReleaseSettledWindowBuffers();
+                                ReleaseSettledWindowBuffers(request.RecurrentSnapshots ? slots : null);
                                 FreeGraphMemory(last: attempt > 0);
                                 EnterStage(s);
                             }
