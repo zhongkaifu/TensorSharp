@@ -52,9 +52,10 @@ public sealed record PrefixCacheCapabilities
 
     // Media and positions
     public bool ReuseAcrossMediaSpan { get; init; }                  // = IModelArchitecture.SupportsReuseAcrossMediaSpan (Phase 0)
-    /// <summary>= IModelArchitecture.MediaStepPolicy: the groups of media rows that read one another. A resumed prefix ends
-    /// inside none of the request's (ResumabilityRules.ClampLength): the cached rows of such a group were computed
-    /// without the request's rows after the cut.</summary>
+    /// <summary>= IModelArchitecture.MediaStepPolicy: the groups of media rows that read one another. The tree names a
+    /// request's media with what their rows read (MediaStepPlanner.CacheSpans), and a resumed prefix ends inside none of the
+    /// request's groups (ResumabilityRules.ClampLength): the cached rows of such a group were computed without the
+    /// request's rows after the cut.</summary>
     public MediaStepPolicy MediaSteps { get; init; }
     // A prompt with media also gets the text-style automatic checkpoint at its tail, besides the one
     // before its newest media span: for a family whose checkpoint shares the media's K/V instead of

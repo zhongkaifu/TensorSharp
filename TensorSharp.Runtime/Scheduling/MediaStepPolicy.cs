@@ -156,31 +156,6 @@ namespace TensorSharp.Runtime.Scheduling
             return lo != int.MaxValue;
         }
 
-        /// <summary>The tokens of the largest group of a prompt with these spans (0 without any): what one step must be able
-        /// to carry.</summary>
-        public static int LargestGroup(IReadOnlyList<PromptMediaSpan>? spans, MediaStepPolicy policy)
-        {
-            var list = new PromptSpans(spans);
-            if (list.Count == 0 || policy.CutsAnywhere) return 0;
-            int largest = 0;
-            for (int i = 0; i < list.Count; i++)
-            {
-                int s = list.Start(i), e = list.End(i);
-                if (e <= s) continue;
-                if (policy.Kind == MediaStepKind.WholeSpans)
-                {
-                    // A span's group is the span, or more where spans overlap: found from a cut inside it.
-                    largest = Math.Max(largest, e - s == 1 ? 1
-                        : SplitGroup(list, policy, s + 1, out int a, out int b) ? b - a : e - s);
-                    continue;
-                }
-                for (int window = s / policy.WindowRows; window <= (e - 1) / policy.WindowRows; window++)
-                    if (WindowGroup(list, policy.WindowRows, window, out int a, out int b))
-                        largest = Math.Max(largest, b - a);
-            }
-            return largest;
-        }
-
         /// <summary>
         /// The tokens of a step that starts at <paramref name="start"/> and would take <paramref name="want"/> tokens, so
         /// that it ends inside no group: <paramref name="want"/> where its end splits none. Otherwise the step runs on to the
@@ -237,6 +212,40 @@ namespace TensorSharp.Runtime.Scheduling
                 reusable = groupStart;
             }
             return Math.Max(0, reusable);
+        }
+
+        /// <summary>
+        /// A prompt's spans as the caches that share K/V rows between requests name them (the prefix tree's records, the live
+        /// cache, a drafter's context). Under <see cref="MediaStepKind.JointWindows"/> a media row reads the media rows AFTER
+        /// it in its window, so its span alone does not say which rows its K/V are: a prompt with picture A, and one with A and
+        /// then B in the same window, compute different rows for A. A span is therefore named window by window, each part by its
+        /// content and by the media after it in its window. Two prompts share a part's rows only where both hold the same media
+        /// to the end of the window, and a shared prefix may end on a grid line inside a span, whose rows before it read
+        /// nothing after it. Under the other policies a span's rows are its own, and the spans stand for themselves.
+        /// </summary>
+        public static IReadOnlyList<PromptMediaSpan> CacheSpans(IReadOnlyList<PromptMediaSpan>? spans, MediaStepPolicy policy)
+        {
+            if (spans is not { Count: > 0 }) return Array.Empty<PromptMediaSpan>();
+            if (policy.Kind != MediaStepKind.JointWindows) return spans;
+            int rows = policy.WindowRows;
+            var parts = new List<PromptMediaSpan>(spans.Count + 2);
+            foreach (PromptMediaSpan span in spans)
+                for (int from = span.Start, to; from < span.End; from = to)
+                {
+                    to = (int)Math.Min(span.End, ((long)(from / rows) + 1) * rows);
+                    parts.Add(new PromptMediaSpan(from, to,
+                        to - from == span.End - span.Start ? span.ContentId : $"{span.ContentId}+{from - span.Start}"));
+                }
+            parts.Sort((a, b) => a.Start.CompareTo(b.Start));
+            string after = string.Empty;   // the media after part i in its window, the last part first
+            for (int i = parts.Count - 1; i >= 0; i--)
+            {
+                PromptMediaSpan part = parts[i];
+                if (i + 1 < parts.Count && parts[i + 1].Start / rows != part.Start / rows) after = string.Empty;
+                if (after.Length > 0) parts[i] = part with { ContentId = $"{part.ContentId}|{after}" };
+                after = $"{part.ContentId}@{part.Start}-{part.End};{after}";
+            }
+            return parts;
         }
     }
 }

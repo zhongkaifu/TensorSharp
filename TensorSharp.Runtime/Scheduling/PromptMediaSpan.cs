@@ -45,12 +45,12 @@ namespace TensorSharp.Runtime.Scheduling
         /// media span are not reproduced exactly by continuing a cache (see
         /// <see cref="IModelArchitecture.SupportsReuseAcrossMediaSpan"/>): the prefix
         /// then stops at the first span either side has.</param>
-        /// <param name="groups">The model's <see cref="IModelArchitecture.MediaStepPolicy"/>: where
-        /// media rows read rows after them, the prefix also ends inside no group of either
-        /// side (<see cref="MediaStepPlanner.ClampReusablePrefix(IReadOnlyList{PromptMediaSpan}, MediaStepPolicy, int)"/>).
-        /// The cached rows of a group the cache's own later rows completed read those rows, not
-        /// the new prompt's; the rows of a group the new prompt completes were cached without
-        /// its later rows. Either way the group is computed again from its start.</param>
+        /// <param name="groups">The model's <see cref="IModelArchitecture.MediaStepPolicy"/>. Where
+        /// media rows read rows after them, a span is the same in both only with the same media after
+        /// it in its window (<see cref="MediaStepPlanner.CacheSpans"/>: the cached rows read those, not
+        /// the new prompt's), and the prefix ends inside no group of the prompt
+        /// (<see cref="MediaStepPlanner.ClampReusablePrefix(IReadOnlyList{PromptMediaSpan}, MediaStepPolicy, int)"/>:
+        /// the group's rows before the end were cached without its rows after it).</param>
         public static int ClampReusablePrefix(
             int reusableTokens,
             IReadOnlyList<PromptMediaSpan> target,
@@ -60,6 +60,8 @@ namespace TensorSharp.Runtime.Scheduling
         {
             if (reusableTokens <= 0)
                 return Math.Max(0, reusableTokens);
+            target = MediaStepPlanner.CacheSpans(target, groups);
+            cached = MediaStepPlanner.CacheSpans(cached, groups);
             int result = reusableTokens;
             while (true)
             {
@@ -68,7 +70,6 @@ namespace TensorSharp.Runtime.Scheduling
                 int next = ClampOneSide(result, target, cached, allowReuseAcrossSpans);
                 next = ClampOneSide(next, cached, target, allowReuseAcrossSpans);
                 next = MediaStepPlanner.ClampReusablePrefix(target, groups, next);
-                next = MediaStepPlanner.ClampReusablePrefix(cached, groups, next);
                 if (next == result)
                     return result;
                 result = next;
