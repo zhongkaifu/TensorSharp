@@ -230,6 +230,12 @@ namespace TensorSharp.Server
             return true;
         }
 
+        /// <summary>
+        /// The next loads defer their companions' warm-up encodes (<see cref="ModelBase.DefersMediaWarmUps"/>): the caller
+        /// runs them later (<see cref="ModelBase.RunMediaWarmUps"/>). Off by default: they run inside the load.
+        /// </summary>
+        public bool DeferMediaWarmUps { get; set; }
+
         public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
         {
             _logger.LogInformation(LogEventIds.ModelLoadStarted,
@@ -444,6 +450,8 @@ namespace TensorSharp.Server
                 _loadDiffusion = Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
                 using (TensorSharp.Runtime.StartupTimeline.Begin("trunk"))
                     _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
+                // A host that warms the companions up after it is ready (the startup load) says so before they load.
+                _model.DefersMediaWarmUps = DeferMediaWarmUps;
                 ApplyChatTemplateOverride(modelPath);
 
                 // A worker node (--tp-node-id > 0) spends its life blocked in a

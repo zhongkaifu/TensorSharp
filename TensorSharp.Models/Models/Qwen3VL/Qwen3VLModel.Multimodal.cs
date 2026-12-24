@@ -42,7 +42,8 @@ namespace TensorSharp.Models
             encoder.ConcatenateDeepStack = _deepStackLayers > 0 && Environment.GetEnvironmentVariable("TS_QWEN3VL_DEEPSTACK") != "0";
             encoder.SetHostModel(this);
             VisionEncoder = encoder;
-            encoder.WarmUp();
+            // Its blank encode (the weights' upload, the kernels): now, or after the host is ready where it defers them.
+            AddMediaWarmUp(() => { if (ReferenceEquals(VisionEncoder, encoder)) encoder.WarmUp(); });
         }
 
         /// <summary>

@@ -410,6 +410,82 @@ namespace TensorSharp.Server
         internal void LoadStartupModel(string modelPath, string mmProjPath, string backendStr)
             => LoadModelCore(modelPath, mmProjPath, backendStr, startupLoad: true);
 
+        /// <summary>
+        /// Whether the startup load leaves the companions' warm-up encodes (a vision tower's blank frame: its weights'
+        /// upload and its kernels) for <see cref="RunDeferredMediaWarmUps"/>. A host sets it when it will call that once
+        /// it answers; off, the encodes run inside the load.
+        /// </summary>
+        public bool DeferStartupMediaWarmUps { get; set; }
+
+        /// <summary>
+        /// Run the warm-up encodes the startup load deferred, as a request's media preparation runs its encodes: registered
+        /// as a use of the model (an unload waits for it), under the model's media lock. Requests go first: it waits
+        /// <paramref name="settle"/> (what arrived as the port opened is then in the engine), and then for a moment when the
+        /// engine has nothing running or queued and nobody waits for the lock, up to <paramref name="patience"/> (a host
+        /// that is never idle that long runs them between steps instead). A request with media that arrives first does the
+        /// same setup itself; a text request needs none of it. Returns how many ran; 0 with no model or nothing pending.
+        /// Never throws: a warm-up that fails is logged, and the first media request then reports the failure as its own.
+        /// </summary>
+        public int RunDeferredMediaWarmUps(TimeSpan? settle = null, TimeSpan? patience = null)
+        {
+            ModelBase model = Model;
+            if (model == null || model.PendingMediaWarmUps == 0)
+                return 0;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            TimeSpan wait = patience ?? TimeSpan.FromSeconds(30);
+            object preparationLock = model.MediaPreparationLock;
+            bool inUse = false, taken = false;
+            try
+            {
+                System.Threading.Thread.Sleep(settle ?? TimeSpan.FromSeconds(1));
+                // The model is held (an unload waits for a use) only once the lock is this thread's: not while it waits.
+                while (!taken && watch.Elapsed < wait)
+                {
+                    if (!ReferenceEquals(Model, model)) return 0;
+                    bool idle = TensorSharp.Runtime.Scheduling.GpuLockWaiters.Count(preparationLock) == 0
+                        && (!_engineHost.TryGetLiveStats(out int processing, out int waiting, out _) || processing + waiting == 0);
+                    if (idle)
+                    {
+                        if (!model.TryEnterUse()) return 0;
+                        inUse = true;
+                        taken = System.Threading.Monitor.TryEnter(preparationLock);
+                        if (!taken)
+                        {
+                            model.ExitUse();
+                            inUse = false;
+                        }
+                    }
+                    if (!taken) System.Threading.Thread.Sleep(50);
+                }
+                if (!taken)
+                {
+                    if (!model.TryEnterUse()) return 0;
+                    inUse = true;
+                    TensorSharp.Runtime.Scheduling.GpuLockWaiters.EnterBetweenSteps(preparationLock);
+                    taken = true;
+                }
+                double waitedMs = watch.Elapsed.TotalMilliseconds;
+                int ran;
+                using (TensorSharp.Runtime.StartupTimeline.Begin("companion warm-ups (after ready)"))
+                    ran = ReferenceEquals(Model, model) ? model.RunMediaWarmUps() : 0;
+                _logger.LogInformation(LogEventIds.HostConfiguration,
+                    "Companion warm-up after ready: {Count} encoder(s) in {ElapsedMs:F1} ms (waited {WaitedMs:F0} ms for an idle moment)",
+                    ran, watch.Elapsed.TotalMilliseconds - waitedMs, waitedMs);
+                return ran;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _logger.LogWarning(LogEventIds.HostConfiguration,
+                    "Companion warm-up after ready failed ({Error}); the first request with media sets the encoder up itself.", ex.Message);
+                return 0;
+            }
+            finally
+            {
+                if (taken) System.Threading.Monitor.Exit(preparationLock);
+                if (inUse) model.ExitUse();
+            }
+        }
+
         internal void ValidateDistributedModelSupport(string modelPath, string backendStr)
             => _lifecycle.ValidateDistributedModelSupport(modelPath, backendStr);
 
@@ -433,7 +509,11 @@ namespace TensorSharp.Server
                 _generation.ResetDiffusionScheduler();
                 lock (_intrinsicSession.HistoryLock)
                     _intrinsicSession.Transcripts.Clear();
-                _lifecycle.LoadModel(modelPath, mmProjPath, backendStr);
+                // The startup load leaves the companions' warm-up encodes to the host, which runs them once it answers
+                // (RunDeferredMediaWarmUps); every other load runs them inside the load, as before.
+                _lifecycle.DeferMediaWarmUps = startupLoad && DeferStartupMediaWarmUps;
+                try { _lifecycle.LoadModel(modelPath, mmProjPath, backendStr); }
+                finally { _lifecycle.DeferMediaWarmUps = false; }
                 telemetry.Loaded(_lifecycle.Architecture, _lifecycle.LoadedBackend,
                     _lifecycle.LoadedTensorParallelDegree, _lifecycle.LoadedLayerSplitDegree);
                 telemetry.DraftHead(_lifecycle.LoadedDraftHeadKind, _lifecycle.LoadedDraftHeadFile);

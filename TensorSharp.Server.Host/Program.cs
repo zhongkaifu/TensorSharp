@@ -800,6 +800,9 @@ try
     }
     else
     {
+        // The companions' warm-up encodes run once this host answers (RunDeferredMediaWarmUps, when the port is open):
+        // "ready" does not wait for an image encoder's device setup, which no text request needs.
+        app.Services.GetRequiredService<ModelService>().DeferStartupMediaWarmUps = true;
         StartupModelLoader.LoadIfConfigured(
             hostingOptions,
             app.Services.GetRequiredService<ModelService>(),
@@ -984,6 +987,13 @@ app.Lifetime.ApplicationStarted.Register(() =>
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy; jit = ms the phase's thread spent compiling methods):\n{Timeline}",
             StartupTimeline.Format());
+    // What the startup load left for after "ready": the companions' warm-up encodes, on a thread of their own, between
+    // the engine's steps like any request's media preparation.
+    if (!hostingOptions.EmbeddingsEnabled)
+    {
+        ModelService deferred = app.Services.GetRequiredService<ModelService>();
+        _ = Task.Run(() => deferred.RunDeferredMediaWarmUps());
+    }
 });
 
 // Tear down the process-global GGML backend after the host stops. On macOS

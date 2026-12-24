@@ -48,7 +48,8 @@ namespace TensorSharp.Models
             VisionEncoder?.Dispose();
             tower.SetHostModel(this);
             VisionEncoder = tower;
-            tower.WarmUp();
+            // Its blank encode (the weights' upload, the kernels): now, or after the host is ready where it defers them.
+            AddMediaWarmUp(() => { if (ReferenceEquals(VisionEncoder, tower)) tower.WarmUp(); });
         }
 
         public void SetVisionEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
