@@ -23,6 +23,7 @@ using TensorSharp.Models.Graph;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
+using Xunit.Abstractions;
 
 namespace InferenceWeb.Tests;
 
@@ -39,8 +40,11 @@ public sealed class MediaRoomTests : IDisposable
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-media-room-" + Guid.NewGuid().ToString("N"));
     private readonly long? _hostMemory = StandardDecoderModel.HostMemoryAvailableForTests.Value;
 
-    public MediaRoomTests()
+    private readonly ITestOutputHelper _output;
+
+    public MediaRoomTests(ITestOutputHelper output)
     {
+        _output = output;
         Directory.CreateDirectory(_dir);
         StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 50;   // the host has room for any conversation's rows
     }
@@ -512,7 +516,7 @@ public sealed class MediaRoomTests : IDisposable
     /// <summary>A reply to a picture runs beside others and no step of them finds memory: the picture's request, the youngest, gives its slot
     /// back and computes its prompt and what it said again once another has finished. Finds that no memory either, beside a reply that
     /// still runs, it waits for that one too. Each token of it is drawn from the logits it is drawn from where there is memory, but for
-    /// what a row's K/V in F16 takes from the rows it is computed with.</summary>
+    /// what a row takes from the rows it is computed with: from their K/V in F16, and on Metal from ggml's product for many rows.</summary>
     [Theory]
     [InlineData(4, 1)]
     [InlineData(7, 1)]
@@ -548,8 +552,12 @@ public sealed class MediaRoomTests : IDisposable
         var again = await Serve(full: true);
         Assert.Equal((0, times), (plain.Preemptions, again.Preemptions));
         double[] apart = plain.Logits.Zip(again.Logits, (x, y) => Math.Sqrt(x.Zip(y, (a, b) => (double)(a - b) * (a - b)).Sum() / x.Sum(a => (double)a * a))).ToArray();
-        // (Relative L2, measured on ggml's CPU backend: at most 5.4e-5, and 4.6e-2 to 6.4e-2 where the step's rows took a text's positions.)
-        Assert.All(apart, distance => Assert.InRange(distance, 0, 1e-3));
+        _output.WriteLine($"{TestGates.PinnedGgmlBackend}, after {after} tokens, {times} times: {string.Join(" ", apart.Select(d => d.ToString("E1")))}");
+        // Relative L2. With the step's rows at a text's positions: 4.6e-2 to 6.4e-2, on the CPU and on Metal. With them at their own: at
+        // most 5.4e-5 on the CPU and 1.06e-3 on Metal. ggml's Metal product takes both operands in F16 for many rows and not for one: a
+        // prompt and eight tokens in one step are 7.5e-4 to 1.1e-3 from one token at a time there, for a text and without any wait too.
+        double limit = TestGates.PinnedGgmlBackend == BackendType.GgmlMetal ? 5e-3 : 1e-3;
+        Assert.All(apart, distance => Assert.InRange(distance, 0, limit));
     }
 
     /// <summary>The picture is encoded, and a step of its prompt - the text before it, its own rows - finds no memory for its graph: the
