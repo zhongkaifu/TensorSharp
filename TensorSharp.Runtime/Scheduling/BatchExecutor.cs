@@ -2158,8 +2158,9 @@ namespace TensorSharp.Runtime.Scheduling
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
             int kvReserveMax = StepOptions.KvGenerationReserveMax;
-            // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages).
+            // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages), and what the last one was told.
             List<SequenceState>? growthBlocked = null;
+            Exception? growthShortage = null;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
             int verifySlack = _model is IBatchedSpeculativeTarget verifier
                 && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
@@ -2224,6 +2225,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // slot and rows kept, and asks again next step (ResolveGrowthShortages, once every request is prepared).
                     LogSlotUnavailable(seq.RequestId, ex);
                     (growthBlocked ??= new List<SequenceState>()).Add(seq);
+                    growthShortage = ex;
                 }
                 catch (SequenceSlotUnavailableException ex) when (HasRunNothingOfItsOwn(seq))
                 {
@@ -2245,7 +2247,7 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             if (growthBlocked != null)
-                ResolveGrowthShortages(growthBlocked, prepared, results);
+                ResolveGrowthShortages(growthBlocked, growthShortage!, prepared, results);
 
             HashSet<string>? handled = null;
             List<ScheduledSequenceWork>? speculating = UnifiedSpeculativeDecodes(prepared);
@@ -2761,7 +2763,7 @@ namespace TensorSharp.Runtime.Scheduling
                 SequenceState seq = results[i].Sequence;
                 // (What a driver chose cannot be computed again from the tokens. Such a request waits here only for room to grow: a
                 // forward that carries one ends it for want of memory. So the request a forward left waiting is always another one.)
-                if (seq.StepDriver != null && seq.OutputTokens.Count > 0) continue;
+                if (seq.ReplyCannotBeRecomputed) continue;
                 if (youngest < 0 || ContinuousBatchScheduler.VictimRank(seq) > ContinuousBatchScheduler.VictimRank(results[youngest].Sequence)) youngest = i;
             }
             if (youngest < 0) return;
@@ -5327,45 +5329,49 @@ namespace TensorSharp.Runtime.Scheduling
         /// step had no memory for does, <see cref="DefersForDeviceMemory"/>), and asks again next step, when a finished request
         /// or a released conversation may have given room back.
         /// <para>
-        /// Where two or more wait and nothing else of the step runs, for <see cref="GrowthStallStepsBeforePreemption"/> steps in
+        /// Where others run beside them but nothing of the step does, for <see cref="GrowthStallStepsBeforePreemption"/> steps in
         /// a row (one step lets the prefix cache give back what the shortage asked of it), no request will finish to give room
-        /// back: the youngest of them (lowest priority, then newest: the scheduler's own victim order) is preempted. Its slot
+        /// back: they wait here too, or for blocks of the KV pool, which leaves them out of the step. The youngest of all (lowest
+        /// priority, then newest: the scheduler's own victim order) is preempted. Its slot
         /// goes back, it re-queues at the front of the waiting queue (<see cref="SequenceStepResult.SlotUnavailable"/>:
         /// <see cref="ContinuousBatchScheduler.DeferForSequenceSlot"/>), and when re-admitted it computes its prompt and the
         /// tokens it had generated again (<see cref="SequenceState.PrefillTarget"/>) and goes on from there, nothing streamed
-        /// twice. The older ones grow into the room it gave back. A lone waiting request is not preempted: what holds the
-        /// room is not waiting, so it will move.
+        /// twice. The older ones grow into the room it gave back. A request whose reply cannot be computed again
+        /// (<see cref="SequenceState.ReplyCannotBeRecomputed"/>, speech) is not preempted; where all are such, the youngest ends.
         /// </para>
         /// </summary>
-        private void ResolveGrowthShortages(List<SequenceState> blocked, List<ScheduledSequenceWork> prepared, List<SequenceStepResult> results)
+        private void ResolveGrowthShortages(List<SequenceState> blocked, Exception shortage, List<ScheduledSequenceWork> prepared, List<SequenceStepResult> results)
         {
             SequenceState? victim = null;
-            if (prepared.Count > 0 || blocked.Count < 2)
+            if (prepared.Count > 0 || results.Count > 0 || _scheduler.RunningCount < 2)
                 _growthStallSteps = 0;
             else if (++_growthStallSteps >= GrowthStallStepsBeforePreemption)
             {
                 _growthStallSteps = 0;
-                static long Rank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
-                victim = blocked[0];
-                foreach (SequenceState seq in blocked)
-                    if (Rank(seq) > Rank(victim)) victim = seq;
+                victim = _scheduler.GetRunningSequencesSnapshot().OrderBy(seq => seq.ReplyCannotBeRecomputed)
+                    .ThenByDescending(ContinuousBatchScheduler.VictimRank).First();
             }
             foreach (SequenceState seq in blocked)
             {
-                if (ReferenceEquals(seq, victim))
-                {
-                    SlotGrowthPreemptionsForTests++;
-                    _logger.LogWarning(
-                        "Device memory is short for every running request's growing slot ({Waiting} waiting, none able to run): " +
-                        "preempting {EngineRequestId}, the youngest, after {OutputTokens} output tokens; it re-queues and " +
-                        "recomputes its prompt and output when room frees up.", blocked.Count, seq.RequestId, seq.OutputTokens.Count);
-                    results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
-                }
-                else
-                {
-                    SlotGrowthWaitsForTests++;
-                    results.Add(SequenceStepResult.NoOp(seq));
-                }
+                if (ReferenceEquals(seq, victim)) continue;
+                SlotGrowthWaitsForTests++;
+                results.Add(SequenceStepResult.NoOp(seq));
+            }
+            if (victim is { ReplyCannotBeRecomputed: true })
+            {
+                FailUnified(victim, new DeviceMemoryExhaustedException(
+                    $"{victim.RequestId} ends after {victim.OutputTokens.Count} output tokens: none of the {_scheduler.RunningCount} running " +
+                    "requests has room to go on, and none of their replies (speech) can be computed again later, so the youngest ends for the " +
+                    $"others. {shortage.Message} Run fewer at once, or give them an output limit (max_tokens).", shortage), results);
+            }
+            else if (victim != null)
+            {
+                SlotGrowthPreemptionsForTests++;
+                _logger.LogWarning(
+                    "Device memory is short for every running request's growing slot ({Waiting} waiting, none able to run): " +
+                    "preempting {EngineRequestId}, the youngest, after {OutputTokens} output tokens; it re-queues and " +
+                    "recomputes its prompt and output when room frees up.", blocked.Count, victim.RequestId, victim.OutputTokens.Count);
+                results.Add(new SequenceStepResult { Sequence = victim, SlotUnavailable = true });
             }
         }
 

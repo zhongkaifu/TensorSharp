@@ -935,6 +935,10 @@ namespace TensorSharp.Runtime.Scheduling
         {
             var stalled = _scheduler.GetRunningSequencesSnapshot();
             if (stalled.Count == 0) return;
+            // Several stall only where none can be preempted for the others (SequenceState.ReplyCannotBeRecomputed): the youngest
+            // ends, and the others go on with its blocks.
+            stalled.Sort((a, b) => ContinuousBatchScheduler.VictimRank(b).CompareTo(ContinuousBatchScheduler.VictimRank(a)));
+            stalled.RemoveRange(1, stalled.Count - 1);
 
             var ex = new InvalidOperationException(
                 "KV cache capacity exceeded: no running sequence can make progress " +

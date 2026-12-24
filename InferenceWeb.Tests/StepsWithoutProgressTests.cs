@@ -117,6 +117,83 @@ public sealed class StepsWithoutProgressTests
         Assert.Empty(model.LiveSlots);
     }
 
+    /// <summary>What a running reply has no more of.</summary>
+    public enum ShortOf
+    {
+        /// <summary>Room to grow its slot on the device, which the other one holds.</summary>
+        Room,
+        /// <summary>Blocks of the K/V pool.</summary>
+        Blocks,
+    }
+
+    /// <summary>Two replies and neither can go on: each needs what the other holds. The younger gives its room back and is computed again
+    /// from its tokens - but not a spoken one, whose slots a driver chose: computed again it went on from other rows than it had said, and
+    /// no one was told. Beside a spoken reply the other one gives its room back, whichever is older; of two spoken ones the younger ends
+    /// with an error, and the older goes on. One that waits to grow and one that waits for blocks waited for each other for ever.</summary>
+    [Theory]
+    [InlineData(false, ShortOf.Room, true, ShortOf.Room)]
+    [InlineData(true, ShortOf.Room, true, ShortOf.Room)]
+    [InlineData(false, ShortOf.Blocks, true, ShortOf.Blocks)]
+    [InlineData(true, ShortOf.Blocks, true, ShortOf.Blocks)]
+    [InlineData(false, ShortOf.Room, false, ShortOf.Blocks)]
+    [InlineData(false, ShortOf.Room, true, ShortOf.Blocks)]
+    [InlineData(true, ShortOf.Room, true, ShortOf.Blocks)]
+    [InlineData(false, ShortOf.Blocks, true, ShortOf.Room)]
+    [InlineData(true, ShortOf.Blocks, true, ShortOf.Room)]
+    public async Task ASpokenReplyIsNotComputedAgainForAnothersRoom(bool olderSpoken, ShortOf olderNeeds, bool youngerSpoken, ShortOf youngerNeeds)
+    {
+        async Task<((int[] Tokens, Exception? Error)[] Replies, int[] Preemptions)> Together(bool narrow)
+        {
+            var model = new UnifiedOnlyOracle { RowIO = true };
+            if (narrow) model.RunningGrowthWaits = _ => model.LiveSlots.Count > 1;
+            // (A slot of 2,048 tokens is full after eight tokens of its reply, and three blocks of the shorter one are.)
+            int blocks = 1024;
+            if (narrow && (olderNeeds == ShortOf.Blocks || youngerNeeds == ShortOf.Blocks))
+                model.ContextLength = 8 * (blocks = olderNeeds == youngerNeeds ? 3 + 3 : 257 + 3);   // (the engine's pool holds a context)
+            using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default with { KvGenerationReserveMax = 1 }, blocks: blocks),
+                NullLogger.Instance);
+            SequenceState Reply(string id, ShortOf needs, int seed, bool spoken)
+                => needs == ShortOf.Room ? Request(id, 2_040, seed, openEnded: true, spoken: spoken) : Request(id, 16, seed, spoken: spoken);
+            SequenceState[] requests = [Reply("older", olderNeeds, 1, olderSpoken), Reply("younger", youngerNeeds, 40, youngerSpoken)];
+            var handles = new Task<InferenceRequestHandle>[2];
+            var gate = new ComputeGate();
+            gate.Close();
+            engine.ComputeGate = gate;
+            var late = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int first = olderNeeds == ShortOf.Room ? 0 : 1;
+            for (int i = 0; i < 2; i++)
+                handles[i] = i == first || olderNeeds == youngerNeeds ? Task.FromResult(engine.SubmitRequest(requests[i])) : late.Task;
+            model.BeforeForward = _ =>   // the shorter one comes once the other replies: they need more at the same time
+            {
+                if (olderNeeds != youngerNeeds && requests[first].OutputTokens.Count == 2 && !late.Task.IsCompleted)
+                    late.SetResult(engine.SubmitRequest(requests[1 - first]));
+            };
+            gate.Open();
+            var replies = await Task.WhenAll(handles.Select(async handle => await Read(await handle.WaitAsync(Limit)))).WaitAsync(Limit);
+            await engine.WhenStepSettledAsync().WaitAsync(Limit);
+            Assert.Empty(model.LiveSlots);
+            return (replies, requests.Select(r => r.PreemptionCount).ToArray());
+        }
+
+        var roomy = await Together(narrow: false);
+        Assert.Equal(new[] { 0, 0 }, roomy.Preemptions);
+        Assert.All(roomy.Replies, reply => Assert.Equal((Reply, null), (reply.Tokens.Length, reply.Error)));
+        var narrow = await Together(narrow: true);
+        Assert.Null(narrow.Replies[0].Error);
+        Assert.Equal(roomy.Replies[0].Tokens, narrow.Replies[0].Tokens);
+        if (olderSpoken && youngerSpoken)
+        {
+            Assert.Equal(new[] { 0, 0 }, narrow.Preemptions);
+            Assert.IsAssignableFrom<InvalidOperationException>(narrow.Replies[1].Error);
+            Assert.InRange(narrow.Replies[1].Tokens.Length, 1, Reply - 1);
+            Assert.Equal(roomy.Replies[1].Tokens.Take(narrow.Replies[1].Tokens.Length), narrow.Replies[1].Tokens);
+            return;
+        }
+        Assert.Null(narrow.Replies[1].Error);
+        Assert.Equal(roomy.Replies[1].Tokens, narrow.Replies[1].Tokens);
+        Assert.Equal(youngerSpoken ? new[] { 1, 0 } : new[] { 0, 1 }, narrow.Preemptions);
+    }
+
     /// <summary>A driver that takes the token the sampler draws, every slot.</summary>
     private sealed class DrawnSlots : ISequenceStepDriver
     {
@@ -283,9 +360,9 @@ public sealed class StepsWithoutProgressTests
         return new Served(replies.Select(r => r.Tokens).ToArray(), replies.Select(r => r.Error).ToArray(), refused, steps, next);
     }
 
-    private static SchedulerConfig Configuration(ExecutionOptions options, bool prefixCache = false) => new()
+    private static SchedulerConfig Configuration(ExecutionOptions options, bool prefixCache = false, int blocks = 1024) => new()
     {
-        BlockSize = 8, NumBlocks = 1024, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 16,
+        BlockSize = 8, NumBlocks = blocks, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 16,
         EnablePrefixCaching = prefixCache, StopRepetition = false, ExecutionOptions = options,
     };
 
