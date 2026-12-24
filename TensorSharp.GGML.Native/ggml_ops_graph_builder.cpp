@@ -822,6 +822,33 @@ namespace
         }
     }
 
+    // A wide program's product of a block-quantized weight over the SwiGLU of [gate | value] rows (an MLP's down projection
+    // reading its up projection through ggml_swiglu), where the run takes the product on cuBLAS BF16: one fused node whose
+    // GEMM reads the SwiGLU as it narrows its input to BF16 (tsg_cuda_quant_gemm with x_swiglu, narrow_swiglu_bf16). The GLU
+    // node and its F32 [width, rows] result then leave the graph when this product was their only reader. The values are
+    // those of GLU then the product bit for bit: ggml-cuda's SwiGLU arithmetic in F32 (x / (1 + expf(-x)) * up, the same
+    // fast-math build), rounded to BF16 once, as the product's own narrowing rounds the GLU's result. Null where the pattern
+    // or the route does not apply (int8 products keep their own SwiGLU form, the SwigluFfn region's).
+    ggml_tensor* wide_swiglu_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+#if defined(TSG_GGML_USE_CUDA)
+        if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
+        if (x == nullptr || x->op != GGML_OP_GLU || x->src[0] == nullptr || x->src[1] != nullptr) return nullptr;
+        std::int32_t glu[2] = { 0, 0 };   // ggml_glu_impl: the op, then whether the halves are swapped
+        std::memcpy(glu, x->op_params, sizeof(glu));
+        if (glu[0] != static_cast<std::int32_t>(GGML_GLU_OP_SWIGLU) || glu[1] != 0) return nullptr;
+        ggml_tensor* gv = x->src[0];
+        if (!tsg::h3_wide_swiglu_takes(w, gv, g->wide_routes.min_rows > 0 ? &g->wide_routes : nullptr)) return nullptr;
+        tsg::H3FusedParams narrow{};
+        narrow.kind = tsg::H3_FUSED_F16_GEMM;
+        narrow.f0 = 1.0f;   // the GEMM reads SwiGLU(gv) as it narrows its input
+        return tsg::h3_fused_node(g->ctx, w->ne[1], gv->ne[1], { w, gv, nullptr }, narrow);
+#else
+        (void) g; (void) w; (void) x;
+        return nullptr;
+#endif
+    }
+
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
         if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
@@ -876,6 +903,8 @@ namespace
             if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
                 g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
         }
+        if (prec == 0)
+            if (ggml_tensor* r = wide_swiglu_product(g, w, x)) return r;
         // Row-invariant steps (row_invariant): each row of a float matrix's product a one-column product on the broadcast
         // axis, a quantized matrix's rows in one pass with ggml-cuda's one-column arithmetic (tsg_rowinv.h), else in
         // products of its one-layout width (mat_vec_columns).
@@ -1988,7 +2017,11 @@ namespace
         std::memcpy(params, xs->op_params, sizeof(params));
         if (params[1] != 0.0f || params[0] * s != 1.0f) return nullptr;
         ggml_tensor* x = xs->src[0];
-        if (!tsg::h3_q4k_gemm_takes(w, x) || !ggml_is_contiguous(w) || x->nb[0] != sizeof(float)) return nullptr;
+        // The routes the run will apply to this product (TSGgml_GraphRun hands dit_offload_compute the same ones).
+        if (!tsg::h3_wide_quant_takes(w, x, g->wide_routes.min_rows > 0 ? &g->wide_routes : nullptr) || !ggml_is_contiguous(w)
+            || x->nb[0] != sizeof(float))
+            return nullptr;
+        if (ggml_tensor* fused = wide_swiglu_product(g, w, x)) return fused;
         return tsg_mul_mat(g->ctx, w, x);
 #else
         (void) g; (void) product; (void) s;
@@ -6795,7 +6828,7 @@ TSG_EXPORT int TSGgml_GraphWideTokenProducts(void* handle, int on)
 
 // The wide routes of a WideTokenProducts program (GgmlWideTokenRoutes, its profile's), set with it before its first node: products
 // take cuBLAS BF16 from `min_rows` rows; `flags` bit 0: Q6_K weights too, bit 1: cuDNN takes strided queries, bit 2: BF16
-// weights keep ggml's products. Without it a program takes MiniMax-H3's routes.
+// weights keep ggml's products, bit 3: Q5_K weights too. Without it a program takes MiniMax-H3's routes.
 TSG_EXPORT int TSGgml_GraphWideTokenRoutes(void* handle, std::int64_t min_rows, int flags)
 {
     auto* g = static_cast<TsgGraph*>(handle);
@@ -6809,6 +6842,7 @@ TSG_EXPORT int TSGgml_GraphWideTokenRoutes(void* handle, std::int64_t min_rows, 
     g->wide_routes.q6k = (flags & 1) != 0;
     g->wide_routes.strided_attention = (flags & 2) != 0;
     g->wide_routes.float_weights_on_ggml = (flags & 4) != 0;
+    g->wide_routes.q5k = (flags & 8) != 0;
     return 1;
 }
 

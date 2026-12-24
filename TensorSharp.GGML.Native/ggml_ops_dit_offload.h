@@ -140,7 +140,8 @@ bool h3_fused_enabled();
 // cuDNN's fused SDPA serves the attentions it takes (ggml_cuda with cuDNN, TS_H3_CUDNN_ATTENTION not 0).
 bool h3_cudnn_attention_enabled();
 
-// TS_H3_CUDA_F32_PRODUCTS=1: the weight products of a wide graph on a pedantic F32 cuBLAS handle (ggml_cuda only).
+// TS_H3_CUDA_F32_PRODUCTS=1: the weight products of a wide graph in F32 on a pedantic cuBLAS handle (ggml_cuda only), the
+// block-quantized weights' included (dequantized per call): the F32 reference of the faster routes.
 bool h3_f32_products_enabled();
 
 #if defined(TSG_GGML_USE_CUDA)
@@ -150,8 +151,19 @@ bool h3_cublas_matmul_enabled();
 std::int64_t h3_cublas_min_rows();
 
 // Whether a DiT projection being built will run on cuBLAS BF16 or, with --diffusion-products int8, on the int8 route
-// (it then needs no q8_1 overflow guard; int8 takes Q6_K weights too).
+// (it then needs no q8_1 overflow guard; int8 takes Q6_K weights too), under MiniMax-H3's routes.
 bool h3_q4k_gemm_takes(const ggml_tensor* w, const ggml_tensor* x);
+
+// The same under a program's own routes (null: MiniMax-H3's): the predicate the run applies to the product
+// (dit_offload_compute), so a guard dropped at build time is dropped only where the run takes the product.
+struct DitWideRoutes;
+bool h3_wide_quant_takes(const ggml_tensor* w, const ggml_tensor* x, const DitWideRoutes* routes);
+
+// Whether a block-quantized `down` over the SwiGLU of the [gate | value] rows `gv` runs as one fused node on cuBLAS BF16
+// under `routes` (null: MiniMax-H3's): H3_FUSED_F16_GEMM over the quantized weight with f0 = 1, its GEMM reading the SwiGLU
+// as it narrows gv (ggml_cuda with the fused stages and the cuBLAS route on, gv wide enough; not under
+// --diffusion-products int8, whose SwigluFfn form is h3_int8_swiglu_ffn_takes, nor TS_H3_CUDA_F32_PRODUCTS).
+bool h3_wide_swiglu_takes(const ggml_tensor* down, const ggml_tensor* gv, const DitWideRoutes* routes);
 
 // Whether a projection with LoRA parts runs them unmerged in its own GEMM (H3_FUSED_LORA_KCAT): a Q4_K, Q6_K or BF16 w on
 // the BF16 route or, with --diffusion-products int8, in the int8 kernel (sm_80+, TS_H3_CUBLAS_MATMUL not 0, at least
@@ -175,6 +187,7 @@ struct DitWideRoutes
 {
     std::int64_t min_rows = 0;      // products take cuBLAS BF16 from this many rows (0: h3_cublas_min_rows())
     bool q6k = false;               // Q6_K weights take it as well as Q4_K (tsg_cuda_q6k_gemm_bf16)
+    bool q5k = false;               // Q5_K weights take it too (tsg_cuda_q5k_gemm_bf16)
     bool strided_attention = false; // cuDNN also takes a query that is a strided view (cudnn_sdpa_node_wants)
     bool float_weights_on_ggml = false;   // BF16 weights keep ggml's products
 };
