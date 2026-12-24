@@ -1155,7 +1155,8 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   the tokens it is asked for, and what a plain decode step takes. It is measured once, when a model is first loaded
   with its drafter on a device (`StandardDecoderModel.SpecCosts.cs`, part of the load warm-up: a throwaway pooled slot,
   a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows, five passes each of which the first
-  two build and record the plan, the drafter's passes through the speculator itself), and written to
+  two build and record the plan, the drafter's passes through the speculator itself, each width until two passes past
+  those two agree within 2%, six at most), and written to
   `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`
   ([What measuring them costs a start](#what-measuring-them-costs-a-start)). Its key holds the model files, the
   architecture, the drafter, the backend, the processor and the threads the process may use, `CUDA_VISIBLE_DEVICES`, the
@@ -1183,8 +1184,15 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   row's cost is tried again once its evidence is old, instead of being kept for good by never being verified.
 - **The window** is the one whose expected accepted drafts most exceed the tokens its extra time is worth:
   `sum of P(first j drafts all accepted), j < w` minus `rate x (cost(w) - cost(1))`, where the rate is the tokens per
-  unit of table time the requests have been decoding at, never under plain decoding's. No window pays: the anchor
-  alone. Several requests share the window chosen from the sum of their expectations, priced at the table's time
+  unit of table time the requests have been decoding at, never under plain decoding's. Steps that verified a copy
+  (prompt lookup, below) do not count towards that rate: a copy makes its tokens several times as fast as the drafter,
+  but only while it lasts, and a row saves a token that the drafter would otherwise make. Counted in, they priced every
+  row of the drafter out for a few dozen steps after a copy had ended. No window pays: the anchor alone.
+- **Few widths.** A width is a graph of its own, which `ggml_cuda` builds on its first step in a 256-key bucket of the KV
+  cache and records on its second; the table prices the steps after that. The windows offered there are therefore 2, 4, 8
+  and 16 rows, and 2, 3, 5, 8 and 16 for a lone Qwen4 request with DFlash2: its windows used to take ten widths, and on an
+  A40 the steps that built and recorded them were 14% of the verify time.
+- **Several requests** share the window chosen from the sum of their expectations, priced at the table's time
   for a step of that many sequences. A routed-expert model still splits its fixed budget of verify rows between its
   sequences (8 rows in all by default, which leaves three or more requests one proposal each or none). Offering them
   the trunk's own window (16 rows a sequence) with the table's cost as the bound was measured and not adopted: the

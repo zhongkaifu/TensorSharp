@@ -238,6 +238,17 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
     public void AutomaticVerifyPlansRequireASingleLongSparseWindow(int sequences, int position, int qsaBudget, bool expected)
         => Assert.Equal(expected, Qwen4ExpRuntimeModel.UsesLongVerifyPlans(sequences, position, qsaBudget));
 
+    [Fact]
+    public void ALoneDFlash2RequestsVerifyWindows_AreFiveWidths_EachWideEnough()
+    {
+        int[] widths = Enumerable.Range(2, 15).Select(Qwen4ExpRuntimeModel.VerifyWindowClass).ToArray();
+        Assert.Equal(new[] { 2, 3, 5, 8, 16 }, widths.Distinct().ToArray());
+        for (int rows = 1; rows <= 20; rows++)
+            Assert.True(Qwen4ExpRuntimeModel.VerifyWindowClass(rows) >= rows);
+        Assert.Equal(1, Qwen4ExpRuntimeModel.VerifyWindowClass(1));
+        Assert.Equal(20, Qwen4ExpRuntimeModel.VerifyWindowClass(20));
+    }
+
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData(1)]
     [InlineData(2)]

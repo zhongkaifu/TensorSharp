@@ -396,13 +396,26 @@ namespace TensorSharp.Models
 
         public override int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
         {
+            if (!CudaCausalDFlashVerify || positions.Length != 1 || _useVerifyWindowTiers == "0")
+                return requiredRows;
             // Long-context CUDA DFlash2 can amortize the cold builds of widths 2 and 4 over the width 3 and 5 plans.
-            if (requiredRows is 2 or 4 && CudaCausalDFlashVerify && positions.Length == 1
-                && (_useVerifyWindowTiers == "1" && positions[0] >= Ple.QsaBudget
-                    || _useVerifyWindowTiers == null && UsesLongVerifyPlans(positions.Length, positions[0], Ple.QsaBudget)))
+            if (requiredRows is 2 or 4
+                && (_useVerifyWindowTiers == "1" ? positions[0] >= Ple.QsaBudget
+                    : UsesLongVerifyPlans(positions.Length, positions[0], Ple.QsaBudget)))
                 return Math.Min(reservedRows, requiredRows + 1);
-            return requiredRows;
+            return Math.Max(requiredRows, Math.Min(reservedRows, VerifyWindowClass(requiredRows)));
         }
+
+        /// <summary>
+        /// The verify windows of a lone request with DFlash2 on ggml_cuda: 2, 3, 5, 8 and 16 rows. Every width is a graph of
+        /// its own, built on its first step in a 256-key bucket of the cache and recorded on its second
+        /// (StandardDecoderModel.VerifyRowClasses, the power-of-two classes of the other families). Windows sized from the
+        /// request's own acceptance took ten widths, and those steps cost 14% of the verify time of prose, code, Chinese and
+        /// copying on an A40 (4.1 of 28.6 s over 1,853 steps). Below 5 rows a row more is 8 to 12% of a step there and most
+        /// blocks end, so these steps are finer than powers of two.
+        /// </summary>
+        internal static int VerifyWindowClass(int rows)
+            => rows <= 3 ? rows : rows <= 5 ? 5 : rows <= 8 ? 8 : Math.Max(rows, 16);
 
         public override bool BatchedSpecCostGovernor => HasDFlash && DFlashSettings.MixerInputTaps
             && _backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
