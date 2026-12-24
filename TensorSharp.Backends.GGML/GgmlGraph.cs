@@ -465,10 +465,11 @@ namespace TensorSharp.GGML
 
         private static bool s_noCensus;
 
-        /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes, those that run a
-        /// kernel, the leaves every run uploads besides its inputs and their bytes, the state leaves it downloads and their bytes,
-        /// and the device bytes it keeps for its intermediates between runs (0 from a native library that does not report them).
-        /// Null before the graph is built (on its first run) or with a native library that has no census.</summary>
+        /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes (those it had for the
+        /// allocator alone included), those that run a kernel, the leaves every run uploads besides its inputs and their bytes, the
+        /// state leaves it downloads and their bytes, and the device bytes it keeps for its intermediates between runs (0 from a
+        /// native library that does not report them). Null before the graph is built (on its first run) or with a native library
+        /// that has no census.</summary>
         public unsafe long[] Census()
         {
             if (_handle == IntPtr.Zero || !IsBuilt || s_noCensus) return null;

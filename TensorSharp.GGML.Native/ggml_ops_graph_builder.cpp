@@ -484,6 +484,7 @@ namespace
         std::vector<BufferHandle> ephemeral;
         // The backend optimizer's scheduler scratch that did not fit ctx (ggml_ops_graph_optimize.h): as long as the graph.
         tsg_graph_optimize_storage optimizer_storage;
+        int allocation_nodes = 0;   // nodes the graph had for the allocator alone, taken out once it was allocated
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
         std::vector<Alias> aliases;
         // Host-expert pauses (OP_MOE_HOST, tsg::HostMoeSegment) and the node each segment ends after.
@@ -6595,9 +6596,11 @@ namespace
         // ggml-cuda's fusions (the routed experts' weighted sum, its top-k MoE and GLU products) on a family's request
         // (GraphProgram.BackendFusions): the backend's optimizer hook asks for the allocation dependencies that keep a fused
         // kernel's inputs apart from its output; without them a prompt step's allocator reused the route weights' memory for
-        // the sum and the fusion declined (its memory-range check). It reorders nothing unless GGML_CUDA_GRAPH_OPT=1. Since
-        // ggml 1.3 it also asks for scheduler scratch: a fused RMS_NORM -> MUL writes its rows as q8_1 there for the
-        // decode-size quantized products that read them, which then skip their own quantization.
+        // the sum and the fusion declined (its memory-range check). It moves the nodes of a recurrent layer's fused steps
+        // together, and more only with GGML_CUDA_GRAPH_OPT=1. Since ggml 1.3 it also asks for scheduler scratch: a fused
+        // RMS_NORM -> MUL writes its rows as q8_1 there for the decode-size quantized products that read them, which then
+        // skip their own quantization. The nodes that carry these requests leave the graph once it is allocated
+        // (tsg_drop_allocation_nodes).
         else if (g->backend_fusions && g_backend_type == BACKEND_TYPE_CUDA && g->host_moe.empty()
                  && graph_backend(g) != nullptr)
             tsg_optimize_graph_with_alloc_dependencies(graph_backend(g), g->ctx, g->graph, &g->optimizer_storage);
@@ -6740,6 +6743,7 @@ namespace
         // its own, so no other graph can reuse its intermediates between runs.
         if (!g->replayable && alloc_graph_reuse_gallocr(g->graph))
         {
+            g->allocation_nodes = tsg_drop_allocation_nodes(g->graph, g->optimizer_storage);
             refuse_self_reading_fusions();
             g->built = true;
             return true;
@@ -6751,6 +6755,7 @@ namespace
             return false;
         }
         if (vram_log_enabled()) vram_log("graph-arena(replayable)", static_cast<std::int64_t>(ggml_gallocr_get_buffer_size(g->galloc, 0)));
+        g->allocation_nodes = tsg_drop_allocation_nodes(g->graph, g->optimizer_storage);
         refuse_self_reading_fusions();
         // A graph that replays keeps every node and binding for its lifetime: a stable non-zero id
         // lets ggml-cuda reuse its captured CUDA graph without re-comparing every node per run (it
@@ -8575,7 +8580,7 @@ TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
         downloads++;
         download_bytes += static_cast<std::int64_t>(leaf.bytes);
     }
-    out[0] = nodes;
+    out[0] = nodes + g->allocation_nodes;
     out[1] = kernels;
     out[2] = uploads;
     out[3] = upload_bytes;
