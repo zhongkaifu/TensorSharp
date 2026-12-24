@@ -1212,6 +1212,22 @@ namespace TensorSharp.GGML
             GgmlNative.AddmmQuantBatch(resultView, m1View, weightData, ggmlType, ne0, rawBytes, batchCount, weightOffsets, weightNe1Arr);
         }
 
+        /// <summary>Open the CUDA contexts of <paramref name="devices"/> (CUDA's own numbering) on the calling thread, without
+        /// initializing a backend (tsg_cuda_contexts.cu): the driver's work the first CUDA call of a load otherwise waits for.
+        /// Returns how many are open; 0 without CUDA or without the native library. A device that cannot be opened is left to
+        /// the call that needs it, which reports it.</summary>
+        public static unsafe int OpenCudaContexts(ReadOnlySpan<int> devices)
+        {
+            try
+            {
+                fixed (int* d = devices) return devices.Length == 0 ? 0 : GgmlNative.TSGgml_OpenCudaContexts(d, devices.Length);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return 0;
+            }
+        }
+
         /// <summary>
         /// See <see cref="GgmlNative.PreloadQuantizedWeight"/>: returns false when
         /// the weight exceeds the device's single-buffer size limit and must stay

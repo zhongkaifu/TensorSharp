@@ -606,7 +606,7 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_attention_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_q8_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_tp_probe.cu)
-    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_host_pin.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_host_pin.cu tsg_cuda_contexts.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_minimax_msa.cu)
     # Inkling 2's fused stages (tsg_cuda_inkling_fused.cu), launched by the fused-op backend.
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_inkling_fused.cu tsg_cuda_graph_keys.cu)

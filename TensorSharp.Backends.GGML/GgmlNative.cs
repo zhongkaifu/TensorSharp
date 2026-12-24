@@ -2462,6 +2462,10 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_OpenCudaContexts(int* devices, int count);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_DeviceMemoryInfoOfRank(int rank, out long freeBytes, out long totalBytes);
 
         [LibraryImport(DllName)]

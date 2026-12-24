@@ -4240,6 +4240,15 @@ TSG_EXPORT void TSGgml_ClearOffloadableState()
     }
 }
 
+#if !defined(TSG_GGML_USE_CUDA)
+// tsg_cuda_contexts.cu: a build without CUDA opens none.
+TSG_EXPORT int TSGgml_OpenCudaContexts(const int* devices, int count)
+{
+    (void)devices; (void)count;
+    return 0;
+}
+#endif
+
 // Page-lock (cudaHostRegister) a host memory region so device uploads from it
 // use the fast DMA path (~2x pageable copy throughput). Used for weight regions
 // that stream to the GPU every step because they did not fit the residency

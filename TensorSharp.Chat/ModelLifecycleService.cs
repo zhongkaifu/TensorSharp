@@ -243,6 +243,10 @@ namespace TensorSharp.Server
                 Path.GetFileName(modelPath), Path.GetFileName(mmProjPath ?? string.Empty),
                 backendStr ?? "(default)", modelPath, mmProjPath ?? "(none)");
 
+            // The device opens beside the header checks and the host's part of the load, and is waited for when this load is
+            // over (an unknown backend's name is the load's to report).
+            using IDisposable devices = TryResolveBackend(backendStr, out BackendType devicesOf)
+                ? TensorSharp.Models.LoadDevices.OpenAhead(devicesOf, Placement) : null;
             try
             {
                 using (TensorSharp.Runtime.StartupTimeline.Begin("file headers checked"))
@@ -644,8 +648,17 @@ namespace TensorSharp.Server
         }
 
         private static BackendType ResolveBackend(string backendStr)
+            => TryResolveBackend(backendStr, out BackendType backend) ? backend
+                // A name we do not recognise used to fall back to ggml_cpu in silence,
+                // hiding a typo behind a CPU-speed model. Both callers turn this into a
+                // clean error (the Web UI's 500 JSON, the startup loader's fail-fast).
+                : throw new ArgumentException(
+                    $"Unrecognised backend '{BackendCatalog.Canonicalize(backendStr)}'. Valid backends: mlx, cuda, ggml_metal, ggml_cuda, ggml_vulkan, ggml_cpu, cpu.",
+                    nameof(backendStr));
+
+        private static bool TryResolveBackend(string backendStr, out BackendType backend)
         {
-            return BackendCatalog.Canonicalize(backendStr) switch
+            BackendType? named = BackendCatalog.Canonicalize(backendStr) switch
             {
                 "mlx" => BackendType.Mlx,
                 "cuda" => BackendType.Cuda,
@@ -656,13 +669,10 @@ namespace TensorSharp.Server
                 "cpu" => BackendType.Cpu,
                 // No backend named at all: the documented server default.
                 null => BackendType.GgmlCpu,
-                // A name we do not recognise used to fall back to ggml_cpu in silence,
-                // hiding a typo behind a CPU-speed model. Both callers turn this into a
-                // clean error (the Web UI's 500 JSON, the startup loader's fail-fast).
-                var other => throw new ArgumentException(
-                    $"Unrecognised backend '{other}'. Valid backends: mlx, cuda, ggml_metal, ggml_cuda, ggml_vulkan, ggml_cpu, cpu.",
-                    nameof(backendStr)),
+                _ => null,
             };
+            backend = named.GetValueOrDefault();
+            return named.HasValue;
         }
 
         private static long SafeGetFileSize(string path)

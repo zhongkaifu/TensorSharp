@@ -4212,6 +4212,7 @@ namespace TensorSharp.Models
             }
             ModelPlacementOptions previous = t_creatingPlacement;
             t_creatingPlacement = placement;
+            using IDisposable devices = LoadDevices.OpenAhead(backend, placement);
             try
             {
                 return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion, speculation);
