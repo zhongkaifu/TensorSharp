@@ -710,8 +710,22 @@ With the default `auto`, on every route, a call the model opens is
 [held to its close tag](../structured_output_grammar.md#calls-the-model-opens-itself).
 Without that, Qwen4 ended some turns inside the call. A reply that never writes
 `<tool_call>` is not held: no grammar starts, and llama.cpp's would not either.
-Qwen4 sometimes writes a tag with the function's name (`<lookup_order>`) or a
-`<function_calls>` block instead, and the client gets it as text.
+
+Qwen4 sometimes writes a call in a form its template does not ask for:
+
+```xml
+<function_calls>
+<invoke name="lookup_order">
+<parameter name="order_id">ORD-162639</parameter>
+</invoke>
+</function_calls>
+```
+
+The parser reads this block as the call when it is complete and the request
+declares every function it names. Values are typed by the schema as above. A
+stream sends the call whole when the block closes, not its name first. Inside
+reasoning, a Markdown code block or a code span, the block is text, and so is one
+with a part missing or a tag with the function's name (`<lookup_order>`).
 
 The API accepts `low`, `medium`, `high` and `xhigh` reasoning efforts. For
 Qwen4, `medium` renders as `high`; `xhigh` remains a distinct level. An `off`

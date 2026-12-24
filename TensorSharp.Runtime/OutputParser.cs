@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -407,6 +408,9 @@ namespace TensorSharp.Runtime
         // line breaks a call trims. The window and the Markdown rule read this, so a close
         // is decided by the reply and not by how its pieces happened to be cut.
         private readonly StringBuilder _undecidedRaw = new();
+        // The answer's text so far, a line break in place of each call, for the Markdown rule of
+        // FindInvokeBlock. Kept only for a request that declares tools.
+        private readonly StringBuilder _answer = new();
 
         public ChatMlOutputParser()
             : this(0)
@@ -490,6 +494,7 @@ namespace TensorSharp.Runtime
             _started = false;
             _undecided.Clear();
             _undecidedRaw.Clear();
+            _answer.Clear();
         }
 
         /// <summary>
@@ -540,6 +545,13 @@ namespace TensorSharp.Runtime
             // The undecided text a retracting consumer was shown by EARLIER results; what
             // this call adds to it is still in contentSb, not yet on anyone's screen.
             int undecidedShown = _retractable ? _undecided.Length : 0;
+            int noted = 0;   // of contentSb, in _answer
+            void NoteAnswer(string next = "")
+            {
+                if (_tools.Count == 0) return;
+                _answer.Append(contentSb, noted, contentSb.Length - noted).Append(next);
+                noted = contentSb.Length;
+            }
 
             bool keepParsing = true;
             while (keepParsing)
@@ -653,7 +665,26 @@ namespace TensorSharp.Runtime
 
                         int strayClose = FindStrayClose(buf);
                         int callIdx = FindToolCallOpen(buf, done, out string callOpen, out string callClose, out int callPending);
-                        if (callIdx >= 0 && (strayClose < 0 || callIdx < strayClose))
+                        if (FindInvokeBlock(buf, First(strayClose, callIdx, callPending), done) is { } heldBlock)
+                        {
+                            // As the calls below: complete, it shows that the reply is the answer.
+                            int emit = TextBeforeOpenTag(buf, heldBlock.Start);
+                            if (emit > 0) AddUndecided(buf.Substring(0, emit), contentSb);
+                            _undecidedRaw.Append(buf, 0, emit);
+                            if (heldBlock.End >= 0)
+                            {
+                                DecideUndecidedAsAnswer(contentSb);
+                                TakeCalls(heldBlock, toolCalls);
+                                NoteAnswer("\n");
+                                _buffer.Clear().Append(buf.AsSpan(heldBlock.End).TrimStart());
+                                keepParsing = _buffer.Length > 0;
+                            }
+                            else
+                            {
+                                _buffer.Remove(0, emit);
+                            }
+                        }
+                        else if (callIdx >= 0 && (strayClose < 0 || callIdx < strayClose))
                         {
                             // As in CollectingContent, but the text before the call stays
                             // undecided until the call proves complete.
@@ -690,6 +721,7 @@ namespace TensorSharp.Runtime
                             string reasoning = (_undecided.ToString() + buf.Substring(0, strayClose)).Trim();
                             _undecided.Clear();
                             _undecidedRaw.Clear();
+                            _answer.Clear();
                             if (reasoning.Length > 0) thinkingSb.Append(reasoning);
                             string after = buf.Substring(strayClose + 8).TrimStart();
                             _buffer.Clear();
@@ -707,7 +739,7 @@ namespace TensorSharp.Runtime
                         {
                             // Only a possible partial tag stays buffered, so no piece rescans
                             // more than a few characters.
-                            int emit = buf.Length - HoldBackForPartialTag(buf, OpenTagsAnd("</think>"));
+                            int emit = buf.Length - HoldBackForPartialTag(buf, AnswerTagsAnd("</think>"));
                             if (emit > 0)
                             {
                                 AddUndecided(buf.Substring(0, emit), contentSb);
@@ -738,7 +770,38 @@ namespace TensorSharp.Runtime
 
                     case State.CollectingContent:
                         int tcIdx = FindToolCallOpen(buf, done, out string tcOpen, out string tcClose, out int tcUndecided);
-                        if (tcIdx >= 0)
+                        NoteAnswer();
+                        if (FindInvokeBlock(buf, First(tcIdx, tcUndecided), done) is { } block)
+                        {
+                            int emit = TextBeforeOpenTag(buf, block.Start);
+                            if (emit > 0) contentSb.Append(buf, 0, emit);
+                            int body = block.Start + InvokeBlockOpen.Length;
+                            if (block.End >= 0)
+                            {
+                                toolCallTextSb.Append(buf, body + _toolReportedChars, block.BodyEnd - body - _toolReportedChars);
+                                _toolReportedChars = 0;
+                                TakeCalls(block, toolCalls);
+                                NoteAnswer("\n");
+                                _buffer.Clear().Append(buf.AsSpan(block.End).TrimStart());
+                                keepParsing = _buffer.Length > 0;
+                            }
+                            else
+                            {
+                                if (block.Calls.Count > 0)
+                                {
+                                    // It names a declared tool: its body is progress, as in CollectingTool.
+                                    int reportable = buf.Length - HoldBackForPartialTag(buf, InvokeBlockClose) - body;
+                                    if (reportable > _toolReportedChars)
+                                    {
+                                        toolCallTextSb.Append(buf, body + _toolReportedChars, reportable - _toolReportedChars);
+                                        _toolReportedChars = reportable;
+                                    }
+                                    result.ToolCallName ??= block.Calls[^1].Name;
+                                }
+                                _buffer.Remove(0, emit);
+                            }
+                        }
+                        else if (tcIdx >= 0)
                         {
                             string before = buf.Substring(0, tcIdx).TrimEnd();
                             string after = buf.Substring(tcIdx + tcOpen.Length).TrimStart();
@@ -764,7 +827,7 @@ namespace TensorSharp.Runtime
                         }
                         else
                         {
-                            int hold = HoldBackForPartialTag(buf, OpenTagsAnd());
+                            int hold = HoldBackForPartialTag(buf, AnswerTagsAnd());
                             if (hold > 0)
                             {
                                 string emit = buf.Substring(0, buf.Length - hold);
@@ -829,6 +892,7 @@ namespace TensorSharp.Runtime
                                         ParseError = reason,
                                     });
                                 }
+                                NoteAnswer("\n");
                                 _state = State.CollectingContent;
                             }
                             keepParsing = after.Length > 0;
@@ -879,6 +943,7 @@ namespace TensorSharp.Runtime
             // Nothing can decide it after the end of the reply: it was the answer.
             if (done && _undecided.Length > 0)
                 DecideUndecidedAsAnswer(contentSb);
+            NoteAnswer();
 
             result.Content = contentSb.ToString();
             result.Thinking = thinkingSb.ToString();
@@ -1203,6 +1268,10 @@ namespace TensorSharp.Runtime
             return tags;
         }
 
+        /// <summary>The tags that end a stretch of the answer: with tools declared, an invoke block's too.</summary>
+        private string[] AnswerTagsAnd(params string[] more)
+            => OpenTagsAnd(_tools.Count > 0 ? [.. more, InvokeBlockOpen] : more);
+
         /// <summary>
         /// The earliest tool-call open tag in <paramref name="buf"/> that starts a call.
         /// With <see cref="OpenTagNeedsCallBody"/>, a tag followed by anything but a call
@@ -1247,6 +1316,136 @@ namespace TensorSharp.Runtime
                 close = bestTag.Close;
                 return best;
             }
+        }
+
+        private const string InvokeBlockOpen = "<function_calls>";
+        private const string InvokeBlockClose = "</function_calls>";
+
+        /// <summary>One or more calls written as an invoke block (<see cref="FindInvokeBlock"/>).</summary>
+        private sealed class InvokeBlock
+        {
+            /// <summary>Where its open tag starts.</summary>
+            public int Start;
+            /// <summary>Where its close tag starts, and where the text after it does; -1 while it is incomplete.</summary>
+            public int BodyEnd = -1, End = -1;
+            /// <summary>Its calls so far, each from the moment its name is complete.</summary>
+            public readonly List<(string Name, List<(string Key, string Value)> Arguments)> Calls = new();
+        }
+
+        /// <summary>
+        /// The first invoke block in <paramref name="buf"/> that starts before <paramref name="before"/> (-1: anywhere):
+        /// <code>
+        /// &lt;function_calls&gt;
+        /// &lt;invoke name="NAME"&gt;
+        /// &lt;parameter name="KEY"&gt;VALUE&lt;/parameter&gt;
+        /// &lt;/invoke&gt;
+        /// &lt;/function_calls&gt;
+        /// </code>
+        /// No template of these families asks for it, but Qwen4-35B-A3B now and then writes a call so in place of
+        /// <c>&lt;tool_call&gt;</c> (recorded on CUDA: 8 of 600 replies that should call a tool here, 9 of 721 from
+        /// llama.cpp), and the client got the markup as the answer. It is a call only where nothing else can be meant: it
+        /// is complete, every name in it is a tool the request declares, and it is not inside a Markdown code block or
+        /// code span (reasoning is never searched). Anything else stays the text it is. A block that may still become one
+        /// is returned incomplete, for the caller to hold, until the reply is <paramref name="done"/>.
+        /// </summary>
+        private InvokeBlock? FindInvokeBlock(string buf, int before, bool done)
+        {
+            if (_tools.Count == 0) return null;
+            int from = 0;
+            while (true)
+            {
+                int start = buf.IndexOf(InvokeBlockOpen, from, StringComparison.Ordinal);
+                if (start < 0 || (before >= 0 && start > before)) return null;
+                from = start + InvokeBlockOpen.Length;
+                var block = new InvokeBlock { Start = start };
+                if ((ReadInvokeBlock(buf, from, block) ?? !done)
+                    && !EndsInsideMarkdownCode((_state == State.Undecided ? _undecidedRaw : _answer) + buf.Substring(0, start)))
+                    return block;
+                _toolReportedChars = 0;   // of a block that was held and is text
+            }
+        }
+
+        /// <summary>Read the block whose open tag ends at <paramref name="pos"/>: true when it is complete, false when it
+        /// cannot become one, null when <paramref name="text"/> ends before that is known.</summary>
+        private bool? ReadInvokeBlock(string text, int pos, InvokeBlock block)
+        {
+            while (true)
+            {
+                bool? opens = Takes("<invoke name=\"");
+                if (opens == false && block.Calls.Count > 0)
+                {
+                    bool? closes = Takes(InvokeBlockClose);
+                    if (closes == true) (block.BodyEnd, block.End) = (pos - InvokeBlockClose.Length, pos);
+                    return closes;
+                }
+                if (opens != true) return opens;
+
+                int nameEnd = text.IndexOf('"', pos);
+                string name = nameEnd < 0 ? text.Substring(pos) : text.Substring(pos, nameEnd - pos);
+                if (nameEnd < 0)
+                    return _tools.Keys.Any(tool => tool.StartsWith(name, StringComparison.Ordinal)) ? null : false;
+                if (!_tools.ContainsKey(name)) return false;
+                pos = nameEnd;
+                opens = Takes("\">", space: false);
+                if (opens != true) return opens;
+                var arguments = new List<(string Key, string Value)>();
+                block.Calls.Add((name, arguments));
+
+                while (true)
+                {
+                    opens = Takes("<parameter name=\"");
+                    if (opens == false)
+                    {
+                        bool? closes = Takes("</invoke>");
+                        if (closes != true) return closes;
+                        break;
+                    }
+                    if (opens == null) return null;
+                    int keyEnd = text.IndexOf('"', pos);
+                    string key = keyEnd < 0 ? text.Substring(pos) : text.Substring(pos, keyEnd - pos);
+                    if (key.AsSpan().IndexOfAny("<>\n") >= 0 || keyEnd == pos) return false;
+                    if (keyEnd < 0) return null;
+                    pos = keyEnd;
+                    opens = Takes("\">", space: false);
+                    if (opens != true) return opens;
+                    const string valueClose = "</parameter>";
+                    int valueEnd = text.IndexOf(valueClose, pos, StringComparison.Ordinal);
+                    if (valueEnd < 0) return null;
+                    arguments.Add((key, text.Substring(pos, valueEnd - pos)));
+                    pos = valueEnd + valueClose.Length;
+                }
+            }
+
+            // Moves past the literal, and the whitespace before it, if the text goes on with them; null when it ends within.
+            bool? Takes(string literal, bool space = true)
+            {
+                int at = pos;
+                while (space && at < text.Length && char.IsWhiteSpace(text[at])) at++;
+                int length = Math.Min(literal.Length, text.Length - at);
+                if (string.CompareOrdinal(text, at, literal, 0, length) != 0) return false;
+                if (length < literal.Length) return null;
+                pos = at + length;
+                return true;
+            }
+        }
+
+        private void TakeCalls(InvokeBlock block, List<ToolCall> toolCalls)
+        {
+            foreach (var (name, arguments) in block.Calls)
+            {
+                var args = new Dictionary<string, object?>();
+                foreach (var (key, value) in arguments) args[key] = TypeXmlValue(name, key, value);
+                toolCalls.Add(new ToolCall { Name = name, Arguments = args, Index = _callIndex++ });
+            }
+        }
+
+        /// <summary>The first of the positions found (a negative one was not), or -1.</summary>
+        private static int First(params ReadOnlySpan<int> positions)
+        {
+            int first = -1;
+            foreach (int position in positions)
+                if (position >= 0 && (first < 0 || position < first)) first = position;
+            return first;
         }
 
         private const string XmlCallOpen = "<function=";
@@ -1477,17 +1676,19 @@ namespace TensorSharp.Runtime
                 // EOS/token limits must not turn a half-written shell command or edit
                 // into a structured call that the agent loop can execute.
                 if (valEnd < 0) return null;
-                string value = raw.Substring(keyEnd + 1, valEnd - keyEnd - 1);
-                args[key] = _argumentTyper.TypeText(name, key, value, out object? typed) switch
-                {
-                    ToolTextTyping.Value => typed,
-                    ToolTextTyping.Text => RemoveXmlFramingNewlines(value),
-                    _ => ParseScalarOrText(value.Trim()),
-                };
+                args[key] = TypeXmlValue(name, key, raw.Substring(keyEnd + 1, valEnd - keyEnd - 1));
 
                 pos = valEnd + paramClose.Length;
             }
         }
+
+        private object? TypeXmlValue(string name, string key, string value)
+            => _argumentTyper.TypeText(name, key, value, out object? typed) switch
+            {
+                ToolTextTyping.Value => typed,
+                ToolTextTyping.Text => RemoveXmlFramingNewlines(value),
+                _ => ParseScalarOrText(value.Trim()),
+            };
 
         private static string RemoveXmlFramingNewlines(string value)
         {

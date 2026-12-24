@@ -53,6 +53,7 @@ public sealed class CutOffToolCallTests : IDisposable
     private static Form Write(string form, string tool = "shell", string argument = "command") => form switch
     {
         "chatml-xml" => new("qwen35", $"<tool_call>\n<function={tool}>\n<parameter={argument}>\n", "\n</parameter>\n</function>\n</tool_call>", "\nMore te"),
+        "chatml-invoke" => new("qwen4exp", $"<function_calls>\n<invoke name=\"{tool}\">\n<parameter name=\"{argument}\">", "</parameter>\n</invoke>\n</function_calls>", "\nMore te"),
         "chatml-json" => new("qwen35", $"<tool_call>\n{{\"name\": \"{tool}\", \"arguments\": {{\"{argument}\": \"", "\"}}\n</tool_call>", "\nMore te"),
         "python-list" => new("nemotron_h", $"<TOOLCALL>[{tool}({argument}=\"", "\")]</TOOLCALL>"),
         "gemma4" => new("gemma4", $"<|tool_call>call:{tool}{{{argument}:<|\"|>", "<|\"|>}<tool_call|>", "More te"),
@@ -100,6 +101,7 @@ public sealed class CutOffToolCallTests : IDisposable
 
     [Theory]
     [InlineData("chatml-xml")]
+    [InlineData("chatml-invoke")]
     [InlineData("chatml-json")]
     [InlineData("python-list")]
     [InlineData("gemma4")]
@@ -135,6 +137,7 @@ public sealed class CutOffToolCallTests : IDisposable
 
     [Theory]
     [InlineData("chatml-xml", false)]
+    [InlineData("chatml-invoke", false)]
     [InlineData("chatml-json", false)]
     [InlineData("python-list", false)]
     [InlineData("gemma4", false)]
@@ -219,15 +222,17 @@ public sealed class CutOffToolCallTests : IDisposable
 
     [Theory]
     [InlineData("chatml-xml")]
+    [InlineData("chatml-invoke")]
     [InlineData("glm")]
     [InlineData("harmony")]
     [InlineData("muse")]
     public async Task TheHostsLoopDoesNotRunACallTheBudgetCutOff(string form)
     {
-        Form call = Write(form, "read_file", "path");
+        // (An invoke block is a call only of a tool that is declared, and the loop declares this one.)
+        Form call = Write(form, form == "chatml-invoke" ? SkillTools.ReadToolName : "read_file", "path");
         string closedValue = form switch
         {
-            "chatml-xml" => call.Open + "notes.txt" + call.Close[..^3],
+            "chatml-xml" or "chatml-invoke" => call.Open + "notes.txt" + call.Close[..^3],
             "glm" => call.Open + "notes.txt</arg_value>",
             "harmony" => call.Open + "notes.txt\"}",
             _ => call.Open + "notes.txt</atem:parameter>",
@@ -297,7 +302,7 @@ public sealed class CutOffToolCallTests : IDisposable
     // ---------------------------------------------------------------- every route
 
     public static IEnumerable<object[]> FamiliesAndRoutes() =>
-        from form in new[] { "chatml-xml", "gemma4", "glm", "harmony", "muse" }
+        from form in new[] { "chatml-xml", "chatml-invoke", "gemma4", "glm", "harmony", "muse" }
         from route in new[] { "chat", "responses", "messages", "ollama" }
         from stream in new[] { false, true }
         select new object[] { form, route, stream };

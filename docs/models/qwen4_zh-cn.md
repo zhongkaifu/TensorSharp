@@ -506,8 +506,22 @@ Flash Next 的模板。Qwen4 使用紧凑的 `<think>` / `<think></think>` 生�
 默认的 `auto` 下，所有路由都会把模型自行开始的调用
 [约束到结束标签](../structured_output_grammar.md#calls-the-model-opens-itself)。
 此前 Qwen4 有时会在调用中途结束回合。若回复始终没有写出 `<tool_call>`，则不受约束：
-语法不会启动，llama.cpp 的语法同样不会启动。Qwen4 有时会改写成以函数名为标签的内容
-（`<lookup_order>`）或 `<function_calls>` 块，客户端收到的是文本。
+语法不会启动，llama.cpp 的语法同样不会启动。
+
+Qwen4 有时会用模板没有要求的形式写出调用：
+
+```xml
+<function_calls>
+<invoke name="lookup_order">
+<parameter name="order_id">ORD-162639</parameter>
+</invoke>
+</function_calls>
+```
+
+只要这个块完整，并且其中每个函数都由请求声明，解析器就把它读作这次调用，参数值同样按
+schema 定型。流式输出时，调用在块结束后一次性送达，不会先给出调用名。块位于思考内容、
+Markdown 代码块或行内代码中时仍是文本；缺少某一部分的块，以及以函数名为标签的内容
+（`<lookup_order>`），也是文本。
 
 API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`medium`
 渲染为 `high`，`xhigh` 保持独立等级。若没有显式思考开关覆盖，`off` 或 `none`

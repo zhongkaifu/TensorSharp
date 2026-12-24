@@ -415,7 +415,7 @@ DiffusionGemma、LTX 2.5、Wan 2.1/2.2 与 MiniMax-H3 仅支持单设备。
 各架构使用各自的工具调用格式：
 
 - **Nemotron-H：** Reasoning-128K（8B/47B）使用 Nemotron 家族约定 `<TOOLCALL>[{"name": "...", "arguments": {...}}]</TOOLCALL>`，`<TOOLCALL>[read_file(path="notes.txt")]</TOOLCALL>` 这类 Python 风格的调用同样被接受；Nemotron 3 Nano / Omni（ChatML）使用内容为 XML 的 `<tool_call>` —— `<function=NAME><parameter=key>value</parameter></function>`（JSON 形式仍然被接受）
-- **Qwen 3.5/3.6、Flash Next 和 Qwen4** 接受 `<tool_call>` 中的 Qwen XML 调用，也接受 JSON。在 Qwen4 模板与 LFM3 上，OpenAI Chat Completions 使用 [XML 语法](docs/models/qwen4_zh-cn.md)落实设为 `"required"` 或指定函数的 `tool_choice`；在所有路由上，模型自行开始的调用也会[由语法约束到结束标签](docs/structured_output_grammar.md#calls-the-model-opens-itself)，回合不会在调用中途结束。Flash Next 共用架构标识，使用自己的模板。
+- **Qwen 3.5/3.6、Flash Next 和 Qwen4** 接受 `<tool_call>` 中的 Qwen XML 调用，也接受 JSON。在 Qwen4 模板与 LFM3 上，OpenAI Chat Completions 使用 [XML 语法](docs/models/qwen4_zh-cn.md)落实设为 `"required"` 或指定函数的 `tool_choice`；在所有路由上，模型自行开始的调用也会[由语法约束到结束标签](docs/structured_output_grammar.md#calls-the-model-opens-itself)，回合不会在调用中途结束。Flash Next 共用架构标识，使用自己的模板。Qwen4 有时改写成 `<function_calls><invoke name="NAME"><parameter name="key">value</parameter></invoke></function_calls>`：答案中完整的这种块，只要请求声明了 NAME，就会[读作同一次调用](docs/models/qwen4_zh-cn.md#架构与执行)；输出为 ChatML 的其他家族（如 Nemotron-H 与 LFM3）同样适用。
 - **Gemma 4：** `<|tool_call>call:function_name{args}<tool_call|>`
 - **Muse-Glimmer：** ATEM XML —— `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="key">value</atem:parameter></atem:invoke></atem:function_calls>`，按 assistant 的 `to=` 接收方头部路由
 - **Muse Spark：** 与 Muse-Glimmer 相同的 ATEM XML 与 `to=` 路由，解析时启用其 commentary 通道
@@ -426,7 +426,7 @@ DiffusionGemma、LTX 2.5、Wan 2.1/2.2 与 MiniMax-H3 仅支持单设备。
 
 输出解析器（`OutputParser.cs`）会自动从模型原始输出中提取工具调用，与架构无关。Mistral 3、Hunyuan Dense 与 DiffusionGemma 不渲染工具声明；DiffusionGemma 会以 HTTP 400 拒绝携带工具的请求。
 
-**流式调用先给出调用名。** 在三个 API 路由上，模型一写出调用名，流式调用就会被宣告（Chat Completions 的 `tool_calls` 增量，含 `index`、`id` 与 `function.name`；Responses 的 `function_call` 条目；Messages 的 `tool_use` 块），调用结束时其完整参数（按下文定型）以一个增量送达。参数从不分段流出，因为参数类型要依据整个调用来确定。未完成的调用（在调用名之后被截断或无法解析）保留空参数，客户端无法执行，回复也不会以工具调用结束。非流式回复不包含这样的调用，宿主自己的工具循环也不会执行它：被 token 预算截断的调用会结束该轮；模型已写完但无法解析的调用会得到说明原因的结果，以便模型重新书写。Qwen 系列（ChatML 的 XML、JSON 与 Python 形式，包括 Nemotron 与 LFM3）、Gemma 4、Harmony、Muse ATEM 与 GLM 的调用会提前打开；DeepSeek V4.1 DSML、MiniMax M3 与 Inkling 2 的调用在完整后整体送达。skills 循环中的宿主工具轮次不变。见 [API 示例](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)。
+**流式调用先给出调用名。** 在三个 API 路由上，模型一写出调用名，流式调用就会被宣告（Chat Completions 的 `tool_calls` 增量，含 `index`、`id` 与 `function.name`；Responses 的 `function_call` 条目；Messages 的 `tool_use` 块），调用结束时其完整参数（按下文定型）以一个增量送达。参数从不分段流出，因为参数类型要依据整个调用来确定。未完成的调用（在调用名之后被截断或无法解析）保留空参数，客户端无法执行，回复也不会以工具调用结束。非流式回复不包含这样的调用，宿主自己的工具循环也不会执行它：被 token 预算截断的调用会结束该轮；模型已写完但无法解析的调用会得到说明原因的结果，以便模型重新书写。Qwen 系列（ChatML 的 XML、JSON 与 Python 形式，包括 Nemotron 与 LFM3）、Gemma 4、Harmony、Muse ATEM 与 GLM 的调用会提前打开；DeepSeek V4.1 DSML、MiniMax M3 与 Inkling 2 的调用，以及写在 `<function_calls>` 块中的调用，在完整后整体送达。skills 循环中的宿主工具轮次不变。见 [API 示例](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)。
 
 **参数类型以工具声明的 schema 为准。** 这些格式大多没有自己的类型语法：Qwen 的模板把布尔值写成 `True`，GLM 与 ATEM 直接写出不带引号的字符串，Gemma 会写 `{id:12345}`。因此每个模型家族的解析器都按请求中声明的参数 schema 为每个参数定型（[`ToolArgumentTyping.cs`](TensorSharp.Runtime/ToolArgumentTyping.cs)），支持类型列表、`enum`、`const`、`anyOf` / `oneOf` 与本地 `$ref`：
 

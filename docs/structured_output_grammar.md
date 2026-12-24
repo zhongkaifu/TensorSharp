@@ -110,9 +110,10 @@ sub-agents). The command-line chat runs a loop of its own, without it.
 - `max_tokens` can still cut a call off (`finish_reason: "length"`, no call is
   returned).
 - A reply that never writes `<tool_call>` is not held: no grammar starts, and
-  llama.cpp's would not either. Qwen4 sometimes writes a tag with the
-  function's name (`<lookup_order>`) or a `<function_calls>` block in place of a
-  call, and the client gets it as text.
+  llama.cpp's would not either. Qwen4 sometimes writes a call in another form. A
+  complete `<function_calls>` block is still
+  [read as a call](models/qwen4.md#architecture-and-execution); a tag with the
+  function's name (`<lookup_order>`) reaches the client as text.
 - A call written inside unclosed reasoning is not held. llama.cpp's server holds
   that one, because it also starts at a `<tool_call>` in the reasoning.
 
