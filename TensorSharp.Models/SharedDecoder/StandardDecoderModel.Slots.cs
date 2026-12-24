@@ -36,6 +36,10 @@ namespace TensorSharp.Models
             public int Length;
             public int Touched = int.MaxValue;     // positions its writes reached since its last zero (see _cacheTouched)
             public RecurrentState[][] Recurrent;   // [layer][rank]; hybrid stacks only
+            /// <summary>A step over several stages ended for want of device memory on a later one, after earlier ones had moved the
+            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/>: no step may run on it again
+            /// (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
+            public bool StatesAhead;
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
             public int DraftStart;                 // the draft layers attend to rows from here on
@@ -861,6 +865,7 @@ namespace TensorSharp.Models
             pooled.DraftFollowed = -1;
             pooled.RopeDelta = 0;
             pooled.VerifyRows = 0;
+            pooled.StatesAhead = false;
             pooled.ReplaySkipped = null;
             return pooled;
         }
@@ -1459,15 +1464,34 @@ namespace TensorSharp.Models
             return lengths;
         }
 
-        /// <summary>The rows each request's slot gained since <paramref name="lengths"/> were read.</summary>
+        /// <summary>The rows each request's slot gained since <paramref name="lengths"/> were read, -1 where its states are ahead of
+        /// them (<see cref="Slot.StatesAhead"/>: <see cref="DeviceMemoryExhaustedException.RowsRun"/>).</summary>
         private Dictionary<string, int> RowsRunSince(IReadOnlyList<string> requestIds, int[] lengths)
         {
             var rows = new Dictionary<string, int>(StringComparer.Ordinal);
             int[] now = SlotLengths(requestIds);
             for (int s = 0; s < requestIds.Count; s++)
-                if (lengths[s] >= 0 && now[s] > lengths[s]) rows[requestIds[s]] = now[s] - lengths[s];
+                if (StatesAhead(requestIds[s])) rows[requestIds[s]] = -1;
+                else if (lengths[s] >= 0 && now[s] > lengths[s]) rows[requestIds[s]] = now[s] - lengths[s];
             return rows;
         }
+
+        private bool StatesAhead(string requestId) => TryGetSlot(requestId, out Slot slot) && slot.StatesAhead;
+
+        /// <summary>The recurrent states of these slots have moved past their lengths, and the step ended there. False where they keep
+        /// none: the step may run again from its start.</summary>
+        private static bool MarkStatesAhead(IEnumerable<Slot> slots)
+        {
+            bool any = false;
+            foreach (Slot slot in slots) any |= slot.StatesAhead |= slot.Recurrent != null;
+            return any;
+        }
+
+        /// <summary>Whether a step of these requests that found no device memory for a graph may run again from its start: not where an
+        /// earlier stage has moved their recurrent states on already (<see cref="Slot.StatesAhead"/>) - run again on those, the step
+        /// gave other logits without a message.</summary>
+        private bool MayRunAgain(Exception ex, IReadOnlyList<string> requestIds)
+            => IsGraphAllocationFailure(ex) && !requestIds.Any(StatesAhead);
 
         private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features, SlotRowIO rowIO)
@@ -1501,7 +1525,7 @@ namespace TensorSharp.Models
                 return ran;
             }
             // (Not on nodes: one node's retry would run steps its peers do not.)
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
+            catch (InvalidOperationException ex) when (!SlotApiAcrossNodes && MayRunAgain(ex, requestIds))
             {
                 LearnPromptRowBytesFromFailure(ex.Message, chunks);
                 ReleaseSettledWindowBuffers();
@@ -1510,7 +1534,7 @@ namespace TensorSharp.Models
                 if (PromptRoundRows(chunks) is int fitted and > 0)
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, fitted);
                 try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count > 1)
+                catch (InvalidOperationException again) when (requestIds.Count > 1 && MayRunAgain(again, requestIds))
                 {
                     FreeGraphMemory(last: true);
                     int half = requestIds.Count / 2;
@@ -1527,7 +1551,7 @@ namespace TensorSharp.Models
                     }
                     return first && ForwardPart(half, requestIds.Count - half);
                 }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
+                catch (InvalidOperationException again) when (requestIds.Count == 1 && MayRunAgain(again, requestIds)
                                                               && CanonicalGreedyPrefillChunk == 0
                                                               && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
                 {
@@ -1539,7 +1563,7 @@ namespace TensorSharp.Models
                     (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
                 }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1)
+                catch (InvalidOperationException again) when (requestIds.Count == 1 && MayRunAgain(again, requestIds))
                 {
                     // A lone step with nothing to halve, a reply's next token most often: conversations the host cannot take go for
                     // it, as many as what it asked for lacks. Tried only with those that can move, it failed its request beside
@@ -1815,13 +1839,20 @@ namespace TensorSharp.Models
         /// </summary>
         private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
         {
+            if (CanonicalGreedyPrefillChunk > 0 || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
+                return int.MaxValue;
+            return PromptRowsWithinRoom(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })));
+        }
+
+        /// <summary>The same for a prompt step of <paramref name="rows"/> rows over <paramref name="sequences"/> sequences, or for a
+        /// pipelined chunk of as many (each stage's device holds the chunk's compute).</summary>
+        private int PromptRowsWithinRoom(int rows, int sequences)
+        {
             bool stand = GraphCacheDeviceMemoryForTests != null;
             // (Also where experts run at host seams: DeepSeek V4.1's tiers had asserted in host_moe_split_hot_routes once their
             // steps were narrowed - a narrower round's replay cut left a layer's tier part out of the step's graph, and the seam
             // wrote it; the seam now computes such a layer untiered.)
-            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
-                || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
-                return int.MaxValue;
+            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand)) return int.MaxValue;
             // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
             // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
@@ -1836,8 +1867,7 @@ namespace TensorSharp.Models
             else return int.MaxValue;
             // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
             for (int i = 0; i < rooms.Length; i++) rooms[i] -= GgmlReservedBytes;
-            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), rooms))
-                return int.MaxValue;
+            if (FitsAPromptStepThatRan(rows, sequences, rooms)) return int.MaxValue;
             for (int i = 0; i < rooms.Length; i++) rooms[i] -= PromptRunFloorBytes;
             long fits = PromptRowsThatFit(rooms, _promptBytesPerRowByDevice, _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
@@ -1920,7 +1950,13 @@ namespace TensorSharp.Models
         /// </summary>
         private void LearnPromptRowBytesFromFailure(string message, IReadOnlyList<int[]> chunks)
         {
-            if (!MeasuresPromptRows(chunks, out int rows) || rows < MinMemoryPromptStepRows || message == null) return;
+            if (MeasuresPromptRows(chunks, out int rows)) LearnPromptRowBytesFromFailure(message, rows);
+        }
+
+        /// <summary>The same for a step of <paramref name="rows"/> prompt rows (a pipelined prompt's chunk on one stage).</summary>
+        private void LearnPromptRowBytesFromFailure(string message, int rows)
+        {
+            if (!BoundsReplayGraphsByDeviceRoom || rows < MinMemoryPromptStepRows || message == null) return;
             long most = DeviceMemoryFailure.LargestAllocationAsked(message);
             long perRow = most / rows;
             if (perRow <= _promptBytesPerRow) return;

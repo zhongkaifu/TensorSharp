@@ -78,7 +78,7 @@ namespace TensorSharp.Models
             // Limits learned from failed steps are enforced against each request when its rows are forwarded.
             int family = remaining > 0 ? FamilyPromptStepTokens(start, remaining) : 0;
             if (family > 0) own = Math.Min(remaining, own > 0 ? Math.Min(own, family) : family);
-            return PipelinedSoloStep(remaining, own);
+            return PipelinedSoloStep(start, remaining, own);
         }
 
         /// <summary>
@@ -118,7 +118,7 @@ namespace TensorSharp.Models
         /// asked: declined for the layer alone, its 5,131-token prompt over two ggml_cuda stages took 6.68 s in 4,096-row
         /// steps against 6.43 s in one.
         /// </summary>
-        private int PipelinedSoloStep(int remaining, int own)
+        private int PipelinedSoloStep(int start, int remaining, int own)
         {
             _pipelinedSoloFallbackRows = 0;
             // A multi-node pipeline keeps the scheduler's steps (each pipelined over the nodes' stages): the fallback below is the
@@ -134,8 +134,9 @@ namespace TensorSharp.Models
             if (rest > 0 && rest <= PipelinedSoloStepTokens / 4) step = remaining;
             // On direct CUDA a chunk narrower than its own step (a family's measured rule, PipelinedPromptChunkRows, or
             // TS_PIPELINED_CHUNK) pipelines a prompt that step would have taken whole; otherwise the chunks are the step.
-            int whole = _backend == BackendType.Cuda && PipelinedChunkRows(step - 1) is > 0 and int chunk && chunk < own ? chunk : own;
-            if (step <= whole || !PipelinesPrompt(step - 1)) return own;
+            int end = start + step - 1;
+            int whole = _backend == BackendType.Cuda && PipelinedChunkRows(step - 1, end) is > 0 and int chunk && chunk < own ? chunk : own;
+            if (step <= whole || !PipelinesPrompt(step - 1, end)) return own;
             // The step it would have had: its own, else the scheduler's (the refill's chunk where no engine said).
             _pipelinedSoloFallbackRows = own > 0 ? own : _schedulerSoloStepTokens > 0 ? _schedulerSoloStepTokens : PromptChunkTokens;
             return step;
@@ -834,6 +835,7 @@ namespace TensorSharp.Models
             oldest.DraftFollowed = -1;
             oldest.RopeDelta = 0;
             oldest.VerifyRows = 0;
+            oldest.StatesAhead = false;
             oldest.ReplaySkipped = null;
             RetainedSlotsReclaimed++;
             return oldest;

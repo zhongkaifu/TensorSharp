@@ -62,15 +62,18 @@ namespace TensorSharp.Models
 
         private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
 
-        /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes (all of a step's pipelined
+        /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows that ends at position
+        /// <paramref name="end"/> takes (all of a step's pipelined
         /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>; on direct CUDA at most its lone prompt
-        /// step, the rows the device's room holds), else on direct CUDA its lone prompt
+        /// step, the rows the device's room holds), else for a mixture of many routed experts on ggml_cuda the chunks that take the
+        /// least time (<see cref="ExpertPromptChunkRows"/>), else on direct CUDA its lone prompt
         /// step (the activations the device's room holds, at most 2,048 rows: its products of prompt rows cost about the same at
         /// any rows, so 256-row chunks were slower than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere
-        /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides both.</summary>
-        private int PipelinedChunkRows(int rows) => PromptChunkTokensForTests
+        /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides them all.</summary>
+        private int PipelinedChunkRows(int rows, int end = 0) => PromptChunkTokensForTests
             ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
                 : PipelinedPromptChunkRows(rows) is > 0 and int family ? (_backend == BackendType.Cuda ? Math.Min(family, CudaPipelinedChunkRows) : family)
+                : ChunksByExpertCost ? ExpertPromptChunkRows(rows, end)
                 : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
 
         /// <summary>A family's rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes on its placement (0: the
@@ -1285,7 +1288,7 @@ namespace TensorSharp.Models
             try
             {
                 // Over local whole-layer stages the chunks pipeline: each stage works on its own chunk at once.
-                if (tokens is { Length: > 2 } && PipelinesPrompt(tokens.Length - 1))
+                if (tokens is { Length: > 2 } && PipelinesPrompt(tokens.Length - 1, _cacheSeqLen + tokens.Length - 1))
                 {
                     TryRunPipelinedPrompt(tokens, tokens.Length - 1);
                     return ForwardCore(new[] { tokens[^1] });
@@ -1294,7 +1297,22 @@ namespace TensorSharp.Models
                 // (~heads x chunk x context). Media carry positions within one forward, so they are not chunked, and a
                 // multi-node pipeline's per-op stage protocol is not chunked (its graph steps are, as one process's).
                 if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || (IsMultiNodePipeline && !RunsNodeGraphs))
-                    return ForwardCore(tokens);
+                {
+                    long arenas = _inWarmup && ChunksTeachPromptRows ? StepArenaBytesMost() : -1;
+                    float[] logits;
+                    try { logits = ForwardCore(tokens); }
+                    catch (InvalidOperationException ex) when (_inWarmup && ChunksByExpertCost && tokens is { Length: > 2 } && IsGraphAllocationFailure(ex))
+                    {
+                        // The devices have no room for the widest chunk (a model that only just fits): the warm-up leaves the stages'
+                        // arenas the size of the chunks they do have room for. (Its state is thrown away, so a stage may run rows twice.)
+                        LearnPromptRowBytesFromFailure(ex.Message, tokens.Length);
+                        FreeGraphMemory();
+                        TryRunPipelinedPrompt(tokens, tokens.Length - 1);
+                        return ForwardCore(new[] { tokens[^1] });
+                    }
+                    if (arenas >= 0) LearnPromptRowBytes(arenas, tokens.Length);
+                    return logits;
+                }
                 int last = tokens.Length - 1;
                 // The chunks' steps overlap on the device across chunk boundaries too (InRingSteps' scopes nest in this one).
                 IDisposable overlap = null;
@@ -1337,7 +1355,7 @@ namespace TensorSharp.Models
             // as a refill does: its rows but the last pipelined over the stages, which would otherwise take its steps one stage
             // after another (DeepSeek V4.1 UD-IQ2_XXS over four ggml_cuda A40 stages: a 4,096-token prompt in 5.1 s one stage
             // after another and 3.8 s pipelined, against the legacy engine's 4.0 s).
-            if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1))
+            if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1, _cacheSeqLen + tokens.Length - 1))
                 return ForwardRefillCore(tokens);
             bool call = BeginReplayCall(tokens.Length);
             try

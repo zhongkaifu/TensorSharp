@@ -39,8 +39,11 @@ namespace TensorSharp.Models
         /// prompt in 6.5 s one stage after another and 5.4 s pipelined, against the legacy engine's 5.7 s), and two chunks at
         /// least. Direct CUDA's stages pipeline too (its tensor executor's runs return with their device work queued). A node of
         /// a multi-node pipeline as graphs pipelines over every node's stages where every node can (<see cref="_nodesPipelinePrompts"/>).
+        /// The rows end at position <paramref name="end"/> (<see cref="PipelinedChunkRows"/>). The startup warm-up of a model whose
+        /// chunks follow its experts' cost (<see cref="ChunksByExpertCost"/>) runs as one step, so each stage's compute arena is
+        /// sized for the widest chunk before the first request.
         /// </summary>
-        private bool PipelinesPrompt(int count)
+        private bool PipelinesPrompt(int count, int end = 0)
         {
             if (!PipelinedPromptEnabled || PipelinedPromptDisabledForTests || _mesh == null || _rankGraphs || _mesh.TensorParallel > 1) return false;
             // A node of a multi-node pipeline: what only a node knows (its executor, its host experts) was voted at load, so every
@@ -49,7 +52,8 @@ namespace TensorSharp.Models
             if (HasPendingMedia || _pendingPositionTable != null || _followPlainPrompt) return false;
             if (StepAdapter != null) return false;
             if (!IsMultiNodePipeline && !StagesPipelineHostExperts()) return false;
-            int chunk = PipelinedChunkRows(count);
+            if (_inWarmup && ChunksByExpertCost) return false;
+            int chunk = PipelinedChunkRows(count, end);
             if (count <= chunk || chunk > _maxSequenceStepRows) return false;
             if (GraphExecutor is not { } executor || GraphUnsupportedReason() != null) return false;
             bool ggml = executor is IRankedGraphExecutor && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
@@ -148,8 +152,9 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// A step's plain prompt chunks over local whole-layer stages as one pipeline (<see cref="RunPipelinedChunks"/>'s
-        /// wavefronts): each chunk of at least <see cref="PipelinedChunkRows"/> rows but its last row, split as a lone request's
-        /// is (pieces of that many rows from its start, one sequence a piece), the pieces of every such chunk in the step one after
+        /// wavefronts): each chunk of at least <see cref="LeastPipelinedRows"/> rows (a piece, or fewer where a mixture's step costs
+        /// say so) but its last row, split as a lone request's
+        /// is (pieces of <see cref="PipelinedChunkRows"/> rows from its start, one sequence a piece), the pieces of every such chunk in the step one after
         /// another; then one step of those chunks' last rows beside the step's other rows (decode rows of requests already
         /// answering, prompt chunks shorter than a piece, a prompt a draft layer or DFlash ring follows) for the logits. A pipelined
         /// chunk's rows are then computed by the steps its request takes alone. A lone request's step (the engine's solo prefill:
@@ -158,7 +163,7 @@ namespace TensorSharp.Models
         /// chat prompt in 3.07 s against 1.86 s in 256-row chunks and 3.04 s on one GPU); several requests' prompts in one step
         /// (where the scheduler gives concurrent prompts parts of one step) had run as one step through the stages one
         /// after another (DeepSeek V4.1 over four A40s, eight ~3.3K-token prompts at once, 512 rows each a step: 346 tok/s of
-        /// prompt against the legacy's 485). A chunk shorter than a piece stays in the logits step: pieces narrower than the
+        /// prompt against the legacy's 485). A shorter chunk stays in the logits step: pieces narrower than the
         /// placement's chosen chunk cost about a chunk's time each where the products are bound by reading their weights (direct
         /// CUDA's 2,048-row chunks of other families). False (nothing run) where the step does not pipeline
         /// (<see cref="PipelinesPrompt"/> over the pipelined rows, rows handed in or out, drafter features).
@@ -171,21 +176,25 @@ namespace TensorSharp.Models
             if (features != null && Array.Exists(features, f => f != null)) return false;
             // The pieces those prompts would take together (each chunk of two rows at least, not followed), so the step's pipelined
             // prompts take PipelinedChunkRows of their rows (RunPipelinedChunks).
-            int candidateRows = 0;
+            int candidateRows = 0, end = 0;
             for (int i = 0; i < n; i++)
                 if (chunks[i] is { Length: >= 2 } c && _followPromptRequests?.ContainsKey(requestIds[i]) != true)
+                {
                     candidateRows += c.Length - 1;
-            int piece = PipelinedChunkRows(Math.Max(candidateRows, 1)), pipelinedRows = 0, prompts = 0;
+                    end = Math.Max(end, starts[i] + c.Length - 1);
+                }
+            int least = LeastPipelinedRows(PipelinedChunkRows(Math.Max(candidateRows, 1), end)), pipelinedRows = 0, prompts = 0;
+            if (ChunksByExpertCost && !HasRoomToSpare(candidateRows)) least = Math.Min(least, LeastNarrowedChunk);
             var pipelined = new bool[n];
             for (int i = 0; i < n; i++)
             {
                 if (chunks[i] is not { Length: > 0 } c) return false;
-                if (c.Length < Math.Max(2, piece) || _followPromptRequests?.ContainsKey(requestIds[i]) == true) continue;
+                if (c.Length < Math.Max(2, least) || _followPromptRequests?.ContainsKey(requestIds[i]) == true) continue;
                 pipelined[i] = true;
                 pipelinedRows += c.Length - 1;
                 prompts++;
             }
-            if (prompts == 0 || !PipelinesPrompt(pipelinedRows)) return false;
+            if (prompts == 0 || !PipelinesPrompt(pipelinedRows, end)) return false;
             if (!SupportsPerSequenceFusedForward || _slots == null) return false;
             RestorePrimaryCache();
             var slots = new Slot[n];
@@ -203,7 +212,13 @@ namespace TensorSharp.Models
                 EnsureSlotCapacity(slots[i], required, wanted: WantedCells(requestIds[i], required));
                 pieces.Add(new PipelinedPrompt(chunks[i], chunks[i].Length - 1, starts[i], slots[i]));
             }
-            RunPipelinedChunks(pieces);
+            long wavefronts = PipelinedWavefronts;
+            try { RunPipelinedChunks(pieces); }
+            catch (Exception) when (PipelinedWavefronts > wavefronts)
+            {
+                MarkStatesAhead(pieces.ConvertAll(piece => piece.Bound));
+                throw;
+            }
             var rest = new int[n][];
             var restStarts = new int[n];
             for (int i = 0; i < n; i++)
@@ -248,11 +263,15 @@ namespace TensorSharp.Models
         /// as one process's do, the network between two nodes' stages a hand-off at each wavefront's end (NodePipeline's protocol,
         /// a chunk's rows a hand-off). A chunk's steps are the ones the chunk after chunk would take on one process.</para>
         /// </summary>
-        private void RunPipelinedChunks(IReadOnlyList<PipelinedPrompt> prompts)
+        private void RunPipelinedChunks(IReadOnlyList<PipelinedPrompt> prompts, NarrowedChunks narrowed = null)
         {
-            int total = 0;
-            foreach (PipelinedPrompt prompt in prompts) total += prompt.Count;
-            int chunk = PipelinedChunkRows(total), stages = _mesh.Stages;
+            int total = 0, end = 0;
+            foreach (PipelinedPrompt prompt in prompts)
+            {
+                total += prompt.Count;
+                end = Math.Max(end, prompt.BaseStart + prompt.Count);
+            }
+            int chunk = narrowed?.Rows ?? PipelinedChunkRows(total, end), stages = _mesh.Stages;
             // A node of a multi-node pipeline (NodePipeline): its first stage's chunks come from the previous node, and its last
             // stage's go to the next one, where another node runs the head.
             bool receives = ReceivesNodeStage, sends = SendsNodeStage;
@@ -283,10 +302,26 @@ namespace TensorSharp.Models
             var onDeviceCarry = new Tensor[stages];
             var onDeviceExtra = new Tensor[stages];
             var extraLayouts = new object[stages];
+            long arenas = ChunksTeachPromptRows ? StepArenaBytesMost() : -1;
+            // Where the wavefronts' time goes (TS_SCHED_STEP_LOG=1): the devices wait while the host traces and builds the next one's
+            // graphs, hands its rows on and frees the last one's.
+            long began = StepPhaseLog ? Stopwatch.GetTimestamp() : 0, lap = began, traceTicks = 0, buildTicks = 0, runTicks = 0, handTicks = 0, freeTicks = 0;
+            void Lap(ref long ticks)
+            {
+                if (!StepPhaseLog) return;
+                long now = Stopwatch.GetTimestamp();
+                ticks += now - lap;
+                lap = now;
+            }
+            // A wavefront that found no device memory ran nothing (every stage's graph is allocated before any computes): the first
+            // chunk no stage ran, and the chunks between the stages.
+            string shortage = null;
+            int untouched = 0;
+            List<StrandedChunk> stranded = null;
             _forwardSw.Start();
             try
             {
-                for (int t = 0; t < chunks + stages - 1; t++)
+                for (int t = 0; t < chunks + stages - 1 && shortage == null; t++)
                 {
                     int first = Math.Max(0, t - chunks + 1), last = Math.Min(stages - 1, t);
                     int n = last - first + 1;
@@ -382,10 +417,13 @@ namespace TensorSharp.Models
                             outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1 && !sends, carries[i],
                                 s > 0 && extras[i] == null ? handedExtra[s - 1] : receivedExtra, extras[i], s > 0 ? extraLayouts[s - 1] : null);
                             _stageReplay = null;
+                            Lap(ref traceTicks);
                             plans[i] = steps[i].Build(replayable: false, reorder: false);
                             GraphBuilds++;
+                            Lap(ref buildTicks);
                         }
                         RunWavefront(steps, plans, first);
+                        Lap(ref runTicks);
                         GraphRuns += n;
                         PipelinedWavefronts++;
                         for (int i = 0; i < n; i++)
@@ -420,8 +458,16 @@ namespace TensorSharp.Models
                             handedCarry[s] = outputs[i].CarryAt > 0 ? (float[])plans[i].Outputs[outputs[i].CarryAt - 1].Clone() : null;
                         }
                     }
+                    catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && MayNarrowChunks(chunk, narrowed))
+                    {
+                        stranded = StrandedChunks(prompts, pieceOf, t, first, last, chunk, inputs, carries, onDevice, onDeviceCarry, handed, handedCarry);
+                        if (stranded == null) throw;
+                        shortage = ex.Message;
+                        untouched = Math.Min(t, chunks);
+                    }
                     finally
                     {
+                        Lap(ref handTicks);
                         for (int i = 0; i < n; i++)
                         {
                             steps[i]?.Dispose();
@@ -430,7 +476,16 @@ namespace TensorSharp.Models
                             carries[i]?.Dispose();
                             extras[i]?.Dispose();
                         }
+                        Lap(ref freeTicks);
                     }
+                }
+                if (arenas >= 0 && shortage == null) LearnPromptRowBytes(arenas, Math.Min(chunk, total));
+                if (StepPhaseLog && shortage == null)
+                {
+                    static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+                    Console.Error.WriteLine($"[graph] pipelined rows={total} prompts={prompts.Count} chunks={chunks} chunk={chunk} stages={stages} " +
+                        $"trace={Ms(traceTicks):F1} build={Ms(buildTicks):F1} run={Ms(runTicks):F1} handoff={Ms(handTicks):F1} " +
+                        $"dispose={Ms(freeTicks):F1} total={Ms(Stopwatch.GetTimestamp() - began):F1} ms");
                 }
             }
             finally
@@ -447,6 +502,7 @@ namespace TensorSharp.Models
                 ReleaseHandedRows();
                 EnterStage(0);
             }
+            if (shortage != null) FinishInNarrowerChunks(prompts, pieceOf, untouched, chunk, stranded, shortage, narrowed ?? new NarrowedChunks());
         }
 
         /// <summary>One wavefront's plans, the stages first .. first + n - 1: the GGML executor queues every device's graph
@@ -459,6 +515,8 @@ namespace TensorSharp.Models
         {
             string error = null;
             bool ok = true;
+            if (WavefrontAllocationFailureForTests?.Invoke(first, Array.ConvertAll(steps, step => step.Rows)) == true)
+                throw new InvalidOperationException($"{Config.Architecture} pipelined prompt wavefront failed: failed to allocate the graph's compute memory (injected).");
             if (plans.Length == 1 || GraphExecutor is not IRankedGraphExecutor ranked || GraphExecutor is TensorGraphExecutor)
             {
                 for (int i = plans.Length - 1; i >= 0 && ok; i--)

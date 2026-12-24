@@ -57,6 +57,21 @@ namespace TensorSharp.Models
         private readonly float _softcap;
         private readonly RotarySpec _rope;
 
+        /// <summary>
+        /// The rows of a pipelined prompt's chunks over whole-layer stages on ggml_cuda: 512, what the sliding-window rings take a
+        /// step, for a prompt of 1,024 rows or more. About a quarter of a 256-row chunk's time does not depend on its rows.
+        /// Muse-Glimmer 1.5 30B on two A40s (--layer-split 2), first token in s at 1K / 2K / 8K / 32K, medians of three: 256 rows
+        /// 0.340 / 0.572 / 2.13 / 8.88, 512 rows 0.350 / 0.543 / 1.91 / 8.14, one stage after another 0.387 / 0.745 / 3.02 /
+        /// 13.06; four 8K prompts at once 3,047, 3,699 and 2,603 tok/s of prompt.
+        /// </summary>
+        protected override int PipelinedPromptChunkRows(int rows)
+            => _backend == BackendType.GgmlCuda && rows >= 1024 ? Math.Min(512, MaxSequenceStepRows) : 0;
+
+        /// <summary>ggml_cuda: one of several prompts of a step still pipelines from the runtime's 256 rows on (sixteen prompts at
+        /// once get as many each of a 4,096-row step), a chunk of its own.</summary>
+        private protected override int LeastPipelinedRows(int chunk)
+            => _backend == BackendType.GgmlCuda ? Math.Min(chunk, 256) : base.LeastPipelinedRows(chunk);
+
         /// <summary>The weightless input norm's ones, one per device the stream enters on (per-op path).</summary>
         private readonly Dictionary<IAllocator, Tensor> _inputNormOnes = new(ReferenceEqualityComparer.Instance);
 

@@ -584,6 +584,7 @@ namespace TensorSharp.Models
                 owner.DraftCarry?.Dispose();
                 owner.DraftCarry = null;
                 owner.VerifyRows = 0;
+                owner.StatesAhead = false;
                 owner.Spare = false;
                 _slots[requestId] = owner;
                 // The rows past the checkpoints that stay over the slot are this request's now: a branch with a prompt of its

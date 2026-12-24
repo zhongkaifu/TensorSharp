@@ -2546,7 +2546,7 @@ namespace TensorSharp.Runtime.Scheduling
                 {
                     shortage = ex;
                     ran = new int[ids.Length];
-                    for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), 0, tokens[i].Length);
+                    for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), -1, tokens[i].Length);
                     NoteMemoryDeferral(ids, ran, tokens, ex);
                     return true;
                 }
@@ -2557,6 +2557,12 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 if (ran == null || ran[i] >= tokens[i].Length) return false;
                 var seq = batch[i].Work.Sequence;
+                if (ran[i] < 0)
+                {
+                    // Its state is ahead of its rows (DeviceMemoryExhaustedException.RowsRun): taken again, they gave other tokens.
+                    FailUnified(seq, shortage!, results);
+                    return true;
+                }
                 if (yielding?.Contains(i) == true)
                 {
                     // Its slot goes back; it is admitted again (and prefills again) once a running request finishes. A token it
@@ -2709,7 +2715,7 @@ namespace TensorSharp.Runtime.Scheduling
         {
             yielding = null;
             foreach (string id in ids)
-                if (rowsRun.GetValueOrDefault(id) > 0) return true;
+                if (rowsRun.GetValueOrDefault(id) != 0) return true;   // (-1: it ends, and gives its memory back)
             if (_scheduler.RunningCount > ids.Length) return true;
             // Nothing ran and every running request is here: the ones still in their prompt (no token streamed, so their
             // recompute is their prompt again), the latest admitted first, give their slots back; the earliest admitted stays.
@@ -2794,9 +2800,9 @@ namespace TensorSharp.Runtime.Scheduling
         {
             int waiting = 0;
             for (int i = 0; i < ids.Length; i++)
-                if (ran[i] < tokens[i].Length) waiting++;
+                if (ran[i] >= 0 && ran[i] < tokens[i].Length) waiting++;
             MemoryDeferrals += waiting;
-            if (Interlocked.Increment(ref _memoryDeferralsReported) <= 4)
+            if (waiting > 0 && Interlocked.Increment(ref _memoryDeferralsReported) <= 4)
                 _logger.LogWarning("No device memory for part of a step ({Waiting} of {Count} request(s) did not run all their rows: {Reason}); " +
                     "they run at a later step, as the other requests progress and finish.", waiting, ids.Length, ex.Message);
         }
