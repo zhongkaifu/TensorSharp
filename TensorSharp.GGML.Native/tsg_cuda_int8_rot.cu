@@ -242,7 +242,9 @@ int grid_for(long long n)
     return (int) (blocks < 1048576 ? blocks : 1048576);
 }
 
-// A device's LoRA scratch: the activations as BF16, the factors as BF16, the shrink; its cuBLAS handle.
+// A ggml device's LoRA scratch: the activations as BF16, the factors as BF16, the shrink; its cuBLAS handle. By ggml's device
+// index and not by GPU: emulated devices of one GPU (GGML_CUDA_DEVICES) launch on streams of their own, and a product of one
+// may still be reading what another would write here.
 struct LoraState
 {
     std::mutex mu;
@@ -512,9 +514,9 @@ bool cuda_int8_rot_gemm_lora(ggml_backend* backend, ggml_tensor* node, const Int
     std::int64_t R = 0, upElems = 0;
     for (int p = 0; p < n; p++) { R += ranks[p]; upElems += outs[p] * ranks[p]; }
 
-    const int device = select(backend);
+    (void) select(backend);
     const cudaStream_t stream = stream_of(backend);
-    LoraState& s = lora_state(device);
+    LoraState& s = lora_state(static_cast<ggml_backend_cuda_context*>(backend->context)->device);
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.handle == nullptr && cublasCreate(&s.handle) != CUBLAS_STATUS_SUCCESS) { s.handle = nullptr; return false; }
     if (cublasSetStream(s.handle, stream) != CUBLAS_STATUS_SUCCESS) return false;
@@ -571,7 +573,7 @@ void cuda_int8_rot_release()
         LoraState& s = lora_state(d);
         std::lock_guard<std::mutex> lock(s.mu);
         if (s.handle == nullptr && s.x == nullptr && s.f == nullptr) continue;
-        if (cudaSetDevice(d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+        if (tsg_cuda_set_device(d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
         if (s.x != nullptr) { cudaFree(s.x); s.x = nullptr; s.xBytes = 0; }
         if (s.f != nullptr) { cudaFree(s.f); s.f = nullptr; s.fBytes = 0; }
         if (s.handle != nullptr) { cublasDestroy(s.handle); s.handle = nullptr; }
