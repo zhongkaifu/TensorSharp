@@ -194,7 +194,8 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     /// rank's copy (kept by shape), the causal masks and the pooled selections' visibility (shared by the ranks, in buffers
     /// rented from the model and given back when the step has run, possibly longer than the next step's masks). A prompt after
     /// a longer one and after one of the same length answers as on a fresh model, bit for bit. ggml_cpu's ranks are loopback
-    /// ranks (its masks are host values, as ggml_cuda's are by default); ggml_cuda's are the devices.
+    /// ranks and its masks host values; ggml_cuda's ranks are the devices, which make the causal masks themselves: no buffer is
+    /// rented for one.
     /// </summary>
     [GgmlFact(BackendType.GgmlCpu)]
     public void ReusedPromptStepBuffersAnswerAsFreshOnesOnGgmlCpu() => ReusedPromptStepBuffers(BackendType.GgmlCpu);
@@ -222,6 +223,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
         }
         float[] afterLonger, afterSame;
         int rowBuffers, maskBuffers;
+        bool deviceMasks;
         Glm5NextRuntimeModel reused = Create(out IDisposable reusedGroup);
         try
         {
@@ -232,6 +234,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
             afterSame = (float[])reused.Forward(second).Clone();
             rowBuffers = reused.StepRowBuffersForTests;
             maskBuffers = reused.StepMaskBuffersHeldForTests;
+            deviceMasks = reused.GraphExecutorForTests.Capabilities.StructuralCausalMasks;
         }
         finally
         {
@@ -239,7 +242,10 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
             reusedGroup?.Dispose();
         }
         Assert.True(rowBuffers > 0, "no prompt step kept a row buffer");
-        Assert.True(maskBuffers > 0, "no prompt step's mask buffer was given back for the next");
+        Assert.Equal(backend == BackendType.GgmlCuda, deviceMasks);
+        Assert.True(maskBuffers > 0 != deviceMasks, deviceMasks
+            ? $"{maskBuffers} host buffers were rented for masks the device makes"
+            : "no prompt step's mask buffer was given back for the next");
         Assert.True(MuseGlimmerGoldens.Sha(Fresh(first)) == MuseGlimmerGoldens.Sha(afterLonger), "a prompt after a longer one answers otherwise");
         Assert.True(MuseGlimmerGoldens.Sha(Fresh(second)) == MuseGlimmerGoldens.Sha(afterSame), "a prompt after one of its length answers otherwise");
         output.WriteLine($"{backend} tp 2: {rowBuffers} row buffers kept, {maskBuffers} mask buffers held; both prompts bit for bit a fresh model's");
