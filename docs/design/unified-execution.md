@@ -1793,9 +1793,16 @@ best of two runs), prefill tok/s for a 1,024- and an 8,192-token prompt:
   chunks between the stages go through the stages they still miss and the rest of the prompt pipelines on in chunks of half the
   rows or fewer (`FinishInNarrowerChunks`); no stage runs a row twice, so recurrent states stay right. Down to 256 rows, then
   idle conversations are given up once, then the request fails as a step without memory does. Not over nodes, with experts on
-  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). A step that passes the stages one after another
-  (a short prompt, a decode step) likewise repeats only the stage that found no memory: repeated from its first stage, it had
-  advanced the recurrent states of the stages before it twice. `TS_PREFILL_CHUNK` (2,048) remains the chunk of a refill run one after another.
+  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). `TS_PREFILL_CHUNK` (2,048) remains the chunk of
+  a refill run one after another.
+* A step that passes the stages one after another (a short prompt, a decode step, a draft window's verify) and finds no memory
+  on a later stage repeats that stage alone, twice, with more given up each time. It cannot go back to its first stage where
+  the model keeps recurrent states: those of the stages before have moved on, and the step repeated on them gave other logits
+  without a message (Qwen4's test model: up to 5.9e-2 away). So where the third try fails too, the step ends there: its slots are
+  marked (`Slot.StatesAhead`), no caller repeats it (`MayRunAgain`), `DeviceMemoryExhaustedException.RowsRun` names their
+  requests with -1, and the engine ends those requests with the memory's error (HTTP 507 on the server), keeps nothing of
+  them for later turns, and lets the other requests go on. A tensor-parallel group's stage (`--tp` with `--layer-split`) ends
+  the step at its first shortage. A model without such states repeats the step as before.
 * The steps: a model whose lone prompts pipeline asks the scheduler for steps of 8,192 tokens (`ISoloPrefillBudgetModel`,
   Muse Spark's rule: a remainder of at most 2,048 joins the step before it), since the stages fill and drain once a step.
   It keeps the scheduler's steps once a prompt was followed (the engine speculates or feeds a DFlash ring: those steps do not
@@ -1842,6 +1849,8 @@ four at 8K (an 8,192-token step). A chunk has at most 2,048 rows, as many as the
 and so sizes every stage's arena for them (only a longer window grows it after that), and no more than the sliding-window rings
 take, the family's steps carry at that window, and every card has room for (the bytes a row took, learned from the warm-up on).
 Of several prompts in a step each with 700 rows or more is chunks of its own; shorter ones stay in the step of the last rows.
+Where a card has not room for twice the rows (by the bytes a row took), prompts of more than 256 rows go pipelined even where
+one step is the faster way: only wavefronts can go on narrower.
 The rule holds for models with at least 16 times as many experts a layer
 as a row uses, all of them on the `ggml_cuda` stages of one process. By their expert counts the shared runtime's Qwen3.5 and
 3.6 mixtures, Qwen 3.8 Flash Next, Qwen3-VL's mixtures, GPT-OSS 120B and Nemotron's Bolt and Super take it too; they were not

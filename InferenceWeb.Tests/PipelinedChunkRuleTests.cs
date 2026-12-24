@@ -150,6 +150,7 @@ public sealed class PipelinedChunkRuleTests : IDisposable
     private StandardDecoderModel Open(string family, BackendType backend, int stages) => family switch
     {
         "qwen4" => new Qwen4ExpRuntimeModel(Fixture(), backend, layerSplitDegree: stages),
+        "qwen4-tp2" => new Qwen4ExpRuntimeModel(Fixture(), backend, layerSplitDegree: stages, tpDegree: 2, tpGroup: new SimulatedDeviceGroup(2 * stages)),
         "qwen3vl" => new Qwen3VLModel(new DenseDecoderSyntheticModelBuilder
         {
             Architecture = "qwen3vlmoe", PreTokenizer = "qwen2", IncludeMistralControlTokens = false, IncludeQkNorms = true,
@@ -210,83 +211,97 @@ public sealed class PipelinedChunkRuleTests : IDisposable
     /// the random weights carry it on. The stages themselves change no bit.</summary>
     private static double CutTolerance(string family) => family == "qwen4" ? 1e-2 : 1e-4;
 
-    /// <summary>The same measured where the test runs: twice the most ONE device's logits move when <paramref name="prompt"/> is cut
-    /// into pieces of <paramref name="pieces"/> rows in place of one step, but <see cref="CutTolerance"/> at least. (The fixture's
-    /// 3,000-token prompt on two A40s: 1.5e-2 in two chunks, with the bits of those chunks one after another.)</summary>
-    private double CutToleranceOn(string family, BackendType backend, int[] prompt, params int[] pieces)
+    /// <summary>The same measured where the test runs: twice the most ONE device's logits move between running
+    /// <paramref name="prompt"/> in steps of the rows <paramref name="widths"/>[0] says and of those each other entry says, the last row a
+    /// step of its own and <paramref name="tokens"/> after it, but <see cref="CutTolerance"/> at least. (On one A40 the fixture's
+    /// 3,000-token prompts move by up to 1.7e-2; two stages at the same widths change no bit of that.)</summary>
+    private double CutToleranceOn(string family, BackendType backend, int[] prompt, int[] tokens, params int[][] widths)
     {
-        List<float[]> Serve(int piece)
-        {
-            using StandardDecoderModel model = Open(family, backend, 1);
-            string[] id = { "r" };
-            model.EnsureSequenceSlot("r", prompt.Length + 8);
-            var logits = new float[1][];
-            var all = new List<float[]>();
-            for (int from = 0; from < prompt.Length - 1; from += piece)
-                Assert.True(model.TryForwardUnified(id, new[] { prompt[from..Math.Min(prompt.Length - 1, from + piece)] }, new[] { from }, logits));
-            int at = prompt.Length - 1;
-            foreach (int token in new[] { prompt[^1], 9, 17, 30 })
-            {
-                Assert.True(model.TryForwardUnified(id, new[] { new[] { token } }, new[] { at++ }, logits));
-                all.Add((float[])logits[0].Clone());
-            }
-            return all;
-        }
-        List<float[]> whole = Serve(prompt.Length);
-        double most = pieces.Max(piece => Serve(piece).Select((row, i) => Apart(whole[i], row)).Max());
-        _output.WriteLine($"{family} on one {backend} device: cut into pieces of {string.Join(" / ", pieces)} rows, relL2 {most:E2} from the prompt as one step");
+        List<float[]>[] rows = Array.ConvertAll(widths, w => InSteps(family, 1, backend, prompt, w, tokens));
+        double most = rows.Skip(1).Max(other => rows[0].Zip(other, Apart).Max());
+        _output.WriteLine($"{family} on one {backend} device: steps of {string.Join(", or of ", widths.Select(w => string.Join(" + ", w)))} rows, relL2 {most:E2}");
         return Math.Max(CutTolerance(family), 2 * most);
     }
+
+    /// <summary>The logits after <paramref name="prompt"/>, run in steps of <paramref name="widths"/> rows and what they leave as the last,
+    /// one stage after another, and after each of <paramref name="tokens"/>.</summary>
+    private List<float[]> InSteps(string family, int stages, BackendType backend, int[] prompt, IReadOnlyList<int> widths, int[] tokens)
+    {
+        using StandardDecoderModel model = Open(family, backend, stages);
+        model.PipelinedPromptDisabledForTests = true;
+        string[] id = { "r" };
+        model.EnsureSequenceSlot("r", prompt.Length + 8);
+        var logits = new float[1][];
+        int at = 0;
+        foreach (int rows in widths.Append(prompt.Length - widths.Sum()))
+            Assert.True(model.TryForwardUnified(id, new[] { prompt[at..(at += rows)] }, new[] { at - rows }, logits));
+        var all = new List<float[]> { (float[])logits[0].Clone() };
+        foreach (int token in tokens)
+        {
+            Assert.True(model.TryForwardUnified(id, new[] { new[] { token } }, new[] { prompt.Length + all.Count - 1 }, logits));
+            all.Add((float[])logits[0].Clone());
+        }
+        Assert.Equal(0, model.PipelinedWavefronts);
+        return all;
+    }
+
+    private static int Best(float[] logits) => Array.IndexOf(logits, logits.Max());
 
     private static double Apart(float[] expected, float[] actual)
         => Math.Sqrt(expected.Zip(actual, (x, y) => (double)(x - y) * (x - y)).Sum()) / Math.Sqrt(expected.Sum(v => (double)v * v));
 
-    /// <summary>A lone prompt through the server's route at the rule's chunks: the logits of the same chunks one after another
-    /// bit for bit, those of the prompt as one step within what cutting it changes on one device (<see cref="CutTolerance"/>),
-    /// and the same decode tokens after either.</summary>
+    /// <summary>The largest relative L2 between two runs' logits; their most likely tokens must be the same.</summary>
+    private static double FurthestApart(List<float[]> expected, List<float[]> actual)
+    {
+        Assert.Equal(expected.Select(Best), actual.Select(Best));
+        return expected.Zip(actual, Apart).Max();
+    }
+
+    /// <summary>A lone prompt through the server's route at the rule's chunks: the logits of the same chunks one after another, over the
+    /// same stages and on ONE device, bit for bit, and the decode steps' after them. The prompt as one step is one device's to the
+    /// bit too; between the two lies what cutting a prompt changes on one device (<see cref="CutTolerance"/>).</summary>
     [Theory]
     [MemberData(nameof(Families))]
     public void ALonePromptIsItsChunksOneAfterAnother(string family, int stages)
         => AssertLonePrompt(family, stages, BackendType.Cpu, Tokens(75, 7), (6, 64), CutTolerance(family));
 
-    private void AssertLonePrompt(string family, int stages, BackendType backend, int[] prompt, (int, int)? cost, double tolerance)
+    /// <summary>(Without a <paramref name="tolerance"/> the distance to the prompt as one step is one device's, reported only.)</summary>
+    private void AssertLonePrompt(string family, int stages, BackendType backend, int[] prompt, (int, int)? cost, double? tolerance)
     {
-        (List<float[]> Rows, int Wavefronts, int Chunk) Serve(string way)
+        (List<float[]> Rows, int Wavefronts, int Chunk) Serve(bool pipelined, int[]? tokens)
         {
             using StandardDecoderModel model = Open(family, backend, stages);
             model.ExpertChunkCostForTests = cost;
             int rows = prompt.Length - 1, chunk = model.PipelinedChunkRowsForTests(rows, rows);
-            model.PipelinedPromptForTests = way == "pipelined" && backend == BackendType.Cpu;
-            model.PipelinedPromptDisabledForTests = way != "pipelined";
+            model.PipelinedPromptForTests = pipelined && backend == BackendType.Cpu;
+            model.PipelinedPromptDisabledForTests = !pipelined;
             string[] id = { "r" };
             model.EnsureSequenceSlot("r", prompt.Length + 8);
             var logits = new float[1][];
-            if (way == "chunks")
-            {
-                for (int from = 0; from < rows; from += chunk)
-                    Assert.True(model.TryForwardUnified(id, new[] { prompt[from..Math.Min(rows, from + chunk)] }, new[] { from }, logits));
-                Assert.True(model.TryForwardUnified(id, new[] { prompt[rows..] }, new[] { rows }, logits));
-            }
-            else Assert.True(model.TryForwardUnified(id, new[] { prompt }, new[] { 0 }, logits));
+            Assert.True(model.TryForwardUnified(id, new[] { prompt }, new[] { 0 }, logits));
             var all = new List<float[]> { (float[])logits[0].Clone() };
             for (int i = 0; i < 3; i++)
             {
-                Assert.True(model.TryForwardUnified(id, new[] { new[] { Array.IndexOf(all[^1], all[^1].Max()) } }, new[] { prompt.Length + i }, logits));
+                Assert.True(model.TryForwardUnified(id, new[] { new[] { tokens?[i] ?? Best(all[^1]) } }, new[] { prompt.Length + i }, logits));
                 all.Add((float[])logits[0].Clone());
             }
             return (all, model.PipelinedWavefronts, chunk);
         }
-        var chunks = Serve("chunks");
-        var pipelined = Serve("pipelined");
-        var whole = Serve("whole");
-        int pieces = (prompt.Length - 1 + chunks.Chunk - 1) / chunks.Chunk;
-        Assert.True(pieces >= 2, $"the prompt is one chunk ({chunks.Chunk} rows)");
+        var pipelined = Serve(pipelined: true, null);
+        int[] tokens = pipelined.Rows.Take(3).Select(Best).ToArray();
+        var whole = Serve(pipelined: false, tokens);
+        int pieces = (prompt.Length - 1 + pipelined.Chunk - 1) / pipelined.Chunk;
+        Assert.True(pieces >= 2, $"the prompt is one chunk ({pipelined.Chunk} rows)");
         Assert.Equal(pieces + stages - 1, pipelined.Wavefronts);
         Assert.Equal(0, whole.Wavefronts);
-        AssertBits(chunks.Rows, pipelined.Rows, $"{family} on {backend} over {stages} stages in {pieces} chunks of {chunks.Chunk}");
+        int[] widths = Enumerable.Range(0, pieces).Select(i => Math.Min(pipelined.Chunk, prompt.Length - 1 - i * pipelined.Chunk)).ToArray();
+        string what = $"{family} on {backend} over {stages} stages in {pieces} chunks of {pipelined.Chunk}";
+        AssertBits(InSteps(family, stages, backend, prompt, widths, tokens), pipelined.Rows, $"{what}, against the same one after another");
+        AssertBits(InSteps(family, 1, backend, prompt, widths, tokens), pipelined.Rows, $"{what}, against the same on one device");
+        AssertBits(InSteps(family, 1, backend, prompt, Array.Empty<int>(), tokens), whole.Rows, $"{family} on {backend} over {stages} stages as one step, against one device");
         double most = FurthestApart(whole.Rows, pipelined.Rows);
-        _output.WriteLine($"{family} on {backend} over {stages} stages: {pieces} chunks of {chunks.Chunk} rows; from the prompt as one step relL2 {most:E2}");
-        Assert.True(most <= tolerance, $"{family} on {backend}: relL2 {most:E2} from the prompt as one step");
+        _output.WriteLine($"{what}: the bits of one device; from the prompt as one step relL2 {most:E2}");
+        Assert.True(tolerance == null || most <= tolerance, $"{what}: relL2 {most:E2} from the prompt as one step");
     }
 
     /// <summary>The startup warm-up's prompt runs as one step through the stages where the same prompt pipelines afterwards, so each
@@ -305,40 +320,48 @@ public sealed class PipelinedChunkRuleTests : IDisposable
 
     // ---------------------------------------------------------------- devices without room for a wide chunk
 
-    public static TheoryData<string, int, int, int> Shortages()
+    public static TheoryData<string, int, int, int, bool> Shortages()
     {
-        var data = new TheoryData<string, int, int, int>();
+        var data = new TheoryData<string, int, int, int, bool>();
         // Family, stages, the wavefront that first finds no memory (0: nothing ran; 1 and 2: chunks lie between the stages; the
-        // last: every chunk ran but on the last stage), and how many tries in a row fail.
+        // last: every chunk ran but on the last stage), how many tries in a row fail, and whether a chunk may be cut narrower.
         foreach ((string family, int stages) in new[] { ("qwen4", 2), ("qwen4", 3), ("qwen3vl", 2), ("gemma4", 2) })
             foreach (int wavefront in new[] { 0, 1, 2, 4 })
-                data.Add(family, stages, wavefront, 1);
-        data.Add("qwen4", 2, 1, 3);
-        data.Add("qwen4", 3, 2, 3);
+                foreach (bool narrower in new[] { true, false })
+                    data.Add(family, stages, wavefront, 1, narrower);
+        data.Add("qwen4", 2, 1, 3, true);
+        data.Add("qwen4", 3, 2, 3, true);
         return data;
     }
 
     /// <summary>
     /// A wavefront that finds no device memory does not fail its prompt: the chunks between the stages go through the stages they
     /// miss and the rest pipelines in narrower chunks. No stage runs a row twice (Qwen4's recurrent states and n-gram history would
-    /// count it twice), so the logits are the prompt's within what cutting it elsewhere changes, and the decode steps' after them.
+    /// count it twice): where the chunks stay as wide, because idle conversations gave up their memory, the logits and the decode
+    /// steps' after them are those of the prompt with room, bit for bit; narrower, they are within what cutting it elsewhere changes.
     /// </summary>
     [Theory]
     [MemberData(nameof(Shortages))]
-    public void AWavefrontWithoutMemoryGoesOnNarrower(string family, int stages, int wavefront, int tries)
-        => AssertShortage(family, stages, BackendType.Cpu, Tokens(75, 21), wavefront, tries, (6, 24), least: 4, CutTolerance(family));
+    public void AWavefrontWithoutMemoryGoesOnNarrower(string family, int stages, int wavefront, int tries, bool narrower)
+        => AssertShortage(family, stages, BackendType.Cpu, Tokens(75, 21), wavefront, tries, (6, 24), narrower ? 4 : 24);
 
-    private void AssertShortage(string family, int stages, BackendType backend, int[] prompt, int wavefront, int tries, (int, int) cost, int least, double tolerance)
+    private void AssertShortage(string family, int stages, BackendType backend, int[] prompt, int wavefront, int tries, (int, int) cost, int least)
     {
-        (List<float[]> Rows, int Narrowed, int Failed) Serve(bool shortage)
+        // The rows of each stage's steps, in their order.
+        (List<float[]> Rows, int Narrowed, int Failed, List<int>[] Widths) Serve(bool shortage, int[]? tokens)
         {
             using StandardDecoderModel model = Open(family, backend, stages);
             model.ExpertChunkCostForTests = cost;
             model.LeastNarrowedChunkForTests = least;
             model.PipelinedPromptForTests = backend == BackendType.Cpu;
             int failed = 0, seen = 0;
-            if (shortage)
-                model.WavefrontAllocationFailureForTests = (first, rows) => seen++ >= wavefront && failed < tries && ++failed > 0;
+            var widths = Enumerable.Range(0, stages).Select(_ => new List<int>()).ToArray();
+            model.WavefrontAllocationFailureForTests = (first, rows) =>
+            {
+                if (shortage && seen++ >= wavefront && failed < tries && ++failed > 0) return true;
+                for (int i = 0; i < rows.Length; i++) widths[first + i].Add(rows[i]);
+                return false;
+            };
             string[] id = { "r" };
             model.EnsureSequenceSlot("r", prompt.Length + 8);
             var logits = new float[1][];
@@ -347,103 +370,82 @@ public sealed class PipelinedChunkRuleTests : IDisposable
             var all = new List<float[]> { (float[])logits[0].Clone() };
             for (int i = 0; i < 3; i++)
             {
-                Assert.True(model.TryForwardUnified(id, new[] { new[] { Array.IndexOf(all[^1], all[^1].Max()) } }, new[] { prompt.Length + i }, logits));
+                Assert.True(model.TryForwardUnified(id, new[] { new[] { tokens?[i] ?? Best(all[^1]) } }, new[] { prompt.Length + i }, logits));
                 all.Add((float[])logits[0].Clone());
             }
-            return (all, model.PipelinedPromptsNarrowed, failed);
+            return (all, model.PipelinedPromptsNarrowed, failed, widths);
         }
-        var plain = Serve(shortage: false);
-        var narrowed = Serve(shortage: true);
+        var plain = Serve(shortage: false, null);
+        int[] tokens = plain.Rows.Take(3).Select(Best).ToArray();
+        var narrowed = Serve(shortage: true, tokens);
         Assert.Equal(0, plain.Narrowed);
         Assert.Equal(tries, narrowed.Failed);
         Assert.Equal(tries, narrowed.Narrowed);
+        Assert.All(narrowed.Widths, rows => Assert.Equal(prompt.Length - 1, rows.Sum()));   // (every row once on every stage)
+        string what = $"{family} on {backend} over {stages} stages, wavefront {wavefront} short {tries}x, " +
+            $"steps of {string.Join(" / ", narrowed.Widths.Select(rows => string.Join(" + ", rows)))} rows by stage";
         double most = FurthestApart(plain.Rows, narrowed.Rows);
-        _output.WriteLine($"{family} on {backend} over {stages} stages, wavefront {wavefront} short {tries}x: relL2 {most:E2} from the prompt with room");
-        Assert.True(most <= tolerance, $"{family} on {backend}, wavefront {wavefront} short {tries}x: relL2 {most:E2} from the prompt with room");
+        _output.WriteLine($"{what}: relL2 {most:E2} from the prompt with room");
+        if (least >= plain.Widths[0].Max())
+        {
+            Assert.All(narrowed.Widths, rows => Assert.Equal(plain.Widths[0], rows));
+            AssertBits(plain.Rows, narrowed.Rows, what);
+            return;
+        }
+        double tolerance = backend == BackendType.Cpu ? CutTolerance(family)
+            : CutToleranceOn(family, backend, prompt, tokens, narrowed.Widths.Prepend(plain.Widths[0]).Select(rows => rows.ToArray()).ToArray());
+        Assert.True(most <= tolerance, $"{what}: relL2 {most:E2} from the prompt with room, over {tolerance:E2}");
     }
 
-    /// <summary>
-    /// Several prompts of one step, a wavefront of which finds no memory: the chunks between the stages are finished, the prompt
-    /// that was cut goes on where it was and the prompts after it follow, all narrower. Every request keeps its own rows: its logits
-    /// are those of the step with room within what cutting a prompt elsewhere changes, and the next tokens are the same.
-    /// </summary>
+    /// <summary>Memory that never comes again after some wavefronts: the prompt narrows to the least chunk, gives up idle memory once and
+    /// then the step ends without memory. It says which request may run again: the reply in the same step, whose row did not run,
+    /// and the prompt only where nothing of it ran, or where the model keeps no recurrent states (Qwen4's delta nets have moved on by
+    /// then). Both then give the logits of a run with room, and so does the next request in the slot of the one that ended.</summary>
     [Theory]
-    [InlineData("qwen4", 2, 1)]
-    [InlineData("qwen4", 2, 3)]
-    [InlineData("qwen4", 3, 4)]
-    [InlineData("qwen3vl", 2, 2)]
-    [InlineData("gemma4", 2, 4)]
-    public void SeveralPromptsWithoutMemoryGoOnNarrower(string family, int stages, int wavefront)
+    [InlineData("qwen4", 0)]
+    [InlineData("qwen4", 1)]
+    [InlineData("qwen4", 3)]
+    [InlineData("qwen3vl", 1)]
+    public void AWavefrontThatNeverFindsMemoryEndsItsPromptAlone(string family, int wavefront)
     {
-        int[][] prompts = { Tokens(41, 31), Tokens(23, 32), Tokens(37, 33), Tokens(5, 34) };
-        string[] ids = { "a", "b", "c", "short" };
-        (List<float[]> Rows, int Narrowed, int Pipelined) Serve(bool shortage)
+        int[] prompt = Tokens(75, 3), started = Tokens(9, 4);
+        bool ends = family == "qwen4" && wavefront > 0;
+        List<float[]> Serve(bool shortage)
         {
-            using StandardDecoderModel model = Open(family, BackendType.Cpu, stages);
-            model.ExpertChunkCostForTests = (6 * (stages - 1), 24);   // (the short prompt stays below what pipelines alone)
-            model.LeastNarrowedChunkForTests = 4;
+            using StandardDecoderModel model = Open(family, BackendType.Cpu, 2);
+            model.ExpertChunkCostForTests = (6, 24);
+            model.LeastNarrowedChunkForTests = 6;
             model.PipelinedPromptForTests = true;
-            int seen = 0;
-            if (shortage) model.WavefrontAllocationFailureForTests = (_, _) => seen++ == wavefront;
-            foreach (string id in ids) model.EnsureSequenceSlot(id, 64);
-            var logits = new float[ids.Length][];
-            Assert.True(model.TryForwardUnified(ids, prompts, new int[ids.Length], logits));
-            var rows = logits.Select(l => (float[])l.Clone()).ToList();
-            for (int step = 0; step < 2; step++)
+            var all = new List<float[]>();
+            void Step(string[] ids, int[][] rows, int[] starts)
             {
-                int[][] next = rows.Skip(rows.Count - ids.Length).Select(r => new[] { Array.IndexOf(r, r.Max()) }).ToArray();
-                Assert.True(model.TryForwardUnified(ids, next, prompts.Select(p => p.Length + step).ToArray(), logits));
-                rows.AddRange(logits.Select(l => (float[])l.Clone()));
+                var logits = new float[ids.Length][];
+                Assert.True(model.TryForwardUnified(ids, rows, starts, logits));
+                all.AddRange(logits.Select(l => (float[])l.Clone()));
             }
-            return (rows, model.PipelinedPromptsNarrowed, model.PipelinedSlotPrompts);
+            model.EnsureSequenceSlot("reply", 96);
+            Step(new[] { "reply" }, new[] { started }, new[] { 0 });
+            model.EnsureSequenceSlot("a", 96);
+            if (shortage)
+            {
+                int seen = 0;
+                model.WavefrontAllocationFailureForTests = (_, _) => seen++ >= wavefront;
+                var error = Assert.Throws<DeviceMemoryExhaustedException>(
+                    () => model.TryForwardUnified(new[] { "reply", "a" }, new[] { new[] { 9 }, prompt }, new[] { started.Length, 0 }, new float[2][]));
+                Assert.Equal((0, ends ? -1 : 0), (error.RowsRun!.GetValueOrDefault("reply"), error.RowsRun!.GetValueOrDefault("a")));
+                model.WavefrontAllocationFailureForTests = null;
+                if (ends)
+                {
+                    // Its request ends; the next one takes the slot from the pool.
+                    model.OnSequenceReleased("a");
+                    model.EnsureSequenceSlot("a", 96);
+                }
+            }
+            Step(new[] { "reply", "a" }, new[] { new[] { 9 }, prompt }, new[] { started.Length, 0 });
+            Step(new[] { "reply", "a" }, new[] { new[] { 17 }, new[] { 30 } }, new[] { started.Length + 1, prompt.Length });
+            return all;
         }
-        var plain = Serve(shortage: false);
-        var narrowed = Serve(shortage: true);
-        Assert.Equal((0, 3), (plain.Narrowed, plain.Pipelined));
-        Assert.Equal((1, 3), (narrowed.Narrowed, narrowed.Pipelined));
-        double most = FurthestApart(plain.Rows, narrowed.Rows);
-        _output.WriteLine($"{family} over {stages} stages, three prompts at once, wavefront {wavefront} short: relL2 {most:E2} from the step with room");
-        Assert.True(most <= CutTolerance(family), $"{family}, wavefront {wavefront} short: relL2 {most:E2} from the step with room");
-    }
-
-    /// <summary>The largest relative L2 between two runs' logits; their most likely tokens must be the same.</summary>
-    private static double FurthestApart(List<float[]> expected, List<float[]> actual)
-    {
-        Assert.Equal(expected.Count, actual.Count);
-        double most = 0;
-        for (int i = 0; i < expected.Count; i++)
-        {
-            Assert.Equal(Array.IndexOf(expected[i], expected[i].Max()), Array.IndexOf(actual[i], actual[i].Max()));
-            most = Math.Max(most, Apart(expected[i], actual[i]));
-        }
-        return most;
-    }
-
-    /// <summary>Memory that never comes: the prompt narrows to the least chunk, gives up idle memory once and then fails as a step without
-    /// memory does, and the next request is served.</summary>
-    [Fact]
-    public void AWavefrontThatNeverFindsMemoryFailsItsPromptAlone()
-    {
-        using StandardDecoderModel model = Open("qwen4", BackendType.Cpu, 2);
-        model.ExpertChunkCostForTests = (6, 24);
-        model.LeastNarrowedChunkForTests = 6;
-        model.PipelinedPromptForTests = true;
-        model.EnsureSequenceSlot("a", 96);
-        model.WavefrontAllocationFailureForTests = (_, _) => true;
-        var logits = new float[1][];
-        int[] prompt = Tokens(75, 3);
-        Assert.Throws<TensorSharp.Runtime.Scheduling.DeviceMemoryExhaustedException>(
-            () => model.TryForwardUnified(new[] { "a" }, new[] { prompt }, new[] { 0 }, logits));
-        model.WavefrontAllocationFailureForTests = null;
-        model.EnsureSequenceSlot("b", 96);
-        Assert.True(model.TryForwardUnified(new[] { "b" }, new[] { prompt }, new[] { 0 }, logits));
-        float[] after = (float[])logits[0].Clone();
-        using StandardDecoderModel fresh = Open("qwen4", BackendType.Cpu, 2);
-        fresh.ExpertChunkCostForTests = (6, 24);
-        fresh.PipelinedPromptForTests = true;
-        fresh.EnsureSequenceSlot("b", 96);
-        Assert.True(fresh.TryForwardUnified(new[] { "b" }, new[] { prompt }, new[] { 0 }, logits));
-        AssertBits(new List<float[]> { (float[])logits[0].Clone() }, new List<float[]> { after }, "the request after one that found no memory");
+        AssertBits(Serve(shortage: false), Serve(shortage: true), $"{family}, no memory from wavefront {wavefront} on");
     }
 
     /// <summary>A model that only just fits: the warm-up's prompt finds no room as one step, so it runs in the chunks there is room for,
@@ -492,25 +494,145 @@ public sealed class PipelinedChunkRuleTests : IDisposable
         AssertBits(Serve(shortage: false), Serve(shortage: true), $"{family} over {stages} stages, stage {failing - 1} short once");
     }
 
+    /// <summary>
+    /// A later stage that finds no memory even with everything idle given back, and then there is memory again: the step ends, for
+    /// good where the stages before it have moved recurrent states on (Qwen4): repeated from its first stage, as every caller does
+    /// with a step without memory, it gave logits up to 5.9e-2 away and no message. Its requests say so (-1 rows ran), and the next
+    /// ones in their slots give the logits of a run with room. A model without such states repeats it, to the same bits.
+    /// </summary>
+    [Theory]
+    [InlineData("qwen4", 2, "prompt")]
+    [InlineData("qwen4", 3, "prompt")]
+    [InlineData("qwen4", 2, "decode")]
+    [InlineData("qwen4", 3, "decode")]
+    [InlineData("qwen4", 2, "several")]
+    [InlineData("qwen4", 3, "several")]
+    [InlineData("qwen4-tp2", 2, "prompt")]
+    [InlineData("qwen4-tp2", 2, "decode")]
+    [InlineData("qwen4-tp2", 2, "several")]
+    [InlineData("qwen3vl", 2, "prompt")]
+    [InlineData("qwen3vl", 2, "decode")]
+    [InlineData("qwen3vl", 2, "several")]
+    public void AStepIsNotRepeatedOnStatesAnEarlierStageMovedOn(string family, int stages, string kind)
+    {
+        int[][] prompts = { Tokens(40, 5), Tokens(12, 6), Tokens(9, 7) };
+        string[] ids = { "a", "b", "c" };
+        // A stage of one device is tried three times; a tensor-parallel group's (--tp 2 --layer-split 2) once.
+        int tries = family == "qwen4-tp2" ? 1 : 3;
+        (List<float[]> Rows, bool Ended) Serve(bool shortage)
+        {
+            using StandardDecoderModel model = Open(family, BackendType.Cpu, stages);
+            var all = new List<float[]>();
+            bool ended = false;
+            // The step's requests, their rows and where they start; "a"'s prompt, its first token, or its prompt beside two replies.
+            int[] of = kind == "several" ? new[] { 1, 0, 2 } : new[] { 0 };
+            int[][] rows = kind == "several" ? new[] { new[] { 9 }, prompts[0], new[] { 17 } } : kind == "decode" ? new[] { new[] { 9 } } : new[] { prompts[0] };
+            int[] starts = kind == "several" ? new[] { prompts[1].Length, 0, prompts[2].Length } : new[] { kind == "decode" ? prompts[0].Length : 0 };
+            string[] names = of.Select(i => ids[i]).ToArray();
+            var logits = new float[names.Length][];
+            void Prepare()
+            {
+                foreach (int i in of) model.EnsureSequenceSlot(ids[i], 96);
+                if (kind != "prompt")
+                    foreach (int i in of)
+                        if (kind == "decode" || i != 0) Assert.True(model.TryForwardUnified(new[] { ids[i] }, new[] { prompts[i] }, new[] { 0 }, new float[1][]));
+            }
+            Prepare();
+            if (shortage)
+            {
+                int graphs = 0;
+                model.GraphAllocationFailureForTests = (_, _) => ++graphs > stages - 1 && graphs <= stages - 1 + tries;   // (the last stage's)
+                try { Assert.True(model.TryForwardUnified(names, rows, starts, logits)); }
+                catch (DeviceMemoryExhaustedException ex)
+                {
+                    ended = true;
+                    Assert.All(names, id => Assert.Equal(-1, ex.RowsRun!.GetValueOrDefault(id)));
+                }
+                Assert.True(graphs >= stages - 1 + tries, $"{graphs} graphs: the stage was not refused {tries} times");
+                model.GraphAllocationFailureForTests = null;
+                if (ended)
+                {
+                    foreach (string id in names) model.OnSequenceReleased(id);
+                    Prepare();
+                }
+            }
+            if (!shortage || ended) Assert.True(model.TryForwardUnified(names, rows, starts, logits));
+            all.AddRange(logits.Select(l => (float[])l.Clone()));
+            for (int step = 0; step < 2; step++)
+            {
+                Assert.True(model.TryForwardUnified(names, names.Select(_ => new[] { 30 + step }).ToArray(),
+                    starts.Select((at, i) => at + rows[i].Length + step).ToArray(), logits));
+                all.AddRange(logits.Select(l => (float[])l.Clone()));
+            }
+            return (all, ended);
+        }
+        var roomy = Serve(shortage: false);
+        var narrow = Serve(shortage: true);
+        Assert.Equal(family != "qwen3vl", narrow.Ended);
+        AssertBits(roomy.Rows, narrow.Rows, $"{family} over {stages} stages, {kind}: the last stage short {tries} times");
+    }
+
+    /// <summary>
+    /// A draft window's verify whose later stage never finds memory: declined, it is decoded plainly, which on a stack whose first
+    /// stage has moved its recurrent states on would continue from the wrong ones. It ends with the memory's error instead.
+    /// </summary>
+    [Fact]
+    public void AVerifyIsNotRepeatedOnStatesAnEarlierStageMovedOn()
+    {
+        using StandardDecoderModel model = Open("qwen4", BackendType.Cpu, 2);
+        int[] prompt = Tokens(20, 5);
+        model.EnsureSequenceSlot("a", 96);
+        Assert.True(model.TryForwardUnified(new[] { "a" }, new[] { prompt }, new[] { 0 }, new float[1][]));
+        int graphs = 0;
+        model.GraphAllocationFailureForTests = (_, snapshots) => snapshots && ++graphs > 1;
+        Assert.Throws<DeviceMemoryExhaustedException>(() => ((IBatchedSpeculativeTarget)model).TryBatchedSpecVerify(
+            new[] { "a" }, new[] { prompt.Length }, 4, new[] { 60, 61, 62, 63 }, new int[4], features: null!));
+        Assert.Equal(4, graphs);   // the first stage once, the second three times
+    }
+
+    /// <summary>Where a stage's device is short of memory a prompt goes pipelined even where one step is the faster way: only a wavefront
+    /// goes on narrower without repeating rows. A prompt of the narrowest step's rows or fewer stays one step.</summary>
+    [Fact]
+    public void APromptPipelinesWhereTheRoomIsShort()
+    {
+        using StandardDecoderModel model = Open("qwen4", BackendType.Cpu, 2);
+        model.ExpertChunkCostForTests = (Fixed, Widest);
+        long free = 64L << 30;
+        model.GraphCacheDeviceMemoryForTests = () => (free, 128L << 30);
+        model.PromptBytesPerRowForTests = 1L << 20;
+        Assert.Equal(1000, model.PipelinedChunkRowsForTests(1000, 1000));
+        Assert.Equal(1500, model.PipelinedChunkRowsForTests(3000, 3000));
+        free = 2L << 30;   // (room for fewer than 2,000 rows)
+        Assert.InRange(model.PipelinedChunkRowsForTests(1000, 1000), 129, 500);
+        free = 0;
+        Assert.InRange(model.PipelinedChunkRowsForTests(1000, 1000), 129, 256);
+        Assert.InRange(model.PipelinedChunkRowsForTests(3000, 3000), 129, 256);
+        Assert.Equal(200, model.PipelinedChunkRowsForTests(200, 200));
+    }
+
     // ---------------------------------------------------------------- two ggml_cuda GPUs, the rule by itself
 
     /// <summary>The same on two ggml_cuda GPUs, whose rows between the stages lie on the second device: a shortage at the first
-    /// wavefront, with a chunk between the stages, and at the last.</summary>
+    /// wavefront, with a chunk between the stages, and at the last; the chunks as wide as before (the bits of the prompt with room)
+    /// or narrower (within what the same steps change on one of the GPUs: <see cref="CutToleranceOn"/>).</summary>
     [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
-    [InlineData(0, 1)]
-    [InlineData(1, 1)]
-    [InlineData(2, 1)]
-    [InlineData(1, 3)]
-    public void AWavefrontWithoutMemoryGoesOnNarrowerOnTwoGgmlCudaGpus(int wavefront, int tries)
-        => AssertShortage("qwen4", 2, BackendType.GgmlCuda, Tokens(3001, 23), wavefront, tries, (Fixed, Widest), least: 256,
-            CutToleranceOn("qwen4", BackendType.GgmlCuda, Tokens(3001, 23), 256, 750, 1500));
+    [InlineData(0, 1, 1500)]
+    [InlineData(1, 1, 1500)]
+    [InlineData(2, 1, 1500)]
+    [InlineData(0, 1, 256)]
+    [InlineData(1, 1, 256)]
+    [InlineData(2, 1, 256)]
+    [InlineData(1, 3, 256)]
+    public void AWavefrontWithoutMemoryGoesOnNarrowerOnTwoGgmlCudaGpus(int wavefront, int tries, int least)
+        => AssertShortage("qwen4", 2, BackendType.GgmlCuda, Tokens(3001, 23), wavefront, tries, (Fixed, Widest), least);
 
     /// <summary>On two ggml_cuda GPUs a mixture of 64 experts, four a row, follows the rule without being told: a prompt of 3,000
-    /// tokens in two chunks, the bits of the two one after another, and the prompt as one step within what cutting it changes on
-    /// one of them (<see cref="CutToleranceOn"/>).</summary>
-    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
-    public void ALonePromptIsItsChunksOneAfterAnotherOnTwoGgmlCudaGpus()
-        => AssertLonePrompt("qwen4", 2, BackendType.GgmlCuda, Tokens(3001, 11), null, CutToleranceOn("qwen4", BackendType.GgmlCuda, Tokens(3001, 11), 256, 750, 1500));
+    /// tokens in two chunks, with the bits of the two one after another on the two GPUs and on one.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData(11)]
+    [InlineData(23)]
+    public void ALonePromptIsItsChunksOneAfterAnotherOnTwoGgmlCudaGpus(int seed)
+        => AssertLonePrompt("qwen4", 2, BackendType.GgmlCuda, Tokens(3001, seed), null, tolerance: null);
 
     /// <summary>Muse-Glimmer is dense and has its own measured number on ggml_cuda: 512 rows (or what its rings take a step) from
     /// 1,024 rows on, 256 below; shares of 256 rows of a step still pipeline.</summary>

@@ -184,6 +184,7 @@ namespace TensorSharp.Models
                     end = Math.Max(end, starts[i] + c.Length - 1);
                 }
             int least = LeastPipelinedRows(PipelinedChunkRows(Math.Max(candidateRows, 1), end)), pipelinedRows = 0, prompts = 0;
+            if (ChunksByExpertCost && !HasRoomToSpare(candidateRows)) least = Math.Min(least, LeastNarrowedChunk);
             var pipelined = new bool[n];
             for (int i = 0; i < n; i++)
             {
@@ -211,7 +212,13 @@ namespace TensorSharp.Models
                 EnsureSlotCapacity(slots[i], required, wanted: WantedCells(requestIds[i], required));
                 pieces.Add(new PipelinedPrompt(chunks[i], chunks[i].Length - 1, starts[i], slots[i]));
             }
-            RunPipelinedChunks(pieces);
+            long wavefronts = PipelinedWavefronts;
+            try { RunPipelinedChunks(pieces); }
+            catch (Exception) when (PipelinedWavefronts > wavefronts)
+            {
+                MarkStatesAhead(pieces.ConvertAll(piece => piece.Bound));
+                throw;
+            }
             var rest = new int[n][];
             var restStarts = new int[n];
             for (int i = 0; i < n; i++)

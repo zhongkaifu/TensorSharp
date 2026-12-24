@@ -64,13 +64,18 @@ namespace TensorSharp.Models
         /// <see cref="PipelinedChunkCount"/> chunks, or into as many more as keep a chunk within <see cref="MaxExpertChunkRows"/>,
         /// what the sliding-window rings take a step, what a step of the family may carry at the prompt's end
         /// (<see cref="FamilyPromptStepTokens"/>: its memory grows with the window) and what every stage's device has room for.
-        /// All of <paramref name="rows"/> where one step through the stages is the faster way.
+        /// All of <paramref name="rows"/> where one step through the stages is the faster way and memory is not short
+        /// (<see cref="HasRoomToSpare"/>).
         /// </summary>
         private int ExpertPromptChunkRows(int rows, int end)
         {
             (int fixedRows, int most) = ExpertChunkCostForTests ?? (ExpertStepFixedRows, MaxExpertChunkRows);
             int chunks = PipelinedChunkCount(rows, _mesh.Stages, fixedRows);
-            if (chunks == 1 && rows <= _maxSequenceStepRows) return rows;
+            if (chunks == 1)
+            {
+                if (rows <= _maxSequenceStepRows && (rows <= LeastNarrowedChunk || HasRoomToSpare(rows))) return rows;
+                chunks = 2;
+            }
             most = Math.Min(most, _maxSequenceStepRows);
             if (FamilyPromptStepTokens(Math.Max(0, end - most), most) is > 0 and int family) most = Math.Min(most, family);
             if (PromptRowsWithinRoom(most, sequences: 1) is int fit && fit < most)
@@ -78,6 +83,12 @@ namespace TensorSharp.Models
             chunks = Math.Max(chunks, (rows + most - 1) / most);
             return (rows + chunks - 1) / chunks;
         }
+
+        /// <summary>Whether every stage's device has room for twice a prompt step of <paramref name="rows"/> rows, by what the steps so far
+        /// taught (<see cref="PromptRowsWithinRoom"/>). Where one has not, prompts go pipelined even where one step is the faster
+        /// way: a step that passes the stages one after another and finds no memory on a later one cannot go on narrower, because the
+        /// stages before it have run its rows; a wavefront can (<see cref="FinishInNarrowerChunks"/>).</summary>
+        private bool HasRoomToSpare(int rows) => PromptRowsWithinRoom((int)Math.Min(2L * rows, int.MaxValue), sequences: 1) == int.MaxValue;
 
         /// <summary>The fewest rows with which one of a step's prompts pipelines, in chunks of <paramref name="chunk"/> rows: a chunk
         /// of its own costs a wavefront, <see cref="ExpertStepFixedRows"/> and its rows on one stage, where in the step the other

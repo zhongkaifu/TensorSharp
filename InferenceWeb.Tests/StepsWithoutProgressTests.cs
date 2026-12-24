@@ -113,6 +113,7 @@ public sealed class StepsWithoutProgressTests
         (tokens, error) = await refused.WaitAsync(Limit);
         Assert.IsType<DeviceMemoryExhaustedException>(error);
         Assert.InRange(tokens.Length, otherTokens, otherTokens == 0 ? 0 : Reply - 1);
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);   // (the error reaches the client before the step gives its slot back)
         Assert.Empty(model.LiveSlots);
     }
 
@@ -168,6 +169,63 @@ public sealed class StepsWithoutProgressTests
         (int[] stream, int reusedAgain, preemptions) = await SecondTurn(refusals: besideAReply ? 2 : 1);
         Assert.Equal((expected.Length, reused, 1), (stream.Length, reusedAgain, preemptions));
         Assert.Equal(expected, stream);
+    }
+
+    /// <summary>A step that ended without memory between two layers of one of its requests (-1 rows ran: its recurrent state is ahead of
+    /// its rows). That request ends with the error, the conversation's state it had taken over is neither run on nor kept (the turn
+    /// asked again finds an earlier one at most), and the others of the step go on to the reply they give with memory.</summary>
+    [Theory]
+    [InlineData(true)]    // both in the step's one forward
+    [InlineData(false)]   // the turn alone in the engine
+    public async Task ARequestWhoseStateIsAheadOfItsRowsEndsAndIsNotKept(bool besideAReply)
+    {
+        async Task<(int[] Beside, Exception? Error, int Took, int[] Retry, int TookAgain)> Turns(bool shortage)
+        {
+            var model = new UnifiedOnlyOracle();
+            var gate = new ComputeGate();
+            using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default, prefixCache: true), NullLogger.Instance) { ComputeGate = gate };
+            SequenceState first = Request("first", 40, seed: 3, scope: "conversation");
+            Assert.Null((await Read(engine.SubmitRequest(first)).WaitAsync(Limit)).Error);
+            await engine.WhenStepSettledAsync().WaitAsync(Limit);
+            SequenceState Turn(string id) => new(id, first.PromptTokens.Concat(first.OutputTokens).Concat([7, 8, 9]).ToList(), Reply, 8, first.SamplingConfig,
+                cacheScope: "conversation");
+            bool ended = false;
+            model.BeforeForward = ids =>
+            {
+                if (!shortage || ended || !ids.Contains("second") || (besideAReply && !ids.Contains("beside"))) return;
+                ended = true;
+                throw new DeviceMemoryExhaustedException("no device memory for a later stage (fixture)",
+                    new InvalidOperationException("failed to allocate the graph's compute memory (fixture)"), new Dictionary<string, int> { ["second"] = -1 },
+                    600L << 20, 100L << 20);
+            };
+            gate.Close();   // admitted at one step
+            Task<(int[] Tokens, Exception? Error)> beside = besideAReply ? Read(engine.SubmitRequest(Request("beside", 9, seed: 31, scope: "other")))
+                : Task.FromResult<(int[], Exception?)>(([], null));
+            SequenceState turn = Turn("second");
+            Task<(int[] Tokens, Exception? Error)> second = Read(engine.SubmitRequest(turn));
+            gate.Open();
+            (int[] others, Exception? failed) = await beside.WaitAsync(Limit);
+            Assert.Null(failed);
+            (int[] stream, Exception? error) = await second.WaitAsync(Limit);
+            Assert.Equal(shortage, ended);
+            Assert.Equal(shortage ? 0 : Reply, stream.Length);
+            await engine.WhenStepSettledAsync().WaitAsync(Limit);
+            Assert.Empty(model.LiveSlots);
+            SequenceState again = Turn("again");
+            (int[] retry, failed) = await Read(engine.SubmitRequest(again)).WaitAsync(Limit);
+            Assert.Null(failed);
+            return (others, error, turn.PrefixCacheReusedTokens, retry, again.PrefixCacheReusedTokens);
+        }
+
+        var roomy = await Turns(shortage: false);
+        var narrow = await Turns(shortage: true);
+        Assert.Null(roomy.Error);
+        Assert.IsType<DeviceMemoryExhaustedException>(narrow.Error);
+        Assert.Equal(roomy.Beside, narrow.Beside);
+        Assert.Equal(roomy.Retry, narrow.Retry);
+        Assert.Equal(roomy.Took, narrow.Took);
+        Assert.True(roomy.Took > 40 && roomy.TookAgain >= roomy.Took, $"with memory {roomy.Took} tokens taken over, then {roomy.TookAgain}");
+        Assert.True(narrow.TookAgain < narrow.Took, $"the turn asked again took over {narrow.TookAgain} tokens, of the state that was given up at {narrow.Took}");
     }
 
     private sealed record Served(int[][] Streams, Exception?[] Errors, int Refused, long StepsWithoutRoom, int[] Next);

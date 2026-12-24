@@ -25,7 +25,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>The device bytes free when it was refused (-1: not known).</summary>
         public long FreeBytes { get; }
 
-        /// <summary>Per request of the step, the rows of it that ran (a request it does not name ran none); null where the
+        /// <summary>Per request of the step, the rows of it that ran (a request it does not name ran none; -1: the step ended between
+        /// two of its layers, with its recurrent state past the rows before it, so nothing may run on it again); null where the
         /// model does not say.</summary>
         public IReadOnlyDictionary<string, int>? RowsRun { get; }
     }

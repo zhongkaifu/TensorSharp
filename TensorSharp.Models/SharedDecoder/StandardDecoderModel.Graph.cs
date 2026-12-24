@@ -811,7 +811,7 @@ namespace TensorSharp.Models
         internal Func<string, bool> RecordedLaunchFailsForTests { get; set; }
 
         /// <summary>Graph steps (each sequence's rows, whether the step keeps a recurrent state per row) that fail as the allocation of
-        /// their compute would: traced, their host-side inputs made, nothing run (tests).</summary>
+        /// their compute would: traced, their host-side inputs made, nothing run (tests). A tensor-parallel group's step asks once.</summary>
         internal Func<int[], bool, bool> GraphAllocationFailureForTests { get; set; }
 
         /// <summary>The last decode step, kept to run again one position on.</summary>
@@ -2123,6 +2123,13 @@ namespace TensorSharp.Models
                             TryRunRankedGraphStep(input, carry, slots, first, counts, starts, request, new RankedSpan(s, from, to, last),
                                 out ranked);
                         }
+                        // Every rank's graph is built before any of them runs, so nothing of this stage ran (and a first stage's
+                        // step may be repeated); the stages before it did: as below, the step cannot go back to its first.
+                        catch (InvalidOperationException ex) when (s > 0 && IsGraphAllocationFailure(ex))
+                        {
+                            if (MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
+                            throw;
+                        }
                         finally
                         {
                             _rankedStageExtra = null;
@@ -2204,10 +2211,15 @@ namespace TensorSharp.Models
                             // Nothing of this stage ran (its graph is allocated before it computes), but the stages before it did, and
                             // their recurrent states moved on: the step tried again from its first stage, as its callers do, advanced
                             // them twice. So this stage alone runs again, with the memory a step can do without freed. (Not over nodes,
-                            // nor with experts on the host, whose staging allocates in the middle of a graph.)
-                            catch (InvalidOperationException ex) when (s > 0 && attempt < 2 && !IsMultiNodePipeline && !AnyExpertLayerOffloaded()
-                                                                       && IsGraphAllocationFailure(ex))
+                            // nor with experts on the host, whose staging allocates in the middle of a graph.) Still short of memory,
+                            // the step ends here for good where there are such states.
+                            catch (InvalidOperationException ex) when (s > 0 && IsGraphAllocationFailure(ex))
                             {
+                                if (attempt == 2 || IsMultiNodePipeline || AnyExpertLayerOffloaded())
+                                {
+                                    if (MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
+                                    throw;
+                                }
                                 for (int done = 0; spent != null && done < s; done++)
                                 {
                                     spent[done]?.Dispose();
@@ -3737,6 +3749,8 @@ namespace TensorSharp.Models
         {
             if (!_rankRunners.TryGetValue(span.Stage, out RankRunner runner))
                 _rankRunners[span.Stage] = runner = new RankRunner(this, span.Stage);
+            if (GraphAllocationFailureForTests?.Invoke(counts, request.RecurrentSnapshots) == true)
+                throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
             if (runner.Compiles || CompiledRankedStepsForTests || RankedStepAdvances(runner, counts, request))
                 return TryRunRankedCompiledStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
             return TryRunRankedStreamedStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);

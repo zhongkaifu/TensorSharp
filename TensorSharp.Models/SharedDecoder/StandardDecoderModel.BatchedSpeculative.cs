@@ -290,7 +290,7 @@ namespace TensorSharp.Models
             }
             // (Not on nodes: one node's retry would run steps its peers do not.)
             catch (Exception ex) when ((ex is VerifySnapshotReservationException
-                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex))) && !SlotApiAcrossNodes)
+                || (ex is InvalidOperationException && MayRunAgain(ex, requestIds))) && !SlotApiAcrossNodes)
             {
                 FreeGraphMemory();
                 // The failed plan ran no rows. Release the advisory buffers before retrying the same width.
@@ -301,7 +301,7 @@ namespace TensorSharp.Models
                     retryCapacity = window;
                 }
                 try { return TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, retryCapacity); }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
+                catch (InvalidOperationException again) when (MayRunAgain(again, requestIds))
                 {
                     NoteVerifyWithoutRoom(requestIds, window);
                     held = null;
