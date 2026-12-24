@@ -486,6 +486,25 @@ With 4K input and 128 output tokens, adding the C1/C2 routed-expert kernel and
 the batch-specific Q6_K kernels raised C2 decode from 88.9 to 93.4 tok/s per
 stream. The median four-request decode step fell from 15.5 to 14.9 ms.
 
+Those figures are from builds before 2026-12-24. Since then the preset itself
+decodes faster, and the ordinary decode overlay alone makes a single request
+slightly slower. Together with the C1 overlay below it still helps. Measured on
+2026-12-24 on an RTX PRO 4000 Blackwell with UD-IQ4_XS: short prompts, 384 greedy
+output tokens, median of three runs, the same texts in every row.
+
+| Decode, tok/s | Prose | Code |
+|---|---|---|
+| Preset | 134.5 | 134.2 |
+| Preset + ordinary decode overlay | 132.1 | 132.5 |
+| Preset + ordinary decode overlay + C1 overlay | 140.4 | 142.8 |
+
+The build was made with CUDA 13.2, where ggml's kernels start while the one before
+them finishes and the overlays' own kernels do not. The overlays were not measured
+again with longer prompts, with several requests at once, or in a build that has
+[this launch mode off](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl),
+such as the release packages. Which of their options still pay one by one is an open
+follow-up.
+
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
   --config config/qwen4-35b-a3b-cuda.json \
@@ -520,7 +539,8 @@ measured 152.39 and 150.80 tok/s in the same conditions. TensorSharp median
 TTFT was 2.04 s for either length, and Strata took 2.89 s. All 14 TensorSharp
 pairs, including two held-out prompts that ended naturally, matched byte for
 byte and preserved every correct answer. Both TensorSharp builds peaked at
-21,460 MiB of sampled VRAM.
+21,460 MiB of sampled VRAM. These runs predate the faster preset of 2026-12-24 and
+were not repeated.
 
 The CUDA DFlash2 preset can also use opt-in execution changes.
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` reserves the preferred short recurrent

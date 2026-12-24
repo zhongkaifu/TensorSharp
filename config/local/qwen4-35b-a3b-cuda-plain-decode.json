@@ -5,6 +5,8 @@
   // The IQ4_XS gate/up kernel applies to eligible single-stream layers with Q4_K expert down on SM120.
   // TS_Q4E_CUDA_PACKED_HC_DECODE, TS_Q4E_CUDA_PACKED_GDN_DECODE and TS_Q4E_CUDA_GDN_Q5_MATVEC, once part of this overlay,
   // are on by default on ggml_cuda (=0 turns each off).
+  // For one greedy request add qwen4-35b-a3b-cuda-plain-c1.json after it: since 2026-12-24 this file alone is slightly slower than
+  // the preset (132 against 134 tok/s at short prompts, RTX PRO 4000 Blackwell), both together are faster (140-143).
   "environment": {
     "TS_GGML_CUDA_SHARED_EXPERT_OVERLAP": "1",
     "TS_Q4E_CUDA_GDN_C1_BATCH": "1",

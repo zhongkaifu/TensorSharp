@@ -346,6 +346,20 @@ RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，同时启用共享专�
 使用 4K 输入、128 个输出 token 时，加入路由专家和批量 Q6_K 内核后，双路解码每路从 88.9 提升到 93.4 tok/s，
 四路活跃时的单步解码中位耗时从 15.5 降到 14.9 毫秒。
 
+以上数字来自 2026-12-24 之前的构建。此后预设本身的解码已经更快，单独叠加普通解码设置反而会让单个请求略慢；
+与下文的 C1 设置一起使用时仍有提升。以下为 2026-12-24 在 RTX PRO 4000 Blackwell 上使用 UD-IQ4_XS 的实测：
+短提示，贪心输出 384 个 token，三次运行取中位数，各行输出文本相同。
+
+| 解码，tok/s | 散文 | 代码 |
+|---|---|---|
+| 预设 | 134.5 | 134.2 |
+| 预设 + 普通解码设置 | 132.1 | 132.5 |
+| 预设 + 普通解码设置 + C1 设置 | 140.4 | 142.8 |
+
+该构建使用 CUDA 13.2：ggml 的内核可以在前一个内核收尾时就开始，而这两组设置自带的内核不会。
+更长的提示、多个并发请求，以及[关闭这种启动方式](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)的构建（例如发行包）
+都没有重新测量。各选项单独使用时是否仍有收益，留待后续测量。
+
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
   --config config/qwen4-35b-a3b-cuda.json \
@@ -372,7 +386,7 @@ TS_SCHED_MAX_RUNNING_SEQS=1 dotnet run --project TensorSharp.Server.Host -c Rele
 调优构建的 151.96 和 153.61 提升到 154.13 和 155.09 tok/s。同条件下 Strata 0.2.28
 为 152.39 和 150.80 tok/s。TensorSharp 两档首 token 延迟中位数均为 2.04 秒，Strata
 为 2.89 秒。TensorSharp 的 14 组配对输出逐字节一致，包括两条自然结束的留出题，答对数
-保持 14/14。两版 TensorSharp 的采样显存峰值均为 21,460 MiB。
+保持 14/14。两版 TensorSharp 的采样显存峰值均为 21,460 MiB。这些测量早于 2026-12-24 更快的预设，之后没有重测。
 
 CUDA DFlash2 还可以单独启用以下执行优化。
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` 在首次验证分配循环状态时预留首选短窗口容量，
