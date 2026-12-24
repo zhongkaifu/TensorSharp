@@ -1,0 +1,54 @@
+{
+ "machine": "mac",
+ "description": "Apple Silicon: say which chip, how much unified memory and which macOS",
+ "models": "~/models",
+ "python": "python3",
+ "wrap": [],
+ "sample_seconds": 2,
+ "guard": {
+  "wired_gb": 44
+ },
+ "source_arm": "ts-metal",
+ "arms": {
+  "ts-metal": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "ggml_metal"
+  },
+  "ts-mlx": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "mlx"
+  },
+  "ts-metal-int8": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "ggml_metal",
+   "args": [
+    "--diffusion-products",
+    "int8"
+   ],
+   "about": "TensorSharp's opt-in int8 products for the DiT's wide projections (lossy; off by default)"
+  },
+  "sdcpp-metal": {
+   "kind": "sdcpp",
+   "root": "~/engines/stable-diffusion.cpp",
+   "bin": "build/bin",
+   "build": "cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_METAL=ON (bundled ggml)",
+   "args_h3-image": [
+    "--vae-tiling"
+   ]
+  },
+  "mflux-mlx-q4": {
+   "kind": "mflux",
+   "root": "~/engines/mflux/venv",
+   "build": "uv venv (Python 3.12) + uv pip install mflux==0.25.0",
+   "model_sets": {
+    "qwen-image": {
+     "turbo": "qwen-image-2.1-turbo-mflux-4bit"
+    }
+   },
+   "about": "mflux's own MLX weights (4-bit); its own noise generator, so its pictures are never pixel-comparable"
+  }
+ }
+}

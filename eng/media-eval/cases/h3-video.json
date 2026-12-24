@@ -1,0 +1,155 @@
+{
+ "family": "h3-video",
+ "about": "MiniMax-H3 video with 32 kHz stereo audio (FL2VA): text to video, first frame, first and last frame. Sizes are [width, height, frames]; frames lie on the model's 17k+5 grid at 24 fps.",
+ "sizes": {
+  "smoke": [
+   384,
+   256,
+   22
+  ],
+  "std": [
+   640,
+   384,
+   22
+  ],
+  "large": [
+   640,
+   384,
+   107
+  ],
+  "wide": [
+   1152,
+   768,
+   22
+  ]
+ },
+ "variants": {
+  "base": {
+   "steps": 20,
+   "cfg": 1
+  }
+ },
+ "sources": {
+  "first": {
+   "family": "qwen-image",
+   "case": "t2i-landscape",
+   "variant": "turbo",
+   "size": "std",
+   "seed": 42
+  },
+  "last": {
+   "family": "qwen-image",
+   "case": "t2i-landscape",
+   "variant": "turbo",
+   "size": "std",
+   "seed": 7
+  }
+ },
+ "videos": [
+  {
+   "id": "t2v-fox",
+   "kind": "t2v",
+   "prompt": "A red fox trots through falling snow in a birch forest, cinematic tracking shot, soft winter light. The sound of light footsteps crunching in snow and a gentle wind.",
+   "clip_text": "a red fox trotting through falling snow in a birch forest"
+  },
+  {
+   "id": "t2v-market",
+   "kind": "t2v",
+   "prompt": "A busy night market: a cook tosses noodles in a flaming wok while people walk past, steam and neon lights, handheld camera. Sizzling oil, chatter of the crowd and distant music.",
+   "clip_text": "a cook tossing noodles in a flaming wok at a busy night market"
+  },
+  {
+   "id": "i2v-lake",
+   "kind": "i2v",
+   "first_frame": "first",
+   "video_mode": "i2v",
+   "prompt": "The red rowing boat drifts slowly across the lake as thin mist moves over the water, the camera pushes in gently. Quiet lapping water and distant birdsong.",
+   "clip_text": "a red rowing boat on a turquoise alpine lake with snow-capped mountains"
+  },
+  {
+   "id": "fl2v-lake",
+   "kind": "fl2v",
+   "first_frame": "first",
+   "last_frame": "last",
+   "video_mode": "fl2v",
+   "prompt": "A slow cinematic move across the alpine lake at sunrise, mist drifting over the water. Soft wind and lapping water.",
+   "clip_text": "a turquoise alpine lake at sunrise with a red rowing boat and snow-capped mountains"
+  }
+ ],
+ "suites": {
+  "smoke": {
+   "cases": [
+    "t2v-fox"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "smoke",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1,
+   "steps": 4
+  },
+  "timing": {
+   "cases": [
+    "t2v-fox"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 1,
+   "reps": 3
+  },
+  "quality": {
+   "cases": [
+    "t2v-fox",
+    "t2v-market",
+    "i2v-lake",
+    "fl2v-lake"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "large": {
+   "cases": [
+    "t2v-fox"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "large",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "wide": {
+   "cases": [
+    "i2v-lake"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "wide",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  }
+ }
+}

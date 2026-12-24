@@ -119,6 +119,8 @@ TensorAgent/python-runtime/
 
 # Engine evaluation harness: the generated media set (made once by gen_media.py, synced between machines)
 eng/engine-eval/media/
-# Its machine files name one computer's own directories; the examples beside them are committed.
+# The evaluation harnesses' machine files name one computer's own directories; the examples beside them are committed.
 eng/engine-eval/specs/machines/*.json
 !eng/engine-eval/specs/machines/*.example.json
+eng/media-eval/machines/*.json
+!eng/media-eval/machines/*.example.json

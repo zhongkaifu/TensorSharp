@@ -1,0 +1,304 @@
+{
+ "family": "qwen-image",
+ "about": "Qwen-Image-2.1 and Qwen-Image-2.1-Turbo: text to image, reference edit, masked edit, two references, small-selection crop, repeated generation.",
+ "sizes": {
+  "smoke": [
+   512,
+   512
+  ],
+  "std": [
+   1024,
+   1024
+  ],
+  "large": [
+   2048,
+   2048
+  ]
+ },
+ "variants": {
+  "base": {
+   "steps": 40,
+   "cfg": 1
+  },
+  "turbo": {
+   "steps": 8,
+   "cfg": 1
+  }
+ },
+ "prompts": "prompts.json",
+ "sources": {
+  "teapot": {
+   "case": "t2i-product",
+   "variant": "turbo",
+   "size": "std",
+   "seed": 42
+  },
+  "lake": {
+   "case": "t2i-landscape",
+   "variant": "turbo",
+   "size": "std",
+   "seed": 42
+  }
+ },
+ "edits": [
+  {
+   "id": "edit-recolor",
+   "kind": "edit",
+   "images": [
+    "teapot"
+   ],
+   "prompt": "Change the red teapot to cobalt blue. Keep its shape, the lighting, the wooden table and the background unchanged.",
+   "clip_source_text": "a red ceramic teapot on a wooden table",
+   "clip_target_text": "a cobalt blue ceramic teapot on a wooden table",
+   "keep_box": [
+    0.2,
+    0.15,
+    0.8,
+    0.9
+   ]
+  },
+  {
+   "id": "edit-recolor-seed-noise",
+   "kind": "edit",
+   "images": [
+    "teapot"
+   ],
+   "about": "The same edit with TensorSharp's edit noise set to the seed's text-to-image noise (TS_QWEN21_EDIT_NOISE=seed), which is what stable-diffusion.cpp and diffusers draw: the pixel-parity arm. TensorSharp's default keys an edit's noise to its reference pictures.",
+   "prompt": "Change the red teapot to cobalt blue. Keep its shape, the lighting, the wooden table and the background unchanged.",
+   "clip_source_text": "a red ceramic teapot on a wooden table",
+   "clip_target_text": "a cobalt blue ceramic teapot on a wooden table",
+   "keep_box": [
+    0.2,
+    0.15,
+    0.8,
+    0.9
+   ],
+   "same_noise": true,
+   "engine": {
+    "tensorsharp": {
+     "env": {
+      "TS_QWEN21_EDIT_NOISE": "seed"
+     }
+    }
+   }
+  },
+  {
+   "id": "edit-masked",
+   "kind": "masked_edit",
+   "images": [
+    "teapot"
+   ],
+   "mask_box": [
+    0.2,
+    0.15,
+    0.8,
+    0.9
+   ],
+   "prompt": "Change the selected teapot to cobalt blue.",
+   "clip_source_text": "a red ceramic teapot on a wooden table",
+   "clip_target_text": "a cobalt blue ceramic teapot on a wooden table"
+  },
+  {
+   "id": "edit-small-crop",
+   "kind": "masked_edit",
+   "images": [
+    "teapot"
+   ],
+   "mask_box": [
+    0.74,
+    0.72,
+    0.9,
+    0.88
+   ],
+   "mask_crop": true,
+   "prompt": "Add a small green apple on the table in the selected area.",
+   "clip_source_text": "a wooden table",
+   "clip_target_text": "a green apple on a wooden table"
+  },
+  {
+   "id": "edit-two-ref",
+   "kind": "multi_ref",
+   "images": [
+    "lake",
+    "teapot"
+   ],
+   "prompt": "Put the red teapot from the second image on a flat rock at the lake shore in the first image. Keep the lake, the boat and the mountains.",
+   "clip_text": "a red teapot on a rock at the shore of an alpine lake with a red rowing boat and snow-capped mountains"
+  }
+ ],
+ "sessions": [
+  {
+   "id": "repeat4",
+   "about": "Four pictures from one loaded process: a first picture, a reseed, a new prompt, an exact repeat.",
+   "variant": "turbo",
+   "size": "std",
+   "requests": [
+    {
+     "case": "t2i-product",
+     "seed": 42
+    },
+    {
+     "case": "t2i-product",
+     "seed": 7
+    },
+    {
+     "case": "t2i-landscape",
+     "seed": 42
+    },
+    {
+     "case": "t2i-product",
+     "seed": 42
+    }
+   ]
+  }
+ ],
+ "suites": {
+  "smoke": {
+   "cases": [
+    "t2i-en-neon"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "smoke",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "timing": {
+   "cases": [
+    "t2i-en-neon"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 1,
+   "reps": 3
+  },
+  "timing-base": {
+   "cases": [
+    "t2i-en-neon"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 1,
+   "reps": 3
+  },
+  "quality": {
+   "cases": [
+    "t2i-*"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "std",
+   "seeds": [
+    42,
+    7
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "quality-base": {
+   "cases": [
+    "t2i-en-storefront",
+    "t2i-zh-teahouse",
+    "t2i-portrait",
+    "t2i-hands"
+   ],
+   "variants": [
+    "base"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "large": {
+   "cases": [
+    "t2i-en-storefront",
+    "t2i-zh-poster"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "large",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "edit": {
+   "cases": [
+    "edit-recolor",
+    "edit-two-ref"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "edit-timing": {
+   "cases": [
+    "edit-recolor"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 1,
+   "reps": 3
+  },
+  "edit-parity": {
+   "cases": [
+    "edit-recolor-seed-noise"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  },
+  "edit-masked": {
+   "cases": [
+    "edit-masked",
+    "edit-small-crop"
+   ],
+   "variants": [
+    "turbo"
+   ],
+   "size": "std",
+   "seeds": [
+    42
+   ],
+   "warmup": 0,
+   "reps": 1
+  }
+ }
+}
