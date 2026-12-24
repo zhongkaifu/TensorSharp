@@ -7,7 +7,7 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// A tool call's arguments are typed by the request's declared schema, for every family's
-/// parser. Found by the E1223 agent benchmark: Qwen4-35B-A3B writes
+/// parser. Found by an agent benchmark: Qwen4-35B-A3B writes
 /// <c>&lt;parameter=recursive&gt;True</c> (its template renders a boolean with Python's
 /// <c>str</c>), TensorSharp passed <c>"recursive":"True"</c> and the tool refused the call;
 /// llama.cpp and Splash type by schema and emitted <c>true</c>.
