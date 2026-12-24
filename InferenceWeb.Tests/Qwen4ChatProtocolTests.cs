@@ -25,7 +25,7 @@ public class Qwen4ChatProtocolTests : IDisposable
     internal sealed record ReferenceCase(string Name, JsonElement Request, string Expected);
 
     private static readonly Lazy<IReadOnlyList<ReferenceCase>> Cases = new(LoadCases);
-    private static readonly Lazy<string> Template = new(() => ReadResource("chat_template.jinja"));
+    internal static readonly Lazy<string> Template = new(() => ReadResource("chat_template.jinja"));
 
     private readonly string _uploads = Path.Combine(Path.GetTempPath(), "ts-qwen4-protocol-" + Guid.NewGuid().ToString("N"));
 
@@ -127,11 +127,11 @@ public class Qwen4ChatProtocolTests : IDisposable
     [Fact]
     public void ForcedToolCalls_UseXmlOnlyForTheTestedTemplates()
     {
-        Assert.True(OpenAIChatAdapter.UsesQwenXmlToolGrammar(Arch, Template.Value));
-        Assert.False(OpenAIChatAdapter.UsesQwenXmlToolGrammar(Arch, null));
-        Assert.False(OpenAIChatAdapter.UsesQwenXmlToolGrammar(Arch, "{{- '<|im_start|>assistant\\n<think>\\n' }}"));
-        Assert.False(OpenAIChatAdapter.UsesQwenXmlToolGrammar("qwen35", Template.Value));
-        Assert.True(OpenAIChatAdapter.UsesQwenXmlToolGrammar("lfm3", null));
+        Assert.True(TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(Arch, Template.Value));
+        Assert.False(TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(Arch, null));
+        Assert.False(TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(Arch, "{{- '<|im_start|>assistant\\n<think>\\n' }}"));
+        Assert.False(TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo("qwen35", Template.Value));
+        Assert.True(TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo("lfm3", null));
     }
 
     [Fact]

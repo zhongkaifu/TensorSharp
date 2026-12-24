@@ -1361,7 +1361,8 @@ namespace TensorSharp.Runtime.Scheduling
                             btokens[i] = peeked != null ? peeked[i] : PeekPendingOrSample(seq);
                             bpositions[i] = seq.NumComputedTokens;
                             reqIds[i] = seq.RequestId;
-                            if (allGreedy && !seq.GetOrCreateSampler().IsPlainGreedyArgmax)
+                            if (allGreedy && !(seq.GetOrCreateSampler() is { IsPlainGreedyArgmax: true } sampler
+                                    && sampler.GreedyTokens(new ReadOnlySpan<int>(in btokens[i])) == 1))
                                 allGreedy = false;
                         }
                         phaseAt = RecordStepPhase(s_phaseSample, phaseAt, dn);
@@ -3510,7 +3511,8 @@ namespace TensorSharp.Runtime.Scheduling
                     if ((uint)forced >= (uint)_model.Config.VocabSize)
                         throw new InvalidOperationException("Thinking end token is outside the model vocabulary.");
                     return forced;
-                } : null);
+                } : null,
+                greedyDrafts: penaltySampler.GreedyTokens);
             swDecode.Stop();
             accepted = acceptedTokens;
             elapsedTicks = swDecode.ElapsedTicks;
@@ -3960,6 +3962,18 @@ namespace TensorSharp.Runtime.Scheduling
                 matchClasses = new int[n];
                 blocked = new bool[n];
             }
+            // An anchor that brings its request's grammar in (a tool call opens): the row after it is drawn under the grammar,
+            // from its logits, as every row of the call is.
+            for (int i = 0; i < n && !sampledVerify; i++)
+            {
+                if (decodeWork[i].Sequence.GetOrCreateSampler().GreedyTokens(new ReadOnlySpan<int>(in peeked[i])) == 1)
+                    continue;
+                if (!batched.SupportsBatchedSpecLogits || canonical)
+                    return false;
+                sampledVerify = true;
+                if (!batched.BatchedSpecSuffixDraftsSampled)
+                    suffixWidth = 0;
+            }
             long started = Timestamp();
             // A step serving one sequence is its solo decode step, which the cost governor judges (SpeculativeExecution.
             // BeginSoloBatchStep): a step it declines verifies the anchor alone, and the step's time is its sample.
@@ -4287,6 +4301,13 @@ namespace TensorSharp.Runtime.Scheduling
             var tokens = new int[n * window];
             for (int i = 0; i < n; i++)
             {
+                // Rows picked on the device are drawn without a grammar: the window ends before a draft that would bring the
+                // request's in. Accepted, that token is the next step's anchor, whose rows come back as logits.
+                if (!sampledVerify && drafts[i].Count > 0 && decodeWork[i].Sequence.SamplingConfig?.Grammar != null)
+                {
+                    int free = decodeWork[i].Sequence.GetOrCreateSampler().GreedyTokens([anchors[i], .. drafts[i]]) - 1;
+                    if (free < drafts[i].Count) ctxs[i].Exec.TrimDrafts(drafts[i], free);
+                }
                 // Pad short windows with the last real token; padded rows are never accepted.
                 int last = anchors[i];
                 for (int t = 0; t < window; t++)

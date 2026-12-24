@@ -234,7 +234,8 @@ GGUF 模板按原样渲染：TensorSharp 的 Jinja 引擎把 `{% generation %}` 
 其他声明类型按 JSON 解析。工具结果渲染为 `<|im_start|>tool\n<tool_response>\n…\n</tool_response>`，只依赖工具消息本身，
 因此工具轮次生成的 token 会被拼回，下一轮延续实时缓存。`tool_choice: required` 与指定函数由语法（`QwenXmlToolGrammar`）强制：
 回复必须是对已声明函数（指定时只能是该函数）的合法调用，必需参数齐全，取值符合声明的类型与枚举；请求开启思考时语法在
-`</think>` 之后生效。`auto` 与 `none` 不受约束（`none` 不把工具放进提示）。llama-server 对该模板不强制指定函数。
+`</think>` 之后生效。`auto` 下回复不受约束，直到模型开始一个调用，此后由语法
+[约束到结束标签](../structured_output_grammar.md#calls-the-model-opens-itself)；`none` 不把工具放进提示。llama-server 对该模板不强制指定函数。
 
 工具声明经由 TensorSharp 共用的工具构建器，保留每个参数的 `type`、`description` 与 `enum`，但不保留嵌套 schema（`items`、
 嵌套 `properties`、默认值）：这是所有模型族共有的限制，而 llama.cpp 与 vLLM 会原样打印客户端的 schema。

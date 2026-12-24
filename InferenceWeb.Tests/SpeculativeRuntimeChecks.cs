@@ -7,6 +7,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
@@ -120,6 +121,81 @@ internal static class SpeculativeRuntimeChecks
                     $"{label} x{concurrent}: request {r}", log);
             Assert.True(verified > 0, $"{label} x{concurrent}: no batched verify ran");
         }
+    }
+
+    /// <summary>
+    /// A grammar the reply brings in itself (<see cref="GrammarConstraint.OnDemand"/>: a tool call opens) through the engine's
+    /// unified step, alone and with other requests: each greedy stream is the one without a grammar up to the token that
+    /// completes the marker, at every place of a verify window, and follows the grammar from the next token on. The drafted
+    /// streams are those of the same requests decoding plainly under the same grammar.
+    /// </summary>
+    /// <param name="nearTie">As <see cref="AssertEngineSpeculationMatchesPlain"/>'s. The grammar turns half the draws into the
+    /// choice among a synthetic checkpoint's lesser tokens, many of them near ties, and the rows of a verify that returns
+    /// logits round apart from plain decoding's on the managed CPU too (an ordinary grammar's streams part the same way).</param>
+    public static async Task AssertGrammarTheReplyBringsInIsFollowed(Func<ModelBase> create, SpeculationOptions speculation,
+        string label, int maxNew = 20, double nearTie = 1e-2)
+    {
+        int vocab;
+        using (ModelBase probe = create()) vocab = probe.Config.VocabSize;
+        var tokens = new IdTokenizer(vocab);
+        // From the marker on, tokens with an even id alone.
+        var cache = new GrammarMaskCache(Grammar.Parse("root ::= (\"(\" [0-9]* [02468] \")\")*"), GrammarTokenVocabulary.ForTokenizer(tokens));
+        int[][] free = await ServeAsync(create, EnginePrompts, null, maxNew, verifySteps: null);
+        int changed = 0, verified = 0;
+        for (int at = 0; at < 8; at++)
+        {
+            // The marker is the reply's own first tokens: it is complete with token `at`, whatever tokens repeat.
+            Func<SamplingConfig> Sampling()
+            {
+                int request = 0;
+                return () =>
+                {
+                    SamplingConfig config = SamplingConfig.Greedy;
+                    config.Grammar = GrammarConstraint.OnDemand(Task.FromResult<GrammarMaskCache>(cache), tokens,
+                        free[request++].Take(at + 1).Select(id => tokens.Vocab[id]).ToArray());
+                    return config;
+                };
+            }
+            void Follows(int r, int[] stream, string how)
+            {
+                string shown = $"{label} {how}, marker complete at {at}: request {r} gave [{string.Join(",", stream)}], without a grammar [{string.Join(",", free[r])}]";
+                Assert.True(stream.Take(at + 1).SequenceEqual(free[r].Take(at + 1)), shown);
+                Assert.True(stream.Skip(at + 1).All(id => id % 2 == 0), shown);
+            }
+            int[][] plain = await ServeAsync(create, EnginePrompts, null, maxNew, verifySteps: null, sampling: Sampling());
+            for (int r = 0; r < plain.Length; r++)
+            {
+                Follows(r, plain[r], "plain");
+                if (!plain[r].SequenceEqual(free[r])) changed++;
+            }
+            foreach (int concurrent in new[] { 1, EnginePrompts.Length })
+            {
+                int[][] drafted = await ServeAsync(create, EnginePrompts.Take(concurrent).ToArray(), speculation, maxNew,
+                    steps => verified += steps, sampling: Sampling());
+                for (int r = 0; r < concurrent; r++)
+                {
+                    Follows(r, drafted[r], $"x{concurrent}");
+                    AssertPartsOnlyAtANearTie(create, EnginePrompts[r], plain[r], drafted[r], maxNew, nearTie,
+                        $"{label} x{concurrent}, marker complete at {at}: request {r}");
+                }
+            }
+        }
+        Assert.True(changed > 0, $"{label}: the grammar refused no token");
+        Assert.True(verified > 0, $"{label}: no batched verify ran");
+    }
+
+    /// <summary>Token <c>id</c> is the text <c>(id)</c>.</summary>
+    internal sealed class IdTokenizer(int vocab) : ITokenizer
+    {
+        public string[] Vocab { get; } = Enumerable.Range(0, vocab).Select(id => $"({id})").ToArray();
+        public int VocabSize => Vocab.Length;
+        public int BosTokenId => -1;
+        public int[] EosTokenIds => Array.Empty<int>();
+        public bool IsEos(int tokenId) => false;
+        public int LookupToken(string token) => Array.IndexOf(Vocab, token);
+        public List<int> Encode(string text, bool addSpecial = true) => throw new NotSupportedException();
+        public string Decode(List<int> ids) => string.Concat(ids.Select(id => Vocab[id]));
+        public void AppendTokenBytes(int tokenId, List<byte> bytes) => bytes.AddRange(System.Text.Encoding.ASCII.GetBytes(Vocab[tokenId]));
     }
 
     /// <summary>

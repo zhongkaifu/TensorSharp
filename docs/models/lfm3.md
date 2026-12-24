@@ -366,9 +366,11 @@ from the tool message alone, so a tool round's generated tokens are spliced back
 the next round continues the live cache. `tool_choice: required` and a named function
 are enforced by a grammar (`QwenXmlToolGrammar`): the reply is well-formed calls to the
 declared functions (only the named one), required parameters present, values of the
-declared types and enums; it arms after `</think>` when the request reasons. `auto`
-and `none` stay unconstrained (`none` leaves the tools out of the prompt). llama-server
-does not enforce a named choice for this template.
+declared types and enums; it arms after `</think>` when the request reasons. With `auto`
+the reply is free until the model opens a call, which is then
+[held to its close tag](../structured_output_grammar.md#calls-the-model-opens-itself);
+`none` leaves the tools out of the prompt. llama-server does not enforce a named choice
+for this template.
 
 Tool declarations go through TensorSharp's shared tool builder, which keeps each
 parameter's `type`, `description` and `enum` but not nested schemas (`items`, nested

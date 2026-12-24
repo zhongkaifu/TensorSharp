@@ -3634,7 +3634,7 @@ namespace TensorSharp.Models
                 // would make constrained decoding silently do nothing in the case
                 // that needs it most.
                 var g = config?.Grammar;
-                if (g != null && !g.IsDead)
+                if (g is { IsIdle: false })
                 {
                     // The first largest is the masked draw too when the grammar keeps it (TokenSampler.Draw).
                     int pick = SampleGreedy(logits);

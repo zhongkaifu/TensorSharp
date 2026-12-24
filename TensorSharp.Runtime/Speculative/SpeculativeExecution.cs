@@ -11,6 +11,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 
 namespace TensorSharp.Runtime.Speculative
 {
@@ -51,6 +52,9 @@ namespace TensorSharp.Runtime.Speculative
     /// </summary>
     public sealed class SpeculativeExecution : IDisposable
     {
+        /// <summary>How many of a step's proposals a verify that returns picks alone may forward (<see cref="DecodeStep"/>).</summary>
+        public delegate int GreedyDraftLimit(ReadOnlySpan<int> drafts);
+
         private readonly ISpeculativeTarget _model;
         private readonly ISpeculator _speculator;
         private readonly ISpecTrunk _trunk;
@@ -666,6 +670,9 @@ namespace TensorSharp.Runtime.Speculative
         /// for a plain greedy sampler: it receives raw first-max ids and must apply
         /// the same forced-token and stop checks as drawNext. A successful token-only
         /// verify returns null NextLogits; the drawn NextToken must be retained.
+        /// <paramref name="greedyDrafts"/> says how many of the proposals such a verify
+        /// may forward (null: all of them): a row after one the caller must draw from
+        /// logits has none.
         /// The trunk advances to <c>position + AcceptedCount + 1</c>.
         /// </summary>
         public SpeculativeStepOutcome DecodeStep(
@@ -676,7 +683,8 @@ namespace TensorSharp.Runtime.Speculative
             Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null,
             Action<int>? onDraftAccepted = null,
             IReadOnlyList<int>? history = null,
-            Func<int, int>? drawGreedy = null)
+            Func<int, int>? drawGreedy = null,
+            GreedyDraftLimit? greedyDrafts = null)
         {
             ArgumentNullException.ThrowIfNull(drawNext);
 
@@ -726,6 +734,9 @@ namespace TensorSharp.Runtime.Speculative
                     throw new InvalidOperationException(
                         $"The {_speculator.Name} speculator proposed {_draftTokens.Count} tokens "
                         + $"for a verification window limited to {kMax} drafts.");
+                if (drawGreedy != null && greedyDrafts?.Invoke(CollectionsMarshal.AsSpan(_draftTokens)) is { } forwardable
+                    && forwardable < _draftTokens.Count)
+                    TrimDrafts(_draftTokens, forwardable);
                 Stats.DraftTicks += Timestamp() - tDraft0;
             }
 

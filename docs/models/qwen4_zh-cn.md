@@ -503,6 +503,12 @@ Flash Next 的模板。Qwen4 使用紧凑的 `<think>` / `<think></think>` 生�
 `parallel_tool_calls: false` 将调用限制为一次。强制调用工具不能与 `response_format` 同用。
 此约束根据 Qwen4 模板启用，共用架构标识的 Flash Next 不受影响。
 
+默认的 `auto` 下，所有路由都会把模型自行开始的调用
+[约束到结束标签](../structured_output_grammar.md#calls-the-model-opens-itself)。
+此前 Qwen4 有时会在调用中途结束回合。若回复始终没有写出 `<tool_call>`，则不受约束：
+语法不会启动，llama.cpp 的语法同样不会启动。Qwen4 有时会改写成以函数名为标签的内容
+（`<lookup_order>`）或 `<function_calls>` 块，客户端收到的是文本。
+
 API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`medium`
 渲染为 `high`，`xhigh` 保持独立等级。若没有显式思考开关覆盖，`off` 或 `none`
 请求会关闭思考。顶层 `reasoning_effort` 与
