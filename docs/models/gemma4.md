@@ -540,7 +540,7 @@ blk.{L}.attn_k_norm.weight
 blk.{L}.attn_output.weight
 blk.{L}.post_attention_norm.weight         # or attn_post_norm.weight
 blk.{L}.ffn_norm.weight
-blk.{L}.ffn_gate_up.weight                 # fused gate+up
+blk.{L}.ffn_gate_up.weight                 # fused gate+up (ggml_cuda keeps Q8_0 and Q4_K ones apart, §8)
 blk.{L}.ffn_down.weight
 blk.{L}.post_ffw_norm.weight               # or ffn_post_norm.weight
 blk.{L}.layer_output_scale.weight          # scalar [1]
@@ -606,6 +606,14 @@ per-layer embeddings and the positions are cut to the last rows before the tail,
 its source's mask. On an M5 Pro (`ggml_metal`) E2B Q8_0 pp512 went 4,439 -> 10,529 tok/s (llama.cpp 9,867) and E4B IQ4_XS
 2,231 -> 3,662 (llama.cpp 3,660), with the greedy text of every check prompt byte-identical; a 3.3K-token prompt's TTFT 771 -> 319 ms
 (E2B) and 1,449 -> 927 ms (E4B). Decode steps, verify windows, drafting steps and steps that read every row's logits keep every row.
+
+A prompt's steps before its last (the 512-row steps of its rings and the scheduler's chunks) run for the caches they write
+alone: the walk ends before the KV-shared tail, without the last layer's feed-forward and without the head
+(`StandardDecoderModel.UnreadStreamFrom`), and on `ggml_cuda` and `ggml_vulkan` they overlap, the next one embedded, traced
+and built while the device runs the last (`OverlapsPromptSteps`). On `ggml_cuda` the causal masks are made on the device, and
+Q8_0 and Q4_K gate and up stay two weights, whose products and GeGLU ggml-cuda runs as one kernel. E4B Q8_0 on an A40, prompt
+tok/s before / after / llama.cpp b13665: 2K 7,982 / 9,641 / 6,993; 8K 7,982 / 10,424 / 9,410; 32K 7,203 / 9,923 / 8,799; 128K
+4,367 / 5,965 / 5,431.
 
 On one device a MoE layer norms its dense and routed outputs and adds them, as llama.cpp's graph does; tensor-parallel ranks
 keep `[dense | routed]` for their single all-reduce (one device had concatenated them too, and copied both halves back out).
