@@ -183,7 +183,9 @@ namespace TensorSharp.Models
                     candidateRows += c.Length - 1;
                     end = Math.Max(end, starts[i] + c.Length - 1);
                 }
-            int least = LeastPipelinedRows(PipelinedChunkRows(Math.Max(candidateRows, 1), end)), pipelinedRows = 0, prompts = 0;
+            // (A decode step stops here: the rule below reads every device's free memory.)
+            if (candidateRows == 0) return false;
+            int least = LeastPipelinedRows(PipelinedChunkRows(candidateRows, end)), pipelinedRows = 0, prompts = 0;
             if (ChunksByExpertCost && !HasRoomToSpare(candidateRows)) least = Math.Min(least, LeastNarrowedChunk);
             var pipelined = new bool[n];
             for (int i = 0; i < n; i++)

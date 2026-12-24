@@ -92,6 +92,31 @@ public sealed class PipelinedChunkRuleTests : IDisposable
         Assert.Equal(256, one.PipelinedChunkRowsForTests(8178, 8178));
     }
 
+    /// <summary>A step without a prompt reads no device's free memory: whether there is room to spare is a question about a prompt's
+    /// rows. Asked at every decode step, on two A40s it took Qwen4-35B-A3B's from 9.7 to 9.9 ms (the median).</summary>
+    [Fact]
+    public void ADecodeStepReadsNoDevicesMemory()
+    {
+        using var model = new Qwen4ExpRuntimeModel(Fixture(), BackendType.Cpu, layerSplitDegree: 2);
+        model.ExpertChunkCostForTests = (Fixed, Widest);
+        model.PromptBytesPerRowForTests = 1L << 20;
+        int reads = 0;
+        model.GraphCacheDeviceMemoryForTests = () => { reads++; return (64L << 30, 128L << 30); };
+        string[] ids = { "a", "b" };
+        int[][] prompts = { Tokens(20, 3), Tokens(31, 4) };
+        foreach (string id in ids) model.EnsureSequenceSlot(id, 128);
+        var logits = new float[2][];
+        Assert.True(model.TryForwardUnified(ids, prompts, new[] { 0, 0 }, logits));
+        Assert.True(reads > 0, "the prompts' step did not ask for the room");
+        for (int step = 0; step < 6; step++)
+        {
+            if (step == 3) reads = 0;   // (the first steps make their graphs, which are kept within the device's room)
+            Assert.True(model.TryForwardUnified(ids, new[] { new[] { 30 + step }, new[] { 40 + step } },
+                new[] { prompts[0].Length + step, prompts[1].Length + step }, logits));
+        }
+        Assert.Equal(0, reads);
+    }
+
     /// <summary>A model whose steps may carry <see cref="MostRows"/> rows at the end of the window it asks about.</summary>
     private sealed class WindowedModel(string path) : Mistral3Model(path, BackendType.Cpu, 1, null, 2)
     {
