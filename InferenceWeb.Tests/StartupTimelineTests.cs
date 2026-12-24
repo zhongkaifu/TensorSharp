@@ -8,13 +8,15 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
+using System.Runtime.CompilerServices;
 using TensorSharp.Runtime;
 
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The start-up timeline is one per process and other tests' loads record into it while these run, so every test here
-/// names its phases uniquely and reads only those back (none resets or turns the recording off).
+/// The start-up timeline is one per process and other tests' loads record into it, so every test here names its phases
+/// uniquely and reads only those back. None turns the recording off; one starts it afresh to have a first phase of its own
+/// (the assembly's tests run one after another).
 /// </summary>
 public sealed class StartupTimelineTests
 {
@@ -112,6 +114,40 @@ public sealed class StartupTimelineTests
         Assert.Equal(2, sum.Count);
         Assert.Equal(128, sum.Bytes);
         Assert.True(sum.Ms >= 0);
+    }
+
+    /// <summary>The runtime gives an ended thread's number to a later one. A thread with a name of its own is another thread than
+    /// the first phase's all the same.</summary>
+    [Fact]
+    public void AThreadThatTookTheFirstPhasesNumberIsStillNamed()
+    {
+        StartupTimeline.Reset();
+        int first = RecordOn("first loader", Unique("first")), id;
+        string later;
+        int tries = 0;
+        do
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            later = Unique("later");
+            id = RecordOn("later loader", later);
+        } while (id != first && ++tries < 50);
+
+        Assert.Contains($"{later} [later loader]", StartupTimeline.Format());
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RecordOn(string threadName, string phase)
+    {
+        int id = 0;
+        var thread = new Thread(() =>
+        {
+            id = Environment.CurrentManagedThreadId;
+            using (StartupTimeline.Begin(phase)) { }
+        }) { Name = threadName };
+        thread.Start();
+        thread.Join();
+        return id;
     }
 
     [Fact]

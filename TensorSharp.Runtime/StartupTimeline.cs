@@ -105,6 +105,7 @@ namespace TensorSharp.Runtime
 
         private static readonly object s_sync = new();
         private static readonly List<Entry> s_entries = new();
+        private static Entry? s_first;                          // the first phase recorded; it stays the first when the list lets it go
         private static readonly Dictionary<string, (long Ticks, long Count, long Bytes)> s_sums = new(StringComparer.Ordinal);
         private static readonly long s_originTimestamp;
         private static readonly double s_originOffsetMs;
@@ -152,6 +153,7 @@ namespace TensorSharp.Runtime
         {
             lock (s_sync)
             {
+                s_first ??= entry;
                 if (s_entries.Count >= MaxEntries)
                     s_entries.RemoveRange(0, MaxEntries / 4);
                 s_entries.Add(entry);
@@ -272,6 +274,7 @@ namespace TensorSharp.Runtime
             lock (s_sync)
             {
                 s_entries.Clear();
+                s_first = null;
                 s_sums.Clear();
             }
             t_depth = 0;
@@ -286,11 +289,14 @@ namespace TensorSharp.Runtime
         public static string Format(double sinceMs = 0, bool withSums = true)
         {
             Entry[] entries;
+            Entry? first;
             lock (s_sync)
+            {
                 entries = s_entries.ToArray();
+                first = s_first;
+            }
             // In the order they began (a lap is recorded where it ends, after the phases that began inside it); phases that
             // began together keep the order they were recorded in, so a phase comes before the ones it encloses.
-            int mainThread = entries.Length > 0 ? entries[0].ThreadId : 0;
             var order = new int[entries.Length];
             for (int i = 0; i < order.Length; i++) order[i] = i;
             Array.Sort(order, (a, b) =>
@@ -306,6 +312,8 @@ namespace TensorSharp.Runtime
             entries = sorted;
             var sb = new StringBuilder();
             CultureInfo inv = CultureInfo.InvariantCulture;
+            int firstThread = first?.ThreadId ?? 0;
+            string? firstName = first?.ThreadName;
             foreach (Entry e in entries)
             {
                 if (e.StartMs < sinceMs)
@@ -322,7 +330,8 @@ namespace TensorSharp.Runtime
                 else
                     sb.Append("           ");
                 sb.Append("  ").Append(' ', e.Depth * 2).Append(e.Name);
-                if (e.ThreadId != mainThread)
+                // (The runtime gives an ended thread's number to a later one, so a thread with a name of its own is another one.)
+                if (e.ThreadId != firstThread || (!string.IsNullOrEmpty(e.ThreadName) && e.ThreadName != firstName))
                     sb.Append(" [").Append(string.IsNullOrEmpty(e.ThreadName) ? "thread " + e.ThreadId.ToString(inv) : e.ThreadName).Append(']');
                 if (!string.IsNullOrEmpty(e.Note))
                     sb.Append(": ").Append(e.Note);
