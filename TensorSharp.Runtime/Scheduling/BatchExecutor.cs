@@ -4158,15 +4158,20 @@ namespace TensorSharp.Runtime.Scheduling
             }
             // Several requests their governor has parked decode on the plain step together likewise (no lookup proposal
             // serves any of them this step): the step is the governor's parked one, at the table's price.
-            if (plainPark && !batchAllows && batchGovernor!.Cost.IsParked && !anyLookup)
+            bool batchParkedOnPlain = plainPark && !batchAllows && batchGovernor!.Cost.IsParked;
+            void ParkBatchOnPlainStep()
             {
-                batchGovernor.Requests = requestIds;
+                batchGovernor!.Requests = requestIds;
                 batchGovernor.Cost.Record(false, n, policy!.ModeledPlainStepTicks(n));
                 foreach (var ctx in ctxs)
                 {
                     ctx.OnPlainPark = true;
                     ctx.Exec.NoteBatchParkedStep();
                 }
+            }
+            if (batchParkedOnPlain && !anyLookup)
+            {
+                ParkBatchOnPlainStep();
                 return false;
             }
             if (!suffix && !anyLookup)
@@ -4318,6 +4323,22 @@ namespace TensorSharp.Runtime.Scheduling
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
+            // Parked requests whose lookup proposals were not worth a row (the policy kept none of them) decode on the
+            // plain step as the ones without a proposal do: verified as anchors alone, every such step was the one-row
+            // verify between plain steps, the dearer step of the two wherever they are different graphs.
+            if (longest == 0 && anyLookup && !suffix && policy != null)
+            {
+                if (n == 1 && ctxs[0].Exec.ParkedOnPlainDecode)
+                {
+                    ctxs[0].OnPlainPark = true;
+                    return false;
+                }
+                if (batchParkedOnPlain)
+                {
+                    ParkBatchOnPlainStep();
+                    return false;
+                }
+            }
             // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below.
             int reservedRows = n == 1 && ending == null && longest > 0 && ctxs[0].Exec.SupportsBatchChain
                 ? Math.Min(window, Math.Min(ctxs[0].Seq.MaxNewTokens - ctxs[0].Seq.OutputTokens.Count,

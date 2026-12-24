@@ -285,8 +285,11 @@ public abstract partial class StandardDecoderModel
         var samples = new List<long>(passes);
         var logits = new float[n][];
         var next = new int[n];
+        // Several sequences decode different tokens: one token for all of them would route every sequence to the same
+        // experts, and their step would read cheaper than requests' steps are.
         var tokens = new int[n][];
-        for (int i = 0; i < n; i++) tokens[i] = [safeToken];
+        for (int i = 0; i < n; i++)
+            tokens[i] = [n == 1 ? safeToken : (int)((1 + (long)i * 7919) % Math.Max(1, Config.VocabSize))];
         bool greedy = SupportsUnifiedGreedyIds;
         for (int pass = 0; pass < passes; pass++)
         {

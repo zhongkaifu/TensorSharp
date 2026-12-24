@@ -338,19 +338,23 @@ public partial class SpeculativeExecutionTests
     /// Four requests whose per-token heads are always wrong, on a trunk whose one-row verify of four costs 1.6 times their
     /// plain decode step. Their governor parks them at the table's plain price for four sequences, and the parked steps
     /// are the plain decode step of the four together, as a lone parked request's are: they run within a few percent of
-    /// plain decoding instead of at 0.63 of it.
+    /// plain decoding instead of at 0.63 of it. With prompt lookup on and rows too dear for any chain to pay (the fake's
+    /// stream repeats, so every step past its first period has a lookup proposal), the parked steps whose proposals the
+    /// policy verifies none of are the plain step too, not one-row verifies of the four.
     /// </summary>
-    [Fact]
-    public void Governor_FourParkedHeadsDecodeOnThePlainStepTogether()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Governor_FourParkedHeadsDecodeOnThePlainStepTogether(bool lookups)
     {
         const int lanes = 4, steps = 600;
-        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, LookupDisabledForTests = true };
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, LookupDisabledForTests = !lookups };
         var run = RunYieldSteps(options, m =>
         {
             m.DraftCost = 13_000;
             m.VerifyCost = YieldStep * 16 / 10;
             m.MeasuredSequences = [2, 4];
-        }, rowCost: 13_000, wrongShare: 1.0, steps: steps, lanes: lanes, plainCost: YieldStep);
+        }, rowCost: lookups ? 60_000 : 13_000, wrongShare: 1.0, steps: steps, lanes: lanes, plainCost: YieldStep);
         Assert.True(run.PlainPathSteps > steps * 3 / 4, $"{run.PlainPathSteps} of {steps} steps took the plain decode path");
         double tokensAStep = (double)run.Tokens / lanes * YieldStep / run.Ticks;
         Assert.True(tokensAStep > 0.9, $"{tokensAStep:F3} tokens a sequence per plain step's time");
