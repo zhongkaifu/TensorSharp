@@ -546,6 +546,16 @@ them to finish; alone, a request whose slot the device has no memory for is refu
 the bytes it needs and the bytes free before any of its prompt runs (HTTP 507 on the
 server), and the next request runs normally.
 
+A request's pictures and recordings ask for room the same way, whatever the family's
+encoder: where the device has less free than a slot's headroom before they are encoded, and
+again when the encoder finds no memory for its graph. The cached states of the conversation
+the request continues are never released for it. Where running requests hold the memory the
+media wait for one of them to finish, and a slot admitted meanwhile leaves that room free;
+media whose encoder finds no memory with no other request running are refused with the same
+HTTP 507. (Direct CUDA gives back its idle slots as its allocator does. MLX, the managed
+`cpu` backend, a model served across several nodes, and MiniMax-M3 and Muse Spark, which
+run outside the shared decoder runtime, give nothing back and refuse at once.)
+
 ### Prompt reuse across requests: conversation scopes and media identity
 
 Every cross-request reuse - the live primary cache, retained end states, the

@@ -56,11 +56,11 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- what is short
 
-        /// <summary>What the device lacks for <paramref name="needBytes"/> beside its headroom and the bytes reserved on it, as it
-        /// stands (0 when it fits or is not measured).</summary>
+        /// <summary>What the device lacks for <paramref name="needBytes"/> beside its headroom, the bytes reserved on it and the room
+        /// media wait for (<see cref="WaitingMediaBytes"/>), as it stands (0 when it fits or is not measured).</summary>
         private long DeviceShortage(long needBytes)
             => needBytes <= 0 || DeviceRoomReading() is not { } m ? 0
-                : Math.Max(0, needBytes + SlotHeadroom(m.Total) + GgmlReservedBytes - m.Free);
+                : Math.Max(0, needBytes + SlotHeadroom(m.Total) + GgmlReservedBytes + WaitingMediaBytes - m.Free);
 
         /// <summary>
         /// What the device shortest of room lacks, as it stands, for one more slot of <paramref name="capacity"/> cells beside its
@@ -82,7 +82,7 @@ namespace TensorSharp.Models
             foreach (var (stage, rank, perToken, states) in _slotShares)
             {
                 if (MeshDeviceMemory(stage, rank) is not { } m) continue;
-                long need = perToken * capacity + states + SlotMarginBytes;
+                long need = perToken * capacity + states + SlotMarginBytes + (stage == 0 && rank == 0 ? WaitingMediaBytes : 0);   // (towers run there)
                 long shortBy = need + SlotHeadroom(m.Total) - m.Free;
                 if (shortBy > worst)
                 {
@@ -130,7 +130,7 @@ namespace TensorSharp.Models
         /// Where the executor keeps no device copies apart from the host tensors (Metal), only the first and third apply: a slot
         /// there gives memory back only by going.
         /// </summary>
-        private long GiveBackIdleDeviceMemory(Func<long> shortBy, ConversationLoss loss, string what, string keepKey = null)
+        private long GiveBackIdleDeviceMemory(Func<long> shortBy, ConversationLoss loss, string what, string keepKey = null, Func<string, bool> keeps = null)
         {
             long deficit = shortBy(), before = deficit;
             if (deficit <= 0) return 0;
@@ -157,6 +157,7 @@ namespace TensorSharp.Models
             long movedBytes = 0, releasedBytes = 0, started = System.Diagnostics.Stopwatch.GetTimestamp();
             List<KeyValuePair<string, Slot>> byUse = _retainedSlots.OrderBy(kv => kv.Key == keepKey).ThenBy(kv => kv.Value.RetainedAt).ToList();
             int oldest = 0;
+            if (keeps != null) byUse = byUse.OrderBy(kv => keeps(kv.Key)).ToList();   // (stable: the order above within each)
             foreach (var (key, slot) in byUse)
             {
                 if (deficit <= 0) break;
@@ -169,7 +170,7 @@ namespace TensorSharp.Models
                 for (; !room && loss == ConversationLoss.Conversations && oldest < byUse.Count && Kept(key, slot); oldest++)
                 {
                     var (oldKey, old) = byUse[oldest];
-                    if (oldKey == keepKey || !Kept(oldKey, old)) continue;
+                    if (oldKey == keepKey || keeps?.Invoke(oldKey) == true || !Kept(oldKey, old)) continue;
                     releasedBytes += SlotStorageBytes(old);
                     _retainedSlots.Remove(oldKey);
                     DisposeSlot(old);
@@ -218,8 +219,9 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The device memory the kept conversations hold, <paramref name="keepKey"/>'s aside.</summary>
-        private long KeptDeviceBytes(string keepKey = null)
-            => _retainedSlots?.Sum(kv => kv.Key == keepKey ? 0 : RetainedPayloadBytesForTests?.Invoke(kv.Key) ?? DeviceCopyBytes(kv.Value)) ?? 0;
+        private long KeptDeviceBytes(string keepKey = null, Func<string, bool> keeps = null)
+            => _retainedSlots?.Sum(kv => kv.Key == keepKey || keeps?.Invoke(kv.Key) == true ? 0
+                : RetainedPayloadBytesForTests?.Invoke(kv.Key) ?? DeviceCopyBytes(kv.Value)) ?? 0;
 
         private Slot LargestPooledSlotOnDevice()
         {
@@ -479,7 +481,7 @@ namespace TensorSharp.Models
             if (DeviceRoomReading() is not { } room || room.Free >= bytes - DeviceCopyBytes(slot)) return;   // not for want of memory: the first graph binds them
             int cells = slot.Capacity;
             held = KeptDeviceBytes();
-            _slots?.Remove(requestId);
+            if (_slots?.Remove(requestId) == true) NoteSlotLeft();
             DisposeSlot(slot);
             long free = DeviceRoomReading() is { } now ? now.Free : room.Free;
             string needs = string.Create(CultureInfo.InvariantCulture,

@@ -312,6 +312,15 @@ namespace TensorSharp.Runtime
         List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string? requestId = null);
 
         /// <summary>
+        /// <see cref="ProcessPromptTokens(List{ChatMessage}, List{int}, string?)"/> for a request that continues the conversation
+        /// <paramref name="cacheScope"/> names (null: none known): an encoder the device has no memory for gets what no running
+        /// request uses, never that conversation's cached state, and waits for a running request to finish where that is not
+        /// enough, until <paramref name="cancellationToken"/> ends it.
+        /// </summary>
+        List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string? requestId, string? cacheScope,
+            System.Threading.CancellationToken cancellationToken) => ProcessPromptTokens(history, inputTokens, requestId);
+
+        /// <summary>
         /// Queue any media embeddings whose insertion span lies AFTER <paramref name="reusablePrefixTokenCount"/>.
         /// Returns true if any embedding span overlaps the suffix that will be re-forwarded.
         /// </summary>
