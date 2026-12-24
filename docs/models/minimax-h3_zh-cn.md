@@ -737,7 +737,7 @@ MLX 的 wired 内存限制）与 `MiniMaxH3VisionOracleTests`（其 stable-diffu
 | `TS_H3_CUBLAS_MATMUL=0` | `ggml_cuda`：DiT 的宽 Q4_K 投影保留在 MMQ，而不用 cuBLAS BF16；`TS_H3_CUBLAS_MIN_ROWS`（默认 1024）为 token 阈值 |
 | `TS_H3_FUSED=0` | `ggml_cuda`：去噪器程序中的扩散 Transformer 区域按未融合的算子运行，并构建未融合的 VAE 图 |
 | `TS_H3_LINEAR_TRACE_FILE` | 直接 CUDA：每个 H3 投影追加一行 JSON（路线与形状）；会同步的诊断，不能混入正式计时 |
-| `TS_H3_CUDA_F32_PRODUCTS=1` | `ggml_cuda`：去噪器步的权重矩阵乘（F32/F16/BF16 权重与 LoRA 因子；量化权重与注意力自身的乘法不在内）改在 TensorSharp 的 F32 GEMM（pedantic cuBLAS 句柄）上计算，而不用 ggml-cuda 的 TF32 cuBLAS。默认关闭（真实检查点上的开销未测）；在全 F32 的 LoRA 一致性夹具上，原生路径对直接 CPU 路径的底噪由 6.08e-4 降到 8.07e-6。无法走该路径的乘法会在 stderr 上点名一次并在 ggml 上运行 |
+| `TS_H3_CUDA_F32_PRODUCTS=1` | `ggml_cuda`：去噪器步的权重矩阵乘（F32/F16/BF16 权重与 LoRA 因子，以及每次调用反量化且不舍入的 Q4_K/Q5_K/Q6_K/Q8_0 权重；注意力自身的乘法不在内）改在 TensorSharp 的 F32 GEMM（pedantic cuBLAS 句柄）上计算，而不用 ggml-cuda 的 TF32 cuBLAS 以及 BF16、int8 或 MMQ 路线。默认关闭（它是衡量这些路线的参考，每步慢数倍）；在全 F32 的 LoRA 一致性夹具上，原生路径对直接 CPU 路径的底噪由 6.08e-4 降到 8.07e-6。无法走该路径的乘法会在 stderr 上点名一次并在 ggml 上运行 |
 | `TS_VIDEO_READAHEAD=0` | 关闭 `ggml_cuda` 文本编码器预读（在上传的页预热之前并发读取）；与 LTX 2.5 共用 |
 | `TS_VIDEO_READAHEAD_WORKERS` | 该预读的读取线程，1–32；Linux 默认 16，其他平台默认 1 |
 | `TS_H3_TE_GROUP` | 可选原生文本主干分组，默认关闭 |

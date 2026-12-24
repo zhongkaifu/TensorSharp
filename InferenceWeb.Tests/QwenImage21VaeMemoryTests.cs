@@ -20,7 +20,7 @@ public sealed class QwenImage21VaeMemoryTests
 {
     // ---- a tiny VAE with the released layout -----------------------------------------------
 
-    private sealed class TinyVaeStore : IFloatTensorStore
+    internal sealed class TinyVaeStore : IFloatTensorStore
     {
         private readonly Dictionary<string, (long[] Shape, float[] Data)> _tensors = new();
         private readonly Random _rng;
