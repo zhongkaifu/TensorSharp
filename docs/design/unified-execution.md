@@ -794,7 +794,11 @@ executor capabilities. Indexed KV writes and dense decode attention have separat
 four-query-head decoder can use the former with two KV heads. An executor that implements
 `IHostStateGraphExecutor` may clear the cached device copies for a recycled slot. Each recurrent state
 enumerates its own buffers and alias keys and resets its own metadata. The graph's ordinary operations
-and the state's ordinary reset supply the fallback when the executor declines a request.
+and the state's ordinary reset supply the fallback when the executor declines a request. A state class
+that enumerates nothing takes that fallback for every request, unnoticed: its states are cleared on the
+host one after the other and uploaded whole. `PooledSlotHandOverTests` therefore knows every class of
+state, whether it enumerates its buffers, and the families whose slots it hands over: the next request
+finds an unused slot's states in host and device memory, and its logits.
 
 Prompt graphs can also describe causal masks by their bounds. A capable executor materializes a mask
 on its compute stream only when the compiled graph reads it. For a sparse selection region with

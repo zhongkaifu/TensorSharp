@@ -1567,6 +1567,7 @@ namespace TensorSharp.Models
 
             private void ClearRing()
             {
+                Array.Clear(_ring);   // (the last request's positions too, though no cell finds them behind a -1)
                 for (int i = 0; i < PositionRing; i++) _ring[4 * i] = -1;
             }
 
