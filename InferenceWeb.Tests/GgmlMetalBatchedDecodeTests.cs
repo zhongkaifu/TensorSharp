@@ -23,13 +23,13 @@ namespace InferenceWeb.Tests;
 /// </summary>
 public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
 {
-    /// <summary>Head widths and query heads a key/value head (1, 2, 3, 4, 8, 16: a threadgroup serves up to 8), sequence counts
-    /// to the most a node takes, windows of one block of cells to those ggml gives four simdgroups, and sequences of different
-    /// windows and capacities in one node.</summary>
+    /// <summary>Head widths and query heads a key/value head (1, 2, 3, 4, 8, 16: over a long window a threadgroup serves two),
+    /// sequence counts to the most a node takes, windows of one block of cells to those ggml gives four simdgroups, and
+    /// sequences of different windows and capacities in one node.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(256, 8, 2, 16, 512)]
     [InlineData(256, 16, 2, 5, 768)]
-    [InlineData(128, 32, 2, 3, 512)]
+    [InlineData(128, 32, 2, 3, 1536)]
     [InlineData(128, 12, 4, 2, 512)]
     [InlineData(64, 16, 16, 9, 512)]
     [InlineData(64, 8, 4, 64, 256)]

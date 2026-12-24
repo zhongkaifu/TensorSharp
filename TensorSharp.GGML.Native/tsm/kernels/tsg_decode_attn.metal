@@ -10,9 +10,9 @@
 // The arithmetic is ggml's own: ggml-metal's kernel_flash_attn_ext_vec (kernels/fa_vec_common.metal, embedded unmodified above
 // this file and called here as a function) for each sequence with its own cache, mask and window, compiled with ggml-metal's
 // options, so a sequence's result is its flash attention's bit for bit. Two things are arranged differently, neither of which
-// changes a value: the query heads that share a key/value head are the rows of one threadgroup (TSG_Q of them; ggml's kernel
-// gives every head its own and reads the same keys and values once a head), and the parts of a cache that hold no cells of a
-// window are not dispatched (they add zeros).
+// changes a value: over a long window TSG_Q query heads of a key/value head are the rows of one threadgroup, which reads its
+// keys and values once for them (ggml's kernel gives every head a threadgroup, as the host does over a short window), and the
+// parts of a cache that hold no cells of a window are not dispatched (they add zeros).
 //
 // The host compiles one library a shape: TSG_DK, TSG_DV (the head widths), TSG_NE (ggml's elements a thread for them) and
 // TSG_Q.

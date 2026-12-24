@@ -150,6 +150,18 @@ namespace
         return GGML_PAD(halves * sizeof(ggml_fp16_t), 16);
     }
 
+    // The query heads of a key/value head that one threadgroup serves (TSG_Q): one, ggml's own arrangement, or two that read its
+    // keys and values once. Two pay where many heads read a long window: on an M5 Pro, from 1,024 keys on, the attention takes
+    // 18-44% less time with 16 heads a key/value head and up to 12% less with 8, but not with 4. Over a shorter window they
+    // take 1.4-3 times as long, and more heads a threadgroup longer still: too few threadgroups to fill the GPU. ggml's own
+    // tuning draws the line at the same length.
+    int heads_a_threadgroup(const ggml_metal_device_props* props, std::int64_t dk, std::int64_t dv, int nsg, std::int64_t heads_a_kv, std::int64_t keys)
+    {
+        const bool shared = props->gpu_family >= 10 && keys >= ggml_metal_tuning::FA_VEC_NE11_BUCKETS[0] && heads_a_kv >= 8 && heads_a_kv % 2 == 0
+            && kernel_memory(dk, dv, nsg, 2) <= props->max_theadgroup_memory_size;
+        return shared ? 2 : 1;
+    }
+
     // Under s.mu.
     void submit(State& s)
     {
@@ -224,9 +236,7 @@ namespace
             auto cfg = ggml_metal_tuning::fa_vec_pick(props->gpu_family, GGML_TYPE_F16, static_cast<int>(dk), static_cast<int>(dv), l.keys, 1);
             if (kernel_memory(dk, dv, nsg, cfg.Q) > props->max_theadgroup_memory_size)
                 cfg = ggml_metal_tuning::fa_vec_baseline_cfg(static_cast<int>(dk), static_cast<int>(dv));
-            // The query heads of a key/value head that one threadgroup's memory holds.
-            int share = 8;
-            while (share > 1 && ((heads / kv_heads) % share != 0 || kernel_memory(dk, dv, nsg, share) > props->max_theadgroup_memory_size)) share /= 2;
+            const int share = heads_a_threadgroup(props, dk, dv, nsg, heads / kv_heads, l.keys);
 
             ggml_metal_kargs_flash_attn_ext_vec w{};
             w.ne01 = share;                                              // a group's heads as ggml's query rows, under one mask row
