@@ -596,6 +596,16 @@ over a pooled slot replay for its next request. A warmed slot waits in the pool 
 M5 Pro (Qwen3.6-35B-A3B UD-Q4_K_M, `ggml_metal`, 55-token prompt) these took the first request's one-row
 step from 23.9 to 15.9 ms.
 
+**Idle state gives the device back.** Where device copies are mirrors of host tensors (ggml_cuda, ggml_vulkan),
+a request's slot - new, cloned or grown - first takes back what no running request uses, as much as it lacks
+(`GiveBackIdleDeviceMemory`): kept graph arenas, pooled slots' copies, idle graphs, then the least recently used
+conversations, whose rows go to the host within the process's memory limit or, without room there, which are
+released. A lone request had taken nothing back, and beside running ones every idle slot's copies went at once.
+The primary cache, which no request runs on, starts at a fresh slot's cells and gives its copies back after the
+warm-up; the expert placement still reserves the window. A slot the device has no memory for with everything idle
+given back is refused with the bytes needed and free (`PlaceRefusedCopies`; HTTP 507), or waits beside running
+requests; a request that waits hands the conversation it adopted back to the prefix cache.
+
 **Decode steps without a trace.** A replayed step was still traced to find its cached graph: about 3,400
 nodes and 0.28 ms per token on Qwen3.6-35B-A3B, 2% of a decode step. `TryAdvanceDecode` skips the trace
 when a decode step repeats the previous one a position on. That needs the same slots (caches, states and
@@ -1300,9 +1310,8 @@ direct `cuda`, on one GPU, `--tp 2` and `--layer-split 2`: a 64-token greedy rep
 * **Slot admission ignored meshes.** Device memory gated new requests' slots on one ggml device only; a layer split or a
   tensor-parallel mesh (on `ggml_cuda` or direct CUDA) gave every concurrent request a slot until a GPU filled. Each
   device of a mesh is now asked for its own share of a slot (`SlotDeficit`, the shares `MeasureSlotBytes` records): a
-  request whose share does not fit waits for a running one (`SequenceSlotUnavailableException`), the prefix cache sees
-  the deficit, and idle slots' device copies are dropped first, as on one device (the native sync and invalidation visit
-  every rank's cache).
+  request whose share does not fit waits for a running one (`SequenceSlotUnavailableException`), after idle slots gave
+  back the device copies it lacks, as on one device (the native sync and invalidation visit every rank's cache).
 * **Direct-CUDA layer split ran Gemma 4's rotary on the host.** A graph of stage 1 read the model's rotary frequency
   factors (and its norms outside the layers) on stage 0's device; direct CUDA then took the host fallback for the
   frequency-scaled rotary. `Replicated` now reads the active stage's copy: `--backend cuda --layer-split 2` prefill

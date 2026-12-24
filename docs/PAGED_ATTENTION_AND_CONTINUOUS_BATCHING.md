@@ -529,6 +529,21 @@ so long conversations leave no multi-gigabyte spares, and a finished request's s
 pooled only while the device keeps as much again free beside its headroom and a prompt
 step. A request's tokens do not depend on the capacity its slot gets.
 
+On `--backend ggml_cuda` and `ggml_vulkan` a slot's device copies are mirrors of host
+tensors, and a slot is held at its request's reservation. A request's slot - new, cloned
+from a cached prefix, or grown - takes back what no running request uses before it is
+allocated, again the cheapest loss first and only as much as it lacks: the kept graph
+arenas, the pooled slots' copies, graphs nothing running replays, then the finished
+conversations the prefix cache keeps, the least recently used first. A conversation's rows
+go to the host where the process has room for them within its memory limit (the memory
+cgroup's, with the larger of 2 GiB and 1/16 of it left free), and its next turn uploads
+them again; without that room the oldest conversations are released and prefill their next
+turns again. The state the incoming request continues is never released for it. One stderr
+line says how many conversations moved or went, and for what. Beside running requests a
+slot that still does not fit waits for one of them to finish; alone, a request whose slot
+the device has no memory for is refused with the bytes it needs and the bytes free before
+any of its prompt runs (HTTP 507 on the server), and the next request runs normally.
+
 ### Prompt reuse across requests: conversation scopes and media identity
 
 Every cross-request reuse - the live primary cache, retained end states, the
@@ -657,7 +672,7 @@ request reused nothing, the first specific reason a source declined.
 | `TS_RETAINED_FUSED_CACHE_MAX` | the running-request limit, at least `4` | How many finished conversations' end states stay retained for their next turn, on models that advertise retained holders: Gemma 4 K/V, Qwen 3.5/3.6/3.8 attention K/V plus GDN recurrent state, Qwen 3.8 Flash Next's per-sequence holder, DeepSeek V4.1's runtime slot, and GLM-5.2 / GLM-5.3's (`glm-dsa`) donated native slot. Each pins the model's complete per-request continuation state. Unset, it follows `TS_SCHED_MAX_RUNNING_SEQS`, so every request that runs in parallel keeps its own; `0` turns retention off. |
 | `TS_PREFIX_CHECKPOINTS_MAX` | `4` | How many checkpoints of the model's complete state at the end of the shared prompt prefix (the boundaries the chat layer marks on the request) the Radix tree keeps; each new chat starts from a clone of one. Applies on models that can copy their state (Gemma 4 on the GGML backends; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next on the shared decoder runtime wherever their slots' recurrent state can be copied, not a multi-node pipeline). A prompt publishes one per declared boundary (the end of the system instructions and the end of the shared prefix), so 4 covers a host that warms both thinking modes; `0` turns checkpoints off. |
 | `TS_MM_EMBEDDING_CACHE_MB` | 1/64 of host memory, 512-4096 MB | Byte budget of the vision/audio embedding cache, which is keyed by media content (SHA-256); least-recently-used entries no prepared prompt references are evicted past it. |
-| `TS_KV_INITIAL_TOKENS` | `0` | Tokens of K/V a cache is given when created, before any request declares a budget; `0` keeps the engine policy (the whole window when `MAX_CONTEXT` is explicit). On `--backend cuda` the shared decoder runtime serves every request in a slot of its own, so with `0` its primary cache starts at a fresh slot (1,024 cells) whatever `MAX_CONTEXT` says, and `MAX_CONTEXT` only bounds the window. The cache still grows on demand. |
+| `TS_KV_INITIAL_TOKENS` | `0` | Tokens of K/V a cache is given when created, before any request declares a budget; `0` keeps the engine policy (the whole window when `MAX_CONTEXT` is explicit). On `--backend cuda`, `ggml_cuda` and `ggml_vulkan` the shared decoder runtime serves every request in a slot of its own, so with `0` its primary cache starts at a fresh slot (1,024 cells on `cuda`, 512 on the others) whatever `MAX_CONTEXT` says, and `MAX_CONTEXT` only bounds the window. The cache still grows on demand. |
 | `TS_KV_GENERATION_RESERVE_MAX` | `0` | Cap on the generation share of a request's up-front K/V reservation (prompt + max_new_tokens); `0` = uncapped. Past the cap the cache grows on demand. A request without an output limit (none from it or `--max-tokens`) reserves its prompt and 4,096 tokens of generation (or this cap, if smaller) whatever this says, and grows the share as it generates (doubling, by at most 32,768 at a time); where the device has no room for that share it grows only as far as its steps need; with no room for that either it waits with its slot kept, and when every running request waits the youngest is preempted and, re-admitted, recomputes its prompt and output. Only a request whose prompt and output need more than the device holds alone fails, with the numbers. |
 | `TS_KV_HOLDER_POOL_MAX` | `64` | How many released per-request holders a model may park for reuse; each costs its whole K/V allocation while parked. |
 | `TS_SPEC` | `0` | `1` enables speculative decoding for solo sequences (`--spec`). |
