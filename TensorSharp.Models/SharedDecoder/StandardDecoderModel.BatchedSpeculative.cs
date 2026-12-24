@@ -39,11 +39,6 @@ namespace TensorSharp.Models
             return perSequence < 2 ? 0 : perSequence;
         }
 
-        /// <summary>The trunk's own window for every sequence (<see cref="SmallChunkRows"/>), without the expert row
-        /// budget: what a step sized from this device's cost table is offered (the table prices the rows).</summary>
-        public int BatchedSpecTrunkWindow(int sequences)
-            => sequences < 1 || !SupportsUnifiedBatching || SpeculationRefusal != null || GraphUnsupportedReason() != null ? 0 : SmallChunkRows;
-
         /// <summary>
         /// Rows a batched verify of several sequences keeps to where each row reads its own experts
         /// (<see cref="RowsReadTheirOwnExperts"/>), the sequences splitting them into their windows: a verify there costs

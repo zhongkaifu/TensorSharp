@@ -3813,14 +3813,7 @@ namespace TensorSharp.Runtime.Scheduling
                 return false;
             bool canonical = batched.CanonicalGreedyPrefillChunk > 0;
             int window = batched.BatchedSpecWindow(n);
-            // Where the step is sized from the target's cost table and the operator asks for it (TS_SPEC_TRUNK_WINDOW=1),
-            // its sequences are offered the trunk's own window: the table's time for steps of several sequences bounds
-            // what they verify, not a fixed budget of rows split between them (which leaves three or more requests of a
-            // routed-expert model one proposal each, or none). Not the default: see SpeculationOptions.OfferTrunkWindow.
-            int budgetWindow = window;
-            int offered = n > 1 && Speculation.OfferTrunkWindow && spec.SpecCostTable != null && MayBeSizedFromCosts(decodeWork)
-                ? Math.Max(window, batched.BatchedSpecTrunkWindow(n)) : window;
-            if (offered < 2)
+            if (window < 2)
                 return false;
             // Sequences that sample join when the trunk returns every row's logits: each draws its
             // rows with its own sampler, as its solo step does (a draft is kept while the draw equals it).
@@ -3862,11 +3855,6 @@ namespace TensorSharp.Runtime.Scheduling
             // Under the policy every sequence may take a prompt-lookup chain in place of a drafter pass (ContextLookup):
             // up to the widest window the trunk verifies, whatever the drafter's block.
             bool lookups = policy != null && s_specLookup && !Speculation.LookupDisabledForTests;
-            if (policy != null && n > 1)
-                // (Never past the rows a verify of this many sequences was refused at: SpecVerifyRowsRefused.)
-                window = Math.Max(window, Math.Min(offered, (_specVerifyRowsRefused - 1) / n));
-            if (window < 2)
-                return false;
             int fullWindow = window;
             // Drafts are proposed for the widest window; the verify then takes four rows
             // when every sequence's confidence-gated draft fits them, the whole window
@@ -4303,15 +4291,11 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 if (!batched.TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, rowFeatures!,
                         ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits, reservedRows))
-                {
-                    NoteVerifyRefused(policy, n, window, budgetWindow);
                     return false;
-                }
             }
             else if (!canonical && !batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!, reservedRows))
             {
                 if (suffix) ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
-                NoteVerifyRefused(policy, n, window, budgetWindow);
                 return false;
             }
             long verified = Timestamp();
@@ -4519,28 +4503,6 @@ namespace TensorSharp.Runtime.Scheduling
                     (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
             return true;
-        }
-
-        /// <summary>Whether a step of these sequences may be sized from the target's cost table: none of them holds a
-        /// speculative context that is not (an operator's gate, a profile whose governor does not measure). Sequences
-        /// without a context yet are armed by the step, which then knows.</summary>
-        private bool MayBeSizedFromCosts(List<ScheduledSequenceWork> decodeWork)
-        {
-            foreach (var work in decodeWork)
-                if (_fusedSpecCtx.TryGetValue(work.Sequence.RequestId, out var ctx) && ctx.Exec != null && ctx.Exec.Yield == null)
-                    return false;
-            return true;
-        }
-
-        // The fewest rows in all (sequences x window) a verify of several sequences sized past the row budget was refused at
-        // (no device memory for its buffers, after one retry): later steps of the executor stay under it, so a width the
-        // table did not measure and the device cannot run costs one declined step, not one every step.
-        private int _specVerifyRowsRefused = int.MaxValue;
-
-        private void NoteVerifyRefused(SpeculationYieldPolicy? policy, int sequences, int window, int budgetWindow)
-        {
-            if (policy != null && sequences > 1 && window > Math.Max(1, budgetWindow))
-                _specVerifyRowsRefused = Math.Min(_specVerifyRowsRefused, sequences * window);
         }
 
         /// <summary>

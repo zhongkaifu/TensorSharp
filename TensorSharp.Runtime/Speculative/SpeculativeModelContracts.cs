@@ -591,14 +591,6 @@ namespace TensorSharp.Runtime.Speculative
         /// serve that many now.</summary>
         int BatchedSpecWindow(int sequences);
 
-        /// <summary>
-        /// The widest window per sequence the trunk itself verifies for <paramref name="sequences"/> at once, whatever a
-        /// fixed row budget of <see cref="BatchedSpecWindow"/> leaves each of them. A step sized from measured costs
-        /// (<see cref="SpeculationYieldPolicy"/>) is offered this one: the table's time for the rows, measured on this
-        /// device for steps of several sequences, bounds the window instead of a budget tuned on another.
-        /// </summary>
-        int BatchedSpecTrunkWindow(int sequences) => BatchedSpecWindow(sequences);
-
         /// <summary>Tokens committed to <paramref name="requestId"/>'s per-request
         /// cache, or -1 when it has none.</summary>
         int FusedCacheSeqLen(string requestId);

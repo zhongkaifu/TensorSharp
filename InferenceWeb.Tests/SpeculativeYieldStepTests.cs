@@ -204,15 +204,14 @@ public partial class SpeculativeExecutionTests
     [InlineData(4, 7)]
     public void YieldPolicy_TheSameRequestsTakeTheSameWindows_WhateverTheClockReads(int lanes, int block)
     {
-        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, LookupDisabledForTests = true, OfferTrunkWindow = lanes > 2 };
-        YieldRun Run(long cold, long jitter) => RunYieldSteps(options, m =>
+        YieldRun Run(long cold, long jitter) => RunYieldSteps(YieldBlockOptions, m =>
         {
             m.BlockDraftSize = block;
             m.BlockDraftCost = 20_000;
             m.ColdVerifyCost = cold;
             m.VerifyJitter = jitter;
-            // Four requests: the table holds steps of several sequences, and they are offered the trunk's own window.
-            if (lanes > 2) { m.MeasuredSequences = [2, 4]; m.TrunkVerifyRows = 9; }
+            // Four requests: the table holds steps of several sequences.
+            if (lanes > 2) m.MeasuredSequences = [2, 4];
         }, rowCost: lanes > 2 ? 3_000 : 12_000, wrongShare: 0.45, steps: 300, lanes: lanes);
         var quiet = Run(0, 0);
         var noisy = Run(20 * YieldStep, 7_000);
@@ -300,15 +299,12 @@ public partial class SpeculativeExecutionTests
     }
 
     /// <summary>
-    /// Four requests in one step, on a trunk whose fixed row budget leaves several sequences five rows each. Under the
-    /// measured-cost policy they are offered the trunk's own window, and the table's times for steps of four sequences
-    /// decide what they verify: where a row is cheap the windows pass the budget's five rows, and every step drafts (the
-    /// table holds the plain price of four sequences, so their governor takes no baseline steps); where a row costs more
-    /// than the tokens it can yield nothing is verified past the anchors and the governor parks the drafters, so the
-    /// four decode at the price of their one-row steps. Each stream is its plain stream (RunYieldSteps checks it).
+    /// Four requests in one step, on a trunk whose fixed row budget leaves several sequences five rows each, under the
+    /// measured-cost policy with a table that holds steps of two and four sequences: however cheap the table prices a
+    /// row, no sequence verifies past the budget's five rows. Each stream is its plain stream (RunYieldSteps checks it).
     /// </summary>
     [Fact]
-    public void YieldPolicy_FourRequests_TakeTheTrunksWindowWhereTheTablePricesItsRowsCheap()
+    public void YieldPolicy_FourRequests_KeepTheRowBudgetWhereTheTablePricesItsRowsCheap()
     {
         const int lanes = 4, steps = 300;
         static void Trunk(FakeBatchedSpeculativeModel m)
@@ -316,27 +312,9 @@ public partial class SpeculativeExecutionTests
             m.BlockDraftSize = 7;
             m.BlockDraftCost = 2_000;
             m.MeasuredSequences = [2, 4];
-            m.TrunkVerifyRows = 9;
         }
-        var offered = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, LookupDisabledForTests = true, OfferTrunkWindow = true };
-        var cheap = RunYieldSteps(offered, Trunk, rowCost: 500, wrongShare: 0.15, steps: steps, lanes: lanes);
-        Assert.True(MeanWindow(cheap.Windows, skip: 100) > 5.5, $"cheap rows: {MeanWindow(cheap.Windows, 100):F2} rows a sequence");
-        Assert.Contains(cheap.Windows, w => w > 5);
-        Assert.Equal(0, cheap.PlainPathSteps);
-        // No baseline steps: every step's drafters ran (but each request's first, which has no carry yet).
-        Assert.True(cheap.Model.BlockDraftCalls >= lanes * (steps - 2), $"{cheap.Model.BlockDraftCalls} drafter passes over {steps} steps of {lanes}");
-        double cheapTokens = (double)cheap.Tokens / lanes * YieldStep / cheap.Ticks;
-        Assert.True(cheapTokens > 2.5, $"{cheapTokens:F2} tokens a sequence per plain step's time");
-
-        // A row a sequence at 0.6 of the whole step: four rows cost 2.4 steps and yield under four tokens' worth.
-        var dear = RunYieldSteps(offered, Trunk, rowCost: 60_000, wrongShare: 0.15, steps: steps, lanes: lanes);
-        // Without the operator's switch the budget's five rows stay the cap, whatever the table says of the rows.
-        var budget = RunYieldSteps(YieldBlockOptions, Trunk, rowCost: 500, wrongShare: 0.15, steps: steps, lanes: lanes);
-        Assert.DoesNotContain(budget.Windows, w => w > 5);
-        Assert.True(MeanWindow(dear.Windows, skip: 100) < 1.5, $"dear rows: {MeanWindow(dear.Windows, 100):F2} rows a sequence");
-        Assert.True(dear.Model.BlockDraftCalls < lanes * steps / 3, $"{dear.Model.BlockDraftCalls} drafter passes over {steps} steps of {lanes}");
-        double dearTokens = (double)dear.Tokens / lanes * YieldStep / dear.Ticks;
-        Assert.True(dearTokens > 0.93, $"{dearTokens:F3} tokens a sequence per plain step's time");
+        var cheap = RunYieldSteps(YieldBlockOptions, Trunk, rowCost: 500, wrongShare: 0.15, steps: steps, lanes: lanes);
+        Assert.DoesNotContain(cheap.Windows, w => w > 5);
     }
 
     /// <summary>

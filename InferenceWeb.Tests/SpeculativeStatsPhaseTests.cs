@@ -219,9 +219,6 @@ public partial class SpeculativeExecutionTests
         /// <summary>Counts of sequences whose steps the fake's table holds as measured (<see cref="SpeculationCostTable.Batches"/>):
         /// a verify of n sequences at what the fake's clock charges it, their plain step at <see cref="PlainCost"/>.</summary>
         public int[] MeasuredSequences { get; set; } = Array.Empty<int>();
-        /// <summary>The trunk's own window for several sequences (0: the budget window of <see cref="BatchedSpecWindow"/>).</summary>
-        public int TrunkVerifyRows { get; set; }
-        public int BatchedSpecTrunkWindow(int sequences) => TrunkVerifyRows > 0 ? TrunkVerifyRows : BatchedSpecWindow(sequences);
         private SpeculationCostTable _costs;
         public SpeculationCostTable SpecCostTable
         {

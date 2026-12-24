@@ -40,8 +40,7 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
     /// several decode with their drafts, windows and prompt-lookup chains sized from the table is what they decode
     /// plainly, token for token on the CPU. With a table whose rows are nearly free (the widest windows, every lookup
     /// chain taken) and with one whose rows are dear (narrow windows, exploration rows, parked drafters); for one
-    /// request and for three and six at once, whose steps are priced from the table's steps of several sequences and
-    /// offered the trunk's own window (with cheap rows, three or more verify past the two rows a fixed budget left them).
+    /// request and for three and six at once, whose steps are priced from the table's steps of several sequences.
     /// </summary>
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData(false, 100, 3)]
@@ -95,7 +94,6 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
             table.Batches.Add(batch);
         }
         var windows = new List<int>();
-        int widestOfSeveral = 0;
         var served = new List<SequenceState>();
         ModelBase Create() => new Qwen4ExpRuntimeModel(target, backend, draftModelPath: draft) { SpecCostTableForTests = table };
         // Prompts that repeat themselves: prompt lookup has continuations to propose from the first step.
@@ -108,21 +106,12 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
             Enumerable.Range(0, 42).Select(i => 70 + i % 7).ToArray(),
             Enumerable.Range(0, 38).Select(i => 24 + i % 10).ToArray(),
         }.Take(requests).ToArray();
-        // Six requests with the trunk's own window offered (TS_SPEC_TRUNK_WINDOW=1), three within the model's row budget.
-        bool offered = requests > 3;
-        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Create, new SpeculationOptions { Enabled = true, OfferTrunkWindow = offered },
+        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Create, new SpeculationOptions { Enabled = true },
             $"measured policy, {(blockDraft ? "block" : "chain")} drafter, {rowMicros} us a row, {requests} requests, {backend}", maxNew: 40,
-            prompts: prompts, nearTie: nearTie, governed: true, verifyObserver: record =>
-            {
-                windows.Add(record.Window);
-                if (record.Ids.Length >= 3) widestOfSeveral = Math.Max(widestOfSeveral, record.Window);
-            }, served: served);
+            prompts: prompts, nearTie: nearTie, governed: true, verifyObserver: record => windows.Add(record.Window), served: served);
         // Every request's windows were sized from the table (not by the speculator's own window and gate).
         Assert.NotEmpty(windows);
         Assert.NotEmpty(served);
-        // Three or more requests at once verified more than the two rows each a fixed expert-row budget leaves them.
-        if (rowMicros <= 100 && offered)
-            Assert.True(widestOfSeveral > 2, $"the widest window of three or more requests was {widestOfSeveral} rows");
         Assert.All(served, seq => Assert.True(seq.SpecStats?.SizedFromCostTable == true, $"{seq.RequestId} was not sized from the cost table"));
     }
 
