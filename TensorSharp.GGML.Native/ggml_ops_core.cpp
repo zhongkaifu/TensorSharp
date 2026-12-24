@@ -15,6 +15,7 @@
 #include "ggml_ops_moe_stream_memory.h"
 #include "bonsai_quant.h"
 #include "ggml_ops_graph_optimize.h"
+#include "ggml_ops_cuda_launch_policy.h"
 #include "tsg_cuda_resident_copy.h"
 #include "tsg_ggml_revision.h"
 #include "tsg_int4_groups.h"
@@ -464,6 +465,11 @@ namespace tsg
 #if defined(GGML_USE_CUDA)
         if (backend_type == BACKEND_TYPE_CUDA)
         {
+            if (!configure_cuda_launch_policy())
+            {
+                set_last_error("Failed to set the CUDA launch compatibility policy.");
+                return out;
+            }
             const size_t n = ggml_backend_dev_count();
             for (size_t i = 0; i < n; ++i)
             {

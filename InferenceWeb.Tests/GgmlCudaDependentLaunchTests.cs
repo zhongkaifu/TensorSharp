@@ -16,9 +16,10 @@ namespace InferenceWeb.Tests;
 /// On Hopper and later ggml-cuda launches its kernels programmatically dependent (PDL): a kernel starts while the one before it
 /// still runs and waits on the device for that kernel's results. A kernel that read an input ahead of the wait would compute from
 /// memory the previous one has not written (upstream fixed two such races, ggml-org/llama.cpp#24030 and #33384), most often in a
-/// captured CUDA graph, where the kernels follow each other without the host in between. TensorSharp had turned the feature off on
-/// Blackwell for it, which cost every decode step 2 to 5%. The machine code is checked by eng/validation/cuda-pdl-scan.py; here a
-/// decode step's chain, replayed as one captured graph, has to give the bits its kernels give when each is run and waited for alone.
+/// captured CUDA graph, where the kernels follow each other without the host in between. Which loads end up ahead of the wait is the
+/// CUDA compiler's choice, so on Blackwell a build keeps PDL on only if its compiler was checked (ggml_ops_cuda_launch_policy.h):
+/// the machine code with eng/validation/cuda-pdl-scan.py, and the results here, with GGML_CUDA_PDL=1 where the build turns it off.
+/// A decode step's chain, replayed as one captured graph, has to give the bits its kernels give when each is run and waited for alone.
 /// </summary>
 public sealed class GgmlCudaDependentLaunchTests
 {

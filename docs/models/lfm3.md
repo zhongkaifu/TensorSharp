@@ -135,7 +135,7 @@ Details (llama.cpp reference `d3c3e242c`):
   llama.cpp's 26.51, while W4A4 runs prompts 1.51-1.55x faster. ggml_cuda runs Q4_K_M at 0.99 / 1.00 / 0.98x
   llama-bench at pp512 / pp4096 / tg128 (26,160 / 29,027 / 476 tokens/s), BF16 at 0.92 / 0.98 / 0.99x and NVFP4 at
   0.86 / 0.90 / 1.01x; direct cuda runs prompts at 0.58-0.85x and decode at 0.78-0.91x. The 1-2% decode gap is
-  the process-wide `GGML_CUDA_PDL=0` that TensorSharp set on CC 12 devices until 2026-12-24: with PDL on in
+  the process-wide `GGML_CUDA_PDL=0` that every TensorSharp build then set on CC 12 devices: with PDL on in
   both engines TensorSharp decodes 1.0% faster, and LFM3's one-sequence logits are the same bytes. The server's 20
   e2e scenarios pass on ggml_cuda and direct cuda. The LFM3 test classes pass on ggml_cuda, direct cuda and
   ggml_vulkan except four tolerance tests calibrated on the A40 (two NVFP4 feed-forward tests, which expect q8
@@ -819,6 +819,10 @@ results). In the same session ggml_metal ran Q4_K_M pp512 / tg128 at 6,041 / 191
   NVFP4 too, as llama.cpp's CUDA build does by default: perplexity +3.3% (ggml_cuda) and +3.6% (direct cuda)
   against q8 activations, for prompts 1.5x faster. Only ggml_cuda can take q8 activations (ggml's own
   `GGML_CUDA_MMQ_PREC=q8`); the direct-CUDA route of `config/lfm3-1.7b-nvfp4.json` has no such option.
+- On CC 12 GPUs (sm_120) a build made with a CUDA compiler that is not checked for it turns ggml-cuda's
+  programmatic dependent launch off for the whole process (`GGML_CUDA_PDL=0`), which costs LFM3 about 3% of its
+  decode speed; llama.cpp keeps it on. CUDA 13.0 and 13.2 are checked; 13.4, which builds the release packages, is
+  [not checked yet](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl).
 - The direct `cuda` backend runs parts of the Omni vision and audio towers on its element-by-element
   host fallback (abs, exp, neg, a fill and some of the towers' products have no kernel for their
   operands there): an image or audio prompt's first token comes later than on ggml_cuda.

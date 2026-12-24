@@ -423,6 +423,7 @@ set(TSG_GGMLOPS_SOURCES
     bonsai_quant.cpp
     ggml_ops_core.cpp
     ggml_ops_vulkan_memory.cpp
+    ggml_ops_cuda_launch_policy.cpp
     ggml_ops_graph_optimize.cpp
     ggml_ops_bonsai.cpp
     ggml_ops_attention_alloc.cpp
@@ -779,6 +780,16 @@ endif()
 
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     target_compile_definitions(GgmlOps PRIVATE TSG_GGML_USE_CUDA=1)
+    # The launch policy goes by the compiler that makes the kernels: nvcc's own version, whatever toolkit the headers and
+    # libraries come from. A compiler that is not nvcc counts as version 0.0, which is on no list.
+    set(_tsg_cuda_compiler_major 0)
+    set(_tsg_cuda_compiler_minor 0)
+    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.([0-9]+)")
+        set(_tsg_cuda_compiler_major ${CMAKE_MATCH_1})
+        set(_tsg_cuda_compiler_minor ${CMAKE_MATCH_2})
+    endif()
+    set_source_files_properties(ggml_ops_cuda_launch_policy.cpp PROPERTIES COMPILE_DEFINITIONS
+        "TSG_CUDA_COMPILER_MAJOR=${_tsg_cuda_compiler_major};TSG_CUDA_COMPILER_MINOR=${_tsg_cuda_compiler_minor}")
     target_link_libraries(GgmlOps PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
     if (WIN32)
         # TSGgml_DeviceMemoryInfo asks DXGI for the adapter's own memory.
@@ -1397,6 +1408,11 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(addmm-quant-cache-recovery-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL TRUE)
     endif()
     add_executable(GgmlOpsResidentDeviceCopyTest tests/resident_device_copy_test.cpp)
+    add_executable(GgmlOpsCudaLaunchPolicyTest tests/cuda_launch_policy_test.cpp ggml_ops_cuda_launch_policy.cpp)
+    target_include_directories(GgmlOpsCudaLaunchPolicyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    foreach(TSG_PDL_CASE IN ITEMS compilers keep unset 0 1)
+        add_test(NAME cuda-launch-policy-${TSG_PDL_CASE} COMMAND GgmlOpsCudaLaunchPolicyTest ${TSG_PDL_CASE})
+    endforeach()
     add_executable(GgmlOpsDeviceCopyRangesTest tests/device_copy_ranges_test.cpp)
     target_link_libraries(GgmlOpsDeviceCopyRangesTest PRIVATE GgmlOps)
     foreach(TSG_DEVCOPY_BACKEND IN ITEMS cpu cuda metal)
@@ -1432,6 +1448,15 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(dspine-draft-${TSG_DSPINE_BACKEND} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RUN_SERIAL TRUE)
     endforeach()
     if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
+        add_executable(GgmlOpsCudaLaunchPolicyDeviceTest tests/cuda_launch_policy_device_test.cpp)
+        target_include_directories(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE
+            TSG_CUDA_COMPILER_MAJOR=${_tsg_cuda_compiler_major} TSG_CUDA_COMPILER_MINOR=${_tsg_cuda_compiler_minor})
+        target_link_libraries(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE GgmlOps CUDA::cuda_driver)
+        foreach(TSG_PDL_CASE IN ITEMS default pdl0 pdl1)
+            add_test(NAME cuda-launch-policy-device-${TSG_PDL_CASE} COMMAND GgmlOpsCudaLaunchPolicyDeviceTest ${TSG_PDL_CASE})
+            set_tests_properties(cuda-launch-policy-device-${TSG_PDL_CASE} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 RUN_SERIAL TRUE)
+        endforeach()
         add_test(NAME dflash-sidecar-scales-cuda COMMAND GgmlOpsDFlashScaleTest cuda)
         set_tests_properties(dflash-sidecar-scales-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
