@@ -6,6 +6,11 @@
 
 [English](README.md) | [中文](README_zh-cn.md)
 
+<p align="center">
+  <a href="https://www.infistar.cc/register?aff=TENSORSHARP&amp;ref_source=link"><img src="sponsors/infistar-en-compact-TensorSharp.png" width="760" alt="Paid sponsorship: TensorSharp × Infistar"></a><br>
+  <sub>Paid sponsorship</sub>
+</p>
+
 **TensorSharp is a .NET 11 inference engine for local GGUF models and supported Safetensors checkpoints.** Run it on Windows, macOS or Linux through the CLI, browser chat, or Ollama/OpenAI/Anthropic-compatible APIs, or embed it in your own .NET application. Use managed C# CPU kernels or native CUDA, Metal and Vulkan backends, with support that varies by model.
 
 Current source covers text and reasoning, multimodal input, embeddings, image generation/editing, video with audio, personal knowledge collections, and Agent Skills with code tools. TensorSharp also powers [TensorAgent](TensorAgent/README.md), the local app for iPhone, iPad, Mac and Windows. Start below, or check the [project status](docs/PROJECT_STATUS.md) for capabilities and validation limits.
