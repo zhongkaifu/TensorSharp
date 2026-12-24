@@ -18,7 +18,7 @@ namespace TensorSharp.Models
     /// The devices of a load, opened beside the part of it that needs none. A CUDA device's context takes the driver 0.25-0.6 s,
     /// which the load met at its first CUDA call, after about as long spent on file headers, the tokenizer and the page-cache
     /// check. <see cref="OpenAhead"/> starts it on a thread of its own when the load starts; what needs the device sooner waits
-    /// in the driver for the same context.
+    /// in the driver for the same context. The thread then loads the kernels an earlier start used (<see cref="StartupKernels"/>).
     /// </summary>
     public static class LoadDevices
     {
@@ -39,6 +39,7 @@ namespace TensorSharp.Models
             {
                 using (StartupTimeline.Begin("device contexts opened (beside the load)"))
                     GgmlBasicOps.OpenCudaContexts(devices);
+                StartupKernels.LoadAhead(devices);
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
         }
 

@@ -117,6 +117,8 @@ namespace TensorSharp.Server.Hosting
                 using (TensorSharp.Runtime.StartupTimeline.Begin("companion weights waited for"))
                     modelService.CompleteCompanionReads();
                 warmupSw.Stop();
+                // Which kernels that took, for the next start with these arguments to load ahead.
+                TensorSharp.Models.StartupKernels.Record();
                 logger.LogInformation(LogEventIds.HostConfiguration,
                     "Kernel warmup completed in {ElapsedMs:F1} ms", warmupSw.Elapsed.TotalMilliseconds);
                 modelService.Model.LogVramSnapshot("after kernel warmup");

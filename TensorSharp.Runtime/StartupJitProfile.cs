@@ -54,6 +54,10 @@ namespace TensorSharp.Runtime
         private const int KeptProfiles = 16;
         private const string Extension = ".jitprofile";
 
+        /// <summary>What a record's name is followed by in the name of the list of device kernels the same start used
+        /// (<c>TensorSharp.Models.StartupKernels</c>); it goes with the record.</summary>
+        public const string KernelsSuffix = ".kernels";
+
         private static readonly object s_gate = new();
         private static int s_started;
         private static int s_completed;
@@ -242,7 +246,10 @@ namespace TensorSharp.Runtime
                 // (A copy younger than a day may be a running host's.)
                 old.AddRange(info.GetFiles("*" + Extension + ".replay-*").Where(f => f.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-1)));
                 foreach (FileInfo file in old)
+                {
                     file.Delete();
+                    File.Delete(file.FullName + KernelsSuffix);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

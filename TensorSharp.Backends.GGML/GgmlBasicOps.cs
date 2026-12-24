@@ -1212,6 +1212,40 @@ namespace TensorSharp.GGML
             GgmlNative.AddmmQuantBatch(resultView, m1View, weightData, ggmlType, ne0, rawBytes, batchCount, weightOffsets, weightNe1Arr);
         }
 
+        /// <summary>The CUDA kernels this process has used so far, each by a number that names it in every process running the same
+        /// native library file (tsg_cuda_kernels_ahead.cu), in the order of their first use; empty without CUDA, without the
+        /// native library, and where the toolkit does not tell.</summary>
+        public static unsafe long[] CudaKernelsUsed()
+        {
+            try
+            {
+                int count = GgmlNative.TSGgml_CudaKernelsUsed(null, 0);
+                if (count <= 0) return Array.Empty<long>();
+                var kernels = new long[count];
+                fixed (long* k = kernels) count = Math.Min(count, GgmlNative.TSGgml_CudaKernelsUsed(k, kernels.Length));
+                return kernels.AsSpan(0, count).ToArray();
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return Array.Empty<long>();
+            }
+        }
+
+        /// <summary>Put <paramref name="kernels"/> (<see cref="CudaKernelsUsed"/>, of the same library file) on CUDA device
+        /// <paramref name="device"/> on the calling thread, before anything launches them; returns how many are there. A number
+        /// that names no kernel is passed over.</summary>
+        public static unsafe int LoadCudaKernels(int device, ReadOnlySpan<long> kernels)
+        {
+            try
+            {
+                fixed (long* k = kernels) return kernels.Length == 0 ? 0 : GgmlNative.TSGgml_LoadCudaKernels(device, k, kernels.Length);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return 0;
+            }
+        }
+
         /// <summary>Open the CUDA contexts of <paramref name="devices"/> (CUDA's own numbering) on the calling thread, without
         /// initializing a backend (tsg_cuda_contexts.cu): the driver's work the first CUDA call of a load otherwise waits for.
         /// Returns how many are open; 0 without CUDA or without the native library. A device that cannot be opened is left to
