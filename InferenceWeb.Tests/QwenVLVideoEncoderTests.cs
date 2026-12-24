@@ -242,11 +242,12 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
 
     // ---- helpers -------------------------------------------------------------
 
-    /// <summary>A Qwen 3.5 runtime host with just what the injector reaches: the tokenizer's pads, the encoder, the media queue.</summary>
+    /// <summary>A Qwen 3.5 runtime host with just what the injector reaches: the backend, the tokenizer's pads, the encoder, the media queue.</summary>
     private (Qwen35RuntimeModel Model, ModelMultimodalInjector Injector) Host(QwenVLVisionTower encoder, int videoPad = 101)
     {
         var model = (Qwen35RuntimeModel)RuntimeHelpers.GetUninitializedObject(typeof(Qwen35RuntimeModel));
         GC.SuppressFinalize(model);
+        TestReflection.Set(typeof(ModelBase), model, "<ExecutionPlan>k__BackingField", new BackendExecutionPlan(BackendType.Cpu));   // asked for device room before an encode
         TestReflection.Set(typeof(ModelBase), model, "<Tokenizer>k__BackingField", new PadTokenizer(imagePad: 100, videoPad: videoPad));
         TestReflection.Set(typeof(ModelBase), model, "<Config>k__BackingField",
             new ModelConfig { Architecture = "qwen35", HiddenSize = QwenVLSyntheticMmprojBuilder.ProjectionDim });
