@@ -175,21 +175,11 @@ public interface IPrefixCacheModel
     bool TryExport(string payloadKey, System.IO.Stream destination);
 
     /// <summary>
-    /// Worker: prepare an export of <paramref name="payloadKey"/> whose bytes are written
-    /// later on another thread, by <paramref name="write"/>. The caller then reports the
-    /// running write through <see cref="NoteBackgroundExport"/>, and the model keeps the
-    /// payload's bytes alive and unchanged until it completes. False when the model can
-    /// only export inline (<see cref="TryExport"/>).
+    /// Worker: <see cref="TryExport"/> a piece at a time, for an engine with nothing to run: each step writes one, so a
+    /// request that arrives meanwhile waits for one at most. A step gives false, and is the last, when the payload is gone
+    /// (released between two steps) or cannot be exported. Null when the model exports a payload whole.
     /// </summary>
-    bool TryPrepareBackgroundExport(string payloadKey, out Action<System.IO.Stream>? write)
-    {
-        write = null;
-        return false;
-    }
-
-    /// <summary>Worker: the background write prepared for <paramref name="payloadKey"/> runs as
-    /// <paramref name="task"/>.</summary>
-    void NoteBackgroundExport(string payloadKey, System.Threading.Tasks.Task task) { }
+    IEnumerator<bool>? ExportInPieces(string payloadKey, System.IO.Stream destination) => null;
 
     /// <summary>Create <paramref name="payloadKey"/> from an export of the same model; false and
     /// nothing created when the bytes do not describe <paramref name="tokens"/> tokens of this model.</summary>

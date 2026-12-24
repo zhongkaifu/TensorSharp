@@ -298,7 +298,7 @@ n-gram），Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其�
 | `TS_SCHED_STEP_LOG` | 连续批处理执行器 | `1` 每步打印一行：距上一步的空闲间隔、服务路径耗时毫秒数，以及每个序列的预填充/解码 token 数（`[step]`） | 关 | 未注册 | 否 |
 | `TS_SCHED_PARALLEL_SAMPLE` | 连续批处理执行器 | `0` 让批量解码步骤逐行依次采样。开启时，四行及以上的步骤并行采样各行，每个序列用自己的采样器（自己的随机数生成器和缓冲区），因此抽样结果不变；在 Qwen 248K 词表上做一次全词表 top-k，每行在主机上约 0.3 ms | 开 | 未注册 | 否 |
 | `TS_GPU_LOCK_YIELD_MS` | 连续批处理执行器 | 当请求线程已在等待模型 GPU 锁（提示的媒体准备）时，执行步骤在自己获取该锁之前最多等待的毫秒数；`0` 表示步骤优先获取 | `100` | 未注册 | 否 |
-| `TS_PREFIX_ASYNC_SAVE` | 前缀检查点持久化 | `0` 在引擎工作线程上写共享前缀检查点文件（导出、写入并 fsync），而不是在后台写；后台保存需要 32 GB 主机内存 | 开 | 未注册 | 否 |
+| `TS_PREFIX_ASYNC_SAVE` | 前缀检查点持久化 | 共享前缀检查点文件在没有请求运行时写出：先在请求之间逐个缓存地序列化，再在后台写入并 fsync。`0` 改为全部在引擎工作线程上完成（导出、写入并 fsync）；后台写入需要 32 GB 主机内存 | 开 | 未注册 | 否 |
 | `TS_SCHED_MIXED_PREFILL_TOKENS` | 连续批处理调度器 | 同时有解码的步骤里所有提示合计可携带的提示 token 数（`0`：每个处理中的提示各计 `TS_SCHED_PREFILL_CHUNK`） | 无 | 未注册 | 否 |
 | `TS_QWEN_VISION_DUMP` | Qwen-VL 视觉塔（Qwen 3.5 / 3.8、Qwen3-VL、MiniMax-H3） | 将每张图像（每个视频帧对）的投影行（int32 个数 + float32 值）写入该目录，供 `eng/validation/compare-vision-embeddings.py` 比较 | 未设置 | 未注册 | 否 |
 | `TS_QWEN_VISION_WARMUP` | Qwen-VL 视觉塔 | `0` 跳过 GPU 后端加载投影器时的空白帧编码（约 0.4 s；第一张图像或第一段视频随后承担视觉塔一次性的设备初始化） | 开 | 未注册 | 否 |

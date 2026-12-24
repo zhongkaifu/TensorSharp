@@ -4788,8 +4788,8 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>
         /// Where shared-prefix checkpoints outlive the process, or null for nowhere.
-        /// Set by the host; read on the engine thread at admission (restore) and at
-        /// the prefix boundary (save). See <see cref="IPrefixCheckpointStore"/>.
+        /// Set by the host; read on the engine thread at admission (restore) and
+        /// while no request runs (save). See <see cref="IPrefixCheckpointStore"/>.
         /// </summary>
         public IPrefixCheckpointStore? PrefixCheckpointStore
         {

@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using TensorSharp;
 using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace InferenceWeb.Tests;
 
@@ -83,6 +84,28 @@ internal static class CheckpointChecks
                     Assert.True(runtime.DeviceSlotCopies > beforeClone, $"{run}: a clone of an exported checkpoint went through the host");
                     slots.BindSequenceCache("d");
                     Compare(model, tail, expected, tolerance, $"{run} clone after export");
+                }
+
+                // Written a cache at a time, as an idle engine does, the file is the same; a checkpoint released between two
+                // pieces ends it.
+                if (runtime != null)
+                {
+                    var cache = (IPrefixCacheModel)runtime;
+                    using var pieced = new MemoryStream();
+                    int pieces = 0;
+                    using (IEnumerator<bool> export = cache.ExportInPieces("shared", pieced))
+                        while (export.MoveNext())
+                        {
+                            Assert.True(export.Current, $"{run}: piece {pieces}");
+                            pieces++;
+                        }
+                    Assert.True(pieces > 1, $"{run}: {pieces} pieces");
+                    Assert.True(file.AsSpan().SequenceEqual(pieced.ToArray()), $"{run}: the pieces are not the file");
+                    using IEnumerator<bool> cut = cache.ExportInPieces("shared", new MemoryStream());
+                    Assert.True(cut.MoveNext() && cut.Current);
+                    slots.DiscardRetainedCache("shared");
+                    Assert.True(cut.MoveNext() && !cut.Current, $"{run}: exported on after its release");
+                    Assert.False(cut.MoveNext());
                 }
             }
 

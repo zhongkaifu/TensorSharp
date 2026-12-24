@@ -12,6 +12,7 @@ using System.Text;
 
 using TensorSharp.GGML;
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace TensorSharp.Models
 {
@@ -513,10 +514,35 @@ namespace TensorSharp.Models
 
         public bool TryExportRetainedCache(string key, Stream destination)
         {
-            if (!SupportsRetainedCacheSerialization || _retainedSlots == null || key == null || destination == null) return false;
-            if (!_retainedSlots.TryGetValue(key, out Slot slot) || slot.K == null || slot.Length <= 0) return false;
-            SyncToHost(slot);
+            using IEnumerator<bool> pieces = ((IPrefixCacheModel)this).ExportInPieces(key, destination);
+            while (pieces.MoveNext())
+                if (!pieces.Current) return false;
+            return true;
+        }
+
+        IEnumerator<bool> IPrefixCacheModel.ExportInPieces(string key, Stream destination)
+        {
+            if (!SupportsRetainedCacheSerialization || key == null || destination == null
+                || _retainedSlots?.GetValueOrDefault(key) is not { K: not null, Length: > 0 } slot)
+            {
+                yield return false;
+                yield break;
+            }
             using var writer = new BinaryWriter(destination, Encoding.UTF8, leaveOpen: true);
+            foreach (bool written in WriteCheckpoint(slot, writer))
+            {
+                yield return written;
+                if (!written) yield break;
+                if (ReferenceEquals(_retainedSlots?.GetValueOrDefault(key), slot)) continue;
+                yield return false;
+                yield break;
+            }
+        }
+
+        /// <summary>A slot's checkpoint file, a cache or a state a step, each brought to the host in its own; false for a slot
+        /// the format does not hold.</summary>
+        private IEnumerable<bool> WriteCheckpoint(Slot slot, BinaryWriter writer)
+        {
             writer.Write(CheckpointMagic);
             writer.Write(CheckpointFormat);
             writer.Write(CheckpointNamespace);
@@ -526,30 +552,47 @@ namespace TensorSharp.Models
             {
                 foreach (Tensor t in FlatCaches(slot.K).Concat(FlatCaches(slot.V)))
                 {
-                    byte[] rows = CacheHeadRows(t, (int)Math.Min(slot.Length, t.Sizes[1]));
-                    writer.Write(rows.Length);
-                    writer.Write(rows);
+                    int rows = (int)Math.Min(slot.Length, t.Sizes[1]);
+                    writer.Write(checked((int)CacheHeadRowBytes(t, rows)));
+                    WriteCacheRows(slot, t, rows, writer);
+                    yield return true;
                 }
             }
             else
             {
-                var block = new byte[ComputeBlockBytes(slot, slot.Length)];
-                if (!KvBlockTransfer.Extract(_allocator, FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), slot.Length, 0, slot.Length, block))
-                    return false;
-                writer.Write(block.Length);
-                writer.Write(block);
+                List<Tensor> caches = KvBlockTransfer.BlockTensors(FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), slot.Length);
+                long block = ComputeBlockBytes(slot, slot.Length);
+                if (caches == null || block > int.MaxValue)
+                {
+                    yield return false;
+                    yield break;
+                }
+                writer.Write((int)block);
+                foreach (Tensor t in caches)
+                {
+                    WriteCacheRows(slot, t, slot.Length, writer);
+                    yield return true;
+                }
             }
-            foreach (Tensor t in CheckpointStateTensors(slot))
+            foreach (RecurrentState state in CheckpointStates(slot))
             {
-                byte[] bytes = StateBytes(t);
-                writer.Write(bytes.Length);
-                writer.Write(bytes);
+                if (slot.DeviceDirty)
+                    foreach (Tensor t in state.HostTensors) SyncStateTensor(t);
+                foreach (Tensor t in state.CheckpointTensors)
+                {
+                    byte[] bytes = StateBytes(t);
+                    writer.Write(bytes.Length);
+                    writer.Write(bytes);
+                }
+                yield return true;
             }
             foreach ((Tensor t, int entry) in ExtraCacheEntries(slot))
             {
+                if (slot.DeviceDirty) SyncTensorHostCache(t);
                 byte[] bytes = CacheRowBytes(t, ExtraCacheRowsAt(entry, slot.Length, t));
                 writer.Write(bytes.Length);
                 writer.Write(bytes);
+                yield return true;
             }
             if (CheckpointCarriesSlotExtras)
             {
@@ -567,8 +610,8 @@ namespace TensorSharp.Models
                     writer.Write(bytes.Length);
                     writer.Write(bytes);
                 }
+                yield return true;
             }
-            return true;
         }
 
         private IEnumerable<(Tensor Tensor, int Entry)> ExtraCacheEntries(Slot slot)
@@ -595,20 +638,17 @@ namespace TensorSharp.Models
         /// <summary>Bytes of rows [0, <paramref name="rows"/>) of every head of a [heads, cells, dim] cache.</summary>
         private long CacheHeadRowBytes(Tensor cache, int rows) => cache.Storage.ByteLength / cache.Sizes[1] * rows;
 
-        /// <summary>Rows [0, <paramref name="rows"/>) of every head of a cache, head after head, as stored.</summary>
-        private unsafe byte[] CacheHeadRows(Tensor cache, int rows)
+        /// <summary>Rows [0, <paramref name="rows"/>) of every head of a slot's cache, head after head, as stored.</summary>
+        private unsafe void WriteCacheRows(Slot slot, Tensor cache, int rows, BinaryWriter writer)
         {
-            long heads = cache.Sizes[0], headBytes = cache.Storage.ByteLength / heads, rowBytes = headBytes / cache.Sizes[1];
-            var bytes = new byte[CacheHeadRowBytes(cache, rows)];
+            if (slot.DeviceDirty) SyncTensorHostCache(cache);
             cache.Storage.EnsureHostReadable();
-            byte* src = (byte*)TensorComputePrimitives.GetStoragePointer(cache);
-            fixed (byte* dst = bytes)
-                for (long h = 0; h < heads; h++)
-                    Buffer.MemoryCopy(src + h * headBytes, dst + h * rows * rowBytes, rows * rowBytes, rows * rowBytes);
-            return bytes;
+            long heads = cache.Sizes[0], headBytes = cache.Storage.ByteLength / heads, bytes = headBytes / cache.Sizes[1] * rows;
+            byte* src = (byte*)cache.Storage.PtrAtElementForRead(0);
+            for (long h = 0; h < heads; h++) writer.Write(new ReadOnlySpan<byte>(src + h * headBytes, checked((int)bytes)));
         }
 
-        /// <summary>The inverse of <see cref="CacheHeadRows"/>.</summary>
+        /// <summary>The inverse of <see cref="WriteCacheRows"/>.</summary>
         private unsafe void WriteCacheHeadRows(Tensor cache, byte[] bytes, int rows)
         {
             long heads = cache.Sizes[0], headBytes = cache.Storage.ByteLength / heads, rowBytes = headBytes / cache.Sizes[1];
