@@ -49,13 +49,15 @@ public sealed class QwenImage21VaeGraphTests(ITestOutputHelper output)
     }
 
     // Measured (relative L2 to the managed path; decode at scale 1, at 4e4, encode): ggml_cpu 3.0e-6, 9.3e-7, 1.4e-7;
-    // ggml_cuda on an A40 1.4e-6, 6.9e-7, 1.5e-7 and on an RTX PRO 4000 Blackwell 1.9e-4, 7.0e-7, 5.4e-6 (the same
-    // graph: the libraries pick other kernels there); ggml_vulkan 1.9e-3, 1.2e-3, 1.4e-4 (F16 operands). The bounds
-    // leave each backend a few times its measured distance, and a wrong graph is orders of magnitude past them.
+    // ggml_metal on an M5 Pro 3.8e-6, 1.2e-6, 2.9e-6; ggml_cuda on an A40 1.4e-6, 6.9e-7, 1.5e-7 and on an RTX PRO 4000
+    // Blackwell 1.9e-4, 7.0e-7, 5.4e-6 (the same graph: the libraries pick other kernels there); ggml_vulkan 1.9e-3,
+    // 1.2e-3, 1.4e-4 (F16 operands). The bounds leave each backend a few times its measured distance (Metal, measured on
+    // one chip, gets CUDA's: another generation may pick other kernels too), and a wrong graph is orders of magnitude past
+    // them.
     private static double Bound => TestGates.PinnedGgmlBackendType switch
     {
-        GgmlBackendType.Vulkan or GgmlBackendType.Metal => 5e-3,
-        GgmlBackendType.Cuda => 1e-3,
+        GgmlBackendType.Vulkan => 5e-3,
+        GgmlBackendType.Cuda or GgmlBackendType.Metal => 1e-3,
         _ => 1e-4,
     };
 
