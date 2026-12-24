@@ -30,6 +30,8 @@ using TensorSharp.Telemetry;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 
+// The start-up timeline's first phase: everything before this line (the runtime's start, this assembly's load).
+StartupTimeline.Lap("runtime start");
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 
 // Merge in options from a --config <file.json> before anything reads argv.
@@ -304,6 +306,7 @@ catch (ArgumentException ex)
     return;
 }
 
+StartupTimeline.Lap("host: arguments and configuration files");
 var builder = WebApplication.CreateBuilder(args);
 LoggingSetup.Configure(builder.Logging, hostingOptions, resolvedLogLevel);
 builder.Services.AddTensorSharpTelemetry(builder.Logging, telemetryOptions,
@@ -493,7 +496,9 @@ if (hostingOptions.LoraDirectory != null)
 
 WebRootSetup.Resolve(builder.Environment, baseDirectory);
 
+StartupTimeline.Lap("host: services configured");
 var app = builder.Build();
+StartupTimeline.Lap("host: container built");
 // Start the tracer and meter providers before anything below runs: the startup model load,
 // the prefix-cache warm-up and Studio's job recovery all happen before app.RunAsync, which is
 // where the hosting package would otherwise start them. No-op with telemetry off.
@@ -782,6 +787,7 @@ app.MapAnthropicEndpoints();
 app.MapAudioEndpoints();
 app.MapLoraEndpoints();
 
+StartupTimeline.Lap("host: endpoints mapped");
 try
 {
     if (hostingOptions.EmbeddingsEnabled)
@@ -819,6 +825,7 @@ catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string? loadRefu
     return;
 }
 
+StartupTimeline.LapStart();
 // Text-LoRA adapters at the top of --loras-dir, loaded after the startup model so each is
 // checked against it and its factors are materialized once. One that does not load is
 // logged and skipped; it never stops the server.
@@ -887,6 +894,7 @@ if (!hostingOptions.EmbeddingsEnabled)
             "ask (\"skills\", \"skills_discovery\": true, \"multi_agent\": true, \"mcp_servers\")");
 }
 
+StartupTimeline.Lap("host: adapters and MCP servers");
 // Prepare the prompt Web UI conversations share after the container is live, before
 // app.Run binds a socket, so warm-up cannot contend with a real request.
 //
@@ -966,7 +974,17 @@ if (hostingOptions.WebUiEnabled && !hostingOptions.EmbeddingsEnabled && hostingO
     }
 }
 
+StartupTimeline.Lap("host: shared prompt prepared");
 StartupBanner.Emit(startupLogger, hostingOptions, hostingOptions.ListenUrls);
+// Where the start went, once the port answers: one block in the log (TS_STARTUP_TIMELINE=0 turns the recording off).
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    StartupTimeline.Mark("listening");
+    if (StartupTimeline.Enabled)
+        startupLogger.LogInformation(LogEventIds.HostConfiguration,
+            "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy):\n{Timeline}",
+            StartupTimeline.Format());
+});
 
 // Tear down the process-global GGML backend after the host stops. On macOS
 // the ggml-metal device's C++ static destructor asserts that its resource

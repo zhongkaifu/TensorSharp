@@ -76,9 +76,11 @@ namespace TensorSharp.Server.Hosting
 
             // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off).
             TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend);
+            TensorSharp.Runtime.StartupTimeline.Lap("host: load checks");
             try
             {
-                modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
+                using (TensorSharp.Runtime.StartupTimeline.Begin("model load"))
+                    modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
             }
             catch
             {
@@ -106,7 +108,8 @@ namespace TensorSharp.Server.Hosting
             if (modelService.Model != null)
             {
                 var warmupSw = Stopwatch.StartNew();
-                modelService.Model.WarmUpKernels();
+                using (TensorSharp.Runtime.StartupTimeline.Begin("kernel warm-up"))
+                    modelService.Model.WarmUpKernels();
                 warmupSw.Stop();
                 logger.LogInformation(LogEventIds.HostConfiguration,
                     "Kernel warmup completed in {ElapsedMs:F1} ms", warmupSw.Elapsed.TotalMilliseconds);

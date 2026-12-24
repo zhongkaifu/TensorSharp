@@ -76,8 +76,10 @@ namespace TensorSharp.Models
             AgreeDistributedWarmupSetting(prefillWarmupEnabled ? 1 : 0, "prefill enabled");
 
             long decodeStart = Stopwatch.GetTimestamp();
-            Forward(new[] { safeToken });
-            ResetKVCache();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("one-token forward"))
+                Forward(new[] { safeToken });
+            using (TensorSharp.Runtime.StartupTimeline.Begin("cache reset"))
+                ResetKVCache();
             double decodeMs = (Stopwatch.GetTimestamp() - decodeStart) * 1000.0 / Stopwatch.Frequency;
             Console.WriteLine($"    Decode warmup: {decodeMs:F1} ms");
 
@@ -208,8 +210,10 @@ namespace TensorSharp.Models
                 {
                     Console.WriteLine($"    Prefill warmup ({warmupLength} tokens): starting...");
                     long prefillStart = Stopwatch.GetTimestamp();
-                    ForwardRefill(warmupPrompt);
-                    Forward(new[] { safeToken });
+                    using (TensorSharp.Runtime.StartupTimeline.Begin($"prompt forward ({warmupLength} tokens)"))
+                        ForwardRefill(warmupPrompt);
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("one-token forward after the prompt"))
+                        Forward(new[] { safeToken });
                     double prefillMs = (Stopwatch.GetTimestamp() - prefillStart) * 1000.0 / Stopwatch.Frequency;
                     Console.WriteLine($"    Prefill warmup ({warmupLength} tokens): completed in {prefillMs:F1} ms");
                 }
@@ -251,7 +255,8 @@ namespace TensorSharp.Models
                 }
             }
 
-            WarmUpMultimodalKernels();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("media kernels"))
+                WarmUpMultimodalKernels();
 
             }
             finally { _inWarmup = false; }

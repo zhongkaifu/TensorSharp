@@ -797,6 +797,7 @@ namespace TensorSharp.Models
             if (_backend == BackendType.GgmlMetal && GgmlBasicOps.GetAsyncCompute())
                 GgmlBasicOps.SetAsyncCompute(false);
             System.Threading.Tasks.Task prefault = null, kernels = null;
+            TensorSharp.Runtime.StartupTimeline.Lap("family configuration and tokenizer");
             try
             {
                 BuildAttentionGeometry();
@@ -815,10 +816,14 @@ namespace TensorSharp.Models
                 BuildMesh(executionIdentity);
                 ValidateSharedKvStages();
                 double meshSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("devices");
                 JoinWeightPrefault(prefault);
                 prefault = null;
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: page-cache warm-up joined");
                 LoadWeights();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: tensors mapped and read");
                 FuseProjections();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: projections fused");
                 DetectMoeLayers();
                 StartExpertPrefetch();
                 // Families reshape loaded weights here, while every host copy still exists:
@@ -836,6 +841,7 @@ namespace TensorSharp.Models
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
                 double weightsSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: experts, family reshapes, shards");
                 // The devices' lazily loaded kernel modules load beside the weight upload (GLM-5.3 Flash, direct CUDA over four
                 // A40s: 153-175 ms a device that the warm-up's first stage runs spent one device after another).
                 kernels = StartKernelPreload();
@@ -843,6 +849,7 @@ namespace TensorSharp.Models
                 JoinKernelPreload(kernels);
                 kernels = null;
                 double residencySeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("weights resident (kernel modules beside)");
 
                 int maxContext = ResolveConfiguredContextLength();
                 int initial = PrimaryCacheAllocationLength(InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext), maxContext);
@@ -851,6 +858,7 @@ namespace TensorSharp.Models
                 InitCaches(initial, maxContext);
                 InitRecurrentStates();
                 double cachesSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("caches and recurrent states");
                 if (IsGgmlBackend)
                 {
                     PlanExpertPlacement();
@@ -865,6 +873,7 @@ namespace TensorSharp.Models
                 }
                 RefuseHostServedExpertScales();
                 double expertsSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("expert plan and device uploads");
                 StartHostWarm();
                 PreReplicateNormWeights();
                 // A multi-node pipeline's nodes agree whether its prompts pipeline over them (PipelinedPrompt.cs).
@@ -876,6 +885,7 @@ namespace TensorSharp.Models
                     $", the rest {phases.Elapsed.TotalSeconds - expertsSeconds:F1}s.");
                 if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
                     Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");
+                TensorSharp.Runtime.StartupTimeline.Lap("the rest of the decoder's load");
             }
             catch
             {

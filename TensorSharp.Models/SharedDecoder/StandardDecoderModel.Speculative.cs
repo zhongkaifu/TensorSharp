@@ -496,10 +496,14 @@ namespace TensorSharp.Models
         public override void WarmUpKernels()
         {
             base.WarmUpKernels();
-            WarmVerifyWidths();
-            WarmDFlashFollowProducts();
-            WarmPooledSlot();
-            WarmConfiguredSpeculativeVerifier();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("verify widths"))
+                WarmVerifyWidths();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("drafter follow products"))
+                WarmDFlashFollowProducts();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("pooled slots"))
+                WarmPooledSlot();
+            using (TensorSharp.Runtime.StartupTimeline.Begin("configured verifier profile"))
+                WarmConfiguredSpeculativeVerifier();
         }
 
         /// <summary>

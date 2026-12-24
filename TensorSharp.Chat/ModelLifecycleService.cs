@@ -239,7 +239,8 @@ namespace TensorSharp.Server
 
             try
             {
-                ValidateModelFiles(modelPath, mmProjPath);
+                using (TensorSharp.Runtime.StartupTimeline.Begin("file headers checked"))
+                    ValidateModelFiles(modelPath, mmProjPath);
             }
             catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string reason))
             {
@@ -441,7 +442,8 @@ namespace TensorSharp.Server
                 string blockDraftPath = SpeculativeDraftHeadLoader.ConfiguredDraftHeadPath();
                 // The load's diffusion options, taken once: the model keeps them, and the warnings below read them.
                 _loadDiffusion = Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
-                _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
+                using (TensorSharp.Runtime.StartupTimeline.Begin("trunk"))
+                    _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
                 ApplyChatTemplateOverride(modelPath);
 
                 // A worker node (--tp-node-id > 0) spends its life blocked in a
@@ -461,7 +463,8 @@ namespace TensorSharp.Server
 
                 if (!string.IsNullOrEmpty(mmProjPath) && File.Exists(mmProjPath))
                 {
-                    LoadEncoders(mmProjPath);
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("companions (projector file)"))
+                        LoadEncoders(mmProjPath);
                     _loadedMmProjPath = mmProjPath;
                 }
 
@@ -469,7 +472,12 @@ namespace TensorSharp.Server
                 // gemma4-assistant draft head) are attached here, by the same
                 // shared loader the CLI uses. DraftHeadActivationError was
                 // cleared when the previous model was unloaded.
-                if (!SpeculativeDraftHeadLoader.TryAttachConfiguredDraftHead(_model, out string draftError, out bool draftRefusedByModel))
+                bool draftAttached;
+                string draftError;
+                bool draftRefusedByModel;
+                using (TensorSharp.Runtime.StartupTimeline.Begin("draft head"))
+                    draftAttached = SpeculativeDraftHeadLoader.TryAttachConfiguredDraftHead(_model, out draftError, out draftRefusedByModel);
+                if (!draftAttached)
                 {
                     DraftHeadActivationError = draftError;
                     // The model's own decline (a trunk that refuses speculation, a DFlash

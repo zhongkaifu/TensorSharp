@@ -214,7 +214,10 @@ namespace TensorSharp.Models
                 if (!info.Name.StartsWith("a.") && !info.Name.StartsWith("mm.a."))
                     continue;
 
+                long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 byte[] raw = gguf.ReadTensorData(info);
+                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: read", readStart, raw.LongLength);
+                long convertStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 long numElements = info.NumElements;
                 float[] f32 = new float[numElements];
 
@@ -224,6 +227,8 @@ namespace TensorSharp.Models
                     NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, f32, 0, numElements);
                 else
                     ManagedQuantizedOps.DequantizeToFloat32((int)info.Type, raw, 0, f32, 0, numElements);
+                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: converted to F32", convertStart, numElements * sizeof(float));
+                long denseStart = System.Diagnostics.Stopwatch.GetTimestamp();
 
                 long[] ggufShape = new long[info.Shape.Length];
                 for (int i = 0; i < info.Shape.Length; i++)
@@ -236,6 +241,7 @@ namespace TensorSharp.Models
                 var tensor = new Tensor(_allocator, DType.Float32, tsShape);
                 tensor.SetElementsAsFloat(f32);
                 _weights[info.Name] = tensor;
+                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: dense tensor made", denseStart, numElements * sizeof(float));
                 // Keep the exact GGUF blocks alongside the scalar-oracle
                 // weights. Weight-only kernels consume F32 activations and
                 // produce F32 outputs; no conformer hidden state is narrowed.

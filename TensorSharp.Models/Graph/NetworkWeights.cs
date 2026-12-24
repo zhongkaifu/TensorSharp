@@ -200,6 +200,7 @@ namespace TensorSharp.Models.Graph
                 if (MapFileBlocks && file.TryGetTensorDataPointer(info, out IntPtr mapped) && mapped != IntPtr.Zero)
                     return AddFresh(new NetworkWeight(asName, ne, (int)info.Type,
                         QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne[0], rows, file), null, ownsQuantized: false));
+                long blocksStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
                 try
                 {
@@ -211,19 +212,28 @@ namespace TensorSharp.Models.Graph
                     throw;
                 }
                 var q = new QuantizedWeight(ptr, bytes, (int)info.Type, ne[0], rows);
+                StartupTimeline.Add("network weights: blocks read", blocksStart, bytes);
                 return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, q, null));
             }
+            long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var values = new float[elements];
             if (info.Type == GgmlTensorType.F32)
             {
                 file.ReadTensorDataToFloat32(info, values, elements);
+                StartupTimeline.Add("network weights: F32 read", readStart, elements * sizeof(float));
             }
             else
             {
                 byte[] raw = file.ReadTensorData(info);
+                StartupTimeline.Add("network weights: read", readStart, raw.LongLength);
+                long convertStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, values, 0, elements);
+                StartupTimeline.Add("network weights: converted to F32", convertStart, elements * sizeof(float));
             }
-            return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, null, NewDense(Tf32(asName, values), ne)));
+            long denseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            Tensor dense = NewDense(Tf32(asName, values), ne);
+            StartupTimeline.Add("network weights: dense tensor made", denseStart, elements * sizeof(float));
+            return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, null, dense));
         }
 
         /// <summary>Add an F32 weight from host values with ggml extents <paramref name="ne"/> (innermost first).</summary>
