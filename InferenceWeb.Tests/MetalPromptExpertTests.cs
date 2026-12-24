@@ -33,6 +33,12 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 {
     private const int Q8 = 8, Q40 = 2, Q4 = 12, Q5 = 13, Q6 = 14;   // ggml_type
 
+    static MetalPromptExpertTests()
+    {
+        // The backend keeps buffers between graphs: freed before Metal's device singleton is.
+        AppDomain.CurrentDomain.ProcessExit += static (_, _) => GgmlBasicOps.Shutdown();
+    }
+
     /// <summary>What stands between the gate and up products and the down product.</summary>
     public enum Gate { Swiglu, ClampedSwiglu, Geglu, FusedSwiglu, FusedGeglu }
     private const float Limit = 1.5f;   // a clamped SwiGLU's
@@ -232,33 +238,38 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             })[0];
         }
 
-        /// <summary>The root mean square error of the results of rows <paramref name="which"/> over that of the F64 sums.</summary>
-        public double[] Errors(float[] x, int[] ids, float[] weights, int routes, int[] which, params float[][] results)
+        /// <summary>The root mean square error of the results of rows <paramref name="which"/> over that of the F64 sums: of the values
+        /// themselves, or (<paramref name="halves"/>) of what the kernels round them to, the rows, weights and gated products as halves.</summary>
+        public double[] Errors(bool halves, float[] x, int[] ids, float[] weights, int routes, int[] which, params float[][] results)
         {
+            double Weight(double w) => halves ? (double)(Half)(float)w : w;
+            double[] Values(double[] v) => halves ? AsHalves(v) : v;
             double[][] wg = Gates.All, wu = Ups.All, wd = Downs.All;
             var error = new double[results.Length];
             double mass = 0;
             Parallel.ForEach(which, t =>
             {
                 var y = new double[_h];
-                var inner = new double[_f];
+                double[] row = Values(x.AsSpan(t * _h, _h).ToArray().Select(v => (double)v).ToArray());
                 for (int r = 0; r < routes; r++)
                 {
                     int e = ids[t * routes + r];
+                    var inner = new double[_f];
                     for (int n = 0; n < _f; n++)
                     {
                         double g = 0, u = 0;
                         double[] rg = wg[e * _f + n], ru = wu[e * _f + n];
-                        for (int i = 0; i < _h; i++) { g += rg[i] * x[t * _h + i]; u += ru[i] * x[t * _h + i]; }
+                        for (int i = 0; i < _h; i++) { g += Weight(rg[i]) * row[i]; u += Weight(ru[i]) * row[i]; }
                         if (_gate == Gate.ClampedSwiglu) { g = Math.Min(g, Limit); u = Math.Clamp(u, -Limit, Limit); }
                         inner[n] = u * (_gate is Gate.Geglu or Gate.FusedGeglu
                             ? 0.5 * g * (1 + Math.Tanh(Math.Sqrt(2 / Math.PI) * g * (1 + 0.044715 * g * g))) : g / (1 + Math.Exp(-g)));
                     }
+                    inner = Values(inner);
                     for (int n = 0; n < _h; n++)
                     {
                         double v = 0;
                         double[] rd = wd[e * _h + n];
-                        for (int i = 0; i < _f; i++) v += rd[i] * inner[i];
+                        for (int i = 0; i < _f; i++) v += Weight(rd[i]) * inner[i];
                         y[n] += v * weights[t * routes + r];
                     }
                 }
@@ -273,6 +284,14 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             });
             return error.Select(e => double.IsFinite(e) ? Math.Sqrt(e / mass) : double.PositiveInfinity).ToArray();
         }
+    }
+
+    /// <summary>Values as the kernels hold them: halves, divided by a power of two before where the largest is out of a half's comfortable
+    /// range (tsg_pe_shift).</summary>
+    private static double[] AsHalves(double[] v)
+    {
+        double most = v.Max(Math.Abs), down = most is > 0 and (< 0.0625 or > 32768) ? Math.ScaleB(1, 14 - Math.ILogB(most)) : 1;
+        return v.Select(e => (double)(Half)(float)(e * down) / down).ToArray();
     }
 
     private static (int[] Ids, float[] Weights) Routes(int seed, int rows, int routes, Func<int, int, Random, int> pick)
@@ -319,7 +338,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     Assert.True(Same(own, ggml), $"{what}: {own.Zip(ggml).Count(p => p.First != p.Second)} of {own.Length} values differ");
                     continue;
                 }
-                double[] error = layer.Errors(x, ids, weights, routes, Enumerable.Range(0, Math.Min(rows, 40)).ToArray(), own, ggml);
+                double[] error = layer.Errors(false, x, ids, weights, routes, Enumerable.Range(0, Math.Min(rows, 40)).ToArray(), own, ggml);
                 output.WriteLine($"{what}: {error[0]:E2} of the result (ggml-metal {error[1]:E2})");
                 Assert.True(error[0] <= error[1] * 1.02 && error[0] < 1.5e-3, $"{what}: {error[0]:E2} against {error[1]:E2}");
             }
@@ -358,6 +377,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         (int Row, float Factor)[] rare = [(3, 5e-7f), (18, 5e-6f), (29, 5e-5f), (40, 5e-3f), (52, 5e-2f), (41, 120), (63, 400), (77, 5e4f), (99, 5e5f)];
         float[] x = (float[])plain.Clone();
         foreach ((int t, float factor) in rare) for (int i = 0; i < h; i++) x[t * h + i] *= factor;
+        var far = new List<string>();
         foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
             foreach (Gate gate in new[] { Gate.Swiglu, Gate.Geglu, Gate.ClampedSwiglu })
             {
@@ -368,14 +388,21 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     if (!rare.Any(r => r.Row == t)) Assert.True(Same(own.AsSpan(t * h, h), before.AsSpan(t * h, h)), $"{gate}, format {format}, row {t}");
                 foreach ((int t, float factor) in rare)
                 {
-                    double[] error = layer.Errors(x, ids, weights, routes, [t], own, ggml);
-                    output.WriteLine($"{gate}, format {format}, a row times {factor:E0}: {error[0]:E2} of the result (ggml-metal {error[1]:E2})");
-                    // A clamp cuts the products to its limit but not the rounding errors of the gate and up products, which are of their
-                    // size before it: 2.1e-3 at a factor of 120 (ggml-metal's as well), up to 1e-2 past it with exact sums of halves.
-                    double most = gate == Gate.ClampedSwiglu && factor > 1 ? 2e-2 : 1.5e-3;
-                    Assert.True(error[0] < most, $"{gate}, format {format}, a row times {factor:E0}: {error[0]:E2}");
+                    double[] error = layer.Errors(false, x, ids, weights, routes, [t], own, ggml);
+                    double rounded = layer.Errors(true, x, ids, weights, routes, [t], own)[0];
+                    string what = $"{gate}, format {format}, a row times {factor:E0}: {rounded:E2} from the exact sums of its halves, " +
+                        $"{error[0]:E2} from those of its values (ggml-metal {error[1]:E2})";
+                    output.WriteLine(what);
+                    // From the sums of its halves a result differs by the F32 additions and the gated products they round to another half
+                    // (measured on an M5 Pro: 7e-5 at most). Past a clamp's limits a gate or up product near zero counts for more: the
+                    // additions' error is of the size of the sums, not of the limit (1.4e-4), and halves of the values may give such a sum
+                    // the other sign, a step of the whole limit (8.4e-2 from the values' own sums, with exact additions too): no bound
+                    // holds for that distance there.
+                    bool clamped = gate == Gate.ClampedSwiglu && factor > 1;
+                    if (!(rounded < (clamped ? 5e-3 : 2e-4)) || !clamped && !(error[0] < 1.5e-3)) far.Add(what);
                 }
             }
+        Assert.Empty(far);
 
         var last = new Layer(Gate.Swiglu, Q8, Q8, h, 256, 24);
         x = (float[])plain.Clone();
