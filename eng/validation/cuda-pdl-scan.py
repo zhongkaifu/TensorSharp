@@ -2,6 +2,7 @@
 # Copyright (c) Zhongkai Fu. All rights reserved.
 # Licensed under the BSD-3-Clause license in the repository root.
 """cuda-pdl-scan.py LIBRARY [--arch sm_120a] [--cuobjdump PATH] [--sass FILE] [--filter REGEX] [--allow REGEX] [--json OUT]
+                 [--capture SQLITE ...]
 
 Checks every CUDA kernel of a library that takes part in programmatic dependent launch (PDL) for memory accesses that can run
 before its dependency wait.
@@ -16,12 +17,18 @@ passing a wait. A kernel that reads weights ahead of its wait on purpose is repo
 waits first where the matrix is computed. Both branches test the same argument, which this check does not follow, so its later loads
 are reported as well.
 
-Exit status: 0 no such access (or only in kernels that --allow names), 1 at least one, 2 the library could not be read or holds
-no kernel with a wait (nothing was checked).
+A kernel without a wait is only safe where it is launched the ordinary way, which the machine code does not say. --capture reads
+Nsight Systems captures of the library at work (nsys ... --trace=cuda --cuda-graph-trace=node, then nsys export --type=sqlite) and
+checks that every kernel that started before the one ahead of it on its stream had ended is one that waits.
+
+Exit status: 0 no such access (or only in kernels that --allow names) and no early start without a wait, 1 at least one, 2 the
+library could not be read or holds no kernel with a wait (nothing was checked).
 """
 import argparse
+import collections
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 
@@ -32,6 +39,7 @@ INSTRUCTION = re.compile(r"^\s*/\*([0-9a-f]{4,})\*/\s+(.*?);")
 TARGET = re.compile(r"`\((\.L\S+?)\)")
 HEX_TARGET = re.compile(r"\b0x([0-9a-f]+)\s*$")
 MEMORY = re.compile(r"^(LDG|LDGSTS|STG|LD|ST|ATOMG|ATOM|RED|SULD|SUST|TEX|TLD|TLD4|TXD)(\.|\s|$)")
+BUILD_HASH = re.compile(r"_INTERNAL_[0-9a-f]{8}_(\w+?_cu)_[0-9a-f]{8}")
 
 
 def split_predicate(text):
@@ -114,6 +122,26 @@ def kernels(stream):
         yield name, lines
 
 
+def unhashed(name):
+    """A mangled name without the hash every build gives the names internal to a file."""
+    return BUILD_HASH.sub(r"_INTERNAL_\1", name)
+
+
+def early_starts(capture):
+    """(kernel runs, {mangled name: runs that started before the one ahead of them on their stream had ended}) of one capture."""
+    with sqlite3.connect(f"file:{capture}?mode=ro", uri=True) as db:
+        db.text_factory = lambda text: text.decode("utf-8", "replace")
+        names = dict(db.execute("SELECT id, value FROM StringIds"))
+        runs, found, ends = 0, collections.Counter(), {}
+        for start, end, name, stream in db.execute(
+                "SELECT start, end, mangledName, streamId FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start"):
+            runs += 1
+            if start < ends.get(stream, 0):
+                found[names.get(name, str(name))] += 1
+            ends[stream] = max(ends.get(stream, 0), end)
+    return runs, found
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("library", nargs="?")
@@ -123,6 +151,7 @@ def main():
     p.add_argument("--filter", default="", help="only kernels whose mangled name matches")
     p.add_argument("--allow", default="", help="kernels whose accesses are reported but do not fail the check")
     p.add_argument("--json", help="write every checked kernel's result")
+    p.add_argument("--capture", nargs="+", default=[], help="SQLite exports of Nsight Systems captures")
     a = p.parse_args()
     if a.sass is None and a.library is None:
         p.error("give a library or --sass")
@@ -155,6 +184,18 @@ def main():
         allowed = bool(a.allow) and re.search(a.allow, name) is not None
         fail += not allowed
         print(f"{'allowed ' if allowed else ''}{name}: {len(found)} early access(es), first: /*{found[0][0]:04x}*/ {found[0][1]}")
+    waits = {}
+    for row in rows:   # the same name in several architectures' code: each has to wait
+        name = unhashed(row["kernel"])
+        waits[name] = waits.get(name, True) and row["wait"]
+    for capture in a.capture:
+        runs, found = early_starts(capture)
+        wrong = {name: n for name, n in found.items() if not waits.get(unhashed(name), False)}
+        print(f"{capture}: {runs} kernel runs, {sum(found.values())} of {len(found)} kernels started before the one ahead had ended, "
+              f"{len(wrong)} of them without a wait")
+        for name, n in sorted(wrong.items()):
+            fail += 1
+            print(f"{name}: {n} early start(s), {'no wait' if unhashed(name) in waits else 'not in the library'}")
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rows, f, indent=1)

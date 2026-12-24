@@ -3,6 +3,7 @@
 """cuda-pdl-scan.py on hand-written cuobjdump text: what it reports, what it follows, and its exit codes."""
 import importlib.util
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,30 @@ class CudaPdlScan(unittest.TestCase):
                                      capture_output=True, text=True)
                 self.assertEqual(code, run.returncode, run.stdout + run.stderr)
                 self.assertEqual(lines.count("\t.headerflags\t@\"EF_CUDA_SM120\"\n"), len(json.loads(out.read_text())))
+
+    def test_a_capture_shows_who_started_early(self):
+        # The library's names and the capture's differ by the hash of each build.
+        waits, plain = "_Z1kN42_INTERNAL_{}_11_binbcast_cu_{}6op_addE", "_Z5plainv"
+        text = sass(waits.format("aed9a772", "6840010b"), "ACQBULK", LOAD, "EXIT") + sass(plain, LOAD, "EXIT")
+        names = {1: waits.format("01234567", "89abcdef"), 2: plain, 3: "_Z7foreignv"}
+        for runs, code in (([(0, 10, 2, 7), (5, 20, 1, 7), (20, 30, 2, 7)], 0),   # the one that waits started early
+                           ([(0, 10, 1, 7), (5, 20, 2, 7)], 1),                    # one without a wait did
+                           ([(0, 10, 1, 7), (5, 20, 2, 9)], 0),                    # on another stream: no dependency
+                           ([(0, 30, 1, 7), (5, 10, 1, 7), (12, 40, 2, 7)], 1),    # the first still ran
+                           ([(0, 10, 1, 7), (5, 20, 3, 7)], 1)):                   # a kernel the library does not have
+            with tempfile.TemporaryDirectory() as directory:
+                machine_code, capture = Path(directory, "k.sass"), Path(directory, "k.sqlite")
+                machine_code.write_text("".join(text))
+                db = sqlite3.connect(capture)
+                db.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+                db.executemany("INSERT INTO StringIds VALUES (?, ?)", names.items())
+                db.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, mangledName INTEGER, streamId INTEGER)")
+                db.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?)", runs)
+                db.commit()
+                db.close()
+                run = subprocess.run([sys.executable, str(TOOL), "--sass", str(machine_code), "--capture", str(capture)],
+                                     capture_output=True, text=True)
+                self.assertEqual(code, run.returncode, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":

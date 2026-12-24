@@ -145,11 +145,10 @@ guarantee physical huge pages, and reclaim/compaction under pressure can worsen
 tail latency. Record both off/on settings and kernel policy; consult the
 [THP probe and limitations](README-host-huge-pages.md).
 
-On visible SM12 devices, the candidate defaults `GGML_CUDA_PDL=0` when it is
-unset, retaining CUDA graphs. Explicit environment values are honored. Record
-the launch value **and** the native startup diagnostic; unset at launch does
-not mean PDL remains enabled. This is an owned integration workaround, with
-the dependency unchanged. See [native validation](README-qwen-native-scales.md).
+Builds from 2026-10-26 to 2026-12-24 set `GGML_CUDA_PDL=0` on compute capability 12
+devices when it was unset (a startup line said so), so their results compare with a
+current build only at an explicit `GGML_CUDA_PDL=0`. Current builds leave ggml's
+default, on. See [native validation](README-qwen-native-scales.md).
 
 ## Velox configuration
 

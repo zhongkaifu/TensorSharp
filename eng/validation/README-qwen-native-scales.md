@@ -30,26 +30,33 @@ The fixtures were developed against unchanged ggml revision
 capture enabled; disabling capture is a diagnostic control, not a passing
 production validation.
 
-On visible SM12 CUDA devices, TensorSharp defaults `GGML_CUDA_PDL` to `0` before
-CUDA backend enumeration. This keeps CUDA graph capture and fusion enabled while
-disabling programmatic dependent launch. On the tested RTX 5090, the default
-upstream PDL path produced incorrect logits and recurrent state starting at the
-first capture of the 4-lane F32 case after the 2-lane cases of the (since removed)
-Qwen 3.5 arena fixture. `GGML_CUDA_PDL=0`
-restored exact results; clearing the backend's cached graph entry and replacing
-the GDN output copies with explicit dependencies did not fix it. Those failed
-workarounds are not part of the implementation.
+## Programmatic dependent launch (PDL)
 
-Explicit `GGML_CUDA_PDL=0` and `GGML_CUDA_PDL=1` settings are preserved. Setting
-`1` opts back into the unsafe, unqualified path on the affected device; do not
-use it for production correctness qualification. The compatibility guard logs
-its default once. `cuda-launch-policy-*` tests check unset, explicit 0/1 and
-unaffected-device policies without hardware, and `cuda-launch-policy-device-*`
-check that the real CUDA backend keeps an explicit setting. Device qualification
-must also run the runtime's batched ggml_cuda lanes (`SlotBatchesMatchEachSequenceAlone`,
-`ConcurrentRequestsAreBatched`) with this environment variable initially unset.
-Other CUDA architectures retain their existing defaults; they are not covered by
-the RTX 5090 validation.
+On Hopper and later (compute capability 9.0 and up) ggml-cuda starts a kernel while
+the one before it still runs; the kernel waits on the device for that one's results.
+TensorSharp leaves this on, as ggml does (`GGML_CUDA_PDL=0` turns it off).
+
+From 2026-10-26 to 2026-12-24 TensorSharp set `GGML_CUDA_PDL=0` itself on compute
+capability 12 devices: on an RTX 5090, with ggml `da8e2a54`, the captured 4-lane F32
+case of the (since removed) Qwen 3.5 arena fixture gave wrong logits and recurrent
+state, and turning PDL off restored exact results. The cause was not established. On an
+RTX PRO 4000 Blackwell the same TensorSharp and ggml, built with CUDA 13.2, pass that
+fixture in 5 of 5 runs with PDL on and in 5 of 5 with it off. ggml did have races of
+this kind then: helpers of its vector flash-attention kernel (`flash_attn_ext_vec`) took
+`__restrict__` pointers, and the compiler moved their loads of the query above the
+kernel's wait, so the kernel could read a query its producer had not written yet
+(ggml-org/llama.cpp#33384, fixed on 2026-12-02, in ggml v1.3.0). An RTX 5090 has not run
+the fixture or a current build with PDL on; do so when one is available.
+
+`eng/validation/cuda-pdl-scan.py LIBRARY` checks the machine code of a build: it lists
+every kernel that can reach a load, store or atomic before its dependency wait. With
+`--capture` it also checks Nsight Systems captures of a run: every kernel that started
+before the one ahead of it had ended must be one that waits. The compiler decides which
+loads move, so a pass holds for that build only: run both on `libGgmlOps.so` after a ggml
+or CUDA toolkit update, and on the release build, whose toolkit (`release-binaries.yml`)
+may differ from the one the tests ran with. Device qualification also runs
+`GgmlCudaDependentLaunchTests` and the runtime's batched ggml_cuda lanes
+(`SlotBatchesMatchEachSequenceAlone`, `ConcurrentRequestsAreBatched`).
 
 Keep logs in ignored `artifacts/` or `docs/validation/`. A skipped backend (exit
 77) is unavailable coverage, not a passing device test. Record the actual ggml

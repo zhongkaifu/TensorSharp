@@ -97,8 +97,8 @@ LFM3-1.7B 在 2026-11-18 的状态（合并 think、线程池与 ggml_cpu 第二
   与 27.38（ggml_cuda），llama.cpp 为 27.27。改用 q8 激活（ggml 自己的 `GGML_CUDA_MMQ_PREC=q8`）时 ggml_cuda 为 26.50，
   llama.cpp 为 26.51，而 W4A4 的提示快 1.51-1.55 倍。ggml_cuda 在 pp512 / pp4096 / tg128 上的速度：Q4_K_M 为 llama-bench 的
   0.99 / 1.00 / 0.98 倍（26,160 / 29,027 / 476 token/s），BF16 为 0.92 / 0.98 / 0.99 倍，NVFP4 为 0.86 / 0.90 / 1.01 倍；
-  直连 cuda 的提示为 0.58-0.85 倍，解码为 0.78-0.91 倍。1-2% 的解码差距来自 TensorSharp 在 CC 12 设备上进程级设置的
-  `GGML_CUDA_PDL=0`（为 Qwen 3.5 的批处理图而设）：两个引擎都开启 PDL 时 TensorSharp 解码快 1.0%，LFM3 单序列的 logits
+  直连 cuda 的提示为 0.58-0.85 倍，解码为 0.78-0.91 倍。1-2% 的解码差距来自 TensorSharp 在 2026-12-24 之前于 CC 12 设备上进程级设置的
+  `GGML_CUDA_PDL=0`：两个引擎都开启 PDL 时 TensorSharp 解码快 1.0%，LFM3 单序列的 logits
   逐字节不变。服务器的 20 个端到端场景在 ggml_cuda 与直连 cuda 上通过。LFM3 测试类在 ggml_cuda、直连 cuda 与 ggml_vulkan
   上通过，例外是四个在 A40 上标定的容差测试（两个期望 q8 激活的 NVFP4 前馈测试，以及两个分别超出 0.1% 与 6% 的合成语音网络
   界限）和一个在这个 ggml 固定版本上于所有 CUDA GPU 都失败的 Qwen DFlash 测试。2026-11-18 合并各分支之后的树在三条 GPU
@@ -553,8 +553,6 @@ pp512 / tg128 为 6,041 / 191，llama.cpp Metal 为 5,871 / 188，MLX 为 6,598 
 - Blackwell GPU（sm_100 / sm_120）上 NVFP4 的提示矩阵乘为 W4A4，激活也量化为 NVFP4，与 llama.cpp CUDA 构建的默认做法相同：
   与 q8 激活相比困惑度高 3.3%（ggml_cuda）与 3.6%（直连 cuda），换来快 1.5 倍的提示。只有 ggml_cuda 可以改用 q8 激活
   （ggml 自己的 `GGML_CUDA_MMQ_PREC=q8`）；`config/lfm3-1.7b-nvfp4.json` 的直连 CUDA 路径没有这个选项。
-- 在 CC 12 GPU（sm_120）上，TensorSharp 对整个进程关闭 ggml-cuda 的程序化依赖启动（`GGML_CUDA_PDL=0`，为 Qwen 3.5 的批处理图
-  而设），这让 LFM3 的解码慢约 3%；llama.cpp 保持开启。
 - 直连 `cuda` 后端在其逐元素主机回退上运行 Omni 视觉与音频编码器的部分算子（abs、exp、neg、一次填充以及编码器的部分矩阵乘
   在那里没有适用于其操作数的内核）：图像或音频提示的首个 token 比 ggml_cuda 晚。
 - 不提供以实时流方式输入语音（实时端点）；音频整段编码（30 秒一块）。

@@ -423,7 +423,6 @@ set(TSG_GGMLOPS_SOURCES
     bonsai_quant.cpp
     ggml_ops_core.cpp
     ggml_ops_vulkan_memory.cpp
-    ggml_ops_cuda_launch_policy.cpp
     ggml_ops_graph_optimize.cpp
     ggml_ops_bonsai.cpp
     ggml_ops_attention_alloc.cpp
@@ -1398,13 +1397,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(addmm-quant-cache-recovery-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL TRUE)
     endif()
     add_executable(GgmlOpsResidentDeviceCopyTest tests/resident_device_copy_test.cpp)
-    add_executable(GgmlOpsCudaLaunchPolicyTest tests/cuda_launch_policy_test.cpp ggml_ops_cuda_launch_policy.cpp)
-    target_include_directories(GgmlOpsCudaLaunchPolicyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    foreach(TSG_PDL_CASE IN ITEMS unset 0 1 unaffected)
-        add_test(NAME cuda-launch-policy-${TSG_PDL_CASE} COMMAND GgmlOpsCudaLaunchPolicyTest ${TSG_PDL_CASE})
-    endforeach()
-    add_executable(GgmlOpsCudaLaunchPolicyDeviceTest tests/cuda_launch_policy_device_test.cpp)
-    target_link_libraries(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE GgmlOps)
     add_executable(GgmlOpsDeviceCopyRangesTest tests/device_copy_ranges_test.cpp)
     target_link_libraries(GgmlOpsDeviceCopyRangesTest PRIVATE GgmlOps)
     foreach(TSG_DEVCOPY_BACKEND IN ITEMS cpu cuda metal)
@@ -1440,10 +1432,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(dspine-draft-${TSG_DSPINE_BACKEND} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RUN_SERIAL TRUE)
     endforeach()
     if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        foreach(TSG_PDL_VALUE IN ITEMS 0 1)
-            add_test(NAME cuda-launch-policy-device-${TSG_PDL_VALUE} COMMAND GgmlOpsCudaLaunchPolicyDeviceTest pdl${TSG_PDL_VALUE})
-            set_tests_properties(cuda-launch-policy-device-${TSG_PDL_VALUE} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 RUN_SERIAL TRUE)
-        endforeach()
         add_test(NAME dflash-sidecar-scales-cuda COMMAND GgmlOpsDFlashScaleTest cuda)
         set_tests_properties(dflash-sidecar-scales-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
