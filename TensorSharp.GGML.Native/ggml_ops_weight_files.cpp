@@ -14,9 +14,16 @@
 // loader's way (its dsv4_upload_parallel): the byte ranges are cut into 64 MiB jobs sorted by file and offset,
 // each reader thread takes ONE CONTIGUOUS RUN of them by bytes (per-descriptor read-ahead stays sequential; strided
 // jobs read 1.2 GiB/s where contiguous ones read 2.2 on a network mount) and steals from the back of the furthest-behind
-// run when done, reads each job with pread into its own staging buffer and writes it to the job's device
+// run when done, reads each job with pread into its own staging memory and writes it to the job's device
 // (ggml_backend_tensor_set: ggml-cuda copies on the thread's own stream, ggml-vulkan under the device's lock), so reads
 // and uploads to every device overlap. The mapping is never touched.
+//
+// The staging is memory the device reads itself (its host buffer type: page-locked for ggml-cuda, a mapped Vulkan buffer
+// for ggml-vulkan), 8 MiB a reader. Ordinary memory is not: the CUDA driver copied every job a second time, through staging
+// of its own and one job after another, and ggml-vulkan did the same under its device's lock, so the readers waited there
+// for each other (Qwen4-35B-A3B from a warm page cache on an A40, PCIe 4.0 x16: 21.7 GiB at 6.0 GiB/s with eight readers).
+// A weight no file holds as it is (a fused projection, a converted copy) is written from its host bytes the same way, by
+// the same readers.
 //
 // Page cache: a job's file pages are dropped once its bytes are on the device exactly when the upload, plus the host-
 // mapped bytes the model reads afterwards (host-only tables, host experts: the caller's `mapped_bytes`), plus 8 GiB do
@@ -114,6 +121,8 @@ static_assert(sizeof(TSGgmlFilePiece) == 56, "TSGgmlFilePiece must match the man
 namespace
 {
     constexpr std::size_t kJobBytes = std::size_t{64} << 20;
+    // A reader's slice of the staging memory: a job goes through it a slice at a time.
+    constexpr std::size_t kStagingBytes = std::size_t{8} << 20;
     // The widest file range one group of pieces may span (one read serves the group).
     constexpr std::uint64_t kGroupBytes = std::uint64_t{256} << 20;
 
@@ -172,12 +181,41 @@ namespace
         ~Packing() { if (buffer != nullptr) ggml_backend_buffer_free(buffer); }
     };
 
+    // One slice of host memory a device reads itself for each reader (see the top of this file).
+    class UploadStaging
+    {
+    public:
+        UploadStaging() = default;
+        UploadStaging(const UploadStaging&) = delete;
+        UploadStaging& operator=(const UploadStaging&) = delete;
+        ~UploadStaging() { if (buffer_ != nullptr) ggml_backend_buffer_free(buffer_); }
+
+        // From the host buffer type of the active rank's device (one is every device's: ggml-cuda's page-locked memory is
+        // locked for all of them; a Vulkan device the buffer does not belong to copies out of it as out of ordinary memory).
+        // Nothing where the device has none or cannot give it: the readers then stage in memory of their own.
+        void allocate(int readers)
+        {
+            ggml_backend_dev_t dev = g_backend != nullptr ? ggml_backend_get_device(g_backend) : nullptr;
+            ggml_backend_buffer_type_t host = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            if (host == nullptr || readers <= 0) return;
+            buffer_ = ggml_backend_buft_alloc_buffer(host, kStagingBytes * static_cast<std::size_t>(readers));
+            if (buffer_ != nullptr) base_ = static_cast<unsigned char*>(ggml_backend_buffer_get_base(buffer_));
+        }
+
+        // Reader `k`'s kStagingBytes, or null.
+        unsigned char* slice(int k) const { return base_ != nullptr ? base_ + kStagingBytes * static_cast<std::size_t>(k) : nullptr; }
+
+    private:
+        ggml_backend_buffer_t buffer_ = nullptr;
+        unsigned char* base_ = nullptr;
+    };
+
     struct Job
     {
         std::size_t upload;
         std::size_t tensor_offset;
         std::size_t length;          // bytes read (a group: the range its pieces span)
-        int path;
+        int path;                    // -1: from the weight's host bytes, at tensor_offset
         std::uint64_t file_offset;
         std::size_t piece_begin = 0; // a group's pieces: [piece_begin, piece_end) of the sorted pieces (none: a plain range)
         std::size_t piece_end = 0;
@@ -595,15 +633,17 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
         {
             const TSGgmlFileWeight& w = *uploads[u].weight;
             if (w.path == -2) continue;
-            if (w.path < 0) { copy_bytes += uploads[u].bytes; continue; }
             for (std::size_t at = 0; at < uploads[u].bytes; at += kJobBytes)
-                jobs.push_back({ u, at, std::min(kJobBytes, uploads[u].bytes - at), w.path,
-                    static_cast<std::uint64_t>(w.offset) + at });
-            file_bytes += uploads[u].bytes;
+                jobs.push_back({ u, at, std::min(kJobBytes, uploads[u].bytes - at), w.path < 0 ? -1 : w.path,
+                    (w.path < 0 ? 0 : static_cast<std::uint64_t>(w.offset)) + at });
+            (w.path < 0 ? copy_bytes : file_bytes) += uploads[u].bytes;
         }
+        // In file order; the weights written from host bytes first, one after another.
         std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b)
         {
-            return a.path != b.path ? a.path < b.path : a.file_offset < b.file_offset;
+            if (a.path != b.path) return a.path < b.path;
+            if (a.path < 0 && a.upload != b.upload) return a.upload < b.upload;
+            return a.file_offset < b.file_offset;
         });
 
         const std::uint64_t allowance = host_allowance();
@@ -622,6 +662,11 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
         int readers = std::max(1, std::min(threads > 0 ? threads : 16, static_cast<int>(std::max<std::size_t>(jobs.size(), 1))));
         if (!jobs.empty())
         {
+            UploadStaging pinned;
+            {
+                ScopedRank scoped(uploads.empty() ? 0 : uploads.front().weight->rank);
+                pinned.allocate(readers);
+            }
             Runs runs(jobs, readers);
             std::atomic<bool> failed(false);
             std::mutex error_mutex;
@@ -636,42 +681,63 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
             {
                 std::vector<FILE*> files(static_cast<std::size_t>(path_count), nullptr);
                 std::vector<unsigned char> staging, compact;
+                unsigned char* const slice = pinned.slice(k);
+                // `length` host bytes to `offset` of upload `u`'s weight, through the reader's slice where it has one.
+                auto send = [&](std::size_t u, const unsigned char* from, std::size_t offset, std::size_t length)
+                {
+                    if (slice == nullptr) { write(u, from, offset, length); return; }
+                    for (std::size_t at = 0; at < length; at += kStagingBytes)
+                    {
+                        const std::size_t n = std::min(kStagingBytes, length - at);
+                        std::memcpy(slice, from + at, n);
+                        write(u, slice, offset + at, n);
+                    }
+                };
                 try
                 {
                     std::size_t i = 0;
                     while (!failed.load(std::memory_order_relaxed) && runs.claim(k, i))
                     {
                         const Job& j = jobs[i];
+                        if (j.path < 0)
+                        {
+                            send(j.upload, static_cast<const unsigned char*>(uploads[j.upload].weight->host) + j.tensor_offset,
+                                j.tensor_offset, j.length);
+                            continue;
+                        }
                         FILE*& f = files[static_cast<std::size_t>(j.path)];
                         if (f == nullptr && (f = open_for_reading(paths[j.path])) == nullptr)
                         {
                             fail(std::string(name) + ": cannot open " + paths[j.path] + " (" + std::strerror(errno) + ")");
                             break;
                         }
-                        if (staging.size() < j.length) staging.resize(j.length);
-                        const auto read = tsg_files::read_range_exact(staging.data(), j.length, j.file_offset,
-                            [&](std::uint64_t offset, void* data, std::size_t length)
-                            {
-#if defined(_WIN32)
-                                return tsg_files::fread_at(f, offset, data, length);
-#else
-                                return tsg_files::pread_at(fileno(f), offset, data, length);
-#endif
-                            },
-                            [&](const tsg_files::exact_read_retry& retry)
-                            {
-                                std::fprintf(stderr, "[%s] read retry %u/5 in %s at offset %llu: errno=%d (%s)\n", name,
-                                    retry.number, paths[j.path], static_cast<unsigned long long>(retry.offset), retry.error,
-                                    std::strerror(retry.error));
-                            });
-                        if (!read.ok)
+                        // `length` bytes at `offset` of the job's range; false once the failure is recorded.
+                        auto read = [&](unsigned char* into, std::size_t offset, std::size_t length)
                         {
-                            fail(std::string(name) + ": " + paths[j.path] + ": " +
-                                tsg_files::exact_read_failure(read, j.length, j.file_offset));
-                            break;
-                        }
+                            const auto done = tsg_files::read_range_exact(into, length, j.file_offset + offset,
+                                [&](std::uint64_t from, void* data, std::size_t bytes)
+                                {
+#if defined(_WIN32)
+                                    return tsg_files::fread_at(f, from, data, bytes);
+#else
+                                    return tsg_files::pread_at(fileno(f), from, data, bytes);
+#endif
+                                },
+                                [&](const tsg_files::exact_read_retry& retry)
+                                {
+                                    std::fprintf(stderr, "[%s] read retry %u/5 in %s at offset %llu: errno=%d (%s)\n", name,
+                                        retry.number, paths[j.path], static_cast<unsigned long long>(retry.offset), retry.error,
+                                        std::strerror(retry.error));
+                                });
+                            if (!done.ok)
+                                fail(std::string(name) + ": " + paths[j.path] + ": " +
+                                    tsg_files::exact_read_failure(done, length, j.file_offset + offset));
+                            return done.ok;
+                        };
                         if (j.piece_end > j.piece_begin)
                         {
+                            if (staging.size() < j.length) staging.resize(j.length);
+                            if (!read(staging.data(), 0, j.length)) break;
                             for (std::size_t m = j.piece_begin; m < j.piece_end; m++)
                             {
                                 const TSGgmlFilePiece& p = pieces[m];
@@ -680,18 +746,33 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                                 const unsigned char* from = staging.data() + (static_cast<std::uint64_t>(p.file_offset) - j.file_offset);
                                 if (p.source_row == 0)
                                 {
-                                    write(u, from, static_cast<std::size_t>(p.tensor_offset), static_cast<std::size_t>(p.length));
+                                    send(u, from, static_cast<std::size_t>(p.tensor_offset), static_cast<std::size_t>(p.length));
                                     continue;
                                 }
                                 const std::size_t rows = static_cast<std::size_t>(p.length / p.row_bytes);
                                 const std::size_t row = static_cast<std::size_t>(p.row_bytes), stride = static_cast<std::size_t>(p.source_row);
                                 if (compact.size() < static_cast<std::size_t>(p.length)) compact.resize(static_cast<std::size_t>(p.length));
                                 for (std::size_t r = 0; r < rows; r++) std::memcpy(compact.data() + r * row, from + r * stride, row);
-                                write(u, compact.data(), static_cast<std::size_t>(p.tensor_offset), static_cast<std::size_t>(p.length));
+                                send(u, compact.data(), static_cast<std::size_t>(p.tensor_offset), static_cast<std::size_t>(p.length));
                             }
                         }
+                        else if (slice != nullptr)
+                        {
+                            std::size_t at = 0;
+                            for (; at < j.length; at += kStagingBytes)
+                            {
+                                const std::size_t n = std::min(kStagingBytes, j.length - at);
+                                if (!read(slice, at, n)) break;
+                                write(j.upload, slice, j.tensor_offset + at, n);
+                            }
+                            if (at < j.length) break;
+                        }
                         else
+                        {
+                            if (staging.size() < j.length) staging.resize(j.length);
+                            if (!read(staging.data(), 0, j.length)) break;
                             write(j.upload, staging.data(), j.tensor_offset, j.length);
+                        }
 #if defined(__linux__)
                         if (drop.drop)
                             posix_fadvise(fileno(f), static_cast<off_t>(j.file_offset), static_cast<off_t>(j.length), POSIX_FADV_DONTNEED);
@@ -716,54 +797,6 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
             }
             for (std::thread& th : pool) th.join();
             if (failed.load()) throw std::runtime_error(error);
-        }
-        // Weights no file holds as they are: written from their host bytes, each on a thread of its own (a host-sourced copy is a
-        // pageable copy the calling thread waits for, so the devices take theirs at the same time: the rank expert stacks of a
-        // tensor-parallel load are one such weight a rank).
-        {
-            std::vector<std::size_t> host_uploads;
-            for (std::size_t u = 0; u < uploads.size(); u++)
-                if (uploads[u].weight->path == -1) host_uploads.push_back(u);
-            if (host_uploads.size() <= 1)
-            {
-                for (std::size_t u : host_uploads) write(u, uploads[u].weight->host, 0, uploads[u].bytes);
-            }
-            else
-            {
-                std::atomic<std::size_t> next(0);
-                std::atomic<bool> failed(false);
-                std::string error;
-                std::mutex error_mutex;
-                const int writers = std::max(1, std::min(threads > 0 ? threads : 16, static_cast<int>(host_uploads.size())));
-                std::vector<std::thread> pool;
-                pool.reserve(static_cast<std::size_t>(writers));
-                for (int k = 0; k < writers; k++)
-                    pool.emplace_back([&]()
-                    {
-                        try
-                        {
-                            for (std::size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < host_uploads.size();)
-                            {
-                                const std::size_t u = host_uploads[i];
-                                write(u, uploads[u].weight->host, 0, uploads[u].bytes);
-                            }
-                        }
-                        catch (const std::exception& ex)
-                        {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            if (error.empty()) error = std::string(name) + ": " + ex.what();
-                            failed.store(true);
-                        }
-                        catch (...)
-                        {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            if (error.empty()) error = std::string(name) + ": a host-sourced upload failed";
-                            failed.store(true);
-                        }
-                    });
-                for (std::thread& th : pool) th.join();
-                if (failed.load()) throw std::runtime_error(error);
-            }
         }
         for (int r = 0; r < devices; r++)
             if (ranks[static_cast<std::size_t>(r)])
