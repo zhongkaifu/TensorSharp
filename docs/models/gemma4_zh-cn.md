@@ -222,7 +222,7 @@ residual += combined
 ### 3.3 Decode vs prefill
 
 两者是同一计算图程序的不同宽度（§8）：prompt 分块注意已缓存的前缀与自身的行，decode 行在因果（或滑窗带状）掩码下注意填充后的
-缓存窗口，多模态 soft token 在其前向内彼此双向注意。
+缓存窗口，多模态 soft token 按检查点对应的掩码注意（§4.9“图像行如何注意”）。
 
 ## 4. 组件细节
 
@@ -325,6 +325,51 @@ V 投影后，`ApplyUnweightedRMSNorm()` 用全 1 权重张量（`_onesForVNorm`
 
 静态图像的尺寸处理取决于投影器类型。`gemma4v`（SigLIP）视觉塔（例如 E4B 或 DiffusionGemma 的塔）采用参考实现 `Gemma4ImageProcessor` 的尺寸处理：把图像放大或缩小到 280 软 token 预算内、边长为 48 像素倍数（patch 16 × pooling 3）的最大画布，再用带抗锯齿的 bicubic 滤波拉伸填满，不加 letterbox 黑边。早期构建使用的是 llama.cpp smart resize 的 letterbox 移植版，会给图像补黑边；因此连同上面的激活函数与归一化修复，升级后这些视觉塔上的图像回答会发生变化。缩放后的像素与参考实现的 numpy 转写版做过比对（`Gemma4VisionOracleTests`，需要本地 fixture 目录，没有时跳过）。12B 使用的 `gemma4uv` 统一 embedder 是一条无 block 的路径（一个大 patch 卷积、若干 LayerNorm、学习的二维位置 embedding、一次 RMSNorm 与线性投影），而不是上面的 SigLIP 堆叠，它保留了经过验证的旧 letterbox 尺寸处理。视频帧使用固定的 70 软 token 预算，同样采用旧的尺寸处理。
 
+#### 图像行如何注意
+
+视觉塔输出的行替换 prompt 中的占位行。它们在语言模型里能读到哪些行，取决于检查点。发布方的实现（transformers
+`modeling_gemma4.py` 的 `Gemma4Model.forward` 与 `create_masks_for_vision_model`）读取
+`text_config.use_bidirectional_attention`：
+
+| 检查点 | 发布的取值 | 参考实现的掩码 | TensorSharp |
+|---|---|---|---|
+| E2B、E4B | `null` | 所有层都是因果掩码，与文本相同 | 相同 |
+| 12B、26B-A4B、31B | `"vision"` | 滑动窗口层：一行还能读到同一张图像中位于它之后的行（仍受窗口限制）；全局层：因果 | 同一次前向中的每个多模态行在所有层上互相可见（不是参考实现的掩码） |
+
+在参考实现中，一张图像或一个视频帧是一个 block：起止标记之间的 soft token。不同 block 之间不会读到对方靠后的行，
+音频行是因果的，prompt 之后生成的行也是因果的。GGUF 不携带这个键。已发布的配置中，取值为 `null` 的恰好是带
+per-layer 输入嵌入的两个检查点（`hidden_size_per_layer_input` 为 256），其余三个为 `"vision"`，因此 TensorSharp 读取
+`gemma4.embedding_length_per_layer_input`（llama.cpp 按投影器宽度区分同样的两个检查点）。加载时的日志行会写明所用的掩码：
+`image rows attend causally` 或 `image rows attend every media row of their forward on every layer`。
+
+在对照参考实现做测量之前，E2B 与 E4B 使用的是表中第二行的掩码。测试集为 42 个由程序评分的图片、帧序列、音频和视频问题，
+每个问题 3 个变体（共 126 个回答；M5 Pro，`ggml_metal`，贪心解码，`gemma-4-E4B-it-Q8_0.gguf` 及其 BF16 投影器，
+llama.cpp b13665 使用同样的两个文件）：
+
+| Gemma 4 E4B | 此前的掩码 | 因果掩码（参考实现） | llama.cpp b13665 |
+|---|---|---|---|
+| 全部 126 个回答 | 109 | 117 | 118 |
+| 图表（15）、计数（6）、帧序列（9） | 12、1、3 | 15、5、5 | 15、5、6 |
+| 图像请求的首 token 时间，114 次的中位数 | 0.254 s | 0.253 s | 0.243 s |
+
+改为因果掩码后，每个静态图像问题的回答都与 llama.cpp 相同，包括答错的那些；仍然不同的一个帧序列回答，这里每帧是
+256 个 soft token（参考处理器的尺寸），llama.cpp 是 121 个。用此前掩码的构建为 E2B 或 E4B 写下的前缀缓存不会被复用。
+
+12B、26B-A4B 与 31B 保持原有掩码。参考实现的掩码已为它们实现并测试（DiffusionGemma 使用的就是这一种），并在同一批
+问题（不含音频，共 120 个回答；QAT UD-Q4_K_XL 文件）上测量过：
+
+| 掩码 | 12B | 26B-A4B |
+|---|---|---|
+| TensorSharp 的（所有多模态行、所有层） | 113 | 118 |
+| 参考实现的（每张图像各自、滑动窗口层） | 116 | 112 |
+| 因果 | 36 | 112 |
+| llama.cpp b13665（参考实现的掩码） | 113 | 111 |
+
+12B 的图像行必须能读到自己所在的图像：它的视觉塔只是一个嵌入层，其余处理由语言模型完成。在 26B-A4B 上，参考实现的
+掩码给出与 llama.cpp 相同的回答，比 TensorSharp 少答对 6 个，其中 5 个是关于帧序列的问题。这些检查点保留的掩码有两点
+需要了解：互相可见的是同一次前向中的行，因此被调度器分成多步 prefill 的 prompt（长 prompt，或与其他请求的 decode
+步并行的 prompt）会按步分组；一个结束于同一次前向中两张图像之间的缓存前缀会被复用，尽管第一张图像的行当时读到过第二张。
+
 ### 4.10 音频管线
 
 `Gemma4AudioPreprocessor` 解码 WAV / MP3 / OGG，重采样到 16 kHz 单声道，输出 128-bin log-mel（10 ms hop），并 pad 到编码器的 chunk size（12 帧 × 12 chunks）。
@@ -415,11 +460,12 @@ Gemma 4 运行在共享解码器运行时上：[`Gemma4RuntimeModel`](../../Tens
 | 旋转位置编码 | 带 `rope_freqs` 因子的 `RotarySpec`（带因子输入的 `GraphOp.RopeExt`） | 局部层 NeoX、基数 10 000；全局层在 512 维上按比例因子旋转 |
 | 前馈 | `EmitFeedForward`、`EmitRoutedExperts` | GeGLU；MoE 层：稠密分支与基于融合 `ffn_gate_up_exps` 的路由 GeGLU 专家并列，带路由缩放与逐专家输出缩放 |
 | Per-layer embedding | `EmitStreamInput` / `EmitPerLayerInputs` / `EmitBlockOutput` | `per_layer_token_embd` 的 token 行加上归一化的模型投影，在每层之后经门控加入残差流 |
-| 多模态 | [`Gemma4RuntimeModel.Multimodal.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Multimodal.cs) | 编码器的 soft token 行在 `sqrt(n_embd)` 缩放之前替换占位行（缩放跳过它们），并且彼此双向注意 |
+| 多模态 | [`Gemma4RuntimeModel.Multimodal.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Multimodal.cs) | 编码器的 soft token 行在 `sqrt(n_embd)` 缩放之前替换占位行（缩放跳过它们），并按检查点对应的掩码注意（§4.9） |
 | MTP 草稿头 | [`Gemma4RuntimeModel.Assistant.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Assistant.cs) | gemma4-assistant 草稿器（§12） |
 
 Gemma 4 为运行时新增、所有家族可用的部分：逐层的 key/value 宽度与 KV head 数、KV 共享层、所有执行器上的旋转频率因子
-（`Ops.RoPEExFactors`、CUDA kernel、带频率的 MLX `fast.rope`）、双向多模态区段、在流水线阶段之间随残差流传递的 stage carry、
+（`Ops.RoPEExFactors`、CUDA kernel、带频率的 MLX `fast.rope`）、按检查点选择的多模态行掩码（因果、滑动窗口层上的逐图像 block，
+或同一次前向的所有多模态行）、在流水线阶段之间随残差流传递的 stage carry、
 对主干层缓存的只读注意力（`EmitCacheReadAttention`），以及逐 token 的家族草稿器（`FamilyTokenDrafter`）。
 
 ## 8. Prefill 与 decode

@@ -126,7 +126,7 @@ DiffusionGemma 运行在共享解码运行时上：`DiffusionGemmaModel` 派生�
 一个 block 先做一次提示预填充，之后每个去噪步运行一次 canvas 步骤：
 
 1. `PrefillPrompt(promptTokens)` 把提示作为因果提示写入运行时的缓存（滑动窗口层对其裁剪；图像的软 token
-   只在这些层上彼此双向注意，且每张图像各自独立）。每一层的输出乘以其 `enc_layer_output_scale`。下一个 block
+   只在这些层上彼此双向注意，每张图像各自独立，且仍受窗口限制）。每一层的输出乘以其 `enc_layer_output_scale`。下一个 block
    的提示在此基础上延伸，因此只预填充新增的行。
 2. `DecodeCanvas(canvasTokens, scBuffer, scUse, prevTempInv)`（或 `DecodeCanvasSampled`）把 canvas 作为提示之后
    的一组块行（block rows）以一张图运行：在每一层上每个 canvas 行都读取其他所有 canvas 行，并从第一个 canvas

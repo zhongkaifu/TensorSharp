@@ -117,6 +117,13 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 以下变化跨越多个发布标签。上文的 LTX 2.5、EmbeddingGemma 2、Muse Spark、从任意分片加载分片 GGUF、原生技能发现和最新 MiniMax-H3 改动晚于 `v2026.10.11`；知识集合与生成中引导已包含于该标签。下面保留早期工作的兼容性说明和性能实测记录。
 
+- **Gemma 4 E2B 与 E4B 按发布方的掩码读取图像（2026-12-23）。** 它们的图像行和视频帧行现在是因果注意，与参考实现对
+  `use_bidirectional_attention: null` 的检查点的处理一致；此前它们在所有层上都能读到 prompt 中其他所有多模态行。在 42 个
+  由程序评分的图片、帧序列、音频和视频问题（每个 3 个变体）上，Gemma 4 E4B Q8_0 答对 126 个中的 117 个（此前 109 个），
+  同样文件上的 llama.cpp b13665 为 118 个（M5 Pro，`ggml_metal`），且每个静态图像问题的回答都与 llama.cpp 相同；首 token
+  时间与每张图像占用的 258 个 token 不变。升级后 E2B 与 E4B 的图像回答会发生变化，早期构建为它们写下的前缀缓存不会被复用。
+  12B、26B-A4B 与 31B 保持原有掩码：参考实现的掩码也为它们测量过（120 个回答中，12B 为 116 对 113，26B-A4B 为 112 对
+  118），见 [Gemma 4“图像行如何注意”](models/gemma4_zh-cn.md#图像行如何注意)。纯文本请求不受影响。
 - **GLM-5.3 Flash 运行在共享解码运行时上（2026-12-15；自 2026-12-17 起覆盖所有通道，旧引擎同日删除）。** `glm5next` 描述符现在构建
   `Glm5NextRuntimeModel`，在每个后端（`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、`ggml_vulkan`、`cuda`，以及新增的
   `mlx`）上使用共享运行时的服务契约：KDA 走共享的 gated delta rule，NoPE MLA 以 K = V 的 latent 行缓存，池化 indexer 与
