@@ -26,7 +26,8 @@ namespace TensorSharp.Models
             // On the shared decoder runtime (NemotronRuntimeModel): one device, --tp, whole-layer stages and their hybrid, continuous batching,
             // the prefix cache, checkpoints, host-served experts, speculation (n-gram, the Nemotron 3.5 MTP head, DFlash / DSpark
             // drafters).
-            Factory = c => new NemotronRuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath),
+            Factory = c => new NemotronRuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath,
+                c.GivenSpeculation),
             ProjectorFileHints = new[] { "*Nemotron*mmproj*.gguf", "*mmproj*Nemotron*.gguf" },
             Serving = new ServingContract
             {

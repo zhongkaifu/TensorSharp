@@ -394,7 +394,7 @@ Three algorithms share the `SpeculativeExecution` core; the design is in
 
 | Algorithm | Drafter |
 |---|---|
-| `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3, and GLM-5.3-Flash on the shared decoder runtime); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. |
+| `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3, and GLM-5.3-Flash on the shared decoder runtime); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. The server and the CLI load an embedded block only for a run that drafts with it (`--spec` with `auto` or `draft-head`); any other run leaves its weights in the file and keeps none of its rows in the requests' slots. |
 | `block` | A block drafter on `--draft-model`: DFlash / DFlash2 for Muse-Glimmer and the Qwen 3.5 family. DeepSeek V4.1's DSpark: a `deepseek41-dspark` drafter or the 1017 `dflash` export, on every backend. |
 | `ngram` | No weights: suffix matching over the sequence's own tokens. |
 

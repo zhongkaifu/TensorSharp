@@ -333,7 +333,7 @@ prefill（与 decode 步并行时为 256 个 token），于是同一个请求在
 
 | 算法 | 草稿器 |
 |---|---|
-| `draft-head` | 逐 token 草稿头。主干 GGUF 中内嵌的 NextN / MTP（`{arch}.nextn_predict_layers`：Qwen 3.6、Qwen 3.8 27B、GLM 5.2、GLM-5.3，以及共享解码运行时上的 GLM-5.3-Flash）；通过 `--draft-model` 加载的 Gemma 4 独立 EAGLE 风格 `gemma4-assistant` GGUF，其草稿层读取**目标**最后一个 local / global 层的 KV（自身无 K/V）；通过 `--draft-model` 加载的 Qwen 3.8 Flash Next 共享 MTP 头 GGUF，它保留自己的 K/V，因此只对从位置 0 开始 prefill 的请求投机。 |
+| `draft-head` | 逐 token 草稿头。主干 GGUF 中内嵌的 NextN / MTP（`{arch}.nextn_predict_layers`：Qwen 3.6、Qwen 3.8 27B、GLM 5.2、GLM-5.3，以及共享解码运行时上的 GLM-5.3-Flash）；通过 `--draft-model` 加载的 Gemma 4 独立 EAGLE 风格 `gemma4-assistant` GGUF，其草稿层读取**目标**最后一个 local / global 层的 KV（自身无 K/V）；通过 `--draft-model` 加载的 Qwen 3.8 Flash Next 共享 MTP 头 GGUF，它保留自己的 K/V，因此只对从位置 0 开始 prefill 的请求投机。服务端和 CLI 只在本次运行用内嵌模块起草时（`--spec`，算法为 `auto` 或 `draft-head`）加载它；其他运行把它的权重留在文件里，请求的 slot 也不保留它的行。 |
 | `block` | 通过 `--draft-model` 加载的块级草稿器：用于 Muse-Glimmer 与 Qwen 3.5 家族的 DFlash / DFlash2。DeepSeek V4.1 的 DSpark：`deepseek41-dspark` 草稿器或 1017 的 `dflash` 导出，在每个后端上。 |
 | `ngram` | 无需权重：在序列自身的 token 上做后缀匹配。 |
 

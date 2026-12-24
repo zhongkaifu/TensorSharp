@@ -79,17 +79,6 @@ namespace TensorSharp.Models
         /// (Glm5NextRuntimeModel.Absorbed.cs) are the family's own, checked by its weight validation.</summary>
         protected override string[] DraftLayerWeights => AbsorbedOnDevice ? Array.FindAll(NextNWeights, w => !IsAbsorbedName("." + w)) : NextNWeights;
 
-        /// <summary>Tests (D25): every weight the load kept, by name, with its bytes (a host or device tensor's storage, a quantized
-        /// weight's or an expert stack's raw bytes).</summary>
-        internal System.Collections.Generic.SortedDictionary<string, long> LoadedWeightBytesForTests()
-        {
-            var bytes = new System.Collections.Generic.SortedDictionary<string, long>(System.StringComparer.Ordinal);
-            foreach (var (name, tensor) in _weights) bytes[name] = tensor.Storage.ByteLength;
-            foreach (var (name, weight) in _quantWeights) bytes[name] = weight.RawBytes;
-            foreach (var (name, stack) in _stackedExpertWeights) bytes[name] = stack.TotalRawBytes;
-            return bytes;
-        }
-
         /// <summary>Tests: the active request's KDA states' bytes: the live ones (conv windows and delta states) and a verify
         /// window's buffers (saved inputs or snapshots, and the conv history), over its KDA layers.</summary>
         internal (long Live, long Verify, int Layers) KdaStateBytesForTests()

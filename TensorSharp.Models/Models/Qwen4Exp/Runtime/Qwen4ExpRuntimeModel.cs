@@ -85,12 +85,12 @@ namespace TensorSharp.Models
         private readonly Dictionary<int, float[]> _pleTapRows = new();   // read at load, before residency (PrepareLoadedWeights)
 
         public Qwen4ExpRuntimeModel(string ggufPath, BackendType backend, string draftModelPath = null, int layerSplitDegree = 1,
-            int tpDegree = 1, ITensorParallelGroup tpGroup = null)
-            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null) { }
+            int tpDegree = 1, ITensorParallelGroup tpGroup = null, SpeculationOptions speculation = null)
+            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null, speculation) { }
 
         internal Qwen4ExpRuntimeModel(string modelPath, BackendType backend, string draftModelPath, int layerSplitDegree,
-            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint)
-            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint)
+            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint, SpeculationOptions speculation = null)
+            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint, speculation)
         {
             if (_gguf.Metadata.ContainsKey(Qwen4HuggingFaceCheckpoint.PleScaleKey))
                 _huggingFacePleTable = new Qwen4HuggingFacePleTable(_gguf);

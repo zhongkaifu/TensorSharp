@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -65,15 +66,18 @@ namespace TensorSharp.Models
         private readonly bool _expertWeightsNorm;
         private readonly float _expertWeightsScale;
 
-        /// <summary>The draft (MTP) layer, past the decoder stack: 1 with a separate MTP head, else 0.</summary>
+        /// <summary>The draft (MTP) layer, past the decoder stack: 1 with the trunk's own NextN block, where the run drafts with it
+        /// (<see cref="StandardDecoderModel.LoadsOwnDraftBlock"/>), or a separate MTP head, else 0.</summary>
         private readonly int _draftLayers;
         private GgufFile _separateDraftHead;
 
         /// <summary>Per (layer, rank) Mamba-2 constants in the rank's local channel order, on the rank's device.</summary>
         private Mamba2Constants[][] _mamba;
 
+        /// <param name="speculation">The speculation the host handed to the load (null: none given): whether the trunk's own NextN
+        /// block loads.</param>
         public NemotronRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1, string draftModelPath = null)
+            int layerSplitDegree = 1, string draftModelPath = null, SpeculationOptions speculation = null)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
         {
             string arch = _gguf.GetString("general.architecture") ?? "nemotron_h";
@@ -132,10 +136,11 @@ namespace TensorSharp.Models
             // The NextN/MTP block drafts on one device, the last of this process's whole-layer stages, or (unsharded) on
             // rank 0 of a tensor-parallel group: the trunk's own block, or one shipped as its own GGUF (--draft-model).
             bool drafts = tpGroup == null || tpGroup is ILayerSplitGroup || tpGroup.NodeCount == 1;
-            _draftLayers = drafts ? Math.Min(nextn, 1) : 0;
+            bool leftInFile = drafts && nextn > 0 && !LoadsOwnDraftBlock(speculation, tpGroup);
+            _draftLayers = drafts && !leftInFile ? Math.Min(nextn, 1) : 0;
             if (_draftLayers > 0)
                 ResolveDraftExperts(_gguf, arch);
-            else if (drafts && !string.IsNullOrWhiteSpace(draftModelPath) && !SpeculativeDraftHeadLoader.IsDFlashDrafter(draftModelPath)
+            else if (drafts && !leftInFile && !string.IsNullOrWhiteSpace(draftModelPath) && !SpeculativeDraftHeadLoader.IsDFlashDrafter(draftModelPath)
                 && OpenMtpHead(draftModelPath, arch) is { } head)
             {
                 _draftLayers = 1;
@@ -160,7 +165,8 @@ namespace TensorSharp.Models
                 $"Heads={Config.NumHeads}, KVHeads={_attentionKv}, HeadDim={headDim}, Vocab={Config.VocabSize}");
             Console.WriteLine($"  Mamba-2: inner={_dInner}, state={_dState}, heads={_nHead} x {_ssmHeadDim}, groups={_nGroup}, conv={_convKernel}" +
                 (_attentionScale != 0 ? $"; attention scale {_attentionScale}" : "") +
-                (_draftLayers > 0 ? $"; MTP head {Path.GetFileName(draftModelPath)}" : ""));
+                (_separateDraftHead != null ? $"; MTP head {Path.GetFileName(draftModelPath)}" : _draftLayers > 0 ? $"; NextN block {layers} (draft layer)"
+                    : leftInFile ? "; " + DraftBlockLeftNote : ""));
             if (HasExperts) Console.WriteLine("  " + DescribeExperts());
 
             InitializeDecoder(headDim, valueDim, string.Create(CultureInfo.InvariantCulture,

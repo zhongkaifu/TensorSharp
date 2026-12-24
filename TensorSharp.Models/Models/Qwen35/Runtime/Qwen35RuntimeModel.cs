@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Threading.Tasks;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -49,12 +50,14 @@ namespace TensorSharp.Models
         private float[][][] _ssmA;     // [layer][rank] = [localV]
         private float[][] _ssmNorm;    // [layer] = [headVDim]
 
+        /// <param name="speculation">The speculation the host handed to the load (null: none given): whether the checkpoint's own
+        /// NextN / MTP block loads (<see cref="StandardDecoderModel.LoadsOwnDraftBlock"/>).</param>
         public Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1, string draftModelPath = null)
-            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, null) { }
+            int layerSplitDegree = 1, string draftModelPath = null, SpeculationOptions speculation = null)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, null, speculation) { }
 
         private protected Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
-            int layerSplitDegree, string draftModelPath, GgufFile mappedCheckpoint)
+            int layerSplitDegree, string draftModelPath, GgufFile mappedCheckpoint, SpeculationOptions speculation)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, mappedCheckpoint)
         {
             string arch = _gguf.GetString("general.architecture") ?? "qwen35";
@@ -82,9 +85,10 @@ namespace TensorSharp.Models
             bool drafts = tpGroup == null || tpGroup is ILayerSplitGroup || tpGroup.NodeCount == 1;
             _externalBlockDraftOnly = tpGroup == null && tpDegree == 1 && layerSplitDegree == 1
                 && UsesExternalBlockDrafterOnly(draftModelPath);
-            _draftLayers = drafts && !_externalBlockDraftOnly ? Math.Min(nextn, 1) : 0;
+            bool leftInFile = drafts && !_externalBlockDraftOnly && nextn > 0 && !LoadsOwnDraftBlock(speculation, tpGroup);
+            _draftLayers = drafts && !_externalBlockDraftOnly && !leftInFile ? Math.Min(nextn, 1) : 0;
             // A family whose MTP head ships as its own file (--draft-model): its layer loads as the draft layer.
-            if (_draftLayers == 0 && drafts && !_externalBlockDraftOnly && OpenSeparateDraftHead(draftModelPath) is { } head)
+            if (_draftLayers == 0 && drafts && !_externalBlockDraftOnly && !leftInFile && OpenSeparateDraftHead(draftModelPath) is { } head)
             {
                 _draftLayers = 1;
                 _separateDraftHead = head;
@@ -115,7 +119,8 @@ namespace TensorSharp.Models
             int recurrent = 0;
             foreach (bool r in _isRecurrent) if (r) recurrent++;
             Console.WriteLine($"Model: {arch}, Layers={Config.NumLayers} ({Config.NumLayers - recurrent} attention, {recurrent} Gated DeltaNet), " +
-                $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads}, KVHeads={Config.NumKVHeads}, HeadDim={headDim}, Vocab={Config.VocabSize}");
+                $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads}, KVHeads={Config.NumKVHeads}, HeadDim={headDim}, Vocab={Config.VocabSize}" +
+                (leftInFile ? "; " + DraftBlockLeftNote : ""));
             Console.WriteLine($"  Gated DeltaNet: kHeads={_numKHeads}, vHeads={_numVHeads}, dim={_headKDim}, conv={_convKernel}; " +
                 $"RoPE dims={_ropeDim} base={Config.RopeBase} (NeoX, after QK-norm)");
 

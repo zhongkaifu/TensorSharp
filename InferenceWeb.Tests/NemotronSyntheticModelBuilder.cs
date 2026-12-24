@@ -145,6 +145,11 @@ internal sealed class NemotronSyntheticModelBuilder
     /// <summary>Store attn_v as F32 instead of Q8_0, so Q/K/V cannot fuse by type.</summary>
     public bool F32AttnV { get; init; }
 
+    /// <summary>Append a NextN / MTP block (blk.{layers}: attention, routed and shared experts behind post_attention_norm, and the
+    /// nextn projection and norms), counted in block_count, as Nemotron-3.5 Lightning ships its own inside the trunk's file. With
+    /// MoE layers only.</summary>
+    public bool NextN { get; init; }
+
     private int ExpertsOfLayer(int moeOrdinal) => LayerExperts != null ? LayerExperts[moeOrdinal] : Experts;
 
     public string Write(string path)
@@ -157,9 +162,16 @@ internal sealed class NemotronSyntheticModelBuilder
 
         var kv = new List<SyntheticGguf.Kv>();
         var tensors = new List<SyntheticGguf.Tensor>();
-        int layers = Layout.Length;
-        var headCountKv = new uint[layers];
-        var ffnLength = new uint[layers];
+        if (NextN && (!moeLayers || Latent || Scaled))
+            throw new ArgumentException("The NextN block is written for a MoE layout without a latent space or sidecar scales.");
+        int layers = Layout.Length, blocks = layers + (NextN ? 1 : 0);
+        var headCountKv = new uint[blocks];
+        var ffnLength = new uint[blocks];
+        if (NextN)
+        {
+            headCountKv[layers] = (uint)AttentionKvHeads;
+            ffnLength[layers] = (uint)ExpertFf;
+        }
         for (int l = 0; l < layers; l++)
         {
             // The model reads the layer kind from these two arrays: attention has KV heads,
@@ -177,7 +189,8 @@ internal sealed class NemotronSyntheticModelBuilder
 
         string a = Architecture;
         kv.Add(new SyntheticGguf.Str { Key = "general.architecture", V = a });
-        kv.Add(new SyntheticGguf.U32 { Key = $"{a}.block_count", V = (uint)layers });
+        kv.Add(new SyntheticGguf.U32 { Key = $"{a}.block_count", V = (uint)blocks });
+        if (NextN) kv.Add(new SyntheticGguf.U32 { Key = $"{a}.nextn_predict_layers", V = 1 });
         kv.Add(new SyntheticGguf.U32 { Key = $"{a}.context_length", V = 256 });
         kv.Add(new SyntheticGguf.U32 { Key = $"{a}.embedding_length", V = (uint)Width });
         kv.Add(new SyntheticGguf.U32 { Key = $"{a}.attention.head_count", V = (uint)AttentionHeads });
@@ -264,6 +277,7 @@ internal sealed class NemotronSyntheticModelBuilder
             AddExperts(tensors, p + "ffn_up_exps", 0.25f, ExpertUpScales ? UpScaleCycle : null, expertIn, ExpertFf, experts);
             AddExperts(tensors, p + "ffn_down_exps", 0.25f, ExpertDownScales ? DownScaleCycle : null, ExpertFf, expertIn, experts);
         }
+        if (NextN) AddNextN(tensors, $"blk.{layers}.");
 
         if (Transform != null)
         {
@@ -278,6 +292,26 @@ internal sealed class NemotronSyntheticModelBuilder
 
         SyntheticGguf.Write(path, kv, tensors);
         return path;
+    }
+
+    private void AddNextN(List<SyntheticGguf.Tensor> tensors, string p)
+    {
+        int qDim = AttentionHeads * AttentionHeadDim, kvDim = AttentionKvHeads * AttentionHeadDim;
+        tensors.Add(SyntheticGguf.GenAround(p + "attn_norm.weight", 1f, 0.1f, Width));
+        tensors.Add(SyntheticGguf.GenAround(p + "post_attention_norm.weight", 1f, 0.1f, Width));
+        foreach (string norm in new[] { "enorm", "hnorm", "shared_head_norm" })
+            tensors.Add(SyntheticGguf.GenAround(p + $"nextn.{norm}.weight", 1f, 0.1f, Width));
+        AddLinear(tensors, p + "nextn.eh_proj", 0.15f, 1f, 2 * Width, Width);
+        AddLinear(tensors, p + "attn_q", 0.15f, 1f, Width, qDim);
+        AddLinear(tensors, p + "attn_k", 0.15f, 1f, Width, kvDim);
+        AddLinear(tensors, p + "attn_v", 0.15f, 1f, Width, kvDim);
+        AddLinear(tensors, p + "attn_output", 0.15f, 1f, qDim, Width);
+        tensors.Add(SyntheticGguf.Gen(p + "ffn_gate_inp.weight", 0.3f, Width, Experts));
+        tensors.Add(new SyntheticGguf.Tensor { Name = p + "exp_probs_b.bias", Dims = new[] { (ulong)Experts }, Data = new float[Experts] });
+        AddLinear(tensors, p + "ffn_up_shexp", 0.2f, 1f, Width, SharedFfWidth);
+        AddLinear(tensors, p + "ffn_down_shexp", 0.2f, 1f, SharedFfWidth, Width);
+        AddExperts(tensors, p + "ffn_up_exps", 0.25f, null, Width, ExpertFf, Experts);
+        AddExperts(tensors, p + "ffn_down_exps", 0.25f, null, ExpertFf, Width, Experts);
     }
 
     private static SyntheticGguf.Tensor Q8(SyntheticGguf.Tensor t)
