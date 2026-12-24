@@ -2045,6 +2045,29 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
         Qwen4ExpRuntimeTests.AssertClose(managed, kernel, 2e-2, "metal kernel vs managed");
     }
 
+    /// <summary>A prompt chunk's attention reads its packed projection's blocks (the queries, keys and values of its prep and cache
+    /// writes, the output gate) where the product put them (GraphCapabilities.PromptBlocksInPlace): the bits of the same steps over
+    /// contiguous copies of the blocks, with QSA layers and with plain attention layers.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal, false)]
+    [InlineData(BackendType.GgmlMetal, true)]
+    public void PackedBlocksReadInPlaceAnswerAsTheirCopies(BackendType backend, bool qsa)
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-blocks-{qsa}.gguf"), indexerTopK: 64, qsa: qsa);
+        using IDisposable f16 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        (float[][] Rows, long InPlace) Run(bool copies)
+        {
+            var model = new Qwen4ExpRuntimeModel(path, backend) { PromptBlockCopiesForTests = copies };
+            return (Rows(model, Prompt.Length), model.PromptLayersInPlaceForTests);
+        }
+        var copied = Run(copies: true);
+        var inPlace = Run(copies: false);
+        Assert.Equal(0, copied.InPlace);
+        Assert.Equal(2, inPlace.InPlace);   // the fixture's two attention layers in the prompt chunk (decode rows are read as before)
+        for (int i = 0; i < copied.Rows.Length; i++)
+            Assert.True(copied.Rows[i].AsSpan().SequenceEqual(inPlace.Rows[i]), $"step {i} differs from the one over copies");
+    }
+
     /// <summary>A prompt chunk past the QSA budget attends only each row's chosen cells on TensorSharp's kernels
     /// (tsm_qsa_compact, tsm_qsa_attn) where its window is wide enough (8K cells on the tensor API; the test hook lowers
     /// it to the fixture's): the same rows as ggml's flash attention under the selection's mask. The kernels read an

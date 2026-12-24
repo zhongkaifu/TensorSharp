@@ -19,6 +19,11 @@ namespace TensorSharp.Graph
         /// (strided views, no copies), as decode rows' is; otherwise a chunk takes each block as its own product, so each is
         /// contiguous.</summary>
         public bool PackedProductBlocks { get; init; }
+        /// <summary>A prompt chunk's attention copies none of its packed projection's blocks: its query/key prep runs as its ops
+        /// over the blocks (the executor has no kernel for <see cref="GraphFusion.AttentionPrep"/>, whose ops begin with copies of
+        /// q, k and v), and the sigmoid of a gated output reads the gate's block where it lies (ggml-metal's unary ops take
+        /// row-contiguous strided rows; ggml-cuda's and ggml-vulkan's do not).</summary>
+        public bool PromptBlocksInPlace { get; init; }
         /// <summary>An op may write its result in place inside a state leaf (<see cref="GraphNodeKind.Alias"/>).</summary>
         public bool InPlaceStateAlias { get; init; }
         /// <summary>A sliding-window attention over a capacity window or a ring (<see cref="GraphOp.FlashAttnExt"/> ip[3]: its band)
