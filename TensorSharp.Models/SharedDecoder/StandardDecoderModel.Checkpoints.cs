@@ -269,6 +269,7 @@ namespace TensorSharp.Models
                 (slot.K, slot.V) = AllocateCaches(capacity, SizesSlotsToRoom ? source.Length : 0);
             }
             slot.Length = source.Length;
+            slot.Reached = source.Reached;   // (a ring is copied whole, cells in place)
             slot.DraftStart = source.DraftStart;
             slot.DraftFollowed = -1;   // the copy has no carry
             slot.RopeDelta = source.RopeDelta;
@@ -562,7 +563,14 @@ namespace TensorSharp.Models
             writer.Write(CheckpointMagic);
             writer.Write(CheckpointFormat);
             writer.Write(CheckpointNamespace);
-            writer.Write(slot.Length);
+            // Rows were written past the length (Slot.Reached): the length's complement, then their end. A reader that does not know
+            // it takes that for no length and refuses the file.
+            if (slot.Reached > slot.Length)
+            {
+                writer.Write(~slot.Length);
+                writer.Write(slot.Reached);
+            }
+            else writer.Write(slot.Length);
             writer.Write(slot.RopeDelta);
             if (HasRingCaches)
             {
@@ -693,7 +701,8 @@ namespace TensorSharp.Models
                 using var reader = new BinaryReader(source, Encoding.UTF8, leaveOpen: true);
                 if (reader.ReadUInt32() != CheckpointMagic || reader.ReadInt32() != CheckpointFormat) return false;
                 if (reader.ReadString() != CheckpointNamespace) return false;
-                int length = reader.ReadInt32();
+                int length = reader.ReadInt32(), reached = length;
+                if (length < 0) (length, reached) = (~length, reader.ReadInt32());
                 int ropeDelta = reader.ReadInt32();
                 if (length <= 0 || length > _maxContextLength) return false;
                 int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, length));
@@ -744,6 +753,7 @@ namespace TensorSharp.Models
                         if (layer != null)
                             foreach (RecurrentState state in layer) state?.OnHostWritten();
                 slot.Length = length;
+                slot.Reached = Math.Max(length, reached);
                 slot.RopeDelta = ropeDelta;
                 slot.ReplaySkipped = skipped;
                 slot.DraftStart = length;   // the file holds no draft-layer rows

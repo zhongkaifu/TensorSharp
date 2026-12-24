@@ -2594,11 +2594,18 @@ namespace TensorSharp.Models
             PrepareWrites(slots, starts);
             // A drafter's steps (IGraphExecutor.Drafting): its proposals are verified, so its products may take kernels whose
             // last bits vary (the direct engines ran their drafters' Q4_K products on the int8 tensor cores).
-            using (GraphExecutor.EnterRun(new GraphRunContext(
-                       Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)
-                   { BatchedTokenDecode = batchedTokenDecode }))
-                return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
-                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
+            bool drafting = shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), ran = true;
+            try
+            {
+                using (GraphExecutor.EnterRun(new GraphRunContext(Drafting: drafting, StepSequences: counts.Length) { BatchedTokenDecode = batchedTokenDecode }))
+                    return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
+                        deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
+            }
+            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            finally
+            {
+                if (ran && !drafting) NoteRowsWritten(slots, starts, counts);   // (a draft layer's rows lie in linear caches of its own)
+            }
         }
 
         /// <param name="beforeRun">Called once before anything of the step runs (after its trace and build where those come
@@ -3752,9 +3759,18 @@ namespace TensorSharp.Models
                 _rankRunners[span.Stage] = runner = new RankRunner(this, span.Stage);
             if (GraphAllocationFailureForTests?.Invoke(counts, request.RecurrentSnapshots) == true)
                 throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
-            if (runner.Compiles || CompiledRankedStepsForTests || RankedStepAdvances(runner, counts, request))
-                return TryRunRankedCompiledStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
-            return TryRunRankedStreamedStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
+            bool ran = true;
+            try
+            {
+                if (runner.Compiles || CompiledRankedStepsForTests || RankedStepAdvances(runner, counts, request))
+                    return TryRunRankedCompiledStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
+                return TryRunRankedStreamedStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
+            }
+            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            finally
+            {
+                if (ran) NoteRowsWritten(slots, starts, counts);
+            }
         }
 
         /// <summary>Tests: the tensor executors run every ranked step as compiled plans in lockstep (the managed executor's

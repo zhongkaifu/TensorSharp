@@ -26,7 +26,8 @@ namespace TensorSharp.Models
     /// <item>A verify window rolls back exactly: R &gt;= W + its rows - 1 keeps every kept row's window intact. Copies
     /// (slot growth, checkpoints, prefix clones, checkpoint files) move a ring whole, cells in place.</item>
     /// <item>A truncation keeps the positions the next row's window reads: refused (CanTruncateKVCache, TryTruncateKVCacheCore) when
-    /// the ring has overwritten them.</item>
+    /// the ring has overwritten them, by how far the slot was ever written (<see cref="Slot.Reached"/>), not by its length: the rows
+    /// an earlier truncation cut off, or a refused verify wrote, lie in the cells of older ones.</item>
     /// </list>
     /// </summary>
     public abstract partial class StandardDecoderModel
@@ -349,18 +350,38 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- truncation
 
-        /// <summary>Whether a ring sequence of <paramref name="cached"/> rows truncated to <paramref name="target"/> keeps every
-        /// position the next row's window reads (positions (target - W, target)).</summary>
-        private bool RingsKeepTruncation(int cached, int target)
+        /// <summary>Whether a ring sequence written up to <paramref name="reached"/> (<see cref="Slot.Reached"/>), truncated to
+        /// <paramref name="target"/>, keeps every position the next row's window reads (positions (target - W, target)).</summary>
+        private bool RingsKeepTruncation(int reached, int target)
         {
-            if (target == 0 || target == cached) return true;
+            if (target == 0 || target == reached) return true;
             for (int l = 0; l < _ringCells.Length; l++)
             {
                 if (_ringCells[l] == 0) continue;
                 int needed = Math.Max(0, target - SlidingWindow(l) + 1);
-                if (needed < cached - _ringCells[l]) return false;
+                if (needed < reached - _ringCells[l]) return false;
             }
             return true;
+        }
+
+        /// <summary><see cref="Slot.Reached"/> of the active cache, set where its length goes back; <see cref="ActiveReached"/> reads it.</summary>
+        private int _cacheReached;
+
+        private int ActiveReached => Math.Max(_cacheReached, _cacheSeqLen);
+
+        /// <summary>The active cache is about to go back to <paramref name="length"/> rows.</summary>
+        private void NoteActiveRewind(int length) => _cacheReached = length == 0 ? 0 : ActiveReached;
+
+        /// <summary>A step, or one stage's part of it, has written its rows into these slots' caches, whether or not it ended well and they
+        /// are kept (<see cref="Slot.Reached"/>). The active cache runs in a slot made for the step.</summary>
+        private void NoteRowsWritten(Slot[] slots, int[] starts, int[] counts)
+        {
+            for (int s = 0; s < slots.Length; s++)
+            {
+                int end = starts[s] + counts[s];
+                slots[s].Reached = Math.Max(slots[s].Reached, end);
+                if (_cacheReached < end && ReferenceEquals(slots[s].K, _cacheK)) _cacheReached = end;
+            }
         }
 
         // ---------------------------------------------------------------- per-op attention over a wrapped ring

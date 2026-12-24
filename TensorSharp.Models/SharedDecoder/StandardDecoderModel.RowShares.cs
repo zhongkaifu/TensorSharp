@@ -135,7 +135,7 @@ namespace TensorSharp.Models
                 long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var checkpoint = new Slot
                 {
-                    K = slot.K, V = slot.V, Capacity = slot.Capacity, Length = slot.Length, DraftStart = slot.DraftStart,
+                    K = slot.K, V = slot.V, Capacity = slot.Capacity, Length = slot.Length, Reached = slot.Reached, DraftStart = slot.DraftStart,
                     DraftFollowed = -1, RopeDelta = slot.RopeDelta, SharesRows = true,
                     ReplaySkipped = slot.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null,
                     Recurrent = _anyRecurrent ? TakeCheckpointStates() : null,
@@ -577,6 +577,7 @@ namespace TensorSharp.Models
                                 kept &= owner.Recurrent[l][r].CopyFromInPlace(checkpoint.Recurrent[l][r]);
                 if (!kept) ClearGraphCache();
                 owner.Length = checkpoint.Length;
+                owner.Reached = checkpoint.Reached;   // (its states are the checkpoint's; no ring shares rows)
                 owner.DraftStart = checkpoint.DraftStart;
                 owner.RopeDelta = checkpoint.RopeDelta;
                 owner.ReplaySkipped = checkpoint.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;

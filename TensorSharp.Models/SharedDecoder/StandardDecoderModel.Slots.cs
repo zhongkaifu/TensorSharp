@@ -33,7 +33,20 @@ namespace TensorSharp.Models
             public Tensor[][] K;   // [layer][rank]; null rows for layers another node owns or recurrent layers
             public Tensor[][] V;
             public int Capacity;
-            public int Length;
+            public int Length
+            {
+                get => _length;
+                set
+                {
+                    _length = value;
+                    Reached = value == 0 ? 0 : Math.Max(Reached, value);
+                }
+            }
+            private int _length;
+            /// <summary>The end of the furthest row written since the slot was last empty, kept or not: past <see cref="Length"/> where
+            /// a rewind, refused draft rows or a step that ended without memory left it. A sliding window's ring holds the rows before
+            /// this, not before the length, so a rewind asks for this one (<see cref="RingsKeepTruncation"/>).</summary>
+            public int Reached;
             public int Touched = int.MaxValue;     // positions its writes reached since its last zero (see _cacheTouched)
             public RecurrentState[][] Recurrent;   // [layer][rank]; hybrid stacks only
             /// <summary>A step over several stages ended for want of device memory on a later one, after earlier ones had moved the
@@ -368,6 +381,7 @@ namespace TensorSharp.Models
             V = _cacheV,
             Capacity = _cacheCapacity,
             Length = _cacheSeqLen,
+            Reached = Math.Max(_cacheReached, _cacheSeqLen),
             Touched = _cacheTouched,
             Recurrent = _recurrentPrimary,
             DeviceDirty = _cacheDeviceDirty,
@@ -386,6 +400,7 @@ namespace TensorSharp.Models
             _cacheV = slot.V;
             _cacheCapacity = slot.Capacity;
             _cacheSeqLen = slot.Length;
+            _cacheReached = slot.Reached;
             _cacheTouched = slot.Touched;
             _recurrentPrimary = slot.Recurrent;
             _cacheDeviceDirty = slot.DeviceDirty;

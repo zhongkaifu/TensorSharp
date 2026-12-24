@@ -1093,6 +1093,7 @@ namespace TensorSharp.Models
             InitRingCaches();
             (_cacheK, _cacheV) = AllocateCaches(initial);
             _cacheSeqLen = 0;
+            _cacheReached = 0;
             _cacheTouched = 0;
         }
 
@@ -1169,6 +1170,7 @@ namespace TensorSharp.Models
             _pendingPositionTable = null;
             _replaySkipped.Clear();
             _cacheSeqLen = 0;
+            _cacheReached = 0;
             _linearTicks = _attnTicks = _normTicks = _embTicks = _lmHeadTicks = _logitsCopyTicks = 0;
             _forwardCount = 0;
             _forwardSw.Reset();
@@ -1198,18 +1200,20 @@ namespace TensorSharp.Models
             if (_anyRecurrent && tokenCount != _cacheSeqLen)
             {
                 // A family whose states keep a rewind (LayerStatesKeepTruncation: states addressed by position) keeps them.
-                if (tokenCount != 0 && !StatesKeepTruncation(_cacheSeqLen, tokenCount))
+                if (tokenCount != 0 && !StatesKeepTruncation(_cacheSeqLen, tokenCount, ActiveReached))
                     throw new NotSupportedException(
                         $"{Config.Architecture} has recurrent layers: its cache truncates only to its length or to zero, not {tokenCount}.");
                 if (tokenCount == 0) ResetRecurrentPrimary();
             }
-            if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))
+            if (tokenCount != _cacheSeqLen && !RingsKeepTruncation(ActiveReached, tokenCount))
                 throw new NotSupportedException(
-                    $"{Config.Architecture}: its sliding-window rings overwrote positions a {tokenCount}-token history reads (length {_cacheSeqLen}).");
+                    $"{Config.Architecture}: its sliding-window rings overwrote positions a {tokenCount}-token history reads (length {_cacheSeqLen}, " +
+                    $"written up to {ActiveReached}).");
             if (tokenCount != _cacheSeqLen && ReplaySkipBlocks(_replaySkipped, tokenCount))
                 throw new NotSupportedException(
                     $"{Config.Architecture}: a {tokenCount}-token history's window reaches positions its row replay skipped.");
             TrimReplaySkipped(_replaySkipped, tokenCount);
+            NoteActiveRewind(tokenCount);
             base.TruncateKVCacheCore(tokenCount);
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
             foreach (Tensor t in AllCacheTensors(_cacheV)) InvalidateTensorDeviceCache(t);
@@ -1544,6 +1548,8 @@ namespace TensorSharp.Models
         /// <paramref name="hidden"/> is the embedded rows, which become the residual stream first (<see cref="ApplyStreamInput"/>).</summary>
         private Tensor RunLayers(Tensor hidden, TokenPositions positions, SlotBatch batch, Action<int, Tensor> beforeLayer = null)
         {
+            if (batch != null) NoteRowsWritten(batch.Slots, batch.Starts, batch.Counts);
+            else _cacheReached = Math.Max(ActiveReached, _cacheSeqLen + (int)hidden.Sizes[0]);
             int stage = 0;
             Tensor[] ranks = null;
             // A node of a multi-node pipeline runs its own layers, starting on its first local stage.

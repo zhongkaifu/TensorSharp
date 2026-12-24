@@ -1058,6 +1058,19 @@ acceptance. `Gemma4SwaVerifyRestoreTests` pins the rule;
 drives a real 12B trunk through a fully accepted verify past the window (26.5
 logits off before the fix, 0.30 after, on Metal).
 
+On the shared decoder runtime a sliding layer's ring has room for a step beyond
+its window (Gemma 4 E4B: 1,024 cells for 512), so a verify evicts nothing that a
+kept row reads and nothing is put back. How far a conversation may go back then
+depends on the furthest row its slot was ever written, kept or not, and not on
+its length: rejected rows, the rows an earlier rewind cut off and those of a
+prompt that failed half way all lie in the cells of older ones. The slot carries
+that mark through copies, checkpoints and checkpoint files (`Slot.Reached`). A
+rewind past it is refused, and the prompt resumes from a checkpoint or runs from
+its start. Until 2026-12-24 the length alone was asked, and two rewinds in a row
+(an answer drawn again, then an earlier message edited) could answer from rows
+that were gone, without a message. `RingRewindTests` pins the rule for Gemma 4,
+GPT OSS and Muse-Glimmer.
+
 ## How many rows to verify
 
 ggml's small-batch matmul kernels — ggml-metal's `mul_mv_ext`, ggml-cuda's

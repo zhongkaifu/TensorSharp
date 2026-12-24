@@ -528,7 +528,7 @@ namespace TensorSharp.Models
         /// stages keep their rows on their devices for the next (HandOffStage), so no stage's run waits for its device; where
         /// rows pass through the host, each earlier stage runs while the later ones' work is queued (the first stage first,
         /// the second had started only once the first's rows were back).</summary>
-        private void RunWavefront(GraphStep[] steps, CachedGraph[] plans, int first)
+        private void RunWavefrontPlans(GraphStep[] steps, CachedGraph[] plans, int first)
         {
             string error = null;
             bool ok = true;
@@ -574,6 +574,19 @@ namespace TensorSharp.Models
             }
             if (!ok)
                 throw new InvalidOperationException($"{Config.Architecture} pipelined prompt wavefront (stages {first}-{first + plans.Length - 1}) failed: {error}");
+        }
+
+        /// <summary><see cref="RunWavefrontPlans"/>, whose rows count as written (<see cref="NoteRowsWritten"/>) unless nothing ran.</summary>
+        private void RunWavefront(GraphStep[] steps, CachedGraph[] plans, int first)
+        {
+            bool ran = true;
+            try { RunWavefrontPlans(steps, plans, first); }
+            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            finally
+            {
+                if (ran)
+                    foreach (GraphStep step in steps) NoteRowsWritten(step.Slots, step.Starts, step.Counts);
+            }
         }
     }
 }
