@@ -1181,7 +1181,9 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   one has been lately, and serves a request whose drafter is parked. Its acceptance is learned per class of match
   length. `TS_SPEC_LOOKUP=0` turns it off.
 - **The governor** judges each step at the table's time for its window and its draft pass, and prices plain decoding
-  at the table's plain step. A lone request whose drafter is parked, and whose drafter picks up after a gap (a
+  at the table's plain step. A lone request's rounds therefore take no baseline steps (the three or four plain steps
+  a round ran to measure plain decoding): the table already holds the price, and each of them gave up the tokens a
+  speculative step makes in its time. A lone request whose drafter is parked, and whose drafter picks up after a gap (a
   per-token head without state of its own), decodes on the plain step itself.
 
 **Nothing here reads the clock.** The policy decides which rows a verify computes, and on a backend whose multi-row
