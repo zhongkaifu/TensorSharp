@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling.Diffusion;
@@ -276,6 +277,9 @@ namespace TensorSharp.Models.SharedDiffusion
             // ---- Denoise.
             clock.Restart();
             EnterPhase(request, DiffusionPhase.Denoise, DiffusionComponent.Denoiser, plan);
+            // Where the device holds every component, the decoder's weights are read on the host while the denoiser computes
+            // on the device (IVaeCodec.PrepareDecode: no device call), so the decode does not start with that read.
+            Task decoderReady = PrepareDecodeBeside(plan);
             IDenoiser denoiser = Denoiser;
             IDiffusionSampler sampler = job.Recipe.CreateSampler();
             sampler.Reset();
@@ -299,11 +303,28 @@ namespace TensorSharp.Models.SharedDiffusion
             // ---- Decode.
             clock.Restart();
             EnterPhase(request, DiffusionPhase.Decode, DiffusionComponent.Vae, plan);
+            decoderReady.Wait(CancellationToken.None);
             RgbImage image = Vae.Decode(_family.FromRows(x, job.Target), ct);
             LeavePhase(DiffusionComponent.Vae, job.Demand(DiffusionPhase.Decode));
             double decodeSeconds = clock.Elapsed.TotalSeconds;
             return Finish(request, job, total, image, positive, references, plan, conditionSeconds, vision, encodeSeconds, denoiseSeconds,
                 stepSeconds, decodeSeconds, clock, memoUse);
+        }
+
+        /// <summary>Starts <see cref="IVaeCodec.PrepareDecode"/> on a worker where <paramref name="plan"/> keeps every
+        /// component resident (a plan that releases components between phases has no memory to spare for the decoder's
+        /// weights during the denoise). The task never faults: a preparation that fails leaves the read, and its error, to
+        /// the decode.</summary>
+        private Task PrepareDecodeBeside(ResidencyPlan plan)
+        {
+            if (!plan.KeepsAll) return Task.CompletedTask;
+            Action work = Vae.PrepareDecode();   // the codec is made, and prepares what needs this thread, here
+            if (work == null) return Task.CompletedTask;
+            return Task.Run(() =>
+            {
+                try { work(); }
+                catch (Exception) { }
+            });
         }
 
         private void Denoise(DiffusionRequest request, Prepared job, IDenoiser denoiser, IDiffusionSampler sampler, float[] x, float[] eps,

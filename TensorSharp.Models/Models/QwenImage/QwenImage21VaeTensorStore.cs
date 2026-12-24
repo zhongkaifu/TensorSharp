@@ -12,7 +12,7 @@ namespace TensorSharp.Models.QwenImage;
 /// axis; adding that axis changes only shape metadata, never tensor values.
 /// The underlying model continues to own and dispose its file handles.
 /// </summary>
-internal sealed class QwenImage21VaeTensorStore : IFloatTensorStore
+internal sealed class QwenImage21VaeTensorStore : IFloatTensorDirectStore
 {
     private readonly IFloatTensorStore _source;
     private static readonly (string Original, string Diffusers, bool Residual)[] Prefixes = BuildPrefixes();
@@ -23,6 +23,22 @@ internal sealed class QwenImage21VaeTensorStore : IFloatTensorStore
     public bool HasTensor(string name) => _source.HasTensor(ResolveName(name));
 
     public float[] ReadFloat32(string name) => _source.ReadFloat32(ResolveName(name));
+
+    /// <summary>The tensor converted into caller memory: straight from the file where the source reads that way, else
+    /// through the source's array.</summary>
+    public unsafe void ReadFloat32(string name, float* destination, long elements)
+    {
+        string resolved = ResolveName(name);
+        if (_source is IFloatTensorDirectStore direct)
+        {
+            direct.ReadFloat32(resolved, destination, elements);
+            return;
+        }
+        float[] values = _source.ReadFloat32(resolved);
+        if (values.LongLength != elements)
+            throw new ArgumentException($"VAE tensor {name} holds {values.LongLength} elements, not {elements}.", nameof(elements));
+        fixed (float* v = values) Buffer.MemoryCopy(v, destination, elements * sizeof(float), elements * sizeof(float));
+    }
 
     public long[] TensorShape(string name)
     {

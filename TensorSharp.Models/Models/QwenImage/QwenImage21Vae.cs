@@ -48,6 +48,16 @@ namespace TensorSharp.Models.QwenImage
             using var _ = VaeReferenceMath.Use(_switches);
             return VaeReferenceMath.Decode21(_weights, latent);
         }
+        /// <summary>Reads the weights of the whole-VAE graph's decoder (or encoder) now, where this VAE runs that graph,
+        /// so its first run finds them ready: host work only, on any thread. Nothing on a per-convolution backend.</summary>
+        public void Prepare(bool decoder)
+        {
+            VaeWeights weights = _weights;
+            if (weights == null) return;
+            using var _ = VaeReferenceMath.Use(_switches);
+            VaeReferenceMath.PrepareFusedGraph21(weights, decoder);
+        }
+
         public void Dispose() { _weights?.FusedGraph?.Dispose(); _weights = null; }
 
         /// <summary>The fused graph's weight copies (the decoder's GGUF mapping is the model's).</summary>
@@ -57,15 +67,21 @@ namespace TensorSharp.Models.QwenImage
 
     internal static partial class VaeReferenceMath
     {
+        internal static void PrepareFusedGraph21(VaeWeights weights, bool decoder) => FusedGraph21(weights)?.Prepare(decoder);
+
         private static QwenImageVaeGraph FusedGraph21(VaeWeights weights)
         {
             if (!UseGpuConv || !UseFusedGraph21 || weights.FusedGraphBuildFailed) return null;
-            if (weights.FusedGraph == null)
+            // One graph a weight set, whichever thread asks first (a decode, or a pipeline preparing the decoder ahead).
+            lock (weights)
             {
-                weights.FusedGraph = QwenImageVaeGraph.TryBuild(weights);
-                if (weights.FusedGraph == null) weights.FusedGraphBuildFailed = true;
+                if (weights.FusedGraph == null)
+                {
+                    weights.FusedGraph = QwenImageVaeGraph.TryBuild(weights);
+                    if (weights.FusedGraph == null) weights.FusedGraphBuildFailed = true;
+                }
+                return weights.FusedGraph;
             }
-            return weights.FusedGraph;
         }
 
         internal static readonly float[] Qwen21Mean = { 0.5126f, 0.7721f, -0.0631f, 1.3506f, -0.7855f, -2.1025f, -0.3458f, 1.3722f, 1.8873f, -1.7177f, -0.6510f, 0.2732f, 0.7562f, -0.6163f, -1.0277f, 3.8363f, 2.0210f, 0.0472f, 0.9320f, 2.0087f, 2.4954f, -0.1391f, -1.4249f, 1.8464f, -0.5236f, 1.2826f, 3.7046f, -1.3035f, 2.7286f, -1.4518f, -1.9036f, -1.9955f, -0.0342f, -1.0265f, -0.7636f, 3.0555f, 0.0746f, -3.0751f, -0.1076f, 1.7376f, -1.0914f, -1.9435f, -0.2784f, -1.3680f, 0.4809f, -0.4433f, 0.3764f, 0.5729f, -2.0595f, 1.0960f, -1.3260f, -2.0211f, -5.0179f, 0.5275f, 4.0162f, 1.8505f, 0.3026f, 1.9373f, 1.4937f, 0.2632f, 0.5547f, -1.7121f, -0.1562f, 0.0304f };
