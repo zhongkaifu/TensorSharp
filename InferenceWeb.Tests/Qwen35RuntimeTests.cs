@@ -2592,11 +2592,12 @@ public sealed class Qwen35RuntimeTests : IDisposable
         var mixed = new float[2][];
         var mixedReference = new float[2][];
         Assert.True(unified.TryForwardUnified(["a", "b"], [a, b], [512, 0], mixed));
-        Assert.True(expected.TryForwardUnified(["a", "b"], [a[..256], b], [512, 0], mixedReference));
-        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [768], reference));
-        Assert.Equal(reference[0], mixed[0]);
+        // The step's chunks end together: a's first round runs alone, its last beside b's only one.
+        Assert.True(expected.TryForwardUnified(["a"], [a[..256]], [512], reference));
+        Assert.True(expected.TryForwardUnified(["a", "b"], [a[256..], b], [768, 0], mixedReference));
+        Assert.Equal(mixedReference[0], mixed[0]);
         Assert.Equal(mixedReference[1], mixed[1]);
-        Assert.Equal(new[] { "a:256,b:512", "a:256" }, attempts);
+        Assert.Equal(new[] { "a:256", "a:256,b:512" }, attempts);
         attempts.Clear();
 
         if (retain)
