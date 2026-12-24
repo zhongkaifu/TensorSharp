@@ -1,6 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 
+using System.Diagnostics;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
@@ -16,6 +17,28 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
     private readonly string _dir = Directory.CreateTempSubdirectory("ts-spec-costs-").FullName;
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    /// <summary>A draft pass is priced at the passes requests run, not at the one that builds its graph or the one that records it
+    /// (the times of Qwen4's DFlash2 on an A40), nor at one a collection stopped; one that never settles, at its quickest.</summary>
+    [Fact]
+    public void ADraftPassIsPricedAtItsSettledRuns()
+    {
+        int runs = 0;
+        long Price(params double[] ms)
+        {
+            runs = 0;
+            return StandardDecoderModel.SettledDraftMicros(() => (long)Math.Round(ms[runs++] * Stopwatch.Frequency / 1000));
+        }
+        Assert.InRange(Price(41, 7.8, 2.6, 2.62), 2599, 2601);
+        Assert.Equal(4, runs);
+        // Two slow runs that agree are not two settled ones.
+        Assert.InRange(Price(7.8, 7.8, 2.6, 2.62), 2599, 2601);
+        Assert.InRange(Price(41, 7.8, 58.4, 2.62, 2.6), 2599, 2601);
+        Assert.Equal(5, runs);
+        Assert.InRange(Price(9, 8, 7, 6, 5, 4), 3999, 4001);
+        Assert.Equal(6, runs);
+        Assert.Equal(0, Price(41, 0));   // a pass that does not run has no price
+    }
 
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData(false)]
