@@ -992,6 +992,10 @@ namespace TensorSharp.Runtime.Speculative
         public bool BeginSoloBatchStep()
         {
             ResetBatchStepDrafted();
+            // The table holds what a plain step costs this request (the plain decode step where its drafter parks there,
+            // else the one-row verify): the governor takes no baseline steps to measure it.
+            if (_yield != null && Governor.KnownPlainTicksPerToken <= 0)
+                Governor.KnownPlainTicksPerToken = CanParkOnPlainDecode ? _yield.ModeledPlainTicks : _yield.ModeledStepTicks(1, 1, 0);
             bool allows = Governor.AllowsSpeculation();
             if (!allows && Governor.IsParked)
                 Stats.ParkedSteps++;

@@ -67,7 +67,19 @@ namespace TensorSharp.Runtime.Speculative
         /// reads the long-run evidence as well, which holds every plain sample so far.
         /// </summary>
         private const int WideWinCalibrationPlainSteps = 1;
-        private int PlainStepsThisRound => _wideWin ? WideWinCalibrationPlainSteps : CalibrationPlainSteps;
+        private int PlainStepsThisRound => PlainKnown ? 0 : _wideWin ? WideWinCalibrationPlainSteps : CalibrationPlainSteps;
+
+        /// <summary>
+        /// What a plain decode step costs a token, in ticks, where the owner knows it without sampling: the cost table's
+        /// plain step of the steps this governor judges (0: unknown, sampled). A round then takes no baseline steps.
+        /// Every plain step a winning round runs gives up the tokens a speculative step would have made in its time, a
+        /// plain step between speculative ones is the dearest kind there is (ggml-cuda records its graph again), and the
+        /// table already holds what the step would measure.
+        /// </summary>
+        public double KnownPlainTicksPerToken { get; set; }
+
+        private bool PlainKnown => Modeled && KnownPlainTicksPerToken > 0;
+        private double KnownPlainMs => KnownPlainTicksPerToken * 1000.0 / Stopwatch.Frequency;
 
         /// <summary>
         /// A win is WIDE when speculation costs at most 1/this of plain decoding a token, on the round and on the long-run
@@ -246,7 +258,8 @@ namespace TensorSharp.Runtime.Speculative
         }
 
         private double EvidenceSpecMs => _evSpecTokens > 0 ? _evSpecTicks * 1000.0 / Stopwatch.Frequency / _evSpecTokens : 0;
-        private double EvidencePlainMs => _evPlainTokens > 0 ? Steady(_evPlainTicks * 1000.0 / Stopwatch.Frequency / _evPlainTokens) : 0;
+        private double EvidencePlainMs
+            => PlainKnown ? KnownPlainMs : _evPlainTokens > 0 ? Steady(_evPlainTicks * 1000.0 / Stopwatch.Frequency / _evPlainTokens) : 0;
 
         /// <summary>
         /// Measure speculation against plain decoding at runtime and skip drafting
@@ -330,7 +343,8 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>Measured ms per emitted token for the current round, plain
         /// side. 0 until the round has a sample.</summary>
-        public double PlainMsPerToken { get; private set; }
+        public double PlainMsPerToken => PlainKnown ? KnownPlainMs : _plainMsPerToken;
+        private double _plainMsPerToken;
 
         /// <summary>Measured ms per emitted token for the current round,
         /// speculative side. 0 until the round has a sample.</summary>
@@ -456,7 +470,7 @@ namespace TensorSharp.Runtime.Speculative
 
             // A win on either the round (worst sample trimmed) or the long-run evidence: a short re-probe that lands on
             // an unlucky stretch does not overrule the steps before it, and a real loss shows in both.
-            double plainMs = Steady(MsPerToken(_plainTicks, _plainTokens));
+            double plainMs = PlainKnown ? KnownPlainMs : Steady(MsPerToken(_plainTicks, _plainTokens));
             _specWins = specMs <= plainMs * _winMargin
                 || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * EvidenceMargin);
             if (_specWins) Wins++; else Losses++;
@@ -486,7 +500,7 @@ namespace TensorSharp.Runtime.Speculative
             _plainTokens += tokensEmitted;
             _plainSamples++;
             AddPlainEvidence(elapsedTicks, tokensEmitted);
-            PlainMsPerToken = Steady(MsPerToken(_plainTicks, _plainTokens));
+            _plainMsPerToken = Steady(MsPerToken(_plainTicks, _plainTokens));
         }
 
         /// <summary>
@@ -549,7 +563,7 @@ namespace TensorSharp.Runtime.Speculative
             // A fresh governor has measured nothing; leaving the last run's
             // rates behind would make a per-turn log report numbers from the
             // previous turn's context length.
-            PlainMsPerToken = SpecMsPerToken = 0;
+            _plainMsPerToken = SpecMsPerToken = 0;
         }
 
         private void ResetRound()
