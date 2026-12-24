@@ -33,6 +33,9 @@ namespace TensorSharp.Models
         /// back.</summary>
         protected override bool OverlapsPromptSteps => true;
 
+        /// <summary>The GeGLU of a dense feed-forward joins its two products in ggml-cuda's kernel (<see cref="ModelBase.GluJoinsProductsOnGgmlCuda"/>).</summary>
+        protected override bool KeepsGateUpApart(int gateType, int upType) => GluJoinsProductsOnGgmlCuda(gateType, upType);
+
         /// <summary>The per-layer token table is only ever gathered (a step's tokens' rows, never a product): MLX keeps it as its
         /// file's blocks, gathered exactly on the host, instead of a repacked device copy (2.3 GB on E2B, 2.8 GB on E4B), as
         /// llama.cpp keeps it in host memory.</summary>

@@ -51,7 +51,7 @@ namespace TensorSharp.Models
         protected override bool KeepsGateUpApart(int gateType, int upType)
             => _gateUpApart is bool apart
                 ? apart && gateType == upType
-                : (_backend == BackendType.GgmlCuda && gateType == upType && gateType is 8 /* Q8_0 */ or 12 /* Q4_K */)
+                : GluJoinsProductsOnGgmlCuda(gateType, upType)
                   || (_backend == BackendType.GgmlCpu && gateType == upType && (CpuRepacks(gateType) || gateType == 22 /* IQ2_S */))
                   || (_backend == BackendType.GgmlVulkan && gateType == upType && gateType == 22 /* IQ2_S */);
 
