@@ -3512,6 +3512,10 @@ namespace TensorSharp.Models
         /// rope delta with the cache (Qwen 3.5 / 3.6).</summary>
         public virtual bool SupportsReuseAcrossMediaSpan => true;
 
+        /// <summary>Which rows of a prompt's media one forward must hold together (see
+        /// <see cref="IModelArchitecture.MediaStepPolicy"/>). None: media rows attend causally, as text.</summary>
+        public virtual MediaStepPolicy MediaStepPolicy => MediaStepPolicy.Any;
+
         /// <summary>See <see cref="IModelArchitecture.CanPrefillMediaAfterReusedPrefix"/>.</summary>
         public virtual bool CanPrefillMediaAfterReusedPrefix(int promptTokens) => true;
 

@@ -249,12 +249,15 @@ namespace TensorSharp.Models
         /// speculating request's follow of its prompt holds for every piece. Returns the last piece's result.
         /// <para>Where the family's masks open each block of vision rows for itself (<see cref="MediaAttention.SlidingLayers"/>),
         /// a block stays in one piece: its rows read each other within their forward only, so a piece that would end inside a
-        /// block ends before it. (A block of more rows than a step carries is split, each part a block of its own: Gemma 4's
-        /// images are at most 280 rows, its rings' steps 512.)</para>
+        /// block ends before it. A block of more rows than a step carries cannot be read whole and is refused
+        /// (<see cref="RefuseSplitBlock"/>; Gemma 4's images are at most 280 rows, its rings' steps 512).</para>
+        /// <para>Where every media row of a step reads the others (<see cref="MediaAttention.EveryLayerJointly"/>), a forward
+        /// that carries media is cut on the grid of <see cref="MediaJointRows"/> rows over absolute positions, so the rows
+        /// that share a piece do not depend on where the forward started.</para>
         /// </summary>
         private float[] InRingSteps(int[] tokens, bool wantLogits, Func<int[], bool, float[]> run, bool overlapSteps = false)
         {
-            int step = _maxSequenceStepRows;
+            int step = _maxSequenceStepRows, grid = PendingMediaGrid, origin = _cacheSeqLen;
             var media = _pendingMedia.ToArray();
             _pendingMedia.Clear();
             bool[] blocks = MediaAttentionInEffect == MediaAttention.SlidingLayers ? VisionRowsOf(media, tokens.Length) : null;
@@ -273,6 +276,8 @@ namespace TensorSharp.Models
                 for (int at = 0, n; at < tokens.Length; at += n)
                 {
                     n = PieceRows(blocks, at, Math.Min(step, tokens.Length - at));
+                    RefuseSplitBlock(blocks, at, n, step);
+                    if (grid > 0) n = Math.Min(n, grid - (origin + at) % grid);
                     foreach (var (rows, offset, vision) in media)
                     {
                         int from = Math.Max(offset, at), to = Math.Min(offset + (int)rows.Sizes[0], at + n);
@@ -318,6 +323,23 @@ namespace TensorSharp.Models
             if (vision == null || end >= vision.Length) return rows;
             while (end > at && vision[end - 1] && vision[end]) end--;
             return end > at ? end - at : rows;
+        }
+
+        /// <summary>
+        /// A piece of <paramref name="rows"/> rows at row <paramref name="at"/> that ends inside a block of
+        /// <paramref name="vision"/> rows holds a block of more rows than a step carries (<see cref="PieceRows"/> ends a piece
+        /// before any block that fits): its first rows would be computed without its last. Refused, not cut: the block's rows
+        /// read one another in one forward or not at all.
+        /// </summary>
+        private void RefuseSplitBlock(bool[] vision, int at, int rows, int step)
+        {
+            if (vision == null || at + rows >= vision.Length || !vision[at + rows - 1] || !vision[at + rows]) return;
+            int first = at + rows - 1, last = at + rows;
+            while (first > 0 && vision[first - 1]) first--;
+            while (last + 1 < vision.Length && vision[last + 1]) last++;
+            throw new NotSupportedException(
+                $"{Config.Architecture}: an image's {last - first + 1} rows do not fit one prompt step of {step} rows, and its rows " +
+                "read one another within a step only. Use a smaller image, or a placement whose prompt steps carry it.");
         }
 
         /// <summary>The prompt piece after the one about to run: rows [<paramref name="at"/>, + <paramref name="count"/>) of

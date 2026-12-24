@@ -1316,7 +1316,7 @@ namespace TensorSharp.Models
             if (tokens.Length == 0) throw new ArgumentException("A forward needs at least one token.", nameof(tokens));
             // A multi-node pipeline runs the per-op stage protocol where its stages do not run as graphs (NodePipeline).
             if (IsMultiNodePipeline && !RunsNodeGraphs)
-                return tokens.Length > _maxSequenceStepRows
+                return RunsInPieces(tokens.Length)
                     ? InRingSteps(tokens, true, (piece, _) => ForwardDistributedPipeline(piece))
                     : ForwardDistributedPipeline(tokens);
             // A long plain forward over local whole-layer stages (a prefill the CLI or a library caller hands in one call) runs
@@ -1340,7 +1340,7 @@ namespace TensorSharp.Models
 
         private float[] RunSequence(int[] tokens, bool wantLogits)
         {
-            if (tokens.Length > _maxSequenceStepRows)
+            if (RunsInPieces(tokens.Length))
                 return InRingSteps(tokens, wantLogits, RunSequence, overlapSteps: true);
             SettlePendingVerify();
             int seqLen = tokens.Length;

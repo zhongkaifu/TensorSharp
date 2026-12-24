@@ -113,10 +113,12 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     internal void EnsureRequest(SequenceState sequence)
     {
         if (_requests.ContainsKey(sequence)) return;
-        var spans = new MediaSpanRecord[sequence.MediaSpans.Count];
+        // (Where media rows read the media after them, a span is named with it: its rows are shared with no other prompt's.)
+        IReadOnlyList<PromptMediaSpan> media = MediaStepPlanner.CacheSpans(sequence.MediaSpans, _tree.Caps.MediaSteps);
+        var spans = new MediaSpanRecord[media.Count];
         for (int i = 0; i < spans.Length; i++)
         {
-            var span = sequence.MediaSpans[i];
+            var span = media[i];
             spans[i] = MediaSpanRecord.FromContentId(span.Start, span.End, span.ContentId);
         }
         ScopeId scope;

@@ -208,6 +208,7 @@ namespace TensorSharp.Models
                 PagesNeedStateAtEnd = pagesNeedStateAtEnd,
                 PageWindowTokens = MaxReusablePrefixTokens == int.MaxValue ? 0 : MaxReusablePrefixTokens,
                 ReuseAcrossMediaSpan = reuseAcrossMediaSpan && SupportsReuseAcrossMediaSpan,
+                MediaSteps = MediaStepPolicy,
             };
         }
 

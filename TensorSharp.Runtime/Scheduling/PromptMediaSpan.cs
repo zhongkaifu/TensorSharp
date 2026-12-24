@@ -45,14 +45,23 @@ namespace TensorSharp.Runtime.Scheduling
         /// media span are not reproduced exactly by continuing a cache (see
         /// <see cref="IModelArchitecture.SupportsReuseAcrossMediaSpan"/>): the prefix
         /// then stops at the first span either side has.</param>
+        /// <param name="groups">The model's <see cref="IModelArchitecture.MediaStepPolicy"/>. Where
+        /// media rows read rows after them, a span is the same in both only with the same media after
+        /// it in its window (<see cref="MediaStepPlanner.CacheSpans"/>: the cached rows read those, not
+        /// the new prompt's), and the prefix ends inside no group of the prompt
+        /// (<see cref="MediaStepPlanner.ClampReusablePrefix(IReadOnlyList{PromptMediaSpan}, MediaStepPolicy, int)"/>:
+        /// the group's rows before the end were cached without its rows after it).</param>
         public static int ClampReusablePrefix(
             int reusableTokens,
             IReadOnlyList<PromptMediaSpan> target,
             IReadOnlyList<PromptMediaSpan> cached,
-            bool allowReuseAcrossSpans = true)
+            bool allowReuseAcrossSpans = true,
+            MediaStepPolicy groups = default)
         {
             if (reusableTokens <= 0)
                 return Math.Max(0, reusableTokens);
+            target = MediaStepPlanner.CacheSpans(target, groups);
+            cached = MediaStepPlanner.CacheSpans(cached, groups);
             int result = reusableTokens;
             while (true)
             {
@@ -60,6 +69,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // whole, so repeat until nothing moves (spans need not be sorted).
                 int next = ClampOneSide(result, target, cached, allowReuseAcrossSpans);
                 next = ClampOneSide(next, cached, target, allowReuseAcrossSpans);
+                next = MediaStepPlanner.ClampReusablePrefix(target, groups, next);
                 if (next == result)
                     return result;
                 result = next;

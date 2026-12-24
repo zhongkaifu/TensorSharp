@@ -12,6 +12,7 @@ using System.Text.Json;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -198,7 +199,41 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
         using (var a4b = Create(Fixture(perLayerEmbeddings: false, 32), BackendType.Cpu))
         {
             Assert.Equal(StandardDecoderModel.MediaAttention.EveryLayerJointly, a4b.MediaRowAttentionForTests);
-            Assert.DoesNotContain("|img=", a4b.KVStateFingerprint);
+            // The earlier masks, on the grid their steps are cut on: rows a build cached where its scheduler's steps
+            // happened to end (the rows of a step read one another) are not these, and are not continued either.
+            Assert.Contains($"|img=Joint{StandardDecoderModel.RingStepRows}", a4b.KVStateFingerprint);
+        }
+    }
+
+    /// <summary>What a checkpoint's masks ask of everything that cuts its prompts into forwards (the scheduler's prefill
+    /// steps, replays, the prefix a request continues from): nothing where image rows are causal; an image's span in one
+    /// forward under the reference's "vision" masks; the media rows of one window of the ring step's grid in one forward
+    /// under the earlier masks.</summary>
+    [Fact]
+    public void TheCheckpointDeclaresItsGroups()
+    {
+        using (var e = Create(Fixture(perLayerEmbeddings: true, 32), BackendType.Cpu))
+            Assert.Equal(MediaStepPolicy.Any, e.MediaStepPolicy);
+        using (var a4b = Create(Fixture(perLayerEmbeddings: false, 32), BackendType.Cpu))
+        {
+            Assert.Equal(StandardDecoderModel.RingStepRows, a4b.MediaJointRows);
+            Assert.Equal(MediaStepPolicy.JointWindows(StandardDecoderModel.RingStepRows), a4b.MediaStepPolicy);
+            Assert.Equal(a4b.MediaStepPolicy, ((IModelArchitecture)a4b).MediaStepPolicy);
+            Assert.Equal(a4b.MediaStepPolicy, a4b.GetPrefixCacheCapabilities().MediaSteps);
+            a4b.MediaRowAttentionOverrideForTests = StandardDecoderModel.MediaAttention.SlidingLayers;
+            Assert.Equal(MediaStepPolicy.WholeSpans, a4b.MediaStepPolicy);
+            a4b.MediaRowAttentionOverrideForTests = StandardDecoderModel.MediaAttention.Causal;
+            Assert.Equal(MediaStepPolicy.Any, a4b.MediaStepPolicy);
+        }
+        StandardDecoderModel.RingGeometryForTests.Value = (8, 8);
+        try
+        {
+            using var small = Create(Fixture(perLayerEmbeddings: false, 6), BackendType.Cpu);
+            Assert.Equal(MediaStepPolicy.JointWindows(8), small.MediaStepPolicy);
+        }
+        finally
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = null;
         }
     }
 
@@ -628,6 +663,152 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
             StandardDecoderModel.RingGeometryForTests.Value = null;
         }
         _output.WriteLine($"{backend}: {compared} layer masks are the earlier ones");
+    }
+
+    // ---------------------------------------------------------------- the earlier masks' steps lie on a grid
+
+    /// <summary>
+    /// Under the earlier masks every media row of a step reads the others, so which rows share a step is part of the answer.
+    /// A forward that carries media is cut on a grid of the ring step's rows over ABSOLUTE positions, wherever it starts: the
+    /// same rows share a step when the whole prompt comes in one forward (a lone request) and when earlier forwards took its
+    /// first rows (a request prefilled in steps beside others, a prefix reused from the cache). The grid's lines are where a
+    /// forward from position 0 was always cut; before, a forward from row 3 was cut at rows 11 and 19. A forward without
+    /// media keeps the plain steps.
+    /// </summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void TheEarlierMasksStepsLieOnAGrid(string executor) => AssertGridSteps(BackendOf(executor));
+
+    [MlxFact]
+    public void TheEarlierMasksStepsLieOnAGridOnMlx() => AssertGridSteps(BackendType.Mlx);
+
+    private void AssertGridSteps(BackendType backend)
+    {
+        const int window = 6, stepRows = 8;
+        int compared = 0, offGrid = 0;
+        StandardDecoderModel.RingGeometryForTests.Value = (stepRows, stepRows);
+        try
+        {
+            using var model = Create(Fixture(perLayerEmbeddings: false, window), backend);
+            model.DecodeAdvanceDisabled = true;
+            Assert.Equal(stepRows, model.MaxSequenceStepRows);
+            Assert.Equal(MediaStepPolicy.JointWindows(stepRows), model.MediaStepPolicy);
+            foreach (Reference c in s_reference.Value)
+                foreach (int first in new[] { 1, 3, 5, 8, 11 })   // the rows earlier forwards took
+                {
+                    int total = c.Layout.Length;
+                    if (first >= total) continue;
+                    model.ResetKVCache();
+                    Forward(model, c.Layout, 0, first);
+                    var traces = model.AttentionMasksForTests = new();
+                    Forward(model, c.Layout, first, total);
+                    model.AttentionMasksForTests = null;
+                    string label = $"{backend} {c.Name} from row {first}, {stepRows} rows a step";
+                    compared += AssertTraces(model, traces, c, rowStart: first, label, JointRows(c, window));
+                    bool media = c.Layout[first..].Any(kind => kind != 'T');
+                    IEnumerable<int> expected = media
+                        ? new[] { first }.Concat(Enumerable.Range(1, total / stepRows).Select(i => i * stepRows).Where(line => line > first && line < total))
+                        : Enumerable.Range(0, (total - first + stepRows - 1) / stepRows).Select(i => first + i * stepRows);
+                    Assert.Equal(expected, traces.Select(t => t.RowStart).Distinct().OrderBy(x => x));
+                    if (media && first % stepRows != 0 && total > (first / stepRows + 1) * stepRows) offGrid++;
+                }
+        }
+        finally
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = null;
+        }
+        Assert.True(offGrid > 0, "no forward started off the grid and crossed a line of it: the cases do not show the rule");
+        _output.WriteLine($"{backend}: {compared} layer masks of forwards from rows off the grid; {offGrid} forwards were cut on the grid's lines");
+    }
+
+    /// <summary>
+    /// The answer of a prompt cut into forwards where the planner cuts it (<see cref="MediaStepPlanner.StepTokens"/> under the
+    /// model's policy, the steps a scheduler would take with an 8-token cap) is the whole prompt's, to the fixtures'
+    /// row-count noise; cut on the grid's lines alone, where the forwards are the whole prompt's own steps, it is the whole
+    /// prompt's bit for bit on the CPU backends. A cut inside a group, as the cap made before, answers elsewhere: the rows
+    /// before it never read the media rows after it.
+    /// </summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void APromptCutWhereThePlannerCutsAnswersAsTheWholePrompt(string executor) => AssertPlannedCuts(BackendOf(executor));
+
+    [MlxFact]
+    public void APromptCutWhereThePlannerCutsAnswersAsTheWholePromptOnMlx() => AssertPlannedCuts(BackendType.Mlx);
+
+    private void AssertPlannedCuts(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        bool cpu = backend is BackendType.Cpu or BackendType.GgmlCpu;
+        double noise = RowCountRounding.GemmaFloatFixtureNoise(backend);
+        //                     0         1         2         3
+        //                     012345678901234567890123456789012345678
+        const string layout = "TTTIIIIIIIITTIIIIIIIITTIIIIIIIITTTTTTTT";   // three 8-row images in 39 rows (the last step takes 8)
+        // (A 32-key window: the question's rows read the images on the sliding layers too. Float weights, and attention that
+        // weighs in the answer: with the quantized fixture a cut inside a group moves the logits by 6e-3 to 9.5e-3, which its
+        // own rounding by row count comes near.)
+        const int window = 32, stepRows = 16, cap = 8;
+        var spans = new[] { new PromptMediaSpan(3, 11, "a"), new PromptMediaSpan(13, 21, "b"), new PromptMediaSpan(23, 31, "c") };
+        StandardDecoderModel.RingGeometryForTests.Value = (stepRows, stepRows);
+        try
+        {
+            using var model = Create(new Gemma4MoeSyntheticModelBuilder
+            {
+                SlidingWindow = window, FloatWeights = true, EmbeddingScale = 0.05f, AttentionPostNorm = 1f,
+            }.Write(Path.Combine(_dir, "a4b-float.gguf")), backend);
+            MediaStepPolicy policy = model.MediaStepPolicy;
+            Assert.Equal(MediaStepPolicy.JointWindows(stepRows), policy);
+
+            var planned = new List<int>();
+            for (int at = 0; at < layout.Length;)
+            {
+                at += MediaStepPlanner.StepTokens(spans, policy, at, Math.Min(cap, layout.Length - at), layout.Length, out int needed);
+                Assert.Equal(0, needed);
+                if (at < layout.Length) planned.Add(at);
+            }
+            // [0, 3) the text before the first group, then a group a step: rows 3-15 and 16-30 (the grid line lies inside
+            // the second image), then the text.
+            Assert.Equal(new[] { 3, 16, 31 }, planned);
+
+            float[] whole = Run(model, layout);
+            double plannedRel = RelL2(Run(model, layout, planned.ToArray()), whole);
+            double linesRel = RelL2(Run(model, layout, 16, 32), whole);
+            double insideRel = RelL2(Run(model, layout, 8, 16, 24, 32), whole);   // the cap's own cuts
+            _output.WriteLine($"{backend}: against the whole prompt, relL2 {plannedRel:E3} cut where the planner cuts, " +
+                $"{linesRel:E3} cut on the grid's lines, {insideRel:E3} cut every {cap} rows");
+            Assert.True(plannedRel <= noise, $"{backend}: the prompt cut where the planner cuts it answers {plannedRel:E3} from the whole prompt");
+            Assert.True(linesRel <= (cpu ? 0 : noise), $"{backend}: the prompt cut on the grid's lines answers {linesRel:E3} from the whole prompt (the same steps)");
+            Assert.True(insideRel > noise, $"{backend}: the prompt cut inside its groups answers as the whole prompt ({insideRel:E3}): the case does not show the defect");
+        }
+        finally
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = null;
+        }
+    }
+
+    /// <summary>An image of more rows than a prompt step carries cannot be read whole under the reference's masks (its rows
+    /// read their block within a step): the forward is refused with what does not fit, not cut inside the image.</summary>
+    [Fact]
+    public void AnImageOfMoreRowsThanAStepIsRefused()
+    {
+        const string layout = "TTIIIIIIIIIIIITT";   // a 12-row image, 8 rows a step
+        StandardDecoderModel.RingGeometryForTests.Value = (8, 8);
+        try
+        {
+            using var model = CreateReference(perLayerEmbeddings: false, 6, BackendType.Cpu);
+            model.ResetKVCache();
+            var error = Assert.Throws<NotSupportedException>(() => Forward(model, layout, 0, layout.Length));
+            Assert.Contains("12 rows", error.Message);
+            Assert.Contains("8 rows", error.Message);
+            // A step that holds it runs it.
+            model.ResetKVCache();
+            Assert.NotNull(Run(model, "TTIIIIIITT"));
+        }
+        finally
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = null;
+        }
     }
 
     private static double RelL2(float[] a, float[] b)

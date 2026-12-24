@@ -149,6 +149,15 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   12B, 26B-A4B and 31B keep their masks: the reference's were measured for them too (12B 116 against 113, 26B-A4B 112
   against 118 of 120), see [Gemma 4, "How image rows attend"](models/gemma4.md#how-image-rows-attend). Text-only
   requests are unaffected.
+- **Gemma 4 12B, 26B-A4B and 31B answer picture and video questions the same on a busy server (2026-12-24).** Their
+  picture rows read media rows after them, and a prefill step beside other requests' decode steps (256 tokens) could end
+  between such rows, so an answer depended on the load: the 26B-A4B answered 118 of 120 questions alone and 113 while
+  another client's text was decoding. A step now ends outside the rows a model reads together, whatever model declares
+  such rows. The 26B-A4B gives the same 120 answers alone and under that load, and the other client's text decodes as it
+  did (21.5 against 21.8 tokens/s, longest gap 410 against 406 ms; M5 Pro, `ggml_metal`). The prefix cache no longer
+  continues a picture's rows that read another prompt's picture. A prefix cache written by an earlier build is not
+  reused for these three checkpoints. Text prompts, and models whose picture rows are causal, keep their steps. See
+  [prompts with media](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together).
 - **Leftovers of the removed engines deleted (2026-12-23).** Code that only the deleted per-model engines called is gone:
   per-op native kernels and their exports (the fused per-layer kernels, the chunked gated delta-net, the training and
   gradient ops, the single-frame MiniMax-H3 VAE encoder), the per-op tensor-parallel helpers, the MLX per-op entry points

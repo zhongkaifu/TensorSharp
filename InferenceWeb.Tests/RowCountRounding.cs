@@ -39,4 +39,15 @@ internal static class RowCountRounding
     /// twice moves the logits by 3.2e-2 to 6.9e-2 and one changed prompt token a DiffusionGemma canvas by 9.9e-3 to 5.6e-2.
     /// </summary>
     internal const double GemmaFixtureNoise = 1e-2;
+
+    /// <summary>
+    /// The same for that family's fixtures with float weights (<see cref="Gemma4MoeSyntheticModelBuilder.FloatWeights"/>). No
+    /// product quantizes an activation, so on the CPU executors a row-count switch stays the rounding it is: up to 1.5e-6
+    /// relL2 measured (managed on ARM64 and on x64; ggml-cpu on ARM64: none). A GPU's product of several rows may read float
+    /// operands in a narrower type than a product of few rows: up to 8.9e-5 on ggml-metal, 2.6e-4 on direct CUDA, 3.9e-3 on
+    /// ggml-cuda, 5.0e-3 on MLX (3.9e-2 there where a forward is a single row). The media rows a cut hides from others move
+    /// these fixtures' logits by 0.17 to 0.49.
+    /// </summary>
+    internal static double GemmaFloatFixtureNoise(BackendType backend)
+        => backend is BackendType.Cpu or BackendType.GgmlCpu ? 1e-3 : 2e-2;
 }
