@@ -34,6 +34,7 @@
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_kq.h"
 #include "tsg_metal_stream.h"
 #include "tsg_metal_gqa_attn.h"
 #include "tsg_metal_dit_segments.h"
@@ -1010,11 +1011,15 @@ namespace
     /// lies. ggml-metal's kernel tiles a product's (route, row) entries by expert whatever the routes a row, so each is the
     /// same dot products over the same expert: the result is the one product's, at the one product's tiles. Everywhere
     /// else, and for the numbers the kernels exist for, the one product.
+    ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids);
+
     ggml_tensor* experts_product(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids)
     {
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
         g->widest_product_rows = std::max(g->widest_product_rows, rows * ids->ne[2] * ids->ne[3]);
+        // A step of few rows on ggml_metal: every expert the step picks read once (kq_experts).
+        if (ggml_tensor* r = kq_experts(g, as, b, ids)) return r;
         // A row-invariant step's tokens (row_invariant): one product of a single token whose routes are every (route, row) of
         // the step, each with its own input row (a shared input repeated for its routes), ids [routes x rows, 1] and the
         // result [ne1, routes x rows, 1] read as [ne1, routes, rows]. ggml-cuda runs a token's routes as the one-token
@@ -1613,6 +1618,48 @@ namespace
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
     }
 
+    // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q8_0, Q4_K, Q5_K
+    // or Q6_K stack, F32 inputs [K, 1 or routes, rows], ids [routes, rows], 2 to 16 rows: a verify window, a batched decode
+    // step, a short prompt tail) as TensorSharp's kernel, which reads every expert the step picks once for all the
+    // (row, route) pairs that pick it (tsg_metal_kq.h); ggml-metal's mat-vec kernels read an expert once a pair. Not in a
+    // diffusion program's graphs, whose offload runs no nodes of TensorSharp's own. Null: the backend's own product.
+    ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids)
+    {
+#if defined(TSG_GGML_USE_METAL)
+        const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
+        if (g_backend_type != BACKEND_TYPE_METAL || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0
+            || !tsg::metal_kq_takes_experts(as->type, as->ne[0], as->ne[1], static_cast<std::int64_t>(as->nb[1]), routes, rows))
+            return nullptr;
+        const ggml_tensor* base = as;
+        while (base->view_src != nullptr) base = base->view_src;
+        Leaf* leaf = leaf_of(g, base);
+        const char* why = as->ne[3] != 1 ? "the stack is not [K, N, experts]"
+            : b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float) ? "the inputs are not F32 rows"
+            : b->ne[0] != as->ne[0] || (b->ne[1] != 1 && b->ne[1] != routes) || b->ne[2] != rows || b->ne[3] != 1 ? "the inputs are not [K, 1 or routes, rows]"
+            : ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(std::int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1 ? "the ids are not I32 [routes, rows]"
+            : tsg::bonsai_any_transform() ? "a weight transform is registered"
+            : leaf == nullptr || leaf->role != LEAF_WEIGHT ? "the stack is not a bound weight"
+            : leaf->host_only ? "the stack stays on the host"
+            : !tsg::metal_kq_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g)) ? "the kernels do not run on this GPU"
+            : nullptr;
+        if (why != nullptr)
+        {
+            // Said once under TS_METAL_MOE_GROUPED_STATS=1: a model whose experts were expected on the kernel and are not.
+            static std::atomic<bool> said{false};
+            static const bool stats = [] { const char* e = std::getenv("TS_METAL_MOE_GROUPED_STATS"); return e != nullptr && e[0] == '1'; }();
+            if (stats && !said.exchange(true))
+                std::fprintf(stderr, "[block-quant experts] not taken: %s (%s experts [%lld, %lld, %lld], %lld routes, %lld rows)\n", why,
+                             ggml_type_name(as->type), static_cast<long long>(as->ne[0]), static_cast<long long>(as->ne[1]),
+                             static_cast<long long>(as->ne[2]), static_cast<long long>(routes), static_cast<long long>(rows));
+            return nullptr;
+        }
+        return owned_node(g, TSG_GRAPH_KQ_EXPERTS, as->ne[1], routes, rows, 1, { as, b, ids }, 0, "a block-quant experts product");
+#else
+        (void) g; (void) as; (void) b; (void) ids;
+        return nullptr;
+#endif
+    }
+
 #if defined(TSG_GGML_USE_CUDA)
     int owned_kind(const ggml_tensor* t);
 
@@ -1683,7 +1730,7 @@ namespace
     {
         const int kind = owned_kind(t);
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
-            || kind == TSG_GRAPH_GQA_ATTENTION;
+            || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS;
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -1874,17 +1921,28 @@ namespace
     bool owned_node_metal_run(ggml_tensor* node, void* backend)
     {
         if (owned_kind(node) == TSG_GRAPH_INT4_PRODUCT)
+        {
+            tsg::metal_kq_flush();
             return tsg::metal_w4a8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        }
         tsg::metal_w4a8_flush();
+        if (owned_kind(node) == TSG_GRAPH_KQ_EXPERTS)
+            return tsg::metal_kq_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        tsg::metal_kq_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
     }
-    void owned_node_metal_flush(void*) { tsg::metal_w4a8_flush(); }
+    void owned_node_metal_flush(void*)
+    {
+        tsg::metal_w4a8_flush();
+        tsg::metal_kq_flush();
+    }
     bool owned_node_metal_finish(void*)
     {
-        const bool products = tsg::metal_w4a8_finish(), attention = tsg::metal_gqa_attention_finish(), nodes = tsg::metal_graph_ops_finish();
-        return products && attention && nodes;
+        const bool products = tsg::metal_w4a8_finish(), tiles = tsg::metal_kq_finish(), attention = tsg::metal_gqa_attention_finish(),
+                   nodes = tsg::metal_graph_ops_finish();
+        return products && tiles && attention && nodes;
     }
     ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
     {
@@ -1934,7 +1992,11 @@ namespace
 #endif
         ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
 #if defined(TSG_GGML_USE_METAL)
-        if (streamed) tsg::metal_w4a8_flush();   // a failed graph's open encoder
+        if (streamed)   // a failed graph's open encoder
+        {
+            tsg::metal_w4a8_flush();
+            tsg::metal_kq_flush();
+        }
         if (streamed && !tsg::metal_stream_end() && status == GGML_STATUS_SUCCESS)
         {
             set_last_error("graph builder: a command buffer of the graph failed on the device.");
@@ -6898,6 +6960,37 @@ TSG_EXPORT int TSGgml_GraphTokenInt8Activations(void* handle, int on)
 TSG_EXPORT int TSGgml_TokenInt8Products()
 {
     return g_backend != nullptr && tsg::int4_groups_available(g_backend) ? 1 : 0;
+}
+
+/// The kernel that takes a step's routed experts on ggml_metal (tsg_metal_kq.h): 0 none (the default), 1 the matrix kernel,
+/// 2 the per-row kernel. For tests and measurements; graphs built before a change keep their nodes.
+TSG_EXPORT void TSGgml_SetMetalGroupedExperts(int mode)
+{
+#if defined(TSG_GGML_USE_METAL)
+    tsg::metal_kq_set_mode(mode);
+#else
+    (void) mode;
+#endif
+}
+
+TSG_EXPORT int TSGgml_GetMetalGroupedExperts()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_kq_mode();
+#else
+    return 0;
+#endif
+}
+
+/// Diagnostics: the routed-expert products TensorSharp's block-quant kernels encoded on ggml_metal since the process started
+/// (tsg_metal_kq.h); 0 on every other backend.
+TSG_EXPORT std::int64_t TSGgml_MetalBlockQuantProducts()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_kq_products();
+#else
+    return 0;
+#endif
 }
 
 /// Diagnostics: the packed copies of INT4 weights the process holds; their device bytes in `bytes` (nullable).

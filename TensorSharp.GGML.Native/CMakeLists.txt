@@ -561,6 +561,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
+    # A step's routed experts of block-quantized stacks, each read once (tsg_metal_kq.mm): shader-core kernels, a library of
+    # its own with the plain prelude.
+    set(TSG_KQ_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_kq.metal")
+    set(TSG_KQ_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_kq_source.inc")
+    add_custom_command(OUTPUT "${TSG_KQ_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_KQ_INC} -DVAR=kTsgKqSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_KQ_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_KQ_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal block-quant expert kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_kq.mm "${TSG_KQ_INC}")
     # Grouped-query attention on the tensor API (tsg_metal_gqa_attn.mm): a library of its own too.
     set(TSG_GQA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gqa_attn.metal")
     set(TSG_GQA_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gqa_attn_source.inc")
@@ -575,6 +585,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm)
     set_source_files_properties(tsg_metal_stream.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
+    set_source_files_properties(tsg_metal_kq.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_KQ_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
     # own, compiled on first use in safe math.
     set(TSG_DITSEG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_dit_segments.metal")
