@@ -10,8 +10,8 @@ namespace TensorSharp.Runtime.Scheduling
     /// graphs, kept arenas, idle slots' copies) and ran its requests in smaller pieces. <see cref="RowsRun"/> says how far
     /// each request got: a piece that found no memory ran nothing, so a request either ran its rows, some leading rows of
     /// its prompt chunk, or none. The executor completes what ran and takes the rest again at a later step (a decode row
-    /// keeps the token it drew), as requests that finish free their memory; only a step whose requests are every one running
-    /// and of which none ran fails them.
+    /// keeps the token it drew), as requests that finish free their memory. Where the step's requests are every one running and
+    /// none ran, some give their slots back for the others and wait; only a request alone fails.
     /// </summary>
     public sealed class DeviceMemoryExhaustedException : InvalidOperationException
     {

@@ -8,6 +8,7 @@
 // Steps whose graph finds no device memory beside running requests. A verify is declined and its requests decode plainly, from the
 // state before its window and in the memory of its buffers; replies that find none together take turns. The failure is raised where
 // the device raises it: the step is traced, its inputs are made, nothing has run.
+using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
@@ -136,6 +137,52 @@ public sealed class StepsWithoutRoomTests : IDisposable
         });
         Assert.Equal(1, refused);
         Assert.Equal(expected, actual);
+    }
+
+    /// <summary>Three requests reply and no step of theirs finds memory, whole or in pieces, while all three hold a slot: the one
+    /// admitted last gives its slot back, waits for another to finish and computes its prompt and output again. Every stream is that
+    /// of a run with room, the token drawn for the step that never ran in it once. All three had failed.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public async Task RepliesWithoutRoomTogetherWaitForEachOther(int after)
+    {
+        const int Reply = 12;
+        int[][] prompts = [.. Prompts, [12, 80, 44, 15, 99, 23]];
+        async Task<(int[][] Streams, int[] Preemptions, int Refused)> Serve(bool full)
+        {
+            using Qwen4ExpRuntimeModel model = Create(BackendType.Cpu);
+            var cfg = new SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 64, BlockSize = 16,
+                EnablePrefixCaching = false, StopRepetition = false,
+            };
+            SequenceState[] requests = prompts.Select((p, i) => new SequenceState($"req{i}", p, Reply, cfg.BlockSize, SamplingConfig.Greedy)).ToArray();
+            int refused = 0;
+            if (full)
+                model.ForwardAllocationFailureForTests = (_, counts) => counts.All(c => c == 1) && requests[0].OutputTokens.Count >= after
+                    && model.RunningSlotCountForTests > 2 && ++refused > 0;
+            using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
+            var gate = new ComputeGate();
+            gate.Close();   // admitted at one step
+            engine.ComputeGate = gate;
+            List<InferenceRequestHandle> handles = requests.Select(r => engine.SubmitRequest(r)).ToList();
+            gate.Open();
+            int[][] streams = await Task.WhenAll(handles.Select(async handle =>
+            {
+                var tokens = new List<int>();
+                await foreach (int token in handle.Tokens.ReadAllAsync()) tokens.Add(token);
+                await handle.Completion;
+                return tokens.ToArray();
+            })).WaitAsync(TimeSpan.FromMinutes(2));
+            return (streams, requests.Select(r => r.PreemptionCount).ToArray(), refused);
+        }
+        var plain = await Serve(full: false);
+        var turns = await Serve(full: true);
+        Assert.All(plain.Streams, stream => Assert.Equal(Reply, stream.Length));
+        Assert.True(turns.Refused > 0, "no step was refused");
+        Assert.Equal(new[] { 0, 0, 1 }, turns.Preemptions);
+        Assert.Equal(plain.Streams, turns.Streams);
     }
 
     /// <summary>Both prompts, a verified window of which each request keeps a row, <paramref name="then"/>, and three plain steps:

@@ -593,6 +593,9 @@ speculative verify that still finds none is declined: its requests decode plainl
 state before the window, and until they have ended verifies keep to half that window's rows,
 all requests together. Every further refusal in a row doubles the requests that have to end
 before as many together try the whole window again.
+Where not even a one-row step of any running reply finds memory, the youngest gives its slot
+back, waits for another to finish and computes its prompt and output again, nothing streamed
+twice; only a request alone on the device ends with the error.
 
 A request's pictures and recordings ask for room the same way, whatever the family's
 encoder: where the device has less free than a slot's headroom before they are encoded, and

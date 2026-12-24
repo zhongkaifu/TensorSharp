@@ -2531,8 +2531,8 @@ namespace TensorSharp.Runtime.Scheduling
             var lastLogits = new float[batch.Count][];
             // Where the step found no device memory even in pieces: the rows of each request that ran (null: every row ran).
             int[]? ran = null;
-            // Requests whose prompt has not produced a token yet, preempted to give their slots back when nothing of a step of
-            // every running request ran (Magnitude's relief order: never the earliest admitted).
+            // Requests preempted to give their slots back when nothing of a step of every running request ran: those whose prompt
+            // has not produced a token yet (Magnitude's relief order: never the earliest admitted), else the youngest reply.
             HashSet<int>? yielding = null;
             DeviceMemoryExhaustedException? shortage = null;
             bool Forward(Func<bool> forward)
@@ -2556,7 +2556,9 @@ namespace TensorSharp.Runtime.Scheduling
                 var seq = batch[i].Work.Sequence;
                 if (yielding?.Contains(i) == true)
                 {
-                    // Its slot goes back; it is admitted again (and prefills again) once a running request finishes.
+                    // Its slot goes back; it is admitted again (and prefills again) once a running request finishes. A token it
+                    // drew for this step was not streamed and stays its next one (SequenceState.ResetForPreemption).
+                    if (batch[i].Sampled >= 0) seq.OutputTokenAwaitsForward = true;
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                     return true;
                 }
@@ -2694,7 +2696,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// Whether a unified step that found no device memory even in pieces (<see cref="DeviceMemoryExhaustedException"/>)
         /// completes what ran and takes the rest again later instead of failing its requests: some of its rows ran, or requests
         /// outside it run (their progress, and their ends, free memory). A step of every running request of which nothing ran
-        /// would only find the same device again, so it fails as before.
+        /// would only find the same device again: requests give their slots back for the others (<paramref name="yielding"/>),
+        /// and only a request alone on the device fails.
         /// </summary>
         private bool DefersForDeviceMemory(IReadOnlyDictionary<string, int> rowsRun, string[] ids, List<SequenceState> sequences,
             out HashSet<int>? yielding)
@@ -2713,6 +2716,20 @@ namespace TensorSharp.Runtime.Scheduling
                 if (i != earliest && sequences[i].OutputTokens.Count == 0 && !sequences[i].OutputTokenAwaitsForward
                     && sequences[i].NumComputedTokens < sequences[i].PromptTokens.Count && !sequences[i].EarlyFirstTokenPublished)
                     (yielding ??= new HashSet<int>()).Add(i);
+            if (yielding == null && sequences.Count > 1 && sequences.TrueForAll(seq => seq.StepDriver == null))
+            {
+                // Replies alone: the youngest (lowest priority, then newest: the scheduler's own victim order) waits for one of
+                // the others to finish and computes its prompt and output again, nothing streamed twice. All of them had failed,
+                // each reply cut off where it was.
+                static long Rank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
+                int youngest = 0;
+                for (int i = 1; i < sequences.Count; i++)
+                    if (Rank(sequences[i]) > Rank(sequences[youngest])) youngest = i;
+                yielding = new HashSet<int> { youngest };
+                _logger.LogWarning("No device memory for a step of any of the {Count} running replies: {EngineRequestId}, the youngest, " +
+                    "gives its slot back after {OutputTokens} output tokens and computes them again once another finishes.",
+                    sequences.Count, sequences[youngest].RequestId, sequences[youngest].OutputTokens.Count);
+            }
             return yielding != null;
         }
 
@@ -3039,7 +3056,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// server's cached shared prompt failed instead (HTTP 500), five concurrent Qwen4-35B-A3B requests on a full A5000 at once.
         /// </summary>
         internal static bool HasRunNothingOfItsOwn(SequenceState seq)
-            => (seq.OutputTokens.Count == 0 || seq.RecomputedOutputTokens > 0) && seq.NumComputedTokens <= seq.PrefixCacheReusedTokens;
+            => (seq.OutputTokens.Count == 0 || seq.RecomputedOutputTokens > 0 || seq.OutputTokenAwaitsForward)
+                && seq.NumComputedTokens <= seq.PrefixCacheReusedTokens;
 
         /// <summary>
         /// The state donated to <paramref name="seq"/> at admission, which it has run nothing on, goes back to the prefix cache: a
