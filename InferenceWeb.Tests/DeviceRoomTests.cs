@@ -128,34 +128,44 @@ public sealed class DeviceRoomTests : IDisposable
     }
 
     /// <summary>On one ggml_cuda device, whose memory this model reads but does not manage, a prompt-end checkpoint's copy
-    /// is made only where the device has room beside its headroom: the oldest conversation the prefix cache keeps is
-    /// released for it, and it is declined where releasing them makes no room (the copy was made unchecked, on a device
-    /// already full).</summary>
+    /// is made only where the device has room beside its headroom (the copy was made unchecked, on a device already full).
+    /// Where the host has no room for a conversation's rows either (with room they move there,
+    /// <see cref="IdleDeviceRoomTests"/>), the oldest one the prefix cache keeps is released for it; where releasing them makes
+    /// no room it is declined, with every one kept.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
     public void ACheckpointCopyOnGgmlCudaIsMadeOnlyWhereTheDeviceHasRoom()
     {
-        using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
-        var sink = new RecordingPayloadSink();
-        var cache = (IPrefixCacheModel)model;
-        cache.AttachPrefixCache(sink);
-        model.DeviceMemoryProbe = () => (16 * GB, 16 * GB);
-        foreach (string key in new[] { "k0", "k1" })
+        long? host = StandardDecoderModel.HostMemoryAvailableForTests.Value;
+        StandardDecoderModel.HostMemoryAvailableForTests.Value = 64L << 20;
+        try
         {
-            Prompt(model, key);
-            Assert.True(model.RetainSequenceCacheAs(key, key));
+            using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
+            var sink = new RecordingPayloadSink();
+            var cache = (IPrefixCacheModel)model;
+            cache.AttachPrefixCache(sink);
+            model.DeviceMemoryProbe = () => (16 * GB, 16 * GB);
+            foreach (string key in new[] { "k0", "k1" })
+            {
+                Prompt(model, key);
+                Assert.True(model.RetainSequenceCacheAs(key, key));
+            }
+            Prompt(model, "run");
+            model.RetainedPayloadBytesForTests = _ => 4 * GB;
+            model.DeviceMemoryProbe = () => (model.RetainedPayloadKeys.Count <= 1 ? 8 * GB : GB / 8, 16 * GB);
+
+            Assert.True(cache.TryCaptureCopy("run", "checkpoint", out _));
+            Assert.Equal(new[] { ("k0", InvalidationReason.NativeSlotReclaimed) }, sink.Reports);
+            Assert.Equal(new[] { "checkpoint", "k1" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+            Assert.Equal(0, model.CheckpointsDeclinedForRoom);
+
+            model.RetainedPayloadBytesForTests = _ => GB / 8;
+            model.DeviceMemoryProbe = () => (GB / 8, 16 * GB);
+            Assert.False(cache.TryCaptureCopy("run", "checkpoint2", out _));
+            Assert.Equal(1, model.CheckpointsDeclinedForRoom);
+            Assert.Equal(new[] { "checkpoint", "k1" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+            Continue(model, "run");
         }
-        Prompt(model, "run");
-        model.DeviceMemoryProbe = () => (model.RetainedPayloadKeys.Count <= 1 ? 8 * GB : GB / 8, 16 * GB);
-
-        Assert.True(cache.TryCaptureCopy("run", "checkpoint", out _));
-        Assert.Equal(new[] { ("k0", InvalidationReason.NativeSlotReclaimed) }, sink.Reports);
-        Assert.Equal(new[] { "checkpoint", "k1" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
-        Assert.Equal(0, model.CheckpointsDeclinedForRoom);
-
-        model.DeviceMemoryProbe = () => (GB / 8, 16 * GB);
-        Assert.False(cache.TryCaptureCopy("run", "checkpoint2", out _));
-        Assert.Equal(1, model.CheckpointsDeclinedForRoom);
-        Continue(model, "run");
+        finally { StandardDecoderModel.HostMemoryAvailableForTests.Value = host; }
     }
 
     /// <summary>On one ggml_cuda device a pooled slot whose device copies stand is taken by a smaller request as it is; one

@@ -600,7 +600,9 @@ step from 23.9 to 15.9 ms.
 a request's slot - new, cloned or grown - first takes back what no running request uses, as much as it lacks
 (`GiveBackIdleDeviceMemory`): kept graph arenas, pooled slots' copies, idle graphs, then the least recently used
 conversations, whose rows go to the host within the process's memory limit or, without room there, which are
-released. A lone request had taken nothing back, and beside running ones every idle slot's copies went at once.
+released. A lone request had taken nothing back, and beside running ones every idle slot's copies went at once. A
+prompt's optional checkpoint makes its room the same way where that reaches it (`RoomForUnmanagedSlotCopy`), and is
+declined otherwise: releasing conversations for it cost the next one in line its state on every turn of a full device.
 The primary cache, which no request runs on, starts at a fresh slot's cells and gives its copies back after the
 warm-up; the expert placement still reserves the window. A slot the device has no memory for with everything idle
 given back is refused with the bytes needed and free (`PlaceRefusedCopies`; HTTP 507), or waits beside running

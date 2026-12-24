@@ -217,11 +217,9 @@ namespace TensorSharp.Models
                 ? GiveBackIdleDeviceMemory(shortBy, ConversationLoss.Conversations, what, keepKey) : deficit;
         }
 
-        /// <summary>The device memory the kept conversations hold, <paramref name="keepKey"/>'s and <paramref name="except"/>
-        /// aside.</summary>
-        private long KeptDeviceBytes(string keepKey = null, Slot except = null)
-            => _retainedSlots?.Sum(kv => kv.Key == keepKey || ReferenceEquals(kv.Value, except) ? 0
-                : RetainedPayloadBytesForTests?.Invoke(kv.Key) ?? DeviceCopyBytes(kv.Value)) ?? 0;
+        /// <summary>The device memory the kept conversations hold, <paramref name="keepKey"/>'s aside.</summary>
+        private long KeptDeviceBytes(string keepKey = null)
+            => _retainedSlots?.Sum(kv => kv.Key == keepKey ? 0 : RetainedPayloadBytesForTests?.Invoke(kv.Key) ?? DeviceCopyBytes(kv.Value)) ?? 0;
 
         private Slot LargestPooledSlotOnDevice()
         {

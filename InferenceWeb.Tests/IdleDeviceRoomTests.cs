@@ -280,35 +280,109 @@ public sealed class IdleDeviceRoomTests : IDisposable
         Assert.Equal(expected, Continue(model, "next"));
     }
 
-    /// <summary>An optional checkpoint's copy takes what belongs to no conversation, then conversations only where that reaches its
-    /// room, and never one whose rows are on the host already: that one's going frees nothing on the device. Declined, it costs
-    /// none, and the prefix cache gives up none to ask again.</summary>
+    /// <summary>An optional checkpoint's room comes from what belongs to no conversation, then from moving the oldest
+    /// conversations' rows to the host, only where what they hold on the device covers it: out of reach it is declined, every one
+    /// left where it was, and the prefix cache gives up none to ask again. Each continues bit for bit from where it is.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void AnOptionalCheckpointCostsNoConversationForNothing()
+    public void AnOptionalCheckpointMovesConversationsAndReleasesNone()
     {
+        List<int[]> expected = Reference(BackendType.GgmlCuda);
         using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
         var sink = new RecordingPayloadSink();
         var cache = (IPrefixCacheModel)model;
         cache.AttachPrefixCache(sink);
-        foreach (string key in new[] { "k0", "k1" }) Finish(model, key);
-        model.DeviceMemoryProbe = () => (OnDevice(model) <= 1 ? 8 * GB : 16 * MB, 16 * GB);
+        string[] keys = { "k0", "k1", "k2" };
+        foreach (string key in keys) Finish(model, key);
         Prompt(model, "run", reserve: 4096);
-        Assert.Equal(0, model.RetainedDeviceBytesForTests("k0"));
 
-        // Out of reach of what k1 holds: declined, both kept.
         model.RetainedPayloadBytesForTests = _ => MB;
         model.DeviceMemoryProbe = () => (16 * MB, 16 * GB);
         Assert.True(cache.MakesRoomForCaptures);
         Assert.False(cache.TryCaptureCopy("run", "declined", out _));
         Assert.Equal(1, model.CheckpointsDeclinedForRoom);
-        Assert.Empty(sink.Reports);
+        Assert.Equal((3, 0), (OnDevice(model), model.IdleRoomStages[4]));
 
-        // Within reach: k1 goes, not the older k0, whose rows are on the host.
         model.RetainedPayloadBytesForTests = _ => 4 * GB;
-        model.DeviceMemoryProbe = () => (OnDevice(model) == 0 ? 8 * GB : 16 * MB, 16 * GB);
+        model.DeviceMemoryProbe = () => (OnDevice(model) <= 1 ? 8 * GB : 16 * MB, 16 * GB);
         Assert.True(cache.TryCaptureCopy("run", "taken", out _));
-        Assert.Equal(new[] { ("k1", InvalidationReason.NativeSlotReclaimed) }, sink.Reports);
-        Assert.Equal(new[] { "k0", "taken" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+        Assert.Equal((2, 0), (model.IdleRoomStages[4], model.IdleRoomStages[5]));
+        Assert.Equal(new[] { true, true, false }, keys.Select(k => model.RetainedDeviceBytesForTests(k) == 0));
+        Assert.Empty(sink.Reports);
+        Assert.Equal(new[] { "k0", "k1", "k2", "taken" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+
+        model.DeviceMemoryProbe = () => (64 * GB, 64 * GB);
+        foreach (string key in keys)
+        {
+            Assert.True(model.TryRebindRetainedCache(key, "next-" + key));
+            Assert.Equal(_prompt.Length, ((IUnifiedBatchModel)model).EnsureSequenceSlot("next-" + key, 64));
+            Assert.Equal(expected, Continue(model, "next-" + key));
+        }
+    }
+
+    /// <summary>Three conversations, a longer prompt of a fourth on the device they fill, then two more turns of each: every turn
+    /// resumes at the last token its conversation computed, from a state that went to the host and comes back, and answers as on a
+    /// device with room. The long prompt's optional checkpoint had released the oldest conversations instead, and each later turn's
+    /// own checkpoint the next one in line just before its turn: three 40K-token conversations of Gemma 4 26B-A4B on a 24 GB card
+    /// prefilled again, 11 s each, after one 90K-token prompt.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public async Task AfterALongPromptOnAFullDeviceEveryConversationResumes()
+        => Assert.Equal(await ConverseAroundALongPrompt(full: false), await ConverseAroundALongPrompt(full: true));
+
+    /// <summary>The answers of three conversations' turns, a longer prompt after the first of each; with <paramref name="full"/>
+    /// on a stand-in device that has room for a new slot beside four of a conversation's states.</summary>
+    private async Task<List<int[]>> ConverseAroundALongPrompt(bool full)
+    {
+        using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
+        var config = new SchedulerConfig
+        {
+            MaxNumBatchedTokens = 512, MaxNumRunningSequences = 4, NumBlocks = 512, BlockSize = 16, EnablePrefixCaching = true,
+            StopRepetition = false,
+        };
+        using var engine = new InferenceEngine(model, config, NullLogger.Instance);
+        var answers = new List<int[]>();
+        var seen = new Dictionary<string, int[]>();
+        async Task Turn(string scope, int tokens, int seed)
+        {
+            int[] before = seen.GetValueOrDefault(scope, Array.Empty<int>());
+            var random = new Random(seed);
+            int[] prompt = before.Concat(Enumerable.Range(0, tokens).Select(_ => 41 + random.Next(90))).ToArray();
+            var request = new SequenceState($"{scope}-{prompt.Length}", prompt, 4, 16, SamplingConfig.Greedy, cacheScope: scope);
+            await engine.SubmitRequest(request).Completion.WaitAsync(TimeSpan.FromMinutes(2));
+            await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromMinutes(1));
+            // (The reply's last token was sampled, not computed.)
+            Assert.True(request.PrefixCacheReusedTokens >= before.Length - 1,
+                $"{request.RequestId} resumed at {request.PrefixCacheReusedTokens} of the {before.Length} tokens its conversation had seen");
+            answers.Add(request.OutputTokens.ToArray());
+            seen[scope] = prompt.Concat(request.OutputTokens).ToArray();
+        }
+
+        await Turn("a", 100, 1);
+        long state = model.RetainedPayloadKeys.Max(model.RetainedDeviceBytesForTests);
+        long beside = TensorSharp.GGML.GgmlBasicOps.DeviceCopyCacheResidentBytes() - model.RetainedPayloadKeys.Sum(model.RetainedDeviceBytesForTests);
+        Assert.True(state > 0, "the first turn left nothing on the device");
+        // What the copies really hold, scaled so that one state is far more than the room a slot wants beside its own bytes.
+        long Scaled(long bytes) => (long)(bytes * (3.0 * GB / state));
+        if (full)
+        {
+            model.RetainedPayloadBytesForTests = key => Scaled(model.RetainedDeviceBytesForTests(key));
+            model.DeviceMemoryProbe = () => (Math.Max(0, 14 * GB - Scaled(TensorSharp.GGML.GgmlBasicOps.DeviceCopyCacheResidentBytes() - beside)), 24 * GB);
+        }
+        await Turn("b", 100, 2);
+        await Turn("c", 100, 3);
+        await Turn("long", 1300, 4);
+        int moved = model.IdleRoomStages[4];
+        for (int turn = 1; turn <= 2; turn++)
+            foreach (string scope in new[] { "a", "b", "c" }) await Turn(scope, 12, 4 + turn);
+
+        // The device was short of room up to the long prompt's checkpoint, and again for the turns after it.
+        if (full) Assert.True(moved > 0 && model.IdleRoomStages[4] > moved, $"moved to the host: {moved}, then {model.IdleRoomStages[4] - moved}");
+        else Assert.Equal(0, model.IdleRoomStages[4]);
+        Assert.Equal((0, 0), (model.IdleRoomStages[5], model.CheckpointsDeclinedForRoom));
+        PrefixTree tree = engine.RadixCache!.Tree;
+        Assert.Empty(PrefixTreeInvariantChecker.CheckOnce(tree));
+        var kept = new HashSet<string>(model.RetainedPayloadKeys, StringComparer.Ordinal);
+        Assert.All(tree.PayloadKeys, key => Assert.Contains(key, kept));
+        return answers;
     }
 
     // ---------------------------------------------------------------- refused

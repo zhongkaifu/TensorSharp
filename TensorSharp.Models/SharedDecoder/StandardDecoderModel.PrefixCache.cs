@@ -78,8 +78,8 @@ namespace TensorSharp.Models
         public long QuerySpareBytes(ResourceClass cls) => QueryPrefixCacheSpareBytes(cls);
         public void QuerySpareBytes(long[] perClass) => QueryPrefixCacheSpareBytes(perClass);
 
-        /// <summary>Where device copies are mirrors of host tensors a checkpoint's room comes from idle state, and from
-        /// conversations only where that reaches it (<see cref="RoomForUnmanagedSlotCopy"/>).</summary>
+        /// <summary>Where device copies are mirrors of host tensors a checkpoint's room comes from idle state, then from moving
+        /// conversations to the host where that reaches it (<see cref="RoomForUnmanagedSlotCopy"/>).</summary>
         public bool MakesRoomForCaptures => DropsIdleSlotMirrors && AdmitsSlotsByDeviceMemory;
 
         public bool TryReleaseIdleScratchForPrefixCache()

@@ -539,10 +539,12 @@ go to the host where the process has room for them within its memory limit (the 
 cgroup's, with the larger of 2 GiB and 1/16 of it left free), and its next turn uploads
 them again; without that room the oldest conversations are released and prefill their next
 turns again. The state the incoming request continues is never released for it. One stderr
-line says how many conversations moved or went, and for what. Beside running requests a
-slot that still does not fit waits for one of them to finish; alone, a request whose slot
-the device has no memory for is refused with the bytes it needs and the bytes free before
-any of its prompt runs (HTTP 507 on the server), and the next request runs normally.
+line says how many conversations moved or went, and for what. A prompt's checkpoint makes
+its room the same way, only where what the finished conversations hold covers it, and is
+not made otherwise. Beside running requests a slot that still does not fit waits for one of
+them to finish; alone, a request whose slot the device has no memory for is refused with
+the bytes it needs and the bytes free before any of its prompt runs (HTTP 507 on the
+server), and the next request runs normally.
 
 ### Prompt reuse across requests: conversation scopes and media identity
 
