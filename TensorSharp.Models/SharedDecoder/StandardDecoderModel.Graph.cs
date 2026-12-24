@@ -4598,6 +4598,13 @@ namespace TensorSharp.Models
         /// the regions of all of them (<see cref="GraphFusion.BatchedDecodeKvStores"/>, <see cref="GraphFusion.BatchedDenseDecodeAttention"/>).</summary>
         internal bool BatchedDecodeAttentionDisabledForTests { get; set; }
 
+        /// <summary>Tests: a prompt chunk's attention copies its packed projection's blocks where it would read them in place
+        /// (<see cref="GraphCapabilities.PromptBlocksInPlace"/>).</summary>
+        internal bool PromptBlockCopiesForTests { get; set; }
+
+        /// <summary>The attention layers traced so far whose prompt chunk copied none of its projection's blocks (tests check it).</summary>
+        internal long PromptLayersInPlaceForTests { get; private set; }
+
         /// <summary>A one-sequence step's attention prep operands in a layer: its rows' q [d, heads, rows] and k [d, kvHeads, rows]
         /// as projected (views of the products, before the copies and <see cref="EmitQueryKey"/>'s ops), v [dv, kvHeads, rows], the
         /// K and V caches [d, capacity, kvHeads], the rows the step writes them at (I64 [rows]: their KV indices), the local heads
@@ -4677,7 +4684,11 @@ namespace TensorSharp.Models
             // One sequence's rows written by index: a family may take their query/key prep and cache writes as one region, which
             // the rotated queries close once the rows are written (the caches' leaves and the write rows exist before it opens).
             // (A sliding-window ring past its first lap writes its rows at their cells, which the prep region does not take.)
-            bool prep = step.Sequences == 1 && Indexed(step.Counts[0]) && !RingWrapped(layer, step.Starts[0], step.Counts[0])
+            // A prompt chunk of an executor that has no kernel for the region, and whose ops read the packed product's blocks where
+            // they lie, takes the ops alone: the region's begin with copies of q, k and v.
+            bool inPlaceBlocks = caps.PromptBlocksInPlace && rows > SmallChunkRows && !PromptBlockCopiesForTests;
+            if (inPlaceBlocks) PromptLayersInPlaceForTests++;
+            bool prep = step.Sequences == 1 && !inPlaceBlocks && Indexed(step.Counts[0]) && !RingWrapped(layer, step.Starts[0], step.Counts[0])
                 && TakesAttentionPrep(step, layer);
             if (prep)
             {
@@ -5045,8 +5056,10 @@ namespace TensorSharp.Models
             {
                 // One region a backend may run as one kernel reading the gate where the projection put it.
                 step.BeginFused(GraphFusion.SigmoidGate, stackalloc[] { attn, gate });
-                int g = step.Reshape(step.Cont(gate), (int)qDim, rows);
-                attn = step.Op(GraphOp.Mul, attn, step.Op(GraphOp.Sigmoid, g));
+                int g = inPlaceBlocks
+                    ? step.Reshape(step.Op(GraphOp.Sigmoid, gate), (int)qDim, rows)
+                    : step.Op(GraphOp.Sigmoid, step.Reshape(step.Cont(gate), (int)qDim, rows));
+                attn = step.Op(GraphOp.Mul, attn, g);
                 step.EndFused(stackalloc[] { attn });
             }
             attn = EmitAttentionOutput(step, layer, x, attn);

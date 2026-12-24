@@ -135,6 +135,8 @@ namespace TensorSharp.GGML
                 // run-to-run spread in another (pp128 / pp512 910 -> 909 / 917 -> 933, 4 rounds); the other families' prompts
                 // within their run-to-run spread (Qwen3.5 pp512 2,170 -> 2,313).
                 PackedProductBlocks = metal || backend is GgmlBackendType.Cuda or GgmlBackendType.Cpu,
+                // Qwen4-35B-A3B's prompts of 2.1K and 7.9K tokens took 2.9% and 2.2% less GPU time without the copies (M5 Pro).
+                PromptBlocksInPlace = metal,
                 FreshRowViews = backend == GgmlBackendType.Cpu,
                 // ggml-metal finishes reading a head's recurrent state before writing it.
                 InPlaceStateAlias = metal,

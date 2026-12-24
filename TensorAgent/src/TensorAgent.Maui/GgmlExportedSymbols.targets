@@ -158,6 +158,9 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphTokenInt8Activations" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TokenInt8Products" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PackedInt4Copies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalPromptExperts" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalPromptExpertsEnable" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalPromptExpertLayers" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Int8RotAvailable" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Int8RotCopies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Int8RotFormBytes" SymbolType="Function" />

@@ -995,7 +995,7 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   graph segments as `Qwen4ExpModel` runs them (`HostMoeSegment::device_op`): `DeltaNetPrompt`, a delta-net
   layer's whole mixer from its input projections to the gated output, conv window and state written in
   place (`tsm_gdn_prompt`; sigmoid output gate only), and `HcRead`, a hyper-connection read
-  (`tsm_hc_read`). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every
+  (`tsm_hc_read`, in blocks of 1,024 rows whose scratch stays in the GPU's cache). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every
   mask row's finite cells) runs, at prompt width over a window of 8K cells or more, as a device operation that
   compacts the mask into cell lists and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and
   verify rows pass the bound to ggml (`ggml_flash_attn_ext_set_n_kv_max`). The region's ops are numbered but not built; the operands the kernel reads and its
@@ -1040,7 +1040,23 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   threadgroups hold the heads of one key/value head over 4 tokens, and which cuts the cache in shares where a verify window has
   too few queries to fill the GPU. On an M5 Pro, Muse-Glimmer 1.5 30B: a 16-row verify behind 20K tokens 97 -> 72 ms, behind 5K
   80 -> 68; Qwen3-VL 8B (4 heads a key/value head) prefills 12K tokens 3.4% faster. `TS_METAL_GQA_ATTENTION=0` turns it off.
-* **TensorSharp's own nodes on ggml_metal** (`QuantRound`, `PoolMax1d`, the vocabulary-wide `TopK`, the INT4 products, the grouped-query attention) run
+* **A prompt step's routed experts on GGML (Metal):** ggml-metal's expert products stage both operands in threadgroup memory for
+  four simdgroups that wait for one another, and reach 10-12 TFLOP/s on an M5 Pro whose matrix units give a plain product 23-25. On
+  a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 32 rows (the gate and up products, a
+  SwiGLU, clamped SwiGLU or GeGLU, the down product, the route weights and their sum) as one node of TensorSharp's own
+  (`tsg_metal_prompt_experts.h`): it sorts the (row, route) pairs by expert and computes tiles of 32 pairs by 32 columns, one
+  simdgroup each. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
+  and other devices keep the region's ops. The results are ggml-metal's bits with two exceptions. In Q4_K, ggml-metal's matrix
+  kernels divide the scale of every other group of 32 weights by 16 as a half, a subnormal that loses bits: Qwen4-35B-A3B's Q4_K
+  experts come out 0.30% off (rms), here 0.02%. And rows or products past a half's range, which there become infinities or zeros,
+  the node divides by a power of two. Qwen4-35B-A3B's prompts of 0.5K to 32K tokens gain 10 to 17 per cent with it, the next item
+  and `HcRead`'s blocks, Gemma 4 26B-A4B's of 0.5K to 8K tokens 5 to 8 per cent (M5 Pro, [qwen4.md](../models/qwen4.md),
+  [gemma4.md](../models/gemma4.md)). `eng/metal-prompt-bench` times and checks the kernels without a model.
+* **Packed attention blocks in place (GGML Metal):** a prompt chunk's queries, keys, values and output gate are blocks of one
+  projection's rows. ggml-metal's RMS norm, rotary, row-scatter and sigmoid kernels read rows that lie apart, so a chunk of more
+  than 16 rows reads the blocks where the product wrote them (`GraphCapabilities.PromptBlocksInPlace`); the other backends copy each
+  block first, which their kernels need or were measured with. The bits are the same.
+* **TensorSharp's own nodes on ggml_metal** (`QuantRound`, `PoolMax1d`, the vocabulary-wide `TopK`, the INT4 products, the grouped-query attention, a prompt step's routed experts) run
   between ggml's stretches in shared command buffers (`tsg_metal_stream.h`): ggml's nodes are encoded by ggml-metal's unchanged
   op encoder on TensorSharp's command buffer, as ggml-metal's own graph compute does on its own. `TS_METAL_STREAM=0` submits
   each stretch and kernel by itself.

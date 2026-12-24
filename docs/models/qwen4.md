@@ -775,6 +775,25 @@ grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
 4000 Blackwell (80 of 80). On the M5 Pro the code fixture increased from 39.2 to
 61.5 decoded tokens/s. The speedup varied with the prompt.
 
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs a prompt step's routed experts on
+TensorSharp's own kernels and reads the packed attention projection without copying its blocks, and the
+hyper-connection streams in blocks that stay in the GPU's cache ([design](../design/unified-execution.md)). Prompt
+speed of `UD-Q4_K_XL` on the 48 GB M5 Pro, one request at a time, F16 cache, no drafter, medians of 4 requests over two
+prompts a row (2 requests in the last):
+
+| Prompt tokens | Before (tok/s) | After (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 500 | 1,329 | 1,465 | 1.10x |
+| 2,139 | 1,796 | 2,012 | 1.12x |
+| 8,288 | 1,668 | 1,944 | 1.17x |
+| 31,944 | 1,555 | 1,775 | 1.14x |
+
+Decode speed (58 tok/s) and memory did not change. The prompt step also follows the file's weights more closely: ggml-metal's
+matrix kernels decode its Q4_K experts 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore differ from those of
+earlier builds: over two 4,096-token windows of prose another token came out on top at 5.2% of the positions (reading the same
+windows one token at a time instead of in a prompt step differs from the build before at 9.0% and from this one at 8.5%). The
+mean negative log-likelihood stayed within its error: 2.2531 before, 2.2520 after, 2.2572 one token at a time.
+
 Earlier full-model checks on December 4, 2026 used plain decoding or embedded MTP:
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json), M5 Pro with 48 GB: text and MTP measurements with 512-, 4K- and 16K-token prompts; the projector answered three of four image questions correctly.
