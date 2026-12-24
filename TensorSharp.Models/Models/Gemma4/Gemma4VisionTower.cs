@@ -281,11 +281,8 @@ namespace TensorSharp.Models
                         int first = part * BlockCount / parts, last = (part + 1) * BlockCount / parts;
                         if (part > 0)
                         {
-                            // Out of the tower's lock while yielding: the request that takes the GPU lock may encode an image of its
-                            // own here. Only the first part reads the shared staging rows.
-                            Monitor.Exit(_sync);
-                            try { betweenParts(); }
-                            finally { Monitor.Enter(_sync); }
+                            // (Only the first part reads the shared staging rows.)
+                            x = SplitEncode.Pause(_sync, betweenParts, Graph, x);
                             ObjectDisposedException.ThrowIf(_disposed, this);
                         }
                         float[] input = x;
@@ -299,7 +296,7 @@ namespace TensorSharp.Models
                             float[][] run = Graph.Run(b => b.Output(EmitBlocks(b,
                                 part == 0 ? EmitStem(b, b.Input(patches, values, n), layout) : b.Input(input, HiddenSize, n),
                                 layout, first, last)));
-                            x = (float[])run[0].Clone();
+                            x = run[0];
                         }
                     }
                 }

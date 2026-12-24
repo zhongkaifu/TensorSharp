@@ -167,7 +167,7 @@ namespace TensorSharp.Models.Graph
         /// <summary>
         /// Emit the call with <paramref name="emit"/> and run it; returns the outputs' F32 values in the order
         /// <see cref="NetworkBuilder.Output"/> declared them. The arrays of a cached program are rewritten by its next run: copy
-        /// what must outlive the next call of this network.
+        /// what must outlive the next call of this network (or <see cref="Carry"/> it over calls that may come in between).
         /// </summary>
         public float[][] Run(Action<NetworkBuilder> emit) => RunCore(emit, keepTensors: false, out _);
 
@@ -225,6 +225,34 @@ namespace TensorSharp.Models.Graph
         /// <summary>Tests: a run's failure in the executor's words, or null (the run goes to the executor).</summary>
         internal Func<string> RunFailureForTests { get; set; }
 
+        /// <summary>Values of this network's last run that their caller still reads after others may have called it: the program's
+        /// own array, or the copy a run made before it rewrote that array.</summary>
+        internal sealed class CarriedOutput
+        {
+            internal float[] Values;
+        }
+
+        private readonly List<CarriedOutput> _carried = new();
+
+        /// <summary>Times a run copied carried values aside: only where it was about to rewrite them.</summary>
+        internal int CarriedCopies { get; private set; }
+
+        /// <summary>Keep <paramref name="output"/>'s values over the calls that may come until <see cref="Take"/>.</summary>
+        internal CarriedOutput Carry(float[] output)
+        {
+            ArgumentNullException.ThrowIfNull(output);
+            var carried = new CarriedOutput { Values = output };
+            lock (_sync) _carried.Add(carried);
+            return carried;
+        }
+
+        /// <summary>The values <see cref="Carry"/> kept, for the caller's next call.</summary>
+        internal float[] Take(CarriedOutput carried)
+        {
+            lock (_sync) _carried.Remove(carried);
+            return carried.Values;
+        }
+
         /// <summary>One run; false with the executor's error where it failed. A program whose run failed is not kept: a graph the
         /// backend had no memory for is half built, and would be built into again.</summary>
         private bool TryRun(Action<NetworkBuilder> emit, bool keepTensors, out float[][] outputs, out Tensor[] kept, out string error)
@@ -281,6 +309,12 @@ namespace TensorSharp.Models.Graph
                 if (plan is IGraphTensorOutputs tensors) tensors.KeepTensors = keep != null;
                 // A tower's weights are placed by its first run: media preparation makes their room before the first of them goes.
                 MediaRoomRequest.Encoding?.Places(step.UnplacedWeightBytes());
+                foreach (CarriedOutput carried in _carried)
+                {
+                    if (plan.Outputs == null || Array.IndexOf(plan.Outputs, carried.Values) < 0) continue;
+                    carried.Values = (float[])carried.Values.Clone();
+                    CarriedCopies++;
+                }
                 error = RunFailureForTests?.Invoke();
                 if (error != null || !step.Run(plan))
                 {

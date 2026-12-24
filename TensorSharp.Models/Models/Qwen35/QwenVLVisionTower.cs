@@ -808,12 +808,8 @@ namespace TensorSharp.Models
                         int firstBlock = part * BlockCount / parts, lastBlock = (part + 1) * BlockCount / parts;
                         if (part > 0)
                         {
-                            // Out of the tower's lock while yielding: the request that takes the GPU lock meanwhile may encode an
-                            // image of its own (the server prepares media under that lock), and would wait on this lock while this
-                            // thread waits for the GPU lock. Only the first part reads the shared staging rows; the rest is local.
-                            Monitor.Exit(_sync);
-                            try { betweenParts(); }
-                            finally { Monitor.Enter(_sync); }
+                            // (Only the first part reads the shared staging rows; the DeepStack rows so far are copies.)
+                            x = SplitEncode.Pause(_sync, betweenParts, Graph, x);
                             ObjectDisposedException.ThrowIf(_disposed, this);
                         }
                         float[] input = x;
@@ -828,7 +824,7 @@ namespace TensorSharp.Models
                         {
                             float[][] run = Graph.Run(b => EmitOutputs(b, EmitTower(b, part == 0 ? PatchInput(b, n) : b.Input(input, EmbeddingLength, n),
                                 geo, 1, second != null, firstBlock, lastBlock, stem: part == 0, head: false, withTaps, separateTaps)));
-                            x = (float[])run[0].Clone();
+                            x = run[0];
                             for (int t = 1; t < run.Length; t++) tapRows.Add((float[])run[t].Clone());
                         }
                     }
