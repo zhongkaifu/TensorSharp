@@ -110,28 +110,16 @@ public class SchedulerCapacityAdmissionTests
         var seqs = Enumerable.Range(0, 4).Select(i => Sequence($"long-{i}", 80, 8)).ToArray();
         foreach (var s in seqs) sched.Submit(s);
 
-        // The prompts start one after another. The first chunk of the fourth would fit beside the three, which is all it
-        // once took to start; its 10 blocks are not available on top of the 30 the three still need, so it waits until
-        // one of them has finished.
-        int most = 0;
-        for (int steps = 0; seqs.All(s => !s.Status.IsFinished()); steps++)
-        {
-            Assert.True(steps < 100, "no request finished");
-            var output = sched.Schedule();
-            most = Math.Max(most, sched.RunningCount);
-            Assert.Equal(SequenceStatus.Waiting, seqs[3].Status);
-            Assert.Equal(0, seqs[3].BlockTable.NumBlocks);
-            foreach (var work in output.ScheduledWork)
-            {
-                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-                if (work.Sequence.NumComputedTokens < work.Sequence.NumTotalTokens) continue;
-                work.Sequence.AppendOutputToken(3);
-                if (work.Sequence.ShouldStopForLength()) sched.NotifyStop(work.Sequence, SequenceStatus.FinishedLengthCapped, "length", output);
-            }
-        }
-        Assert.Equal(3, most);
-        sched.Schedule();
-        Assert.Equal(SequenceStatus.Running, seqs[3].Status);
+        var first = sched.Schedule();
+
+        // Only the first chunks were needed to start all four, which is exactly what
+        // used to happen; the fourth prompt's 10 blocks are not available on top of
+        // the 30 the first three still need.
+        Assert.Equal(3, first.ScheduledWork.Count);
+        Assert.Equal(3, sched.RunningCount);
+        Assert.Equal(1, sched.WaitingCount);
+        Assert.Equal(SequenceStatus.Waiting, seqs[3].Status);
+        Assert.Equal(0, seqs[3].BlockTable.NumBlocks);
     }
 
     [Fact]

@@ -72,13 +72,12 @@ public sealed class DeepSeek41SchedulerCapacityTests : IDisposable
         var gate = new ComputeGate();
         gate.Close();
         using var engine = new InferenceEngine(model, Config()) { ComputeGate = gate };
-        // (Answers long enough for the first request to hold its slot until the last one, whose prompt goes last, has its own.)
-        var sequences = Enumerable.Range(0, 4).Select(i => Sequence($"long-{i}", 200, 40)).ToArray();
+        var sequences = Enumerable.Range(0, 4).Select(i => Sequence($"long-{i}", 200, 4)).ToArray();
         var handles = sequences.Select(s => engine.SubmitRequest(s)).ToArray();
         gate.Open();
 
         var completions = await Task.WhenAll(handles.Select(h => h.Completion)).WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.All(completions, c => Assert.Equal(40, c.OutputTokenCount));
+        Assert.All(completions, c => Assert.Equal(4, c.OutputTokenCount));
         Assert.Equal(800, model.PromptTokensForwarded);
         Assert.Equal(4, model.MaxConcurrentSlots);
         Assert.Equal(128, engine.PoolStats.totalBlocks);
@@ -95,11 +94,11 @@ public sealed class DeepSeek41SchedulerCapacityTests : IDisposable
         var gate = new ComputeGate();
         gate.Close();
         using var engine = new InferenceEngine(model, Config()) { ComputeGate = gate };
-        var handles = Enumerable.Range(0, 4).Select(i => engine.SubmitRequest(Sequence($"q4e-{i}", 200, 40))).ToArray();
+        var handles = Enumerable.Range(0, 4).Select(i => engine.SubmitRequest(Sequence($"q4e-{i}", 200, 4))).ToArray();
         gate.Open();
 
         var completions = await Task.WhenAll(handles.Select(h => h.Completion)).WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.All(completions, c => Assert.Equal(40, c.OutputTokenCount));
+        Assert.All(completions, c => Assert.Equal(4, c.OutputTokenCount));
         Assert.Equal(800, model.PromptTokensForwarded);
         Assert.Equal(4, model.MaxConcurrentSlots);
         Assert.Equal(128, engine.PoolStats.totalBlocks);
@@ -140,18 +139,17 @@ public sealed class DeepSeek41SchedulerCapacityTests : IDisposable
     }
 
     [Theory]
-    [InlineData(2048)]
-    [InlineData(4096)]
-    public void PrefillsTakeTheWholeExplicitBatchTokenBudget(int batchTokens)
+    [InlineData(2048, 512)]
+    [InlineData(4096, 1024)]
+    public void FourPrefillsShareTheExplicitBatchTokenBudget(int batchTokens, int expectedChunk)
     {
         var cfg = ProfileConfig(batchTokens, 256);
         var pool = new BlockPool(4096, cfg.BlockSize, 0);
         var scheduler = new ContinuousBatchScheduler(cfg, pool);
         for (int i = 0; i < 4; ++i) scheduler.Submit(Sequence($"prefill-{i}", 8192, 4));
-        // The oldest of equal prompts takes the step.
-        var work = Assert.Single(scheduler.Schedule().ScheduledWork);
-        Assert.Equal("prefill-0", work.Sequence.RequestId);
-        Assert.Equal(batchTokens, work.NumScheduledTokens);
+        var step = scheduler.Schedule();
+        Assert.Equal(4, step.ScheduledWork.Count);
+        Assert.All(step.ScheduledWork, work => Assert.Equal(expectedChunk, work.NumScheduledTokens));
     }
 
     [Theory]
@@ -167,10 +165,10 @@ public sealed class DeepSeek41SchedulerCapacityTests : IDisposable
         var first = Assert.Single(scheduler.Schedule().ScheduledWork);
         decoder.AdvanceComputedTokens(first.NumScheduledTokens);
         for (int i = 0; i < 3; ++i) scheduler.Submit(Sequence($"prefill-{i}", 8192, 4));
-        // The cap once for each of the three prompts, which the oldest of equal ones takes.
         var step = scheduler.Schedule();
-        Assert.Equal(new[] { ("decoder", 1), ("prefill-0", 3 * mixedChunk) },
-            step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)));
+        Assert.Equal(4, step.ScheduledWork.Count);
+        Assert.Equal(1, step.ScheduledWork[0].NumScheduledTokens);
+        Assert.All(step.ScheduledWork.Skip(1), work => Assert.Equal(mixedChunk, work.NumScheduledTokens));
     }
 
     private static SchedulerConfig Config(int blocks = 4, int slots = 4,

@@ -27,13 +27,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     private string? _primaryKey;
     private IPrefixCheckpointStore? _checkpointStore;
 
-    private sealed record RequestKey(KeyRope Key, int Scope, MediaSpanRecord[] Spans)
-    {
-        /// <summary>The last <see cref="EstimateReusablePrefix"/>, and the tree and the primary cache's state it was made for.</summary>
-        public int Estimate { get; init; }
-        public long EstimateVersion { get; init; }
-        public bool EstimatePrimary { get; init; }
-    }
+    private sealed record RequestKey(KeyRope Key, int Scope, MediaSpanRecord[] Spans);
 
     internal PrefixCacheCoordinator(IModelArchitecture model, BlockPool pool,
         ContinuousBatchScheduler scheduler, PrefixCacheCapabilities capabilities, ILogger logger,
@@ -287,40 +281,6 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         }
         return _plan.Length;
     }
-
-    /// <summary>
-    /// How many leading tokens of a waiting request's prompt the cache would serve now, for the order prompts are taken in:
-    /// a match on a plan of its own, which restores no checkpoint, claims nothing and leaves the admission's plan as it is
-    /// (<see cref="ComputeReusablePrefix"/> decides when the request is admitted). <paramref name="primaryAvailable"/>: the
-    /// model's primary cache is on offer. Matched again only once the tree has changed.
-    /// </summary>
-    internal int EstimateReusablePrefix(SequenceState sequence, bool primaryAvailable)
-    {
-        EnsureRequest(sequence);
-        RequestKey known = _requests[sequence];
-        if (known.EstimateVersion == _tree.Version && known.EstimatePrimary == primaryAvailable) return known.Estimate;
-        bool primary = PrimaryAvailable;
-        PrimaryAvailable = primaryAvailable;
-        int length;
-        try
-        {
-            ExpectedRoute route = PredictRoute();
-            _tree.Plan(BuildRequest(sequence, route), _estimatePlan);
-            // (The primary route reads no retained state, as ComputeReusablePrefix.)
-            length = !_estimatePlan.HasReuse || (route == ExpectedRoute.Primary && _estimatePlan.Mode
-                is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState or MaterializeMode.ConvertPrimaryThenClone)
-                ? 0 : _estimatePlan.Length;
-        }
-        finally
-        {
-            PrimaryAvailable = primary;
-            _estimatePlan.Reset();
-        }
-        _requests[sequence] = _requests[sequence] with { Estimate = length, EstimateVersion = _tree.Version, EstimatePrimary = primaryAvailable };
-        return length;
-    }
-
-    private readonly MatchPlan _estimatePlan = new();
 
     /// <summary>
     /// Whether a checkpoint at the very end of <paramref name="sequence"/>'s prompt keeps the prompt's

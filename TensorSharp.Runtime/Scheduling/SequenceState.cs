@@ -384,10 +384,6 @@ namespace TensorSharp.Runtime.Scheduling
         /// admission: re-admission after a preemption leaves it as it was.</summary>
         public DateTime? FirstScheduledAt { get; internal set; }
 
-        /// <summary>Prompt tokens of later arrivals computed while this request's prompt waited or was not finished: the
-        /// scheduler bounds them (<see cref="ContinuousBatchScheduler"/>'s prompt order).</summary>
-        internal long PromptTokensPassedOver { get; set; }
-
         /// <summary>When the very first token of generation was produced.</summary>
         public DateTime? FirstTokenAt { get; internal set; }
 

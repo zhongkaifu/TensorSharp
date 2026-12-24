@@ -47,13 +47,10 @@ public sealed class ParallelConversationReuseTests : IDisposable
         int[][] eight = await RunAsync(family, 8);
         for (int turn = 1; turn < Turns; turn++)
         {
-            // One conversation may reuse more than the others: the one whose state the primary cache still holds goes first (it
-            // has the least left to compute) and continues it to its exact end, where a family of pages reuses whole pages.
-            int each = two[turn].Min();
-            Assert.True(each > 0, $"{family}: two parallel conversations reused {string.Join("/", two[turn])} tokens on turn {turn}");
+            Assert.True(two[turn][0] > 0, $"{family}: two parallel conversations reused nothing on turn {turn}");
             for (int i = 0; i < eight[turn].Length; i++)
-                Assert.True(eight[turn][i] >= each,
-                    $"{family} turn {turn}: conversation {i} of 8 reused {eight[turn][i]} tokens, each of 2 reused {each}");
+                Assert.True(eight[turn][i] == two[turn][0],
+                    $"{family} turn {turn}: conversation {i} of 8 reused {eight[turn][i]} tokens, each of 2 reused {two[turn][0]}");
         }
     }
 

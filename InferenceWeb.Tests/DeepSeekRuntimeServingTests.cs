@@ -533,9 +533,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         int[][] prompts = Enumerable.Range(0, concurrency).Select(r => Tokens(lengths[r], 0x68E31DA4u + (uint)r * 977u)).ToArray();
         var cfg = new SchedulerConfig
         {
-            // (Pipelined: room for two prompts longer than a piece in one step. The prompts take a step in turn, and one that
-            // finishes a prompt carries no part of one it cannot finish.)
-            MaxNumBatchedTokens = pipelined ? 2048 : 1024, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 256, NumBlocks = 512, BlockSize = 16,
+            MaxNumBatchedTokens = 1024, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 256, NumBlocks = 512, BlockSize = 16,
             EnablePrefixCaching = false, DecodeQuantumTokens = 2, StopRepetition = false,
         };
         // Exact prefill: a lone prompt is one call of YOCO's replay and the same prompt beside others a few 256-row chunks, each a

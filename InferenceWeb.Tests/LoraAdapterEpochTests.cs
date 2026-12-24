@@ -228,12 +228,9 @@ public sealed class LoraAdapterEpochTests
 
         var step = sched.Schedule();
 
-        // Four contenders for the 256-token budget: the short prompts whole; the long one, which the step cannot finish,
-        // goes on in the next, beside their decodes.
-        Assert.Equal(waiters, step.ScheduledWork.Select(w => w.Sequence));
-        foreach (var work in step.ScheduledWork) work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-        step = sched.Schedule();
-        Assert.Equal(waiters.Append(longPrompt), step.ScheduledWork.Select(w => w.Sequence));
+        // Four contenders: the even share of the 256-token budget.
+        Assert.Equal(new[] { longPrompt }.Concat(waiters), step.ScheduledWork.Select(w => w.Sequence));
+        Assert.Equal(64, step.ScheduledWork[0].NumScheduledTokens);
     }
 
     [Fact]
