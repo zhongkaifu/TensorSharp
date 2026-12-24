@@ -299,6 +299,9 @@ namespace
         // Lowered on every backend (try_lower_dit_attention): MiniMax-H3's own attention nodes (h3_attend), in place of the
         // region's ops; inside a served TableRopeQkNorm it is part of that region.
         FUSED_DIT_ATTENTION = 22,     // GraphFusion.DitAttention
+        // Lowered where it is measured to pay (try_lower_pair_rotary): one node of the DiT offload's on ggml_metal and, in a
+        // WideTokenProducts program, on ggml_cuda, in place of the region's ops over rows of one value.
+        FUSED_PAIR_ROTARY = 42,       // GraphFusion.PairRotary
         // Inkling 2's attention, served on ggml_cuda inside the graph (try_serve_inkling): a GGML_OP_CUSTOM node the
         // TensorSharp fused-op backend launches on the ggml-cuda stream (tsg_inkling_fused.h). Its region's ops are a
         // placeholder (the family emits it only where GraphCapabilities.RelativeBiasAttention says it is served), so a
@@ -459,6 +462,7 @@ namespace
         std::int64_t widest_product_rows = 0;  // the widest weight-leaf or expert product's rows as built (row_invariant_decode)
         bool drafting = false;   // a drafter's step (IGraphExecutor.Drafting): its rows need not be row-invariant (TSGgml_GraphDrafting)
         bool row_steps = false;  // a decoder's decode step or verify window (GraphProgram.RowSteps, TSGgml_GraphRowSteps)
+        bool ranked = false;     // one rank's graph of a ranked run (TSGgml_GraphRanked), which executes no DiT offload nodes
         std::deque<tsg_rowinv_attention::rows> rowinv_attentions;   // row-invariant attentions' nodes (OP_FLASH_ATTN_EXT)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
@@ -5474,6 +5478,86 @@ namespace
         return true;
     }
 
+    // GraphFusion.PairRotary (a rotary embedding of interleaved pairs from tables, its results half-split: Qwen-Image-2.1's
+    // q and k), lowered on every backend. The region's ops read the pairs through stride-2 views [1, D/2, heads, rows] whose
+    // rows hold ONE value: four MULs, a SUB and an ADD over them and a CONCAT. ggml-metal's binary kernels dispatch a
+    // threadgroup a row, so each of those nodes cost about 8 ms on an M5 Pro for a 1024x1024 picture's 8.5 million values
+    // (2.9 s of a 7.8 s Qwen-Image-2.1-Turbo step, q and k of 32 blocks); ggml-cpu pays its per-row setup for every value.
+    //   node   one H3_FUSED_PAIR_ROTARY node of the DiT offload, a thread a pair: on ggml_metal (tsg_metal_dit_segments.h)
+    //          and, in a program whose run already takes the offload (WideTokenProducts), on ggml_cuda
+    //          (tsg_cuda_h3_fused.cu), where it is one launch for the ops' seven.
+    //   rows   rows of D/2 values on ggml's own kernels: one copy splits the pairs (the transpose of x viewed [2, pairs],
+    //          which ggml's copy kernels read at any stride), each table multiplies both halves in one MUL, and the SUB,
+    //          the ADD and the CONCAT are the ops'. Six kernels for the ops' seven: what a ggml_metal graph that cannot
+    //          hold the node takes (a rank's graph of a ranked run, a graph with TensorSharp's own graph ops).
+    // Either way each of the four products and the two sums is rounded on its own, in the ops' operand order: the ops'
+    // values bit for bit. False (the ops are built) for operands that are not F32 x [D, heads, rows] and tables [D/2, rows],
+    // all contiguous, and on a backend that runs the ops as fast. TS_PAIR_ROTARY_LOWERING=0 keeps the ops and =rows takes
+    // the rows on every backend (A/B).
+    bool try_lower_pair_rotary(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_PAIR_ROTARY || ns != 3) return false;
+        static const int mode = [] {   // 0 the ops, 1 the rows everywhere, 2 each backend's own
+            const char* e = std::getenv("TS_PAIR_ROTARY_LOWERING");
+            if (e == nullptr || e[0] == '\0') return 2;
+            return e[0] == '0' ? 0 : std::strcmp(e, "rows") == 0 ? 1 : 2;
+        }();
+        if (mode == 0) return false;
+        ggml_tensor *x = node_at(g, s[0]), *cos_t = node_at(g, s[1]), *sin_t = node_at(g, s[2]);
+        const std::int64_t d = x->ne[0], heads = x->ne[1], rows = x->ne[2], half = d / 2;
+        if (x->type != GGML_TYPE_F32 || x->ne[3] != 1 || d < 2 || d % 2 != 0 || !ggml_is_contiguous(x)) return false;
+        for (const ggml_tensor* t : { cos_t, sin_t })
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != half || t->ne[1] != rows || t->ne[2] != 1 || t->ne[3] != 1)
+                return false;
+        ggml_context* ctx = g->ctx;
+#if defined(TSG_GGML_USE_METAL)
+        // A node of the DiT offload's, so the run takes dit_offload_compute: not in a rank's graph (a ranked run executes
+        // ggml's nodes alone) nor beside TensorSharp's own graph ops (owned_node), which that run does not execute.
+        if (mode == 2 && g_backend_type == BACKEND_TYPE_METAL && !g->ranked && g->owned_nodes == 0 && !g->token_int8_activations
+            && heads <= INT32_MAX && tsg::metal_dit_segments_available(graph_backend(g)))
+        {
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_PAIR_ROTARY;
+            p.a = static_cast<std::int32_t>(heads);
+            results = { ggml_reshape_3d(ctx, tsg::h3_fused_node(ctx, d * heads, rows, { x, cos_t, sin_t }, p), d, heads, rows) };
+            g->dit_regions++;
+            return true;
+        }
+#endif
+#if defined(TSG_GGML_USE_CUDA)
+        // The same node on ggml_cuda (tsg_cuda_h3_fused.cu) in a program whose run already takes the DiT offload
+        // (WideTokenProducts): one launch for the ops' seven.
+        if (mode == 2 && g_backend_type == BACKEND_TYPE_CUDA && g->wide_token_products && !g->ranked && heads <= INT32_MAX
+            && tsg::h3_fused_enabled())
+        {
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_PAIR_ROTARY;
+            p.a = static_cast<std::int32_t>(heads);
+            results = { ggml_reshape_3d(ctx, tsg::h3_fused_node(ctx, d * heads, rows, { x, cos_t, sin_t }, p), d, heads, rows) };
+            g->dit_regions++;
+            return true;
+        }
+#endif
+        // The rows only where ggml's kernels run them faster than the ops' rows of one value: on ggml_metal (5.9 against 48 ms
+        // a rotation of [128, 32, 4135] on an M5 Pro), for a graph that takes no node. ggml-cpu runs both alike (19 ms: the
+        // copy that splits the pairs costs what the wider rows save) and ggml-cuda the ops a little faster (1.27 against
+        // 1.42 ms on an RTX PRO 4000 Blackwell: its elementwise kernels do not mind the row width), so they keep the ops,
+        // as does ggml_vulkan, where the rows are not measured.
+        if (mode == 2 && g_backend_type != BACKEND_TYPE_METAL) return false;
+        const std::int64_t pairs = half * heads * rows;
+        // [pairs, 2]: every pair's first value, then every pair's second.
+        ggml_tensor* split = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, x, 2, pairs))), half, heads, rows, 2);
+        ggml_tensor* by_cos = ggml_mul(ctx, split, ggml_reshape_4d(ctx, cos_t, half, 1, rows, 1));   // [e cos | o cos]
+        ggml_tensor* by_sin = ggml_mul(ctx, split, ggml_reshape_4d(ctx, sin_t, half, 1, rows, 1));   // [e sin | o sin]
+        const auto part = [&](ggml_tensor* t, int i) {
+            return ggml_view_3d(ctx, t, half, heads, rows, t->nb[1], t->nb[2], static_cast<std::size_t>(i) * static_cast<std::size_t>(pairs) * sizeof(float));
+        };
+        ggml_tensor* even = ggml_sub(ctx, part(by_cos, 0), part(by_sin, 1));
+        ggml_tensor* odd = ggml_add(ctx, part(by_cos, 1), part(by_sin, 0));
+        results = { ggml_concat(ctx, even, odd, 0) };
+        return true;
+    }
+
     // Whether this graph's backend runs region `kind` over these operands as one device operation; if so, records
     // the region (its ops are then skipped until its end).
     bool try_serve_region(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp)
@@ -6851,6 +6935,21 @@ TSG_EXPORT int TSGgml_GraphRowSteps(void* handle, int on)
     return 1;
 }
 
+/// One rank's graph of a ranked run (TSGgml_GraphRunRanked, GgmlGraphExecutor.CompileForRank): that run executes ggml's own
+/// nodes between the ranks' sums, so a region is lowered to those and never to a DiT offload node. Set before the graph's
+/// first node.
+TSG_EXPORT int TSGgml_GraphRanked(void* handle, int on)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    if (g == nullptr || g->built || !g->nodes.empty())
+    {
+        set_last_error("graph builder: Ranked is set on a graph before its first node.");
+        return 0;
+    }
+    g->ranked = on != 0;
+    return 1;
+}
+
 /// A drafter's step (IGraphExecutor.Drafting): its proposals are verified, so its steps of several rows keep ggml's own
 /// kernels where row-invariant steps (TSGgml_SetRowInvariantDecode) would compute each row as a one-row step.
 TSG_EXPORT int TSGgml_GraphDrafting(void* handle, int on)
@@ -7833,7 +7932,7 @@ TSG_EXPORT int TSGgml_Q6GreedyScreenPack(const void* raw, std::int64_t raw_bytes
 
 // A fused region of GraphFusion `kind` over `srcs` begins: 1 when a device operation computes it (its ops, effects and
 // aliases up to the matching TSGgml_GraphFusedEnd are then numbered but not built), 2 when the backend lowers it to graph
-// nodes of its own (GraphFusion.DitAttention: the ops are numbered but not built either), 0 when its ops are built. A
+// nodes of its own (GraphFusion.DitAttention, PairRotary: the ops are numbered but not built either), 0 when its ops are built. A
 // region nested in a served one is part of it.
 TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, int nsrc,
                                       const std::int64_t* ip, int nip, const float* fp, int nfp)
@@ -7905,7 +8004,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
 #endif
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
-            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
+            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered))
         {
             DeviceRegion r;
             r.kind = kind;

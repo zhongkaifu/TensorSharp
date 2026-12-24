@@ -604,6 +604,36 @@ namespace TensorSharp.Graph
             return y;
         }
 
+        /// <summary>
+        /// <see cref="GraphFusion.PairRotary"/>: x [d, heads, rows] (contiguous) rotated pair by pair by the tables cos and sin
+        /// [d / 2, rows] (contiguous), each head's even results then its odd ones: out[j] = x[2j] cos[j] - x[2j + 1] sin[j] and
+        /// out[d / 2 + j] = x[2j + 1] cos[j] + x[2j] sin[j]. The ops are the graph Qwen-Image-2.1's native denoiser built:
+        /// stride-2 views of the pairs [1, d / 2, heads, rows], the tables broadcast over the heads, four products, a
+        /// difference, a sum and the two halves' concatenation. A tensor executor serves the region in one pass over the rows;
+        /// the GGML executor lowers it (its backends' elementwise kernels are built for rows of many values: the views' rows
+        /// hold one). Returns [d, heads, rows].
+        /// </summary>
+        public static int PairRotary(GraphProgramBuilder g, int x, int cos, int sin, long d, long heads, long rows)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (d <= 0 || d % 2 != 0) throw new ArgumentOutOfRangeException(nameof(d), "a rotated head has an even, positive width");
+            long half = d / 2;
+            g.BeginFused(GraphFusion.PairRotary, stackalloc[] { x, cos, sin });
+            int x4 = g.Op(GraphOp.Reshape, stackalloc[] { x }, stackalloc long[] { 2, half, heads, rows });
+            long nb1 = 2 * F, nb2 = d * F, nb3 = d * heads * F;
+            int even = View4(g, x4, 1, half, heads, rows, nb1, nb2, nb3, 0);
+            int odd = View4(g, x4, 1, half, heads, rows, nb1, nb2, nb3, F);
+            int c = g.Op(GraphOp.Reshape, stackalloc[] { cos }, stackalloc long[] { 1, half, 1, rows });
+            int sn = g.Op(GraphOp.Reshape, stackalloc[] { sin }, stackalloc long[] { 1, half, 1, rows });
+            int ep = g.Op(GraphOp.Reshape, stackalloc[] { g.Op(GraphOp.Sub, g.Op(GraphOp.Mul, even, c), g.Op(GraphOp.Mul, odd, sn)) },
+                stackalloc long[] { half, heads, rows });
+            int op = g.Op(GraphOp.Reshape, stackalloc[] { g.Op(GraphOp.Add, g.Op(GraphOp.Mul, odd, c), g.Op(GraphOp.Mul, even, sn)) },
+                stackalloc long[] { half, heads, rows });
+            int rotated = Concat(g, ep, op, 0);
+            g.EndFused(stackalloc[] { rotated });
+            return rotated;
+        }
+
         /// <summary>Wan's rotary over x [d, heads, rows] (contiguous) with pair-repeated tables [d, rows]: each pair (2j, 2j + 1) as
         /// (e cos - o sin, o cos + e sin), the even results then the odd ones (wan_rope).</summary>
         public static int PairRope(GraphProgramBuilder g, int x, int cos, int sin, long d, long heads, long rows)
