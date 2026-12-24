@@ -580,8 +580,7 @@ operand order, so the result is the ops' bit for bit:
 
 With the node, the cached step of the real Turbo Q5_K_S transformer at 1024x1024 on the M5 Pro went from 7.83 s to 4.83 s
 (`eng/validation/QwenImage21DenoiserAB`, two rounds of three cached steps each, velocities bit-identical to main's on all
-four steps); the rows form alone gives 5.17 s. `TS_PAIR_ROTARY_LOWERING=0` keeps the ops and `=rows` takes the rows on
-every backend, for A/B runs on a device. `GraphPairRotaryLoweringTests` holds every form to the ops' bits and to a
+four steps); the rows form alone gave 5.17 s. `GraphPairRotaryLoweringTests` holds every form to the ops' bits and to a
 single-precision oracle, and reads the plan's census so that a backend that fell back to the ops fails. What the node does
 not take is the RMS norm and its weight in front of the rotation and the F16 cast of K behind it, which
 stable-diffusion.cpp's Metal kernel fuses with it: a fused norm would round differently from ggml's own, and in main's

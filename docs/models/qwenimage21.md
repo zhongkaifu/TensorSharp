@@ -1493,8 +1493,6 @@ The family's code is in `TensorSharp.Models/Models/QwenImage21/`:
   GGML executor lowers it to one kernel of its own on `ggml_metal` and, inside the
   CUDA offload, on `ggml_cuda`, with the ops' rounding, so the result is the ops'
   bit for bit ([design notes](../design/diffusion-runtime.md#the-pair-rotary-on-the-ggml-executor)).
-  `TS_PAIR_ROTARY_LOWERING=0` builds the ops instead and `=rows` a form on ggml's
-  own kernels, for A/B runs on a device.
 - `QwenImage21Canvas` resolves the geometry: explicit sizes, the default size from
   `TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT`, the automatic area (2048×2048, or
   1024×1024 on `cpu`), keep-source-size and reference sizing. `QwenImage21Noise`

@@ -5818,17 +5818,10 @@ namespace
     //          hold the node takes (a rank's graph of a ranked run, a graph with TensorSharp's own graph ops).
     // Either way each of the four products and the two sums is rounded on its own, in the ops' operand order: the ops'
     // values bit for bit. False (the ops are built) for operands that are not F32 x [D, heads, rows] and tables [D/2, rows],
-    // all contiguous, and on a backend that runs the ops as fast. TS_PAIR_ROTARY_LOWERING=0 keeps the ops and =rows takes
-    // the rows on every backend (A/B).
+    // all contiguous, and on a backend that runs the ops as fast.
     bool try_lower_pair_rotary(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_PAIR_ROTARY || ns != 3) return false;
-        static const int mode = [] {   // 0 the ops, 1 the rows everywhere, 2 each backend's own
-            const char* e = std::getenv("TS_PAIR_ROTARY_LOWERING");
-            if (e == nullptr || e[0] == '\0') return 2;
-            return e[0] == '0' ? 0 : std::strcmp(e, "rows") == 0 ? 1 : 2;
-        }();
-        if (mode == 0) return false;
         ggml_tensor *x = node_at(g, s[0]), *cos_t = node_at(g, s[1]), *sin_t = node_at(g, s[2]);
         const std::int64_t d = x->ne[0], heads = x->ne[1], rows = x->ne[2], half = d / 2;
         if (x->type != GGML_TYPE_F32 || x->ne[3] != 1 || d < 2 || d % 2 != 0 || !ggml_is_contiguous(x)) return false;
@@ -5839,7 +5832,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         // A node of the DiT offload's, so the run takes dit_offload_compute: not in a rank's graph (a ranked run executes
         // ggml's nodes alone) nor beside TensorSharp's own graph ops (owned_node), which that run does not execute.
-        if (mode == 2 && g_backend_type == BACKEND_TYPE_METAL && !g->ranked && g->owned_nodes == 0 && !g->token_int8_activations
+        if (g_backend_type == BACKEND_TYPE_METAL && !g->ranked && g->owned_nodes == 0 && !g->token_int8_activations
             && heads <= INT32_MAX && tsg::metal_dit_segments_available(graph_backend(g)))
         {
             tsg::H3FusedParams p{};
@@ -5853,7 +5846,7 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
         // The same node on ggml_cuda (tsg_cuda_h3_fused.cu) in a program whose run already takes the DiT offload
         // (WideTokenProducts): one launch for the ops' seven.
-        if (mode == 2 && g_backend_type == BACKEND_TYPE_CUDA && g->wide_token_products && !g->ranked && heads <= INT32_MAX
+        if (g_backend_type == BACKEND_TYPE_CUDA && g->wide_token_products && !g->ranked && heads <= INT32_MAX
             && tsg::h3_fused_enabled())
         {
             tsg::H3FusedParams p{};
@@ -5869,7 +5862,7 @@ namespace
         // copy that splits the pairs costs what the wider rows save) and ggml-cuda the ops a little faster (1.27 against
         // 1.42 ms on an RTX PRO 4000 Blackwell: its elementwise kernels do not mind the row width), so they keep the ops,
         // as does ggml_vulkan, where the rows are not measured.
-        if (mode == 2 && g_backend_type != BACKEND_TYPE_METAL) return false;
+        if (g_backend_type != BACKEND_TYPE_METAL) return false;
         const std::int64_t pairs = half * heads * rows;
         // [pairs, 2]: every pair's first value, then every pair's second.
         ggml_tensor* split = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, x, 2, pairs))), half, heads, rows, 2);
