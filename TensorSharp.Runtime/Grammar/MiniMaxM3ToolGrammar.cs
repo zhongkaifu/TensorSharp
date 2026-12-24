@@ -187,7 +187,7 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
             if (depth > 16) throw Unsupported("schema nesting exceeds 16 levels");
             JsonElement s = Resolve(schema, root, 0);
             if (s.ValueKind != JsonValueKind.Object) throw Unsupported("schemas must be JSON objects");
-            if (MiniMaxM3OutputParser.MayBeString(s, root, 0))
+            if (ToolArgumentSchema.MayBeString(s, root, 0))
                 return StringValue(s, close);
             foreach (string union in new[] { "anyOf", "oneOf" })
             {

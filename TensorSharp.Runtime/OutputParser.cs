@@ -331,6 +331,9 @@ namespace TensorSharp.Runtime
         private bool _stripLeadingThinkTag;
         private int _callIndex;
         private readonly Dictionary<string, ToolFunction> _tools = new(StringComparer.Ordinal);
+        // Types every call's arguments by the request's declared schemas, whichever body
+        // shape the model wrote (ToolArgumentTyping).
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         // Stray reasoning after a prompt that closed the block (see
         // ChatProtocol.ThinkingOffReplyMayReason). Zero, the default, leaves the start state
@@ -424,6 +427,7 @@ namespace TensorSharp.Runtime
             if (tools != null)
                 foreach (ToolFunction tool in tools)
                     _tools[tool.Name] = tool;
+            _argumentTyper.Reset(tools);
             if (enableThinking)
             {
                 _state = State.CollectingThinking;
@@ -1289,7 +1293,10 @@ namespace TensorSharp.Runtime
                 {
                     var calls = new List<ToolCall>(pythonic.Count);
                     foreach (var (name, arguments) in pythonic)
+                    {
+                        _argumentTyper.TypeArguments(name, arguments);
                         calls.Add(new ToolCall { Name = name, Arguments = arguments, Index = _callIndex++ });
+                    }
                     return calls;
                 }
                 return Array.Empty<ToolCall>();
@@ -1313,7 +1320,7 @@ namespace TensorSharp.Runtime
                 if (argsEl.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var prop in argsEl.EnumerateObject())
-                        args[prop.Name] = JsonElementToObject(prop.Value);
+                        args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
                 }
                 else if (argsEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(argsEl.GetString()))
                 {
@@ -1321,20 +1328,20 @@ namespace TensorSharp.Runtime
                     // the Nemotron family's own tool instructions show ("tool_args1"). A
                     // string that is not an object is no call: running the tool with its
                     // arguments silently dropped is worse than not running it.
-                    if (!TryParseArgumentsObject(argsEl.GetString()!, args)) return null;
+                    if (!TryParseArgumentsObject(name, argsEl.GetString()!, args)) return null;
                 }
             }
             return new ToolCall { Name = name, Arguments = args, Index = _callIndex++ };
         }
 
-        private static bool TryParseArgumentsObject(string json, Dictionary<string, object?> args)
+        private bool TryParseArgumentsObject(string name, string json, Dictionary<string, object?> args)
         {
             try
             {
                 using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
                 foreach (var prop in doc.RootElement.EnumerateObject())
-                    args[prop.Name] = JsonElementToObject(prop.Value);
+                    args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
                 return true;
             }
             catch (JsonException)
@@ -1345,9 +1352,12 @@ namespace TensorSharp.Runtime
 
         /// <summary>
         /// Parse the `&lt;function=NAME&gt;&lt;parameter=KEY&gt;VALUE&lt;/parameter&gt;&lt;/function&gt;`
-        /// tool-call body. Declared string parameters preserve their exact text after
-        /// removing the single framing newline on each side. Other values retain the
-        /// JSON scalar/object/array handling used by schema-less callers.
+        /// tool-call body. A value has no type syntax here (the template writes a boolean as
+        /// <c>True</c> and a string bare), so each one is typed by the tool's declared schema
+        /// (<see cref="ToolArgumentTyping"/>): a parameter that allows a string keeps its exact
+        /// text after removing the single framing newline on each side, and <c>True</c> is a
+        /// boolean where the tool declares one. Only a parameter no schema describes is read by
+        /// what its text looks like (<see cref="ParseScalarOrText"/>).
         /// </summary>
         private ToolCall? ParseXmlToolCall(string raw)
         {
@@ -1358,7 +1368,6 @@ namespace TensorSharp.Runtime
 
             string name = raw.Substring(fnOpen.Length, nameEnd - fnOpen.Length).Trim();
             if (name.Length == 0) return null;
-            _tools.TryGetValue(name, out ToolFunction? tool);
 
             var args = new Dictionary<string, object?>();
             const string paramOpen = "<parameter=";
@@ -1380,9 +1389,12 @@ namespace TensorSharp.Runtime
                 // into a structured call that the agent loop can execute.
                 if (valEnd < 0) return null;
                 string value = raw.Substring(keyEnd + 1, valEnd - keyEnd - 1);
-                bool isString = tool != null && tool.Parameters.TryGetValue(key, out ToolParameter? parameter)
-                    && parameter.Type == "string";
-                args[key] = isString ? RemoveXmlFramingNewlines(value) : ParseScalarOrText(value.Trim());
+                args[key] = _argumentTyper.TypeText(name, key, value, out object? typed) switch
+                {
+                    ToolTextTyping.Value => typed,
+                    ToolTextTyping.Text => RemoveXmlFramingNewlines(value),
+                    _ => ParseScalarOrText(value.Trim()),
+                };
 
                 pos = valEnd + paramClose.Length;
             }
@@ -1401,6 +1413,8 @@ namespace TensorSharp.Runtime
             return value.Substring(start, end - start);
         }
 
+        /// <summary>The reading of a value no schema describes: JSON when the text looks like
+        /// JSON (a number, an object, a list, <c>true</c> / <c>false</c> / <c>null</c>), else the text.</summary>
         private static object? ParseScalarOrText(string value)
         {
             if (value.Length == 0) return value;
@@ -1562,6 +1576,9 @@ namespace TensorSharp.Runtime
         // collapsed into one call on the wire.
         private int _callIndex;
 
+        // The request's declared tools: a bare value has no type of its own (ToolArgumentTyping).
+        private readonly ToolArgumentTyper _argumentTyper = new();
+
         public bool HasThinkingSupport => true;
         public bool HasToolSupport => true;
         public bool AlwaysRequired => true;
@@ -1584,6 +1601,7 @@ namespace TensorSharp.Runtime
             _state = State.CollectingContent;
             _toolReportedChars = 0;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
         }
 
         public ParsedOutput Add(string text, bool done)
@@ -1802,7 +1820,7 @@ namespace TensorSharp.Runtime
         /// </summary>
         private void AcceptGemma4ToolCall(string raw, List<ToolCall> toolCalls, StringBuilder contentSb)
         {
-            var tc = ParseGemma4ToolCall(raw);
+            var tc = ParseGemma4ToolCall(raw, _argumentTyper);
             if (tc != null)
             {
                 tc.Index = _callIndex++;
@@ -1837,7 +1855,15 @@ namespace TensorSharp.Runtime
         // logger, so Console.Error is the channel.
         private static readonly HashSet<string> GemmaParseFailReported = new(StringComparer.Ordinal);
 
-        private static ToolCall? ParseGemma4ToolCall(string content)
+        /// <summary>
+        /// <c>call:NAME{key:value,...}</c> as a call. Gemma writes a string between
+        /// <c>&lt;|"|&gt;</c> marks, and regularly bare; a bare value reads as JSON when it is a
+        /// JSON number, <c>true</c>, <c>false</c> or <c>null</c> and as a string otherwise
+        /// (<see cref="Gemma4ArgsToJson"/>). That reading is then typed by the tool's declared
+        /// schema: <c>{zip:02139}</c> and <c>{id:12345}</c> are strings where the tool declares
+        /// a string, <c>{deep:True}</c> a boolean where it declares one.
+        /// </summary>
+        private static ToolCall? ParseGemma4ToolCall(string content, ToolArgumentTyper? typer = null)
         {
             content = content.Trim();
             if (!content.StartsWith("call:")) return null;
@@ -1855,7 +1881,9 @@ namespace TensorSharp.Runtime
                 using var doc = JsonDocument.Parse(json);
                 var args = new Dictionary<string, object?>();
                 foreach (var prop in doc.RootElement.EnumerateObject())
-                    args[prop.Name] = ChatMlOutputParser.JsonElementToObject(prop.Value);
+                    args[prop.Name] = typer != null
+                        ? typer.TypeJson(name, prop.Name, prop.Value)
+                        : ChatMlOutputParser.JsonElementToObject(prop.Value);
                 return new ToolCall { Name = name, Arguments = args };
             }
             catch (Exception ex)
@@ -2035,6 +2063,7 @@ namespace TensorSharp.Runtime
         private string? _currentChannel;
         private string? _currentRecipient;
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         private const string MsgStartTag = "<|start|>";
         private const string MsgEndTag = "<|end|>";
@@ -2064,6 +2093,7 @@ namespace TensorSharp.Runtime
             _currentChannel = null;
             _currentRecipient = null;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
 
             // The prompt's generation marker is "<|start|>assistant", so the
             // model's first emitted token is "<|channel|>". Prime the buffer so
@@ -2289,8 +2319,10 @@ namespace TensorSharp.Runtime
                     using var doc = JsonDocument.Parse(raw);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
+                        // JSON carries its own types; the declared schema settles the ones
+                        // the model got wrong ("5" for an integer, 5 for a string).
                         foreach (var prop in doc.RootElement.EnumerateObject())
-                            args[prop.Name] = ChatMlOutputParser.JsonElementToObject(prop.Value);
+                            args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
                     }
                 }
                 catch
@@ -2387,6 +2419,7 @@ namespace TensorSharp.Runtime
         private readonly StringBuilder _buffer = new();
         private bool _thinkingEnabled;
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         public bool HasThinkingSupport => true;
         public bool HasToolSupport => true;
@@ -2397,6 +2430,7 @@ namespace TensorSharp.Runtime
             _buffer.Clear();
             _thinkingEnabled = enableThinking;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
             // The generation prompt already emitted `<think>` (thinking) or
             // `</think>` (not), so the model's own output starts inside the
             // reasoning block or straight in content.
@@ -2548,7 +2582,7 @@ namespace TensorSharp.Runtime
                 if (name.Length > 0 && headerEnd >= 0 && headerEnd < end &&
                     string.IsNullOrWhiteSpace(body.Substring(nameEnd + 1, headerEnd - nameEnd - 1)) &&
                     DeepSeek41OutputParser.TryParseParameters(
-                        body.Substring(headerEnd + 1, end - headerEnd - 1), out var arguments))
+                        body.Substring(headerEnd + 1, end - headerEnd - 1), out var arguments, _argumentTyper, name))
                     toolCalls.Add(new ToolCall { Name = name, Arguments = arguments, Index = _callIndex++ });
                 pos = end + InvokeClose.Length;
             }
@@ -2594,7 +2628,7 @@ namespace TensorSharp.Runtime
         private enum MState { LookingForStart, ParsingHeader, ParsingContent }
 
         private readonly bool _hasCommentaryChannel;
-        private IReadOnlyList<ToolFunction>? _tools;
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         public MuseGlimmerOutputParser() : this(hasCommentaryChannel: false) { }
 
@@ -2627,7 +2661,7 @@ namespace TensorSharp.Runtime
 
         public void Init(bool enableThinking, List<ToolFunction>? tools)
         {
-            _tools = tools;
+            _argumentTyper.Reset(tools);
             _buffer.Clear();
             _toolArgs.Clear();
             _state = MState.ParsingHeader;
@@ -2874,7 +2908,7 @@ namespace TensorSharp.Runtime
         {
             if (IsToolCall())
             {
-                var tc = BuildAtemToolCall(_currentRecipient!, _toolArgs.ToString(), _callIndex, _tools);
+                var tc = BuildAtemToolCall(_currentRecipient!, _toolArgs.ToString(), _callIndex, _argumentTyper);
                 if (tc != null) { toolCalls.Add(tc); _callIndex++; }
             }
             _toolArgs.Clear();
@@ -2888,12 +2922,15 @@ namespace TensorSharp.Runtime
         ///   <atem:parameter name="k">v</atem:parameter>
         /// </atem:invoke></atem:function_calls>
         /// ]]>
-        /// Declared string parameters are kept verbatim, as the template renders
-        /// them. Other values are JSON-decoded when possible, with a text fallback
-        /// for incomplete or untyped calls.
+        /// ATEM has no quote delimiter for strings, so each value is typed by the tool's
+        /// declared schema (<see cref="ToolArgumentTyping"/>): for a string schema
+        /// <c>null</c>, <c>123</c> or even <c>"Paris"</c> are literal text, kept verbatim as
+        /// the template renders them (llama.cpp's schema-directed Muse parameter parser), and
+        /// <c>True</c> is a boolean where the tool declares one. A parameter no schema
+        /// describes is JSON-decoded when its text looks like JSON, else kept as text.
         /// </summary>
         internal static ToolCall? BuildAtemToolCall(string recipient, string body, int index,
-            IReadOnlyList<ToolFunction>? tools = null)
+            ToolArgumentTyper? typer = null)
         {
             string name = recipient;
             const string invokeOpen = "<atem:invoke name=\"";
@@ -2905,15 +2942,6 @@ namespace TensorSharp.Runtime
                 if (nameEnd > nameStart) name = body.Substring(nameStart, nameEnd - nameStart);
             }
             if (string.IsNullOrEmpty(name)) return null;
-
-            ToolFunction? definition = null;
-            if (tools != null)
-                foreach (var tool in tools)
-                    if (string.Equals(tool.Name, name, StringComparison.Ordinal))
-                    {
-                        definition = tool;
-                        break;
-                    }
 
             var args = new Dictionary<string, object?>();
             const string paramOpen = "<atem:parameter name=\"";
@@ -2933,12 +2961,15 @@ namespace TensorSharp.Runtime
                 if (valEnd < 0) break;
                 string key = body.Substring(keyStart, keyEnd - keyStart);
                 string raw = body.Substring(valStart, valEnd - valStart);
-                // ATEM has no quote delimiter for strings. For a string schema,
-                // null, 123, or even "Paris" are literal text, not JSON values.
-                // Match llama.cpp's schema-directed Muse parameter parser.
-                bool isString = definition?.Parameters?.TryGetValue(key, out var parameter) == true
-                    && string.Equals(parameter.Type, "string", StringComparison.Ordinal);
-                args[key] = isString ? raw : ParseAtemValue(raw);
+                object? typed = null;
+                ToolTextTyping typing = typer == null
+                    ? ToolTextTyping.Untyped : typer.TypeText(name, key, raw, out typed);
+                args[key] = typing switch
+                {
+                    ToolTextTyping.Value => typed,
+                    ToolTextTyping.Text => raw,
+                    _ => ParseAtemValue(raw),
+                };
                 pos = valEnd + paramClose.Length;
             }
             return new ToolCall { Name = name, Arguments = args, Index = index };
@@ -3036,6 +3067,7 @@ namespace TensorSharp.Runtime
         private readonly StringBuilder _buffer = new();
         private bool _thinkingEnabled;
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
         private readonly bool _promptAlwaysOpensThinking;
         private bool _sawThinkClose;
         // The unrequested block has shown prose, so it is reasoning: stream it.
@@ -3060,6 +3092,7 @@ namespace TensorSharp.Runtime
             _buffer.Clear();
             _thinkingEnabled = enableThinking;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
             _sawThinkClose = false;
             _unrequestedBlockIsReasoning = false;
             _state = enableThinking || _promptAlwaysOpensThinking ? State.Thinking : State.Content;
@@ -3282,8 +3315,18 @@ namespace TensorSharp.Runtime
                     ? body.Substring(vs + valOpen.Length)
                     : body.Substring(vs + valOpen.Length, ve - vs - valOpen.Length);
 
+                // The template writes a string bare and everything else as JSON, so the
+                // text alone cannot tell "2026" from 2026: the tool's declared schema does
+                // (ToolArgumentTyping). A declared string is the exact text between the tags,
+                // leading indentation included; a parameter no schema describes is read by
+                // what its text looks like.
                 if (key.Length > 0)
-                    args[key] = ParseJsonValue(raw.Trim());
+                    args[key] = _argumentTyper.TypeText(name, key, raw, out object? typed) switch
+                    {
+                        ToolTextTyping.Value => typed,
+                        ToolTextTyping.Text => raw,
+                        _ => ParseJsonValue(raw.Trim()),
+                    };
 
                 if (ve < 0) break;
                 pos = ve + valClose.Length;

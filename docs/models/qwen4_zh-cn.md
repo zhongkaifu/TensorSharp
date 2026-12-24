@@ -478,6 +478,11 @@ Flash Next 的测量不能代表 Qwen4 性能。实现细节见[预览版卡片]
 Flash Next 的模板。Qwen4 使用紧凑的 `<think>` / `<think></think>` 生成后缀，
 把工具结果渲染为 `role: "tool"` 回合，并按模板约定保留此前的 assistant 思考。
 
+模板用 Python 的 `str` 写出标量参数，所以模型会把布尔参数写成
+`<parameter=recursive>` `True`。参数按工具声明的 schema 定型：这次调用到达客户端时是
+`"recursive": true`，字符串参数则把 `2026`、`true` 这样的文本保留为字符串
+（[规则](../../FEATURES_zh-cn.md#工具调用--函数调用)）。
+
 在 `/v1/chat/completions` 上，`tool_choice` 设为 `"required"` 或指定函数时，
 [XML 工具语法](../../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs)限制模型只能调用请求声明的函数。
 关闭思考时从首个 token 开始约束，开启时从 `</think>` 后开始。
