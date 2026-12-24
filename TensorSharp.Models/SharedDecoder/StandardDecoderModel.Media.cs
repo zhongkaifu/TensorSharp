@@ -113,9 +113,9 @@ namespace TensorSharp.Models
         /// a ring step carries (<see cref="RingStepRowsInUse"/>), which is where a lone prompt's forward was always cut when
         /// it started at position 0 on rings. On the grid the cut no longer moves with where a forward starts (a prefix
         /// reused from the cache, a step the scheduler ended earlier beside other requests), and a context its rings hold
-        /// whole is cut the same way.
+        /// whole is cut the same way. Before the rings are planned, the rows they are planned with by default.
         /// </summary>
-        internal int MediaJointRows => RingStepRowsInUse;
+        internal int MediaJointRows => RingStepRowsInUse > 0 ? RingStepRowsInUse : RingStepRows;
 
         /// <summary>
         /// What the masks ask of everything that cuts a prompt into forwards (<see cref="IModelArchitecture.MediaStepPolicy"/>):

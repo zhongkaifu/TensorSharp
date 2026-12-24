@@ -76,7 +76,7 @@ public sealed class MediaPromptBesideDecodeTests : IDisposable
     private static bool IsCpu(BackendType backend) => backend is BackendType.Cpu or BackendType.GgmlCpu;
 
     /// <summary>What the same answer may differ by where the forwards' row counts differ, or on a GPU.</summary>
-    private const double Noise = RowCountRounding.GemmaFloatFixtureNoise;
+    private static double Noise(BackendType backend) => RowCountRounding.GemmaFloatFixtureNoise(backend);
 
     [Theory]
     [InlineData("managed")]
@@ -136,9 +136,9 @@ public sealed class MediaPromptBesideDecodeTests : IDisposable
             Assert.True(beside.Logits.AsSpan().SequenceEqual(alone.Logits),
                 $"{label}: the prompt beside a decoding request answers {same:E3} from the prompt alone (the same forwards: bit for bit)");
         else
-            Assert.True(same <= Noise, $"{label}: the prompt beside a decoding request answers {same:E3} from the prompt alone");
-        Assert.True(small <= Noise, $"{label}: the prompt under a budget smaller than its groups answers {small:E3} from the prompt alone");
-        Assert.True(apart > Noise, $"{label}: with the cap's cuts the prompt answers as it does alone ({apart:E3}): the case does not show the defect");
+            Assert.True(same <= Noise(backend), $"{label}: the prompt beside a decoding request answers {same:E3} from the prompt alone");
+        Assert.True(small <= Noise(backend), $"{label}: the prompt under a budget smaller than its groups answers {small:E3} from the prompt alone");
+        Assert.True(apart > Noise(backend), $"{label}: with the cap's cuts the prompt answers as it does alone ({apart:E3}): the case does not show the defect");
     }
 
     /// <summary>
@@ -188,10 +188,10 @@ public sealed class MediaPromptBesideDecodeTests : IDisposable
                 $"the second image again reused {back.Reused} of {two.Length}, {backRel:E3}");
             // The text before the image (whole, or its full pages), and no row of the image.
             Assert.InRange(after.Reused, 32, 33);
-            Assert.True(afterRel <= Noise, $"{backend}: after the prompt with a second image the prompt answers {afterRel:E3} from a fresh engine");
+            Assert.True(afterRel <= Noise(backend), $"{backend}: after the prompt with a second image the prompt answers {afterRel:E3} from a fresh engine");
             Assert.InRange(again.Reused, 41, one.Length + 2);   // (its two generated tokens could match too)
-            Assert.True(againRel <= Noise, $"{backend}: the longer prompt answers {againRel:E3} from a fresh engine");
-            Assert.True(backRel <= Noise, $"{backend}: the second image's prompt answers {backRel:E3} from a fresh engine");
+            Assert.True(againRel <= Noise(backend), $"{backend}: the longer prompt answers {againRel:E3} from a fresh engine");
+            Assert.True(backRel <= Noise(backend), $"{backend}: the second image's prompt answers {backRel:E3} from a fresh engine");
         }
 
         // What continuing the matched tokens (rows 0-42) would answer: the first image's rows as the second one behind them
@@ -209,7 +209,7 @@ public sealed class MediaPromptBesideDecodeTests : IDisposable
             Assert.True(model.TryTruncateKVCache(43));
             double staleRel = RelL2(Forward("one", one, 43), freshOne.Logits);
             _output.WriteLine($"{backend}: continuing the first image's rows that read the second one answers {staleRel:E3} from a fresh engine");
-            Assert.True(staleRel > Noise, $"{backend}: rows that read another prompt's image answer as the prompt's own ({staleRel:E3}): the case does not show the defect");
+            Assert.True(staleRel > Noise(backend), $"{backend}: rows that read another prompt's image answer as the prompt's own ({staleRel:E3}): the case does not show the defect");
         }
     }
 

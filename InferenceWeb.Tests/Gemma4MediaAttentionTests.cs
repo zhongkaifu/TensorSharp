@@ -741,10 +741,10 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         bool cpu = backend is BackendType.Cpu or BackendType.GgmlCpu;
-        const double noise = RowCountRounding.GemmaFloatFixtureNoise;
+        double noise = RowCountRounding.GemmaFloatFixtureNoise(backend);
         //                     0         1         2         3
-        //                     0123456789012345678901234567890123456789
-        const string layout = "TTTIIIIIIIITTIIIIIIIITTIIIIIIIITTTTTTTTT";   // three 8-row images in 40 rows
+        //                     012345678901234567890123456789012345678
+        const string layout = "TTTIIIIIIIITTIIIIIIIITTIIIIIIIITTTTTTTT";   // three 8-row images in 39 rows (the last step takes 8)
         // (A 32-key window: the question's rows read the images on the sliding layers too. Float weights, and attention that
         // weighs in the answer: with the quantized fixture a cut inside a group moves the logits by 6e-3 to 9.5e-3, which its
         // own rounding by row count comes near.)
@@ -769,7 +769,7 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
             }
             // [0, 3) the text before the first group, then a group a step: rows 3-15 and 16-30 (the grid line lies inside
             // the second image), then the text.
-            Assert.Equal(new[] { 3, 16, 31, 39 }, planned);
+            Assert.Equal(new[] { 3, 16, 31 }, planned);
 
             float[] whole = Run(model, layout);
             double plannedRel = RelL2(Run(model, layout, planned.ToArray()), whole);
