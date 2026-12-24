@@ -623,6 +623,9 @@ namespace TensorSharp.Models
             /// <summary>Return each sequence's last row after the final norm [hidden, sequences] (a step driver's input:
             /// speech output); with <see cref="LastRowLogits"/> false the step runs no head.</summary>
             public bool LastRowHidden { get; init; }
+            /// <summary>Whether anything reads the stream that leaves the stack: the head, a draft layer, the host. A prompt's
+            /// steps before its last run for the caches they write.</summary>
+            public bool ReadsStream => LastRowLogits || AllRowLogits || LastRowHidden || CaptureFinal || FollowDraft != DraftFollow.None;
             /// <summary>Keep the recurrent state after every row (a verify the accept count rewinds).</summary>
             public bool RecurrentSnapshots { get; init; }
             public int InitialVerifySnapshotCapacity { get; init; }
@@ -1959,11 +1962,14 @@ namespace TensorSharp.Models
             CachedGraph graph;
             StepOutputs outputs;
             bool owned;
+            // A kept step is moved on by writing its inputs anew, once its last run was read back; a prompt's few rows whose
+            // results nobody reads may still be running (direct CUDA replayed them over the rows of the replay before).
+            bool advances = request.PositionTable == null && (request.ReadsStream || request.CaptureLayers.Length > 0);
             try
             {
                 graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
                     step => EmitStep(step, hidden, request), out outputs, out owned, shape: request.Shape,
-                    advanceHidden: request.PositionTable == null ? hidden : null, followDFlash: request.FollowDFlash,
+                    advanceHidden: advances ? hidden : null, followDFlash: request.FollowDFlash,
                     batchedTokenDecode: request.BatchedTokenDecode);
             }
             catch (InvalidOperationException ex) when (request.PackedEmbedding != null && IsGraphAllocationFailure(ex))
@@ -3204,9 +3210,7 @@ namespace TensorSharp.Models
         /// </summary>
         private int UnreadStreamFrom(GraphRequest request, int from, int to)
         {
-            if (request.LastRowLogits || request.AllRowLogits || request.LastRowHidden || request.CaptureFinal
-                || request.FollowDraft != DraftFollow.None || to != Config.NumLayers || to <= from || _productTaps != null
-                || UnreadStreamPruningDisabledForTests)
+            if (request.ReadsStream || to != Config.NumLayers || to <= from || _productTaps != null || UnreadStreamPruningDisabledForTests)
                 return -1;
             int tail = PrunesKvSharedRows ? KvSharedTailStart : -1, unread = tail > from ? tail : to;
             if (unread == to && !LeavesOutLastFeedForward(to - 1)) return -1;
