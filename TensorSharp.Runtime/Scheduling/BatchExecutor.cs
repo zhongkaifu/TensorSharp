@@ -2778,14 +2778,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>
         /// A prompt chunk with media that found no device memory (<see cref="DeviceMemoryExhaustedException"/>): what ran of it
         /// completes. Where nothing did, the request gives its slot back beside running ones and is admitted again once one of them
-        /// has finished - nothing of it was streamed, so its recompute is its prompt again - and fails with the numbers alone.
+        /// has finished - nothing of it was streamed, so its recompute is its prompt again (and one that computes its reply again after
+        /// it does that once more) - and fails with the numbers alone.
         /// (It does not wait in place as a text batch's rows do: chunks with media run one request at a time, so two of them
         /// would wait for each other's memory.)
         /// </summary>
         private void CompleteMediaWithoutMemory(SequenceState seq, int[] chunk, DeviceMemoryExhaustedException ex, List<SequenceStepResult> results)
         {
             int ran = Math.Clamp(ex.RowsRun!.GetValueOrDefault(seq.RequestId), 0, chunk.Length);
-            bool waits = ran == 0 && _scheduler.RunningCount > 1 && seq.OutputTokens.Count == 0 && !seq.EarlyFirstTokenPublished;
+            bool waits = ran == 0 && _scheduler.RunningCount > 1
+                && (seq.RecomputedOutputTokens > 0 || (seq.OutputTokens.Count == 0 && !seq.EarlyFirstTokenPublished));
             if (ran > 0 || waits) NoteMemoryDeferral(new[] { seq.RequestId }, new[] { ran }, new[] { chunk }, ex);
             if (ran > 0)
             {

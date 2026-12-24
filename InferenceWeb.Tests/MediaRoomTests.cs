@@ -197,11 +197,11 @@ public sealed class MediaRoomTests : IDisposable
     }
 
     /// <summary>A request that runs beside the picture for <paramref name="reply"/> steps.</summary>
-    private static SequenceState Running(int reply)
+    private static SequenceState Running(int reply, string id = "run")
     {
         SamplingConfig untilTheLimit = SamplingConfig.Greedy;
         untilTheLimit.IgnoreEos = true;
-        return new("run", Enumerable.Range(50, 40).ToList(), reply, 16, untilTheLimit, cacheScope: "run");
+        return new(id, Enumerable.Range(50, 40).ToList(), reply, 16, untilTheLimit, cacheScope: id);
     }
 
     /// <summary>What the picture's turn answers on a device with room, after <paramref name="before"/> in its conversation.</summary>
@@ -509,19 +509,21 @@ public sealed class MediaRoomTests : IDisposable
         lock (host.Model.GpuComputeLock) Assert.Equal(Logits("prompt"), Logits("reply"));
     }
 
-    /// <summary>A reply to a picture runs beside another one and no step of them finds memory: the picture's request, the younger, gives its
-    /// slot back and computes its prompt and what it said again once the other has finished. Each token of it is drawn from the logits it
-    /// is drawn from where there is memory, but for what a row's K/V in F16 takes from the rows it is computed with.</summary>
+    /// <summary>A reply to a picture runs beside others and no step of them finds memory: the picture's request, the youngest, gives its slot
+    /// back and computes its prompt and what it said again once another has finished. Finds that no memory either, beside a reply that
+    /// still runs, it waits for that one too. Each token of it is drawn from the logits it is drawn from where there is memory, but for
+    /// what a row's K/V in F16 takes from the rows it is computed with.</summary>
     [Theory]
-    [InlineData(4)]
-    [InlineData(7)]
-    public async Task APicturesReplyThatGaveItsSlotBackGoesOnAsItWas(int after)
+    [InlineData(4, 1)]
+    [InlineData(7, 1)]
+    [InlineData(4, 2)]
+    public async Task APicturesReplyThatGaveItsSlotBackGoesOnAsItWas(int after, int times)
     {
         const int Reply = 12;
         async Task<(float[][] Logits, int Preemptions)> Serve(bool full)
         {
             using var host = new Host(this, TestGates.PinnedGgmlBackend, weights: SyntheticGguf.GgmlType.F32);
-            SequenceState run = Running(40);
+            SequenceState[] others = Enumerable.Range(1, times).Select(i => Running(40 * i, $"run{i}")).ToArray();
             Prepared turn = host.Prepare("picture", "p");
             var largest = new SamplingConfig { Temperature = 1f, TopK = 1, TopP = 1f, RepetitionPenalty = 1f, IgnoreEos = true };   // (drawn from the logits)
             var picture = new SequenceState("p", turn.Tokens, Reply, 16, largest, mediaSpans: turn.Spans, cacheScope: "picture");
@@ -532,18 +534,19 @@ public sealed class MediaRoomTests : IDisposable
                     logits[picture.NumComputedTokens - turn.Tokens.Count] = (float[])row.Clone();
             };
             if (full)
-                host.Model.ForwardAllocationFailureForTests = (_, counts) => picture.PreemptionCount == 0 && picture.OutputTokens.Count >= after
-                    && counts.All(c => c == 1);
-            InferenceRequestHandle running = host.Engine.SubmitRequest(run);
-            await foreach (int _ in running.Tokens.ReadAllAsync()) break;
+                host.Model.ForwardAllocationFailureForTests = (ids, counts) => picture.OutputTokens.Count >= after && host.Model.RunningSlotCountForTests > 1
+                    && (picture.PreemptionCount == 0 ? counts.All(c => c == 1) : picture.PreemptionCount < times && ids.Contains("p"));
+            InferenceRequestHandle[] running = others.Select(r => host.Engine.SubmitRequest(r)).ToArray();
+            foreach (InferenceRequestHandle handle in running)
+                await foreach (int _ in handle.Tokens.ReadAllAsync()) break;
             await host.Finish(picture);
-            await running.Completion.WaitAsync(TimeSpan.FromMinutes(2));
+            foreach (InferenceRequestHandle handle in running) await handle.Completion.WaitAsync(TimeSpan.FromMinutes(2));
             Assert.Equal(Reply, picture.OutputTokens.Count);
             return (logits, picture.PreemptionCount);
         }
         var plain = await Serve(full: false);
         var again = await Serve(full: true);
-        Assert.Equal((0, 1), (plain.Preemptions, again.Preemptions));
+        Assert.Equal((0, times), (plain.Preemptions, again.Preemptions));
         double[] apart = plain.Logits.Zip(again.Logits, (x, y) => Math.Sqrt(x.Zip(y, (a, b) => (double)(a - b) * (a - b)).Sum() / x.Sum(a => (double)a * a))).ToArray();
         // (Relative L2, measured on ggml's CPU backend: at most 5.4e-5, and 4.6e-2 to 6.4e-2 where the step's rows took a text's positions.)
         Assert.All(apart, distance => Assert.InRange(distance, 0, 1e-3));
