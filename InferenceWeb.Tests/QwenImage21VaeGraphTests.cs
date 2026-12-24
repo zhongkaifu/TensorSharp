@@ -48,11 +48,23 @@ public sealed class QwenImage21VaeGraphTests(ITestOutputHelper output)
         return Math.Sqrt(sq / Math.Max(norm, 1e-300));
     }
 
-    [Theory]
-    [InlineData(1f, 2e-3)]
-    [InlineData(4e4f, 1e-2)]   // the first convolutions read values near 2e5
-    public void TheWholeGraphDecodesAsTheManagedPath(float latentScale, double bound)
+    // Measured (relative L2 to the managed path; decode at scale 1, at 4e4, encode): ggml_cpu 3.0e-6, 9.3e-7, 1.4e-7;
+    // ggml_cuda on an A40 1.4e-6, 6.9e-7, 1.5e-7 and on an RTX PRO 4000 Blackwell 1.9e-4, 7.0e-7, 5.4e-6 (the same
+    // graph: the libraries pick other kernels there); ggml_vulkan 1.9e-3, 1.2e-3, 1.4e-4 (F16 operands). The bounds
+    // leave each backend a few times its measured distance, and a wrong graph is orders of magnitude past them.
+    private static double Bound => TestGates.PinnedGgmlBackendType switch
     {
+        GgmlBackendType.Vulkan or GgmlBackendType.Metal => 5e-3,
+        GgmlBackendType.Cuda => 1e-3,
+        _ => 1e-4,
+    };
+
+    [Theory]
+    [InlineData(1f)]
+    [InlineData(4e4f)]   // the first convolutions read values near 2e5
+    public void TheWholeGraphDecodesAsTheManagedPath(float latentScale)
+    {
+        double bound = Bound;
         GgmlBasicOps.EnsureBackendAvailable(TestGates.PinnedGgmlBackendType);
         var store = new QwenImage21VaeMemoryTests.TinyVaeStore(31);
         VaeLatent latent = Latent(32, 3, 4, latentScale);
@@ -121,7 +133,7 @@ public sealed class QwenImage21VaeGraphTests(ITestOutputHelper output)
         {
             double rel = RelativeL2(expected.Data, actual.Data);
             output.WriteLine($"encode: whole graph {(encoderGraph ? "built" : "refused")}, vs the managed path relative L2 {rel:E3}");
-            Assert.True(rel <= 2e-3, $"the encode is {rel:E3} from the managed encode");
+            Assert.True(rel <= Bound, $"the encode is {rel:E3} from the managed encode (bound {Bound:E1})");
         }
         finally
         {

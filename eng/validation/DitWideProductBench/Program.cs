@@ -47,6 +47,11 @@ string[] types = Arg(args, "--types", "q4_k,q5_k,q6_k").Split(',', StringSplitOp
 int[] rowCounts = Arg(args, "--rows", "256,512,1024,2048,4096").Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
 int reps = int.Parse(Arg(args, "--reps", "15"), CultureInfo.InvariantCulture);
 bool guard = args.Contains("--guard");
+// --outlier S: activation column 7 of every token times S (a power of two keeps it exact in BF16): a "massive
+// activation" channel, as real diffusion transformers carry. The route's operands are then the same BF16 values on every
+// card, so a difference between two cards' route_head is the multiply's own accumulation (a tensor core that aligns
+// small products to a large partial sum and truncates them), and ref_head is the exact F32 product to hold both to.
+double outlier = double.Parse(Arg(args, "--outlier", "0"), CultureInfo.InvariantCulture);
 long familyMinRows = long.Parse(Arg(args, "--min-rows", "0"), CultureInfo.InvariantCulture);
 
 GgmlBasicOps.EnsureBackendAvailable(backend);
@@ -97,6 +102,8 @@ unsafe
             int maxRows = rowCounts.Max();
             float* x = (float*)NativeMemory.AlignedAlloc((nuint)((long)inRows * maxRows * sizeof(float)), 64);
             for (long i = 0, n = (long)inRows * maxRows; i < n; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+            if (outlier != 0)
+                for (long r = 0; r < maxRows; r++) x[r * inRows + 7] *= (float)outlier;
             try
             {
                 foreach (int rows in rowCounts)
@@ -144,6 +151,31 @@ unsafe
                             result[arms[a].Name + "_min_ms"] = Math.Round(times[a][0], 3);
                             result[arms[a].Name + "_head"] = plans[a].Outputs[0][0];
                         }
+                        if (outlier != 0 && backend == GgmlBackendType.Cuda && wBytes <= int.MaxValue)
+                        {
+                            // The exact F32 product and the route's own, outside a graph, at this row count: four values.
+                            var wq = new byte[wBytes];
+                            Marshal.Copy((IntPtr)w, wq, 0, wq.Length);
+                            var xs = new float[(long)inRows * rows];
+                            Marshal.Copy((IntPtr)x, xs, 0, xs.Length);
+                            float[] exact = GgmlCudaWideProducts.ReferenceProductForTests(ggmlType, inRows, outRows, rows, wq, xs);
+                            float[] routed = GgmlCudaWideProducts.RouteProductForTests(ggmlType, inRows, outRows, rows, wq, xs);
+                            // The same products without the massive column: what the small terms alone sum to.
+                            for (long r = 0; r < rows; r++) xs[r * inRows + 7] = 0f;
+                            float[] small = GgmlCudaWideProducts.ReferenceProductForTests(ggmlType, inRows, outRows, rows, wq, xs);
+                            double err2 = 0, small2 = 0, bias = 0;
+                            for (int i = 0; i < exact.Length; i++)
+                            {
+                                double e = routed[i] - (double)exact[i];
+                                err2 += e * e; small2 += (double)small[i] * small[i]; bias += e;
+                            }
+                            result["outlier"] = outlier;
+                            result["ref_head"] = exact[0];
+                            result["probe_head"] = routed[0];
+                            result["small_head"] = small[0];
+                            result["err_over_small"] = Math.Sqrt(err2 / Math.Max(small2, 1e-300));
+                            result["mean_err"] = bias / exact.Length;
+                        }
                     }
                     finally
                     {
@@ -151,7 +183,9 @@ unsafe
                         // The next row count binds another length at this address: its device copy goes with these plans.
                         executor.Invalidate((IntPtr)x);
                     }
-                    Console.WriteLine(JsonSerializer.Serialize(result));
+                    // An arm that overflowed (ggml's kernel without its guard on values past the F16 range) reports a named literal.
+                    Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions
+                        { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals }));
                 }
             }
             finally

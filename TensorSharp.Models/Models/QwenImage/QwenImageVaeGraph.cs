@@ -104,7 +104,7 @@ namespace TensorSharp.Models.QwenImage
             Side side = SideFor(decoder: false);
             if (side == null) return false;
             var outp = new float[2L * LatentChannels * lh * lw];
-            if (!Run(side, chw, W, H, PixelChannels, outp) || !Finite21(outp)) return false;
+            if (!Ran(Run(side, chw, W, H, PixelChannels, outp), decoder: false) || !Finite21(outp)) return false;
             z32 = outp;
             return true;
         }
@@ -116,7 +116,7 @@ namespace TensorSharp.Models.QwenImage
             Side side = SideFor(decoder: true);
             if (side == null) return false;
             var outp = new float[(long)PixelChannels * H * W];
-            if (!Run(side, latent, lw, lh, LatentChannels, outp) || !Finite21(outp)) return false;
+            if (!Ran(Run(side, latent, lw, lh, LatentChannels, outp), decoder: true) || !Finite21(outp)) return false;
             rgb = outp;
             return true;
         }
@@ -138,6 +138,22 @@ namespace TensorSharp.Models.QwenImage
                 return GgmlBasicOps.TryQwenVaeRun(in a);
             }
         }
+
+        /// <summary>Names why the device declined a direction's graph (an allocation it could not make at this size, an
+        /// op it does not run), once a direction: the per-convolution path then runs, several times slower, and nothing
+        /// else would say so.</summary>
+        private bool Ran(bool ran, bool decoder)
+        {
+            if (ran) return true;
+            ref bool told = ref decoder ? ref _toldDecoder : ref _toldEncoder;
+            if (!told)
+                Console.WriteLine($"  [vae-fused] the device declined the {(decoder ? "decoder" : "encoder")} graph (" +
+                    GgmlBasicOps.LastNativeError("no native error") + "); using the per-conv path.");
+            told = true;
+            return false;
+        }
+
+        private bool _toldDecoder, _toldEncoder;
 
         private bool Finite21(float[] values)
         {

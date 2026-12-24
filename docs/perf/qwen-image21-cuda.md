@@ -225,14 +225,32 @@ the A40, 0.69-0.70 against 0.709 s and 0.462 against 0.465 s on the Blackwell.
 tests, and on random operands its product is closer to the exact one than ggml's
 kernel (2.3e-3 against 3.6-3.9e-3 relative). On the Turbo file it changes the
 picture, so it was held to the F32 arm (`TS_H3_CUDA_F32_PRODUCTS=1`, which now
-also runs Q4_K, Q5_K, Q6_K and Q8_0 products as exact F32; `QwenImage21DenoiserAB
---out` / `--against`). Blackwell, relative L2 of a step's velocity from the F32
-arm, steps 1 / 2 / 3: default 1.68e-2 / 3.11e-2 / 1.70e-2; every product on
-MMQ 3.20e-2 / 5.42e-2 / 1.90e-2; Q5_K routed 4.85e-2 / 3.61e-2 / 4.92e-2. The
-final picture moved the other way (31.53 -> 35.95 dB to the F32 arm's picture),
-and the route is worth about 2% of a Blackwell step (per product at 4,096 rows
-it is 1.00-1.07x ggml's kernel there, 1.15-1.18x with the power-of-two guard's
-two passes it removes; `eng/validation/DitWideProductBench`), so it stays off.
+also runs Q4_K, Q5_K, Q6_K and Q8_0 products as exact F32): a step's velocity
+on the probe's fixed inputs (`QwenImage21DenoiserAB --out` / `--against`,
+relative L2 at steps 1 / 2 / 3) and the final picture of the real request
+(PSNR to the F32 arm's picture), both required to be at least as close as
+before.
+
+| Turbo Q5_K_S 1024x1024, against the F32 arm | Blackwell: velocity | Blackwell: picture | A40: velocity | A40: picture |
+|---|---|---:|---|---:|
+| default routes (Q4_K and Q6_K on BF16) | 1.68e-2 / 3.11e-2 / 1.70e-2 | 31.53 dB | 1.61e-1 / 1.17e-1 / 1.44e-1 | 38.44 dB |
+| every product on ggml's MMQ | 3.20e-2 / 5.42e-2 / 1.90e-2 | 39.99 dB | 1.47e-2 / 6.56e-2 / 1.69e-2 | 32.96 dB |
+| Q5_K routed too | 4.85e-2 / 3.61e-2 / 4.92e-2 | 35.95 dB | not measured | not measured |
+
+Q5_K routed does not meet the rule (velocities farther, picture closer), so it
+stays off; it is worth about 2% of a Blackwell step (per product at 4,096 rows
+the route is 1.00-1.07x ggml's kernel there, 1.15-1.18x with the power-of-two
+guard's two passes it removes; `eng/validation/DitWideProductBench`).
+
+The table also says what these two measures are worth. They disagree with each
+other on both cards, and the cards disagree about the same routes, although
+the routes' products agree between the cards to 1e-6 on synthetic operands at
+the real shapes (uniform, and with a column 1,024 times the rest). On the A40
+the default's distance on the probe is not the attention's (the F32 arm with
+ggml's attention is 7.5e-3 from the F32 arm with cuDNN's; the default with
+ggml's attention is 1.55e-1 from its own F32 arm), nor the fused nodes' or CUDA
+graphs'. Every arm here is within rounding of the same weights; one probe input
+and one seed do not rank them. A ranking needs several prompts and seeds.
 
 ## VAE execution
 
