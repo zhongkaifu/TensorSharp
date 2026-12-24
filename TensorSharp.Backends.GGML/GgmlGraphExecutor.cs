@@ -167,9 +167,12 @@ namespace TensorSharp.GGML
                 TokenInt8Products = GgmlGraph.TakesTokenInt8Products(backend),
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                // The same bits as the host's values, made where they are read (tsg_cuda_fill_graph_causal_mask_f16): a prompt
+                // step's mask is as wide as its context, 33 MB for 512 rows at 32K keys and 134 MB at 128K, and the host had
+                // filled it and uploaded it with the device idle at every step.
                 StructuralCausalMasks = backend switch
                 {
-                    GgmlBackendType.Cuda => Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
+                    GgmlBackendType.Cuda => true,
                     GgmlBackendType.Metal => OperatingSystem.IsMacOS()
                         && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0"
                         && MetalCausalMasksSupported(),

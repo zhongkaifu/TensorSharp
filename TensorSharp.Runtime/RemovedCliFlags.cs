@@ -570,6 +570,9 @@ namespace TensorSharp.Runtime
             ("TS_SCHED_PIPELINE_DECODE",
                 "no model keeps two decode groups in flight any more (the layer-split engine that did was removed); every "
                 + "decode step runs its sequences as one batch, and the switch was removed with the pipelined path."),
+            ("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS",
+                "prompt steps on ggml_cuda always take their causal masks as patterns the device fills, with the bits the host had "
+                + "filled and uploaded; the switch was removed."),
             ("TS_SCHED_MIXED_STEP",
                 "no model carries a prompt chunk inside its batched verify any more (the direct-CUDA Qwen engine that did was "
                 + "removed); TS_SCHED_MIXED_PREFILL_TOKENS still bounds a step's prompt tokens beside its decodes."),

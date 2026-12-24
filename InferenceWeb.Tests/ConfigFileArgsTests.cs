@@ -730,7 +730,7 @@ public class ConfigFileArgsTests : IDisposable
         string config = Path.Combine(RepoRoot(), "config");
         using var environment = new NativeEnvScope();
         string[] longContextFlags = ["TS_GGML_CUDA_SPARSE_PREFILL", "TS_GGML_CUDA_QSA_PREFILL_PAIR",
-            "TS_GGML_CUDA_QSA_PREFILL_TOP_K", "TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS", "TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX",
+            "TS_GGML_CUDA_QSA_PREFILL_TOP_K", "TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX",
             "TS_Q4E_CUDA_PACKED_HC_SOLO_VERIFY", "TS_Q4E_CUDA_PACKED_GDN_SOLO_VERIFY"];
         environment.Set("TS_SCHED_MAX_RUNNING_SEQS", configuredLimit);
         environment.Set("TS_KV_INITIAL_TOKENS", null);

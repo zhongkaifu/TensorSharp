@@ -148,8 +148,8 @@ the kernel and stream organization used by SGLang for Qwen4.
   can then normalize the entire score matrix in a single pass.
 - `TS_GGML_CUDA_SPARSE_PREFILL=1` lets the executor attend to selected cells
   directly during eligible single-GPU F16 KV prefill. It reuses the graph's
-  QSA picks and causal tail. `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` creates
-  live causal masks on the device and skips masks that the lowered graph no longer reads.
+  QSA picks and causal tail. (Prompt steps on `ggml_cuda` always create their live
+  causal masks on the device and skip masks that the lowered graph no longer reads.)
 - `TS_GGML_CUDA_QSA_PREFILL_TOP_K=1` fuses exact TopK512 selection with the
   expansion into visible K/V cells for eligible sparse prefill with at least
   256 query rows, 4,096 score columns, and a 64 MiB FP32 score matrix. Equal
@@ -239,7 +239,7 @@ On Apple Silicon, the MLX tensor executor can score `LightningIndexer` in
 FP32 on Metal. Published Qwen4 checkpoints use `--backend ggml_metal` for
 their mapped n-gram tables and supported expert formats.
 
-MLX and GGML Metal consume structural causal-mask descriptors from the shared runtime and construct the mask on
+GGML CUDA, MLX and GGML Metal consume structural causal-mask descriptors from the shared runtime and construct the mask on
 the device. Set `TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` or `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` to retain host
 construction. The common weight loader excludes host-only lookup tables from MLX eager preload and mmap wiring;
 this memory policy does not by itself enable production Qwen4 on MLX.
