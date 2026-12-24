@@ -223,6 +223,21 @@ namespace TensorSharp.Models
             return sysctlbyname(name, &value, &length, null, 0) == 0 ? value : 0;
         }
 
+        /// <summary>The processor's name on a Mac ("Apple M5 Pro"); null elsewhere or when the system does not report it.</summary>
+        internal static unsafe string MacProcessorName()
+        {
+            if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())) return null;
+            byte* text = stackalloc byte[128];
+            nuint length = 127;
+            try
+            {
+                if (sysctlbyname("machdep.cpu.brand_string", text, &length, null, 0) != 0) return null;
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return null; }
+            text[Math.Min(length, 127)] = 0;
+            return System.Runtime.InteropServices.Marshal.PtrToStringUTF8((IntPtr)text);
+        }
+
         [System.Runtime.InteropServices.LibraryImport("libc", EntryPoint = "sysctlbyname",
             StringMarshalling = System.Runtime.InteropServices.StringMarshalling.Utf8)]
         private static unsafe partial int sysctlbyname(string name, void* value, nuint* length, void* newValue, nuint newLength);
