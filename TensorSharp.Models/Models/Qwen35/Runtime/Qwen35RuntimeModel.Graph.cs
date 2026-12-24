@@ -679,7 +679,12 @@ namespace TensorSharp.Models
                 if (!separateWindow)
                     step.BeginFused(GraphFusion.DeltaNetPrep, stackalloc[] { window, qkv, convW, alphaRaw, betaRaw, dt, a },
                         stackalloc long[] { dk, kHeads, dv, vHeads }, stackalloc[] { eps });
-                int beta = step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, count, 1);
+                // Shaped before the sigmoid, as llama.cpp's graph: the recurrence then reads the activation itself, which ggml-cuda
+                // computes with the gate and the norms inside the recurrence's kernel (its prologue fusion). Strided rows
+                // (a verify window's, read in the packed projection) are shaped after it.
+                int beta = windowViews && count > 1
+                    ? step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, count, 1)
+                    : step.Op(GraphOp.Sigmoid, step.Reshape(betaRaw, 1, vHeads, count, 1));
                 int g = step.Op(GraphOp.Mul, step.Op(GraphOp.Softplus, step.Op(GraphOp.Add, alphaRaw, dt)), a);
                 g = step.Reshape(g, 1, vHeads, count, 1);
                 int conv, convIn = -1;

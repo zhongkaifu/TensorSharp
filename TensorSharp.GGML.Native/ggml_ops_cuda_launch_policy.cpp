@@ -10,8 +10,8 @@
 #endif
 
 namespace tsg {
-CudaPdlDefaultResult apply_cuda_pdl_default(bool has_sm12_device) {
-    if (!has_sm12_device || std::getenv("GGML_CUDA_PDL") != nullptr)
+CudaPdlDefaultResult apply_cuda_pdl_default(bool keep) {
+    if (keep || std::getenv("GGML_CUDA_PDL") != nullptr)
         return CudaPdlDefaultResult::Unchanged;
 #ifdef _WIN32
     const int status = _putenv_s("GGML_CUDA_PDL", "0");
@@ -28,31 +28,30 @@ bool configure_cuda_launch_policy() {
     std::call_once(once, [] {
         if (std::getenv("GGML_CUDA_PDL") != nullptr) return;
         // Driver queries neither create a CUDA context nor initialize ggml's
-        // device registry. Keep the workaround scoped to visible SM12 devices.
-        // On the tested RTX 5090, PDL with CUDA graph capture corrupts the
-        // 2-lane -> 4-lane F32 arena fixture starting at its first capture;
-        // disabling PDL alone restores exact logits and recurrent state.
+        // device registry. On an RTX 5090, a build with CUDA 13.4 (ggml da8e2a54,
+        // 2026-10-26) gave wrong logits in captured graphs with PDL on and exact
+        // ones with it off.
         if (cuInit(0) != CUDA_SUCCESS) return; // normal backend discovery reports unavailable devices
         int count = 0;
         if (cuDeviceGetCount(&count) != CUDA_SUCCESS) return;
-        bool affected = false;
+        bool keep = true;
         for (int i = 0; i < count; ++i) {
             CUdevice device;
-            int major = 0;
+            int major = 0, minor = 0;
             if (cuDeviceGet(&device, i) == CUDA_SUCCESS &&
                 cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) == CUDA_SUCCESS &&
-                major == 12) {
-                affected = true;
-                break;
-            }
+                cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) == CUDA_SUCCESS)
+                // TSG_CUDA_COMPILER_*: the compiler that made this library's kernels (CMakeLists.txt)
+                keep = keep && keeps_cuda_dependent_launch(TSG_CUDA_COMPILER_MAJOR, TSG_CUDA_COMPILER_MINOR, major, minor);
         }
-        const auto result = apply_cuda_pdl_default(affected);
+        const auto result = apply_cuda_pdl_default(keep);
         success = result != CudaPdlDefaultResult::Error;
         if (result == CudaPdlDefaultResult::Disabled) {
             // A notice, not a diagnostic: stdout, beside the hosts' other load notices (ModelBase's "Backend: ..."). On
             // stderr it broke the documented refusal contract on every SM12 host (exit 2 and exactly one stderr line, which
             // only ggml's own device list may precede: USAGE.md "Exit codes").
-            std::fprintf(stdout, "[CUDA] SM12 graph compatibility: default GGML_CUDA_PDL=0; CUDA graphs remain enabled.\n");
+            std::fprintf(stdout, "[CUDA] Kernels built with CUDA %d.%d are not checked for programmatic dependent launch on this GPU: "
+                                 "default GGML_CUDA_PDL=0; CUDA graphs remain enabled.\n", TSG_CUDA_COMPILER_MAJOR, TSG_CUDA_COMPILER_MINOR);
             std::fflush(stdout);
         }
     });

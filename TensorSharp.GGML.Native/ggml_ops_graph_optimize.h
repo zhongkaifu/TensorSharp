@@ -27,6 +27,8 @@ public:
     ~tsg_graph_optimize_storage();
     // A context with room for one more tensor's metadata (no data).
     ggml_context * context();
+    // The nodes the optimizer's requests put in the graph for the allocator (tsg_drop_allocation_nodes takes them out).
+    std::vector<const ggml_tensor *> allocation_nodes;
 private:
     std::vector<ggml_context *> contexts_;
 };
@@ -47,6 +49,13 @@ private:
 // runs before it. Scratch requested with a full ctx and no storage is refused (std::runtime_error).
 void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_context * ctx, ggml_cgraph * graph,
                                                 tsg_graph_optimize_storage * storage = nullptr);
+
+// Once graph is allocated: takes the nodes tsg_optimize_graph_with_alloc_dependencies put in it out again, and returns how
+// many. They say when memory is taken and given back and compute nothing, but ggml-cuda only fuses nodes that follow each
+// other: the release of one fusion's scratch inside another chain kept that chain's kernels apart (Gemma 4 26B-A4B: 60 norms
+// apart from their weights and every experts' weighted sum, 90 kernels a decode step). ggml's scheduler has such nodes in the
+// graph it allocates, never in one it computes.
+int tsg_drop_allocation_nodes(ggml_cgraph * graph, const tsg_graph_optimize_storage & storage);
 
 // The allocation dependencies of ggml-metal's fusions alone, without the backend's reorder: ggml-metal fuses a
 // graph's chains when it encodes them whatever order they are in, and a fused kernel reads inputs the allocator

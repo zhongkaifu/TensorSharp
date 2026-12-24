@@ -560,6 +560,7 @@ git push origin vX.Y.Z.W
 - 当前工作流以 `TensorSharp.Server.Host`（可运行的服务端）作为服务端应用发布，归档仍沿用 `tensorsharp-server-…` 的名称。v3.4.0.0 及之后的版本发布的是 `TensorSharp.Server.Host`；v3.3.0.0 早于 Server / Server.Host 拆分，因此其服务端归档包含的是 `TensorSharp.Server`。
 - 推送 `v*` 标签会触发归档与 NuGet 工作流；只有所需 job 全部成功后才会发布产物。
 - `-cuda` 归档已内置 CUDA 运行时库（`cudart` / `cublas` / `cublasLt`），但运行时仍需 NVIDIA GPU 与兼容驱动；`-cpu` 归档不需要 GPU。x64 归档需要支持 AVX2 的 CPU：发行工作流设置了 `TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON`。截至 v2026.12.09 的归档则是按当次托管 runner 的 CPU 编译的，是否需要 AVX-512 因版本和归档而异，v2026.12.09 的两个 Windows 归档都需要（[issue #491](https://github.com/zhongkaifu/TensorSharp/issues/491)）。macOS 归档需 Apple Silicon。
+- 在 compute capability 12 的 GPU（GeForce RTX 50、RTX PRO Blackwell、GB10）上，CUDA 归档以关闭程序化依赖启动的方式运行 `ggml_cuda`（`GGML_CUDA_PDL=0`，启动时会打印一行说明）。只有所用 CUDA 编译器经过检查的构建才会开启，目前为 13.0 与 13.2；构建归档所用的 13.4 尚未检查。检查内容见[这里](eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)。
 - 如需预演，可手动触发该工作流（`workflow_dispatch`）并填写 `version` 输入——它会构建全部平台并创建**草稿** Release。可用 `cuda_arch` 输入覆盖 CUDA 构建的目标 GPU 架构。
 
 

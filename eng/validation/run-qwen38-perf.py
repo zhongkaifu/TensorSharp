@@ -30,7 +30,7 @@ DEFAULT_SCENARIOS = "short1k,prefill8k,repeat19k,incremental,agent34,image_repla
 
 # Exact names only: broad TS_*/TENSORSHARP_* matching can expose credentials for
 # unrelated integrations. This is the launch environment, before native startup
-# defaults (for example SM12 PDL compatibility) take effect inside the server.
+# defaults take effect inside the server.
 BENCHMARK_ENVIRONMENT_KEYS = frozenset("""
 MAX_CONTEXT KV_CACHE_DTYPE CUDA_VISIBLE_DEVICES CUDA_DEVICE_ORDER
 GGML_CUDA_DEVICES GGML_CUDA_PDL GGML_CUDA_DISABLE_GRAPHS GGML_CUDA_GRAPH_OPT

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdint>
 #include <vector>
 
@@ -135,6 +136,16 @@ void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_con
     requests.storage = storage;
     run_optimizer(backend, graph, add_request_dependency, grant_scratch, &requests);
     insert_requests(ctx, storage, graph, requests.dependencies, requests.scratch);
+}
+
+int tsg_drop_allocation_nodes(ggml_cgraph * graph, const tsg_graph_optimize_storage & storage) {
+    if (!graph || storage.allocation_nodes.empty()) return 0;
+    const std::unordered_set<const ggml_tensor *> dropped(storage.allocation_nodes.begin(), storage.allocation_nodes.end());
+    const auto end = std::remove_if(graph->nodes, graph->nodes + graph->n_nodes,
+                                    [&dropped](const ggml_tensor * node) { return dropped.count(node) != 0; });
+    const int count = graph->n_nodes - int(end - graph->nodes);
+    graph->n_nodes -= count;
+    return count;
 }
 
 void tsg_add_metal_fusion_alloc_dependencies(ggml_context * ctx, ggml_cgraph * graph) {
@@ -277,11 +288,15 @@ void insert_requests(ggml_context * ctx, tsg_graph_optimize_storage * storage, g
 
     std::vector<ggml_tensor *> original(graph->nodes, graph->nodes + graph->n_nodes);
     graph->n_nodes = 0;
+    const auto place = [graph, storage](ggml_tensor * tensor) {
+        graph->nodes[graph->n_nodes++] = tensor;
+        if (storage) storage->allocation_nodes.push_back(tensor);
+    };
     for (auto * node : original) {
         // Before the node: the allocator gives a scratch its memory here, as the scheduler puts it right before its first
         // user. Its only other edge is its release, below at its `last`.
         if (const auto first = placed.find(node); first != placed.end())
-            for (auto * tensor : first->second) graph->nodes[graph->n_nodes++] = tensor;
+            for (auto * tensor : first->second) place(tensor);
         graph->nodes[graph->n_nodes++] = node;
         const auto found = dependencies.find(node);
         if (found == dependencies.end()) continue;
@@ -294,7 +309,7 @@ void insert_requests(ggml_context * ctx, tsg_graph_optimize_storage * storage, g
             for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); ++s)
                 dep->src[s] = keep[k + s];
             ggml_set_name(dep, "tsg.optimizer_allocation_dependency");
-            graph->nodes[graph->n_nodes++] = dep;
+            place(dep);
         }
     }
 }

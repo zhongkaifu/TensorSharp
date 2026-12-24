@@ -166,7 +166,7 @@ jobs:
 
       # Reuse the CPU-only build made by the managed test project above. Build
       # only these standalone regressions; no GPU backend or model is loaded.
-      - name: Build focused MoE routing and graph-plan regressions
+      - name: Build focused MoE routing, graph-plan and CUDA launch-policy regressions
         run: |
           cmake -S TensorSharp.GGML.Native -B TensorSharp.GGML.Native/build \
             -DCMAKE_BUILD_TYPE=Release -DTENSORSHARP_GGML_NATIVE_BUILD_TESTS=ON \
@@ -174,9 +174,9 @@ jobs:
             -DTENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF \
             -DTENSORSHARP_GGML_NATIVE_ENABLE_METAL=OFF
           cmake --build TensorSharp.GGML.Native/build --config Release --parallel 2 \
-            --target GgmlOpsOrderedMoeRoutingTest GgmlOpsGraphAllocCurrentPlanTest
+            --target GgmlOpsOrderedMoeRoutingTest GgmlOpsGraphAllocCurrentPlanTest GgmlOpsCudaLaunchPolicyTest
       - name: Run focused native CPU regressions
         run: >
           ctest --test-dir TensorSharp.GGML.Native/build -C Release
-          -R '^(ordered-moe-routing-cpu|current-graph-plan-cpu)$'
+          -R '^(ordered-moe-routing-cpu|current-graph-plan-cpu|cuda-launch-policy-[a-z01]+)$'
           --output-on-failure --no-tests=error
