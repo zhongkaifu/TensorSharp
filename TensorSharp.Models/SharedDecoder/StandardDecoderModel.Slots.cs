@@ -1479,9 +1479,11 @@ namespace TensorSharp.Models
         private bool StatesAhead(string requestId) => TryGetSlot(requestId, out Slot slot) && slot.StatesAhead;
 
         /// <summary>The recurrent states of these slots have moved past their lengths, and the step ended there. False where they keep
-        /// none: the step may run again from its start.</summary>
-        private static bool MarkStatesAhead(IEnumerable<Slot> slots)
+        /// none, or only what each position wrote in its own place (<see cref="StatesRewindByPosition"/>): the step, whose rows the
+        /// rings hold beside the ones they read, may run again from its start.</summary>
+        private bool MarkStatesAhead(IEnumerable<Slot> slots)
         {
+            if (!_anyRecurrent || StatesRewindByPosition) return false;
             bool any = false;
             foreach (Slot slot in slots) any |= slot.StatesAhead |= slot.Recurrent != null;
             return any;

@@ -63,6 +63,53 @@ public sealed class StageRepeatTests : IDisposable
         };
     }
 
+    /// <summary>A step whose last stage is refused as often as it is tried: DeepSeek V4.1's slots keep a state, but each position's rows
+    /// lie in its own place, so the step runs again from its first stage, to the bits of a step with room. (Taken for a recurrence, it
+    /// ended its requests; with experts on the host, whose stages are tried once, at the first shortage.)</summary>
+    [Theory]
+    [InlineData("v41", 2, "prompt")]
+    [InlineData("v41", 2, "later turn")]
+    [InlineData("v41", 2, "decode")]
+    [InlineData("v41", 2, "several")]
+    [InlineData("v41-rings", 2, "later turn")]
+    [InlineData("v41-rings", 2, "several")]
+    [InlineData("v41-span", 3, "later turn")]
+    [InlineData("v41-span", 3, "decode")]
+    public void AStepRunsAgainWhereItsStatesLieByPosition(string family, int stages, string kind)
+    {
+        int[][] prompts = { Tokens(41, 5), Tokens(12, 6), Tokens(9, 7) };
+        string[] ids = { "a", "b", "c" };
+        List<float[]> Serve(bool shortage)
+        {
+            using StandardDecoderModel model = Open(family, stages);
+            int[] of = kind == "several" ? new[] { 1, 0, 2 } : new[] { 0 };
+            int[] chunk = Tokens(Math.Min(37, model.MaxSequenceStepRows - 1), 15);   // (not as many as the steps before it: their graph)
+            int[][] rows = kind == "several" ? new[] { new[] { 9 }, chunk, new[] { 17 } } : kind == "decode" ? new[] { new[] { 9 } } : new[] { chunk };
+            int[] starts = kind == "several" ? new[] { prompts[1].Length, 0, prompts[2].Length } : new[] { kind == "prompt" ? 0 : prompts[0].Length };
+            string[] names = of.Select(i => ids[i]).ToArray();
+            for (int i = 0; i < of.Length; i++)
+            {
+                model.EnsureSequenceSlot(names[i], 128);
+                if (starts[i] > 0) Assert.True(model.TryForwardUnified(new[] { names[i] }, new[] { prompts[of[i]] }, new[] { 0 }, new float[1][]));
+            }
+            var logits = new float[names.Length][];
+            int graphs = 0;
+            if (shortage) model.GraphAllocationFailureForTests = (_, _) => ++graphs > stages - 1 && graphs <= stages - 1 + 3;   // (the last stage's)
+            Assert.True(model.TryForwardUnified(names, rows, starts, logits));
+            if (shortage) Assert.True(graphs >= 2 * stages - 1 + 3, $"{graphs} graphs: the step did not run again from its first stage");
+            model.GraphAllocationFailureForTests = null;
+            var all = logits.Select(l => (float[])l.Clone()).ToList();
+            for (int step = 0; step < 6; step++)
+            {
+                Assert.True(model.TryForwardUnified(names, names.Select(_ => new[] { 30 + step }).ToArray(),
+                    starts.Select((at, i) => at + rows[i].Length + step).ToArray(), logits));
+                all.AddRange(logits.Select(l => (float[])l.Clone()));
+            }
+            return all;
+        }
+        AssertBits(Serve(shortage: false), Serve(shortage: true), $"{family} over {stages} stages, {kind}");
+    }
+
     /// <summary>
     /// A pipelined prompt behind <paramref name="start"/> tokens of an earlier turn that finds no memory from wavefront
     /// <paramref name="wavefront"/> on, 12 rows a chunk. Its first rows read the positions before it: a ring of 32 cells still holds
