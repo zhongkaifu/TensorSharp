@@ -208,6 +208,9 @@ namespace TensorSharp.Models
                 {
                     Console.WriteLine($"    Prefill warmup ({warmupLength} tokens): starting...");
                     long prefillStart = Stopwatch.GetTimestamp();
+                    // The cache grows once, before any row is written: a primary that starts at a fresh slot's cells grew for the
+                    // prompt and, for the token after it, again with the prompt's rows moved through the host.
+                    PrepareForPrefill(Math.Min(warmupLength + 1, MaxContextLength));
                     ForwardRefill(warmupPrompt);
                     Forward(new[] { safeToken });
                     double prefillMs = (Stopwatch.GetTimestamp() - prefillStart) * 1000.0 / Stopwatch.Frequency;

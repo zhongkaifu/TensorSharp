@@ -842,7 +842,8 @@ namespace TensorSharp.Models
                 double residencySeconds = phases.Elapsed.TotalSeconds;
 
                 int maxContext = ResolveConfiguredContextLength();
-                int initial = PrimaryCacheAllocationLength(InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext), maxContext);
+                _plannedCacheCells = InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext);
+                int initial = PrimaryCacheAllocationLength(_plannedCacheCells, maxContext);
                 if (initial < maxContext)
                     Console.WriteLine($"Initial {_backend} KV cache allocation: {initial} tokens (grows on demand up to {maxContext}).");
                 InitCaches(initial, maxContext);
@@ -1021,22 +1022,35 @@ namespace TensorSharp.Models
         internal static readonly System.Threading.AsyncLocal<int?> InitialCacheLengthForTests = new();
 
         /// <summary>
-        /// The primary cache's cells at load. Where recorded steps bind slots (<see cref="SlotBoundPolicies"/>, the CUDA executor)
-        /// a unified model serves every request in a slot of its own (<see cref="EnsureSequenceSlot"/>), and the primary serves
-        /// only the warm-up and the paths outside the scheduler, growing on demand (<see cref="EnsureCacheCapacity"/>): it starts
-        /// at a fresh slot's size, and MAX_CONTEXT bounds the window without committing it. Allocated at an explicit 131,072-token
-        /// window, Qwen3.8-27B's primary held 8.5 GB no request used (26,297 against 19,769 MiB at 32,768 tokens), and a 24 or
-        /// 32 GB card then had no room for a 47K-token request's slot (CUDA error 2, HTTP 500; issue #376). An explicit
-        /// TS_KV_INITIAL_TOKENS (<paramref name="initial"/> holds it) bounds it but never makes it larger than a fresh slot: the
-        /// issue #383 configuration's TS_KV_INITIAL_TOKENS=8192 held an 8,192-cell primary (730 MiB of Qwen3.8-27B's F16 K/V
-        /// and states) no request ran in.
+        /// The primary cache's cells at load. A unified model serves every request in a slot of its own
+        /// (<see cref="EnsureSequenceSlot"/>), and the primary serves only the warm-up and the paths outside the scheduler, growing
+        /// on demand (<see cref="EnsureCacheCapacity"/>). Where recorded steps bind slots (<see cref="SlotBoundPolicies"/>, the
+        /// CUDA executor) and where the executor keeps device copies apart from the host tensors (<see cref="KeepsSlotMirrors"/>:
+        /// ggml_cuda, ggml_vulkan) it starts at a fresh slot's size, and MAX_CONTEXT bounds the window without committing it.
+        /// Allocated at an explicit 131,072-token window, Qwen3.8-27B's primary held 8.5 GB no request used (26,297 against
+        /// 19,769 MiB at 32,768 tokens), and a 24 or 32 GB card then had no room for a 47K-token request's slot (CUDA error 2,
+        /// HTTP 500; issue #376); on ggml_cuda the load's warm-up bound the primary whole, 2,760 MiB of a 24 GB card for Gemma 4
+        /// 26B-A4B, and the third 128K-token prompt found no room for its slot. An explicit TS_KV_INITIAL_TOKENS
+        /// (<paramref name="initial"/> holds it) bounds it but never makes it larger than a fresh slot: the issue #383
+        /// configuration's TS_KV_INITIAL_TOKENS=8192 held an 8,192-cell primary (730 MiB of Qwen3.8-27B's F16 K/V and states)
+        /// no request ran in. Elsewhere (Metal, whose caches are the host tensors, committed as they are written; the CPUs; a
+        /// placement whose requests run on the primary) it takes <paramref name="initial"/>.
         /// </summary>
         private int PrimaryCacheAllocationLength(int initial, int maxContext)
         {
-            if (!SlotBoundPolicies || LayerSplitGroup != null)
+            if (LayerSplitGroup != null || !(SlotBoundPolicies || (KeepsSlotMirrors && !(_tpGroup?.NodeCount > 1))))
                 return initial;
             return Math.Max(1, Math.Min(Math.Min(maxContext, FreshSlotTokens), initial));
         }
+
+        /// <summary>The cells the load would have given the primary cache (<see cref="PrimaryCacheAllocationLength"/>'s first
+        /// answer: an explicit window whole), which the expert placement keeps room for beside the experts
+        /// (<see cref="CacheBytes"/>): a request at that window takes them in a slot of its own.</summary>
+        private int _plannedCacheCells;
+
+        /// <summary>The executor binds host tensors into device copies of their own (ggml_cuda, ggml_vulkan): what a cache holds on
+        /// the device is a mirror, made when a graph first binds it.</summary>
+        private bool KeepsSlotMirrors => GraphExecutor is { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } };
 
         /// <summary>The primary cache's cells, whichever cache is active (tests).</summary>
         internal int PrimaryCacheCapacityForTests => _activeKey == null ? _cacheCapacity : _primary?.Capacity ?? 0;

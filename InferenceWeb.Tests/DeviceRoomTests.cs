@@ -223,8 +223,9 @@ public sealed class DeviceRoomTests : IDisposable
         Continue(model, "run");
 
         model.OnSequenceReleased("run");
-        var refused = Assert.Throws<InvalidOperationException>(() => unified.EnsureSequenceSlot("second", 2048));
+        var refused = Assert.Throws<SequenceRoomExhaustedException>(() => unified.EnsureSequenceSlot("second", 2048));
         Assert.Contains("2,048 cells", refused.Message);
+        Assert.True(refused.NeededBytes > 0 && refused.FreeBytes >= 0, $"needed {refused.NeededBytes}, free {refused.FreeBytes}");
         Assert.Contains("refused before any of it ran", refused.Message);
         Assert.Equal(1, model.SlotRefusals);
         Assert.False(model.HasFusedSequenceCache("second"));
@@ -246,7 +247,7 @@ public sealed class DeviceRoomTests : IDisposable
         using Qwen35RuntimeModel model = Create();
         model.DeviceRoomForTests = () => (GB / 2, 16 * GB);
         model.RetainedPayloadBytesForTests = _ => 0;   // the release estimate runs as it does on a device
-        var refused = Assert.Throws<InvalidOperationException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("lone", 2048));
+        var refused = Assert.Throws<SequenceRoomExhaustedException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("lone", 2048));
         Assert.Contains("refused before any of it ran", refused.Message);
         Assert.False(model.HasFusedSequenceCache("lone"));
     }
@@ -312,7 +313,7 @@ public sealed class DeviceRoomTests : IDisposable
         // Out of reach even at its floor: refused, with every conversation kept.
         model.RetainedPayloadBytesForTests = _ => 0;
         model.DeviceRoomForTests = () => (GB / 2, 16 * GB);
-        var refused = Assert.Throws<InvalidOperationException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("huge", 2048));
+        var refused = Assert.Throws<SequenceRoomExhaustedException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("huge", 2048));
         Assert.Contains("even with every finished conversation released", refused.Message);
         Assert.Equal(new[] { "k1", "k2" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
         Assert.Single(sink.Reports);
@@ -437,7 +438,7 @@ public sealed class DeviceRoomTests : IDisposable
         Assert.Equal(0, model.PrivateHolderCount);
 
         // A request is still refused with the numbers, before any of it runs.
-        var refused = Assert.Throws<InvalidOperationException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("lone", 2048));
+        var refused = Assert.Throws<SequenceRoomExhaustedException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("lone", 2048));
         Assert.Contains("refused before any of it ran", refused.Message);
     }
 

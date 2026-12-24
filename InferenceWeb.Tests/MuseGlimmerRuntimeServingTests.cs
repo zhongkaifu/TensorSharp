@@ -546,8 +546,10 @@ public sealed class MuseGlimmerRuntimeServingTests(ITestOutputHelper output) : I
             try
             {
                 using StandardDecoderModel model = Create(path, backend);
-                // The CUDA executor's slot-bound recordings cap a primary at a fresh slot (ReservationStepTokens, 1024 cells).
-                Assert.Equal(backend == BackendType.Cuda ? Math.Min(initial, 1024) : initial, model.PrimaryCacheCapacityForTests);
+                // Where every request runs in a slot of its own the primary starts at a fresh slot's cells at most
+                // (PrimaryCacheAllocationLength); grown before any row is written, its caches are as never grown.
+                if (model.PrimaryCacheCapacityForTests < initial) model.PrepareForPrefill(initial);
+                Assert.Equal(initial, model.PrimaryCacheCapacityForTests);
                 var rows = plan.Select(s => (float[])model.Forward(tokens[s.From..s.To]).Clone()).ToList();
                 Assert.True(model.RingCellsForTests(0) > 0 && model.RingCellsForTests(0) < 2450, "the window's ring must wrap");
                 output.WriteLine($"{backend} primary from {initial} cells: {model.PrimaryCacheCapacityForTests} cells at the end, rings of {model.RingCellsForTests(0)}");

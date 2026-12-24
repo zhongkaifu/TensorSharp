@@ -1306,16 +1306,25 @@ namespace TensorSharp.Models
             return bytes;
         }
 
-        /// <summary>The attention caches as allocated now.</summary>
+        /// <summary>The attention caches a sequence takes at the cells the load planned (<see cref="_plannedCacheCells"/>: an explicit
+        /// window whole), or as allocated where they are larger. The primary itself may start smaller
+        /// (<see cref="PrimaryCacheAllocationLength"/>); the experts still leave a request's slot this room.</summary>
         private long CacheBytes()
         {
             long bytes = 0;
             if (_cacheK == null) return 0;
-            for (int l = 0; l < _cacheK.Length; l++)
-                for (int r = 0; _cacheK[l] != null && r < _cacheK[l].Length; r++)
-                    bytes += _cacheK[l][r].Storage.ByteLength + (_cacheV[l]?[r]?.Storage.ByteLength ?? 0);   // an extra key cache has no V
+            int cells = Math.Max(_cacheCapacity, _plannedCacheCells);
+            for (int e = 0; e < _cacheK.Length; e++)
+                for (int r = 0; _cacheK[e] != null && r < _cacheK[e].Length; r++)
+                    bytes += Bytes(_cacheK[e][r], e) + Bytes(_cacheV[e]?[r], e);   // an extra key cache has no V
             return bytes;
+
+            long Bytes(Tensor t, int e) => t == null ? 0
+                : cells <= _cacheCapacity ? t.Storage.ByteLength : t.Storage.ByteLength / Math.Max(1, t.Sizes[1]) * CacheCells(e, cells);
         }
+
+        /// <summary>Tests: <see cref="CacheBytes"/>.</summary>
+        internal long PlannedCacheBytesForTests => CacheBytes();
 
         private void ReportExpertPlacement(string how, string detail)
         {

@@ -500,6 +500,7 @@ namespace TensorSharp.Models
             base.WarmUpKernels();
             WarmVerifyWidths();
             WarmDFlashFollowProducts();
+            GiveBackPrimaryDeviceCopies();
             WarmPooledSlot();
             LoadOrCalibrateSpeculationCosts();
             WarmConfiguredSpeculativeVerifier();

@@ -15,8 +15,15 @@ namespace TensorSharp.Runtime.Scheduling
     /// </summary>
     public sealed class DeviceMemoryExhaustedException : InvalidOperationException
     {
-        public DeviceMemoryExhaustedException(string message, Exception inner, IReadOnlyDictionary<string, int>? rowsRun = null)
-            : base(message, inner) => RowsRun = rowsRun;
+        public DeviceMemoryExhaustedException(string message, Exception inner, IReadOnlyDictionary<string, int>? rowsRun = null,
+            long neededBytes = -1, long freeBytes = -1)
+            : base(message, inner) => (RowsRun, NeededBytes, FreeBytes) = (rowsRun, neededBytes, freeBytes);
+
+        /// <summary>The device bytes the step's largest allocation asked for (-1: not known).</summary>
+        public long NeededBytes { get; }
+
+        /// <summary>The device bytes free when it was refused (-1: not known).</summary>
+        public long FreeBytes { get; }
 
         /// <summary>Per request of the step, the rows of it that ran (a request it does not name ran none); null where the
         /// model does not say.</summary>

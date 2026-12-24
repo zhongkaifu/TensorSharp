@@ -366,7 +366,7 @@ public class DedicatedDeviceMemoryTests
                 new[] { prompt.Length }, new float[1][]));
 
             model.OnSequenceReleased("run");
-            var refused = Assert.Throws<InvalidOperationException>(() => unified.EnsureSequenceSlot("alone", 4096));
+            var refused = Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceRoomExhaustedException>(() => unified.EnsureSequenceSlot("alone", 4096));
             Assert.Contains("refused before any of it ran", refused.Message);
             Assert.False(model.HasFusedSequenceCache("alone"));
         }

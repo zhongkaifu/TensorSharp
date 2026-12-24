@@ -412,20 +412,21 @@ namespace TensorSharp.Models
                 var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
                 string Group(IEnumerable<Slot> slots)
                 {
-                    long bytes = 0, spec = 0;
+                    long bytes = 0, spec = 0, onDevice = 0;
                     int count = 0;
                     foreach (Slot slot in slots)
                     {
                         if (slot?.K == null || !seen.Add(slot.K)) continue;
                         count++;
                         bytes += SlotStorageBytes(slot);
+                        onDevice += DeviceCopyBytes(slot);
                         if (slot.Recurrent != null)
                             foreach (RecurrentState[] layer in slot.Recurrent)
                                 if (layer != null)
                                     foreach (RecurrentState state in layer)
                                         if (state != null) spec += state.SpecBufferBytes;
                     }
-                    return string.Create(CultureInfo.InvariantCulture, $"{count} = {Mib(bytes)} MiB (verify buffers {Mib(spec)})");
+                    return string.Create(CultureInfo.InvariantCulture, $"{count} = {Mib(bytes)} MiB (on the device {Mib(onDevice)}, verify buffers {Mib(spec)})");
                 }
                 long graphBytes = 0;
                 foreach (CachedGraph entry in _graphCache.Values) graphBytes += entry.ComputeBytes;
@@ -435,6 +436,7 @@ namespace TensorSharp.Models
                 Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"[vram-hold] {Config.Architecture} {label}: running {Group(_slots?.Values ?? Enumerable.Empty<Slot>())}; " +
                     $"retained {Group(_retainedSlots?.Values ?? Enumerable.Empty<Slot>())}; pooled {Group(_slotPool ?? Enumerable.Empty<Slot>())}; " +
+                    $"primary {Group(new[] { _activeKey == null ? SnapshotActiveFields() : _primary })}; " +
                     $"graphs {_graphCache.Count} = {Mib(graphBytes)} MiB (built {GraphBuilds}, cache drops {GraphCacheClears}); prompt arena {Mib(arenas.Prompt)} MiB, per-op {Mib(arenas.PerOp)}, " +
                     $"moe stream {Mib(arenas.MoeStream)}, kept {Mib(arenas.Kept)}; device {device}"));
             }
@@ -699,16 +701,16 @@ namespace TensorSharp.Models
         internal long PromptStepBytesForTests => PromptStepBytes;
 
         /// <summary>The refusal of a request whose slot does not fit the device alone, with the numbers.</summary>
-        private InvalidOperationException SlotRefusal(string requestId, int capacity, long bytes)
+        private SequenceRoomExhaustedException SlotRefusal(string requestId, int capacity, long bytes)
         {
             var (free, total) = DeviceMemory(fresh: true);
             long kv = CacheBytesPerCell() * capacity, states = Math.Max(0, bytes - kv - SlotExtraBytes);
             long headroom = DeviceHeadroom(total), room = Math.Max(0, free - headroom - NarrowestPromptStepBytes);
-            return new InvalidOperationException(string.Create(CultureInfo.InvariantCulture,
+            return new SequenceRoomExhaustedException(string.Create(CultureInfo.InvariantCulture,
                 $"{Config.Architecture}: {requestId} needs a slot of {capacity:N0} cells (its prompt, its generation budget and the " +
                 $"verify window): {kv / 1e9:F2} GB of K/V and {states / 1e9:F2} GB of states, and the device holds {room / 1e9:F2} GB " +
                 $"beside the weights, its {headroom / 1e9:F2} GB headroom and a prompt step, even with every finished conversation " +
-                $"released. A shorter prompt or a smaller max_tokens fits; the request was refused before any of it ran."));
+                $"released. A shorter prompt or a smaller max_tokens fits; the request was refused before any of it ran."), bytes, room);
         }
 
         /// <summary>
@@ -740,7 +742,7 @@ namespace TensorSharp.Models
             return new SlotGrowthExhaustedException(string.Create(CultureInfo.InvariantCulture,
                 $"{Config.Architecture}: device memory exhausted by running requests: {seen.Count} slots hold {held / 1e9:F2} GB, and " +
                 $"growing a slot from {slot.Capacity:N0} to {capacity:N0} cells needs {bytes / 1e9:F2} GB beside the " +
-                $"{DeviceHeadroom(total) / 1e9:F2} GB headroom and a prompt step, where {Math.Max(0, free) / 1e9:F2} GB are free."));
+                $"{DeviceHeadroom(total) / 1e9:F2} GB headroom and a prompt step, where {Math.Max(0, free) / 1e9:F2} GB are free."), bytes, free);
         }
 
         /// <summary>
@@ -789,6 +791,7 @@ namespace TensorSharp.Models
         /// </summary>
         private bool RoomForUnmanagedSlotCopy(Slot source, int capacityTokens, bool mayEvict, bool needed)
         {
+            // A needed copy's room is made from idle state (MakeRoomForClone) and it is tried whatever comes of that.
             if (needed || !AdmitsSlotsByDeviceMemory || !_mesh.IsSingleDevice) return true;
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
             if (_slotPool?.Exists(p => p.Capacity >= capacity) == true) return true;
@@ -1025,6 +1028,7 @@ namespace TensorSharp.Models
     {
         public SlotGrowthExhaustedException(string message) : base(message) { }
 
-        public SlotGrowthExhaustedException(string message, Exception inner) : base(message, inner) { }
+        public SlotGrowthExhaustedException(string message, long neededBytes, long freeBytes, Exception inner = null)
+            : base(message, neededBytes, freeBytes, inner) { }
     }
 }
