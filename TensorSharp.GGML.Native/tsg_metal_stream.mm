@@ -57,6 +57,7 @@ namespace
         int encoded = 0, budget = kFirstNodes;
         bool failed = false;                    // a command buffer of an earlier, unanswered graph failed
         bool pending = false;                   // ended without a wait: the last buffers may still run
+        long graphs = 0;                        // the streams opened so far
         // The diagnostic's view of the open graph.
         std::string key, label;
         double began = 0, cpu_began = 0, encoded_at = 0, in_ggml = 0;
@@ -214,6 +215,7 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
         @autoreleasepool { s.failed = !settle(s); }
     }
     s.device = static_cast<ggml_metal_device_t>(ggml_backend_get_device(backend)->context);
+    s.graphs++;
     s.encoded = 0;
     s.budget = kFirstNodes;
     s.label.clear();
@@ -243,6 +245,13 @@ bool metal_stream_active()
     Stream& s = stream();
     std::lock_guard<std::mutex> lock(s.mu);
     return s.device != nullptr;
+}
+
+long metal_stream_graph()
+{
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.device != nullptr ? s.graphs : 0;
 }
 
 void* metal_stream_buffer()

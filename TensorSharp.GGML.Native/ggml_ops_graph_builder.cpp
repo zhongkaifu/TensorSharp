@@ -1028,7 +1028,7 @@ namespace
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
         g->widest_product_rows = std::max(g->widest_product_rows, rows * ids->ne[2] * ids->ne[3]);
-        // A step of few rows on ggml_metal: every expert the step picks read once (kq_experts).
+        // A step of few rows on ggml_metal: TensorSharp's kernels where they are faster (kq_experts).
         if (ggml_tensor* r = kq_experts(g, as, b, ids)) return r;
         // A row-invariant step's tokens (row_invariant): one product of a single token whose routes are every (route, row) of
         // the step, each with its own input row (a shared input repeated for its routes), ids [routes x rows, 1] and the
@@ -1628,10 +1628,9 @@ namespace
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
     }
 
-    // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q8_0, Q4_K, Q5_K
-    // or Q6_K stack, F32 inputs [K, 1 or routes, rows], ids [routes, rows], 2 to 16 rows: a verify window, a batched decode
-    // step, a short prompt tail) as TensorSharp's kernel, which reads every expert the step picks once for all the
-    // (row, route) pairs that pick it (tsg_metal_kq.h); ggml-metal's mat-vec kernels read an expert once a pair. Not in a
+    // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q5_K or Q6_K stack,
+    // F32 inputs [K, 1 or routes, rows], ids [routes, rows], 1 to 16 rows: a decode step, a verify window, a batched step, a
+    // short prompt tail) as TensorSharp's kernel, whose values are ggml-metal's bit for bit (tsg_metal_kq.h). Not in a
     // diffusion program's graphs, whose offload runs no nodes of TensorSharp's own. Null: the backend's own product.
     ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids)
     {

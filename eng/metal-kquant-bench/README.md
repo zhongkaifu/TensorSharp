@@ -1,75 +1,65 @@
 # metal-kquant-bench
 
-Kernel-level measurements of block-quantized (GGUF Q8_0 / Q4_K / Q5_K / Q6_K) products on `ggml_metal`, without a model:
+Kernel-level measurements of block-quantized (GGUF K-quant) products on `ggml_metal`, without a model:
 
 | File | What it runs |
 |---|---|
-| `metal-kquant-bench.mm` | TensorSharp's routed-expert kernels (`TensorSharp.GGML.Native/tsm/kernels/tsg_kq.metal`) and the dense few-row probe kernels in `dense-rows.metal`: error against exact F64 products, whether a row's or a (row, route) pair's bits depend on the ones beside it (`check`), and weight bytes a second in GPU time (`time`) |
-| `ggml-metal-rows.cpp` | ggml-metal's own kernels (`ggml_mul_mat`, `ggml_mul_mat_id`) on the same shapes, through the unchanged ggml in a built `libGgmlOps` |
+| `expert-kernels.mm` | TensorSharp's routed-expert kernels (`TensorSharp.GGML.Native/tsm/kernels/tsg_kq.metal`) against ggml-metal's own `kernel_mul_mv_id_*`: whether every value has the same bits, and the GPU time of a product by rows of the step and pairs a distinct expert |
+| `ggml-metal-rows.cpp` | ggml-metal's kernels (`ggml_mul_mat`, `ggml_mul_mat_id`) by themselves on the shapes of a decode step, through the unchanged ggml in a built `libGgmlOps` |
 
-Build and usage are in each file's header. `check` is a small job; `time` and `ggml-metal-rows` are timings: run them alone
-on the machine. Outputs belong in the ignored `artifacts/` directory.
+Build and usage are in each file's header. Both are timings: run them alone on the machine. Outputs belong in the ignored
+`artifacts/` directory.
 
-## What it showed (M5 Pro, 20-core GPU, ggml v1.3.0 `1b7fc2e968ac`, 2026-12-24, one run each, 400 MB of weights [2048, N])
+## Routed experts (M5 Pro, 20-core GPU, ggml v1.3.0 `1b7fc2e968ac`, 2026-12-24)
 
-Dense products, GB/s of weights read, by rows of activations:
+ggml-metal computes `ggml_mul_mat_id` of few rows with a mat-vec kernel a (row, route) pair. Two things cost it:
 
-| Kernel | Format | 1 | 2 | 4 | 8 | 9 | 16 |
-|---|---|---|---|---|---|---|---|
-| ggml-metal (wall time, includes about 0.1 ms a compute) | Q8_0 | 257 | 240 | 249 | 253 | 214 | 209 |
-| | Q6_K | 260 | 244 | 234 | 234 | 131 | 130 |
-| | Q4_K | 264 | 230 | 197 | 194 | 118 | 118 |
-| | Q5_K | 265 | 189 | 186 | 183 | 119 | 115 |
-| `dense-rows.metal` (a lane a weight row, an F32 chain a row; GPU time) | Q8_0 | 221-251 | 210-235 | 199-215 | 142-149 | | 77-87 |
-| | Q6_K | 231-242 | 145-218 | 126-175 | 80-106 | | 49-63 |
-| | Q4_K | 196-208 | 178-185 | 128-134 | 75-76 | | 39-41 |
-| | Q5_K | 184-190 | 166-178 | 127-136 | 80-84 | | 45-46 |
+- over a Q5_K row of at most 512 columns (two blocks) half of its lanes find no block: its four block lanes step four blocks;
+- an expert that several rows of the step pick is read and decoded again for each of them. On Qwen4-35B-A3B UD-Q4_K_XL (256
+  experts a layer, 8 routes a row) a verify window's pairs pick 1.3 (2 rows), 1.5 (3), 1.6 (4), 1.8 (5) and 2.0 to 2.1 (8 rows)
+  times as many experts as are distinct (`TS_METAL_MOE_GROUPED_STATS=1`).
 
-(ranges: 1, 2, 4 and 8 simdgroups a tile.) ggml-metal's few-row kernels read a dense weight as fast or faster at every row
-count, so TensorSharp lowers no dense product to kernels of its own. Two more probes, not kept in the tree:
+TensorSharp's kernels put the idle lanes to work and decode an expert once for two pairs, with ggml-metal's operations in
+ggml-metal's order, so every value keeps its bits. GPU time of a product of 256 experts, 8 routes a row, times faster than
+ggml-metal's kernel:
 
-- the same register kernel over weights repacked into 32-row tiles read 292-296 GB/s at 1 row and 286-289 at 4 (Q8_0):
-  the row-major GGUF layout, not the kernel, costs the last 15-20%; using it means every consumer of a weight (one row,
-  few rows, prompt width) reads tiles, or the weight is held twice;
-- Metal 4 `matmul2d` runs on the GPU's neural accelerators only with half, bfloat or int8 operands (a float operand gets
-  the simdgroup-matrix lane layout, the shader cores). With the activations split exactly into three half planes
-  (`x 2^-e = hi + 2^-11 lo + 2^-22 lo2` a 32-column step) and int8 codes, a tile of 8 rows read Q8_0 at 253-258 GB/s
-  and one of 16 rows at 200-212; Q4_K / Q5_K / Q6_K 124-149 and 94-115. Error against F64 2.1-3.3e-7 worst, 3.2-10e-8
-  rms of the sums' mass, rows bit-identical across tile sizes. No gain over ggml-metal's kernels either.
+| Rows (pairs a distinct expert) | 1 (1.0) | 2 (1.3) | 3 (1.5) | 4 (1.6) | 5 (1.8) | 8 (2.0) | 16 (1.6) | 16 (2.8) |
+|---|---|---|---|---|---|---|---|---|
+| Q5_K [512, 2048] (a down projection) | 2.1x | 2.1x | 2.2x | 2.2x | 2.3x | 2.3x | 2.3x | 2.4x |
+| Q6_K [512, 2048] | 0.96x | 1.1x | 1.2x | 1.2x | 1.3x | 1.4x | 1.3x | 1.6x |
+| Q5_K [2048, 512] (gate, up) | 1.0x | 0.95x | 1.0x | 1.1x | 1.1x | 1.15x | 1.1x | 1.2x |
 
-## Routed experts: one read per distinct expert of a step (`TS_METAL_MOE_GROUPED`, off by default)
+The kernels take the shapes and row counts where that pays for a node of its own in the graph: Q5_K rows of at most 512
+columns always, wider ones from 5 rows, Q6_K rows of at most 512 columns from 3 rows (`metal_kq_takes_experts`).
 
-ggml-metal computes `ggml_mul_mat_id` of few rows with a mat-vec kernel per (row, route) pair, so an expert that several
-rows of a verify window pick is read once for each of them. Measured on Qwen4-35B-A3B UD-Q4_K_XL (256 experts a layer, 8
-routes a row; `TS_METAL_MOE_GROUPED_STATS=1`, one launch, 128 tokens a case, 600 to 10,900 expert products a cell), pairs
-per distinct expert of a product:
+What did not pay, on the same bench:
 
-| Rows of the step | code | prose | zh | edit | bst |
-|---|---|---|---|---|---|
-| 2 | 1.33 | 1.30 | 1.35 | 1.33 | 1.35 |
-| 3 | 1.52 | 1.46 | 1.55 | 1.50 | 1.57 |
-| 4 | 1.60 | 1.59 | 1.67 | 1.55 | 1.62 |
-| 5 | 1.77 | 1.80 | 1.82 | 1.51 | 1.74 |
-| 8 (fixed windows) | 2.03 | 2.13 | | | |
+- three or more pairs a pass: with the activations of a pair in registers (32 values a lane) three pairs overflow a thread's
+  128 registers and a product takes up to three times as long; read from memory a weight row at a time, two pairs are still
+  the fastest;
+- Q4_K [2048, 512]: 0.9x to 1.03x at every row count and in every variant (its two weight rows a simdgroup already share the
+  activations, and the codes are cheap to decode);
+- kernels that give a lane to a weight row, and simdgroup matrices over eight pairs (the first version of `tsg_kq.metal`,
+  commit `487572888`): fewer bytes read, slower steps.
 
-TensorSharp's two kernels read each distinct expert once (`tsg_kq.metal`; exactness in `MetalBlockQuantExpertsTests` and this
-tool's `check`). By themselves (GPU time of one product of 34 distinct experts in 64 pairs, [2048, 512]): Q4_K 0.12 ms
-(matrix kernel) and 0.13 ms (per-row kernel), Q6_K 0.14 and 0.20 ms, where ggml-metal's 2.8 ms a row of a verify step
-comes to about 0.18 ms a product. In the model the step did not get faster (same build, `code` case, median of 71-86
-verify steps, min-p90):
+ggml-metal's order of operations is the Metal compiler's choice, not the source's. Two pairs side by side can make it choose
+another order (Q6_K did); the kernel then states the order with `fma`. A new ggml, macOS or GPU should repeat "same bits" in
+every line of `expert-kernels`, and `MetalBlockQuantExpertsTests` compares the products inside the runtime.
 
-| Verify step | ggml-metal | matrix kernel | per-row kernel |
-|---|---|---|---|
-| 5 rows | 29.3 ms (29.1-29.8) | 32.1 (30.4-33.0) | 33.4 (31.4-36.9) |
-| 8 rows | 37.8 ms (37.5-38.4) | 37.8 (34.6-39.1) | 40.0 (38.4-43.4) |
-| preset, 2 / 3 / 4 / 5 rows | 21.1 / 24.1 / 27.2 / 29.5 | | 23.7 / 27.0 / 29.9 / 33.6 |
+## Dense products
 
-Decode with the preset, per-row kernel against ggml-metal: 71.4 against 76.8 tok/s (code), 54.3 / 60.0 (prose), 61.6 / 65.9
-(zh), 92.2 / 101.5 (edit), 86.5 / 94.9 (bst); the 128-token texts are the same in four cases of five (the fifth takes
-plain decoding's text). The loss is about 3 ms a step whatever the rows, while the kernels' own GPU time is lower, so it
-is in how such a graph runs. A graph that holds nodes of TensorSharp's own (123 expert products a step here) goes through
-the Metal stream (`tsg_metal_stream.mm`), which encodes the stretches of ggml's nodes between them on the calling thread,
-where ggml-metal's own graph compute encodes on several: the suspected cause, not isolated yet. One thing is ruled out:
-one shared compute encoder for all stretches and kernels (instead of some 250 a step) changed nothing (40.0 against
-39.1 ms at 8 rows). Until that path is as cheap as ggml-metal's own, the kernels stay off; they are kept, with their tests, because the bytes they save are real: 43% of a 5-row window's expert bytes and
-51% of an 8-row window's.
+GB/s of weights read by ggml-metal's kernels, by rows of activations (`ggml-metal-rows.cpp`, 400 MB of weights [2048, N], wall
+time, about 0.1 ms a compute included):
+
+| Format | 1 | 2 | 4 | 8 | 9 | 16 |
+|---|---|---|---|---|---|---|
+| Q8_0 | 257 | 240 | 249 | 253 | 214 | 209 |
+| Q6_K | 260 | 244 | 234 | 234 | 131 | 130 |
+| Q4_K | 264 | 230 | 197 | 194 | 118 | 118 |
+| Q5_K | 265 | 189 | 186 | 183 | 119 | 115 |
+
+TensorSharp lowers no dense product to kernels of its own: a register kernel with a lane a weight row reached 200 to 250 GB/s
+at one row and 75 to 150 at eight, and Metal 4's `matmul2d` on the neural accelerators, with the activations split exactly into
+three half planes, 253 to 258 GB/s for Q8_0 at eight rows and 124 to 149 for the K-quants (commit `9b53aa27c` has the probes).
+The same register kernel over weights repacked into tiles of 32 rows read 292 to 296 GB/s at one row: the row-major GGUF layout
+costs the last 15 to 20%, but every consumer of a weight would have to read tiles, or the weight be held twice.

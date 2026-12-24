@@ -12,205 +12,81 @@ using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
 using Xunit;
-using Xunit.Abstractions;
 using Half = System.Half;
 
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// ggml_metal's routed experts of a step of few rows on TensorSharp's kernels (tsg_metal_kq.h, TSG_GRAPH_KQ_EXPERTS; off by
-/// default, turned on here through <see cref="GgmlWeightFiles.MetalGroupedExperts"/>): a step of 2 to 16 rows reads every
-/// Q8_0, Q4_K, Q5_K or Q6_K expert its (row, route) pairs pick once, where ggml-metal reads an expert once a pair. Measured
-/// against exact F64 products of the blocks' own values, beside ggml-metal's own kernel (the same pairs in one-row steps,
-/// which keep it): both kernels are F32 arithmetic of ggml's class, a pair's bits do not depend on the pairs beside it, and
-/// a step of one row or of more than 16 rows, and every step while the kernels are off, is ggml's.
+/// ggml_metal's routed experts of a step of few rows on TensorSharp's kernels (tsg_metal_kq.h, TSG_GRAPH_KQ_EXPERTS): Q5_K and
+/// Q6_K experts, whose (row, route) pairs keep the bits ggml-metal's own mat-vec kernel gives each of them, however many rows
+/// the step has and whichever pairs share an expert.
 /// </summary>
 [Collection(MetalBlockQuantExpertsTests.Serial)]
-public sealed class MetalBlockQuantExpertsTests(ITestOutputHelper output)
+public sealed class MetalBlockQuantExpertsTests
 {
-    /// <summary>The kernels are a switch of the process: nothing else compiles a graph while a test has them on.</summary>
+    /// <summary>The kernels are a switch of the process: nothing else compiles a graph while a test has set it.</summary>
     public const string Serial = "Metal grouped experts (process switch)";
 
-    private const int Matrix = 1, PerRow = 2;
+    private const int Off = 0, MeasuredShapes = 1, EveryShape = 2;
 
-    private sealed class Kernel : IDisposable
+    private sealed class Mode : IDisposable
     {
         private readonly int _before = GgmlWeightFiles.MetalGroupedExperts;
-        public Kernel(int mode) => GgmlWeightFiles.MetalGroupedExperts = mode;
+        public Mode(int mode) => GgmlWeightFiles.MetalGroupedExperts = mode;
         public void Dispose() => GgmlWeightFiles.MetalGroupedExperts = _before;
     }
 
-    private const int K = 512;
+    private const int Experts = 12, Routes = 3, ExpertRows = 100;
 
-    private sealed record Format(string Name, int Type, int Block, int BlockBytes);
-
-    private static readonly Format[] Formats =
-    [
-        new("Q8_0", 8, 32, 34), new("Q4_K", 12, 256, 144), new("Q5_K", 13, 256, 176), new("Q6_K", 14, 256, 210),
-    ];
-
-    /// <summary>Random blocks: every code bit as it falls, the scales finite and of a weight's size.</summary>
-    private static byte[] Blocks(Format f, int rows, int seed)
+    private static (int Type, int Block, int BlockBytes) Format(string name) => name switch
     {
+        "Q8_0" => (8, 32, 34),
+        "Q4_K" => (12, 256, 144),
+        "Q5_K" => (13, 256, 176),
+        "Q6_K" => (14, 256, 210),
+        _ => throw new ArgumentException(name),
+    };
+
+    /// <summary>A stack of random blocks: every code and scale bit as it falls, the F16 scales finite and of a weight's size.</summary>
+    private static byte[] Stack(string name, int columns, int seed)
+    {
+        var (_, block, blockBytes) = Format(name);
         var rng = new Random(seed);
-        int blocks = K / f.Block * rows;
-        byte[] raw = new byte[blocks * f.BlockBytes];
+        byte[] raw = new byte[columns / block * ExpertRows * Experts * blockBytes];
         rng.NextBytes(raw);
-        for (int b = 0; b < blocks; b++)
+        for (int at = 0; at < raw.Length; at += blockBytes)
         {
-            Span<byte> block = raw.AsSpan(b * f.BlockBytes, f.BlockBytes);
-            Half d = (Half)(float)(5e-4 * (1 + 7 * rng.NextDouble())), min = (Half)(float)(-2e-4 * (1 + 3 * rng.NextDouble()));
-            switch (f.Name)
-            {
-                case "Q8_0":
-                    BitConverter.TryWriteBytes(block, d);
-                    break;
-                case "Q6_K":
-                    BitConverter.TryWriteBytes(block[208..], d);
-                    break;
-                default:
-                    BitConverter.TryWriteBytes(block, d);
-                    BitConverter.TryWriteBytes(block[2..], min);
-                    break;
-            }
+            Half scale = (Half)(float)(5e-4 * (1 + 7 * rng.NextDouble())), min = (Half)(float)(-2e-4 * (1 + 3 * rng.NextDouble()));
+            BitConverter.TryWriteBytes(raw.AsSpan(name == "Q6_K" ? at + 208 : at), scale);
+            if (name is "Q4_K" or "Q5_K") BitConverter.TryWriteBytes(raw.AsSpan(at + 2), min);
         }
         return raw;
     }
 
-    private static (int Scale, int Min) K4(ReadOnlySpan<byte> q, int j) => j < 4
-        ? (q[j] & 63, q[j + 4] & 63)
-        : ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-
-    /// <summary>One block's weights, exactly (F64 holds them), in ggml's dequantization order.</summary>
-    private static void Dequantize(Format f, ReadOnlySpan<byte> b, Span<double> y)
-    {
-        double F16(ReadOnlySpan<byte> at) => (double)(float)BitConverter.ToHalf(at);
-        switch (f.Name)
-        {
-            case "Q8_0":
-            {
-                double d = F16(b);
-                for (int i = 0; i < 32; i++) y[i] = d * (sbyte)b[2 + i];
-                break;
-            }
-            case "Q4_K":
-            {
-                double d = F16(b), min = F16(b[2..]);
-                for (int j = 0; j < 4; j++)
-                {
-                    var (s1, m1) = K4(b[4..], 2 * j);
-                    var (s2, m2) = K4(b[4..], 2 * j + 1);
-                    for (int l = 0; l < 32; l++)
-                    {
-                        int q = b[16 + 32 * j + l];
-                        y[64 * j + l] = d * s1 * (q & 0xF) - min * m1;
-                        y[64 * j + 32 + l] = d * s2 * (q >> 4) - min * m2;
-                    }
-                }
-                break;
-            }
-            case "Q5_K":
-            {
-                double d = F16(b), min = F16(b[2..]);
-                for (int j = 0; j < 4; j++)
-                {
-                    var (s1, m1) = K4(b[4..], 2 * j);
-                    var (s2, m2) = K4(b[4..], 2 * j + 1);
-                    for (int l = 0; l < 32; l++)
-                    {
-                        int q = b[48 + 32 * j + l], h = b[16 + l];
-                        y[64 * j + l] = d * s1 * ((q & 0xF) + ((h >> (2 * j)) & 1) * 16) - min * m1;
-                        y[64 * j + 32 + l] = d * s2 * ((q >> 4) + ((h >> (2 * j + 1)) & 1) * 16) - min * m2;
-                    }
-                }
-                break;
-            }
-            default:
-            {
-                double d = F16(b[208..]);
-                for (int ip = 0; ip < 2; ip++)
-                    for (int l = 0; l < 32; l++)
-                    {
-                        int lo0 = b[ip * 64 + l], lo1 = b[ip * 64 + 32 + l], h = b[128 + ip * 32 + l], s = 192 + ip * 8 + l / 16;
-                        y[ip * 128 + l] = d * (sbyte)b[s] * (((lo0 & 0xF) | ((h & 3) << 4)) - 32);
-                        y[ip * 128 + 32 + l] = d * (sbyte)b[s + 2] * (((lo1 & 0xF) | (((h >> 2) & 3) << 4)) - 32);
-                        y[ip * 128 + 64 + l] = d * (sbyte)b[s + 4] * (((lo0 >> 4) | (((h >> 4) & 3) << 4)) - 32);
-                        y[ip * 128 + 96 + l] = d * (sbyte)b[s + 6] * (((lo1 >> 4) | (((h >> 6) & 3) << 4)) - 32);
-                    }
-                break;
-            }
-        }
-    }
-
-    /// <summary>Sixteen rows a product must survive: ordinary values over six decades, a huge value among them, a tiny one, a
-    /// step 1e-12 of its neighbours, a step of zeros, a row near 1e-9 and one near 1e6.</summary>
-    private static float[][] Rows(int seed)
+    /// <summary>Sixteen rows of activations over six decades, among them a huge value, a tiny one, a run of zeros, a row near
+    /// 1e-9 and one near 1e6.</summary>
+    private static float[][] Rows(int columns, int seed)
     {
         var rng = new Random(seed);
-        var rows = new float[16][];
-        for (int t = 0; t < rows.Length; t++)
-        {
-            rows[t] = new float[K];
-            for (int k = 0; k < K; k++)
-            {
-                double u = rng.NextDouble() * 2 - 1;
-                rows[t][k] = (float)(u * Math.Exp(4 * (rng.NextDouble() * 2 - 1)));
-            }
-        }
+        float[][] rows = Enumerable.Range(0, 16).Select(_ => Enumerable.Range(0, columns)
+            .Select(_ => (float)((rng.NextDouble() * 2 - 1) * Math.Exp(4 * (rng.NextDouble() * 2 - 1)))).ToArray()).ToArray();
         rows[0][5] = 3.0e7f;
         rows[1][40] = 1.0e-30f;
-        for (int k = 64; k < 96; k++) rows[2][k] *= 1.0e-12f;
         Array.Clear(rows[3], 128, 32);
-        for (int k = 0; k < K; k++) rows[4][k] *= 3.0e-9f;
-        for (int k = 0; k < K; k++) rows[5][k] *= 2.0e6f;
+        for (int k = 0; k < columns; k++) (rows[4][k], rows[5][k]) = (rows[4][k] * 3.0e-9f, rows[5][k] * 2.0e6f);
         return rows;
     }
 
-    /// <summary>The worst and the root-mean-square error of a window's products, relative to what each value sums.</summary>
-    private static (double Worst, double Rms) Error(Format f, byte[] blocks, int n, float[][] pool, int[] window, float[] got)
+    /// <summary>Which three of the twelve experts each of the sixteen rows picks: most are picked by several rows.</summary>
+    private static int[][] Picks(int seed)
     {
-        double worst = 0, squares = 0;
-        var w = new double[K];
-        for (int r = 0; r < n; r++)
-        {
-            for (int b = 0; b < K / f.Block; b++)
-                Dequantize(f, blocks.AsSpan((r * (K / f.Block) + b) * f.BlockBytes, f.BlockBytes), w.AsSpan(b * f.Block, f.Block));
-            for (int t = 0; t < window.Length; t++)
-            {
-                double value = 0, mass = 0;
-                for (int k = 0; k < K; k++)
-                {
-                    double p = w[k] * pool[window[t]][k];
-                    value += p;
-                    mass += Math.Abs(p);
-                }
-                float have = got[t * n + r];
-                Assert.True(float.IsFinite(have), $"{f.Name}: row {window[t]}, output {r} is {have}");
-                double e = mass == 0 ? Math.Abs(have) : Math.Abs(have - value) / mass;
-                worst = Math.Max(worst, e);
-                squares += e * e;
-            }
-        }
-        return (worst, Math.Sqrt(squares / ((double)n * window.Length)));
+        var rng = new Random(seed);
+        return Enumerable.Range(0, 16).Select(_ => Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(Routes).ToArray()).ToArray();
     }
 
-    /// <summary>Whether this GPU runs the kernels (its simdgroup matrices lie in the lanes as the matrix kernel reads them).</summary>
-    private static readonly Lazy<bool> ExpertsRun = new(() =>
-    {
-        using var on = new Kernel(Matrix);
-        long before = GgmlWeightFiles.MetalBlockQuantProducts();
-        int[][] picks = Enumerable.Range(0, 16).Select(_ => new[] { 0, 1, 2 }).ToArray();
-        RunExperts(Formats[0], Blocks(Formats[0], ExpertRows * Experts, 98), own: false, Rows(98), picks, [0, 1]);
-        return GgmlWeightFiles.MetalBlockQuantProducts() > before;
-    });
-
-    private const string ExpertsOff = "this GPU lays simdgroup matrices out another way than the kernels read them";
-
-    private const int Experts = 12, Routes = 3, ExpertRows = 100;
-
-    /// <summary>The routed experts' products [ExpertRows, Routes, rows] for each window: a row picks its three experts through
-    /// a top-k of scores (so the ids are the device's own), each route its own input (<paramref name="own"/>) or the row's one.</summary>
-    private static List<float[]> RunExperts(Format f, byte[] stack, bool own, float[][] pool, int[][] picks, params int[][] windows)
+    /// <summary>The products [ExpertRows, Routes, rows] of each window's rows, a step a window: a row picks its experts through a
+    /// top-k of scores (so the ids are the device's own), each route its own input (<paramref name="own"/>) or the row's one.</summary>
+    private static List<float[]> Run(string name, int columns, byte[] stack, bool own, float[][] pool, int[][] picks, params int[][] windows)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
         GCHandle weight = GCHandle.Alloc(stack, GCHandleType.Pinned);
@@ -221,18 +97,18 @@ public sealed class MetalBlockQuantExpertsTests(ITestOutputHelper output)
             {
                 int rows = window.Length, inputs = own ? Routes : 1;
                 var g = new GraphProgramBuilder(record: true);
-                int x = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [K, inputs, rows], IntPtr.Zero, 4L * K * inputs * rows);
+                int x = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [columns, inputs, rows], IntPtr.Zero, 4L * columns * inputs * rows);
                 int scores = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Experts, rows], IntPtr.Zero, 4L * Experts * rows);
-                int w = g.Leaf(GraphLeafRole.Weight, f.Type, [K, ExpertRows, Experts], weight.AddrOfPinnedObject(), stack.Length);
+                int w = g.Leaf(GraphLeafRole.Weight, Format(name).Type, [columns, ExpertRows, Experts], weight.AddrOfPinnedObject(), stack.Length);
                 int ids = g.Op(GraphOp.TopK, [scores], [Routes]);
                 g.Output(g.Op(GraphOp.MulMatId, [w, x, ids]), (long)ExpertRows * Routes * rows);
                 using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Metal).Compile(g.ToProgram(replayable: true, reorder: false));
-                var data = new float[K * inputs * rows];
+                var data = new float[columns * inputs * rows];
                 var score = new float[Experts * rows];
                 for (int t = 0; t < rows; t++)
                 {
                     // Route j's input: the row itself, or (its own) the pool's row j further on.
-                    for (int j = 0; j < inputs; j++) pool[(window[t] + j) % pool.Length].CopyTo(data, (t * inputs + j) * K);
+                    for (int j = 0; j < inputs; j++) pool[(window[t] + j) % pool.Length].CopyTo(data, (t * inputs + j) * columns);
                     for (int j = 0; j < Routes; j++) score[t * Experts + picks[window[t]][j]] = Routes - j;
                 }
                 GCHandle a = GCHandle.Alloc(data, GCHandleType.Pinned), b = GCHandle.Alloc(score, GCHandleType.Pinned);
@@ -256,94 +132,64 @@ public sealed class MetalBlockQuantExpertsTests(ITestOutputHelper output)
         }
     }
 
-    [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData(Matrix)]
-    [InlineData(PerRow)]
-    public void AStepsExpertsAreItsPairsOwnProducts(int kernel)
+    private static long Taken(Action run)
     {
-        if (!ExpertsRun.Value)
-        {
-            output.WriteLine("Not run here: " + ExpertsOff + ".");
-            return;
-        }
-        float[][] pool = Rows(41);
-        var rng = new Random(77);
-        // Twelve experts for up to 48 pairs: most experts are picked by several rows.
-        int[][] picks = Enumerable.Range(0, 16).Select(_ => Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(Routes).ToArray()).ToArray();
-        int[][] windows = [[0, 1], [1, 0], [5, 2, 9], Enumerable.Range(0, 8).ToArray(), Enumerable.Range(4, 9).ToArray(), Enumerable.Range(0, 16).ToArray()];
-        foreach (Format f in Formats)
-            foreach (bool own in new[] { false, true })
-            {
-                byte[] stack = Blocks(f, ExpertRows * Experts, 3);
-                long before = GgmlWeightFiles.MetalBlockQuantProducts();
-                List<float[]> tiles;
-                using (new Kernel(kernel)) tiles = RunExperts(f, stack, own, pool, picks, windows);
-                Assert.Equal(windows.Length, GgmlWeightFiles.MetalBlockQuantProducts() - before);
-                // ggml-metal's kernel: every row in a step of its own.
-                List<float[]> ggml = RunExperts(f, stack, own, pool, picks, Enumerable.Range(0, 16).Select(r => new[] { r }).ToArray());
-                Assert.Equal(before + windows.Length, GgmlWeightFiles.MetalBlockQuantProducts());
-                var seen = new Dictionary<(int Row, int Route), uint[]>();
-                double worst = 0, ggmlWorst = 0, squares = 0, ggmlSquares = 0;
-                long count = 0;
-                for (int i = 0; i < windows.Length; i++)
-                    for (int t = 0; t < windows[i].Length; t++)
-                        for (int j = 0; j < Routes; j++)
-                        {
-                            int row = windows[i][t], e = picks[row][j];
-                            byte[] expert = stack.AsSpan(e * (stack.Length / Experts), stack.Length / Experts).ToArray();
-                            float[][] input = [pool[own ? (row + j) % pool.Length : row]];
-                            float[] mine = tiles[i].AsSpan((t * Routes + j) * ExpertRows, ExpertRows).ToArray();
-                            var (w1, r1) = Error(f, expert, ExpertRows, input, [0], mine);
-                            var (w2, r2) = Error(f, expert, ExpertRows, input, [0], ggml[row].AsSpan(j * ExpertRows, ExpertRows).ToArray());
-                            worst = Math.Max(worst, w1);
-                            ggmlWorst = Math.Max(ggmlWorst, w2);
-                            squares += r1 * r1;
-                            ggmlSquares += r2 * r2;
-                            count++;
-                            // A pair's bits: the same in every window, whatever the pairs beside it.
-                            uint[] bits = MemoryMarshal.Cast<float, uint>(mine.AsSpan()).ToArray();
-                            if (!seen.TryGetValue((row, j), out uint[]? first)) seen[(row, j)] = bits;
-                            else Assert.True(first.AsSpan().SequenceEqual(bits), $"{f.Name}: row {row}, route {j} in window {i}");
-                        }
-                output.WriteLine($"{f.Name} experts, an input {(own ? "a route" : "a row")}: {(kernel == Matrix ? "matrix" : "per-row")} kernel worst {worst:e2} rms {Math.Sqrt(squares / count):e2} | ggml-metal worst {ggmlWorst:e2} rms {Math.Sqrt(ggmlSquares / count):e2}");
-                Assert.True(worst <= 2e-6, $"{f.Name} experts: worst error {worst:e3} of the sums' mass");
-                Assert.True(Math.Sqrt(squares / count) <= 1.5e-7, $"{f.Name} experts: rms error {Math.Sqrt(squares / count):e3} of the sums' mass");
-            }
+        long before = GgmlWeightFiles.MetalBlockQuantProducts();
+        run();
+        return GgmlWeightFiles.MetalBlockQuantProducts() - before;
     }
 
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void OtherStepsAreGgmls()
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("Q5_K", 256)]
+    [InlineData("Q5_K", 512)]
+    [InlineData("Q5_K", 1536)]
+    [InlineData("Q5_K", 2048)]
+    [InlineData("Q6_K", 256)]
+    [InlineData("Q6_K", 512)]
+    [InlineData("Q6_K", 2048)]
+    public void EveryPairKeepsGgmlMetalsBits(string name, int columns)
     {
-        float[][] pool = Rows(33);
-        var rng = new Random(5);
-        int[][] picks = Enumerable.Range(0, 16).Select(_ => Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(Routes).ToArray()).ToArray();
-        foreach (Format f in Formats)
+        float[][] pool = Rows(columns, 41);
+        int[][] picks = Picks(77);
+        int[][] windows = [[3], [0, 1], [1, 0], [5, 2, 9], [6, 7, 8, 9, 10], Enumerable.Range(0, 8).ToArray(), Enumerable.Range(4, 9).ToArray(), Enumerable.Range(0, 16).ToArray()];
+        byte[] stack = Stack(name, columns, 3);
+        foreach (bool own in new[] { false, true })
         {
-            byte[] stack = Blocks(f, ExpertRows * Experts, 9);
-            long before = GgmlWeightFiles.MetalBlockQuantProducts();
-            // Off (the default): no step is taken.
-            List<float[]> off;
-            using (new Kernel(0)) off = RunExperts(f, stack, own: false, pool, picks, [0, 1], Enumerable.Range(0, 8).ToArray());
-            // On: a step of one row and one of 17 rows (the pool's rows and the second again) are not taken either.
-            int[][] windows = [[0], [3], Enumerable.Range(0, 16).Append(1).ToArray()];
-            List<float[]> got;
-            using (new Kernel(Matrix)) got = RunExperts(f, stack, own: false, pool, picks, windows);
-            Assert.Equal(before, GgmlWeightFiles.MetalBlockQuantProducts());
-            // ggml-metal's products: the exact ones as closely as F32 sums them.
-            void Check(int[] window, float[] values)
-            {
-                for (int t = 0; t < window.Length; t++)
-                    for (int j = 0; j < Routes; j++)
+            List<float[]> steps = null, alone = null;
+            using (new Mode(EveryShape)) Assert.Equal(windows.Length, Taken(() => steps = Run(name, columns, stack, own, pool, picks, windows)));
+            // ggml-metal's kernel, every row in a step of its own.
+            using (new Mode(Off)) Assert.Equal(0, Taken(() => alone = Run(name, columns, stack, own, pool, picks, Enumerable.Range(0, 16).Select(r => new[] { r }).ToArray())));
+            for (int i = 0; i < windows.Length; i++)
+                for (int t = 0; t < windows[i].Length; t++)
+                    for (int v = 0; v < Routes * ExpertRows; v++)
                     {
-                        int row = window[t];
-                        byte[] expert = stack.AsSpan(picks[row][j] * (stack.Length / Experts), stack.Length / Experts).ToArray();
-                        var (worst, _) = Error(f, expert, ExpertRows, [pool[row]], [0], values.AsSpan((t * Routes + j) * ExpertRows, ExpertRows).ToArray());
-                        Assert.True(worst <= 2e-6, $"{f.Name}: row {row}, route {j} of a step of {window.Length} rows: worst error {worst:e3}");
+                        float expected = alone[windows[i][t]][v], actual = steps[i][t * Routes * ExpertRows + v];
+                        Assert.True(BitConverter.SingleToInt32Bits(expected) == BitConverter.SingleToInt32Bits(actual),
+                            $"{name}, {columns} columns, an input {(own ? "a route" : "a row")}: a step of {windows[i].Length} rows, row {t}, route {v / ExpertRows}, value {v % ExpertRows}: {actual:R}, ggml-metal's {expected:R}");
                     }
-            }
-            Check([0, 1], off[0]);
-            Check(Enumerable.Range(0, 8).ToArray(), off[1]);
-            for (int i = 0; i < windows.Length; i++) Check(windows[i], got[i]);
+        }
+    }
+
+    /// <summary>What the kernels take when they are on (the shapes they were measured faster on), and that nothing is taken when
+    /// they are off.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("Q5_K", 512, 1)]
+    [InlineData("Q5_K", 2048, 5)]
+    [InlineData("Q6_K", 512, 3)]
+    [InlineData("Q6_K", 2048, 0)]
+    [InlineData("Q4_K", 512, 0)]
+    [InlineData("Q8_0", 512, 0)]
+    public void OnlyMeasuredShapesAreTaken(string name, int columns, int fromRows)
+    {
+        float[][] pool = Rows(columns, 33);
+        int[][] picks = Picks(5);
+        byte[] stack = Stack(name, columns, 9);
+        foreach (int rows in new[] { 1, 2, 3, 4, 5, 16, 17 })
+        {
+            int[] window = Enumerable.Range(0, rows).Select(r => r % 16).ToArray();
+            void Step() => Run(name, columns, stack, own: false, pool, picks, window);
+            using (new Mode(MeasuredShapes)) Assert.Equal(fromRows > 0 && rows >= fromRows && rows <= 16 ? 1 : 0, Taken(Step));
+            using (new Mode(Off)) Assert.Equal(0, Taken(Step));
         }
     }
 }

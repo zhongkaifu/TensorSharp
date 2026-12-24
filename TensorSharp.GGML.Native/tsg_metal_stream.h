@@ -22,6 +22,10 @@ namespace tsg
 bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph = nullptr, const char* tag = nullptr);
 bool metal_stream_active();
 
+// The number of the graph the open stream holds (each metal_stream_begin counts one); 0 without an open stream. What a kernel
+// left in a buffer of its own for a later node of the same graph is known by it.
+long metal_stream_graph();
+
 // The command buffer the next encoder goes in (an id<MTLCommandBuffer>, kept by the stream; references are not retained:
 // what an encoder binds lives until the stream's work is done). The caller ends its encoder before anyone else encodes.
 void* metal_stream_buffer();

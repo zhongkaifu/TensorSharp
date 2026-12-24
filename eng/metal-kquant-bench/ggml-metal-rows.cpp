@@ -1,7 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// ggml-metal's own kernels on the shapes eng/metal-kquant-bench/metal-kquant-bench.mm times, for the comparison that decides
+// ggml-metal's own kernels on the shapes of a decode step, for the comparison that decides
 // which products TensorSharp's block-quant kernels take: ggml_mul_mat of a Q8_0 / Q4_K / Q5_K / Q6_K weight [2048, N] and
 // 1..16 F32 rows, and ggml_mul_mat_id over a stack of 256 experts [2048, 512] with 8 routes a row, through the unchanged
 // ggml in a built libGgmlOps (link it from an unmodified-main build for the "before" numbers). Random blocks with finite
