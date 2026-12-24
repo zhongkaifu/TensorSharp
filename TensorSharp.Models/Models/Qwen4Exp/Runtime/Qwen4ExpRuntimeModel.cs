@@ -665,8 +665,9 @@ namespace TensorSharp.Models
                 step.BeginFused(GraphFusion.HcNorm, stackalloc[] { x, step.Weight(weight) },
                     stackalloc long[] { p.Hidden, p.Hc }, stackalloc[] { Config.Eps });
             int perStream = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Reshape(step.Cont(x), p.Hidden, p.Hc, rows) }, default, stackalloc[] { Config.Eps });
+            // The gammas as a leaf of that shape: a reshape node between the norm and its multiply kept ggml-cuda from fusing them.
             int normed = IsGgmlBackend
-                ? step.Reshape(step.Op(GraphOp.Mul, perStream, step.Reshape(step.Weight(weight), p.Hidden, p.Hc)), p.StreamFloats, rows)
+                ? step.Reshape(step.Op(GraphOp.Mul, perStream, step.WeightAs(weight, p.Hidden, p.Hc)), p.StreamFloats, rows)
                 : step.Op(GraphOp.Mul, step.Reshape(perStream, p.StreamFloats, rows), step.Weight(weight));
             if (prepared) step.EndFused(stackalloc[] { normed });
             return normed;

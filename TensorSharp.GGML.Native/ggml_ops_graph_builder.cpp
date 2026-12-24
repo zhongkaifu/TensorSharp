@@ -704,6 +704,23 @@ namespace
         return nullptr;
     }
 
+    /// src copied into dst (GraphOp.Cpy). On ggml-cuda a state's new contents go in through a flat view of it, one row of all its
+    /// values: the form ggml-cuda's recurrent kernels look for to take the store in themselves (the gated delta net's and the
+    /// Mamba-2 scan's state, the causal convolution's history: fusion.cu's cache fusions and ggml_cuda_try_fuse_ssm_conv_state).
+    /// A store they do not take costs less too: a history's last columns are packed by one kernel, where equal shapes take a
+    /// 2D copy of one element group a channel (98 KiB in 5.1 against 1.5 us, RTX PRO 4000 Blackwell).
+    ggml_tensor* copy_into(TsgGraph* g, ggml_tensor* src, ggml_tensor* dst)
+    {
+        const ggml_tensor* root = dst->view_src != nullptr ? dst->view_src : dst;
+        const Leaf* leaf = g_backend_type == BACKEND_TYPE_CUDA && dst->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32
+                && (dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 || dst->op != GGML_OP_VIEW) && ggml_is_contiguous(dst)
+            ? leaf_of(g, root) : nullptr;
+        if (leaf == nullptr || leaf->role != LEAF_STATE) return ggml_cpy(g->ctx, src, dst);
+        ggml_tensor* stored = ggml_cpy(g->ctx, src, ggml_view_1d(g->ctx, dst, ggml_nelements(dst), 0));
+        // What reads the node reads dst's shape; an effect (the usual case) is the copy itself (TSGgml_GraphEffect).
+        return ggml_reshape(g->ctx, stored, dst);
+    }
+
     /// Row-invariant steps on ggml-cuda (TSGgml_SetRowInvariantDecode; TS_GGML_ROW_INVARIANT_DECODE=1 through GgmlContext):
     /// a step of 2 to kRowInvariantRows rows - a speculative verify window, a batched decode step of several sequences -
     /// computes every row as the one-row decode step at that row's position computes it, bit for bit, so greedy speculative
@@ -2475,7 +2492,7 @@ namespace
         case OP_TRANSPOSE: need(1); return ggml_transpose(ctx, src(0));
         case OP_CONT: need(1); return ggml_cont(ctx, src(0));
         case OP_CAST: need(1); return ggml_cast(ctx, src(0), static_cast<ggml_type>(ipar(0, GGML_TYPE_F32)));
-        case OP_CPY: need(2); return ggml_cpy(ctx, src(0), src(1));
+        case OP_CPY: need(2); return copy_into(g, src(0), src(1));
         case OP_SET_ROWS: need(3); return ggml_set_rows(ctx, src(0), src(1), src(2));
         case OP_ROPE_EXT:
         {
@@ -5575,9 +5592,12 @@ namespace
         const std::int64_t T = ggml_nelements(b) / n;
         if (T <= 0 || ggml_nelements(b) != n * T || ggml_nelements(res) != n * hc * T || inject->ne[0] != hc || ggml_nrows(inject) != T)
             return false;
+        // The weights in the write's own shape already (a view of the read's projection): no node between the last scale and the
+        // write, which ggml-cuda runs with the three operations before it as one kernel (hc_post_gate_ops).
+        const bool shaped = inject->ne[0] == hc && inject->ne[1] == T && inject->ne[2] == 1 && inject->ne[3] == 1;
         ggml_tensor* w = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, inject, 1.0f / static_cast<float>(hc))), 2.0f);
         ggml_tensor* out = ggml_dsv4_hc_post(ctx, ggml_reshape_2d(ctx, b, n, T), ggml_reshape_3d(ctx, res, n, hc, T),
-                                             ggml_reshape_2d(ctx, w, hc, T), nullptr);
+                                             shaped ? w : ggml_reshape_2d(ctx, w, hc, T), nullptr);
         if (!ggml_backend_supports_op(graph_backend(g), out)) return false;
         results = { ggml_reshape_2d(ctx, out, n * hc, T) };
         return true;
@@ -7156,7 +7176,11 @@ TSG_EXPORT int TSGgml_GraphEffect(void* handle, int node)
     {
         if (g == nullptr || g->built) throw std::runtime_error("graph builder: no graph, or graph already built");
         if (g->serving >= 0) return 1;   // the region's state writes are the device operation's
-        g->effects.push_back(node_at(g, node));
+        ggml_tensor* effect = node_at(g, node);
+        // A store through a flat view (copy_into) enters the graph without the reshape nothing reads: ggml-cuda takes the
+        // store into the kernel before it only where no other node reads the copy.
+        if (effect->op == GGML_OP_RESHAPE && effect->src[0] != nullptr && effect->src[0]->op == GGML_OP_CPY) effect = effect->src[0];
+        g->effects.push_back(effect);
         g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
         return 1;
     }
