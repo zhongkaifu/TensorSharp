@@ -708,7 +708,10 @@ The adapter identifies Qwen4 by its template so Flash Next is unaffected.
 
 With the default `auto`, on every route, a call the model opens is
 [held to its close tag](../structured_output_grammar.md#calls-the-model-opens-itself).
-Without that, Qwen4 ended some turns inside the call.
+Without that, Qwen4 ended some turns inside the call. A reply that never writes
+`<tool_call>` is not held: no grammar starts, and llama.cpp's would not either.
+Qwen4 sometimes writes a tag with the function's name (`<lookup_order>`) or a
+`<function_calls>` block instead, and the client gets it as text.
 
 The API accepts `low`, `medium`, `high` and `xhigh` reasoning efforts. For
 Qwen4, `medium` renders as `high`; `xhigh` remains a distinct level. An `off`

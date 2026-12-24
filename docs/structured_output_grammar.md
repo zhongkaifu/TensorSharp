@@ -108,7 +108,13 @@ sub-agents). The command-line chat runs a loop of its own, without it.
 - A tool list that cannot be written as a grammar never fails the request: the
   reply stays free, and the server log says why.
 - `max_tokens` can still cut a call off (`finish_reason: "length"`, no call is
-  returned), and a call written inside unclosed reasoning is not held.
+  returned).
+- A reply that never writes `<tool_call>` is not held: no grammar starts, and
+  llama.cpp's would not either. Qwen4 sometimes writes a tag with the
+  function's name (`<lookup_order>`) or a `<function_calls>` block in place of a
+  call, and the client gets it as text.
+- A call written inside unclosed reasoning is not held. llama.cpp's server holds
+  that one, because it also starts at a `<tool_call>` in the reasoning.
 
 Until the model opens a call the request runs as it does without a grammar: no
 mask, greedy picks on the device, the same drafts. Inside a call each drawn token is

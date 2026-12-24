@@ -137,6 +137,19 @@ public partial class QwenXmlToolGrammarTests
         Assert.True(constraint.IsComplete);
     }
 
+    /// <summary>What the grammar cannot help: a reply that never writes <c>&lt;tool_call&gt;</c> starts none, as on
+    /// llama.cpp's server. Qwen4 wrote both forms in place of a call, and the client gets them as text.</summary>
+    [Theory]
+    [InlineData("I'll look.\n\n<note>\n<parameter=text>\na\n</parameter>\n</function>\n</tool_call>")]
+    [InlineData("<function_calls>\n<invoke name=\"note\">\n<parameter name=\"text\">a</parameter>\n</invoke>\n</function_calls>")]
+    public void Auto_AReplyThatNeverOpensACallIsNotHeld(string reply)
+    {
+        GrammarConstraint constraint = Auto(Desk);
+        Assert.Equal(-1, FirstRejected(constraint, Tokens, reply));
+        Assert.True(constraint.IsIdle && constraint.IsComplete);
+        Assert.Empty(Parsed("qwen4exp", Desk, reply).Calls);
+    }
+
     [Theory]
     // The close tags, each due where the model would leave it out or write another.
     [InlineData("<tool_call>\n<function=note>\n<parameter=text>\nx\n</parameter>\n", "</tool_call>")]
