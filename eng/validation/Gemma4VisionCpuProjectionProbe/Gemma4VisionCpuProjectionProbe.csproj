@@ -8,6 +8,7 @@
     <Compile Include="../../../TensorSharp.Models/Embeddings/OwnedEmbeddingCpuProjection.cs" Link="OwnedEmbeddingCpuProjection.cs" />
     <Compile Include="../../../TensorSharp.Models/Embeddings/ManagedEmbeddingQ8Q16Avx512Matrix.cs" Link="ManagedEmbeddingQ8Q16Avx512Matrix.cs" />
     <Compile Include="../../../TensorSharp.Models/CpuWorkerPool.cs" Link="CpuWorkerPool.cs" />
+    <Compile Include="../../../TensorSharp.Models/CpuWorkers.cs" Link="CpuWorkers.cs" />
     <Compile Include="../../../TensorSharp.Core/Cpu/CpuSgemm.cs" Link="CpuSgemm.cs" />
     <Compile Include="../../../TensorSharp.Core/Cpu/CpuIsa.cs" Link="CpuIsa.cs" />
     <Compile Include="../../../TensorSharp.Core/Cpu/CpuParallel.cs" Link="CpuParallel.cs" />

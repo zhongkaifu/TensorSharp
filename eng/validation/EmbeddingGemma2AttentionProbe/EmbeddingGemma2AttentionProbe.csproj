@@ -10,5 +10,6 @@
   <ItemGroup>
     <Compile Include="../../../TensorSharp.Models/Embeddings/ManagedEmbeddingAttentionAvx512.cs" Link="ManagedEmbeddingAttentionAvx512.cs" />
     <Compile Include="../../../TensorSharp.Models/CpuWorkerPool.cs" Link="CpuWorkerPool.cs" />
+    <Compile Include="../../../TensorSharp.Models/CpuWorkers.cs" Link="CpuWorkers.cs" />
   </ItemGroup>
 </Project>
