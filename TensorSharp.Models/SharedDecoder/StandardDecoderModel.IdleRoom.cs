@@ -120,7 +120,8 @@ namespace TensorSharp.Models
         /// <item>pooled slots' device copies, the largest first (they belong to no conversation and their rows are dead);</item>
         /// <item>graphs nothing running replays: all of them while no request holds a slot, else those a block drafter's cache keeps
         /// past each stage's minimum (<see cref="ReleaseDrafterGraphs"/>);</item>
-        /// <item>the conversations the prefix cache keeps, the least recently used first (<see cref="Slot.RetainedAt"/>): a
+        /// <item>the conversations the prefix cache keeps, the least recently used first (<see cref="Slot.RetainedAt"/>), a checkpoint
+        /// whose file is still to be written (<see cref="IPrefixPayloadSink.AwaitsFile"/>) after the others: a
         /// conversation's device copies go and its rows stay on the host, where the host has room for them within the process's
         /// memory limit (<see cref="HostHasRoomFor"/>); without that room, and with <paramref name="loss"/> allowing it, the
         /// oldest conversations are released and the prefix cache is told, until the host can take the rows or the device has the
@@ -155,7 +156,8 @@ namespace TensorSharp.Models
 
             int moved = 0, released = 0;
             long movedBytes = 0, releasedBytes = 0, started = System.Diagnostics.Stopwatch.GetTimestamp();
-            List<KeyValuePair<string, Slot>> byUse = _retainedSlots.OrderBy(kv => kv.Key == keepKey).ThenBy(kv => kv.Value.RetainedAt).ToList();
+            List<KeyValuePair<string, Slot>> byUse = _retainedSlots.OrderBy(kv => kv.Key == keepKey)
+                .ThenBy(kv => _prefixCacheSink?.AwaitsFile(kv.Key) == true).ThenBy(kv => kv.Value.RetainedAt).ToList();
             int oldest = 0;
             foreach (var (key, slot) in byUse)
             {

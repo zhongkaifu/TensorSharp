@@ -191,6 +191,33 @@ public sealed class IdleDeviceRoomTests : IDisposable
         Assert.Equal(expected, Continue(model, "next"));
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ACheckpointWhoseFileIsStillToBeWrittenIsReleasedLastOnCuda() => AssertCheckpointWithoutFileReleasedLast(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ACheckpointWhoseFileIsStillToBeWrittenIsReleasedLastOnVulkan() => AssertCheckpointWithoutFileReleasedLast(BackendType.GgmlVulkan);
+
+    /// <summary>The prefix cache writes a checkpoint's file while no request runs, so the least recently used payload may be one that
+    /// has none yet: the next one goes in its place, and it goes as the last where the device lacks all of them.</summary>
+    private void AssertCheckpointWithoutFileReleasedLast(BackendType backend)
+    {
+        foreach ((int fits, string[] released) in new[] { (2, new[] { "k1" }), (0, new[] { "k1", "k2", "k0" }) })
+        {
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 50;
+            using Qwen35RuntimeModel model = Create(backend);
+            var sink = new RecordingPayloadSink { WithoutFile = { "k0" } };
+            model.AttachPrefixCache(sink);
+            foreach (string key in new[] { "k0", "k1", "k2" }) Finish(model, key);
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 64 * MB;
+
+            model.DeviceMemoryProbe = () => (OnDevice(model) <= fits ? 8 * GB : 16 * MB, 16 * GB);
+            Prompt(model, "lone", reserve: 4096);
+
+            Assert.Equal(released, sink.Reports.Select(report => report.Key));
+            Assert.Equal((0, released.Length), (model.IdleRoomStages[4], model.IdleRoomStages[5]));
+        }
+    }
+
     /// <summary>A conversation used since - cloned for a request - is no longer the oldest, and the state a request's slot was
     /// cloned from is never released for that request, whatever the device lacks: not for the clone's own room, not when the
     /// request's slot grows.</summary>

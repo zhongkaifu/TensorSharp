@@ -140,6 +140,33 @@ public class RadixHolderEngineTests
         Assert.Equal(files, model.Exports);
     }
 
+    /// <summary>A model that has to release payloads itself hears which checkpoints other requests started from have no file yet
+    /// (<see cref="IPrefixPayloadSink.AwaitsFile"/>): that one while requests run, until its file is written; one that no other
+    /// request started from, never.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACheckpointWithoutItsFile_IsNamedToTheModelWhileRequestsRun(bool reused)
+    {
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = new ComputeGate() };
+        engine.PrefixCheckpointStore = store;
+        int WithoutFile() => model.RetainedPayloadKeys.Count(key => model.Sink!.AwaitsFile(key));
+        int most = 0;
+        engine.ScheduledForTests = _ => most = Math.Max(most, WithoutFile());
+        engine.ComputeGate!.Close();
+        List<int> second = Tokens(16, reused ? 1 : 61).Concat(Tokens(24, 201)).ToList();
+        InferenceRequestHandle[] handles = new[] { Request("r0", Tokens(40, 1), "s0", shared: 16), Request("r1", second, "s1", shared: 16) }
+            .Select(request => engine.SubmitRequest(request)).ToArray();
+        engine.ComputeGate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(reused ? 1 : 0, most);
+        engine.FlushPrefixCheckpointSaves();
+        Assert.Equal(reused ? 1 : 2, store.Count);
+        Assert.Equal(0, WithoutFile());
+    }
+
     [Fact]
     public void PublicCheckpointBoundaries_AreImmutableHintsWithinThePublicPrefix()
     {

@@ -1024,6 +1024,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     }
 
     public void OnPayloadInvalidated(string payloadKey, InvalidationReason reason) => _invalidated.Enqueue(payloadKey);
+    public bool AwaitsFile(string payloadKey)
+        => _saving?.Checkpoint.Key == payloadKey || _unsaved.Exists(checkpoint => checkpoint.Reused && checkpoint.Key == payloadKey);
     public bool CanMaterialize(string payloadKey, int payloadTokens, int targetTokens)
         => _cacheModel.CanMaterialize(payloadKey, payloadTokens, targetTokens);
     public bool CanRewindPrimary(int payloadTokens, int targetTokens)

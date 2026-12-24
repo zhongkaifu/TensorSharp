@@ -41,6 +41,11 @@ public interface IPrefixPayloadSink
     /// <summary>Worker thread only. MUST NOT mutate the tree; the coordinator appends to its
     /// deferred queue and applies the invalidation before its next tree read.</summary>
     void OnPayloadInvalidated(string payloadKey, InvalidationReason reason);
+
+    /// <summary>Whether a checkpoint other requests started from has no file yet: they are written while no request runs, and gone
+    /// before that, its prefix is computed again. A model that must release payloads itself takes the others first. False by
+    /// default.</summary>
+    bool AwaitsFile(string payloadKey) => false;
 }
 
 /// <summary>

@@ -175,5 +175,10 @@ internal sealed class RecordingPayloadSink : IPrefixPayloadSink
 {
     internal List<(string Key, InvalidationReason Reason)> Reports { get; } = new();
 
+    /// <summary>The payloads the prefix cache still owes a file (<see cref="IPrefixPayloadSink.AwaitsFile"/>).</summary>
+    internal HashSet<string> WithoutFile { get; } = new();
+
+    public bool AwaitsFile(string payloadKey) => WithoutFile.Contains(payloadKey);
+
     public void OnPayloadInvalidated(string payloadKey, InvalidationReason reason) => Reports.Add((payloadKey, reason));
 }
