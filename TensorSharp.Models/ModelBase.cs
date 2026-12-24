@@ -3380,7 +3380,8 @@ namespace TensorSharp.Models
             catch (SynchronizationLockException) { return; } // not held — nothing to yield
             try
             {
-                System.Threading.Thread.Sleep(0);
+                if (GpuLockYieldedForTests is { } others) others();
+                else System.Threading.Thread.Sleep(0);
             }
             finally
             {
@@ -3392,6 +3393,10 @@ namespace TensorSharp.Models
             if (_retiring)
                 throw new ModelUnloadedException();
         }
+
+        /// <summary>Tests: runs in <see cref="YieldGpuComputeLock"/> while the lock is given away, for as long as another request's
+        /// turn takes.</summary>
+        internal Action GpuLockYieldedForTests { get; set; }
 
         /// <summary>
         /// Run host-only <paramref name="work"/> - decoding a file, resizing pictures, computing audio features - with
