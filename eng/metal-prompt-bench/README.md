@@ -23,8 +23,9 @@ M5 Pro (20 GPU cores), ggml v1.3.0, 8 routes a row, GPU ms a layer (ggml-metal -
 | 4,096 | 17.84 -> 12.05 (1.48x) | 19.93 -> 12.19 (1.63x) | 22.91 -> 18.18 (1.26x) |
 
 `check` finds ggml-metal's bits in every result for Q8_0, Q4_0, Q5_K and Q6_K. With Q4_K weights it finds a difference of
-0.6% of the result: ggml-metal rounds a Q4_K scale to a half before it multiplies the codes by it, the tiles after
-(`MetalPromptExpertTests` compares both with sums in F64).
+0.6% of the result: ggml-metal divides the scale of a block's upper nibbles by 16 as a half, a subnormal for scales below 1e-3
+(every block of Qwen4-35B-A3B's Q4_K experts, whose weights come out 0.30% off, rms), where the tiles round each weight once
+(0.02%). `MetalPromptExpertTests` compares both with sums in F64.
 
 Halves end at 65,504 and lose bits below 6e-5, in ggml-metal's expert products as in the tiles: ggml-metal gives infinity, or zero,
 for rows of about 100 (their products pass the limit), 1e5 or 1e-6. The tiles divide such rows and products by a power of two and

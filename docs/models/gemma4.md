@@ -611,6 +611,11 @@ On one device a MoE layer norms its dense and routed outputs and adds them, as l
 keep `[dense | routed]` for their single all-reduce (one device had concatenated them too, and copied both halves back out).
 26B-A4B `ggml_metal` pp512 2,088 -> 2,228 tok/s (llama.cpp 2,218), the greedy text unchanged.
 
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs the routed experts of 26B-A4B's prompt steps
+on TensorSharp's own kernels ([design](../design/unified-execution.md)). Requests to the server on the 48 GB M5 Pro with the QAT
+`UD-Q4_K_XL` file (its experts are Q4_0): prompts of 507 / 2,178 / 8,536 tokens 1,663 / 1,812 / 1,750 -> 1,752 / 1,956 / 1,894
+tok/s (medians of 2 before, 4 after), decode 81.7 -> 81.6 tok/s, the same memory and the same greedy texts (16 of 16).
+
 On MLX the routed experts of one of MLX's own layouts (the QAT Q4_0 of 26B-A4B, Q4_K, Q8_0, ...) run from ONE device copy of
 each stack, which the loader makes in place of the members' copies: a decode row's top K and their weights stay on the device
 and its experts run as gathered products (`MlxGraphExecutor.TryGegluRoutedExperts`, MLX's `gather_qmm` with F16 activations,

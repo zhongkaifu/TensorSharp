@@ -482,6 +482,11 @@ prompt 分块与 decode 行是同一个计算图程序的不同宽度。同一�
 
 单设备上，MoE 层对 dense 与路由两路输出分别做 norm 后相加，与 llama.cpp 计算图一致；张量并行的各 rank 仍保留 `[dense | routed]`，以便只做一次 all-reduce（此前单设备也先拼接，再把两半各复制出来）。26B-A4B `ggml_metal` 的 pp512 从 2,088 提高到 2,228 tok/s（llama.cpp 2,218），贪心输出不变。
 
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算 26B-A4B 提示步的路由专家
+（[设计文档](../design/unified-execution.md)）。在 48 GB M5 Pro 上向服务器发送请求，使用 QAT `UD-Q4_K_XL` 文件（专家为 Q4_0）：
+507 / 2,178 / 8,536 token 的提示从 1,663 / 1,812 / 1,750 提升到 1,752 / 1,956 / 1,894 tok/s（之前 2 次、之后 4 次的中位数），
+解码 81.7 -> 81.6 tok/s，内存占用不变，贪心文本 16 次全部相同。
+
 在 MLX 上，属于 MLX 自有布局的路由专家（26B-A4B 的 QAT Q4_0、Q4_K、Q8_0 等）从每个 stack 的**一份**设备副本运行，由加载器代替各成员的副本创建：decode 行的 top K 及其权重留在设备上，专家以 gather 乘积运行（`MlxGraphExecutor.TryGegluRoutedExperts`，MLX 的 `gather_qmm`，激活为 F16，避免每次调用都把整个 stack 的 F16 scale 扩宽），prompt 的专家乘积则使用 stack 的切片。26B-A4B 的 decode 从 31.2 提高到 73.5 tok/s（`ggml_metal` 80.3），峰值 wired 内存不变（22 GB）。在 MLX 上 per-layer token 表保留为文件中的块，在主机上精确 gather（少用 2.3-2.8 GB MLX 内存）；主机块已释放的表从执行器的副本 gather（`MlxGraphExecutor.QuantizedRows`），此前第一步就会失败。
 
 ## 9. 内存与 KV cache
