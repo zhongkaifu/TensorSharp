@@ -19,9 +19,11 @@
 // and uploads to every device overlap. The mapping is never touched.
 //
 // The staging is memory the device reads itself (its host buffer type: page-locked for ggml-cuda, a mapped Vulkan buffer
-// for ggml-vulkan), 8 MiB a reader. Ordinary memory is not: the CUDA driver copied every job a second time, through staging
-// of its own and one job after another, and ggml-vulkan did the same under its device's lock, so the readers waited there
-// for each other (Qwen4-35B-A3B from a warm page cache on an A40, PCIe 4.0 x16: 21.7 GiB at 6.0 GiB/s with eight readers).
+// for ggml-vulkan), a slice for each reader. Ordinary memory is not: the CUDA driver copied every job a second time, through
+// staging of its own and one job after another, and ggml-vulkan did the same under its device's lock, so the readers waited
+// there for each other (Qwen4-35B-A3B from a warm page cache on an A40, PCIe 4.0 x16: 21.7 GiB at 6.0 GiB/s with eight
+// readers). On a CUDA device a reader fills one half of its slice while the other half is on its way
+// (tsg_cuda_slice_copies.h); a Vulkan copy is waited for, so there it takes a larger slice whole.
 // A weight no file holds as it is (a fused projection, a converted copy) is written from its host bytes the same way, by
 // the same readers.
 //
@@ -36,6 +38,7 @@
 #include "tsg_int4_groups.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "ggml_ops_dit_offload.h"
+#include "tsg_cuda_slice_copies.h"
 #endif
 
 #include <algorithm>
@@ -122,8 +125,15 @@ static_assert(sizeof(TSGgmlFilePiece) == 56, "TSGgmlFilePiece must match the man
 namespace
 {
     constexpr std::size_t kJobBytes = std::size_t{64} << 20;
-    // A reader's slice of the staging memory: a job goes through it a slice at a time.
-    constexpr std::size_t kStagingBytes = std::size_t{8} << 20;
+    // A reader's slice of the staging memory: so many parts of so many bytes, each filled and copied by itself.
+    struct StagingSlice
+    {
+        int parts;
+        std::size_t part_bytes;
+        std::size_t bytes() const { return part_bytes * static_cast<std::size_t>(parts); }
+    };
+    constexpr StagingSlice kAsyncSlice{ 2, std::size_t{2} << 20 };   // one part under way while the other is filled
+    constexpr StagingSlice kSyncSlice{ 1, std::size_t{8} << 20 };
     // The widest file range one group of pieces may span (one read serves the group).
     constexpr std::uint64_t kGroupBytes = std::uint64_t{256} << 20;
 
@@ -182,7 +192,7 @@ namespace
         ~Packing() { if (buffer != nullptr) ggml_backend_buffer_free(buffer); }
     };
 
-    // One slice of host memory a device reads itself for each reader (see the top of this file).
+    // Host memory a device reads itself, a slice for each reader (see the top of this file).
     class UploadStaging
     {
     public:
@@ -194,19 +204,21 @@ namespace
         // From the host buffer type of the active rank's device (one is every device's: ggml-cuda's page-locked memory is
         // locked for all of them; a Vulkan device the buffer does not belong to copies out of it as out of ordinary memory).
         // Nothing where the device has none or cannot give it: the readers then stage in memory of their own.
-        void allocate(int readers)
+        void allocate(int readers, StagingSlice slice)
         {
+            slice_ = slice;
             ggml_backend_dev_t dev = g_backend != nullptr ? ggml_backend_get_device(g_backend) : nullptr;
             ggml_backend_buffer_type_t host = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
             if (host == nullptr || readers <= 0) return;
-            buffer_ = ggml_backend_buft_alloc_buffer(host, kStagingBytes * static_cast<std::size_t>(readers));
+            buffer_ = ggml_backend_buft_alloc_buffer(host, slice.bytes() * static_cast<std::size_t>(readers));
             if (buffer_ != nullptr) base_ = static_cast<unsigned char*>(ggml_backend_buffer_get_base(buffer_));
         }
 
-        // Reader `k`'s kStagingBytes, or null.
-        unsigned char* slice(int k) const { return base_ != nullptr ? base_ + kStagingBytes * static_cast<std::size_t>(k) : nullptr; }
+        // Reader `k`'s slice, or null.
+        unsigned char* slice(int k) const { return base_ != nullptr ? base_ + slice_.bytes() * static_cast<std::size_t>(k) : nullptr; }
 
     private:
+        StagingSlice slice_{};
         ggml_backend_buffer_t buffer_ = nullptr;
         unsigned char* base_ = nullptr;
     };
@@ -673,10 +685,17 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
         int readers = std::max(1, std::min(threads > 0 ? threads : 16, static_cast<int>(std::max<std::size_t>(jobs.size(), 1))));
         if (!jobs.empty())
         {
+#if defined(TSG_GGML_USE_CUDA)
+            // Only where the devices are CUDA's: any CUDA call would open a context beside a Vulkan device's.
+            const bool cuda = g_backend_type == BACKEND_TYPE_CUDA;
+#else
+            constexpr bool cuda = false;
+#endif
+            const StagingSlice staged = cuda ? kAsyncSlice : kSyncSlice;
             UploadStaging pinned;
             {
                 ScopedRank scoped(uploads.empty() ? 0 : uploads.front().weight->rank);
-                pinned.allocate(readers);
+                pinned.allocate(readers, staged);
             }
             Runs runs(jobs, readers);
             std::atomic<bool> failed(false);
@@ -693,16 +712,44 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                 std::vector<FILE*> files(static_cast<std::size_t>(path_count), nullptr);
                 std::vector<unsigned char> staging, compact;
                 unsigned char* const slice = pinned.slice(k);
-                // `length` host bytes to `offset` of upload `u`'s weight, through the reader's slice where it has one.
+                int turn = 0;
+#if defined(TSG_GGML_USE_CUDA)
+                // (Declared after what the copies read and before anything that may throw: they are over when it goes.)
+                CudaSliceCopies copies(staged.parts);
+#endif
+                // `length` bytes that `fill` puts, a part at a time, into the reader's staging memory, to `offset` of upload
+                // `u`'s weight; false once `fill` failed.
+                auto stage = [&](std::size_t u, std::size_t offset, std::size_t length, auto&& fill)
+                {
+                    for (std::size_t at = 0; at < length; at += staged.part_bytes)
+                    {
+                        const std::size_t n = std::min(staged.part_bytes, length - at);
+                        const int part = turn;
+                        turn = (turn + 1) % staged.parts;
+                        unsigned char* const bytes = slice + staged.part_bytes * static_cast<std::size_t>(part);
+#if defined(TSG_GGML_USE_CUDA)
+                        copies.wait(part);
+#endif
+                        if (!fill(bytes, at, n)) return false;
+#if defined(TSG_GGML_USE_CUDA)
+                        // (A weight to be packed there is by whoever writes its last bytes: `write` counts them.)
+                        const Upload& up = uploads[u];
+                        if (cuda && up.packing < 0 && copies.start(part, static_cast<char*>(up.tensor->data) + offset + at, bytes, n))
+                            continue;
+#endif
+                        write(u, bytes, offset + at, n);
+                    }
+                    return true;
+                };
+                // `length` host bytes to `offset` of upload `u`'s weight, through the reader's staging memory where it has some.
                 auto send = [&](std::size_t u, const unsigned char* from, std::size_t offset, std::size_t length)
                 {
                     if (slice == nullptr) { write(u, from, offset, length); return; }
-                    for (std::size_t at = 0; at < length; at += kStagingBytes)
+                    stage(u, offset, length, [&](unsigned char* bytes, std::size_t at, std::size_t n)
                     {
-                        const std::size_t n = std::min(kStagingBytes, length - at);
-                        std::memcpy(slice, from + at, n);
-                        write(u, slice, offset + at, n);
-                    }
+                        std::memcpy(bytes, from + at, n);
+                        return true;
+                    });
                 };
                 try
                 {
@@ -769,14 +816,7 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                         }
                         else if (slice != nullptr)
                         {
-                            std::size_t at = 0;
-                            for (; at < j.length; at += kStagingBytes)
-                            {
-                                const std::size_t n = std::min(kStagingBytes, j.length - at);
-                                if (!read(slice, at, n)) break;
-                                write(j.upload, slice, j.tensor_offset + at, n);
-                            }
-                            if (at < j.length) break;
+                            if (!stage(j.upload, j.tensor_offset, j.length, read)) break;
                         }
                         else
                         {
@@ -789,6 +829,9 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                             posix_fadvise(fileno(f), static_cast<off_t>(j.file_offset), static_cast<off_t>(j.length), POSIX_FADV_DONTNEED);
 #endif
                     }
+#if defined(TSG_GGML_USE_CUDA)
+                    copies.finish();
+#endif
                 }
                 catch (const std::exception& ex) { fail(std::string(name) + ": " + ex.what()); }
                 catch (...) { fail(std::string(name) + ": the upload failed"); }
