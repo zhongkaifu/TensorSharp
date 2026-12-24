@@ -13,6 +13,7 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -46,6 +47,45 @@ def list_classes(tree, out):
     return names, sorted(classes)
 
 
+def below(pid):
+    """The processes started below PID, by distance: [{pid: command} of its children, of their children, ...]."""
+    children = {}
+    table = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout
+    for line in table.splitlines():
+        child, parent, command = (line.split(None, 2) + [""])[:3]
+        children.setdefault(int(parent), {})[int(child)] = command
+    levels = [{pid: ""}]
+    while levels[-1]:
+        levels.append({c: command for p in levels[-1] for c, command in children.get(p, {}).items()})
+    return levels[1:-1]
+
+
+def stop_run(process, grace=60):
+    """Ends a `dotnet test` and everything below it. Ending only `dotnet test` leaves the test host running, which keeps its
+    cores, its memory and its device beside every chunk that follows. The processes are ended one by one and get no group of
+    their own: the run stays in its caller's group, so a queue wrapper or Ctrl-C still reaches it."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+        process.wait()
+        return
+
+    def end(pids):
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    # The test host (and what tests started) first, the deepest before their parents. The console above it then reports the
+    # aborted run and writes the results of the finished tests; the data collector beside it names the test that was running.
+    hosts = below(process.pid)[1:]
+    end(pid for level in reversed(hosts) for pid, command in level.items() if "datacollector" not in command)
+    try:
+        process.wait(grace)
+    except subprocess.TimeoutExpired:
+        end([pid for level in reversed(below(process.pid)) for pid in level] + [process.pid])
+        process.wait()
+
+
 def run_chunk(tree, out, idx, flt, timeout):
     trx = f"chunk-{idx:03d}.trx"
     log = os.path.join(out, f"chunk-{idx:03d}.log")
@@ -54,10 +94,14 @@ def run_chunk(tree, out, idx, flt, timeout):
            "--blame-hang-timeout", "45m"]
     t0 = time.time()
     with open(log, "w") as f:
+        process = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
         try:
-            rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout).returncode
+            rc = process.wait(timeout)
         except subprocess.TimeoutExpired:
             rc = "timeout"
+        finally:
+            if process.poll() is None:      # out of time, or this script is being interrupted
+                stop_run(process)
     return {"chunk": idx, "rc": rc, "seconds": round(time.time() - t0, 1), "trx": trx, "log": os.path.basename(log)}
 
 
