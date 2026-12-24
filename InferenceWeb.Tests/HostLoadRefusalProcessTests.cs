@@ -868,6 +868,8 @@ public class HostLoadRefusalProcessTests : IDisposable
             startInfo.ArgumentList.Add(arg);
         startInfo.Environment["TENSORSHARP_LOG_LEVEL"] = logLevel;
         startInfo.Environment["TENSORSHARP_LOG_DIR"] = Path.Combine(_dir, "logs");
+        // A server owns its Studio directory alone and by default keeps it beside its build: a second test run out of the same build would stop this one.
+        startInfo.Environment["TS_STUDIO_DIRECTORY"] = Path.Combine(_dir, "studio");
         // Nothing inherited from the test run may change what the host loads.
         foreach (string name in new[] { "KV_CACHE_DTYPE", "MAX_CONTEXT", "TENSORSHARP_TP_DEGREE",
                      "TENSORSHARP_LAYER_SPLIT_DEGREE", "TENSORSHARP_TP_NODE_ID", "TENSORSHARP_TP_PEERS",
