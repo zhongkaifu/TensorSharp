@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -410,6 +411,43 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         float[] y = last.Run(true, x, ids, weights, routes), all = last.Run(true, plain, ids, weights, routes);
         Assert.DoesNotContain(y.AsSpan(7 * h, h).ToArray(), float.IsFinite);
         for (int t = 0; t < rows; t++) if (t != 7) Assert.True(Same(y.AsSpan(t * h, h), all.AsSpan(t * h, h)), $"row {t} beside an infinity");
+    }
+
+    /// <summary>A model's expert layers reach the kernels through the shared layer's sum of the routes
+    /// (StandardDecoderModel.EmitExpertSum), here Gemma 4's: every one of a prompt step, with the logits of ggml-metal's products, and
+    /// none of a decode step.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void AGemma4PromptStepRunsItsExpertLayersOnThem()
+    {
+        if (!KernelsRun()) return;
+        string path = Path.Combine(Path.GetTempPath(), $"ts-prompt-experts-{Guid.NewGuid():N}.gguf");
+        int[] prompt = Enumerable.Range(0, 48).Select(i => 3 + i * 7 % 200).ToArray();
+        (float[] Logits, long Layers) Run(bool own)
+        {
+            GgmlMetalPromptExperts.Enable(own);
+            try
+            {
+                using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
+                long before = GgmlMetalPromptExperts.Layers;
+                float[] logits = (float[])model.ForwardRefill(prompt).Clone();
+                long layers = GgmlMetalPromptExperts.Layers - before;
+                model.Forward([5]);
+                Assert.Equal(before + layers, GgmlMetalPromptExperts.Layers);
+                return (logits, layers);
+            }
+            finally { GgmlMetalPromptExperts.Enable(true); }
+        }
+        try
+        {
+            var file = new Gemma4MoeSyntheticModelBuilder { SlidingWindow = 128 };
+            file.Write(path);
+            (float[] own, long taken) = Run(true);
+            (float[] ggml, long none) = Run(false);
+            Assert.Equal(file.Pattern.Length, taken);
+            Assert.Equal(0, none);
+            Assert.True(Same(own, ggml), $"{own.Zip(ggml).Count(p => p.First != p.Second)} of {own.Length} logits differ");
+        }
+        finally { File.Delete(path); }
     }
 
     /// <summary>A decode or verification step keeps ggml-metal's kernels, and so do a layer of three routes a row, whose products the
