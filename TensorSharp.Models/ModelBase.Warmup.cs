@@ -292,14 +292,19 @@ namespace TensorSharp.Models
         /// <summary>
         /// A companion's one-time device setup, for the family that loads it: run now, or kept for
         /// <see cref="RunMediaWarmUps"/> where the host defers them (<see cref="DefersMediaWarmUps"/>). A warm-up that may
-        /// outlive its companion (the projector loaded again) checks that it still is the model's.
+        /// outlive its companion (the projector loaded again) checks that it still is the model's. One that finds no device
+        /// memory does not end the load: the first media request sets its encoder up, and makes the room for it.
         /// </summary>
         protected void AddMediaWarmUp(Action warmUp)
         {
             ArgumentNullException.ThrowIfNull(warmUp);
             if (!DefersMediaWarmUps)
             {
-                warmUp();
+                try { warmUp(); }
+                catch (Exception ex) when (DeviceMemoryFailure.Is(ex))
+                {
+                    Console.WriteLine($"  Encoder warm-up skipped, no device memory for it: {ex.Message}");
+                }
                 return;
             }
             lock (_mediaWarmUps) _mediaWarmUps.Add(warmUp);

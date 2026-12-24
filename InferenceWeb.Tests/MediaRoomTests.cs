@@ -411,6 +411,27 @@ public sealed class MediaRoomTests : IDisposable
         }
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public Task APictureAfterAWarmUpWithoutMemoryIsAnsweredOnCuda() => AssertAnsweredAfterAWarmUpWithoutMemory(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public Task APictureAfterAWarmUpWithoutMemoryIsAnsweredOnMetal() => AssertAnsweredAfterAWarmUpWithoutMemory(BackendType.GgmlMetal);
+
+    /// <summary>The tower's warm-up finds no memory once the server is up: the first picture sets the tower up and is answered as where the
+    /// warm-up ran.</summary>
+    private async Task AssertAnsweredAfterAWarmUpWithoutMemory(BackendType backend)
+    {
+        List<int> expected = await Reference(backend);
+        using var host = new Host(this, backend, coldTower: true);
+        int runs = 0;
+        host.EncoderFails = () => $"failed to allocate the graph's compute memory (run {++runs})";
+        lock (host.Model.GpuComputeLock)
+            Assert.Contains("failed to allocate", Assert.Throws<InvalidOperationException>(() => host.Model.RunMediaWarmUps()).Message);
+        Assert.Equal(2, runs);   // and once more without the tower's cached programs
+        host.EncoderFails = null;
+        Assert.Equal(expected, (await host.Answer(host.Prepare("picture", "first"))).Reply);
+    }
+
     // ---------------------------------------------------------------- the prompt step of an encoded picture
 
     /// <summary>A picture's rows that found no memory leave their slot as it was, the M-RoPE delta they would have given it included: the

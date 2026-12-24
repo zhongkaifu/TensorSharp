@@ -1,0 +1,263 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+//
+// Steps none of whose forwards finds device memory. A step runs its requests in several forwards (a prompt's rows apart from the
+// decode tokens, for one), and a forward without memory leaves its requests waiting for the others to progress. Where the others
+// find none either, the same step came again for ever: no reply went on, no request ended, and the worker spun. On a model without a
+// device whose forwards say that no request ran a row, through the scheduler and the engine.
+using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
+
+namespace InferenceWeb.Tests;
+
+public sealed class StepsWithoutProgressTests
+{
+    private const int Reply = 12, ForEver = int.MaxValue;
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
+
+    /// <summary>What runs when the memory ends.</summary>
+    public enum Running
+    {
+        /// <summary>Two replies and the prompt that arrives beside them: a forward for the prompt, one for the replies.</summary>
+        RepliesAndAPrompt,
+        /// <summary>Two replies and two such prompts.</summary>
+        RepliesAndPrompts,
+        /// <summary>Three prompts, each in a forward of its own.</summary>
+        PromptsApart,
+        /// <summary>Three prompts in one forward.</summary>
+        Prompts,
+        /// <summary>Three replies in one forward.</summary>
+        Replies,
+    }
+
+    public static TheoryData<Running> Everything => new(Enum.GetValues<Running>());
+
+    /// <summary>No forward finds memory again, whatever it carries. Every request ends with the typed error - what a client that has
+    /// text already gets at the end of its stream, and the others as their answer - within as many steps as it takes to pause and
+    /// refuse them one by one, no slot stays behind, and the next request is served.</summary>
+    [Theory]
+    [MemberData(nameof(Everything))]
+    public async Task RequestsThatNeverFindRoomAreRefusedOneByOne(Running running)
+    {
+        Served roomy = await Serve(running, refusals: 0), served = await Serve(running, ForEver);
+
+        int requests = served.Streams.Length;
+        Assert.All(served.Errors, error => Assert.IsType<DeviceMemoryExhaustedException>(error));
+        Assert.All(served.Streams.Zip(roomy.Streams), s => Assert.Equal(s.Second.Take(s.First.Length), s.First));
+        Assert.Equal(running is Running.RepliesAndAPrompt or Running.RepliesAndPrompts ? 2 : running == Running.Replies ? 3 : 0,
+            served.Streams.Count(stream => stream.Length > 0));
+        Assert.InRange(served.StepsWithoutRoom, requests, requests * (requests + 1) / 2);
+        Assert.Equal(roomy.Next, served.Next);
+    }
+
+    /// <summary>Memory comes back after some forwards without: every request finishes, with the reply it gives where there always was
+    /// memory, no token lost or streamed twice.</summary>
+    [Theory]
+    [InlineData(Running.RepliesAndAPrompt, 1)]   // the prompt's forward only: the replies go on beside it
+    [InlineData(Running.RepliesAndAPrompt, 2)]   // the whole step
+    [InlineData(Running.RepliesAndAPrompt, 3)]   // and the replies' next one
+    [InlineData(Running.RepliesAndPrompts, 2)]
+    [InlineData(Running.RepliesAndPrompts, 4)]
+    [InlineData(Running.PromptsApart, 3)]
+    [InlineData(Running.PromptsApart, 5)]
+    [InlineData(Running.Prompts, 1)]
+    [InlineData(Running.Replies, 2)]
+    public async Task EveryRequestFinishesOnceThereIsRoomAgain(Running running, int refusals)
+    {
+        Served roomy = await Serve(running, refusals: 0), served = await Serve(running, refusals);
+
+        Assert.All(served.Errors, Assert.Null);
+        Assert.Equal(refusals, served.Refused);
+        Assert.All(roomy.Streams, stream => Assert.Equal(Reply, stream.Length));
+        Assert.Equal(roomy.Streams, served.Streams);
+        Assert.Equal(roomy.Next, served.Next);
+    }
+
+    /// <summary>A reply waits for room to grow its slot, beside a request whose own forward finds none: neither ran, and each waited for
+    /// the other. The other gives its slot back, the reply goes on to its end, and the other is refused when it is alone. A spoken reply
+    /// (a driver chooses its slots) waits to grow like any other, but never for a forward's memory: a forward that carries one ends it,
+    /// so where nothing ran there always is a request that can be computed again.</summary>
+    [Theory]
+    [InlineData(false, false, 0)]   // beside a prompt
+    [InlineData(false, false, 3)]   // beside another reply
+    [InlineData(false, true, 3)]    // beside a spoken reply
+    [InlineData(true, false, 0)]    // a spoken reply that waits, beside the same three
+    [InlineData(true, false, 3)]
+    [InlineData(true, true, 3)]
+    public async Task AReplyThatWaitsToGrowGoesOnBesideARequestWithoutRoom(bool spoken, bool otherSpoken, int otherTokens)
+    {
+        var model = new UnifiedOnlyOracle { RowIO = spoken || otherSpoken };
+        model.RunningGrowthWaits = id => id == "reply" && model.LiveSlots.Count > 1;
+        using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default with { KvGenerationReserveMax = 1 }), NullLogger.Instance);
+        // Its slot grows with the reply, 2,048 tokens at a time: after eight it is full.
+        SequenceState reply = Request("reply", 2_040, seed: 1, openEnded: true, spoken: spoken), other = Request("other", 14, seed: 40, spoken: otherSpoken);
+        var late = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.BeforeForward = ids =>
+        {
+            if (ids.Contains("other") && !ids.Contains("reply") && other.OutputTokens.Count >= otherTokens) throw NoRoom();
+            if (reply.OutputTokens.Count == 2 && !late.Task.IsCompleted) late.SetResult(engine.SubmitRequest(other));
+        };
+
+        Task<(int[] Tokens, Exception? Error)> replied = Read(engine.SubmitRequest(reply));
+        Task<(int[] Tokens, Exception? Error)> refused = Read(await late.Task.WaitAsync(Limit));
+
+        (int[] tokens, Exception? error) = await replied.WaitAsync(Limit);
+        Assert.Null(error);
+        Assert.Equal(Reply, tokens.Length);
+        Assert.True(model.RunningWaits > 0, "the reply never waited to grow");
+        (tokens, error) = await refused.WaitAsync(Limit);
+        Assert.IsType<DeviceMemoryExhaustedException>(error);
+        Assert.InRange(tokens.Length, otherTokens, otherTokens == 0 ? 0 : Reply - 1);
+        Assert.Empty(model.LiveSlots);
+    }
+
+    /// <summary>A driver that takes the token the sampler draws, every slot.</summary>
+    private sealed class DrawnSlots : ISequenceStepDriver
+    {
+        public bool NextNeedsLogits => true;
+        public bool NextNeedsHidden => false;
+        public DriverSlot Next(float[]? logits, float[]? hidden, Func<int> drawToken) => DriverSlot.Text(drawToken());
+        public void Dispose() { }
+    }
+
+    /// <summary>The next turn of a conversation gives its slot back before it ran anything: the state it continues goes back to the prefix
+    /// cache, and the turn continues it once it is admitted again.</summary>
+    [Theory]
+    [InlineData(true)]    // beside a reply, the turn's rows in a forward of their own
+    [InlineData(false)]   // beside another turn, both in one forward
+    public async Task ATurnThatGivesItsSlotBackKeepsItsConversation(bool besideAReply)
+    {
+        async Task<(int[] Stream, int Reused, int Preemptions)> SecondTurn(int refusals)
+        {
+            var model = new UnifiedOnlyOracle();
+            var gate = new ComputeGate();
+            using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default, prefixCache: true), NullLogger.Instance) { ComputeGate = gate };
+            SequenceState beside = Request("beside", 40, seed: 31, scope: "other"), first = Request("first", 40, seed: 3, scope: "conversation");
+            if (!besideAReply) await Read(engine.SubmitRequest(beside)).WaitAsync(Limit);
+            Assert.Null((await Read(engine.SubmitRequest(first)).WaitAsync(Limit)).Error);
+            await engine.WhenStepSettledAsync().WaitAsync(Limit);
+
+            var second = new SequenceState("second", first.PromptTokens.Concat(first.OutputTokens).Concat([7, 8, 9]).ToList(), Reply, 8, first.SamplingConfig,
+                cacheScope: "conversation");
+            int refused = 0;
+            var submitted = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+            model.BeforeForward = ids =>
+            {
+                if (besideAReply && beside.OutputTokens.Count == 3 && !submitted.Task.IsCompleted) submitted.SetResult(engine.SubmitRequest(second));
+                if ((ids.Contains("second") || refused > 0) && refused < refusals && ++refused > 0) throw NoRoom();
+            };
+            gate.Close();
+            Task other = Read(engine.SubmitRequest(besideAReply ? beside : new SequenceState("other",
+                beside.PromptTokens.Concat(beside.OutputTokens).Concat([4, 5]).ToList(), Reply, 8, beside.SamplingConfig, cacheScope: "other")));
+            if (!besideAReply) submitted.SetResult(engine.SubmitRequest(second));
+            gate.Open();
+            (int[] stream, Exception? error) = await Read(await submitted.Task.WaitAsync(Limit)).WaitAsync(Limit);
+            await other.WaitAsync(Limit);
+            Assert.Null(error);
+            Assert.Equal(refusals, refused);
+            return (stream, second.PrefixCacheReusedTokens, second.PreemptionCount);
+        }
+
+        (int[] expected, int reused, int preemptions) = await SecondTurn(refusals: 0);
+        Assert.True(reused >= 40 && preemptions == 0, $"{reused} tokens reused, {preemptions} preemptions");
+        (int[] stream, int reusedAgain, preemptions) = await SecondTurn(refusals: besideAReply ? 2 : 1);
+        Assert.Equal((expected.Length, reused, 1), (stream.Length, reusedAgain, preemptions));
+        Assert.Equal(expected, stream);
+    }
+
+    private sealed record Served(int[][] Streams, Exception?[] Errors, int Refused, long StepsWithoutRoom, int[] Next);
+
+    /// <summary>The requests of <paramref name="running"/> on a device whose memory ends for the next <paramref name="refusals"/> forwards:
+    /// from the arrival of the last ones on, or once all reply. Then one more request, with memory.</summary>
+    private static async Task<Served> Serve(Running running, int refusals)
+    {
+        (int early, int late) = running switch
+        {
+            Running.RepliesAndAPrompt => (2, 1),
+            Running.RepliesAndPrompts => (2, 2),
+            _ => (3, 0),
+        };
+        int streamed = running is Running.PromptsApart or Running.Prompts ? 0 : 3;
+        var model = new UnifiedOnlyOracle();
+        using var engine = new InferenceEngine(model,
+            Configuration(ExecutionOptions.Default with { UnifiedPromptsApart = running == Running.PromptsApart }), NullLogger.Instance);
+        SequenceState[] requests = Enumerable.Range(0, early + late).Select(i => Request("r" + i, 9 + 2 * i, seed: 1 + 17 * i)).ToArray();
+        var arrived = new TaskCompletionSource<InferenceRequestHandle[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int refused = 0;
+        long firstStep = -1;
+        bool Full(IReadOnlyList<string> ids)
+        {
+            if (!arrived.Task.IsCompleted)
+            {
+                if (requests.Take(early).Any(r => r.OutputTokens.Count < streamed)) return false;
+                arrived.SetResult(requests.Skip(early).Select(r => engine.SubmitRequest(r)).ToArray());
+            }
+            return firstStep >= 0 || late == 0 || ids.Any(id => requests.Skip(early).Any(r => r.RequestId == id));
+        }
+        model.BeforeForward = ids =>
+        {
+            if (!Full(ids) || refused >= refusals) return;
+            if (firstStep < 0) firstStep = engine.TotalStepsRun;
+            refused++;
+            throw NoRoom();
+        };
+
+        var gate = new ComputeGate();
+        gate.Close();   // the first ones are admitted at one step
+        engine.ComputeGate = gate;
+        List<InferenceRequestHandle> handles = requests.Take(early).Select(r => engine.SubmitRequest(r)).ToList();
+        gate.Open();
+        handles.AddRange(await arrived.Task.WaitAsync(Limit));
+        (int[] Tokens, Exception? Error)[] replies = await Task.WhenAll(handles.Select(Read)).WaitAsync(Limit);
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);
+        long steps = firstStep < 0 ? 0 : engine.TotalStepsRun - firstStep;
+        Assert.Empty(model.LiveSlots);
+
+        model.BeforeForward = null;
+        (int[] next, Exception? error) = await Read(engine.SubmitRequest(Request("next", 20, seed: 90))).WaitAsync(Limit);
+        Assert.Null(error);
+        Assert.Equal(Reply, next.Length);
+        return new Served(replies.Select(r => r.Tokens).ToArray(), replies.Select(r => r.Error).ToArray(), refused, steps, next);
+    }
+
+    private static SchedulerConfig Configuration(ExecutionOptions options, bool prefixCache = false) => new()
+    {
+        BlockSize = 8, NumBlocks = 1024, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 16,
+        EnablePrefixCaching = prefixCache, StopRepetition = false, ExecutionOptions = options,
+    };
+
+    private static SequenceState Request(string id, int tokens, int seed, bool openEnded = false, string? scope = null, bool spoken = false)
+    {
+        SamplingConfig untilTheLimit = SamplingConfig.Greedy;
+        untilTheLimit.IgnoreEos = true;
+        return new SequenceState(id, Enumerable.Range(0, tokens).Select(i => seed + i % 60).ToList(), Reply, 8, untilTheLimit, cacheScope: scope)
+        {
+            OpenEndedGeneration = openEnded,
+            StepDriver = spoken ? new DrawnSlots() : null,
+        };
+    }
+
+    private static DeviceMemoryExhaustedException NoRoom() => new("no device memory for the step (fixture)",
+        new InvalidOperationException("failed to allocate the graph's compute memory (fixture)"), new Dictionary<string, int>(), 600L << 20, 100L << 20);
+
+    /// <summary>The tokens a client is streamed, and the error its stream ends with.</summary>
+    private static async Task<(int[] Tokens, Exception? Error)> Read(InferenceRequestHandle handle)
+    {
+        var tokens = new List<int>();
+        try
+        {
+            await foreach (int token in handle.Tokens.ReadAllAsync()) tokens.Add(token);
+            await handle.Completion;
+            return (tokens.ToArray(), null);
+        }
+        catch (Exception ex)
+        {
+            return (tokens.ToArray(), ex);
+        }
+    }
+}

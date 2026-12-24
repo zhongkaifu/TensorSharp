@@ -2154,6 +2154,7 @@ namespace TensorSharp.Runtime.Scheduling
 
         private List<SequenceStepResult> ExecuteStepUnifiedCore(IUnifiedBatchModel model, SchedulerOutput output)
         {
+            int deferrals = MemoryDeferrals;
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
             int kvReserveMax = StepOptions.KvGenerationReserveMax;
@@ -2270,6 +2271,7 @@ namespace TensorSharp.Runtime.Scheduling
                             plain.Add(work.Sequence.RequestId);
                     ForwardUnifiedWork(model, prepared, plain, results);
                 }
+                if (MemoryDeferrals > deferrals) GiveASlotBackWhereNothingRan(results);
                 return results;
             }
             if (speculating != null)
@@ -2277,6 +2279,7 @@ namespace TensorSharp.Runtime.Scheduling
             ForwardUnifiedApart(model, prepared, handled, results);
             if (speculating != null)
                 NoteParkedPlainSteps(results);
+            if (MemoryDeferrals > deferrals) GiveASlotBackWhereNothingRan(results);
             return results;
         }
 
@@ -2559,6 +2562,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // Its slot goes back; it is admitted again (and prefills again) once a running request finishes. A token it
                     // drew for this step was not streamed and stays its next one (SequenceState.ResetForPreemption).
                     if (batch[i].Sampled >= 0) seq.OutputTokenAwaitsForward = true;
+                    if (HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);   // the conversation it continues stays kept, for then
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                     return true;
                 }
@@ -2697,7 +2701,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// completes what ran and takes the rest again later instead of failing its requests: some of its rows ran, or requests
         /// outside it run (their progress, and their ends, free memory). A step of every running request of which nothing ran
         /// would only find the same device again: requests give their slots back for the others (<paramref name="yielding"/>),
-        /// and only a request alone on the device fails.
+        /// and only a request alone on the device fails. (Where those outside it ran nothing either:
+        /// <see cref="GiveASlotBackWhereNothingRan"/>.)
         /// </summary>
         private bool DefersForDeviceMemory(IReadOnlyDictionary<string, int> rowsRun, string[] ids, List<SequenceState> sequences,
             out HashSet<int>? yielding)
@@ -2731,6 +2736,35 @@ namespace TensorSharp.Runtime.Scheduling
                     sequences.Count, sequences[youngest].RequestId, sequences[youngest].OutputTokens.Count);
             }
             return yielding != null;
+        }
+
+        /// <summary>
+        /// After a step a forward of which found no device memory: where none of its requests ran a row, ended or gave its slot back,
+        /// the youngest gives its own back (<see cref="ContinuousBatchScheduler.DeferForSequenceSlot"/>). Each forward left its
+        /// requests waiting for the others to progress (<see cref="DefersForDeviceMemory"/>), and those wait too: a prompt's rows and
+        /// the replies' tokens in forwards of their own, say, or a reply whose slot has no room to grow
+        /// (<see cref="ResolveGrowthShortages"/>). The same step would come again for ever. So every such step leaves one request
+        /// fewer, until one runs or is alone and refused.
+        /// </summary>
+        private void GiveASlotBackWhereNothingRan(List<SequenceStepResult> results)
+        {
+            int youngest = -1;
+            for (int i = 0; i < results.Count; i++)
+            {
+                if (!results[i].IsNoOp || results[i].SlotUnavailable) return;
+                SequenceState seq = results[i].Sequence;
+                // (What a driver chose cannot be computed again from the tokens. Such a request waits here only for room to grow: a
+                // forward that carries one ends it for want of memory. So the request a forward left waiting is always another one.)
+                if (seq.StepDriver != null && seq.OutputTokens.Count > 0) continue;
+                if (youngest < 0 || ContinuousBatchScheduler.VictimRank(seq) > ContinuousBatchScheduler.VictimRank(results[youngest].Sequence)) youngest = i;
+            }
+            if (youngest < 0) return;
+            SequenceState yields = results[youngest].Sequence;
+            _logger.LogWarning("No device memory for any of the {Count} requests of a step: {EngineRequestId}, the youngest, gives its slot " +
+                "back after {OutputTokens} output tokens and is computed again once another finishes.", results.Count, yields.RequestId, yields.OutputTokens.Count);
+            // (The conversation it continues stays kept, for its re-admission.)
+            if (HasRunNothingOfItsOwn(yields)) HandBackAdoptedState(yields);
+            results[youngest] = new SequenceStepResult { Sequence = yields, SlotUnavailable = true };
         }
 
         /// <summary>
@@ -2769,7 +2803,7 @@ namespace TensorSharp.Runtime.Scheduling
 
         private int _memoryDeferralsReported;
 
-        /// <summary>Requests whose rows a unified step left for a later step for lack of device memory (tests).</summary>
+        /// <summary>Requests whose rows a unified step left for a later step for lack of device memory, since the start.</summary>
         internal int MemoryDeferrals { get; private set; }
 
         private static bool CanPickFirstTokenOnDevice(SequenceState sequence, int start, int rows)
