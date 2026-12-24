@@ -911,12 +911,61 @@ namespace TensorSharp.Runtime
         /// </summary>
         private byte[] _stringScratch = new byte[256];
 
-        private string ReadString(HeaderReader reader)
+        private static int ReadStringLength(HeaderReader reader)
         {
             ulong len = reader.ReadUInt64();
             if (len > int.MaxValue)
                 throw new InvalidDataException($"GGUF string length {len} is out of range");
-            int n = (int)len;
+            return (int)len;
+        }
+
+        private const int StringsPerPiece = 16384, StringPieceBytes = 1 << 20;
+
+        /// <summary>
+        /// A long string array: this thread goes through its bytes once and hands them on, a piece of up to
+        /// <see cref="StringsPerPiece"/> strings at a time, to workers that make the strings. Gemma 4's vocabulary and merges are
+        /// 777K strings: finding them takes a tenth of the time making them does.
+        /// </summary>
+        private static string[] ReadStringsInPieces(HeaderReader reader, int count)
+        {
+            var values = new string[count];
+            var pieces = new List<System.Threading.Tasks.Task>();
+            for (int next = 0; next < count;)
+            {
+                int first = next, at = 0;
+                var ends = new int[Math.Min(StringsPerPiece, count - first)];
+                byte[] bytes = System.Buffers.ArrayPool<byte>.Shared.Rent(StringPieceBytes / 4);
+                for (; next < count && next - first < ends.Length && at < StringPieceBytes; next++)
+                {
+                    int length = ReadStringLength(reader);
+                    if (bytes.Length - at < length)
+                    {
+                        if (length > reader.Length - reader.Position)
+                            throw new InvalidDataException($"GGUF string length {length} runs past the end of the file");
+                        byte[] larger = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Clamp(2L * bytes.Length, (long)at + length, Array.MaxLength));
+                        Buffer.BlockCopy(bytes, 0, larger, 0, at);
+                        System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
+                        bytes = larger;
+                    }
+                    reader.ReadExactly(bytes.AsSpan(at, length));
+                    ends[next - first] = at += length;
+                }
+                int made = next - first;
+                byte[] filled = bytes;
+                pieces.Add(System.Threading.Tasks.Task.Run(() =>
+                {
+                    for (int i = 0, from = 0; i < made; from = ends[i++])
+                        values[first + i] = Encoding.UTF8.GetString(filled, from, ends[i] - from);
+                    System.Buffers.ArrayPool<byte>.Shared.Return(filled);
+                }));
+            }
+            System.Threading.Tasks.Task.WaitAll(pieces.ToArray());
+            return values;
+        }
+
+        private string ReadString(HeaderReader reader)
+        {
+            int n = ReadStringLength(reader), len = n;
             if (n == 0)
                 return string.Empty;
             if (_stringScratch.Length < n)
@@ -1206,8 +1255,13 @@ namespace TensorSharp.Runtime
                         reader.Seek(arrayEnd);
                         return shared!;
                     }
-                    var arr = new string[count];
-                    for (ulong i = 0; i < count; i++) arr[i] = ReadString(reader);
+                    string[] arr;
+                    if (count > StringsPerPiece) arr = ReadStringsInPieces(reader, checked((int)count));
+                    else
+                    {
+                        arr = new string[count];
+                        for (ulong i = 0; i < count; i++) arr[i] = ReadString(reader);
+                    }
                     if (count >= SharedStringArrayMinimum) KeepSharedStringArray(arrayStart, reader.Position, arr);
                     return arr;
                 }

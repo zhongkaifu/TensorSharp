@@ -59,6 +59,7 @@ catch (Exception ex) when (ex is ArgumentException or IOException or NotSupporte
     return;
 }
 
+StartupTimeline.Lap("host: configuration files read");
 bool showSarah = Array.Exists(args, a => a == "--xzf");
 ConsoleBanner.Print(showSarah);
 
@@ -158,6 +159,7 @@ catch (ArgumentException ex)
     Environment.ExitCode = HostExitCodes.ConfigurationError;
     return;
 }
+StartupTimeline.Lap("host: options parsed");
 codeExecOptions.ArtifactUriPrefix = CodeArtifactEndpoints.RoutePrefix;
 codeExecOptions.ScratchDirectory ??= Path.Combine(baseDirectory, "code-scratch");
 // --code-exec-unconfined used to be refused here outright, "available on
@@ -309,7 +311,7 @@ catch (ArgumentException ex)
     return;
 }
 
-StartupTimeline.Lap("host: arguments and configuration files");
+StartupTimeline.Lap("host: options applied");
 var builder = WebApplication.CreateBuilder(args);
 LoggingSetup.Configure(builder.Logging, hostingOptions, resolvedLogLevel);
 builder.Services.AddTensorSharpTelemetry(builder.Logging, telemetryOptions,
