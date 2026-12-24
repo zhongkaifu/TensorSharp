@@ -50,6 +50,15 @@ namespace
     {
         std::int32_t dk, dv, heads, pad;
     };
+    struct RowLane
+    {
+        std::uint64_t cache, cells;
+    };
+    static_assert(sizeof(RowLane) == 16, "tsg_row_lane");
+    struct RowArgs
+    {
+        std::int32_t width, cache_width, column, rows;
+    };
     static_assert(sizeof(Lane) * TSG_GDN_BATCH_MAX <= kSmallArguments && sizeof(KvLane) * TSG_GDN_BATCH_MAX <= kSmallArguments, "a table is an argument");
 
     using Shape = std::array<int, 4>;   // dk, dv, ne (ggml's elements a thread), q (query heads a threadgroup)
@@ -326,6 +335,34 @@ namespace
         }
     }
 
+    const Shape kAnyShape{ 128, 128, 1, 1 };   // the library of the kernels that do not depend on it
+
+    API_AVAILABLE(macos(13.0), ios(16.0))
+    void encode_rows(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc* d)
+    {
+        const auto& batch = *static_cast<const tsg_decode_row_batch*>(d->object);
+        const bool write = d->kind == TSG_METAL_DECODE_ROW_WRITES;
+        const ggml_tensor* values = write ? node->src[0] : node;
+        const std::int64_t rows = write ? 1 : ggml_nelements(batch.lane[0].cells), cache_width = batch.lane[0].cache->ne[0];
+        if (batch.n < 1 || batch.n > TSG_GDN_BATCH_MAX || values->type != GGML_TYPE_F32 || !ggml_is_contiguous(values) || values->ne[2] != 1
+            || values->ne[3] != 1 || values->ne[1] != rows * batch.n || d->i0 < 0 || d->i0 + values->ne[0] > cache_width)
+            throw std::runtime_error(std::string(kWho) + ": rows of another shape");
+        id<MTLComputeCommandEncoder> enc = encoder(s, dev);
+        tsg::metal::Addresses cache(enc, write ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead), cells(enc, MTLResourceUsageRead);
+        RowLane lanes[TSG_GDN_BATCH_MAX];
+        for (int i = 0; i < batch.n; i++)
+            lanes[i] = { cache(tsg::metal::bytes_of(batch.lane[i].cache, kWho)), cells(tsg::metal::bytes_of(batch.lane[i].cells, kWho)) };
+        const RowArgs a{ static_cast<std::int32_t>(values->ne[0]), static_cast<std::int32_t>(cache_width), d->i0, static_cast<std::int32_t>(rows) };
+        id<MTLComputePipelineState> pso = pipeline(s, dev, kAnyShape, write ? "tsg_decode_row_write" : "tsg_decode_row_read", 1);
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBytes:lanes length:static_cast<NSUInteger>(batch.n) * sizeof(RowLane) atIndex:1];
+        tsg::metal::bind(enc, tsg::metal::bytes_of(values, kWho), 2);
+        const NSUInteger width = static_cast<NSUInteger>(values->ne[0]);
+        [enc dispatchThreads:MTLSizeMake(width, static_cast<NSUInteger>(rows), static_cast<NSUInteger>(batch.n))
+            threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(width, std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup)), 1, 1)];
+    }
+
     API_AVAILABLE(macos(13.0), ios(16.0))
     void encode_store(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc* d)
     {
@@ -345,8 +382,7 @@ namespace
                          static_cast<std::uint64_t>(l.k->ne[1]) };
         }
         const KvArgs a{ static_cast<std::int32_t>(k->ne[0]), static_cast<std::int32_t>(v->ne[0]), static_cast<std::int32_t>(k->ne[1]), 0 };
-        const Shape any{ 128, 128, 1, 1 };   // the store does not depend on it
-        id<MTLComputePipelineState> pso = pipeline(s, dev, any, "tsg_decode_kv_store", 1);
+        id<MTLComputePipelineState> pso = pipeline(s, dev, kAnyShape, "tsg_decode_kv_store", 1);
         [enc setComputePipelineState:pso];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBytes:lanes length:static_cast<NSUInteger>(batch.n) * sizeof(KvLane) atIndex:1];
@@ -392,6 +428,7 @@ bool metal_decode_attn_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             {
                 if (d->kind == TSG_METAL_DECODE_ATTENTION) encode_attention(s, dev, node, d);
                 else if (d->kind == TSG_METAL_DECODE_KV_STORE) encode_store(s, dev, node, d);
+                else if (d->kind == TSG_METAL_DECODE_ROW_WRITES || d->kind == TSG_METAL_DECODE_ROW_READS) encode_rows(s, dev, node, d);
                 else throw std::runtime_error(std::string(kWho) + ": a node of kind " + std::to_string(d->kind));
             }
             if (wait)

@@ -155,27 +155,40 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>A model's decode steps of several requests give every request the bits its sequences' own ops give, with both
-    /// regions served: four query heads a key/value head (Mistral 3), and Gemma 4 with sliding-window layers past their
-    /// rings' first lap and layers that attend another layer's cache.</summary>
+    /// <summary>A model's decode steps of several requests give every request the bits its sequences' own ops give, with the
+    /// regions served: four query heads a key/value head (Mistral 3); Gemma 4 with sliding-window layers past their rings'
+    /// first lap and layers that attend another layer's cache; Qwen 3.8 with delta-net layers and sparse attention layers that
+    /// pool their indexer keys, below the budget from which they select (their attention is dense) and past it.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("mistral3")]
     [InlineData("gemma4")]
+    [InlineData("qwen4exp")]
+    [InlineData("qwen4exp, selecting")]
     public void AModelsBatchedDecodeKeepsEveryRequestsBits(string family)
     {
         using var cacheFormat = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
         string directory = Directory.CreateTempSubdirectory("ts-batched-decode-").FullName;
         try
         {
-            string path = Path.Combine(directory, family + ".gguf");
-            path = family == "gemma4" ? new Gemma4DenseSyntheticModelBuilder().Write(path)
-                : new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", KeyLength = 64 }.Write(path);
-            GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
-            (float[][] Rows, long Attentions, long Stores) Decode(bool together)
+            string path = Path.Combine(directory, "model.gguf");
+            path = family switch
             {
-                long attentions = executor.BatchedDecodeAttentionsServed, stores = executor.BatchedDecodeKvStoresServed;
+                "gemma4" => new Gemma4DenseSyntheticModelBuilder().Write(path),
+                "qwen4exp" => Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: 4096),
+                "qwen4exp, selecting" => Qwen4ExpSyntheticModelBuilder.Write(path),
+                _ => new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", KeyLength = 64 }.Write(path),
+            };
+            var kinds = new List<GraphFusion> { GraphFusion.BatchedDecodeKvStores };
+            if (family != "qwen4exp, selecting") kinds.Add(GraphFusion.BatchedDenseDecodeAttention);
+            if (family.StartsWith("qwen4exp", StringComparison.Ordinal))
+                kinds.AddRange([GraphFusion.DeltaNetDecodeConvs, GraphFusion.DeltaNetDecodeScans, GraphFusion.SequenceRowWrites, GraphFusion.SequenceRowReads]);
+            GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
+            (float[][] Rows, long[] Served) Decode(bool together)
+            {
+                long[] before = kinds.Select(executor.RegionsServed).ToArray();
                 using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
                 ((StandardDecoderModel)model).BatchedDecodeAttentionDisabledForTests = !together;
+                if (model is Qwen35RuntimeModel qwen) qwen.BatchedDecodeRegionsDisabledForTests = !together;
                 var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
                 string[] ids = ["a", "b", "c"];
                 foreach (string id in ids) Assert.True(slots.BindSequenceCache(id));
@@ -195,13 +208,13 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
                     Assert.True(slots.TryForwardBatchedFusedDecode(ids, tokens, length.Select(n => n + step).ToArray(), logits));
                     rows.AddRange(logits.Select(row => (float[])row.Clone()));
                 }
-                return (rows.ToArray(), executor.BatchedDecodeAttentionsServed - attentions, executor.BatchedDecodeKvStoresServed - stores);
+                return (rows.ToArray(), kinds.Select((kind, i) => executor.RegionsServed(kind) - before[i]).ToArray());
             }
             var alone = Decode(together: false);
             var together = Decode(together: true);
-            output.WriteLine($"{family}: {together.Attentions} attention regions and {together.Stores} store regions served (off: {alone.Attentions}, {alone.Stores})");
-            Assert.Equal((0L, 0L), (alone.Attentions, alone.Stores));
-            Assert.True(together.Attentions > 0 && together.Stores > 0);
+            output.WriteLine($"{family}: " + string.Join(", ", kinds.Select((kind, i) => $"{kind} {together.Served[i]}")));
+            Assert.All(alone.Served, served => Assert.Equal(0, served));
+            Assert.All(together.Served, served => Assert.True(served > 0));
             for (int r = 0; r < alone.Rows.Length; r++) AssertSameBits(alone.Rows[r], together.Rows[r], $"{family}, row {r}");
         }
         finally

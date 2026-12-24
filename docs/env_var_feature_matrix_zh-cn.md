@@ -145,6 +145,11 @@ Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 N
 | `TS_MUSE_GLIMMER_SUFFIX_DRAFT` | Muse-Glimmer 已加载 DFlash，单张 `ggml_cuda` 或 `cuda` 设备上只有一个纯文本请求 | 默认开启。若当前上下文中更早出现过末尾 16 个 token，且当时的后续内容足够填满草稿块，则跳过本步草稿模型计算，交由主模型验证这段内容。兼容贪心与采样，设为 `0` 可关闭。 | - | - | 否 |
 | `TS_GROUPED_INT4` | `ggml_metal`（M5、M6、A19、A20）与 `ggml_cuda` 上以 256 为组量化、以 Q4_K 存储的 INT4 权重（Muse-Glimmer 1.5 的 INT4 发布版） | 默认开启：这类权重会为 TensorSharp 自有的乘法重新打包，并把激活取整到 INT8（每个 token 每 256 个值各用自身峰值）。`0` 保留 ggml 的 Q4_K 乘法（用于测量） | - | - | 否 |
 | `TS_METAL_STREAM` | 含 TensorSharp 自有节点（INT4 乘法、宽行 top-k、`QuantRound`、`PoolMax1d`）的 `ggml_metal` 图 | 默认开启：ggml 的节点与 TensorSharp 的内核共用命令缓冲。`0` 逐段单独提交（用于测量） | - | - | 否 |
+| `TS_METAL_STREAM_STATS` | `TS_METAL_STREAM` | `1` 对每种形状的图每 16 次打印一次主机侧（编码、等待、CPU 时间）与设备侧（忙、闲）的份额；`2` 让每段与每个内核各占一个命令缓冲，并给出每类的设备时间（诊断用：`2` 会改变它测量的时间） | 关闭 | - | 否 |
+| `TS_GDN_DECODE_BATCH` | `ggml_cuda` 与 `ggml_metal` 上多个请求同步 decode 的门控 delta-net 层（Qwen 3.5、Qwen4 / Qwen 3.8） | 默认开启：一层的卷积合为一个内核、扫描合为另一个内核，每个请求的窗口与状态就地更新。`0` 逐请求运行 ggml 的算子（用于测量） | 开启 | - | 否 |
+| `TS_GGML_METAL_BATCHED_DENSE_DECODE_ATTENTION` | `ggml_metal` 上多个请求的 decode 步（F16 缓存，K 与 V 头宽相同） | 默认开启：每个请求在各自缓存窗口上的注意力每层只用两个内核，逐请求调用 ggml-metal 自己的内核源码，数值逐位不变。`0` 每个请求各跑一次 flash attention（用于测量）。M5 Pro、16 个请求，连同下面两行：Gemma 4 E4B 每步 38.5 -> 31.7 ms，Qwen4-35B-A3B UD-Q4_K_XL 87.1 -> 62.5 ms（含 `TS_GDN_DECODE_BATCH` 与 `TS_METAL_MOE_GROUPED`） | 开启 | - | 否 |
+| `TS_GGML_METAL_BATCHED_DECODE_KV_STORES` | `ggml_metal` 上多个请求的 decode 步 | 默认开启：每个请求的 K、V 行，以及 Qwen4 / Qwen 3.8 的池化索引键，由一个内核写入各自的缓存。`0` 逐请求写入（用于测量） | 开启 | - | 否 |
+| `TS_GGML_METAL_GREEDY_IDS` | `ggml_metal`（macOS）上的贪心请求 | 默认开启：图以每行的最高候选结束，主机每行只读 68 字节，而不是整个词表的 logits（Qwen4 每行 1 MB）。`0` 读回 logits（用于测量） | 开启 | - | 否 |
 | `TS_METAL_GQA_ATTENTION` | `ggml_metal`（M5、M6、A19、A20）上头宽 128、F16 缓存的分组查询注意力：从 4 个 token、1,024 个缓存位置起 | 默认开启：共用一个 K/V 头的查询头由 TensorSharp 的内核一起读取一遍缓存。`0` 保留 ggml-metal 的注意力（用于测量） | - | - | 否 |
 | `TS_METAL_PROMPT_OPS_MIN_ROWS` | `ggml_metal` 上的 Qwen 3.8 Flash Next | span 从多少行起运行上述提示内核（默认 64）。更少的行以及验证宽度的 span 使用 ggml 的算子 | 64 | - | 否 |
 | `TS_HOST_MOE_STREAM_PREAD` | 启用卸载的 MoE 模型，Apple | `0` 让 prefill 流式传输专家时改回缺页读入映射再拷贝，而不是直接读入 CPU 可见的加速器内存 | 启用 | 未注册 | 否 |

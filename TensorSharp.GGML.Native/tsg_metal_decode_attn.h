@@ -24,6 +24,11 @@ enum tsg_metal_decode_kind : int32_t
     // k [dk, kvHeads, n], v [dv, kvHeads, n] -> an effect: sequence i's rows written to their cell of its caches
     // (tsg_decode_kv_batch).
     TSG_METAL_DECODE_KV_STORE = 121,
+    // rows [width, n] -> an effect: row i written to its cell of sequence i's cache [cacheWidth, cells], from column i0 on
+    // (tsg_decode_row_batch, an I64 cell each).
+    TSG_METAL_DECODE_ROW_WRITES = 122,
+    // -> [width, rows * n]: the first `width` columns of each sequence's cells (tsg_decode_row_batch, I32 [rows] each).
+    TSG_METAL_DECODE_ROW_READS = 123,
 };
 
 // A window: `keys` cells of the F16 caches [d, cells, kvHeads] from `first` on, and the additive F16 mask [keys].
@@ -49,6 +54,13 @@ struct tsg_decode_kv_batch
     tsg_decode_kv_lane lane[TSG_GDN_BATCH_MAX];
 };
 
+// One cache of a sequence and the cells written or read.
+struct tsg_decode_row_batch
+{
+    int n = 0;
+    struct { ggml_tensor *cache = nullptr, *cells = nullptr; } lane[TSG_GDN_BATCH_MAX];
+};
+
 namespace tsg
 {
 // The kernels compile on this backend's device (and its buffers have device addresses).
@@ -58,7 +70,7 @@ bool metal_decode_attn_available(ggml_backend* backend);
 // key/value heads. A window's keys must be a multiple of 32.
 bool metal_decode_attn_takes(std::int64_t dk, std::int64_t dv, std::int64_t heads, std::int64_t kv_heads);
 
-// Encodes one of the two nodes in the graph's stream, or, with `wait` or no stream, in a command buffer of its own that `wait`
+// Encodes one of these nodes in the graph's stream, or, with `wait` or no stream, in a command buffer of its own that `wait`
 // waits for. Consecutive nodes share an encoder, which metal_decode_attn_flush ends (before anything else encodes). False (with
 // the last error) when it could not be encoded.
 bool metal_decode_attn_run(ggml_backend* backend, ggml_tensor* node, bool wait);

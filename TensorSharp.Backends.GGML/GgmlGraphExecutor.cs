@@ -191,6 +191,7 @@ namespace TensorSharp.GGML
                 // own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || (backend == GgmlBackendType.Metal && OperatingSystem.IsMacOS()),
                 BatchedDecodeSlidingWindows = metal,
+                SequenceCacheRows = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0",
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
                 FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
                 PrefillCausalConvSilu = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CAUSAL_CONV"),
@@ -281,10 +282,10 @@ namespace TensorSharp.GGML
             };
 
         private long _batchedDecodeKvStoresServed;
-        private long _batchedDecodeAttentionsServed;
+        private readonly long[] _regionsServed = new long[128];
 
-        /// <summary>Compiled regions of several sequences' decode attention served by the batched kernels.</summary>
-        public long BatchedDecodeAttentionsServed => Interlocked.Read(ref _batchedDecodeAttentionsServed);
+        /// <summary>The regions of <paramref name="kind"/> the plans compiled so far run as kernels instead of their ops.</summary>
+        public long RegionsServed(GraphFusion kind) => Interlocked.Read(ref _regionsServed[(int)kind]);
 
         /// <summary>Compiled cache-store regions served by the batched kernel.</summary>
         public long BatchedDecodeKvStoresServed => Interlocked.Read(ref _batchedDecodeKvStoresServed);
@@ -421,8 +422,7 @@ namespace TensorSharp.GGML
                                 served++;
                                 if (n.Node == (int)GraphFusion.BatchedDecodeKvStores)
                                     Interlocked.Increment(ref _batchedDecodeKvStoresServed);
-                                if (n.Node == (int)GraphFusion.BatchedDenseDecodeAttention)
-                                    Interlocked.Increment(ref _batchedDecodeAttentionsServed);
+                                Interlocked.Increment(ref _regionsServed[n.Node]);
                                 if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans
                                     or (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
                                     Interlocked.Increment(ref _deltaNetDecodeRegionsServed);

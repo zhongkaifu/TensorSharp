@@ -127,6 +127,11 @@ namespace TensorSharp.Graph
         /// <see cref="IGraphExecutor.TakesBatchedDecodeKvStores"/>) also take sliding windows, rings past their first lap, and
         /// the caches KV-shared layers attend: any window of cells under its mask.</summary>
         public bool BatchedDecodeSlidingWindows { get; init; }
+        /// <summary>Serves <see cref="GraphFusion.SequenceRowWrites"/> and <see cref="GraphFusion.SequenceRowReads"/> regions (each
+        /// sequence's rows into and out of a cache of its own) as one dispatch each, so what a family computes from them runs once
+        /// over every sequence's rows. A family emits them only where this holds: as ops they cost more than its per-sequence
+        /// form.</summary>
+        public bool SequenceCacheRows { get; init; }
         /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>

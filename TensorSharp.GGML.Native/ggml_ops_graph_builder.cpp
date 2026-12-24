@@ -342,6 +342,8 @@ namespace
         FUSED_DFLASH_SELECTOR_TOP16 = 66,           // GraphFusion.DFlashSelectorTop16
         FUSED_HC_THIN_Q6_UP = 68,                  // GraphFusion.HcThinQ6Up
         FUSED_SHARED_GDN_DECODE_PROJECTIONS = 69,  // GraphFusion.SharedGdnDecodeProjections
+        FUSED_SEQUENCE_ROW_WRITES = 74,             // GraphFusion.SequenceRowWrites
+        FUSED_SEQUENCE_ROW_READS = 75,              // GraphFusion.SequenceRowReads
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
@@ -543,6 +545,7 @@ namespace
         // The batched decode attentions' and K/V stores' sequences (try_serve_decode_attention_metal).
         std::deque<tsg_decode_attn_batch> metal_attn_batches;
         std::deque<tsg_decode_kv_batch> metal_kv_batches;
+        std::deque<tsg_decode_row_batch> metal_row_batches;
 #endif
 #if defined(TSG_GGML_USE_CUDA)
         // Inkling 2's fused nodes (try_serve_inkling) and their descriptors (the nodes' userdata, so their addresses must
@@ -1739,8 +1742,9 @@ namespace
     {
         const int kind = owned_kind(t);
 #if defined(TSG_GGML_USE_METAL)
-        if (kind == TSG_GDN_DECODE_CONVS || kind == TSG_GDN_DECODE_SCANS || kind == TSG_METAL_DECODE_ATTENTION || kind == TSG_METAL_DECODE_KV_STORE)
-            return true;   // try_serve_gdn_decode_metal, try_serve_decode_attention_metal
+        // try_serve_gdn_decode_metal, try_serve_decode_attention_metal, try_serve_sequence_rows_metal
+        if (kind == TSG_GDN_DECODE_CONVS || kind == TSG_GDN_DECODE_SCANS
+            || (kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS)) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS;
@@ -1939,7 +1943,7 @@ namespace
     }
     bool owned_node_metal_kernel(ggml_tensor* node, void* backend)
     {
-        if (owned_kind(node) == TSG_METAL_DECODE_ATTENTION || owned_kind(node) == TSG_METAL_DECODE_KV_STORE)
+        if (owned_kind(node) >= TSG_METAL_DECODE_ATTENTION && owned_kind(node) <= TSG_METAL_DECODE_ROW_READS)
         {
             tsg::metal_w4a8_flush();
             tsg::metal_kq_flush();
@@ -5473,6 +5477,43 @@ namespace
         results = { node };
         return true;
     }
+
+    // Several sequences' rows into or out of caches of their own (GraphFusion.SequenceRowWrites, SequenceRowReads) on ggml_metal:
+    // one node (tsg_metal_decode_attn.h) that copies as ggml-metal's set_rows and get_rows do.
+    bool try_serve_sequence_rows_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_SEQUENCE_ROW_WRITES && kind != FUSED_SEQUENCE_ROW_READS) return false;
+        if (g_backend_type != BACKEND_TYPE_METAL || !g->replayable || nip != 1 || !tsg::metal_decode_attn_available(graph_backend(g))) return false;
+        const bool write = kind == FUSED_SEQUENCE_ROW_WRITES;
+        const int first = write ? 1 : 0, n = (ns - first) / 2;
+        if (n < 1 || n > TSG_GDN_BATCH_MAX || ns != first + 2 * n || ip[0] < 0) return false;
+        ggml_tensor* rows = write ? node_at(g, s[0]) : nullptr;
+        if (write && (!f32_contiguous(rows) || rows->ne[1] != n || rows->ne[2] != 1 || rows->ne[3] != 1)) return false;
+        tsg_decode_row_batch b;
+        b.n = n;
+        for (int i = 0; i < n; i++)
+        {
+            ggml_tensor *cache = node_at(g, s[first + 2 * i]), *cells = node_at(g, s[first + 2 * i + 1]);
+            const Leaf* leaf = cells != nullptr ? leaf_of(g, cells) : nullptr;
+            if (!own_cache_leaf(g, cache) || cache->ne[2] != 1 || leaf == nullptr || leaf->role != LEAF_INPUT || leaf->host_only
+                || !ggml_is_contiguous(cells) || cells->type != (write ? GGML_TYPE_I64 : GGML_TYPE_I32) || (write && ggml_nelements(cells) != 1))
+                return false;
+            b.lane[i].cache = cache;
+            b.lane[i].cells = cells;
+            if (cache->ne[0] != b.lane[0].cache->ne[0] || ggml_nelements(cells) != ggml_nelements(b.lane[0].cells)) return false;
+        }
+        const std::int64_t cache_width = b.lane[0].cache->ne[0], width = write ? rows->ne[0] : ip[0];
+        if (width < 1 || (write ? ip[0] : 0) + width > cache_width || cache_width >= (std::int64_t(1) << 31)) return false;
+        for (int i = 0; i < n; i++)
+            for (ggml_tensor* leaf : { b.lane[i].cache, b.lane[i].cells }) keep_indirect_graph_leaf(g, leaf);
+        g->metal_row_batches.push_back(b);
+        ggml_tensor* node = write
+            ? owned_node(g, TSG_METAL_DECODE_ROW_WRITES, 1, 1, 1, 1, { rows }, static_cast<int>(ip[0]), "several sequences' rows into their caches")
+            : owned_node(g, TSG_METAL_DECODE_ROW_READS, width, ggml_nelements(b.lane[0].cells) * n, 1, 1, {}, 0, "rows of several sequences' caches");
+        g->owned_descs.back().object = &g->metal_row_batches.back();
+        results = { node };
+        return true;
+    }
 #endif
 
     // GraphFusion.DitAttention lowered on any backend (no tensor parallelism) as MiniMax-H3's native DiT graphs build it:
@@ -8203,7 +8244,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         {
             std::vector<ggml_tensor*> in_graph;
             if (try_serve_gdn_decode_metal(g, kind, srcs, nsrc, in_graph)
-                || try_serve_decode_attention_metal(g, kind, srcs, nsrc, fp, nfp, in_graph))
+                || try_serve_decode_attention_metal(g, kind, srcs, nsrc, fp, nfp, in_graph)
+                || try_serve_sequence_rows_metal(g, kind, srcs, nsrc, ip, nip, in_graph))
             {
                 DeviceRegion r;
                 r.kind = kind;
