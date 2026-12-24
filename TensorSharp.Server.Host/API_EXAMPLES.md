@@ -1009,7 +1009,8 @@ same `index` carries the whole `arguments` string at once, typed by the tool's s
 piece by piece). A call cut off after its name (`max_tokens`) or left unreadable keeps empty `arguments`, which is not
 JSON, and does not make the `finish_reason` `tool_calls` (a call cut off by the budget ends the stream with
 `length`): run a call only when its arguments parse. Such a call may be sent back in the history as it was received:
-empty `arguments` are read as no arguments. DeepSeek V4.1 (DSML), MiniMax M3 and Inkling 2 calls are read only when
+empty `arguments` are read as no arguments. A reply that is not streamed does not list such a call in
+`message.tool_calls` at all. DeepSeek V4.1 (DSML), MiniMax M3 and Inkling 2 calls are read only when
 their whole block or message is complete, so each is one delta with name and arguments, as before.
 
 ### Agent clients that run their own tools (pi, Codex, opencode)

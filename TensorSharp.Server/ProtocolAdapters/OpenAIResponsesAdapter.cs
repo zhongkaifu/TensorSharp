@@ -695,9 +695,9 @@ public sealed partial class OpenAIResponsesAdapter
             callItemId = null;
         }
 
-        async Task EmitParsedAsync(ParsedOutput parsed, bool truncated = false)
+        async Task EmitParsedAsync(ParsedOutput parsed)
         {
-            StreamedToolCalls.Steps callSteps = streamedCalls.Observe(parsed, truncated);
+            StreamedToolCalls.Steps callSteps = streamedCalls.Observe(parsed);
             if (callSteps.Closed is { } closedCall)
                 await CloseCallAsync(closedCall).ConfigureAwait(false);
             foreach (StreamedToolCall whole in callSteps.Whole)
@@ -793,7 +793,7 @@ public sealed partial class OpenAIResponsesAdapter
         }
         else if (parser != null && !sawParsedUpdate)
         {
-            await EmitParsedAsync(parser.Add("", true), FinishReasonMapper.IsTruncated(pipelineFinishReason)).ConfigureAwait(false);
+            await EmitParsedAsync(FinishReasonMapper.EndReply(parser, pipelineFinishReason)).ConfigureAwait(false);
             // A call still open at the end of the reply was cut off.
             if (streamedCalls.Finish() is { } cutOff)
                 await CloseCallAsync(cutOff).ConfigureAwait(false);

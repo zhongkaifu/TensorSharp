@@ -239,7 +239,7 @@ namespace TensorSharp.Server.Skills
                 evalNs += terminal.EvalNs;
                 totalNs += terminal.TotalNs;
 
-                ParsedOutput flushed = parser.Add(string.Empty, true);
+                ParsedOutput flushed = FinishReasonMapper.EndReply(parser, terminal.FinishReason);
                 Accumulate(flushed, content, thinking, calls);
                 if (Separated(flushed) is { } flushedPiece)
                 {
@@ -599,7 +599,7 @@ namespace TensorSharp.Server.Skills
                     yield return StillWriting();
             }
 
-            ParsedOutput last = finalParser.Add(string.Empty, true);
+            ParsedOutput last = FinishReasonMapper.EndReply(finalParser, finalTerminal.FinishReason);
             Accumulate(last, finalContent, finalThinking, finalCalls);
             if (Separated(last) is { } lastPiece)
             {
@@ -861,7 +861,7 @@ namespace TensorSharp.Server.Skills
                     yield return StillWriting();
             }
 
-            ParsedOutput flushed = parser.Add(string.Empty, true);
+            ParsedOutput flushed = FinishReasonMapper.EndReply(parser, terminal.FinishReason);
             Accumulate(flushed, content, thinking, calls);
 
             // The same invariant the main loop holds, and it has to be repeated here:

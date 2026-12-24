@@ -918,10 +918,10 @@ public sealed partial class OpenAIChatAdapter
 
             if (parser != null && !preParsed)
             {
-                var finalParsed = parser.Add("", true);
+                ParsedOutput finalParsed = FinishReasonMapper.EndReply(parser, update.FinishReason);
                 // A call the reply was cut off in gets no arguments, and the finish reason
                 // below is not "tool_calls" on its account.
-                StreamedToolCalls.Steps finalSteps = streamedCalls.Observe(finalParsed, FinishReasonMapper.IsTruncated(update.FinishReason));
+                StreamedToolCalls.Steps finalSteps = streamedCalls.Observe(finalParsed);
                 if (finalSteps.CompletedAny)
                 {
                     sawToolCall = true;

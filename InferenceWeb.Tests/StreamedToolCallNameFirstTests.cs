@@ -225,10 +225,10 @@ public sealed class StreamedToolCallNameFirstTests : IDisposable
     [InlineData("gptoss", "<|channel|>commentary to=functions.shell <|constrain|>json<|message|>{\"command\":\"rm -rf /tmp/a", "b\"}")]
     [InlineData("muse-glimmer", " to=shell<|message|><atem:function_calls><atem:invoke name=\"shell\">"
         + "<atem:parameter name=\"command\">rm -rf /tmp/a", "b</atem:parameter></atem:invoke></atem:function_calls>")]
-    public void Steps_ACallTheBudgetCutOffGetsNoArguments_ThoughItsParserReturnsACall(string architecture, string cut, string rest)
+    public void Steps_ACallTheBudgetCutOffGetsNoArguments(string architecture, string cut, string rest)
     {
         var tools = ToolFunction.ParseList("[{\"name\":\"shell\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}]");
-        (StreamedToolCalls Steps, ParsedOutput End) Write(string text)
+        StreamedToolCalls.Steps End(string text, string finish)
         {
             var parser = OutputParserFactory.Create(architecture);
             parser.Init(false, tools);
@@ -236,31 +236,32 @@ public sealed class StreamedToolCallNameFirstTests : IDisposable
             foreach (char c in text)
                 steps.Observe(parser.Add(c.ToString(), false));
             Assert.Equal("shell", steps.Open!.Value.Name);
-            return (steps, parser.Add("", true));
+            return steps.Observe(FinishReasonMapper.EndReply(parser, finish));
         }
 
-        // The budget ran out inside the command. These calls end with the reply, or may lack
-        // their closing tag, so the parser returns one here, with half the command or without it.
-        (StreamedToolCalls written, ParsedOutput end) = Write(cut);
-        Assert.Single(end.ToolCalls!);
-        StreamedToolCalls.Steps last = written.Observe(end, truncated: true);
-        Assert.Equal(StreamedToolCallStep.Abandoned, last.Closed!.Value.Step);
-        Assert.False(last.CompletedAny);
+        // These calls end with the reply, or may lack their closing tag: that the budget ended
+        // the reply is what tells a cut-off call from a whole one.
+        foreach (string text in new[] { cut, cut + rest })
+        {
+            StreamedToolCalls.Steps cutOff = End(text, "max_tokens");
+            Assert.Equal(StreamedToolCallStep.Abandoned, cutOff.Closed!.Value.Step);
+            Assert.False(cutOff.CompletedAny);
+        }
 
-        // The model ended the reply itself at the same kind of end: the call is whole.
-        (written, end) = Write(cut + rest);
-        last = written.Observe(end, truncated: false);
+        // The model ended the reply itself: the call is whole.
+        StreamedToolCalls.Steps last = End(cut + rest, "eos");
         Assert.Equal(StreamedToolCallStep.Arguments, last.Closed!.Value.Step);
         Assert.Equal("rm -rf /tmp/ab", last.Closed.Value.Call!.Arguments["command"]);
     }
 
     [Fact]
-    public void Steps_ACallThatWasNeverOpenedIsNotDroppedAtACutOff()
+    public void ACutOffReplyKeepsTheCallsThatWereClosedBeforeItsEnd()
     {
-        // MiniMax M3 returns the complete calls of a block the budget cut off: they still count.
-        StreamedToolCalls.Steps end = NewSteps().Observe(Result(null, "", Call("a", 0)), truncated: true);
-        Assert.Equal("a", Assert.Single(end.Whole).Name);
-        Assert.True(end.CompletedAny);
+        ParsedOutput end = Result(null, "", Call("a", 0), Call("b", 1));
+        end.ToolCalls![1].EndedWithReply = true;
+        Assert.Equal("a", Assert.Single(end.DropCutOffCalls().ToolCalls!).Name);
+        end.ToolCalls![0].EndedWithReply = true;
+        Assert.Null(end.DropCutOffCalls().ToolCalls);
     }
 
     // ---------------------------------------------------------------- /v1/chat/completions

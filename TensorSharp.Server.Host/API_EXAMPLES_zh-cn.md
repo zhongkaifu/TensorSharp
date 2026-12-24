@@ -933,6 +933,7 @@ DeepSeek V4.1、MiniMax-M3、LFM3 与使用 Qwen4 模板的模型在解码时用
 已按工具的 schema 定型（参数不逐段流出）。在调用名之后被截断（`max_tokens`）或无法解析的调用保留空的 `arguments`
 （不是 JSON），也不会使 `finish_reason` 成为 `tool_calls`（被 token 预算截断的调用以 `length` 结束流）：只有参数能解析时
 才执行调用。这样的调用可以原样放回后续请求的历史中：空的 `arguments` 按无参数读取。
+非流式回复的 `message.tool_calls` 中则完全不列出这样的调用。
 DeepSeek V4.1（DSML）、MiniMax M3 与 Inkling 2 的调用要等整个调用块或消息完整后才能读取，因此仍像以前一样，每个调用
 以一个同时含名称与参数的增量送达。
 

@@ -559,7 +559,7 @@ public sealed class OllamaAdapter
             {
                 if (useParser || sawParsedUpdate)
                 {
-                    var finalParsed = sawParsedUpdate ? new ParsedOutput() : parser.Add("", true);
+                    var finalParsed = sawParsedUpdate ? new ParsedOutput() : FinishReasonMapper.EndReply(parser, update.FinishReason);
                     if (finalParsed.ToolCalls is { Count: > 0 })
                         (collectedToolCalls ??= []).AddRange(finalParsed.ToolCalls);
 

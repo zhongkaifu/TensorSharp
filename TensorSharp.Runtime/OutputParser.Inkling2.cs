@@ -67,6 +67,7 @@ namespace TensorSharp.Runtime
             var thinking = new StringBuilder();
             var toolText = new StringBuilder();
             var calls = new List<ToolCall>();
+            var unreadable = new List<ToolCall>();
 
             bool more = true;
             while (more)
@@ -128,7 +129,7 @@ namespace TensorSharp.Runtime
                         if (end >= 0)
                         {
                             Emit(buf.Substring(0, end), content, thinking, toolText);
-                            Close(calls);
+                            Close(calls, unreadable);
                             // <|end_message|> is consumed; a following <|message_model|> or end of sampling is the next state's.
                             Keep(buf.Substring(end + (buf.AsSpan(end).StartsWith(ChatTemplate.Inkling2EndMessage) ? tagLength : 0)));
                             _state = State.Outside;
@@ -137,7 +138,7 @@ namespace TensorSharp.Runtime
                         else if (done)
                         {
                             Emit(buf, content, thinking, toolText);
-                            Close(calls);
+                            Close(calls, unreadable, endOfReply: true);
                             _buffer.Clear();
                             _state = State.Outside;
                         }
@@ -162,6 +163,8 @@ namespace TensorSharp.Runtime
                 result.ToolCallName = _name;
             if (calls.Count > 0)
                 result.ToolCalls = calls;
+            if (unreadable.Count > 0)
+                result.UnreadableToolCalls = unreadable;
             return result;
         }
 
@@ -185,7 +188,7 @@ namespace TensorSharp.Runtime
             }
         }
 
-        private void Close(List<ToolCall> calls)
+        private void Close(List<ToolCall> calls, List<ToolCall> unreadable, bool endOfReply = false)
         {
             if (_kind == "invoke_tool_json")
             {
@@ -193,7 +196,8 @@ namespace TensorSharp.Runtime
                 if (call != null)
                 {
                     call.Index = _callIndex++;
-                    calls.Add(call);
+                    call.EndedWithReply = endOfReply;
+                    (call.ParseError == null ? calls : unreadable).Add(call);
                 }
             }
             _toolBody.Clear();
@@ -202,30 +206,44 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>A call body <c>{"name": .., "args": {..}}</c> (or <c>"arguments"</c>); the header's name when the
-        /// body names none. A body that is not JSON still surfaces the call, with no arguments.</summary>
+        /// body names none. A body that cannot be read is an unreadable call (<see cref="ToolCall.ParseError"/>), not one
+        /// with no arguments; an empty body has none.</summary>
         internal static ToolCall? BuildCall(string headerName, string body, ToolArgumentTyper? typer = null)
         {
             string name = headerName;
             var args = new Dictionary<string, object?>();
+            string? problem = null;
             try
             {
-                using JsonDocument doc = JsonDocument.Parse(body.Trim());
-                JsonElement root = doc.RootElement;
-                if (root.ValueKind == JsonValueKind.Object)
+                using JsonDocument? doc = string.IsNullOrWhiteSpace(body) ? null : JsonDocument.Parse(body.Trim());
+                if (doc != null && doc.RootElement.ValueKind != JsonValueKind.Object)
+                    problem = "its body is not a JSON object.";
+                else if (doc != null)
                 {
+                    JsonElement root = doc.RootElement;
                     if (root.TryGetProperty("name", out JsonElement n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(n.GetString()))
                         name = n.GetString()!;
-                    if ((root.TryGetProperty("args", out JsonElement a) || root.TryGetProperty("arguments", out a)) && a.ValueKind == JsonValueKind.Object)
-                        foreach (JsonProperty p in a.EnumerateObject())
-                            args[p.Name] = typer != null
-                                ? typer.TypeJson(name, p.Name, p.Value)
-                                : ChatMlOutputParser.JsonElementToObject(p.Value);
+                    if (root.TryGetProperty("args", out JsonElement a) || root.TryGetProperty("arguments", out a))
+                    {
+                        if (a.ValueKind == JsonValueKind.Object)
+                            foreach (JsonProperty p in a.EnumerateObject())
+                                args[p.Name] = typer != null
+                                    ? typer.TypeJson(name, p.Name, p.Value)
+                                    : ChatMlOutputParser.JsonElementToObject(p.Value);
+                        else if (a.ValueKind != JsonValueKind.Null)
+                            problem = "its args are not a JSON object.";
+                    }
                 }
             }
-            catch (JsonException)
+            catch (JsonException error)
             {
+                problem = $"its body is not valid JSON ({error.Message}).";
             }
-            return string.IsNullOrEmpty(name) ? null : new ToolCall { Name = name, Arguments = args };
+            if (string.IsNullOrEmpty(name))
+                return null;
+            return problem == null
+                ? new ToolCall { Name = name, Arguments = args }
+                : ToolCall.Unreadable(name, 0, problem, "as one JSON object with its \"name\" and all of its \"args\".");
         }
 
         /// <summary>The earliest tag that ends a message body: its own <c>&lt;|end_message|&gt;</c>, or (when the model

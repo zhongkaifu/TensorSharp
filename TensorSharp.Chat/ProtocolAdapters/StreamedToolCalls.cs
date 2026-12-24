@@ -80,28 +80,17 @@ namespace TensorSharp.Server.ProtocolAdapters
         /// <summary>The call that is open, if any.</summary>
         internal StreamedToolCall? Open => _open;
 
-        /// <param name="parsed">What the parser returned.</param>
-        /// <param name="truncated">This is the end of a reply that was cut off
-        /// (<see cref="FinishReasonMapper.IsTruncated"/>). A call that is still open then was
-        /// not finished, whatever the parser made of it: the calls of some families end with
-        /// the reply itself (Harmony, Muse ATEM) or may lack their closing tag (GLM), so their
-        /// parsers read what was written as the whole call, and a command cut in half would
-        /// reach the client as one it can run.</param>
-        internal Steps Observe(ParsedOutput parsed, bool truncated = false)
+        /// <param name="parsed">What the parser returned; its last result from
+        /// <see cref="FinishReasonMapper.EndReply"/>, without a call the reply was cut off in,
+        /// so that such a call ends here as <see cref="StreamedToolCallStep.Abandoned"/>.</param>
+        internal Steps Observe(ParsedOutput parsed)
         {
             IReadOnlyList<ToolCall> calls = parsed.ToolCalls ?? (IReadOnlyList<ToolCall>)Array.Empty<ToolCall>();
             StreamedToolCall? closed = null;
             int first = 0;
             if (_open is { } open)
             {
-                if (truncated)
-                {
-                    // Everything returned with it was read from its unfinished body.
-                    closed = open with { Step = StreamedToolCallStep.Abandoned };
-                    first = calls.Count;
-                    _open = null;
-                }
-                else if (calls.Count > 0 && string.Equals(calls[0].Name, open.Name, StringComparison.Ordinal))
+                if (calls.Count > 0 && string.Equals(calls[0].Name, open.Name, StringComparison.Ordinal))
                 {
                     closed = open with { Step = StreamedToolCallStep.Arguments, Call = calls[0] };
                     first = 1;

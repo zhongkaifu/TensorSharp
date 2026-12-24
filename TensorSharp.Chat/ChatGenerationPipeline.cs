@@ -1192,7 +1192,8 @@ namespace TensorSharp.Server
                 // pipeline announced it (above); mirror that, or the recorded content
                 // would differ from what the adapters parsed.
                 announceSuffix ? recordedSuffix : null,
-                wasCancelled);
+                wasCancelled,
+                replyWasCut: ProtocolAdapters.FinishReasonMapper.IsTruncated(finishReason));
             // The reasoning, the answer and its tool calls as their own parts, as the client got them apart.
             if (CapturesContent(requestTelemetry))
                 CaptureOutputMessage(requestTelemetry, emittedTurn.Content, emittedTurn.Thinking, emittedTurn.ToolCalls);
@@ -2289,17 +2290,20 @@ namespace TensorSharp.Server
         /// client that runs no parser. When reasoning was told apart with thinking off, the
         /// content an append-only stream sent instead (<see cref="EmittedAssistantTurn.StreamedContent"/>:
         /// LFM3 streams such a reply as generated, and returns a whole reply cut short the
-        /// same way). A parser failure leaves the raw text as content.
+        /// same way). A call a cut-off reply (<paramref name="replyWasCut"/>) ended in was not
+        /// sent as one. A parser failure leaves the raw text as content.
         /// </summary>
         internal static EmittedAssistantTurn BuildEmittedTurn(
             string arch, string rawText, bool enableThinking, List<ToolFunction> tools,
-            string generationSuffix, bool cancelled)
+            string generationSuffix, bool cancelled, bool replyWasCut = false)
         {
             rawText ??= string.Empty;
             try
             {
                 ParsedOutput parsed = ProtocolAdapters.ChatStreamCollector.ParseWhole(
                     arch, rawText, enableThinking, tools, generationSuffix, asStreamed: false);
+                if (replyWasCut)
+                    parsed.DropCutOffCalls();
                 string streamedContent = null, streamedThinking = null;
                 if (!enableThinking && !string.IsNullOrEmpty(parsed.Thinking))
                 {

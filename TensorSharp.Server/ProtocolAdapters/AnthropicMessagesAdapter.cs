@@ -614,7 +614,7 @@ public sealed class AnthropicMessagesAdapter
 
         if (parser != null && !preParsed)
         {
-            await events.ParsedAsync(parser.Add(string.Empty, true), FinishReasonMapper.IsTruncated(finishReason)).ConfigureAwait(false);
+            await events.ParsedAsync(FinishReasonMapper.EndReply(parser, finishReason)).ConfigureAwait(false);
         }
 
         string stopReason = FinishReasonMapper.ToAnthropicStopReason(finishReason, events.ToolUseCount > 0, stopSequence);
@@ -679,10 +679,9 @@ public sealed class AnthropicMessagesAdapter
         /// <summary>One result of the output parser, in the order it happened: the end of the
         /// call that was open, then reasoning and text, then whole calls, then a call the model
         /// has begun.</summary>
-        /// <param name="truncated">See <see cref="StreamedToolCalls.Observe"/>.</param>
-        public async Task ParsedAsync(ParsedOutput parsed, bool truncated = false)
+        public async Task ParsedAsync(ParsedOutput parsed)
         {
-            StreamedToolCalls.Steps steps = _calls.Observe(parsed, truncated);
+            StreamedToolCalls.Steps steps = _calls.Observe(parsed);
             if (steps.Closed is { } closed)
             {
                 if (_openType != ToolUse)

@@ -203,6 +203,24 @@ namespace TensorSharp.Server.ProtocolAdapters
             || string.Equals(pipelineReason, PipelineThinkingBudget, StringComparison.Ordinal)
             || string.Equals(pipelineReason, PipelineRepetition, StringComparison.Ordinal);
 
+        /// <summary>
+        /// The last result of <paramref name="parser"/> for a reply that ended with
+        /// <paramref name="pipelineReason"/>: the text it still held and the calls the reply
+        /// ended in. When the reply was cut off, a call that was still being written is not
+        /// among them (<see cref="ParsedOutput.DropCutOffCalls"/>): a parser cannot tell half a
+        /// command from a whole one where the family's calls end with the reply.
+        /// </summary>
+        public static ParsedOutput EndReply(IOutputParser parser, string? pipelineReason)
+        {
+            ParsedOutput last = parser.Add(string.Empty, true);
+            // A turn stopped for its reasoning was not cut off in a call. Its reason also stands
+            // for a turn the model ended itself with reasoning and a call that cannot be read
+            // (ChatGenerationPipeline.IsAnswerlessReasoning), which the host's loop answers.
+            bool cutOff = IsTruncated(pipelineReason)
+                && !string.Equals(pipelineReason, PipelineThinkingBudget, StringComparison.Ordinal);
+            return cutOff ? last.DropCutOffCalls() : last;
+        }
+
         /// <summary>True when the engine's repetition guard ended the turn.</summary>
         public static bool IsRepetition(string? pipelineReason) =>
             string.Equals(pipelineReason, PipelineRepetition, StringComparison.Ordinal);
