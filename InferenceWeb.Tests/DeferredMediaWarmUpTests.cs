@@ -285,6 +285,22 @@ public sealed class DeferredMediaWarmUpTests : IDisposable
         Assert.True(ranAt - lastRequest >= settle - TimeSpan.FromMilliseconds(150), $"began {(ranAt - lastRequest).TotalMilliseconds:F0} ms after the last request");
     }
 
+    /// <summary>Inside a load (the CLI's, a model picked in the Web UI) a warm-up that finds no device memory does not end it, as the
+    /// text warm-up does not (DeviceRoomTests): the encoder is there, and the first picture sets it up (MediaRoomTests). Any other
+    /// failure ends the load.</summary>
+    [Fact]
+    public void AWarmUpWithoutDeviceMemoryDoesNotEndTheLoadItRunsIn()
+    {
+        using var model = new TowerModel(WriteMinimalGguf("m.gguf"));
+        model.OnWarmUp = () => throw new InvalidOperationException("the graph run failed: failed to allocate the graph's compute memory");
+        model.LoadVisionEncoder("p.gguf");   // threw it
+        Assert.True(model.IsVisionEncoderLoaded);
+        Assert.Equal(0, model.WarmUps);
+
+        model.OnWarmUp = () => throw new InvalidOperationException("the projector is another model's");
+        Assert.Throws<InvalidOperationException>(() => model.LoadVisionEncoder("p.gguf"));
+    }
+
     [Fact]
     public void AWarmUpThatFailsLeavesTheHostServingAndLaterLoadsWarmInside()
     {
