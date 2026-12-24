@@ -264,6 +264,41 @@ logits。不加 gate 时，三轮中仍有一轮改变了 8 请求轮次的输�
 随后的 argmax 翻转发生在 0.011-0.11 的 margin 上。这属于近似平局一类，`compare.py`
 只报告而不判失败。
 
+### 带多模态输入的 prompt：分步不落在模型一起读取的行之间
+
+有一件事绝不能随批次变化：一个多模态行是与哪些多模态行一起计算的。大多数家族的多模态行与文本一样是因果注意，
+prompt 可以在任意位置切成多次前向。多模态行还会读取位于自己**之后**的行的模型则不同：一次前向如果在这些行之间结束，
+靠前的行就是在没有靠后行的情况下算出来的，而它们的 K/V 行会一直留在缓存里。调度器过去在上限落到的位置结束一步
+prefill（与 decode 步并行时为 256 个 token），于是同一个请求在繁忙的服务器上会给出不同的回答：Gemma 4 26B-A4B 单独
+服务时在 120 个图像与视频问题上答对 118 个，另一个客户端的文本流同时在解码时只答对 113 个。
+
+现在由模型声明这些分组（`IModelArchitecture.MediaStepPolicy`），所有切分 prompt 的地方都通过同一个规划器
+（`MediaStepPlanner`）遵守它们：
+
+| 策略 | 分组 | 由谁声明 |
+|---|---|---|
+| `Any`（默认） | 无：多模态行是因果的 | 除下面两类之外的所有家族 |
+| `WholeSpans` | 一个多模态 span（一张图像的行会读到同一图像中靠后的行） | DiffusionGemma，以及 Gemma 4 的参考 "vision" 掩码 |
+| `JointWindows(rows)` | 覆盖 prompt 位置的固定网格中，同一个窗口内的多模态行 | Gemma 4 12B、26B-A4B 与 31B（`rows` 为环形缓存的步长 512） |
+
+- **Prefill 步。** 一步如果会在分组内部结束：当它在分组之前的 token 不超过 64 个（且不超过分组的八分之一）时，
+  这一步延伸到分组末尾；否则在分组起点结束，由下一步处理整个分组。这是决定步长的最后一道规则，排在与 decode 并行
+  时的上限、平均份额、检查点边界和规范分块之后，单独的请求与并行的请求都一样。从分组起点开始的一步会取下整个分组，
+  可以超过 `TS_SCHED_PREFILL_CHUNK` 和 `TS_SCHED_MIXED_PREFILL_TOKENS`。
+- **分组放不下时。** 如果一步在其他 prompt 工作之后剩余的空间放不下分组，分组等到下一步并排在最前（每个请求只记录
+  一次日志）。大于 `TS_SCHED_MAX_BATCHED_TOKENS` 的分组照样执行，作为该步唯一的 prompt 工作，并在日志中说明一次：预算
+  只决定一步取多少 token，而模型只声明它能在一次前向中算完的分组。分组绝不会被切开，也不会有请求因此被拒绝。
+- **重放与复用。** 执行器重放丢失的尾部时按同样的方式切分。被复用的前缀不会结束在请求的某个分组内部：它会退回到
+  分组起点，因为该分组的缓存行是在没有请求中切点之后各行的情况下计算的。被复用的前缀也不会包含读取过请求中不存在的
+  多模态内容的行：在 `JointWindows` 下，前缀缓存按窗口为 span 命名，每一部分都与同一窗口中位于它之后的多模态内容一起
+  命名（`MediaStepPlanner.CacheSpans`），因此如果一个 prompt 在某个窗口中去掉、替换或增加了靠后的图片，该窗口中靠前的
+  图片会重新计算。
+- **模型内部。** 长于环形缓存一步的前向会分成多段执行：一段在会被切开的图像之前结束（`WholeSpans`；行数超过一段
+  容量的图像会被拒绝），或者在网格线上结束（`JointWindows`）。网格线是绝对位置，因此分段不随前向的起点移动。
+
+纯文本 prompt，以及多模态行为因果注意的模型的 prompt，保持原有的分步方式。代价是正在解码的请求要等待一个与分组
+一样长的步：测量结果见 [Gemma 4“图像行如何注意”](models/gemma4_zh-cn.md#图像行如何注意)。
+
 ### 按序列回退路径
 
 回退路径仍运行在 `InferenceEngine` 内部；它不再是服务端外层并发原语。它会把
@@ -502,9 +537,9 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `TS_SCHED_DISABLE_BATCHED` | `0` | 设为 `1` 后，即使模型实现了 `IBatchedPagedModel` 也强制按序列 KV-swap 回退。 |
-| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | 每步 token 预算。 |
+| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | 每步 token 预算。模型一起读取的多模态行分组（见[带多模态输入的 prompt](#带多模态输入的-prompt分步不落在模型一起读取的行之间)）即使大于该值也在一步内完成。 |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | 最大同时执行序列数。 |
-| `TS_SCHED_PREFILL_CHUNK` | `256` | 存在活跃 decode 时每请求的 prefill 上限；仅 prefill 的步骤会公平分配完整 token 预算。服务端参数：`--prefill-chunk-size N`。 |
+| `TS_SCHED_PREFILL_CHUNK` | `256` | 存在活跃 decode 时每请求的 prefill 上限；仅 prefill 的步骤会公平分配完整 token 预算。一步不会在模型一起读取的多模态行分组内部结束：它会取下整个分组，可以超过该上限。服务端参数：`--prefill-chunk-size N`。 |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | solo（无争用）请求的每步 prefill 上限——以大分块把 prompt 送入融合整图 prefill 路径。受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束。有自己单请求步长的模型（`ISoloPrefillBudgetModel`）——启用流水化 prefill 的 Muse Spark，以及在 `ggml_cuda`、`ggml_vulkan` 和 `cuda` 上以本机 `--layer-split` 分段运行的共享解码运行时（直到有 prompt 被草稿器跟随为止）：8192 token，不超过 2048 的余量并入前一步——在未设置该变量时自行决定步长，且步长可超过 `TS_SCHED_MAX_BATCHED_TOKENS`；设置了该变量则按此处所述生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。引擎日志会说明当前生效的是哪条规则。 |
 | `TS_SCHED_NUM_BLOCKS` | `256` | 引擎块池物理块数。 |
 | `TS_SCHED_BLOCK_SIZE` | 只靠页面复用的家族（Hunyuan Dense、Mistral 3）为 `16`，其余为 `256` | 每块 token 数。只靠整页做跨请求复用的家族按这个粒度复用：块大小为 256 时，短于一块的一轮什么都复用不了。 |

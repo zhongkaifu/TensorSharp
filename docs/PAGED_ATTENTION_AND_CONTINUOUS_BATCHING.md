@@ -307,6 +307,47 @@ model's N=1 fused path (since removed) before the other seven arrived. The first
 that step (42.94 against 42.86), and the argmax flips came later, at margins of
 0.011-0.11. That is the near-tie class, and `compare.py` reports it without failing.
 
+### Prompts with media: steps end outside the rows a model reads together
+
+One thing may never depend on the batch: which media rows a row was computed with. Most families attend media rows
+causally, as text, and a prompt can be cut into forwards anywhere. A model whose media rows read rows AFTER them is
+different: a forward that ends between such rows leaves the earlier ones computed without the later ones, and their K/V
+rows stay in the cache. The scheduler used to end a prefill step wherever its cap fell (256 tokens beside a decode step),
+so the same request answered differently on a busy server: Gemma 4 26B-A4B answered 118 of 120 image and video questions
+alone and 113 while another client's text stream was decoding.
+
+A model now declares the groups (`IModelArchitecture.MediaStepPolicy`), and everything that cuts a prompt follows them
+through one planner (`MediaStepPlanner`):
+
+| Policy | Group | Declared by |
+|---|---|---|
+| `Any` (default) | none: media rows are causal | every family but the two below |
+| `WholeSpans` | one media span (an image's rows read their image's later rows) | DiffusionGemma, and the reference's "vision" masks of Gemma 4 |
+| `JointWindows(rows)` | the media rows inside one window of a fixed grid over the prompt's positions | Gemma 4 12B, 26B-A4B and 31B (`rows` is the ring step, 512) |
+
+- **Prefill steps.** A step that would end inside a group runs on through it when at most 64 of its tokens (and an eighth
+  of the group) lie before the group; otherwise it ends where the group starts and the next step takes the group. This
+  is the last word on a step's size, after the cap beside decode steps, an even share, a checkpoint boundary or the
+  canonical chunk, for a lone request and for one among others. A step that starts at a group takes it whole, past
+  `TS_SCHED_PREFILL_CHUNK` and `TS_SCHED_MIXED_PREFILL_TOKENS`.
+- **When a group does not fit.** A group larger than what a step has left behind other prompt work waits for the next
+  step, where it goes first (logged once per request). One larger than `TS_SCHED_MAX_BATCHED_TOKENS` runs all the same, as
+  the only prompt work of its step, and the log says so once: the budget chooses a step's size, and a model declares only
+  groups it runs in one forward. A group is never cut, and no request is refused for one.
+- **Replays and reuse.** The executor's replay of a lost tail cuts the same way. A reused prefix never ends inside a
+  group of the request: it is cut back to the group's start, because the cached rows of the group were computed without
+  the request's rows after the cut. Nor does it hold rows that read media the request does not have: under
+  `JointWindows` the prefix cache names a span window by window, each part together with the media after it there
+  (`MediaStepPlanner.CacheSpans`), so a prompt that drops, replaces or adds a later picture in a window computes that
+  window's earlier pictures again.
+- **Inside the model.** A forward longer than a ring step runs in pieces: a piece ends before an image it would split
+  (`WholeSpans`; an image of more rows than a piece carries is refused), or on the grid's lines (`JointWindows`), which
+  are absolute positions, so the pieces do not move with where the forward started.
+
+Text-only prompts, and prompts of a model with causal media rows, keep the plan they had. The cost is the decoding
+requests' wait for a step that is now as long as the group: see
+[Gemma 4, "How image rows attend"](models/gemma4.md#how-image-rows-attend) for the measurement.
+
 ### Per-Sequence Fallback
 
 The fallback path still runs inside `InferenceEngine`; it is no longer the
@@ -643,9 +684,9 @@ request reused nothing, the first specific reason a source declined.
 | Variable | Default | Effect |
 |---|---|---|
 | `TS_SCHED_DISABLE_BATCHED` | `0` | `1` forces the per-sequence KV-swap fallback even when a model implements `IBatchedPagedModel`. |
-| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | Per-step token budget. |
+| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | Per-step token budget. A group of media rows the model reads together (see [prompts with media](#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together)) is one step even where it is larger. |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | Maximum in-flight sequences. |
-| `TS_SCHED_PREFILL_CHUNK` | `256` | Per-request prefill cap while a decode is active. Prefill-only steps divide the full token budget fairly. Server flag: `--prefill-chunk-size N`. |
+| `TS_SCHED_PREFILL_CHUNK` | `256` | Per-request prefill cap while a decode is active. Prefill-only steps divide the full token budget fairly. A step never ends inside a group of media rows the model reads together: it takes the group whole, past this cap. Server flag: `--prefill-chunk-size N`. |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | Per-step prefill cap for a solo (uncontended) request — feeds the prompt through the fused whole-graph prefill path in big chunks. Bounded by `TS_SCHED_MAX_BATCHED_TOKENS`. A model with its own lone-prompt steps (`ISoloPrefillBudgetModel`) — Muse Spark with pipelined prefill, and the shared decoder runtime over local `--layer-split` stages on `ggml_cuda`, `ggml_vulkan` and `cuda` (until a prompt is followed by a drafter): 8192 tokens, a remainder of at most 2048 joined to the step before it — sizes them unless this variable is set, and its steps may exceed `TS_SCHED_MAX_BATCHED_TOKENS`; a set value applies as described here and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. The engine log names which rule is in force. |
 | `TS_SCHED_NUM_BLOCKS` | `256` | Physical blocks in the engine pool. |
 | `TS_SCHED_BLOCK_SIZE` | `16` for a page-only family (Hunyuan Dense, Mistral 3), `256` otherwise | Tokens per block. A family whose only cross-request reuse is whole pages reuses at this granularity: at 256, a turn shorter than a block reused nothing. |

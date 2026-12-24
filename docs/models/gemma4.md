@@ -443,15 +443,15 @@ checkpoint. The publisher's implementation (transformers `modeling_gemma4.py`: `
 | Checkpoints | Published value | Reference masks | TensorSharp |
 |---|---|---|---|
 | E2B, E4B | `null` | causal on every layer, as text | the same |
-| 12B, 26B-A4B, 31B | `"vision"` | sliding-window layers: a row also reads the later rows of its own image, inside the window; full-attention layers: causal | every media row of a forward reads every other one, on every layer (not the reference's masks) |
+| 12B, 26B-A4B, 31B | `"vision"` | sliding-window layers: a row also reads the later rows of its own image, inside the window; full-attention layers: causal | every media row of a prompt step reads every other one, on every layer; a media prompt's steps lie on a fixed 512-row grid (not the reference's masks) |
 
 In the reference an image, or a video frame, is one block: the soft tokens between its begin and end markers. Blocks
 never read each other's later rows, audio rows are causal, and the rows generated after the prompt are causal. A GGUF
 does not carry the key. The published configs give `null` to exactly the two checkpoints with per-layer input embeddings
 (`hidden_size_per_layer_input` 256) and `"vision"` to the three without, so TensorSharp reads
 `gemma4.embedding_length_per_layer_input` (llama.cpp tells the same two checkpoints by their projector's width). The load
-line names the masks in use: `image rows attend causally` or `image rows attend every media row of their forward on
-every layer`.
+line names the masks in use: `image rows attend causally` or `image rows attend every media row of their prompt step
+on every layer (a media prompt's steps lie on a fixed grid of positions)`.
 
 E2B and E4B attended under the second row's masks until this was measured against the reference. On 42 program-scored
 picture, frame-sequence, audio and video questions in 3 variants each (126 answers; M5 Pro, `ggml_metal`, greedy,
@@ -479,13 +479,28 @@ DiffusionGemma's), and were measured on the same questions without audio (120 an
 
 The 12B's rows must read their image: its tower is an embedder, and the language model does the rest. On the 26B-A4B
 the reference's masks give llama.cpp's answers and lose six answers of TensorSharp's, five of them about a sequence of
-frames. Two properties of the masks these checkpoints keep are worth knowing. The rows that read each other are those
-of one forward, so a prompt the scheduler prefills in several steps (a long prompt, or a prompt beside other requests'
-decode steps, which is prefilled 256 tokens at a time) groups them by step: with another client's text request
-decoding at the same time the 26B-A4B answers 113 of the 120 questions instead of 118, its frame-sequence answers
-becoming the ones the reference's masks give. And a cached prefix that ends between two images of one forward is
-reused although the first image's rows had read the second's. E4B's causal masks have neither property: it answers
-117 of 126 alone and beside a decoding request, with the same answers.
+frames.
+
+Under these masks, which rows read each other is part of an answer, so it must not depend on what else the server does.
+The prompt fixes it: the media rows of one 512-row window of its positions read each other. A prefill step never ends
+between them, and the prefix cache shares a picture's rows only between prompts that hold the same media to the end of
+the window, as
+[prompts with media](../PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together)
+describes for every model. Before that, a prompt beside other requests' decode steps was prefilled 256 tokens at a time
+wherever that cut it, and the 26B-A4B answered differently on a busy server. The same 120 questions, one run of each
+arm, alone and while another client keeps a text request decoding (M5 Pro, `ggml_metal`, greedy, drafter off):
+
+| Gemma 4 26B-A4B | Steps end anywhere | Steps keep the rows together |
+|---|---|---|
+| Right answers alone | 118 | 118 |
+| Right answers beside a decoding request | 113 | 118, each of the 120 the same text as alone |
+| Time to first token beside it, median of 120 | 0.726 s | 0.746 s |
+| The same, prompts over 1,000 tokens, median of 9 | 3.83 s | 3.70 s |
+| The decoding request's rate over the run | 21.8 tokens/s | 21.5 tokens/s |
+| Its gap between tokens: median, 99th percentile, longest | 12.5, 372, 406 ms | 12.5, 373, 410 ms |
+
+With the preset's drafter on, the answers beside a decoding request are the same 120 again. E4B's causal masks have no
+such rows: it answers 117 of 126 alone and beside a decoding request, with the same answers.
 
 ### 4.10 Audio pipeline
 

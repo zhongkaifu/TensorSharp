@@ -334,13 +334,14 @@ V 投影后，`ApplyUnweightedRMSNorm()` 用全 1 权重张量（`_onesForVNorm`
 | 检查点 | 发布的取值 | 参考实现的掩码 | TensorSharp |
 |---|---|---|---|
 | E2B、E4B | `null` | 所有层都是因果掩码，与文本相同 | 相同 |
-| 12B、26B-A4B、31B | `"vision"` | 滑动窗口层：一行还能读到同一张图像中位于它之后的行（仍受窗口限制）；全局层：因果 | 同一次前向中的每个多模态行在所有层上互相可见（不是参考实现的掩码） |
+| 12B、26B-A4B、31B | `"vision"` | 滑动窗口层：一行还能读到同一张图像中位于它之后的行（仍受窗口限制）；全局层：因果 | 同一个 prompt 步中的每个多模态行在所有层上互相可见；带多模态输入的 prompt 的各步落在固定的 512 行网格上（不是参考实现的掩码） |
 
 在参考实现中，一张图像或一个视频帧是一个 block：起止标记之间的 soft token。不同 block 之间不会读到对方靠后的行，
 音频行是因果的，prompt 之后生成的行也是因果的。GGUF 不携带这个键。已发布的配置中，取值为 `null` 的恰好是带
 per-layer 输入嵌入的两个检查点（`hidden_size_per_layer_input` 为 256），其余三个为 `"vision"`，因此 TensorSharp 读取
 `gemma4.embedding_length_per_layer_input`（llama.cpp 按投影器宽度区分同样的两个检查点）。加载时的日志行会写明所用的掩码：
-`image rows attend causally` 或 `image rows attend every media row of their forward on every layer`。
+`image rows attend causally` 或 `image rows attend every media row of their prompt step on every layer (a media prompt's
+steps lie on a fixed grid of positions)`。
 
 在对照参考实现做测量之前，E2B 与 E4B 使用的是表中第二行的掩码。测试集为 42 个由程序评分的图片、帧序列、音频和视频问题，
 每个问题 3 个变体（共 126 个回答；M5 Pro，`ggml_metal`，贪心解码，`gemma-4-E4B-it-Q8_0.gguf` 及其 BF16 投影器，
@@ -366,11 +367,25 @@ llama.cpp b13665 使用同样的两个文件）：
 | llama.cpp b13665（参考实现的掩码） | 113 | 111 |
 
 12B 的图像行必须能读到自己所在的图像：它的视觉塔只是一个嵌入层，其余处理由语言模型完成。在 26B-A4B 上，参考实现的
-掩码给出与 llama.cpp 相同的回答，比 TensorSharp 少答对 6 个，其中 5 个是关于帧序列的问题。这些检查点保留的掩码有两点
-需要了解。互相可见的是同一次前向中的行，因此被调度器分成多步 prefill 的 prompt（长 prompt，或与其他请求的 decode
-步并行的 prompt，后者每步 prefill 256 个 token）会按步分组：当另一个客户端的文本请求同时在解码时，26B-A4B 在这 120 个
-问题上答对 113 个而不是 118 个，帧序列问题的回答变成参考实现掩码下的回答。另外，一个结束于同一次前向中两张图像之间的
-缓存前缀会被复用，尽管第一张图像的行当时读到过第二张。E4B 的因果掩码没有这两个性质：单独服务与并行解码请求时它都答对
+掩码给出与 llama.cpp 相同的回答，比 TensorSharp 少答对 6 个，其中 5 个是关于帧序列的问题。
+
+在这些掩码下，哪些行互相可见是回答的一部分，因此它不能取决于服务器同时在做什么。它由 prompt 决定：prompt 位置上同一个 512 行窗口内的
+多模态行互相可见。prefill 步不会在它们之间结束，前缀缓存也只在到窗口末尾为止多模态内容都相同的 prompt 之间共享一张图片的行
+（见[带多模态输入的 prompt](../PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#带多模态输入的-prompt分步不落在模型一起读取的行之间)）。
+在此之前，与其他请求的 decode 步并行的 prompt 每步 prefill 256 个 token，落在哪里就在哪里切开，26B-A4B 因此在繁忙的服务器上
+给出不同的回答。同样的 120 个问题，每种情形运行一次，分别为单独服务和另一个客户端的文本请求持续解码时（M5 Pro，
+`ggml_metal`，贪心解码，关闭草稿器）：
+
+| Gemma 4 26B-A4B | 分步可在任意位置结束 | 分步保持这些行在一起 |
+|---|---|---|
+| 单独服务答对 | 118 | 118 |
+| 与解码请求并行时答对 | 113 | 118，120 个回答的文本都与单独服务时相同 |
+| 并行时的首 token 时间，120 个的中位数 | 0.726 s | 0.746 s |
+| 同上，超过 1,000 token 的 prompt，9 个的中位数 | 3.83 s | 3.70 s |
+| 解码请求在整个运行中的速率 | 21.8 token/s | 21.5 token/s |
+| 它的 token 间隔：中位数、第 99 百分位、最长 | 12.5、372、406 ms | 12.5、373、410 ms |
+
+启用预设的草稿器时，与解码请求并行的 120 个回答仍然完全相同。E4B 的因果掩码没有这样的行：单独服务与并行解码请求时它都答对
 126 个中的 117 个，回答完全相同。
 
 ### 4.10 音频管线
