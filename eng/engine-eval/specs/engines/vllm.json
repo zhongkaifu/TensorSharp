@@ -1,0 +1,37 @@
+{
+  // UNTESTED TEMPLATE (not run by the harness author): vLLM's OpenAI server. Variables: vllm_venv (the venv that holds
+  // `vllm`), vllm_home (a HOME for its JIT caches), ctx, parallel, port. The model spec's engine block gives the model
+  // and the lane's flags, e.g. "args": ["{weights_dir}", "--served-model-name", "gemma-4-e4b", "--enable-auto-tool-choice",
+  // "--tool-call-parser", "gemma4"], and "variants": {"plain": [], "spec": ["--speculative-config", "{...}"]}.
+  // vLLM reads safetensors, never the GGUF: name the weights in the model spec's "files" and say so in the report.
+  "engine": "vllm",
+  "launch": {
+    "cmd": ["{vllm_venv}/bin/vllm", "serve", "--host", "127.0.0.1", "--port", "{port}",
+            "--max-model-len", "{ctx}", "--max-num-seqs", "{parallel}"],
+    "mkdirs": ["{vllm_home}"],
+    "env": {"HOME": "{vllm_home}", "PATH": "{vllm_venv}/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
+            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1",
+            "VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+  },
+  // The first start of a model family compiles kernels (minutes): do it once before a measured time to ready.
+  "ready": {"path": "/v1/models", "timeout_s": 3600},
+  "stop": {"grace_s": 60},
+  "version": {"version": {"cmd": ["{vllm_venv}/bin/python", "-c", "import vllm; print(vllm.__version__)"]}},
+  "request": {
+    "base": {},
+    "no_think": {"chat_template_kwargs": {"enable_thinking": false}},
+    "think": {"chat_template_kwargs": {"enable_thinking": true}}
+    // no per-request cache switch (prefix caching is the server flag --no-enable-prefix-caching): cells that must not
+    // reuse a prompt send a unique first line.
+  },
+  "capabilities": {"tools": true, "vision": true, "audio": true, "video": true, "json_schema": true, "logprobs": true},
+  // Concurrent serving: --max-num-seqs is the batch limit, --max-model-len the limit of one request; the KV pool is
+  // what --gpu-memory-utilization leaves after the weights (no size in tokens: kv_tokens is not used; the log line
+  // "Maximum concurrency for N tokens per request" says what fits). Their effective values go into every row.
+  "serving": {"args": ["--max-model-len", "--max-num-seqs", "--gpu-memory-utilization", "--kv-cache-memory-bytes"]},
+  "tokenize": {"path": "/tokenize", "body": {"model": "{model}", "prompt": "{text}", "add_special_tokens": false},
+               "count_key": "count"},
+  "log_lines": ["(?i)max_model_len|max_num_seqs", "(?i)kv cache|gpu blocks|maximum concurrency", "(?i)model loading took",
+                "(?i)using .*attention|flash", "(?i)speculative|SpecDecoding", "(?i)quantiz", "(?i)device|cuda", "(?i)WARNING"],
+  "log_warnings": ["(?i)out of memory", "(?i)truncat", "(?i)Traceback"]
+}

@@ -1,0 +1,15 @@
+{
+  // An Apple Silicon machine. Copy this file to mac.json and set the paths; git ignores the copy, which names one
+  // computer's own directories.
+  // models_root: absolute or ~ paths, searched in order for the model spec's files; a TensorSharp preset launch gets
+  // the first one that holds all of the preset's files as TENSORSHARP_MODELS (never a path derived from the launch HOME).
+  "machine": "mac",
+  "models_root": ["~/models"],
+  "backend": {"tensorsharp": "ggml_metal", "llamacpp": "metal"},
+  "engines": {
+    "tensorsharp": {"vars": {"ts_root": "~/TensorSharp"}},
+    "llamacpp": {"vars": {"llama_bin": "~/engines/llama.cpp/build/bin"}},
+    // A second build of an engine, under a name of its own.
+    "llamacpp-release": {"spec": "llamacpp", "vars": {"llama_bin": "~/engines/llama.cpp-release/build/bin"}}
+  }
+}

@@ -1,0 +1,49 @@
+{
+  // llama.cpp's llama-server. Variables: llama_bin (the directory that holds llama-server), ctx, parallel, port.
+  // The model spec's engine block supplies ["-m", "{model_file}", ...] and any offload flags the box needs.
+  "engine": "llamacpp",
+  "launch": {
+    "cmd": ["{llama_bin}/llama-server", "--host", "127.0.0.1", "--port", "{port}",
+            // One KV pool of {ctx} tokens shared by {parallel} slots (-kvu): a single request can use the whole
+            // context and concurrent requests share it, which is how TensorSharp's block pool behaves.
+            {"unless": "kv_tokens", "args": ["-c", "{ctx}"]},
+            // With a KV pool sized in tokens (kv_tokens: the parallel suite's launch, or a spec variable): the pool
+            // holds {kv_tokens} tokens for all slots together and one request may use {ctx} of them. When the pool is
+            // full the server pauses the newest request and recomputes it later (--kv-unified-preempt, its default).
+            {"if": "kv_tokens", "args": ["-c", "{kv_tokens}", "--kv-unified-per-slot", "{ctx}"]},
+            "-np", "{parallel}", "-kvu",
+            "--jinja", "--no-webui",
+            // -lv 4 prints the loader's placement and memory lines (a few lines per request, none per token).
+            "-lv", "4"]
+  },
+  "ready": {"path": "/health", "timeout_s": 3600},
+  "stop": {"grace_s": 30},
+  "version": {
+    "version": {"cmd": ["{llama_bin}/llama-server", "--version"], "regex": "version: (.+)"},
+    "tag": {"cmd": ["sh", "-c", "git -C '{llama_bin}' describe --tags --always 2>/dev/null"], "fallback_var": "llama_version"}
+  },
+  "version_order": ["tag", "version"],
+  "request": {
+    "base": {"repeat_penalty": 1.0, "timings_per_token": true},
+    "no_think": {"chat_template_kwargs": {"enable_thinking": false}},
+    "think": {"chat_template_kwargs": {"enable_thinking": true}},
+    "no_cache": {"cache_prompt": false}
+  },
+  "capabilities": {"tools": true, "vision": true, "audio": true, "video": true, "json_schema": true, "logprobs": true},
+  // The flags that size concurrent serving; their effective values go into every row (`serving`).
+  "serving": {"args": ["-c", "-np", "-kvu", "--kv-unified-per-slot"]},
+  // The tokenizer endpoint (parallel/integrity: the usage of a stream against the tokens of its text).
+  "tokenize": {"path": "/tokenize", "body": {"content": "{text}", "add_special": false}, "count_key": "tokens"},
+  // nll_parity.py: the engine's own offline scorer (the second half of every {ppl_ctx}-token window is scored).
+  "perplexity": {
+    "cmd": ["{llama_bin}/llama-perplexity", "-m", "{model_file}", "-f", "{text_file}", "-c", "{ppl_ctx}",
+            "--chunks", "{ppl_chunks}"],
+    "parse": "llama-perplexity"
+  },
+  "log_lines": ["offloaded \\d+/\\d+ layers", "common_memory_breakdown_print: \\|", "projected to use", "n_slots = ",
+                "capping per-slot context",
+                "common_param:\\s+- ", "estimated worst-case memory usage", "image max tokens", "load_mode",
+                "(?i)llama_context: (n_ctx|n_batch|flash_attn|kv_unified)", "(?i)kv_cache.*size", "(?i)fit params|fitting params",
+                "(?i)speculative|draft", " W (?!srv\\s+server_setup)", " E "],
+  "log_warnings": ["truncated = [1-9]", "(?i)context shift", "(?i)failed to", "(?i)out of memory", " E "]
+}

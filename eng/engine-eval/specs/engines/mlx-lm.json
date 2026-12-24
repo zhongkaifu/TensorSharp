@@ -1,0 +1,22 @@
+{
+  // UNTESTED TEMPLATE (not run by the harness author): mlx-lm's OpenAI-compatible server on Apple Silicon. Variables:
+  // mlx_venv, mlx_home, port. The model spec's engine block gives ["--model", "{mlx_weights_dir}"]. MLX weights, not the
+  // GGUF. The server has no context or slot flags; MLX can wire most of the machine's memory: watch the memory rows.
+  "engine": "mlx-lm",
+  "launch": {
+    "cmd": ["{mlx_venv}/bin/mlx_lm.server", "--host", "127.0.0.1", "--port", "{port}"],
+    "mkdirs": ["{mlx_home}"],
+    "env": {"HOME": "{mlx_home}", "HF_HUB_OFFLINE": "1"}
+  },
+  "ready": {"path": "/v1/models", "timeout_s": 1800},
+  "stop": {"grace_s": 30},
+  "version": {"version": {"cmd": ["{mlx_venv}/bin/python", "-c", "import mlx_lm; print(mlx_lm.__version__)"]}},
+  "request": {
+    "base": {},
+    "no_think": {"chat_template_kwargs": {"enable_thinking": false}},
+    "think": {"chat_template_kwargs": {"enable_thinking": true}}
+  },
+  "capabilities": {"tools": true, "vision": false, "audio": false, "video": false, "json_schema": false, "logprobs": true},
+  "log_lines": ["(?i)memory|wired|cache", "(?i)loaded|loading", "(?i)warning"],
+  "log_warnings": ["(?i)out of memory", "(?i)Traceback"]
+}

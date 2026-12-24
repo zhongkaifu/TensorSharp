@@ -116,3 +116,9 @@ TensorAgent/python-runtime/
 
 # Generated validation evidence stays local; keep reusable tools and fixtures elsewhere.
 /docs/validation/
+
+# Engine evaluation harness: the generated media set (made once by gen_media.py, synced between machines)
+eng/engine-eval/media/
+# Its machine files name one computer's own directories; the examples beside them are committed.
+eng/engine-eval/specs/machines/*.json
+!eng/engine-eval/specs/machines/*.example.json
