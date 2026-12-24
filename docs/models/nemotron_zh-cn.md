@@ -677,7 +677,11 @@ NVFP4 风格 sidecar 的 latent MoE；以及逐层 expert 数与 top-k。它们�
   - 关闭思考且带 `response_format` 的回复从第一个 token 起就由语法（或首 token 列表）决定形状，因此不可能是多余的推理。它不会被当作可能的推理来解析，其 JSON 字符串里的 `</think>` 保持原样。管线不会为它宣告 prompt 结尾，OpenAI 适配器也不对它运行解析器，与该模板需要解析器之前一样。`/v1/responses` 不对其 `text.format` 施加语法（格式只在 prompt 中要求），因此它的回复仍可能以多余的推理开头，并像其他关闭思考的回复一样解析。
   - TensorAgent 随生成显示待定的回复，因此 GPU 故障之后它无法分辨已显示的答案中哪部分已有定论。这类模型的轮次会从头重新开始，而不是续写。若续写，这段推理会作为模型自己已写出的答案交还给模型，并留在答案前面。
   - 回复从哪里开始，由 prompt 的结尾决定，而不是由请求的 `think` 标志决定。调用方在 system prompt 中写入 `{'reasoning': True}` 时，即使请求关闭了思考，推理块也会打开。此时回复按推理解析，转录记录的也是缓存中实际存在的 `<think>\n`。此前整段推理被当作答案，下一轮重新渲染的历史也比缓存少一个推理块。
-  - **Nemotron 3 Nano / Omni**（以及其他所有 `nemotron_h*` 模板）使用 ChatML（`<|im_start|>` / `<|im_end|>`）。多模态占位符包括 `<image>`（之后展开为 `<img>` + N 个 token + `</img>`）与 `<so_embedding>`（音频）。`RenderNemotron` 在 system 轮次中以由 `<function>` 条目组成的 `<tools>` 块声明工具，并要求以 `<tool_call><function=NAME><parameter=key>value</parameter></function></tool_call>` 形式调用；过去的调用按同一形式渲染回去，连续的工具结果在一个 user 轮次中返回，每个结果包裹在 `<tool_response>` 中。这些模型每个并行调用各写一个 `<tool_call>`，因此其轮次不会在第一个调用处结束。
+  - **Nemotron 3 Nano / Omni 与 3.5 Lightning**（以及其他所有 `nemotron_h*` 模板）使用 ChatML（`<|im_start|>` / `<|im_end|>`）。`RenderNemotron` 写出的正是文件自带模板所写的内容。`NemotronChatTemplateParityTests` 用各类请求把它与 Jinja2 渲染 Omni 和 3.5 Lightning 模板得到的文本逐字比较（`eng/validation/generate_nemotron_protocol_fixtures.py`）。两个模板不同之处由文件中的模板决定：没有 system 消息的请求是否得到一个空的 system 轮次；文本中的 `/think` 和 `/no_think` 是否是需要从文本中去掉的开关（Omni）；以及一个轮次的推理如何结尾。
+  - ChatML 的 system 轮次总是在最前面。没有 system 消息的请求得到一个空的 system 轮次 `<|im_start|>system\n<|im_end|>\n`。此前这类请求没有该轮次，3.5 Lightning 于是对应用题只回答一个数字而不写计算过程，而且多数是错的：99 道文本任务（关闭思考，贪心采样）答对 39 道，有该轮次时答对 65 道，llama.cpp 答对 68 道。
+  - 工具以由 `<function>` 条目组成的 `<tools>` 块放在 system 轮次中。参数的 JSON Schema 中每个键都会写出，而不只是 `type`、`description` 和 `enum`：`items`、`properties`、`default` 等各自成为同名元素。调用要求写成 `<tool_call><function=NAME><parameter=key>value</parameter></function></tool_call>`；过去的调用按同一形式渲染回去，连续的工具结果在一个 user 轮次中返回，每个结果包裹在 `<tool_response>` 中。这些模型每个并行调用各写一个 `<tool_call>`，因此其轮次不会在第一个调用处结束。
+  - 最后一条 user 消息之前的 assistant 轮次渲染为 `<think></think>` 加上它的答案。由本机生成的轮次则以原来的 token（包括推理）放回，前面是它的 prompt 当时的结尾（`<think>\n` 或 `<think></think>`），因此两种思考模式下后续轮次都能接着缓存继续。此前开启思考时缺少这个开头：循环状态无法回退，每个后续轮次都要从更早的检查点重新计算上一轮。
+  - 多模态占位符包括 `<image>`（之后展开为 `<img>` + N 个 token + `</img>`；多张图片带编号，`<image 1><image> <image 2><image>`）与 `<so_embedding>`（音频）。
 
 ## 13. 优化机会
 

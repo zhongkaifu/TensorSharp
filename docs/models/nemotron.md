@@ -994,16 +994,40 @@ scales against folded twins, and LoRA.
     as reasoning, and the transcript records the `<think>\n` the cache holds.
     Before, the whole reasoning was the answer, and the next turn re-rendered
     the history one block short of the cache.
-  - **Nemotron 3 Nano / Omni** (and every other `nemotron_h*` template) use
-    ChatML (`<|im_start|>` / `<|im_end|>`). Multimodal placeholders include
-    `<image>` (later expanded into `<img>` + N + `</img>`) and
-    `<so_embedding>` (audio). `RenderNemotron` declares tools in the system
-    turn as a `<tools>` block of `<function>` entries and asks for calls as
+  - **Nemotron 3 Nano / Omni and 3.5 Lightning** (and every other
+    `nemotron_h*` template) use ChatML (`<|im_start|>` / `<|im_end|>`).
+    `RenderNemotron` writes what the file's own template writes.
+    `NemotronChatTemplateParityTests` compares it with Jinja2's text of the
+    Omni and 3.5 Lightning templates over requests of every kind
+    (`eng/validation/generate_nemotron_protocol_fixtures.py`). Where the two
+    differ, the template in the file decides: whether a request without a
+    system message gets an empty system turn, whether `/think` and `/no_think`
+    in a text are switches that are taken out of it (Omni), and how the
+    reasoning of a turn ends.
+  - The ChatML system turn always comes first. A request without a system
+    message gets an empty one, `<|im_start|>system\n<|im_end|>\n`. It used to
+    get none, and 3.5 Lightning then answered a word problem with a bare,
+    mostly wrong number instead of a calculation: 39 of 99 text tasks were
+    right (thinking off, greedy), 65 with the turn and 68 in llama.cpp.
+  - Tools stand in the system turn as a `<tools>` block of `<function>`
+    entries. Every key of a parameter's JSON Schema is written, not only
+    `type`, `description` and `enum`: `items`, `properties`, `default` and the
+    like each become an element of that name. Calls are asked for as
     `<tool_call><function=NAME><parameter=key>value</parameter></function></tool_call>`;
     past calls are rendered back in that form, and consecutive tool results
     go back in one user turn, each wrapped in `<tool_response>`. These models
     write one `<tool_call>` per parallel call, so their turns do not end at
     the first call.
+  - An assistant turn before the last user message is rendered as
+    `<think></think>` and its answer. A turn whose tokens this host generated
+    goes back as those tokens instead, reasoning included, behind the opening
+    its prompt had ended with (`<think>\n` or `<think></think>`), so a
+    follow-up extends the cache in both modes. With thinking on the opening
+    used to be missing: the recurrent state cannot go back, and each follow-up
+    computed the last turn again from an earlier checkpoint.
+  - Multimodal placeholders include `<image>` (later expanded into `<img>` + N
+    + `</img>`; several are numbered, `<image 1><image> <image 2><image>`) and
+    `<so_embedding>` (audio).
 
 ## 13. Optimization opportunities
 
