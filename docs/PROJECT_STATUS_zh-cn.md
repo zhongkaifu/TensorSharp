@@ -4,6 +4,7 @@
 
 ## `main` 相对 v2026.12.09 的变化
 
+- **`ggml_cuda` 上的混合专家模型解码**在单请求时快 9-16%。在 RTX PRO 4000 Blackwell（24 GB；散文与代码提示，输出 384 个 token，不用草稿模型）上，[Gemma 4 26B-A4B](models/gemma4_zh-cn.md) 从 161 提高到 177 token/s，[Qwen4-35B-A3B](models/qwen4_zh-cn.md) UD-IQ4_XS 从 118 提高到 137，[Nemotron 3.5 Lightning](models/nemotron_zh-cn.md) 从 149 提高到 162。同样的模型在 A40 上快 6-10%。专家路由、专家加权求和与循环状态现在由 ggml 的融合内核完成；这些内核在最后几位上的舍入不同，因此较长的贪心回答可能与旧版本不同（Lightning 最常见，见其指南 4.4 节）。在 Blackwell 上，部分提升来自让一个内核在前一个内核收尾时就开始，这也是 ggml 的默认行为。只有所用 CUDA 编译器[经过相应检查](../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)的构建才会这样做，目前为 13.0 与 13.2。发行包用 13.4 构建，尚未检查；不启用这一行为时，三个模型的速度为 172、132 和 158 token/s。
 - **[工具调用参数](../FEATURES_zh-cn.md#工具调用--函数调用)** 在每个模型家族的解析器中都按工具声明的 schema 定型。Qwen4 写出的 `<parameter=recursive>` `True` 现在以 `true` 到达客户端，而不是字符串 `"True"`；字符串参数中的数字仍是字符串。
 - **[Muse-Glimmer 1.5 30B](models/muse-glimmer_zh-cn.md)** 接受文本、图像和带时间信息的视频帧。[INT4 预设](../config/muse-glimmer-1.5-30b.json)包含投影器与 DFlash 2 草稿模型，TensorAgent 的 32 GB 档条目可分别选装这两个文件。测试条件见 [M5 Pro 与 RTX A5000 对比报告](perf/muse-glimmer-1.5-comparison_zh-cn.md)。
 - **[DeepSeek V4.1 Flash 1214](models/deepseek41_zh-cn.md#运行-1214-预设)** 替换了 TensorAgent 中旧的 DeepSeek 条目。七分片 UD-Q2_K_XL 预设已有[四张 A40 上的 CUDA 验证](https://github.com/zhongkaifu/TensorSharp/pull/494)和[单张 A40 上使用主机专家的 Vulkan 文本测试](https://github.com/zhongkaifu/TensorSharp/pull/497)。旧版 1017 基准使用了不同权重。[GLM-5.3-Flash](models/glm_zh-cn.md) 各后端现已统一使用共享解码运行时，包括多节点 `ggml_cuda`。

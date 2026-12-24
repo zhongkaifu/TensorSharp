@@ -337,6 +337,12 @@ The dense FFN uses a single `ffn_up` matmul followed by ReLU²
   graph marks it a concurrent branch an executor may run beside the router.
 - **Experts**: `ggml_mul_mat_id` over the stacked `ffn_up_exps` / `ffn_down_exps` (one product per projection for all
   selected experts of all rows), with the NVFP4 per-expert scales described above.
+- **Rounding on `ggml_cuda`.** Since 2026-12-24 the routing and the experts' weighted sum run in ggml's fused kernels,
+  the ones llama.cpp runs. Next to ggml's separate kernels they pick the same experts, except where two biased scores
+  are exactly equal, and their weights and sums differ in the last bits only. Lightning amplifies such differences.
+  Over 2,048 tokens of raw text (MXFP4_MOE, RTX PRO 4000 Blackwell) the most likely token differs at 1.8 % of the
+  positions between the builds before and after (perplexity 9.897 and 9.875). llama.cpp with and without its fusions
+  differs from itself at 2.9 % (9.952 and 9.889). A long greedy answer therefore often differs from an earlier build's.
 
 ### 4.5 Vision encoder (`NemotronVisionEncoder`)
 

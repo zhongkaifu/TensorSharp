@@ -295,6 +295,11 @@ Dense FFN 单次 `ffn_up` matmul 后接 ReLU²（`x ← max(0, x)²`）与 `ffn_
   执行器可以与 router 并行运行的并发分支。
 - **Experts**：对堆叠的 `ffn_up_exps` / `ffn_down_exps` 使用 `ggml_mul_mat_id`（每个投影一次乘积，覆盖所有行的全部被选
   expert），并应用上文所述的 NVFP4 逐 expert scale。
+- **`ggml_cuda` 上的舍入。** 自 2026-12-24 起，路由与 expert 加权求和由 ggml 的融合内核完成，与 llama.cpp 使用的内核相同。
+  与 ggml 的分立内核相比，它们选出的 expert 相同（两个加过 bias 的分数恰好相等时除外），权重与求和只在最后几位上不同。
+  Lightning 会放大这种差异：在 2,048 个 token 的原始文本上（MXFP4_MOE，RTX PRO 4000 Blackwell），更新前后两个构建的最可能
+  token 在 1.8% 的位置上不同（困惑度 9.897 与 9.875）；llama.cpp 自身开启与关闭融合的两次运行在 2.9% 的位置上不同
+  （9.952 与 9.889）。因此较长的贪心回答常常与更早的构建不同。
 
 ### 4.5 视觉编码器（`NemotronVisionEncoder`）
 
