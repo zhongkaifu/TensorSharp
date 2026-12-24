@@ -27,8 +27,11 @@ public sealed class GgmlCudaDeviceOrdinalSourceTests
         ("ggml_ops_tp_probe.cu", "dev_ids[i]", "the probes' GPUs (distinct_gpus)"),
         ("ggml_ops_tp_probe.cu", "dev_ids[j]", "the probes' GPUs (distinct_gpus)"),
         ("ggml_ops_tp_probe.cu", "dev_ids[pair.first]", "the probes' GPUs (distinct_gpus)"),
+        ("tsg_cuda_contexts.cu", "devices[i]", "CUDA's own numbering by contract (GgmlBasicOps.OpenCudaContexts)"),
         ("tsg_cuda_cudnn_sdpa.cu", "d", "a loop over the GPUs cudaGetDevice indexed its state by"),
+        ("tsg_cuda_kernels_ahead.cu", "device", "CUDA's own numbering by contract (GgmlBasicOps.LoadCudaKernels)"),
         ("tsg_cuda_q4k_gemm.cu", "d", "a loop over the GPUs cudaGetDevice indexed its state by"),
+        ("tsg_cuda_slice_copies.cu", "device", "cudaPointerGetAttributes' device"),
     };
 
     private static readonly Regex SetDevice = new(@"\bcudaSetDevice\(", RegexOptions.Compiled);
