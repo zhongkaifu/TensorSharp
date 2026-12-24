@@ -103,14 +103,14 @@ namespace TensorSharp.Models
             int unit = IsUnified ? PatchSize * NMerge : PatchSize;
             if (patch.NumElements != 3L * unit * unit * HiddenSize)
                 throw new InvalidDataException($"'{path}': v.patch_embd.weight holds {patch.NumElements} values, not 3 x {unit} x {unit} x {HiddenSize}.");
-            Weights.AddF32(PatchRows, ReadFloats(gguf, patch), 3L * unit * unit, HiddenSize);
+            Weights.LoadF32(gguf, "v.patch_embd.weight", PatchRows, 3L * unit * unit, HiddenSize);
 
             // The position tables [width, positions, 2] (ggml extents): the column table's rows, then the row table's.
             GgufTensorInfo position = Tensor(gguf, "v.position_embd.weight");
             if (position.Shape.Length < 2 || (long)position.Shape[0] != HiddenSize || position.NumElements % (2L * HiddenSize) != 0)
                 throw new InvalidDataException($"'{path}': v.position_embd.weight is not two [{HiddenSize}, positions] tables.");
             _maxPosition = checked((int)(position.NumElements / (2L * HiddenSize)));
-            Weights.AddF32(PositionRows, ReadFloats(gguf, position), HiddenSize, 2L * _maxPosition);
+            Weights.LoadF32(gguf, "v.position_embd.weight", PositionRows, HiddenSize, 2L * _maxPosition);
             FinishLoad(path);
         }
 

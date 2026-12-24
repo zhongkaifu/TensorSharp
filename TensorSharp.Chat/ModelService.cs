@@ -407,8 +407,18 @@ namespace TensorSharp.Server
         public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
             => LoadModelCore(modelPath, mmProjPath, backendStr, startupLoad: false);
 
-        internal void LoadStartupModel(string modelPath, string mmProjPath, string backendStr)
-            => LoadModelCore(modelPath, mmProjPath, backendStr, startupLoad: true);
+        /// <param name="companionsInBackground">Return while the companions' weights are still being read: the caller warms the
+        /// trunk up meanwhile and then calls <see cref="CompleteCompanionReads"/>, before the model serves anything.</param>
+        internal void LoadStartupModel(string modelPath, string mmProjPath, string backendStr, bool companionsInBackground = false)
+        {
+            _lifecycle.ReadCompanionsInBackground = companionsInBackground;
+            try { LoadModelCore(modelPath, mmProjPath, backendStr, startupLoad: true); }
+            finally { _lifecycle.ReadCompanionsInBackground = false; }
+        }
+
+        /// <summary>Wait for the companions' weights a startup load left being read; one that could not be read throws, as the
+        /// load would have.</summary>
+        internal void CompleteCompanionReads() => _lifecycle.CompleteCompanionReads();
 
         /// <summary>
         /// Whether the startup load leaves the companions' warm-up encodes (a vision tower's blank frame: its weights'

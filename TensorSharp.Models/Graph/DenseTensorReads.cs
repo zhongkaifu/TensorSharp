@@ -65,13 +65,16 @@ namespace TensorSharp.Models
         /// </summary>
         internal static void Fill(GgufFile file, IReadOnlyList<Request> requests, int workers = 0, bool managedConversion = false,
             bool useMapping = true)
+            => Prepare(file, requests, managedConversion, useMapping)(workers);
+
+        /// <summary><see cref="Fill"/> in two steps: here what needs the caller's thread (the tensors' host pointers: a checkout
+        /// marks the host copy as the current one; the file's mapping, which is made on first use), and in the returned action,
+        /// given its workers, the reads, which another thread may run beside the file's other readers.</summary>
+        internal static Action<int> Prepare(GgufFile file, IReadOnlyList<Request> requests, bool managedConversion = false, bool useMapping = true)
         {
             ArgumentNullException.ThrowIfNull(file);
             ArgumentNullException.ThrowIfNull(requests);
-            if (requests.Count == 0) return;
 
-            // On the caller's thread, one after another: the tensors' host pointers (a checkout marks the host copy as the
-            // current one) and the file's mapping, which is made on first use.
             var pieces = new List<Piece>();
             long total = 0;
             for (int r = 0; r < requests.Count; r++)
@@ -99,10 +102,14 @@ namespace TensorSharp.Models
                 }
                 total += elements;
             }
-            if (pieces.Count == 0) return;
-
             // The largest first: a worker that takes a whole unsplit tensor last would finish alone.
             pieces.Sort(static (a, b) => b.Elements.CompareTo(a.Elements));
+            return workers => Run(file, pieces, total, workers, managedConversion);
+        }
+
+        private static void Run(GgufFile file, List<Piece> pieces, long total, int workers, bool managedConversion)
+        {
+            if (pieces.Count == 0) return;
             if (workers <= 0) workers = WorkersFor(total);
             workers = Math.Min(workers, pieces.Count);
             int next = -1;

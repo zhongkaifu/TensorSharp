@@ -157,7 +157,10 @@ namespace TensorSharp.Models
             try
             {
                 ReadHyperparameters(gguf);
-                Weights = new NetworkWeights(allocator, backend);
+                Weights = new NetworkWeights(allocator, backend)
+                {
+                    ReadsFirst = name => name is "v.patch_embd.weight" or "v.patch_embd.weight.1",   // (AddPatchKernels)
+                };
                 _ownsWeights = true;
                 Weights.LoadGguf(gguf, n => n.StartsWith("v.", StringComparison.Ordinal)
                     || (n.StartsWith("mm.", StringComparison.Ordinal) && !n.StartsWith("mm.a.", StringComparison.Ordinal)));

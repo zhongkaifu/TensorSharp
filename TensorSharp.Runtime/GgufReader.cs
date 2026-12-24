@@ -1271,7 +1271,8 @@ namespace TensorSharp.Runtime
             }
         }
 
-        public unsafe void Dispose()
+        /// <summary>What <see cref="Dispose"/> does once nothing holds the file (<see cref="Hold"/>).</summary>
+        private unsafe void Close()
         {
             foreach (var shard in _shards)
                 shard.Dispose();

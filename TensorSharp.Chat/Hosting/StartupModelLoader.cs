@@ -82,7 +82,8 @@ namespace TensorSharp.Server.Hosting
             try
             {
                 using (TensorSharp.Runtime.StartupTimeline.Begin("model load"))
-                    modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
+                    modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend,
+                        companionsInBackground: true);
             }
             catch
             {
@@ -112,6 +113,9 @@ namespace TensorSharp.Server.Hosting
                 var warmupSw = Stopwatch.StartNew();
                 using (TensorSharp.Runtime.StartupTimeline.Begin("kernel warm-up"))
                     modelService.Model.WarmUpKernels();
+                // The companions' weights, read meanwhile: all there (or the start fails) before anything is served.
+                using (TensorSharp.Runtime.StartupTimeline.Begin("companion weights waited for"))
+                    modelService.CompleteCompanionReads();
                 warmupSw.Stop();
                 logger.LogInformation(LogEventIds.HostConfiguration,
                     "Kernel warmup completed in {ElapsedMs:F1} ms", warmupSw.Elapsed.TotalMilliseconds);

@@ -236,6 +236,24 @@ namespace TensorSharp.Server
         /// </summary>
         public bool DeferMediaWarmUps { get; set; }
 
+        /// <summary>
+        /// The next loads return while their companions' weights are still being read (<see cref="TensorSharp.Models.CompanionReads"/>):
+        /// the caller has something to do that needs only the trunk (its warm-up), and then waits for them
+        /// (<see cref="CompleteCompanionReads"/>) before the model serves anything. Off by default: they are read inside the load.
+        /// </summary>
+        public bool ReadCompanionsInBackground { get; set; }
+
+        private TensorSharp.Models.CompanionReads _companionReads;
+
+        /// <summary>Wait for the companions' weights the last load left being read (<see cref="ReadCompanionsInBackground"/>); a
+        /// read that failed throws here, as it would have from the load.</summary>
+        public void CompleteCompanionReads()
+        {
+            TensorSharp.Models.CompanionReads reads = _companionReads;
+            _companionReads = null;
+            reads?.Wait();
+        }
+
         public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
         {
             _logger.LogInformation(LogEventIds.ModelLoadStarted,
@@ -476,6 +494,7 @@ namespace TensorSharp.Server
                 if (!string.IsNullOrEmpty(mmProjPath) && File.Exists(mmProjPath))
                 {
                     using (TensorSharp.Runtime.StartupTimeline.Begin("companions (projector file)"))
+                    using (_companionReads = ReadCompanionsInBackground ? TensorSharp.Models.CompanionReads.Begin() : null)
                         LoadEncoders(mmProjPath);
                     _loadedMmProjPath = mmProjPath;
                 }
@@ -567,6 +586,7 @@ namespace TensorSharp.Server
                 _model?.Dispose();
                 tpGroup?.Dispose();
                 _model = null;
+                _companionReads = null;
                 _loadedModelPath = null;
                 _loadedMmProjPath = null;
                 DraftHeadActivationError = null;
