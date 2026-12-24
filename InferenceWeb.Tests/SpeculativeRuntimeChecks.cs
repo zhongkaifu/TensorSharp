@@ -104,18 +104,19 @@ internal static class SpeculativeRuntimeChecks
     /// in the last bits, and a synthetic checkpoint's near-tied logits then pick either token.</param>
     /// <param name="governed">The cost governor stays on (a trunk with a cost table: its verdicts and the windows follow
     /// the table and the requests, not the machine's timing).</param>
+    /// <param name="inTurn">One run of all prompts through one engine, each submitted when the reply before it has ended.</param>
     public static async Task AssertEngineSpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation,
         string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null, bool governed = false,
-        Action<BatchedVerifyRecord> verifyObserver = null, List<SequenceState> served = null)
+        Action<BatchedVerifyRecord> verifyObserver = null, List<SequenceState> served = null, bool inTurn = false)
     {
         prompts ??= EnginePrompts;
-        foreach (int concurrent in new[] { 1, prompts.Length })
+        foreach (int concurrent in inTurn ? [prompts.Length] : new[] { 1, prompts.Length })
         {
             int[][] chosen = prompts.Take(concurrent).ToArray();
-            int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null);
+            int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null, inTurn: inTurn);
             int verified = 0;
             int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps, served, governed: governed,
-                verifyObserver: verifyObserver);
+                verifyObserver: verifyObserver, inTurn: inTurn);
             for (int r = 0; r < chosen.Length; r++)
                 AssertPartsOnlyAtANearTie(create, chosen[r], plain[r], drafted[r], maxNew, nearTie,
                     $"{label} x{concurrent}: request {r}", log);
@@ -814,7 +815,7 @@ internal static class SpeculativeRuntimeChecks
     private static async Task<int[][]> ServeAsync(Func<ModelBase> create, int[][] prompts, SpeculationOptions speculation,
         int maxNew, Action<int> verifySteps, List<SequenceState> served = null, Action<StandardDecoderModel> inspect = null,
         Func<SamplingConfig> sampling = null, List<InferenceCompletion> completions = null,
-        Action<BatchedVerifyRecord> verifyObserver = null, bool governed = false)
+        Action<BatchedVerifyRecord> verifyObserver = null, bool governed = false, bool inTurn = false)
     {
         using ModelBase model = create();
         var cfg = new SchedulerConfig
@@ -840,17 +841,28 @@ internal static class SpeculativeRuntimeChecks
         var sequences = prompts.Select((p, i) => new SequenceState($"req{i}", p, maxNew, cfg.BlockSize,
             sampling?.Invoke() ?? SamplingConfig.Greedy)).ToList();
         served?.AddRange(sequences);
-        var handles = sequences.Select(s => engine.SubmitRequest(s)).ToList();
-        gate.Open();
-        var finished = new InferenceCompletion[handles.Count];
-        int[][] outputs = await Task.WhenAll(handles.Select(async (h, i) =>
+        var finished = new InferenceCompletion[sequences.Count];
+        async Task<int[]> Reply(InferenceRequestHandle h, int i)
         {
             var tokens = new List<int>();
             await foreach (int t in h.Tokens.ReadAllAsync())
                 tokens.Add(t);
             finished[i] = await h.Completion;
             return tokens.ToArray();
-        })).WaitAsync(TimeSpan.FromMinutes(3));
+        }
+        var outputs = new int[sequences.Count][];
+        if (inTurn)
+        {
+            gate.Open();
+            for (int i = 0; i < outputs.Length; i++)
+                outputs[i] = await Reply(engine.SubmitRequest(sequences[i]), i).WaitAsync(TimeSpan.FromMinutes(3));
+        }
+        else
+        {
+            var handles = sequences.Select(s => engine.SubmitRequest(s)).ToList();
+            gate.Open();
+            outputs = await Task.WhenAll(handles.Select(Reply)).WaitAsync(TimeSpan.FromMinutes(3));
+        }
         completions?.AddRange(finished);
         verifySteps?.Invoke(((StandardDecoderModel)model).BatchedSpecVerifySteps);
         inspect?.Invoke((StandardDecoderModel)model);

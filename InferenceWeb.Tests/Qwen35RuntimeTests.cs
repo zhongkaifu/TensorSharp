@@ -2481,21 +2481,29 @@ public sealed class Qwen35RuntimeTests : IDisposable
 
     /// <summary>A batched verify whose graph finds no device memory for its compute buffer is retried once after the
     /// cached graphs are freed, and declined (the step decodes plainly) when it fails again: the requests get the plain
-    /// greedy streams either way, where the failure used to fail them.</summary>
+    /// greedy streams either way, where the failure used to fail them. A lone request whose verify was declined decodes
+    /// plainly to its end (on a full card every further try cost half a second), and the next request verifies again.</summary>
     [Theory]
     [InlineData(1)]   // the retry runs the verify
-    [InlineData(3)]   // a verify declined (both attempts fail), the next one retried
+    [InlineData(3)]   // a verify declined (both attempts fail), the next request's retried
     public async Task VerifyOutOfDeviceMemoryDeclinesInsteadOfFailing(int failures)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         string path = Fixture("dense");
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.NGram, MaxDraftTokens = 3, MinDraftProb = 0 };
+        var left = new List<Func<int>>();
+        var verified = new HashSet<string>();
         await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() =>
         {
             var model = Create(path);
             model.InjectedVerifyAllocationFailures = failures;
+            left.Add(() => model.InjectedVerifyAllocationFailures);
             return model;
-        }, options, $"qwen35 dense, {failures} verify allocation failures");
+        }, options, $"qwen35 dense, {failures} verify allocation failures", verifyObserver: verify => verified.UnionWith(verify.Ids),
+            inTurn: failures > 1);
+        Assert.Equal(0, left[1]());   // (the plain run's model comes first)
+        string[] expected = failures > 1 ? ["req1", "req2"] : ["req0", "req1", "req2"];
+        Assert.Equal(expected, verified.Order());
     }
 
     [GgmlFact(BackendType.GgmlCuda)]
