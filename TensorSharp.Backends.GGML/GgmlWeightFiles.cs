@@ -62,7 +62,7 @@ namespace TensorSharp.GGML
         public static long MetalBlockQuantProducts() => GgmlNative.TSGgml_MetalBlockQuantProducts();
 
         /// <summary>Which products of routed experts TensorSharp's kernels take on ggml_metal (tsg_metal_kq.h): 0 none, 1 the shapes
-        /// they were measured faster on, 2 every shape they compute, -1 the default (1 on an M5-class GPU, else 0;
+        /// they were measured faster on, 2 every shape they compute, -1 the default (1 on a Mac with an M5-class GPU, else 0;
         /// TS_METAL_MOE_GROUPED=0 | 1 sets it). For tests and measurements; a graph compiled before a change keeps the nodes it
         /// was built with.</summary>
         public static int MetalGroupedExperts

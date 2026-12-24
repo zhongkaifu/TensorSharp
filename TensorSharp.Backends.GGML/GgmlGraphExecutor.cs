@@ -172,6 +172,7 @@ namespace TensorSharp.GGML
                 // 8.2 M floats on the engine thread (B0 census, A40). On an M5 Pro a step of 16 requests spent 0.6 ms
                 // (Qwen4-35B-A3B) to 0.9 ms (Gemma 4 E4B) copying and scanning 16 MB.
                 GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan || metalGreedyIds,
+                GreedyIdsBesideHostExperts = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 DeviceDraftTopK = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 TokenInt8Products = GgmlGraph.TakesTokenInt8Products(backend),
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).

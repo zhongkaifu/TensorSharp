@@ -19,8 +19,8 @@ struct ggml_backend;
 namespace tsg
 {
 // Which products the route takes: 0 none; 1 those the kernels were measured faster on (metal_kq_takes_experts), the default
-// on an M5-class GPU; 2 every shape the kernels compute (tests). TS_METAL_MOE_GROUPED=0 | 1 sets it for any GPU. A graph built
-// before a change keeps the nodes it was built with.
+// on a Mac with an M5-class GPU; 2 every shape the kernels compute (tests). TS_METAL_MOE_GROUPED=0 | 1 sets it for any GPU.
+// A graph built before a change keeps the nodes it was built with.
 void metal_kq_set_mode(int mode);
 int metal_kq_mode();
 

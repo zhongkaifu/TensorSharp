@@ -1017,6 +1017,8 @@ namespace
         return as->ne[0] >= 64 && as->ne[2] <= 1024 && ids->ne[1] >= 32;
     }
 
+    ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids);
+
     /// The product of experts (ggml_mul_mat_id: as [ne0, ne1, experts], b [ne0, 1 or routes, rows], ids [routes, rows]).
     /// On ggml-metal, where its matrix-matrix path has no kernel for the number of routes a row picks, every (route, row)
     /// runs as a row of its own with one route: ids [1, routes x rows], each its own input row (a per-route input as it
@@ -1024,8 +1026,6 @@ namespace
     /// lies. ggml-metal's kernel tiles a product's (route, row) entries by expert whatever the routes a row, so each is the
     /// same dot products over the same expert: the result is the one product's, at the one product's tiles. Everywhere
     /// else, and for the numbers the kernels exist for, the one product.
-    ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids);
-
     ggml_tensor* experts_product(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids)
     {
         ggml_context* ctx = g->ctx;
@@ -3373,7 +3373,6 @@ namespace
         }();
         return mask;
     }
-
 
     ggml_tensor* inkling_node(TsgGraph* g, int kind, ggml_type type, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
                               std::initializer_list<ggml_tensor*> args, int i0, int i1, int i2, int i3, float f0, float f1)
@@ -7318,8 +7317,9 @@ TSG_EXPORT int TSGgml_TokenInt8Products()
     return g_backend != nullptr && tsg::int4_groups_available(g_backend) ? 1 : 0;
 }
 
-/// The kernel that takes a step's routed experts on ggml_metal (tsg_metal_kq.h): 0 none (the default), 1 the matrix kernel,
-/// 2 the per-row kernel. For tests and measurements; graphs built before a change keep their nodes.
+/// Which products of routed experts TensorSharp's kernels take on ggml_metal (tsg_metal_kq.h): 0 none, 1 the shapes they were
+/// measured faster on, 2 every shape they compute, -1 the default. For tests and measurements; graphs built before a change
+/// keep their nodes.
 TSG_EXPORT void TSGgml_SetMetalGroupedExperts(int mode)
 {
 #if defined(TSG_GGML_USE_METAL)

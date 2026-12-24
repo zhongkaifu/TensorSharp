@@ -97,9 +97,9 @@ enum tsg_dsv4_fused_kind : int32_t
     TSG_GRAPH_INT8_TOKENS       = 36,
     // ggml_cuda: silu(gate) * up of two INT4 products of the codes src[0] (`object`: tsg::Int4Pair) -> F32 [N, M].
     TSG_GRAPH_INT4_GATED_PRODUCT = 37,
-    // ggml_metal (tsg_metal_kq.h): ggml_mul_mat_id of few rows. A stack of Q8_0, Q4_K, Q5_K or Q6_K experts src[0] [K, N, E],
-    // F32 inputs src[1] [K, 1 or routes, M] and I32 ids src[2] [routes, M] -> F32 [N, routes, M]; every expert the step picks
-    // is read once for all the (row, route) pairs that pick it, and a pair's bits do not depend on the other pairs.
+    // ggml_metal (tsg_metal_kq.h): ggml_mul_mat_id of few rows. A stack of Q5_K or Q6_K experts src[0] [K, N, E], F32 inputs
+    // src[1] [K, 1 or routes, M] and I32 ids src[2] [routes, M] -> F32 [N, routes, M]; an expert is decoded once for two of the
+    // (row, route) pairs that pick it, and every pair has the bits of ggml-metal's own kernel.
     TSG_GRAPH_KQ_EXPERTS        = 38,
 };
 

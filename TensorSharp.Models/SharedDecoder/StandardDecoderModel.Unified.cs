@@ -508,7 +508,8 @@ namespace TensorSharp.Models
             && GraphExecutor?.Capabilities.GreedyPromptIds == true;
 
         /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>).</summary>
-        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true || (GreedyIdHeadsForTests && GraphExecutor != null);
+        private bool GraphGreedyIds => (GreedyIdHeadsForTests && GraphExecutor != null)
+            || (GraphExecutor?.Capabilities is { GreedyIdOutputs: true } c && (c.GreedyIdsBesideHostExperts || !AnyExpertLayerOffloaded()));
 
         /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU
         /// backend runs ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the mask),

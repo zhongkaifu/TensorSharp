@@ -561,8 +561,8 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
-    # A step's routed experts of block-quantized stacks, each read once (tsg_metal_kq.mm): shader-core kernels, a library of
-    # its own with the plain prelude.
+    # A step's routed experts of block-quantized stacks (tsg_metal_kq.mm): shader-core kernels with ggml-metal's arithmetic, a
+    # library of its own with the plain prelude.
     set(TSG_KQ_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_kq.metal")
     set(TSG_KQ_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_kq_source.inc")
     add_custom_command(OUTPUT "${TSG_KQ_INC}"

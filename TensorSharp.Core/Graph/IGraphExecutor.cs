@@ -101,6 +101,9 @@ namespace TensorSharp.Graph
         /// row; an executor lowers it to whatever gives exactly those ids (GGML: each row's top candidates on the device,
         /// the lowest id of the largest taken on the host, a row whose candidates all tie read in full).</summary>
         public bool GreedyIdOutputs { get; init; }
+        /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) costs no more in a program that pauses for experts on the host.
+        /// False where it then sorts whole rows of logits (ggml_metal: TensorSharp's top-k runs in graphs without pauses).</summary>
+        public bool GreedyIdsBesideHostExperts { get; init; }
         /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
         public bool DeviceDraftTopK { get; init; }
         /// <summary>The executor has kernels of its own for the products of <see cref="GraphProgram.TokenInt8Activations"/> on this

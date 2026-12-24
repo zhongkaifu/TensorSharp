@@ -72,7 +72,12 @@ namespace
             const char* e = std::getenv("TS_METAL_MOE_GROUPED");
             return e == nullptr || e[0] == '\0' ? -1 : e[0] == '0' ? 0 : 1;
         }();
-        return env >= 0 ? env : gpu_family >= 10 ? 1 : 0;   // Apple10: the M5 and A19 GPUs
+#if TARGET_OS_OSX
+        return env >= 0 ? env : gpu_family >= 10 ? 1 : 0;   // Apple10: the M5's GPU cores (measured on an M5 Pro)
+#else
+        (void) gpu_family;   // an iPhone's A19 has the same cores and was not measured
+        return env >= 0 ? env : 0;
+#endif
     }
 
     // Under s.mu. The kernels follow ggml-metal's expression by expression, compiled with its options.
