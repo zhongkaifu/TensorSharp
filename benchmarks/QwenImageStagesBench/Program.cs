@@ -186,8 +186,8 @@ switch (args[0])
     }
     case "vae-synth":
     {
-        // The production decode (QwenImage21Vae: the whole-VAE graph on ggml_cuda/ggml_metal, per convolution on
-        // ggml_cpu/ggml_vulkan) at the real 2.1 shapes, weights seeded instead of read from a checkpoint. Timing and the
+        // The production decode (QwenImage21Vae: the whole-VAE graph on ggml_cuda/ggml_metal/ggml_vulkan, per convolution
+        // on ggml_cpu) at the real 2.1 shapes, weights seeded instead of read from a checkpoint. Timing and the
         // convolution route only: the values are not a real image. TS_VAE_MPS_CONV / TS_VAE_CUDNN_CONV pick the route
         // as in production; TS_GGML_NODE_PROFILE=1 counts vendor convolutions and ggml fallbacks.
         var backendType = args[1] switch
