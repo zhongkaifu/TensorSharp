@@ -1183,11 +1183,14 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   `sum of P(first j drafts all accepted), j < w` minus `rate x (cost(w) - cost(1))`, where the rate is the tokens per
   unit of table time the requests have been decoding at, never under plain decoding's. No window pays: the anchor
   alone. Several requests share the window chosen from the sum of their expectations, priced at the table's time
-  for a step of that many sequences. Under the table they are offered the trunk's own window (16 rows a sequence):
-  the fixed expert-row budget that a routed-expert model splits between its sequences without a table (8 rows in
-  all by default, which leaves three or more requests one proposal each or none) no longer applies, since the
-  measured cost of the rows on this device bounds the window instead. A verify of several sequences that finds no
-  device memory for a window wider than the budget declines once, and later steps stay under its rows.
+  for a step of that many sequences. A routed-expert model still splits its fixed budget of verify rows between its
+  sequences (8 rows in all by default, which leaves three or more requests one proposal each or none).
+  `TS_SPEC_TRUNK_WINDOW=1` offers them the trunk's own window instead (16 rows a sequence), the table's cost bounding
+  it; a verify of several sequences that finds no device memory for a window wider than the budget declines once, and
+  later steps stay under its rows. It is not the default: the table prices a steady step at a 24-token context, and
+  windows that widen and change from step to step cost more than it says (`ggml_cuda` ran a verify 4 to 6 ms dearer
+  after a step of another shape; Gemma 4 26B-A4B, 13 to 16 sequences, RTX PRO 4000), so it measured slower than the
+  budget on Qwen4-35B-A3B at 4 and 8 requests (A40: 172 / 235 tok/s against 191 / 260) and at 4 (M5 Pro: 93 against 106).
 - **The draft width** (a per-token head's chain, a block drafted as wide as its window) is the count whose expected
   yield pays for its passes and rows, planned again every four steps and after a window that kept all or none of its
   drafts. A block made in one pass is asked for whole, so DFlash2 proposes its seven.

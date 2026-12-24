@@ -72,6 +72,15 @@ namespace TensorSharp.Runtime.Speculative
         /// by them alone).</summary>
         internal bool LookupDisabledForTests { get; init; }
 
+        /// <summary>
+        /// TS_SPEC_TRUNK_WINDOW=1: under the cost table, offer every sequence of a step of several the trunk's own verify
+        /// window in place of its share of a routed-expert model's fixed row budget, the table's time bounding it. Off by
+        /// default: the table prices a steady step at a short context, and where windows then widen and change from step
+        /// to step the steps cost more than it says (ggml_cuda runs a verify 4 to 6 ms dearer after a step of another
+        /// shape), which measured slower than the budget on Qwen4-35B-A3B at 4 and 8 requests (A40) and at 4 (M5 Pro).
+        /// </summary>
+        public bool OfferTrunkWindow { get; init; }
+
         /// <summary>Default draft window: 8. A confidence gate stops drafting at
         /// the first low-confidence token, so a longer window only extends
         /// confident streaks - measured 1.21x vs 1.08x (window 4) on
@@ -150,6 +159,7 @@ namespace TensorSharp.Runtime.Speculative
                 // An invalid env value is ignored rather than becoming an
                 // explicit request for the fallback window.
                 MaxDraftTokensExplicit = maxDraftTokensExplicit,
+                OfferTrunkWindow = Environment.GetEnvironmentVariable("TS_SPEC_TRUNK_WINDOW") == "1",
                 MinDraftProb = ReadFloatOrNull(read, SpeculationEnvVars.PMin),
             };
         }

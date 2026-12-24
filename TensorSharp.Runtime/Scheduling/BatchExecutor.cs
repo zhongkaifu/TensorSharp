@@ -3899,11 +3899,12 @@ namespace TensorSharp.Runtime.Scheduling
                 return false;
             bool canonical = batched.CanonicalGreedyPrefillChunk > 0;
             int window = batched.BatchedSpecWindow(n);
-            // Where the step is sized from the target's cost table, its sequences are offered the trunk's own window: the
-            // table's time for steps of several sequences bounds what they verify, not a fixed budget of rows split
-            // between them (which left three or more requests of a routed-expert model one proposal each, or none).
+            // Where the step is sized from the target's cost table and the operator asks for it (TS_SPEC_TRUNK_WINDOW=1),
+            // its sequences are offered the trunk's own window: the table's time for steps of several sequences bounds
+            // what they verify, not a fixed budget of rows split between them (which leaves three or more requests of a
+            // routed-expert model one proposal each, or none). Not the default: see SpeculationOptions.OfferTrunkWindow.
             int budgetWindow = window;
-            int offered = n > 1 && spec.SpecCostTable != null && MayBeSizedFromCosts(decodeWork)
+            int offered = n > 1 && Speculation.OfferTrunkWindow && spec.SpecCostTable != null && MayBeSizedFromCosts(decodeWork)
                 ? Math.Max(window, batched.BatchedSpecTrunkWindow(n)) : window;
             if (offered < 2)
                 return false;

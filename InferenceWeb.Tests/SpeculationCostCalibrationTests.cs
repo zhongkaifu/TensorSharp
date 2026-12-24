@@ -108,7 +108,9 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
             Enumerable.Range(0, 42).Select(i => 70 + i % 7).ToArray(),
             Enumerable.Range(0, 38).Select(i => 24 + i % 10).ToArray(),
         }.Take(requests).ToArray();
-        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Create, new SpeculationOptions { Enabled = true },
+        // Six requests with the trunk's own window offered (TS_SPEC_TRUNK_WINDOW=1), three within the model's row budget.
+        bool offered = requests > 3;
+        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Create, new SpeculationOptions { Enabled = true, OfferTrunkWindow = offered },
             $"measured policy, {(blockDraft ? "block" : "chain")} drafter, {rowMicros} us a row, {requests} requests, {backend}", maxNew: 40,
             prompts: prompts, nearTie: nearTie, governed: true, verifyObserver: record =>
             {
@@ -119,7 +121,7 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         Assert.NotEmpty(windows);
         Assert.NotEmpty(served);
         // Three or more requests at once verified more than the two rows each a fixed expert-row budget leaves them.
-        if (rowMicros <= 100)
+        if (rowMicros <= 100 && offered)
             Assert.True(widestOfSeveral > 2, $"the widest window of three or more requests was {widestOfSeveral} rows");
         Assert.All(served, seq => Assert.True(seq.SpecStats?.SizedFromCostTable == true, $"{seq.RequestId} was not sized from the cost table"));
     }

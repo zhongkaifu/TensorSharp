@@ -204,7 +204,8 @@ public partial class SpeculativeExecutionTests
     [InlineData(4, 7)]
     public void YieldPolicy_TheSameRequestsTakeTheSameWindows_WhateverTheClockReads(int lanes, int block)
     {
-        YieldRun Run(long cold, long jitter) => RunYieldSteps(YieldBlockOptions, m =>
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, LookupDisabledForTests = true, OfferTrunkWindow = lanes > 2 };
+        YieldRun Run(long cold, long jitter) => RunYieldSteps(options, m =>
         {
             m.BlockDraftSize = block;
             m.BlockDraftCost = 20_000;
@@ -317,7 +318,8 @@ public partial class SpeculativeExecutionTests
             m.MeasuredSequences = [2, 4];
             m.TrunkVerifyRows = 9;
         }
-        var cheap = RunYieldSteps(YieldBlockOptions, Trunk, rowCost: 500, wrongShare: 0.15, steps: steps, lanes: lanes);
+        var offered = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, LookupDisabledForTests = true, OfferTrunkWindow = true };
+        var cheap = RunYieldSteps(offered, Trunk, rowCost: 500, wrongShare: 0.15, steps: steps, lanes: lanes);
         Assert.True(MeanWindow(cheap.Windows, skip: 100) > 5.5, $"cheap rows: {MeanWindow(cheap.Windows, 100):F2} rows a sequence");
         Assert.Contains(cheap.Windows, w => w > 5);
         Assert.Equal(0, cheap.PlainPathSteps);
@@ -327,7 +329,10 @@ public partial class SpeculativeExecutionTests
         Assert.True(cheapTokens > 2.5, $"{cheapTokens:F2} tokens a sequence per plain step's time");
 
         // A row a sequence at 0.6 of the whole step: four rows cost 2.4 steps and yield under four tokens' worth.
-        var dear = RunYieldSteps(YieldBlockOptions, Trunk, rowCost: 60_000, wrongShare: 0.15, steps: steps, lanes: lanes);
+        var dear = RunYieldSteps(offered, Trunk, rowCost: 60_000, wrongShare: 0.15, steps: steps, lanes: lanes);
+        // Without the operator's switch the budget's five rows stay the cap, whatever the table says of the rows.
+        var budget = RunYieldSteps(YieldBlockOptions, Trunk, rowCost: 500, wrongShare: 0.15, steps: steps, lanes: lanes);
+        Assert.DoesNotContain(budget.Windows, w => w > 5);
         Assert.True(MeanWindow(dear.Windows, skip: 100) < 1.5, $"dear rows: {MeanWindow(dear.Windows, 100):F2} rows a sequence");
         Assert.True(dear.Model.BlockDraftCalls < lanes * steps / 3, $"{dear.Model.BlockDraftCalls} drafter passes over {steps} steps of {lanes}");
         double dearTokens = (double)dear.Tokens / lanes * YieldStep / dear.Ticks;
