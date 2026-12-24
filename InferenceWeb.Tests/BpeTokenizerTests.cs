@@ -100,6 +100,65 @@ public class BpeTokenizerTests
         Assert.Equal("xabc", tokenizer.Decode(ids));
     }
 
+    /// <summary>
+    /// The tokenizer's merges against their definition, for random vocabularies: the adjacent pair with the lowest rank merges
+    /// first, the leftmost among equals, until no pair does. With merges listed twice, merges whose result is no token, merges
+    /// of a symbol that is no token itself, symbols no token spells, and unpaired surrogates (each read as U+FFFD).
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Merges_FollowTheirDefinitionForRandomVocabularies(bool codePoints)
+    {
+        var random = new Random(1223);
+        for (int round = 0; round < 300; round++)
+        {
+            string[] symbols = codePoints ? ["a", "b", "c", "\u2581", "é", "你", "🙂", "\uFFFD"] : ["a", "b", "c", "Ġ", "é", "x", "\uFFFD", "Ċ"];
+            var vocab = symbols.Where(_ => random.Next(6) != 0).ToList();
+            var known = symbols.ToList();
+            var merges = new List<string>();
+            for (int i = random.Next(1, 40); i > 0; i--)
+            {
+                string left = known[random.Next(known.Count)], right = known[random.Next(known.Count)];
+                merges.Insert(random.Next(4) == 0 ? random.Next(merges.Count + 1) : merges.Count, left + " " + right);
+                if (random.Next(7) == 0 || vocab.Contains(left + right)) continue;
+                vocab.Add(left + right);
+                known.Add(left + right);
+            }
+            if (merges.Count > 3) merges.Add(merges[random.Next(merges.Count)]);
+            merges.Add("a  b");
+            var tokens = vocab.Select((text, id) => (text, id)).ToDictionary(t => t.text, t => t.id);
+            var merger = new BpeMerger(tokens, vocab.Count, merges.ToArray());
+            for (int sample = 0; sample < 8; sample++)
+            {
+                var text = new System.Text.StringBuilder();
+                for (int i = random.Next(1, 60); i > 0; i--)
+                    text.Append(random.Next(25) == 0 ? "\uD83D" : symbols[random.Next(symbols.Length - 1)]);
+                var ids = new List<int>();
+                merger.Encode(text.ToString(), codePoints, ids, (symbol, to) => to.AddRange(symbol.Select(unit => -(int)unit)));
+                Assert.Equal(MergeByDefinition(text.ToString(), codePoints, tokens, merges), ids);
+            }
+        }
+    }
+
+    private static List<int> MergeByDefinition(string text, bool codePoints, Dictionary<string, int> tokens, List<string> merges)
+    {
+        List<string> symbols = codePoints ? text.EnumerateRunes().Select(rune => rune.ToString()).ToList() : text.Select(unit => unit.ToString()).ToList();
+        while (true)
+        {
+            int best = -1, at = -1;
+            for (int i = 0; i + 1 < symbols.Count; i++)
+            {
+                int rank = tokens.ContainsKey(symbols[i] + symbols[i + 1]) ? merges.IndexOf(symbols[i] + " " + symbols[i + 1]) : -1;
+                if (rank >= 0 && (best < 0 || rank < best)) (best, at) = (rank, i);
+            }
+            if (at < 0) break;
+            symbols[at] += symbols[at + 1];
+            symbols.RemoveAt(at + 1);
+        }
+        return symbols.SelectMany(symbol => tokens.TryGetValue(symbol, out int id) ? [id] : symbol.Select(unit => -(int)unit)).ToList();
+    }
+
     [Fact]
     public void Encode_RequeuesChangedPairAtItsCurrentRank()
     {
