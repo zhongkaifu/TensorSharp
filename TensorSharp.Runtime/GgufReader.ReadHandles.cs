@@ -253,6 +253,34 @@ public partial class GgufFile
     }
 
     /// <summary>
+    /// Read <paramref name="byteCount"/> bytes of <paramref name="tensorInfo"/>'s data, from <paramref name="byteOffset"/>
+    /// bytes into it, to <paramref name="destination"/> with positional reads on reader <paramref name="worker"/>'s handle:
+    /// safe beside other readers of this file (the stream reads, <see cref="ReadTensorDataToNative"/> among them, move the
+    /// one stream's position and are not).
+    /// </summary>
+    public unsafe void ReadTensorBytesAt(GgufTensorInfo tensorInfo, long byteOffset, IntPtr destination, long byteCount, int worker = 0)
+    {
+        ArgumentNullException.ThrowIfNull(tensorInfo);
+        GgufFile owner = OwnerOf(tensorInfo);
+        if (!ReferenceEquals(owner, this))
+        {
+            owner.ReadTensorBytesAt(tensorInfo, byteOffset, destination, byteCount, worker);
+            return;
+        }
+        if (destination == IntPtr.Zero || byteOffset < 0 || byteCount < 0 || byteOffset + byteCount > GetTensorByteCount(tensorInfo))
+            throw new ArgumentOutOfRangeException(nameof(byteCount), $"'{tensorInfo.Name}': {byteCount} bytes at {byteOffset} are not inside the tensor.");
+        SafeFileHandle handle = ReadHandles()[Math.Abs(worker) % ReadHandlePoolSize];
+        long at = 0, offset = DataOffset + (long)tensorInfo.Offset + byteOffset;
+        while (at < byteCount)
+        {
+            int got = RandomAccess.Read(handle, new Span<byte>((void*)(destination + (nint)at), (int)Math.Min(byteCount - at, 1 << 30)), offset + at);
+            if (got <= 0)
+                throw new EndOfStreamException($"{_path}: {byteCount - at} bytes short at offset {offset + at}.");
+            at += got;
+        }
+    }
+
+    /// <summary>
     /// Run <paramref name="body"/> for workers 0..<paramref name="workers"/>-1 on threads of their own (the
     /// caller runs worker 0) and return when all have; the first failure is rethrown. Storage readers block
     /// for most of their time: run as thread-pool work they hold the pool's threads, and a decode step's

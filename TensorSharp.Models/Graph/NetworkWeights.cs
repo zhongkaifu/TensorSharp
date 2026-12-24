@@ -162,17 +162,17 @@ namespace TensorSharp.Models.Graph
 
         /// <summary>Load every tensor of <paramref name="file"/> whose name <paramref name="include"/> accepts (null: all);
         /// returns how many were loaded.</summary>
+        /// <remarks>The tensors' bytes are read and converted by several workers at once, straight into the memory that keeps
+        /// them (<see cref="LoadTensors"/>); the weights are then added in the file's order, as when each was loaded by
+        /// itself.</remarks>
         public int LoadGguf(GgufFile file, Func<string, bool> include = null)
         {
             ArgumentNullException.ThrowIfNull(file);
-            int loaded = 0;
+            var names = new List<(string Name, string AsName)>();
             foreach (GgufTensorInfo info in file.Tensors.Values)
-            {
-                if (include != null && !include(info.Name)) continue;
-                LoadTensor(file, info.Name);
-                loaded++;
-            }
-            return loaded;
+                if (include == null || include(info.Name)) names.Add((info.Name, info.Name));
+            LoadTensors(file, names);
+            return names.Count;
         }
 
         /// <summary>Load tensor <paramref name="name"/> of <paramref name="file"/>.</summary>
@@ -184,6 +184,62 @@ namespace TensorSharp.Models.Graph
         {
             ArgumentNullException.ThrowIfNull(file);
             ArgumentException.ThrowIfNullOrEmpty(asName);
+            return LoadTensors(file, new[] { (name, asName) })[0];
+        }
+
+        /// <summary>
+        /// Load the named tensors of <paramref name="file"/>, each as the weight its <c>AsName</c> says. Three passes: on this
+        /// thread and in the given order, what each tensor becomes and the memory that takes it (a view of the file's mapping,
+        /// a buffer of its blocks, an F32 tensor); then the bytes, read and converted by several workers
+        /// (<see cref="DenseTensorReads"/>: no managed array on the way, each page of the weights touched once); then the
+        /// weights added in the given order. A projector's towers load in the time its largest tensors take on a few cores:
+        /// Gemma 4 E4B's 112 + 752 tensors (990 MB of F16 held as F32) had taken 5.6 s of an A40 host's 12 s start, one
+        /// tensor after another through a byte[] and a float[] each.
+        /// </summary>
+        private NetworkWeight[] LoadTensors(GgufFile file, IReadOnlyList<(string Name, string AsName)> names)
+        {
+            var planned = new NetworkWeight[names.Count];
+            var dense = new List<DenseTensorReads.Request>();
+            var blocks = new List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes)>();
+            int made = 0, added = 0;
+            try
+            {
+                for (; made < names.Count; made++)
+                    planned[made] = Plan(file, names[made].Name, names[made].AsName, dense, blocks);
+                long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                long blockBytes = ReadBlocks(file, blocks);
+                if (blocks.Count > 0) StartupTimeline.Add("network weights: blocks read", readStart, blockBytes);
+                long denseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                DenseTensorReads.Fill(file, dense);
+                if (dense.Count > 0)
+                {
+                    long denseBytes = 0;
+                    foreach (DenseTensorReads.Request request in dense) denseBytes += request.Info.NumElements * sizeof(float);
+                    StartupTimeline.Add("network weights: read as F32 in place", denseStart, denseBytes);
+                }
+                while (added < planned.Length)
+                {
+                    // (A name that is already loaded: Add releases the weight it was given and throws.)
+                    NetworkWeight w = planned[added++];
+                    AddFresh(w);
+                }
+                return planned;
+            }
+            catch
+            {
+                // What was made and not added is this call's to release; the added weights are the set's.
+                IGraphExecutor bound = BoundExecutor();
+                for (int i = added; i < made; i++) Release(planned[i], bound);
+                throw;
+            }
+        }
+
+        /// <summary>What tensor <paramref name="name"/> becomes here, with its memory: a view of the file's mapping or a BF16
+        /// weight converted to F16 (complete), a buffer for its blocks (listed in <paramref name="blocks"/>, read later) or an
+        /// F32 tensor (listed in <paramref name="dense"/>, filled later). Not added to the set yet.</summary>
+        private NetworkWeight Plan(GgufFile file, string name, string asName, List<DenseTensorReads.Request> dense,
+            List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes)> blocks)
+        {
             if (!file.Tensors.TryGetValue(name, out GgufTensorInfo info))
                 throw new KeyNotFoundException($"the GGUF has no tensor '{name}'");
             long[] ne = new long[info.Shape.Length];
@@ -194,46 +250,55 @@ namespace TensorSharp.Models.Graph
             if (ne.Length >= 2 && info.Type != GgmlTensorType.F32 && (IsProductShape(info.Type, ne[0]) || IsFloatProductShape(info.Type, ne[0]))
                 && KeepsBlocks(flat))
             {
-                if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && LoadBFloat16AsHalf(file, info, asName, ne, rows) is { } half)
+                if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && BFloat16AsHalf(file, info, asName, ne, rows) is { } half)
                     return half;
                 long bytes = file.GetTensorByteCount(info);
                 if (MapFileBlocks && file.TryGetTensorDataPointer(info, out IntPtr mapped) && mapped != IntPtr.Zero)
-                    return AddFresh(new NetworkWeight(asName, ne, (int)info.Type,
-                        QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne[0], rows, file), null, ownsQuantized: false));
-                long blocksStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                    return new NetworkWeight(asName, ne, (int)info.Type,
+                        QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne[0], rows, file), null, ownsQuantized: false);
                 IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
+                NetworkWeight kept;
                 try
                 {
-                    file.ReadTensorDataToNative(info, ptr, bytes);
+                    kept = new NetworkWeight(asName, ne, (int)info.Type, new QuantizedWeight(ptr, bytes, (int)info.Type, ne[0], rows), null);
                 }
                 catch
                 {
                     QuantizedWeight.FreeBuffer(ptr);
                     throw;
                 }
-                var q = new QuantizedWeight(ptr, bytes, (int)info.Type, ne[0], rows);
-                StartupTimeline.Add("network weights: blocks read", blocksStart, bytes);
-                return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, q, null));
+                blocks.Add((info, ptr, bytes));
+                return kept;
             }
-            long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            var values = new float[elements];
-            if (info.Type == GgmlTensorType.F32)
+            Tensor tensor = DenseTensorReads.NewTensorFor(Allocator, info);
+            dense.Add(new DenseTensorReads.Request(info, tensor, RoundToNearestTf32 != null && RoundToNearestTf32(asName)));
+            return new NetworkWeight(asName, ne, (int)info.Type, null, tensor);
+        }
+
+        /// <summary>The block-format tensors' bytes into their buffers, by positional reads of up to 4 MB that several readers
+        /// take in turn; returns the bytes read.</summary>
+        private static long ReadBlocks(GgufFile file, List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes)> blocks)
+        {
+            if (blocks.Count == 0) return 0;
+            const long Chunk = 4L << 20;
+            var pieces = new List<(GgufTensorInfo Info, long Offset, IntPtr Destination, long Bytes)>();
+            long total = 0;
+            foreach (var (info, buffer, bytes) in blocks)
             {
-                file.ReadTensorDataToFloat32(info, values, elements);
-                StartupTimeline.Add("network weights: F32 read", readStart, elements * sizeof(float));
+                for (long at = 0; at < bytes; at += Chunk)
+                    pieces.Add((info, at, buffer + (nint)at, Math.Min(Chunk, bytes - at)));
+                total += bytes;
             }
-            else
+            int next = -1;
+            GgufFile.RunReaders(Math.Min(pieces.Count, DenseTensorReads.WorkersFor(total / sizeof(float))), worker =>
             {
-                byte[] raw = file.ReadTensorData(info);
-                StartupTimeline.Add("network weights: read", readStart, raw.LongLength);
-                long convertStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, values, 0, elements);
-                StartupTimeline.Add("network weights: converted to F32", convertStart, elements * sizeof(float));
-            }
-            long denseStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            Tensor dense = NewDense(Tf32(asName, values), ne);
-            StartupTimeline.Add("network weights: dense tensor made", denseStart, elements * sizeof(float));
-            return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, null, dense));
+                for (int i; (i = Interlocked.Increment(ref next)) < pieces.Count;)
+                {
+                    var (info, offset, destination, bytes) = pieces[i];
+                    file.ReadTensorBytesAt(info, offset, destination, bytes, worker);
+                }
+            });
+            return total;
         }
 
         /// <summary>Add an F32 weight from host values with ggml extents <paramref name="ne"/> (innermost first).</summary>
@@ -452,10 +517,11 @@ namespace TensorSharp.Models.Graph
 
         /// <summary>
         /// A BF16 product weight as an F16 one: each value rounded to the nearest half (BF16's 7-bit mantissa fits F16's 10, so a
-        /// value in F16's normal range is exact; one below 6.1e-5 keeps F16's subnormal spacing of 6e-8). Null, nothing added,
-        /// where a value is beyond F16's range: the weight then stays BF16.
+        /// value in F16's normal range is exact; one below 6.1e-5 keeps F16's subnormal spacing of 6e-8). Null, nothing made,
+        /// where a value is beyond F16's range: the weight then stays BF16. The weight is not added to the set
+        /// (<see cref="LoadTensors"/> adds it in its turn).
         /// </summary>
-        private unsafe NetworkWeight LoadBFloat16AsHalf(GgufFile file, GgufTensorInfo info, string name, long[] ne, long rows)
+        private unsafe NetworkWeight BFloat16AsHalf(GgufFile file, GgufTensorInfo info, string name, long[] ne, long rows)
         {
             long elements = info.NumElements;
             byte[] raw = file.ReadTensorData(info);
@@ -495,7 +561,7 @@ namespace TensorSharp.Models.Graph
                 throw;
             }
             var q = new QuantizedWeight(ptr, bytes, (int)GgmlTensorType.F16, ne[0], rows);
-            return AddFresh(new NetworkWeight(name, ne, (int)GgmlTensorType.F16, q, null));
+            return new NetworkWeight(name, ne, (int)GgmlTensorType.F16, q, null);
         }
 
         private static readonly HashSet<(BackendType, GgmlTensorType)> s_denseNoted = new();

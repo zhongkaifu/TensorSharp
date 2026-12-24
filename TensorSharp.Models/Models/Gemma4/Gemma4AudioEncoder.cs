@@ -207,48 +207,38 @@ namespace TensorSharp.Models
         private void LoadWeights(GgufFile gguf)
         {
             Console.Write("Loading audio encoder weights...");
-            int count = 0;
+            // Every tensor's F32 tensor first, in the file's order (each is the set's from here: a failed load disposes it),
+            // then their values by several workers straight into them (DenseTensorReads: no array of the file's bytes and
+            // none of the values on the way; the same conversion as before), then what reads the values.
+            var infos = new List<GgufTensorInfo>();
+            var requests = new List<DenseTensorReads.Request>();
             foreach (var kv in gguf.Tensors)
             {
                 var info = kv.Value;
                 if (!info.Name.StartsWith("a.") && !info.Name.StartsWith("mm.a."))
                     continue;
-
-                long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                byte[] raw = gguf.ReadTensorData(info);
-                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: read", readStart, raw.LongLength);
-                long convertStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                long numElements = info.NumElements;
-                float[] f32 = new float[numElements];
-
-                if (info.Type == GgmlTensorType.F32)
-                    Buffer.BlockCopy(raw, 0, f32, 0, raw.Length);
-                else if (_allocator is GgmlAllocator)
-                    NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, f32, 0, numElements);
-                else
-                    ManagedQuantizedOps.DequantizeToFloat32((int)info.Type, raw, 0, f32, 0, numElements);
-                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: converted to F32", convertStart, numElements * sizeof(float));
-                long denseStart = System.Diagnostics.Stopwatch.GetTimestamp();
-
-                long[] ggufShape = new long[info.Shape.Length];
-                for (int i = 0; i < info.Shape.Length; i++)
-                    ggufShape[i] = (long)info.Shape[i];
-
-                long[] tsShape = new long[ggufShape.Length];
-                for (int i = 0; i < ggufShape.Length; i++)
-                    tsShape[i] = ggufShape[ggufShape.Length - 1 - i];
-
-                var tensor = new Tensor(_allocator, DType.Float32, tsShape);
-                tensor.SetElementsAsFloat(f32);
+                Tensor tensor = DenseTensorReads.NewTensorFor(_allocator, info);
+                if (_weights.Remove(info.Name, out Tensor old)) old.Dispose();
                 _weights[info.Name] = tensor;
-                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: dense tensor made", denseStart, numElements * sizeof(float));
+                infos.Add(info);
+                requests.Add(new DenseTensorReads.Request(info, tensor));
+            }
+            long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            DenseTensorReads.Fill(gguf, requests, managedConversion: _allocator is not GgmlAllocator);
+            long denseBytes = 0;
+            foreach (GgufTensorInfo info in infos) denseBytes += info.NumElements * sizeof(float);
+            TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: read as F32 in place", readStart, denseBytes);
+
+            int count = 0;
+            foreach (GgufTensorInfo info in infos)
+            {
                 // Keep the exact GGUF blocks alongside the scalar-oracle
                 // weights. Weight-only kernels consume F32 activations and
                 // produce F32 outputs; no conformer hidden state is narrowed.
                 // CPU and unvalidated CUDA paths retain the dense F32 math.
                 if (info.Type == GgmlTensorType.Q8_0 && info.Shape.Length == 2 &&
                     ShouldRetainCompressedMatrix(info.Name))
-                    _compressedMatrices.Add(info.Name, new CompressedMatrix(raw,
+                    _compressedMatrices.Add(info.Name, new CompressedMatrix(gguf.ReadTensorData(info),
                         checked((int)info.Shape[0]), checked((int)info.Shape[1])));
                 count++;
 
@@ -264,12 +254,15 @@ namespace TensorSharp.Models
                             HasClamp = false
                         };
 
+                    // The tensor's first value, whatever its shape (a scalar stored as one value).
+                    Tensor scalar = _weights[info.Name];
+                    float value = scalar.Storage.GetElementAsFloat(scalar.StorageOffset);
                     var cp = _clampParams[linearKey];
                     cp.HasClamp = true;
-                    if (info.Name.EndsWith("input_min")) cp.InMin = f32[0];
-                    else if (info.Name.EndsWith("input_max")) cp.InMax = f32[0];
-                    else if (info.Name.EndsWith("output_min")) cp.OutMin = f32[0];
-                    else if (info.Name.EndsWith("output_max")) cp.OutMax = f32[0];
+                    if (info.Name.EndsWith("input_min")) cp.InMin = value;
+                    else if (info.Name.EndsWith("input_max")) cp.InMax = value;
+                    else if (info.Name.EndsWith("output_min")) cp.OutMin = value;
+                    else if (info.Name.EndsWith("output_max")) cp.OutMax = value;
                     _clampParams[linearKey] = cp;
                 }
             }
