@@ -1012,7 +1012,10 @@ scales against folded twins, and LoRA.
   - Tools stand in the system turn as a `<tools>` block of `<function>`
     entries. Every key of a parameter's JSON Schema is written, not only
     `type`, `description` and `enum`: `items`, `properties`, `default` and the
-    like each become an element of that name. Calls are asked for as
+    like each become an element of that name. Without them 3.5 Lightning
+    guessed the names inside an array or an object: none of six calls to tools
+    with nested parameters used the declared ones, now all six do. Calls are
+    asked for as
     `<tool_call><function=NAME><parameter=key>value</parameter></function></tool_call>`;
     past calls are rendered back in that form, and consecutive tool results
     go back in one user turn, each wrapped in `<tool_response>`. These models
@@ -1023,8 +1026,10 @@ scales against folded twins, and LoRA.
     goes back as those tokens instead, reasoning included, behind the opening
     its prompt had ended with (`<think>\n` or `<think></think>`), so a
     follow-up extends the cache in both modes. With thinking on the opening
-    used to be missing: the recurrent state cannot go back, and each follow-up
-    computed the last turn again from an earlier checkpoint.
+    used to be missing. The recurrent state cannot go back, so each follow-up
+    computed the conversation again after the system prompt: the last turn of a
+    four-turn chat reused none of the 2,623 tokens kept for it, now it reuses
+    all of them.
   - Multimodal placeholders include `<image>` (later expanded into `<img>` + N
     + `</img>`; several are numbered, `<image 1><image> <image 2><image>`) and
     `<so_embedding>` (audio).
