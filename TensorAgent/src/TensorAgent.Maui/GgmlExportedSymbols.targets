@@ -163,6 +163,9 @@
     <ReferenceNativeSymbol Include="TSGgml_Int8RotFormBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Int8RotRegisterCodes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Int8RotUnregisterCodes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalBlockQuantProducts" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SetMetalGroupedExperts" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GetMetalGroupedExperts" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenProducts" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenRoutes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphQ8Nvfp4Activations" SymbolType="Function" />

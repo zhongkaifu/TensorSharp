@@ -4534,13 +4534,19 @@ namespace TensorSharp.Models
         /// sequences' attentions then stay out of a region of several sequences' (GraphFusion.SequenceAttentions).</summary>
         protected virtual bool WindowAttentionHasRegion => false;
 
-        /// <summary>Whether every sequence in the layer uses plain dense attention. Families with custom attention
-        /// or window regions can declare when the plain flash attention path applies.</summary>
+        /// <summary>Whether every sequence in the layer uses plain dense attention: the backend's flash attention over its cache
+        /// window under its mask, which a region of several sequences' (GraphFusion.BatchedDenseDecodeAttention) runs without
+        /// asking <see cref="EmitAttentionCore"/>. A family with an attention core or window regions of its own declares here
+        /// when the plain path applies.</summary>
         protected virtual bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => !WindowAttentionHasRegion;
 
         /// <summary>Tests: several sequences' verify windows run as their ops one sequence at a time, not as one region
         /// (<see cref="GraphFusion.SequenceAttentions"/>).</summary>
         internal bool SequenceAttentionRegionsDisabledForTests { get; set; }
+
+        /// <summary>Tests: a decode step of several sequences writes and attends each sequence's cache with ops of its own, not in
+        /// the regions of all of them (<see cref="GraphFusion.BatchedDecodeKvStores"/>, <see cref="GraphFusion.BatchedDenseDecodeAttention"/>).</summary>
+        internal bool BatchedDecodeAttentionDisabledForTests { get; set; }
 
         /// <summary>A one-sequence step's attention prep operands in a layer: its rows' q [d, heads, rows] and k [d, kvHeads, rows]
         /// as projected (views of the products, before the copies and <see cref="EmitQueryKey"/>'s ops), v [dv, kvHeads, rows], the
@@ -4714,16 +4720,19 @@ namespace TensorSharp.Models
             var parts = n > 1 && !LegacyBatchedJoinForTests ? new List<int>(n) : null;
             // Both regions use one indexable row per slot. Prep regions already wrote these rows, and wrapped
             // rings have their own write indices. KV stores are independent of the layer's attention algorithm.
+            // (Sliding windows, rings past their first lap and caches other layers attend: where the executor takes them too.)
+            bool anyWindow = caps.BatchedDecodeSlidingWindows;
             bool oneRowPerSlot = step.IsDecode && n > 1 && rows == n && step.Degree == 1 && !step.RecurrentSnapshots
-                && step.PositionTable < 0 && Indexed(1) && !prep && !preps && !keepForSharers && !valueIsKey;
+                && step.PositionTable < 0 && Indexed(1) && !prep && !preps && (!keepForSharers || anyWindow) && !valueIsKey;
+            oneRowPerSlot &= !BatchedDecodeAttentionDisabledForTests;
             bool batchStores = oneRowPerSlot && executor.TakesBatchedDecodeKvStores(n, d, dv, kvHeads, kvType);
-            bool batchDense = oneRowPerSlot && parts != null && band == 0 && sinks < 0
+            bool batchDense = oneRowPerSlot && parts != null && (band == 0 || anyWindow) && sinks < 0
                 && executor.TakesBatchedDenseDecodeAttention(n, d, dv, heads, kvHeads, kvType) && HasPlainDenseDecodeAttention(step, layer);
             if ((batchDense || batchStores) && AnyExpertLayerOffloaded())
                 batchDense = batchStores = false;
             for (int s = 0; (batchDense || batchStores) && s < n; s++)
             {
-                if (step.Counts[s] != 1 || step.First[s] != s || RingWrapped(layer, step.Starts[s], 1))
+                if (step.Counts[s] != 1 || step.First[s] != s || (RingWrapped(layer, step.Starts[s], 1) && !anyWindow))
                     batchDense = batchStores = false;
                 if (batchStores)
                 {
@@ -4746,7 +4755,7 @@ namespace TensorSharp.Models
                     int cells = CacheCells(layer, slot.Capacity);
                     stores[2 + 3 * s] = step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
                     stores[3 + 3 * s] = step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
-                    stores[4 + 3 * s] = step.WriteRows(step.Starts[s], 1, s);
+                    stores[4 + 3 * s] = step.RingWriteRows(step.Starts[s], 1, s, RingWrapped(layer, step.Starts[s], 1) ? RingOf(layer) : 0);
                 }
                 step.BeginFused(GraphFusion.BatchedDecodeKvStores, stores);
                 int lastStore = -1;
@@ -4811,8 +4820,11 @@ namespace TensorSharp.Models
                     // Rows reaching a ring past its first lap: written at their cells, and attending the whole ring under the mask
                     // of the positions its cells hold (one graph for every position on: decode steps advance in place).
                     int rowsAt = step.RingWriteRows(start, count, s, ring);
-                    step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
-                    if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                    if (!batchStores)
+                    {
+                        step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
+                        if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                    }
                     int gqa = AttendsStridedWindows ? -1 : heads / kvHeads;
                     int kWin = step.EmitKvWindow(ck, d, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
                     int vWin = valueIsKey ? kWin : step.EmitKvWindow(cv, dv, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
@@ -4821,6 +4833,11 @@ namespace TensorSharp.Models
                         DeviceBand(step, band, d, kvType)));
                     step.TraceAttentionMask(layer, s, mask, ring, new AttentionKeys(-1, ring, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, ring);
+                    if (batchDense)
+                    {
+                        (denseWindows[1 + 3 * s], denseWindows[2 + 3 * s], denseWindows[3 + 3 * s]) = (kWin, vWin, m);
+                        continue;
+                    }
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kWin, vWin, m, ring, new AttentionKeys(-1, ring, start, count), scale);
                     if (fa < 0)
                         fa = step.FlashAttention(qPerm, kWin, vWin, m, scale,
@@ -4967,18 +4984,7 @@ namespace TensorSharp.Models
                 if (parts != null) parts.Add(part);
                 else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
             }
-            if (batchDense)
-            {
-                step.BeginFused(GraphFusion.BatchedDenseDecodeAttention, denseWindows, default, stackalloc[] { scale });
-                for (int s = 0; s < n; s++)
-                {
-                    int qs = step.View3(q, d, 1, heads, d * f, d * f, s * qDim * f);
-                    int fa = step.FlashAttention(qs, denseWindows[1 + 3 * s], denseWindows[2 + 3 * s], denseWindows[3 + 3 * s], scale);
-                    parts.Add(step.Reshape(fa, heads * dv, 1));
-                }
-                attn = JoinSequenceRows(step, parts);
-                step.EndFused(stackalloc[] { attn });
-            }
+            if (batchDense) attn = EmitBatchedDecodeAttention(step, denseWindows, d, dv, heads, scale);
             else
             {
                 if (together) step.EndFused(parts.ToArray());
@@ -4996,6 +5002,26 @@ namespace TensorSharp.Models
             attn = EmitAttentionOutput(step, layer, x, attn);
             // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
             return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
+        }
+
+        /// <summary>Every sequence's one query row over its own cache window (<see cref="GraphFusion.BatchedDenseDecodeAttention"/>):
+        /// <paramref name="operands"/> are the queries [d, heads, sequences], then each sequence's K and V windows and its mask.
+        /// Returns [heads * dv, sequences].</summary>
+        private int EmitBatchedDecodeAttention(GraphStep step, int[] operands, int d, int dv, int heads, float scale)
+        {
+            const long f = sizeof(float);
+            int n = step.Sequences;
+            step.BeginFused(GraphFusion.BatchedDenseDecodeAttention, operands, default, stackalloc[] { scale });
+            var parts = new List<int>(n);
+            for (int s = 0; s < n; s++)
+            {
+                int qs = step.View3(operands[0], d, 1, heads, d * f, d * f, (long)s * heads * d * f);
+                int fa = step.FlashAttention(qs, operands[1 + 3 * s], operands[2 + 3 * s], operands[3 + 3 * s], scale);
+                parts.Add(step.Reshape(fa, heads * dv, 1));
+            }
+            int attn = JoinSequenceRows(step, parts);
+            step.EndFused(stackalloc[] { attn });
+            return attn;
         }
 
         /// <summary>The per-head attention sinks' leaf of <paramref name="layer"/> (<see cref="AttentionSinksWeight"/>; a rank's own
@@ -5089,6 +5115,15 @@ namespace TensorSharp.Models
             int sinks = Sinks(step, layer);
             int n = step.Sequences, attn = -1;
             var parts = n > 1 && !LegacyBatchedJoinForTests ? new List<int>(n) : null;
+            // Several sequences' decode rows over their sources' windows in one region, as in EmitAttention.
+            bool batch = !BatchedDecodeAttentionDisabledForTests && parts != null && sinks < 0 && step.IsDecode && rows == n
+                && step.Degree == 1 && !step.RecurrentSnapshots
+                && step.PositionTable < 0 && !step.RowsPruned && GraphExecutor.Capabilities.BatchedDecodeSlidingWindows
+                && GraphExecutor.TakesBatchedDenseDecodeAttention(n, d, dv, heads, StepKvHeads(step, src), KvCacheGraphType)
+                && HasPlainDenseDecodeAttention(step, layer) && !AnyExpertLayerOffloaded();
+            for (int s = 0; batch && s < n; s++) batch = step.Counts[s] == 1 && step.First[s] == s && step.SharedKv(src, s) is { DeviceBand: 0 };
+            var operands = batch ? new int[1 + 3 * n] : null;
+            if (batch) operands[0] = q;
             for (int s = 0; s < n; s++)
             {
                 int count = step.Counts[s];
@@ -5102,6 +5137,11 @@ namespace TensorSharp.Models
                 int sourceMask = step.RowsPruned ? step.LastMaskRow(kv.Mask, kv.Keys, step.UnprunedCounts[s], s) : kv.Mask;
                 if (!step.RowsPruned) step.TraceAttentionMask(layer, s, sourceMask, kv.Keys, kv.Layout);
                 int m = EmitAttentionMask(step, layer, x, s, sourceMask, kv.Keys);
+                if (batch)
+                {
+                    (operands[1 + 3 * s], operands[2 + 3 * s], operands[3 + 3 * s]) = (kv.K, kv.V, m);
+                    continue;
+                }
                 int fa = EmitAttentionCore(step, layer, x, s, qPerm, kv.K, kv.V, m, kv.Keys, kv.Layout, scale);
                 if (fa < 0)
                     fa = step.FlashAttention(qPerm, kv.K, kv.V, m, scale, AttentionKvMax(step, layer, s), promptChunk, kv.DeviceBand, sinks,
@@ -5110,7 +5150,8 @@ namespace TensorSharp.Models
                 if (parts != null) parts.Add(part);
                 else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
             }
-            if (parts != null) attn = JoinSequenceRows(step, parts);
+            if (batch) attn = EmitBatchedDecodeAttention(step, operands, d, dv, heads, scale);
+            else if (parts != null) attn = JoinSequenceRows(step, parts);
             attn = EmitAttentionOutput(step, layer, x, attn);
             // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
             return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);

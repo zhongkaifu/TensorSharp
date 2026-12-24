@@ -502,11 +502,12 @@ namespace TensorSharp.Models
             && GraphExecutor?.Capabilities.GreedyPromptIds == true;
 
         /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>).</summary>
-        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true || (GreedyIdHeadsForTests && GraphExecutor != null);
+        private bool GraphGreedyIds => (GreedyIdHeadsForTests && GraphExecutor != null)
+            || (GraphExecutor?.Capabilities is { GreedyIdOutputs: true } c && (c.GreedyIdsBesideHostExperts || !AnyExpertLayerOffloaded()));
 
-        /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU and
-        /// Metal backends run ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the
-        /// mask), so the greedy steps' heads run where the suites run.</summary>
+        /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU
+        /// backend runs ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the mask),
+        /// so the greedy steps' heads run where the suites run.</summary>
         internal bool GreedyIdHeadsForTests { get; set; }
 
         public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens)

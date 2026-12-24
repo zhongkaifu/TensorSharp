@@ -58,6 +58,20 @@ namespace TensorSharp.GGML
             return (GgmlNative.TSGgml_PackedInt4Copies(&bytes), bytes);
         }
 
+        /// <summary>Diagnostics: the few-row products of block-quantized weights that TensorSharp's own kernels encoded on
+        /// ggml_metal since the process started (tsg_metal_kq.h); 0 on every other backend.</summary>
+        public static long MetalBlockQuantProducts() => GgmlNative.TSGgml_MetalBlockQuantProducts();
+
+        /// <summary>Which products of routed experts TensorSharp's kernels take on ggml_metal (tsg_metal_kq.h): 0 none, 1 the shapes
+        /// they were measured faster on, 2 every shape they compute, -1 the default (1 on a Mac with an M5-class GPU, else 0;
+        /// TS_METAL_MOE_GROUPED=0 | 1 sets it). For tests and measurements; a graph compiled before a change keeps the nodes it
+        /// was built with.</summary>
+        public static int MetalGroupedExperts
+        {
+            get => GgmlNative.TSGgml_GetMetalGroupedExperts();
+            set => GgmlNative.TSGgml_SetMetalGroupedExperts(value);
+        }
+
         /// <summary>Upload <paramref name="weights"/> with up to <paramref name="readers"/> reader threads;
         /// <paramref name="mappedBytes"/> is what the model keeps reading through its mappings afterwards (host-only tables,
         /// host experts), which the page-cache rule leaves room for. Throws with the native error when an upload fails (every

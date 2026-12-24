@@ -6,6 +6,8 @@
 # structs), then each kernel file. Run as a script: cmake -DOUT=<inc> -DGGML_COMMON=<header> -DFILES=<a;b;...> -P this.
 # -DVAR=<name> names the string (default kTsmMoeSource); -DMPP=1 prepends the Metal 4 tensor API (MetalPerformancePrimitives)
 # (and ggml-common.h too when -DGGML_COMMON is given), for a library compiled on its own at language 4.0.
+# -DSKIP_LOCAL_INCLUDES=1 leaves the files' #include "..." lines out (ggml-metal's headers, which are among FILES themselves;
+# a library compiled from a string has no include path).
 if (NOT VAR)
     set(VAR kTsmMoeSource)
 endif()
@@ -26,6 +28,9 @@ else()
 endif()
 foreach(f IN LISTS FILES)
     file(READ "${f}" src)
+    if (SKIP_LOCAL_INCLUDES)
+        string(REGEX REPLACE "#include \"[^\"\n]*\"" "" src "${src}")
+    endif()
     get_filename_component(name "${f}" NAME)
     string(APPEND content "#line 1 \"${name}\"\n${src}\n")
 endforeach()

@@ -3531,6 +3531,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCuda, false)]
     public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
+    /// <summary>ggml_metal serves the regions with TensorSharp's kernels (tsg_metal_gdn.mm), which follow ggml-metal's
+    /// ssm_conv and gated_delta_net: every row equals each sequence's own ops' bit for bit.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal, true)]
+    [InlineData(BackendType.GgmlMetal, false)]
+    public void BatchedDecodeRegionsMatchPerSequenceOnMetal(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
+
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData(BackendType.GgmlCpu, true)]
     [InlineData(BackendType.GgmlCpu, false)]
@@ -3570,7 +3577,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
             long before = ggml?.DeltaNetDecodeRegionsServed ?? 0;
             long packedBefore = ggml?.PackedDeltaNetDecodeRegionsServed ?? 0;
             model.BatchedDecodeRegionsDisabledForTests = !batched;
-            model.BatchedDecodeRegionsForcedForTests = batched && backend != BackendType.GgmlCuda;
+            model.BatchedDecodeRegionsForcedForTests = batched && backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal);
             model.PackedDecodeRegionsDisabledForTests = !packDecode;
             var unified = (IUnifiedBatchModel)model;
             var ids = Enumerable.Range(0, sequences).Select(i => $"s{i}").ToArray();
@@ -3609,6 +3616,8 @@ public sealed class Qwen35RuntimeTests : IDisposable
         for (int r = 0; r < control.Count; r++) worst = Math.Max(worst, RelL2(together[r], control[r]));
         _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served} ({packedServed} packed), control {servedControl}");
         Assert.True(worst <= 1e-5, $"{backend}: batched decode against {(comparePackedKernels ? "ordinary batched decode" : "each sequence's own")}: relL2 {worst:E2}");
+        if (backend == BackendType.GgmlMetal)
+            for (int r = 0; r < control.Count; r++) Assert.Equal(control[r], together[r]);   // bit for bit
         Assert.Equal(0, packedControl);
         if (comparePackedKernels)
         {
@@ -3617,7 +3626,8 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }
         else Assert.Equal(0, servedControl);
         // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
-        if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
+        if (backend is BackendType.GgmlCuda or BackendType.GgmlMetal)
+            Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
         else Assert.Equal(0, served);
     }
 

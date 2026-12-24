@@ -524,6 +524,9 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- attention
 
+        /// <summary>Every layer attends through the family's own core (<see cref="EmitAttentionCore"/>).</summary>
+        protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => false;
+
         /// <summary>The first <paramref name="attended"/> of the raw cache's <paramref name="cells"/> cells as keys [d, attended, 1].</summary>
         private protected int RawKeys(GraphStep step, Tensor raw, int cells, int attended)
         {

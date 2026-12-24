@@ -101,6 +101,9 @@ namespace TensorSharp.Graph
         /// row; an executor lowers it to whatever gives exactly those ids (GGML: each row's top candidates on the device,
         /// the lowest id of the largest taken on the host, a row whose candidates all tie read in full).</summary>
         public bool GreedyIdOutputs { get; init; }
+        /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) costs no more in a program that pauses for experts on the host.
+        /// False where it then sorts whole rows of logits (ggml_metal: TensorSharp's top-k runs in graphs without pauses).</summary>
+        public bool GreedyIdsBesideHostExperts { get; init; }
         /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
         public bool DeviceDraftTopK { get; init; }
         /// <summary>The executor has kernels of its own for the products of <see cref="GraphProgram.TokenInt8Activations"/> on this
@@ -123,6 +126,15 @@ namespace TensorSharp.Graph
         /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
         /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
+        /// <summary>The batched decode attention and K/V stores (<see cref="IGraphExecutor.TakesBatchedDenseDecodeAttention"/>,
+        /// <see cref="IGraphExecutor.TakesBatchedDecodeKvStores"/>) also take sliding windows, rings past their first lap, and
+        /// the caches KV-shared layers attend: any window of cells under its mask.</summary>
+        public bool BatchedDecodeSlidingWindows { get; init; }
+        /// <summary>Serves <see cref="GraphFusion.SequenceRowWrites"/> and <see cref="GraphFusion.SequenceRowReads"/> regions (each
+        /// sequence's rows into and out of a cache of its own) as one dispatch each, so what a family computes from them runs once
+        /// over every sequence's rows. A family emits them only where this holds: as ops they cost more than its per-sequence
+        /// form.</summary>
+        public bool SequenceCacheRows { get; init; }
         /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>

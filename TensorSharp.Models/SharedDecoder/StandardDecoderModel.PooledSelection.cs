@@ -130,6 +130,54 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
+        /// <see cref="EmitPooledRowsWrite"/> for a decode step's one row of each of several sequences, every one of which pools one
+        /// pool (<see cref="GraphCapabilities.SequenceCacheRows"/>): the rows [width, sequences] go into the sequences' caches
+        /// together, their pools' members are read back together, and <paramref name="pool"/> makes every sequence's pool key at
+        /// once. The same values in every cache: a pool's last member keeps its own part, which the one-sequence form writes
+        /// again as it read it. Returns the last write, an effect of the step.
+        /// </summary>
+        protected static int EmitPooledRowsWrites(GraphStep step, int[] caches, int kvType, int rows, long width, long dim,
+            int[] writeRows, int[] members, int[] lastRows, int ratio, Func<int, int> pool)
+        {
+            const long f = sizeof(float);
+            int n = caches.Length;
+            long cacheRow = RowBytes(kvType, width + dim);
+            int own = width == dim ? rows : step.Cont(step.View2(rows, dim, n, width * f, 0));
+            int packed = step.Op(GraphOp.Concat, stackalloc[] { rows, step.Op(GraphOp.Scale, stackalloc[] { own }, default, stackalloc[] { 0f }) }, stackalloc long[] { 0 });
+            WriteRows(packed, width + dim, 0, writeRows);
+
+            var reads = new int[2 * n];
+            for (int s = 0; s < n; s++) (reads[2 * s], reads[2 * s + 1]) = (caches[s], members[s]);
+            step.BeginFused(GraphFusion.SequenceRowReads, reads, stackalloc long[] { width });
+            int gathered = -1;
+            for (int s = 0; s < n; s++)
+            {
+                int one = step.Op(GraphOp.GetRows, step.View2(caches[s], width, step.Slots[s].Capacity, cacheRow, 0), members[s]);
+                gathered = gathered < 0 ? one : step.Op(GraphOp.Concat, stackalloc[] { gathered, one }, stackalloc long[] { 1 });
+            }
+            step.EndFused(stackalloc[] { gathered });                                                           // [width, ratio * n]
+            return WriteRows(step.Reshape(pool(gathered), dim, n), dim, width, lastRows);
+
+            int WriteRows(int values, long columns, long column, int[] cells)
+            {
+                var writes = new int[1 + 2 * n];
+                writes[0] = values;
+                for (int s = 0; s < n; s++) (writes[1 + 2 * s], writes[2 + 2 * s]) = (caches[s], cells[s]);
+                step.BeginFused(GraphFusion.SequenceRowWrites, writes, stackalloc long[] { column });
+                int last = -1;
+                for (int s = 0; s < n; s++)
+                {
+                    int into = step.View2(caches[s], columns, step.Slots[s].Capacity, cacheRow, RowBytes(kvType, column));
+                    last = step.Op(GraphOp.SetRows, into, step.View2(values, columns, 1, columns * f, s * columns * f), cells[s]);
+                    if (s + 1 < n) step.Effect(last);
+                }
+                step.EndFused(stackalloc[] { last });
+                step.Effect(last);
+                return last;
+            }
+        }
+
+        /// <summary>
         /// One sequence's indexer rows into its extra key cache in the at-selection form (a cache row is the family's own values
         /// only, no pool part): <paramref name="rows"/> [<paramref name="width"/>, <paramref name="count"/>] F32 go in at
         /// <paramref name="writeRows"/>. Nothing is pooled here; the selection pools the members it reads

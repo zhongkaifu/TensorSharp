@@ -143,7 +143,33 @@ namespace TensorSharp.Models
                 step.Effect(last);
                 return;
             }
+            if (PoolsTogether(step, ratio, kvType))
+            {
+                var (members, lastRows, table) = PoolInputsTogether(step, ratio);
+                var caches = new int[step.Sequences];
+                var cells = new int[step.Sequences];
+                for (int s = 0; s < caches.Length; s++) (caches[s], cells[s]) = (QsaCache(step, layer, s), step.WriteRows(step.Starts[s], 1, s));
+                EmitPooledRowsWrites(step, caches, kvType, raw, d, d, cells, members, lastRows, ratio, gathered => Pool(gathered, step.Sequences, table, false));
+                return;
+            }
             for (int s = 0; s < step.Sequences; s++) EmitWrite(Prepare(s), effect: true);
+
+            // `pools` blocks' keys from their members' raw keys [d, ratio * pools]: the mean, RMS-normed and rotated to each block's
+            // first cell.
+            int Pool(int gathered, int pools, int positions, bool multi)
+            {
+                int sum = -1;
+                for (int i = 0; i < ratio; i++)
+                {
+                    int member = step.View2(gathered, d, pools, ratio * d * f, i * d * f);
+                    sum = sum < 0 ? step.Cont(member) : step.Op(GraphOp.Add, sum, member);
+                }
+                int pooled = step.Op(GraphOp.Scale, stackalloc[] { sum }, default, stackalloc[] { 1f / ratio });
+                pooled = step.RmsNorm(pooled, norm);
+                return multi
+                    ? step.RopeMultiAt(step.Reshape(pooled, d, 1, pools), GraphRotary, positions)
+                    : step.RopeAt(step.Reshape(pooled, d, 1, pools), GraphRotary, positions);
+            }
 
             QsaKeyWrite Prepare(int s, bool sharePoolInputs = false)
             {
@@ -215,20 +241,7 @@ namespace TensorSharp.Models
                 // [raw | 0] rows, then the blocks the step completes: the mean of their members' raw keys (read back from the
                 // cache after the write), RMS-normed and rotated to the block's first cell, into their last members' rows.
                 int write = EmitPooledRowsWrite(step, cache, kvType, capacity, rows, d, d, count, writeRows, membersInput, lastInput, n, ratio,
-                    gathered =>
-                    {
-                        int sum = -1;
-                        for (int i = 0; i < ratio; i++)
-                        {
-                            int member = step.View2(gathered, d, n, ratio * d * f, i * d * f);
-                            sum = sum < 0 ? step.Cont(member) : step.Op(GraphOp.Add, sum, member);
-                        }
-                        int pooled = step.Op(GraphOp.Scale, stackalloc[] { sum }, default, stackalloc[] { 1f / ratio });
-                        pooled = step.RmsNorm(pooled, norm);
-                        return multi
-                            ? step.RopeMultiAt(step.Reshape(pooled, d, 1, n), GraphRotary, tableInput)
-                            : step.RopeAt(step.Reshape(pooled, d, 1, n), GraphRotary, tableInput);
-                    }, effect);
+                    gathered => Pool(gathered, n, tableInput, multi), effect);
                 if (region) step.EndFused(stackalloc[] { write });
                 return write;
             }
@@ -242,14 +255,72 @@ namespace TensorSharp.Models
                 || !rope.NeoX || rope.Dims > dim || rope.ExtFactor != 0f || rope.FreqFactorsWeight != null)
                 return false;
             for (int s = 0; s < step.Sequences; s++)
+                if (step.Starts[s] + 1 > Ple.QsaBudget) return false;
+            return EverySequencePoolsOneTextBlock(step, ratio);
+        }
+
+        /// <summary>Whether every sequence of the step has one row and pools one block, at text positions.</summary>
+        private bool EverySequencePoolsOneTextBlock(GraphStep step, int ratio)
+        {
+            for (int s = 0; s < step.Sequences; s++)
             {
-                if (step.Counts[s] != 1 || step.First[s] != s || step.Starts[s] + 1 > Ple.QsaBudget) return false;
+                if (step.Counts[s] != 1 || step.First[s] != s) return false;
                 (int first, int pools) = PoolSpan(step, s, ratio);
                 if (pools != 1) return false;
                 (int t, int h, int w) = CellPosition(step, s, first * ratio);
                 if (t != h || t != w) return false;
             }
             return true;
+        }
+
+        /// <summary>Whether a step's sequences write their indexer keys and pool their blocks together
+        /// (<see cref="StandardDecoderModel.EmitPooledRowsWrites"/>).</summary>
+        private bool PoolsTogether(GraphStep step, int ratio, int kvType)
+            => GraphExecutor.Capabilities.SequenceCacheRows && !BatchedDecodeAttentionDisabledForTests && step.IsDecode && step.Degree == 1
+                && step.Sequences is >= 2 and <= 64 && step.Rows == step.Sequences && !step.RecurrentSnapshots && step.PositionTable < 0
+                && kvType == GraphFormat.F16 && !AnyExpertLayerOffloaded() && EverySequencePoolsOneTextBlock(step, ratio);
+
+        // What the step's QSA layers of one ratio read alike: each sequence's pool members and last row, every block's position.
+        private readonly ConditionalWeakTable<GraphStep, Dictionary<int, (int[] Members, int[] LastRows, int Table)>> _poolInputsTogether = new();
+
+        private (int[] Members, int[] LastRows, int Table) PoolInputsTogether(GraphStep step, int ratio)
+        {
+            var made = _poolInputsTogether.GetOrCreateValue(step);
+            if (made.TryGetValue(ratio, out var inputs)) return inputs;
+            int n = step.Sequences;
+            var members = new int[n][];
+            var lastRows = new int[n][];
+            var table = new int[n];
+            var one = new int[4];
+            inputs = (new int[n], new int[n], -1);
+            for (int s = 0; s < n; s++)
+            {
+                (members[s], lastRows[s]) = (new int[ratio], new int[1]);
+                FillPoolBlocks(step, s, ratio, PoolSpan(step, s, ratio).First, 1, members[s], lastRows[s], one);
+                table[s] = one[0];
+                inputs.Item1[s] = step.InputI32(members[s], ratio);
+                inputs.Item2[s] = step.InputRows(lastRows[s]);
+            }
+            int tableInput = inputs.Item3 = step.InputI32(table, n);
+            // Run again one position on, a decode step pools the blocks complete there.
+            for (int i = 0; i < n; i++)
+            {
+                int s = i;
+                step.RefillOnAdvance(inputs.Item1[s], () =>
+                {
+                    (int first, int pools) = PoolSpan(step, s, ratio);
+                    if (pools != 1 || FillPoolBlocks(step, s, ratio, first, 1, members[s], lastRows[s], one)) return false;
+                    table[s] = one[0];
+                    step.RewriteInput(inputs.Item1[s], members[s]);
+                    step.RewriteInput(inputs.Item2[s], lastRows[s]);
+                    step.RewriteInput(tableInput, table);
+                    return true;
+                });
+                step.RefillOnAdvance(inputs.Item2[s], () => true);
+            }
+            step.RefillOnAdvance(tableInput, () => true);
+            made.Add(ratio, inputs);
+            return inputs;
         }
 
         /// <summary>Bytes a QSA layer's selection may hold for one prompt step (<see cref="FamilyPromptStepTokens"/>).</summary>
