@@ -810,6 +810,10 @@ namespace TensorSharp.Models
         /// for does (nothing launched; the step runs as usual and its recording is not tried again).</summary>
         internal Func<string, bool> RecordedLaunchFailsForTests { get; set; }
 
+        /// <summary>Graph steps (each sequence's rows, whether the step keeps a recurrent state per row) that fail as the allocation of
+        /// their compute would: traced, their host-side inputs made, nothing run (tests).</summary>
+        internal Func<int[], bool, bool> GraphAllocationFailureForTests { get; set; }
+
         /// <summary>The last decode step, kept to run again one position on.</summary>
         private sealed class DecodeReplay
         {
@@ -2692,6 +2696,8 @@ namespace TensorSharp.Models
                 }
 
                 Ready();
+                if (GraphAllocationFailureForTests?.Invoke(counts, snapshots) == true)
+                    throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
                 // A decode step whose plan an earlier request recorded over this slot replays that recording.
                 if (advance && !owned && step.Advanceable && (_parkedRecordings.Count > 0 || _decodeReplays.ContainsKey(replayShape ?? ""))
                     && TryRunParked(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash))

@@ -178,6 +178,17 @@ namespace TensorSharp.Models
             return stacks.ToArray();
         }
 
+        /// <summary>Tests (D25): every weight the load kept, by name, with its bytes (a host or device tensor's storage, a quantized
+        /// weight's or an expert stack's raw bytes).</summary>
+        internal SortedDictionary<string, long> LoadedWeightBytesForTests()
+        {
+            var bytes = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            foreach (var (name, tensor) in _weights) bytes[name] = tensor.Storage.ByteLength;
+            foreach (var (name, weight) in _quantWeights) bytes[name] = weight.RawBytes;
+            foreach (var (name, stack) in _stackedExpertWeights) bytes[name] = stack.TotalRawBytes;
+            return bytes;
+        }
+
         /// <summary>The weights besides the routed experts and the host-only tables that the shared loader uploads from the
         /// files, those fused out of several of their parts included.</summary>
         private long NonExpertDeviceBytes()

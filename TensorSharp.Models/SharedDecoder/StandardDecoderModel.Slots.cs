@@ -1406,8 +1406,10 @@ namespace TensorSharp.Models
         /// <see cref="IUnifiedBatchModel.TryForwardUnified"/>); entries are set to null when no graph captured them.</param>
         /// <remarks>
         /// A step whose graph finds no device memory for its compute buffer (nothing ran) is retried once after the cached
-        /// graphs and kept arenas are freed, then run as two halves of its requests, each the same way. Failed, it failed
-        /// every request it carried: four Qwen3.8-27B DFlash2 prompts on a 24 GB GPU, where Qwen35Model serves them.
+        /// graphs, the running requests' verify buffers and idle state are freed (<see cref="FreeGraphMemory"/>), then run as two
+        /// halves of its requests, each the same way, a lone wide prompt chunk in narrower steps, and a lone step of a few rows once
+        /// more. Failed, it failed every request it carried: four Qwen3.8-27B DFlash2 prompts on a 24 GB GPU, where Qwen35Model
+        /// serves them.
         /// </remarks>
         private bool TryForwardSlots(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features = null, SlotRowIO rowIO = null)
@@ -1502,6 +1504,7 @@ namespace TensorSharp.Models
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
             {
                 LearnPromptRowBytesFromFailure(ex.Message, chunks);
+                ReleaseSettledWindowBuffers();
                 FreeGraphMemory();
                 // What the failed step asked for now sizes it: it runs in rounds the device's room holds.
                 if (PromptRoundRows(chunks) is int fitted and > 0)
@@ -1535,6 +1538,15 @@ namespace TensorSharp.Models
                     int rows = chunks[0].Length / 2 / MinMemoryPromptStepRows * MinMemoryPromptStepRows;
                     (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
+                }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1)
+                {
+                    // A lone step with nothing to halve, a reply's next token most often: conversations the host cannot take go for
+                    // it, as many as what it asked for lacks. Tried only with those that can move, it failed its request beside
+                    // them on a host without room.
+                    long needed = Math.Max(0, DeviceMemoryFailure.LargestAllocationAsked(again.Message)) + 2 * PromptRunFloorBytes;
+                    FreeGraphMemory(last: true, shortBy: () => DeviceRoomReading() is { } m ? needed - m.Free : long.MaxValue);
+                    return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO);
                 }
             }
 
@@ -1934,16 +1946,18 @@ namespace TensorSharp.Models
             => requestId != null && _memoryPromptStepCaps?.TryGetValue(requestId, out int rows) == true ? rows : int.MaxValue;
 
         /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and everything idle slots
-        /// hold there (<see cref="GiveBackIdleDeviceMemory"/>; <paramref name="keepKey"/>, the kept state being copied, gives up its
-        /// copies last). With <paramref name="last"/>, a step that found no room even so, conversations the host cannot take go
-        /// too.</summary>
-        private protected void FreeGraphMemory(string keepKey = null, bool last = false)
+        /// hold there (<see cref="GiveBackIdleDeviceMemory"/>, all of it or as much as <paramref name="shortBy"/> asks;
+        /// <paramref name="keepKey"/>, the kept state being copied, gives up its copies last). With <paramref name="last"/>, a step
+        /// that found no room even so, conversations the host cannot take go too. (The running requests' verify buffers stay, a
+        /// commit that found no memory frees what it can and reads them: <see cref="ReleaseSettledWindowBuffers"/>.)</summary>
+        private protected void FreeGraphMemory(string keepKey = null, bool last = false, Func<long> shortBy = null)
         {
             LogGgmlDeviceHoldings("graph memory short");
             ClearGraphCache();
             ReleaseStepRowBuffers();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
-            if (DropsIdleSlotMirrors) GiveBackIdleDeviceMemory(() => long.MaxValue, last ? ConversationLoss.Conversations : ConversationLoss.DeviceCopies, "a step's graph", keepKey);
+            if (DropsIdleSlotMirrors)
+                GiveBackIdleDeviceMemory(shortBy ?? (() => long.MaxValue), last ? ConversationLoss.Conversations : ConversationLoss.DeviceCopies, "a step's graph", keepKey);
             // Not where experts run at host seams: their streamed segments keep tensors in the shared arenas past a step's graph,
             // and freed under them DeepSeek V4.1's tiers asserted in host_moe_split_hot_routes (a tensor with no buffer).
             if (_backend == BackendType.GgmlCuda && (HasDFlash || !AnyExpertLayerOffloaded()))

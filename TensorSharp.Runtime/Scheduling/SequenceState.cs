@@ -531,13 +531,14 @@ namespace TensorSharp.Runtime.Scheduling
         /// and the output it had generated (<see cref="PrefillTarget"/>).</summary>
         internal void ResetForPreemption()
         {
-            // Every token it generated is known (streamed or not): re-admission computes them with the prompt, and the next
-            // draw comes from the last one's logits, as it would have without the preemption.
-            RecomputedOutputTokens = OutputTokens.Count;
+            // Every token it streamed is known: re-admission computes them with the prompt, and the next draw comes from the last
+            // one's logits, as it would have without the preemption. One drawn for a step that ran nothing was not streamed
+            // (OutputTokenAwaitsForward): it stays drawn, and the first decode step after them forwards and streams it. Computed
+            // again with the others, it was missing from the reply.
+            RecomputedOutputTokens = OutputTokens.Count - (OutputTokenAwaitsForward ? 1 : 0);
             NumComputedTokens = 0;
             LastLogits = null;
             PendingDeviceToken = null;
-            OutputTokenAwaitsForward = false;
             // A preempted sequence re-prefills on re-admission; any prior live-cache
             // continuation claim is stale (its blocks were freed and the model's live
             // cache has since moved on), so drop it and let admission re-decide.

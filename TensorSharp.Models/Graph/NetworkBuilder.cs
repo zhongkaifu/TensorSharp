@@ -32,12 +32,26 @@ namespace TensorSharp.Models.Graph
         private readonly List<object> _inputHandles = new();
         private readonly bool _bindsHost;
 
+        // The weights the program binds, by host address: collected where their device room is asked for (NetworkGraph.TryRun).
+        private readonly Dictionary<IntPtr, long> _weightHosts;
+
         internal NetworkBuilder(NetworkGraph graph, bool record)
         {
             _graph = graph;
             _b = new GraphProgramBuilder(record) { FloatProducts = graph.FloatProducts };
             if (graph.WideTokenProducts) _b.MarkWideTokenProducts();
             _bindsHost = graph.Executor.Capabilities.BindsHostPointers;
+            if (_bindsHost && graph.Executor.Capabilities.SeparateDeviceCopies && MediaRoomRequest.Encoding != null) _weightHosts = new();
+        }
+
+        /// <summary>The bytes of the program's weights that have no device copy yet: its run places them.</summary>
+        internal long UnplacedWeightBytes()
+        {
+            long bytes = 0;
+            if (_weightHosts != null)
+                foreach ((IntPtr data, long size) in _weightHosts)
+                    if (TensorSharp.GGML.GgmlBasicOps.CachedBufferBytes(data) == 0) bytes += size;
+            return bytes;
         }
 
         /// <summary>The weights the network reads.</summary>
@@ -168,13 +182,17 @@ namespace TensorSharp.Models.Graph
         private NetValue QuantizedLeaf(QuantizedWeight q)
         {
             // GGML binds the host bytes (its device copies are keyed on them); the tensor executors read the weight object.
+            _weightHosts?.TryAdd(q.Data, q.RawBytes);
             int id = _b.Leaf(GraphLeafRole.Weight, q.GgmlType, stackalloc long[] { q.Ne0, q.Ne1 }, q.Data, q.RawBytes, q);
             return new NetValue(id, q.Ne0, q.Ne1, 1, 1, false, q.GgmlType);
         }
 
         private NetValue DenseLeaf(Tensor t, ReadOnlySpan<long> ne)
         {
-            int id = _b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, ne, LeafIdentity(t), t.Storage.ByteLength - t.StorageOffset * sizeof(float), t);
+            IntPtr data = LeafIdentity(t);
+            long bytes = t.Storage.ByteLength - t.StorageOffset * sizeof(float);
+            _weightHosts?.TryAdd(data, bytes);
+            int id = _b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, ne, data, bytes, t);
             return Value(id, ne, false, GraphFormat.F32);
         }
 

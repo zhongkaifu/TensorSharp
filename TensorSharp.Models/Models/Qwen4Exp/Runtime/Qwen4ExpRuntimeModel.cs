@@ -85,12 +85,12 @@ namespace TensorSharp.Models
         private readonly Dictionary<int, float[]> _pleTapRows = new();   // read at load, before residency (PrepareLoadedWeights)
 
         public Qwen4ExpRuntimeModel(string ggufPath, BackendType backend, string draftModelPath = null, int layerSplitDegree = 1,
-            int tpDegree = 1, ITensorParallelGroup tpGroup = null)
-            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null) { }
+            int tpDegree = 1, ITensorParallelGroup tpGroup = null, SpeculationOptions speculation = null)
+            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null, speculation) { }
 
         internal Qwen4ExpRuntimeModel(string modelPath, BackendType backend, string draftModelPath, int layerSplitDegree,
-            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint)
-            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint)
+            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint, SpeculationOptions speculation = null)
+            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint, speculation)
         {
             if (_gguf.Metadata.ContainsKey(Qwen4HuggingFaceCheckpoint.PleScaleKey))
                 _huggingFacePleTable = new Qwen4HuggingFacePleTable(_gguf);
@@ -1302,7 +1302,7 @@ namespace TensorSharp.Models
             private bool _stale;
             // The history before the last hashed step: a step's emission may run twice (a replayable step's
             // signature pass, then its recording), and both must hash with the history as of its start.
-            private int _undoCount, _undoNext, _lastStart = -1, _lastCount = -1;
+            private int _undoCount, _undoNext, _lastStart = -1;
             // The rotary position (T, H, W) of the last PositionRing cells, by cell modulo the ring: QSA rotates a block's
             // pooled key at its first cell's position, which an earlier step may have written (media cells and the text
             // after them do not sit at their cell index). Entry: [cell, t, h, w], cell -1 where none.
@@ -1478,10 +1478,14 @@ namespace TensorSharp.Models
             /// <summary>Hash rows [first, first + count) of <paramref name="tokens"/> (positions from
             /// <paramref name="start"/>) into <paramref name="ids"/> (heads fastest), then advance the history:
             /// Qwen4ExpModel.ComputePleRows's rule, with this sequence's history.</summary>
+            /// <remarks>Rows hashed at <paramref name="start"/> again, however many: the ones before never ran (a step traced twice, or
+            /// one whose graph found no device memory and which runs again narrower), so they follow the history from before them.
+            /// Asked for the same count as well, a verify declined for lack of memory left its window's tokens in the history, and the
+            /// plain step in its place hashed its row, and part of the next one, as if nothing came before.</remarks>
             public void HashRows(int[] tokens, int first, int count, int start, int[] ids)
             {
                 ReadTokens();
-                if (start == _lastStart && count == _lastCount)
+                if (start == _lastStart)
                 {
                     _count = _undoCount;
                     _next = _undoNext;
@@ -1494,7 +1498,6 @@ namespace TensorSharp.Models
                     Array.Copy(_tokens, _undoTokens, _tokens.Length);
                 }
                 _lastStart = start;
-                _lastCount = count;
                 Hash(tokens, first, count, start, ids);
                 _verifyTokens = tokens.AsSpan(first, count).ToArray();
                 Advance(tokens, first, count, start);

@@ -87,8 +87,16 @@ namespace TensorSharp.Models.Architecture
         public SpeculationOptions Speculation
         {
             get => _speculation ??= SpeculationOptions.FromEnvironment();
-            init => _speculation = value;
+            init => _speculation = GivenSpeculation = value;
         }
+
+        /// <summary>
+        /// The speculation the caller handed to this load, or null when it gave none (<see cref="Speculation"/> is then the
+        /// environment's): the server and the CLI always give theirs; a library caller, a probe or a host that switches
+        /// speculation on a loaded model does not, and may ask for drafts later. A family that loaded its own draft head
+        /// whatever the run asked for keeps doing so for those callers (<c>StandardDecoderModel.LoadsOwnDraftBlock</c>).
+        /// </summary>
+        public SpeculationOptions GivenSpeculation { get; private init; }
 
         /// <summary>Rebuild with a different tensor-parallel / layer-split resolution.</summary>
         public ModelCreateContext With(int tpDegree, ITensorParallelGroup tpGroup, int layerSplitDegree)
@@ -96,8 +104,8 @@ namespace TensorSharp.Models.Architecture
             {
                 SafetensorsProbe = SafetensorsProbe,
                 Diffusion = Diffusion,
-                // Not read here: an unresolved speculation stays the environment's, read when a family asks.
-                Speculation = _speculation,
+                // Not read here: a speculation the caller did not give stays the environment's, read when a family asks.
+                Speculation = GivenSpeculation,
             };
     }
 }

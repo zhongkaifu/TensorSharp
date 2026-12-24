@@ -394,7 +394,7 @@ Three algorithms share the `SpeculativeExecution` core; the design is in
 
 | Algorithm | Drafter |
 |---|---|
-| `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3, and GLM-5.3-Flash on the shared decoder runtime); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. |
+| `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3, and GLM-5.3-Flash on the shared decoder runtime); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. The server and the CLI load an embedded block only for a run that drafts with it (`--spec` with `auto` or `draft-head`); any other run leaves its weights in the file and keeps none of its rows in the requests' slots. |
 | `block` | A block drafter on `--draft-model`: DFlash / DFlash2 for Muse-Glimmer and the Qwen 3.5 family. DeepSeek V4.1's DSpark: a `deepseek41-dspark` drafter or the 1017 `dflash` export, on every backend. |
 | `ngram` | No weights: suffix matching over the sequence's own tokens. |
 
@@ -596,10 +596,22 @@ them to finish; alone, a request whose slot the device has no memory for is refu
 the bytes it needs and the bytes free before any of its prompt runs (HTTP 507 on the
 server), and the next request runs normally.
 
+A step whose graph finds no memory takes back the same things, and with them the verify
+buffers that running requests keep from one window to the next, and runs again. A
+speculative verify that still finds none is declined: its requests decode plainly from the
+state before the window, and until they have ended verifies keep to half that window's rows,
+all requests together. Every further refusal in a row doubles the requests that have to end
+before as many together try the whole window again.
+Where not even a one-row step of any running reply finds memory, the youngest gives its slot
+back, waits for another to finish and computes its prompt and output again, nothing streamed
+twice; only a request alone on the device ends with the error.
+
 A request's pictures and recordings ask for room the same way, whatever the family's
 encoder: where the device has less free than a slot's headroom before they are encoded, and
 again when the encoder finds no memory for its graph. The cached states of the conversation
-the request continues are never released for it. Where running requests hold the memory the
+the request continues are never released for it. An encoder's weights go to the device with
+the first media it encodes; their room is asked for before any of them goes, and beside
+running requests they leave a slot's headroom free. Where running requests hold the memory the
 media wait for one of them to finish, and a slot admitted meanwhile leaves that room free;
 media whose encoder finds no memory with no other request running are refused with the same
 HTTP 507. The prompt step that runs the encoded rows does the same when it finds no memory for

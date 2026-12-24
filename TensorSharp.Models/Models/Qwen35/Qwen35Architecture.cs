@@ -19,7 +19,8 @@ namespace TensorSharp.Models
             // The shared decoder runtime (Qwen35RuntimeModel) serves every placement on every backend, --backend cuda
             // included: one device, --tp, whole-layer stages (local or multi-node), their hybrid, and routed experts on
             // the host.
-            Factory = c => new Qwen35RuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath),
+            Factory = c => new Qwen35RuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath,
+                c.GivenSpeculation),
             ProjectorFileHints = new[]
             {
                 "Qwen3.5-mmproj-F16.gguf",

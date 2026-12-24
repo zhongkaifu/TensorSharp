@@ -35,13 +35,13 @@ namespace TensorSharp.Models
             // run on the CUDA graph executor there). MLX checkpoint loading is refused up front.
             Factory = c => c.Backend == BackendType.Mlx
                 ? throw new NotSupportedException(MlxRefusal)
-                : new Qwen4ExpRuntimeModel(c.GgufPath, c.Backend, c.DraftModelPath, c.LayerSplitDegree, c.TpDegree, c.TpGroup),
+                : new Qwen4ExpRuntimeModel(c.GgufPath, c.Backend, c.DraftModelPath, c.LayerSplitDegree, c.TpDegree, c.TpGroup, c.GivenSpeculation),
             SafetensorsSnapshot = new(
                 Qwen4HuggingFaceCheckpoint.RecognizesConfig,
                 Qwen4HuggingFaceCheckpoint.ValidateFiles,
                 Qwen4HuggingFaceCheckpoint.Open,
                 (c, layout) => new Qwen4ExpRuntimeModel(c.GgufPath, c.Backend, c.DraftModelPath,
-                    c.LayerSplitDegree, c.TpDegree, c.TpGroup, layout),
+                    c.LayerSplitDegree, c.TpDegree, c.TpGroup, layout, c.GivenSpeculation),
                 backend => { if (backend == BackendType.Mlx) throw new NotSupportedException(MlxRefusal); }),
             ProjectorFileHints = new[] { "*mmproj*.gguf" },
 

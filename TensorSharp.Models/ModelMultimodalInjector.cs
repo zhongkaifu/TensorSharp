@@ -284,7 +284,7 @@ namespace TensorSharp.Models
             {
                 try
                 {
-                    return expander.ExpandMultimodalPrompt(this, history, inputTokens);
+                    return current.Room.Encode(_model, () => expander.ExpandMultimodalPrompt(this, history, inputTokens));
                 }
                 catch (Exception ex) when (DeviceMemoryFailure.Is(ex))
                 {

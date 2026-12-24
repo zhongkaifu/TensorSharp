@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using TensorSharp.GGML;
 
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -38,6 +39,24 @@ namespace TensorSharp.Models
         internal int? DraftVocabularyForTests { get; set; }
 
         private int ScoredDraftVocabulary => Math.Min(DraftVocabularyForTests ?? DraftVocabulary, Config.VocabSize);
+
+        /// <summary>
+        /// Whether a load reads the NextN / MTP block its checkpoint carries, as its draft layer (docs/design/glm53flash-unified.md
+        /// D25): when the speculation its host handed over (<paramref name="speculation"/>, the server's and the CLI's
+        /// <c>--spec</c>) drafts with a per-token head. A run that never drafts with the block then neither uploads its weights nor
+        /// keeps its rows in every request's slot, on any backend. It had been read whatever the run asked for, and since the load
+        /// uploads every routed expert of a discrete device at once, the block's experts took device memory under <c>--no-spec</c>
+        /// too: 780 MiB of Nemotron 3.5 Lightning 30B-A3B MXFP4 on a 24 GB card, which then held 7 requests at a time in place of 16
+        /// (488 -> 437 tok/s), and 528 MiB of Qwen4 35B-A3B IQ4_XS.
+        /// <para>A caller that gave no speculation (a library, a probe, a host that switches it on a loaded model) may ask for drafts
+        /// later, and the nodes of a multi-node group (<paramref name="group"/>) place their layers alike whichever of them was given
+        /// the flags: both read the block as before. A head named as a file of its own (<c>--draft-model</c>) is not asked here.</para>
+        /// </summary>
+        private protected static bool LoadsOwnDraftBlock(SpeculationOptions speculation, ITensorParallelGroup group)
+            => speculation == null || group is { NodeCount: > 1 } || speculation.DraftsWith(DraftHeadKind.PerToken);
+
+        /// <summary>The model line's word on a NextN block the load left in the file (<see cref="LoadsOwnDraftBlock"/>).</summary>
+        private protected const string DraftBlockLeftNote = "NextN block not loaded (no speculation drafts with it; --spec loads it)";
 
         /// <summary>The draft layer's weights that must be present (suffixes of blk.{NumLayers}).</summary>
         protected virtual string[] DraftLayerWeights => new[] { "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight", "attn_norm.weight", "attn_output.weight" };

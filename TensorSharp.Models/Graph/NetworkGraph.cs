@@ -279,6 +279,8 @@ namespace TensorSharp.Models.Graph
                 LastNodeCount = step.NodeCount;
                 var keep = keepTensors ? plan as IGraphTensorOutputs : null;
                 if (plan is IGraphTensorOutputs tensors) tensors.KeepTensors = keep != null;
+                // A tower's weights are placed by its first run: media preparation makes their room before the first of them goes.
+                MediaRoomRequest.Encoding?.Places(step.UnplacedWeightBytes());
                 error = RunFailureForTests?.Invoke();
                 if (error != null || !step.Run(plan))
                 {

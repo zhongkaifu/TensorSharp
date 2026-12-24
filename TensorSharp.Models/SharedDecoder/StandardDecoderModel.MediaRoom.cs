@@ -49,20 +49,31 @@ namespace TensorSharp.Models
         private TaskCompletionSource _slotLeft = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private void NoteSlotLeft()
-            => Interlocked.Exchange(ref _slotLeft, new(TaskCreationOptions.RunContinuationsAsynchronously))?.TrySetResult();
+        {
+            if (_verifyRoomWait > 0) _verifyRoomWait--;
+            Interlocked.Exchange(ref _slotLeft, new(TaskCreationOptions.RunContinuationsAsynchronously))?.TrySetResult();
+        }
 
         internal override void EnsureRoomForEncoder(MediaRoomRequest request)
         {
-            if (!DropsIdleSlotMirrors || DeviceBytes() is not { Total: > 0 } m || m.Free >= SlotHeadroom(m.Total)) return;
+            if (!DropsIdleSlotMirrors || DeviceBytes() is not { Total: > 0 } m || m.Free >= SlotHeadroom(m.Total) + request.WeightBytes) return;
             bool mine = HoldComputeLock();
             try
             {
-                long headroom = SlotHeadroom(m.Total);
+                long headroom = SlotHeadroom(m.Total), weights = request.WeightBytes;
                 request.RunFloorBytes = _backend == BackendType.GgmlCuda ? CudaRunFloorBytes : 0;
-                GiveBackForMedia(() => DeviceBytes() is { Total: > 0 } now ? Math.Max(0, headroom - now.Free) : 0, request);
-                if (DeviceBytes() is { Total: > 0 } left && left.Free < request.RunFloorBytes)
-                    throw new DeviceMemoryExhaustedException(string.Create(CultureInfo.InvariantCulture,
-                        $"the device has {left.Free / 1048576.0:F1} MB free, under the {request.RunFloorBytes >> 20} MB a run keeps for ggml-cuda"), null);
+                GiveBackForMedia(() => DeviceBytes() is { Total: > 0 } now ? Math.Max(0, headroom + weights - now.Free) : 0, request);
+                // Weights stay on the device whether or not the run then finds its own memory. Beside running requests they leave what a
+                // slot leaves free: placed into the last free bytes (2.2 GB of Gemma 4 26B-A4B's tower, with the first picture after the load),
+                // they took what a running request's next step allocates, and its reply ended there.
+                long keeps = weights > 0 && _slots is { Count: > 0 } ? headroom : request.RunFloorBytes;
+                if (DeviceBytes() is { Total: > 0 } left && left.Free < weights + keeps)
+                {
+                    static string Mb(long bytes) => (bytes / 1048576.0).ToString("F1", CultureInfo.InvariantCulture);
+                    throw new DeviceMemoryExhaustedException($"the device has {Mb(left.Free)} MB free, under " + (weights == 0
+                        ? $"the {keeps >> 20} MB a run keeps for ggml-cuda"
+                        : $"{Mb(weights)} MB of the encoder's weights and the {keeps >> 20} MB kept free beside them"), null);
+                }
             }
             finally { if (mine) Monitor.Exit(GpuComputeLock); }
         }
