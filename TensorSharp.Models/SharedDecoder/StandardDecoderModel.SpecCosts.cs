@@ -36,8 +36,8 @@ public abstract partial class StandardDecoderModel
     /// records a plan on a later run, the second records it: the median of the rest is kept.</summary>
     private const int CalibrationPasses = 5;
 
-    /// <summary>Draft passes timed per width (the first is dropped).</summary>
-    private const int CalibrationDraftPasses = 3;
+    /// <summary>The most draft passes timed per width (<see cref="SettledDraftMicros"/>).</summary>
+    private const int CalibrationDraftPasses = 6;
 
     /// <summary>The rows a calibration asks the trunk's window for: every width to nine (an anchor and a per-token
     /// head's longest chain), then twelve and the widest. The trunk maps each to the window it runs
@@ -471,7 +471,6 @@ public abstract partial class StandardDecoderModel
         int n = lanes.Length;
         try
         {
-            var samples = new List<long>(CalibrationDraftPasses);
             var anchors = new int[n];
             Array.Fill(anchors, safeToken);
             if (speculator is BlockDraftSpeculator && target.BatchDraftBlockWidth > 0)
@@ -486,14 +485,13 @@ public abstract partial class StandardDecoderModel
                     tokens[i] = new int[width];
                     confidences[i] = new float[width];
                 }
-                for (int pass = 0; pass < CalibrationDraftPasses; pass++)
+                batch.DraftMicros[Math.Min(width, SpeculationCostTable.MaxRows)] = SettledDraftMicros(() =>
                 {
                     foreach (string id in lanes) target.BindDraftState(id);
                     long t0 = Stopwatch.GetTimestamp();
-                    if (!target.TryDraftBatch(lanes, anchors, carries, (int[])position.Clone(), tokens, confidences)) return;
-                    if (pass > 0) samples.Add(Stopwatch.GetTimestamp() - t0);
-                }
-                batch.DraftMicros[Math.Min(width, SpeculationCostTable.MaxRows)] = Micros(samples);
+                    return target.TryDraftBatch(lanes, anchors, carries, (int[])position.Clone(), tokens, confidences)
+                        ? Stopwatch.GetTimestamp() - t0 : 0;
+                });
             }
             else if (speculator is DraftHeadSpeculator head && target.SupportsBatchedDraftChain)
             {
@@ -506,23 +504,22 @@ public abstract partial class StandardDecoderModel
                 var probabilities = new float[n][];
                 var steps = new int[n];
                 var carry = new float[SpecFeatureSize];
-                for (int pass = 0; pass < CalibrationDraftPasses; pass++)
+                // (Every chain runs to its cap: no gate stops it. The table reads fewer tokens off the per-token cost.)
+                batch.DraftMicros[Math.Min(draftCap, SpeculationCostTable.MaxRows)] = SettledDraftMicros(() =>
                 {
                     for (int i = 0; i < n; i++)
                     {
                         target.BindDraftState(lanes[i]);
-                        if (!target.CanBatchDraftChain(lanes[i])) return;
+                        if (!target.CanBatchDraftChain(lanes[i])) return 0;
                         head.PrepareChain(safeToken, position[i], carry, out tokens[i], out rows[i], out starts[i]);
                         caps[i] = draftCap;
                         ids[i] = new int[draftCap];
                         probabilities[i] = new float[draftCap];
                     }
                     long t0 = Stopwatch.GetTimestamp();
-                    if (!target.TryDraftChainBatch(lanes, tokens, rows, starts, caps, gates, ids, probabilities, steps)) return;
-                    if (pass > 0) samples.Add(Stopwatch.GetTimestamp() - t0);
-                }
-                // (Every chain ran to its cap: no gate stops it. The table reads fewer tokens off the per-token cost.)
-                batch.DraftMicros[Math.Min(draftCap, SpeculationCostTable.MaxRows)] = Micros(samples);
+                    return target.TryDraftChainBatch(lanes, tokens, rows, starts, caps, gates, ids, probabilities, steps)
+                        ? Stopwatch.GetTimestamp() - t0 : 0;
+                });
             }
         }
         catch (Exception ex) when (ex is not (StackOverflowException or AccessViolationException))
@@ -530,6 +527,29 @@ public abstract partial class StandardDecoderModel
             Console.Error.WriteLine($"[{Config.Architecture}] speculation cost calibration: draft passes of {n} sequences not timed ({ex.GetType().Name}: {ex.Message})");
             Array.Clear(batch.DraftMicros);
         }
+    }
+
+    /// <summary>
+    /// Microseconds of a draft pass as a request's passes run: past the run that builds its graph and the one that records it
+    /// (ggml-cuda captures a graph on its second call and replays it from the third), the quickest one once two agree within
+    /// 2%, <see cref="CalibrationDraftPasses"/> runs at most. A pass is short beside a step, so one bad sample is most of its
+    /// price: the slower of the second and third runs read Qwen4's DFlash2 at 7.8 ms on an A40, where requests' passes take
+    /// 2.6, and the governor, charging every step the difference, parked the drafter on prose it was gaining on.
+    /// </summary>
+    /// <param name="run">Runs the pass once and returns its ticks; 0 when it did not run (nothing is priced then).</param>
+    internal static long SettledDraftMicros(Func<long> run)
+    {
+        const int Unsettled = 2;
+        long best = 0, next = 0;   // the two quickest
+        for (int pass = 0; pass < CalibrationDraftPasses && (next == 0 || next > best + best / 50); pass++)
+        {
+            long ticks = run();
+            if (ticks <= 0) return 0;
+            if (pass < Unsettled) continue;
+            if (best == 0 || ticks < best) (best, next) = (ticks, best);
+            else if (next == 0 || ticks < next) next = ticks;
+        }
+        return Math.Max(1, best * 1_000_000 / Stopwatch.Frequency);
     }
 
     /// <summary>The drafter's passes on the calibration slot: each width it can be asked for (its whole block alone where
@@ -545,12 +565,10 @@ public abstract partial class StandardDecoderModel
             var drafts = new List<int>(draftCap);
             var confidences = new List<float>(draftCap);
             bool everyWidth = speculator.DraftsPerToken || (speculator is BlockDraftSpeculator block && block.DraftsToWindow);
-            var samples = new List<long>(CalibrationDraftPasses);
             // (The slot's drafter state is what the verifies above left: the rows a request's drafter reads.)
             for (int k = draftCap; k >= 1; k = everyWidth ? k - 1 : 0)
             {
-                samples.Clear();
-                for (int pass = 0; pass < CalibrationDraftPasses; pass++)
+                table.DraftMicros[k] = SettledDraftMicros(() =>
                 {
                     drafts.Clear();
                     confidences.Clear();
@@ -559,10 +577,8 @@ public abstract partial class StandardDecoderModel
                     long t0 = Stopwatch.GetTimestamp();
                     speculator.ProposeScored(new DraftContext { LastToken = safeToken, Position = position, MaxTokens = k, CarryHidden = carry },
                         drafts, confidences);
-                    if (pass > 0) samples.Add(Stopwatch.GetTimestamp() - t0);
-                }
-                samples.Sort();
-                table.DraftMicros[k] = Math.Max(1, samples[samples.Count / 2] * 1_000_000 / Stopwatch.Frequency);
+                    return Stopwatch.GetTimestamp() - t0;
+                });
             }
         }
         catch (Exception ex) when (ex is not (StackOverflowException or AccessViolationException))
