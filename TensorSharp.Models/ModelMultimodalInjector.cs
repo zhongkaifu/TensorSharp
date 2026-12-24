@@ -298,6 +298,32 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>Tests: <paramref name="prepare"/> registers <paramref name="requestId"/>'s spans as a family's expander
+        /// would (<see cref="IMultimodalPromptContext.StoreEmbedding"/>, AddVisionSpan, AddAudioSpan), in the request's
+        /// preparation scope and without a tower: the engine then slices and queues them as it does a real prompt's.</summary>
+        internal void PrepareForTests(string requestId, Action<IMultimodalPromptContext> prepare)
+        {
+            ArgumentNullException.ThrowIfNull(prepare);
+            string key = NormalizeRequestId(requestId);
+            var previous = _preparation.Value;
+            var current = new PreparationContext(key,
+                GetOrCreateBucket(_visionByRequest, key), GetOrCreateBucket(_audioByRequest, key));
+            _preparation.Value = current;
+            try
+            {
+                current.Vision.Clear();
+                current.Audio.Clear();
+                prepare(this);
+            }
+            finally
+            {
+                foreach (CachedEmbedding pinned in current.Pinned)
+                    pinned.PreparationPins--;
+                current.Pinned.Clear();
+                _preparation.Value = previous;
+            }
+        }
+
         public IReadOnlyList<PromptMediaSpan> GetPreparedMediaSpans(string requestId)
         {
             string key = NormalizeRequestId(requestId);
