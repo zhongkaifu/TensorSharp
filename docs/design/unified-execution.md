@@ -1784,9 +1784,18 @@ best of two runs), prefill tok/s for a 1,024- and an 8,192-token prompt:
 * Both routes: `ForwardRefill`, and the engine's lone prompt step (`TryForwardSlotPromptPipelined`: one request, a plain
   prompt, no rows handed in or out, no drafter features, no draft layer or DFlash ring following it), which runs its last
   row as a one-row step for the logits.
-* The chunks: on `ggml_cuda` (and `ggml_vulkan`) `TS_PIPELINED_CHUNK` rows, 256 by default; on direct CUDA its own lone
+* The chunks: on `ggml_cuda` (and `ggml_vulkan`) `TS_PIPELINED_CHUNK` rows, 256 by default; a mixture of many routed experts
+  on `ggml_cuda` chooses them by its step's cost, and three families have measured numbers of their own (**Mixtures: chunks
+  by the step's cost** below); on direct CUDA its own lone
   prompt step (the activations the device's room holds, at most 2,048 rows) unless `TS_PIPELINED_CHUNK` is set. A step
-  pipelines from two chunks on. `TS_PREFILL_CHUNK` (2,048) remains the chunk of a refill run one after another.
+  pipelines from two chunks on.
+* A wavefront that finds no device memory: every stage's graph is allocated before any computes, so nothing of it ran. The
+  chunks between the stages go through the stages they still miss and the rest of the prompt pipelines on in chunks of half the
+  rows or fewer (`FinishInNarrowerChunks`); no stage runs a row twice, so recurrent states stay right. Down to 256 rows, then
+  idle conversations are given up once, then the request fails as a step without memory does. Not over nodes, with experts on
+  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). A step that passes the stages one after another
+  (a short prompt, a decode step) likewise repeats only the stage that found no memory: repeated from its first stage, it had
+  advanced the recurrent states of the stages before it twice. `TS_PREFILL_CHUNK` (2,048) remains the chunk of a refill run one after another.
 * The steps: a model whose lone prompts pipeline asks the scheduler for steps of 8,192 tokens (`ISoloPrefillBudgetModel`,
   Muse Spark's rule: a remainder of at most 2,048 joins the step before it), since the stages fill and drain once a step.
   It keeps the scheduler's steps once a prompt was followed (the engine speculates or feeds a DFlash ring: those steps do not
@@ -1811,6 +1820,40 @@ Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5, Mistral-Small-3.1-24B Q4_K_M 14.0 s 
 cost about the same at any rows. In one 5,131-row step (the scheduler's solo step raised by `TS_SCHED_SOLO_PREFILL_CHUNK` and
 `TS_SCHED_MAX_BATCHED_TOKENS`, as the chosen steps now do), 2,048-row chunks took 2.39 s, 3.61 s, 8.26 s and 7.02 s (1,024:
 2.21, 3.60, 8.96 and 7.48 s), and `ggml_cuda`'s 256-row chunks 1.76 s (Qwen3.5-9B) and 6.43 s (Qwen3.8-27B).
+
+**Mixtures: chunks by the step's cost** (`StandardDecoderModel.PipelinedChunks.cs`). A mixture's step reads every routed
+expert's weights once a layer whatever its rows, so 256-row chunks lost more than the second GPU gave. Qwen4-35B-A3B (256
+experts a layer, 8 a row) on two A40s, `--layer-split 2`, first token in s, means of three (2026-12-24):
+
+| Prompt | One card | Off | 256 | 512 | 1,024 | 2,048 | The rule |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.5K | 0.180 | 0.176 | 0.243 | 0.250 | 0.173 | 0.178 | 0.177 |
+| 1K | 0.276 | 0.275 | 0.417 | 0.341 | 0.319 | 0.271 | 0.273 |
+| 2K | 0.491 | 0.499 | 0.780 | 0.595 | 0.509 | 0.527 | 0.535 |
+| 4K | 0.883 | 0.888 | 1.449 | 1.024 | 0.833 | 0.781 | 0.800 |
+| 8K | 1.738 | 1.741 | 2.783 | 1.984 | 1.566 | 1.355 | 1.385 |
+| 32K | 8.08 | 8.05 | 11.99 | 8.45 | 7.11 | 6.18 | 5.97 |
+| 4 x 8K at once, last | 7.34 | 7.28 | 11.63 | 8.39 | 6.85 | 7.54 | 7.02 |
+
+A wavefront at 8K took 83 / 114 / 170 / 263 ms for 256 / 512 / 1,024 / 2,048 rows: a fixed part of about 700 rows' time plus
+the rows. The rule is that one number: k chunks of a prompt take k + stages - 1 wavefronts of 700 rows and a chunk's, and the k
+of least time is taken, the prompt cut evenly. Over two stages that is one step up to about 1,400 rows, two chunks at 2K and 4K,
+four at 8K (an 8,192-token step). A chunk has at most 2,048 rows, as many as the startup warm-up's prompt, which runs as one step
+and so sizes every stage's arena for them (only a longer window grows it after that), and no more than the sliding-window rings
+take, the family's steps carry at that window, and every card has room for (the bytes a row took, learned from the warm-up on).
+Of several prompts in a step each with 700 rows or more is chunks of its own; shorter ones stay in the step of the last rows.
+The rule holds for models with at least 16 times as many experts a layer
+as a row uses, all of them on the `ggml_cuda` stages of one process. By their expert counts the shared runtime's Qwen3.5 and
+3.6 mixtures, Qwen 3.8 Flash Next, Qwen3-VL's mixtures, GPT-OSS 120B and Nemotron's Bolt and Super take it too; they were not
+measured.
+
+Two other mixtures fit the same number (first token in s at 2K / 8K / 32K, 256 rows against the best column and what the rule
+takes): Nemotron 3.5 Lightning (128 experts, 6 a row) 0.58 / 1.87 / 7.91 against 0.35 / 0.91 / 3.90 in 2,048-row chunks (a
+fixed part of 690 rows); Gemma 4 26B-A4B (128, 8 a row), whose rings take 512 rows a step, 0.45 / 1.65 / 7.15 against 0.34 /
+1.24 / 5.49 in 512-row chunks. Muse-Glimmer 1.5 30B is dense, its fixed part about 100 rows: 512-row chunks from 1,024 rows on,
+2K / 8K / 32K 0.54 / 1.91 / 8.14 against 0.57 / 2.13 / 8.88 at 256, and four 8K prompts at once 3,699 tok/s of prompt against
+3,047. GLM-5.3 and DeepSeek V4 keep their own rules. A wide chunk needs memory: Qwen4's 2,048 rows 538-649 MiB a card (its
+one-card prompt steps of 4,096 rows take 1.1-1.2 GiB).
 
 **After** (the defaults; the 5,131-token chat prompt through the CLI, prompt time; decode tok/s after it):
 

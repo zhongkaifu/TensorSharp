@@ -2033,7 +2033,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>TS_SCHED_STEP_LOG=1 (the scheduler's step log) also prints where each graph step's time went: its trace,
-        /// its build, its run and the release of a graph that is not kept.</summary>
+        /// its build, its run and the release of a graph that is not kept; and for a pipelined prompt the sums over its
+        /// wavefronts, with the stages' hand-offs.</summary>
         private static readonly bool StepPhaseLog =
             string.Equals(Environment.GetEnvironmentVariable("TS_SCHED_STEP_LOG"), "1", StringComparison.Ordinal);
         private long _stepTraceTicks, _stepBuildTicks, _stepRunTicks;
@@ -2185,15 +2186,38 @@ namespace TensorSharp.Models
                     bool owned;
                     try
                     {
-                        graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                            step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra, stageExtraDevice, stageExtraLayout),
-                            out StepOutputs stageOutputs, out bool stageOwned,
-                            shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
-                            advanceHidden: request.PositionTable == null ? stageInput : null,
-                            advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null,
-                            followDFlash: request.FollowDFlash, beforeRun: s == 0 ? receive : null);
-                        outputs = stageOutputs;
-                        owned = stageOwned;
+                        for (int attempt = 0; ; attempt++)
+                        {
+                            try
+                            {
+                                graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
+                                    step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra, stageExtraDevice, stageExtraLayout),
+                                    out StepOutputs stageOutputs, out bool stageOwned,
+                                    shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
+                                    advanceHidden: request.PositionTable == null ? stageInput : null,
+                                    advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null,
+                                    followDFlash: request.FollowDFlash, beforeRun: s == 0 ? receive : null);
+                                outputs = stageOutputs;
+                                owned = stageOwned;
+                                break;
+                            }
+                            // Nothing of this stage ran (its graph is allocated before it computes), but the stages before it did, and
+                            // their recurrent states moved on: the step tried again from its first stage, as its callers do, advanced
+                            // them twice. So this stage alone runs again, with the memory a step can do without freed. (Not over nodes,
+                            // nor with experts on the host, whose staging allocates in the middle of a graph.)
+                            catch (InvalidOperationException ex) when (s > 0 && attempt < 2 && !IsMultiNodePipeline && !AnyExpertLayerOffloaded()
+                                                                       && IsGraphAllocationFailure(ex))
+                            {
+                                for (int done = 0; spent != null && done < s; done++)
+                                {
+                                    spent[done]?.Dispose();
+                                    spent[done] = null;
+                                }
+                                ReleaseSettledWindowBuffers();
+                                FreeGraphMemory(last: attempt > 0);
+                                EnterStage(s);
+                            }
+                        }
                     }
                     finally
                     {

@@ -1815,13 +1815,20 @@ namespace TensorSharp.Models
         /// </summary>
         private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
         {
+            if (CanonicalGreedyPrefillChunk > 0 || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
+                return int.MaxValue;
+            return PromptRowsWithinRoom(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })));
+        }
+
+        /// <summary>The same for a prompt step of <paramref name="rows"/> rows over <paramref name="sequences"/> sequences, or for a
+        /// pipelined chunk of as many (each stage's device holds the chunk's compute).</summary>
+        private int PromptRowsWithinRoom(int rows, int sequences)
+        {
             bool stand = GraphCacheDeviceMemoryForTests != null;
             // (Also where experts run at host seams: DeepSeek V4.1's tiers had asserted in host_moe_split_hot_routes once their
             // steps were narrowed - a narrower round's replay cut left a layer's tier part out of the step's graph, and the seam
             // wrote it; the seam now computes such a layer untiered.)
-            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
-                || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
-                return int.MaxValue;
+            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand)) return int.MaxValue;
             // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
             // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
@@ -1836,8 +1843,7 @@ namespace TensorSharp.Models
             else return int.MaxValue;
             // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
             for (int i = 0; i < rooms.Length; i++) rooms[i] -= GgmlReservedBytes;
-            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), rooms))
-                return int.MaxValue;
+            if (FitsAPromptStepThatRan(rows, sequences, rooms)) return int.MaxValue;
             for (int i = 0; i < rooms.Length; i++) rooms[i] -= PromptRunFloorBytes;
             long fits = PromptRowsThatFit(rooms, _promptBytesPerRowByDevice, _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
@@ -1920,7 +1926,13 @@ namespace TensorSharp.Models
         /// </summary>
         private void LearnPromptRowBytesFromFailure(string message, IReadOnlyList<int[]> chunks)
         {
-            if (!MeasuresPromptRows(chunks, out int rows) || rows < MinMemoryPromptStepRows || message == null) return;
+            if (MeasuresPromptRows(chunks, out int rows)) LearnPromptRowBytesFromFailure(message, rows);
+        }
+
+        /// <summary>The same for a step of <paramref name="rows"/> prompt rows (a pipelined prompt's chunk on one stage).</summary>
+        private void LearnPromptRowBytesFromFailure(string message, int rows)
+        {
+            if (!BoundsReplayGraphsByDeviceRoom || rows < MinMemoryPromptStepRows || message == null) return;
             long most = DeviceMemoryFailure.LargestAllocationAsked(message);
             long perRow = most / rows;
             if (perRow <= _promptBytesPerRow) return;
