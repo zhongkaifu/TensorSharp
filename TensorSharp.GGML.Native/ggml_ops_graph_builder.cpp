@@ -1357,6 +1357,7 @@ namespace
     ggml_tensor* try_tensor_core_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale);
     ggml_tensor* fold_linear_add(TsgGraph* g, ggml_tensor* a, ggml_tensor* b);
     ggml_tensor* fold_linear_gelu(TsgGraph* g, ggml_tensor* a);
+    ggml_tensor* fold_gated_residual(TsgGraph* g, ggml_tensor* a, ggml_tensor* b);
 #endif
 
     // ggml_lightning_indexer as plain ggml ops, for a backend with no kernel for the shape (ggml-cuda runs 128-wide keys
@@ -2291,6 +2292,7 @@ namespace
             need(2);
 #if defined(TSG_GGML_USE_CUDA)
             if (ggml_tensor* folded = fold_linear_add(g, src(0), src(1))) return folded;
+            if (ggml_tensor* gated = fold_gated_residual(g, src(0), src(1))) return gated;
             // A row-invariant step's routed experts' weighted sum (row_invariant): its first ADD reads the first route's view
             // of the weighted product through an identity permute (a view, no kernel, no memory), which ggml-cuda's matcher
             // does not take (it wants the MUL, the routes' views and the ADDs in a row), so every such step sums the routes
@@ -3230,6 +3232,58 @@ namespace
     }
 
 #if defined(TSG_GGML_USE_CUDA)
+    // A wide program's gated residual written as plain ops, base + update * gate with gate one F32 vector for every row (a
+    // shared AdaLN's tanh gate: Qwen-Image-2.1's blocks; MiniMax-H3's final layer's n + n * scale): on ggml_cuda one
+    // H3_FUSED_SEG_RESIDUAL node over a one-segment table, the node GraphDitRegions' GatedResidual lowers to
+    // (try_lower_dit_segments). The MUL writes [hidden, rows] and the ADD reads it back with the base: two passes over the
+    // rows where the node reads base and update and writes the sum once. Its kernel rounds the multiply and the add each on
+    // its own, in the ops' order, so the values are the ops' bit for bit. The MUL node itself leaves the graph when the ADD
+    // was its only reader. Null (the ADD is built) where the operands are not such rows, the fused stages are off
+    // (TS_H3_FUSED) or TS_DIT_SEGMENT_NODES=0.
+    ggml_tensor* fold_gated_residual(TsgGraph* g, ggml_tensor* a, ggml_tensor* b)
+    {
+        if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA || !tsg::h3_fused_enabled()) return nullptr;
+        static const bool off = [] {
+            const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
+            return e != nullptr && e[0] == '0';
+        }();
+        if (off) return nullptr;
+        for (int side = 0; side < 2; side++)
+        {
+            ggml_tensor* base = side == 0 ? a : b;
+            ggml_tensor* mul = side == 0 ? b : a;
+            if (mul == nullptr || base == nullptr || mul->op != GGML_OP_MUL || mul->src[0] == nullptr || mul->src[1] == nullptr) continue;
+            ggml_tensor* update = mul->src[0];
+            ggml_tensor* gate = mul->src[1];
+            if (!dit_rows(base) || !dit_rows(update) || !dit_rows(mul) || !dit_rows(gate)) continue;
+            const std::int64_t hidden = base->ne[0], rows = base->ne[1];
+            if (update->ne[0] != hidden || update->ne[1] != rows || mul->ne[0] != hidden || mul->ne[1] != rows) continue;
+            if (gate->ne[0] != hidden || gate->ne[1] != 1 || rows < 2 || hidden > INT32_MAX || rows > INT32_MAX) continue;
+            // One segment, every row, the gate's one column: host rows the graph owns (no table input refills them).
+            HostSegments* segs = nullptr;
+            for (const auto& known : g->host_segments)
+                if (known->leaf == nullptr && known->rows == rows && known->columns == 1 && known->max_offset == 0)
+                    segs = known.get();
+            if (segs == nullptr)
+            {
+                auto h = std::make_unique<HostSegments>();
+                h->rows = rows;
+                h->columns = 1;
+                h->segs = { 0, static_cast<std::int32_t>(rows), 0, 0 };
+                h->filled = true;
+                g->host_segments.push_back(std::move(h));
+                segs = g->host_segments.back().get();
+            }
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_SEG_RESIDUAL;
+            p.a = 0;
+            p.segments = segs->segs.data();
+            p.nseg = 1;
+            return tsg::h3_fused_node(g->ctx, hidden, rows, { base, gate, update }, p);
+        }
+        return nullptr;
+    }
+
     // GraphFusion's diffusion-transformer kinds served inside the graph on ggml_cuda, in a program marked WideTokenProducts:
     // the region becomes the DiT offload's GGML_OP_CUSTOM node(s) (tsg::h3_fused_node, the nodes MiniMax-H3's native DiT
     // builds), made from the region's inputs now, in the graph allocator's memory; its ops are numbered and not built, and

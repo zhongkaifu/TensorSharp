@@ -417,4 +417,35 @@ public sealed class GraphWideQuantRouteTests(ITestOutputHelper output)
         output.WriteLine($"type {type}: fused vs exact {Rms(fused, exact):E3}, ggml (GLU, its own product) vs exact {Rms(reference, exact):E3}");
         Assert.True(Rms(fused, exact) <= 5e-3 && Rms(reference, exact) <= 2e-2);
     }
+
+    // ================================================================ a gated residual written as ops
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWideProgramsGatedResidualOpsAreOneNodeWithTheOpsBits(bool updateFirst)
+    {
+        // base + update * gate, gate one vector for every row (a shared AdaLN's gate: Qwen-Image-2.1's blocks): in a wide
+        // program on ggml_cuda the MUL and the ADD are one segment node, whose kernel rounds the multiply and the add each on
+        // its own: the narrow program's bits (ggml's MUL then ADD), one kernel fewer.
+        const int hidden = 384, rows = 700;
+        var rng = new Random(4600);
+        float[] bas = Random(rng, (long)hidden * rows, 5f), update = Random(rng, (long)hidden * rows, 5f), gate = Random(rng, hidden, 1f);
+        (float[] Values, long Kernels) Compute(GraphWideTokenProfile profile)
+        {
+            using var p = new Run(profile);
+            int bn = p.Input(bas, hidden, rows), un = p.Input(update, hidden, rows), gn = p.Input(gate, hidden, 1);
+            int gated = p.G.Op(GraphOp.Mul, un, gn);
+            int y = updateFirst ? p.G.Op(GraphOp.Add, gated, bn) : p.G.Op(GraphOp.Add, bn, gated);
+            float[] values = p.Compute(y, (long)hidden * rows, out GraphPlanCensus census);
+            return (values, census.Kernels);
+        }
+        var (narrow, narrowKernels) = Compute(null);
+        var (wide, wideKernels) = Compute(s_all);
+        Assert.Equal(narrow, wide);
+        Assert.Equal(narrowKernels - 1, wideKernels);
+        // The ops' values: each product and each sum rounded to F32 once.
+        for (int i = 0; i < narrow.Length; i += 997)
+            Assert.Equal(bas[i] + update[i] * gate[i % hidden], narrow[i]);
+    }
 }
