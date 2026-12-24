@@ -2127,7 +2127,7 @@ namespace TensorSharp.Models
                         // step may be repeated); the stages before it did: as below, the step cannot go back to its first.
                         catch (InvalidOperationException ex) when (s > 0 && IsGraphAllocationFailure(ex))
                         {
-                            if (MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
+                            if (!request.RecurrentSnapshots && MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
                             throw;
                         }
                         finally
@@ -2212,12 +2212,13 @@ namespace TensorSharp.Models
                             // their recurrent states moved on: the step tried again from its first stage, as its callers do, advanced
                             // them twice. So this stage alone runs again, with the memory a step can do without freed. (Not over nodes,
                             // nor with experts on the host, whose staging allocates in the middle of a graph.) Still short of memory,
-                            // the step ends here for good where there are such states.
+                            // the step ends here for good where there are such states. (Not a verify that keeps its rows' states: its
+                            // stages left the live ones alone, so its caller repeats or declines it.)
                             catch (InvalidOperationException ex) when (s > 0 && IsGraphAllocationFailure(ex))
                             {
                                 if (attempt == 2 || IsMultiNodePipeline || AnyExpertLayerOffloaded())
                                 {
-                                    if (MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
+                                    if (!request.RecurrentSnapshots && MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
                                     throw;
                                 }
                                 for (int done = 0; spent != null && done < s; done++)
