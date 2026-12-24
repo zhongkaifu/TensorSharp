@@ -51,7 +51,7 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 
 ### 结构化输出
 
-生成 prompt 停在 `<|start|>assistant`，因此正常回复以模型自己写的路由头开始（推理为 ` to=self<|message|>`，答案为 ` to=user<|message|>` 或 `<|message|>`）。使用 `response_format` 时 JSON 语法从第一个 token 起生效，模型会直接写出对象而没有任何头部。`MuseGlimmerOutputParser` 把不可能是头部开头的回复（JSON 的 `{`、`[`、`"` 或数字）视为答案内容，并在流结束时返回未加框架的文本而不是丢弃。此前解析器一直等待被语法排除的 `<|message|>`：流式响应返回 `content: null`，`json_schema` 在生成正确对象后返回 HTTP 422（2026-09-16 验证活动，B6）。非流式路径现在也对解析后的 content 而不是原始输出做校验。`response_format` 也可以与 `"think": true` 同时使用。模型先在 ` to=self<|message|>` 消息中推理，再以 `<|start|>assistant to=user<|message|>` 开始答案，因此协议把 `to=user<|message|>` 声明为 `ThinkingGrammarActivationTrigger`，语法在那里启用。此前该组合返回 HTTP 400（首次复测中每个 `--thinking` json 用例都是如此）。用 `validate_inference.py --thinking` 实测（json / json_schema / json_unicode，c1 与 c4，重复三次，Q4_K_XL，单张 RTX PRO 6000）：38/45，模型写出的 41 个答案头全部是 `to=user<|message|>`。7 个失败都停在 `max_tokens` 256：推理会先复述 prompt 再作答，而 Muse-Glimmer 没有声明可以提前关闭推理的思考预算结束 token。
+模板的生成 prompt 停在 `<|start|>assistant`，回复在这里写出自己的路由头（推理为 ` to=self<|message|>`，答案为 ` to=user<|message|>` 或 `<|message|>`）。关闭思考且没有工具时，TensorSharp 把 prompt 一直补到答案开头，因此第一个 token 就是答案文本，`response_format` 的 JSON 语法从它起生效（`response_format` 不能与工具同时使用）。如果 prompt 停在空的标记处，受语法约束的模型会直接写出对象而没有任何头部。`MuseGlimmerOutputParser` 把不可能是头部开头的回复（JSON 的 `{`、`[`、`"` 或数字）视为答案内容，并在流结束时返回未加框架的文本而不是丢弃。此前解析器一直等待被语法排除的 `<|message|>`：流式响应返回 `content: null`，`json_schema` 在生成正确对象后返回 HTTP 422（2026-09-16 验证活动，B6）。非流式路径现在也对解析后的 content 而不是原始输出做校验。`response_format` 也可以与 `"think": true` 同时使用。模型先在 ` to=self<|message|>` 消息中推理，再以 `<|start|>assistant to=user<|message|>` 开始答案，因此协议把 `to=user<|message|>` 声明为 `ThinkingGrammarActivationTrigger`，语法在那里启用。此前该组合返回 HTTP 400（首次复测中每个 `--thinking` json 用例都是如此）。用 `validate_inference.py --thinking` 实测（json / json_schema / json_unicode，c1 与 c4，重复三次，Q4_K_XL，单张 RTX PRO 6000）：38/45，模型写出的 41 个答案头全部是 `to=user<|message|>`。7 个失败都停在 `max_tokens` 256：推理会先复述 prompt 再作答，而 Muse-Glimmer 没有声明可以提前关闭推理的思考预算结束 token。
 
 ## Muse-Glimmer 1.5
 
@@ -63,6 +63,7 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 |---|---|---|
 | 权重 | 以 256 为组的 INT4，量化感知训练得到，以 Q4_K 无损存储 | GPU 有相应单元时，打包后用 TensorSharp 自有的 INT8 x INT4 乘法（见下文）；其他情况用各后端的 Q4_K |
 | 推理强度 | `low`、`medium`、`high`、`xhigh`（reasoning strength 8 / 32 / 256 / 512；模板默认 `xhigh`） | `reasoning_effort`，以及 CLI 与 Web UI 的强度选项 |
+| 关闭思考 | 模板没有开关，`low` 是最低档 | 推理强度为 8；没有工具时，prompt 还会先写出一条空的推理消息并将其关闭，再打开答案。如果像 1.0 的 prompt 那样直接打开答案，贪心解码的回答常常把同一句话重复到结尾（6 篇文章中有 5 篇，llama.cpp 为 4 到 5 篇，部分对话轮次也会）；现在都不再出现。有工具时 prompt 保持开放：模型先简短推理，再回答或调用工具 |
 | 通道 | `to=self`（推理）、`to=commentary`（工作过程中的说明）、`to=user` | commentary 作为正文返回 |
 | 工具 | 每条消息一个 ATEM 调用，并行调用为连续多条消息 | 按发布格式处理 |
 | 媒体 | 图像与视频：一段视频是带时间的帧对，每对帧是视觉塔的一个时间块 | `image_url` 与 `video_url`；带时间戳的帧算一段视频，不带的算静态图 |
