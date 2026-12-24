@@ -323,8 +323,9 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
     /// (Gemma 4's KV-shared tail, the last layer's feed-forward) in the rounds of a chunk that end no request's chunk and in a
     /// chunk the scheduler asks no logits of, and those rounds overlap on the discrete GPUs. The last chunk's logits and the
     /// decode steps' after it are, bit for bit, those of the same steps with every layer and the head emitted one after
-    /// another. The rings hold 8 rows a step (Gemma 4's and LFM3's windows wrap in the first prompt), so their chunks take
-    /// several rounds; the other families prune nothing and leave the unread work to the executor.
+    /// another. The rings hold 32 rows a step, a prompt chunk's shape, or 8, a decode step's (Gemma 4's and LFM3's windows
+    /// wrap in the first prompt), so their chunks take several rounds; the other families prune nothing and leave the unread
+    /// work to the executor.
     /// </summary>
     [Theory]
     [InlineData("gemma4", "managed")]
@@ -351,13 +352,18 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
 
     private void AssertUnreadStepsMatch(string family, BackendType backend)
     {
+        foreach (int stepRows in new[] { 32, 8 }) AssertUnreadStepsMatch(family, backend, stepRows);
+    }
+
+    private void AssertUnreadStepsMatch(string family, BackendType backend, int stepRows)
+    {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string path = Fixture(family);
         int[][] prompts = { Tokens(230, 1), Tokens(41, 2) };
         int[] cut = { 150, 30 };
         List<float[]> Run(bool everyLayer, out int unread)
         {
-            StandardDecoderModel.RingGeometryForTests.Value = (8, 8);
+            StandardDecoderModel.RingGeometryForTests.Value = (stepRows, stepRows);
             StandardDecoderModel model;
             try { model = Create(family, path, backend: backend); }
             finally { StandardDecoderModel.RingGeometryForTests.Value = null; }
@@ -392,14 +398,15 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
         }
         List<float[]> every = Run(everyLayer: true, out int none), pruned = Run(everyLayer: false, out int steps);
         Assert.Equal(0, none);
-        // Rounds of 8 rows: the first chunk's 19 and 9 of the last chunk's 10. The other families prune nothing, and leave
-        // the work nothing reads to the executor.
-        Assert.Equal(family is "gemma4" or "lfm3" ? 28 : 0, steps);
+        // (Steps traced: a decode-shaped round may run on the graph of the one before it.) The other families prune nothing,
+        // and leave the work nothing reads to the executor.
+        if (family is "gemma4" or "lfm3") Assert.True(steps >= 5, $"{family} {backend}: {steps} steps left out what nothing reads");
+        else Assert.Equal(0, steps);
         Assert.Equal(every.Count, pruned.Count);
         for (int i = 0; i < every.Count; i++)
             Assert.True(every[i].AsSpan().SequenceEqual(pruned[i]),
-                $"{family} {backend} row {i}: relL2 {RelL2(pruned[i], every[i]):E2} from the steps that emit every layer");
-        _output.WriteLine($"{family} {backend}: {steps} steps left out what nothing reads; {every.Count} rows bit-identical");
+                $"{family} {backend} {stepRows}-row rounds, row {i}: relL2 {RelL2(pruned[i], every[i]):E2} from the steps that emit every layer");
+        _output.WriteLine($"{family} {backend} {stepRows}-row rounds: {steps} steps left out what nothing reads; {every.Count} rows bit-identical");
     }
 
     private static int Argmax(float[] x, int count)
