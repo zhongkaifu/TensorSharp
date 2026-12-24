@@ -85,6 +85,21 @@ public sealed class StartupTimelineTests
         Assert.Equal("note", two.Note);
     }
 
+    /// <summary>A process that loads models again and again, as this test host does, records past the cap: the newest phases
+    /// stay. (Once it was full, nothing more was recorded, and the tests above failed behind some 170 classes in one process.)</summary>
+    [Fact]
+    public void AFullTimelineKeepsTheNewestPhases()
+    {
+        string oldest = Unique("oldest"), newest = Unique("newest");
+        StartupTimeline.Mark(oldest);
+        for (int i = 0; i < StartupTimeline.MaxEntries; i++) StartupTimeline.Mark("filler");
+        using (StartupTimeline.Begin(newest)) { }
+
+        Assert.True(Find(newest).Ended);
+        Assert.DoesNotContain(StartupTimeline.Snapshot(), e => e.Name == oldest);
+        Assert.InRange(StartupTimeline.Snapshot().Count, 1, StartupTimeline.MaxEntries);
+    }
+
     [Fact]
     public void RepeatedWorkIsSummedUnderOneName()
     {

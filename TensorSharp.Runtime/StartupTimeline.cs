@@ -99,7 +99,9 @@ namespace TensorSharp.Runtime
             public void Dispose() => End(_entry);
         }
 
-        private const int MaxEntries = 4096;
+        /// <summary>Phases kept. Past it the oldest go: a process that loads models again and again records its newest load, not
+        /// its first ones.</summary>
+        internal const int MaxEntries = 4096;
 
         private static readonly object s_sync = new();
         private static readonly List<Entry> s_entries = new();
@@ -141,14 +143,19 @@ namespace TensorSharp.Runtime
                 return default;
             Thread thread = Thread.CurrentThread;
             var entry = new Entry(name, t_depth, thread.ManagedThreadId, thread.Name, NowMs, ProcessCpuMs()) { StartJitMs = ThreadJitMs() };
+            Keep(entry);
+            t_depth++;
+            return new Scope(entry);
+        }
+
+        private static void Keep(Entry entry)
+        {
             lock (s_sync)
             {
                 if (s_entries.Count >= MaxEntries)
-                    return default;
+                    s_entries.RemoveRange(0, MaxEntries / 4);
                 s_entries.Add(entry);
             }
-            t_depth++;
-            return new Scope(entry);
         }
 
         /// <summary>
@@ -166,11 +173,7 @@ namespace TensorSharp.Runtime
                 DurationMs = Math.Max(0, now - startMs),
                 CpuMs = startMs <= 0 ? ProcessCpuMs() : double.NaN,
             };
-            lock (s_sync)
-            {
-                if (s_entries.Count < MaxEntries)
-                    s_entries.Add(entry);
-            }
+            Keep(entry);
         }
 
         [ThreadStatic] private static double t_lapMs;
@@ -209,11 +212,7 @@ namespace TensorSharp.Runtime
                 JitMs = jit - (t_lapStarted ? t_lapJitMs : 0),
                 Note = note,
             };
-            lock (s_sync)
-            {
-                if (s_entries.Count < MaxEntries)
-                    s_entries.Add(entry);
-            }
+            Keep(entry);
             t_lapMs = now;
             t_lapCpuMs = cpu;
             t_lapJitMs = jit;
@@ -227,11 +226,7 @@ namespace TensorSharp.Runtime
                 return;
             Thread thread = Thread.CurrentThread;
             var entry = new Entry(name, t_depth, thread.ManagedThreadId, thread.Name, NowMs, 0) { DurationMs = 0, CpuMs = 0 };
-            lock (s_sync)
-            {
-                if (s_entries.Count < MaxEntries)
-                    s_entries.Add(entry);
-            }
+            Keep(entry);
         }
 
         /// <summary>
@@ -264,7 +259,7 @@ namespace TensorSharp.Runtime
             return list;
         }
 
-        /// <summary>Every phase recorded so far, in the order they began.</summary>
+        /// <summary>Every phase recorded so far (the newest <see cref="MaxEntries"/>), in the order they began.</summary>
         public static IReadOnlyList<Entry> Snapshot()
         {
             lock (s_sync)
