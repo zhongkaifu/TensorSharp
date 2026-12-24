@@ -1774,8 +1774,9 @@ namespace TensorSharp.Cli
             if (_enableThinking && _reasoningEffort != null)
                 thinkingBudget = ReasoningEffortSupport.ApplyCap(thinkingBudget,
                     ReasoningEffortSupport.For(_model).ThinkingCapFor(_reasoningEffort), replyAllowance);
+            string generationSuffix = CliOutputParser.GenerationSuffix(_model, inputTokens, _enableThinking);
             SamplingConfig sampling = TensorSharp.Server.ChatGenerationPipeline.WithThinkingBudget(_samplingConfig, _model.Tokenizer, arch,
-                thinkingBudget, out _, budgetThinking, inputTokens);
+                thinkingBudget, out _, budgetThinking, inputTokens, generationSuffix);
             var sampler = new TokenSampler(sampling);
             var generatedTokens = new List<int>();
             var rawBytes = new List<byte>();
@@ -1966,6 +1967,7 @@ namespace TensorSharp.Cli
                 // Render the parsed partial message afresh for the next prompt.
                 RawOutputTokens = cancellationToken.IsCancellationRequested
                     ? null : new List<int>(generatedTokens),
+                RawGenerationSuffix = generationSuffix,
                 RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
             });
 

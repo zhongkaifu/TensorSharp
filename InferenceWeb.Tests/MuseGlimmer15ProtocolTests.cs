@@ -7,6 +7,8 @@
 using System.Text;
 using System.Text.Json;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Grammar;
+using TensorSharp.Server;
 
 namespace InferenceWeb.Tests;
 
@@ -15,7 +17,7 @@ namespace InferenceWeb.Tests;
 public sealed class MuseGlimmer15ProtocolTests
 {
     private const string Arch = ChatProtocolRegistry.MuseGlimmer15;
-    private static readonly string Template = Fixture("chat_template_1_5.jinja");
+    internal static readonly string Template = Fixture("chat_template_1_5.jinja");
 
     private static string Fixture(string name)
     {
@@ -101,12 +103,49 @@ public sealed class MuseGlimmer15ProtocolTests
     [InlineData(12.0, "Time: 12.0s")]
     public void AGroupsTimeIsPythonsText(double seconds, string expected) => Assert.Equal(expected, MuseVideoFrames.TimeLabel(seconds));
 
+    /// <summary>What a prompt without thinking and tools ends with after its assistant marker: a reasoning message, opened and closed,
+    /// and the answer's header. Opened at the answer alone, the INT4 release repeated one sentence in most essays.</summary>
+    private const string DirectAnswer = " to=self<|message|><|eom|><|start|>assistant to=user<|message|>";
+    private const string AnswerHeader = " to=user<|message|>";
+
     [Fact]
-    public void ThinkingOffPrimesTheAnswerAndToolRoundsStayOpen()
+    public void ThinkingOffClosesTheReasoningAndOpensTheAnswerAndOtherRoundsStayOpen()
     {
-        Assert.EndsWith("<|start|>assistant to=user<|message|>", Render([new() { Role = "user", Content = "Hi" }], thinking: false));
+        List<ChatMessage> messages = [new() { Role = "user", Content = "Hi" }];
+        Assert.EndsWith("<|message|>Hi<|eot|><|start|>assistant" + DirectAnswer, Render(messages, thinking: false));
         var tools = new List<ToolFunction> { new() { Name = "time.get", Description = "Get time.", Parameters = new() } };
-        Assert.EndsWith("<|start|>assistant", Render([new() { Role = "user", Content = "Hi" }], thinking: false, tools: tools));
+        Assert.EndsWith("Hi<|eot|><|start|>assistant", Render(messages, thinking: false, tools: tools));
+        Assert.EndsWith("Hi<|eot|><|start|>assistant", Render(messages, thinking: true));
+    }
+
+    /// <summary>The pipeline records the suffix, tells every parser about it (a constrained reply's too), and a structured reply is
+    /// constrained from its first token: the prompt has already written the whole header.</summary>
+    [Fact]
+    public void TheDirectAnswerIsRecordedAnnouncedAndConstrainedFromItsFirstToken()
+    {
+        var tokenizer = new Utf8Tokenizer();
+        List<int> prompt = tokenizer.Encode(Render([new() { Role = "user", Content = "Hi" }], thinking: false));
+        Assert.Equal(DirectAnswer, ChatGenerationPipeline.RecordedGenerationSuffix(tokenizer, prompt, Arch, false, Template));
+        var json = new SamplingConfig { Grammar = new GrammarConstraint(Grammar.JsonObject(), tokenizer) };
+        Assert.True(ChatGenerationPipeline.AnnouncesGenerationSuffix(Arch, Template, DirectAnswer));
+        Assert.True(ChatGenerationPipeline.AnnouncesGenerationSuffix(Arch, Template, DirectAnswer, json));
+        Assert.Null(OutputParserFactory.GrammarActivationTrigger(Arch, enableThinking: false));
+        EmittedAssistantTurn emitted = ChatGenerationPipeline.BuildEmittedTurn(Arch, "{\"sum\":5}", false, null, DirectAnswer, false);
+        Assert.Equal("{\"sum\":5}", emitted.Content);
+        Assert.True(string.IsNullOrEmpty(emitted.Thinking));
+    }
+
+    /// <summary>A template that opens the answer itself is left as it is, and its header is recorded and announced as before.</summary>
+    [Fact]
+    public void ATemplateThatOpensTheAnswerItselfKeepsItsOwnHeader()
+    {
+        const string routed = "{% for m in messages %}{{ m.content }}{% endfor %}<|start|>assistant to=user<|message|>";
+        var tokenizer = new Utf8Tokenizer();
+        string prompt = ChatTemplate.RenderFromGgufTemplate(routed, [new() { Role = "user", Content = "Hi" }], architecture: Arch);
+        Assert.Equal("Hi<|start|>assistant" + AnswerHeader, prompt);
+        Assert.Equal(AnswerHeader, ChatGenerationPipeline.RecordedGenerationSuffix(tokenizer, tokenizer.Encode(prompt), Arch, false, routed));
+        Assert.True(ChatGenerationPipeline.AnnouncesGenerationSuffix(Arch, routed, AnswerHeader));
+        Assert.False(ChatGenerationPipeline.AnnouncesGenerationSuffix(Arch, routed, ""));
     }
 
     [Fact]
@@ -121,22 +160,46 @@ public sealed class MuseGlimmer15ProtocolTests
         Assert.Equal("time.get", Assert.Single(parsed.ToolCalls!).Name);
     }
 
+    /// <summary>Every prompt begins with all that the turns before it left in the cache (their prompts, their tokens, the end of the
+    /// turn), also when the thinking switch changes between turns.</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AFollowUpExtendsTheCachedTurnExactly(bool thinking)
+    [InlineData(false, false, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    public void EachTurnExtendsTheCachedConversationExactly(bool first, bool second, bool third)
     {
         var tokenizer = new Utf8Tokenizer();
         var renderer = new KVCachePromptRenderer(new GgufPromptRenderer());
-        List<ChatMessage> messages = [new() { Role = "user", Content = "What is 2 + 3?" }];
-        List<int> first = renderer.RenderToTokens(tokenizer, Template, messages, Arch, true, out _, out string trailing, tools: null, enableThinking: thinking);
-        List<int> raw = tokenizer.Encode(thinking ? " to=self<|message|>Add.<|eom|><|start|>assistant to=user<|message|>5." : "5.");
-        messages.Add(new() { Role = "assistant", Content = "5.", RawOutputTokens = raw,
-            RawGenerationSuffix = thinking ? "" : " to=user<|message|>", RawPromptTrailingWhitespace = trailing });
-        messages.Add(new() { Role = "user", Content = "And 2 + 4?" });
-        List<int> next = renderer.RenderToTokens(tokenizer, Template, messages, Arch, true, tools: null, enableThinking: thinking);
-        int[] prefix = first.Concat(raw).Concat(tokenizer.Encode("<|eot|>")).ToArray();
-        Assert.Equal(prefix, next.Take(prefix.Length));
+        List<ChatMessage> messages = [];
+        int[] cached = [];
+        foreach (bool thinking in new[] { first, second, third })
+        {
+            messages.Add(new() { Role = "user", Content = $"What is {messages.Count} + 3?" });
+            List<int> prompt = renderer.RenderToTokens(tokenizer, Template, messages, Arch, true, out _, out string trailing, tools: null, enableThinking: thinking);
+            Assert.Equal(cached, prompt.Take(cached.Length));
+            string suffix = ChatGenerationPipeline.RecordedGenerationSuffix(tokenizer, prompt, Arch, thinking, Template);
+            Assert.EndsWith("3?<|eot|><|start|>assistant" + suffix, tokenizer.Decode(prompt));
+            string answer = $"{messages.Count + 2}.";
+            List<int> raw = tokenizer.Encode(thinking ? " to=self<|message|>Add.<|eom|><|start|>assistant to=user<|message|>" + answer : answer);
+            messages.Add(new() { Role = "assistant", Content = answer, RawOutputTokens = raw, RawGenerationSuffix = suffix, RawPromptTrailingWhitespace = trailing });
+            cached = [.. prompt, .. raw, .. tokenizer.Encode("<|eot|>")];
+        }
+    }
+
+    /// <summary>A turn whose prompt opened the answer alone (recorded by an earlier version) is rendered back as it was cached.</summary>
+    [Fact]
+    public void ATurnRecordedWithTheAnswerHeaderAloneIsRenderedBackAsItWas()
+    {
+        var tokenizer = new Utf8Tokenizer();
+        List<ChatMessage> messages =
+        [
+            new() { Role = "user", Content = "What is 2 + 3?" },
+            new() { Role = "assistant", Content = "5.", RawOutputTokens = tokenizer.Encode("5."), RawGenerationSuffix = AnswerHeader, RawPromptTrailingWhitespace = "" },
+            new() { Role = "user", Content = "And 2 + 4?" },
+        ];
+        string next = tokenizer.Decode(new KVCachePromptRenderer(new GgufPromptRenderer()).RenderToTokens(tokenizer, Template, messages, Arch, true, tools: null, enableThinking: false));
+        Assert.EndsWith("What is 2 + 3?<|eot|><|start|>assistant" + AnswerHeader + "5.<|eot|><|start|>user<|message|>And 2 + 4?<|eot|><|start|>assistant" + DirectAnswer, next);
     }
 
     private sealed class Utf8Tokenizer : ITokenizer

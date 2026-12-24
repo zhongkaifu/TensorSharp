@@ -2785,12 +2785,14 @@ namespace TensorSharp.Runtime
         {
             // The thinking-off, tool-free prompt can finish the answer header before
             // sampling. Its first generated letter is then content, not a partial
-            // routing header to buffer until the next control tag or stream end.
-            if (string.Equals(suffix, " to=user<|message|>", StringComparison.Ordinal))
-            {
-                _currentRecipient = "user";
-                _state = MState.ParsingContent;
-            }
+            // routing header to buffer until the next control tag or stream end. The
+            // header is the last one: a closed reasoning message may precede it, or
+            // more of the prompt when a caller passes its whole tail.
+            if (suffix == null || !suffix.EndsWith(HeaderEndTag, StringComparison.Ordinal))
+                return;
+            int start = suffix.LastIndexOf(MsgStartTag, StringComparison.Ordinal);
+            ParseHeader(suffix[(start < 0 ? 0 : start + MsgStartTag.Length)..^HeaderEndTag.Length]);
+            _state = MState.ParsingContent;
         }
 
         public ParsedOutput Add(string text, bool done)

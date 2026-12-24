@@ -562,7 +562,11 @@ namespace TensorSharp.Runtime
                 TypedMediaParts = MuseVideoFrames.TypedParts,
                 CapsVideoFrames = true,
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
-                DirectAnswerGenerationSuffix = " to=user<|message|>",
+                // A reasoning message, opened and closed, before the answer's header. Opened at the answer alone, the released
+                // INT4 checkpoint often repeats one sentence to the end, or only echoes the question, under greedy sampling
+                // (5 of 6 essays, in llama.cpp 4 to 5 of 6; also ordinary chat turns). None of these does with this prompt,
+                // which is also what llama.cpp writes for a thinking budget of 0.
+                DirectAnswerGenerationSuffix = " to=self<|message|><|eom|><|start|>assistant to=user<|message|>",
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = "<|eom|><|start|>assistant to=user<|message|>",
                 ThinkingBudgetToolTransitionText = "<|eom|><|start|>assistant",

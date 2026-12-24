@@ -50,17 +50,20 @@ drafter, `--spec --spec-type ngram` drafts by suffix match over the context
 
 ### Structured output
 
-The generation prompt ends at `<|start|>assistant`, so a normal reply begins
-with its own routing header (` to=self<|message|>` for reasoning,
-` to=user<|message|>` or `<|message|>` for the answer). With
-`response_format` the JSON grammar enforces from the first token, so the model
-writes the object with no header at all. `MuseGlimmerOutputParser` treats a
-reply that cannot start a header (JSON's `{`, `[`, `"`, a digit) as answer
-content, and at the end of the stream it returns unframed text instead of
-dropping it. Before, it waited for a `<|message|>` that the grammar made
-impossible: the stream delivered `content: null` and `json_schema` returned
-HTTP 422 after generating the correct object (campaign 2026-09-16, B6). The
-non-streaming path now also validates the parsed content, not the raw stream.
+The template's generation prompt ends at `<|start|>assistant`, where a reply
+writes its own routing header (` to=self<|message|>` for reasoning,
+` to=user<|message|>` or `<|message|>` for the answer). With thinking off and no
+tools TensorSharp completes the prompt up to the answer itself, so the first
+token is answer text, and the JSON grammar of `response_format` (which does not
+combine with tools) enforces from it. After a prompt that ends at the bare
+marker the model, held to the grammar, writes the object with no header at all:
+`MuseGlimmerOutputParser` treats a reply that cannot start a header (JSON's `{`,
+`[`, `"`, a digit) as answer content, and at the end of the stream it returns
+unframed text instead of dropping it. Before, it waited for a `<|message|>` that
+the grammar made impossible: the stream delivered `content: null` and
+`json_schema` returned HTTP 422 after generating the correct object (campaign
+2026-09-16, B6). The non-streaming path now also validates the parsed content,
+not the raw stream.
 `response_format` also combines with `"think": true`. The model reasons in a
 ` to=self<|message|>` message and then opens its answer with
 `<|start|>assistant to=user<|message|>`, so the protocol declares
@@ -83,6 +86,7 @@ its chat template and reports it as `muse-glimmer-1.5`. What differs, and what T
 |---|---|---|
 | Weights | INT4 in groups of 256, trained with quantization, stored losslessly as Q4_K | packed for TensorSharp's own INT8 x INT4 products where the GPU has them (below), each backend's Q4_K elsewhere |
 | Reasoning levels | `low`, `medium`, `high`, `xhigh` (reasoning strength 8 / 32 / 256 / 512; `xhigh` is the template's default) | `reasoning_effort` and the CLI's and Web UI's effort levels |
+| Thinking off | no switch in the template: `low` is the least | reasoning strength 8, and without tools the prompt opens and closes an empty reasoning message before the answer. Opened at the answer alone, as 1.0's prompt is, greedy answers often repeated one sentence to the end (5 of 6 essays, in llama.cpp 4 to 5 of 6, and some chat turns); none of them does now. With tools the prompt stays open: the model reasons briefly, then answers or calls |
 | Channels | `to=self` (reasoning), `to=commentary` (updates while it works), `to=user` | commentary is delivered as content |
 | Tools | one ATEM call a message, parallel calls as consecutive messages | as published |
 | Media | images and video: a clip is timed pairs of frames, each pair one temporal patch of the tower | `image_url` and `video_url` parts; frames with timestamps are one clip, without them stills |

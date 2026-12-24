@@ -2259,6 +2259,7 @@ namespace TensorSharp.Cli
                     Content = content,
                     Thinking = thinking,
                     RawOutputTokens = generatedTokens,
+                    RawGenerationSuffix = CliOutputParser.GenerationSuffix(model, inputTokens, enableThinking),
                     RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                 });
             }
@@ -4311,6 +4312,7 @@ namespace TensorSharp.Cli
                     Content = parsed.Content ?? "",
                     Thinking = parsed.Thinking ?? "",
                     RawOutputTokens = generatedTokens,
+                    RawGenerationSuffix = CliOutputParser.GenerationSuffix(model, inputTokens, enableThinking),
                     RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                 });
             }

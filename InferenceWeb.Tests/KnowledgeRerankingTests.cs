@@ -329,6 +329,7 @@ public sealed class KnowledgeRerankingTests : IDisposable
 
     [Theory]
     [InlineData("muse-glimmer", " to=user<|message|>", "{\"scores\":[[0,0],[1,2],[2,3]]}<|eot|>")]
+    [InlineData("muse-glimmer-1.5", " to=self<|message|><|eom|><|start|>assistant to=user<|message|>", "{\"scores\":[[0,0],[1,2],[2,3]]}<|eot|>")]
     [InlineData("gemma4", null, "<|channel>final<channel|>{\"scores\":[[0,0],[1,2],[2,3]]}")]
     [InlineData("nemotron_h", null, "{\"scores\":[[0,0],[1,2],[2,3]]}")]
     public async Task RankerParsesProtocolFramesBeforeStrictJsonValidation(string architecture, string? suffix, string output)

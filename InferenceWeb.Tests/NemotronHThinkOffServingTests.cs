@@ -576,6 +576,123 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         }
     }
 
+    // ---------------------------------------------------------------- Muse Glimmer 1.5: the prompt closes the reasoning itself
+
+    private const string MuseHeader = " to=user<|message|>";
+    /// <summary>A thinking-off, tool-free prompt's end: the reasoning message opened and closed, then the answer's header.</summary>
+    private const string MuseDirectAnswer = "<|start|>assistant to=self<|message|><|eom|><|start|>assistant" + MuseHeader;
+
+    /// <summary>
+    /// Every surface gives its client the reply as the answer, from its first character: no reasoning (not an empty block
+    /// either) and nothing of the framing, whether the prompt wrote the header or, with the sub-agent tools declared, the
+    /// model did.
+    /// </summary>
+    [Theory]
+    [InlineData("chat", true, false)]
+    [InlineData("chat", false, false)]
+    [InlineData("chat", true, true)]
+    [InlineData("chat", false, true)]
+    [InlineData("responses", true, false)]
+    [InlineData("responses", false, false)]
+    [InlineData("responses", true, true)]
+    [InlineData("messages", true, false)]
+    [InlineData("messages", false, false)]
+    [InlineData("messages", true, true)]
+    [InlineData("ollama", true, false)]
+    [InlineData("ollama", false, false)]
+    [InlineData("ollama", true, true)]
+    public async Task Muse15_AClientGetsTheAnswerAlone(string surface, bool stream, bool loop)
+    {
+        (string text, int pieces, string body) = await Muse(surface, stream, loop, Answer);
+
+        Assert.Equal(Answer, text);
+        Assert.DoesNotMatch("\"type\":\"(thinking|reasoning|response\\.reasoning[^\"]*)\"|\"(thinking|reasoning_content)\":\"", body);
+        Assert.DoesNotMatch(@"to=(self|user)|<\||u003C\|", body);
+        Assert.True(pieces >= (stream ? 10 : 1), $"{pieces} pieces: the reply was held");
+        Assert.Contains((loop ? "<|eot|><|start|>assistant" + MuseHeader : "<|eot|>" + MuseDirectAnswer) + Answer, _muse!.Fed.ToString());
+    }
+
+    /// <summary>A structured reply is the object from its first token, whole and streamed.</summary>
+    [Theory]
+    [InlineData("json_object", true)]
+    [InlineData("json_object", false)]
+    [InlineData("json_schema", true)]
+    [InlineData("json_schema", false)]
+    public async Task Muse15_AStructuredReplyArrivesWhole(string kind, bool stream)
+    {
+        string format = kind == "json_object" ? "{\"type\":\"json_object\"}"
+            : "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"count\",\"strict\":true,\"schema\":{\"type\":\"object\","
+              + "\"properties\":{\"count\":{\"type\":\"integer\"}},\"required\":[\"count\"],\"additionalProperties\":false}}}";
+        (string text, _, string body) = await Muse("chat", stream, loop: false, "{\"count\":7}", "\"response_format\":" + format);
+
+        Assert.Equal("{\"count\":7}", text);
+        Assert.DoesNotContain("reasoning_content\":\"", body);
+        Assert.Contains(MuseDirectAnswer + "{\"count\":7}", _muse!.Fed.ToString());
+    }
+
+    /// <summary>The page gets the answer token by token, with nothing to take back and no thinking section, on each of its paths.</summary>
+    [Theory]
+    [InlineData(WebUiPath.Plain)]
+    [InlineData(WebUiPath.Skills)]
+    [InlineData(WebUiPath.Agents)]
+    public async Task Muse15_ThePageShowsTheAnswerAlone(WebUiPath path)
+    {
+        List<Frame> frames = await WebUi(MuseHeader + Answer, path, think: false, muse: true);
+
+        Assert.DoesNotContain(frames, f => f.Thinking != null || f.Replace != null);
+        Assert.Equal(Answer, string.Concat(frames.Select(f => f.Token)));
+        Assert.True(frames.Count(f => f.Token is { Length: > 0 }) >= 10, "the reply was held");
+        Assert.Equal(path == WebUiPath.Plain, _muse!.Fed.ToString().Contains(MuseDirectAnswer + Answer, StringComparison.Ordinal));
+    }
+
+    /// <summary>A surface's answer to one question: the reply's text, in how many pieces it came, and the whole response.</summary>
+    private async Task<(string Text, int Pieces, string Body)> Muse(string surface, bool stream, bool loop, string reply, string extra = "")
+    {
+        string request = "{\"model\":\"probe.gguf\",\"stream\":" + (stream ? "true" : "false") + LoopField(loop) + (extra.Length == 0 ? "" : "," + extra)
+            + (surface == "responses" ? ",\"input\":\"How many lines?\",\"max_output_tokens\":900}"
+                : ",\"messages\":[{\"role\":\"user\",\"content\":\"How many lines?\"}],"
+                  + (surface == "ollama" ? "\"think\":false,\"options\":{\"num_predict\":900}}" : "\"max_tokens\":900}"));
+        // The header is the reply's when the prompt did not write it: the script goes on from what the prompt ends with.
+        string body = await Invoke(Service(MuseHeader + reply, muse: true), request, Options(skills: false), async (svc, options, ctx) =>
+        {
+            using var store = new InMemoryResponsesStore();
+            await (surface switch
+            {
+                "chat" => new OpenAIChatAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(), NullLoggerFactory.Instance).ChatCompletionsAsync(ctx),
+                "responses" => new OpenAIResponsesAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(), NullLoggerFactory.Instance, store).CreateResponseAsync(ctx),
+                "messages" => new AnthropicMessagesAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(), NullLoggerFactory.Instance).MessagesAsync(ctx),
+                _ => new OllamaAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(), NullLoggerFactory.Instance).ChatAsync(ctx),
+            });
+        });
+        IEnumerable<JsonElement> parts = stream && surface != "ollama" ? SseData(body)
+            : body.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => JsonDocument.Parse(line).RootElement);
+        List<string> pieces = parts.Select(part => (surface, stream) switch
+        {
+            ("chat", true) => At(part, "choices", 0, "delta", "content"),
+            ("chat", false) => At(part, "choices", 0, "message", "content"),
+            ("responses", true) => At(part, "type") == "response.output_text.delta" ? At(part, "delta") : "",
+            ("responses", false) => At(part, "output", 0, "content", 0, "text"),
+            ("messages", true) => At(part, "delta", "text"),
+            ("messages", false) => At(part, "content", 0, "text"),
+            _ => At(part, "message", "content"),
+        }).Where(piece => piece.Length > 0).ToList();
+        return (string.Concat(pieces), pieces.Count, body);
+    }
+
+    /// <summary>The string at a path of property names and array indexes, or empty.</summary>
+    private static string At(JsonElement element, params object[] path)
+    {
+        foreach (object step in path)
+        {
+            if (step is string name ? element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(name, out element)
+                : element.ValueKind != JsonValueKind.Array || element.GetArrayLength() <= (int)step)
+                return "";
+            if (step is int index)
+                element = element[index];
+        }
+        return element.ValueKind == JsonValueKind.String ? element.GetString()! : "";
+    }
+
     // ---------------------------------------------------------------- surfaces
 
     private Task<string> OpenAIChat(string script, bool stream, bool loop, string extra = "", bool lfm3 = false,
@@ -589,9 +706,9 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
                 NullLoggerFactory.Instance).ChatCompletionsAsync(ctx));
     }
 
-    private async Task<List<Frame>> WebUi(string script, WebUiPath path, bool think, int maxTokens = 900)
+    private async Task<List<Frame>> WebUi(string script, WebUiPath path, bool think, int maxTokens = 900, bool muse = false)
     {
-        using ModelService service = Service(script);
+        using ModelService service = Service(script, muse: muse);
         service.LoadModel(_model, null, "cpu");
         var sessions = new SessionManager();
         ChatSession session = sessions.CreateSession();
@@ -679,11 +796,14 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         return await new StreamReader(context.Response.Body).ReadToEndAsync();
     }
 
-    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false)
+    private ScriptModel? _muse;
+
+    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false)
     {
         var service = new ModelService(NullLogger<ModelService>.Instance,
             (path, _, _, _) => lfm3
                 ? new ScriptModel(path, Lfm3Template, script, msPerToken, "lfm3", "<|im_start|>assistant\n")
+                : muse ? _muse = new ScriptModel(path, MuseGlimmer15ProtocolTests.Template, script, msPerToken, "muse-glimmer-1.5", "<|start|>assistant")
                 : new ScriptModel(path, ReasoningTemplate, script, msPerToken));
         service.EngineHost.SchedulerConfigOverride = new SchedulerConfig
         {
@@ -723,6 +843,9 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         private readonly string _script;
         private readonly StringBuilder _seen = new();
 
+        /// <summary>Everything the model was ever given, prompts and replies.</summary>
+        public StringBuilder Fed { get; } = new();
+
         private readonly int _msPerToken;
 
         public ScriptModel(string path, string template, string script, int msPerToken, string architecture = "nemotron_h",
@@ -748,7 +871,10 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
             if (_msPerToken > 0 && tokens.Length == 1)
                 Thread.Sleep(_msPerToken);
             foreach (int token in tokens)
+            {
                 _seen.Append((char)token);
+                Fed.Append((char)token);
+            }
             var logits = new float[128];
             logits[Next()] = 10;
             return logits;

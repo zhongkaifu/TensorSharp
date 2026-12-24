@@ -184,7 +184,8 @@ exits 2). There is no n-gram path: `SpeculationProfitable => HasDFlash`.
 These parts are keyed by architecture in `TensorSharp.Runtime` and do not depend on the model class:
 
 * `ChatProtocolRegistry` `muse-glimmer`. It sets `TemplateAssistantHeaderAnchor` (KV-reuse rendering),
-  `DirectAnswerGenerationSuffix` (" to=user<|message|>"), the thinking-budget transitions
+  `DirectAnswerGenerationSuffix` (" to=user<|message|>"; 1.5's protocol closes an empty `to=self` message
+  first, see [the model page](../models/muse-glimmer.md#muse-glimmer-15)), the thinking-budget transitions
   (`<|eom|><|start|>assistant to=user<|message|>`), reasoning effort, the grammar trigger for JSON
   with thinking, and the media placeholders.
 * `MuseGlimmerOutputParser`. It maps the `to=self` channel to thinking and parses ATEM XML tool

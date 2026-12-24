@@ -171,8 +171,9 @@ namespace TensorSharp.Runtime
         public bool ThinkingBudgetUsesOutputParser { get; init; }
 
         /// <summary>
-        /// Routing header to complete after <see cref="TemplateAssistantHeaderAnchor"/>
-        /// when generating a direct answer with neither reasoning nor tools enabled.
+        /// Text to complete the prompt with after <see cref="TemplateAssistantHeaderAnchor"/>
+        /// when generating a direct answer with neither reasoning nor tools enabled: the
+        /// answer's routing header, after an empty reasoning message where the family needs one.
         /// Applied only when the rendered generation prompt ends at that bare anchor.
         /// It is recorded from the actual prompt for parsing and raw-token replay;
         /// it must not be assumed for older turns whose model emitted its own header.
