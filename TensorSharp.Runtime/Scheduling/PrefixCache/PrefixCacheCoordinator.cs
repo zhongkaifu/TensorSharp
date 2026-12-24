@@ -121,14 +121,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             var span = media[i];
             spans[i] = MediaSpanRecord.FromContentId(span.Start, span.End, span.ContentId);
         }
-        ScopeId scope;
-        if (sequence.CacheScope is null)
-            scope = ScopeId.NewFresh();
-        else
-        {
-            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(sequence.CacheScope));
-            scope = ScopeId.FromHex(Convert.ToHexString(digest.AsSpan(0, 16)));
-        }
+        ScopeId scope = sequence.CacheScope is null ? ScopeId.NewFresh() : ScopeOf(sequence.CacheScope);
         int scopeIx = _tree.InternScope(scope, sequence.CacheScope is null ? ScopeKind.Unscoped : ScopeKind.Session);
         var key = RadixKeyBuilder.BuildPrompt(sequence.PromptTokens, spans, _tree.KeyPool);
         _requests.Add(sequence, new RequestKey(key, scopeIx, spans));
@@ -1030,6 +1023,21 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         => _cacheModel.CanMaterialize(payloadKey, payloadTokens, targetTokens);
     public bool CanRewindPrimary(int payloadTokens, int targetTokens)
         => _cacheModel.CanRewindPrimary(payloadTokens, targetTokens);
+
+    public bool IsStateOf(string payloadKey, string cacheScope)
+    {
+        if (!_tree.TryGetNodeByKey(payloadKey, out RadixNode node) || !_tree.Scopes.TryGetIndex(ScopeOf(cacheScope), out int scope)
+            || node.ScopeIx != scope)
+            return false;
+        // (A scope that trusts its clients with each other's prefixes holds many conversations: its newest is the one kept.)
+        for (RadixNode? n = _tree.Scopes[scope].NewestLeaf; n is not null && n.ScopeIx == scope; n = n.Parent)
+            if (ReferenceEquals(n, node)) return true;
+        return false;
+    }
+
+    /// <summary>The tree's id of a request's cache scope: its digest, never the session id or client key it names.</summary>
+    private static ScopeId ScopeOf(string cacheScope)
+        => ScopeId.FromHex(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheScope)).AsSpan(0, 16)));
 
     internal void Drain()
     {

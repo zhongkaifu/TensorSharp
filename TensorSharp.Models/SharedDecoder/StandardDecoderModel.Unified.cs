@@ -697,6 +697,16 @@ namespace TensorSharp.Models
                 float[] logits = SlotApiAcrossNodes ? ForwardPromptOnThisNode(tokens) : ForwardPrompt(tokens);
                 return (float[])logits?.Clone();
             }
+            catch (Exception ex)
+            {
+                // What the chunk staged beyond the rows that ran is not another forward's.
+                DropPendingMedia();
+                _pendingPositionTable = null;
+                if (ex is not InvalidOperationException || !IsGraphAllocationFailure(ex) || SlotApiAcrossNodes) throw;
+                // As a step over slots reports it. (A mesh's stages may have run some layers of the rows: they are not taken again.)
+                throw StepWithoutMemory(ex, tokens.Length, !_mesh.IsSingleDevice ? null
+                    : new Dictionary<string, int>(StringComparer.Ordinal) { [requestId] = _cacheSeqLen - start });
+            }
             finally
             {
                 RestorePrimaryCache();

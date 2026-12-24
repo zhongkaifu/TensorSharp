@@ -360,6 +360,10 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
     /// <summary>Append a NextN/MTP block (blk.{Layers}: gated full attention, dense FFN and the
     /// nextn projection and norms), as Qwen 3.6 / 3.8 checkpoints ship.</summary>
     public bool NextN { get; init; }
+    /// <summary>Qwen-VL's picture tokens as the last three of the vocabulary (<see cref="VisionStart"/>, <see cref="ImagePad"/>,
+    /// <see cref="VisionEnd"/>), for a fixture with a vision tower.</summary>
+    public bool ImageTokens { get; init; }
+    public const int VisionStart = Vocab - 3, ImagePad = Vocab - 2, VisionEnd = Vocab - 1;
 
     /// <summary>A file whose greedy continuation depends on the history: with the tied head these
     /// small files repeat their last token (0/12 argmax changes when only the history changes);
@@ -393,6 +397,13 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
             new U32 { Key = $"{a}.rope.dimension_count", V = 64 },
         };
         AddByteTokenizer(kv, Vocab, bos: 1, eos: 2);
+        if (ImageTokens)
+        {
+            var tokens = (List<string>)((StrArr)kv.Find(k => k.Key == "tokenizer.ggml.tokens")!).V;
+            int[] types = (int[])((I32Arr)kv.Find(k => k.Key == "tokenizer.ggml.token_type")!).V;
+            (tokens[VisionStart], tokens[ImagePad], tokens[VisionEnd]) = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>");
+            types[VisionStart] = types[ImagePad] = types[VisionEnd] = 3;   // control
+        }
 
         var t = new List<Tensor>
         {

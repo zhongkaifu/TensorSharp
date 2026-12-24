@@ -69,6 +69,9 @@ namespace TensorSharp.Models
             // encoder may yield the GPU lock between two images, and another request's
             // insert must not evict (and dispose) the first image's tensor meanwhile.
             public List<CachedEmbedding> Pinned { get; } = new();
+
+            // The device room this request's encoders ask for.
+            public MediaRoomRequest Room { get; init; }
         }
 
         // The embedding cache is keyed by media CONTENT (MediaContentId), so an API
@@ -248,6 +251,10 @@ namespace TensorSharp.Models
                && path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
 
         public List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string requestId = null)
+            => ProcessPromptTokens(history, inputTokens, requestId, cacheScope: null, CancellationToken.None);
+
+        public List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string requestId, string cacheScope,
+            CancellationToken cancellationToken)
         {
             // An encode is a use of the model the engine does not see: registered so an
             // unload waits for it (or stops it at its next yield) instead of freeing the
@@ -256,7 +263,8 @@ namespace TensorSharp.Models
                 throw new ModelUnloadedException();
             try
             {
-                return ProcessPromptTokensCore(history, inputTokens, requestId);
+                using var room = new MediaRoomRequest(requestId, cacheScope, cancellationToken);
+                return ProcessPromptTokensCore(history, inputTokens, requestId, room);
             }
             finally
             {
@@ -264,12 +272,42 @@ namespace TensorSharp.Models
             }
         }
 
-        private List<int> ProcessPromptTokensCore(List<ChatMessage> history, List<int> inputTokens, string requestId)
+        /// <summary>
+        /// The family's expansion, its encoders' runs included. An encoder the device has no memory for gets room from the model
+        /// (<see cref="ModelBase.MakeRoomForMedia"/>: idle state given back, then a running request's end waited for) and the
+        /// expansion runs again: what it encoded before comes from the media caches. It ends with the media encoded or with the
+        /// model's refusal, which the hosts answer with. One place for every family's pictures, clips and recordings.
+        /// </summary>
+        private List<int> Expand(IMultimodalPromptExpander expander, PreparationContext current, List<ChatMessage> history, List<int> inputTokens)
+        {
+            while (true)
+            {
+                try
+                {
+                    return expander.ExpandMultimodalPrompt(this, history, inputTokens);
+                }
+                catch (Exception ex) when (DeviceMemoryFailure.Is(ex))
+                {
+                    current.Room.Failed(ex);
+                }
+                _model.MakeRoomForMedia(current.Room);
+                current.Vision.Clear();
+                current.Audio.Clear();
+            }
+        }
+
+        /// <summary>Before an encoder runs on media no cache holds.</summary>
+        private void EnsureRoomForEncoder()
+        {
+            if (_preparation.Value?.Room is { } room) _model.EnsureRoomForEncoder(room);
+        }
+
+        private List<int> ProcessPromptTokensCore(List<ChatMessage> history, List<int> inputTokens, string requestId, MediaRoomRequest room)
         {
             string key = NormalizeRequestId(requestId);
             var previous = _preparation.Value;
             var current = new PreparationContext(key,
-                GetOrCreateBucket(_visionByRequest, key), GetOrCreateBucket(_audioByRequest, key));
+                GetOrCreateBucket(_visionByRequest, key), GetOrCreateBucket(_audioByRequest, key)) { Room = room };
             _preparation.Value = current;
             try
             {
@@ -278,7 +316,7 @@ namespace TensorSharp.Models
                 if (history == null || history.Count == 0 || inputTokens == null || inputTokens.Count == 0)
                     return inputTokens;
                 if (_model is IMultimodalPromptExpander expander)
-                    return expander.ExpandMultimodalPrompt(this, history, inputTokens);
+                    return Expand(expander, current, history, inputTokens);
 
                 // A model that declares it can SEE but names no expander leaves its
                 // image placeholders in the prompt as ordinary text and never queues a
@@ -642,6 +680,7 @@ namespace TensorSharp.Models
             if (misses.Count == 0)
                 return new List<CachedEmbedding>(result);
 
+            EnsureRoomForEncoder();
             IReadOnlyList<EncodedMedia> encoded = encodeMissing(misses.ConvertAll(m => m.Index));
             if (encoded == null || encoded.Count != misses.Count)
                 throw new InvalidOperationException(
@@ -692,6 +731,7 @@ namespace TensorSharp.Models
 
             if (cached != null)
                 RemoveCachedEmbedding(cache, key, cached);
+            EnsureRoomForEncoder();
             CachedEmbedding fresh = factory(fullPath);
             if (contentHash != null && TryTakeRacedEntry(cache, key, fresh, out CachedEmbedding raced))
                 return raced;

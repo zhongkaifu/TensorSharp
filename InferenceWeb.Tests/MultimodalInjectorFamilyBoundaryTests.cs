@@ -47,6 +47,8 @@ public class MultimodalInjectorFamilyBoundaryTests
     {
         typeof(ModelBase),
         typeof(ModelUnloadedException),
+        typeof(MediaRoomRequest),      // the device room every family's encoders ask the model for
+        typeof(DeviceMemoryFailure),
         typeof(IVisionCapableModel),
         typeof(IAudioCapableModel),
         typeof(IAudioEncoderLoader),

@@ -606,7 +606,11 @@ declined otherwise: releasing conversations for it cost the next one in line its
 The primary cache, which no request runs on, starts at a fresh slot's cells and gives its copies back after the
 warm-up; the expert placement still reserves the window. A slot the device has no memory for with everything idle
 given back is refused with the bytes needed and free (`PlaceRefusedCopies`; HTTP 507), or waits beside running
-requests; a request that waits hands the conversation it adopted back to the prefix cache.
+requests; a request that waits hands the conversation it adopted back to the prefix cache. Encoders ask through one
+place for every family (`ModelMultimodalInjector.Expand`): the expansion whose encoder found no memory runs again
+once `MakeRoomForMedia` gave idle state back or a running request finished, what it encoded before coming from the
+media caches, or ends with the model's refusal. A prompt step with media that finds no graph memory gives idle state
+back as a step over slots does and, beside running requests, its slot (`BatchExecutor.CompleteMediaWithoutMemory`).
 
 **Decode steps without a trace.** A replayed step was still traced to find its cached graph: about 3,400
 nodes and 0.28 ms per token on Qwen3.6-35B-A3B, 2% of a decode step. `TryAdvanceDecode` skips the trace

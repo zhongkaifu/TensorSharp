@@ -906,9 +906,16 @@ namespace TensorSharp.Models
         /// </summary>
         internal long ReclaimForAllocator(long bytes)
         {
-            if (bytes <= 0 || _engineThread == 0 || Environment.CurrentManagedThreadId != _engineThread
-                || _reclaiming || _slotMutationDepth > 0 || GraphCapturing())
-                return 0;
+            if (bytes <= 0 || _engineThread == 0 || Environment.CurrentManagedThreadId != _engineThread || !ReleasesSlotsNow) return 0;
+            return ReleaseIdleSlots(bytes);
+        }
+
+        private bool ReleasesSlotsNow => !_reclaiming && _slotMutationDepth == 0 && !GraphCapturing();
+
+        /// <summary><see cref="ReclaimForAllocator"/>'s release, from the engine's thread inside a step or from any thread between two
+        /// (a media preparation, which holds the compute lock). The conversations <paramref name="keeps"/> names stay.</summary>
+        private long ReleaseIdleSlots(long bytes, Func<string, bool> keeps = null)
+        {
             _reclaiming = true;
             try
             {
@@ -958,7 +965,7 @@ namespace TensorSharp.Models
                         if (released >= bytes) break;
                         // A slot whose rows checkpoints share is left (its release would free its states only; its
                         // checkpoints, older, go first and leave it whole).
-                        if (slot.K == null || Holds(keep, slot) || HasDependents(slot)) continue;
+                        if (slot.K == null || Holds(keep, slot) || HasDependents(slot) || keeps?.Invoke(key) == true) continue;
                         _retainedSlots.Remove(key);
                         long b = DisposeSlotLater(slot);
                         released += b;

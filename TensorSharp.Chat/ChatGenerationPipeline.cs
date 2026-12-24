@@ -739,7 +739,7 @@ namespace TensorSharp.Server
                     // image/audio preparation cannot leak tensors on overflow
                     // or any other exception before engine submission.
                     injectorBucketCreated = true;
-                    inputTokens = PrepareMediaPrompt(model, cancellationToken, renderHistory, inputTokens, requestId);
+                    inputTokens = PrepareMediaPrompt(model, cancellationToken, renderHistory, inputTokens, requestId, cacheScope);
                     mediaPreparation.Preparations++;
 
                     // Media placeholders expand only after the encoder runs. If that
@@ -768,7 +768,7 @@ namespace TensorSharp.Server
                                 out preparedTrailingWhitespace,
                                 tools: tools, enableThinking: enableThinking, reasoningEffort: reasoningEffort);
                             preparedExpanded = PrepareMediaPrompt(model, cancellationToken,
-                                candidate, preparedUnexpanded, requestId);
+                                candidate, preparedUnexpanded, requestId, cacheScope);
                             mediaPreparation.Preparations++;
                             prepared = candidate;
                             return preparedExpanded.Count;
@@ -2226,11 +2226,11 @@ namespace TensorSharp.Server
 
         private static List<int> PrepareMediaPrompt(
             ModelBase model, CancellationToken cancellationToken,
-            List<ChatMessage> history, List<int> inputTokens, string requestId)
+            List<ChatMessage> history, List<int> inputTokens, string requestId, string cacheScope = null)
         {
             try
             {
-                return model.MultimodalInjector.ProcessPromptTokens(history, inputTokens, requestId);
+                return model.MultimodalInjector.ProcessPromptTokens(history, inputTokens, requestId, cacheScope, cancellationToken);
             }
             catch (ModelUnloadedException ex) when (cancellationToken.IsCancellationRequested)
             {

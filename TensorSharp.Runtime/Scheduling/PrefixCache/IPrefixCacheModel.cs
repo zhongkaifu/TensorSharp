@@ -38,8 +38,14 @@ public readonly record struct MaterializeRequest(
 /// <summary>Where a model reports the payloads it still evicts itself (DEC-23).</summary>
 public interface IPrefixPayloadSink
 {
-    /// <summary>Worker thread only. MUST NOT mutate the tree; the coordinator appends to its
-    /// deferred queue and applies the invalidation before its next tree read.</summary>
+    /// <summary>Whether <paramref name="payloadKey"/> is a state the next request of <paramref name="cacheScope"/>
+    /// (<see cref="SequenceState.CacheScope"/>) may continue: the newest its conversation left, or one on the way to it. Between
+    /// steps, under the model's compute lock.</summary>
+    bool IsStateOf(string payloadKey, string cacheScope) => false;
+
+    /// <summary>On the worker thread, or between its steps under the model's compute lock (a request's media making
+    /// room). MUST NOT mutate the tree; the coordinator appends to its deferred queue and applies the
+    /// invalidation before its next tree read.</summary>
     void OnPayloadInvalidated(string payloadKey, InvalidationReason reason);
 
     /// <summary>Whether a checkpoint other requests started from has no file yet: they are written while no request runs, and gone

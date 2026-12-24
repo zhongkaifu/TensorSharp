@@ -1241,6 +1241,7 @@ namespace TensorSharp.Models
                 }
             }
             _slots.Remove(requestId);
+            NoteSlotLeft();
             _fittedReservations?.Remove(requestId);
             _slotsPrepared?.Remove(requestId);
             _memoryPromptStepCaps?.Remove(requestId);
@@ -1276,6 +1277,7 @@ namespace TensorSharp.Models
             }
             _retainedSlots.Add(key, Retained(slot));
             _slots.Remove(requestId);
+            NoteSlotLeft();
             _fittedReservations?.Remove(requestId);
             _slotsPrepared?.Remove(requestId);
             _memoryPromptStepCaps?.Remove(requestId);
@@ -1428,17 +1430,22 @@ namespace TensorSharp.Models
             // tiers had asserted in host_moe_split_hot_routes on the step after one that found no memory.)
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
-                // With the bytes it asked for and the bytes free, once: a part's failure passes through here again.
-                if (ex is DeviceMemoryExhaustedException { FreeBytes: >= 0 } part)
-                    throw new DeviceMemoryExhaustedException(part.Message, part.InnerException ?? part, RowsRunSince(requestIds, lengths),
-                        part.NeededBytes, part.FreeBytes);
-                long needed = LargestAllocationAsked(ex.Message), free = IsGgmlBackend && DeviceRoomReading() is { } room ? room.Free : -1;
-                string numbers = free < 0 ? "" : string.Create(CultureInfo.InvariantCulture,
-                    $" (a step of {chunks.Sum(c => c?.Length ?? 0):N0} rows asked for {(needed > 0 ? $"{Mib(needed):N0} MiB" : "its compute memory")}, {Mib(free):N0} MiB free)");
-                throw new DeviceMemoryExhaustedException(ex.Message + numbers, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
-                    RowsRunSince(requestIds, lengths), needed, free);
+                throw StepWithoutMemory(ex, chunks.Sum(c => c?.Length ?? 0), RowsRunSince(requestIds, lengths));
             }
             finally { EndSlotReplayCalls(calls); }
+        }
+
+        /// <summary>The failure of a step of <paramref name="rows"/> rows that found no memory for a graph, of which
+        /// <paramref name="rowsRun"/> ran, with the bytes it asked for and the bytes free - once: a part's failure passes here again.</summary>
+        private DeviceMemoryExhaustedException StepWithoutMemory(Exception ex, int rows, IReadOnlyDictionary<string, int> rowsRun)
+        {
+            if (ex is DeviceMemoryExhaustedException { FreeBytes: >= 0 } part)
+                return new DeviceMemoryExhaustedException(part.Message, part.InnerException ?? part, rowsRun, part.NeededBytes, part.FreeBytes);
+            long needed = DeviceMemoryFailure.LargestAllocationAsked(ex.Message), free = IsGgmlBackend && DeviceRoomReading() is { } room ? room.Free : -1;
+            string numbers = free < 0 ? "" : string.Create(CultureInfo.InvariantCulture,
+                $" (a step of {rows:N0} rows asked for {(needed > 0 ? $"{Mib(needed):N0} MiB" : "its compute memory")}, {Mib(free):N0} MiB free)");
+            return new DeviceMemoryExhaustedException(ex.Message + numbers, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
+                rowsRun, needed, free);
         }
 
         /// <summary>Each request's slot length (-1: no slot).</summary>
@@ -1894,9 +1901,6 @@ namespace TensorSharp.Models
             return Math.Min(perSequence, _maxSequenceStepRows);
         }
 
-        private static readonly System.Text.RegularExpressions.Regex AllocationMiB =
-            new(@"allocating ([0-9]+(?:\.[0-9]+)?) MiB", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-
         /// <summary>
         /// A prompt step that found no device memory: the largest allocation its message names (the graph's arena, as ggml-cuda
         /// logged it) over its rows teaches the bytes a prompt row takes, as a step that ran would have. DeepSeek V4.1's first
@@ -1905,22 +1909,13 @@ namespace TensorSharp.Models
         private void LearnPromptRowBytesFromFailure(string message, IReadOnlyList<int[]> chunks)
         {
             if (!MeasuresPromptRows(chunks, out int rows) || rows < MinMemoryPromptStepRows || message == null) return;
-            long most = LargestAllocationAsked(message);
+            long most = DeviceMemoryFailure.LargestAllocationAsked(message);
             long perRow = most / rows;
             if (perRow <= _promptBytesPerRow) return;
             _promptBytesPerRow = perRow;
             _promptBytesPerRowByDevice = null;
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"[{Config.Architecture}] a prompt row takes about {perRow / 1024.0:F0} KiB of compute (a {rows}-row step asked {most >> 20} MiB and found no room)."));
-        }
-
-        /// <summary>The largest allocation a failure's message names, as the backend logged it (0: none).</summary>
-        private static long LargestAllocationAsked(string message)
-        {
-            double most = 0;
-            foreach (System.Text.RegularExpressions.Match m in AllocationMiB.Matches(message ?? ""))
-                if (double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double mib)) most = Math.Max(most, mib);
-            return (long)(most * 1048576.0);
         }
 
         /// <summary>The room a narrowest prompt step wants beyond the shared arena a step regrows in place (0 where nothing was learned).</summary>
