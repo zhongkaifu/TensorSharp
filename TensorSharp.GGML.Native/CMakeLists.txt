@@ -559,6 +559,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
+    # A prompt step's routed experts on the tensor API (tsg_metal_prompt_experts.mm): compiled once a weight format on first use.
+    set(TSG_PROMPT_EXPERTS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_experts.metal")
+    set(TSG_PROMPT_EXPERTS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_experts_source.inc")
+    add_custom_command(OUTPUT "${TSG_PROMPT_EXPERTS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_EXPERTS_INC} -DVAR=kTsgPromptExpertsSource -DMPP=1
+                "-DFILES=${TSG_PROMPT_EXPERTS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_EXPERTS_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_experts.mm "${TSG_PROMPT_EXPERTS_INC}")
+    set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC}")
     # Grouped-query attention on the tensor API (tsg_metal_gqa_attn.mm): a library of its own too.
     set(TSG_GQA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gqa_attn.metal")
     set(TSG_GQA_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gqa_attn_source.inc")

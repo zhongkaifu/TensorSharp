@@ -35,6 +35,7 @@
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_prompt_experts.h"
 #include "tsg_metal_stream.h"
 #include "tsg_metal_gqa_attn.h"
 #include "tsg_metal_dit_segments.h"
@@ -1605,6 +1606,91 @@ namespace
     // against 17.44 behind 20K).
     constexpr std::int64_t kGqaAttentionTokens = 4, kGqaAttentionCells = 1024;
 
+    // ---- a prompt step's routed experts on ggml_metal (tsg_metal_prompt_experts.h)
+
+#if defined(TSG_GGML_USE_METAL)
+    // The rows from which a step's routed experts run on TensorSharp's tiles: where ggml-metal, too, leaves its row-by-row kernels
+    // for matrix products of half rows (ggml_metal_op_mul_mat_id_use_mm: 32 rows, 64 inputs). On an M5 Pro, with 8 of 256 experts a
+    // row, the tiles take K-quants 1.1 to 1.3 times as fast from there on, and Q4_0 as fast up to some hundred rows and faster past them.
+    constexpr std::int64_t kPromptExpertsRows = 32, kPromptExpertsInputs = 64;
+
+    // A resident stack of experts (or the same rows of each of them) those kernels read.
+    bool prompt_experts_stack(TsgGraph* g, const ggml_tensor* w, bool down)
+    {
+        const ggml_tensor* base = w;
+        while (base->view_src != nullptr) base = base->view_src;
+        const Leaf* leaf = leaf_of(g, base);
+        return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && w->ne[3] == 1 && tsg::metal_prompt_experts_reads(w, down);
+    }
+#endif
+
+    // GraphFusion.MoeWeightedReduce over a prompt step's gated experts: down(activation(gate x) * (up x)) of every route times its
+    // weight, a row's routes summed in their order, as one node (TSG_GRAPH_PROMPT_EXPERTS) in place of three products of experts, the
+    // activation, the weights' product and the chain of sums. False, and the region's own ops, where the step is short, the
+    // stacks are of other formats, something else stands between the products, or the device has no tensor API.
+    bool try_lower_prompt_experts(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || g_backend_type != BACKEND_TYPE_METAL) return false;
+#if defined(TSG_GGML_USE_METAL)
+        // Not in a graph whose run takes no nodes of TensorSharp's own (run selection: a rank's, a DiT's, platform convolutions).
+        if (g->ranked || g->wide_token_products || g->dit_regions > 0 || g->fast_convs > 0) return false;
+        ggml_tensor *down = node_at(g, s[0]), *weights = node_at(g, s[1]);
+        ggml_tensor *stack = down->src[0], *act = down->src[1], *ids = down->src[2];
+        if (down->op != GGML_OP_MUL_MAT_ID || act->op != GGML_OP_GLU || act->type != GGML_TYPE_F32 || ids->ne[1] < kPromptExpertsRows
+            || !tsg::metal_prompt_experts_available(graph_backend(g)))
+            return false;
+        const auto plain = [&](const ggml_tensor* t) {   // a product of these routes at ggml's own precisions
+            return t->op == GGML_OP_MUL_MAT_ID && t->src[2] == ids && ggml_get_op_params_i32(t, 1) == GGML_HINT_NONE
+                && ggml_prec_get_acc(t) == GGML_PREC_UNDEFINED && ggml_prec_get_src(t, 1) == GGML_PREC_UNDEFINED;
+        };
+
+        // The activation, its operands past the clamps of a clamped SwiGLU (the gate to (-inf, limit], up to [-limit, limit]).
+        const ggml_glu_op glu = ggml_get_glu_op(act);
+        const bool swapped = ggml_get_op_params_i32(act, 1) != 0;
+        if ((glu != GGML_GLU_OP_SWIGLU && glu != GGML_GLU_OP_GEGLU) || swapped) return false;
+        const int activation = glu == GGML_GLU_OP_GEGLU ? 1 : 0;
+        ggml_tensor *gated = act->src[0], *upped = act->src[1];     // upped null: [gate | up] rows of one product
+        float limit = 0.0f;
+        if (activation == 0 && upped != nullptr && gated->op == GGML_OP_CLAMP && upped->op == GGML_OP_CLAMP)
+        {
+            limit = ggml_get_op_params_f32(gated, 1);
+            if (ggml_get_op_params_f32(gated, 0) != -INFINITY || !(limit > 0.0f) || ggml_get_op_params_f32(upped, 0) != -limit
+                || ggml_get_op_params_f32(upped, 1) != limit)
+                return false;
+            gated = gated->src[0];
+            upped = upped->src[0];
+        }
+        if (!plain(down) || !plain(gated) || (upped != nullptr && (!plain(upped) || upped->src[1] != gated->src[1]))) return false;
+
+        ggml_tensor *gate = gated->src[0], *up = upped != nullptr ? upped->src[0] : nullptr, *x = gated->src[1];
+        const std::int64_t rows = ids->ne[1], routes = ids->ne[0], experts = stack->ne[2], inner = stack->ne[0], hidden = stack->ne[1];
+        if (up == nullptr)
+        {
+            if (gate->ne[1] != 2 * inner) return false;
+            up = ggml_view_3d(g->ctx, gate, gate->ne[0], inner, experts, gate->nb[1], gate->nb[2], static_cast<std::size_t>(inner) * gate->nb[1]);
+            gate = ggml_view_3d(g->ctx, gate, gate->ne[0], inner, experts, gate->nb[1], gate->nb[2], 0);
+        }
+        if (gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[0] != hidden || gate->ne[1] != inner || gate->ne[2] != experts
+            || gate->nb[2] != up->nb[2] || hidden % 64 != 0 || inner < kPromptExpertsInputs || experts > 1024 || rows * routes > INT32_MAX
+            || !prompt_experts_stack(g, gate, false) || !prompt_experts_stack(g, up, false) || !prompt_experts_stack(g, stack, true))
+            return false;
+        if (x->type != GGML_TYPE_F32 || x->ne[0] != hidden || x->ne[1] != 1 || x->ne[2] != rows || x->ne[3] != 1 || ids->type != GGML_TYPE_I32
+            || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(std::int32_t) || weights->type != GGML_TYPE_F32
+            || ggml_nelements(weights) != routes * rows)
+            return false;
+        if (!ggml_is_contiguous(x)) x = ggml_cont(g->ctx, x);
+        if (!ggml_is_contiguous(weights)) weights = ggml_cont(g->ctx, weights);
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_EXPERTS, hidden, rows + tsg::metal_prompt_experts_rows(hidden, inner, rows, routes, experts),
+                                       1, 1, { x, ids, weights, gate, up, stack }, activation, "a prompt step's routed experts");
+        g->owned_descs.back().f0 = limit;
+        results = { ggml_view_2d(g->ctx, node, hidden, rows, node->nb[1], 0) };
+        return true;
+#else
+        (void) g; (void) s; (void) results;
+        return false;
+#endif
+    }
+
     // A product of GraphProgram.TokenInt8Activations: of a whole weight leaf that is an INT4 matrix in groups of 256 (Q4_K blocks
     // of one scale and one offset), read as its packed device copy, on a backend with kernels for it. Null: the backend's own
     // product.
@@ -1735,7 +1821,7 @@ namespace
     {
         const int kind = owned_kind(t);
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
-            || kind == TSG_GRAPH_GQA_ATTENTION;
+            || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_PROMPT_EXPERTS;
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -1930,13 +2016,16 @@ namespace
         tsg::metal_w4a8_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_PROMPT_EXPERTS)
+            return tsg::metal_prompt_experts_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
     }
     void owned_node_metal_flush(void*) { tsg::metal_w4a8_flush(); }
     bool owned_node_metal_finish(void*)
     {
-        const bool products = tsg::metal_w4a8_finish(), attention = tsg::metal_gqa_attention_finish(), nodes = tsg::metal_graph_ops_finish();
-        return products && attention && nodes;
+        const bool products = tsg::metal_w4a8_finish(), attention = tsg::metal_gqa_attention_finish(), nodes = tsg::metal_graph_ops_finish(),
+                   experts = tsg::metal_prompt_experts_finish();
+        return products && attention && nodes && experts;
     }
     ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
     {
@@ -7305,6 +7394,36 @@ TSG_EXPORT int TSGgml_TokenInt8Products()
     return g_backend != nullptr && tsg::int4_groups_available(g_backend) ? 1 : 0;
 }
 
+/// Whether the initialized backend runs prompt steps' routed experts on TensorSharp's kernels (tsg_metal_prompt_experts.h).
+TSG_EXPORT int TSGgml_MetalPromptExperts()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return g_backend != nullptr && tsg::metal_prompt_experts_available(g_backend) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+/// Test hook: graphs built from now on keep ggml-metal's products of routed experts (0) or take TensorSharp's kernels (1, the default).
+TSG_EXPORT void TSGgml_MetalPromptExpertsEnable(int on)
+{
+#if defined(TSG_GGML_USE_METAL)
+    tsg::metal_prompt_experts_enable(on);
+#else
+    (void) on;
+#endif
+}
+
+/// Diagnostics: the expert layers those kernels have computed in this process.
+TSG_EXPORT std::int64_t TSGgml_MetalPromptExpertLayers()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_prompt_experts_count();
+#else
+    return 0;
+#endif
+}
+
 /// Diagnostics: the packed copies of INT4 weights the process holds; their device bytes in `bytes` (nullable).
 TSG_EXPORT int TSGgml_PackedInt4Copies(std::int64_t* bytes)
 {
@@ -8441,7 +8560,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
 #endif
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
-            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered))
+            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered)
+            || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered))
         {
             DeviceRegion r;
             r.kind = kind;

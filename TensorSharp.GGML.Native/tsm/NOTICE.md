@@ -33,11 +33,12 @@ The rest of this directory is TensorSharp's own code under the repository's BSD-
 `tsm_moe.mm` / `tsm_moe.h` (the plan, the dispatch geometry, the integration with the tiered MoE seams and the
 prompt-width device operations on ggml-metal's command queue), `kernels/tsm_moe_glue.metal` and `tsm_embed.cmake`. Two ideas in `tsm_moe.mm` follow
 Strata's `metal/src/mtl_rt.mm` (same MIT terms): the seams' host turns on a shared event (`run_graph_seg`), and the
-GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with its name changed. Three ideas follow
+GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with its name changed. Four ideas follow
 [Splash](https://github.com/incoai/splash) (Apache License 2.0; no code of its was taken): a decode step's experts that are
 in place run while the missing ones are read (`seams_release_held`), the read-ahead's small pieces that a step's own reads
-overtake (`../ggml_ops_file_batches.cpp`), and a prompt's experts read ahead of the pass that computes them, one layer
-beyond it (`../ggml_ops_moe_prompt_stage.cpp`).
+overtake (`../ggml_ops_file_batches.cpp`), a prompt's experts read ahead of the pass that computes them, one layer
+beyond it (`../ggml_ops_moe_prompt_stage.cpp`), and the tiles of a prompt's routed experts (`kernels/tsg_prompt_experts.metal`):
+one simdgroup's work each, weights decoded straight into the matrix unit's cooperative operand, the rows sorted by expert.
 
 The kernels also read the i-quant grids and block structs of ggml's `ggml-common.h` (MIT), which the build
 prepends from the unmodified upstream checkout in `ExternalProjects/ggml`.

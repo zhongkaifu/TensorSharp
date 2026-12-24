@@ -318,6 +318,9 @@ namespace TensorSharp.Models
             }
             int down = UnnormalizedExpertsProduct(step, downName, act, selected, out int scale);                   // [n, K, rows]
             if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);
+            // On ggml_metal the experts of a prompt step and their sum are one node (tsg_metal_prompt_experts.h).
+            bool sum = _backend == BackendType.GgmlMetal;
+            if (sum) step.BeginFused(GraphFusion.MoeWeightedReduce, stackalloc[] { down, weights });
             down = step.Op(GraphOp.Mul, down, weights);
             long rowBytes = hidden * F;
             int output = -1;
@@ -327,6 +330,7 @@ namespace TensorSharp.Models
                 output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
             }
             output = step.Op(GraphOp.Cont, output);
+            if (sum) step.EndFused(stackalloc[] { output });
             if (region) step.EndFused(stackalloc[] { output });
             return output;
         }

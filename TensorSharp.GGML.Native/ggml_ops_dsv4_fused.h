@@ -97,6 +97,12 @@ enum tsg_dsv4_fused_kind : int32_t
     TSG_GRAPH_INT8_TOKENS       = 36,
     // ggml_cuda: silu(gate) * up of two INT4 products of the codes src[0] (`object`: tsg::Int4Pair) -> F32 [N, M].
     TSG_GRAPH_INT4_GATED_PRODUCT = 37,
+    // A prompt step's routed experts on ggml_metal (tsg_metal_prompt_experts.h; no other backend builds the node): F32 rows src[0] [H, T]
+    // (or [H, 1, T]), I32 routes src[1] [routes, T], F32 route weights src[2] [1, routes, T], gate and up stacks src[3], src[4]
+    // [H, F, experts] of one type, down stack src[5] [F, H, experts] -> F32 [H, T + metal_prompt_experts_rows], the layer's output in its
+    // first T rows: the sum over a row's routes, in their order, of weight * down(activation(gate) * up). i0 the activation: 0 SwiGLU,
+    // clamped at f0 when positive, 1 GeGLU.
+    TSG_GRAPH_PROMPT_EXPERTS    = 39,
 };
 
 #define TSG_TOP_K_MAX 2048
