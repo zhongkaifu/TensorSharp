@@ -745,7 +745,7 @@ namespace TensorSharp.Runtime
                 // one the checkpoint was trained on.
                 Render = r => ChatTemplate.IsNemotronHReasoningTemplate(r.GgufTemplate)
                     ? ChatTemplate.RenderNemotronHReasoning(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking)
-                    : ChatTemplate.RenderNemotron(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking),
+                    : ChatTemplate.RenderNemotron(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking, r.GgufTemplate),
                 PreferOwnRenderer = _ => true,
                 CreateOutputParser = () => new NemotronOutputParser(NemotronHStrayReasoningWindow),
                 // Reasoning-128K writes a made-up tool response after its call. Nemotron 3
@@ -761,12 +761,13 @@ namespace TensorSharp.Runtime
                 // not what the model wrote (Reasoning-128K writes Python calls), and the
                 // recurrent state cannot rewind: each round re-prefilled the conversation.
                 ToolCallRawSplicing = ToolCallRawSplicing.Always,
-                // Reasoning-128K's generation prompt opens the answer; its past turns are bare
-                // content. Nemotron 3 ChatML renders `<think></think>` into past turns itself.
-                AssistantGenerationSuffixForTemplate = (thinking, template) =>
-                    ChatTemplate.IsNemotronHReasoningTemplate(template)
-                        ? ChatTemplate.NemotronHGenerationPromptOpening(thinking)
-                        : null,
+                // Both generation prompts open the reply, and the cache holds that opening in
+                // front of the reply's tokens. A past turn is rendered as bare content
+                // (Reasoning-128K) or behind a closed `<think></think>` whatever it was
+                // generated under (ChatML), so that block goes and the turn's own opening is
+                // put back.
+                AssistantGenerationSuffix = ChatTemplate.NemotronHGenerationPromptOpening,
+                EmitsEmptyThinkBlockForPastTurns = _ => true,
                 ModelWrittenTurnSeparator = template => ChatTemplate.IsNemotronHReasoningTemplate(template) ? "\n" : null,
                 // Thinking on primes `<think>\n` after the assistant marker (thinking off
                 // renders the closed `<think></think>`), so the answer starts after the

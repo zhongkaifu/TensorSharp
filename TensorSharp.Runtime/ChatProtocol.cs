@@ -301,6 +301,14 @@ namespace TensorSharp.Runtime
         /// expensive: the re-rendered prefix diverges at the first assistant boundary,
         /// every block hash misses, and each multi-turn request re-prefills the whole
         /// conversation at full cost while still answering correctly.
+        ///
+        /// <para>
+        /// Nemotron-H 8B Reasoning-128K opens the answer with <c>&lt;think&gt;&lt;/think&gt;</c>
+        /// (or <c>&lt;think&gt;\n</c>) but renders a past assistant turn as its bare content.
+        /// With no suffix declared, a follow-up's history diverged from the cache six tokens
+        /// before the previous prompt ended, and the recurrent state cannot rewind: every
+        /// follow-up re-prefilled the whole conversation after the shared system prompt.
+        /// </para>
         /// </summary>
         public Func<bool, string?>? AssistantGenerationSuffix { get; init; }
 
@@ -316,14 +324,6 @@ namespace TensorSharp.Runtime
         /// carries more than one turn format, given the GGUF's embedded template (null when
         /// unknown). Takes precedence when set.
         ///
-        /// <para>
-        /// Nemotron-H 8B Reasoning-128K opens the answer with <c>&lt;think&gt;&lt;/think&gt;</c>
-        /// (or <c>&lt;think&gt;\n</c>) but renders a past assistant turn as its bare content,
-        /// while the Nemotron 3 ChatML template frames both alike. With no suffix declared, a
-        /// follow-up's history diverged from the cache six tokens before the previous prompt
-        /// ended, and the recurrent state cannot rewind: every follow-up re-prefilled the
-        /// whole conversation after the shared system prompt.
-        /// </para>
         /// </summary>
         public Func<bool, string?, string?>? AssistantGenerationSuffixForTemplate { get; init; }
 
