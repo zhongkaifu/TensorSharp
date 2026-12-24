@@ -2966,11 +2966,14 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Which rows a step's layers run (<see cref="PlanRowPruning"/>): every row (the default), the KV-shared tail over each
-        /// sequence's last row (<see cref="PrunesKvSharedRows"/>, from <see cref="KvSharedTailStart"/> on), or the last layer's
-        /// feed-forward over those rows (<see cref="PrunesLastLayerRows"/>). It is one decision a step: every rank of a
-        /// tensor-parallel step applies it alike, so the ranks' partials, and the collectives that sum them, keep one shape.
+        /// sequence's last row (<see cref="PrunesKvSharedRows"/>, from <see cref="KvSharedTailStart"/> on), the last layer's
+        /// feed-forward over those rows (<see cref="PrunesLastLayerRows"/>), or none of the work past the last cache a step
+        /// writes, where nothing reads its stream (<see cref="StreamUnread"/>: the walk ends before layer <see cref="End"/>, and
+        /// the layer before it runs no feed-forward, whose output only the stream takes; <see cref="UnreadStreamFrom"/>). It is one
+        /// decision a step: every rank of a tensor-parallel step applies it alike, so the ranks' partials, and the collectives
+        /// that sum them, keep one shape.
         /// </summary>
-        private readonly record struct RowPruning(bool KvSharedTail, bool LastFeedForward)
+        private readonly record struct RowPruning(bool KvSharedTail, bool LastFeedForward, bool StreamUnread = false, int End = 0)
         {
             /// <summary>The stream leaving the stack holds each sequence's last row only, in sequence order (the head's
             /// lastRowsOnly).</summary>
@@ -2980,10 +2983,16 @@ namespace TensorSharp.Models
         /// <summary>The rows this step's layers run (<see cref="RowPruning"/>): the KV-shared tail over each sequence's last row
         /// where <see cref="PrunesKvSharedTail"/> allows it, else the last layer's feed-forward where
         /// <see cref="PrunesLastLayer"/> does and the head reads that cut (<paramref name="headReadsCutStream"/>: false for a
-        /// head that picks the sequences' last rows from the step's rows itself); only a step that runs the head prunes.
-        /// Counts the steps each prunes (tests).</summary>
+        /// head that picks the sequences' last rows from the step's rows itself); only a step that runs the head prunes so, and
+        /// one whose stream nothing reads runs none of that work (<see cref="UnreadStreamFrom"/>). Counts the steps each prunes
+        /// (tests).</summary>
         private RowPruning PlanRowPruning(GraphStep step, GraphRequest request, int from, int to, bool head, bool headReadsCutStream = true)
         {
+            if (head && UnreadStreamFrom(request, from, to) is int unread and >= 0)
+            {
+                UnreadStreamSteps++;
+                return new RowPruning(false, false, StreamUnread: true, End: unread);
+            }
             bool tail = head && PrunesKvSharedTail(step, request, from, to);
             bool feedForward = !tail && head && headReadsCutStream && PrunesLastLayer(step, request, from, to);
             if (feedForward) LastLayerPrunedSteps++;
@@ -3036,6 +3045,8 @@ namespace TensorSharp.Models
             GraphStep lead = steps[0];
             int ranks = steps.Length, hiddenSize = Config.HiddenSize, width = StreamWidth;
             int tail = walk.Pruning.KvSharedTail ? KvSharedTailStart : -1;
+            bool unread = walk.Pruning.StreamUnread;
+            int end = unread ? walk.Pruning.End : walk.To;
             bool taps = walk.TapsForTests;
             bool mixerInputCaptures = DFlashSettings is { MixerInputTaps: true };
             if (request.CaptureLayers.Length > 0)
@@ -3044,7 +3055,7 @@ namespace TensorSharp.Models
                 Array.Fill(outputs.Captures, -1);
             }
             Span<int> block = stackalloc int[ranks], context = stackalloc int[ranks];
-            for (int layer = walk.From; layer < walk.To; layer++)
+            for (int layer = walk.From; layer < end; layer++)
             {
                 if (layer == tail)
                     for (int r = 0; r < ranks; r++)
@@ -3119,7 +3130,7 @@ namespace TensorSharp.Models
                         h[r] = EmitLastRows(steps[r], h[r], width);
                         steps[r].FeedForwardRows = steps[r].Sequences;
                     }
-                if (_hasFfn[layer])
+                if (_hasFfn[layer] && !(unread && layer == end - 1 && LeavesOutLastFeedForward(layer)))
                 {
                     // The gathered expert layout (GathersExperts): every rank's activation shares, their sum over the ranks, then
                     // every rank's output rows (the block's sum below gathers them), each phase emitted for every rank before the
@@ -3179,6 +3190,41 @@ namespace TensorSharp.Models
                 && request.FollowDraft == DraftFollow.None && request.FollowDFlash == null
                 && !Array.Exists(request.CaptureLayers, c => c >= tail);
         }
+
+        /// <summary>
+        /// The layer from which on a step over layers [<paramref name="from"/>, <paramref name="to"/>) that ends in the head runs
+        /// for nothing, as nothing reads its stream; -1 where something does. A step that asks for no logits and no hidden rows
+        /// (a prompt's 512-row ring steps and scheduler chunks before its last) runs for the caches it writes, and what a family
+        /// prunes to the rows the head reads (<see cref="PrunesKvSharedRows"/>: the KV-shared tail, which writes none;
+        /// <see cref="PrunesLastLayerRows"/>: the last feed-forward) it leaves out whole there, as llama.cpp's graphs run it over
+        /// zero output rows. Gemma 4 E4B's 18-layer tail and its head had run over the last row of every 512-row step, and the
+        /// 262,144 logits were read back and dropped: 7 of a step's 68 ms at 10K context on an A40.
+        /// <para>Exact: the caches a step writes do not depend on it. Not with a draft layer's follow (it reads the stream), with a
+        /// drafter's targets or a capture past that point, or under the tests' taps.</para>
+        /// </summary>
+        private int UnreadStreamFrom(GraphRequest request, int from, int to)
+        {
+            if (request.LastRowLogits || request.AllRowLogits || request.LastRowHidden || request.CaptureFinal
+                || request.FollowDraft != DraftFollow.None || to != Config.NumLayers || to <= from || _productTaps != null
+                || UnreadStreamPruningDisabledForTests)
+                return -1;
+            int tail = PrunesKvSharedRows ? KvSharedTailStart : -1, unread = tail > from ? tail : to;
+            if (unread == to && !LeavesOutLastFeedForward(to - 1)) return -1;
+            if (request.FollowDFlash != null && Array.Exists(DFlashSettings.TargetLayerIds, t => t >= unread)) return -1;
+            return Array.Exists(request.CaptureLayers, c => c >= unread) ? -1 : unread;
+        }
+
+        /// <summary>Whether a step whose stream nothing reads leaves <paramref name="layer"/>'s feed-forward out as the last of its
+        /// walk: in a family that prunes the rows the head does not read, so whose feed-forward writes no state (Inkling 2's ends
+        /// in a convolution that does), a dense one or experts it prunes there too (<see cref="PrunesExpertLastLayer"/>).</summary>
+        private bool LeavesOutLastFeedForward(int layer)
+            => (PrunesLastLayerRows || PrunesKvSharedRows) && (!_moeLayer[layer] || PrunesExpertLastLayer);
+
+        /// <summary>Tests: a step whose stream nothing reads emits every layer all the same.</summary>
+        internal bool UnreadStreamPruningDisabledForTests { get; set; }
+
+        /// <summary>Steps traced without the work past the last cache they write, as nothing read their stream (tests).</summary>
+        internal int UnreadStreamSteps { get; private set; }
 
         /// <summary>Tests: every step runs the KV-shared tail over every row (<see cref="PrunesKvSharedRows"/> off).</summary>
         internal bool KvSharedTailPruningDisabledForTests { get; set; }

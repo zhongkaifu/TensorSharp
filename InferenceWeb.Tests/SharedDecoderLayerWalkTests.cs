@@ -8,9 +8,10 @@
 // The shared decoder's one walk over its blocks (StandardDecoderModel.EmitBlocks), which a single device's step and every
 // tensor-parallel rank's step trace alike: a step's captures read the stream its block taps see, every block's partial is
 // summed once over the ranks, and the ranks' streams answer as one device's, layer by layer, for a dense stack (Mistral 3),
-// a KV-shared stack with per-layer embeddings (Gemma 4) and a recurrent one (Qwen 3.5); and the ranks prune the rows the
-// head does not read as one device does (Gemma 4's KV-shared tail, LFM3's last feed-forward). The devices are simulated
-// (SimulatedDeviceGroup): functional evidence, not GPU evidence.
+// a KV-shared stack with per-layer embeddings (Gemma 4) and a recurrent one (Qwen 3.5); the ranks prune the rows the
+// head does not read as one device does (Gemma 4's KV-shared tail, LFM3's last feed-forward); and a prompt's steps before
+// its last run none of the work nothing reads. The ranks' devices are simulated (SimulatedDeviceGroup): functional
+// evidence, not GPU evidence.
 using TensorSharp;
 using TensorSharp.Runtime.Scheduling;
 
@@ -43,17 +44,19 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
         // Layers 6 and 7 attend layers 4 and 5's caches; every layer adds its per-layer embedding.
         "gemma4" => new Gemma4DenseSyntheticModelBuilder().Write(Path.Combine(_dir, "gemma4.gguf")),
         "qwen35" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "qwen35.gguf")),
+        "lfm3" => new Lfm3SyntheticModelBuilder().Write(Path.Combine(_dir, "lfm3.gguf")),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
-    private static StandardDecoderModel Create(string family, string path, SimulatedDeviceGroup group = null)
+    private static StandardDecoderModel Create(string family, string path, SimulatedDeviceGroup group = null, BackendType backend = BackendType.Cpu)
     {
         int tp = group?.Degree ?? 1;
         return family switch
         {
-            "mistral3" => new Mistral3Model(path, BackendType.Cpu, tp, group),
-            "gemma4" => new Gemma4RuntimeModel(path, BackendType.Cpu, tp, group),
-            "qwen35" => new Qwen35RuntimeModel(path, BackendType.Cpu, tp, group),
+            "mistral3" => new Mistral3Model(path, backend, tp, group),
+            "gemma4" => new Gemma4RuntimeModel(path, backend, tp, group),
+            "qwen35" => new Qwen35RuntimeModel(path, backend, tp, group),
+            "lfm3" => new Lfm3RuntimeModel(path, backend, tp, group),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
@@ -313,6 +316,90 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
             Assert.True(rel <= 1e-5, $"untied={untied} compiled={compiled} row {i}: relL2 {rel:E3}");
         }
         _output.WriteLine($"untied={untied} compiled={compiled}: {steps} pruned steps; worst relL2 {worst:E2}");
+    }
+
+    /// <summary>
+    /// A prompt's steps before its last run for the caches they write: neither the head nor what only it would read is emitted
+    /// (Gemma 4's KV-shared tail, the last layer's feed-forward) in the rounds of a chunk that end no request's chunk and in a
+    /// chunk the scheduler asks no logits of, and those rounds overlap on the discrete GPUs. The last chunk's logits and the
+    /// decode steps' after it are, bit for bit, those of the same steps with every layer and the head emitted one after
+    /// another. The rings hold 8 rows a step (Gemma 4's and LFM3's windows wrap in the first prompt), so their chunks take
+    /// several rounds; the other families prune nothing and leave the unread work to the executor.
+    /// </summary>
+    [Theory]
+    [InlineData("gemma4", "managed")]
+    [InlineData("gemma4", "ggml")]
+    [InlineData("lfm3", "managed")]
+    [InlineData("lfm3", "ggml")]
+    [InlineData("mistral3", "managed")]
+    [InlineData("mistral3", "ggml")]
+    [InlineData("qwen35", "managed")]
+    [InlineData("qwen35", "ggml")]
+    public void PromptStepsBeforeTheLastRunNothingUnread(string family, string executor)
+        => AssertUnreadStepsMatch(family, executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu);
+
+    [MlxTheory]
+    [InlineData("gemma4")]
+    [InlineData("lfm3")]
+    public void PromptStepsBeforeTheLastRunNothingUnreadOnMlx(string family) => AssertUnreadStepsMatch(family, BackendType.Mlx);
+
+    [CudaTheory]
+    [InlineData("gemma4")]
+    [InlineData("lfm3")]
+    [InlineData("mistral3")]
+    public void PromptStepsBeforeTheLastRunNothingUnreadOnDirectCuda(string family) => AssertUnreadStepsMatch(family, BackendType.Cuda);
+
+    private void AssertUnreadStepsMatch(string family, BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture(family);
+        int[][] prompts = { Tokens(230, 1), Tokens(41, 2) };
+        int[] cut = { 150, 30 };
+        List<float[]> Run(bool everyLayer, out int unread)
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = (8, 8);
+            StandardDecoderModel model;
+            try { model = Create(family, path, backend: backend); }
+            finally { StandardDecoderModel.RingGeometryForTests.Value = null; }
+            using var _ = model;
+            Assert.True(model.SupportsUnifiedPrefillWithoutLogits);
+            model.UnreadStreamPruningDisabledForTests = everyLayer;
+            model.PromptOverlapDisabledForTests = everyLayer;
+            var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
+            int vocab = model.Config.VocabSize;
+            string[] ids = { "a", "b" };
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 320);
+            var logits = new float[ids.Length][];
+            int[][] first = { prompts[0][..cut[0]], prompts[1][..cut[1]] }, rest = { prompts[0][cut[0]..], prompts[1][cut[1]..] };
+            if (everyLayer) Assert.True(unified.TryForwardUnified(ids, first, new[] { 0, 0 }, logits));
+            else
+            {
+                Assert.True(unified.TryForwardUnifiedRows(ids, first, new[] { 0, 0 }, new float[2][], new bool[2], logits, new float[2][]));
+                Assert.All(logits, Assert.Null);
+            }
+            Assert.True(unified.TryForwardUnified(ids, rest, cut, logits));
+            var rows = new List<float[]>();
+            int[] at = { prompts[0].Length, prompts[1].Length };
+            for (int step = 0; ; step++)
+            {
+                rows.AddRange(logits.Select(l => l.AsSpan(0, vocab).ToArray()));
+                if (step == 4) break;
+                Assert.True(unified.TryForwardUnified(ids, logits.Select(l => new[] { Argmax(l, vocab) }).ToArray(), (int[])at.Clone(), logits));
+                for (int s = 0; s < at.Length; s++) at[s]++;
+            }
+            unread = model.UnreadStreamSteps;
+            return rows;
+        }
+        List<float[]> every = Run(everyLayer: true, out int none), pruned = Run(everyLayer: false, out int steps);
+        Assert.Equal(0, none);
+        // Rounds of 8 rows: the first chunk's 19 and 9 of the last chunk's 10. The other families prune nothing, and leave
+        // the work nothing reads to the executor.
+        Assert.Equal(family is "gemma4" or "lfm3" ? 28 : 0, steps);
+        Assert.Equal(every.Count, pruned.Count);
+        for (int i = 0; i < every.Count; i++)
+            Assert.True(every[i].AsSpan().SequenceEqual(pruned[i]),
+                $"{family} {backend} row {i}: relL2 {RelL2(pruned[i], every[i]):E2} from the steps that emit every layer");
+        _output.WriteLine($"{family} {backend}: {steps} steps left out what nothing reads; {every.Count} rows bit-identical");
     }
 
     private static int Argmax(float[] x, int count)
