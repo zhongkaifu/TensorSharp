@@ -189,8 +189,9 @@ namespace TensorSharp.Models.QwenImage21
             // made once, where the modulation is (ModulationRows, below), and a step that computes the whole sequence as one
             // run of rows (no prefix: a cached step) multiplies the norm's own result, not a view of all of it. A block's NORM
             // is then followed by its MUL by a vector with nothing between them, which ggml-cuda runs as one kernel (the two
-            // multiplies in the ops' order: the same bits), and a gate's MUL feeds its ADD directly (one segment node there,
-            // the graph builder's fold_gated_residual). The other backends keep the retired graph's nodes as they were.
+            // multiplies in the ops' order: the same bits past 2,048 columns, see ModulationRows), and a gate's MUL feeds its ADD
+            // directly (one segment node there, the graph builder's fold_gated_residual). The other backends keep the retired
+            // graph's nodes as they were.
             bool sharedRows = _style == Style.Cuda;
             var modulation = new int[4];
             var targetMods = new int[4];
@@ -251,7 +252,11 @@ namespace TensorSharp.Models.QwenImage21
                     Global("time_text_embed.timestep_embedder.linear_2")));
                 mod = Linear(w.Modulation, time, 2, Global("modulation.1"));
             }
-            // ModulationRows: scales (1 + m) for the two norms, gates (tanh m) for the two residuals.
+            // ModulationRows: scales (1 + m) for the two norms, gates (tanh m) for the two residuals. A cached step's enter the
+            // graph here, ahead of the blocks (Effect). Reached first through a block's MUL, their nodes stood between that MUL
+            // and its NORM, and ggml-cuda ran the graph's first block with its plain NORM, whose threads add up to 2,048 columns
+            // in another order than the fused kernel's (another last bit): the first block of a later stage, on its own device,
+            // rounded apart from the same block inside one device's graph.
             for (int i = 0; i < 4; i++)
             {
                 modulation[i] = Unary(GraphOp.Cont, View2(mod, dim, 2, 4L * dim * 4, (long)i * dim * 4));
@@ -259,7 +264,11 @@ namespace TensorSharp.Models.QwenImage21
                 bool gate = (i & 1) == 1;
                 int target = View2(modulation[i], dim, 1, dim * 4, 0);
                 targetMods[i] = gate ? Unary(GraphOp.Tanh, target) : ScaleBias(target, 1f, 1f);
-                if (prefix == 0) continue;
+                if (prefix == 0)
+                {
+                    b.Effect(targetMods[i]);
+                    continue;
+                }
                 int preceding = View2(modulation[i], dim, 1, dim * 4, dim * 4);
                 precedingMods[i] = gate ? Unary(GraphOp.Tanh, preceding) : ScaleBias(preceding, 1f, 1f);
             }
