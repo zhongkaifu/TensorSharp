@@ -1189,10 +1189,11 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   as the drafter, but only while it lasts, and a row saves a token that the drafter would otherwise make. Counted in,
   they priced every row of the drafter out for a few dozen steps after a copy had ended. Several requests' steps count
   whole. No window pays: the anchor alone.
-- **Few widths.** A width is a graph of its own, which `ggml_cuda` builds on its first step in a 256-key bucket of the KV
-  cache and records on its second; the table prices the steps after that. The windows offered there are therefore 2, 4, 8
-  and 16 rows, and 2, 3, 5, 8 and 16 for a lone Qwen4 request with DFlash2: its windows used to take ten widths, and on an
-  A40 the steps that built and recorded them were 14% of the verify time.
+- **Few widths.** A width is a graph of its own, which `ggml_cuda` builds on its first step in a 256-key bucket of the
+  KV cache and records on its second; the table prices the steps after that. The windows offered there are therefore 2,
+  4, 8 and 16 rows. Qwen4 keeps the exact width, except for a lone request with DFlash2, which takes 2, 3, 5, 8 or 16
+  rows: its windows used to come in ten widths, and on an A40 the steps that built and recorded them were 14% of the
+  verify time.
 - **Several requests** share the window chosen from the sum of their expectations, priced at the table's time
   for a step of that many sequences. A routed-expert model still splits its fixed budget of verify rows between its
   sequences (8 rows in all by default, which leaves three or more requests one proposal each or none). Offering them
@@ -1234,6 +1235,19 @@ What keeps the constants: an explicit `--spec-pmin` (that gate, exactly, and the
 `TS_SPEC_ADAPTIVE=0`, a timing-free profile, a load without warm-up or a placement the calibration does not run on
 (several devices, an executor that does not replay plans), and the single-sequence path. An explicit `--spec-draft`
 stays the cap inside which the policy chooses.
+
+Qwen4-35B-A3B with DFlash2 on `ggml_cuda`, one request at a time, greedy, 384 tokens a reply (tokens per second; three
+starts, three replies a text in each). Before: at most 4 drafts behind 0.35, judged by the clock, no prompt lookup.
+
+| Text | A40, UD-Q4_K_XL | RTX PRO 4000 Blackwell, UD-IQ4_XS |
+|---|---|---|
+| Code | 158 before, 151 now | 194 before, 209 now |
+| Prose | 113 before, 114 now | 144 before, 152 now |
+| Chinese | 108 before, 110 now | 130 before, 132 now |
+| Editing a file | 225 before, 393 now | 304 before, 546 now |
+
+Another window can end in another token at a near-tie, so the two builds write different replies, and one text decodes up
+to 15% faster than the next: with three texts a row, a difference of a few percent is no difference.
 
 ### What measuring them costs a start
 
