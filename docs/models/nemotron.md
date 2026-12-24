@@ -1008,7 +1008,7 @@ scales against folded twins, and LoRA.
     message gets an empty one, `<|im_start|>system\n<|im_end|>\n`. It used to
     get none, and 3.5 Lightning then answered a word problem with a bare,
     mostly wrong number instead of a calculation: 39 of 99 text tasks were
-    right (thinking off, greedy), 65 with the turn and 68 in llama.cpp.
+    right (thinking off, greedy), 63 with the turn and 68 in llama.cpp.
   - Tools stand in the system turn as a `<tools>` block of `<function>`
     entries. Every key of a parameter's JSON Schema is written, not only
     `type`, `description` and `enum`: `items`, `properties`, `default` and the
