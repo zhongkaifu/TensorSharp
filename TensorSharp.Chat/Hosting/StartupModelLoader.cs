@@ -74,8 +74,10 @@ namespace TensorSharp.Server.Hosting
             // restore from.
             AttachPrefixCheckpointStore(options, modelService, logger);
 
-            // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off).
-            TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend);
+            // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off); where
+            // the start's own methods are being recorded for the next start to compile ahead (StartupJitProfile), once that
+            // record is closed: compiled here, the whole of the runtime would fill it in its own order.
+            TensorSharp.Runtime.StartupJitProfile.AfterRecording(() => TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend));
             TensorSharp.Runtime.StartupTimeline.Lap("host: load checks");
             try
             {

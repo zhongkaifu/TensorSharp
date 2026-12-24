@@ -30,6 +30,9 @@ using TensorSharp.Telemetry;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 
+// First: the methods this build's first start with these arguments compiled are compiled again on a background thread from
+// here on, ahead of the code below that uses them; without a record yet, this start makes it (StartupJitProfile).
+StartupJitProfile.Start("server", args);
 // The start-up timeline's first phase: everything before this line (the runtime's start, this assembly's load).
 StartupTimeline.Lap("runtime start");
 Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -985,8 +988,13 @@ app.Lifetime.ApplicationStarted.Register(() =>
     StartupTimeline.Mark("listening");
     if (StartupTimeline.Enabled)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
-            "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy; jit = ms the phase's thread spent compiling methods):\n{Timeline}",
-            StartupTimeline.Format());
+            "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy; jit = ms the phase's thread spent compiling methods):\n{Timeline}\n  jit profile: {JitProfile}",
+            StartupTimeline.Format(),
+            StartupJitProfile.Replaying
+                ? $"replayed the methods this build's first start with these arguments compiled, ahead of this start ({StartupJitProfile.ProfilePath}; TS_STARTUP_JIT_PROFILE=0 turns it off)"
+                : StartupJitProfile.Recording
+                    ? $"none yet for this build and these arguments: this start records it and compiles as it goes, the next ones replay it ({StartupJitProfile.ProfilePath})"
+                    : $"off ({StartupJitProfile.DisabledReason})");
     // What the startup load left for after "ready": the companions' warm-up encodes, on a thread of their own, between
     // the engine's steps like any request's media preparation.
     if (!hostingOptions.EmbeddingsEnabled)
@@ -994,6 +1002,9 @@ app.Lifetime.ApplicationStarted.Register(() =>
         ModelService deferred = app.Services.GetRequiredService<ModelService>();
         _ = Task.Run(() => deferred.RunDeferredMediaWarmUps());
     }
+    // The record covers the start and the first requests: closed a little after the port opened (a host that stops sooner
+    // writes it as it exits), and only then does the background compilation of everything else begin.
+    _ = Task.Delay(TimeSpan.FromSeconds(15)).ContinueWith(static _ => StartupJitProfile.Complete(), TaskScheduler.Default);
 });
 
 // Tear down the process-global GGML backend after the host stops. On macOS
