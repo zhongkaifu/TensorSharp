@@ -2495,7 +2495,7 @@ namespace
 
     struct InklingCapture
     {
-        cudaGraphExec_t exec = nullptr;
+        std::vector<cudaGraphExec_t> execs;   // the run in order, a CUDA graph a part (capture_parts)
         int runs = 0;
         bool failed = false;
         // TS_INKLING_EVENT_PROFILE: an event record node before each graph node and after the last, and each node's key.
@@ -2571,6 +2571,51 @@ namespace
     }
 }
 
+namespace
+{
+    int capture_chunk_size()
+    {
+        static const int size = []() { const char * e = std::getenv("GGML_CUDA_GRAPH_CHUNK_SIZE"); return e != nullptr ? std::atoi(e) : 512; }();
+        return size;
+    }
+
+    // Whether ggml-cuda's own captures serve the run better than one of the whole: its fused nodes split it into no more runs than
+    // ggml-cuda cuts it into anyway (a decode step whose only fused node is the greedy head at its end). ggml-cuda cuts between
+    // any two of its kernels; the parts below only where a fused node is.
+    bool splits_into_chunks(const ggml_cgraph * graph)
+    {
+        const std::int64_t fused = std::count_if(graph->nodes, graph->nodes + graph->n_nodes, [](const ggml_tensor * n) { return n->op == GGML_OP_CUSTOM; });
+        return fused > 0 && capture_chunk_size() > 0 && fused * capture_chunk_size() <= graph->n_nodes;
+    }
+
+    // Where the captures of one run end: [0, end0), [end0, end1), ... The host takes about 0.08 us a kernel to launch a CUDA
+    // graph and the device starts none of it before the call is done, so a decode step captured whole waited 0.2 ms for its
+    // first kernel (Qwen4-35B-A3B, 2,357 kernels, RTX PRO 4000 Blackwell). In parts the device runs one while the host launches
+    // the next, as ggml-cuda does with its own graphs, of the same size (GGML_CUDA_GRAPH_CHUNK_SIZE nodes; 0: one graph). A part
+    // starts at a fused node, where the fused-op backend hands ggml-cuda a new run of nodes anyway and no fusion of ggml-cuda's
+    // is cut.
+    std::vector<int> capture_parts(const ggml_cgraph * graph)
+    {
+        const int size = capture_chunk_size();
+        std::vector<int> ends;
+        int start = 0;
+        for (int i = 1; i < graph->n_nodes; i++)
+            if (size > 0 && i - start >= size && graph->nodes[i]->op == GGML_OP_CUSTOM)
+            {
+                ends.push_back(i);
+                start = i;
+            }
+        ends.push_back(graph->n_nodes);
+        return ends;
+    }
+
+    void destroy_captures(InklingCapture & c)
+    {
+        for (cudaGraphExec_t exec : c.execs) cudaGraphExecDestroy(exec);
+        c.execs.clear();
+    }
+}
+
 bool tsg_inkling_event_profile_enabled()
 {
     static const bool on = []() { const char * e = std::getenv("TS_INKLING_EVENT_PROFILE"); return e != nullptr && e[0] != '0'; }();
@@ -2583,7 +2628,7 @@ void tsg_inkling_capture_free(void * capture)
 {
     auto * c = static_cast<InklingCapture *>(capture);
     if (c == nullptr) return;
-    if (c->exec != nullptr) cudaGraphExecDestroy(c->exec);
+    destroy_captures(*c);
     for (auto e : c->events) cudaEventDestroy(e);
     delete c;
 }
@@ -2595,7 +2640,8 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
     const bool profile = tsg_inkling_event_profile_enabled();
     // A graph ggml-cuda would run with a stream synchronize in it (an expert product on its host-sorted fallback) is never
     // captured: the synchronize fails the capture inside ggml-cuda, which aborts the process rather than returning.
-    if (c != nullptr && c->runs == 0 && c->exec == nullptr && !c->failed && !tsg_cuda_graph_capturable(cuda_backend, graph))
+    if (c != nullptr && c->runs == 0 && c->execs.empty() && !c->failed
+        && (!tsg_cuda_graph_capturable(cuda_backend, graph) || (!profile && splits_into_chunks(graph))))
         c->failed = true;
     if (c == nullptr || c->failed || c->runs < warmup)
     {
@@ -2605,8 +2651,10 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
     auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
     CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
-    if (c->exec == nullptr)
+    static const bool log = std::getenv("TS_INKLING_CAPTURE_LOG") != nullptr;
+    if (c->execs.empty())
     {
+        const std::vector<int> ends = profile ? std::vector<int>{ graph->n_nodes } : capture_parts(graph);
         // The runs ggml-cuda is handed start at the graph's first node and after each fused node: none captures itself, so
         // the capture below records their kernels (ggml-cuda would otherwise begin a capture on the capturing stream).
         // Profiled, every node is a run of its own.
@@ -2615,7 +2663,7 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
         for (int i = 0; i < graph->n_nodes; i++)
         {
             const bool fused = graph->nodes[i]->op == GGML_OP_CUSTOM;
-            if (profile || (!fused && after_fused)) keys.push_back(graph->nodes[i]);
+            if (profile || (!fused && (after_fused || std::binary_search(ends.begin(), ends.end(), i)))) keys.push_back(graph->nodes[i]);
             after_fused = fused;
         }
         TsgCudaGraphCaptureScope nested_capture(cuda_backend, keys);
@@ -2626,54 +2674,72 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
             c->keys.clear();
             for (int i = 0; i < graph->n_nodes; i++) c->keys.push_back(event_key(graph->nodes[i]));
         }
-        cudaGraph_t g = nullptr;
-        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+        // Each part is captured and launched before the next is captured. A profiled run is one graph (its events are read
+        // back together).
+        size_t recorded = 0;
+        for (size_t part = 0; part < ends.size(); part++)
         {
-            (void)cudaGetLastError();
-            c->failed = true;
-            nested_capture.restore();
-            return ggml_backend_graph_compute_async(fused_backend, graph);
-        }
-        ggml_status st = GGML_STATUS_SUCCESS;
-        if (profile)
-        {
-            for (int i = 0; i < graph->n_nodes && st == GGML_STATUS_SUCCESS; i++)
+            const int begin = part == 0 ? 0 : ends[part - 1], end = ends[part];
+            ggml_cgraph rows = ggml_graph_view(graph, begin, end);
+            ggml_cgraph * run = ends.size() == 1 ? graph : &rows;
+            cudaGraph_t g = nullptr;
+            ggml_status st = GGML_STATUS_SUCCESS;
+            cudaError_t e = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+            if (e == cudaSuccess)
             {
-                cudaEventRecordWithFlags(c->events[i], stream, cudaEventRecordExternal);
-                ggml_cgraph view = ggml_graph_view(graph, i, i + 1);
-                st = ggml_backend_graph_compute_async(fused_backend, &view);
+                if (profile)
+                {
+                    for (int i = 0; i < graph->n_nodes && st == GGML_STATUS_SUCCESS; i++)
+                    {
+                        cudaEventRecordWithFlags(c->events[i], stream, cudaEventRecordExternal);
+                        ggml_cgraph view = ggml_graph_view(graph, i, i + 1);
+                        st = ggml_backend_graph_compute_async(fused_backend, &view);
+                    }
+                    cudaEventRecordWithFlags(c->events[graph->n_nodes], stream, cudaEventRecordExternal);
+                }
+                else
+                    st = ggml_backend_graph_compute_async(fused_backend, run);
+                e = cudaStreamEndCapture(stream, &g);
             }
-            cudaEventRecordWithFlags(c->events[graph->n_nodes], stream, cudaEventRecordExternal);
+            cudaGraphExec_t exec = nullptr;
+            if (st == GGML_STATUS_SUCCESS && e == cudaSuccess && g != nullptr) e = cudaGraphInstantiate(&exec, g, 0);
+            if (st != GGML_STATUS_SUCCESS || e != cudaSuccess || exec == nullptr)
+            {
+                // Nothing of this part ran while capturing: run it and what follows as they are, and the whole graph so from
+                // now on (the parts launched already may still run: their graphs go once they have).
+                (void)cudaGetLastError();
+                if (g != nullptr) cudaGraphDestroy(g);
+                nested_capture.restore();
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                destroy_captures(*c);
+                c->failed = true;
+                c->keys.clear();
+                std::fprintf(stderr, "[inkling] whole-run CUDA graph capture failed (%s); running the graph as it is\n", cudaGetErrorString(e));
+                if (part == 0) return ggml_backend_graph_compute_async(fused_backend, graph);
+                ggml_cgraph rest = ggml_graph_view(graph, begin, graph->n_nodes);
+                return ggml_backend_graph_compute_async(fused_backend, &rest);
+            }
+            if (log)
+            {
+                size_t nodes = 0;
+                cudaGraphGetNodes(g, nullptr, &nodes);
+                recorded += nodes;
+            }
+            cudaGraphDestroy(g);
+            c->execs.push_back(exec);
+            CUDA_CHECK(cudaGraphLaunch(exec, stream));
         }
-        else
-            st = ggml_backend_graph_compute_async(fused_backend, graph);
-        const cudaError_t e = cudaStreamEndCapture(stream, &g);
         nested_capture.restore();
-        if (st != GGML_STATUS_SUCCESS || e != cudaSuccess || g == nullptr
-            || cudaGraphInstantiate(&c->exec, g, 0) != cudaSuccess)
-        {
-            // Nothing ran while capturing: run the graph as it is, and do so from now on.
-            (void)cudaGetLastError();
-            if (g != nullptr) cudaGraphDestroy(g);
-            c->exec = nullptr;
-            c->failed = true;
-            c->keys.clear();
-            std::fprintf(stderr, "[inkling] whole-run CUDA graph capture failed (%s); running the graph as it is\n", cudaGetErrorString(e));
-            return ggml_backend_graph_compute_async(fused_backend, graph);
-        }
-        static const bool log = std::getenv("TS_INKLING_CAPTURE_LOG") != nullptr;
         if (log)
-        {
-            size_t nodes = 0;
-            cudaGraphGetNodes(g, nullptr, &nodes);
-            std::fprintf(stderr, "[inkling] captured a run of %d graph nodes as %zu CUDA graph nodes\n", graph->n_nodes, nodes);
-        }
-        cudaGraphDestroy(g);
+            std::fprintf(stderr, "[inkling] captured a run of %d graph nodes as %zu CUDA graph nodes in %zu graph(s)\n", graph->n_nodes,
+                         recorded, c->execs.size());
     }
-    static const bool log_replays = std::getenv("TS_INKLING_CAPTURE_LOG") != nullptr;
-    static long long replays = 0;
-    if (log_replays && ++replays % 64 == 0) std::fprintf(stderr, "[inkling] %lld replays\n", replays);
-    CUDA_CHECK(cudaGraphLaunch(c->exec, stream));
+    else
+    {
+        static long long replays = 0;
+        if (log && ++replays % 64 == 0) std::fprintf(stderr, "[inkling] %lld replays\n", replays);
+        for (cudaGraphExec_t exec : c->execs) CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    }
     if (profile && !c->keys.empty())
     {
         CUDA_CHECK(cudaStreamSynchronize(stream));
