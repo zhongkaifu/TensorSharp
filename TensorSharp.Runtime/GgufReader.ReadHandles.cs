@@ -106,7 +106,9 @@ public partial class GgufFile
     /// Read the mapped byte ranges <paramref name="ranges"/> (pointers into this checkpoint's views)
     /// into the page cache with up to <paramref name="threads"/> parallel large reads. Ranges are
     /// resolved to files, sorted, coalesced across gaps up to 1 MiB, and each worker reads one
-    /// contiguous share. Pointers outside every view are skipped. Returns the bytes read.
+    /// contiguous share, passing over what is in memory already where the host tells
+    /// (<see cref="KnowsResidency"/>). Pointers outside every view are skipped. Returns the bytes
+    /// read or found in memory.
     /// </summary>
     public long WarmMappedRanges(IReadOnlyList<(IntPtr Pointer, long Bytes)> ranges, int threads,
         CancellationToken cancel = default)
@@ -121,9 +123,15 @@ public partial class GgufFile
     /// <summary>As <see cref="WarmMappedRanges"/>, for (file, offset, length) ranges of this checkpoint.</summary>
     internal static long WarmFileRanges(List<(GgufFile File, long Offset, long Length)> ranges, int threads,
         CancellationToken cancel = default)
+        => WarmFileRanges(ranges, threads, out _, cancel);
+
+    /// <summary>As above; <paramref name="residentBytes"/>: how many of the bytes were in memory already and not read.</summary>
+    internal static long WarmFileRanges(List<(GgufFile File, long Offset, long Length)> ranges, int threads,
+        out long residentBytes, CancellationToken cancel = default)
     {
         const long Gap = 1L << 20;
-        const int Chunk = 8 << 20;
+        const int Chunk = WarmChunkBytes;
+        residentBytes = 0;
         if (ranges.Count == 0) return 0;
         ranges.Sort((a, b) => a.File == b.File ? a.Offset.CompareTo(b.Offset)
             : string.CompareOrdinal(a.File._path, b.File._path));
@@ -138,14 +146,23 @@ public partial class GgufFile
             else merged.Add(r);
         }
         long total = 0;
-        foreach (var r in merged) total += r.Length;
+        var tells = new HashSet<GgufFile>();
+        foreach (var r in merged)
+        {
+            total += r.Length;
+            // Every handle before the first check: an open may drop the file's cached pages (the type remarks).
+            try { r.File.ReadHandles(); }
+            catch (IOException) { continue; } // the readers meet it again, and read nothing of this file
+            if (r.File.KnowsResidency()) tells.Add(r.File);
+        }
         int workers = (int)Math.Clamp((total + Chunk - 1) / Chunk, 1, Math.Max(1, threads));
         long share = (total + workers - 1) / workers;
-        long read = 0;
+        long read = 0, resident = 0;
         RunReaders(workers, worker =>
         {
-            long begin = worker * share, end = Math.Min(total, begin + share), position = 0, local = 0;
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(Chunk);
+            long begin = worker * share, end = Math.Min(total, begin + share), position = 0, local = 0, localResident = 0;
+            byte[]? buffer = null;
+            byte[] residency = tells.Count > 0 ? ResidencyBuffer() : Array.Empty<byte>();
             try
             {
                 foreach (var r in merged)
@@ -153,10 +170,19 @@ public partial class GgufFile
                     if (position + r.Length <= begin) { position += r.Length; continue; }
                     if (position >= end || cancel.IsCancellationRequested) break;
                     SafeFileHandle handle = r.File.ReadHandles()[worker % ReadHandlePoolSize];
+                    bool told = tells.Contains(r.File);
                     long from = Math.Max(begin - position, 0), to = Math.Min(end - position, r.Length);
                     for (long at = from; at < to && !cancel.IsCancellationRequested;)
                     {
                         int count = (int)Math.Min(Chunk, to - at);
+                        if (told && r.File.IsRangeResident(r.Offset + at, count, residency))
+                        {
+                            at += count;
+                            local += count;
+                            localResident += count;
+                            continue;
+                        }
+                        buffer ??= ArrayPool<byte>.Shared.Rent(Chunk);
                         int got = RandomAccess.Read(handle, buffer.AsSpan(0, count), r.Offset + at);
                         if (got <= 0) break;
                         at += got;
@@ -168,10 +194,12 @@ public partial class GgufFile
             catch (IOException) { }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                if (buffer != null) ArrayPool<byte>.Shared.Return(buffer);
                 Interlocked.Add(ref read, local);
+                Interlocked.Add(ref resident, localResident);
             }
         });
+        residentBytes = resident;
         cancel.ThrowIfCancellationRequested();
         return read;
     }
@@ -187,27 +215,44 @@ public partial class GgufFile
     /// when <paramref name="cancel"/> fires, and the read's exception when one fails (the destination is
     /// then partly written).
     /// </summary>
+    /// <param name="backgroundCores">For a copy that runs beside work that should not notice it: about how many processors
+    /// the readers may use together (<see cref="BackgroundReaders"/>); 0: every reader runs. A reader waiting for storage
+    /// costs no processor time, so <paramref name="threads"/> does not follow the cores; one copying from the page cache, or
+    /// making the kernel reclaim memory for what it reads, takes a whole core, and <see cref="DefaultWarmThreads"/> of them
+    /// used up a container's quota in a fifth of every period and froze everything else in it for the rest: Qwen4-35B-A3B's
+    /// first warm-up step beside the copy of its 10.7 GiB PLE table took 2.9-3.3 s on an A40 VM with 7.65 cores, for 0.6 s of
+    /// work.</param>
     public unsafe bool TryCopyMapped(IntPtr pointer, long bytes, IntPtr destination, int threads,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, double backgroundCores = 0)
     {
         if (bytes <= 0 || destination == IntPtr.Zero || !TryResolveMapped(pointer, bytes, out GgufFile file, out long offset))
             return false;
-        const int Chunk = 8 << 20;
+        const int Chunk = WarmChunkBytes;
         long pieces = (bytes + Chunk - 1) / Chunk, next = -1;
         SafeFileHandle[] handles = file.ReadHandles();
-        RunReaders((int)Math.Clamp(pieces, 1, Math.Max(1, threads)), worker =>
+        int readers = (int)Math.Clamp(pieces, 1, Math.Max(1, threads));
+        BackgroundReaders? budget = backgroundCores > 0 ? new BackgroundReaders(backgroundCores, readers) : null;
+        RunReaders(readers, worker =>
         {
             SafeFileHandle handle = handles[worker % ReadHandlePoolSize];
-            for (long piece; (piece = Interlocked.Increment(ref next)) < pieces && !cancel.IsCancellationRequested;)
+            while (!cancel.IsCancellationRequested)
             {
-                long at = piece * Chunk, end = Math.Min(bytes, at + Chunk);
-                while (at < end)
+                budget?.Enter(cancel);
+                double cpu = budget != null ? BackgroundReaders.ThreadCpuSeconds() : 0;
+                try
                 {
-                    int got = RandomAccess.Read(handle, new Span<byte>((void*)(destination + (nint)at), (int)(end - at)), offset + at);
-                    if (got <= 0)
-                        throw new EndOfStreamException($"{file._path}: {end - at} bytes short at offset {offset + at}.");
-                    at += got;
+                    long piece = Interlocked.Increment(ref next);
+                    if (piece >= pieces) return;
+                    long at = piece * Chunk, end = Math.Min(bytes, at + Chunk);
+                    while (at < end)
+                    {
+                        int got = RandomAccess.Read(handle, new Span<byte>((void*)(destination + (nint)at), (int)(end - at)), offset + at);
+                        if (got <= 0)
+                            throw new EndOfStreamException($"{file._path}: {end - at} bytes short at offset {offset + at}.");
+                        at += got;
+                    }
                 }
+                finally { budget?.Leave(BackgroundReaders.ThreadCpuSeconds() - cpu); }
             }
         });
         cancel.ThrowIfCancellationRequested();
@@ -313,6 +358,10 @@ public partial class GgufFile
             thread.Join();
         failure?.Throw();
     }
+
+    /// <summary>The processors a copy in the background may use (<see cref="TryCopyMapped"/>): a quarter of what the process has
+    /// (a container's quota included), so that a load or a request beside it keeps the rest.</summary>
+    public static double BackgroundCopyCores() => Math.Max(1, Environment.ProcessorCount / 4);
 
     /// <summary>Default reader count for warming: one per pooled handle. The readers mostly wait on
     /// storage, so the count does not follow the CPU quota (a 32-core VM with a 13.6-CPU cgroup

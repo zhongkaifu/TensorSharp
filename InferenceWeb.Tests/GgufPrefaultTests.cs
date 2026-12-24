@@ -196,6 +196,107 @@ public sealed class GgufPrefaultTests : IDisposable
         Assert.All(handles, handle => Assert.False(handle.IsClosed));
     }
 
+    /// <summary>What is in memory already is not read again (20 GiB of routed experts copied out of a warm page cache took the
+    /// cores the rest of a load needed), and is still counted; TS_GGUF_PREFAULT_RESIDENT=0 reads it.</summary>
+    [Theory]
+    [InlineData("1")]
+    [InlineData("0")]
+    public void WarmingRangesPassesOverWhatIsInMemory(string check)
+    {
+        Set("TS_GGUF_PREFAULT_RESIDENT", check);
+        const int bytes = (20 << 20) + 128;
+        using var file = new GgufFile(WriteSized("warm-again.gguf", false, 0, bytes, "a", "b"));
+        Assert.True(file.TryGetTensorDataPointer(file.Tensors["b"], out _));
+        var range = (file, file.DataOffset + (long)file.Tensors["b"].Offset, (long)bytes);
+        Assert.Equal(bytes, GgufFile.WarmFileRanges(new() { range }, 4, out long firstResident));
+        Assert.InRange(firstResident, 0, bytes);
+        Assert.Equal(bytes, GgufFile.WarmFileRanges(new() { range }, 4, out long resident));
+        // A file just read is in memory, at least partly (the host may have dropped some of it); mincore answers on these two.
+        if (check == "0") Assert.Equal(0, resident);
+        else if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+            Assert.True(resident > 0, "a just-read file should be at least partly in memory");
+        Assert.True(file.ReadTensorData(file.Tensors["b"]).All(value => value == 18));
+    }
+
+    /// <summary>Linux calls every page of a file the process may not write resident: such a file is read, not believed.</summary>
+    [Fact]
+    public void AFileThisProcessMayNotWriteIsReadOnLinux()
+    {
+        if (!OperatingSystem.IsLinux() || Environment.IsPrivilegedProcess) return; // root may write any file
+        Set("TS_GGUF_PREFAULT_RESIDENT", "1");
+        string path = Write("read-only.gguf", false, 0, "a", "b");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.GroupRead);
+        using var file = new GgufFile(path);
+        file.PrefaultFileCache();
+        Assert.Equal(2L * TensorBytes, file.PrefaultReadBytes);
+        Assert.Equal(0, file.PrefaultResidentBytes);
+    }
+
+    /// <summary>A copy out of the mapping's file is the file's bytes however many processors its readers may use, and a
+    /// cancelled one stops, the readers waiting for their turn among them.</summary>
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(32, 0)]
+    [InlineData(32, 1)]
+    [InlineData(6, 2)]
+    public unsafe void ACopyOfAMappedTensorHoldsItsBytes(int threads, int cores)
+    {
+        const int bytes = (41 << 20) + 77;
+        using var file = new GgufFile(WriteSized("copy.gguf", false, 0, bytes, "a", "table", "c"));
+        Assert.True(file.TryGetTensorDataPointer(file.Tensors["table"], out IntPtr table));
+        var copy = new byte[bytes + 2];
+        fixed (byte* p = copy)
+        {
+            Assert.True(file.TryCopyMapped(table, bytes, (IntPtr)(p + 1), threads, backgroundCores: cores));
+            Assert.True(new ReadOnlySpan<byte>((void*)table, bytes).SequenceEqual(copy.AsSpan(1, bytes)));
+            Assert.Equal(0, copy[0]);
+            Assert.Equal(0, copy[^1]);
+            using var cancelled = new System.Threading.CancellationTokenSource();
+            cancelled.Cancel();
+            var destination = (IntPtr)(p + 1);
+            Assert.ThrowsAny<OperationCanceledException>(() => file.TryCopyMapped(table, bytes, destination, threads, cancelled.Token, cores));
+        }
+    }
+
+    /// <summary>The readers of a background copy follow what they cost: as many as the budget's cores while each keeps one busy,
+    /// all of them while storage makes them wait, fewer again when the kernel reclaims memory for them.</summary>
+    [Fact]
+    public void BackgroundReadersKeepToTheirProcessors()
+    {
+        var readers = new BackgroundReaders(cores: 2, most: 32);
+        double now = 0;
+        // `windows` windows of pieces that take `cpu` processor seconds of `wall` each on every running reader.
+        void Run(int windows, double cpu, double wall)
+        {
+            for (int w = 0; w < windows; w++)
+            {
+                int running = readers.Allowed;
+                now += Math.Max(wall, BackgroundReaders.WindowSeconds);
+                double pieces = Math.Max(wall, BackgroundReaders.WindowSeconds) / wall;
+                for (int r = 0; r < running; r++) readers.Report(cpu * pieces, now);
+            }
+        }
+        Assert.Equal(2, readers.Allowed);
+        Run(10, cpu: 0.005, wall: 0.005);      // copying from memory: a core each
+        Assert.Equal(2, readers.Allowed);
+        Run(1, cpu: 0.005, wall: 0.120);       // storage: a 24th of a core each
+        Assert.Equal(4, readers.Allowed);
+        Run(10, cpu: 0.005, wall: 0.120);
+        Assert.Equal(32, readers.Allowed);
+        Run(10, cpu: 0.060, wall: 0.120);      // reclaiming: half a core each
+        Assert.Equal(4, readers.Allowed);
+        // A container that stops everyone half the time: each reader's share halves, and together they still get no more than two.
+        Run(10, cpu: 0.005, wall: 0.010);
+        Assert.Equal(4, readers.Allowed);
+        Run(10, cpu: 0.010, wall: 0.010);
+        Assert.Equal(2, readers.Allowed);
+        // Never none, however small the budget.
+        var one = new BackgroundReaders(cores: 0.5, most: 8);
+        Assert.Equal(1, one.Allowed);
+        one.Report(1, 1);
+        Assert.Equal(1, one.Allowed);
+    }
+
     [Fact]
     public void WarmMappedRangesResolvesEachPointerToItsShardAndSkipsForeignMemory()
     {

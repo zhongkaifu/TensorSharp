@@ -219,7 +219,9 @@ namespace TensorSharp.Models
         /// parallel reads on threads of their own (<see cref="GgufFile.TryCopyMapped"/>), or, where the table is in no view of
         /// <paramref name="gguf"/> (or a read fails), copied from the mapping in parallel 64 MB pieces. Through the mapping a
         /// table under random-access advice (the PLE table's, given at load) faults 4 KB a page: Flash Next's 28.8 GB table
-        /// had not been copied 15 s into a cold run on an A40 VM, and its pool threads left the steps' row reads to queue.</summary>
+        /// had not been copied 15 s into a cold run on an A40 VM, and its pool threads left the steps' row reads to queue.
+        /// It runs beside the rest of the load and the first requests, so its readers keep to a quarter of the cores together
+        /// (<see cref="GgufFile.BackgroundCopyCores"/>): many while storage delivers, a few while they copy from memory.</summary>
         internal static unsafe void CopyTableToProcessMemory(QuantizedWeight table, System.Threading.CancellationToken cancel,
             GgufFile gguf = null)
         {
@@ -228,7 +230,8 @@ namespace TensorSharp.Models
             try
             {
                 bool read;
-                try { read = gguf != null && gguf.TryCopyMapped(source, bytes, copy, GgufFile.DefaultWarmThreads(), cancel); }
+                try { read = gguf != null && gguf.TryCopyMapped(source, bytes, copy, GgufFile.DefaultWarmThreads(), cancel,
+                    GgufFile.BackgroundCopyCores()); }
                 catch (IOException) { read = false; }
                 if (!read)
                 {

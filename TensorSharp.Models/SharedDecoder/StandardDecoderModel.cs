@@ -826,9 +826,11 @@ namespace TensorSharp.Models
                 TensorSharp.Runtime.StartupTimeline.Lap("weights: projections fused");
                 DetectMoeLayers();
                 StartExpertPrefetch();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: expert layers found, their read-ahead started");
                 // Families reshape loaded weights here, while every host copy still exists:
                 // residency below may release them (direct and GGML CUDA preloads).
                 PrepareLoadedWeights();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: family reshapes");
                 if (!multiDevice)
                     ApplyModelAlignedKvCacheDefault(_quantWeights);
                 if (_mesh.TensorParallel > 1)
@@ -841,7 +843,7 @@ namespace TensorSharp.Models
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
                 double weightsSeconds = phases.Elapsed.TotalSeconds;
-                TensorSharp.Runtime.StartupTimeline.Lap("weights: experts, family reshapes, shards");
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: shards and explicit placement");
                 // The devices' lazily loaded kernel modules load beside the weight upload (GLM-5.3 Flash, direct CUDA over four
                 // A40s: 153-175 ms a device that the warm-up's first stage runs spent one device after another).
                 kernels = StartKernelPreload();
