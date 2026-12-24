@@ -982,7 +982,7 @@ app.Lifetime.ApplicationStarted.Register(() =>
     StartupTimeline.Mark("listening");
     if (StartupTimeline.Enabled)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
-            "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy):\n{Timeline}",
+            "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy; jit = ms the phase's thread spent compiling methods):\n{Timeline}",
             StartupTimeline.Format());
 });
 

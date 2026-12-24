@@ -64,6 +64,12 @@ namespace TensorSharp.Runtime
             /// <summary>Processor time the whole process used during the phase (every thread), in milliseconds.</summary>
             public double CpuMs { get; internal set; }
 
+            /// <summary>Time its own thread spent compiling methods during the phase (the JIT), in milliseconds; NaN where
+            /// the phase began and ended on different threads.</summary>
+            public double JitMs { get; internal set; } = double.NaN;
+
+            internal double StartJitMs { get; init; }
+
             /// <summary>A note the phase left when it ended (sizes, counts), or null.</summary>
             public string? Note { get; internal set; }
 
@@ -134,7 +140,7 @@ namespace TensorSharp.Runtime
             if (!Enabled || string.IsNullOrEmpty(name))
                 return default;
             Thread thread = Thread.CurrentThread;
-            var entry = new Entry(name, t_depth, thread.ManagedThreadId, thread.Name, NowMs, ProcessCpuMs());
+            var entry = new Entry(name, t_depth, thread.ManagedThreadId, thread.Name, NowMs, ProcessCpuMs()) { StartJitMs = ThreadJitMs() };
             lock (s_sync)
             {
                 if (s_entries.Count >= MaxEntries)
@@ -169,6 +175,7 @@ namespace TensorSharp.Runtime
 
         [ThreadStatic] private static double t_lapMs;
         [ThreadStatic] private static double t_lapCpuMs;
+        [ThreadStatic] private static double t_lapJitMs;
         [ThreadStatic] private static bool t_lapStarted;
 
         /// <summary>Start this thread's laps here (see <see cref="Lap"/>).</summary>
@@ -178,6 +185,7 @@ namespace TensorSharp.Runtime
                 return;
             t_lapMs = NowMs;
             t_lapCpuMs = ProcessCpuMs();
+            t_lapJitMs = ThreadJitMs();
             t_lapStarted = true;
         }
 
@@ -191,12 +199,14 @@ namespace TensorSharp.Runtime
             if (!Enabled || string.IsNullOrEmpty(name))
                 return;
             Thread thread = Thread.CurrentThread;
-            double now = NowMs, cpu = ProcessCpuMs();
+            double now = NowMs, cpu = ProcessCpuMs(), jit = ThreadJitMs();
             double start = t_lapStarted ? t_lapMs : 0, startCpu = t_lapStarted ? t_lapCpuMs : 0;
             var entry = new Entry(name, t_depth, thread.ManagedThreadId, thread.Name, start, startCpu)
             {
                 DurationMs = Math.Max(0, now - start),
                 CpuMs = cpu - startCpu,
+                // (A thread's first lap starts with the thread: all it compiled so far.)
+                JitMs = jit - (t_lapStarted ? t_lapJitMs : 0),
                 Note = note,
             };
             lock (s_sync)
@@ -206,6 +216,7 @@ namespace TensorSharp.Runtime
             }
             t_lapMs = now;
             t_lapCpuMs = cpu;
+            t_lapJitMs = jit;
             t_lapStarted = true;
         }
 
@@ -274,7 +285,8 @@ namespace TensorSharp.Runtime
         /// <summary>
         /// The phases that began at or after <paramref name="sinceMs"/>, one a line, indented by nesting: start (ms since
         /// the process started), wall time, the cores the process kept busy meanwhile, the thread when it is not the first
-        /// phase's, the name and its note. Then the sums, the JIT's and the collector's share.
+        /// phase's, the time that thread spent compiling methods (jit, ms), the name and its note. Then the sums, the JIT's
+        /// and the collector's share.
         /// </summary>
         public static string Format(double sinceMs = 0, bool withSums = true)
         {
@@ -309,6 +321,11 @@ namespace TensorSharp.Runtime
                     sb.Append("  cpu ").Append((e.CpuMs / e.DurationMs).ToString("F1", inv));
                 else
                     sb.Append("         ");
+                // What of the phase its own thread spent in the JIT, where that is worth a column.
+                if (e.Ended && !double.IsNaN(e.JitMs) && e.JitMs >= 5)
+                    sb.Append("  jit ").Append(e.JitMs.ToString("F0", inv).PadLeft(5));
+                else
+                    sb.Append("           ");
                 sb.Append("  ").Append(' ', e.Depth * 2).Append(e.Name);
                 if (e.ThreadId != mainThread)
                     sb.Append(" [").Append(string.IsNullOrEmpty(e.ThreadName) ? "thread " + e.ThreadId.ToString(inv) : e.ThreadName).Append(']');
@@ -341,9 +358,15 @@ namespace TensorSharp.Runtime
                 return;
             entry.CpuMs = ProcessCpuMs() - entry.StartCpuMs;
             entry.DurationMs = Math.Max(0, NowMs - entry.StartMs);
-            if (t_depth > 0 && Thread.CurrentThread.ManagedThreadId == entry.ThreadId)
-                t_depth--;
+            if (Thread.CurrentThread.ManagedThreadId == entry.ThreadId)
+            {
+                entry.JitMs = ThreadJitMs() - entry.StartJitMs;
+                if (t_depth > 0) t_depth--;
+            }
         }
+
+        /// <summary>Time this thread has spent compiling methods so far.</summary>
+        private static double ThreadJitMs() => System.Runtime.JitInfo.GetCompilationTime(currentThread: true).TotalMilliseconds;
 
         private static double ProcessCpuMs()
         {
