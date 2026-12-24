@@ -14,7 +14,7 @@ public sealed class NemotronAudioInjectorTests
     {
         string directory = Path.Combine(Path.GetTempPath(), "ts-nemotron-injector-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
-        var pending = new List<(Tensor embeddings, int position)>();
+        var pending = new List<(Tensor embeddings, int position, bool vision)>();
         try
         {
             using var reference = NemotronAudioEncoderTests.ReadReference(128);
@@ -65,7 +65,7 @@ public sealed class NemotronAudioInjectorTests
         finally { DisposePending(pending); Directory.Delete(directory, true); }
     }
 
-    private static void DisposePending(List<(Tensor embeddings, int position)> pending)
+    private static void DisposePending(List<(Tensor embeddings, int position, bool vision)> pending)
     { foreach (var item in pending) item.embeddings.Dispose(); pending.Clear(); }
 
     private static void WriteWav(string path, float[] samples)
