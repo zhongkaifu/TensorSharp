@@ -479,10 +479,13 @@ DiffusionGemma's), and were measured on the same questions without audio (120 an
 
 The 12B's rows must read their image: its tower is an embedder, and the language model does the rest. On the 26B-A4B
 the reference's masks give llama.cpp's answers and lose six answers of TensorSharp's, five of them about a sequence of
-frames. Two properties of the masks these checkpoints keep are worth knowing: the rows that read each other are those
+frames. Two properties of the masks these checkpoints keep are worth knowing. The rows that read each other are those
 of one forward, so a prompt the scheduler prefills in several steps (a long prompt, or a prompt beside other requests'
-decode steps) groups them by step; and a cached prefix that ends between two images of one forward is reused although
-the first image's rows had read the second's.
+decode steps, which is prefilled 256 tokens at a time) groups them by step: with another client's text request
+decoding at the same time the 26B-A4B answers 113 of the 120 questions instead of 118, its frame-sequence answers
+becoming the ones the reference's masks give. And a cached prefix that ends between two images of one forward is
+reused although the first image's rows had read the second's. E4B's causal masks have neither property: it answers
+117 of 126 alone and beside a decoding request, with the same answers.
 
 ### 4.10 Audio pipeline
 
