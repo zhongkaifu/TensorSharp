@@ -313,6 +313,12 @@
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReadRankDeviceCopy" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CudaGraphCensus" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PrepareCudaEnvironment" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_OpenCudaContexts" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_LoadCudaKernels" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CudaKernelsUsed" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_NoteAnonymousMapping" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_NeverWritten" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLateInputCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLateInputs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsBegin" SymbolType="Function" />

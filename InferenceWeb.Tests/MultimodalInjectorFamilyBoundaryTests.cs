@@ -39,8 +39,9 @@ public class MultimodalInjectorFamilyBoundaryTests
 
     /// <summary>
     /// Every type from <see cref="Governed"/> the injector may name: the model it is built for, the capability seam it
-    /// calls through, the context it hands to an expander, and the runtime's chat and media-identity types. A family type
-    /// is none of these, whatever its namespace (most families share <c>TensorSharp.Models</c> with the injector).
+    /// calls through, the context it hands to an expander, and the runtime's chat, media-identity and start-up timeline
+    /// types. A family type is none of these, whatever its namespace (most families share <c>TensorSharp.Models</c> with
+    /// the injector).
     /// </summary>
     private static readonly HashSet<Type> GenericSeam = new()
     {
@@ -62,6 +63,7 @@ public class MultimodalInjectorFamilyBoundaryTests
         typeof(ChatMessage),
         typeof(PromptMediaSpan),
         typeof(MediaContentId),
+        typeof(StartupTimeline),
     };
 
     [Fact]
