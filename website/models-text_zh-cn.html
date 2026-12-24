@@ -148,7 +148,7 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 
 dotnet run --project TensorSharp.Server.Host -c Release -- \
     --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-    --backend ggml_metal --spec --max-tokens 512</code></pre>
+    --backend ggml_metal --spec --max-tokens 4096</code></pre>
   <p>图像与视频输入可使用同一 Unsloth revision 的 <code>mmproj-F16.gguf</code>，通过 <code>--mmproj</code> 显式指定；Qwen4 专用的聊天模板处理紧凑的 <code>&lt;think&gt;</code> 边界、独立的工具结果回合与 reasoning-effort 系统提示；输出解析支持 Qwen XML/JSON 工具调用。另一种下载来源为 <a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30" target="_blank" rel="noopener">ggml-org 官方 GGUF</a>，其 <code>Q4_K_M</code> 是三个分片，使用自己的 <code>mmproj-Qwen4-35B-A3B-Q8_0.gguf</code>；上面的内嵌 MTP 配方针对保留 NextN block 的 Unsloth 包。</p>
   <p>Metal 和智能体预设会加载 DFlash2 草稿模型。CUDA 基础预设默认普通解码，省略外部草稿模型并加上 <code>--spec</code> 可启用内嵌 MTP。Chat Completions 与 Anthropic Messages 在识别到 Qwen4 模板时会强制执行必选或指定的工具调用。这一行为不适用于 Flash Next 模板。</p>
 

@@ -10,7 +10,7 @@
     "root": "${modelRoot}/muse-glimmer-30b"
   },
   "backend": "ggml_metal",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0,
   "top-k": 1,
   "top-p": 1,

@@ -13,7 +13,7 @@
     "sha256": "c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee"
   },
   "backend": "ggml_cuda",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0.3,
   "top-k": 20,
   "top-p": 0.8,

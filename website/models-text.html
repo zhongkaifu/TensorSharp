@@ -148,7 +148,7 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 
 dotnet run --project TensorSharp.Server.Host -c Release -- \
     --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-    --backend ggml_metal --spec --max-tokens 512</code></pre>
+    --backend ggml_metal --spec --max-tokens 4096</code></pre>
   <p>For image and video inputs, download <code>mmproj-F16.gguf</code> from the same Unsloth revision and pass it explicitly with <code>--mmproj</code>. The Qwen4-aware chat template handles compact <code>&lt;think&gt;</code> boundaries, separate tool-result turns and the reasoning-effort system message; output parsing supports Qwen XML/JSON tool calls. An alternative is the <a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30" target="_blank" rel="noopener">official ggml-org GGUF</a>: its <code>Q4_K_M</code> is three shards and uses its own <code>mmproj-Qwen4-35B-A3B-Q8_0.gguf</code>. The embedded MTP recipe above targets the Unsloth package that retains the NextN block.</p>
   <p>The Metal and agent presets attach a DFlash2 drafter. The CUDA base preset starts with plain decoding. For embedded MTP, add <code>--spec</code> to the CUDA preset without a separate drafter. With the Qwen4 template, Chat Completions and Anthropic Messages enforce required and named tool choices. This behavior is specific to the template and does not extend to Flash Next.</p>
 

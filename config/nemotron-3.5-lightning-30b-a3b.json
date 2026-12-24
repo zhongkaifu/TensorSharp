@@ -9,7 +9,7 @@
     "root": "${modelRoot}/nemotron-3.5-lightning-30b-a3b"
   },
   "backend": "ggml_cuda",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0,
   "top-k": 1,
   "top-p": 1,

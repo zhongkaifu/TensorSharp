@@ -12,7 +12,7 @@
     "repo": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6"
   },
   "backend": "ggml_cuda",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "kv-cache-dtype": "f16",
   "temperature": 0,
   "top-k": 1,

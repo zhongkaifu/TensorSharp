@@ -14,7 +14,7 @@
     "root": "${modelRoot}/glm-5.2"
   },
   "backend": "ggml_cuda",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0,
   "top-k": 1,
   "top-p": 1,
