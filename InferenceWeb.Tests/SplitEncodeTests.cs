@@ -48,7 +48,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
     /// <summary>How an encoder that gives the GPU lock away keeps two requests' inputs apart.</summary>
     private enum Rule
     {
-        /// <summary>Its programs pass their activations on through SplitEncode.Pause: no lock held meanwhile, a copy carried on.</summary>
+        /// <summary>Its programs pass their activations on through SplitEncode.Pause: no lock held meanwhile, the values kept.</summary>
         Pauses,
         /// <summary>It has no lock of its own, and carries tensors that this encode allocated.</summary>
         NoLock,
@@ -100,6 +100,8 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
         (Func<int, float[]> encode, IDisposable owner) = Build(encoder, lane, model);
         float[] firstAlone = Locked(() => encode(1)), secondAlone = Locked(() => encode(2));
         Assert.NotEqual(firstAlone, secondAlone);
+        var graph = owner.GetType().GetProperty("Graph")?.GetValue(owner) as NetworkGraph;
+        Assert.True((graph?.CarriedCopies ?? 0) == 0, $"{encoder} on {backend}: an input that no other request met was copied at its pauses");
 
         float[] first = null, second = null;
         Exception failed = null;

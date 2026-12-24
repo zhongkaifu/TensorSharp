@@ -302,7 +302,7 @@ namespace TensorSharp.Models
                         int first = part * BlockCount / parts, last = (part + 1) * BlockCount / parts;
                         if (part > 0)
                         {
-                            x = SplitEncode.Pause(_sync, betweenParts, x);
+                            x = SplitEncode.Pause(_sync, betweenParts, Graph, x);
                             ObjectDisposedException.ThrowIf(_disposed, this);
                         }
                         float[] input = x;

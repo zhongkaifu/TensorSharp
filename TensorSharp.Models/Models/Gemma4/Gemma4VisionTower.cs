@@ -282,7 +282,7 @@ namespace TensorSharp.Models
                         if (part > 0)
                         {
                             // (Only the first part reads the shared staging rows.)
-                            x = SplitEncode.Pause(_sync, betweenParts, x);
+                            x = SplitEncode.Pause(_sync, betweenParts, Graph, x);
                             ObjectDisposedException.ThrowIf(_disposed, this);
                         }
                         float[] input = x;
