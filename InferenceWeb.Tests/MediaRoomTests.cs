@@ -8,7 +8,8 @@
 // Device room for a request's pictures (StandardDecoderModel.MediaRoom.cs): an encoder the device has no memory for gets it from what
 // no running request uses, the oldest conversations' copies last and never the ones of the conversation the picture's request
 // continues; beside a running request that holds the memory it waits for that one to finish; and a picture that would not fit
-// beside no other request is refused with the numbers. The device's readings and the encoder's failures are stand-ins, the
+// beside no other request is refused with the numbers - and the same for the prompt step that runs an encoded picture's rows. The
+// device's readings, the encoder's and the step's failures are stand-ins, the
 // conversations, their copies and the encodes are real. Gemma 4 26B-A4B on a 24 GB card answered 38 of 38 picture requests sent eight
 // at a time with a bare HTTP 500, the card full of finished conversations.
 using ImageMagick;
@@ -107,12 +108,12 @@ public sealed class MediaRoomTests : IDisposable
             await Engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromMinutes(1));
         }
 
-        /// <summary>The media half of a turn with a picture in <paramref name="scope"/>'s conversation, as the server runs it: on the
-        /// request's thread, with the compute lock held.</summary>
-        public Prepared Prepare(string scope, string id, CancellationToken cancel = default)
+        /// <summary>The media half of a turn with a picture after <paramref name="text"/> tokens in <paramref name="scope"/>'s
+        /// conversation, as the server runs it: on the request's thread, with the compute lock held.</summary>
+        public Prepared Prepare(string scope, string id, CancellationToken cancel = default, int text = 9)
         {
             var history = new List<ChatMessage> { new() { Role = "user", Content = "Describe.", ImagePaths = new() { _test.Picture() } } };
-            List<int> prompt = Next(scope, Enumerable.Range(60, 9).Append(Qwen35DenseSyntheticModelBuilder.VisionStart)
+            List<int> prompt = Next(scope, Enumerable.Range(0, text).Select(i => 60 + i % 9).Append(Qwen35DenseSyntheticModelBuilder.VisionStart)
                 .Append(Qwen35DenseSyntheticModelBuilder.ImagePad).Append(Qwen35DenseSyntheticModelBuilder.VisionEnd).Concat(Enumerable.Range(70, 11)));
             GpuLockWaiters.Enter(Model.GpuComputeLock);
             lock (Model.GpuComputeLock)
@@ -177,11 +178,11 @@ public sealed class MediaRoomTests : IDisposable
     }
 
     /// <summary>What the picture's turn answers on a device with room, after <paramref name="before"/> in its conversation.</summary>
-    private async Task<List<int>> Reference(BackendType backend, Func<Host, Task>? before = null, string scope = "picture")
+    private async Task<List<int>> Reference(BackendType backend, Func<Host, Task>? before = null, string scope = "picture", int text = 9)
     {
         using var host = new Host(this, backend);
         if (before != null) await before(host);
-        return (await host.Answer(host.Prepare(scope, "reference"))).Reply;
+        return (await host.Answer(host.Prepare(scope, "reference", text: text))).Reply;
     }
 
     // ---------------------------------------------------------------- alone
@@ -311,6 +312,68 @@ public sealed class MediaRoomTests : IDisposable
         Assert.Equal(alone, run.OutputTokens);
         Assert.Equal(expected, (await host.Answer(turn)).Reply);
         Assert.Equal((2, 0), (host.Model.MediaWaits, host.Model.IdleRoomStages[5]));
+    }
+
+    // ---------------------------------------------------------------- the prompt step of an encoded picture
+
+    /// <summary>The picture is encoded, and a step of its prompt - the text before it, its own rows - finds no memory for its graph: the
+    /// finished conversations' copies make its room; beside a running request it gives its slot back, once, and is answered when that
+    /// one has finished; alone it is refused with the numbers. The conversation it continues is kept each time, and a text turn of it
+    /// answers as if no picture had been sent.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public async Task APicturesPromptStepWithoutMemoryTakesIdleRoomWaitsOrIsRefused()
+    {
+        const int Reply = 600;
+        List<int> expected = await Reference(BackendType.GgmlCuda, async h => await h.Turn("a", 40, 0), "a"), textTurn, alone,
+            afterText = await Reference(BackendType.GgmlCuda, async h => await h.Turn("a", 40, 0), "a", text: 600);
+        using (var roomy = new Host(this, BackendType.GgmlCuda))
+        {
+            await roomy.Turn("a", 40, 0);
+            textTurn = (await roomy.Turn("a", 5, 9)).Reply;
+            SequenceState reference = Running(Reply);
+            await roomy.Finish(reference);
+            alone = reference.OutputTokens.ToList();
+        }
+
+        using var host = new Host(this, BackendType.GgmlCuda);
+        await host.Turn("b", 40, 1);
+        await host.Turn("a", 40, 0);
+        var refusedOnce = new HashSet<int>();
+        host.Model.ForwardAllocationFailureForTests = (ids, rows) => ids.Contains("idle") && rows[0] > 1 && refusedOnce.Add(rows[0]);
+        (List<int> reply, int reused) = await host.Answer(host.Prepare("a", "idle", text: 600));
+        Assert.Equal(2, refusedOnce.Count);   // 512 rows of text, the rest with the picture
+        Assert.True(host.Model.IdleRoomStages[4] > 0, "no conversation gave up its copies");
+        Assert.Equal(afterText, reply);
+        Assert.True(reused >= 40, $"the picture's turn resumed at {reused}");
+
+        // Beside a running request.
+        using var full = new Host(this, BackendType.GgmlCuda);
+        await full.Turn("a", 40, 0);
+        var picture = full.Prepare("a", "beside");
+        SequenceState run = Running(Reply);
+        InferenceRequestHandle running = full.Engine.SubmitRequest(run);
+        await foreach (int _ in running.Tokens.ReadAllAsync()) break;
+        int refused = 0;
+        full.Model.ForwardAllocationFailureForTests = (ids, _) => ids.Contains("beside") && !run.Status.IsFinished() && ++refused > 0;
+        (reply, reused) = await full.Answer(picture);
+        Assert.Equal(3, refused);   // the step, and its two tries on idle state: one admission
+        Assert.True(running.Completion.IsCompleted, "the picture was answered while the running request held the memory");
+        Assert.Equal(alone, run.OutputTokens);
+        Assert.Equal(expected, reply);
+        Assert.True(reused >= 40, $"the picture's turn resumed at {reused}");
+
+        // Alone.
+        using var last = new Host(this, BackendType.GgmlCuda);
+        await last.Turn("a", 40, 0);
+        last.Model.ForwardAllocationFailureForTests = (ids, _) => ids.Contains("alone");
+        Exception error = await Assert.ThrowsAnyAsync<Exception>(() => last.Answer(last.Prepare("a", "alone")));
+        Assert.True(DeviceMemoryRefusal.TryDescribe(error, out string reason), error.ToString());
+        Assert.Contains("MiB free", reason);
+        last.Model.ForwardAllocationFailureForTests = null;
+        (reply, reused, int before) = await last.Turn("a", 5, 9);
+        Assert.True(reused >= before - 1, $"the conversation resumed at {reused} of {before}");
+        Assert.Equal(textTurn, reply);
+        foreach (Host h in new[] { host, full, last }) Assert.Empty(PrefixTreeInvariantChecker.CheckOnce(h.Engine.RadixCache!.Tree));
     }
 
     // ---------------------------------------------------------------- refused

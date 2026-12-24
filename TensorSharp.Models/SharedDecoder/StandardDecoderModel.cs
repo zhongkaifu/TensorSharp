@@ -1335,6 +1335,8 @@ namespace TensorSharp.Models
             EnsureCacheCapacity(checked(start + seqLen));
             PrepareWrite(_cacheK, start);
             _forwardSw.Start();
+            int ropeDelta = _ropeDelta;
+            Tensor hidden = null;
             try
             {
                 var positions = BeginRotaryPositions(start, seqLen);
@@ -1345,7 +1347,7 @@ namespace TensorSharp.Models
                 PackedPromptEmbedding packed = prompt && !media && positions.Table == null
                     ? PreparePackedPromptEmbedding(tokens) : null;
                 // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
-                Tensor hidden = packed == null ? EmbedForNode(tokens) : null;
+                hidden = packed == null ? EmbedForNode(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
                 if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
@@ -1362,8 +1364,25 @@ namespace TensorSharp.Models
                 float[][] graphLogits = null;
                 // A driven request's media prompt also returns its last final hidden row (ForwardUnifiedMediaRows).
                 float[][] lastHidden = wantLogits && _promptHiddenOut != null ? new[] { _promptHiddenOut } : null;
-                if (RunFollowingDFlash(ref dflash, plan => TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
-                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed)))
+                bool RunGraph(DFlashFollowPlan plan)
+                {
+                    for (int attempt = 0; ; attempt++)
+                        try
+                        {
+                            if (_activeKey != null && ForwardAllocationFailureForTests?.Invoke(new[] { _activeKey }, new[] { seqLen }) == true)
+                                throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+                            return TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
+                                wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed);
+                        }
+                        // A request's chunk that runs here and not as a step over slots (a prompt with media): what no running
+                        // request uses makes its graph's room as it does theirs (TryForwardSlotsInCalls). The failed allocation
+                        // wrote no state.
+                        catch (InvalidOperationException ex) when (_activeKey != null && attempt < 2 && _mesh.IsSingleDevice && IsGraphAllocationFailure(ex))
+                        {
+                            FreeGraphMemory(last: attempt > 0);
+                        }
+                }
+                if (RunFollowingDFlash(ref dflash, RunGraph))
                 {
                     hidden?.Dispose();
                     _cacheDeviceDirty = true;
@@ -1389,6 +1408,12 @@ namespace TensorSharp.Models
                 hidden.Dispose();
                 _cacheSeqLen += seqLen;
                 return logits;
+            }
+            catch
+            {
+                hidden?.Dispose();
+                _ropeDelta = ropeDelta;   // none of these rows ran: the next forward continues where the last one ended
+                throw;
             }
             finally
             {

@@ -2439,9 +2439,18 @@ namespace TensorSharp.Runtime.Scheduling
                             // A driven request's prompt ends here and its first slot is made from the final hidden row.
                             float[]? hidden = seq.StepDriver is { NextNeedsHidden: true } && start + chunk.Length == seq.PromptTokens.Count
                                 ? HiddenBuffer(seq) : null;
-                            float[] logits = hidden != null
-                                ? model.ForwardUnifiedMediaRows(seq.RequestId, chunk, start, hidden)
-                                : model.ForwardUnifiedMedia(seq.RequestId, chunk, start);
+                            float[] logits;
+                            try
+                            {
+                                logits = hidden != null
+                                    ? model.ForwardUnifiedMediaRows(seq.RequestId, chunk, start, hidden)
+                                    : model.ForwardUnifiedMedia(seq.RequestId, chunk, start);
+                            }
+                            catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null)
+                            {
+                                CompleteMediaWithoutMemory(seq, chunk, ex, results);
+                                continue;
+                            }
                             if (seq.StepDriver != null) seq.LastHidden = hidden;
                             CompleteUnified(seq, chunk.Length, -1, logits, Stopwatch.GetTimestamp() - started, results);
                             continue;
@@ -2704,6 +2713,29 @@ namespace TensorSharp.Runtime.Scheduling
                     && sequences[i].NumComputedTokens < sequences[i].PromptTokens.Count && !sequences[i].EarlyFirstTokenPublished)
                     (yielding ??= new HashSet<int>()).Add(i);
             return yielding != null;
+        }
+
+        /// <summary>
+        /// A prompt chunk with media that found no device memory (<see cref="DeviceMemoryExhaustedException"/>): what ran of it
+        /// completes. Where nothing did, the request gives its slot back beside running ones and is admitted again once one of them
+        /// has finished - nothing of it was streamed, so its recompute is its prompt again - and fails with the numbers alone.
+        /// (It does not wait in place as a text batch's rows do: chunks with media run one request at a time, so two of them
+        /// would wait for each other's memory.)
+        /// </summary>
+        private void CompleteMediaWithoutMemory(SequenceState seq, int[] chunk, DeviceMemoryExhaustedException ex, List<SequenceStepResult> results)
+        {
+            int ran = Math.Clamp(ex.RowsRun!.GetValueOrDefault(seq.RequestId), 0, chunk.Length);
+            bool waits = ran == 0 && _scheduler.RunningCount > 1 && seq.OutputTokens.Count == 0 && !seq.EarlyFirstTokenPublished;
+            if (ran > 0 || waits) NoteMemoryDeferral(new[] { seq.RequestId }, new[] { ran }, new[] { chunk }, ex);
+            if (ran > 0)
+            {
+                CompleteUnified(seq, ran, -1, null, 0, results);
+                return;
+            }
+            // (The conversation it continues stays kept, for its re-admission or for a turn that fits.)
+            if (HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);
+            if (waits) results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
+            else FailUnified(seq, ex, results);
         }
 
         private void NoteMemoryDeferral(string[] ids, int[] ran, int[][] tokens, Exception ex)

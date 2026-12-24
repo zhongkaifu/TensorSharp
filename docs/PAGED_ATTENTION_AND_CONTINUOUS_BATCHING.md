@@ -552,7 +552,8 @@ again when the encoder finds no memory for its graph. The cached states of the c
 the request continues are never released for it. Where running requests hold the memory the
 media wait for one of them to finish, and a slot admitted meanwhile leaves that room free;
 media whose encoder finds no memory with no other request running are refused with the same
-HTTP 507. (Direct CUDA gives back its idle slots as its allocator does. MLX, the managed
+HTTP 507. The prompt step that runs the encoded rows does the same when it finds no memory for
+its graph; on several devices it is refused at once. (Direct CUDA gives back its idle slots as its allocator does. MLX, the managed
 `cpu` backend, a model served across several nodes, and MiniMax-M3 and Muse Spark, which
 run outside the shared decoder runtime, give nothing back and refuse at once.)
 

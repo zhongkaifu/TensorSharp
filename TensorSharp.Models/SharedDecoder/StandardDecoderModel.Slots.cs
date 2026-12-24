@@ -1430,17 +1430,22 @@ namespace TensorSharp.Models
             // tiers had asserted in host_moe_split_hot_routes on the step after one that found no memory.)
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
-                // With the bytes it asked for and the bytes free, once: a part's failure passes through here again.
-                if (ex is DeviceMemoryExhaustedException { FreeBytes: >= 0 } part)
-                    throw new DeviceMemoryExhaustedException(part.Message, part.InnerException ?? part, RowsRunSince(requestIds, lengths),
-                        part.NeededBytes, part.FreeBytes);
-                long needed = DeviceMemoryFailure.LargestAllocationAsked(ex.Message), free = IsGgmlBackend && DeviceRoomReading() is { } room ? room.Free : -1;
-                string numbers = free < 0 ? "" : string.Create(CultureInfo.InvariantCulture,
-                    $" (a step of {chunks.Sum(c => c?.Length ?? 0):N0} rows asked for {(needed > 0 ? $"{Mib(needed):N0} MiB" : "its compute memory")}, {Mib(free):N0} MiB free)");
-                throw new DeviceMemoryExhaustedException(ex.Message + numbers, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
-                    RowsRunSince(requestIds, lengths), needed, free);
+                throw StepWithoutMemory(ex, chunks.Sum(c => c?.Length ?? 0), RowsRunSince(requestIds, lengths));
             }
             finally { EndSlotReplayCalls(calls); }
+        }
+
+        /// <summary>The failure of a step of <paramref name="rows"/> rows that found no memory for a graph, of which
+        /// <paramref name="rowsRun"/> ran, with the bytes it asked for and the bytes free - once: a part's failure passes here again.</summary>
+        private DeviceMemoryExhaustedException StepWithoutMemory(Exception ex, int rows, IReadOnlyDictionary<string, int> rowsRun)
+        {
+            if (ex is DeviceMemoryExhaustedException { FreeBytes: >= 0 } part)
+                return new DeviceMemoryExhaustedException(part.Message, part.InnerException ?? part, rowsRun, part.NeededBytes, part.FreeBytes);
+            long needed = DeviceMemoryFailure.LargestAllocationAsked(ex.Message), free = IsGgmlBackend && DeviceRoomReading() is { } room ? room.Free : -1;
+            string numbers = free < 0 ? "" : string.Create(CultureInfo.InvariantCulture,
+                $" (a step of {rows:N0} rows asked for {(needed > 0 ? $"{Mib(needed):N0} MiB" : "its compute memory")}, {Mib(free):N0} MiB free)");
+            return new DeviceMemoryExhaustedException(ex.Message + numbers, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
+                rowsRun, needed, free);
         }
 
         /// <summary>Each request's slot length (-1: no slot).</summary>
