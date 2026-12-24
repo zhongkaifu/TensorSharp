@@ -45,6 +45,11 @@ public sealed class DenseTensorReadsTests : IDisposable
             Typed(SyntheticGguf.Gen("v.scalar.input_min", 3f, 1), SyntheticGguf.GgmlType.F16),
             Typed(SyntheticGguf.Gen("v.conv.weight", 0.7f, 3, 3, 4, 16), SyntheticGguf.GgmlType.F16),
             SyntheticGguf.Gen("a.other.weight", 0.5f, 64, 8),
+            // Three Q8_0 projections of one input width, 5.3 MB each (more than one 4 MB piece), apart in the file.
+            Typed(SyntheticGguf.Gen("v.fuse.a.weight", 0.4f, 64, 2500), SyntheticGguf.GgmlType.Q8_0),
+            SyntheticGguf.Gen("a.between.weight", 0.5f, 32, 4),
+            Typed(SyntheticGguf.Gen("v.fuse.b.weight", 0.4f, 64, 2500), SyntheticGguf.GgmlType.Q8_0),
+            Typed(SyntheticGguf.Gen("v.fuse.c.weight", 0.4f, 64, 2500), SyntheticGguf.GgmlType.Q8_0),
         };
         string path = Path.Combine(_dir, "projector.gguf");
         SyntheticGguf.Write(path, new List<SyntheticGguf.Kv> { new SyntheticGguf.Str { Key = "general.architecture", V = "clip" } }, tensors);
@@ -184,6 +189,95 @@ public sealed class DenseTensorReadsTests : IDisposable
     {
         Assert.Equal(expected.LongLength, actual.RawBytes);
         Assert.True(new ReadOnlySpan<byte>((void*)actual.Data, expected.Length).SequenceEqual(expected), $"{name}: the kept blocks are not the file's");
+    }
+
+    /// <summary>A reorder that is easy to check and its own inverse: every row of <paramref name="rowBytes"/> bytes swapped
+    /// with its neighbour.</summary>
+    private static void SwapRowPairs(Span<byte> raw, int rowBytes)
+    {
+        var swap = new byte[rowBytes];
+        for (int at = 0; at + 2 * rowBytes <= raw.Length; at += 2 * rowBytes)
+        {
+            raw.Slice(at, rowBytes).CopyTo(swap);
+            raw.Slice(at + rowBytes, rowBytes).CopyTo(raw.Slice(at, rowBytes));
+            swap.CopyTo(raw.Slice(at + rowBytes, rowBytes));
+        }
+    }
+
+    [Theory]
+    [InlineData("v.f32.weight", true)]
+    [InlineData("v.f16.large.weight", true)]
+    [InlineData("v.q8.weight", true)]
+    [InlineData("v.bf16.weight", false)]
+    [InlineData("v.q8.weight", false)]
+    public void ATransformedTensorIsWhatTheRawAddGaveForTheTransformedBytes(string name, bool asF32)
+    {
+        using var file = new GgufFile(WriteFile());
+        GgufTensorInfo info = file.Tensors[name];
+        int rowBytes = checked((int)(file.GetTensorByteCount(info) / (long)info.Shape[1]));
+        using var loaded = new NetworkWeights(_allocator, BackendType.Cpu) { ProductsAsF32 = asF32 };
+        using var reference = new NetworkWeights(_allocator, BackendType.Cpu) { ProductsAsF32 = asF32 };
+
+        int count = loaded.LoadGguf(file, n => n == name || n == "v.conv.weight",
+            n => n == name ? (RawBytesTransform)(raw => SwapRowPairs(raw, rowBytes)) : null);
+        // As the towers did it: the bytes read, reordered, then added raw (an F32 tensor: as values).
+        byte[] bytes = file.ReadTensorData(info);
+        SwapRowPairs(bytes, rowBytes);
+        if (info.Type == GgmlTensorType.F32)
+        {
+            var values = new float[info.NumElements];
+            Buffer.BlockCopy(bytes, 0, values, 0, bytes.Length);
+            reference.AddF32(name, values, (long)info.Shape[0], (long)info.Shape[1]);
+        }
+        else reference.AddRaw(name, (int)info.Type, bytes, (long)info.Shape[0], (long)info.Shape[1]);
+
+        Assert.Equal(2, count);
+        NetworkWeight a = loaded.Get(name), b = reference.Get(name);
+        Assert.Equal(b.Ne, a.Ne);
+        Assert.Equal(b.Quantized != null, a.Quantized != null);
+        if (a.Dense != null) AssertSameBits(ValuesOf(b.Dense), ValuesOf(a.Dense), name);
+        else AssertSameBytes(bytes, a.Quantized, name);
+        // The tensor beside it was read as stored.
+        AssertSameBits(Reference(file, file.Tensors["v.conv.weight"]), ValuesOf(loaded.Get("v.conv.weight").Dense), "v.conv.weight");
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(4)]
+    public unsafe void DeferredFusionCopiesGiveTheBytesOfTheImmediateCopy(int workers)
+    {
+        using var file = new GgufFile(WriteFile());
+        // Views of the file's mapping that are not adjacent there (other tensors lie between them), as a layer's gate and up
+        // or q, k and v are in a GGUF.
+        QuantizedWeight View(string name)
+        {
+            GgufTensorInfo info = file.Tensors[name];
+            Assert.True(file.TryGetTensorDataPointer(info, out IntPtr pointer));
+            return QuantizedWeight.CreateExternalView(pointer, file.GetTensorByteCount(info), (int)info.Type, (long)info.Shape[0], (long)info.Shape[1], file);
+        }
+        QuantizedWeight[] sources = { View("v.fuse.c.weight"), View("v.fuse.a.weight"), View("v.fuse.b.weight") };
+        var copies = new List<(IntPtr Source, long Bytes, IntPtr Destination)>();
+
+        Assert.False(QuantizedWeight.TryCreateConcatenatedView(out _, sources));
+        Assert.True(QuantizedWeight.TryConcatDeferred(sources, copies, out QuantizedWeight deferred));
+        Assert.Equal(sources.Length, copies.Count);
+        long copied = QuantizedWeight.CompleteDeferredCopies(file, copies, workers);
+        using QuantizedWeight immediate = QuantizedWeight.ConcatOrCreateCopy(sources);
+        using (deferred)
+        {
+            Assert.Equal(immediate.RawBytes, copied);
+            Assert.Equal(immediate.RawBytes, deferred.RawBytes);
+            Assert.Equal(immediate.Ne0, deferred.Ne0);
+            Assert.Equal(immediate.Ne1, deferred.Ne1);
+            Assert.Equal(immediate.GgmlType, deferred.GgmlType);
+            Assert.True(new ReadOnlySpan<byte>((void*)deferred.Data, checked((int)deferred.RawBytes))
+                .SequenceEqual(new ReadOnlySpan<byte>((void*)immediate.Data, checked((int)immediate.RawBytes))));
+        }
+        // A source that owns its bytes would be gone before a deferred copy ran: it is copied at once instead.
+        using var owned = new QuantizedWeight(file.ReadTensorData(file.Tensors["v.fuse.a.weight"]), (int)GgmlTensorType.Q8_0, 64, 2500);
+        Assert.False(QuantizedWeight.TryConcatDeferred(new[] { owned, sources[2] }, copies, out _));
+        foreach (QuantizedWeight source in sources) source.Dispose();
     }
 
     [Fact]

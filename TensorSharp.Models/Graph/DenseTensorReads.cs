@@ -26,12 +26,18 @@ namespace TensorSharp.Models
     /// tensor, a Gemma 4 E4B projector (990 MB of F16: 2 GB of F32) touched 5 GB of fresh pages on one thread; filled in place by
     /// several, it touches the tensors' own 2 GB once.
     /// </remarks>
+    /// <summary>What a loader does to a tensor's bytes as its file stores them before they are converted or kept: its rows
+    /// put in the order the network reads them (Gemma 4's vision q and k in the rotary's channel order).</summary>
+    public delegate void RawBytesTransform(Span<byte> raw);
+
     internal static unsafe class DenseTensorReads
     {
         /// <summary>One tensor to read: its entry in the file, the F32 tensor that takes its values (as many elements, its
-        /// whole storage), and whether the values are then rounded to their nearest TF32 ones
-        /// (<see cref="RoundToNearestTf32"/>).</summary>
-        internal readonly record struct Request(GgufTensorInfo Info, Tensor Destination, bool NearestTf32 = false);
+        /// whole storage), whether the values are then rounded to their nearest TF32 ones
+        /// (<see cref="RoundToNearestTf32"/>), and what is done to the tensor's bytes before they are converted
+        /// (<see cref="RawBytesTransform"/>; such a tensor is read whole by one worker).</summary>
+        internal readonly record struct Request(GgufTensorInfo Info, Tensor Destination, bool NearestTf32 = false,
+            RawBytesTransform Transform = null);
 
         /// <summary>Values a piece: a multiple of every block size, 16 MB of F32.</summary>
         private const long PieceElements = 4L << 20;
@@ -82,13 +88,14 @@ namespace TensorSharp.Models
                     throw new NotSupportedException($"'{info.Name}': {elements} values are not whole {info.Type} blocks of {blockSize}.");
                 float* values = TensorComputePrimitives.GetFloatPointerForOverwrite(destination);
                 IntPtr mapped = useMapping && file.TryGetTensorDataPointer(info, out IntPtr pointer) ? pointer : IntPtr.Zero;
-                // A format whose blocks convert each by itself is read in pieces; any other in one call, as it always was.
-                long step = SplitsIntoPieces(info.Type) ? PieceElements : elements;
+                // A format whose blocks convert each by itself is read in pieces; any other in one call, as it always was,
+                // and so is a tensor whose bytes are transformed first (the transform takes the whole tensor).
+                long step = SplitsIntoPieces(info.Type) && request.Transform == null ? PieceElements : elements;
                 for (long first = 0; first < elements; first += step)
                 {
                     long count = Math.Min(step, elements - first);
                     pieces.Add(new Piece(info, (IntPtr)(values + first), mapped == IntPtr.Zero ? IntPtr.Zero : mapped + (nint)(first / blockSize * typeSize),
-                        first / blockSize * typeSize, count, count / blockSize * typeSize, request.NearestTf32));
+                        first / blockSize * typeSize, count, count / blockSize * typeSize, request.NearestTf32, request.Transform));
                 }
                 total += elements;
             }
@@ -109,6 +116,34 @@ namespace TensorSharp.Models
                     {
                         Piece piece = pieces[i];
                         IntPtr source = piece.Mapped;
+                        if (piece.Transform != null)
+                        {
+                            // The tensor's bytes in memory of this worker's (an F32 tensor's: its own values), transformed
+                            // there, then converted like any other.
+                            bool inPlace = piece.Type == GgmlTensorType.F32;
+                            if (!inPlace && scratchBytes < piece.Bytes)
+                            {
+                                if (scratch != IntPtr.Zero) HostBuffers.Free(scratch);
+                                scratch = IntPtr.Zero;
+                                scratch = HostBuffers.Allocate(piece.Bytes);
+                                scratchBytes = piece.Bytes;
+                            }
+                            IntPtr raw = inPlace ? piece.Values : scratch;
+                            if (source != IntPtr.Zero) Buffer.MemoryCopy((void*)source, (void*)raw, piece.Bytes, piece.Bytes);
+                            else file.ReadTensorBytesAt(piece.Info, piece.ByteOffset, raw, piece.Bytes, worker);
+                            if (piece.Bytes > int.MaxValue)
+                                throw new NotSupportedException($"'{piece.Info.Name}': a transformed tensor is at most 2 GiB of file bytes.");
+                            piece.Transform(new Span<byte>((void*)raw, (int)piece.Bytes));
+                            if (!inPlace)
+                            {
+                                if (managedConversion)
+                                    ManagedQuantizedOps.DequantizeToFloat32Native((int)piece.Type, raw, piece.Values, piece.Elements);
+                                else
+                                    NativeDequant.DequantizeToFloat32Native((int)piece.Type, raw, piece.Values, piece.Elements);
+                            }
+                            if (piece.NearestTf32) RoundToNearestTf32((float*)piece.Values, piece.Elements);
+                            continue;
+                        }
                         if (source == IntPtr.Zero)
                         {
                             // No mapping: the piece's bytes by a positional read (safe beside the other workers' reads).
@@ -163,7 +198,7 @@ namespace TensorSharp.Models
                 or GgmlTensorType.Q4_K or GgmlTensorType.Q5_K or GgmlTensorType.Q6_K;
 
         private readonly record struct Piece(GgufTensorInfo Info, IntPtr Values, IntPtr Mapped, long ByteOffset, long Elements, long Bytes,
-            bool NearestTf32)
+            bool NearestTf32, RawBytesTransform Transform)
         {
             public GgmlTensorType Type => Info.Type;
         }

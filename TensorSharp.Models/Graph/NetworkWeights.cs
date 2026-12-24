@@ -165,13 +165,20 @@ namespace TensorSharp.Models.Graph
         /// <remarks>The tensors' bytes are read and converted by several workers at once, straight into the memory that keeps
         /// them (<see cref="LoadTensors"/>); the weights are then added in the file's order, as when each was loaded by
         /// itself.</remarks>
-        public int LoadGguf(GgufFile file, Func<string, bool> include = null)
+        public int LoadGguf(GgufFile file, Func<string, bool> include = null) => LoadGguf(file, include, null);
+
+        /// <summary><see cref="LoadGguf(GgufFile, Func{string, bool})"/> where some tensors' rows are stored in another
+        /// order than the network reads them: <paramref name="transform"/> gives what is done to such a tensor's bytes before
+        /// they are converted or kept (null for a tensor read as stored). A transformed tensor is a copy of the file's bytes
+        /// in any case, held as <see cref="AddRaw"/> holds raw blocks: in its format where the backend keeps it, else as
+        /// F32.</summary>
+        public int LoadGguf(GgufFile file, Func<string, bool> include, Func<string, RawBytesTransform> transform)
         {
             ArgumentNullException.ThrowIfNull(file);
             var names = new List<(string Name, string AsName)>();
             foreach (GgufTensorInfo info in file.Tensors.Values)
                 if (include == null || include(info.Name)) names.Add((info.Name, info.Name));
-            LoadTensors(file, names);
+            LoadTensors(file, names, transform);
             return names.Count;
         }
 
@@ -196,16 +203,17 @@ namespace TensorSharp.Models.Graph
         /// Gemma 4 E4B's 112 + 752 tensors (990 MB of F16 held as F32) had taken 5.6 s of an A40 host's 12 s start, one
         /// tensor after another through a byte[] and a float[] each.
         /// </summary>
-        private NetworkWeight[] LoadTensors(GgufFile file, IReadOnlyList<(string Name, string AsName)> names)
+        private NetworkWeight[] LoadTensors(GgufFile file, IReadOnlyList<(string Name, string AsName)> names,
+            Func<string, RawBytesTransform> transform = null)
         {
             var planned = new NetworkWeight[names.Count];
             var dense = new List<DenseTensorReads.Request>();
-            var blocks = new List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes)>();
+            var blocks = new List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes, RawBytesTransform Transform)>();
             int made = 0, added = 0;
             try
             {
                 for (; made < names.Count; made++)
-                    planned[made] = Plan(file, names[made].Name, names[made].AsName, dense, blocks);
+                    planned[made] = Plan(file, names[made].Name, names[made].AsName, transform?.Invoke(names[made].Name), dense, blocks);
                 long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 long blockBytes = ReadBlocks(file, blocks);
                 if (blocks.Count > 0) StartupTimeline.Add("network weights: blocks read", readStart, blockBytes);
@@ -237,8 +245,11 @@ namespace TensorSharp.Models.Graph
         /// <summary>What tensor <paramref name="name"/> becomes here, with its memory: a view of the file's mapping or a BF16
         /// weight converted to F16 (complete), a buffer for its blocks (listed in <paramref name="blocks"/>, read later) or an
         /// F32 tensor (listed in <paramref name="dense"/>, filled later). Not added to the set yet.</summary>
-        private NetworkWeight Plan(GgufFile file, string name, string asName, List<DenseTensorReads.Request> dense,
-            List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes)> blocks)
+        /// <param name="transform">What is done to the tensor's bytes first, or null. A transformed tensor follows
+        /// <see cref="AddRaw"/>'s rule (its blocks kept wherever the backend keeps the format, whatever its shape; never a
+        /// view of the file, never BF16 as F16): the loaders that reorder rows added their tensors through it.</param>
+        private NetworkWeight Plan(GgufFile file, string name, string asName, RawBytesTransform transform, List<DenseTensorReads.Request> dense,
+            List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes, RawBytesTransform Transform)> blocks)
         {
             if (!file.Tensors.TryGetValue(name, out GgufTensorInfo info))
                 throw new KeyNotFoundException($"the GGUF has no tensor '{name}'");
@@ -247,13 +258,18 @@ namespace TensorSharp.Models.Graph
             long elements = info.NumElements;
             long rows = elements / Math.Max(1, ne[0]);
             var flat = new GgufTensorInfo { Name = info.Name, Type = info.Type, Offset = info.Offset, Shape = new[] { (ulong)ne[0], (ulong)rows } };
-            if (ne.Length >= 2 && info.Type != GgmlTensorType.F32 && (IsProductShape(info.Type, ne[0]) || IsFloatProductShape(info.Type, ne[0]))
-                && KeepsBlocks(flat))
+            bool keeps = transform != null
+                ? info.Type != GgmlTensorType.F32 && KeepsBlocks(flat)
+                : ne.Length >= 2 && info.Type != GgmlTensorType.F32 && (IsProductShape(info.Type, ne[0]) || IsFloatProductShape(info.Type, ne[0]))
+                    && KeepsBlocks(flat);
+            if (keeps)
             {
-                if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && BFloat16AsHalf(file, info, asName, ne, rows) is { } half)
+                if (transform != null)
+                    ne = new[] { ne[0], rows };   // (AddRaw's extents: rows of the first extent's width)
+                else if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && BFloat16AsHalf(file, info, asName, ne, rows) is { } half)
                     return half;
                 long bytes = file.GetTensorByteCount(info);
-                if (MapFileBlocks && file.TryGetTensorDataPointer(info, out IntPtr mapped) && mapped != IntPtr.Zero)
+                if (transform == null && MapFileBlocks && file.TryGetTensorDataPointer(info, out IntPtr mapped) && mapped != IntPtr.Zero)
                     return new NetworkWeight(asName, ne, (int)info.Type,
                         QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne[0], rows, file), null, ownsQuantized: false);
                 IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
@@ -267,26 +283,29 @@ namespace TensorSharp.Models.Graph
                     QuantizedWeight.FreeBuffer(ptr);
                     throw;
                 }
-                blocks.Add((info, ptr, bytes));
+                blocks.Add((info, ptr, bytes, transform));
                 return kept;
             }
             Tensor tensor = DenseTensorReads.NewTensorFor(Allocator, info);
-            dense.Add(new DenseTensorReads.Request(info, tensor, RoundToNearestTf32 != null && RoundToNearestTf32(asName)));
+            dense.Add(new DenseTensorReads.Request(info, tensor, RoundToNearestTf32 != null && RoundToNearestTf32(asName), transform));
             return new NetworkWeight(asName, ne, (int)info.Type, null, tensor);
         }
 
-        /// <summary>The block-format tensors' bytes into their buffers, by positional reads of up to 4 MB that several readers
-        /// take in turn; returns the bytes read.</summary>
-        private static long ReadBlocks(GgufFile file, List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes)> blocks)
+        /// <summary>The block-format tensors' bytes into their buffers, in pieces of up to 4 MB that several workers take in
+        /// turn: copied out of the file's mapping where it has one (the page cache, no other file handle: opening more
+        /// handles of a file drops its cached pages on some network mounts, see <see cref="GgufFile.ReadHandles"/>), by
+        /// positional reads where it has none; returns the bytes read.</summary>
+        private static unsafe long ReadBlocks(GgufFile file, List<(GgufTensorInfo Info, IntPtr Buffer, long Bytes, RawBytesTransform Transform)> blocks)
         {
             if (blocks.Count == 0) return 0;
             const long Chunk = 4L << 20;
-            var pieces = new List<(GgufTensorInfo Info, long Offset, IntPtr Destination, long Bytes)>();
+            var pieces = new List<(GgufTensorInfo Info, IntPtr Mapped, long Offset, IntPtr Destination, long Bytes)>();
             long total = 0;
-            foreach (var (info, buffer, bytes) in blocks)
+            foreach (var (info, buffer, bytes, _) in blocks)
             {
+                IntPtr mapped = file.TryGetTensorDataPointer(info, out IntPtr pointer) ? pointer : IntPtr.Zero;
                 for (long at = 0; at < bytes; at += Chunk)
-                    pieces.Add((info, at, buffer + (nint)at, Math.Min(Chunk, bytes - at)));
+                    pieces.Add((info, mapped == IntPtr.Zero ? IntPtr.Zero : mapped + (nint)at, at, buffer + (nint)at, Math.Min(Chunk, bytes - at)));
                 total += bytes;
             }
             int next = -1;
@@ -294,10 +313,19 @@ namespace TensorSharp.Models.Graph
             {
                 for (int i; (i = Interlocked.Increment(ref next)) < pieces.Count;)
                 {
-                    var (info, offset, destination, bytes) = pieces[i];
-                    file.ReadTensorBytesAt(info, offset, destination, bytes, worker);
+                    var (info, mapped, offset, destination, bytes) = pieces[i];
+                    if (mapped != IntPtr.Zero) Buffer.MemoryCopy((void*)mapped, (void*)destination, bytes, bytes);
+                    else file.ReadTensorBytesAt(info, offset, destination, bytes, worker);
                 }
             });
+            // Kept blocks whose rows the loader reorders: in their buffers, once every byte is there.
+            foreach (var (info, buffer, bytes, transform) in blocks)
+            {
+                if (transform == null) continue;
+                if (bytes > int.MaxValue)
+                    throw new NotSupportedException($"'{info.Name}': a transformed tensor is at most 2 GiB of file bytes.");
+                transform(new Span<byte>((void*)buffer, (int)bytes));
+            }
             return total;
         }
 
