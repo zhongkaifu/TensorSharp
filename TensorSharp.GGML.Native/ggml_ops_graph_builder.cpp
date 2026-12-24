@@ -473,6 +473,7 @@ namespace
         bool drafting = false;   // a drafter's step (IGraphExecutor.Drafting): its rows need not be row-invariant (TSGgml_GraphDrafting)
         bool row_steps = false;  // a decoder's decode step or verify window (GraphProgram.RowSteps, TSGgml_GraphRowSteps)
         bool ranked = false;     // one rank's graph of a ranked run (TSGgml_GraphRanked), which executes no DiT offload nodes
+        bool ranked_checked = false;   // a ranked run has looked at the built graph and executes every node of it
         std::deque<tsg_rowinv_attention::rows> rowinv_attentions;   // row-invariant attentions' nodes (OP_FLASH_ATTN_EXT)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
@@ -868,6 +869,13 @@ namespace
         }
     }
 
+    // Whether this graph's run executes the DiT offload's nodes (tsg::h3_fused_node and the rotated INT8 kinds: GGML_OP_CUSTOM
+    // nodes that only tsg::dit_offload_compute knows) and applies the offload's wide routes. A graph run alone does
+    // (TSGgml_GraphRun). A ranked run (TSGgml_GraphRunRanked) hands each rank's graph to ggml's own backend, or to the fused-op
+    // backend, and ggml-cuda ends the process on the first such node ("op not supported ... (CUSTOM)"). So everything that
+    // makes one, or that leaves a product to those routes, asks here first: a rank's graph keeps ggml's own operations.
+    bool takes_dit_nodes(const TsgGraph* g) { return !g->ranked; }
+
     // A wide program's product of a block-quantized weight over the SwiGLU of [gate | value] rows (an MLP's down projection
     // reading its up projection through ggml_swiglu), where the run takes the product on cuBLAS BF16: one fused node whose
     // GEMM reads the SwiGLU as it narrows its input to BF16 (tsg_cuda_quant_gemm with x_swiglu, narrow_swiglu_bf16). The GLU
@@ -878,7 +886,7 @@ namespace
     ggml_tensor* wide_swiglu_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
     {
 #if defined(TSG_GGML_USE_CUDA)
-        if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
+        if (!g->wide_token_products || !takes_dit_nodes(g) || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
         if (x == nullptr || x->op != GGML_OP_GLU || x->src[0] == nullptr || x->src[1] != nullptr) return nullptr;
         std::int32_t glu[2] = { 0, 0 };   // ggml_glu_impl: the op, then whether the halves are swapped
         std::memcpy(glu, x->op_params, sizeof(glu));
@@ -2265,7 +2273,7 @@ namespace
         }
 #endif
 #if defined(TSG_GGML_USE_CUDA)
-        if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
+        if (!g->wide_token_products || !takes_dit_nodes(g) || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
         if (product == nullptr || product->op != GGML_OP_MUL_MAT || !(s > 0.0f) || !std::isfinite(s)) return nullptr;
         int exponent = 0;
         if (std::frexp(s, &exponent) != 0.5f) return nullptr;   // a power of two
@@ -3529,9 +3537,8 @@ namespace
         const std::size_t row = ggml_row_size(w->type, K);
         if (o.offset % row != 0 || o.offset + row * static_cast<std::size_t>(N) > o.leaf->bytes) return false;
         const void* rows = static_cast<const char*>(o.leaf->data) + o.offset;
-        // A rank's graph of a ranked run executes no DiT offload nodes: its products run as stored there, and published
-        // rows have no product at all.
-        if (g->ranked) return false;
+        // A rank's products run as stored there, and published rows have no product at all.
+        if (!takes_dit_nodes(g)) return false;
         bool published = false;
         const int wide = g->wide_token_products ? (g->wide_routes.float_weights_on_ggml ? 4 : 0) : -1;
         if (!int8rot_weight(backend, rows, static_cast<int>(w->type), K, N, wide, o.source, published)) return false;
@@ -3647,11 +3654,12 @@ namespace
     // (try_lower_dit_segments). The MUL writes [hidden, rows] and the ADD reads it back with the base: two passes over the
     // rows where the node reads base and update and writes the sum once. Its kernel rounds the multiply and the add each on
     // its own, in the ops' order, so the values are the ops' bit for bit. The MUL node itself leaves the graph when the ADD
-    // was its only reader. Null (the ADD is built) where the operands are not such rows, the fused stages are off
-    // (TS_H3_FUSED) or TS_DIT_SEGMENT_NODES=0.
+    // was its only reader. Null (the ADD is built) where the operands are not such rows, in a rank's graph, where the fused
+    // stages are off (TS_H3_FUSED) or TS_DIT_SEGMENT_NODES=0.
     ggml_tensor* fold_gated_residual(TsgGraph* g, ggml_tensor* a, ggml_tensor* b)
     {
-        if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA || !tsg::h3_fused_enabled()) return nullptr;
+        if (!g->wide_token_products || !takes_dit_nodes(g) || g_backend_type != BACKEND_TYPE_CUDA || !tsg::h3_fused_enabled())
+            return nullptr;
         static const bool off = [] {
             const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
             return e != nullptr && e[0] == '0';
@@ -5339,7 +5347,7 @@ namespace
     bool try_serve_in_graph(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
                             std::vector<ggml_tensor*>& results)
     {
-        if (g_backend_type != BACKEND_TYPE_CUDA || !tsg::h3_fused_enabled()) return false;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !takes_dit_nodes(g) || !tsg::h3_fused_enabled()) return false;
         // The ViT decoder's kinds are MiniMax-H3's alone, so they need no program attribute to keep other programs as they
         // were; the DiT's need WideTokenProducts.
         const bool vit = kind == FUSED_VIT_ATTENTION || kind == FUSED_SCALED_RESIDUAL;
@@ -6054,7 +6062,8 @@ namespace
             g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
             return true;
         }
-        if (tsg::metal_wide_int8_enabled(graph_backend(g)) && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
+        if (takes_dit_nodes(g) && tsg::metal_wide_int8_enabled(graph_backend(g))
+            && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
         {
             if (keepBeside) return false;
             const int nparts = (ns - 2) / 2;
@@ -6150,12 +6159,13 @@ namespace
     // and delta its ADDs) exactly as the ops build them, and one node does each row's segment arithmetic in the ops' order,
     // each multiply and each add rounded on its own: (n + n * scale) + shift, base + update * gate. The values are the
     // ops' bit for bit. False (the ops are built) for the layer-norm form, a table the host cannot read or of more than
-    // kH3SegmentNodeMax segments, operands that are not F32 rows, a graph off those backends, or TS_DIT_SEGMENT_NODES=0.
+    // kH3SegmentNodeMax segments, operands that are not F32 rows, a rank's graph, a graph off those backends, or
+    // TS_DIT_SEGMENT_NODES=0.
     bool try_lower_dit_segments(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
                                 std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_ADALN_MODULATE && kind != FUSED_GATED_RESIDUAL) return false;
-        if (!g->wide_token_products) return false;
+        if (!g->wide_token_products || !takes_dit_nodes(g)) return false;
         static const bool off = [] {
             const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
             return e != nullptr && e[0] == '0';
@@ -6255,7 +6265,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         // A node of the DiT offload's, so the run takes dit_offload_compute: not in a rank's graph (a ranked run executes
         // ggml's nodes alone) nor beside TensorSharp's own graph ops (owned_node), which that run does not execute.
-        if (g_backend_type == BACKEND_TYPE_METAL && !g->ranked && g->owned_nodes == 0 && !g->token_int8_activations
+        if (g_backend_type == BACKEND_TYPE_METAL && takes_dit_nodes(g) && g->owned_nodes == 0 && !g->token_int8_activations
             && heads <= INT32_MAX && tsg::metal_dit_segments_available(graph_backend(g)))
         {
             tsg::H3FusedParams p{};
@@ -6269,7 +6279,7 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
         // The same node on ggml_cuda (tsg_cuda_h3_fused.cu) in a program whose run already takes the DiT offload
         // (WideTokenProducts): one launch for the ops' seven.
-        if (g_backend_type == BACKEND_TYPE_CUDA && g->wide_token_products && !g->ranked && heads <= INT32_MAX
+        if (g_backend_type == BACKEND_TYPE_CUDA && g->wide_token_products && takes_dit_nodes(g) && heads <= INT32_MAX
             && tsg::h3_fused_enabled())
         {
             tsg::H3FusedParams p{};
@@ -8715,6 +8725,21 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
     }
 }
 
+// A node of a built graph that a ranked run cannot execute, or null: one of the DiT offload's, or on a device any GGML_OP_CUSTOM
+// node of a graph that does not go to the fused-op backend (`fused`). takes_dit_nodes keeps the emitters from making one in a
+// rank's graph; this is the runner's own look, since ggml-cuda ends the process on such a node, and with it every other request.
+static const ggml_tensor* node_no_rank_executes(const TsgGraph* g, bool fused)
+{
+    const int n = ggml_graph_n_nodes(g->graph);
+    for (int i = 0; i < n; i++)
+    {
+        const ggml_tensor* node = ggml_graph_node(g->graph, i);
+        if (node->op != GGML_OP_CUSTOM) continue;
+        if (tsg::h3_fused_params(node).kind != tsg::H3_FUSED_NONE || (!fused && g_backend_type != BACKEND_TYPE_CPU)) return node;
+    }
+    return nullptr;
+}
+
 // One tensor-parallel step: graph r (built on rank r, of `nranks` ranks of the active tensor-parallel context) runs
 // with its own inputs, all ranks segment by segment, each OP_ALLREDUCE partial summed in place across the ranks
 // between segments (tsg::tp_execute_plans, on-device where the context has a collective). Every rank's outputs and
@@ -8785,6 +8810,24 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
                 set_last_error("graph builder: a one-shot graph cannot run twice.");
                 return 0;
             }
+            // A graph with fused nodes too, as TSGgml_GraphRun runs it: the batched delta-net decode of two or more sequences
+            // (try_serve_gdn_decode) puts them in a tensor-parallel rank's graph and in a layer split's stage graphs, and
+            // ggml-cuda alone aborts on the first one ("op not supported ... (CUSTOM)"). Only a CUDA build has fused nodes (and
+            // TsgGraph::inkling_nodes), so every other build checks the owned nodes, as before.
+            int fused_nodes = g->owned_nodes;
+#if defined(TSG_GGML_USE_CUDA)
+            fused_nodes += g->inkling_nodes;
+#endif
+            if (!g->ranked_checked)
+            {
+                if (const ggml_tensor* node = node_no_rank_executes(g, fused_nodes > 0))
+                {
+                    set_last_error(std::string("graph builder: a ranked run has no code for the node '") + node->name + "' in its graph "
+                                   "(one of TensorSharp's own that only a run of that graph alone executes).");
+                    return 0;
+                }
+                g->ranked_checked = true;
+            }
             if (g->runs < kCudaCheckedRuns && !cuda_run_has_room()) return 0;
             g->runs++;
             // As TSGgml_GraphRun: work this graph left queued (its last run, a hand-off copy out of it) lands before its uploads.
@@ -8803,14 +8846,6 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             upload_run_inputs(g, inputs[r], input_data[r], input_bytes[r], ninputs[r]);
             tsg::TpRankPlan& plan = plans[static_cast<std::size_t>(r)];
             plan.backend = graph_backend(g);
-            // A graph with fused nodes too, as TSGgml_GraphRun runs it: the batched delta-net decode of two or more sequences
-            // (try_serve_gdn_decode) puts them in a tensor-parallel rank's graph and in a layer split's stage graphs, and
-            // ggml-cuda alone aborts on the first one ("op not supported ... (CUSTOM)"). Only a CUDA build has fused nodes (and
-            // TsgGraph::inkling_nodes), so every other build checks the owned nodes, as before.
-            int fused_nodes = g->owned_nodes;
-#if defined(TSG_GGML_USE_CUDA)
-            fused_nodes += g->inkling_nodes;
-#endif
             if (fused_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU)
             {
 #if defined(TSG_GGML_USE_CUDA)
