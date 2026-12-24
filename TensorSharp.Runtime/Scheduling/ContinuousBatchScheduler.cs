@@ -1101,7 +1101,7 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>Scheduling rank: higher priority first, then earlier submission.
         /// A larger value is a better preemption victim.</summary>
-        private static long VictimRank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
+        internal static long VictimRank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
 
         /// <summary>Preempt the lowest-ranked running sequence that ranks BELOW
         /// <paramref name="needyForBlocks"/> (lower priority, or the same priority and
