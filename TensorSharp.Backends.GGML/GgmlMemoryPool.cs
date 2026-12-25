@@ -68,7 +68,7 @@ namespace TensorSharp.GGML
         // "free(): invalid pointer" / "munmap_chunk(): invalid pointer".
         private readonly Dictionary<IntPtr, PoolBlock> _outstanding = new Dictionary<IntPtr, PoolBlock>();
         private readonly bool _useVirtualAlloc;
-        private readonly bool _notesMappings;   // devices with their own memory: NoteMapping
+        private readonly bool _notesMappings;   // backends whose caches have copies of their own: NoteMapping
         private readonly int _pageSize;
         private readonly int _initialBlockCount;
         private readonly GgmlBackendType _backendType;
@@ -130,7 +130,8 @@ namespace TensorSharp.GGML
                 ? Math.Max(MetalPageSize, systemPageSize)
                 : Math.Max(GgmlHostPtrAlignment, systemPageSize);
             _useVirtualAlloc = true;
-            _notesMappings = OperatingSystem.IsLinux() && backendType is (GgmlBackendType.Cuda or GgmlBackendType.Vulkan);
+            _notesMappings = (OperatingSystem.IsLinux() && backendType is (GgmlBackendType.Cuda or GgmlBackendType.Vulkan))
+                || (OperatingSystem.IsMacOS() && backendType == GgmlBackendType.Metal);
 
             if (backendType == GgmlBackendType.Cuda || backendType == GgmlBackendType.Vulkan)
             {

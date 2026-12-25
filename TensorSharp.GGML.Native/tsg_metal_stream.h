@@ -79,6 +79,11 @@ bool metal_host_visible(const ggml_tensor* tensor);
 // Waits for that work without an answer: a failure stays for the next graph's (the drain behind host_read_barrier).
 void metal_stream_settle();
 
+// Zeroes the tensors on the device and returns with that work queued, as a graph ended with `leave`: the next stream's graph
+// runs behind it, metal_stream_wait and metal_stream_settle wait for it. False (nothing done) where the stream does not open or
+// a tensor is no whole number of words.
+bool metal_stream_zero(ggml_backend* backend, ggml_tensor* const* tensors, int count);
+
 // Tests: a graph ended without a wait (TSGgml_GraphRunQueued) first makes the device wait this long, so that host code which
 // reads its results without waiting for it reads the old ones. 0: as submitted.
 void metal_stream_delay_queued(int milliseconds);

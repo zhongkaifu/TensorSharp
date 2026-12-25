@@ -507,4 +507,29 @@ void metal_stream_settle()
         if (s.pending) s.failed = !settle(s);
     }
 }
+
+bool metal_stream_zero(ggml_backend* backend, ggml_tensor* const* tensors, int count)
+{
+    if (count <= 0) return true;
+    for (int i = 0; i < count; i++)
+        if (!metal_host_visible(tensors[i]) || ggml_nbytes(tensors[i]) % 4 != 0) return false;
+    if (!metal_stream_begin(backend, nullptr, "zeroed states")) return false;
+    metal_stream_delay();   // (tests)
+    {
+        Stream& s = stream();
+        std::lock_guard<std::mutex> lock(s.mu);
+        @autoreleasepool
+        {
+            id<MTLBlitCommandEncoder> encoder = [buffer(s) blitCommandEncoder];
+            for (int i = 0; i < count; i++)
+            {
+                const ggml_metal_buffer_id at = ggml_metal_buffer_get_id(static_cast<ggml_metal_buffer_t>(tensors[i]->buffer->context), tensors[i]);
+                [encoder fillBuffer:(__bridge id<MTLBuffer>) at.metal range:NSMakeRange(at.offs, ggml_nbytes(tensors[i])) value:0];
+            }
+            [encoder endEncoding];
+        }
+    }
+    metal_stream_encoded(1);
+    return metal_stream_end(/*wait =*/ false, /*leave =*/ true);
+}
 } // namespace tsg

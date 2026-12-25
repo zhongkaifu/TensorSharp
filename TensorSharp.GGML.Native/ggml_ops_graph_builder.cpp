@@ -7119,6 +7119,8 @@ namespace
                 }
         }
         bool fresh_weights = false;   // a weight got a new device copy
+        std::vector<ggml_tensor*> fresh_states;   // ggml_metal: new copies of states that hold zeros
+        std::vector<HostRange> fresh_ranges;
         if (g_backend_type == BACKEND_TYPE_CPU) bind_cpu_weights(g);
         for (Leaf& leaf : g->leaves)
         {
@@ -7152,7 +7154,15 @@ namespace
                         const void* source = resolve_upload_source(leaf.data);
                         // A state nothing has written yet, a new slot's cache: its zeros are made on the device.
                         if (leaf.role == LEAF_STATE && leaf.bytes >= 64 * 1024 && never_written(source, leaf.bytes))
-                            ggml_backend_tensor_memset(leaf.tensor, 0, 0, leaf.bytes);
+                        {
+                            if (g_backend_type == BACKEND_TYPE_METAL)
+                            {
+                                fresh_states.push_back(leaf.tensor);
+                                fresh_ranges.push_back({ leaf.data, leaf.bytes });
+                            }
+                            else
+                                ggml_backend_tensor_memset(leaf.tensor, 0, 0, leaf.bytes);
+                        }
                         else
                             ggml_backend_tensor_set(leaf.tensor, source, 0, leaf.bytes);
                     }
@@ -7175,6 +7185,17 @@ namespace
             // that memory after the last read (ggml-alloc frees inputs, never outputs).
             if (leaf.role == LEAF_STATE) ggml_set_output(leaf.tensor);
         }
+#if defined(TSG_GGML_USE_METAL)
+        if (!fresh_states.empty())
+        {
+            // The device makes the zeros while the host allocates and encodes the graph, which runs behind them. (ggml-metal's
+            // memset is the host's, 2.6 ms for the 87 MB of a slot of Qwen4-35B-A3B on an M5 Pro; the device takes 0.7.)
+            if (tsg::metal_stream_zero(graph_backend(g), fresh_states.data(), static_cast<int>(fresh_states.size())))
+                mark_pending_device_work(fresh_ranges);
+            else
+                for (ggml_tensor* t : fresh_states) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
+#endif
         for (const Output& o : g->outputs) ggml_set_output(o.tensor);
 #if defined(TSG_GGML_USE_CUDA)
         // The DiT offload's int8 and FP8 routes keep what they derive from a weight by its device address (as MiniMax-H3's
@@ -8514,12 +8535,12 @@ namespace
             && std::none_of(g->leaves.begin(), g->leaves.end(), [](const Leaf& l) { return l.uploaded && l.data != nullptr && l.tensor->buffer != nullptr; });
     }
 
-    // The graph may be given its inputs while work on device state alone still runs ahead of it: they go into compute memory
-    // of its own (a replayable graph's), no state's host bytes are among them, and it runs in ggml_metal's stream, whose event
-    // starts it when that work has ended.
+    // The graph may be given its inputs while work on device state alone still runs ahead of it: that work (a recurrent
+    // commit's own graph, new states being zeroed) never touches the compute memory they go into, no state's host bytes are among
+    // them, and the graph runs in ggml_metal's stream, whose event starts it when that work has ended.
     bool may_run_behind_queued(const TsgGraph* g)
     {
-        return g_backend_type == BACKEND_TYPE_METAL && g->replayable && !g->async_pending && g->owned_nodes > 0 && g->host_moe.empty()
+        return g_backend_type == BACKEND_TYPE_METAL && !g->async_pending && g->owned_nodes > 0 && g->host_moe.empty()
             && g->dit_regions == 0 && !g->wide_token_products && g->fast_convs == 0
             && std::none_of(g->leaves.begin(), g->leaves.end(), [](const Leaf& l) { return l.role == LEAF_STATE && l.uploaded; });
     }

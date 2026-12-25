@@ -747,7 +747,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         (long runs, long behind) = GgmlBasicOps.QueuedRunCounters();
         (long landed, long waited) = GgmlBasicOps.LateInputCounters();
         var reference = RunWindows(path, family, inPlace: true, regions: true, queued: false, advance: false);
-        Assert.Equal(((runs, behind), (landed, waited)), (GgmlBasicOps.QueuedRunCounters(), GgmlBasicOps.LateInputCounters()));
+        // (Its graphs still run behind the zeros of the states they are the first to write: UnwrittenStateTests.)
+        Assert.Equal((runs, (landed, waited)), (GgmlBasicOps.QueuedRunCounters().Queued, GgmlBasicOps.LateInputCounters()));
+        behind = GgmlBasicOps.QueuedRunCounters().Behind;
         GgmlBasicOps.DelayQueuedRunsForTests(5);
         (List<float[]> Logits, long Steps, long Commits, int Room) model;
         try { model = RunWindows(path, family, inPlace: true, regions: true); }
