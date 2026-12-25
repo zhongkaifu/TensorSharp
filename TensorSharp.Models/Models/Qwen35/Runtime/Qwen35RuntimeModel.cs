@@ -37,6 +37,17 @@ namespace TensorSharp.Models
         private readonly int _ropeDim;
         private readonly RotarySpec _rotary;
 
+        /// <summary>
+        /// The 248,320 ids the Qwen3.5 to Qwen4 tokenizers share, by script: English and most Latin-script text and code up to
+        /// 95,724, Chinese up to 148,275, then the languages the vocabulary was extended with (Latin-script words of some among
+        /// them), and the control tokens from 248,044. English text and code so draft from 38.7% of the head's rows and Chinese
+        /// from 59.8%.
+        /// </summary>
+        internal static readonly DraftVocabularyPart[] DraftVocabulariesOf248320 = [new(95_744, 248_000), new(148_288, 248_000)];
+
+        protected override ReadOnlySpan<DraftVocabularyPart> BlockDraftVocabularies
+            => Config.VocabSize == 248_320 ? DraftVocabulariesOf248320 : default;
+
         // Gated DeltaNet geometry (global).
         private readonly int _numKHeads;
         private readonly int _numVHeads;

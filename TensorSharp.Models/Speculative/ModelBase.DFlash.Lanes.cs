@@ -31,8 +31,10 @@ namespace TensorSharp.Models
     {
         /// <summary>One request's ring in a program over several rings: its tensors per draft layer and, for a block, which
         /// position each slot holds (the mask's bookkeeping, taken after the request's carried row was noted), and whether
-        /// the ring holds the carried row already (<see cref="DFlashRing.HeldTo"/>: the block writes none for it).</summary>
-        private protected readonly record struct DFlashLaneRing(Tensor[] K, Tensor[] V, int[] SlotPositions, bool HoldsCarry = false);
+        /// the ring holds the carried row already (<see cref="DFlashRing.HeldTo"/>: the block writes none for it), and the part
+        /// of the vocabulary its request drafts from (<see cref="DFlashRing.DraftPart"/>).</summary>
+        private protected readonly record struct DFlashLaneRing(Tensor[] K, Tensor[] V, int[] SlotPositions, bool HoldsCarry = false,
+            int DraftPart = -1);
 
         /// <summary>One ring's queued rows in an inject over several rings: its tensors, its feature rows
         /// [count, feature size] and the position of the first.</summary>
@@ -210,7 +212,7 @@ namespace TensorSharp.Models
                         NoteDFlashRingWrite(positions[j] - 1, 1);
                         _dflashRingHostStale = true;
                     }
-                    lanes[j] = new DFlashLaneRing(_dflashRingK, _dflashRingV, (int[])BuildRingSlotPositions().Clone(), held);
+                    lanes[j] = new DFlashLaneRing(_dflashRingK, _dflashRingV, (int[])BuildRingSlotPositions().Clone(), held, rings[j].DraftPart);
                 }
                 return lanes;
             }

@@ -549,6 +549,18 @@ namespace TensorSharp.Runtime.Speculative
         /// <paramref name="requestId"/> (created on first use); null selects the shared state.</summary>
         void BindDraftState(string? requestId);
 
+        /// <summary>How many of a request's last tokens the drafter reads before it drafts (<see cref="NoteDraftText"/>); 0, the
+        /// default: none.</summary>
+        int DraftTextTokens => 0;
+
+        /// <summary>
+        /// The text a request's next draft goes on from ends with <paramref name="lastTokens"/>, the token it drafts after the
+        /// last of them (at most <see cref="DraftTextTokens"/>). A drafter's head may score the part of the vocabulary such text stays in,
+        /// in place of all of it: the verify scores every token, so only its proposals can differ. Over the bound state
+        /// (<see cref="BindDraftState"/>); a request that gives none drafts from the whole vocabulary.
+        /// </summary>
+        void NoteDraftText(ReadOnlySpan<int> lastTokens) { }
+
         /// <summary>Return <paramref name="requestId"/>'s drafter state.</summary>
         void ReleaseDraftState(string requestId);
 

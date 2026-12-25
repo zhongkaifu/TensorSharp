@@ -487,7 +487,11 @@ public abstract partial class StandardDecoderModel
                 }
                 batch.DraftMicros[Math.Min(width, SpeculationCostTable.MaxRows)] = SettledDraftMicros(() =>
                 {
-                    foreach (string id in lanes) target.BindDraftState(id);
+                    foreach (string id in lanes)
+                    {
+                        target.BindDraftState(id);
+                        NoteDraftText([safeToken]);   // the head's rows an ordinary text's drafts score
+                    }
                     long t0 = Stopwatch.GetTimestamp();
                     return target.TryDraftBatch(lanes, anchors, carries, (int[])position.Clone(), tokens, confidences)
                         ? Stopwatch.GetTimestamp() - t0 : 0;
@@ -574,6 +578,7 @@ public abstract partial class StandardDecoderModel
                     confidences.Clear();
                     // (A verify's commit leaves the primary cache bound: the pass runs on the calibration slot.)
                     ((IBatchedSpeculativeTarget)this).BindDraftState(key);
+                    NoteDraftText([safeToken]);
                     long t0 = Stopwatch.GetTimestamp();
                     speculator.ProposeScored(new DraftContext { LastToken = safeToken, Position = position, MaxTokens = k, CarryHidden = carry },
                         drafts, confidences);

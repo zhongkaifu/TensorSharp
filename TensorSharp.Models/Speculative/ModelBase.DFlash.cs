@@ -921,6 +921,18 @@ namespace TensorSharp.Models
         private bool _dflashFusedInjectFailed;
         private bool _dflashInjectDeclineWarned;
         private bool _dflashModelDraftingDeclined;
+        private int _dflashModelDraftPart = -1;
+
+        /// <summary>The bound ring's <see cref="DFlashRing.DraftPart"/>.</summary>
+        private protected int DFlashDraftPart
+        {
+            get => _dflashActiveRing?.DraftPart ?? _dflashModelDraftPart;
+            set
+            {
+                if (_dflashActiveRing != null) _dflashActiveRing.DraftPart = value;
+                else _dflashModelDraftPart = value;
+            }
+        }
 
         /// <summary>The bound request stopped drafting after a drafter failure (DFlashRing.DraftingDeclined; the
         /// model-level flag when no ring object is bound, cleared when a request releases its draft state).</summary>

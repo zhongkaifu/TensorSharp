@@ -4210,6 +4210,19 @@ namespace TensorSharp.Runtime.Scheduling
             if (!suffix && !anyLookup)
                 window = Math.Min(window, 1 + laneBudget);
 
+            // The tokens a sequence ends with, its anchor the last, for a drafter that reads them (the one bound).
+            void NoteDraftText(int i)
+            {
+                int most = batched.DraftTextTokens;
+                if (most <= 0) return;
+                int before = Math.Min(most - 1, positions[i]);
+                var seq = decodeWork[i].Sequence;
+                var text = new int[before + 1];
+                for (int t = 0; t < before; t++) text[t] = seq.TokenAt(positions[i] - before + t);
+                text[before] = anchors[i];
+                batched.NoteDraftText(text);
+            }
+
             // Draft every sequence's block in one pass when the drafter can; otherwise
             // (or if the batched pass declines) one draft per sequence. Per-token draft
             // heads chain in one pass the same way, and a sequence that cannot join that
@@ -4228,6 +4241,7 @@ namespace TensorSharp.Runtime.Scheduling
                         continue;
                     // Preparing may take the carry the drafter holds (the first draft after a followed prompt).
                     batched.BindDraftState(requestIds[i]);
+                    NoteDraftText(i);
                     if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap, n))
                     {
                         lanes.Add(i);
@@ -4290,6 +4304,7 @@ namespace TensorSharp.Runtime.Scheduling
                     if ((chained != null && chained[i]) || sources[i] == DraftSource.Lookup)
                         continue;
                     batched.BindDraftState(requestIds[i]);
+                    NoteDraftText(i);
                     ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor);
                 }
             }

@@ -57,6 +57,17 @@ namespace TensorSharp.Models
             /// <summary>A drafter allocation or inject failed for the request on this ring. The request decodes without
             /// drafts, and the decline is cleared when the ring changes hands.</summary>
             public bool DraftingDeclined;
+            /// <summary>The part of the vocabulary the request's next block is drafted from (its index among the parts its
+            /// family declares; -1: the whole vocabulary), as the text it was last asked to draft after chose it.</summary>
+            public int DraftPart = -1;
+
+            /// <summary>The ring changes hands: what it noted of the request that held it (not that request's context) goes.</summary>
+            public void ForgetRequest()
+            {
+                DraftingDeclined = false;
+                DraftPart = -1;
+            }
+
             /// <summary>The trunk's feature row of position <see cref="CarryEnd"/> - 1, which a followed prompt's last step
             /// wrote on the device (StandardDecoderModel.BlockDraft.cs), or null before any; <see cref="CarryEnd"/> is -1 once
             /// anything else wrote the ring.</summary>
@@ -237,6 +248,7 @@ namespace TensorSharp.Models
         {
             // Without ring objects (one request at a time) the decline lives on the model; the request is over.
             _dflashModelDraftingDeclined = false;
+            _dflashModelDraftPart = -1;
             if (requestId == null)
                 return;
             foreach (DFlashRing ring in AllDFlashRings())
@@ -248,7 +260,7 @@ namespace TensorSharp.Models
                 if (ReferenceEquals(ring, _dflashActiveRing) && !ReferenceEquals(ring, _dflashModelRing))
                     BindDFlashRing(null);
                 ring.Owner = null;
-                ring.DraftingDeclined = false;
+                ring.ForgetRequest();
                 ring.PendingCount = 0;
             }
         }
@@ -276,6 +288,7 @@ namespace TensorSharp.Models
                 return 0;
             }
             _dflashModelDraftingDeclined = false;
+            _dflashModelDraftPart = -1;
             if (ReferenceEquals(ring, _dflashActiveRing) && !ReferenceEquals(ring, _dflashModelRing))
                 BindDFlashRing(null);
             ring.Owner = null;
@@ -306,7 +319,7 @@ namespace TensorSharp.Models
                 return false;
             ring.Owner = requestId;
             ring.KeptFor = null;
-            ring.DraftingDeclined = false;
+            ring.ForgetRequest();
             ring.LastUsed = ++_dflashRingClock;
             DFlashRing previous = _dflashActiveRing;
             SelectDFlashRing(ring);
@@ -395,7 +408,7 @@ namespace TensorSharp.Models
         {
             ring.Owner = requestId;
             ring.KeptFor = null;
-            ring.DraftingDeclined = false;
+            ring.ForgetRequest();
             ring.PendingCount = 0;   // rows another sequence queued
             if (ReferenceEquals(ring, _dflashActiveRing))
             {
