@@ -164,6 +164,8 @@ namespace TensorSharp.GGML
                 // (ggml-vulkan: a family opts in, StandardDecoderModel.PadsPromptWindowsOnVulkan.)
                 PaddedCacheAttention = metal || backend == GgmlBackendType.Cuda,
                 BindsHostPointers = true,
+                // (ggml-cuda keeps recordings of a graph's launches; ggml-vulkan's graphs are untested.)
+                RelocatesPlans = metal || backend == GgmlBackendType.Cpu,
                 SeparateDeviceCopies = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // ggml-vulkan's matrix-matrix kernels read F32 operands as F16 on every device with F16 arithmetic (their
                 // F32 shaders are built for devices without it) and refuse an F32 operand request (supports_op); its
@@ -706,7 +708,7 @@ namespace TensorSharp.GGML
 
         public void Invalidate(IntPtr data) => GgmlBasicOps.InvalidateHostBuffer(data);
 
-        private sealed class Plan : IGraphPlan, IGraphPlanCensus, IGraphStageOutputs
+        private sealed class Plan : IRelocatableGraphPlan, IGraphPlanCensus, IGraphStageOutputs
         {
             private readonly GgmlGraph _graph;
             private readonly GCHandle[] _pins;
@@ -772,6 +774,21 @@ namespace TensorSharp.GGML
                 bool ran = _graph.RunQueued();
                 if (!ran) LastError = GgmlBasicOps.LastNativeError();
                 return ran;
+            }
+
+            /// <inheritdoc/>
+            public bool TryRelocate(IReadOnlyList<Tensor> states)
+            {
+                var data = new IntPtr[states.Count];
+                var bytes = new long[states.Count];
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] = TensorComputePrimitives.GetStoragePointer(states[i]);
+                    bytes[i] = states[i].Storage.ByteLength;
+                }
+                if (_graph.TryRebindStates(data, bytes)) return true;
+                LastError = GgmlBasicOps.LastNativeError();
+                return false;
             }
 
             private int[] _deviceOutputs, _lastKept, _nativeKept = Array.Empty<int>();

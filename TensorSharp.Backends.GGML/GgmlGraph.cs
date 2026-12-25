@@ -314,6 +314,17 @@ namespace TensorSharp.GGML
             return ok != 0;
         }
 
+        /// <summary>Point the built graph at other host memory for its states: <paramref name="data"/>, each of
+        /// <paramref name="bytes"/>, in the order their leaves were added (TSGgml_GraphRebindStates). The next runs are those of a
+        /// graph built over them. False (with the native error), and the graph as it was, where the backend or a state refuses.</summary>
+        internal unsafe bool TryRebindStates(ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes)
+        {
+            if (data.Length != bytes.Length) throw new ArgumentException("one byte count per state", nameof(bytes));
+            fixed (IntPtr* pd = data)
+            fixed (long* pb = bytes)
+                return GgmlNative.TSGgml_GraphRebindStates(Handle, (void**)pd, pb, data.Length) != 0;
+        }
+
         /// <summary>The next run's inputs whose handle is a <see cref="HostTableRead"/> take its rows: a graph that pauses for host
         /// experts on ggml_cuda, and one with nodes of TensorSharp's own on ggml_metal, starts while they are read; any other
         /// waits for them.</summary>
@@ -599,6 +610,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphRunQueued(IntPtr graph);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphRebindStates(IntPtr graph, void** data, long* bytes, int n);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

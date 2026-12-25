@@ -55,7 +55,8 @@ public sealed class Qwen35ReleasedVerifyBufferPlanTests : IDisposable
         Assert.Equal(0, unified.EnsureSequenceSlot("r", prompt + Windows * Width + 16));
         Assert.True(unified.TryForwardUnified(new[] { "r" }, new[] { text[..prompt] }, new[] { 0 }, last));
         var windows = new List<float[]>();
-        int length = prompt, buildsAtRelease = -1;
+        int length = prompt, madeAtRelease = -1;
+        int Made() => model.GraphBuilds + model.GraphMoves;
         using (batched.BeginBatchedSpeculation())
             for (int w = 0; w < Windows; w++)
             {
@@ -67,17 +68,17 @@ public sealed class Qwen35ReleasedVerifyBufferPlanTests : IDisposable
                     }
                 if (release && w == ReleaseAfter)
                 {
-                    Assert.True(model.CachedGraphCountForTests > 0, "no plan of the windows before the release is cached");
-                    buildsAtRelease = model.GraphBuilds;
+                    Assert.True(model.BoundGraphCountForTests > 0, "no plan of the windows before the release is cached");
+                    madeAtRelease = Made();
                 }
                 var logits = new float[Width * vocab];
                 Assert.True(batched.TryBatchedSpecVerifyLogits(new[] { "r" }, new[] { length }, Width, text[length..(length + Width)], logits, null),
                     $"window {w} at {length}");
                 windows.Add(logits);
-                // Every plan the cache holds after the first window past the release was built after it: none of the plans
-                // traced over the freed buffers is left for a window whose new buffers got their addresses.
-                if (release && w == ReleaseAfter && stale != null && model.CachedGraphCountForTests > model.GraphBuilds - buildsAtRelease)
-                    stale.Add($"{model.CachedGraphCountForTests} plans cached, {model.GraphBuilds - buildsAtRelease} built since the release");
+                // Every plan that binds states after the first window past the release was built or bound after it: none that binds
+                // the freed buffers is left for a window whose new buffers got their addresses.
+                if (release && w == ReleaseAfter && stale != null && model.BoundGraphCountForTests > Made() - madeAtRelease)
+                    stale.Add($"{model.BoundGraphCountForTests} plans bind states, {Made() - madeAtRelease} built or bound since the release");
                 int kept = w % 2 == 1 ? Width - 1 : Width;
                 batched.CommitBatchedSpecVerify(new[] { "r" }, new[] { length }, new[] { kept });
                 length += kept;

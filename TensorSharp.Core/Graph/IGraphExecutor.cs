@@ -62,6 +62,8 @@ namespace TensorSharp.Graph
         /// <summary>Its recorded steps bind a slot's buffers: a request that runs in a new slot relocates or records them again
         /// (tens of milliseconds a step shape), so a finished request is retained as a copy and its slot serves the next.</summary>
         public bool SlotBoundRecordings { get; init; }
+        /// <summary>Its plans move from one request's caches and states to another's (<see cref="IRelocatableGraphPlan"/>).</summary>
+        public bool RelocatesPlans { get; init; }
         /// <summary>Reordering independent work pays off (and is safe) on this device.</summary>
         public bool ConcurrencyReorder { get; init; }
         /// <summary>The bucket a decode step's padded attention window grows by (a window's programs replay).</summary>
@@ -619,6 +621,21 @@ namespace TensorSharp.Graph
     {
         /// <summary>One run's census, or null where the plan does not know it yet (a graph built on its first run).</summary>
         GraphPlanCensus? Census { get; }
+    }
+
+    /// <summary>
+    /// A compiled plan that can move to other states: the caches and recurrent states of a program that is the same but for them
+    /// (<see cref="GraphProgramBuilder.StructuralSignature"/>), another request's, without being recorded and compiled again.
+    /// </summary>
+    public interface IRelocatableGraphPlan : IGraphPlan
+    {
+        /// <summary>
+        /// Bind the plan's state leaves to <paramref name="states"/>: those of the other program in the order it declares them, each
+        /// the size and at the offset of its counterpart. The next runs compute what a plan compiled from that program would.
+        /// False, with the plan as it was, where the executor or a state refuses. The states it was bound to may be gone by then
+        /// (it does not read them), as long as it does not run before it has moved.
+        /// </summary>
+        bool TryRelocate(IReadOnlyList<Tensor> states);
     }
 
     /// <summary>Executor plugins, by the allocator type of the backend they serve.</summary>

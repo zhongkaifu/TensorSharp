@@ -142,7 +142,7 @@ public sealed class RecurrentBindingStampTests : IDisposable
     /// <summary>
     /// Two requests decode together beside others that come and go: each one's windows grow (their buffers move twice), its slot
     /// is kept for its conversation's next turn (its windows' buffers freed) and then freed for room, and the next one takes the
-    /// memory. The running pair builds no graph meanwhile and draws what it draws alone; the plans over a freed slot are gone.
+    /// memory. The running pair builds no graph meanwhile and draws what it draws alone; no plan binds a freed slot.
     /// </summary>
     private void PlansGoWithTheBuffersTheyBind(BackendType backend)
     {
@@ -167,7 +167,7 @@ public sealed class RecurrentBindingStampTests : IDisposable
             Step();
             foreach (string id in new[] { "guest0", "guest1", "guest2" })
             {
-                int cached = model.CachedGraphCountForTests;
+                int bound = model.BoundGraphCountForTests;
                 if (others)
                 {
                     var guest = new Running(id);
@@ -178,12 +178,12 @@ public sealed class RecurrentBindingStampTests : IDisposable
                         Window(model, guest, 0, rows);
                         Step();
                     }
-                    Assert.True(model.CachedGraphCountForTests > cached, "the guest's steps left no plan");
+                    Assert.True(model.BoundGraphCountForTests > bound, "the guest's steps left no plan");
                     Assert.True(model.RetainSequenceCacheAs(id, "kept-" + id));
                     Step();
                     model.DiscardRetainedCaches(new[] { "kept-" + id }, TensorSharp.Runtime.Scheduling.PrefixCache.ReleaseReason.Pressure);
                     Step();
-                    Assert.Equal(cached, model.CachedGraphCountForTests);
+                    Assert.Equal(bound, model.BoundGraphCountForTests);
                 }
                 else
                     for (int i = 0; i < 7; i++) Step();

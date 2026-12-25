@@ -423,8 +423,10 @@ namespace
         // The backend optimizer's scheduler scratch that did not fit ctx (ggml_ops_graph_optimize.h): as long as the graph.
         tsg_graph_optimize_storage optimizer_storage;
         int allocation_nodes = 0;   // nodes the graph had for the allocator alone, taken out once it was allocated
-        struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
-        std::vector<Alias> aliases;
+        struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; bool resident = false; };
+        std::vector<Alias> aliases;   // (resident: the node's result lies inside its base)
+        std::vector<ggml_tensor*> state_views;   // the built graph's views of its states and of the results inside them (rebind_states)
+        bool state_views_listed = false;
         // Host-expert pauses (OP_MOE_HOST, tsg::HostMoeSegment) and the node each segment ends after.
         std::vector<tsg::HostMoeSegment> host_moe;
         // Per pause, nodes expanded after its route weights and before its ids: views that keep a fused router
@@ -7217,6 +7219,180 @@ namespace
     }
 #endif
 
+    // Device copies made while a graph's leaves are bound, of states that hold zeros so far (ggml_metal: zero_fresh_states).
+    struct FreshStates
+    {
+        std::vector<ggml_tensor*> tensors;
+        std::vector<HostRange> ranges;
+    };
+
+    // Bind a weight or state leaf to memory that outlives the run: its cached device copy, uploaded where it is new, or its host
+    // bytes where the device reads them. False: neither takes it, and it lives in compute memory. `fresh_weights`: a leaf got a
+    // new device copy.
+    bool bind_leaf(TsgGraph* g, ggml_backend_dev_t dev, const Leaf& leaf, FreshStates& fresh, bool& fresh_weights)
+    {
+        // Weights live as long as the model, so even a small one (a norm, a per-head gate
+        // constant) keeps a device copy: in compute memory it would be uploaded every run, a
+        // synchronous copy per tensor on CUDA (~180 per Qwen3.8-27B decode step).
+        if (leaf.bytes < 4096 && leaf.role != LEAF_WEIGHT) return false;
+        const auto usage = leaf.role == LEAF_STATE ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+        bool needs_upload = false;
+        if (try_bind_cached_tensor(g_backend, dev, leaf.tensor, leaf.data, leaf.bytes, needs_upload, usage))
+        {
+            // The verify result's used prefix is filled in place, then read by the commit.
+            // A new device binding for this scratch does not need its host contents.
+            if (needs_upload && !(leaf.overwritten && g_backend_type == BACKEND_TYPE_CUDA))
+            {
+                // An overlapped step still running may read the device copy this rewrites (TSGgml_GraphOverlapSteps).
+                host_read_barrier();
+                const void* source = resolve_upload_source(leaf.data);
+                // A state nothing has written yet, a new slot's cache: its zeros are made on the device.
+                if (leaf.role == LEAF_STATE && leaf.bytes >= 64 * 1024 && never_written(source, leaf.bytes))
+                {
+                    if (g_backend_type == BACKEND_TYPE_METAL)
+                    {
+                        fresh.tensors.push_back(leaf.tensor);
+                        fresh.ranges.push_back({ leaf.data, leaf.bytes });
+                    }
+                    else
+                        ggml_backend_tensor_memset(leaf.tensor, 0, 0, leaf.bytes);
+                }
+                else
+                    ggml_backend_tensor_set(leaf.tensor, source, 0, leaf.bytes);
+            }
+            fresh_weights |= needs_upload && leaf.bytes >= 4096;
+            return true;
+        }
+        ggml_backend_buffer_t buf = nullptr;
+        return leaf.bytes >= 4096 && try_get_host_ptr_buffer(g_backend, dev, leaf.data, leaf.bytes, true, buf)
+            && ggml_backend_tensor_alloc(buf, leaf.tensor, leaf.data) == GGML_STATUS_SUCCESS;
+    }
+
+    // The zeros of the states bind_leaf left to the device.
+    void zero_fresh_states(TsgGraph* g, const FreshStates& fresh)
+    {
+#if defined(TSG_GGML_USE_METAL)
+        if (fresh.tensors.empty()) return;
+        // The device makes the zeros while the host allocates and encodes the graph, which runs behind them. (ggml-metal's
+        // memset is the host's, 2.6 ms for the 87 MB of a slot of Qwen4-35B-A3B on an M5 Pro; the device takes 0.7.)
+        if (tsg::metal_stream_zero(graph_backend(g), fresh.tensors.data(), static_cast<int>(fresh.tensors.size())))
+            mark_pending_device_work(fresh.ranges);
+        else
+            for (ggml_tensor* t : fresh.tensors) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+#else
+        (void) g;
+        (void) fresh;
+#endif
+    }
+
+    // A graph that replays keeps every node and binding until it is bound to other states: a stable non-zero id
+    // lets ggml-cuda reuse its captured CUDA graph without re-comparing every node per run (it
+    // treats id 0 as unknown). One-shot graphs keep 0.
+    std::uint64_t next_replay_uid()
+    {
+        static std::atomic<std::uint64_t> next_uid{UINT64_C(0x5453475200000000)};   // "TSGR"
+        return next_uid.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // The states of a built graph that replays, moved to other host memory (`data`, in the order of the program's state leaves):
+    // the same program over another request's caches. Every binding of the graph is a tensor's buffer and address, read anew by
+    // each run (ggml-metal's and TensorSharp's encoders, ggml-cpu's kernels), so it is the leaves, the results aliased into them
+    // and the views of both that move; the nodes, their order and the compute memory stay. ggml-cuda keeps recordings of a
+    // graph's launches and is refused. False, with the graph as it was, where a state cannot be bound.
+    bool rebind_states(TsgGraph* g, void* const* data, const std::int64_t* bytes, int n)
+    {
+        if (!g->built || !g->replayable || g->galloc == nullptr) { set_last_error("graph builder: only a built graph that replays moves to other states."); return false; }
+        if (g_backend_type != BACKEND_TYPE_METAL && g_backend_type != BACKEND_TYPE_CPU)
+        {
+            set_last_error("graph builder: this backend's graphs stay with the states they were built over.");
+            return false;
+        }
+        std::vector<Leaf*> states;
+        for (Leaf& leaf : g->leaves)
+            if (leaf.role == LEAF_STATE) states.push_back(&leaf);
+        if (static_cast<int>(states.size()) != n) { set_last_error("graph builder: another number of states."); return false; }
+        // Which states are one memory is part of the program (same_state: lanes over one cache are served apart).
+        std::unordered_map<const void*, const void*> to, from;
+        for (int i = 0; i < n; i++)
+        {
+            const Leaf& leaf = *states[static_cast<std::size_t>(i)];
+            if (data[i] == nullptr || static_cast<std::size_t>(bytes[i]) < leaf.bytes || leaf.host_only)
+            {
+                set_last_error("graph builder: a state is shorter than the one it replaces.");
+                return false;
+            }
+            if (to.emplace(leaf.data, data[i]).first->second != data[i] || from.emplace(data[i], leaf.data).first->second != leaf.data)
+            {
+                set_last_error("graph builder: the states share memory otherwise than the graph's.");
+                return false;
+            }
+        }
+        struct Bound { void* data; ggml_backend_buffer_t buffer; void* address; };
+        std::vector<Bound> before;
+        before.reserve(states.size());
+        for (const Leaf* leaf : states) before.push_back({ leaf->data, leaf->tensor->buffer, leaf->tensor->data });
+        const auto as_it_was = [&]()
+        {
+            for (std::size_t i = 0; i < states.size(); i++)
+            {
+                states[i]->data = before[i].data;
+                states[i]->tensor->buffer = before[i].buffer;
+                states[i]->tensor->data = before[i].address;
+            }
+        };
+        ggml_backend_dev_t dev = ggml_backend_get_device(graph_backend(g));
+        FreshStates fresh;
+        bool fresh_weights = false, bound = true;
+        try
+        {
+            for (int i = 0; i < n && bound; i++)
+            {
+                Leaf& leaf = *states[static_cast<std::size_t>(i)];
+                leaf.data = data[i];
+                if (leaf.uploaded) continue;   // in compute memory (or read by nothing): each run uploads it from its host bytes
+                leaf.tensor->buffer = nullptr;
+                leaf.tensor->data = nullptr;
+                bound = bind_leaf(g, dev, leaf, fresh, fresh_weights);
+            }
+            zero_fresh_states(g, fresh);   // the copies made stay cached for the next graph, bound here or not
+        }
+        catch (...)
+        {
+            as_it_was();
+            throw;
+        }
+        if (!bound)
+        {
+            as_it_was();
+            set_last_error("graph builder: a state could not be bound.");
+            return false;
+        }
+        if (!g->state_views_listed)
+        {
+            std::unordered_set<const ggml_tensor*> roots;
+            for (const Leaf* leaf : states)
+                if (!leaf->uploaded) roots.insert(leaf->tensor);
+            for (const auto& a : g->aliases)
+                if (a.resident) roots.insert(a.node);
+            for (ggml_tensor* t = ggml_get_first_tensor(g->ctx); t != nullptr; t = ggml_get_next_tensor(g->ctx, t))
+                if (t->view_src != nullptr && t->buffer != nullptr && roots.count(t->view_src) != 0) g->state_views.push_back(t);
+            g->state_views_listed = true;
+        }
+        for (const auto& a : g->aliases)
+        {
+            if (!a.resident) continue;
+            a.node->buffer = a.base->buffer;
+            a.node->data = static_cast<char*>(a.base->data) + a.offset;
+        }
+        for (ggml_tensor* view : g->state_views)
+        {
+            view->buffer = view->view_src->buffer;
+            view->data = static_cast<char*>(view->view_src->data) + view->view_offs;
+        }
+        g->graph->uid = next_replay_uid();
+        return true;
+    }
+
     bool build(TsgGraph* g)
     {
         drop_unread_host_moe(g);
@@ -7380,8 +7556,7 @@ namespace
                 }
         }
         bool fresh_weights = false;   // a weight got a new device copy
-        std::vector<ggml_tensor*> fresh_states;   // ggml_metal: new copies of states that hold zeros
-        std::vector<HostRange> fresh_ranges;
+        FreshStates fresh;
         if (g_backend_type == BACKEND_TYPE_CPU) bind_cpu_weights(g);
         for (Leaf& leaf : g->leaves)
         {
@@ -7397,47 +7572,10 @@ namespace
                 leaf.uploaded = false;   // its products read the packed copy
                 continue;
             }
-            const auto usage = leaf.role == LEAF_STATE ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
-            // Weights live as long as the model, so even a small one (a norm, a per-head gate
-            // constant) keeps a device copy: in compute memory it would be uploaded every run, a
-            // synchronous copy per tensor on CUDA (~180 per Qwen3.8-27B decode step).
-            if (leaf.bytes >= 4096 || leaf.role == LEAF_WEIGHT)
+            if (bind_leaf(g, dev, leaf, fresh, fresh_weights))
             {
-                bool needs_upload = false;
-                if (try_bind_cached_tensor(g_backend, dev, leaf.tensor, leaf.data, leaf.bytes, needs_upload, usage))
-                {
-                    // The verify result's used prefix is filled in place, then read by the commit.
-                    // A new device binding for this scratch does not need its host contents.
-                    if (needs_upload && !(leaf.overwritten && g_backend_type == BACKEND_TYPE_CUDA))
-                    {
-                        // An overlapped step still running may read the device copy this rewrites (TSGgml_GraphOverlapSteps).
-                        host_read_barrier();
-                        const void* source = resolve_upload_source(leaf.data);
-                        // A state nothing has written yet, a new slot's cache: its zeros are made on the device.
-                        if (leaf.role == LEAF_STATE && leaf.bytes >= 64 * 1024 && never_written(source, leaf.bytes))
-                        {
-                            if (g_backend_type == BACKEND_TYPE_METAL)
-                            {
-                                fresh_states.push_back(leaf.tensor);
-                                fresh_ranges.push_back({ leaf.data, leaf.bytes });
-                            }
-                            else
-                                ggml_backend_tensor_memset(leaf.tensor, 0, 0, leaf.bytes);
-                        }
-                        else
-                            ggml_backend_tensor_set(leaf.tensor, source, 0, leaf.bytes);
-                    }
-                    fresh_weights |= needs_upload && leaf.bytes >= 4096;
-                    leaf.uploaded = false;
-                    continue;
-                }
-                ggml_backend_buffer_t buf = nullptr;
-                if (leaf.bytes >= 4096 && try_get_host_ptr_buffer(g_backend, dev, leaf.data, leaf.bytes, true, buf)
-                    && ggml_backend_tensor_alloc(buf, leaf.tensor, leaf.data) == GGML_STATUS_SUCCESS)
-                {
-                    leaf.uploaded = false;
-                    continue;
-                }
+                leaf.uploaded = false;
+                continue;
             }
             // Compute memory: the allocator must neither reuse nor clobber it before it is read.
             ggml_set_input(leaf.tensor);
@@ -7446,17 +7584,7 @@ namespace
             // that memory after the last read (ggml-alloc frees inputs, never outputs).
             if (leaf.role == LEAF_STATE) ggml_set_output(leaf.tensor);
         }
-#if defined(TSG_GGML_USE_METAL)
-        if (!fresh_states.empty())
-        {
-            // The device makes the zeros while the host allocates and encodes the graph, which runs behind them. (ggml-metal's
-            // memset is the host's, 2.6 ms for the 87 MB of a slot of Qwen4-35B-A3B on an M5 Pro; the device takes 0.7.)
-            if (tsg::metal_stream_zero(graph_backend(g), fresh_states.data(), static_cast<int>(fresh_states.size())))
-                mark_pending_device_work(fresh_ranges);
-            else
-                for (ggml_tensor* t : fresh_states) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
-        }
-#endif
+        zero_fresh_states(g, fresh);
         for (const Output& o : g->outputs) ggml_set_output(o.tensor);
 #if defined(TSG_GGML_USE_CUDA)
         // The DiT offload's int8 and FP8 routes keep what they derive from a weight by its device address (as MiniMax-H3's
@@ -7486,12 +7614,12 @@ namespace
         // Place aliased op results inside their (persistent) base buffers, so the op writes the
         // state in place. A base living in compute memory cannot host it: run the fallback copy.
         // Either is a write of its own: the op runs also where no other node reads it (a verify window's commit).
-        for (const auto& a : g->aliases)
+        for (auto& a : g->aliases)
         {
-            const bool resident = a.base->buffer != nullptr && a.base->data != nullptr && a.node->data == nullptr
+            a.resident = a.base->buffer != nullptr && a.base->data != nullptr && a.node->data == nullptr
                 && a.offset + ggml_nbytes(a.node) <= ggml_nbytes(a.base)
                 && ggml_backend_tensor_alloc(a.base->buffer, a.node, static_cast<char*>(a.base->data) + a.offset) == GGML_STATUS_SUCCESS;
-            ggml_build_forward_expand(g->graph, resident ? a.node : a.fallback);
+            ggml_build_forward_expand(g->graph, a.resident ? a.node : a.fallback);
         }
         if (!g->host_moe.empty() && !tsg::host_moe_build_segment_ends(g->graph, g->host_moe, g->seg_end, "graph builder"))
             return false;
@@ -7523,11 +7651,7 @@ namespace
         if (vram_log_enabled()) vram_log("graph-arena(replayable)", static_cast<std::int64_t>(ggml_gallocr_get_buffer_size(g->galloc, 0)));
         g->allocation_nodes = tsg_drop_allocation_nodes(g->graph, g->optimizer_storage);
         refuse_self_reading_fusions();
-        // A graph that replays keeps every node and binding for its lifetime: a stable non-zero id
-        // lets ggml-cuda reuse its captured CUDA graph without re-comparing every node per run (it
-        // treats id 0 as unknown). One-shot graphs keep 0.
-        static std::atomic<std::uint64_t> next_uid{UINT64_C(0x5453475200000000)};   // "TSGR"
-        g->graph->uid = next_uid.fetch_add(1, std::memory_order_relaxed);
+        g->graph->uid = next_replay_uid();
         g->replayable = true;
         g->built = true;
         return true;
@@ -9767,6 +9891,24 @@ TSG_EXPORT int TSGgml_GraphAlias(void* handle, int node, int base, std::int64_t 
         if (g->serving >= 0) return 1;
         g->aliases.push_back({ node_at(g, node), node_at(g, base), static_cast<std::size_t>(offset), node_at(g, fallback) });
         return 1;
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return 0;
+    }
+}
+
+// Point a built graph that replays at other host memory for its states: `data` [n], each of `bytes` [n], in the order the program
+// declared its STATE leaves (another request's caches of the same extents). The next runs are those of a graph built over them.
+// 0, with the graph as it was, where the backend or a state refuses.
+TSG_EXPORT int TSGgml_GraphRebindStates(void* handle, void* const* data, const std::int64_t* bytes, int n)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    try
+    {
+        if (g == nullptr || n < 0 || (n > 0 && (data == nullptr || bytes == nullptr))) throw std::runtime_error("graph builder: no graph or no states");
+        return rebind_states(g, data, bytes, n) ? 1 : 0;
     }
     catch (const std::exception& ex)
     {

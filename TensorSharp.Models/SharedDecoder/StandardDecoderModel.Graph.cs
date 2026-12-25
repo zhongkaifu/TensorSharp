@@ -555,8 +555,14 @@ namespace TensorSharp.Models
             public float[][] Outputs => Plan.Outputs;
             /// <summary>The whole-layer stage whose device the graph runs on (0 on one device).</summary>
             public int Stage { get; set; }
-            /// <summary>The storages of the state leaves the plan binds (<see cref="DropGraphsBinding"/>).</summary>
-            public Storage[] States { get; init; } = Array.Empty<Storage>();
+            /// <summary>The storages of the state leaves the plan binds (<see cref="DropGraphsBinding"/>); null once they are gone and
+            /// it waits to move to a step's (<see cref="TryUnbindGraph"/>).</summary>
+            public Storage[] States { get; set; } = Array.Empty<Storage>();
+            /// <summary>The program without its states' identities (<see cref="GraphEmitter.StructuralSignature"/>): a plan of the same
+            /// structure can move to another step's states (<see cref="TakeMovedGraph"/>).</summary>
+            public (ulong, ulong) Structure { get; set; }
+            /// <summary>A request whose states the plan binds ended since it last ran (<see cref="NoteRequestEnded"/>).</summary>
+            public bool RequestEnded { get; set; }
             /// <summary>The device bytes the graph keeps for its intermediates between runs (0 where its plan does not say, and
             /// before its first run).</summary>
             public long ComputeBytes => (Plan as IGraphPlanCensus)?.Census?.ComputeBytes ?? 0;
@@ -966,6 +972,7 @@ namespace TensorSharp.Models
                 foreach (DecodeReplay replay in drop) DropDecodeReplay(replay, park);
             foreach (int stage in new List<int>(_rankedReplays.Keys))
                 if (Binds(_rankedReplays[stage].K, _rankedReplays[stage].Recurrent)) DropRankedReplay(stage);
+            NoteRequestEnded(k, recurrent);
         }
 
         private bool _capturesDroppedReported;
@@ -1180,16 +1187,17 @@ namespace TensorSharp.Models
         /// built with, so a plan over a freed cache or state is of no more use (its signature holds the freed storage's identity,
         /// <see cref="GraphProgramBuilder.Leaf"/>, which no later state has). Every plan of every request had gone instead, at
         /// each slot freed and each verify buffer moved: four Qwen4-35B-A3B agents on an M5 Pro lost them 61 times in 42 turns,
-        /// and half their steps were traced and built, 3-10 ms each.
+        /// and half their steps were traced and built, 3-10 ms each. Where the executor's plans move, they stay for another step's
+        /// states instead (<see cref="TryUnbindGraph"/>).
         /// </summary>
         private void DropGraphsBinding(HashSet<object> storages = null)
         {
             bool Binds(CachedGraph graph)
-                => Array.Exists(graph.States, storages != null ? s => storages.Contains(s) : s => s.IsReleased);
+                => graph.States != null && Array.Exists(graph.States, storages != null ? s => storages.Contains(s) : s => s.IsReleased);
             for (LinkedListNode<(ulong, ulong)> node = _graphLru.First; node != null;)
             {
                 LinkedListNode<(ulong, ulong)> next = node.Next;
-                if (Binds(_graphCache[node.Value])) EvictGraph(node);
+                if (Binds(_graphCache[node.Value]) && !TryUnbindGraph(node)) EvictGraph(node);
                 node = next;
             }
             for (LinkedListNode<(ulong, ulong)> node = _rankGraphLru.First; node != null;)
@@ -1988,6 +1996,7 @@ namespace TensorSharp.Models
             bool advances = request.PositionTable == null && (request.ReadsStream || request.CaptureLayers.Length > 0);
             long stepStart = StepPhaseLog ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             _stepTraceTicks = _stepBuildTicks = _stepRunTicks = 0;
+            int movesBefore = GraphMoves;
             try
             {
                 graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
@@ -2042,7 +2051,8 @@ namespace TensorSharp.Models
             {
                 long end = System.Diagnostics.Stopwatch.GetTimestamp();
                 static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Console.Error.WriteLine($"[graph] rows={rows} seqs={counts.Length} replayable={replayable} kept={!owned} " +
+                Console.Error.WriteLine($"[graph] rows={rows} seqs={counts.Length} replayable={replayable} kept={!owned} moved={GraphMoves - movesBefore} " +
+                    $"cells={string.Join('/', Array.ConvertAll(slots, s => s.Capacity))} at={string.Join('/', starts)} " +
                     $"trace={Ms(_stepTraceTicks):F1} build={Ms(_stepBuildTicks):F1} run={Ms(_stepRunTicks):F1} " +
                     $"dispose={Ms(end - disposeStart):F1} total={Ms(end - stepStart):F1} ms");
             }
@@ -2711,9 +2721,12 @@ namespace TensorSharp.Models
                     {
                         _graphLru.Remove(step.Signature);
                         _graphLru.AddFirst(step.Signature);
+                        graph.RequestEnded = false;
                         step.AdoptReads(graph);
                         GraphReplays++;
                     }
+                    else if ((graph = TakeMovedGraph(step)) != null)
+                        step.AdoptReads(graph);
                     else
                     {
                         step.Dispose();
@@ -2746,6 +2759,7 @@ namespace TensorSharp.Models
                     {
                         var key = step.Signature;
                         graph.Stage = _activeStage;
+                        graph.Structure = step.StructuralSignature;
                         _graphCache[key] = graph;
                         _graphLru.AddFirst(key);
                         TrimGraphCache(_activeStage);
@@ -7491,7 +7505,8 @@ namespace TensorSharp.Models
                 return new CachedGraph { Plan = runner.Compile(program, rank), ReadNodes = BandMaskReads(), States = StateStorages() };
             }
 
-            private Storage[] StateStorages() => _stateOrder.ConvertAll(t => t.Storage).ToArray();
+            /// <summary>The storages of the states the step binds, in its leaves' order.</summary>
+            internal Storage[] StateStorages() => _stateOrder.ConvertAll(t => t.Storage).ToArray();
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>
             /// <remarks>A stage's step that hands its rows to the next stage on the devices (<see cref="HandOffOutputs"/>) keeps
