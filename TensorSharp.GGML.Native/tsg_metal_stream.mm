@@ -53,6 +53,7 @@ namespace
     struct Graph
     {
         std::vector<Sent> sent;   // its command buffers, in order
+        std::vector<id> kept;     // what they read and nobody else holds any more (metal_stream_keep)
         // The diagnostic's view of it.
         std::string key;
         double began = 0, cpu_began = 0, cpu_encoded = 0, encoded_at = 0, in_ggml = 0;
@@ -228,6 +229,7 @@ namespace
         const bool ok = ran(s.now) && !s.failed;
         if (stats_level() != 0) note(s, s.now, uptime(), thread_cpu() - s.now.cpu_began);
         s.now.sent.clear();
+        s.now.kept.clear();
         s.pending = false;
         s.failed = false;
         return ok;
@@ -305,6 +307,13 @@ void* metal_stream_buffer()
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.device == nullptr) return nullptr;
     @autoreleasepool { return (__bridge void*) buffer(s); }
+}
+
+void metal_stream_keep(void* object)
+{
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.device != nullptr && object != nullptr) s.now.kept.push_back((__bridge id) object);
 }
 
 void metal_stream_label(const char* what)

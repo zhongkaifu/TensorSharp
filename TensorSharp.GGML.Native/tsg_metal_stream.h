@@ -38,6 +38,10 @@ long metal_stream_graph();
 // what an encoder binds lives until the stream's work is done). The caller ends its encoder before anyone else encodes.
 void* metal_stream_buffer();
 
+// Keeps a Metal object (an id<MTLBuffer>) until the open stream's graph has run: one its encoders bound and that its owner
+// replaces meanwhile. Nothing to do without a stream, whose command buffers alone keep no references.
+void metal_stream_keep(void* object);
+
 // ggml's nodes [from, to) of the graph. False (with the last error) when they could not be encoded.
 bool metal_stream_ggml(ggml_cgraph* graph, int from, int to);
 

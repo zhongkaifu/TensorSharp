@@ -49,7 +49,6 @@ namespace
         int library_state = 0;   // 0 untried, 1 ready, -1 not here
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
         id<MTLBuffer> scratch = nil;              // the F16 queries, then the shares' results and tails
-        std::vector<id<MTLBuffer>> retired;       // outgrown ones the stream may still read, until its graph is done
         id<MTLCommandBuffer> last = nil;
         std::atomic<bool> failed{false};
     };
@@ -177,7 +176,7 @@ bool metal_gqa_attention_run(ggml_backend* backend, ggml_tensor* node, bool wait
             if (!library_ready(s, device)) throw std::runtime_error("gqa attention: the kernels are not available");
             if (s.scratch == nil || s.scratch.length < need)
             {
-                if (s.scratch != nil) s.retired.push_back(s.scratch);
+                tsg::metal_stream_keep((__bridge void*) s.scratch);   // the stream may still read it
                 s.scratch = [device newBufferWithLength:need options:MTLResourceStorageModePrivate];
                 if (s.scratch == nil) throw std::runtime_error("gqa attention: no device memory for its scratch");
             }
@@ -251,14 +250,8 @@ bool metal_gqa_attention_finish()
         std::lock_guard<std::mutex> lock(s.mu);
         last = s.last;
         s.last = nil;
-        if (last == nil) s.retired.clear();   // the graph's stream has ended
     }
-    if (last != nil)
-    {
-        [last waitUntilCompleted];
-        std::lock_guard<std::mutex> lock(s.mu);
-        s.retired.clear();
-    }
+    if (last != nil) [last waitUntilCompleted];
     return !s.failed.exchange(false, std::memory_order_acq_rel);
 }
 
