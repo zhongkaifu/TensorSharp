@@ -182,6 +182,45 @@ public sealed class SharedPrefixRenderTests : IDisposable
         Assert.Empty(_pipeline.ComputePublicCheckpointBoundaries(model, prompt, shared, media, "qwen35", false));
     }
 
+    /// <summary>Conversations with the same tools and system texts of their own: the second one finds where its shared prefix leaves
+    /// the first one's, and every later one finds the same place. Nothing is found by the first, by one with the same prefix again,
+    /// or where too little is in common.</summary>
+    [Fact]
+    public void ASystemTextOfItsOwnBehindTheSameToolsKeepsWhatTheyHaveInCommon()
+    {
+        ModelBase model = Model(new CharTokenizer());
+        var tools = new List<ToolFunction> { new() { Name = "read_file", Description = new string('r', 400) }, new() { Name = "run", Description = "Runs a command." } };
+        (int Shared, int Related, List<int> Prompt) Ask(string system, List<ToolFunction> with, string user)
+        {
+            var governing = new List<ChatMessage> { new() { Role = "system", Content = system } };
+            List<int> prompt = Render(model, governing, with, user);
+            int shared = _pipeline.ComputeSharedPrefixTokens(model, governing, prompt, "qwen35", with, false);
+            return (shared, _pipeline.ComputeRelatedPrefixTokens(model, prompt, shared), prompt);
+        }
+
+        static int InCommon(List<int> a, List<int> b) => CommonPrefix(a, b) / ChatGenerationPipeline.RelatedPrefixStep * ChatGenerationPipeline.RelatedPrefixStep;
+
+        var first = Ask("You fix failing tests. Today is Monday.", tools, "Private question one.");
+        Assert.Equal(0, first.Related);
+        Assert.Equal(0, Ask("You fix failing tests. Today is Monday.", tools, "Private question two.").Related);
+        var second = Ask("You fix failing tests. Today is Tuesday.", tools, "Private question three.");
+        Assert.Equal(InCommon(first.Prompt, second.Prompt), second.Related);
+        Assert.InRange(second.Related, ChatGenerationPipeline.MinRelatedPrefixTokens, Math.Min(first.Shared, second.Shared) - 1);
+        // The nearest of the recent ones counts, not the last; texts that part a few tokens apart have one place between them.
+        Assert.InRange(Ask("Review the change.", tools, "Private question four.").Related, ChatGenerationPipeline.MinRelatedPrefixTokens, second.Related - 1);
+        var third = Ask("You fix failing tests. Today is Thursday.", tools, "Private question five.");
+        Assert.True(CommonPrefix(second.Prompt, third.Prompt) > CommonPrefix(first.Prompt, second.Prompt));
+        Assert.Equal((InCommon(second.Prompt, third.Prompt), second.Related), (third.Related, third.Related));
+        // The first one now has something to share as well.
+        Assert.Equal(second.Related, Ask("You fix failing tests. Today is Monday.", tools, "Private question six.").Related);
+        // Other tools: a few framing tokens in common are not worth a step of their own.
+        var other = new List<ToolFunction> { new() { Name = "search", Description = new string('q', 400) } };
+        Assert.Equal(0, Ask("You fix failing tests. Today is Monday.", other, "Private question seven.").Related);
+        // Another tokenizer's prefixes are not this one's.
+        ModelBase reloaded = Model(new CharTokenizer(100_000));
+        Assert.Equal(0, _pipeline.ComputeRelatedPrefixTokens(reloaded, second.Prompt, second.Shared));
+    }
+
     private List<int> Render(ModelBase model, List<ChatMessage> governing, List<ToolFunction> tools, string user) =>
         _renderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate,
             new List<ChatMessage>(governing) { new() { Role = "user", Content = user } },

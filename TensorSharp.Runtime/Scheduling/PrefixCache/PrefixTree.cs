@@ -931,7 +931,10 @@ internal sealed class PrefixTree
         LockPath(anchor);
         RadixNode? x = plan.PayloadNode;
         if (x is not null)
+        {
             LockState(x);
+            x.Served++;
+        }
         TouchPath(anchor);
         if (x is not null && !ReferenceEquals(x, anchor)) Touch(x);
         Version++;
@@ -1669,8 +1672,12 @@ internal sealed class PrefixTree
             // shorter common state at the expense of a longer endpoint makes
             // every warm request recompute that endpoint. Before both branches
             // exist the ancestor remains available for the first new branch.
-            DetachEndState(ancestor, ReleaseReason.Evicted);
-            CollectFrom(ancestor);
+            // One that has gone on serving new branches stays while a branch
+            // nobody came back to can go: conversations that share their tools and
+            // have a system text of their own each leave such an end.
+            RadixNode victim = FindIdleBranchOf(ancestor, requestedPublicState) ?? ancestor;
+            DetachEndState(victim, ReleaseReason.Evicted);
+            CollectFrom(victim);
             Counters.Evictions++;
         }
         ok &= EnforceCount(() => _publicEndStates > _options.PublicMax,
@@ -1680,15 +1687,34 @@ internal sealed class PrefixTree
         return ok;
     }
 
+    private static bool MayGoFirst(RadixNode candidate, RadixNode? requestedPublicState) =>
+        candidate.EndState is { } state && state.Kind != EndStateKind.PrimaryResident
+        && candidate.StateLockRef == 0 && candidate.PinRef == 0 && !candidate.IsDonationPending
+        && !ReferenceEquals(candidate, requestedPublicState);
+
+    /// <summary>The least recently used public end state below <paramref name="ancestor"/> that has served no request, when the
+    /// ancestor has served two or more; else null.</summary>
+    private RadixNode? FindIdleBranchOf(RadixNode ancestor, RadixNode? requestedPublicState)
+    {
+        if (ancestor.Served < 2) return null;
+        RadixNode? idle = null;
+        foreach (RadixNode candidate in _publicBoundaries)
+        {
+            if (candidate.Served != 0 || candidate.Depth <= ancestor.Depth || !MayGoFirst(candidate, requestedPublicState)
+                || idle is not null && idle.LastAccess <= candidate.LastAccess) continue;
+            RadixNode? above = candidate.Parent;
+            while (above is not null && above.Depth > ancestor.Depth) above = above.Parent;
+            if (ReferenceEquals(above, ancestor)) idle = candidate;
+        }
+        return idle;
+    }
+
     private RadixNode? FindCoveredPublicAncestor(RadixNode? requestedPublicState)
     {
         RadixNode? victim = null;
         foreach (RadixNode candidate in _publicBoundaries)
         {
-            if (candidate.EndState is null || candidate.EndState.Kind == EndStateKind.PrimaryResident
-                || candidate.StateLockRef != 0 || candidate.PinRef != 0 || candidate.IsDonationPending
-                || ReferenceEquals(candidate, requestedPublicState))
-                continue;
+            if (!MayGoFirst(candidate, requestedPublicState)) continue;
             RadixNode? firstBranch = null;
             foreach (RadixNode descendant in _publicBoundaries)
             {

@@ -178,6 +178,50 @@ public class RadixHolderEngineTests
         Assert.Equal(37, sequence.SharedPrefixTokens);
     }
 
+    /// <summary>What a public prefix has in common with an earlier one of another conversation
+    /// (<see cref="SequenceState.RelatedPrefixTokens"/>): the request that says so leaves a checkpoint there, which later
+    /// conversations of the kind start from, those that arrive with it too, answering as without it. Only the whole prefixes
+    /// get files.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RelatedPrefix_ServesTheNextConversationsOfItsKind_AndGetsNoFile(bool together)
+    {
+        const int common = 24, shared = 40;
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        var gate = new ComputeGate();
+        using var engine = new InferenceEngine(model, Configuration()) { PrefixCheckpointStore = store, ComputeGate = gate };
+        SequenceState Ask(int kind, int related) => new("related-" + kind,
+            Tokens(common).Concat(Tokens(shared - common, 30 + 40 * kind)).Concat(Tokens(9, 50 + 40 * kind)).ToList(), 3, 8, SamplingConfig.Greedy,
+            cacheScope: "conversation-" + kind, sharedPrefixTokens: shared, relatedPrefixTokens: related);
+
+        SequenceState first = Ask(1, 0), second = Ask(2, common), third = Ask(3, common);
+        Assert.Equal(new[] { common, shared }, second.PublicCheckpointBoundaries);
+        Assert.Equal((0, common), (first.RelatedPrefixTokens, second.RelatedPrefixTokens));
+        Assert.Equal(0, (await Run(engine, first)).PrefixCacheReusedTokens);
+        if (together) gate.Close();
+        var handles = new List<InferenceRequestHandle> { engine.SubmitRequest(second) };
+        if (!together) await handles[0].Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        handles.Add(engine.SubmitRequest(third));
+        if (together) gate.Open();
+        InferenceCompletion[] completions = await Task.WhenAll(handles.Select(handle => handle.Completion)).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { 0, common }, completions.Select(completion => completion.PrefixCacheReusedTokens));
+        Assert.Contains(model.RetainedPayloadKeys, key => model.MeasureEndState(key).Tokens == common);
+        engine.FlushPrefixCheckpointSaves();
+        Assert.DoesNotContain(common, store.SavedLengths);
+        Assert.DoesNotContain(common, store.OpenedLengths);
+        Assert.Contains(shared, store.SavedLengths);
+
+        using var cold = new InferenceEngine(OracleFakes.R(8), Configuration(false));
+        foreach (SequenceState warm in new[] { second, third })
+        {
+            var reference = Request("cold-" + warm.RequestId, warm.PromptTokens);
+            await Run(cold, reference);
+            Assert.Equal(reference.OutputTokens, warm.OutputTokens);
+        }
+    }
+
     [Fact]
     public async Task ParentAndChildren_ReuseExactAncestorThenFullBranches_WithinTwoPublicSlots()
     {
@@ -326,7 +370,9 @@ public class RadixHolderEngineTests
                 publicCheckpointBoundaries: new[] { 19 });
             Assert.Equal(19, (await Run(engine, third)).PrefixCacheReusedTokens);
             Assert.Equal(previousAncestorOpens + 1, store.OpenedLengths.Count(length => length == 19));
-            Assert.DoesNotContain(model.RetainedPayloadKeys, key => model.MeasureEndState(key).Tokens == 19);
+            // The ancestor has now served two branches: it stays, and a branch nobody came back to went for the third's state.
+            Assert.Contains(model.RetainedPayloadKeys, key => model.MeasureEndState(key).Tokens == 19);
+            Assert.Contains(model.RetainedPayloadKeys, key => model.MeasureEndState(key).Tokens == 41);
             Assert.InRange(model.RetainedPayloadKeys.Count(key => model.MeasureEndState(key).Tokens is 19 or 41 or 43 or 47), 1, 2);
             using var cold = new InferenceEngine(OracleFakes.R(8), Configuration(false));
             var reference = Request("reference", third.PromptTokens);

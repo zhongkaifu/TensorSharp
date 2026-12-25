@@ -745,7 +745,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         {
             _tree.Release(ref guard);
         }
-        if (published && publicBoundary)
+        if (published && publicBoundary && length != sequence.RelatedPrefixTokens)
             SaveCheckpoint(sequence, key, length, footprint);
         Trim();
     }
@@ -1181,7 +1181,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // request with any media, so an image sent as the first message after a
             // restart (or after the in-memory checkpoint was evicted) prefilled the whole
             // shared prompt again.
-            if (boundary > residentLength && !HasMediaBefore(sequence, boundary)
+            if (boundary > residentLength && boundary != sequence.RelatedPrefixTokens && !HasMediaBefore(sequence, boundary)
                 && TryRestoreCheckpoint(sequence, store, boundary)) return;
         }
     }

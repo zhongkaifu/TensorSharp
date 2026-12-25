@@ -35,7 +35,8 @@ namespace TensorSharp.Runtime.Scheduling
             int sharedPrefixTokens = 0,
             string? cacheScope = null,
             IReadOnlyList<int>? publicCheckpointBoundaries = null,
-            IRequestAdapter? adapter = null)
+            IRequestAdapter? adapter = null,
+            int relatedPrefixTokens = 0)
         {
             if (promptTokens == null) throw new ArgumentNullException(nameof(promptTokens));
             if (promptTokens.Count == 0) throw new ArgumentException("Prompt must be non-empty.", nameof(promptTokens));
@@ -55,6 +56,7 @@ namespace TensorSharp.Runtime.Scheduling
                 cacheBreakpoints = Array.Empty<int>();
                 sharedPrefixTokens = 0;
                 publicCheckpointBoundaries = null;
+                relatedPrefixTokens = 0;
             }
             // Snapshot rather than alias, exactly as PromptTokens does above. The
             // caller builds this as a mutable List and edits it in place while
@@ -95,6 +97,8 @@ namespace TensorSharp.Runtime.Scheduling
             if (publicCheckpointBoundaries is not null)
                 foreach (int boundary in publicCheckpointBoundaries)
                     if (boundary > 0 && boundary <= SharedPrefixTokens) boundaries.Add(boundary);
+            if (relatedPrefixTokens > 0 && relatedPrefixTokens < SharedPrefixTokens && boundaries.Add(relatedPrefixTokens))
+                RelatedPrefixTokens = relatedPrefixTokens;
             if (SharedPrefixTokens > 0) boundaries.Add(SharedPrefixTokens);
             var boundaryCopy = new int[boundaries.Count];
             boundaries.CopyTo(boundaryCopy);
@@ -124,6 +128,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// These hints never expand <see cref="SharedPrefixTokens"/> or override an
         /// explicit <see cref="CacheBreakpoints"/> policy.</summary>
         public IReadOnlyList<int> PublicCheckpointBoundaries { get; }
+
+        /// <summary>The one of <see cref="PublicCheckpointBoundaries"/> that only this process knows: how many leading tokens of
+        /// the public prefix another recent request's public prefix has too (0: none). Its checkpoint serves the next such
+        /// request, not one after a restart, which has nothing to compare its prefix with, so it gets no file.</summary>
+        public int RelatedPrefixTokens { get; }
 
         internal bool IsPublicCheckpointBoundary(int length)
         {

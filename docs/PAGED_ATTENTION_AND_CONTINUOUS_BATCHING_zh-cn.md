@@ -423,6 +423,14 @@ docker run ... -v /srv/tensorsharp-cache:/cache \
   GLM-5.2 / GLM-5.3（`glm-dsa`，原生执行器）无法复制原生 slot：只能把它整体交给延续该会话的那一轮（只在
   `TS_RETAINED_FUSED_CACHE_MAX` 不为 0 时），也不做共享前缀检查点。
 
+有些会话的工具相同、系统文本却各不相同（例如智能体把日期、工作目录或任务写进系统文本，而模板先渲染工具），它们没有
+完整的共享前缀。因此 chat 层会把请求的公共前缀与最近几个请求的公共前缀比较；如果两者在 256 个 token 或更靠后的位置才分叉，
+该请求也会在那里发布一个检查点，位置取 32 个 token 的整数倍（`ChatGenerationPipeline.ComputeRelatedPrefixTokens`）。
+从第三个这样的会话起就可以从它开始，与第二个同时到达的会话会等它做好。它同样计入下面的预算；超出预算时，
+两个公共前缀的共同祖先最先被淘汰，除非它已经服务过至少两个请求，并且有一个无人再用的前缀末尾可以代替它被淘汰。
+它不写检查点文件，因为重启之后没有可供比较的前缀。Qwen4-35B-A3B 在 M5 Pro 上跑 31 个智能体任务（每个约 1,250 个提示 token，
+其中 1,069 个是工具），每个任务首 token 的中位数从 0.62 秒降到 0.32 秒。
+
 预算沿用已有的开关：`TS_PREFIX_CHECKPOINTS_MAX` 约束公共检查点，`TS_RETAINED_FUSED_CACHE_MAX` 约束保留的
 按会话终态（未设置时取调度器的运行中请求上限且至少为 4，使每个并行运行的请求都保有自己会话的状态；
 字节数由显存而不是这个数量约束）。复用要求
@@ -605,7 +613,7 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 | `TS_PER_SEQ_FUSED` | `1` | fused 能力模型上的并发（N≥2）序列走 per-request 融合 Forward，每个序列有自己的设备端 K/V holder；设为 `0` 改走逐算子批处理分页路径，其 K/V 位于共享的主机块池（设备内存更少、decode 速率更低、没有保留的 holder）。 |
 | `TS_BATCHED_FUSED_DECODE` | `1` | `0` 在 per-seq fused 路径内关闭真正的 token 批量融合 decode（一张图同时 decode 全部 N 个序列）。 |
 | `TS_RETAINED_FUSED_CACHE_MAX` | 运行中请求上限，至少 `4` | 对声明支持保留 holder 的模型，为下一轮保留多少个已结束会话的终态：Gemma 4 K/V、Qwen 3.5/3.6/3.8 的 attention K/V 与 GDN 递归状态、Qwen 3.8 Flash Next 的按序列 holder、DeepSeek V4.1 的运行时 slot，以及 GLM-5.2 / GLM-5.3（`glm-dsa`）交出的原生 slot。每个都会占用模型完整的 per-request 续接状态。未设置时跟随 `TS_SCHED_MAX_RUNNING_SEQS`，使每个并行运行的请求都保有自己的终态；`0` 关闭保留。 |
-| `TS_PREFIX_CHECKPOINTS_MAX` | `4` | Radix 树在共享提示前缀结束处（由 chat 层在请求上标记的边界）保留多少个模型完整状态的检查点；每个新会话从其中一个的副本开始。适用于能复制自身状态的模型（GGML 后端上的 Gemma 4；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，只要其 slot 的递归状态可复制，多节点流水线除外）。一个提示在每个声明的边界（系统指令末尾与整个共享前缀末尾）各发布一个检查点，因此 4 可覆盖同时预热两种思考模式的主机；`0` 关闭检查点。 |
+| `TS_PREFIX_CHECKPOINTS_MAX` | `4` | Radix 树在共享提示前缀结束处（由 chat 层在请求上标记的边界）保留多少个模型完整状态的检查点；每个新会话从其中一个的副本开始。适用于能复制自身状态的模型（GGML 后端上的 Gemma 4；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，只要其 slot 的递归状态可复制，多节点流水线除外）。一个提示在每个声明的边界（系统指令末尾与整个共享前缀末尾）各发布一个检查点，在该前缀与最近某个请求的前缀分叉处再发布一个，因此 4 可覆盖同时预热两种思考模式的主机；`0` 关闭检查点。 |
 | `TS_MM_EMBEDDING_CACHE_MB` | 主机内存的 1/64，512-4096 MB | 视觉/音频嵌入缓存的字节预算，缓存以媒体内容（SHA-256）为键；超出后淘汰没有被已准备提示引用的最近最少使用条目。 |
 | `TS_KV_INITIAL_TOKENS` | `0` | 缓存创建时、任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口）。在 `--backend cuda`、`ggml_cuda` 与 `ggml_vulkan` 上，共享解码运行时让每个请求都在自己的 slot 里运行，因此取 `0` 时它的主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（`cuda` 上 1,024 个单元，另两个后端 512 个）起步，`MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。 |
 | `TS_KV_GENERATION_RESERVE_MAX` | `0` | 请求预先保留的 K/V（prompt + max_new_tokens）中生成部分的上限；`0` = 不限制。超过上限后缓存按需增长。没有输出上限的请求（请求与 `--max-tokens` 都未设置）无论此值如何，都只预留提示词加 4,096 个生成 token（若此值更小则用此值），并随生成逐步扩大（每次翻倍，至多增加 32,768）；设备放不下这份扩容时，它只扩到本步所需；连这也放不下时，它保留槽位等待；所有运行中的请求都在等待时，最年轻的请求被抢占，重新接纳后重新计算其提示词与已生成的输出。只有提示词加输出在设备上单独运行也放不下的请求才会失败，并给出具体数字。 |
@@ -624,7 +632,7 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 没有请求运行时写出新取得的检查点（逐个缓存地写，期间到达的请求最多等待几毫秒；在此之前就被
 前缀缓存淘汰的检查点，只有被其他请求使用过才会写文件）；字节格式由模型家族自己负责（`IBatchedPagedModel.TryExportRetainedCache`
 / `TryImportRetainedCache`，Qwen 3.5/3.6 与 Gemma 4 已实现）并在读入时校验。`PrefixCheckpointFileStore`
-（`TensorSharp.Runtime.Scheduling`）是基于文件的实现，每个模型最多保留两个文件，它让启动后的第一条消息和第二条
+（`TensorSharp.Runtime.Scheduling`）是基于文件的实现，每个模型最多保留四个文件，它让启动后的第一条消息和第二条
 一样快。服务端为启动模型挂上它，文件放在二进制旁的 `prefix-cache/<模型文件名>-<哈希>/` 下（可用
 `TENSORSHARP_PREFIX_CACHE_DIR` 移走，用 `--no-prefix-cache` 关闭），并在开始接受请求之前预热共享提示；
 TensorAgent 为每个模型在应用缓存目录下挂一个。CLI 只在内存中保留检查点。

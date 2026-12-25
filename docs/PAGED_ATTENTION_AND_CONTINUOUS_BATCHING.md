@@ -479,6 +479,19 @@ request can resume from there:
   only hand one over whole to the turn that continues it (unless
   `TS_RETAINED_FUSED_CACHE_MAX=0`), and takes no shared-prefix checkpoint.
 
+Conversations that share their tools but not their system text (an agent that writes the
+date, the working directory or the task into it, behind a template that renders the tools
+first) share no whole prefix. The chat layer therefore compares a request's public prefix
+with those of the last few requests, and where it leaves one of them after 256 tokens or more
+the request publishes a checkpoint there too, at a multiple of 32 tokens
+(`ChatGenerationPipeline.ComputeRelatedPrefixTokens`). The third such conversation is the
+first to start from it, and any that arrive together with the second wait for it. Like the
+others it counts against the budget below; over it, the common ancestor of two public
+prefixes goes first, unless it has served two requests or more and the end of a prefix nobody
+came back to can go instead. It gets no checkpoint file: after a restart there is nothing to
+compare a prefix with. Qwen4-35B-A3B on an M5 Pro, 31 agent tasks of about 1,250 prompt
+tokens, 1,069 of them tools: the median first token of a task went from 0.62 to 0.32 s.
+
 The budgets reuse the existing knobs: `TS_PREFIX_CHECKPOINTS_MAX` bounds the public
 checkpoints and `TS_RETAINED_FUSED_CACHE_MAX` the retained per-conversation end
 states (unset, the scheduler's running-request limit and at least 4, so every
@@ -747,7 +760,7 @@ request reused nothing, the first specific reason a source declined.
 | `TS_PER_SEQ_FUSED` | `1` | Concurrent (N≥2) sequences on fused-capable models run per-request fused Forward, each on its own device K/V holder; `0` serves them on the op-by-op batched paged path instead, whose K/V lives in the shared host block pool (less device memory, a lower decode rate, and no retained holders). |
 | `TS_BATCHED_FUSED_DECODE` | `1` | `0` disables true token-batched fused decode inside the per-sequence fused path (one graph decodes all N sequences). |
 | `TS_RETAINED_FUSED_CACHE_MAX` | the running-request limit, at least `4` | How many finished conversations' end states stay retained for their next turn, on models that advertise retained holders: Gemma 4 K/V, Qwen 3.5/3.6/3.8 attention K/V plus GDN recurrent state, Qwen 3.8 Flash Next's per-sequence holder, DeepSeek V4.1's runtime slot, and GLM-5.2 / GLM-5.3's (`glm-dsa`) donated native slot. Each pins the model's complete per-request continuation state. Unset, it follows `TS_SCHED_MAX_RUNNING_SEQS`, so every request that runs in parallel keeps its own; `0` turns retention off. |
-| `TS_PREFIX_CHECKPOINTS_MAX` | `4` | How many checkpoints of the model's complete state at the end of the shared prompt prefix (the boundaries the chat layer marks on the request) the Radix tree keeps; each new chat starts from a clone of one. Applies on models that can copy their state (Gemma 4 on the GGML backends; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next on the shared decoder runtime wherever their slots' recurrent state can be copied, not a multi-node pipeline). A prompt publishes one per declared boundary (the end of the system instructions and the end of the shared prefix), so 4 covers a host that warms both thinking modes; `0` turns checkpoints off. |
+| `TS_PREFIX_CHECKPOINTS_MAX` | `4` | How many checkpoints of the model's complete state at the end of the shared prompt prefix (the boundaries the chat layer marks on the request) the Radix tree keeps; each new chat starts from a clone of one. Applies on models that can copy their state (Gemma 4 on the GGML backends; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next on the shared decoder runtime wherever their slots' recurrent state can be copied, not a multi-node pipeline). A prompt publishes one per declared boundary (the end of the system instructions and the end of the shared prefix), and one where that prefix leaves another recent request's, so 4 covers a host that warms both thinking modes; `0` turns checkpoints off. |
 | `TS_MM_EMBEDDING_CACHE_MB` | 1/64 of host memory, 512-4096 MB | Byte budget of the vision/audio embedding cache, which is keyed by media content (SHA-256); least-recently-used entries no prepared prompt references are evicted past it. |
 | `TS_KV_INITIAL_TOKENS` | `0` | Tokens of K/V a cache is given when created, before any request declares a budget; `0` keeps the engine policy (the whole window when `MAX_CONTEXT` is explicit). On `--backend cuda`, `ggml_cuda` and `ggml_vulkan` the shared decoder runtime serves every request in a slot of its own, so with `0` its primary cache starts at a fresh slot (1,024 cells on `cuda`, 512 on the others) whatever `MAX_CONTEXT` says, and `MAX_CONTEXT` only bounds the window. The cache still grows on demand. |
 | `TS_KV_GENERATION_RESERVE_MAX` | `0` | Cap on the generation share of a request's up-front K/V reservation (prompt + max_new_tokens); `0` = uncapped. Past the cap the cache grows on demand. A request without an output limit (none from it or `--max-tokens`) reserves its prompt and 4,096 tokens of generation (or this cap, if smaller) whatever this says, and grows the share as it generates (doubling, by at most 32,768 at a time); where the device has no room for that share it grows only as far as its steps need; with no room for that either it waits with its slot kept, and when every running request waits the youngest is preempted and, re-admitted, recomputes its prompt and output. Only a request whose prompt and output need more than the device holds alone fails, with the numbers. |
@@ -770,7 +783,7 @@ prefix cache evicts before that gets a file only if another request started from
 The model family owns the byte format (`IBatchedPagedModel.TryExportRetainedCache` /
 `TryImportRetainedCache`, implemented by Qwen 3.5/3.6 and Gemma 4) and validates it
 on the way in. `PrefixCheckpointFileStore` (`TensorSharp.Runtime.Scheduling`) is the
-file-backed store, keeping at most two files per model; it is what makes the first
+file-backed store, keeping at most four files per model; it is what makes the first
 message after a launch as fast as the second. The server attaches it for its startup
 model under `prefix-cache/<model-file-stem>-<hash>/` beside the binary (moved with
 `TENSORSHARP_PREFIX_CACHE_DIR`, turned off with `--no-prefix-cache`) and warms the

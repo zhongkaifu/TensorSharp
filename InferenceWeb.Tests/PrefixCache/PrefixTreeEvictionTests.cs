@@ -118,6 +118,43 @@ public class PrefixTreeEvictionTests
         Tk.Valid(t, new InvariantCheckContext(AfterEvictionTrigger: true));
     }
 
+    /// <summary>Over the count of public states, the common ancestor of two branches goes first until it has served two requests;
+    /// from then on the oldest branch that has served none goes in its place, and the ancestor again once every branch has.</summary>
+    [Fact]
+    public void AnAncestorThatKeepsServingOutlastsBranchesNobodyCameBackTo()
+    {
+        const int common = 10, whole = 16;
+        PrefixTree t = Tk.Tree(Tk.Caps(pages: PageSupport.None), publicMax: 3);
+        int[] Branch(int i) => Tk.Cat(Tk.Seq(1, common), Tk.Seq(1000 * i, 10));
+        RadixNode Put(int i) => Tk.Put(t, Tk.Key(t, Branch(i)), whole, 0, p: whole, host: 1);
+        int Resume(int i)
+        {
+            MatchPlan plan = Tk.Plan(t, Tk.Req(Tk.Key(t, Branch(i)), Tk.Scope(t), p: whole));
+            LockReceipt r = t.Acquire(plan);
+            t.Release(ref r);
+            return plan.Length;
+        }
+        RadixNode ancestor = Tk.Put(t, Tk.Key(t, Branch(1)), common, 0, p: common, host: 1), one = Put(1);
+        Assert.Equal(common, Resume(2));
+        RadixNode two = Put(2);
+        Assert.Equal(common, Resume(3));
+        RadixNode three = Put(3);
+        Assert.Equal(2, ancestor.Served);
+        Assert.True(t.EnforceCountSubCaps(three));
+        Assert.True(one.EndState is null && ancestor.EndState is not null && two.EndState is not null && three.EndState is not null);
+        Tk.Valid(t);
+        Assert.Equal(common, Resume(4));
+        RadixNode four = Put(4);
+        Assert.True(t.EnforceCountSubCaps(four));
+        Assert.True(two.EndState is null && ancestor.EndState is not null && three.EndState is not null && four.EndState is not null);
+        // Every branch is asked for again: now the ancestor is the one to give up.
+        Assert.Equal((whole, whole), (Resume(3), Resume(4)));
+        RadixNode five = Put(5);
+        Assert.True(t.EnforceCountSubCaps(five));
+        Assert.True(ancestor.EndState is null && three.EndState is not null && four.EndState is not null && five.EndState is not null);
+        Tk.Valid(t);
+    }
+
     /// <summary>An eviction pass reads every class's spare bytes once, through the all-classes query, and evicts as it did
     /// asking each class: every class's cap had asked the model twice a pass, a device query each on CUDA.</summary>
     [Fact]
