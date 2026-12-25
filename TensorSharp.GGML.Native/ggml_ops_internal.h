@@ -514,6 +514,12 @@ namespace tsg
         g_pending_gpu_work.mark_pending();
     }
 
+    // Host addresses that stand for device state: [data, data + bytes).
+    struct HostRange { const void* data; std::size_t bytes; };
+
+    // Queued work on device state alone (HostReadGate::mark_pending_on_device), which lives at these host addresses.
+    void mark_pending_device_work(const std::vector<HostRange>& states);
+
     // TS_GGML_PRODUCT_RANGE (a diagnostic, off unless set): every graph runs one node at a time (the node profiler's path,
     // graph_node_profile_enabled) and, before each MUL_MAT / MUL_MAT_ID, the magnitude of its F32 operands is read back:
     // the largest |x| of the rows (src1) and of an F32 activation src0, the elements past F16's 65504 and the largest
@@ -703,6 +709,10 @@ namespace tsg
             return false;
         return host_read_barrier_drain();
     }
+
+    // The barrier for host code that takes these bytes alone: work queued on device state (mark_pending_device_work) is waited
+    // for only where the state is among them, any other pending work always. Returns true when this call ran the sync.
+    bool host_read_barrier_for(const void* data, std::size_t bytes);
 
     // Test builds count every cached buffer released (freed, or handed to an
     // allocator that may free it) while marked work is still pending: such work

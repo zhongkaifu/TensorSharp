@@ -1239,6 +1239,11 @@ namespace TensorSharp.GGML
         public static void SetHostMoeThreads(int threads) => GgmlNative.SetHostMoeThreads(threads);
 
         public static void HostReadBarrier() => GgmlNative.HostReadBarrier();
+
+        /// <summary><see cref="HostReadBarrier()"/> for host code that takes these bytes alone: a recurrent state's commit still
+        /// queued on the device (<see cref="GgmlGraph.RunQueued"/>) is waited for only where that state is among them.</summary>
+        public static void HostReadBarrier(IntPtr data, long bytes) => GgmlNative.HostReadBarrier(data, bytes);
+
         public static bool CanInitializeBackend(GgmlBackendType backendType) => GgmlNative.CanInitialize(backendType);
 
         /// <summary>The upstream ggml release and commit the native library was built from (TSGgml_GgmlRevision).</summary>
@@ -1863,6 +1868,19 @@ namespace TensorSharp.GGML
                 if (GgmlNative.TSGgml_HostTableRows(table, rowBytes, ggmlType, dim, i, ids.Length, r) == 0)
                     throw new InvalidOperationException($"Reading a host table's rows failed: {LastNativeError()}");
         }
+
+        /// <summary>Tests: graph runs that returned with their work queued (<see cref="GgmlGraph.RunQueued"/>), and runs that started
+        /// behind such work without waiting for it.</summary>
+        public static unsafe (long Queued, long Behind) QueuedRunCounters()
+        {
+            long* c = stackalloc long[2];
+            GgmlNative.TSGgml_GraphQueuedRunCounters(c);
+            return (c[0], c[1]);
+        }
+
+        /// <summary>Tests: the device waits <paramref name="milliseconds"/> before each queued run's work (0: as submitted), so host
+        /// code that misses the wait for it sees the state as it was.</summary>
+        public static void DelayQueuedRunsForTests(int milliseconds) => GgmlNative.TSGgml_GraphDelayQueuedRuns(milliseconds);
 
         /// <summary>Tests: the graph inputs still being read when their graph started (<see cref="HostTableRead"/>) that were sent while
         /// it ran, and those it waited for first.</summary>

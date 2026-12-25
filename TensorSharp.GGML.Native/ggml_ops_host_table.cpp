@@ -24,6 +24,7 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -58,6 +59,33 @@ namespace
         if (fd < 0 && count > 0)
             std::tie(fd, at) = host_expert_io_source(table, (static_cast<std::size_t>(ids[order.back()]) + 1) * static_cast<std::size_t>(row_bytes));
         const std::size_t rows = first.size() - 1;
+#if defined(__APPLE__)
+        if (fd < 0 && rows < 1024)
+        {
+            // A decode step's few dozen rows: their pages are asked for together, then read through the mapping on this thread.
+            // 128 rows of a cold table took 0.60 ms so and 0.96 ms as page faults on every core (M5 Pro), and rows the page
+            // cache holds wake no other thread.
+            const std::uintptr_t page = static_cast<std::uintptr_t>(getpagesize());
+            std::uintptr_t asked = 0;
+            for (std::size_t r = 0; r < rows; ++r)
+            {
+                const auto row = reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uintptr_t>(ids[order[static_cast<std::size_t>(first[r])]]) * static_cast<std::uintptr_t>(row_bytes);
+                for (std::uintptr_t p = row & ~(page - 1); p < row + static_cast<std::uintptr_t>(row_bytes); p += page)
+                    if (p > asked) madvise(reinterpret_cast<void*>(asked = p), page, MADV_WILLNEED);
+            }
+            for (std::size_t r = 0; r < rows; ++r)
+            {
+                const int begin = first[r], stop = first[r + 1];
+                const std::uint8_t* row = base + static_cast<std::size_t>(ids[order[static_cast<std::size_t>(begin)]]) * static_cast<std::size_t>(row_bytes);
+                float* to = out + static_cast<std::size_t>(order[static_cast<std::size_t>(begin)]) * dim;
+                if (t == GGML_TYPE_F32) std::memcpy(to, row, static_cast<std::size_t>(row_bytes));
+                else to_float(row, to, dim);
+                for (int i = begin + 1; i < stop; ++i)
+                    std::memcpy(out + static_cast<std::size_t>(order[static_cast<std::size_t>(i)]) * dim, to, static_cast<std::size_t>(dim) * sizeof(float));
+            }
+            return {};
+        }
+#endif
         const std::size_t per_task = rows >= 1024 ? 16 : 1;   // a decode step's few dozen rows: one read a thread
         // Two pools: a step reads two tables side by side, and a pool serializes its callers.
         static tsg_dsv41::engram_io_pool s_pools[2] = { tsg_dsv41::engram_io_pool(32), tsg_dsv41::engram_io_pool(32) };

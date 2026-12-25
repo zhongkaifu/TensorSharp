@@ -10,15 +10,23 @@
 // A graph opens the stream (metal_stream_begin), its nodes encode in order, and metal_stream_end submits the rest and answers
 // whether the device ran all of it. A command buffer is submitted every few hundred nodes (a long stretch of ggml's nodes in
 // several, as ggml-metal's own graph compute does), so the device works while the next ones are encoded.
+//
+// A graph may also be left queued (metal_stream_end's `leave`): the next one then starts on the device when it has ended, and
+// whoever waits first answers for both. An event orders the two, not the hazard tracking: that follows Metal's buffer objects,
+// and the same state may be bound through several of them over the same pages.
 #pragma once
+
+#include <functional>
 
 struct ggml_backend;
 struct ggml_cgraph;
+struct ggml_tensor;
 
 namespace tsg
 {
 // Opens the stream for one graph on this Metal backend. False (another graph holds it, or no Metal device): the graph's
-// nodes then submit on their own. `graph` and `tag` name the graph in the diagnostic (metal_stream_stats).
+// nodes then submit on their own. `graph` and `tag` name the graph in the diagnostic (metal_stream_stats). A graph that ended
+// without a wait may still run: this one's work goes behind it.
 bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph = nullptr, const char* tag = nullptr);
 bool metal_stream_active();
 
@@ -45,15 +53,32 @@ bool metal_nodes_finish();
 // Submits what is encoded; waits for it, too, with `wait` (the stream stays open).
 void metal_stream_submit(bool wait);
 
-// Submits the rest and closes the stream. With `wait` it waits for the device and answers whether every command buffer
-// ran; without it the device may still be working when this returns (true), and metal_stream_wait gives the answer: what
-// the caller queues on the backend meanwhile (the graph's result reads) runs behind the stream's work, and one wait
-// covers both.
-bool metal_stream_end(bool wait = true);
+// Submits what is encoded, and what is encoded from here on only once `land` returned (called once, right before the next
+// command buffer is submitted): the bytes the coming nodes read are written by then, while the device runs the nodes before
+// them. A `land` that returns false fails the graph.
+void metal_stream_hold(std::function<bool()> land);
 
-// Waits for the work of the last stream that ended without a wait; false when a command buffer of it failed on the
-// device. True at once when nothing is pending.
+// Submits the rest and closes the stream. With `wait` it waits for the device and answers whether every command buffer
+// ran, those of graphs before it that ended without a wait too; without it the device may still be working when this returns
+// (true), and metal_stream_wait gives the answer: what the caller queues on the backend meanwhile (the graph's result reads)
+// runs behind the stream's work, and one wait covers both.
+// `leave` (without `wait`): the caller returns with the work queued, and the next stream's graph waits for it on the device.
+bool metal_stream_end(bool wait = true, bool leave = false);
+
+// Waits for the work of the streams that ended without a wait; false when a command buffer of it failed on the device.
+// True at once when nothing is pending.
 bool metal_stream_wait();
+
+// The tensor's bytes are the host's memory too, so a write to them submits nothing: what `land` may write.
+bool metal_host_visible(const ggml_tensor* tensor);
+
+// Waits for that work without an answer: a failure stays for the next graph's (the drain behind host_read_barrier).
+void metal_stream_settle();
+
+// Tests: a graph ended without a wait (TSGgml_GraphRunQueued) first makes the device wait this long, so that host code which
+// reads its results without waiting for it reads the old ones. 0: as submitted.
+void metal_stream_delay_queued(int milliseconds);
+void metal_stream_delay();
 
 // TS_METAL_STREAM_STATS (a diagnostic; 0 without it): 1 = a line a graph shape with the host's and the device's share of a
 // graph (running means, every 16 graphs); 2 = also a command buffer for every stretch and kernel, so that the device's time

@@ -774,8 +774,15 @@ namespace TensorSharp.Models
             float[] gathered = GatherPleRows(step, layer).Floats;
             int embedded = step.InputF32(gathered, Ple.Hidden, step.Rows);
             bool refillInPlace = UseCudaPleRefill && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null && step.IsDecode;
+            // ggml_metal runs the layer before this one while an advanced step's rows are read.
+            bool late = _backend == BackendType.GgmlMetal && step.TakesLateInputs && _quantWeights.ContainsKey(PleTable);
             step.RefillOnAdvance(embedded, () =>
             {
+                if (late)
+                {
+                    step.BindLate(embedded, BeginPleRows(step, layer));
+                    return true;
+                }
                 float[] now = GatherPleRows(step, layer, destination: refillInPlace ? gathered : null).Floats;
                 if (!ReferenceEquals(now, gathered)) Array.Copy(now, gathered, gathered.Length);
                 return true;
@@ -1164,6 +1171,25 @@ namespace TensorSharp.Models
                 int seq = s;
                 ((PleGdnState)step.SequenceState(s, layer)).RecordPositions(step.Starts[s], step.Counts[s], i => step.RowPosition(seq, i));
             }
+        }
+
+        /// <summary>The last advanced step's rows, read while its graph runs.</summary>
+        private TensorSharp.GGML.HostTableRead _pleRead;
+
+        /// <summary>
+        /// Starts reading an advanced step's rows: its graph starts without them and takes them where it first needs them. A
+        /// verify window of 8 tokens reads 128 rows from pages scattered over 11.5 GB; for text that is new, half of them are not in
+        /// the page cache, and the device waited 1.0 ms (the median on an M5 Pro) for a step of 24.
+        /// </summary>
+        private TensorSharp.GGML.HostTableRead BeginPleRows(GraphStep step, int layer)
+        {
+            var ids = new int[(long)step.Rows * Ple.Heads];
+            HashPleRows(step, layer, ids);
+            QuantizedWeight table = _quantWeights[PleTable];
+            _pleRead?.Dispose();
+            _pleRead = null;
+            return _pleRead = new TensorSharp.GGML.HostTableRead(table.Data, NativeDequant.RowSize(table.GgmlType, table.Ne0), table.GgmlType,
+                (int)Ple.HeadDim, ids);
         }
 
         private PleRows GatherPleRows(GraphStep step, int layer, PleRowFormat format = PleRowFormat.Float, float[] destination = null)
@@ -1615,16 +1641,29 @@ namespace TensorSharp.Models
                 _next = start + count;
             }
 
-            private void WriteTokens()
+            private unsafe void WriteTokens()
             {
-                var v = new float[PleTokens.ElementCount()];
-                v[0] = _count;
-                v[1] = _next;
-                for (int i = 0; i < _count; i++) v[2 + i] = _tokens[i];
-                int ring = 2 + _p.Ngram - 1;
-                for (int i = 0; i < _ring.Length; i++) v[ring + i] = _ring[i];
+                int count = (int)PleTokens.ElementCount(), ring = 2 + _p.Ngram - 1;
+                if (_host)
+                {
+                    // Host memory that no graph binds: written past the work the device still has queued (the last window's commit),
+                    // which every step would wait for otherwise, and with no device copy to drop.
+                    var values = new Span<float>((void*)TensorComputePrimitives.GetStoragePointer(PleTokens), count);
+                    values[..ring].Clear();
+                    Write(values);
+                    return;
+                }
+                var v = new float[count];
+                Write(v);
                 PleTokens.SetElementsAsFloat(v);
-                if (_host) Invalidate(PleTokens);
+
+                void Write(Span<float> to)
+                {
+                    to[0] = _count;
+                    to[1] = _next;
+                    for (int i = 0; i < _count; i++) to[2 + i] = _tokens[i];
+                    for (int i = 0; i < _ring.Length; i++) to[ring + i] = _ring[i];
+                }
             }
 
             private void ReadTokens()
@@ -1657,9 +1696,11 @@ namespace TensorSharp.Models
 
         public override void Dispose()
         {
-            // A prefetch reads the mapped table: it ends before the mapping goes.
+            // A prefetch and a step's read take rows of the mapped table: they end before the mapping goes.
             try { _plePrefetch?.Rows.Wait(); } catch (AggregateException) { }
             _plePrefetch = null;
+            _pleRead?.Dispose();
+            _pleRead = null;
             foreach (Tensor t in _pleTaps.Values) t.Dispose();
             _pleTaps.Clear();
             base.Dispose();

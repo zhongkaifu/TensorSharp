@@ -27,6 +27,7 @@
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
 #include "tsg_metal_gqa_attn.h"
+#include "tsg_metal_stream.h"
 #endif
 
 #if defined(TSG_GGML_USE_METAL)
@@ -185,13 +186,56 @@ namespace tsg
     std::atomic<bool> g_async_compute_enabled{false};
     HostReadGate g_pending_gpu_work;
 
+    // What the queued work on device state writes (mark_pending_device_work). Added before the mark that makes it pending; a
+    // drain forgets it before its sync, which covers what had been submitted by then, and a reader that finds a drain under
+    // way waits for that.
+    static std::mutex g_queued_states_mutex;
+    static std::vector<HostRange> g_queued_states;
+
+    void mark_pending_device_work(const std::vector<HostRange>& states)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_queued_states_mutex);
+            g_queued_states.insert(g_queued_states.end(), states.begin(), states.end());
+        }
+        g_pending_gpu_work.mark_pending_on_device();
+    }
+
+    static void forget_queued_states()
+    {
+        std::lock_guard<std::mutex> lock(g_queued_states_mutex);
+        g_queued_states.clear();
+    }
+
+    bool host_read_barrier_for(const void* data, std::size_t bytes)
+    {
+        if (g_pending_gpu_work.idle()) return false;
+        if (!g_pending_gpu_work.host_bytes_pending())
+        {
+            const auto from = reinterpret_cast<std::uintptr_t>(data);
+            std::lock_guard<std::mutex> lock(g_queued_states_mutex);
+            if (std::none_of(g_queued_states.begin(), g_queued_states.end(), [&](const HostRange& s) {
+                    const auto at = reinterpret_cast<std::uintptr_t>(s.data);
+                    return at < from + std::max<std::size_t>(bytes, 1) && from < at + s.bytes;
+                }))
+                return false;
+        }
+        return host_read_barrier_drain();
+    }
+
     // host_read_barrier's slow path. g_backend is the calling thread's active
     // rank's backend; it is null only after a teardown, which resets the gate.
     bool host_read_barrier_drain()
     {
         return g_pending_gpu_work.drain([] {
+            forget_queued_states();
             if (g_backend != nullptr)
                 sync_backend(g_backend);
+#if defined(TSG_GGML_USE_METAL)
+            // A graph queued in TensorSharp's own command buffers is none of ggml-metal's: a failure of it is the next
+            // graph's to answer for (tsg_metal_stream.h).
+            metal_stream_settle();
+#endif
         });
     }
 
@@ -3932,6 +3976,7 @@ TSG_EXPORT void TSGgml_Shutdown()
     tsg::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
     // Every backend was synchronized before it was freed above.
     g_pending_gpu_work.reset();
+    forget_queued_states();
 }
 
 // Throw the GPU backend away and build it again, in this process.
@@ -4351,6 +4396,10 @@ TSG_EXPORT int TSGgml_DeviceMemoryInfoOfRank(int rank, int64_t* free_bytes, int6
 
 TSG_EXPORT void TSGgml_InvalidateHostBuffer(void* ptr)
 {
+#if defined(TSG_GGML_USE_METAL)
+    // A command buffer keeps no reference to the copy it uses, and a recurrent state's commit may still be queued on it.
+    if (g_backend_type == BACKEND_TYPE_METAL) host_read_barrier_for(ptr, 1);
+#endif
     // The same host pointer can be resident on several ranks (a replicated
     // weight, or an activation the TP forward round-robins); drop all of them.
     for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
@@ -5354,6 +5403,13 @@ TSG_EXPORT int TSGgml_GetAsyncCompute()
 TSG_EXPORT int TSGgml_HostReadBarrier()
 {
     return host_read_barrier() ? 1 : 0;
+}
+
+// The same for host code that takes these bytes alone (host_read_barrier_for): a commit of a recurrent state still queued on
+// the device holds up whoever reads that state, not a step's host-made inputs.
+TSG_EXPORT int TSGgml_HostReadBarrierFor(const void* data, long long bytes)
+{
+    return host_read_barrier_for(data, bytes > 0 ? static_cast<std::size_t>(bytes) : 0) ? 1 : 0;
 }
 
 #if defined(TSG_GGML_TEST_DIAGNOSTICS)

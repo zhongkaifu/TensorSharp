@@ -2257,6 +2257,10 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_HostReadBarrierFor(IntPtr data, long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_PreloadQuantizedWeight(IntPtr cacheKey, IntPtr hostData, int ggmlType, long ne0, long ne1, long rawBytes);
 
         [LibraryImport(DllName)]
@@ -3382,6 +3386,8 @@ internal enum GgmlIndexReductionOp
         {
             TSGgml_HostReadBarrier();
         }
+
+        public static void HostReadBarrier(IntPtr data, long bytes) => TSGgml_HostReadBarrierFor(data, bytes);
 
         /// <summary>
         /// Preload a quantized weight into a device-resident buffer keyed by

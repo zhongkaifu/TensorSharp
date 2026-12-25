@@ -726,6 +726,15 @@ namespace TensorSharp.GGML
                 return ran;
             }
 
+            /// <inheritdoc/>
+            public bool RunQueued()
+            {
+                PrepareRun();
+                bool ran = _graph.RunQueued();
+                if (!ran) LastError = GgmlBasicOps.LastNativeError();
+                return ran;
+            }
+
             private int[] _deviceOutputs, _lastKept, _nativeKept = Array.Empty<int>();
 
             /// <summary>The outputs the next runs leave on the device (a stage's rows for the next stage; the others are read

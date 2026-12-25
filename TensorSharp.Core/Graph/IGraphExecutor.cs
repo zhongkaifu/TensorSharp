@@ -386,6 +386,12 @@ namespace TensorSharp.Graph
         bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes, ReadOnlySpan<object> handles)
             => Run(inputs, data, bytes);
 
+        /// <summary>Run a program without inputs or outputs, on state that lives on the device (a recurrent state's commit): an
+        /// executor may return with its work queued, and the next plan then runs behind it without a wait (ggml_metal). Host code
+        /// that reads or writes such state asks its storage first (<see cref="Storage.EnsureHostReadable"/>), as after any run. A
+        /// failure on the device may only surface with the next run.</summary>
+        bool RunQueued() => Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty);
+
         /// <summary>Leaf <paramref name="node"/> is bound to device memory that outlives a run.</summary>
         bool IsLeafResident(int node);
 

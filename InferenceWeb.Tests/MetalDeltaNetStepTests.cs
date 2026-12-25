@@ -197,7 +197,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>Runs one step of the layer, a row of each of the sequences or a verify window of the only one, and returns its rows'
     /// outputs. The region's own ops stand in for a mixer: a step that ran them returns NaN.</summary>
-    private static float[][] Step(Layer layer, Weights weights, Sequence[] sequences, float[][] rows, bool window, bool packed)
+    private static float[][] Step(Layer layer, Weights weights, Sequence[] sequences, float[][] rows, bool window, bool packed, HostTableRead late = null)
     {
         int n = rows.Length;
         var g = new GraphProgramBuilder(record: true);
@@ -242,7 +242,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         try
         {
             Assert.True(plan.Run(inputs.Select(i => i.Node).ToArray(), pins.Select(p => p.AddrOfPinnedObject()).ToArray(),
-                inputs.Select(i => (long)Floats * i.Values.Length).ToArray()), plan.LastError);
+                inputs.Select(i => (long)Floats * i.Values.Length).ToArray(), late == null ? [] : [late]), plan.LastError);
         }
         finally
         {
@@ -253,6 +253,12 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>Takes the first rows of each layer's last window into its state and convolution window.</summary>
     private static void Commit(Layer layer, Sequence[] layers, int rows, int kept)
+    {
+        using IGraphPlan plan = CommitPlan(layer, layers, rows, kept);
+        Assert.True(plan.Run([], [], []), plan.LastError);
+    }
+
+    private static IGraphPlan CommitPlan(Layer layer, Sequence[] layers, int rows, int kept)
     {
         var g = new GraphProgramBuilder(record: true);
         var operands = new List<int>();
@@ -267,8 +273,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         int last = g.Op(GraphOp.Cpy, g.Op(GraphOp.Scale, [operands[^1]], [], [float.NaN]), operands[^1]);
         g.Effect(last);
         g.EndFused([last]);
-        using IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: true, reorder: false));
-        Assert.True(plan.Run([], [], []), plan.LastError);
+        return Executor.Compile(g.ToProgram(replayable: true, reorder: false));
     }
 
     /// <summary>The mixer's rows one after another in double precision, from a state and a convolution window that move on.</summary>
@@ -473,6 +478,80 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         Assert.Equal(cuts, commits);
     }
 
+    /// <summary>A commit left queued on the device (<see cref="IGraphPlan.RunQueued"/>): the step after it starts without the host's
+    /// wait and reads what the commit left, and the host's copy of the state is taken after it. The device is held up ahead of the
+    /// commit here, so whoever does not wait for it reads the state from before.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void AQueuedCommitIsWhatTheNextStepAndTheHostRead()
+    {
+        if (!KernelsRun()) return;
+        const int held = 60;
+        var layer = new Layer(16, 32, true);
+        using var weights = new Weights(layer);
+        using Sequence waited = new(layer, 7), queued = new(layer, 7);
+        float[][] rows = layer.Rows(9, 13);
+        Step(layer, weights, [waited], rows[..8], window: true, packed: true);
+        Commit(layer, [waited], 8, 3);
+        float[] next = Step(layer, weights, [waited], [rows[8]], window: false, packed: true)[0];
+        Step(layer, weights, [waited], rows[..5], window: true, packed: true);
+        Commit(layer, [waited], 5, 5);
+        (float[] window, float[] state) = waited.Read();
+
+        Step(layer, weights, [queued], rows[..8], window: true, packed: true);
+        using IGraphPlan first = CommitPlan(layer, [queued], 8, 3), second = CommitPlan(layer, [queued], 5, 5);
+        (long runs, long behind) = GgmlBasicOps.QueuedRunCounters();
+        GgmlBasicOps.DelayQueuedRunsForTests(held);
+        try
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Assert.True(first.RunQueued(), first.LastError);
+            SameBits(next, Step(layer, weights, [queued], [rows[8]], window: false, packed: true)[0], "the step behind the commit");
+            Assert.True(clock.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the step behind it took {clock.ElapsedMilliseconds}");
+            Assert.Equal((runs + 1, behind + 1), GgmlBasicOps.QueuedRunCounters());
+            Step(layer, weights, [queued], rows[..5], window: true, packed: true);
+            clock.Restart();
+            Assert.True(second.RunQueued(), second.LastError);
+            foreach (float[] values in new[] { queued.Window, queued.Backing })
+                Executor.SyncToHost(queued.Address(values), Floats * values.LongLength);
+            Assert.True(clock.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the host had the state after {clock.ElapsedMilliseconds}");
+            SameBits(state, queued.Backing[queued.StateOffset..], "the host's state after the commit");
+            SameBits(window, queued.Window, "the host's convolution window after the commit");
+            Assert.Equal((runs + 2, behind + 1), GgmlBasicOps.QueuedRunCounters());
+        }
+        finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+    }
+
+    /// <summary>A step whose rows are still being read when it starts (<see cref="HostTableRead"/>) takes them as they come. Where
+    /// the read fails the step fails with the read's reason, and the next one runs.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public unsafe void AStepTakesRowsThatAreStillBeingRead()
+    {
+        if (!KernelsRun()) return;
+        var layer = new Layer(16, 32, true);
+        using var weights = new Weights(layer);
+        using Sequence own = new(layer, 7), late = new(layer, 7);
+        float[][] rows = layer.Rows(8, 21);
+        float[] table = rows.SelectMany(r => r).ToArray();
+        int[] ids = [5, 0, 7, 7, 2];
+        float[][] expected = Step(layer, weights, [own], ids.Select(i => rows[i]).ToArray(), window: true, packed: true);
+        fixed (float* t = table)
+        {
+            IntPtr at = (IntPtr)t;
+            HostTableRead Read(int[] which) => new(at, (long)Floats * layer.PackedRow, 0, layer.PackedRow, which);
+            (long landed, long before) = GgmlBasicOps.LateInputCounters();
+            for (int turn = 0; turn < 2; turn++)
+            {
+                using HostTableRead read = Read(ids), wrong = Read([5, 0, -7, 7, 2]);
+                float[][] got = Step(layer, weights, [late], ids.Select(_ => new float[layer.PackedRow]).ToArray(), window: true, packed: true, read);
+                for (int r = 0; r < ids.Length; r++) SameBits(expected[r], got[r], $"turn {turn}, row {r}");
+                var failure = Assert.ThrowsAny<Xunit.Sdk.XunitException>(
+                    () => Step(layer, weights, [late], ids.Select(_ => new float[layer.PackedRow]).ToArray(), window: true, packed: true, wrong));
+                Assert.Contains("a negative row", failure.Message);
+            }
+            Assert.Equal((landed + 2, before), GgmlBasicOps.LateInputCounters());
+        }
+    }
+
     /// <summary>What the kernels are not written for runs as the region's ops: heads of another width, another convolution, a window
     /// wider than they take or than was saved for, more value heads a key head, and every layer with the part switched off.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
@@ -515,54 +594,11 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     public void AModelsWindowsAnswerAsItsOps(string family)
     {
         if (!KernelsRun()) return;
-        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
-        string path = Path.Combine(_dir, family + ".gguf");
-        _ = family switch
-        {
-            "dense" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(path),
-            "dense-gqa" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, SsmVHeads = 6 }.Write(path),
-            _ => Qwen4ExpSyntheticModelBuilder.Write(path),
-        };
-        (List<float[]> Logits, long Steps, long Commits, int Room) Run(bool inPlace, bool regions, int parts = EveryPart)
-        {
-            using var _ = new Parts(parts);
-            Qwen35RuntimeModel.WindowStatesInPlaceOffForTests = !inPlace;
-            Qwen35RuntimeModel created;
-            try
-            {
-                created = family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
-            }
-            finally { Qwen35RuntimeModel.WindowStatesInPlaceOffForTests = false; }
-            using var model = created;
-            model.DeltaNetStepRegionsDisabledForTests = !regions;
-            model.CommitRegionDisabledForTests = !regions;
-            long steps = Executor.RegionsServed(GraphFusion.DeltaNetStep), commits = Executor.RegionsServed(GraphFusion.DeltaNetCommit);
-            var target = (ISpeculativeTarget)model;
-            int vocab = model.Config.VocabSize;
-            var trace = new List<float[]>();
-            void Forward(int[] tokens, bool every)
-            {
-                var logits = new float[(every ? tokens.Length : 1) * vocab];
-                target.SpecForward(tokens, null, logits, every);
-                trace.Add(logits);
-            }
-            Forward(Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray(), every: false);
-            // The rows of each window, and how many of them are kept past its first (-1: restored to the state before it).
-            foreach ((int rows, int accepted) in new[] { (4, 3), (4, 0), (2, 1), (8, 5), (4, -1), (5, 1), (3, 2), (16, 11), (16, 15), (9, 2), (12, 0) })
-            {
-                Forward(Enumerable.Range(0, rows).Select(i => 60 + (trace.Count * 5 + i) % 30).ToArray(), every: true);
-                if (accepted < 0) target.SpecRestoreRecurrentState();
-                else target.SpecOnVerifyAccepted(accepted, rows);
-                if (trace.Count % 3 == 0) Forward([50 + trace.Count], every: false);
-            }
-            for (int d = 0; d < 3; d++) Forward([90 + d], every: false);
-            return (trace, Executor.RegionsServed(GraphFusion.DeltaNetStep) - steps, Executor.RegionsServed(GraphFusion.DeltaNetCommit) - commits,
-                model.WindowStateRowsForTests);
-        }
-        var kernels = Run(inPlace: true, regions: true);
-        var ops = Run(inPlace: true, regions: false);
-        var declined = Run(inPlace: true, regions: true, EveryPart & ~GgmlMetalStepKernels.DeltaNets);
-        var snapshots = Run(inPlace: false, regions: false);
+        string path = WindowModel(family);
+        var kernels = RunWindows(path, family, inPlace: true, regions: true);
+        var ops = RunWindows(path, family, inPlace: true, regions: false);
+        var declined = RunWindows(path, family, inPlace: true, regions: true, EveryPart & ~GgmlMetalStepKernels.DeltaNets);
+        var snapshots = RunWindows(path, family, inPlace: false, regions: false);
         Assert.True(kernels.Steps > 0 && kernels.Commits > 0, $"served: {kernels.Steps} steps, {kernels.Commits} commits");
         Assert.Equal((0L, 0L), (ops.Steps, ops.Commits));
         Assert.Equal((0L, 0L), (declined.Steps, declined.Commits));
@@ -577,6 +613,88 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
             SameBits(ops.Logits[i], declined.Logits[i], $"{family}, forward {i}, declined regions");
         }
         Assert.True(worst <= 1e-4, $"{worst:E2}");
+    }
+
+    private string WindowModel(string family)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Path.Combine(_dir, family + ".gguf");
+        _ = family switch
+        {
+            "dense" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(path),
+            "dense-gqa" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, SsmVHeads = 6 }.Write(path),
+            _ => Qwen4ExpSyntheticModelBuilder.Write(path),
+        };
+        return path;
+    }
+
+    /// <summary>The script of verify windows, commits, a restore and decode rows that the model-level tests run.</summary>
+    private static (List<float[]> Logits, long Steps, long Commits, int Room) RunWindows(string path, string family, bool inPlace, bool regions,
+        int parts = EveryPart, bool queued = true, bool advance = true)
+    {
+        using var _ = new Parts(parts);
+        Qwen35RuntimeModel.WindowStatesInPlaceOffForTests = !inPlace;
+        Qwen35RuntimeModel created;
+        try
+        {
+            created = family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
+        }
+        finally { Qwen35RuntimeModel.WindowStatesInPlaceOffForTests = false; }
+        using var model = created;
+        model.DeltaNetStepRegionsDisabledForTests = !regions;
+        model.CommitRegionDisabledForTests = !regions;
+        model.QueuedCommitsDisabledForTests = !queued;
+        model.DecodeAdvanceDisabled = !advance;
+        long steps = Executor.RegionsServed(GraphFusion.DeltaNetStep), commits = Executor.RegionsServed(GraphFusion.DeltaNetCommit);
+        var target = (ISpeculativeTarget)model;
+        int vocab = model.Config.VocabSize;
+        var trace = new List<float[]>();
+        void Forward(int[] tokens, bool every)
+        {
+            var logits = new float[(every ? tokens.Length : 1) * vocab];
+            target.SpecForward(tokens, null, logits, every);
+            trace.Add(logits);
+        }
+        Forward(Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray(), every: false);
+        // The rows of each window, and how many of them are kept past its first (-1: restored to the state before it).
+        foreach ((int rows, int accepted) in new[] { (4, 3), (4, 0), (2, 1), (8, 5), (4, -1), (5, 1), (3, 2), (16, 11), (16, 15), (9, 2), (12, 0) })
+        {
+            Forward(Enumerable.Range(0, rows).Select(i => 60 + (trace.Count * 5 + i) % 30).ToArray(), every: true);
+            if (accepted < 0) target.SpecRestoreRecurrentState();
+            else target.SpecOnVerifyAccepted(accepted, rows);
+            if (trace.Count % 3 == 0) Forward([50 + trace.Count], every: false);
+        }
+        for (int d = 0; d < 3; d++) Forward([90 + d], every: false);
+        return (trace, Executor.RegionsServed(GraphFusion.DeltaNetStep) - steps, Executor.RegionsServed(GraphFusion.DeltaNetCommit) - commits,
+            model.WindowStateRowsForTests);
+    }
+
+    /// <summary>A model whose commits stay queued, over the same script, while the device is held up ahead of each: the bits of a
+    /// model that waits for every commit, in the logits of every window, decode row and restore after them. Qwen4's rows of its
+    /// n-gram table come in while the first layer runs: the bits of steps that read them first.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dense")]
+    [InlineData("qwen4exp")]
+    public void AModelRunsOnBehindItsCommits(string family)
+    {
+        if (!KernelsRun()) return;
+        string path = WindowModel(family);
+        (long runs, long behind) = GgmlBasicOps.QueuedRunCounters();
+        (long landed, long waited) = GgmlBasicOps.LateInputCounters();
+        var reference = RunWindows(path, family, inPlace: true, regions: true, queued: false, advance: false);
+        Assert.Equal(((runs, behind), (landed, waited)), (GgmlBasicOps.QueuedRunCounters(), GgmlBasicOps.LateInputCounters()));
+        GgmlBasicOps.DelayQueuedRunsForTests(5);
+        (List<float[]> Logits, long Steps, long Commits, int Room) model;
+        try { model = RunWindows(path, family, inPlace: true, regions: true); }
+        finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+        (long Queued, long Behind) after = GgmlBasicOps.QueuedRunCounters();
+        (long Landed, long Waited) reads = GgmlBasicOps.LateInputCounters();
+        output.WriteLine($"{family}: {after.Queued - runs} commits left queued, {after.Behind - behind} graphs started behind one, {reads.Landed - landed} reads landed in their graph");
+        for (int i = 0; i < reference.Logits.Count; i++) SameBits(reference.Logits[i], model.Logits[i], $"{family}, forward {i}");
+        Assert.Equal(model.Commits, after.Queued - runs);
+        Assert.True(model.Commits > 0 && after.Behind > behind, $"{model.Commits} commits, {after.Behind - behind} graphs behind one");
+        Assert.True(family != "qwen4exp" || reads.Landed > landed, "no step's rows landed while it ran");
+        Assert.Equal(waited, reads.Waited);
     }
 
     private static double Distance(float[] a, float[] b)

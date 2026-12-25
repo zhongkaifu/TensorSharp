@@ -89,11 +89,13 @@ namespace TensorSharp.GGML
         /// kernels return without waiting on the Metal command buffer, so by the
         /// time host code reaches <see cref="TensorComputePrimitives.GetFloatPointer"/>
         /// the GPU may still be writing to this storage's bytes; this call
-        /// guarantees we synchronize before returning the raw pointer.
+        /// guarantees we synchronize before returning the raw pointer. A graph
+        /// left queued on device state (a recurrent state's commit) is waited
+        /// for only by whoever takes that state's bytes.
         /// </summary>
         public override void EnsureHostReadable()
         {
-            GgmlBasicOps.HostReadBarrier();
+            GgmlBasicOps.HostReadBarrier(buffer, ByteLength);
         }
 
         public override IntPtr PtrAtElement(long index)

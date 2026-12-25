@@ -24,7 +24,7 @@ namespace tsg
     // drain's exchange until after its sync, and the lock-free check reads
     // pending_ and THEN draining_, every access seq_cst. Say work W was marked
     // before a call and the check still lets the call return. Its pending_ read
-    // saw false, which some drainer D's exchange wrote after W's mark (a read
+    // saw 0, which some drainer D's exchange wrote after W's mark (a read
     // that follows the mark cannot see an older value; reset() is the other
     // writer, and runs only after a teardown synchronized the backend). D raised
     // draining_ before that exchange, which precedes the pending_ read, which
@@ -66,18 +66,35 @@ namespace tsg
     {
     public:
         // seq_cst like the drains' exchanges, so an exchange that reads a later
-        // thread's mark is still ordered after this one. Costs nothing extra on
-        // ARM64 (Metal), where a release store is the same instruction.
+        // thread's mark is still ordered after this one.
         void mark_pending() noexcept
         {
-            pending_.store(true, std::memory_order_seq_cst);
+            pending_.fetch_or(kWork | kHostBytes, std::memory_order_seq_cst);
+        }
+
+        // Marks work that reads and writes device state alone: no bytes the host
+        // gave it for this run, none it hands back (a recurrent state's commit).
+        // Every host access to that state still drains it, but the next graph
+        // may be given its inputs and queued behind it (host_bytes_pending).
+        void mark_pending_on_device() noexcept
+        {
+            pending_.fetch_or(kWork, std::memory_order_seq_cst);
+        }
+
+        // Some of the marked work may still read or write host bytes a caller
+        // gave it, or a drain is under way: false after mark_pending_on_device
+        // alone.
+        bool host_bytes_pending() const noexcept
+        {
+            return (pending_.load(std::memory_order_seq_cst) & kHostBytes) != 0 ||
+                   draining_.load(std::memory_order_seq_cst);
         }
 
         // Nothing marked and nothing being drained: the whole cost of a barrier
         // on a backend that never defers a sync. Two loads, no write.
         bool idle() const noexcept
         {
-            return !pending_.load(std::memory_order_seq_cst) &&
+            return pending_.load(std::memory_order_seq_cst) == 0 &&
                    !draining_.load(std::memory_order_seq_cst);
         }
 
@@ -98,7 +115,7 @@ namespace tsg
                 std::atomic<bool>& flag;
                 ~Lower() { flag.store(false, std::memory_order_seq_cst); }
             } lower{draining_};
-            if (!pending_.exchange(false, std::memory_order_seq_cst))
+            if (pending_.exchange(0, std::memory_order_seq_cst) == 0)
                 return false;
             sync();
             return true;
@@ -109,11 +126,12 @@ namespace tsg
         void reset()
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            pending_.store(false, std::memory_order_seq_cst);
+            pending_.store(0, std::memory_order_seq_cst);
         }
 
     private:
-        std::atomic<bool> pending_{false};
+        static constexpr unsigned kWork = 1, kHostBytes = 2;
+        std::atomic<unsigned> pending_{0};
         std::atomic<bool> draining_{false};
         std::mutex mutex_;
     };

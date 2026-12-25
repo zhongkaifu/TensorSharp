@@ -2395,9 +2395,46 @@ namespace
                    nodes = tsg::metal_graph_ops_finish(), decode = tsg::metal_decode_attn_finish(), experts = tsg::metal_prompt_experts_finish();
         return products && own && attention && nodes && decode && experts;
     }
+    // The streamed graph's inputs that are still being read (upload_run_inputs), by the first node that reads each: the work
+    // from that node on is held back until the bytes are there, while the device runs the nodes before it.
+    struct StreamLate
+    {
+        ggml_cgraph* graph = nullptr;
+        const std::vector<tsg::HostMoeLateInput>* list = nullptr;
+        std::size_t next = 0;
+        int at = 0;   // the nodes before it are encoded
+        bool before(int node) const { return list != nullptr && next < list->size() && (*list)[next].node <= node; }
+        void hold()
+        {
+            owned_node_metal_flush(nullptr);
+            tsg::metal_stream_hold((*list)[next++].land);
+        }
+    };
+    thread_local StreamLate t_stream_late;
+
     ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
     {
+        StreamLate& late = t_stream_late;
+        while (late.before(to - 1))
+        {
+            const int reader = std::max(from, (*late.list)[late.next].node);
+            if (reader > from && !tsg::metal_stream_ggml(graph, from, reader)) return GGML_STATUS_FAILED;
+            late.hold();
+            from = reader;
+        }
+        late.at = to;
         return tsg::metal_stream_ggml(graph, from, to) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
+    bool owned_node_metal_stream_run(ggml_tensor* node, void* backend)
+    {
+        StreamLate& late = t_stream_late;
+        if (late.list != nullptr && late.next < late.list->size())
+        {
+            while (late.at < ggml_graph_n_nodes(late.graph) && ggml_graph_node(late.graph, late.at) != node) late.at++;
+            while (late.before(late.at)) late.hold();
+        }
+        return owned_node_metal_run(node, backend);
     }
 #endif
 
@@ -2432,27 +2469,53 @@ namespace
         return offload;
     }
 
+#if defined(TSG_GGML_USE_METAL)
+    // The stream answered that a graph failed: on the device, unless an input that landed while it ran said why.
+    void stream_failed()
+    {
+        if (g_last_error.empty()) set_last_error("graph builder: a command buffer of the graph failed on the device.");
+    }
+#endif
+
     // A graph holding owned nodes on ggml_metal or ggml_vulkan (owned_offload), complete when this returns. With
     // `queued` (ggml_metal's stream): submitted when this returns with *queued set, and complete, with its answer, after
     // tsg::metal_stream_wait; what the caller queues on the backend before that (the result reads) runs behind the
-    // graph, so the host waits for the device once a graph instead of twice.
-    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool* queued = nullptr)
+    // graph, so the host waits for the device once a graph instead of twice. `late`: the inputs still being read, sorted by
+    // node, which land while the stream's graph runs, or before a graph without one. `leaves`: the caller returns with the
+    // work queued (TSGgml_GraphRunQueued).
+    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool* queued = nullptr,
+                                  const std::vector<tsg::HostMoeLateInput>* late = nullptr, bool leaves = false)
     {
         tsg::NodeOffload offload = owned_offload(backend);
         if (queued != nullptr) *queued = false;
+        bool streamed = false;
 #if defined(TSG_GGML_USE_METAL)
         // The graph's stretches and kernels share command buffers; the profiler times each by itself.
-        const bool streamed = g_backend_type == BACKEND_TYPE_METAL && !graph_node_profile_enabled()
+        streamed = g_backend_type == BACKEND_TYPE_METAL && !graph_node_profile_enabled()
             && tsg::metal_stream_begin(backend, graph, tag);
-        if (streamed) offload.stretch = metal_stream_stretch;
+        if (streamed)
+        {
+            offload.stretch = metal_stream_stretch;
+            offload.run = owned_node_metal_stream_run;
+            t_stream_late = StreamLate{ graph, late };
+            if (leaves) tsg::metal_stream_delay();
+        }
 #endif
+        if (!streamed)
+        {
+            host_read_barrier();   // outside the stream nothing orders this graph behind one left queued
+            if (late != nullptr)
+                for (const tsg::HostMoeLateInput& input : *late)
+                    if (!input.land()) return GGML_STATUS_FAILED;
+        }
         ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
 #if defined(TSG_GGML_USE_METAL)
+        t_stream_late = StreamLate{};
         if (streamed) owned_node_metal_flush(nullptr);   // a failed graph's open encoder
         const bool later = queued != nullptr && status == GGML_STATUS_SUCCESS;
-        if (streamed && !tsg::metal_stream_end(/*wait =*/ !later) && status == GGML_STATUS_SUCCESS)
+        if (streamed && !tsg::metal_stream_end(/*wait =*/ !later, /*leave =*/ leaves) && status == GGML_STATUS_SUCCESS)
         {
-            set_last_error("graph builder: a command buffer of the graph failed on the device.");
+            stream_failed();
             status = GGML_STATUS_FAILED;
         }
         if (streamed && later) *queued = true;
@@ -8562,7 +8625,8 @@ namespace
     // outputs and effects need) has no memory. Then the step's inputs.
     // A packed input's bytes go to the graph's pinned block (pack_run_inputs), sent after the others in one copy.
     // An input still being read (g->late) is waited for, or with `landing` left to the run where its place in the pinned
-    // block lets it be sent on its own later: the entries say where the graph first reads each.
+    // block (ggml_cuda) or its own memory (ggml_metal) lets it be written later: the entries say where the graph first
+    // reads each.
     void upload_run_inputs(TsgGraph* g, const int* inputs, void* const* input_data, const std::int64_t* input_bytes, int ninputs,
                            std::vector<tsg::HostMoeLateInput>* landing = nullptr)
     {
@@ -8591,6 +8655,20 @@ namespace
             if (reading != late.end())
             {
                 std::uint8_t* at = stage(t);
+#if defined(TSG_GGML_USE_METAL)
+                if (landing != nullptr && g_backend_type == BACKEND_TYPE_METAL && tsg::metal_host_visible(t))
+                {
+                    // Nothing else lies in the leaf's memory before its first reader (the allocator places inputs first).
+                    landing->push_back({ first_reader(g, t), [t, n, read = reading->second]() {
+                        const std::vector<float>* rows = tsg::host_table_rows_wait(read);
+                        if (rows == nullptr || rows->size() * sizeof(float) < n) return false;
+                        ggml_backend_tensor_set(t, rows->data(), 0, n);
+                        g_late_inputs_landed.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    } });
+                    continue;
+                }
+#endif
                 if (landing != nullptr && at != nullptr && g->packed_stage_pageable.empty())
                 {
                     // The block's copy, queued below, takes whatever these bytes hold by then: the rows' own follows it on the stream.
@@ -8779,8 +8857,9 @@ TSG_EXPORT void TSGgml_GraphOverlapSteps(int open)
 }
 
 // The next run's inputs `nodes` take the rows of the TSGgml_HostTableRowsBegin handles `reads` instead of the bytes the run
-// names for them: on ggml_cuda a graph that pauses for host experts starts without them, and lands each right before the first
-// node that reads it; elsewhere the run waits for them before it starts. The handles outlive the run.
+// names for them: on ggml_cuda a graph that pauses for host experts, and on ggml_metal one that holds nodes of TensorSharp's own,
+// starts without them, and lands each right before the first node that reads it; elsewhere the run waits for them before it
+// starts. The handles outlive the run.
 TSG_EXPORT int TSGgml_GraphLateInputs(void* handle, const int* nodes, void* const* reads, int count)
 {
     auto* g = static_cast<TsgGraph*>(handle);
@@ -8814,10 +8893,32 @@ TSG_EXPORT void TSGgml_GraphLateInputCounters(long long* counters2)
     counters2[1] = g_late_inputs_waited.load(std::memory_order_relaxed);
 }
 
-TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* input_data,
-                               const std::int64_t* input_bytes, int ninputs)
+namespace
 {
-    auto* g = static_cast<TsgGraph*>(handle);
+    std::atomic<long long> g_queued_runs{ 0 }, g_runs_behind_queued{ 0 };
+
+    // The run reads and writes device state alone: no input or other leaf to upload, nothing to read back.
+    bool runs_on_state_alone(const TsgGraph* g, int ninputs)
+    {
+        return ninputs == 0 && g->replayable && g->outputs.empty() && g->host_moe.empty() && g->late.empty()
+            && std::none_of(g->leaves.begin(), g->leaves.end(), [](const Leaf& l) { return l.uploaded && l.data != nullptr && l.tensor->buffer != nullptr; });
+    }
+
+    // The graph may be given its inputs while work on device state alone still runs ahead of it: they go into compute memory
+    // of its own (a replayable graph's), no state's host bytes are among them, and it runs in ggml_metal's stream, whose event
+    // starts it when that work has ended.
+    bool may_run_behind_queued(const TsgGraph* g)
+    {
+        return g_backend_type == BACKEND_TYPE_METAL && g->replayable && !g->async_pending && g->owned_nodes > 0 && g->host_moe.empty()
+            && g->dit_regions == 0 && !g->wide_token_products && g->fast_convs == 0
+            && std::none_of(g->leaves.begin(), g->leaves.end(), [](const Leaf& l) { return l.role == LEAF_STATE && l.uploaded; });
+    }
+}
+
+// `queue`: a graph on device state alone (runs_on_state_alone) may return with its work submitted, not done (ggml_metal's
+// stream): the next graph runs behind it, and any host access to device state drains it first (mark_pending_device_work).
+static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, const std::int64_t* input_bytes, int ninputs, bool queue)
+{
     if (g == nullptr) { set_last_error("graph builder: no graph."); return 0; }
     // Late inputs are this run's alone, whatever becomes of it.
     struct LateScope { TsgGraph* g; ~LateScope() { g->late.clear(); } } late_scope{ g };
@@ -8836,7 +8937,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         g->runs++;
 
         // Device work queued by earlier calls may still read or write these host buffers.
-        host_read_barrier();
+        if (g_pending_gpu_work.host_bytes_pending() || !may_run_behind_queued(g)) host_read_barrier();
+        else if (!g_pending_gpu_work.idle()) g_runs_behind_queued.fetch_add(1, std::memory_order_relaxed);
         if (g->async_pending)
         {
 #if defined(TSG_GGML_USE_CUDA)
@@ -8851,9 +8953,13 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
 #endif
         std::vector<tsg::HostMoeLateInput> late;
-        upload_run_inputs(g, inputs, input_data, input_bytes, ninputs,
-                          !g->host_moe.empty() && g_backend_type == BACKEND_TYPE_CUDA ? &late : nullptr);
+        const bool late_in_segments = !g->host_moe.empty() && g_backend_type == BACKEND_TYPE_CUDA;
+        const bool late_in_stream = g_backend_type == BACKEND_TYPE_METAL && g->owned_nodes > 0 && g->host_moe.empty() && g->dit_regions == 0
+            && !g->wide_token_products && g->fast_convs == 0;
+        queue = queue && late_in_stream && runs_on_state_alone(g, ninputs);
+        upload_run_inputs(g, inputs, input_data, input_bytes, ninputs, late_in_segments || late_in_stream ? &late : nullptr);
         std::sort(late.begin(), late.end(), [](const auto& a, const auto& b) { return a.node < b.node; });
+        if (!late.empty()) clear_last_error();   // what stands there afterwards is why one of them did not land
         if (g_backend_type == BACKEND_TYPE_CPU) tsg::cpu_pools_select(g_backend, g->product_rows);
         // Its computes (segments, profiled nodes) keep that pool (tsg::compute_graph would pick one per segment).
         tsg::CpuGraphRuntimeScope runtime;
@@ -8874,7 +8980,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 #if defined(TSG_GGML_USE_METAL)
                 if (!tsg::metal_stream_wait())
                 {
-                    set_last_error("graph builder: a command buffer of the graph failed on the device.");
+                    stream_failed();
                     return false;
                 }
 #endif
@@ -8988,7 +9094,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         {
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
             status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill",
-                                       &stream_queued.on);
+                                       &stream_queued.on, &late, queue);
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
@@ -9037,6 +9143,17 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 1;
         }
 #endif
+        if (queue && !host_results && stream_queued.on)
+        {
+            stream_queued.on = false;   // the stream's next answer covers it
+            std::vector<HostRange> states;
+            for (const Leaf& leaf : g->leaves)
+                if (leaf.role == LEAF_STATE && leaf.data != nullptr) states.push_back({ leaf.data, leaf.bytes });
+            mark_pending_device_work(states);
+            g_queued_runs.fetch_add(1, std::memory_order_relaxed);
+            clear_last_error();
+            return 1;
+        }
         if (!host_results && !g->replayable && g->host_moe.empty() && !graph_node_profile_enabled()
             && g_overlap_steps.load(std::memory_order_acquire) > 0)
         {
@@ -9056,6 +9173,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 result_offset += bytes;
             });
         }
+        // What had been left queued ahead of this run ended with it: nobody has to ask for it again.
+        if (g_backend_type == BACKEND_TYPE_METAL && !g_pending_gpu_work.idle()) host_read_barrier();
         int_outputs_to_float(g);
         resolve_greedy_heads(g, false);
         clear_last_error();
@@ -9066,6 +9185,38 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         set_last_error(ex.what());
         return 0;
     }
+}
+
+TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* input_data,
+                               const std::int64_t* input_bytes, int ninputs)
+{
+    return graph_run(static_cast<TsgGraph*>(handle), inputs, input_data, input_bytes, ninputs, /*queue =*/ false);
+}
+
+// Run a graph without inputs or outputs (a recurrent state's commit), which may return with its work queued behind the
+// device's (ggml_metal; elsewhere, and where the graph has host bytes to upload or read back, as TSGgml_GraphRun). A failure
+// on the device is then the next graph's.
+TSG_EXPORT int TSGgml_GraphRunQueued(void* handle)
+{
+    return graph_run(static_cast<TsgGraph*>(handle), nullptr, nullptr, nullptr, 0, /*queue =*/ true);
+}
+
+// Tests: runs that returned with their work queued, and runs that started behind such work without waiting for it.
+TSG_EXPORT void TSGgml_GraphQueuedRunCounters(long long* counters2)
+{
+    counters2[0] = g_queued_runs.load(std::memory_order_relaxed);
+    counters2[1] = g_runs_behind_queued.load(std::memory_order_relaxed);
+}
+
+// Tests: the device waits this long before a queued run's work (0: not at all), so host code that misses the wait for it sees
+// the state as it was.
+TSG_EXPORT void TSGgml_GraphDelayQueuedRuns(int milliseconds)
+{
+#if defined(TSG_GGML_USE_METAL)
+    tsg::metal_stream_delay_queued(milliseconds);
+#else
+    (void)milliseconds;
+#endif
 }
 
 // A node of a built graph that a ranked run cannot execute, or null: one of the DiT offload's, or on a device any GGML_OP_CUSTOM

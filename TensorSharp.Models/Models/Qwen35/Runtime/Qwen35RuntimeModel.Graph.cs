@@ -221,7 +221,9 @@ namespace TensorSharp.Models
                 InjectedRecurrentCommitAllocationFailures--;
                 throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: graph builder: failed to allocate the graph's compute memory. (injected)");
             }
-            if (!g.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
+            // The states are read on the host through HostPointer alone, which waits for work still queued on them.
+            bool ran = QueuedCommitsDisabledForTests ? g.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty) : g.RunQueued();
+            if (!ran)
                 throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: {g.LastError}");
         }
 
@@ -403,6 +405,9 @@ namespace TensorSharp.Models
 
         /// <summary>Tests: commits run as their ops, not as a <see cref="GraphFusion.DeltaNetCommit"/> region.</summary>
         internal bool CommitRegionDisabledForTests { get; set; }
+
+        /// <summary>Tests: every commit is waited for (<see cref="IGraphPlan.RunQueued"/> otherwise).</summary>
+        internal bool QueuedCommitsDisabledForTests { get; set; }
 
         /// <summary>Tests: layers whose commit ops a compiled commit program put in a <see cref="GraphFusion.DeltaNetCommit"/>
         /// region.</summary>

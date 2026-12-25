@@ -91,6 +91,39 @@ void sequential()
     expect(gate.idle() && !gate.drain(sync) && calls == 1, "reset forgets a mark without a sync");
 }
 
+// Work on device state alone: every host access drains it, and the next graph,
+// which only asks about host bytes, does not have to.
+void device_work_leaves_host_bytes_free()
+{
+    tsg::HostReadGate gate;
+    int calls = 0;
+    auto sync = [&] { ++calls; };
+    expect(!gate.host_bytes_pending(), "a new gate holds no host bytes");
+    gate.mark_pending_on_device();
+    expect(!gate.idle() && !gate.host_bytes_pending(), "device work is pending and holds no host bytes");
+    expect(gate.drain(sync) && calls == 1 && gate.idle(), "device work is drained once");
+    gate.mark_pending();
+    expect(gate.host_bytes_pending(), "other work may hold host bytes");
+    gate.mark_pending_on_device();
+    expect(gate.host_bytes_pending(), "device work marked behind it does not free them");
+    expect(gate.drain(sync) && calls == 2 && !gate.host_bytes_pending(), "one drain covers both");
+    gate.mark_pending_on_device();
+    gate.mark_pending();
+    expect(gate.host_bytes_pending(), "nor does device work marked before it");
+    gate.reset();
+    expect(gate.idle() && !gate.host_bytes_pending(), "reset forgets both");
+
+    // While a drain is in flight nobody may take the bytes for free: the work it covers is still running.
+    BlockingSync gpu;
+    gate.mark_pending_on_device();
+    std::thread drainer([&] { gate.drain([&] { gpu(); }); });
+    must(wait_for([&] { return gpu.entered.load(); }, kHang), "drainer never reached its sync");
+    expect(gate.host_bytes_pending() && !gate.idle(), "a drain under way holds the bytes");
+    gpu.release();
+    drainer.join();
+    expect(gate.idle() && !gate.host_bytes_pending(), "free after the drain");
+}
+
 // The drainer's sync is in flight; a second caller (the owner thread reading
 // its result, or a release_all freeing its buffers) must not return before it
 // completes, and must not sync again for work the drainer already took.
@@ -188,7 +221,8 @@ void stress()
                 if ((i + t) % 3 != 0)   // some callers only read
                 {
                     mine = queued.fetch_add(1) + 1;
-                    gate.mark_pending();
+                    if ((i + t) % 3 == 1) gate.mark_pending();
+                    else gate.mark_pending_on_device();
                 }
                 gate.drain(sync);
                 if (completed.load() < mine) violations.fetch_add(1);
@@ -206,6 +240,7 @@ void stress()
 int main()
 {
     sequential();
+    device_work_leaves_host_bytes_free();
     second_caller_waits_for_drain();
     mark_during_drain_is_drained_next();
     stress();

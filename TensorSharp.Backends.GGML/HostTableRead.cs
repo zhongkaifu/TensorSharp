@@ -11,8 +11,9 @@ namespace TensorSharp.GGML
     /// <summary>
     /// Rows of a table that stays in its file, being read in the background (<see cref="GgmlBasicOps.HostTableRows"/>'s read on a
     /// thread of its own). As a graph input's handle (<see cref="GgmlGraph.SetLateInputs"/>) its rows are the input's values: a
-    /// graph that pauses for host experts on ggml_cuda starts while they are read and takes them right before the first node that
-    /// reads them. The table must stay mapped until <see cref="Dispose"/>, which waits for the read.
+    /// graph that pauses for host experts on ggml_cuda, and one with nodes of TensorSharp's own on ggml_metal, starts while they
+    /// are read and takes them right before the first node that reads them. The table must stay mapped until
+    /// <see cref="Dispose"/>, which waits for the read.
     /// </summary>
     public sealed class HostTableRead : IDisposable
     {

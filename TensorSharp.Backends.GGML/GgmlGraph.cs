@@ -305,8 +305,18 @@ namespace TensorSharp.GGML
             return ok != 0;
         }
 
+        /// <summary>Run a graph without inputs or outputs; on ggml_metal it may return with its work queued
+        /// (TSGgml_GraphRunQueued). False (with the native error) when it failed.</summary>
+        public bool RunQueued()
+        {
+            int ok = GgmlNative.TSGgml_GraphRunQueued(Handle);
+            IsBuilt = true;
+            return ok != 0;
+        }
+
         /// <summary>The next run's inputs whose handle is a <see cref="HostTableRead"/> take its rows: a graph that pauses for host
-        /// experts on ggml_cuda starts while they are read, any other waits for them.</summary>
+        /// experts on ggml_cuda, and one with nodes of TensorSharp's own on ggml_metal, starts while they are read; any other
+        /// waits for them.</summary>
         internal unsafe bool SetLateInputs(ReadOnlySpan<int> inputs, ReadOnlySpan<object> handles)
         {
             int count = 0;
@@ -587,6 +597,18 @@ namespace TensorSharp.GGML
         internal static unsafe partial int TSGgml_GraphCausalMasks(IntPtr graph, int* masks, int count);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_GraphLateInputs(IntPtr graph, int* nodes, IntPtr* reads, int count);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRunQueued(IntPtr graph);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial void TSGgml_GraphQueuedRunCounters(long* counters2);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_GraphDelayQueuedRuns(int milliseconds);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

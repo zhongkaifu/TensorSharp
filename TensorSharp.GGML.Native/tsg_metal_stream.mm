@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -48,20 +49,31 @@ namespace
         std::map<std::string, std::array<double, 3>> labels;   // command buffers, device seconds, idle seconds before
     };
 
+    // One graph's submitted work.
+    struct Graph
+    {
+        std::vector<Sent> sent;   // its command buffers, in order
+        // The diagnostic's view of it.
+        std::string key;
+        double began = 0, cpu_began = 0, cpu_encoded = 0, encoded_at = 0, in_ggml = 0;
+        int stretches = 0, own = 0;
+    };
+
     struct Stream
     {
         std::mutex mu;
         ggml_metal_device_t device = nullptr;   // the open stream's (null: closed)
         id<MTLCommandBuffer> open = nil;
-        std::vector<Sent> sent;                 // the graph's submitted command buffers, in order
+        Graph now;                              // the open graph's work, or the last one's
+        std::vector<Graph> behind;              // graphs before it that ended without a wait: their last buffers may still run
+        std::vector<std::function<bool()>> lands;   // what the next submission waits for (metal_stream_hold)
         int encoded = 0, budget = kFirstNodes;
-        bool failed = false;                    // a command buffer of an earlier, unanswered graph failed
-        bool pending = false;                   // ended without a wait: the last buffers may still run
+        bool failed = false;                    // a command buffer of an earlier graph failed, and nobody was told yet
+        bool pending = false;                   // `now` ended without a wait: its last buffers may still run
+        id<MTLEvent> order = nil;               // signalled at the end of each graph left queued ...
+        std::uint64_t left = 0;                 // ... with this value for the last one
         long graphs = 0;                        // the streams opened so far
-        // The diagnostic's view of the open graph.
-        std::string key, label;
-        double began = 0, cpu_began = 0, encoded_at = 0, in_ggml = 0;
-        int stretches = 0, own = 0;
+        std::string label;                      // the next command buffer's (diagnostic level 2)
         std::map<std::string, Shape> shapes;
     };
     Stream& stream() { static Stream s; return s; }
@@ -96,8 +108,12 @@ namespace
     void submit(Stream& s)
     {
         if (s.open == nil) return;
+        // An enqueued command buffer holds up the queue until it is committed: it goes even where its bytes did not come.
+        for (std::function<bool()>& land : s.lands)
+            if (!land()) s.failed = true;
+        s.lands.clear();
         [s.open commit];
-        s.sent.push_back({ s.open, stats_level() != 0 ? uptime() : 0.0, std::move(s.label) });
+        s.now.sent.push_back({ s.open, stats_level() != 0 ? uptime() : 0.0, std::move(s.label) });
         s.label.clear();
         s.open = nil;
         s.encoded = 0;
@@ -111,56 +127,57 @@ namespace
         if (s.encoded >= s.budget || stats_level() == 2) submit(s);
     }
 
-    // Under s.mu, the graph's command buffers complete: the diagnostic's sums and its lines.
-    void note(Stream& s, double done)
+    // Under s.mu, the graph's command buffers complete: the diagnostic's sums and its lines. `cpu`: the calling thread's time
+    // since the graph began.
+    void note(Stream& s, const Graph& g, double done, double cpu)
     {
-        if (s.sent.empty() || s.key.empty()) return;
-        Shape& a = s.shapes[s.key];
+        if (g.sent.empty() || g.key.empty()) return;
+        Shape& a = s.shapes[g.key];
         if (++a.seen <= 2) return;   // a shape's first graphs compile pipelines
-        const double wall = done - s.began;
+        const double wall = done - g.began;
         double busy = 0, gaps = 0, starved = 0, scheduling = 0, end = 0;
-        for (std::size_t i = 0; i < s.sent.size(); i++)
+        for (std::size_t i = 0; i < g.sent.size(); i++)
         {
-            id<MTLCommandBuffer> b = s.sent[i].buffer;
+            id<MTLCommandBuffer> b = g.sent[i].buffer;
             const double from = b.GPUStartTime, to = b.GPUEndTime, gap = i > 0 ? std::max(0.0, from - end) : 0.0;
             busy += to - from;
             gaps += gap;
-            if (i > 0) starved += std::max(0.0, s.sent[i].committed - end);
+            if (i > 0) starved += std::max(0.0, g.sent[i].committed - end);
             scheduling += b.kernelEndTime - b.kernelStartTime;
             if (stats_level() == 2)
             {
-                auto& l = a.labels[s.sent[i].label];
+                auto& l = a.labels[g.sent[i].label];
                 l[0] += 1;
                 l[1] += to - from;
                 l[2] += gap;
             }
             end = to;
         }
-        const double start = s.sent.front().buffer.GPUStartTime;
+        const double start = g.sent.front().buffer.GPUStartTime;
         a.n++;
         a.wall += wall;
         a.wall_min = std::min(a.wall_min, wall);
-        a.host += s.encoded_at - s.began;
-        a.ggml += s.in_ggml;
-        a.wait += done - s.encoded_at;
-        a.cpu += thread_cpu() - s.cpu_began;
+        a.host += g.encoded_at - g.began;
+        a.ggml += g.in_ggml;
+        a.wait += done - g.encoded_at;
+        a.cpu += cpu;
         a.busy += busy;
         a.span += end - start;
         a.gaps += gaps;
         a.starved += starved;
-        a.first_commit += s.sent.front().committed - s.began;
-        a.first_start += start - s.began;
+        a.first_commit += g.sent.front().committed - g.began;
+        a.first_start += start - g.began;
         a.tail += done - end;
         a.scheduling += scheduling;
-        a.buffers += static_cast<double>(s.sent.size());
-        a.stretches += s.stretches;
-        a.own += s.own;
+        a.buffers += static_cast<double>(g.sent.size());
+        a.stretches += g.stretches;
+        a.own += g.own;
         if (a.n % 16 != 0) return;
         const double ms = 1e3 / static_cast<double>(a.n), per = 1.0 / static_cast<double>(a.n);
         std::fprintf(stderr, "[metal stream] %s: n=%ld wall %.2f (min %.2f) ms | host %.2f (ggml %.2f in %.0f stretches, the rest for %.0f "
                              "kernels) wait %.2f cpu %.2f | %.0f buffers: device busy %.2f span %.2f idle %.2f (waiting for the host %.2f) "
                              "first commit %.2f first start %.2f tail %.2f scheduling %.2f\n",
-                     s.key.c_str(), a.n, a.wall * ms, a.wall_min * 1e3, a.host * ms, a.ggml * ms, a.stretches * per, a.own * per,
+                     g.key.c_str(), a.n, a.wall * ms, a.wall_min * 1e3, a.host * ms, a.ggml * ms, a.stretches * per, a.own * per,
                      a.wait * ms, a.cpu * ms, a.buffers * per, a.busy * ms, a.span * ms, a.gaps * ms, a.starved * ms, a.first_commit * ms,
                      a.first_start * ms, a.tail * ms, a.scheduling * ms);
         if (stats_level() != 2) return;
@@ -171,30 +188,52 @@ namespace
         {
             const auto& l = a.labels[order[i].second];
             std::fprintf(stderr, "[metal stream]   %s | %s: %.1f a graph, %.1f us each on the device (%.2f ms a graph), %.1f us idle before\n",
-                         s.key.c_str(), order[i].second.c_str(), l[0] * per, l[1] / l[0] * 1e6, l[1] * ms, l[2] / l[0] * 1e6);
+                         g.key.c_str(), order[i].second.c_str(), l[0] * per, l[1] / l[0] * 1e6, l[1] * ms, l[2] / l[0] * 1e6);
         }
     }
 
-    // Under s.mu: waits for the graph's command buffers and answers whether the device ran them all.
-    bool settle(Stream& s)
+    // Waits for the graph's command buffers and answers whether the device ran them all.
+    bool ran(const Graph& g)
     {
-        bool ok = !s.failed;
-        if (!s.sent.empty()) [s.sent.back().buffer waitUntilCompleted];
-        const double done = stats_level() != 0 ? uptime() : 0.0;
-        // A queue runs its command buffers in order: the earlier ones ended before the last.
-        for (const Sent& sent : s.sent)
+        // Metal starts a queue's command buffers in order; that the last one completed is not documented to mean that the ones
+        // before it did (a commit's fold shares no buffer with the graph behind it), so each is waited for: at once where it did.
+        for (const Sent& sent : g.sent) [sent.buffer waitUntilCompleted];
+        bool ok = true;
+        for (const Sent& sent : g.sent)
             if (sent.buffer.status == MTLCommandBufferStatusError)
             {
                 std::fprintf(stderr, "[metal stream] a command buffer failed: %s\n",
                              sent.buffer.error ? sent.buffer.error.localizedDescription.UTF8String : "?");
                 ok = false;
             }
-        if (stats_level() != 0) note(s, done);
-        s.sent.clear();
+        return ok;
+    }
+
+    // Under s.mu: `ran` for the graphs before `now` that ended without a wait.
+    void settle_behind(Stream& s)
+    {
+        for (const Graph& g : s.behind)
+        {
+            if (!ran(g)) s.failed = true;
+            if (stats_level() != 0 && !g.sent.empty())
+                note(s, g, std::max(g.encoded_at, static_cast<double>(g.sent.back().buffer.GPUEndTime)), g.cpu_encoded - g.cpu_began);
+        }
+        s.behind.clear();
+    }
+
+    // Under s.mu: `ran` for every graph, and for a failure nobody was told of yet.
+    bool settle(Stream& s)
+    {
+        settle_behind(s);
+        const bool ok = ran(s.now) && !s.failed;
+        if (stats_level() != 0) note(s, s.now, uptime(), thread_cpu() - s.now.cpu_began);
+        s.now.sent.clear();
         s.pending = false;
         s.failed = false;
         return ok;
     }
+
+    std::atomic<int> g_queued_delay{0};   // metal_stream_delay_queued
 }
 
 namespace tsg
@@ -209,17 +248,21 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
     Stream& s = stream();
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.device != nullptr) return false;
-    // A graph that ended without a wait and was never asked about: its failure is this graph's.
-    if (s.pending)
+    // A graph that ended without a wait runs ahead of this one in the queue, and this one's answer covers it. (A caller that
+    // only ever queues would never be answered: those graphs are waited for here.)
+    if (s.behind.size() >= 8)
     {
-        @autoreleasepool { s.failed = !settle(s); }
+        @autoreleasepool { settle_behind(s); }
     }
+    if (s.pending) s.behind.push_back(std::move(s.now));
+    s.now = Graph{};
+    s.pending = false;
+    s.lands.clear();
     s.device = static_cast<ggml_metal_device_t>(ggml_backend_get_device(backend)->context);
     s.graphs++;
     s.encoded = 0;
     s.budget = kFirstNodes;
     s.label.clear();
-    s.key.clear();
     if (stats_level() != 0 && graph != nullptr)
     {
         // A shape = the graph's nodes and the bytes they write: a verify window of other rows is another shape.
@@ -230,13 +273,15 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
             const ggml_tensor* t = ggml_graph_node(const_cast<ggml_cgraph*>(graph), i);
             if (!is_view(t)) bytes += ggml_nbytes(t);
         }
-        s.key = std::string(tag != nullptr ? tag : "graph") + " nodes=" + std::to_string(n) + " kb=" + std::to_string(bytes >> 10);
-        s.in_ggml = 0;
-        s.stretches = s.own = 0;
-        s.began = uptime();
-        s.cpu_began = thread_cpu();
+        s.now.key = std::string(tag != nullptr ? tag : "graph") + " nodes=" + std::to_string(n) + " kb=" + std::to_string(bytes >> 10);
+        s.now.began = uptime();
+        s.now.cpu_began = thread_cpu();
     }
     ggml_metal_device_rsets_keep_alive(s.device);   // the buffers stay wired, as for ggml-metal's own graphs
+    if (!s.behind.empty() && s.order != nil)
+    {
+        @autoreleasepool { [buffer(s) encodeWaitForEvent:s.order value:s.left]; }
+    }
     return true;
 }
 
@@ -341,8 +386,8 @@ bool metal_stream_ggml(ggml_cgraph* graph, int from, int to)
     }
     if (stats_level() != 0)
     {
-        s.in_ggml += uptime() - began;
-        s.stretches++;
+        s.now.in_ggml += uptime() - began;
+        s.now.stretches++;
     }
     if (!ok) set_last_error("metal stream: ggml-metal could not encode a node");
     return ok;
@@ -352,7 +397,7 @@ void metal_stream_encoded(int nodes)
 {
     Stream& s = stream();
     std::lock_guard<std::mutex> lock(s.mu);
-    if (stats_level() != 0) s.own += nodes;
+    if (stats_level() != 0) s.now.own += nodes;
     @autoreleasepool { count(s, nodes); }
 }
 
@@ -363,19 +408,69 @@ void metal_stream_submit(bool wait)
     @autoreleasepool
     {
         submit(s);
-        if (wait && !s.sent.empty()) [s.sent.back().buffer waitUntilCompleted];
+        if (!wait) return;
+        for (const Graph& g : s.behind)
+            for (const Sent& sent : g.sent) [sent.buffer waitUntilCompleted];
+        for (const Sent& sent : s.now.sent) [sent.buffer waitUntilCompleted];
     }
 }
 
-bool metal_stream_end(bool wait)
+void metal_stream_hold(std::function<bool()> land)
+{
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    @autoreleasepool { submit(s); }
+    s.lands.push_back(std::move(land));
+    s.budget = kFirstNodes;   // the bytes may be there by then: the device goes on early
+}
+
+bool metal_host_visible(const ggml_tensor* tensor)
+{
+    if (tensor == nullptr || tensor->buffer == nullptr) return false;
+    ggml_backend_dev_t device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+    return device != nullptr && ggml_backend_dev_backend_reg(device) == ggml_backend_metal_reg()
+        && ggml_metal_buffer_is_shared(static_cast<ggml_metal_buffer_t>(tensor->buffer->context));
+}
+
+void metal_stream_delay_queued(int milliseconds) { g_queued_delay.store(milliseconds, std::memory_order_relaxed); }
+
+void metal_stream_delay()
+{
+    const int ms = g_queued_delay.load(std::memory_order_relaxed);
+    if (ms <= 0) return;
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.device == nullptr) return;
+    @autoreleasepool
+    {
+        id<MTLCommandBuffer> b = buffer(s);
+        id<MTLSharedEvent> event = [b.device newSharedEvent];
+        [b encodeWaitForEvent:event value:1];
+        [b addCompletedHandler:^(id<MTLCommandBuffer>) { (void) event; }];   // the buffer keeps no reference of its own
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * static_cast<int64_t>(NSEC_PER_MSEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ event.signaledValue = 1; });
+    }
+}
+
+bool metal_stream_end(bool wait, bool leave)
 {
     Stream& s = stream();
     std::lock_guard<std::mutex> lock(s.mu);
     @autoreleasepool
     {
+        if (leave && !wait && s.device != nullptr)
+        {
+            id<MTLCommandBuffer> last = buffer(s);
+            if (s.order == nil) s.order = [last.device newEvent];
+            [last encodeSignalEvent:s.order value:++s.left];
+        }
         submit(s);
         s.device = nullptr;
-        if (stats_level() != 0) s.encoded_at = uptime();
+        if (stats_level() != 0)
+        {
+            s.now.encoded_at = uptime();
+            s.now.cpu_encoded = thread_cpu();
+        }
         if (!wait)
         {
             s.pending = true;
@@ -391,5 +486,16 @@ bool metal_stream_wait()
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.pending) return true;
     @autoreleasepool { return settle(s); }
+}
+
+void metal_stream_settle()
+{
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    @autoreleasepool
+    {
+        settle_behind(s);
+        if (s.pending) s.failed = !settle(s);
+    }
 }
 } // namespace tsg
