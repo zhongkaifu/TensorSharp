@@ -770,8 +770,7 @@ namespace TensorSharp.Models
                 return step.Op(GraphOp.GetRows, input, step.ConstantInputI32(indices, indices.Length));
             }
 
-            // ggml_metal runs the layer before this one while a prompt's or an advanced step's rows are read.
-            bool late = _backend == BackendType.GgmlMetal && step.TakesLateInputs && _quantWeights.ContainsKey(PleTable) && !PleRowsFirstForTests;
+            bool late = ReadsPleRowsBehindTheStep(step);
             if (late && !step.IsDecode && !step.RecurrentSnapshots && !PleExplicitReadDisabled)
                 return step.InputLate(BeginPromptPleRows(step, layer), Ple.Hidden, step.Rows);
             float[] gathered = GatherPleRows(step, layer).Floats;
@@ -791,6 +790,10 @@ namespace TensorSharp.Models
             return embedded;
         }
 
+        /// <summary>ggml_metal runs what is ahead of the n-gram layer while a prompt's or an advanced step's rows are read.</summary>
+        private bool ReadsPleRowsBehindTheStep(GraphStep step)
+            => _backend == BackendType.GgmlMetal && step.TakesLateInputs && _quantWeights.ContainsKey(PleTable) && !PleRowsFirstForTests;
+
         private int EmitPle(GraphStep step, int layer, int stream)
         {
             PleSpec p = Ple;
@@ -798,6 +801,9 @@ namespace TensorSharp.Models
             long n = p.Hidden, width = p.StreamFloats;
             const long f = sizeof(float);
 
+            // The layers before this one go in the graph before anything that reads the rows. A ggml graph is put together from
+            // its results, depth first: without this the rows' key product came first and the whole step waited for the rows.
+            if (ReadsPleRowsBehindTheStep(step)) step.Effect(stream);
             int embedded = EmitPleEmbedding(step, layer);
             int key = GroupedNorm(step, step.MatMul(LayerName(layer, "ple_key.weight"), embedded), rows, LayerName(layer, "ple_norm_key.weight"));
             int value = step.MatMul(LayerName(layer, "ple_value.weight"), embedded);                  // [n, rows]

@@ -1813,6 +1813,8 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_GraphLateInputCounters(long* counters2);
         [LibraryImport(DllName)]
+        internal static partial int TSGgml_GraphLateInputNodesAhead();
+        [LibraryImport(DllName)]
         internal static unsafe partial long TSGgml_MoeHostPlacesPack(IntPtr gate, IntPtr up, IntPtr down, long gateBytes,
             long upBytes, long downBytes, int numExperts, int* experts, int count, int packed, int profiled, int dropSource);
         [LibraryImport(DllName)]

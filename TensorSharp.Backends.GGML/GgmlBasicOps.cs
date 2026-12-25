@@ -1834,6 +1834,10 @@ namespace TensorSharp.GGML
             return (c[0], c[1]);
         }
 
+        /// <summary>Tests: the fewest nodes a graph had ahead of the first reader of an input that was sent while it ran, since the last
+        /// call: the work the device has until the input is there (<see cref="int.MaxValue"/>: no such input).</summary>
+        public static int LateInputNodesAhead() => GgmlNative.TSGgml_GraphLateInputNodesAhead();
+
         /// <summary>Pack the first <paramref name="packed"/> of <paramref name="experts"/> (most-routed first, every one the tier's
         /// fixed slots will not hold) of one host-offloaded layer into page-locked host memory, which then caches the others' reads
         /// from the model file: the tier registered next for the layer then fills its window from there by DMA, and streams a prompt span's

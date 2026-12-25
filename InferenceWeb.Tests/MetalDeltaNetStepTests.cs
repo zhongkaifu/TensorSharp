@@ -1041,6 +1041,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         // (Its graphs still run behind the zeros of the states they are the first to write: UnwrittenStateTests.)
         Assert.Equal((runs, (landed, waited)), (GgmlBasicOps.QueuedRunCounters().Queued, GgmlBasicOps.LateInputCounters()));
         behind = GgmlBasicOps.QueuedRunCounters().Behind;
+        GgmlBasicOps.LateInputNodesAhead();
         GgmlBasicOps.DelayQueuedRunsForTests(5);
         (List<float[]> Logits, long Steps, long Commits, int Room) model;
         try { model = RunWindows(path, family, inPlace: true, regions: true); }
@@ -1051,8 +1052,13 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         for (int i = 0; i < reference.Logits.Count; i++) SameBits(reference.Logits[i], model.Logits[i], $"{family}, forward {i}");
         Assert.Equal(model.Commits, after.Queued - runs);
         Assert.True(model.Commits > 0 && after.Behind > behind, $"{model.Commits} commits, {after.Behind - behind} graphs behind one");
-        Assert.True(family != "qwen4exp" || reads.Landed > landed, "no step's rows landed while it ran");
         Assert.Equal(waited, reads.Waited);
+        if (family != "qwen4exp") return;
+        Assert.True(reads.Landed > landed, "no step's rows landed while it ran");
+        // The whole first layer goes ahead of the rows, its experts too (58 nodes; 40 with the graph in ggml's own order).
+        int ahead = GgmlBasicOps.LateInputNodesAhead();
+        output.WriteLine($"at least {ahead} nodes ahead of a step's rows");
+        Assert.InRange(ahead, 50, 1000);
     }
 
     private static double Distance(float[] a, float[] b)

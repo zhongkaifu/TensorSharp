@@ -8514,8 +8514,15 @@ namespace
     }
 #endif
 
-    // Late inputs so far (TSGgml_GraphLateInputCounters): sent while their graph ran, and waited for before it.
+    // Late inputs so far (TSGgml_GraphLateInputCounters): sent while their graph ran, and waited for before it. And the fewest
+    // nodes a graph had ahead of the first that reads such an input: what the device has to do until the input is there.
     std::atomic<long long> g_late_inputs_landed{ 0 }, g_late_inputs_waited{ 0 };
+    std::atomic<int> g_late_inputs_nodes_ahead{ INT_MAX };
+    void note_nodes_ahead(int nodes)
+    {
+        int fewest = g_late_inputs_nodes_ahead.load(std::memory_order_relaxed);
+        while (nodes < fewest && !g_late_inputs_nodes_ahead.compare_exchange_weak(fewest, nodes, std::memory_order_relaxed)) { }
+    }
 
     // The first node of the graph that reads input `t` (its node count: none does).
     int first_reader(TsgGraph* g, const ggml_tensor* t)
@@ -8573,7 +8580,9 @@ namespace
                 if (landing != nullptr && g_backend_type == BACKEND_TYPE_METAL && tsg::metal_host_visible(t))
                 {
                     // Nothing else lies in the leaf's memory before its first reader (the allocator places inputs first).
-                    landing->push_back({ first_reader(g, t), [t, n, read = reading->second]() {
+                    const int reader = first_reader(g, t);
+                    note_nodes_ahead(reader);
+                    landing->push_back({ reader, [t, n, read = reading->second]() {
                         const tsg::HostTableRowsRead rows = tsg::host_table_rows_wait(read);
                         if (rows.data == nullptr || rows.count * sizeof(float) < n) return false;
                         ggml_backend_tensor_set(t, rows.data, 0, n);
@@ -8586,7 +8595,9 @@ namespace
                 if (landing != nullptr && at != nullptr && g->packed_stage_pageable.empty())
                 {
                     // The block's copy, queued below, takes whatever these bytes hold by then: the rows' own follows it on the stream.
-                    landing->push_back({ first_reader(g, t), [g, t, at, n, read = reading->second]() {
+                    const int reader = first_reader(g, t);
+                    note_nodes_ahead(reader);
+                    landing->push_back({ reader, [g, t, at, n, read = reading->second]() {
                         const tsg::HostTableRowsRead rows = tsg::host_table_rows_wait(read);
                         if (rows.data == nullptr) return false;
                         const std::size_t bytes = std::min(n, rows.count * sizeof(float));
@@ -8806,6 +8817,9 @@ TSG_EXPORT void TSGgml_GraphLateInputCounters(long long* counters2)
     counters2[0] = g_late_inputs_landed.load(std::memory_order_relaxed);
     counters2[1] = g_late_inputs_waited.load(std::memory_order_relaxed);
 }
+
+// Tests: the fewest nodes a graph had ahead of the first reader of an input sent while it ran, since the last call (INT_MAX: none).
+TSG_EXPORT int TSGgml_GraphLateInputNodesAhead() { return g_late_inputs_nodes_ahead.exchange(INT_MAX, std::memory_order_relaxed); }
 
 namespace
 {
