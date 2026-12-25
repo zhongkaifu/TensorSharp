@@ -44,7 +44,7 @@ namespace
     struct Shape
     {
         long seen = 0, n = 0;
-        double wall = 0, wall_min = 1e30, host = 0, ggml = 0, wait = 0, cpu = 0, busy = 0, span = 0, gaps = 0, starved = 0,
+        double before = 0, wall = 0, wall_min = 1e30, host = 0, ggml = 0, wait = 0, cpu = 0, busy = 0, span = 0, gaps = 0, starved = 0,
                first_commit = 0, first_start = 0, tail = 0, scheduling = 0, buffers = 0, stretches = 0, own = 0;
         std::map<std::string, std::array<double, 3>> labels;   // command buffers, device seconds, idle seconds before
     };
@@ -56,7 +56,7 @@ namespace
         std::vector<id> kept;     // what they read and nobody else holds any more (metal_stream_keep)
         // The diagnostic's view of it.
         std::string key;
-        double began = 0, cpu_began = 0, cpu_encoded = 0, encoded_at = 0, in_ggml = 0;
+        double before = 0, began = 0, cpu_began = 0, cpu_encoded = 0, encoded_at = 0, in_ggml = 0;
         int stretches = 0, own = 0;
     };
 
@@ -76,6 +76,7 @@ namespace
         long graphs = 0;                        // the streams opened so far
         std::string label;                      // the next command buffer's (diagnostic level 2)
         std::map<std::string, Shape> shapes;
+        double returned = 0;                    // when the last graph's caller went on (diagnostic)
     };
     Stream& stream() { static Stream s; return s; }
 
@@ -156,6 +157,7 @@ namespace
         }
         const double start = g.sent.front().buffer.GPUStartTime;
         a.n++;
+        a.before += g.before;
         a.wall += wall;
         a.wall_min = std::min(a.wall_min, wall);
         a.host += g.encoded_at - g.began;
@@ -175,10 +177,10 @@ namespace
         a.own += g.own;
         if (a.n % 16 != 0) return;
         const double ms = 1e3 / static_cast<double>(a.n), per = 1.0 / static_cast<double>(a.n);
-        std::fprintf(stderr, "[metal stream] %s: n=%ld wall %.2f (min %.2f) ms | host %.2f (ggml %.2f in %.0f stretches, the rest for %.0f "
+        std::fprintf(stderr, "[metal stream] %s: n=%ld before %.2f wall %.2f (min %.2f) ms | host %.2f (ggml %.2f in %.0f stretches, the rest for %.0f "
                              "kernels) wait %.2f cpu %.2f | %.0f buffers: device busy %.2f span %.2f idle %.2f (waiting for the host %.2f) "
                              "first commit %.2f first start %.2f tail %.2f scheduling %.2f\n",
-                     g.key.c_str(), a.n, a.wall * ms, a.wall_min * 1e3, a.host * ms, a.ggml * ms, a.stretches * per, a.own * per,
+                     g.key.c_str(), a.n, a.before * ms, a.wall * ms, a.wall_min * 1e3, a.host * ms, a.ggml * ms, a.stretches * per, a.own * per,
                      a.wait * ms, a.cpu * ms, a.buffers * per, a.busy * ms, a.span * ms, a.gaps * ms, a.starved * ms, a.first_commit * ms,
                      a.first_start * ms, a.tail * ms, a.scheduling * ms);
         if (stats_level() != 2) return;
@@ -232,6 +234,7 @@ namespace
         s.now.kept.clear();
         s.pending = false;
         s.failed = false;
+        if (stats_level() != 0) s.returned = uptime();
         return ok;
     }
 
@@ -277,6 +280,7 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
         }
         s.now.key = std::string(tag != nullptr ? tag : "graph") + " nodes=" + std::to_string(n) + " kb=" + std::to_string(bytes >> 10);
         s.now.began = uptime();
+        s.now.before = s.returned > 0 ? s.now.began - s.returned : 0.0;   // the host's time since the graph before it
         s.now.cpu_began = thread_cpu();
     }
     ggml_metal_device_rsets_keep_alive(s.device);   // the buffers stay wired, as for ggml-metal's own graphs
@@ -477,7 +481,7 @@ bool metal_stream_end(bool wait, bool leave)
         s.device = nullptr;
         if (stats_level() != 0)
         {
-            s.now.encoded_at = uptime();
+            s.now.encoded_at = s.returned = uptime();
             s.now.cpu_encoded = thread_cpu();
         }
         if (!wait)
