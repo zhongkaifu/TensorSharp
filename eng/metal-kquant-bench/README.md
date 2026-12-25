@@ -46,7 +46,7 @@ What did not pay, on the same bench:
 - Q4_K [2048, 512]: 0.9x to 1.03x at every row count and in every variant (its two weight rows a simdgroup already share the
   activations, and the codes are cheap to decode);
 - kernels that give a lane to a weight row, and simdgroup matrices over eight pairs (the first version of `tsg_kq.metal`,
-  commit `487572888`): fewer bytes read, slower steps.
+  commit `cd155a2ab`): fewer bytes read, slower steps.
 
 ggml-metal's order of operations is the Metal compiler's choice, not the source's. Two pairs side by side can make it choose
 another order (Q6_K did); the kernel then states the order with `fma`. A new ggml, macOS or GPU should repeat "same bits" in
@@ -66,6 +66,6 @@ time, about 0.1 ms a compute included):
 
 TensorSharp lowers no dense product to kernels of its own: a register kernel with a lane a weight row reached 200 to 250 GB/s
 at one row and 75 to 150 at eight, and Metal 4's `matmul2d` on the neural accelerators, with the activations split exactly into
-three half planes, 253 to 258 GB/s for Q8_0 at eight rows and 124 to 149 for the K-quants (commit `9b53aa27c` has the probes).
+three half planes, 253 to 258 GB/s for Q8_0 at eight rows and 124 to 149 for the K-quants (commit `9523c39ae` has the probes).
 The same register kernel over weights repacked into tiles of 32 rows read 292 to 296 GB/s at one row: the row-major GGUF layout
 costs the last 15 to 20%, but every consumer of a weight would have to read tiles, or the weight be held twice.
