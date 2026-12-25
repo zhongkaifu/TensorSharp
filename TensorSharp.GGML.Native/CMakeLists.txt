@@ -629,17 +629,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal graph-op kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_graph_ops.mm "${TSG_GRAPHOPS_INC}")
     set_source_files_properties(tsg_metal_graph_ops.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GRAPHOPS_INC}")
-    # A gated delta-net layer's decode step over several sequences (tsg_metal_gdn.mm): ggml-metal's convolution and scan
-    # arithmetic over each sequence's own window and state, compiled with ggml-metal's options.
-    set(TSG_GDN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_decode.metal")
-    set(TSG_GDN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gdn_decode_source.inc")
-    add_custom_command(OUTPUT "${TSG_GDN_INC}"
-        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GDN_INC} -DVAR=kTsgGdnDecodeSource -DGGML_COMMON=${TSM_GGML_COMMON}
-                "-DFILES=${TSG_GDN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        DEPENDS ${TSG_GDN_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        COMMENT "Embedding TensorSharp's Metal batched delta-net decode kernels")
-    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn.mm "${TSG_GDN_INC}")
-    set_source_files_properties(tsg_metal_gdn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_INC}")
+    # A gated delta-net layer's whole mixer in a step of few rows, and a verify window's commit (tsg_metal_gdn_step.mm).
+    set(TSG_GDN_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_step.metal")
+    set(TSG_GDN_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gdn_step_source.inc")
+    add_custom_command(OUTPUT "${TSG_GDN_STEP_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GDN_STEP_INC} -DVAR=kTsgGdnStepSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_GDN_STEP_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_GDN_STEP_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal delta-net step kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn_step.mm "${TSG_GDN_STEP_INC}")
+    set_source_files_properties(tsg_metal_gdn_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_STEP_INC}")
     # A decode step's attention over several sequences (tsg_metal_decode_attn.mm): ggml-metal's own few-query kernel, its
     # source embedded as it is and called for each sequence from TensorSharp's kernels.
     set(TSG_GGML_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src/ggml-metal")

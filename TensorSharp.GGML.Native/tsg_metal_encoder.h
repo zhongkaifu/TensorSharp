@@ -23,7 +23,14 @@ class NodeEncoder
 public:
     // The encoder for a dispatch that reads and writes these ranges, behind the ones it depends on. The caller encodes that one
     // dispatch (or several that need no order among themselves) before it asks again.
-    id<MTLComputeCommandEncoder> next(ggml_metal_device_t dev, std::initializer_list<Range> reads, std::initializer_list<Range> writes);
+    id<MTLComputeCommandEncoder> next(ggml_metal_device_t dev, std::initializer_list<Range> reads, std::initializer_list<Range> writes)
+    {
+        return next(dev, reads.begin(), reads.size(), writes.begin(), writes.size());
+    }
+    id<MTLComputeCommandEncoder> next(ggml_metal_device_t dev, const std::vector<Range>& reads, const std::vector<Range>& writes)
+    {
+        return next(dev, reads.data(), reads.size(), writes.data(), writes.size());
+    }
     // The node whose dispatches were encoded is complete.
     void encoded();
     // Ends the encoder, before anyone else encodes in the graph's command buffer; submits a command buffer of its own.
@@ -35,6 +42,7 @@ public:
     bool failed() const { return failed_.load(std::memory_order_acquire); }
 
 private:
+    id<MTLComputeCommandEncoder> next(ggml_metal_device_t dev, const Range* reads, std::size_t nreads, const Range* writes, std::size_t nwrites);
     void end_locked();
     std::mutex mu_;
     id<MTLCommandBuffer> open_ = nil, last_ = nil;

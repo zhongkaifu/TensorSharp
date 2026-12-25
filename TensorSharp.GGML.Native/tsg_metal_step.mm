@@ -445,7 +445,9 @@ void metal_step_set_parts(int mask) { g_parts.store(mask >= 0 ? mask : -1, std::
 
 int metal_step_parts() { return g_parts.load(std::memory_order_acquire); }
 
-bool metal_step_available(ggml_backend* backend, MetalStepPart part) { return (parts() & part) != 0 && metal_step_runs(backend); }
+bool metal_step_takes_part(MetalStepPart part) { return (parts() & part) != 0; }
+
+bool metal_step_available(ggml_backend* backend, MetalStepPart part) { return metal_step_takes_part(part) && metal_step_runs(backend); }
 
 bool metal_step_runs(ggml_backend* backend)
 {

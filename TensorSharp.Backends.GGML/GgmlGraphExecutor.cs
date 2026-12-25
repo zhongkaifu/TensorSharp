@@ -98,6 +98,7 @@ namespace TensorSharp.GGML
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
             bool metalGreedyIds = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
+            bool deltaNetSteps = metal && OperatingSystem.IsMacOS() && MetalDeltaNetSteps();
             if (backend == GgmlBackendType.Cuda)
             {
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
@@ -140,6 +141,11 @@ namespace TensorSharp.GGML
                 FreshRowViews = backend == GgmlBackendType.Cpu,
                 // ggml-metal finishes reading a head's recurrent state before writing it.
                 InPlaceStateAlias = metal,
+                // A delta-net layer's step as one kernel (tsg_metal_gdn_step.h), after which a verify window reads the recurrent state
+                // once and saves its scan inputs; a state after each row had been 507 MB a request of Qwen4-35B-A3B at 8 rows.
+                WindowStateInPlace = deltaNetSteps,
+                WindowStateRows = 16,
+                DeltaNetStepRows = deltaNetSteps ? 16 : 0,
                 // Metal's concurrency reorder (+8% decode on Qwen 3.5 A3B).
                 ConcurrencyReorder = metal,
                 DecodeWindowRows = metal ? 64 : 256,
@@ -190,10 +196,10 @@ namespace TensorSharp.GGML
                 },
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
-                // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu,
-                // tsg_metal_gdn.mm): Qwen4-35B-A3B's 16-stream step ran 10,800 kernels on CUDA, most of them each sequence's
-                // own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
-                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || (backend == GgmlBackendType.Metal && OperatingSystem.IsMacOS()),
+                // A delta-net layer's decode step over several sequences as two TensorSharp kernels on CUDA (tsg_cuda_gdn_batch.cu),
+                // as one on Metal (DeltaNetStepRows): Qwen4-35B-A3B's 16-stream step ran 10,800 kernels on CUDA, most of them each
+                // sequence's own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
+                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || deltaNetSteps,
                 BatchedDecodeSlidingWindows = metal,
                 SequenceCacheRows = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0",
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
@@ -216,6 +222,22 @@ namespace TensorSharp.GGML
 
         private static bool CudaFeatureEnabled(string feature)
             => Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}") == "1";
+
+        /// <summary>TensorSharp's delta-net step kernels run on this Metal device, and TS_METAL_STEP_KERNELS takes them.</summary>
+        private static bool MetalDeltaNetSteps()
+        {
+            try
+            {
+                // An executor may be made for a backend this process does not run (its capabilities read beside another's).
+                GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+                return GgmlNative.TSGgml_MetalDeltaNetStepRuns(0) != 0;
+            }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or InvalidOperationException or EntryPointNotFoundException
+                or DllNotFoundException or BadImageFormatException)
+            {
+                return false;
+            }
+        }
 
         private static bool MetalCausalMasksSupported()
         {

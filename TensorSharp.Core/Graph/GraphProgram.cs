@@ -623,6 +623,18 @@ namespace TensorSharp.Graph
         /// I32 cells [rows]. Ip: the columns read, from the first on. Result: F32 [columns, rows * sequences]. The ops are a
         /// GetRows a sequence and their join.</summary>
         SequenceRowReads = 75,
+        /// <summary>A gated delta-net layer's whole mixer in a step of few rows, from its input projections to the gated output:
+        /// the gates, the causal convolution and its SiLU, the norms of Q and K, the delta rule and the gated norm. Its ops are
+        /// what the layer emits without it, the regions among them nested in it. Inputs: qkv [channels, rows], z [dv * vHeads,
+        /// rows], alpha and beta [vHeads, rows] (each at any stride from one row to the next: blocks of one packed projection),
+        /// the conv kernel [width, channels], dt and a [vHeads] and the norm weight [dv]. Then, in the rows form (Ip[6] = 0), the
+        /// conv window [width - 1, channels] and the state [dk, dv, vHeads] of a sequence for each row, both moved on past it
+        /// inside the region. In the window form (Ip[6] = 1: the rows are one sequence's verify window) that sequence's conv window
+        /// and state, which stay as they are, the planes its scan inputs are saved in ([saved rows] of q, k, v, the gates' logs and
+        /// the betas, one after another) and its conv history [width - 1 + rows, channels], both written: what
+        /// <see cref="DeltaNetCommit"/> reads. Ip: dk, kHeads, dv, vHeads, the output gate (0 silu, 1 sigmoid), the conv width,
+        /// the window form, the saved rows (0 in the rows form). Fp: eps. Result: the gated output [dv, vHeads, rows].</summary>
+        DeltaNetStep = 76,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

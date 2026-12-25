@@ -237,11 +237,12 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
             var kinds = new List<GraphFusion> { GraphFusion.BatchedDecodeKvStores };
             if (family is not ("qwen4exp, selecting" or "inkling2")) kinds.Add(GraphFusion.BatchedDenseDecodeAttention);
             if (family.StartsWith("qwen4exp", StringComparison.Ordinal))
-                kinds.AddRange([GraphFusion.DeltaNetDecodeConvs, GraphFusion.DeltaNetDecodeScans, GraphFusion.SequenceRowWrites, GraphFusion.SequenceRowReads]);
+                kinds.AddRange([GraphFusion.SequenceRowWrites, GraphFusion.SequenceRowReads]);
             GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
-            (float[][] Rows, long[] Served) Decode(bool together)
+            (float[][] Rows, long[] Served, long Mixers) Decode(bool together)
             {
                 long[] before = kinds.Select(executor.RegionsServed).ToArray();
+                long mixers = executor.RegionsServed(GraphFusion.DeltaNetStep);
                 using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
                 ((StandardDecoderModel)model).BatchedDecodeAttentionDisabledForTests = !together;
                 if (model is Qwen35RuntimeModel qwen) qwen.BatchedDecodeRegionsDisabledForTests = !together;
@@ -264,13 +265,16 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
                     Assert.True(slots.TryForwardBatchedFusedDecode(ids, tokens, length.Select(n => n + step).ToArray(), logits));
                     rows.AddRange(logits.Select(row => (float[])row.Clone()));
                 }
-                return (rows.ToArray(), kinds.Select((kind, i) => executor.RegionsServed(kind) - before[i]).ToArray());
+                return (rows.ToArray(), kinds.Select((kind, i) => executor.RegionsServed(kind) - before[i]).ToArray(),
+                    executor.RegionsServed(GraphFusion.DeltaNetStep) - mixers);
             }
             var alone = Decode(together: false);
             var together = Decode(together: true);
             output.WriteLine($"{family}: " + string.Join(", ", kinds.Select((kind, i) => $"{kind} {together.Served[i]}")));
             Assert.All(alone.Served, served => Assert.Equal(0, served));
             Assert.All(together.Served, served => Assert.True(served > 0));
+            // A delta-net layer's mixer is one kernel for every request's row, or one for each request.
+            if (family.StartsWith("qwen4exp", StringComparison.Ordinal)) Assert.Equal(3 * together.Mixers, alone.Mixers);
             for (int r = 0; r < alone.Rows.Length; r++) AssertSameBits(alone.Rows[r], together.Rows[r], $"{family}, row {r}");
         }
         finally

@@ -37,6 +37,13 @@ namespace TensorSharp.Graph
         /// with destination leaf 6), the live state read and left as it was: the commit steps the kept rows on it again, in
         /// place (the direct engines' verify scan and replay). Elsewhere the window keeps a state after every row.</summary>
         public bool WindowStateInPlace { get; init; }
+        /// <summary>The widest verify window that runs so (<see cref="WindowStateInPlace"/>), which is also the room a slot keeps for
+        /// the saved inputs: a wider one keeps a state after every row.</summary>
+        public int WindowStateRows { get; init; } = 8;
+        /// <summary>The widest verify window for which it serves <see cref="GraphFusion.DeltaNetStep"/>, a gated delta-net layer's
+        /// whole mixer as one operation, as it does for the rows of decoding sequences; 0 where it has no such operation. A family
+        /// emits the region, and a window's in-projection as one packed product, only up to it.</summary>
+        public int DeltaNetStepRows { get; init; }
         /// <summary>A verify window's delta-net regions (prep, gated norm) read their inputs where a packed in-projection put
         /// them, a packed row apart: the window takes the projection as one product, as decode rows do, instead of a product
         /// per row block.</summary>
@@ -127,9 +134,10 @@ namespace TensorSharp.Graph
         /// <summary>Serves <see cref="GraphFusion.InklingAttention"/> regions (a relative-bias attention whose keys are
         /// found from the positions: no mask, no distance index) as one kernel.</summary>
         public bool RelativeBiasAttention { get; init; }
-        /// <summary>Serves <see cref="GraphFusion.DeltaNetDecodeConvs"/> and <see cref="GraphFusion.DeltaNetDecodeScans"/>
-        /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
-        /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
+        /// <summary>Runs a gated delta-net layer's decode step over several sequences, each on its own window and state, as one
+        /// dispatch (<see cref="GraphFusion.DeltaNetStep"/>, <see cref="DeltaNetStepRows"/>) or two
+        /// (<see cref="GraphFusion.DeltaNetDecodeConvs"/> and <see cref="GraphFusion.DeltaNetDecodeScans"/>). A family emits the
+        /// batched form only where this holds: as ops it costs more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
         /// <summary>The batched decode attention and K/V stores (<see cref="IGraphExecutor.TakesBatchedDenseDecodeAttention"/>,
         /// <see cref="IGraphExecutor.TakesBatchedDecodeKvStores"/>) also take sliding windows, rings past their first lap, and

@@ -24,16 +24,19 @@ namespace tsg
 // it off, another number takes the parts of that mask (measurements). A graph built before a change keeps its nodes.
 enum MetalStepPart : int
 {
-    METAL_STEP_DENSE = 1,   // products with dense Q8_0 matrices (TSG_GRAPH_DENSE_ROWS)
-    METAL_STEP_MOE = 2,     // whole expert layers (TSG_GRAPH_STEP_MOE)
-    METAL_STEP_HC = 4,      // hyper-connections (TSG_GRAPH_STEP_HC_READ, TSG_GRAPH_STEP_HC_WRITE)
-    METAL_STEP_ALL = 7,
+    METAL_STEP_DENSE = 1,       // products with dense Q8_0 matrices (TSG_GRAPH_DENSE_ROWS)
+    METAL_STEP_MOE = 2,         // whole expert layers (TSG_GRAPH_STEP_MOE)
+    METAL_STEP_HC = 4,          // hyper-connections (TSG_GRAPH_STEP_HC_READ, TSG_GRAPH_STEP_HC_WRITE)
+    METAL_STEP_DELTA_NET = 8,   // gated delta-net layers: kernels of tsg_metal_gdn_step.h, for every Apple GPU ggml-metal runs on
+    METAL_STEP_ALL = 15,
 };
 void metal_step_set_parts(int mask);   // -1: the default
 int metal_step_parts();
+bool metal_step_takes_part(MetalStepPart part);   // by the mask alone
 
-// The part runs on this backend: a Metal GPU of the M5's generation (or a Metal 4 device with TS_METAL_TENSOR_ENABLE=1, ggml's own
-// rule) that compiles the kernels and keeps a product's operands where they expect them. Said once on stderr when it does not.
+// The part (but the delta-net layers') runs on this backend: a Metal GPU of the M5's generation (or a Metal 4 device with
+// TS_METAL_TENSOR_ENABLE=1, ggml's own rule) that compiles the kernels and keeps a product's operands where they expect them. Said
+// once on stderr when it does not.
 bool metal_step_available(ggml_backend* backend, MetalStepPart part);
 bool metal_step_runs(ggml_backend* backend);   // the same whatever the mask
 

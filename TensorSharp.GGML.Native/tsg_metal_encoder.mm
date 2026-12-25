@@ -17,7 +17,7 @@ namespace
     }
 }
 
-id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, std::initializer_list<Range> reads, std::initializer_list<Range> writes)
+id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, const Range* reads, std::size_t nreads, const Range* writes, std::size_t nwrites)
 {
     std::lock_guard<std::mutex> lock(mu_);
     if (encoder_ == nil)
@@ -29,15 +29,15 @@ id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, std::ini
         reads_.clear();
         writes_.clear();
     }
-    else if (std::any_of(writes.begin(), writes.end(), [&](const Range& r) { return overlaps(writes_, r) || overlaps(reads_, r); })
-             || std::any_of(reads.begin(), reads.end(), [&](const Range& r) { return overlaps(writes_, r); }))
+    else if (std::any_of(writes, writes + nwrites, [&](const Range& r) { return overlaps(writes_, r) || overlaps(reads_, r); })
+             || std::any_of(reads, reads + nreads, [&](const Range& r) { return overlaps(writes_, r); }))
     {
         [encoder_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
         reads_.clear();
         writes_.clear();
     }
-    reads_.insert(reads_.end(), reads.begin(), reads.end());
-    writes_.insert(writes_.end(), writes.begin(), writes.end());
+    reads_.insert(reads_.end(), reads, reads + nreads);
+    writes_.insert(writes_.end(), writes, writes + nwrites);
     return encoder_;
 }
 

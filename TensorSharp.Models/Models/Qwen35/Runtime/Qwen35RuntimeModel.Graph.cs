@@ -442,6 +442,10 @@ namespace TensorSharp.Models
             ? TensorComputePrimitives.GetStoragePointer(t)
             : GraphIdentity.Of(t.Storage, t.StorageOffset);
 
+        /// <summary>Tests: a step's delta-net mixers are emitted as on an executor without an operation for a whole one, not as
+        /// regions (<see cref="GraphFusion.DeltaNetStep"/>).</summary>
+        internal bool DeltaNetStepRegionsDisabledForTests { get; set; }
+
         /// <summary>Tests: a batched verify's sequences' scans run each in place, not as one region
         /// (<see cref="GraphFusion.DeltaNetScans"/>).</summary>
         internal bool DeltaNetScanRegionsDisabledForTests { get; set; }
@@ -517,7 +521,15 @@ namespace TensorSharp.Models
                 && _quantWeights.TryGetValue(inProj, out var prefillWeight)
                 && prefillWeight.GgmlType == (int)GgmlTensorType.Q8_0 && prefillWeight.Scale == 1.0f;
             if (packedPrefill && packedRagged) PackedRaggedPrefillLayersForTests++;
-            bool split = !isPacked || (step.Rows > step.Sequences && !windowViews && !packedPrefill);
+            // A decode row or a verify window whose whole mixer the executor runs as one operation (GraphFusion.DeltaNetStep). The
+            // region reads its operands where a packed projection put them: a window then takes that as one product too.
+            int stepRows = InPlaceRecurrentState && !DeltaNetStepRegionsDisabledForTests ? GraphExecutor.Capabilities.DeltaNetStepRows : 0;
+            bool StepRegion(DeviceGdnState state, int count)
+                => stepRows > 0 && (step.RecurrentSnapshots && count > 1 ? count <= stepRows && state.WindowInPlace(count) : count == 1);
+            bool stepRegions = stepRows > 0 && step.Rows > step.Sequences && step.RecurrentSnapshots;
+            for (int s = 0; stepRegions && s < step.Sequences; s++)
+                stepRegions = StepRegion((DeviceGdnState)step.SequenceState(s, layer), step.Counts[s]);
+            bool split = !isPacked || (step.Rows > step.Sequences && !windowViews && !packedPrefill && !stepRegions);
             bool packedSoloVerify = _cudaPackedSoloVerify && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
                 && step.IsVerification && step.Sequences == 1 && step.Rows is >= 2 and <= 5 && step.Rank < 0
                 && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null && !AnyExpertLayerOffloaded()
@@ -642,18 +654,33 @@ namespace TensorSharp.Models
             var parts = new int[step.Sequences];
             var waiting = new List<(int Sequence, int[] Srcs, long Rows, Func<int, int> Then)>();
 
-            // A sequence's in-projection blocks: qkv, z (and z as [dv, vHeads, count] where it is read in place), beta, alpha.
+            // A sequence's in-projection blocks where they lie: products of their own, or parts of the packed rows.
+            (int Qkv, int Z, int Beta, int Alpha) Blocks(int s)
+            {
+                int count = step.Counts[s];
+                if (split)
+                {
+                    long col = step.First[s];
+                    return (step.Sequences == 1 ? qkvAll : step.View2(qkvAll, channels, count, channels * f, col * channels * f),
+                        step.Sequences == 1 ? zAll : step.View2(zAll, v, count, v * f, col * v * f),
+                        step.Sequences == 1 ? betaAll : step.View2(betaAll, vHeads, count, vHeads * f, col * vHeads * f),
+                        step.Sequences == 1 ? alphaAll : step.View2(alphaAll, vHeads, count, vHeads * f, col * vHeads * f));
+                }
+                long row0 = step.First[s] * nb1;
+                return (step.View2(proj, channels, count, nb1, row0), step.View2(proj, v, count, nb1, row0 + channels * f),
+                    step.View2(proj, vHeads, count, nb1, row0 + (channels + v) * f),
+                    step.View2(proj, vHeads, count, nb1, row0 + (channels + v + vHeads) * f));
+            }
+
+            // As the mixer's ops read them: qkv, z (and z as [dv, vHeads, count] where it is read in place), beta, alpha.
             (int Qkv, int Z, int Z4, int Beta, int Alpha) Operands(int s)
             {
                 int count = step.Counts[s];
                 long row0 = step.First[s] * nb1;
                 if (split)
                 {
-                    long col = step.First[s];
-                    return (step.Sequences == 1 ? qkvAll : step.View2(qkvAll, channels, count, channels * f, col * channels * f),
-                        step.Sequences == 1 ? zAll : step.View2(zAll, v, count, v * f, col * v * f), -1,
-                        step.Sequences == 1 ? betaAll : step.View2(betaAll, vHeads, count, vHeads * f, col * vHeads * f),
-                        step.Sequences == 1 ? alphaAll : step.View2(alphaAll, vHeads, count, vHeads * f, col * vHeads * f));
+                    var (qkv, z, beta, alpha) = Blocks(s);
+                    return (qkv, z, -1, beta, alpha);
                 }
                 if ((windowViews || packedPrefill) && count > 1)
                 {
@@ -793,6 +820,8 @@ namespace TensorSharp.Models
                 int count = step.Counts[s], sequence = s;   // (Rest runs after the loop for a scanned sequence)
                 var state = (DeviceGdnState)step.SequenceState(s, layer);
 
+                // The whole mixer of these rows is one region (GraphFusion.DeltaNetStep), its ops the same as without it.
+                bool whole = !together && StepRegion(state, count);
                 int qkv, z, betaRaw = -1, alphaRaw = -1, z4, window;
                 if (together)
                 {
@@ -800,7 +829,12 @@ namespace TensorSharp.Models
                 }
                 else
                 {
-                    (qkv, z, z4, betaRaw, alphaRaw) = Operands(s);
+                    if (whole)
+                    {
+                        (qkv, z, betaRaw, alphaRaw) = Blocks(s);
+                        z4 = -1;
+                    }
+                    else (qkv, z, z4, betaRaw, alphaRaw) = Operands(s);
                     window = step.State(state.Conv, GraphFormat.F32, convRows, channels);
                 }
                 // A verify window leaves the live window alone: the commit sets it from the conv history.
@@ -820,6 +854,29 @@ namespace TensorSharp.Models
                 else
                 {
                     s4 = step.Reshape(step.State(state.Ssm, GraphFormat.F32, dk, dv, vHeads), dk, dv, vHeads, 1);
+                }
+
+                int history = -1;
+                if (whole)
+                {
+                    int planes = -1;
+                    if (keep)
+                    {
+                        EnsureVerifyBuffers(state, count, step, s);
+                        planes = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
+                        history = HistoryView(state, count);
+                    }
+                    step.BeginFused(GraphFusion.DeltaNetStep,
+                        keep ? [qkv, z, alphaRaw, betaRaw, convW, dt, a, ssmNorm, window, s4, planes, history]
+                             : [qkv, z, alphaRaw, betaRaw, convW, dt, a, ssmNorm, window, s4],
+                        [dk, kHeads, dv, vHeads, MixerSigmoidGate ? 1 : 0, _convKernel, keep ? 1 : 0, keep ? state.SavedInputRows : 0], [eps]);
+                    if (!split)
+                    {
+                        qkv = step.Cont(qkv);
+                        z = step.Cont(z);
+                        betaRaw = step.Cont(betaRaw);
+                        alphaRaw = step.Cont(alphaRaw);
+                    }
                 }
 
                 // A prompt chunk's whole mixer, from its projections to the gated output, is one region a backend
@@ -871,7 +928,7 @@ namespace TensorSharp.Models
                     Save(g, 1, vHeads, 2 * qkBytes + vBytes);
                     Save(beta, 1, vHeads, 2 * qkBytes + vBytes + gateBytes);
                 }
-                if (scans && inPlaceWindow)
+                if (scans && inPlaceWindow && !whole)
                 {
                     int saved = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
                     waiting.Add((s, new[] { q4, k4, v4, g, beta, s4, saved }, state.BackingRows, Rest));
@@ -903,7 +960,7 @@ namespace TensorSharp.Models
                             step.Alias(gdn, verify, 0, fallback);
                         }
                         // (Together, the prep region wrote it.)
-                        if (!together) step.Effect(step.Op(GraphOp.Cpy, convIn, HistoryView(state, count)));
+                        if (!together) step.Effect(step.Op(GraphOp.Cpy, convIn, history >= 0 ? history : HistoryView(state, count)));
                     }
                     else if (!prefillScans)
                     {
@@ -924,7 +981,7 @@ namespace TensorSharp.Models
                         return -1;
                     }
                     int gated = GatedNorm(y, zh, stridedGate: packedPrefill, prefillNorm: packedPrefill ? 2 : 0);
-                    if (mixer) step.EndFused(stackalloc[] { gated });
+                    if (mixer || whole) step.EndFused(stackalloc[] { gated });
                     return step.Reshape(gated, v, count);
                 }
             }
@@ -1013,15 +1070,37 @@ namespace TensorSharp.Models
                 bool packedRows = proj >= 0;
                 long qkvPitch = packedRows ? nb1 : channels * f;
                 int qkvRows = packedRows ? step.View2(proj, channels, n, nb1, 0) : qkvAll;                      // [channels, n]
-                int betaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v) * f)) : betaAll;
-                int alphaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f)) : alphaAll;
+                int betaRaw = packedRows ? step.View2(proj, vHeads, n, nb1, (channels + v) * f) : betaAll;
+                int alphaRaw = packedRows ? step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f) : alphaAll;
+                int[] windows = null, states = null;
+                int Window(int s) => windows != null ? windows[s]
+                    : step.State(((DeviceGdnState)step.SequenceState(s, layer)).Conv, GraphFormat.F32, convRows, channels);
+                int State(int s) => states != null ? states[s] : LiveState((DeviceGdnState)step.SequenceState(s, layer));
+
+                // All of it one region where the executor runs a layer's step as one operation: each sequence's window and state behind
+                // the rows' operands.
+                bool whole = stepRows > 0;
+                if (whole)
+                {
+                    int zRows = packedRows ? step.View2(proj, v, n, nb1, channels * f) : zAll;
+                    var all = new int[8 + 2 * n];
+                    new[] { qkvRows, zRows, alphaRaw, betaRaw, convW, dt, a, ssmNorm }.CopyTo(all, 0);
+                    var (w, m) = (new int[n], new int[n]);
+                    for (int s = 0; s < n; s++) (all[8 + 2 * s], all[9 + 2 * s]) = (w[s], m[s]) = (Window(s), State(s));
+                    (windows, states) = (w, m);
+                    step.BeginFused(GraphFusion.DeltaNetStep, all, [dk, kHeads, dv, vHeads, MixerSigmoidGate ? 1 : 0, _convKernel, 0, 0], [eps]);
+                }
+                if (packedRows)
+                {
+                    betaRaw = step.Cont(betaRaw);
+                    alphaRaw = step.Cont(alphaRaw);
+                }
 
                 // The convolutions: each sequence's [window | row], its window advanced past the row.
                 var srcs = new int[2 + n];
                 srcs[0] = qkvRows;                                                                               // the rows in place
                 srcs[1] = convW;
-                for (int s = 0; s < n; s++)
-                    srcs[2 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Conv, GraphFormat.F32, convRows, channels);
+                for (int s = 0; s < n; s++) srcs[2 + s] = Window(s);
                 bool packedDecode = !PackedDecodeRegionsDisabledForTests;
                 if (packedDecode) step.BeginFused(GraphFusion.DeltaNetDecodeActivatedConvs, srcs, stackalloc long[] { n });
                 step.BeginFused(GraphFusion.DeltaNetDecodeConvs, srcs, stackalloc long[] { n });
@@ -1040,7 +1119,7 @@ namespace TensorSharp.Models
                 if (packedDecode) step.EndFused(stackalloc[] { conv });
                 srcs = new int[5 + n];
                 srcs[0] = conv; srcs[1] = alphaRaw; srcs[2] = betaRaw; srcs[3] = dt; srcs[4] = a;
-                for (int s = 0; s < n; s++) srcs[5 + s] = LiveState((DeviceGdnState)step.SequenceState(s, layer));
+                for (int s = 0; s < n; s++) srcs[5 + s] = State(s);
                 if (packedDecode)
                     step.BeginFused(GraphFusion.DeltaNetDecodePackedScans, srcs, stackalloc long[] { dk, kHeads, dv, vHeads },
                         stackalloc[] { eps });
@@ -1088,6 +1167,7 @@ namespace TensorSharp.Models
                     ? step.View3(proj, dv, vHeads, n, dv * f, nb1, channels * f)
                     : step.Reshape(zAll, dv, vHeads, n);
                 int gated = GatedNorm(scores, gate, stridedGate: packedRows);
+                if (whole) step.EndFused(stackalloc[] { gated });
                 return step.MatMul(LayerName(layer, "ssm_out.weight"), step.Reshape(gated, v, n));
             }
         }

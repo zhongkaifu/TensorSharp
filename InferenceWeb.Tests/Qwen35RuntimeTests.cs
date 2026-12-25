@@ -3540,8 +3540,8 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCuda, false)]
     public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
-    /// <summary>ggml_metal serves the regions with TensorSharp's kernels (tsg_metal_gdn.mm), which follow ggml-metal's
-    /// ssm_conv and gated_delta_net: every row equals each sequence's own ops' bit for bit.</summary>
+    /// <summary>ggml_metal runs a layer's whole mixer as one kernel (GraphFusion.DeltaNetStep, tsg_metal_gdn_step.mm), over the rows
+    /// of every sequence or one for each of them: every row has the same bits either way.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(BackendType.GgmlMetal, true)]
     [InlineData(BackendType.GgmlMetal, false)]
@@ -3578,12 +3578,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
             } : null,
         }.Write(Path.Combine(_dir, packed ? "q35-batched-decode.gguf" : "q35-batched-decode-mixed.gguf"));
         const int sequences = 5, steps = 4;
+        bool metal = backend == BackendType.GgmlMetal;
         List<float[]> Run(bool batched, bool packDecode, out long served, out long packedServed)
         {
             using var model = Create(path, backend: backend);
             // The GGML executor is the backend's, shared by every model: the run's own count is the difference.
             var ggml = model.GraphExecutorForTests as TensorSharp.GGML.GgmlGraphExecutor;
-            long before = ggml?.DeltaNetDecodeRegionsServed ?? 0;
+            long before = ggml == null ? 0 : metal ? ggml.RegionsServed(TensorSharp.Graph.GraphFusion.DeltaNetStep) : ggml.DeltaNetDecodeRegionsServed;
             long packedBefore = ggml?.PackedDeltaNetDecodeRegionsServed ?? 0;
             model.BatchedDecodeRegionsDisabledForTests = !batched;
             model.BatchedDecodeRegionsForcedForTests = batched && backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal);
@@ -3612,7 +3613,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
                     length[i]++;
                 }
             }
-            served = (ggml?.DeltaNetDecodeRegionsServed ?? 0) - before;
+            served = (ggml == null ? 0 : metal ? ggml.RegionsServed(TensorSharp.Graph.GraphFusion.DeltaNetStep) : ggml.DeltaNetDecodeRegionsServed) - before;
             packedServed = (ggml?.PackedDeltaNetDecodeRegionsServed ?? 0) - packedBefore;
             Assert.Equal(batched, model.BatchedDecodeLayersForTests > 0);   // the batched form was emitted (or not), every backend
             foreach (string id in ids) model.OnSequenceReleased(id);
@@ -3633,9 +3634,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
             Assert.Equal(served, servedControl);
             Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_GDN_PACKED_DECODE") == "1" ? served : 0, packedServed);
         }
-        else Assert.Equal(0, servedControl);
-        // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
-        if (backend is BackendType.GgmlCuda or BackendType.GgmlMetal)
+        else if (!metal) Assert.Equal(0, servedControl);
+        // Each delta-net layer (three of the four), in every plan compiled: its convolutions and scans, or on ggml_metal its mixer, a
+        // region a sequence in the per-sequence form.
+        if (metal)
+            Assert.True(served >= 3 && served % 3 == 0 && servedControl >= 3 * sequences && servedControl % (3 * sequences) == 0,
+                $"delta-net mixers served: {served}, {servedControl} a sequence apart");
+        else if (backend == BackendType.GgmlCuda)
             Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
         else Assert.Equal(0, served);
     }
