@@ -319,6 +319,10 @@ namespace TensorSharp.Graph
         /// this shape. Each row then ends at its own cell, and the region's window may be the whole cache at no cost.</summary>
         bool TakesStepAttention(int headDim, int heads, int kvHeads) => false;
 
+        /// <summary>Whether such a region may also select the cells its rows see (<see cref="GraphFusion.SelectedStepAttention"/>), by index
+        /// keys of this width, so many queries a row and blocks of so many cells.</summary>
+        bool TakesStepSelection(int indexDim, int queries, int block) => false;
+
         /// <summary>Host work to run while the device runs the next recorded step: after its launch, before anything waits for
         /// its outputs (a recorded step leaves the host idle for its whole run). False where the executor runs no recorded
         /// steps to hide it behind: the caller then does the work itself, or not at all.</summary>

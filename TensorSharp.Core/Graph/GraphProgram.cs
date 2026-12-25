@@ -675,6 +675,16 @@ namespace TensorSharp.Graph
         /// width, the requests. Fp: the norm's eps, the rotary's base, frequency scale and attention factor. Result: the last write, to be
         /// taken as an effect.</summary>
         RingKeys = 80,
+
+        /// <summary><see cref="StepAttention"/> of a layer whose rows select the cells they see by an index of their sequence's blocks
+        /// (a block: consecutive cells, one key in the row of its last cell): of the blocks complete at its own cell a row sees those that
+        /// its index queries score highest (the sum over the queries of the positive products with the block's key), and the cells behind
+        /// the last of them up to its own. A row with no more such blocks than it keeps sees all its cells, whatever the scores. Inputs:
+        /// those of <see cref="StepAttention"/> up to the gate, then the rows' index queries as projected [i, queries, rows] and the F32
+        /// weight of their norm [i] (they turn as Q does); then each sequence's K and V caches, the I64 cells of its rows and its index
+        /// [2 * i, capacity] (F16: a cell's own key, then its block's). Ip: whether there is a gate, the rotary's width, the cells of the
+        /// longest window, the cells of a block, the blocks a row keeps, the sequences. Fp and result: those of <see cref="StepAttention"/>.</summary>
+        SelectedStepAttention = 81,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

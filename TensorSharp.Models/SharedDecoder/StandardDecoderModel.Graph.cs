@@ -4731,32 +4731,57 @@ namespace TensorSharp.Models
         /// <see cref="GraphFusion.StepAttention"/> region need not span more of a longer cache.</summary>
         protected virtual int DenseDecodeCells => int.MaxValue;
 
+        /// <summary>How a layer's rows select the cells they see (<see cref="GraphFusion.SelectedStepAttention"/>): every row's index queries
+        /// as projected [i, queries, rows], the weight of their norm, each sequence's index, the cells of a block and the blocks a row keeps.</summary>
+        protected readonly record struct StepAttentionSelection(int Queries, string QueryNorm, int[] Index, int Block, int Kept);
+
+        /// <summary>The selection of <paramref name="layer"/>'s rows in a step some of whose rows do not see all their cells
+        /// (<see cref="HasPlainDenseDecodeAttention"/>), whose attention becomes one region with it; null where the region cannot make it,
+        /// and then nothing is emitted. The ops that <see cref="EmitAttentionMask"/> emits for the layer afterwards select for every sequence
+        /// of the step alike, wherever its rows stand: they are the region's.</summary>
+        protected virtual StepAttentionSelection? BeginStepSelection(GraphStep step, int layer, int x) => null;
+
+        /// <summary>Whether the attention of a step with so many rows of each sequence may be one operation, as far as its shape says.</summary>
+        private protected bool MayTakeStepAttention(int[] counts)
+        {
+            int most = GraphExecutor?.Capabilities.StepAttentionRows ?? 0;
+            return most > 0 && !StepAttentionRegionDisabledForTests && counts.Length <= 64 && Array.TrueForAll(counts, count => count <= most);
+        }
+
         /// <summary>Opens a <see cref="GraphFusion.StepAttention"/> region over the rest of <paramref name="layer"/>'s attention where the
-        /// executor may take it: few text rows of each sequence, written by index and attending their sequence's cells up to their own.
+        /// executor may take it: few text rows of each sequence, written by index and attending their sequence's cells up to their own, or those
+        /// of them that a selection keeps (<see cref="GraphFusion.SelectedStepAttention"/>).
         /// Its projections' blocks are the arguments. <paramref name="window"/>: the cells that its rows can see, which its ops' masks cover too.
         /// The operation ends at each row's own cell whatever the window, so that is all the cells there are, and one graph of a width serves a
         /// request wherever it stands. (In windows of 256 cells two fifths of the plans that Qwen4-35B-A3B's agent tasks built on an M5 Pro were
         /// those of another window; with a window of its own for each sequence, sixteen verifying four rows were traced anew at every other step.)
         /// </summary>
-        private bool BeginStepAttention(GraphStep step, int layer, int q, int k, int v, int gate, int d, int dv, int heads, int kvHeads, int kvType, out int window)
+        private bool BeginStepAttention(GraphStep step, int layer, int x, int q, int k, int v, int gate, int d, int dv, int heads, int kvHeads, int kvType, out int window)
         {
             window = 0;
-            int most = GraphExecutor.Capabilities.StepAttentionRows;
-            if (most <= 0 || StepAttentionRegionDisabledForTests || step.Sequences > 64 || step.Degree != 1 || step.PositionTable >= 0 || step.OpensFullAttentionCells
+            if (!MayTakeStepAttention(step.Counts) || step.Degree != 1 || step.PositionTable >= 0 || step.OpensFullAttentionCells
                 || kvType != GraphFormat.F16 || d != dv || ValueIsKeyOf(layer) || SlidingWindow(layer) > 0 || _kvSharers[layer] || AttentionSinksWeight(layer) != null
-                || !HasPlainDenseDecodeAttention(step, layer) || AnyExpertLayerOffloaded() || !GraphExecutor.TakesStepAttention(d, heads, kvHeads))
+                || AnyExpertLayerOffloaded() || !GraphExecutor.TakesStepAttention(d, heads, kvHeads))
                 return false;
             if (StepAttentionPrepOf(layer) is not { Rotary: { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null } rope } prep) return false;
             int n = step.Sequences;
             int cells = 0;
             for (int s = 0; s < n; s++)
             {
-                if (step.Counts[s] > most || step.FloorOf(s) > 0 || RingWrapped(layer, step.Starts[s], step.Counts[s])) return false;
+                if (step.FloorOf(s) > 0 || RingWrapped(layer, step.Starts[s], step.Counts[s])) return false;
                 cells = Math.Max(cells, CacheCells(layer, step.Slots[s].Capacity));
             }
-            window = Math.Min(cells, DenseDecodeCells);
-            var inputs = new List<int>(7 + 3 * n) { q, k, v, step.Weight(prep.QueryNorm), step.Weight(prep.KeyNorm), step.Positions };
+            bool dense = HasPlainDenseDecodeAttention(step, layer);
+            StepAttentionSelection? selection = dense ? null : BeginStepSelection(step, layer, x);
+            if (!dense && selection is null) return false;
+            window = dense ? Math.Min(cells, DenseDecodeCells) : cells;
+            var inputs = new List<int>(9 + 4 * n) { q, k, v, step.Weight(prep.QueryNorm), step.Weight(prep.KeyNorm), step.Positions };
             if (gate >= 0) inputs.Add(gate);
+            if (selection is { } chosen)
+            {
+                inputs.Add(chosen.Queries);
+                inputs.Add(step.Weight(chosen.QueryNorm));
+            }
             for (int s = 0; s < n; s++)
             {
                 Slot slot = step.Slots[s];
@@ -4764,8 +4789,12 @@ namespace TensorSharp.Models
                 inputs.Add(step.State(slot.K[layer][step.RankIndex], kvType, d, capacity, kvHeads));
                 inputs.Add(step.State(slot.V[layer][step.RankIndex], kvType, dv, capacity, kvHeads));
                 inputs.Add(step.WriteRows(step.Starts[s], step.Counts[s], s));
+                if (selection is { } own) inputs.Add(own.Index[s]);
             }
-            step.BeginFused(GraphFusion.StepAttention, CollectionsMarshal.AsSpan(inputs), stackalloc long[] { gate >= 0 ? 1 : 0, rope.Dims, window, n },
+            ReadOnlySpan<long> ip = selection is { } kept
+                ? stackalloc long[] { gate >= 0 ? 1 : 0, rope.Dims, window, kept.Block, kept.Kept, n }
+                : stackalloc long[] { gate >= 0 ? 1 : 0, rope.Dims, window, n };
+            step.BeginFused(dense ? GraphFusion.StepAttention : GraphFusion.SelectedStepAttention, CollectionsMarshal.AsSpan(inputs), ip,
                 stackalloc[] { Config.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor, AttentionScale(layer) });
             return true;
         }
@@ -4822,7 +4851,7 @@ namespace TensorSharp.Models
             IGraphExecutor executor = GraphExecutor;
             GraphCapabilities caps = executor.Capabilities;
             int wholeWindow = 0;
-            bool whole = !own && BeginStepAttention(step, layer, q, k, v, gate, d, dv, heads, kvHeads, kvType, out wholeWindow);
+            bool whole = !own && BeginStepAttention(step, layer, x, q, k, v, gate, d, dv, heads, kvHeads, kvType, out wholeWindow);
             // Decode rows and short chunks (a verify window) are written by index.
             bool Indexed(int count) => count <= SmallChunkRows || caps.IndexedCacheWrites
                 || ((caps.PaddedCacheAttention || (PadsPromptWindowsOnVulkan && _backend == BackendType.GgmlVulkan)) && kvType != GraphFormat.F32);

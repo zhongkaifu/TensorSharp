@@ -334,6 +334,10 @@ namespace TensorSharp.GGML
         public bool TakesStepAttention(int headDim, int heads, int kvHeads)
             => Capabilities.StepAttentionRows > 0 && GgmlNative.TSGgml_MetalStepAttentionTakes(headDim, heads, kvHeads) != 0;
 
+        // The one shape that tsg_step_attn.metal's kernels are written for.
+        public bool TakesStepSelection(int indexDim, int queries, int block)
+            => Capabilities.StepAttentionRows > 0 && (indexDim, queries, block) == (128, 4, 4);
+
         public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
             => _batchDenseDecodeAttention && (Backend == GgmlBackendType.Metal ? heads % kvHeads == 0 : heads == 16)
                 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
