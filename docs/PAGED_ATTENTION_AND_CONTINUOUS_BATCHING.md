@@ -520,12 +520,19 @@ prefixes, before it admits a request and after it keeps one
 (`IPrefixCacheModel.QueryHostMemoryDeficitBytes`). The host spare that clones and
 holder pools are sized against is bounded the same way. Elsewhere nothing changes.
 
-The eviction also keeps the newest state of the most recently used conversation,
-as critical memory pressure does. That state is where the next agent round or user
-turn continues, and the conversation's next prefill would use the same amount of memory again.
-Qwen4-35B-A3B on a 48 GB Mac ran 0.3–4 GB under the reserve. Without this rule, each round
-reused only the 7–22K-token shared system prompt and processed up to 44K
-conversation tokens again.
+The eviction leaves what is about to be read again, since the next prefill would only
+use the same amount of memory once more. An arriving request is planned first, and what it
+continues from stays. While the shortage is at most half of that reserve
+(`IPrefixCacheModel.ToleratedMemoryDeficitBytes`), so do the states of the
+conversations likely to go on within moments: as many as requests were in flight at once
+over the last two to four minutes, and one more, such as an agent waiting for its
+sub-agents. They go when no request has come for two minutes. After that, and when the machine is
+shorter still, only the most recently used conversation keeps its state, as under
+critical memory pressure.
+Qwen4-35B-A3B on a 48 GB Mac runs 0.3–4 GB under the reserve. Without the last rule, each
+agent round reused only the 7–22K-token shared system prompt and processed up to 44K
+conversation tokens again; without the others, four agents at once lost 8 of their 32
+later turns' states when the machine was 4–480 MiB short, and lose none at 1.5 GB.
 
 That figure cannot see a full GPU working set when the weights are mapped: their clean
 file pages count as available. Qwen 3.8 Flash Next on `ggml_metal` therefore also

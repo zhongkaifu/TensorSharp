@@ -36,6 +36,8 @@ internal sealed class EvictionLists
 
     internal static LruKind KindOf(byte listId) => listId <= TierCount ? LruKind.Leaf : LruKind.State;
 
+    internal static EvictionTier TierOf(byte listId) => (EvictionTier)((listId - 1) % TierCount);
+
     internal RadixNode? First(LruKind kind, EvictionTier tier) => _head[ListId(kind, tier)];
 
     internal RadixNode? First(byte listId) => _head[listId];

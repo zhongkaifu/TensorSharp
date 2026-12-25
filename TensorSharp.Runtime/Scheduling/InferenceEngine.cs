@@ -682,7 +682,14 @@ namespace TensorSharp.Runtime.Scheduling
                     try
                     {
                         // Wait for at least one command to arrive.
-                        if (!_commands.Reader.WaitToReadAsync(_shutdownCts.Token).AsTask().GetAwaiter().GetResult())
+                        Task<bool> command = _commands.Reader.WaitToReadAsync(_shutdownCts.Token).AsTask();
+                        // What the prefix cache holds over a shortage of memory for turns expected within moments goes when none came.
+                        if (_executor.RadixCache is { HoldsOverShortage: true } cache
+                            && Task.WaitAny([command], cache.LiveConversationMs) < 0
+                            && Volatile.Read(ref _computeGate) is not { IsOpen: false })
+                            lock (_model.GpuComputeLock)
+                                cache.ReleaseHeldOverShortage();
+                        if (!command.GetAwaiter().GetResult())
                             break;
                     }
                     catch (OperationCanceledException) { break; }
