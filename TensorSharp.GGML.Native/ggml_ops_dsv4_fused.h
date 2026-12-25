@@ -151,6 +151,10 @@ enum tsg_dsv4_fused_kind : int32_t
     // Its rows, normed and gated: such a node src[0], the gates' rows src[1] [128 i0, i1] as F32 or F16 and the norm's weight src[2] [128]
     // -> F32 [128 i0, i1], i0 the value heads and i1 the rows, or F16: the TSG_GRAPH_HALF_ROWS node of those rows.
     TSG_GRAPH_GDN_OUTPUTS       = 48,
+    // Attention of every row over every key, without a mask, on ggml_metal (tsg_metal_full_attn.h; no other backend builds the node):
+    // softmax(q k^T f0) v of q = src[0] F32 [D, T, H], k = src[1] and v = src[2], F16 or F32 [D, cells, HKV], all of any strides
+    // -> F32 [D, H, T + metal_full_attention_rows], the result in the first T rows and the kernels' halves of k and v behind it.
+    TSG_GRAPH_FULL_ATTENTION    = 49,
 };
 
 #define TSG_TOP_K_MAX 2048

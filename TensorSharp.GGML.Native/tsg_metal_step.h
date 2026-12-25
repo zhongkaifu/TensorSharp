@@ -35,7 +35,9 @@ enum MetalStepPart : int
     METAL_STEP_DRAFT = 16,      // a DFlash2 drafter's convolutions and selector walk: kernels of tsg_metal_draft.h, for every Apple GPU too
     METAL_STEP_ATTENTION = 32,  // the attention of a step's few rows over dense caches, from the projections to the gated output, and the
                                 // keys of an index of its blocks: kernels of tsg_metal_step_attn.h
-    METAL_STEP_ALL = 63,
+    METAL_STEP_FULL_ATTENTION = 64,   // attention without a mask, of more rows than a step's few (a picture tower's): kernels of
+                                      // tsg_metal_full_attn.h, on the tensor API too
+    METAL_STEP_ALL = 127,
 };
 void metal_step_set_parts(int mask);   // -1: the default
 int metal_step_parts();

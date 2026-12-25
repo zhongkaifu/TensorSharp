@@ -126,6 +126,27 @@ private:
     int answer_ = 0;   // 0 untried, 1 the kernels run here, -1 they do not
 };
 
+// Whether a kernel that looks where this device keeps a cooperative matrix's elements finds them where the kernels beside it expect
+// them: it counts what lies elsewhere in buffer(0), in one threadgroup of one simdgroup. Throws when it does not run.
+inline bool probe_passes(ggml_metal_device_t dev, id<MTLComputePipelineState> probe, NSUInteger threads = 32)
+{
+    id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+    id<MTLBuffer> wrong = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (wrong == nil) throw std::runtime_error("no memory");
+    *static_cast<std::uint32_t*>(wrong.contents) = 0;
+    id<MTLCommandBuffer> commands = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
+    [enc setComputePipelineState:probe];
+    [enc setBuffer:wrong offset:0 atIndex:0];
+    [enc setBuffer:wrong offset:128 atIndex:1];   // (tensors that are only asked for their layout)
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    [enc endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("the layout probe did not run");
+    return *static_cast<const std::uint32_t*>(wrong.contents) == 0;
+}
+
 // Buffers a kernel reaches through device addresses in its argument tables: each is made resident for the encoder once.
 class Addresses
 {

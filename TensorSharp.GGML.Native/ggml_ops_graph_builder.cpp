@@ -45,6 +45,7 @@
 #include "tsg_metal_gdn_step.h"
 #include "tsg_metal_step_attn.h"
 #include "tsg_metal_draft.h"
+#include "tsg_metal_full_attn.h"
 #include "tsg_metal_decode_attn.h"
 #include "tsg_gdn_batch.h"
 #endif
@@ -1319,6 +1320,9 @@ namespace
 
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width);
+#if defined(TSG_GGML_USE_METAL)
+    ggml_tensor* try_full_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale);
+#endif
 #if defined(TSG_GGML_USE_CUDA)
     ggml_backend_t inkling_backend();
     ggml_tensor* try_cuda_qsa_index_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
@@ -2173,7 +2177,7 @@ namespace
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
-            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_GDN_OUTPUTS);
+            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_FULL_ATTENTION);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2399,6 +2403,8 @@ namespace
             return tsg::metal_draft_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_PROMPT_EXPERTS)
             return tsg::metal_prompt_experts_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_FULL_ATTENTION)
+            return tsg::metal_full_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_nodes_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -3220,6 +3226,9 @@ namespace
                 return out;
             }
 #if defined(TSG_GGML_USE_METAL)
+            if (mask == nullptr && width <= 0 && sinks == nullptr && max_bias == 0.0f && softcap == 0.0f && !exact_f32)
+                if (ggml_tensor* full = try_full_attention(g, q, k, v, scale))
+                    return full;
             // Query heads that share a key/value head, over a cache long enough: together on TensorSharp's kernel.
             if (g_backend_type == BACKEND_TYPE_METAL && width <= 0 && sinks == nullptr && max_bias == 0.0f && softcap == 0.0f && !exact_f32
                 && !tensor_cores && g->dit_regions == 0 && g->fast_convs == 0 && q->ne[1] >= kGqaAttentionTokens && k->ne[1] >= kGqaAttentionCells && tsg::metal_gqa_attention_takes(q, k, v, mask)
@@ -3682,6 +3691,26 @@ namespace
         if (g_backend_type != BACKEND_TYPE_CUDA || !tensor_core_linear_of(a, l) || l.bias == nullptr || l.residual || l.gelu)
             return nullptr;
         return tsg_linear_f16(g->ctx, l.w, l.x, l.bias, nullptr, true);
+    }
+#endif
+
+#if defined(TSG_GGML_USE_METAL)
+    // Attention of many rows over every key, no mask, on TensorSharp's kernels (tsg_metal_full_attn.h) where the program has its keys and
+    // values rounded to halves: the kernels round them, so a cast that only this attention reads is never computed. Null where it does not
+    // apply; a few rows (a decoder's step) stay on ggml's kernels.
+    ggml_tensor* try_full_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale)
+    {
+        constexpr std::int64_t kFullAttentionRows = 17;
+        if (g_backend_type != BACKEND_TYPE_METAL || g->ranked || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0 || q->ne[1] < kFullAttentionRows
+            || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16)
+            return nullptr;
+        auto* keys = const_cast<ggml_tensor*>(tsg::metal_full_attention_operand(k));
+        auto* values = const_cast<ggml_tensor*>(tsg::metal_full_attention_operand(v));
+        if (!tsg::metal_full_attention_takes(q, keys, values) || !tsg::metal_full_attention_available(graph_backend(g))) return nullptr;
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_FULL_ATTENTION, q->ne[0], q->ne[2], q->ne[1] + tsg::metal_full_attention_rows(q, keys), 1,
+                                       { q, keys, values }, 0, "attention without a mask");
+        g->owned_descs.back().f0 = scale;
+        return ggml_view_3d(g->ctx, node, node->ne[0], node->ne[1], q->ne[1], node->nb[1], node->nb[2], 0);
     }
 #endif
 
@@ -8333,6 +8362,18 @@ TSG_EXPORT int TSGgml_MetalStepAttentionRuns(int whatever_the_parts)
 #endif
 }
 
+/// The same for the kernels of an attention without a mask (tsg_metal_full_attn.h).
+TSG_EXPORT int TSGgml_MetalFullAttentionRuns(int whatever_the_parts)
+{
+#if defined(TSG_GGML_USE_METAL)
+    if (g_backend == nullptr || g_backend_type != BACKEND_TYPE_METAL) return 0;
+    return (whatever_the_parts != 0 ? tsg::metal_full_attention_runs(g_backend) : tsg::metal_full_attention_available(g_backend)) ? 1 : 0;
+#else
+    (void) whatever_the_parts;
+    return 0;
+#endif
+}
+
 /// Whether a prompt's delta-net layers can run in blocks on the initialized backend's GPU (tsg_gdn_blocks.metal), whatever the mask.
 TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 {
@@ -8347,7 +8388,8 @@ TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 TSG_EXPORT std::int64_t TSGgml_MetalStepNodes()
 {
 #if defined(TSG_GGML_USE_METAL)
-    return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes() + tsg::metal_step_attn_nodes();
+    return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes() + tsg::metal_step_attn_nodes()
+        + tsg::metal_full_attention_nodes();
 #else
     return 0;
 #endif

@@ -600,6 +600,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal grouped-query attention kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gqa_attn.mm "${TSG_GQA_INC}")
     set_source_files_properties(tsg_metal_gqa_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GQA_INC}")
+    # Attention without a mask on the tensor API (tsg_metal_full_attn.mm): a library of its own too.
+    set(TSG_FULL_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_full_attn.metal")
+    set(TSG_FULL_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_full_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_FULL_ATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_FULL_ATTN_INC} -DVAR=kTsgFullAttnSource -DMPP=1
+                "-DFILES=${TSG_FULL_ATTN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_FULL_ATTN_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal full attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_full_attn.mm "${TSG_FULL_ATTN_INC}")
+    set_source_files_properties(tsg_metal_full_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_FULL_ATTN_INC}")
     # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm tsg_metal_encoder.mm)
     set_source_files_properties(tsg_metal_stream.mm tsg_metal_encoder.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
