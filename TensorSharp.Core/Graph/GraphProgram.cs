@@ -635,6 +635,15 @@ namespace TensorSharp.Graph
         /// <see cref="DeltaNetCommit"/> reads. Ip: dk, kHeads, dv, vHeads, the output gate (0 silu, 1 sigmoid), the conv width,
         /// the window form, the saved rows (0 in the rows form). Fp: eps. Result: the gated output [dv, vHeads, rows].</summary>
         DeltaNetStep = 76,
+
+        /// <summary>The greedy walk through a DFlash2 drafter's candidates, over the blocks of one or more requests: at every position
+        /// the score of candidate c is unary[c] + &lt;p * h, successor[c]&gt;, p being the predecessor row of the candidate that the
+        /// position before chose (the anchor's at the first), and the highest score is chosen. Inputs, a position's rows its requests' in
+        /// order: the unary scores and the candidates' token ids as F32 values [k, positions * requests], their successor and their
+        /// predecessor rows [rank, k * positions * requests] (the successors again where there is one position), the projected rows
+        /// [rank, positions * requests] and the anchors' predecessor rows [rank, requests]. Ip: k, rank, positions, requests. Results:
+        /// every position's token ids [requests], then the probability of every position's choice [requests].</summary>
+        DFlashSelectorWalk = 77,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

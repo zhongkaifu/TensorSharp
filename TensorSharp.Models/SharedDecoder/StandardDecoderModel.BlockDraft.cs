@@ -1005,6 +1005,10 @@ namespace TensorSharp.Models
 
             var outputs = new int[2 * gamma];
             int chosen = -1;
+            // The walk is one region (tests that trace it read its scores).
+            if (trace == null)
+                step.BeginFused(GraphFusion.DFlashSelectorWalk, stackalloc[] { unary, candIds, successors, gamma > 1 ? predecessors : successors, projected, pred },
+                    stackalloc long[] { k, rank, gamma, 1 });
             for (int e = 0; e < gamma; e++)
             {
                 if (e > 0)
@@ -1014,14 +1018,16 @@ namespace TensorSharp.Models
                 int score = step.Op(GraphOp.Add, step.View2(unary, k, 1, k * f, (long)e * k * f), transition);
                 chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [score], [1]));          // I32 [1, 1]
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { score }, default, stackalloc[] { 1f, 0f });
-                outputs[e] = step.Output(step.Op(GraphOp.GetRows, step.View2(candIds, 1, k, f, (long)e * k * f), chosen), 1);
-                outputs[gamma + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k), chosen), 1);
+                outputs[e] = step.Op(GraphOp.GetRows, step.View2(candIds, 1, k, f, (long)e * k * f), chosen);
+                outputs[gamma + e] = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k), chosen);
                 if (trace != null)
                 {
                     trace.Add(step.Output(step.Cont(step.View2(candIds, 1, k, f, (long)e * k * f)), k));
                     trace.Add(step.Output(score, k));
                 }
             }
+            if (trace == null) step.EndFused(outputs);
+            for (int i = 0; i < outputs.Length; i++) outputs[i] = step.Output(outputs[i], 1);
             return outputs;
         }
 
@@ -1077,6 +1083,8 @@ namespace TensorSharp.Models
             long block = (long)lanes * k;   // a position's candidates, every lane's
             var outputs = new int[2 * gamma];
             int chosen = -1;
+            step.BeginFused(GraphFusion.DFlashSelectorWalk, stackalloc[] { unary, candIds, successors, gamma > 1 ? predecessors : successors, projected, pred },
+                stackalloc long[] { k, rank, gamma, lanes });
             for (int e = 0; e < gamma; e++)
             {
                 if (e > 0)
@@ -1088,9 +1096,11 @@ namespace TensorSharp.Models
                 int score = step.Reshape(step.Op(GraphOp.Add, step.View3(unary, k, 1, lanes, k * f, k * f, e * block * f), transition), k, lanes);
                 chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [score], [1]));          // I32 [1, lanes]
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { score }, default, stackalloc[] { 1f, 0f });
-                outputs[e] = step.Output(step.Op(GraphOp.GetRows, step.View3(candIds, 1, k, lanes, f, k * f, e * block * f), chosen), lanes);
-                outputs[gamma + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k, lanes), chosen), lanes);
+                outputs[e] = step.Op(GraphOp.GetRows, step.View3(candIds, 1, k, lanes, f, k * f, e * block * f), chosen);
+                outputs[gamma + e] = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k, lanes), chosen);
             }
+            step.EndFused(outputs);
+            for (int i = 0; i < outputs.Length; i++) outputs[i] = step.Output(outputs[i], lanes);
             return outputs;
         }
 

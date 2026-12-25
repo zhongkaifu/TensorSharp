@@ -13,8 +13,11 @@
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace tsg::metal
 {
@@ -66,6 +69,62 @@ inline MTLCompileOptions* ggml_options(ggml_metal_device_t dev)
     if (ggml_metal_device_get_props(dev)->has_tensor) options.languageVersion = (MTLLanguageVersion) (4 << 16);
     return options;
 }
+
+// The pipelines of one embedded source file, compiled at their first use on a device. Under the caller's lock.
+class Pipelines
+{
+public:
+    // Every kernel has room for `threads` threads a threadgroup and simdgroups of `lanes`; `otherwise` says what happens on a device
+    // where one does not.
+    Pipelines(const char* who, const char* source, std::vector<const char*> names, NSUInteger threads, NSUInteger lanes, const char* otherwise)
+        : who_(who), source_(source), otherwise_(otherwise), names_(std::move(names)), threads_(threads), lanes_(lanes) {}
+
+    // Whether the kernels run on this device; said once on stderr when they do not compile there.
+    bool ready(ggml_metal_device_t dev)
+    {
+        id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        if (answer_ != 0 && device_ == device) return answer_ > 0;
+        device_ = device;
+        answer_ = -1;
+        pipelines_.clear();
+        if (@available(macOS 13.0, iOS 16.0, *)) {}
+        else return false;   // no device addresses
+        // Matrix products of a simdgroup, and its lanes' shuffles: what ggml-metal needs of a device for its own matrix kernels.
+        if (![device supportsFamily:MTLGPUFamilyApple7]) return false;
+        try
+        {
+            NSError* error = nil;
+            id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:source_] options:ggml_options(dev) error:&error];
+            if (library == nil) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "the kernels do not compile");
+            for (const char* name : names_)
+            {
+                id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
+                id<MTLComputePipelineState> p = f != nil ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+                if (p == nil) throw std::runtime_error(std::string(name) + ": " + (error ? error.localizedDescription.UTF8String : "no such kernel"));
+                if (p.maxTotalThreadsPerThreadgroup < threads_ || p.threadExecutionWidth != lanes_)
+                    throw std::runtime_error(std::string(name) + " has no room for its simdgroups here");
+                pipelines_.push_back(p);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::fprintf(stderr, "[%s] %s: %s.\n", who_, e.what(), otherwise_);
+            return false;
+        }
+        answer_ = 1;
+        return true;
+    }
+
+    id<MTLComputePipelineState> operator[](int kernel) const { return pipelines_[static_cast<std::size_t>(kernel)]; }
+
+private:
+    const char *who_, *source_, *otherwise_;
+    std::vector<const char*> names_;
+    NSUInteger threads_, lanes_;
+    id<MTLDevice> device_ = nil;
+    std::vector<id<MTLComputePipelineState>> pipelines_;
+    int answer_ = 0;   // 0 untried, 1 the kernels run here, -1 they do not
+};
 
 // Buffers a kernel reaches through device addresses in its argument tables: each is made resident for the encoder once.
 class Addresses

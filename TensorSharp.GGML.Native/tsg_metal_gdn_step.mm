@@ -31,52 +31,16 @@ namespace
     static_assert(sizeof(Args) == 48, "tsg_gdn_step_args");
     struct Table { std::uint64_t p[kSequences]; };
 
-    enum Kernel { ROWS, WINDOW_8, WINDOW_16, FOLD, KERNELS };
-    constexpr const char* kNames[KERNELS] = { "tsg_gdn_step_rows", "tsg_gdn_step_window_8", "tsg_gdn_step_window_16", "tsg_gdn_step_fold" };
+    enum Kernel { ROWS, WINDOW_8, WINDOW_16, FOLD };
 
     struct State
     {
         std::mutex mu;
-        id<MTLDevice> device = nil;
-        id<MTLComputePipelineState> pipelines[KERNELS] = {};
-        int ready = 0;   // 0 untried, 1 the kernels run here, -1 they do not
+        tsg::metal::Pipelines pipelines{ kWho, kTsgGdnStepSource, { "tsg_gdn_step_rows", "tsg_gdn_step_window_8", "tsg_gdn_step_window_16", "tsg_gdn_step_fold" },
+                                         kGroups * kLanes, kLanes, "a step's delta-net layers run as ggml's ops" };
         std::atomic<std::int64_t> nodes{0};
     };
     State& state() { static State s; return s; }
-
-    // Under s.mu.
-    bool ready(State& s, ggml_metal_device_t dev)
-    {
-        id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
-        if (s.ready != 0 && s.device == device) return s.ready > 0;
-        s.device = device;
-        s.ready = -1;
-        if (@available(macOS 13.0, iOS 16.0, *)) {}
-        else return false;   // no device addresses
-        // Matrix products of a simdgroup, and its lanes' shuffles: what ggml-metal needs of a device for its own matrix kernels.
-        if (![device supportsFamily:MTLGPUFamilyApple7]) return false;
-        try
-        {
-            NSError* error = nil;
-            id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsgGdnStepSource] options:tsg::metal::ggml_options(dev) error:&error];
-            if (library == nil) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "the kernels do not compile");
-            for (int k = 0; k < KERNELS; k++)
-            {
-                id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithUTF8String:kNames[k]]];
-                s.pipelines[k] = f != nil ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
-                if (s.pipelines[k] == nil) throw std::runtime_error(std::string(kNames[k]) + ": " + (error ? error.localizedDescription.UTF8String : "no such kernel"));
-                if (s.pipelines[k].maxTotalThreadsPerThreadgroup < kGroups * kLanes || s.pipelines[k].threadExecutionWidth != kLanes)
-                    throw std::runtime_error(std::string(kNames[k]) + " has no room for its simdgroups here");
-            }
-        }
-        catch (const std::exception& e)
-        {
-            std::fprintf(stderr, "[%s] %s: a step's delta-net layers run as ggml's ops.\n", kWho, e.what());
-            return false;
-        }
-        s.ready = 1;
-        return true;
-    }
 
     std::size_t floats(std::int64_t n) { return static_cast<std::size_t>(n) * sizeof(float); }
     ggml_metal_buffer_id at(ggml_metal_buffer_id b, std::size_t offset) { b.offs += offset; return b; }
@@ -228,7 +192,7 @@ bool metal_gdn_step_runs(ggml_backend* backend)
     if (dev == nullptr) return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    @autoreleasepool { return ready(s, dev); }
+    @autoreleasepool { return s.pipelines.ready(dev); }
 }
 
 bool metal_gdn_step_takes(std::int64_t dk, std::int64_t dv, std::int64_t key_heads, std::int64_t value_heads, std::int64_t taps, std::int64_t rows, bool window)
@@ -250,7 +214,7 @@ bool metal_gdn_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         if (!metal_gdn_step_takes(kWidth, kWidth, d.key_heads, d.value_heads, 4, d.rows, desc->kind != TSG_METAL_GDN_ROWS)) throw std::runtime_error("a layer of another shape");
         @autoreleasepool
         {
-            if (!ready(s, dev)) throw std::runtime_error("the kernels are not available");
+            if (!s.pipelines.ready(dev)) throw std::runtime_error("the kernels are not available");
             if (@available(macOS 13.0, iOS 16.0, *))
             {
                 switch (desc->kind)

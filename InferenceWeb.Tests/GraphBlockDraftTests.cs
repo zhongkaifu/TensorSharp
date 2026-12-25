@@ -7,6 +7,7 @@
 using System.Runtime.InteropServices;
 
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -350,12 +351,25 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-k4b16")]
     public void DFlashConvRegionDraftsAsItsOpsOnDirectCuda(string variant) => ConvRegionDraftsAsItsOps(BackendType.Cuda, variant);
 
+    /// <summary>ggml_metal's node for them (tsg_metal_draft.h) in the drafter's graph program.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dflash2")]
+    [InlineData("dflash2-k4b5")]
+    [InlineData("dflash2-k2b2")]
+    [InlineData("dflash2-k4b16")]
+    public void DFlashConvRegionDraftsAsItsOpsOnMetal(string variant)
+    {
+        long before = GgmlMetalStepKernels.Nodes;
+        ConvRegionDraftsAsItsOps(BackendType.GgmlMetal, variant);
+        Assert.True(GgmlMetalStepKernels.Nodes > before, $"{variant}: no convolution ran on the region's kernel");
+    }
+
     private void ConvRegionDraftsAsItsOps(BackendType backend, string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
-        using var region = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft);
-        using var ops = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { DFlashConvRegionsDisabledForTests = true };
+        using var region = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true };
+        using var ops = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true, DFlashConvRegionsDisabledForTests = true };
         string label = $"{backend} {variant}";
         Assert.True(region.DFlashSettings.HasConv, $"{label}: the drafter has no convolution");
         List<string> mismatches = DraftBitwise(region, ops, new[] { 21, 9 });

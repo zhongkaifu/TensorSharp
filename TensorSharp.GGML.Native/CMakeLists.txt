@@ -639,6 +639,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal delta-net step kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn_step.mm "${TSG_GDN_STEP_INC}")
     set_source_files_properties(tsg_metal_gdn_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_STEP_INC}")
+    # A DFlash2 drafter's convolutions and its walk through the candidates (tsg_metal_draft.mm).
+    set(TSG_DRAFT_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_draft.metal")
+    set(TSG_DRAFT_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_draft_source.inc")
+    add_custom_command(OUTPUT "${TSG_DRAFT_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_DRAFT_INC} -DVAR=kTsgDraftSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_DRAFT_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_DRAFT_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal drafter kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_draft.mm "${TSG_DRAFT_INC}")
+    set_source_files_properties(tsg_metal_draft.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DRAFT_INC}")
     # A decode step's attention over several sequences (tsg_metal_decode_attn.mm): ggml-metal's own few-query kernel, its
     # source embedded as it is and called for each sequence from TensorSharp's kernels.
     set(TSG_GGML_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src/ggml-metal")

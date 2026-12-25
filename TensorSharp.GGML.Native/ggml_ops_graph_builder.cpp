@@ -43,6 +43,7 @@
 #include "tsg_metal_dit_segments.h"
 #include "tsg_metal_graph_ops.h"
 #include "tsg_metal_gdn_step.h"
+#include "tsg_metal_draft.h"
 #include "tsg_metal_decode_attn.h"
 #include "tsg_gdn_batch.h"
 #endif
@@ -358,6 +359,9 @@ namespace
         // ggml_metal inside the graph (try_serve_gdn_step_metal, tsg_metal_gdn_step.h); declined, they run their ops.
         FUSED_DELTA_NET_STEP = 76,                  // GraphFusion.DeltaNetStep
         FUSED_DELTA_NET_COMMIT = 15,                // GraphFusion.DeltaNetCommit
+        // A DFlash2 drafter's convolutions and its walk through the candidates, one node each on ggml_metal (try_lower_draft).
+        FUSED_DFLASH_CONV = 17,                     // GraphFusion.DFlashConv
+        FUSED_DFLASH_SELECTOR_WALK = 77,            // GraphFusion.DFlashSelectorWalk
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
@@ -1894,6 +1898,55 @@ namespace
 #endif
     }
 
+    // GraphFusion.DFlashConv and DFlashSelectorWalk on ggml_metal as one node each (TSG_GRAPH_DRAFT_CONV, _WALK, tsg_metal_draft.h).
+    // False, and the region's own ops: other shapes, or a device without the kernels.
+    bool try_lower_draft(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, std::vector<ggml_tensor*>& results)
+    {
+        if ((kind != FUSED_DFLASH_CONV && kind != FUSED_DFLASH_SELECTOR_WALK) || g_backend_type != BACKEND_TYPE_METAL || g->ranked) return false;
+#if defined(TSG_GGML_USE_METAL)
+        const auto floats = [](const ggml_tensor* t, std::int64_t n) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n; };
+        const auto available = [&] { return tsg::metal_draft_available(graph_backend(g)) && tsg::metal_graph_ops_available(graph_backend(g)); };
+        if (kind == FUSED_DFLASH_CONV)
+        {
+            if (ns != 3 || nip < 5) return false;
+            ggml_tensor *x = node_at(g, s[0]), *deltas = node_at(g, s[1]), *filter = node_at(g, s[2]);
+            const std::int64_t taps = ip[0], group = ip[1], groups = ip[2], side = ip[3], stride = ip[4], hidden = group * groups;
+            if (hidden <= 0 || !tsg::metal_draft_takes_conv(hidden, taps, group)) return false;
+            const std::int64_t rows = ggml_nelements(x) / hidden, block = nip >= 6 ? ip[5] : rows;
+            if (rows < 1 || block < 1 || rows % block != 0 || rows * hidden >= (std::int64_t(1) << 31) || (side != 0 && side != 1) || stride < 2 * taps * groups
+                || !floats(x, hidden * rows) || !floats(deltas, stride * rows) || !floats(filter, 2 * taps * hidden) || !available())
+                return false;
+            ggml_tensor* node = owned_node(g, TSG_GRAPH_DRAFT_CONV, hidden, rows, 1, 1, { x, deltas, filter }, static_cast<int>(block), "a drafter's convolution");
+            tsg_dsv4_fused_desc& d = g->owned_descs.back();
+            d.i1 = static_cast<int>(taps);
+            d.i2 = static_cast<int>(group);
+            d.i3 = static_cast<int>(side);
+            d.i4 = static_cast<int>(stride);
+            results = { node };
+            return true;
+        }
+        if (ns != 6 || nip != 4) return false;
+        const std::int64_t k = ip[0], rank = ip[1], positions = ip[2], requests = ip[3], rows = positions * requests;
+        if (positions < 1 || positions > 64 || requests < 1 || requests > 4096 || !tsg::metal_draft_takes_walk(k, rank)) return false;
+        ggml_tensor* in[6];
+        for (int i = 0; i < 6; i++) in[i] = node_at(g, s[i]);
+        if (!floats(in[0], k * rows) || !floats(in[1], k * rows) || !floats(in[2], rank * k * rows) || (positions > 1 && !floats(in[3], rank * k * rows))
+            || !floats(in[4], rank * rows) || !floats(in[5], rank * requests) || !available())
+            return false;
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_DRAFT_WALK, requests, 2 * positions, 1, 1, { in[0], in[1], in[2], in[3], in[4], in[5] }, static_cast<int>(k),
+                                       "a drafter's walk through its candidates");
+        tsg_dsv4_fused_desc& d = g->owned_descs.back();
+        d.i1 = static_cast<int>(rank);
+        d.i2 = static_cast<int>(positions);
+        d.i3 = static_cast<int>(requests);
+        for (std::int64_t i = 0; i < 2 * positions; i++) results.push_back(ggml_view_1d(g->ctx, node, requests, static_cast<std::size_t>(i) * node->nb[1]));
+        return true;
+#else
+        (void) g; (void) s; (void) ns; (void) ip; (void) nip; (void) results;
+        return false;
+#endif
+    }
+
     // A product of GraphProgram.TokenInt8Activations: of a whole weight leaf that is an INT4 matrix in groups of 256 (Q4_K blocks
     // of one scale and one offset), read as its packed device copy, on a backend with kernels for it. Null: the backend's own
     // product.
@@ -2096,7 +2149,7 @@ namespace
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
-            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_STEP_HC_WRITE);
+            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_DRAFT_WALK);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2311,6 +2364,8 @@ namespace
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_FOLD)
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_DRAFT_CONV || owned_kind(node) == TSG_GRAPH_DRAFT_WALK)
+            return tsg::metal_draft_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_nodes_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -8158,7 +8213,7 @@ TSG_EXPORT int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts)
 TSG_EXPORT std::int64_t TSGgml_MetalStepNodes()
 {
 #if defined(TSG_GGML_USE_METAL)
-    return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes();
+    return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes();
 #else
     return 0;
 #endif
@@ -9409,7 +9464,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
             || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered)
             || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered) || try_lower_step_experts(g, kind, srcs, nsrc, ip, nip, nfp, lowered)
-            || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
+            || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_draft(g, kind, srcs, nsrc, ip, nip, lowered))
         {
             DeviceRegion r;
             r.kind = kind;

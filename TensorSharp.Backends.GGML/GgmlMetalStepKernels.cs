@@ -11,9 +11,9 @@ namespace TensorSharp.GGML
 {
     /// <summary>
     /// TensorSharp's kernels for a decode or verify step on ggml_metal: a few rows times quantized weights on the neural
-    /// accelerators of an M5-class GPU, one pass over the weights for up to 16 rows (tsg_metal_step.h), and a gated delta-net
-    /// layer's whole mixer, one pass over its recurrent state, on every Apple GPU (tsg_metal_gdn_step.h). The graph builder uses
-    /// them by itself; this is for tests and measurements.
+    /// accelerators of an M5-class GPU, one pass over the weights for up to 16 rows (tsg_metal_step.h), and on every Apple GPU a
+    /// gated delta-net layer's whole mixer, one pass over its recurrent state (tsg_metal_gdn_step.h), and the small stages of a
+    /// DFlash2 drafter's block (tsg_metal_draft.h). The graph builder uses them by itself; this is for tests and measurements.
     /// </summary>
     public static class GgmlMetalStepKernels
     {
@@ -30,6 +30,9 @@ namespace TensorSharp.GGML
         /// its verify windows keep a state after every row.</summary>
         public const int DeltaNets = 8;
 
+        /// <summary>A DFlash2 drafter's convolutions and its walk through the candidates.</summary>
+        public const int Draft = 16;
+
         /// <summary>The parts of a step the kernels take, a mask of the constants above; 0 none, -1 the default (all of them,
         /// or what TS_METAL_STEP_KERNELS says). A graph compiled before a change keeps the nodes it was built with.</summary>
         public static int Parts
@@ -38,8 +41,7 @@ namespace TensorSharp.GGML
             set => GgmlNative.TSGgml_SetMetalStepKernels(value);
         }
 
-        /// <summary>Whether they run on the initialized backend's GPU, whatever <see cref="Parts"/> says; but for
-        /// <see cref="DeltaNets"/>, which <see cref="DeltaNetsAvailable"/> answers for.</summary>
+        /// <summary>Whether the first three run on the initialized backend's GPU, whatever <see cref="Parts"/> says.</summary>
         public static bool Available => GgmlNative.TSGgml_MetalStepKernelsRun() != 0;
 
         /// <summary>Whether the kernels of <see cref="DeltaNets"/> run on the initialized backend's GPU, whatever

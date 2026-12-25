@@ -126,6 +126,15 @@ enum tsg_dsv4_fused_kind : int32_t
     // The write: F32 streams src[0] [hc n, T], the block's output src[1] [n, T] and weights src[2] [hc, T] -> F32 [hc n, T + 1 or more],
     // the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows, then every stream's sum of squares [hc, T].
     TSG_GRAPH_STEP_HC_WRITE     = 43,
+    // The small stages of a DFlash2 drafter's block on ggml_metal (tsg_metal_draft.h; no other backend builds the nodes). The dynamic
+    // grouped convolution of blocks of i0 rows: F32 rows src[0] [K, T], the rows' deltas src[1] [i4, T] and the filter src[2] [K, i1, 2]
+    // -> F32 [K, T]; i1 taps, groups of i2 channels, i3 the side (0 the sublayer's input, 1 its output).
+    TSG_GRAPH_DRAFT_CONV        = 44,
+    // The greedy walk through the lattice of i0 candidates of rank i1 at i2 positions of i3 requests (a position's rows are its
+    // requests'): F32 unary scores src[0] and token ids src[1] [i0, i2 i3], the candidates' successor and predecessor rows src[2] and
+    // src[3] [i1, i0 i2 i3], the projected rows src[4] [i1, i2 i3] and the anchors' predecessor rows src[5] [i1, i3] -> F32 [i3, 2 i2]:
+    // every position's ids, then the probabilities of its choices.
+    TSG_GRAPH_DRAFT_WALK        = 45,
 };
 
 #define TSG_TOP_K_MAX 2048
