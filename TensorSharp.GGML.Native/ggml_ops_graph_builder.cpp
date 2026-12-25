@@ -8291,9 +8291,9 @@ namespace
                 {
                     // Nothing else lies in the leaf's memory before its first reader (the allocator places inputs first).
                     landing->push_back({ first_reader(g, t), [t, n, read = reading->second]() {
-                        const std::vector<float>* rows = tsg::host_table_rows_wait(read);
-                        if (rows == nullptr || rows->size() * sizeof(float) < n) return false;
-                        ggml_backend_tensor_set(t, rows->data(), 0, n);
+                        const tsg::HostTableRowsRead rows = tsg::host_table_rows_wait(read);
+                        if (rows.data == nullptr || rows.count * sizeof(float) < n) return false;
+                        ggml_backend_tensor_set(t, rows.data, 0, n);
                         g_late_inputs_landed.fetch_add(1, std::memory_order_relaxed);
                         return true;
                     } });
@@ -8304,21 +8304,21 @@ namespace
                 {
                     // The block's copy, queued below, takes whatever these bytes hold by then: the rows' own follows it on the stream.
                     landing->push_back({ first_reader(g, t), [g, t, at, n, read = reading->second]() {
-                        const std::vector<float>* rows = tsg::host_table_rows_wait(read);
-                        if (rows == nullptr) return false;
-                        const std::size_t bytes = std::min(n, rows->size() * sizeof(float));
-                        std::memcpy(at, rows->data(), bytes);
+                        const tsg::HostTableRowsRead rows = tsg::host_table_rows_wait(read);
+                        if (rows.data == nullptr) return false;
+                        const std::size_t bytes = std::min(n, rows.count * sizeof(float));
+                        std::memcpy(at, rows.data, bytes);
                         ggml_backend_tensor_set_async(graph_backend(g), t, at, 0, bytes);
                         g_late_inputs_landed.fetch_add(1, std::memory_order_relaxed);
                         return true;
                     } });
                     continue;
                 }
-                const std::vector<float>* rows = tsg::host_table_rows_wait(reading->second);
-                if (rows == nullptr || rows->size() * sizeof(float) < n)
+                const tsg::HostTableRowsRead rows = tsg::host_table_rows_wait(reading->second);
+                if (rows.data == nullptr || rows.count * sizeof(float) < n)
                     throw std::runtime_error("graph builder: an input's rows were not read: " + g_last_error);
                 g_late_inputs_waited.fetch_add(1, std::memory_order_relaxed);
-                source = rows->data();
+                source = rows.data;
             }
             else if (source == nullptr) continue;
 #if defined(TSG_GGML_USE_CUDA)

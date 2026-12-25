@@ -3691,8 +3691,31 @@ namespace TensorSharp.Models
                 System.Globalization.CultureInfo.InvariantCulture, out double gb) && gb >= 0 && gb < 1e6
                 ? (long)(gb * 1e9) : null;
 
+        private IntPtr _explicitTableFile;
+
+        /// <summary>
+        /// Read the rows of a table that stays in its file (<see cref="GgmlBasicOps.HostTableRows"/>, <see cref="HostTableRead"/>)
+        /// from the file instead of through page faults on its mapping: 32 readers of cold rows moved 257K a second so and 64K
+        /// through the mapping (M5 Pro), and the rows last read are kept rather than the 16 KB page around each. Apple only;
+        /// elsewhere the reads find the file themselves.
+        /// </summary>
+        protected void EnableExplicitTableReads(IntPtr table)
+        {
+            if (_gguf == null || table == IntPtr.Zero || !IsGgmlBackend || _explicitTableFile != IntPtr.Zero
+                || !(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsMacCatalyst()))
+                return;
+            foreach (var (baseAddress, length, path) in _gguf.MappedRegions())
+                if ((long)table >= (long)baseAddress && (long)table < (long)baseAddress + length)
+                {
+                    if (GgmlBasicOps.HostExpertIoRegister(baseAddress, length, path)) _explicitTableFile = baseAddress;
+                    return;
+                }
+        }
+
         private void DisableHostExpertIo()
         {
+            if (_explicitTableFile != IntPtr.Zero) GgmlBasicOps.HostExpertIoUnregister(_explicitTableFile);
+            _explicitTableFile = IntPtr.Zero;
             if (_hostExpertIoBases == null) return;
             foreach (IntPtr b in _hostExpertIoBases) GgmlBasicOps.HostExpertIoUnregister(b);
             _hostExpertIoBases = null;

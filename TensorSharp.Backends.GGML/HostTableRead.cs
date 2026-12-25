@@ -21,11 +21,13 @@ namespace TensorSharp.GGML
 
         private readonly long _values;
 
-        public unsafe HostTableRead(IntPtr table, long rowBytes, int ggmlType, int dim, ReadOnlySpan<int> ids)
+        /// <param name="after">Rows that are needed before these: their read ends first.</param>
+        public unsafe HostTableRead(IntPtr table, long rowBytes, int ggmlType, int dim, ReadOnlySpan<int> ids, HostTableRead after = null)
         {
             _values = (long)ids.Length * dim;
             fixed (int* i = ids)
-                Handle = GgmlNative.TSGgml_HostTableRowsBegin(table, rowBytes, ggmlType, dim, i, ids.Length);
+                Handle = GgmlNative.TSGgml_HostTableRowsBegin(table, rowBytes, ggmlType, dim, i, ids.Length, after?.Handle ?? IntPtr.Zero);
+            GC.KeepAlive(after);
             if (Handle == IntPtr.Zero)
                 throw new InvalidOperationException($"Reading a host table's rows failed: {GgmlBasicOps.LastNativeError()}");
         }

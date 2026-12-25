@@ -509,6 +509,16 @@ namespace tsg
         return { -1, 0 };
     }
 
+    void host_expert_io_note_read(std::size_t bytes)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_read_bytes += bytes;
+#else
+        (void)bytes;
+#endif
+    }
+
     bool host_expert_io_read_rows(const std::uint8_t* table, std::size_t row_bytes, const std::int32_t* rows, int count,
         std::uint8_t* dst)
     {
@@ -647,7 +657,7 @@ namespace tsg
     {
 #if !defined(_WIN32)
         std::lock_guard<std::mutex> lock(g_mutex);
-        return !g_files.empty();
+        return g_budget > 0 && !g_files.empty();   // (a file may be registered for its tables' rows alone)
 #else
         return false;
 #endif
@@ -667,6 +677,7 @@ namespace tsg
                 if (k >= it->base && k < it->base + it->length) free_slot(slot);
             }
             close(it->fd);
+            host_table_forget(it->base, it->length);
             g_files.erase(it);
         }
     }
@@ -732,7 +743,11 @@ namespace tsg
             std::lock_guard<std::mutex> lock(g_mutex);
             prefetch_settle_locked();
             clear_locked();
-            for (auto& f : g_files) close(f.fd);
+            for (auto& f : g_files)
+            {
+                close(f.fd);
+                host_table_forget(f.base, f.length);
+            }
             g_files.clear();
             team = g_team;
             g_team = nullptr;

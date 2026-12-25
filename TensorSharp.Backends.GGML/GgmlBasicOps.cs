@@ -1816,6 +1816,15 @@ namespace TensorSharp.GGML
         /// code that misses the wait for it sees the state as it was.</summary>
         public static void DelayQueuedRunsForTests(int milliseconds) => GgmlNative.TSGgml_GraphDelayQueuedRuns(milliseconds);
 
+        /// <summary>Tests: rows of tables registered for explicit reads (<see cref="HostExpertIoRegister"/>, macOS) that were kept
+        /// from an earlier read, and those read from their file.</summary>
+        public static unsafe (long Kept, long Read) HostTableRowCounters()
+        {
+            long* c = stackalloc long[2];
+            GgmlNative.TSGgml_HostTableRowCounters(c);
+            return (c[0], c[1]);
+        }
+
         /// <summary>Tests: the graph inputs still being read when their graph started (<see cref="HostTableRead"/>) that were sent while
         /// it ran, and those it waited for first.</summary>
         public static unsafe (long Landed, long Waited) LateInputCounters()

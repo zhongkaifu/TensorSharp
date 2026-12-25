@@ -1471,6 +1471,8 @@ namespace tsg
     bool host_expert_io_active();
     // Descriptor and file offset of [p, p + bytes) inside a registered mapping (TSGgml_HostExpertIoRegister), or fd -1.
     std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes);
+    // Counts bytes read from a registered file by others (TSGgml_HostExpertIoStats).
+    void host_expert_io_note_read(std::size_t bytes);
     // Unregisters the mapping that holds `ptr` (TSGgml_HostExpertIoUnregister: its owner names it).
     void host_expert_io_on_drop(const void* ptr);
     // Host bytes [begin, end) released by their owner (TSGgml_ReleaseHostRanges; TSGgml_InvalidateHostBuffer names one buffer
@@ -1895,8 +1897,11 @@ namespace tsg
     // node that reads it, and `land` waits for the values and queues their upload.
     struct HostMoeLateInput { int node; std::function<bool()> land; };
 
-    // The rows a TSGgml_HostTableRowsBegin handle reads, once they are there; null (last error set) where the read failed.
-    const std::vector<float>* host_table_rows_wait(void* read);
+    // The rows a TSGgml_HostTableRowsBegin handle reads, once they are there; no data (last error set) where the read failed.
+    struct HostTableRowsRead { const float* data = nullptr; std::size_t count = 0; };
+    HostTableRowsRead host_table_rows_wait(const void* read);
+    // The mapping [base, base + bytes) is no longer registered for explicit reads: the rows kept of its tables go.
+    void host_table_forget(const void* base, std::size_t bytes);
 
     // Execute `graph` as the alternating accelerator/host sequence described
     // above. `seg_end` must come from host_moe_build_segment_ends. `backend`

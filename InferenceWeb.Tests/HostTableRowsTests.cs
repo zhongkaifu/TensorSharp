@@ -49,8 +49,12 @@ public sealed class HostTableRowsTests : IDisposable
             // Two reads in the background at once, as a decode step begins its Engram layers' rows.
             using var first = new HostTableRead((IntPtr)(at + view.PointerOffset + lead), rowBytes, type, dim, ids);
             using var second = new HostTableRead((IntPtr)(at + view.PointerOffset + lead), rowBytes, type, dim, ids);
+            // One behind another, as a prompt's next chunk is read, and the first one gone before it is done.
+            var ahead = new HostTableRead((IntPtr)(at + view.PointerOffset + lead), rowBytes, type, dim, ids);
+            using var next = new HostTableRead((IntPtr)(at + view.PointerOffset + lead), rowBytes, type, dim, ids, after: ahead);
+            ahead.Dispose();
             var behind = new float[got.Length];
-            foreach (HostTableRead read in new[] { second, first })
+            foreach (HostTableRead read in new[] { second, first, next })
             {
                 Array.Clear(behind);
                 read.CopyTo(behind);
@@ -72,16 +76,19 @@ public sealed class HostTableRowsTests : IDisposable
 
     /// <summary>The rows come from the file, not from page faults on its mapping: found by the mapping's address on Linux, and on
     /// macOS the one registered for explicit reads. The registered path here is another file than the mapped one, so the rows
-    /// tell which was read; unregistered, macOS reads the mapping.</summary>
+    /// tell which was read; unregistered, macOS reads the mapping. There the rows last read of a registered file are kept, until
+    /// it is unregistered: another file at the same address answers with its own.</summary>
     [GgmlFact(BackendType.GgmlCpu)]
     public unsafe void ARegisteredTableIsReadFromItsFile()
     {
         const int dim = 256, rows = 3000, type = 0;   // F32
         const long rowBytes = dim * sizeof(float);
-        string registered = _path + "-registered";
-        float[] mappedRows = Enumerable.Range(0, rows * dim).Select(i => (float)i).ToArray(), fileRows = mappedRows.Select(v => -v - 1).ToArray();
+        string registered = _path + "-registered", another = _path + "-another";
+        float[] mappedRows = Enumerable.Range(0, rows * dim).Select(i => (float)i).ToArray(), fileRows = mappedRows.Select(v => -v - 1).ToArray(),
+            otherRows = mappedRows.Select(v => v + 0.5f).ToArray();
         File.WriteAllBytes(_path, System.Runtime.InteropServices.MemoryMarshal.AsBytes(mappedRows.AsSpan()).ToArray());
         File.WriteAllBytes(registered, System.Runtime.InteropServices.MemoryMarshal.AsBytes(fileRows.AsSpan()).ToArray());
+        File.WriteAllBytes(another, System.Runtime.InteropServices.MemoryMarshal.AsBytes(otherRows.AsSpan()).ToArray());
         int[] ids = Enumerable.Range(0, 2500).Select(i => i * 7 % rows).ToArray();
         using var file = MemoryMappedFile.CreateFromFile(_path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
         using MemoryMappedViewAccessor view = file.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
@@ -99,15 +106,27 @@ public sealed class HostTableRowsTests : IDisposable
             }
             Expect(mappedRows, "unregistered");
             if (OperatingSystem.IsWindows()) return;   // no explicit reads there
-            Assert.True(GgmlBasicOps.HostExpertIoRegister(mapping, new FileInfo(registered).Length, registered), GgmlBasicOps.LastNativeError());
-            try { Expect(OperatingSystem.IsMacOS() ? fileRows : mappedRows, "registered"); }
-            finally { GgmlBasicOps.HostExpertIoUnregister(mapping); }
-            Expect(mappedRows, "unregistered again");
+            bool explicitly = OperatingSystem.IsMacOS();
+            foreach ((string path, float[] source) in new[] { (registered, fileRows), (another, otherRows) })
+            {
+                Assert.True(GgmlBasicOps.HostExpertIoRegister(mapping, new FileInfo(path).Length, path), GgmlBasicOps.LastNativeError());
+                try
+                {
+                    (long kept, long read) = GgmlBasicOps.HostTableRowCounters();
+                    Expect(explicitly ? source : mappedRows, "registered");
+                    Assert.Equal((kept, read + (explicitly ? 2500 : 0)), GgmlBasicOps.HostTableRowCounters());
+                    Expect(explicitly ? source : mappedRows, "registered, read before");
+                    Assert.Equal((kept + (explicitly ? 2500 : 0), read + (explicitly ? 2500 : 0)), GgmlBasicOps.HostTableRowCounters());
+                }
+                finally { GgmlBasicOps.HostExpertIoUnregister(mapping); }
+                Expect(mappedRows, "unregistered again");
+            }
         }
         finally
         {
             view.SafeMemoryMappedViewHandle.ReleasePointer();
             File.Delete(registered);
+            File.Delete(another);
         }
     }
 

@@ -7079,6 +7079,15 @@ namespace TensorSharp.Models
             /// (<see cref="TensorSharp.GGML.HostTableRead"/>, a GGML plan of one device: <see cref="TakesLateInputs"/>).</summary>
             internal void BindLate(int node, TensorSharp.GGML.HostTableRead read) => _inputHandles[_inputs.LastIndexOf(node)] = read;
 
+            /// <summary>An F32 input [width, rows] with no host array: this run takes its values from <paramref name="read"/>, which may
+            /// still be reading them (a step that runs once: <see cref="TakesLateInputs"/>).</summary>
+            internal int InputLate(TensorSharp.GGML.HostTableRead read, long width, int rows)
+            {
+                int node = Leaf(GraphLeafRole.Input, GraphFormat.F32, stackalloc long[] { width, rows }, IntPtr.Zero, 0);
+                RecordInput(node, IntPtr.Zero, width * rows * sizeof(float), read, null);
+                return node;
+            }
+
             /// <summary>Whether this step's plan takes inputs that are still being read when it starts (<see cref="BindLate"/>).</summary>
             internal bool TakesLateInputs => Rank < 0 && _m.IsGgmlBackend;
 

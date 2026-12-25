@@ -710,6 +710,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         model.CommitRegionDisabledForTests = !regions;
         model.QueuedCommitsDisabledForTests = !queued;
         model.DecodeAdvanceDisabled = !advance;
+        if (model is Qwen4ExpRuntimeModel hashed) hashed.PleRowsFirstForTests = !advance;
         long steps = Executor.RegionsServed(GraphFusion.DeltaNetStep), commits = Executor.RegionsServed(GraphFusion.DeltaNetCommit);
         var target = (ISpeculativeTarget)model;
         int vocab = model.Config.VocabSize;

@@ -121,9 +121,13 @@ namespace TensorSharp.Models
                 $"(n-gram {ple.Ngram}, {ple.Heads} heads of {ple.HeadDim}, conv {ple.ConvKernel}); QSA dense up to {ple.QsaBudget} tokens, sparse past it."));
             // The table (~29 GB on Flash Next) is read a few scattered rows a token from the mapping: a fault should
             // read the row's page, not a read-ahead cluster around it (Qwen4ExpModel.PreparePleTableAccess).
-            if (_quantWeights.TryGetValue(PleTable, out QuantizedWeight table) && table.IsFileBacked && table.AdviseRandomAccess())
-                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                    $"  PLE n-gram table: {table.RawBytes / 1e9:F1} GB read on demand from the GGUF mapping (random-access advice)."));
+            if (_quantWeights.TryGetValue(PleTable, out QuantizedWeight table) && table.IsFileBacked)
+            {
+                if (table.AdviseRandomAccess())
+                    Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                        $"  PLE n-gram table: {table.RawBytes / 1e9:F1} GB read on demand from the GGUF mapping (random-access advice)."));
+                EnableExplicitTableReads(table.Data);
+            }
 
             // Register the opt-in table while loading the checkpoint so the first decode batch
             // never has to wait for the entire mapping to be pinned.
@@ -766,11 +770,13 @@ namespace TensorSharp.Models
                 return step.Op(GraphOp.GetRows, input, step.ConstantInputI32(indices, indices.Length));
             }
 
+            // ggml_metal runs the layer before this one while a prompt's or an advanced step's rows are read.
+            bool late = _backend == BackendType.GgmlMetal && step.TakesLateInputs && _quantWeights.ContainsKey(PleTable) && !PleRowsFirstForTests;
+            if (late && !step.IsDecode && !step.RecurrentSnapshots && !PleExplicitReadDisabled)
+                return step.InputLate(BeginPromptPleRows(step, layer), Ple.Hidden, step.Rows);
             float[] gathered = GatherPleRows(step, layer).Floats;
             int embedded = step.InputF32(gathered, Ple.Hidden, step.Rows);
             bool refillInPlace = UseCudaPleRefill && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null && step.IsDecode;
-            // ggml_metal runs the layer before this one while an advanced step's rows are read.
-            bool late = _backend == BackendType.GgmlMetal && step.TakesLateInputs && _quantWeights.ContainsKey(PleTable);
             step.RefillOnAdvance(embedded, () =>
             {
                 if (late)
@@ -1129,6 +1135,9 @@ namespace TensorSharp.Models
         /// <summary>Test seam: fault a prompt's rows through the mapping instead of reading them explicitly.</summary>
         internal bool PleExplicitReadDisabled { get; set; }
 
+        /// <summary>Test seam: read every step's rows before the step starts.</summary>
+        internal bool PleRowsFirstForTests { get; set; }
+
         /// <summary>The scheduler names the next chunk of a prompt (its tokens from <paramref name="startPos"/>): when the
         /// chunk being gathered ends there, its PLE rows are read on a worker while this one computes (a 4096-token
         /// chunk's 65K table rows took 0.26 s of an M5 Pro's prompt step, beside 3.9 s of compute).</summary>
@@ -1180,11 +1189,57 @@ namespace TensorSharp.Models
         {
             var ids = new int[(long)step.Rows * Ple.Heads];
             HashPleRows(step, layer, ids);
-            QuantizedWeight table = _quantWeights[PleTable];
             _pleRead?.Dispose();
             _pleRead = null;
-            return _pleRead = new TensorSharp.GGML.HostTableRead(table.Data, NativeDequant.RowSize(table.GgmlType, table.Ne0), table.GgmlType,
-                (int)Ple.HeadDim, ids);
+            _plePromptRead?.Dispose();   // up to 34 MB of rows, taken by a step that ended
+            _plePromptRead = null;
+            return _pleRead = ReadPleTable(ids);
+        }
+
+        private TensorSharp.GGML.HostTableRead ReadPleTable(int[] ids, TensorSharp.GGML.HostTableRead after = null)
+        {
+            QuantizedWeight table = _quantWeights[PleTable];
+            return new TensorSharp.GGML.HostTableRead(table.Data, NativeDequant.RowSize(table.GgmlType, table.Ne0), table.GgmlType,
+                (int)Ple.HeadDim, ids, after);
+        }
+
+        /// <summary>The rows of the last prompt step, and those of the chunk hinted to come after it, read behind them.</summary>
+        private TensorSharp.GGML.HostTableRead _plePromptRead;
+        private (int Start, int[] Ids, TensorSharp.GGML.HostTableRead Read)? _plePromptAhead;
+
+        /// <summary>
+        /// Starts reading a prompt step's rows, which its graph takes where it first needs them, and then those of the hinted next
+        /// chunk (<see cref="PrepareNextPrefillChunk"/>), which that chunk's step takes. New text finds few of its rows in memory:
+        /// the device had waited 7 ms for those of 66 tokens and 30-50 for those of 390 (M5 Pro).
+        /// </summary>
+        private TensorSharp.GGML.HostTableRead BeginPromptPleRows(GraphStep step, int layer)
+        {
+            var ids = new int[(long)step.Rows * Ple.Heads];
+            HashPleRows(step, layer, ids);
+            TensorSharp.GGML.HostTableRead read = null;
+            if (_plePromptAhead is { } ahead)
+            {
+                _plePromptAhead = null;
+                // The hinted chunk or its start (the scheduler may hold a prompt's last token back), on the same history.
+                if (step.Sequences == 1 && step.Starts[0] == ahead.Start && ids.Length <= ahead.Ids.Length
+                    && ids.AsSpan().SequenceEqual(ahead.Ids.AsSpan(0, ids.Length)))
+                {
+                    read = ahead.Read;
+                    PlePrefetchHitsForTests++;
+                }
+                else ahead.Read.Dispose();
+            }
+            read ??= ReadPleTable(ids);
+            _plePromptRead?.Dispose();
+            _plePromptRead = read;
+            if (step.Sequences == 1 && _pleHint is { } hint && hint.Start == step.Starts[0] + step.Counts[0])
+            {
+                _pleHint = null;
+                var next = new int[(long)hint.Tokens.Length * Ple.Heads];
+                ((PleGdnState)step.SequenceState(0, layer)).PeekRows(hint.Tokens, hint.Start, next);
+                _plePromptAhead = (hint.Start, next, ReadPleTable(next, after: read));
+            }
+            return read;
         }
 
         private PleRows GatherPleRows(GraphStep step, int layer, PleRowFormat format = PleRowFormat.Float, float[] destination = null)
@@ -1696,6 +1751,10 @@ namespace TensorSharp.Models
             _plePrefetch = null;
             _pleRead?.Dispose();
             _pleRead = null;
+            _plePromptAhead?.Read.Dispose();
+            _plePromptAhead = null;
+            _plePromptRead?.Dispose();
+            _plePromptRead = null;
             foreach (Tensor t in _pleTaps.Values) t.Dispose();
             _pleTaps.Clear();
             base.Dispose();
