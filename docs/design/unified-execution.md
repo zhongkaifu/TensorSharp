@@ -1084,7 +1084,9 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 17 rows (the gate and up products, a
   SwiGLU, clamped SwiGLU or GeGLU, the down product, the route weights and their sum) as one node of TensorSharp's own
   (`tsg_metal_prompt_experts.h`): it sorts the (row, route) pairs by expert and computes tiles of 32 pairs by 32 columns, one
-  simdgroup each. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
+  simdgroup each. The tiles run in the experts' order, so that one read of an expert's weights serves all of its tiles, and while they
+  wait for the memory (up to 32 pairs an expert) they read whole 128-byte lines before they decode them: the two took 5 to 14 per cent
+  off an expert layer of Qwen4-35B-A3B at 33 to 2,400 rows. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
   and other devices keep the region's ops. (ggml-metal multiplies fewer than 32 rows one by one: a chat turn that adds 20 to 28
   tokens to a cached Qwen4-35B-A3B conversation has its first token after 60 ms instead of 90.) The results are ggml-metal's bits with two exceptions. In Q4_K, ggml-metal's matrix
   kernels divide the scale of every other group of 32 weights by 16 as a half, a subnormal that loses bits: Qwen4-35B-A3B's Q4_K

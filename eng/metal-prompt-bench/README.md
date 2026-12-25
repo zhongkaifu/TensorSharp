@@ -16,11 +16,11 @@ M5 Pro (20 GPU cores), ggml v1.3.0, 8 routes a row, GPU ms a layer (ggml-metal -
 
 | Rows | Q4_K gate and up, Q6_K down, 256 experts 2048 -> 512 | Q5_K, Q5_K, the same shape | Q4_0, Q4_0, 128 experts 2816 -> 704 |
 |---:|---:|---:|---:|
-| 32 | 1.48 -> 1.05 (1.40x) | 1.74 -> 1.13 (1.55x) | 1.51 -> 1.27 (1.19x) |
-| 128 | 2.64 -> 1.91 (1.38x) | 3.05 -> 2.02 (1.51x) | 2.15 -> 1.86 (1.16x) |
-| 512 | 3.87 -> 2.71 (1.43x) | 4.30 -> 2.85 (1.51x) | 3.70 -> 3.16 (1.17x) |
-| 2,048 | 9.67 -> 5.83 (1.66x) | 10.78 -> 6.00 (1.80x) | 11.87 -> 8.57 (1.39x) |
-| 4,096 | 17.81 -> 9.78 (1.82x) | 19.90 -> 9.97 (2.00x) | 22.98 -> 16.02 (1.43x) |
+| 32 | 1.49 -> 0.99 (1.51x) | 1.76 -> 1.06 (1.67x) | 1.45 -> 1.16 (1.25x) |
+| 128 | 2.67 -> 1.76 (1.52x) | 3.11 -> 1.89 (1.65x) | 2.19 -> 1.72 (1.27x) |
+| 512 | 3.85 -> 2.36 (1.64x) | 4.31 -> 2.50 (1.73x) | 3.69 -> 2.65 (1.39x) |
+| 2,048 | 9.70 -> 5.20 (1.87x) | 10.83 -> 5.32 (2.04x) | 11.91 -> 7.99 (1.49x) |
+| 4,096 | 17.80 -> 9.31 (1.91x) | 19.88 -> 9.32 (2.13x) | 23.08 -> 15.35 (1.50x) |
 
 `check` finds ggml-metal's bits in every result for Q8_0, Q4_0, Q5_K and Q6_K. With Q4_K weights it finds a difference of
 0.6% of the result: ggml-metal divides the scale of a block's upper nibbles by 16 as a half, a subnormal for scales below 1e-3
@@ -37,10 +37,18 @@ model's step, which flatters the kernel that waits for memory less: launched one
 1.87 times ggml-metal's speed.
 
 Two properties of the compiler cost the tiles a sixth of their time before they were known. A condition around `matmul2d`'s
-`run` is flattened: a tile pays for both its fragments whether it has 16 entries or 32, so each size has its own pipeline. And
-the walk over a block's eight groups of inputs has to stay a rolled loop: unrolled, a tile of two fragments took twice as long.
+`run` inside the loop over the inputs is flattened: a tile pays for both its fragments whether it has 16 entries or 32, so each size
+has a loop of its own. And the walk over a block's eight groups of inputs has to stay a rolled loop: unrolled, a tile of two
+fragments took twice as long.
+
+Two properties of the memory cost them another 2 to 24%. The tiles of one expert have to run one after another, whatever their size:
+an expert's weights are then read once for all of them, where one list of full tiles and another of short ones read them twice. And
+memory moves a 128-byte line in one piece only where one load instruction asks for both of its 64-byte halves. The tiles' own loads,
+16 bytes a lane of every eighth weight row, never do, so while the tiles wait for the memory (up to 32 entries an expert) each block
+of weights is first read a word of each half line at a time.
 
 What did not pay on this GPU, so that nobody tries it again without a reason: weights staged in threadgroup memory as
 ggml-metal stages them (1.4 to 1.6 times the time of the tiles), tiles of 64 entries (the registers spill), several tiles of the
 down product a simdgroup in turn (no gain), and the gated delta net's scan in blocks of rows on the shader cores (0.7 to 0.9
-times ggml-metal's speed).
+times ggml-metal's speed). Expert stacks repacked for these tiles, so that every load instruction reads one whole line, saved 5 to 13%
+more of an expert layer's time, for a second copy of the experts (20 GB in Qwen4-35B-A3B) that the system cannot drop.

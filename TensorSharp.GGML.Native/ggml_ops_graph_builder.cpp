@@ -1595,9 +1595,9 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
     // The rows from which a step's routed experts run on TensorSharp's tiles: past those of a few-row step (tsg_metal_step.h), as its
     // dense products do. ggml-metal leaves its row-by-row kernels for matrix products of half rows from 32 rows on
-    // (ggml_metal_op_mul_mat_id_use_mm: 32 rows, 64 inputs). On an M5 Pro, with 8 of 256 experts a row, the tiles are twice as fast
-    // as its row-by-row kernels at 24 rows, 1.4 times as fast as its matrix products with K-quants (1.8 to 2 times at 4,096 rows)
-    // and 1.2 times with Q4_0 (1.4).
+    // (ggml_metal_op_mul_mat_id_use_mm: 32 rows, 64 inputs). On an M5 Pro, with 8 of 256 experts a row, the tiles are 1.5 to 2.4
+    // times as fast as its row-by-row kernels at 24 rows, 1.5 to 1.7 times as fast as its matrix products with K-quants (1.9 to 2.1
+    // times at 4,096 rows) and 1.25 times with Q4_0 (1.5).
     constexpr std::int64_t kPromptExpertsRows = 17, kPromptExpertsInputs = 64;
 
     // A resident stack of experts (or the same rows of each of them) those kernels read.

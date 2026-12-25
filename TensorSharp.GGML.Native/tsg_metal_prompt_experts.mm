@@ -25,10 +25,10 @@ namespace
     using tsg::metal::Range;
 
     constexpr const char* kWho = "prompt experts";
-    constexpr std::int64_t kFragment = 16;      // the entries of a tile of one fragment, at most (tsg_prompt_experts.metal: TSG_PE_FRAGMENT)
+    constexpr std::int64_t kTile = 32;          // the entries of a tile, at most (tsg_prompt_experts.metal: TSG_PE_ROWS)
     constexpr std::int64_t kBlock = 256;        // the entries a threadgroup of the plan counts (TSG_PE_BLOCK)
     constexpr NSUInteger kExperts = 1024;       // the experts at most (TSG_PE_EXPERTS)
-    constexpr std::size_t kGrid = 9 * sizeof(std::uint32_t);   // a tile list's indirect grids: gated, down, gated again
+    constexpr std::size_t kGrid = 3 * sizeof(std::uint32_t);   // an indirect grid; the node has three: gated, down, gated again
 
     // tsg_prompt_experts.metal's argument block, byte for byte.
     struct Args
@@ -46,8 +46,8 @@ namespace
         id<MTLDevice> device = nil;
         int state = 0;                                  // 0 untried, 1 ready, -1 not here
         std::map<int, id<MTLLibrary>> libraries;        // by weight format (0: the kernels that read no weights)
-        std::map<std::tuple<int, std::string, bool>, id<MTLComputePipelineState>> pipelines;   // by weight format, kernel, TSG_PE_TWO
-        std::map<std::pair<int, bool>, bool> usable;    // by weight format and (true) down weights
+        std::map<std::tuple<int, std::string, bool>, id<MTLComputePipelineState>> pipelines;   // by weight format, kernel, TSG_PE_LINES
+        std::map<std::tuple<int, bool, bool>, bool> usable;   // by weight format, (true) down weights, (true) rows long enough for lines
         std::atomic<long long> nodes{0};
     };
     State& state() { static State s; return s; }
@@ -68,14 +68,14 @@ namespace
         return s.libraries[format] = l;
     }
 
-    // `threads`: what a threadgroup of it is dispatched with; `two`: for tiles of two fragments. Under s.mu.
-    id<MTLComputePipelineState> pipeline(State& s, int format, const char* name, NSUInteger threads, bool two = false)
+    // `threads`: what a threadgroup of it is dispatched with; `lines`: see reads_lines. Under s.mu.
+    id<MTLComputePipelineState> pipeline(State& s, int format, const char* name, NSUInteger threads, bool lines = false)
     {
-        const auto key = std::make_tuple(format, std::string(name), two);
+        const auto key = std::make_tuple(format, std::string(name), lines);
         auto it = s.pipelines.find(key);
         if (it != s.pipelines.end()) return it->second;
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
-        [constants setConstantValue:&two type:MTLDataTypeBool atIndex:0];
+        [constants setConstantValue:&lines type:MTLDataTypeBool atIndex:0];
         NSError* error = nil;
         id<MTLFunction> f = [library(s, format) newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:constants error:&error];
         if (f == nil) throw std::runtime_error(std::string("no kernel ") + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
@@ -87,15 +87,20 @@ namespace
         return s.pipelines[key] = p;
     }
 
-    // The node's kernels, in the order they run; those over tiles for the list of two fragments and the list of one.
-    struct Kernels { id<MTLComputePipelineState> halves, count, tiles, sort, gated[2], down[2], sum; };
-    id<MTLComputePipelineState> gated_kernel(State& s, int format, bool two) { return pipeline(s, format, "tsg_pe_gated", 64, two); }
-    id<MTLComputePipelineState> down_kernel(State& s, int format, bool two) { return pipeline(s, format, "tsg_pe_down", 64, two); }
-    Kernels kernels(State& s, int gate_format, int down_format)
+    // Whether tiles over weight rows of `inputs` read them a line at a time first (tsg_prompt_experts.metal: tsg_pe_lines): while they
+    // wait for the memory. Past 32 entries an expert they have more to compute, and rows of 512 inputs gained nothing.
+    constexpr std::int64_t kLineInputs = 1024;
+    bool reads_lines(std::int64_t inputs, std::int64_t entries, std::int64_t experts) { return inputs >= kLineInputs && entries <= 32 * experts; }
+
+    // The node's kernels, in the order they run.
+    struct Kernels { id<MTLComputePipelineState> halves, count, tiles, sort, gated, down, sum; };
+    id<MTLComputePipelineState> gated_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_gated", 64, lines); }
+    id<MTLComputePipelineState> down_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_down", 64, lines); }
+    Kernels kernels(State& s, int gate_format, bool gate_lines, int down_format, bool down_lines)
     {
         return { pipeline(s, 0, "tsg_pe_half_rows", 256), pipeline(s, 0, "tsg_pe_count", kBlock), pipeline(s, 0, "tsg_pe_tiles", kExperts),
-                 pipeline(s, 0, "tsg_pe_sort", kBlock), { gated_kernel(s, gate_format, true), gated_kernel(s, gate_format, false) },
-                 { down_kernel(s, down_format, true), down_kernel(s, down_format, false) }, pipeline(s, 0, "tsg_pe_sum", 256) };
+                 pipeline(s, 0, "tsg_pe_sort", kBlock), gated_kernel(s, gate_format, gate_lines), down_kernel(s, down_format, down_lines),
+                 pipeline(s, 0, "tsg_pe_sum", 256) };
     }
 
     // An M5-class GPU (ggml's rule for its own tensor kernels), or any Metal 4 device with TS_METAL_TENSOR_ENABLE=1, that compiles the
@@ -115,7 +120,7 @@ namespace
         if (![device supportsFamily:(MTLGPUFamily)5002] || (!recent && !(force != nullptr && force[0] == '1'))) return false;
         try
         {
-            (void) kernels(s, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+            (void) kernels(s, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, false);
         }
         catch (const std::exception& e)
         {
@@ -146,7 +151,7 @@ namespace
         struct Part { std::size_t at, bytes; };
         std::int64_t blocks;
         std::size_t bytes = 0;
-        Part out, halves, scale, counts, tiles[2], grids, order, peak, inner, products;
+        Part out, halves, scale, counts, tiles, grids, order, peak, inner, products;
         Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts)
         {
             const std::int64_t entries = T * routes;
@@ -160,9 +165,8 @@ namespace
             halves = take(H * T * 2);
             scale = take(T * 4);
             counts = take(blocks * experts * 4);
-            tiles[0] = take((entries / (kFragment + 1) + 1) * 12);   // of two fragments: more than kFragment entries each
-            tiles[1] = take(std::min(entries, experts) * 12);        // of one: one an expert at most
-            grids = take(2 * static_cast<std::int64_t>(kGrid));
+            tiles = take(std::min(entries, entries / kTile + experts) * 12);   // an expert's last one may be short
+            grids = take(3 * static_cast<std::int64_t>(kGrid));
             order = take(entries * 4);
             peak = take(entries * 4);
             inner = take(entries * F * 2);
@@ -197,19 +201,19 @@ namespace
                       static_cast<std::int32_t>(gate->nb[1]), static_cast<std::int32_t>(down->nb[1]),
                       static_cast<std::int32_t>(ids->nb[1] / sizeof(std::int32_t)), d.i0, d.f0 };
         // Whatever may throw comes before the first dispatch.
-        const Kernels k = kernels(s, gate->type, down->type);
+        const Kernels k = kernels(s, gate->type, reads_lines(H, T * routes, experts), down->type, reads_lines(F, T * routes, experts));
         const Place rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
         const ggml_metal_buffer_id own = place(node).id;
         const auto here = [&](const Layout::Part& p) { ggml_metal_buffer_id b = own; b.offs += p.at; return Place{ b, p.bytes }; };
         const auto part_of = [&](const Place& of, std::int64_t from, std::int64_t bytes) { ggml_metal_buffer_id b = of.id; b.offs += static_cast<std::size_t>(from); return Place{ b, static_cast<std::size_t>(bytes) }; };
         const Place halves = half_rows ? part_of(rows, 0, given * H * 2) : here(l.halves), scale = half_rows ? part_of(rows, given * H * 2, T * 4) : here(l.scale);
-        const Place out = here(l.out), counts = here(l.counts), tiles[2] = { here(l.tiles[0]), here(l.tiles[1]) },
-                    grids = here(l.grids), order = here(l.order), peak = here(l.peak), inner = here(l.inner), products = here(l.products);
-        const auto grid = [&](int list) { ggml_metal_buffer_id b = grids.id; b.offs += static_cast<std::size_t>(list) * kGrid; return b; };
-        // Over a list's tiles: the threadgroups its grid at `from` counts, of two simdgroups.
-        const auto tiled = [&](id<MTLComputeCommandEncoder> enc, int list, std::size_t from) {
-            [enc setThreadgroupMemoryLength:4096 atIndex:0];   // two simdgroups' scales, then the gate's sums (tsg_pe_gated)
-            [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>) grids.id.metal indirectBufferOffset:grid(list).offs + from
+        const Place out = here(l.out), counts = here(l.counts), tiles = here(l.tiles), grids = here(l.grids), order = here(l.order),
+                    peak = here(l.peak), inner = here(l.inner), products = here(l.products);
+        // Over the tiles: the threadgroups that grid n counts, of two simdgroups.
+        const auto tiled = [&](id<MTLComputeCommandEncoder> enc, std::size_t n) {
+            // Two simdgroups' scales, then the gate's sums (tsg_pe_gated): 4 KB. Asked for twice that, tiles took 1 % less time on an M5 Pro.
+            [enc setThreadgroupMemoryLength:8192 atIndex:0];
+            [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>) grids.id.metal indirectBufferOffset:grids.id.offs + n * kGrid
                                   threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         };
 
@@ -223,8 +227,8 @@ namespace
         }
         set(enc, k.count, a, { picks.id, counts.id });
         groups(enc, l.blocks, kBlock);
-        enc = encoder.next(dev, { counts.range() }, { counts.range(), tiles[0].range(), tiles[1].range(), grids.range() });
-        set(enc, k.tiles, a, { counts.id, tiles[0].id, tiles[1].id, grids.id });
+        enc = encoder.next(dev, { counts.range() }, { counts.range(), tiles.range(), grids.range() });
+        set(enc, k.tiles, a, { counts.id, tiles.id, grids.id });
         groups(enc, 1, kExperts);
         enc = encoder.next(dev, { picks.range(), counts.range() }, { order.range(), peak.range() });
         set(enc, k.sort, a, { picks.id, counts.id, order.id, peak.id });
@@ -233,20 +237,14 @@ namespace
         {
             Args b = a;
             b.again = again;
-            enc = encoder.next(dev, { halves.range(), scale.range(), wg.range(), wu.range(), tiles[0].range(), tiles[1].range(), order.range() },
+            enc = encoder.next(dev, { halves.range(), scale.range(), wg.range(), wu.range(), tiles.range(), order.range(), grids.range() },
                                { inner.range(), peak.range(), grids.range() });
-            for (int list = 0; list < 2; ++list)
-            {
-                set(enc, k.gated[list], b, { halves.id, scale.id, wg.id, wu.id, tiles[list].id, order.id, inner.id, peak.id, grid(list) });
-                tiled(enc, list, again != 0 ? 6 * sizeof(std::uint32_t) : 0);
-            }
+            set(enc, k.gated, b, { halves.id, scale.id, wg.id, wu.id, tiles.id, order.id, inner.id, peak.id, grids.id });
+            tiled(enc, again != 0 ? 2 : 0);
         }
-        enc = encoder.next(dev, { inner.range(), wd.range(), tiles[0].range(), tiles[1].range(), order.range(), peak.range(), grids.range() }, { products.range() });
-        for (int list = 0; list < 2; ++list)
-        {
-            set(enc, k.down[list], a, { inner.id, wd.id, tiles[list].id, order.id, peak.id, products.id });
-            tiled(enc, list, 3 * sizeof(std::uint32_t));
-        }
+        enc = encoder.next(dev, { inner.range(), wd.range(), tiles.range(), order.range(), peak.range(), grids.range() }, { products.range() });
+        set(enc, k.down, a, { inner.id, wd.id, tiles.id, order.id, peak.id, products.id });
+        tiled(enc, 1);
         enc = encoder.next(dev, { products.range(), shares.range() }, { out.range() });
         set(enc, k.sum, a, { products.id, shares.id, out.id });
         [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H / 4), static_cast<NSUInteger>(T), 1)
@@ -284,13 +282,15 @@ bool metal_prompt_experts_reads(const ggml_tensor* stack, bool down)
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.state <= 0) return false;
     // A graph that finds a kernel missing keeps ggml's products, where a node it had built would fail.
-    auto [known, first] = s.usable.try_emplace({ static_cast<int>(stack->type), down }, false);
+    const bool wide = stack->ne[0] >= kLineInputs;
+    auto [known, first] = s.usable.try_emplace({ static_cast<int>(stack->type), down, wide }, false);
     if (!first) return known->second;
     @autoreleasepool
     {
         try
         {
-            for (const bool two : { true, false }) (void) (down ? down_kernel(s, stack->type, two) : gated_kernel(s, stack->type, two));
+            for (const bool lines : { false, true })
+                if (wide || !lines) (void) (down ? down_kernel(s, stack->type, lines) : gated_kernel(s, stack->type, lines));
             known->second = true;
         }
         catch (const std::exception& e)

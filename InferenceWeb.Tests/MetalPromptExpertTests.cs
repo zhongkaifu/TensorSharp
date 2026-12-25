@@ -314,6 +314,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             (Gate.Swiglu, Q5, Q6, 512, 256), (Gate.Swiglu, Q6, Q8, 512, 352), (Gate.Swiglu, Q8, Q5, 320, 512), (Gate.Swiglu, Q40, Q40, 64, 96),
             (Gate.FusedGeglu, Q40, Q40, 704, 352), (Gate.FusedSwiglu, Q8, Q8, 192, 96), (Gate.Geglu, Q6, Q5, 256, 256), (Gate.ClampedSwiglu, Q5, Q5, 256, 256),
             (Gate.Swiglu, Q4, Q5, 512, 256), (Gate.Swiglu, Q5, Q4, 256, 512), (Gate.ClampedSwiglu, Q4, Q4, 256, 256),
+            // Weight rows of 1,024 inputs, which tiles read a line at a time first where an expert has 32 entries or fewer on average.
+            (Gate.Swiglu, Q5, Q6, 1024, 256), (Gate.Swiglu, Q6, Q5, 1024, 256), (Gate.Swiglu, Q8, Q40, 1024, 96), (Gate.Swiglu, Q40, Q8, 1024, 96),
+            (Gate.Swiglu, Q8, Q5, 128, 1024), (Gate.Swiglu, Q40, Q6, 128, 1024),
         })
             foreach ((string name, int experts, int routes, int rows, Func<int, int, Random, int> pick) in new (string, int, int, int, Func<int, int, Random, int>)[]
             {
