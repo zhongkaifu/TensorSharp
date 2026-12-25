@@ -408,6 +408,20 @@ public class MiniMaxM3OutputParserTests
     private static bool Allowed(GrammarConstraint constraint, int id)
         => (constraint.CurrentMask()[id >> 6] & (1UL << (id & 63))) != 0;
 
+    /// <summary>A value of an allOf is what all of its parts and the schema's own type allow.</summary>
+    [Theory]
+    [InlineData("""{"allOf": [{"type": ["string", "integer"]}, {"type": "integer"}]}""", "5")]
+    [InlineData("""{"type": "string", "allOf": [{"minLength": 1}]}""", "\"5\"")]
+    [InlineData("""{"type": "integer", "allOf": [{"type": ["string", "integer"]}]}""", "5")]
+    [InlineData("""{"allOf": [{"type": ["string", "integer"]}, {"type": ["string", "null"]}]}""", "\"5\"")]
+    public void AnAllOfIsReadAsAConjunction(string schema, string expected)
+    {
+        var tools = ToolFunction.ParseList("[{\"name\": \"f\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"p\": "
+            + schema + "}}}]");
+        var parsed = Parse(["</mm:think>" + $"{Ns}<tool_call>\n" + Invoke("f", Arg("p", "5")) + $"{Ns}</tool_call>"], tools: tools);
+        Assert.Equal(expected, JsonSerializer.Serialize(Assert.Single(parsed.Calls).Arguments["p"]));
+    }
+
     /// <summary>
     /// Tool schemas are client input. A union that refers back to itself used to recurse in
     /// ContainerSchema until the stack overflowed (killing the process), and a union of two refs to
@@ -417,6 +431,7 @@ public class MiniMaxM3OutputParserTests
     [Theory]
     [InlineData("""{"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]}""")]
     [InlineData("""{"anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/A"}]}""")]
+    [InlineData("""{"allOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/A"}]}""")]
     public void HostileRecursiveSchemas_ParseWithBoundedWork(string definition)
     {
         string json = "[{\"name\": \"deep\", \"description\": \"Self-referential parameter\", \"parameters\": "

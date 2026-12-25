@@ -481,8 +481,7 @@ namespace TensorSharp.Runtime
                 return members != null;
             }
 
-            JsonElement? items = container!.Value.TryGetProperty("items", out JsonElement itemSchema)
-                && itemSchema.ValueKind == JsonValueKind.Object ? Resolve(itemSchema, root, 0) : null;
+            JsonElement? items = ItemSchema(container, root);
             var list = new List<object?>();
             while (true)
             {

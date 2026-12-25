@@ -89,22 +89,52 @@ namespace TensorSharp.Runtime
             return Resolve(target, root, depth + 1);
         }
 
+        /// <summary>The schema and the parts of its <c>allOf</c>, theirs included: a value has to be
+        /// valid against every one of them. The schema itself comes first; none when it is no schema.</summary>
+        private static List<JsonElement> Parts(JsonElement schema, JsonElement? root, int depth, SchemaWalk walk)
+        {
+            var parts = new List<JsonElement>();
+            Collect(schema, depth);
+            return parts;
+
+            void Collect(JsonElement part, int at)
+            {
+                if (at > MaxDepth || !walk.Visit() || Resolve(part, root, at) is not { } s)
+                    return;
+                parts.Add(s);
+                if (s.TryGetProperty("allOf", out JsonElement all) && all.ValueKind == JsonValueKind.Array)
+                    foreach (JsonElement inner in all.EnumerateArray())
+                        Collect(inner, at + 1);
+            }
+        }
+
         /// <summary>The schema of the member <paramref name="name"/> of an object schema: its
         /// declared property, else the schema of its additional properties.</summary>
         internal static JsonElement? SchemaProperty(JsonElement? schema, string name, JsonElement? root)
         {
             if (schema == null)
                 return null;
-            JsonElement? resolved = Resolve(schema.Value, root, 0);
-            if (resolved == null)
-                return null;
-            if (resolved.Value.TryGetProperty("properties", out JsonElement properties)
-                && properties.ValueKind == JsonValueKind.Object
-                && properties.TryGetProperty(name, out JsonElement property))
-                return Resolve(property, root, 0);
-            if (resolved.Value.TryGetProperty("additionalProperties", out JsonElement additional)
-                && additional.ValueKind == JsonValueKind.Object)
-                return Resolve(additional, root, 0);
+            JsonElement? others = null;
+            foreach (JsonElement s in Parts(schema.Value, root, 0, new SchemaWalk()))
+            {
+                if (s.TryGetProperty("properties", out JsonElement properties)
+                    && properties.ValueKind == JsonValueKind.Object
+                    && properties.TryGetProperty(name, out JsonElement property))
+                    return Resolve(property, root, 0);
+                if (others == null && s.TryGetProperty("additionalProperties", out JsonElement additional)
+                    && additional.ValueKind == JsonValueKind.Object)
+                    others = additional;
+            }
+            return others == null ? null : Resolve(others.Value, root, 0);
+        }
+
+        /// <summary>The schema of the items of an array schema (<see cref="ContainerSchema(JsonElement, JsonElement?, bool)"/>).</summary>
+        internal static JsonElement? ItemSchema(JsonElement? container, JsonElement? root)
+        {
+            if (container != null)
+                foreach (JsonElement s in Parts(container.Value, root, 0, new SchemaWalk()))
+                    if (s.TryGetProperty("items", out JsonElement items) && items.ValueKind == JsonValueKind.Object)
+                        return Resolve(items, root, 0);
             return null;
         }
 
@@ -138,7 +168,9 @@ namespace TensorSharp.Runtime
                         return false;
                     any = true;
                 }
-                return any;
+                // The schema's own type applies too, and alone where no part names one.
+                if (any && !s.TryGetProperty("type", out _))
+                    return true;
             }
             if (s.TryGetProperty("type", out JsonElement type))
             {
@@ -150,8 +182,10 @@ namespace TensorSharp.Runtime
             return false;
         }
 
-        /// <summary>vLLM's <c>extract_types_from_schema</c>, without its string default: an
-        /// empty set means the schema says nothing about the type.</summary>
+        /// <summary>vLLM's <c>extract_types_from_schema</c>, without its string default (an empty set
+        /// means the schema says nothing about the type) and with <c>allOf</c> read as what all of its
+        /// parts allow: vLLM adds their types up, so a part that narrows <c>string | integer</c> to
+        /// <c>integer</c> would leave the value a string.</summary>
         internal static HashSet<string> Types(JsonElement schema, JsonElement? root, int depth)
             => Types(schema, root, depth, new SchemaWalk());
 
@@ -198,10 +232,20 @@ namespace TensorSharp.Runtime
                     JsonValueKind.Array => "array",
                     _ => "object",
                 });
-            foreach (string union in new[] { "anyOf", "oneOf", "allOf" })
+            foreach (string union in new[] { "anyOf", "oneOf" })
                 if (s.TryGetProperty(union, out JsonElement alternatives) && alternatives.ValueKind == JsonValueKind.Array)
                     foreach (JsonElement alternative in alternatives.EnumerateArray())
                         types.UnionWith(Types(alternative, root, depth + 1, walk));
+            if (s.TryGetProperty("allOf", out JsonElement all) && all.ValueKind == JsonValueKind.Array)
+                foreach (JsonElement part in all.EnumerateArray())
+                {
+                    HashSet<string> allowed = Types(part, root, depth + 1, walk);
+                    if (allowed.Count == 0)
+                        continue;
+                    types = types.Count == 0 ? allowed : Common(types, allowed);
+                    if (types.Count == 0)
+                        return types;   // parts that no value fits
+                }
             if (types.Count == 0)
             {
                 if (s.TryGetProperty("items", out _)) types.Add("array");
@@ -210,8 +254,42 @@ namespace TensorSharp.Runtime
             return types;
         }
 
+        /// <summary>The types that two sets both allow, under the names they were declared by. Every
+        /// integer is a number.</summary>
+        private static HashSet<string> Common(HashSet<string> first, HashSet<string> second)
+        {
+            var common = new HashSet<string>(StringComparer.Ordinal);
+            common.UnionWith(first.Where(name => Allows(second, name)));
+            common.UnionWith(second.Where(name => Allows(first, name)));
+            return common;
+
+            static bool Allows(HashSet<string> types, string name)
+            {
+                string type = TypeName(name);
+                return types.Any(t => TypeName(t) is string other && (other == type || (other == "number" && type == "integer")));
+            }
+        }
+
+        /// <summary>A declared type in JSON Schema's name. Clients also send the names in upper case
+        /// (Gemini's declarations) and by their Python names.</summary>
+        internal static string TypeName(string declared)
+        {
+            string lower = declared.Trim().ToLowerInvariant();
+            return lower switch
+            {
+                "str" or "text" => "string",
+                "int" or "long" => "integer",
+                "float" or "double" or "decimal" => "number",
+                "bool" => "boolean",
+                "dict" or "map" => "object",
+                "list" or "tuple" => "array",
+                "none" or "nil" => "null",
+                _ => lower,
+            };
+        }
+
         /// <summary>The values a schema lists (<c>enum</c>, <c>const</c>), its own and those of
-        /// its <c>anyOf</c> / <c>oneOf</c> alternatives.</summary>
+        /// its <c>anyOf</c> / <c>oneOf</c> alternatives and <c>allOf</c> parts.</summary>
         internal static List<JsonElement> Members(JsonElement schema, JsonElement? root)
         {
             var members = new List<JsonElement>();
@@ -221,23 +299,22 @@ namespace TensorSharp.Runtime
 
         private static void Members(JsonElement schema, JsonElement? root, int depth, SchemaWalk walk, List<JsonElement> into)
         {
-            if (depth > MaxDepth || !walk.Visit())
-                return;
-            JsonElement? resolved = Resolve(schema, root, depth);
-            if (resolved == null)
-                return;
-            JsonElement s = resolved.Value;
-            if (s.TryGetProperty("enum", out JsonElement values) && values.ValueKind == JsonValueKind.Array)
-                into.AddRange(values.EnumerateArray());
-            if (s.TryGetProperty("const", out JsonElement constant))
-                into.Add(constant);
-            foreach (string union in new[] { "anyOf", "oneOf" })
-                if (s.TryGetProperty(union, out JsonElement alternatives) && alternatives.ValueKind == JsonValueKind.Array)
-                    foreach (JsonElement alternative in alternatives.EnumerateArray())
-                        Members(alternative, root, depth + 1, walk, into);
+            foreach (JsonElement s in Parts(schema, root, depth, walk))
+            {
+                if (s.TryGetProperty("enum", out JsonElement values) && values.ValueKind == JsonValueKind.Array)
+                    into.AddRange(values.EnumerateArray());
+                if (s.TryGetProperty("const", out JsonElement constant))
+                    into.Add(constant);
+                foreach (string union in new[] { "anyOf", "oneOf" })
+                    if (s.TryGetProperty(union, out JsonElement alternatives) && alternatives.ValueKind == JsonValueKind.Array)
+                        foreach (JsonElement alternative in alternatives.EnumerateArray())
+                            Members(alternative, root, depth + 1, walk, into);
+            }
         }
 
-        /// <summary>vLLM's <c>_container_schema</c>: the first array or object alternative.</summary>
+        /// <summary>vLLM's <c>_container_schema</c>: the first array or object alternative. Of an
+        /// <c>allOf</c> with such a part it is the whole, as every part describes the value
+        /// (<see cref="SchemaProperty"/> and <see cref="ItemSchema"/> look through them).</summary>
         internal static JsonElement? ContainerSchema(JsonElement schema, JsonElement? root, out bool isArray)
             => ContainerSchema(schema, root, 0, new SchemaWalk(), null, out isArray);
 
@@ -250,36 +327,35 @@ namespace TensorSharp.Runtime
             bool? array, out bool isArray)
         {
             isArray = false;
-            if (depth > MaxDepth || !walk.Visit())
-                return null;
-            JsonElement? resolved = Resolve(schema, root, depth);
-            if (resolved == null)
-                return null;
-            JsonElement s = resolved.Value;
-            if (array != false && IsArraySchema(s))
+            List<JsonElement> parts = Parts(schema, root, depth, walk);
+            if (array != false && parts.Exists(IsArraySchema))
             {
                 isArray = true;
-                return s;
+                return parts[0];
             }
-            if (array != true && (HasType(s, "object") || (!s.TryGetProperty("type", out _)
-                && (s.TryGetProperty("properties", out _) || s.TryGetProperty("additionalProperties", out _)))))
-                return s;
-            foreach (string union in new[] { "anyOf", "oneOf" })
-            {
-                if (!s.TryGetProperty(union, out JsonElement alternatives) || alternatives.ValueKind != JsonValueKind.Array)
-                    continue;
-                foreach (JsonElement alternative in alternatives.EnumerateArray())
+            if (array != true && parts.Exists(IsObjectSchema))
+                return parts[0];
+            foreach (JsonElement s in parts)
+                foreach (string union in new[] { "anyOf", "oneOf" })
                 {
-                    JsonElement? found = ContainerSchema(alternative, root, depth + 1, walk, array, out isArray);
-                    if (found != null)
-                        return found;
+                    if (!s.TryGetProperty(union, out JsonElement alternatives) || alternatives.ValueKind != JsonValueKind.Array)
+                        continue;
+                    foreach (JsonElement alternative in alternatives.EnumerateArray())
+                    {
+                        JsonElement? found = ContainerSchema(alternative, root, depth + 1, walk, array, out isArray);
+                        if (found != null)
+                            return found;
+                    }
                 }
-            }
             return null;
         }
 
         internal static bool IsArraySchema(JsonElement s)
             => HasType(s, "array") || (!s.TryGetProperty("type", out _) && s.TryGetProperty("items", out _));
+
+        private static bool IsObjectSchema(JsonElement s)
+            => HasType(s, "object") || (!s.TryGetProperty("type", out _)
+                && (s.TryGetProperty("properties", out _) || s.TryGetProperty("additionalProperties", out _)));
 
         internal static bool HasType(JsonElement s, string name)
         {
@@ -350,6 +426,8 @@ namespace TensorSharp.Runtime
             bool allowsString = types.Contains("string");
             bool array = types.Contains("array"), map = types.Contains("object");
             List<JsonElement> members = ToolArgumentSchema.Members(schema, root);
+            // One part of an allOf may list what another rules out.
+            members.RemoveAll(member => !Allows(types, member));
             // The common case, and the one with large values (file contents, commands): nothing to read.
             if (allowsString && !array && !map && members.Count == 0)
                 return ToolTextTyping.Text;
@@ -533,34 +611,22 @@ namespace TensorSharp.Runtime
         /// <summary>The schema of an array's items, from the alternative that describes an array.</summary>
         private static JsonElement? ItemSchema(JsonElement schema, JsonElement? root)
         {
-            JsonElement? container = ToolArgumentSchema.ContainerSchema(schema, root, array: true);
-            return container != null && container.Value.TryGetProperty("items", out JsonElement items)
-                && items.ValueKind == JsonValueKind.Object ? ToolArgumentSchema.Resolve(items, root, 0) : null;
+            return ToolArgumentSchema.ItemSchema(ToolArgumentSchema.ContainerSchema(schema, root, array: true), root);
         }
 
-        /// <summary>The types a schema allows, in JSON Schema's names. Clients also send the
-        /// names in upper case (Gemini's declarations) and by their Python names.</summary>
+        /// <summary>The types a schema allows, in JSON Schema's names.</summary>
         private static HashSet<string> DeclaredTypes(JsonElement schema, JsonElement? root)
+            => ToolArgumentSchema.Types(schema, root, 0).Select(ToolArgumentSchema.TypeName).ToHashSet(StringComparer.Ordinal);
+
+        private static bool Allows(HashSet<string> types, JsonElement value) => value.ValueKind switch
         {
-            HashSet<string> declared = ToolArgumentSchema.Types(schema, root, 0);
-            var types = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string name in declared)
-            {
-                string lower = name.Trim().ToLowerInvariant();
-                types.Add(lower switch
-                {
-                    "str" or "text" => "string",
-                    "int" or "long" => "integer",
-                    "float" or "double" or "decimal" => "number",
-                    "bool" => "boolean",
-                    "dict" or "map" => "object",
-                    "list" or "tuple" => "array",
-                    "none" or "nil" => "null",
-                    _ => lower,
-                });
-            }
-            return types;
-        }
+            JsonValueKind.String => types.Contains("string"),
+            JsonValueKind.True or JsonValueKind.False => types.Contains("boolean"),
+            JsonValueKind.Number => types.Contains("number") || (types.Contains("integer") && value.TryGetInt64(out _)),
+            JsonValueKind.Null => types.Contains("null"),
+            JsonValueKind.Array => types.Contains("array"),
+            _ => types.Contains("object"),
+        };
 
         private static bool TryNumber(string text, bool allowsFraction, out object? value)
         {

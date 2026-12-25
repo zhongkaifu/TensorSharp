@@ -93,6 +93,19 @@ public class ToolArgumentSchemaTypingTests
     [InlineData("""{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}""", "[\"a\"]", "[\"a\"]")]
     [InlineData("""{"type":["string","object"]}""", "{\"a\": 1}", "{\"a\":1}")]
     [InlineData("""{"enum":[1,"auto"]}""", "1", "1")]
+    // allOf: what all of its parts allow, and the schema's own type; a part that names no type says nothing
+    [InlineData("""{"allOf":[{"type":["string","integer"]},{"type":"integer"}]}""", "5", "5")]
+    [InlineData("""{"type":["string","number"],"allOf":[{"type":"integer"}]}""", "5", "5")]
+    [InlineData("""{"allOf":[{"type":"number"},{"type":"integer"}]}""", "5.0", "5")]
+    [InlineData("""{"allOf":[{"type":["STRING","INTEGER","NULL"]},{"type":["int","none"]}]}""", "5", "5")]
+    [InlineData("""{"allOf":[{"type":"boolean"},{"description":"walk into folders"}]}""", "True", "true")]
+    [InlineData("""{"allOf":[{"anyOf":[{"type":"string"},{"type":"integer"}]},{"oneOf":[{"type":"integer"},{"type":"null"}]}]}""", "7", "7")]
+    [InlineData("""{"allOf":[{"enum":["asc","desc"]}],"default":"asc"}""", " asc \n", "\"asc\"")]
+    [InlineData("""{"allOf":[{"enum":[1,"auto"]}]}""", "1", "1")]
+    [InlineData("""{"allOf":[{"enum":["1",1]},{"type":"integer"}]}""", "1", "1")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"deep":{"type":"boolean"}}},{"properties":{"n":{"type":"integer"}}}]}""",
+        "{'deep': True, 'n': '5'}", "{\"deep\":true,\"n\":5}")]
+    [InlineData("""{"allOf":[{"type":"array"},{"items":{"type":"integer"}}]}""", "['1', 2]", "[1,2]")]
     // type names as clients also send them
     [InlineData("""{"type":"BOOLEAN"}""", "True", "true")]
     [InlineData("""{"type":"bool"}""", "False", "false")]
@@ -109,6 +122,16 @@ public class ToolArgumentSchemaTypingTests
         var typer = Typer("""{"$ref":"#/$defs/Flag"}""", """{"Flag":{"type":"boolean"}}""");
         Assert.Equal(ToolTextTyping.Value, typer.TypeText("f", "p", "True", out object? value));
         Assert.Equal(true, value);
+    }
+
+    /// <summary>A model field with a description, as Pydantic wrote it until 2.9: the reference alone in an allOf.</summary>
+    [Fact]
+    public void AReferenceInsideAnAllOfTypesTheMembers()
+    {
+        var typer = Typer("""{"allOf":[{"$ref":"#/$defs/Options"}],"description":"How to list"}""",
+            """{"Options":{"type":"object","properties":{"deep":{"type":"boolean"},"depths":{"allOf":[{"$ref":"#/$defs/Depths"}]}}},"Depths":{"type":"array","items":{"type":"integer"}}}""");
+        Assert.Equal(ToolTextTyping.Value, typer.TypeText("f", "p", """{"deep": "True", "depths": ["1", 2]}""", out object? value));
+        Assert.Equal("""{"deep":true,"depths":[1,2]}""", Json(value));
     }
 
     [Theory]
@@ -134,6 +157,8 @@ public class ToolArgumentSchemaTypingTests
     [InlineData("""{"anyOf":[{"type":"integer"},{"type":"string"}]}""", "12a")]
     [InlineData("""{"type":["string","boolean"]}""", "True")]
     [InlineData("""{"enum":["asc","desc"]}""", "other")]
+    [InlineData("""{"allOf":[{"type":["string","integer"]},{"type":["string","null"]}]}""", "5")]
+    [InlineData("""{"type":"string","allOf":[{"minLength":1}]}""", "123")]
     public void TextStaysTextWhereAStringIsAllowed(string schema, string text)
     {
         Assert.Equal(ToolTextTyping.Text, Typer(schema).TypeText("f", "p", text, out object? value));
@@ -153,6 +178,9 @@ public class ToolArgumentSchemaTypingTests
     [InlineData("""{"type":"array","items":{"type":"string"}}""", "a, b")]
     [InlineData("""{"type":"array","items":{"type":"string"}}""", "{\"a\":1}")]
     [InlineData("""{"type":"object"}""", "[1]")]
+    // parts that no value fits
+    [InlineData("""{"allOf":[{"type":"string"},{"type":"integer"}]}""", "5")]
+    [InlineData("""{"allOf":[{"type":"boolean"},{"type":"integer"},{"type":"string"}]}""", "5")]
     public void TextTheSchemaCannotTypeIsLeftToTheParser(string schema, string text)
     {
         Assert.Equal(ToolTextTyping.Untyped, Typer(schema).TypeText("f", "p", text, out _));
@@ -187,6 +215,7 @@ public class ToolArgumentSchemaTypingTests
     [InlineData("""{"type":"array","items":{"type":"integer"}}""", "\"[1, 2]\"", "[1,2]")]
     [InlineData("""{"type":"array","items":{"type":"integer"}}""", "[\"1\",\"2\"]", "[1,2]")]
     [InlineData("""{"type":"object","properties":{"deep":{"type":"boolean"}}}""", "\"{\\\"deep\\\": \\\"true\\\"}\"", "{\"deep\":true}")]
+    [InlineData("""{"allOf":[{"type":["string","integer"]},{"type":"integer"}]}""", "\"5\"", "5")]
     // a scalar or container where only a string is declared becomes its text, as written
     [InlineData("""{"type":"string"}""", "12345", "\"12345\"")]
     [InlineData("""{"type":"string"}""", "1.50", "\"1.50\"")]
@@ -214,6 +243,9 @@ public class ToolArgumentSchemaTypingTests
             """{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/A"},{"type":"boolean"}]}}""");
         Assert.Equal(ToolTextTyping.Value, typer.TypeText("f", "p", "True", out object? value));
         Assert.Equal(true, value);
+        typer = Typer("""{"$ref":"#/$defs/A"}""",
+            """{"A":{"allOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/A"},{"type":"object","properties":{"n":{"type":"integer"}}}]}}""");
+        Assert.Equal(ToolTextTyping.Value, typer.TypeText("f", "p", """{"n": "1", "m": 2}""", out value));
         var deep = new StringBuilder();
         for (int i = 0; i < 200; i++) deep.Append('[');
         Assert.Equal(ToolTextTyping.Untyped, Typer("""{"type":"array"}""").TypeText("f", "p", deep.ToString(), out _));
