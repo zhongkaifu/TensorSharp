@@ -210,6 +210,45 @@ kernel void tsg_rows_hc_normed(constant TsgHcArgs& a [[buffer(0)]], device const
     for (uint i = uint(tid) * 4; i < a.n; i += 1024)
         *(device half4*)(x + ulong(stream) * a.n + i) = half4(float4(*(device const packed_float4*)(row + i)) * factor * float4(*(device const packed_float4*)(gamma + tg.x * a.n + i)));
 }
+// A write whose streams a read of more than 16 rows takes next: the new streams (tsg_step_hc_write), and from the same pass what
+// tsg_rows_hc_normed makes of them for that read, bit for bit. One stream of a row a threadgroup of 256, `Q` quads of it a thread.
+template <ushort Q>
+kernel void tsg_rows_hc_write_normed(constant TsgHcArgs& a [[buffer(0)]], device const float* s [[buffer(1)]], device const float* b [[buffer(2)]],
+                                     device const float* weights [[buffer(3)]], device float* out [[buffer(4)]], device const float* gamma [[buffer(5)]],
+                                     device half* x [[buffer(6)]], threadgroup float* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint stream = tg.y * a.hc + tg.x;
+    const float w = 2.0f / (1.0f + exp(-weights[stream] * (1.0f / float(a.hc))));
+    float4 v[Q];
+    float sum = 0.0f;
+#pragma unroll
+    for (ushort q = 0; q < Q; ++q)
+    {
+        const uint i = uint(tid) * 4 + 1024 * q;
+        if (i >= a.n) continue;
+        v[q] = float4(*(device const packed_float4*)(s + ulong(stream) * a.n + i));
+        v[q] += float4(*(device const packed_float4*)(b + ulong(tg.y) * a.n + i)) * w;
+        *(device packed_float4*)(out + ulong(stream) * a.n + i) = packed_float4(v[q]);
+        sum += dot(v[q], v[q]);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) parts[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.0f;
+#pragma unroll
+    for (ushort q = 0; q < 8; ++q) sum += parts[q];
+    const float factor = 1.0f / sqrt(sum / float(a.n) + a.eps);
+#pragma unroll
+    for (ushort q = 0; q < Q; ++q)
+    {
+        const uint i = uint(tid) * 4 + 1024 * q;
+        if (i < a.n) *(device half4*)(x + ulong(stream) * a.n + i) = half4(v[q] * factor * float4(*(device const packed_float4*)(gamma + tg.x * a.n + i)));
+    }
+}
+template [[host_name("tsg_rows_hc_write_normed_2")]] kernel decltype(tsg_rows_hc_write_normed<2>) tsg_rows_hc_write_normed<2>;
+template [[host_name("tsg_rows_hc_write_normed_4")]] kernel decltype(tsg_rows_hc_write_normed<4>) tsg_rows_hc_write_normed<4>;
+template [[host_name("tsg_rows_hc_write_normed_8")]] kernel decltype(tsg_rows_hc_write_normed<8>) tsg_rows_hc_write_normed<8>;
 template [[host_name("tsg_rows_hc_normed")]] kernel decltype(tsg_rows_hc_normed<false>) tsg_rows_hc_normed<false>;
 template [[host_name("tsg_rows_hc_normed_squares")]] kernel decltype(tsg_rows_hc_normed<true>) tsg_rows_hc_normed<true>;
 
@@ -237,10 +276,12 @@ kernel void tsg_rows_hc_down(constant TsgHcArgs& a [[buffer(0)]], constant uint2
 }
 
 // The streams' gated mean, 32 of its columns and 32 rows a threadgroup: hc times TSG_STEP_S simdgroups, a stream's gates from TSG_STEP_S of
-// them. parts: hc * TSG_STEP_S * 256 float4s.
+// them. parts: hc * TSG_STEP_S * 256 float4s. a.out & 1: as floats; & 2: as the half rows of its dense products (tsg_rows_halves), here all
+// over one power of two a.unit, which has the most that a mean of normed streams can be, sqrt(n) times the largest gamma, in a half's range.
 template <typename W>
 kernel void tsg_rows_hc_mix(constant TsgHcArgs& a [[buffer(0)]], constant uint2& matrix [[buffer(1)]], device const half* x [[buffer(2)]],
-                            device const uchar* up [[buffer(3)]], device half* low [[buffer(4)]], device float* mixed [[buffer(5)]], threadgroup float4* parts [[threadgroup(0)]],
+                            device const uchar* up [[buffer(3)]], device half* low [[buffer(4)]], device float* mixed [[buffer(5)]], device half* rows [[buffer(6)]],
+                            device float* scale [[buffer(7)]], threadgroup float4* parts [[threadgroup(0)]],
                             uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
     const uint r0 = tg.x * 32, c0 = tg.y * 32, stream = sg / TSG_STEP_S, row_bytes = matrix.y;
@@ -253,7 +294,11 @@ kernel void tsg_rows_hc_mix(constant TsgHcArgs& a [[buffer(0)]], constant uint2&
     {
         const ushort2 at = tsg_rows_at(q);
         const uint t = r0 + at.y;
-        if (t >= a.T) continue;
+        if (t >= a.T)
+        {
+            if (a.out & 2) *(device half4*)(rows + ulong(t) * a.n + c0 + at.x) = 0.0h;
+            continue;
+        }
         float4 m = 0.0f;
         for (uint h = 0; h < a.hc; ++h)
         {
@@ -261,8 +306,11 @@ kernel void tsg_rows_hc_mix(constant TsgHcArgs& a [[buffer(0)]], constant uint2&
             for (ushort p = 0; p < TSG_STEP_S; ++p) g += parts[((h * TSG_STEP_S + p) * 8 + q) * 32 + lane];
             m += float4(*(device const half4*)(x + ulong(t * a.hc + h) * a.n + c0 + at.x)) / (1.0f + exp(-g));
         }
-        *(device packed_float4*)(mixed + ulong(t) * a.n + c0 + at.x) = packed_float4(m * (1.0f / float(a.hc)));
+        m *= 1.0f / float(a.hc);
+        if (a.out & 1) *(device packed_float4*)(mixed + ulong(t) * a.n + c0 + at.x) = packed_float4(m);
+        if (a.out & 2) *(device half4*)(rows + ulong(t) * a.n + c0 + at.x) = half4(m * (1.0f / a.unit));
     }
+    if (tg.y == 0 && sg == 0 && r0 + lane < a.T && (a.out & 2)) scale[r0 + lane] = a.unit;
 }
 
 #define TSG_ROWS_HC(name, W) \

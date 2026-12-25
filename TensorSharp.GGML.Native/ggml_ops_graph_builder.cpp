@@ -978,6 +978,7 @@ namespace
 
     ggml_tensor* dense_rows(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
     int owned_kind(const ggml_tensor* t);
+    tsg_dsv4_fused_desc* owned_desc(const ggml_tensor* t);
 
     // `own`: the product may be a node of TensorSharp's (dense_rows), which takes no accumulation precision of ggml's.
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, bool own)
@@ -1598,6 +1599,10 @@ namespace
     }
 #endif
 
+#if defined(TSG_GGML_USE_METAL)
+    ggml_tensor* half_rows_beside(TsgGraph* g, const ggml_tensor* x);
+#endif
+
     // GraphFusion.MoeWeightedReduce over a prompt step's gated experts: down(activation(gate x) * (up x)) of every route times its
     // weight, a row's routes summed in their order, as one node (TSG_GRAPH_PROMPT_EXPERTS) in place of three products of experts, the
     // activation, the weights' product and the chain of sums. False, and the region's own ops, where the step is short, the
@@ -1654,6 +1659,7 @@ namespace
             return false;
         if (!ggml_is_contiguous(x)) x = ggml_cont(g->ctx, x);
         if (!ggml_is_contiguous(weights)) weights = ggml_cont(g->ctx, weights);
+        if (ggml_tensor* halves = half_rows_beside(g, x); halves != nullptr) x = halves;
         ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_EXPERTS, hidden, rows + tsg::metal_prompt_experts_rows(hidden, inner, rows, routes, experts),
                                        1, 1, { x, ids, weights, gate, up, stack }, activation, "a prompt step's routed experts");
         g->owned_descs.back().f0 = limit;
@@ -1795,15 +1801,28 @@ namespace
                 && tsg::metal_step_takes_hc_weights(h, w->type, k, static_cast<std::int64_t>(w->nb[1]));
         };
         if (!floats(gamma, width) || !matrix(down, width, h.rank) || !matrix(inject, width, h.hc) || !matrix(up, h.rank, width) || !available()) return false;
-        const ggml_tensor* written = streams->view_src;
-        const bool squares = written != nullptr && owned_kind(written) == TSG_GRAPH_STEP_HC_WRITE && streams->view_offs == 0 && written->ne[0] == width
-            && written->ne[1] == h.rows + tsg::metal_step_hc_write_rows(h);
+        // Behind a write of the same rows, the write's pass does what of the read needs the streams alone: their squares, or for many
+        // rows the streams normed for this read (one read's; another finds neither).
+        ggml_tensor* written = streams->view_src;
+        const bool behind = written != nullptr && owned_kind(written) == TSG_GRAPH_STEP_HC_WRITE && streams->view_offs == 0 && written->ne[0] == width
+            && ggml_nelements(written->src[1]) == h.hidden * h.rows && written->src[3] == nullptr;
+        const ggml_tensor* gammas = gamma;
+        while (gammas->view_src != nullptr) gammas = gammas->view_src;
+        if (const Leaf* leaf = leaf_of(g, gammas); behind && tsg::metal_step_hc_norms(h) && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only)
+        {
+            h.normed = true;
+            written->src[3] = gamma;
+            owned_desc(written)->f0 = fp[0];
+            written->ne[1] = h.rows + tsg::metal_step_hc_write_rows(h);
+            written->nb[3] = written->nb[2] = written->nb[1] * static_cast<std::size_t>(written->ne[1]);
+        }
         ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_READ, h.hidden, h.rows + tsg::metal_step_hc_read_rows(h), 1, 1, { streams, gamma, down, inject, up },
                                        static_cast<int>(h.hidden), "a step's hyper-connection read");
         tsg_dsv4_fused_desc& d = g->owned_descs.back();
         d.i1 = static_cast<int>(h.hc);
         d.i2 = static_cast<int>(h.rank);
-        d.i3 = squares ? 1 : 0;
+        d.i3 = h.normed ? 2 : behind ? 1 : 0;
+        d.i4 = 1;
         d.f0 = fp[0];
         results = { ggml_view_2d(g->ctx, node, h.hidden, h.rows, node->nb[1], 0),
                     ggml_view_2d(g->ctx, node, h.hc, h.rows, static_cast<std::size_t>(h.hc) * sizeof(float), tsg::metal_step_hc_weights_at(h)) };
@@ -1923,6 +1942,62 @@ namespace
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
     }
 
+#if defined(TSG_GGML_USE_METAL)
+    // The power of two over which a hyper-connection read's mix fits a half's range, by the rule of a row's largest value
+    // (tsg_rows_shift) over the largest it can have: its values are means of normed streams, none of which leaves sqrt(n), times a gamma
+    // and a gate below one. 0 where the gammas are not at hand.
+    float hc_mix_unit(TsgGraph* g, const ggml_tensor* gamma, std::int64_t hidden)
+    {
+        const ggml_tensor* base = gamma;
+        while (base->view_src != nullptr) base = base->view_src;
+        const Leaf* leaf = leaf_of(g, base);
+        if (leaf == nullptr || leaf->role != LEAF_WEIGHT || leaf->host_only || leaf->data == nullptr) return 0.0f;
+        const float* values = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(leaf->data) + (gamma == base ? 0 : gamma->view_offs));
+        float most = 0.0f;
+        for (std::int64_t i = 0; i < ggml_nelements(gamma); i++) most = std::max(most, std::fabs(values[i]));
+        most *= std::sqrt(static_cast<float>(hidden));
+        if (!(most < 1e30f)) return 0.0f;
+        return (most >= 0.0625f && most <= 32768.0f) || most < 1e-30f ? 1.0f : std::ldexp(1.0f, std::ilogb(most) - 14);
+    }
+
+    // The F32 rows x as half rows (TSG_GRAPH_HALF_ROWS) that the node of x writes beside them, or in their place where nothing reads
+    // the floats: the mix of a hyper-connection read of many rows, the outputs of a prompt's delta-net layer. Null: another node's rows.
+    ggml_tensor* half_rows_beside(TsgGraph* g, const ggml_tensor* x)
+    {
+        ggml_tensor* made = x->view_src;
+        if (made == nullptr || x->view_offs != 0 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != made->ne[0]) return nullptr;
+        const std::int64_t rows = ggml_nelements(x) / x->ne[0];
+        if (owned_kind(made) == TSG_GRAPH_GDN_OUTPUTS && rows == made->ne[1])
+        {
+            const tsg_dsv4_fused_desc d = *owned_desc(made);
+            ggml_tensor* halves = owned_node(g, TSG_GRAPH_GDN_OUTPUTS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { made->src[0], made->src[1], made->src[2] }, d.i0,
+                                             "a prompt's delta-net outputs", GGML_TYPE_F16);
+            g->owned_descs.back().i1 = d.i1;
+            g->owned_descs.back().f0 = d.f0;
+            return halves;
+        }
+        if (owned_kind(made) != TSG_GRAPH_STEP_HC_READ) return nullptr;
+        tsg_dsv4_fused_desc& d = *owned_desc(made);
+        tsg::MetalStepHc h{ d.i0, d.i1, d.i2, ggml_nelements(made->src[0]) / (static_cast<std::int64_t>(d.i0) * d.i1), d.i3 == 2, true };
+        if (rows != h.rows || !tsg::metal_step_hc_norms(h)) return nullptr;   // (a request's rows of a step's)
+        ggml_tensor*& halves = g->half_rows[made];
+        if (halves != nullptr) return halves;
+        const float unit = hc_mix_unit(g, made->src[1], h.hidden);
+        if (unit == 0.0f) return nullptr;
+        d.i4 |= 2;
+        d.f1 = unit;
+        made->ne[1] = h.rows + tsg::metal_step_hc_read_rows(h);
+        made->nb[3] = made->nb[2] = made->nb[1] * static_cast<std::size_t>(made->ne[1]);
+        halves = ggml_view_2d(g->ctx, made, h.hidden, 1, made->nb[1], tsg::metal_step_hc_halves_at(h));
+        halves->type = GGML_TYPE_F16;
+        halves->ne[1] = tsg::metal_step_half_rows(h.hidden, h.rows);
+        halves->nb[0] = sizeof(std::uint16_t);
+        halves->nb[1] = static_cast<std::size_t>(h.hidden) * sizeof(std::uint16_t);
+        halves->nb[3] = halves->nb[2] = halves->nb[1] * static_cast<std::size_t>(halves->ne[1]);
+        return halves;
+    }
+#endif
+
     // A product of F32 rows [K, ...] and a bound matrix [K, N] on ggml_metal, as TensorSharp's kernel (tsg_metal_step.h): a few rows
     // of a Q8_0 one (a decode step, a verify window, a batched step), or a prompt's rows, whose halves its products share. Not in a
     // diffusion program's graphs or a rank's, whose runs take no nodes of TensorSharp's own. Null: the backend's own product.
@@ -1947,16 +2022,7 @@ namespace
         if (many)
         {
             ggml_tensor*& halves = g->half_rows[x];
-            // The outputs of a prompt's delta-net layer: their kernel writes the halves itself (try_serve_gdn_prompt_metal).
-            if (const ggml_tensor* y = x->view_src; halves == nullptr && y != nullptr && owned_kind(y) == TSG_GRAPH_GDN_OUTPUTS && x->view_offs == 0
-                && ggml_is_contiguous(x) && x->ne[0] == y->ne[0] && rows == y->ne[1])
-            {
-                const tsg_dsv4_fused_desc d = *static_cast<const tsg_dsv4_fused_desc*>(reinterpret_cast<const ggml_custom_op_params*>(y->op_params)->userdata);
-                halves = owned_node(g, TSG_GRAPH_GDN_OUTPUTS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { y->src[0], y->src[1], y->src[2] }, d.i0,
-                                    "a prompt's delta-net outputs", GGML_TYPE_F16);
-                g->owned_descs.back().i1 = d.i1;
-                g->owned_descs.back().f0 = d.f0;
-            }
+            if (halves == nullptr) halves = half_rows_beside(g, x);
             if (halves == nullptr)
                 halves = owned_node(g, TSG_GRAPH_HALF_ROWS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { matrix_rows() }, 0, "the rows of dense products", GGML_TYPE_F16);
             in = halves;
@@ -2073,6 +2139,12 @@ namespace
         const auto* p = reinterpret_cast<const ggml_custom_op_params*>(t->op_params);
         const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
         return p->fun == tsg_dsv4_fused_cpu && d != nullptr && d->magic == TSG_DSV4_FUSED_MAGIC ? d->kind : 0;
+    }
+
+    // The descriptor of a node that owned_kind knows, which the builder may still change.
+    tsg_dsv4_fused_desc* owned_desc(const ggml_tensor* t)
+    {
+        return static_cast<tsg_dsv4_fused_desc*>(reinterpret_cast<const ggml_custom_op_params*>(t->op_params)->userdata);
     }
 
     bool is_owned_node(const ggml_tensor* t)
@@ -6994,6 +7066,37 @@ namespace
     };
 #endif
 
+#if defined(TSG_GGML_USE_METAL)
+    // A hyper-connection read whose mix is read as half rows alone (half_rows_beside) leaves no floats.
+    void drop_unread_floats(TsgGraph* g)
+    {
+        std::unordered_map<const ggml_tensor*, bool> read;
+        for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
+            if (const ggml_tensor* node = ggml_graph_node(g->graph, i); owned_kind(node) == TSG_GRAPH_STEP_HC_READ && (owned_desc(node)->i4 & 2) != 0) read[node] = false;
+        if (read.empty()) return;
+        const auto reads = [&](const ggml_tensor* t) {
+            if (t == nullptr || t->type != GGML_TYPE_F32) return;
+            const auto it = read.find(t->view_src != nullptr ? t->view_src : t);
+            if (it == read.end()) return;
+            const ggml_tensor *node = it->first, *streams = node->src[0];
+            const std::int64_t rows = ggml_nelements(streams) / (node->ne[0] * owned_desc(node)->i1);
+            if (t->view_offs < node->nb[1] * static_cast<std::size_t>(rows)) it->second = true;
+        };
+        for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
+        {
+            const ggml_tensor* node = ggml_graph_node(g->graph, i);
+            if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+            for (const ggml_tensor* t : node->src) reads(t);
+        }
+        for (const Output& o : g->outputs) reads(o.tensor);
+        for (const ggml_tensor* t : g->effects) reads(t);
+        for (const tsg::HostMoeSegment& hm : g->host_moe) reads(hm.moe_in);
+        for (const auto& step : g->metal_gdn_steps) visit_gdn_step(step, [&](ggml_tensor* t) { reads(t); });
+        for (const auto& [node, floats] : read)
+            if (!floats) owned_desc(node)->i4 = 2;
+    }
+#endif
+
     bool build(TsgGraph* g)
     {
         drop_unread_host_moe(g);
@@ -7058,6 +7161,9 @@ namespace
         // head never reads its last block's sum, yet the other ranks' reduce needs its partial (and the ranks must cut
         // their graphs at the same boundaries).
         for (ggml_tensor* t : g->tp_partials) ggml_build_forward_expand(g->graph, t);
+#if defined(TSG_GGML_USE_METAL)
+        drop_unread_floats(g);
+#endif
         // 8-bit activations for the products of the FP4 types the program names (NVFP4 and MXFP4 for the model's
         // --nvfp4-prompt-activations q8 and for the shared decoder's decode-size steps): ggml's per-op request, which
         // ggml-cuda's product kernels honour on Blackwell instead of their native NVFP4 or MXFP4 activations (mmq.cu,
@@ -8635,7 +8741,7 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
         queue = queue && late_in_stream && runs_on_state_alone(g, ninputs);
         upload_run_inputs(g, inputs, input_data, input_bytes, ninputs, late_in_segments || late_in_stream ? &late : nullptr);
         std::sort(late.begin(), late.end(), [](const auto& a, const auto& b) { return a.node < b.node; });
-        if (!late.empty()) clear_last_error();   // what stands there afterwards is why one of them did not land
+        clear_last_error();   // what stands there afterwards is why a late input did not land, or what a node of TensorSharp's own could not do
         if (g_backend_type == BACKEND_TYPE_CPU) tsg::cpu_pools_select(g_backend, g->product_rows);
         // Its computes (segments, profiled nodes) keep that pool (tsg::compute_graph would pick one per segment).
         tsg::CpuGraphRuntimeScope runtime;
@@ -8787,8 +8893,9 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
         }
         if (status != GGML_STATUS_SUCCESS)
         {
+            const std::string cause = g_last_error;   // what a node of TensorSharp's own could not do
             sync_backend(graph_backend(g));
-            set_last_error("graph builder: backend graph execution failed.");
+            set_last_error("graph builder: backend graph execution failed" + (cause.empty() ? std::string(".") : ": " + cause));
             return 0;
         }
         bool host_results = false, kept = false;

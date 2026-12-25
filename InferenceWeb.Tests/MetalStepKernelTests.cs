@@ -629,6 +629,33 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>The streams [hc n, rows] with a block's output written into them (GraphFusion.HcScatter).</summary>
+    private static int HcWrite(GraphProgramBuilder g, int streams, int block, int weight, int n, int hc, int rows)
+    {
+        g.BeginFused(GraphFusion.HcScatter, [streams, block, weight], [n, hc]);
+        int v = g.Op(GraphOp.Scale, [g.Op(GraphOp.Sigmoid, g.Op(GraphOp.Scale, [weight], default, [1f / hc]))], default, [2f]);
+        int s = g.Op(GraphOp.Add, streams, Reshape(g, g.Op(GraphOp.MulMat, Reshape(g, block, 1, n, rows), Reshape(g, v, 1, hc, rows)), n * hc, rows));
+        g.EndFused([s]);
+        return s;
+    }
+
+    /// <summary>The streams' gated mean and the next write's weights (GraphFusion.HcRead).</summary>
+    private static (int Mixed, int Injected) HcRead(GraphProgramBuilder g, int streams, int gamma, int down, int inject, int up, int n, int hc, int rank, int rows, float eps)
+    {
+        int width = n * hc;
+        g.BeginFused(GraphFusion.HcRead, [streams, gamma, down, inject, up], [n, hc, rank, 0], [eps]);
+        int norm = g.Op(GraphOp.RmsNorm, [Reshape(g, streams, n, hc, rows)], default, [eps]);
+        int xn = Reshape(g, g.Op(GraphOp.Mul, norm, Reshape(g, gamma, n, hc)), width, rows);
+        int low = g.Op(GraphOp.Silu, g.Op(GraphOp.Scale, [g.Op(GraphOp.MulMat, down, xn)], default, [1f / hc]));
+        int gated = g.Op(GraphOp.Mul, xn, g.Op(GraphOp.Sigmoid, g.Op(GraphOp.MulMat, up, low)));
+        int mixed = View2(g, gated, n, rows, width * F, 0);
+        for (int c = 1; c < hc; c++) mixed = g.Op(GraphOp.Add, mixed, View2(g, gated, n, rows, width * F, c * n * F));
+        mixed = g.Op(GraphOp.Scale, [mixed], default, [1f / hc]);
+        int injected = g.Op(GraphOp.MulMat, inject, xn);
+        g.EndFused([mixed, injected]);
+        return (mixed, injected);
+    }
+
     /// <summary>A hyper-connection's read of the rows' streams, or of what a write with a block's output leaves: the gated mean, the next
     /// write's weights and, behind a write, the streams.</summary>
     private static float[][] HyperConnections(int n, int hc, int rank, float eps, float[] gamma, (int Format, byte[] Data) down, (int Format, byte[] Data) inject,
@@ -640,24 +667,8 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             write ? [([width, rows], streams), ([n, rows], block), ([hc, rows], weight)] : [([width, rows], streams)],
             (g, w, x) =>
             {
-                int s = x[0];
-                if (write)
-                {
-                    g.BeginFused(GraphFusion.HcScatter, [x[0], x[1], x[2]], [n, hc]);
-                    int v = g.Op(GraphOp.Scale, [g.Op(GraphOp.Sigmoid, g.Op(GraphOp.Scale, [x[2]], default, [1f / hc]))], default, [2f]);
-                    s = g.Op(GraphOp.Add, x[0], Reshape(g, g.Op(GraphOp.MulMat, Reshape(g, x[1], 1, n, rows), Reshape(g, v, 1, hc, rows)), width, rows));
-                    g.EndFused([s]);
-                }
-                g.BeginFused(GraphFusion.HcRead, [s, w[0], w[1], w[2], w[3]], [n, hc, rank, 0], [eps]);
-                int norm = g.Op(GraphOp.RmsNorm, [Reshape(g, s, n, hc, rows)], default, [eps]);
-                int xn = Reshape(g, g.Op(GraphOp.Mul, norm, Reshape(g, w[0], n, hc)), width, rows);
-                int low = g.Op(GraphOp.Silu, g.Op(GraphOp.Scale, [g.Op(GraphOp.MulMat, w[1], xn)], default, [1f / hc]));
-                int gated = g.Op(GraphOp.Mul, xn, g.Op(GraphOp.Sigmoid, g.Op(GraphOp.MulMat, w[3], low)));
-                int mixed = View2(g, gated, n, rows, width * F, 0);
-                for (int c = 1; c < hc; c++) mixed = g.Op(GraphOp.Add, mixed, View2(g, gated, n, rows, width * F, c * n * F));
-                mixed = g.Op(GraphOp.Scale, [mixed], default, [1f / hc]);
-                int injected = g.Op(GraphOp.MulMat, w[2], xn);
-                g.EndFused([mixed, injected]);
+                int s = write ? HcWrite(g, x[0], x[1], x[2], n, hc, rows) : x[0];
+                (int mixed, int injected) = HcRead(g, s, w[0], w[1], w[2], w[3], n, hc, rank, rows, eps);
                 return write ? [(mixed, (long)n * rows), (injected, (long)hc * rows), (s, (long)width * rows)] : [(mixed, (long)n * rows), (injected, (long)hc * rows)];
             });
     }
@@ -712,6 +723,71 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             string line = $"{hc} streams of {n}, rank {rank}, row {t} of {rows}: mean {m:E2}, weights {i2:E2}, streams {w2:E2} off the exact ones";
             output.WriteLine(line);
             Assert.True(m < 1.5e-3 && i2 < 5e-3 && w2 < 1e-6, line);
+        }
+    }
+
+    /// <summary>Past a few rows a write norms its streams for the read behind it, and a read leaves its mean as the half rows of the products
+    /// and routed experts that take it: bit for bit what the nodes make of them apart (behind a scale by one, which is none of them). A
+    /// write's second read norms for itself, and a mean that something reads as floats is left as both.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(512, 4, 64, 40, false)]
+    [InlineData(256, 8, 32, 70, true)]
+    [InlineData(2048, 4, 256, 100, false)]
+    [InlineData(256, 4, 32, 1100, true)]
+    public void AWriteNormsForItsReadAndAReadRoundsForItsProducts(int n, int hc, int rank, int rows, bool floats)
+    {
+        if (!KernelsRun()) return;
+        const int Inner = 64, Experts = 8, Routes = 2, Columns = 96;
+        const float eps = 1e-6f;
+        int width = n * hc;
+        var rng = new Random(n + rows);
+        float[] gammas = Normal(rng, 2 * width, 0.1).Select(v => 0.6f + v).ToArray();
+        float[] streams = Normal(rng, width * rows), block = Normal(rng, n * rows), weight = Normal(rng, hc * rows, 5), shares = Normal(rng, Routes * rows);
+        for (int i = 0; i < width; i++) (streams[4 * width + i], streams[5 * width + i], streams[7 * width + i]) = (streams[4 * width + i] * 1e-3f, streams[5 * width + i] * 500, 0);
+        streams[9 * width + 3] = 1e6f;   // a stream of one value, the largest a normed one can hold
+        int[] ids = Enumerable.Range(0, Routes * rows).Select(i => (i * 5 + i / 7) % Experts).ToArray();
+        (int, long[], Array)[] weights =
+        [
+            (GraphFormat.F32, [width], gammas[..width]), (GraphFormat.F32, [width], gammas[width..]), (Q8, [width, rank], Weights(Q8, width, rank, 0.02, 61)),
+            (Q8, [width, hc], Weights(Q8, width, hc, 0.02, 62)), (Q8, [rank, width], Weights(Q8, rank, width, 0.1, 63)), (Q8, [n, Columns], Weights(Q8, n, Columns, 0.02, 64)),
+            (Q8, [n, Inner, Experts], Weights(Q8, n, Inner * Experts, 0.05, 65)), (Q8, [n, Inner, Experts], Weights(Q8, n, Inner * Experts, 0.05, 66)),
+            (Q8, [Inner, n, Experts], Weights(Q8, Inner, n * Experts, 0.05, 67)), (GraphFormat.I32, [Routes, rows], ids),
+        ];
+        float[][] Answer(bool apart) => Step(weights, [([width, rows], streams), ([n, rows], block), ([hc, rows], weight), ([1, Routes, rows], shares)], (g, w, x) =>
+        {
+            int Own(int node) => apart ? g.Op(GraphOp.Scale, [node], default, [1f]) : node;
+            int written = HcWrite(g, x[0], x[1], x[2], n, hc, rows);
+            var results = new List<(int, long)> { (written, (long)width * rows) };
+            for (int read = 0; read < 2; read++)
+            {
+                (int mixed, int injected) = HcRead(g, Own(written), w[read], w[2], w[3], w[4], n, hc, rank, rows, eps);
+                if (floats) results.Add((mixed, (long)n * rows));
+                mixed = Own(mixed);
+                int b = Reshape(g, mixed, n, 1, rows);
+                int act = g.Op(GraphOp.SwigluSplit, g.Op(GraphOp.MulMatId, [w[6], b, w[9]]), g.Op(GraphOp.MulMatId, [w[7], b, w[9]]));
+                int down = g.Op(GraphOp.MulMatId, [w[8], act, w[9]]);
+                g.BeginFused(GraphFusion.MoeWeightedReduce, [down, x[3]]);
+                int weighted = g.Op(GraphOp.Mul, down, x[3]);
+                int sum = g.Op(GraphOp.Cont, g.Op(GraphOp.Add, View2(g, weighted, n, rows, F * n * Routes, 0), View2(g, weighted, n, rows, F * n * Routes, F * n)));
+                g.EndFused([sum]);
+                results.AddRange([(injected, (long)hc * rows), (g.Op(GraphOp.MulMat, w[5], mixed), (long)Columns * rows), (sum, (long)n * rows)]);
+                if (read == 0) results.Add((g.Op(GraphOp.MulMat, w[5], View2(g, mixed, n, rows - 5, F * n, 0)), (long)Columns * (rows - 5)));   // one request's rows
+            }
+            return [.. results];
+        });
+        using var parts = new Parts(GgmlMetalStepKernels.HyperConnections | GgmlMetalStepKernels.Dense);
+        float[][] joined = null, apart = null;
+        long experts = GgmlMetalPromptExperts.Layers;
+        // A write, two reads and a product behind each, and a product of some of the rows with their halves; apart, all products' rows
+        // are nodes.
+        Assert.Equal(7, Taken(() => joined = Answer(false)));
+        Assert.Equal(9, Taken(() => apart = Answer(true)));
+        Assert.Equal(4, GgmlMetalPromptExperts.Layers - experts);
+        for (int o = 0; o < joined.Length; o++)
+        {
+            Assert.All(joined[o], v => Assert.True(float.IsFinite(v)));
+            Assert.True(MemoryMarshal.AsBytes(joined[o].AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(apart[o].AsSpan())),
+                $"result {o} is {Distance(joined[o], apart[o].Select(v => (double)v).ToArray()):E2} off the nodes' apart");
         }
     }
 

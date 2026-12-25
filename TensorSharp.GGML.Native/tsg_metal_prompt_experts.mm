@@ -188,7 +188,9 @@ namespace
         const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *gate = node->src[3], *up = node->src[4], *down = node->src[5];
         const std::int64_t H = gate->ne[0], F = gate->ne[1], experts = gate->ne[2], T = ids->ne[1], routes = ids->ne[0];
         const Layout l(H, F, T, routes, experts);
-        if (x->ne[0] != H || ggml_nrows(x) != T || down->ne[0] != F || down->ne[1] != H || experts > static_cast<std::int64_t>(kExperts) || ggml_nbytes(node) < l.bytes)
+        const bool half_rows = x->type == GGML_TYPE_F16;   // as TSG_GRAPH_HALF_ROWS has them: whole tiles of 32 rows, then the rows' scales
+        const std::int64_t given = half_rows ? (T + 31) / 32 * 32 : T;
+        if (x->ne[0] != H || !ggml_is_contiguous(x) || (half_rows ? ggml_nbytes(x) < static_cast<std::size_t>(given * H * 2 + T * 4) : ggml_nrows(x) != T) || down->ne[0] != F || down->ne[1] != H || experts > static_cast<std::int64_t>(kExperts) || ggml_nbytes(node) < l.bytes)
             throw std::runtime_error("a node of another shape");
         const Args a{ static_cast<std::int64_t>(gate->nb[2]), static_cast<std::int64_t>(down->nb[2]), static_cast<std::int32_t>(H),
                       static_cast<std::int32_t>(F), static_cast<std::int32_t>(T), static_cast<std::int32_t>(routes), static_cast<std::int32_t>(experts),
@@ -199,7 +201,9 @@ namespace
         const Place rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
         const ggml_metal_buffer_id own = place(node).id;
         const auto here = [&](const Layout::Part& p) { ggml_metal_buffer_id b = own; b.offs += p.at; return Place{ b, p.bytes }; };
-        const Place out = here(l.out), halves = here(l.halves), scale = here(l.scale), counts = here(l.counts), tiles[2] = { here(l.tiles[0]), here(l.tiles[1]) },
+        const auto part_of = [&](const Place& of, std::int64_t from, std::int64_t bytes) { ggml_metal_buffer_id b = of.id; b.offs += static_cast<std::size_t>(from); return Place{ b, static_cast<std::size_t>(bytes) }; };
+        const Place halves = half_rows ? part_of(rows, 0, given * H * 2) : here(l.halves), scale = half_rows ? part_of(rows, given * H * 2, T * 4) : here(l.scale);
+        const Place out = here(l.out), counts = here(l.counts), tiles[2] = { here(l.tiles[0]), here(l.tiles[1]) },
                     grids = here(l.grids), order = here(l.order), peak = here(l.peak), inner = here(l.inner), products = here(l.products);
         const auto grid = [&](int list) { ggml_metal_buffer_id b = grids.id; b.offs += static_cast<std::size_t>(list) * kGrid; return b; };
         // Over a list's tiles: the threadgroups its grid at `from` counts, of two simdgroups.
@@ -210,9 +214,13 @@ namespace
         };
 
         tsg::metal::NodeEncoder& encoder = tsg::metal::node_encoder();
-        id<MTLComputeCommandEncoder> enc = encoder.next(dev, { rows.range(), picks.range() }, { halves.range(), scale.range(), counts.range() });
-        set(enc, k.halves, a, { rows.id, halves.id, scale.id });
-        groups(enc, T, 256);
+        id<MTLComputeCommandEncoder> enc = half_rows ? encoder.next(dev, { picks.range() }, { counts.range() })
+                                                     : encoder.next(dev, { rows.range(), picks.range() }, { halves.range(), scale.range(), counts.range() });
+        if (!half_rows)
+        {
+            set(enc, k.halves, a, { rows.id, halves.id, scale.id });
+            groups(enc, T, 256);
+        }
         set(enc, k.count, a, { picks.id, counts.id });
         groups(enc, l.blocks, kBlock);
         enc = encoder.next(dev, { counts.range() }, { counts.range(), tiles[0].range(), tiles[1].range(), grids.range() });

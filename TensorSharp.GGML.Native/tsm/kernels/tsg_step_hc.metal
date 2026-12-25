@@ -5,7 +5,7 @@
 // is hc residual streams of n floats. A read norms every stream, x_c = s_c / sqrt(mean(s_c^2) + eps) * gamma_c, and gives the streams'
 // gated mean, 1 / hc * sum_c x_c * sigmoid(up_c silu(down x / hc)), and the write's weights inject x; a write adds the block's output b
 // to every stream, s_c + b * 2 sigmoid(weight_c / hc), and leaves the sum of every new stream's squares for the next read.
-struct TsgHcArgs { uint n, hc, T, rank; float eps; };
+struct TsgHcArgs { uint n, hc, T, rank; float eps; uint out; float unit; };
 
 // One stream of a row a threadgroup, eight simdgroups. `Write`: the stream with the block's output, else its squares alone.
 template <bool Write>

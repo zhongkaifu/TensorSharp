@@ -1004,7 +1004,8 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   whole mixer from its input projections to the gated output, conv window and state written in place (sigmoid output gate
   only), and lowers `HcRead` and `HcScatter`, the hyper-connection read and write, and the dense
   products to kernels on the tensor API (`tsg_step_rows`: products of halves in tiles of 32 rows, whose one conversion the
-  products of the same rows share). The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
+  products of the same rows share). A write whose streams only the next read takes norms them for it in the same pass, and a
+  read whose mix only dense products and routed experts take leaves it as their half rows. The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
   projections as halves and leave the gated output as the half rows its projection reads: the recurrence over blocks of 16
   rows, each block's 16 x 16 system solved and its rank-16 update of the state a product of halves, then the gated norm.
   Elsewhere it is one node that scans row by row (`tsm_gdn_prompt`). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on

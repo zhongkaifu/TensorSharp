@@ -40,7 +40,7 @@ namespace
     struct ExpertArgs { std::uint64_t expert_bytes; std::uint32_t K, N, R, row_bytes; };
     struct FloatRowsArgs { std::uint32_t K, N, T, ld_x, ld_y; };
     struct CombineArgs { std::uint32_t H, R, shared; };
-    struct HcArgs { std::uint32_t n, hc, T, rank; float eps; };   // tsg_step_hc.metal
+    struct HcArgs { std::uint32_t n, hc, T, rank; float eps; std::uint32_t out; float unit; };   // tsg_step_hc.metal
     struct MoeTile { std::uint16_t expert, rows, pair[8]; };
     struct GdnArgs { std::uint32_t T, key_heads, value_heads, channels; float eps; std::uint32_t last, from; };   // tsg_gdn_blocks.metal
 
@@ -551,10 +551,11 @@ namespace
 
     // ---- a step's hyper-connections (TSG_GRAPH_STEP_HC_READ, TSG_GRAPH_STEP_HC_WRITE)
 
-    // Behind a read's mix: the write's weights, the gates' low-rank inputs, the streams' squares where no write left them.
+    // Behind a read's mix: the write's weights, the gates' low-rank inputs, the streams' squares or their normed halves where no write
+    // left them, and the mix as the halves that its dense products take.
     struct HcLayout
     {
-        std::size_t weights, low, squares, normed, bytes;
+        std::size_t weights, low, squares, normed, mix, bytes;
         explicit HcLayout(const tsg::MetalStepHc& h)
         {
             std::size_t end = floats(h.hidden * h.rows);
@@ -564,10 +565,14 @@ namespace
             const std::int64_t block = tiles(std::min(h.rows, kHcBlock)) * kRowTile;
             low = place(few ? floats(h.rank * h.rows) : halves(h.rank * block));
             squares = place(few ? floats(h.hc * h.rows) : 0);
-            normed = place(few ? 0 : halves(h.hidden * h.hc * block));
+            normed = place(few || h.normed ? 0 : halves(h.hidden * h.hc * block));
+            mix = place(few || !h.halves ? 0 : halves(h.hidden * tsg::metal_step_half_rows(h.hidden, h.rows)));
             bytes = end;
         }
     };
+
+    // Where in a write's node the next read's normed streams begin, behind the streams and their squares.
+    std::size_t hc_normed_at(const tsg::MetalStepHc& h) { return (floats((h.hidden + 1) * h.hc * h.rows) + 255) & ~std::size_t(255); }
 
     void encode_hc_streams(State& s, ggml_metal_device_t dev, const HcArgs& a, const char* name, const ggml_metal_buffer_id& streams, const ggml_metal_buffer_id& block,
                            const ggml_metal_buffer_id& weights, const ggml_metal_buffer_id& out, const ggml_metal_buffer_id& squares, bool write)
@@ -593,35 +598,59 @@ namespace
     void run_hc_write(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_dsv4_fused_desc& d)
     {
         using namespace tsg::metal;
-        const ggml_tensor *streams = node->src[0], *block = node->src[1], *weights = node->src[2];
+        const ggml_tensor *streams = node->src[0], *block = node->src[1], *weights = node->src[2], *gamma = node->src[3];
         if (streams == nullptr || block == nullptr || weights == nullptr) throw std::runtime_error("a hyper-connection write without its operands");
-        const tsg::MetalStepHc h{ d.i0, d.i1, 32, ggml_nelements(block) / d.i0 };
-        const std::size_t all = floats(h.hidden * h.hc * h.rows);
+        const tsg::MetalStepHc h{ d.i0, d.i1, 32, ggml_nelements(block) / d.i0, gamma != nullptr };
+        const std::int64_t width = h.hidden * h.hc;
+        const std::size_t all = floats(width * h.rows);
         if (!tsg::metal_step_takes_hc(h) || ggml_nbytes(streams) != all || ggml_nbytes(block) != floats(h.hidden * h.rows) || ggml_nbytes(weights) != floats(h.hc * h.rows)
-            || ggml_nbytes(node) < all + ggml_nbytes(weights))
+            || ggml_nbytes(node) < all + ggml_nbytes(weights)
+            || (gamma != nullptr && (!tsg::metal_step_hc_norms(h) || ggml_nbytes(gamma) != floats(width) || node->ne[1] < h.rows + tsg::metal_step_hc_write_rows(h))))
             throw std::runtime_error("a hyper-connection write of another shape");
-        const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(h.rows), 0, 0.0f };
+        const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(h.rows), 0, d.f0, 0, 0.0f };
         const ggml_metal_buffer_id out = bytes_of(node, kWho);
+        if (gamma != nullptr)
+        {
+            const ggml_metal_buffer_id x = bytes_of(streams, kWho), b = bytes_of(block, kWho), w = bytes_of(weights, kWho), g = bytes_of(gamma, kWho), normed = at(out, hc_normed_at(h));
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(x, all), range_of(b, ggml_nbytes(block)), range_of(w, ggml_nbytes(weights)), range_of(g, floats(width)) },
+                                                                   { range_of(out, all), range_of(normed, halves(width * h.rows)) });
+            [enc setComputePipelineState:pipeline(s, h.hidden <= 2048 ? "tsg_rows_hc_write_normed_2" : h.hidden <= 4096 ? "tsg_rows_hc_write_normed_4" : "tsg_rows_hc_write_normed_8", 1, false, 8)];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            bind(enc, x, 1);
+            bind(enc, b, 2);
+            bind(enc, w, 3);
+            bind(enc, out, 4);
+            bind(enc, g, 5);
+            bind(enc, normed, 6);
+            [enc setThreadgroupMemoryLength:8 * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(a.hc, a.T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         encode_hc_streams(s, dev, a, "tsg_step_hc_write", bytes_of(streams, kWho), bytes_of(block, kWho), bytes_of(weights, kWho), out, at(out, all), true);
     }
 
     // A read of more rows than the few-row kernels', a block of rows at a time: the normed streams as halves, the down product and
-    // beside it the write's weights, the mix. `squares`: the write before left them behind the streams.
+    // beside it the write's weights, the mix as floats (`to` 1), as the halves of its dense products (2) or as both (3), over `unit`.
+    // `squares`: the write before left them behind the streams; or, with h.normed, the normed streams themselves.
     void encode_hc_read_rows(State& s, ggml_metal_device_t dev, const tsg::MetalStepHc& h, const HcLayout& l, float eps, const ggml_metal_buffer_id& x, bool squares,
-                             const ggml_metal_buffer_id& gamma, const ggml_tensor* down, const ggml_tensor* inject, const ggml_tensor* up, const ggml_metal_buffer_id& out)
+                             const ggml_metal_buffer_id& gamma, const ggml_tensor* down, const ggml_tensor* inject, const ggml_tensor* up, const ggml_metal_buffer_id& out,
+                             std::uint32_t to, float unit)
     {
         using namespace tsg::metal;
         struct Matrix { std::uint32_t N, row_bytes; };
         const std::int64_t width = h.hidden * h.hc;
-        const ggml_metal_buffer_id low = at(out, l.low), normed = at(out, l.normed);
+        const ggml_metal_buffer_id low = at(out, l.low);
         const auto grid = [](std::int64_t N, std::int64_t T) { return MTLSizeMake(static_cast<NSUInteger>(tiles(T)), static_cast<NSUInteger>(tiles(N)), 1); };
         for (std::int64_t from = 0; from < h.rows; from += kHcBlock)
         {
             const std::int64_t T = std::min(kHcBlock, h.rows - from);
-            const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(h.rank), eps };
+            const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(h.rank), eps, to, unit };
             const ggml_metal_buffer_id rows = at(x, floats(width * from)), left = at(x, floats(width * h.rows + h.hc * from));
+            const ggml_metal_buffer_id normed = h.normed ? at(x, hc_normed_at(h) + halves(width * from)) : at(out, l.normed);
             const ggml_metal_buffer_id mixed = at(out, floats(h.hidden * from)), weights = at(out, l.weights + floats(h.hc * from));
+            const ggml_metal_buffer_id mix = at(out, l.mix + halves(h.hidden * from)), scales = at(out, l.mix + halves(h.hidden * tiles(h.rows) * kRowTile) + floats(from));
             const Range half_streams = range_of(normed, halves(width * T)), half_low = range_of(low, halves(h.rank * T));
+            if (!h.normed)
             {
                 id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(rows, floats(width * T)), range_of(gamma, floats(width)), range_of(left, squares ? floats(h.hc * T) : 0) }, { half_streams });
                 [enc setComputePipelineState:pipeline(s, squares ? "tsg_rows_hc_normed" : "tsg_rows_hc_normed_squares", 1, false, 8)];
@@ -653,7 +682,9 @@ namespace
             const int each = static_cast<int>(std::max<std::int64_t>(1, std::min(8 / h.hc, h.rank / 32))), groups = each * static_cast<int>(h.hc);
             const Matrix m{ static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(up->nb[1]) };
             const ggml_metal_buffer_id matrix = bytes_of(up, kWho);
-            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { half_streams, half_low, range_of(matrix, ggml_nbytes(up)) }, { range_of(mixed, floats(h.hidden * T)) });
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { half_streams, half_low, range_of(matrix, ggml_nbytes(up)) },
+                                                                   { range_of(mixed, (to & 1) != 0 ? floats(h.hidden * T) : 0), range_of(mix, (to & 2) != 0 ? halves(h.hidden * tiles(T) * kRowTile) : 0),
+                                                                     range_of(scales, (to & 2) != 0 ? floats(T) : 0) });
             [enc setComputePipelineState:pipeline(s, std::string("tsg_rows_hc_mix_") + rows_type(up->type), each, false, groups)];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBytes:&m length:sizeof(m) atIndex:1];
@@ -661,6 +692,8 @@ namespace
             bind(enc, matrix, 3);
             bind(enc, low, 4);
             bind(enc, mixed, 5);
+            bind(enc, (to & 2) != 0 ? mix : mixed, 6);
+            bind(enc, (to & 2) != 0 ? scales : mixed, 7);
             [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 4096 atIndex:0];
             [enc dispatchThreadgroups:grid(h.hidden, T) threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(32 * groups), 1, 1)];
         }
@@ -671,17 +704,17 @@ namespace
         using namespace tsg::metal;
         const ggml_tensor *streams = node->src[0], *gamma = node->src[1], *down = node->src[2], *inject = node->src[3], *up = node->src[4];
         if (streams == nullptr || gamma == nullptr || down == nullptr || inject == nullptr || up == nullptr) throw std::runtime_error("a hyper-connection read without its operands");
-        const tsg::MetalStepHc h{ d.i0, d.i1, d.i2, ggml_nelements(streams) / (static_cast<std::int64_t>(d.i0) * d.i1) };
+        const tsg::MetalStepHc h{ d.i0, d.i1, d.i2, ggml_nelements(streams) / (static_cast<std::int64_t>(d.i0) * d.i1), d.i3 == 2, (d.i4 & 2) != 0 };
         const HcLayout l(h);
         const std::int64_t width = h.hidden * h.hc;
         const std::size_t all = floats(width * h.rows), few = floats(h.hc * h.rows);
         if (!tsg::metal_step_takes_hc(h) || ggml_nbytes(streams) != all || ggml_nbytes(gamma) != floats(width) || down->ne[0] != width || down->ne[1] != h.rank
             || inject->ne[0] != width || inject->ne[1] != h.hc || up->ne[0] != h.rank || up->ne[1] != width || ggml_nbytes(node) < l.bytes)
             throw std::runtime_error("a hyper-connection read of another shape");
-        const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(h.rows), static_cast<std::uint32_t>(h.rank), d.f0 };
+        const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(h.rows), static_cast<std::uint32_t>(h.rank), d.f0, 1, 1.0f };
         const ggml_metal_buffer_id x = bytes_of(streams, kWho), g = bytes_of(gamma, kWho), out = bytes_of(node, kWho);
         if (h.rows > kDenseRows)
-            return encode_hc_read_rows(s, dev, h, l, d.f0, x, d.i3 != 0, g, down, inject, up, out);
+            return encode_hc_read_rows(s, dev, h, l, d.f0, x, d.i3 != 0, g, down, inject, up, out, static_cast<std::uint32_t>(d.i4 == 0 ? 1 : d.i4), d.f1 > 0.0f ? d.f1 : 1.0f);
         const ggml_metal_buffer_id squares = d.i3 != 0 ? at(x, all) : at(out, l.squares), low = at(out, l.low), weights = at(out, l.weights);
         if (d.i3 == 0) encode_hc_streams(s, dev, a, "tsg_step_hc_squares", x, x, x, squares, squares, false);
         const int F = h.rows <= 8 ? 1 : 2, down_groups = static_cast<int>(std::min<std::int64_t>(32, width / 32)), up_groups = static_cast<int>(std::min<std::int64_t>(4, h.rank / 32));
@@ -818,7 +851,16 @@ std::int64_t metal_step_hc_read_rows(const MetalStepHc& h)
 
 std::size_t metal_step_hc_weights_at(const MetalStepHc& h) { return HcLayout(h).weights; }
 
-std::int64_t metal_step_hc_write_rows(const MetalStepHc& h) { return (h.hc * h.rows + h.hc * h.hidden - 1) / (h.hc * h.hidden); }
+std::size_t metal_step_hc_halves_at(const MetalStepHc& h) { return HcLayout(h).mix; }
+
+bool metal_step_hc_norms(const MetalStepHc& h) { return h.rows > kDenseRows && h.hidden <= 8192; }
+
+std::int64_t metal_step_hc_write_rows(const MetalStepHc& h)
+{
+    const std::int64_t width = h.hc * h.hidden, row = width * static_cast<std::int64_t>(sizeof(float));
+    if (!h.normed) return (h.hc * h.rows + width - 1) / width;
+    return (static_cast<std::int64_t>(hc_normed_at(h) + halves(width * tiles(h.rows) * kRowTile)) + row - 1) / row - h.rows;
+}
 
 bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {

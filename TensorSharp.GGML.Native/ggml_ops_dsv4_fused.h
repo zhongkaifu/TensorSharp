@@ -102,7 +102,7 @@ enum tsg_dsv4_fused_kind : int32_t
     // (row, route) pairs that pick it, and every pair has the bits of ggml-metal's own kernel.
     TSG_GRAPH_KQ_EXPERTS        = 38,
     // A prompt step's routed experts on ggml_metal (tsg_metal_prompt_experts.h; no other backend builds the node): F32 rows src[0] [H, T]
-    // (or [H, 1, T]), I32 routes src[1] [routes, T], F32 route weights src[2] [1, routes, T], gate and up stacks src[3], src[4]
+    // (or [H, 1, T]; or the F16 half rows of a TSG_GRAPH_HALF_ROWS node), I32 routes src[1] [routes, T], F32 route weights src[2] [1, routes, T], gate and up stacks src[3], src[4]
     // [H, F, experts] of one type, down stack src[5] [F, H, experts] -> F32 [H, T + metal_prompt_experts_rows], the layer's output in its
     // first T rows: the sum over a row's routes, in their order, of weight * down(activation(gate) * up). i0 the activation: 0 SwiGLU,
     // clamped at f0 when positive, 1 GeGLU.
@@ -120,12 +120,15 @@ enum tsg_dsv4_fused_kind : int32_t
     TSG_GRAPH_STEP_MOE          = 41,
     // A hyper-connection's read and write on ggml_metal's tensor API (tsg_metal_step.h; no other backend
     // builds them), i0 the streams' width n, i1 their number hc. The read: F32 streams src[0] [hc n, T], gammas src[1] [hc n],
-    // down src[2] [hc n, i2], inject src[3] [hc n, hc] and up src[4] [i2, hc n] (Q8_0; past 16 rows also F32, F16, BF16), f0 the norm's eps; i3 1: src[0] is a write's
-    // output, whose node has the streams' squares behind it -> F32 [n, T + scratch], the streams' gated mean in its first T
-    // rows, the write's weights [hc, T] at metal_step_hc_weights_at.
+    // down src[2] [hc n, i2], inject src[3] [hc n, hc] and up src[4] [i2, hc n] (Q8_0; past 16 rows also F32, F16, BF16), f0 the norm's
+    // eps; i3: src[0] is the output of a write whose node has the streams' squares behind it (1) or the streams normed for this read
+    // (2) -> F32 [n, T + scratch], the streams' gated mean in its first T rows (unless i4, past 16 rows, is 2), the write's weights
+    // [hc, T] at metal_step_hc_weights_at; with i4 & 2 the mean as the half rows of a TSG_GRAPH_HALF_ROWS node, over the power of two
+    // f1, at metal_step_hc_halves_at.
     TSG_GRAPH_STEP_HC_READ      = 42,
     // The write: F32 streams src[0] [hc n, T], the block's output src[1] [n, T] and weights src[2] [hc, T] -> F32 [hc n, T + 1 or more],
-    // the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows, then every stream's sum of squares [hc, T].
+    // the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows, then every stream's sum of squares [hc, T]; or, with the
+    // gammas src[3] [hc n] and eps f0 of the read behind it (past 16 rows), the streams normed for it, in halves.
     TSG_GRAPH_STEP_HC_WRITE     = 43,
     // The small stages of a DFlash2 drafter's block on ggml_metal (tsg_metal_draft.h; no other backend builds the nodes). The dynamic
     // grouped convolution of blocks of i0 rows: F32 rows src[0] [K, T], the rows' deltas src[1] [i4, T] and the filter src[2] [K, i1, 2]
