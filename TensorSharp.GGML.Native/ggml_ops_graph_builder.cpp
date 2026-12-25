@@ -364,6 +364,8 @@ namespace
         // The attention of a step of few rows a sequence, from its projections to the gated output, served on ggml_metal inside the
         // graph (try_serve_step_attention_metal, tsg_metal_step_attn.h); declined, it runs its ops.
         FUSED_STEP_ATTENTION = 78,                  // GraphFusion.StepAttention
+        FUSED_RING_STEP_ATTENTION = 79,             // GraphFusion.RingStepAttention
+        FUSED_RING_KEYS = 80,                       // GraphFusion.RingKeys
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
     };
 
@@ -2162,7 +2164,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         // try_serve_decode_attention_metal, try_serve_sequence_rows_metal, try_serve_step_attention_metal, try_serve_index_keys_metal,
         // try_serve_gdn_step_metal, try_serve_gdn_prompt_metal, try_selected_attention
-        if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_STEP_INDEX_KEYS)
+        if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_STEP_KEYS)
             || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_WINDOWS) || (kind >= tsm::TSG_METAL_GDN_PROMPT && kind <= tsm::TSG_METAL_SELECTED_ATTENTION)) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
@@ -2387,7 +2389,7 @@ namespace
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_WINDOWS)
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if (owned_kind(node) == TSG_METAL_STEP_ATTENTION || owned_kind(node) == TSG_METAL_STEP_INDEX_KEYS)
+        if (owned_kind(node) >= TSG_METAL_STEP_ATTENTION && owned_kind(node) <= TSG_METAL_STEP_KEYS)
             return tsg::metal_step_attn_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_DRAFT_CONV || owned_kind(node) == TSG_GRAPH_DRAFT_WALK)
             return tsg::metal_draft_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -6095,10 +6097,10 @@ namespace
         return true;
     }
 
-    // A sequence's own cache a node reads or writes through its object: a contiguous F16 state leaf with bytes of its own.
-    bool own_cache_leaf(TsgGraph* g, const ggml_tensor* t)
+    // A sequence's own cache a node reads or writes through its object: a contiguous state leaf of this type with bytes of its own.
+    bool own_cache_leaf(TsgGraph* g, const ggml_tensor* t, ggml_type type = GGML_TYPE_F16)
     {
-        if (t == nullptr || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t) || t->ne[3] != 1) return false;
+        if (t == nullptr || t->type != type || !ggml_is_contiguous(t) || t->ne[3] != 1) return false;
         const Leaf* leaf = leaf_of(g, t);
         return leaf != nullptr && leaf->role == LEAF_STATE && leaf->data != nullptr && !leaf->host_only;
     }
@@ -6194,57 +6196,68 @@ namespace
     bool same_state(TsgGraph* g, const ggml_tensor* a, const ggml_tensor* b) { return a == b || leaf_of(g, a)->data == leaf_of(g, b)->data; }
 
     // GraphFusion.StepAttention on ggml_metal: the attention of a step of few rows a sequence, every sequence's in one node
-    // (tsg_metal_step_attn.h). A region the kernels do not take runs its ops.
+    // (tsg_metal_step_attn.h); GraphFusion.RingStepAttention, a drafter's block over its rings, and GraphFusion.RingKeys, rows' keys and
+    // values into them alone, are the same node over floats. A region the kernels do not take runs its ops.
     bool try_serve_step_attention_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
                                         std::vector<ggml_tensor*>& results)
     {
-        if (kind != FUSED_STEP_ATTENTION || g_backend_type != BACKEND_TYPE_METAL || g->ranked || nip != 4 || nfp != 5) return false;
+        const bool dense = kind == FUSED_STEP_ATTENTION, ring = kind == FUSED_RING_STEP_ATTENTION, keys = kind == FUSED_RING_KEYS;
+        if ((!dense && !ring && !keys) || g_backend_type != BACKEND_TYPE_METAL || g->ranked || nip != (dense ? 4 : 2) || nfp != (keys ? 4 : 5)) return false;
         if (!tsg::metal_step_attn_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g))) return false;
-        // q, k, v, the norms of q and k, the positions, the gates (where Ip says so), then each sequence's K and V caches and the cells of
-        // its rows. Ip: gated, the rotary's columns, the cells the rows reach, the sequences. Fp: eps, the rotary's base, frequency scale
-        // and factor, the scores' scale.
-        const bool gated = ip[0] != 0;
-        const int shared = gated ? 7 : 6, n = (ns - shared) / 3;
-        if (n < 1 || n > tsg::kMetalStepAttnLanes || ns != shared + 3 * n || ip[3] != n || ip[1] < 0 || ip[1] > 4096) return false;
+        // q, k, v, the norms of q and k, the positions, the gates (where Ip says so) or a ring's spans; for keys alone k, v, their norm and
+        // the positions; then each sequence's K and V caches and the cells of its rows. Ip: the rotary's columns and the sequences, for
+        // dense caches with whether there are gates ahead of them and the cells the rows reach between them. Fp: eps, the rotary's base,
+        // frequency scale and factor, the scores' scale (not for keys).
+        const bool gated = dense && ip[0] != 0;
+        const std::int64_t turned = ip[dense ? 1 : 0];
+        const int shared = keys ? 4 : ring || gated ? 7 : 6, n = (ns - shared) / 3;
+        if (n < 1 || n > tsg::kMetalStepAttnLanes || ns != shared + 3 * n || ip[nip - 1] != n || turned < 0 || turned > 4096) return false;
+        enum { Q, K, V, Q_NORM, K_NORM, POSITIONS, LAST };
+        static constexpr int kKeys[] = { K, V, K_NORM, POSITIONS };
         ggml_tensor* in[7] = {};
-        for (int i = 0; i < shared; i++) in[i] = node_at(g, s[i]);
-        const ggml_tensor *q = in[0], *k = in[1];
+        for (int i = 0; i < shared; i++) in[keys ? kKeys[i] : i] = node_at(g, s[i]);
         tsg_metal_step_attn a;
-        a.head_dim = static_cast<int>(q->ne[0]);
-        a.heads = static_cast<int>(q->ne[1]);
-        a.kv_heads = static_cast<int>(k->ne[1]);
+        a.head_dim = static_cast<int>(in[K]->ne[0]);
+        a.heads = keys ? 0 : static_cast<int>(in[Q]->ne[1]);
+        a.kv_heads = static_cast<int>(in[K]->ne[1]);
         a.gated = gated;
-        a.turned = static_cast<int>(ip[1]);
-        a.window = ip[2];
-        a.eps = fp[0]; a.base = fp[1]; a.freq = fp[2]; a.amp = fp[3]; a.scale = fp[4];
+        a.ring = !dense;
+        a.spans = ring ? in[LAST] : nullptr;
+        a.turned = static_cast<int>(turned);
+        a.eps = fp[0]; a.base = fp[1]; a.freq = fp[2]; a.amp = fp[3];
+        if (!keys) a.scale = fp[4];
         std::int64_t rows = 0;
+        const ggml_type type = a.ring ? GGML_TYPE_F32 : GGML_TYPE_F16;
         for (int i = 0; i < n; i++)
         {
             tsg_metal_step_attn::Lane l{ node_at(g, s[shared + 3 * i]), node_at(g, s[shared + 1 + 3 * i]), node_at(g, s[shared + 2 + 3 * i]) };
-            if (!own_cache_leaf(g, l.k) || !own_cache_leaf(g, l.v) || l.cells == nullptr || !own_input_leaf(g, l.cells, GGML_TYPE_I64, l.cells->ne[0])) return false;
+            if (!own_cache_leaf(g, l.k, type) || !own_cache_leaf(g, l.v, type) || l.cells == nullptr || !own_input_leaf(g, l.cells, GGML_TYPE_I64, l.cells->ne[0])) return false;
             for (const auto& other : a.lanes)
                 if (same_state(g, other.k, l.k) || same_state(g, other.v, l.v) || same_state(g, other.k, l.v) || same_state(g, other.v, l.k)) return false;
             rows += l.cells->ne[0];
             a.lanes.push_back(l);
         }
-        if (!tsg::metal_step_attn_takes(a)) return false;
-        for (int i = 0; i < shared; i++)
-        {
-            const ggml_tensor* t = in[i];
-            if (i == 5 ? !own_input_leaf(g, t, GGML_TYPE_I32, rows)
-                : i == 3 || i == 4 ? !f32_contiguous(t) || ggml_nelements(t) != a.head_dim
-                : t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[0] != a.head_dim || t->ne[1] != (i == 0 || i == 6 ? a.heads : a.kv_heads) || t->ne[2] != rows
-                  || t->ne[3] != 1 || t->nb[1] != (i == 0 || i == 6 ? q->nb[1] : static_cast<std::size_t>(a.head_dim) * sizeof(float)))
-                return false;
-        }
+        a.window = dense ? ip[2] : a.lanes[0].k->ne[1];
+        if ((ring && !own_input_leaf(g, a.spans, GGML_TYPE_I32, 2 * rows)) || !tsg::metal_step_attn_takes(a)) return false;
+        // Rows of heads at any stride from one row to the next, the queries' heads (and the gates') at any from one head to the next.
+        const auto heads_of = [&](const ggml_tensor* t, bool queries) {
+            return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[0] == a.head_dim && t->ne[1] == (queries ? a.heads : a.kv_heads) && t->ne[2] == rows
+                && t->ne[3] == 1 && t->nb[1] == (queries ? in[Q]->nb[1] : static_cast<std::size_t>(a.head_dim) * sizeof(float));
+        };
+        const auto norm = [&](const ggml_tensor* t) { return f32_contiguous(t) && ggml_nelements(t) == a.head_dim; };
+        if (!heads_of(in[K], false) || !heads_of(in[V], false) || !norm(in[K_NORM]) || !own_input_leaf(g, in[POSITIONS], GGML_TYPE_I32, rows)) return false;
+        if (!keys && (!heads_of(in[Q], true) || !norm(in[Q_NORM]) || (gated && !heads_of(in[LAST], true)))) return false;
         for (const auto& l : a.lanes)
             for (ggml_tensor* leaf : { l.k, l.v, l.cells }) keep_indirect_graph_leaf(g, leaf);
-        const std::int64_t width = static_cast<std::int64_t>(a.heads) * a.head_dim, behind = tsg::metal_step_attn_rows(a);
+        if (ring) keep_indirect_graph_leaf(g, a.spans);
+        const std::int64_t width = static_cast<std::int64_t>(a.heads) * a.head_dim, behind = keys ? 0 : tsg::metal_step_attn_rows(a);
         g->metal_step_attns.push_back(std::move(a));
-        ggml_tensor* node = gated ? owned_node(g, TSG_METAL_STEP_ATTENTION, width, rows + behind, 1, 1, { in[0], in[1], in[2], in[3], in[4], in[5], in[6] }, 0, "a step's attention")
-                                  : owned_node(g, TSG_METAL_STEP_ATTENTION, width, rows + behind, 1, 1, { in[0], in[1], in[2], in[3], in[4], in[5] }, 0, "a step's attention");
+        ggml_tensor* node = nullptr;
+        if (keys) node = owned_node(g, TSG_METAL_STEP_KEYS, 1, 1, 1, 1, { in[K], in[V], in[K_NORM], in[POSITIONS] }, 0, "a step's keys and values");
+        else if (gated) node = owned_node(g, TSG_METAL_STEP_ATTENTION, width, rows + behind, 1, 1, { in[Q], in[K], in[V], in[Q_NORM], in[K_NORM], in[POSITIONS], in[LAST] }, 0, "a step's attention");
+        else node = owned_node(g, TSG_METAL_STEP_ATTENTION, width, rows + behind, 1, 1, { in[Q], in[K], in[V], in[Q_NORM], in[K_NORM], in[POSITIONS] }, 0, "a step's attention");
         g->owned_descs.back().object = &g->metal_step_attns.back();
-        results = { ggml_view_2d(g->ctx, node, width, rows, node->nb[1], 0) };
+        results = { keys ? node : ggml_view_2d(g->ctx, node, width, rows, node->nb[1], 0) };
         return true;
     }
 
@@ -7103,13 +7116,17 @@ namespace
                 visit(b.lane[i].cells, false);
             }
         }
-        else if (kind == TSG_METAL_STEP_ATTENTION)
-            for (const auto& l : static_cast<const tsg_metal_step_attn*>(object)->lanes)
+        else if (kind == TSG_METAL_STEP_ATTENTION || kind == TSG_METAL_STEP_KEYS)
+        {
+            const auto& a = *static_cast<const tsg_metal_step_attn*>(object);
+            for (const auto& l : a.lanes)
             {
                 visit(l.k, true);
                 visit(l.v, true);
                 visit(l.cells, false);
             }
+            if (a.spans != nullptr) visit(a.spans, false);
+        }
         else if (kind == TSG_METAL_STEP_INDEX_KEYS)
             for (const auto& l : static_cast<const tsg_metal_step_index*>(object)->lanes)
             {

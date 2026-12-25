@@ -1038,6 +1038,10 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   and 89 ms with the ops, one of 16 requests' single rows 46.5 and 49.9 ms (M5 Pro). Over long windows the node is level with
   ggml-metal's flash attention: Qwen3.5-9B decodes 32.7-32.9 tok/s against 32.4-32.5 behind 1.7K tokens, and 25.7-26.7 against
   25.9-26.6 behind 34.7K.
+  A block drafter's layers run on the same kernels over their rings (`RingStepAttention`): caches of floats, and for each row a span,
+  the first cell that it sees and how many from there on, round the ring's end. `DFlashBlockWindow` fills a block's mask and its spans
+  by one rule. `RingKeys` stores the keys and values that a verify step projects for the drafter, every sequence's at once. Drafting
+  seven tokens for each of 16 requests takes 7.3 ms instead of 10.1, for 8 requests 4.4 instead of 5.6, for one the same 2.6.
 * **Products of experts on GGML (Metal):** ggml-metal's matrix-matrix `mul_mat_id`, which it takes from 32 rows over
   experts of 64 columns or more, has kernels for 1, 2, 4, 5, 6, 8, 9, 10, 16 and 22 routes a row only. Its
   `supports_op` does not check, and a product of another count aborts the process when it is encoded (Inkling 2's

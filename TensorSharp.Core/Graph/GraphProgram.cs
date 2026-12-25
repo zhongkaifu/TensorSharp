@@ -658,6 +658,23 @@ namespace TensorSharp.Graph
         /// cells of the longest window, the sequences. Fp: the norms' eps, the rotary's base, frequency scale and attention factor, the
         /// scores' scale. Result: [d * heads, rows].</summary>
         StepAttention = 78,
+
+        /// <summary>A block drafter's attention over its rings, of one layer and every request's block of the step, from its projections
+        /// on: the norms and the rotary of Q and K, the writes into each request's F32 rings, and every row's attention over the cells of
+        /// its request's ring that the block's mask leaves open to it. Its ops are what the layer emits without it, the regions among them
+        /// nested in it. Inputs: q [d, heads, rows], k and v [d, kvHeads, rows], the F32 norm weights of q and k [d], the I32 positions
+        /// [rows], a pair a row [2 * rows] (I32: the first open cell, and how many are open from there on, round the ring's end); then each
+        /// request's K and V rings [d, capacity, kvHeads], all of one capacity, and the I64 cells of its rows. Ip: the NeoX rotary's width,
+        /// the requests. Fp: the norms' eps, the rotary's base, frequency scale and attention factor, the scores' scale. Result:
+        /// [d * heads, rows].</summary>
+        RingStepAttention = 79,
+
+        /// <summary>Rows' keys and values of one drafter layer into each request's rings (a verify step's rows, the context of the next
+        /// draft): the norm and the rotary of K and the writes. Inputs: k and v [d, kvHeads, rows], the F32 norm weight [d], the I32
+        /// positions [rows], then each request's K and V rings [d, capacity, kvHeads] and the I64 cells of its rows. Ip: the NeoX rotary's
+        /// width, the requests. Fp: the norm's eps, the rotary's base, frequency scale and attention factor. Result: the last write, to be
+        /// taken as an effect.</summary>
+        RingKeys = 80,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

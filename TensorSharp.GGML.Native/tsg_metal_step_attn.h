@@ -2,10 +2,11 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // The attention of a step of few rows on ggml_metal, over dense caches: from the projections of a layer to its gated output, for
-// every sequence of the step as one node of TensorSharp's own (GraphFusion.StepAttention), and the keys that a layer with an index of
-// its blocks keeps for a selection (GraphFusion.BatchedQsaKeys). As ggml's ops they are some fifteen nodes, most of them again for
-// every sequence, and the few rows' scores and sums run on the shader cores; the kernels (tsm/kernels/tsg_step_attn.metal) multiply
-// on the neural accelerators of an M5-class GPU. The output is the ops' to about 3e-4 of its size, what the halves that the kernels
+// every sequence of the step as one node of TensorSharp's own (GraphFusion.StepAttention); the same of a drafter's block over its
+// rings (GraphFusion.RingStepAttention), and rows' keys and values into them alone (GraphFusion.RingKeys); and the keys that a layer
+// with an index of its blocks keeps for a selection (GraphFusion.BatchedQsaKeys). As ggml's ops they are some fifteen nodes, most of
+// them again for every sequence, and the few rows' scores and sums run on the shader cores; the kernels
+// (tsm/kernels/tsg_step_attn.metal) multiply on the neural accelerators of an M5-class GPU. The output is the ops' to about 3e-4 of its size, what the halves that the kernels
 // and ggml-metal's flash attention both multiply leave of it. A sequence alone in its step has a row's bits depend neither on the
 // other rows nor on their number, up to 4,096 cells.
 //
@@ -29,15 +30,22 @@ enum tsg_metal_step_attn_kind : std::int32_t
     // Raw keys [128, n] and a norm's weight [128] -> [1]: every row's key in its cell of its sequence's cache, and the key of the block it
     // completes beside it.
     TSG_METAL_STEP_INDEX_KEYS = 125,
+    // Keys and values [D, kv heads, n], the keys' norm [D] and positions [n] -> [1]: every row's in its cell of its sequence's rings (an
+    // object without heads).
+    TSG_METAL_STEP_KEYS = 126,
 };
 
 struct tsg_metal_step_attn
 {
-    struct Lane { ggml_tensor *k = nullptr, *v = nullptr, *cells = nullptr; };   // caches [D, capacity, kv heads] of halves, the cells of its rows
+    struct Lane { ggml_tensor *k = nullptr, *v = nullptr, *cells = nullptr; };   // caches [D, capacity, kv heads], the cells of its rows
     int heads = 0, kv_heads = 0, head_dim = 0, turned = 0;                       // turned: the columns the rotary turns
     bool gated = false;
     float eps = 0.0f, base = 0.0f, freq = 1.0f, amp = 1.0f, scale = 1.0f;
-    std::int64_t window = 0;   // cells: no row's is past them
+    std::int64_t window = 0;   // cells: no row's is past them (a ring's are all it has)
+    // The caches are halves and a row sees the cells up to its own; or they are rings of floats, and a row the cells from the first of
+    // its pair [2, n] on, as many as the second, round the ring's end.
+    bool ring = false;
+    ggml_tensor* spans = nullptr;
     std::vector<Lane> lanes;
 };
 

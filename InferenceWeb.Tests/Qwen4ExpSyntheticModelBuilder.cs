@@ -387,14 +387,15 @@ internal static class Qwen4ExpSyntheticModelBuilder
     /// layers, dflash.rope.dimension_sections, dflash.context_length, dflash.sample_from_anchor = false, an embedding scale;
     /// null writes none of them (the fixtures' bytes as they were).</param>
     /// <param name="edit">Changes the keys and tensors last (refusal fixtures).</param>
+    /// <param name="headDim">The attention heads' width (128: what ggml_metal's step attention takes).</param>
     public static string WriteDFlash(string path, int blockSize = 4, int hidden = Hidden, int layers = 1, int slidingWindow = 4096,
         bool dflash2 = false, GgmlType codebookType = GgmlType.F32, bool kQuantProjections = false, int convTaps = 2,
         bool dspark = false, float yarnFactor = 0f, int yarnOriginalContext = 0, int[] targetLayers = null, bool ownEmbedding = false,
-        bool causal = false, DFlashLayout perLayer = null, System.Action<List<Kv>, List<Tensor>> edit = null, int vocab = Vocab)
+        bool causal = false, DFlashLayout perLayer = null, System.Action<List<Kv>, List<Tensor>> edit = null, int vocab = Vocab, int headDim = 64)
     {
         // The target's head rows: the selector's codebooks and the Markov head span them, the mask token sits below its vocabulary.
         int Vocab = vocab;
-        const int heads = 4, kvHeads = 2, headDim = 64, ffn = 512;
+        const int heads = 4, kvHeads = 2, ffn = 512;
         const int convGroup = 16, selectorRank = 32, selectorTopK = 8, markovRank = 32;
         int Hidden = hidden;
         int[] taps = targetLayers ?? new[] { 2, 5, 7 };
@@ -406,8 +407,8 @@ internal static class Qwen4ExpSyntheticModelBuilder
             new U32 { Key = "dflash.feed_forward_length", V = ffn },
             new U32 { Key = "dflash.attention.head_count", V = heads },
             new U32 { Key = "dflash.attention.head_count_kv", V = kvHeads },
-            new U32 { Key = "dflash.attention.key_length", V = headDim },
-            new U32 { Key = "dflash.attention.value_length", V = headDim },
+            new U32 { Key = "dflash.attention.key_length", V = (uint)headDim },
+            new U32 { Key = "dflash.attention.value_length", V = (uint)headDim },
             new F32 { Key = "dflash.rope.freq_base", V = 1e7f },
             new F32 { Key = "dflash.attention.layer_norm_rms_epsilon", V = 1e-6f },
             new U32 { Key = "dflash.block_size", V = (uint)blockSize },

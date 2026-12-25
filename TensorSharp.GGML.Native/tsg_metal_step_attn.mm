@@ -22,6 +22,7 @@ namespace
     constexpr std::int64_t kLines = 64;               // the query heads of a tile, over one key/value head
     constexpr std::int64_t kShares = 32;              // the most shares of a row's cells (tsg_step_attn_merge)
     constexpr std::int64_t kShareCells = 128;
+    constexpr std::int64_t kWindow = std::int64_t(1) << 20;   // the most cells of a cache that rows see
     constexpr std::size_t kLanes = tsg::kMetalStepAttnLanes, kRows = kLanes * tsg::kMetalStepAttnRows;
     constexpr NSUInteger kSimd = 32;
 
@@ -39,14 +40,17 @@ namespace
     static_assert(sizeof(Args) == 64 && sizeof(Lane) == 40 && sizeof(Tile) == 8 && sizeof(IndexArgs) == 24 && sizeof(IndexLane) == 40, "tsg_step_attn.metal");
     static_assert(kLanes * sizeof(Lane) <= 4096 && kLanes * sizeof(IndexLane) <= 4096 && kRows <= 4096, "a table goes in the encoder's own bytes");
 
-    enum Kernel { PREP, TILES, MERGE, WIDE, INDEX = 2 * WIDE };   // the first three for heads of 128, then for heads of 256
+    enum Kernel { PREP, TILES, MERGE, WIDE, RING = 2 * WIDE, INDEX = 4 * WIDE };   // the first three for heads of 128, then for heads of 256, then both over rings
 
     struct State
     {
         std::mutex mu;
         tsg::metal::Pipelines pipelines{ kWho, kTsgStepAttnSource,
                                          { "tsg_step_attn_prep_128", "tsg_step_attn_tiles_128", "tsg_step_attn_merge_128",
-                                           "tsg_step_attn_prep_256", "tsg_step_attn_tiles_256", "tsg_step_attn_merge_256", "tsg_step_index_keys" },
+                                           "tsg_step_attn_prep_256", "tsg_step_attn_tiles_256", "tsg_step_attn_merge_256",
+                                           "tsg_step_attn_prep_128_ring", "tsg_step_attn_tiles_128_ring", "tsg_step_attn_merge_128_ring",
+                                           "tsg_step_attn_prep_256_ring", "tsg_step_attn_tiles_256_ring", "tsg_step_attn_merge_256_ring",
+                                           "tsg_step_index_keys" },
                                          256, kSimd, "a step's attention runs as ggml's ops" };
         std::atomic<std::int64_t> nodes{0};
     };
@@ -58,6 +62,8 @@ namespace
     // How a node's work is cut: the rows of a tile (those of one sequence whose query heads over a key/value head fit its lines), and the
     // cells of a share. A step of one sequence always takes the smallest share that its cells allow: many cores work on it, and the sums
     // of a row are the same in a step of any rows. A wide step takes shares that leave some forty threadgroups, for fewer sums to join.
+    // A ring's shares cover all of it, whatever its rows see today: the shares past that have nothing to do. They stay small in a step of any
+    // width: measured up to three times as fast as wide ones while a ring fills, and at worst a fifteenth slower.
     struct Plan
     {
         std::int64_t rows = 0, group, tile_rows, tiles = 0, share, shares;
@@ -69,7 +75,7 @@ namespace
                 tiles += (l.cells->ne[0] + tile_rows - 1) / tile_rows;
             }
             share = std::max(kShareCells, (a.window + kShares - 1) / kShares);
-            if (a.lanes.size() > 1)
+            if (a.lanes.size() > 1 && !a.ring)
                 while (share < 4 * kShareCells && tiles * a.kv_heads * a.window > 40 * share) share *= 2;
             share = (share + 31) / 32 * 32;
             shares = (a.window + share - 1) / share;
@@ -82,60 +88,67 @@ namespace
 
     void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
 
-    API_AVAILABLE(macos(13.0), ios(16.0))
-    void run_attention(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_metal_step_attn& a)
+    // A node's operands and its sequences, as its dispatches bind them.
+    struct Operands
     {
-        using namespace tsg::metal;
-        require(tsg::metal_step_attn_takes(a), "a layer of another shape");
-        const Plan plan(a);
-        const std::int64_t D = a.head_dim, width = a.heads * D, rows = plan.rows;
-        require(node->ne[0] == width && node->ne[1] == rows + plan.queries() + plan.sums() + plan.tails(a), "a step of other rows");
-        // q, k, v, the norms' weights, the positions, the gates.
-        ggml_metal_buffer_id in[7];
-        std::uint32_t ld[7] = {};
-        std::vector<Range> reads;
-        for (int i = 0; i < (a.gated ? 7 : 6); i++)
-        {
-            const ggml_tensor* t = node->src[i];
-            require(t != nullptr, "a node without its operands");
-            const std::int64_t heads = i == 1 || i == 2 ? a.kv_heads : a.heads;
-            if (i < 3 || i == 6)
-            {
-                const std::size_t head = i == 1 || i == 2 ? floats(D) : node->src[0]->nb[1];
-                require(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] == head && t->ne[0] == D && t->ne[1] == heads && t->ne[2] == rows && t->ne[3] == 1,
-                        "an operand of another shape");
-                ld[i] = static_cast<std::uint32_t>(t->nb[2] / sizeof(float));
-            }
-            else require(ggml_is_contiguous(t) && t->type == (i == 5 ? GGML_TYPE_I32 : GGML_TYPE_F32) && ggml_nelements(t) == (i == 5 ? rows : D), "an operand of another shape");
-            in[i] = bytes_of(t, kWho);
-            reads.push_back(range_of(in[i], ggml_nbytes(t)));
-        }
-        const Args args{ static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(a.heads), static_cast<std::uint32_t>(a.kv_heads), ld[0], ld[1], ld[2], ld[6],
-                         static_cast<std::uint32_t>(node->src[0]->nb[1] / sizeof(float)), a.gated ? 1u : 0u, static_cast<std::uint32_t>(a.turned),
-                         a.eps, a.base, a.freq, a.amp, a.scale, static_cast<std::uint32_t>(plan.share) };
-
-        // The sequences, their rows and the tiles.
+        enum { Q, K, V, Q_NORM, K_NORM, POSITIONS, GATES, COUNT };
+        const tsg_metal_step_attn& a;
+        std::int64_t rows = 0;
+        ggml_metal_buffer_id in[COUNT] = {}, spans = {};
+        std::uint32_t ld[COUNT] = {}, head = 0;   // floats between two rows, and between two query heads
+        std::vector<tsg::metal::Range> reads, caches;
         std::vector<ggml_metal_buffer_id> k, v, cells;
-        std::vector<Range> caches;
         std::vector<std::uint8_t> lane_of;
-        std::vector<Tile> tiles;
-        for (std::size_t i = 0; i < a.lanes.size(); i++)
+
+        Operands(const ggml_tensor* node, const tsg_metal_step_attn& step) : a(step)
         {
-            const auto& l = a.lanes[i];
-            k.push_back(bytes_of(l.k, kWho));
-            v.push_back(bytes_of(l.v, kWho));
-            cells.push_back(bytes_of(l.cells, kWho));
-            caches.push_back(range_of(k.back(), ggml_nbytes(l.k)));
-            caches.push_back(range_of(v.back(), ggml_nbytes(l.v)));
-            reads.push_back(range_of(cells.back(), ggml_nbytes(l.cells)));
-            const std::int64_t first = static_cast<std::int64_t>(lane_of.size()), n = l.cells->ne[0];
-            for (std::int64_t r = 0; r < n; r += plan.tile_rows)
-                tiles.push_back({ static_cast<std::uint16_t>(i), static_cast<std::uint16_t>(first + r), static_cast<std::uint16_t>(std::min(plan.tile_rows, n - r)), 0 });
-            lane_of.insert(lane_of.end(), static_cast<std::size_t>(n), static_cast<std::uint8_t>(i));
+            using namespace tsg::metal;
+            for (std::size_t i = 0; i < a.lanes.size(); i++)
+            {
+                const auto& l = a.lanes[i];
+                k.push_back(bytes_of(l.k, kWho));
+                v.push_back(bytes_of(l.v, kWho));
+                cells.push_back(bytes_of(l.cells, kWho));
+                caches.push_back(range_of(k.back(), ggml_nbytes(l.k)));
+                caches.push_back(range_of(v.back(), ggml_nbytes(l.v)));
+                reads.push_back(range_of(cells.back(), ggml_nbytes(l.cells)));
+                lane_of.insert(lane_of.end(), static_cast<std::size_t>(l.cells->ne[0]), static_cast<std::uint8_t>(i));
+            }
+            rows = static_cast<std::int64_t>(lane_of.size());
+            static constexpr int kKeys[] = { K, V, K_NORM, POSITIONS };   // the operands of keys and values alone
+            for (int s = 0; s < (a.heads == 0 ? 4 : a.gated ? COUNT : COUNT - 1); s++)
+            {
+                const int i = a.heads == 0 ? kKeys[s] : s;
+                const ggml_tensor* t = node->src[s];
+                require(t != nullptr, "a node without its operands");
+                if (i == Q || i == K || i == V || i == GATES)
+                {
+                    const bool queries = i == Q || i == GATES;
+                    if (i == Q) head = static_cast<std::uint32_t>(t->nb[1] / sizeof(float));
+                    require(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] == floats(queries ? head : a.head_dim) && t->ne[0] == a.head_dim
+                            && t->ne[1] == (queries ? a.heads : a.kv_heads) && t->ne[2] == rows && t->ne[3] == 1, "an operand of another shape");
+                    ld[i] = static_cast<std::uint32_t>(t->nb[2] / sizeof(float));
+                }
+                else require(ggml_is_contiguous(t) && t->type == (i == POSITIONS ? GGML_TYPE_I32 : GGML_TYPE_F32) && ggml_nelements(t) == (i == POSITIONS ? rows : a.head_dim),
+                             "an operand of another shape");
+                in[i] = bytes_of(t, kWho);
+                reads.push_back(range_of(in[i], ggml_nbytes(t)));
+            }
+            if (a.ring && a.heads > 0) spans = bytes_of(a.spans, kWho);
         }
-        auto bind_lanes = [&](id<MTLComputeCommandEncoder> enc, NSUInteger index) {
+
+        Args args(std::int64_t share) const
+        {
+            return { static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(a.heads), static_cast<std::uint32_t>(a.kv_heads), ld[Q], ld[K], ld[V], ld[GATES], head,
+                     a.gated ? 1u : 0u, static_cast<std::uint32_t>(a.turned), a.eps, a.base, a.freq, a.amp, a.scale, static_cast<std::uint32_t>(share) };
+        }
+        int kernels() const { return (a.head_dim == 256 ? WIDE : 0) + (a.ring ? RING : 0); }
+
+        API_AVAILABLE(macos(13.0), ios(16.0))
+        void bind_lanes(id<MTLComputeCommandEncoder> enc, NSUInteger index) const
+        {
             Lane table[kLanes];
-            Addresses address(enc, MTLResourceUsageRead | MTLResourceUsageWrite);
+            tsg::metal::Addresses address(enc, MTLResourceUsageRead | MTLResourceUsageWrite);
             std::uint32_t first = 0;
             for (std::size_t i = 0; i < a.lanes.size(); i++)
             {
@@ -144,36 +157,63 @@ namespace
                 first += n;
             }
             [enc setBytes:table length:a.lanes.size() * sizeof(Lane) atIndex:index];
-        };
+        }
+
+        // The rows' keys and values into their cells and, for an attention, their queries into `queries`.
+        API_AVAILABLE(macos(13.0), ios(16.0))
+        void prepare(State& s, ggml_metal_device_t dev, const Args& args, ggml_metal_buffer_id queries, const std::vector<tsg::metal::Range>& writes) const
+        {
+            using namespace tsg::metal;
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
+            [enc setComputePipelineState:s.pipelines[kernels() + PREP]];
+            for (int i = Q; i <= POSITIONS; i++) bind(enc, a.heads == 0 && i == Q ? in[K] : a.heads == 0 && i == Q_NORM ? in[K_NORM] : in[i], i);
+            bind(enc, queries, 6);
+            [enc setBytes:&args length:sizeof(args) atIndex:7];
+            bind_lanes(enc, 8);
+            [enc setBytes:lane_of.data() length:lane_of.size() atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(a.heads + a.kv_heads), static_cast<NSUInteger>(rows), 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
+        }
+    };
+
+    API_AVAILABLE(macos(13.0), ios(16.0))
+    void run_attention(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_metal_step_attn& a)
+    {
+        using namespace tsg::metal;
+        require(tsg::metal_step_attn_takes(a) && a.heads > 0, "a layer of another shape");
+        const Plan plan(a);
+        const std::int64_t D = a.head_dim, width = a.heads * D, rows = plan.rows;
+        require(node->ne[0] == width && node->ne[1] == rows + plan.queries() + plan.sums() + plan.tails(a), "a step of other rows");
+        const Operands with(node, a);
+        const Args args = with.args(plan.share);
+        std::vector<Tile> tiles;
+        for (std::size_t i = 0, first = 0; i < a.lanes.size(); first += static_cast<std::size_t>(a.lanes[i].cells->ne[0]), i++)
+            for (std::int64_t r = 0, n = a.lanes[i].cells->ne[0]; r < n; r += plan.tile_rows)
+                tiles.push_back({ static_cast<std::uint16_t>(i), static_cast<std::uint16_t>(first + r), static_cast<std::uint16_t>(std::min(plan.tile_rows, n - r)), 0 });
 
         const ggml_metal_buffer_id out = bytes_of(node, kWho);
         auto behind = [&](std::int64_t row) { ggml_metal_buffer_id r = out; r.offs += floats(row * width); return r; };
         const ggml_metal_buffer_id queries = behind(rows), sums = behind(rows + plan.queries()), tails = behind(rows + plan.queries() + plan.sums());
         const Range held = range_of(queries, halves(rows * width));
         const std::vector<Range> parts{ range_of(sums, floats(plan.sums() * width)), range_of(tails, floats(plan.sums() * a.heads * 2)) };
-        const NSUInteger n = static_cast<NSUInteger>(rows), heads = static_cast<NSUInteger>(a.heads), kv_heads = static_cast<NSUInteger>(a.kv_heads);
-        const int kernels = D == 256 ? WIDE : 0;
 
-        std::vector<Range> writes = caches;
+        std::vector<Range> writes = with.caches;
         writes.push_back(held);
-        id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-        [enc setComputePipelineState:s.pipelines[kernels + PREP]];
-        for (int i = 0; i < 6; i++) bind(enc, in[i], i);
-        bind(enc, queries, 6);
-        [enc setBytes:&args length:sizeof(args) atIndex:7];
-        bind_lanes(enc, 8);
-        [enc setBytes:lane_of.data() length:lane_of.size() atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(heads + kv_heads, n, 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
+        with.prepare(s, dev, args, queries, writes);
 
-        reads = caches;
+        // Which cells a row sees: its own say it, or a ring's spans.
+        const ggml_metal_buffer_id seen = a.ring ? with.spans : with.cells[0];
+        const Range seen_range = range_of(seen, ggml_nbytes(a.ring ? a.spans : a.lanes[0].cells));
+        std::vector<Range> reads = with.caches;
         reads.push_back(held);
-        enc = node_encoder().next(dev, reads, parts);
-        [enc setComputePipelineState:s.pipelines[kernels + TILES]];
+        reads.push_back(seen_range);
+        id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, parts);
+        [enc setComputePipelineState:s.pipelines[with.kernels() + TILES]];
         bind(enc, queries, 0);
         bind(enc, sums, 1);
         bind(enc, tails, 2);
         [enc setBytes:&args length:sizeof(args) atIndex:3];
-        bind_lanes(enc, 4);
+        with.bind_lanes(enc, 4);
+        bind(enc, seen, 6);
         // A tile's simdgroups: D / 128 for every 16 lines. As many tiles at a time as the encoder's own bytes hold.
         std::int64_t most = 0;
         for (const Tile& t : tiles) most = std::max<std::int64_t>(most, t.rows);
@@ -183,21 +223,31 @@ namespace
         {
             const std::size_t count = std::min<std::size_t>(512, tiles.size() - from);
             [enc setBytes:tiles.data() + from length:count * sizeof(Tile) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(count, kv_heads, static_cast<NSUInteger>(plan.shares)) threadsPerThreadgroup:MTLSizeMake(simdgroups * kSimd, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(count, static_cast<NSUInteger>(a.kv_heads), static_cast<NSUInteger>(plan.shares)) threadsPerThreadgroup:MTLSizeMake(simdgroups * kSimd, 1, 1)];
         }
 
         reads = parts;
-        if (a.gated) reads.push_back(range_of(in[6], ggml_nbytes(node->src[6])));
+        reads.push_back(seen_range);
+        if (a.gated) reads.push_back(range_of(with.in[Operands::GATES], ggml_nbytes(node->src[Operands::GATES])));
         enc = node_encoder().next(dev, reads, { range_of(out, floats(rows * width)) });
-        [enc setComputePipelineState:s.pipelines[kernels + MERGE]];
+        [enc setComputePipelineState:s.pipelines[with.kernels() + MERGE]];
         bind(enc, sums, 0);
         bind(enc, tails, 1);
-        bind(enc, a.gated ? in[6] : in[0], 2);
+        bind(enc, with.in[a.gated ? Operands::GATES : Operands::Q], 2);
         bind(enc, out, 3);
         [enc setBytes:&args length:sizeof(args) atIndex:4];
-        bind_lanes(enc, 5);
-        [enc setBytes:lane_of.data() length:lane_of.size() atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(heads, n, 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
+        with.bind_lanes(enc, 5);
+        [enc setBytes:with.lane_of.data() length:with.lane_of.size() atIndex:6];
+        bind(enc, seen, 7);
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(a.heads), static_cast<NSUInteger>(rows), 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
+    }
+
+    API_AVAILABLE(macos(13.0), ios(16.0))
+    void run_keys(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_metal_step_attn& a)
+    {
+        require(tsg::metal_step_attn_takes(a) && a.heads == 0, "keys of another shape");
+        const Operands with(node, a);
+        with.prepare(s, dev, with.args(kShareCells), tsg::metal::bytes_of(node, kWho), with.caches);
     }
 
     API_AVAILABLE(macos(13.0), ios(16.0))
@@ -263,18 +313,22 @@ bool metal_step_attn_runs(ggml_backend* backend)
 
 bool metal_step_attn_takes(const tsg_metal_step_attn& a)
 {
-    if ((a.head_dim != 128 && a.head_dim != 256) || a.kv_heads < 1 || a.heads < a.kv_heads || a.heads % a.kv_heads != 0 || a.heads / a.kv_heads > kLines
-        || a.heads + a.kv_heads > 1024 || !turns(a.turned, a.head_dim) || a.window < 1 || a.window > (std::int64_t(1) << 20) || a.lanes.empty() || a.lanes.size() > kLanes)
+    if ((a.head_dim != 128 && a.head_dim != 256) || a.kv_heads < 1 || a.heads < 0 || a.heads + a.kv_heads > 1024 || !turns(a.turned, a.head_dim)
+        || a.lanes.empty() || a.lanes.size() > kLanes || a.window < 1 || a.window > kWindow)
         return false;
+    if (a.heads == 0 ? !a.ring : a.heads < a.kv_heads || a.heads % a.kv_heads != 0 || a.heads / a.kv_heads > kLines) return false;
+    std::int64_t rows = 0;
     for (const auto& l : a.lanes)
     {
         if (!cells_of(l.cells)) return false;
         for (const ggml_tensor* c : { l.k, l.v })
-            if (c == nullptr || c->type != GGML_TYPE_F16 || !ggml_is_contiguous(c) || c->ne[0] != a.head_dim || c->ne[1] != l.k->ne[1] || c->ne[2] != a.kv_heads || c->ne[3] != 1)
+            if (c == nullptr || c->type != (a.ring ? GGML_TYPE_F32 : GGML_TYPE_F16) || !ggml_is_contiguous(c) || c->ne[0] != a.head_dim || c->ne[1] != l.k->ne[1]
+                || c->ne[2] != a.kv_heads || c->ne[3] != 1)
                 return false;
-        if (l.k->ne[1] < l.cells->ne[0]) return false;
+        if (l.k->ne[1] < l.cells->ne[0] || (a.ring && l.k->ne[1] != a.window)) return false;
+        rows += l.cells->ne[0];
     }
-    return true;
+    return !a.ring || a.heads == 0 || (a.spans != nullptr && a.spans->type == GGML_TYPE_I32 && ggml_is_contiguous(a.spans) && ggml_nelements(a.spans) == 2 * rows);
 }
 
 std::int64_t metal_step_attn_rows(const tsg_metal_step_attn& a)
@@ -296,7 +350,8 @@ bool metal_step_index_takes(const tsg_metal_step_index& a)
 bool metal_step_attn_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {
     const tsg_dsv4_fused_desc* desc = metal::own_desc(node);
-    if (desc == nullptr || desc->object == nullptr || (desc->kind != TSG_METAL_STEP_ATTENTION && desc->kind != TSG_METAL_STEP_INDEX_KEYS))
+    if (desc == nullptr || desc->object == nullptr
+        || (desc->kind != TSG_METAL_STEP_ATTENTION && desc->kind != TSG_METAL_STEP_INDEX_KEYS && desc->kind != TSG_METAL_STEP_KEYS))
     {
         set_last_error("step attention: not one of its nodes");
         return false;
@@ -312,6 +367,7 @@ bool metal_step_attn_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             if (@available(macOS 13.0, iOS 16.0, *))
             {
                 if (desc->kind == TSG_METAL_STEP_ATTENTION) run_attention(s, dev, node, *static_cast<const tsg_metal_step_attn*>(desc->object));
+                else if (desc->kind == TSG_METAL_STEP_KEYS) run_keys(s, dev, node, *static_cast<const tsg_metal_step_attn*>(desc->object));
                 else run_index(s, dev, node, *static_cast<const tsg_metal_step_index*>(desc->object));
             }
             metal::node_encoder().encoded();

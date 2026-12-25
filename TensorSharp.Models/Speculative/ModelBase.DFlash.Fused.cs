@@ -525,11 +525,16 @@ namespace TensorSharp.Models
             var map = _dflashRingSlotPos;
             for (int i = 0; i < rows; i++)
                 map[i] = -1;
-            int lo = Math.Max(Math.Max(0, _dflashRingFilled - rows), _dflashRingValidFrom);
-            for (int p = lo; p < _dflashRingFilled; p++)
+            (int from, int end) = DFlashRingHeld();
+            for (int p = from; p < end; p++)
                 map[p % rows] = p;
             return map;
         }
+
+        /// <summary>The positions whose rows the bound ring holds: from <c>From</c> up to <c>End</c>, position p in slot
+        /// p % ringRows.</summary>
+        private protected (int From, int End) DFlashRingHeld()
+            => (Math.Max(Math.Max(0, _dflashRingFilled - _dflashRingRows), _dflashRingValidFrom), _dflashRingFilled);
 
         /// <summary>
         /// PASS A+B in one graph: fc -&gt; RMSNorm -&gt; per layer {k/v projection, k head

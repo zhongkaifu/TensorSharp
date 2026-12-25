@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -160,11 +161,18 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
     [InlineData("dflash-wide")]
+    // Heads that its step attention takes (GraphFusion.RingStepAttention).
+    [InlineData("dflash@128")]
+    [InlineData("dflash2@128")]
+    [InlineData("dflash-perlayer@128")]
     public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant)
     {
+        GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
+        long attentions = executor.RegionsServed(GraphFusion.RingStepAttention);
         // By default the graph's dense products run on TensorSharp's kernels and the per-op drafter's on ggml's: past 16 rows both
         // round their operands to halves, but not to the same ones.
         DraftsMatch(BackendType.GgmlMetal, variant, ringTolerance: 1e-3);
+        Assert.Equal(variant.EndsWith("@128", StringComparison.Ordinal) && GgmlMetalStepKernels.AttentionAvailable, executor.RegionsServed(GraphFusion.RingStepAttention) > attentions);
         int parts = GgmlMetalStepKernels.Parts;
         try
         {
@@ -1330,10 +1338,13 @@ public sealed class GraphBlockDraftTests : IDisposable
         string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "q35-dense.gguf"));
         int hidden = Qwen35DenseSyntheticModelBuilder.Hidden;
         string path = Path.Combine(_dir, variant + ".gguf");
+        // {variant}@{heads' width}
+        int headDim = 64;
+        if (variant.IndexOf('@') is int split and > 0) (variant, headDim) = (variant[..split], int.Parse(variant[(split + 1)..]));
         string draft = variant switch
         {
-            "dflash" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16),
-            "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true),
+            "dflash" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16, headDim: headDim),
+            "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true, headDim: headDim),
             "dflash2-q8" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, slidingWindow: 16, dflash2: true,
                 codebookType: SyntheticGguf.GgmlType.Q8_0),
             // Every matrix in a block format, as ggml_metal's fused selector binds them.
@@ -1356,9 +1367,9 @@ public sealed class GraphBlockDraftTests : IDisposable
             "dflash-perlayer" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, layers: 3, slidingWindow: 16,
                 perLayer: new Qwen4ExpSyntheticModelBuilder.DFlashLayout
                 {
-                    Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { 32, 0, 0, 0 },
+                    Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { headDim / 2, 0, 0, 0 },
                     ContextLength = 48, MaskSlots = true,
-                }),
+                }, headDim: headDim),
             // A 128-row ring the test's positions never wrap, its lone blocks attending only the slots written so far
             // (StandardDecoderModel.DFlashRingAttentionSlots, with a 16-position granule: DraftsMatch), against the per-op drafter's
             // whole ring.

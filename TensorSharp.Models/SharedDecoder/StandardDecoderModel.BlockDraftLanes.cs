@@ -250,8 +250,10 @@ namespace TensorSharp.Models
                 int lane = j;
                 carryRows[j] = carryOf[j] >= 0 ? DFlashRingRowsInput(step, 1, lane, offset: -1) : -1;
                 blockRows[j] = DFlashRingRowsInput(step, b, lane);
-                masks[j] = DFlashBlockMaskInputs(step, b, lane, () => _dflashLanes[lane].SlotPositions);
+                masks[j] = DFlashBlockMaskInputs(step, b, lane, () => _dflashLanes[lane].Held);
             }
+            // A lane whose ring takes its carried row here writes twice, which the block's region has no room for.
+            int[] spans = mc == 0 ? DFlashRingSpanInputs(step, b, lane => _dflashLanes[lane].Held) : null;
             // The convolution's taps reach back up to taps - 1 rows; the rows before each lane's block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1) * m], hidden, (long)(cfg.ConvKernelSize - 1) * m) : -1;
@@ -275,9 +277,7 @@ namespace TensorSharp.Models
                     attnTaps = step.MatMul(names[DfAttnConvProj], h);
                     h = EmitDFlashConv(step, h, attnTaps, names[DfAttnConvBase], side: 0, b, zeros, m);
                 }
-                int q = EmitDFlashHeads(step, names[DfAttnQ], names[DfAttnQBias], h, heads, rows, names[DfAttnQNorm]);
-                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, rows, names[DfAttnKNorm]);
-                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], h), hd, kvHeads, rows);
+                (int q, int k, int v) = EmitDFlashBlockHeads(step, il, h, rows, spans, blockRows, lane => (_dflashLanes[lane].K, _dflashLanes[lane].V));
                 var laneRings = new int[2 * m];
                 for (int j = 0; j < m; j++)
                 {
@@ -321,7 +321,9 @@ namespace TensorSharp.Models
                     fa = fa < 0 ? attended : step.Op(GraphOp.Concat, [fa, attended], [2]);
                 }
                 if (attendRegion) step.EndFused(stackalloc[] { fa });
-                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, rows));
+                fa = step.Reshape(fa, (long)heads * hd, rows);
+                if (spans != null) step.EndFused(stackalloc[] { fa });
+                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], fa);
                 if (cfg.HasConv) attn = EmitDFlashConv(step, attn, attnTaps, names[DfAttnConvBase], side: 1, b, zeros, m);
                 x = step.Op(GraphOp.Add, attn, x);
 

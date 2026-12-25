@@ -29,11 +29,11 @@ namespace TensorSharp.Models
     /// </summary>
     public abstract partial class ModelBase
     {
-        /// <summary>One request's ring in a program over several rings: its tensors per draft layer and, for a block, which
-        /// position each slot holds (the mask's bookkeeping, taken after the request's carried row was noted), and whether
+        /// <summary>One request's ring in a program over several rings: its tensors per draft layer and, for a block, the
+        /// positions it holds (<see cref="DFlashRingHeld"/>, taken after the request's carried row was noted), and whether
         /// the ring holds the carried row already (<see cref="DFlashRing.HeldTo"/>: the block writes none for it), and the part
         /// of the vocabulary its request drafts from (<see cref="DFlashRing.DraftPart"/>).</summary>
-        private protected readonly record struct DFlashLaneRing(Tensor[] K, Tensor[] V, int[] SlotPositions, bool HoldsCarry = false,
+        private protected readonly record struct DFlashLaneRing(Tensor[] K, Tensor[] V, (int From, int End) Held, bool HoldsCarry = false,
             int DraftPart = -1);
 
         /// <summary>One ring's queued rows in an inject over several rings: its tensors, its feature rows
@@ -172,8 +172,9 @@ namespace TensorSharp.Models
         /// The rings of <paramref name="requestIds"/> for a block drafted for every one of them in one program: each request's
         /// ring (assigned as <see cref="BindDFlashRing"/> assigns it), its queued rows written, its carried row (the features
         /// of position <paramref name="positions"/>[i] - 1, which the program writes with the block) bookkept as written unless
-        /// the ring holds it already (a batched verify wrote it), and which position each of its slots holds then. Null, with no row bookkept, when a request has no ring of its own (two
-        /// share one), drafts no more (a failed inject) or has no position before its anchor. The bound ring stays bound.
+        /// the ring holds it already (a batched verify wrote it), and the positions it holds then. Null, with no row bookkept,
+        /// when a request has no ring of its own (two share one), drafts no more (a failed inject) or has no position before its
+        /// anchor. The bound ring stays bound.
         /// </summary>
         private protected DFlashLaneRing[] PrepareDFlashLaneRings(IReadOnlyList<string> requestIds, int[] positions)
         {
@@ -212,7 +213,7 @@ namespace TensorSharp.Models
                         NoteDFlashRingWrite(positions[j] - 1, 1);
                         _dflashRingHostStale = true;
                     }
-                    lanes[j] = new DFlashLaneRing(_dflashRingK, _dflashRingV, (int[])BuildRingSlotPositions().Clone(), held, rings[j].DraftPart);
+                    lanes[j] = new DFlashLaneRing(_dflashRingK, _dflashRingV, DFlashRingHeld(), held, rings[j].DraftPart);
                 }
                 return lanes;
             }

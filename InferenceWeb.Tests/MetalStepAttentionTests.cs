@@ -20,8 +20,9 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// ggml_metal's attention of a step of few rows (GraphFusion.StepAttention, tsg_metal_step_attn.h), every sequence's over its own caches,
-/// and the keys of an index of blocks that such a step writes (GraphFusion.BatchedQsaKeys): the values in double precision to what the
-/// halves leave of them, a lone sequence's rows the same in every window, and nothing written beside the rows' own cells.
+/// a drafter's over its rings (GraphFusion.RingStepAttention, and GraphFusion.RingKeys, the writes alone), and the keys of an index of
+/// blocks that such a step writes (GraphFusion.BatchedQsaKeys): the values in double precision to what the halves leave of them, a lone
+/// sequence's rows the same in every window, and nothing written beside the rows' own cells.
 /// </summary>
 [Collection(MetalStepKernelTests.Serial)]
 public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposable
@@ -116,36 +117,48 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
     }
 
-    /// <summary>Halves that a sequence keeps on the device: a K or V cache [width, capacity, heads], or an index's [width, capacity].</summary>
-    private sealed class Halves : IDisposable
+    /// <summary>Values that a sequence keeps on the device: a K or V cache [width, capacity, heads] or an index's [width, capacity] of
+    /// halves, or a drafter's ring of floats.</summary>
+    private sealed class Cache : IDisposable
     {
-        private readonly Half[] _start, _values;
+        private readonly bool _floats;
+        private readonly Array _values;
         private readonly GCHandle _pin;
         private readonly long[] _shape;
 
-        public Halves(int seed, params long[] shape)
+        public Cache(bool floats, int seed, params long[] shape)
         {
-            _shape = shape;
-            _start = Array.ConvertAll(Normal(new Random(seed), (int)shape.Aggregate(1L, (a, b) => a * b), 1), v => (Half)v);
-            _values = (Half[])_start.Clone();
+            (_floats, _shape) = (floats, shape);
+            Start = Array.ConvertAll(Normal(new Random(seed), (int)shape.Aggregate(1L, (a, b) => a * b), 1), v => Kept(v));
+            _values = floats ? new float[Start.Length] : new Half[Start.Length];
             _pin = GCHandle.Alloc(_values, GCHandleType.Pinned);
-            Executor.Invalidate(_pin.AddrOfPinnedObject());
+            Reset();
         }
 
-        public Half[] Start => _start;
+        public float[] Start { get; }
+
+        /// <summary>How far a key that the kernels norm and turn is from the exact one, relative to it or to 1: in floats what a position of
+        /// some thousands leaves of its angle.</summary>
+        public double Rounding => _floats ? 1e-3 : 2e-3;
+
+        /// <summary>A value as the cache keeps it.</summary>
+        public float Kept(double value) => _floats ? (float)value : (float)(Half)value;
 
         /// <summary>Multiplies every cell's values, before the first step.</summary>
         public void Scale(Func<int, double> ofCell)
         {
-            for (int i = 0; i < _start.Length; i++) _start[i] = (Half)((double)_start[i] * ofCell((int)(i / _shape[0] % _shape[1])));
+            for (int i = 0; i < Start.Length; i++) Start[i] = Kept(Start[i] * ofCell((int)(i / _shape[0] % _shape[1])));
             Reset();
         }
 
-        public int Leaf(GraphProgramBuilder g) => g.Leaf(GraphLeafRole.State, GraphFormat.F16, _shape, _pin.AddrOfPinnedObject(), 2L * _values.Length);
+        public int Leaf(GraphProgramBuilder g)
+            => g.Leaf(GraphLeafRole.State, _floats ? GraphFormat.F32 : GraphFormat.F16, _shape, _pin.AddrOfPinnedObject(), (_floats ? 4L : 2L) * Start.Length);
 
         public void Reset()
         {
-            _start.CopyTo(_values, 0);
+            if (_values is Half[] halves)
+                for (int i = 0; i < halves.Length; i++) halves[i] = (Half)Start[i];
+            else Start.CopyTo(_values, 0);
             Executor.Invalidate(_pin.AddrOfPinnedObject());
         }
 
@@ -166,30 +179,43 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
     }
 
-    private sealed class Sequence(Layer layer, int capacity, int seed) : IDisposable
+    private sealed class Sequence(Layer layer, int capacity, int seed, bool ring = false) : IDisposable
     {
-        public readonly Halves K = new(seed, layer.Width, capacity, layer.KvHeads), V = new(seed + 1000, layer.Width, capacity, layer.KvHeads);
+        public readonly Cache K = new(ring, seed, layer.Width, capacity, layer.KvHeads), V = new(ring, seed + 1000, layer.Width, capacity, layer.KvHeads);
         public int Capacity => capacity;
+        public bool IsRing => ring;
         public void Reset() { K.Reset(); V.Reset(); }
         public void Dispose() { K.Dispose(); V.Dispose(); }
     }
 
-    /// <summary>A sequence's rows of a step: how many, the cell of the first, and what its position is ahead of its cell.</summary>
-    private readonly record struct Part(Sequence Of, int First, int Count, int Ahead = 0);
+    /// <summary>A sequence's rows of a step: how many, the cell of the first (round a ring's end), what its position is ahead of its cell,
+    /// and for a ring the cells that every row sees, from the first of a pair on as many as its second.</summary>
+    private readonly record struct Part(Sequence Of, int First, int Count, int Ahead = 0, (int First, int Count)[] Sees = null)
+    {
+        public int Cell(int row) => (First + row) % Of.Capacity;
+
+        public int[] Cells(int row)
+        {
+            int capacity = Of.Capacity;
+            return Sees == null ? Enumerable.Range(0, First + row + 1).ToArray() : Enumerable.Range(Sees[row].First, Sees[row].Count).Select(c => c % capacity).ToArray();
+        }
+    }
 
     /// <summary>A step's graph, which runs at any cells of its sequences below <paramref name="window"/>. The region's own ops stand in for
     /// an attention: a step that ran them returns NaN.</summary>
     private sealed class Step : IDisposable
     {
         private readonly Layer _layer;
+        private readonly Sequence[] _sequences;
         private readonly int[] _counts;
         private readonly int[] _nodes;
         private readonly IGraphPlan _plan;
 
         public Step(Layer layer, Sequence[] sequences, int[] counts, int window, bool packed)
         {
-            (_layer, _counts) = (layer, counts);
+            (_layer, _sequences, _counts) = (layer, sequences, counts);
             int rows = counts.Sum(), d = layer.Width;
+            bool ring = sequences[0].IsRing;
             var g = new GraphProgramBuilder(record: true);
             var nodes = new List<int>();
             int Input(int format, int size, params long[] shape)
@@ -220,9 +246,11 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             operands.AddRange(layer.Norms(g));
             operands.Add(positions);
             if (layer.Gated) operands.Add(gate);
+            if (ring) operands.Add(Input(GraphFormat.I32, Ints, 2 * rows));
             for (int s = 0; s < sequences.Length; s++)
                 operands.AddRange([sequences[s].K.Leaf(g), sequences[s].V.Leaf(g), Input(GraphFormat.I64, Longs, counts[s])]);
-            g.BeginFused(GraphFusion.StepAttention, operands.ToArray(), [layer.Gated ? 1 : 0, layer.Turned, window, sequences.Length],
+            g.BeginFused(ring ? GraphFusion.RingStepAttention : GraphFusion.StepAttention, operands.ToArray(),
+                ring ? [layer.Turned, sequences.Length] : [layer.Gated ? 1 : 0, layer.Turned, window, sequences.Length],
                 [Eps, Base, 1, 1, 1 / MathF.Sqrt(d)]);
             int result = g.Op(GraphOp.Reshape, [g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, q)], [], [float.NaN])], [(long)d * layer.Heads, rows]);
             g.EndFused([result]);
@@ -233,8 +261,11 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
         private bool Packs { get; }
 
+        public float[][] Run(float[][] rows, Part[] parts)
+            => Run(rows, parts.Select(p => p.First).ToArray(), parts.Select(p => p.Ahead).ToArray(), parts.Select(p => p.Sees).ToArray());
+
         /// <summary>The rows' outputs at these first cells.</summary>
-        public float[][] Run(float[][] rows, int[] firsts, int[] ahead = null)
+        public float[][] Run(float[][] rows, int[] firsts, int[] ahead = null, (int First, int Count)[][] sees = null)
         {
             int d = _layer.Width, n = rows.Length;
             var values = new List<Array>();
@@ -248,7 +279,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
                 values.Add(Heads(_layer.KvHeads, d, _layer.ValuesAt));
             }
             values.Add(_counts.SelectMany((count, s) => Enumerable.Range(firsts[s] + (ahead?[s] ?? 0), count)).ToArray());
-            for (int s = 0; s < _counts.Length; s++) values.Add(Enumerable.Range(firsts[s], _counts[s]).Select(c => (long)c).ToArray());
+            if (_sequences[0].IsRing) values.Add(sees.SelectMany(s => s).SelectMany(row => new[] { row.First, row.Count }).ToArray());
+            for (int s = 0; s < _counts.Length; s++) values.Add(Enumerable.Range(firsts[s], _counts[s]).Select(c => (long)(c % _sequences[s].Capacity)).ToArray());
             float[] all = RunPlan(_plan, _nodes, values);
             int width = d * _layer.Heads;
             return Enumerable.Range(0, n).Select(r => all[(r * width)..((r + 1) * width)]).ToArray();
@@ -294,8 +326,24 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         return y;
     }
 
-    /// <summary>The rows in double precision over what their caches held and their own keys and values, rounded as a cache keeps them; and
-    /// the caches as the step leaves them.</summary>
+    /// <summary>A sequence's caches as a step leaves them: what they held, and the keys and values of its rows, the first of which is the
+    /// step's row <paramref name="at"/>, rounded as a cache keeps them.</summary>
+    private static (double[] K, double[] V) Written(Layer layer, Part p, float[][] rows, int at)
+    {
+        int d = layer.Width;
+        double[] k = ToDoubles(p.Of.K.Start), values = ToDoubles(p.Of.V.Start);
+        for (int r = 0; r < p.Count; r++)
+            for (int kv = 0; kv < layer.KvHeads; kv++)
+            {
+                long cell = ((long)kv * p.Of.Capacity + p.Cell(r)) * d;
+                double[] key = Prepared(rows[at + r].AsSpan(layer.KeysAt + kv * d, d), layer.KeyNorm, layer.Turned, p.First + r + p.Ahead);
+                for (int i = 0; i < d; i++) (k[cell + i], values[cell + i]) = (p.Of.K.Kept(key[i]), p.Of.V.Kept(rows[at + r][layer.ValuesAt + kv * d + i]));
+            }
+        return (k, values);
+    }
+
+    /// <summary>The rows in double precision over what their caches held and their own keys and values; and the caches as the step leaves
+    /// them.</summary>
     private static (double[][] Rows, (double[] K, double[] V)[] Caches) Exact(Layer layer, Part[] parts, float[][] rows)
     {
         int d = layer.Width, group = layer.Heads / layer.KvHeads;
@@ -304,35 +352,27 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         int at = 0;
         foreach (Part p in parts)
         {
-            double[] k = Array.ConvertAll(p.Of.K.Start, v => (double)v), values = Array.ConvertAll(p.Of.V.Start, v => (double)v);
-            for (int r = 0; r < p.Count; r++)
-                for (int kv = 0; kv < layer.KvHeads; kv++)
-                {
-                    long cell = ((long)kv * p.Of.Capacity + p.First + r) * d;
-                    double[] key = Prepared(rows[at + r].AsSpan(layer.KeysAt + kv * d, d), layer.KeyNorm, layer.Turned, p.First + r + p.Ahead);
-                    for (int i = 0; i < d; i++) (k[cell + i], values[cell + i]) = ((double)(Half)key[i], (double)(Half)rows[at + r][layer.ValuesAt + kv * d + i]);
-                }
+            (double[] k, double[] values) = Written(layer, p, rows, at);
             for (int r = 0; r < p.Count; r++)
             {
                 var y = new double[layer.Heads * d];
+                int[] cells = p.Cells(r);
                 for (int h = 0; h < layer.Heads; h++)
                 {
                     double[] q = Prepared(rows[at + r].AsSpan(h * layer.QueryStride, d), layer.QueryNorm, layer.Turned, p.First + r + p.Ahead);
-                    int cells = p.First + r + 1;
                     long first = (long)(h / group) * p.Of.Capacity * d;
-                    var score = new double[cells];
-                    for (int c = 0; c < cells; c++)
+                    double[] score = Array.ConvertAll(cells, c =>
                     {
                         double sum = 0;
                         for (int i = 0; i < d; i++) sum += q[i] * k[first + (long)c * d + i];
-                        score[c] = sum / Math.Sqrt(d);
-                    }
+                        return sum / Math.Sqrt(d);
+                    });
                     double most = score.Max(), total = 0;
-                    for (int c = 0; c < cells; c++)
+                    for (int c = 0; c < cells.Length; c++)
                     {
                         double w = Math.Exp(score[c] - most);
                         total += w;
-                        for (int i = 0; i < d; i++) y[h * d + i] += w * values[first + (long)c * d + i];
+                        for (int i = 0; i < d; i++) y[h * d + i] += w * values[first + (long)cells[c] * d + i];
                     }
                     for (int i = 0; i < d; i++)
                         y[h * d + i] /= total * (layer.Gated ? 1 + Math.Exp(-(double)rows[at + r][h * layer.QueryStride + d + i]) : 1);
@@ -365,14 +405,14 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     /// <summary>The cells of the rows hold the keys and values to a unit in the last place, all others their bits.</summary>
     private static void HoldsItsRows(Layer layer, Part p, (double[] K, double[] V) exact, string what)
     {
-        foreach ((Halves cache, double[] expected, bool rounded) in new[] { (p.Of.K, exact.K, true), (p.Of.V, exact.V, false) })
+        foreach ((Cache cache, double[] expected, bool rounded) in new[] { (p.Of.K, exact.K, true), (p.Of.V, exact.V, false) })
         {
             float[] now = cache.Read();
             for (int i = 0; i < now.Length; i++)
             {
                 int cell = i / layer.Width % p.Of.Capacity;
-                bool own = cell >= p.First && cell < p.First + p.Count;
-                double allowed = own && rounded ? 2e-3 * Math.Max(1, Math.Abs(expected[i])) : 0;
+                bool own = (cell - p.Cell(0) + p.Of.Capacity) % p.Of.Capacity < p.Count;
+                double allowed = own && rounded ? cache.Rounding * Math.Max(1, Math.Abs(expected[i])) : 0;
                 if (!(Math.Abs(now[i] - expected[i]) <= allowed)) Assert.Fail($"{what}: cell {cell}, value {i % layer.Width} is {now[i]:G9}, not {expected[i]:G9}");
             }
         }
@@ -419,7 +459,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
                 {
                     foreach (Sequence s in sequences) s.Reset();
                     using var step = new Step(layer, sequences, counts, window, packed != 0);
-                    y[packed] = step.Run(rows, firsts, parts.Select(p => p.Ahead).ToArray());
+                    y[packed] = step.Run(rows, parts);
                 }
             }));
             (double[][] exact, (double[], double[])[] caches) = Exact(layer, parts, rows);
@@ -525,6 +565,141 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         SameBits(b.V.Read(), v, "the values");
     }
 
+    /// <summary>What the rows of a drafter's block at a position see of a ring that holds every position before it that it can.</summary>
+    private static (int First, int Count)[] Seen(DFlashBlockWindow of, int position, int rows)
+    {
+        var spans = new int[2 * rows];
+        Assert.True(of.TryFillSpans(spans, (Math.Max(0, position - of.RingRows), position), position, rows));
+        return Enumerable.Range(0, rows).Select(s => (spans[2 * s], spans[2 * s + 1])).ToArray();
+    }
+
+    /// <summary>A drafter's blocks over their rings: each row attends the cells that its pair names, round the ring's end, and no other,
+    /// however large what those hold; the blocks' keys and values go to their cells and nowhere else.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(16, 2, 128, 128, 2080, 2048, true, 8, new[] { 100 })]
+    [InlineData(16, 2, 128, 128, 2080, 2048, true, 8, new[] { 0, 2075, 2077, 9001 })]
+    [InlineData(16, 2, 128, 128, 160, 130, true, 4, new[] { 1, 11, 21, 31, 41, 51, 61, 71, 81, 91, 101, 111, 121, 131, 141, 158, 159, 160, 300 })]
+    [InlineData(4, 2, 128, 128, 40, 32, false, 5, new[] { 3, 38, 77 })]
+    [InlineData(8, 8, 256, 64, 300, 284, true, 16, new[] { 299, 5 })]
+    [InlineData(32, 8, 128, 0, 4200, 4096, false, 8, new[] { 4199, 12000 })]
+    [InlineData(12, 3, 128, 128, 1024, 16, true, 3, new[] { 1023, 500, 1025 })]
+    [InlineData(64, 1, 128, 128, 32, 31, true, 1, new[] { 31, 0 })]
+    public void EveryRowOfABlockAttendsWhatItSeesOfItsRing(int heads, int kvHeads, int width, int turned, int capacity, int window, bool causal, int rows, int[] positions)
+    {
+        if (!KernelsRun()) return;
+        using var layer = new Layer(heads, kvHeads, width, gated: false, turned);
+        Sequence[] rings = positions.Select((_, s) => new Sequence(layer, capacity, 90 + s, ring: true)).ToArray();
+        try
+        {
+            var of = new DFlashBlockWindow(capacity, window, BeforeAnchor: false, causal);
+            Part[] parts = positions.Select((p, s) => new Part(rings[s], p, rows, 0, Seen(of, p, rows))).ToArray();
+            foreach (Part p in parts)
+            {
+                HashSet<int> seen = Enumerable.Range(0, rows).SelectMany(p.Cells).ToHashSet();
+                p.Of.K.Scale(cell => seen.Contains(cell) ? 1 : 40);
+                p.Of.V.Scale(cell => seen.Contains(cell) ? 1 : 300);
+            }
+            float[][] all = layer.Rows(rows * rings.Length, 19), y = null;
+            Assert.Equal(1, Served(GraphFusion.RingStepAttention, () =>
+            {
+                using var step = new Step(layer, rings, positions.Select(_ => rows).ToArray(), capacity, packed: false);
+                y = step.Run(all, parts);
+            }));
+            (double[][] exact, (double[], double[])[] caches) = Exact(layer, parts, all);
+            double worst = Enumerable.Range(0, all.Length).Max(r => Worst(layer, y[r], exact[r]));
+            output.WriteLine($"{heads}/{kvHeads} heads of {width}, {rings.Length} rings of {capacity}: within {worst:E2}");
+            Assert.True(worst <= 1.2e-3, $"{worst:E2}");
+            for (int s = 0; s < parts.Length; s++) HoldsItsRows(layer, parts[s], caches[s], $"ring {s}");
+        }
+        finally
+        {
+            foreach (Sequence ring in rings) ring.Dispose();
+        }
+    }
+
+    /// <summary>A block's graph runs again at other positions, as drafting replays it: before its rings are full, across their ends and
+    /// past them it answers what a graph made there answers.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ABlockRunsAgainAtOtherPositions()
+    {
+        if (!KernelsRun()) return;
+        using var layer = new Layer(16, 2, 128, false, 128);
+        using var a = new Sequence(layer, 200, 1, ring: true);
+        using var b = new Sequence(layer, 200, 2, ring: true);
+        var of = new DFlashBlockWindow(200, 180, BeforeAnchor: false, Causal: true);
+        float[][] rows = layer.Rows(7 * 8, 33);
+        Part[] At(int t) => [new(a, 57 * t, 4, 0, Seen(of, 57 * t, 4)), new(b, 5 + 32 * t, 4, 0, Seen(of, 5 + 32 * t, 4))];
+        Step Made() => new(layer, [a, b], [4, 4], 200, packed: false);
+        var again = new List<float[]>();
+        using (Step step = Made())
+            for (int t = 0; t < 7; t++) again.AddRange(step.Run(rows[(8 * t)..(8 * t + 8)], At(t)));
+        (float[] k, float[] v) = (b.K.Read(), b.V.Read());
+        a.Reset();
+        b.Reset();
+        for (int t = 0; t < 7; t++)
+        {
+            using Step step = Made();
+            float[][] y = step.Run(rows[(8 * t)..(8 * t + 8)], At(t));
+            for (int r = 0; r < 8; r++) SameBits(y[r], again[8 * t + r], $"row {r} of run {t}");
+        }
+        SameBits(b.K.Read(), k, "the keys");
+        SameBits(b.V.Read(), v, "the values");
+    }
+
+    /// <summary>Rows' keys, normed and turned, and their values go to their cells of their rings, as many rows of each as its request keeps
+    /// apart, and nowhere else.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(2, 128, 128, 2080, new[] { 1 }, new[] { 0 })]
+    [InlineData(2, 128, 128, 2080, new[] { 8, 16, 3 }, new[] { 2075, 100, 4159 })]
+    [InlineData(8, 256, 64, 40, new[] { 5, 16 }, new[] { 38, 7 })]
+    [InlineData(1, 128, 0, 64, new[] { 2 }, new[] { 63 })]
+    public void RowsKeysGoToTheirRings(int kvHeads, int width, int turned, int capacity, int[] counts, int[] firsts)
+    {
+        if (!KernelsRun()) return;
+        using var layer = new Layer(kvHeads, kvHeads, width, gated: false, turned);
+        Sequence[] rings = counts.Select((_, s) => new Sequence(layer, capacity, 30 + s, ring: true)).ToArray();
+        try
+        {
+            Part[] parts = counts.Select((count, s) => new Part(rings[s], firsts[s], count)).ToArray();
+            int all = counts.Sum();
+            float[][] rows = layer.Rows(all, 7);
+            var g = new GraphProgramBuilder(record: true);
+            var nodes = new List<int>();
+            var values = new List<Array>();
+            int Input(int format, int size, Array value, params long[] shape)
+            {
+                nodes.Add(g.Leaf(GraphLeafRole.Input, format, shape, IntPtr.Zero, size * shape.Aggregate(1L, (a, b) => a * b)));
+                values.Add(value);
+                return nodes[^1];
+            }
+            int Heads(int at) => Input(GraphFormat.F32, Floats, rows.SelectMany(r => r[at..(at + kvHeads * width)]).ToArray(), width, kvHeads, all);
+            (int k, int v) = (Heads(layer.KeysAt), Heads(layer.ValuesAt));
+            var operands = new List<int> { k, v, layer.Norms(g)[1], Input(GraphFormat.I32, Ints, parts.SelectMany(p => Enumerable.Range(p.First, p.Count)).ToArray(), all) };
+            foreach (Part p in parts)
+                operands.AddRange([p.Of.K.Leaf(g), p.Of.V.Leaf(g), Input(GraphFormat.I64, Longs, Enumerable.Range(0, p.Count).Select(r => (long)p.Cell(r)).ToArray(), p.Count)]);
+            g.BeginFused(GraphFusion.RingKeys, operands.ToArray(), [turned, counts.Length], [Eps, Base, 1, 1]);
+            int none = g.Op(GraphOp.Cont, k);
+            g.EndFused([none]);
+            g.Effect(none);
+            // A graph has an output: a value of the step's own.
+            g.Output(g.Op(GraphOp.Scale, [v], [], [2f]), (long)width * kvHeads * all);
+            IGraphPlan compiled = null;
+            Assert.Equal(1, Served(GraphFusion.RingKeys, () => compiled = Executor.Compile(g.ToProgram(replayable: true, reorder: false))));
+            using IGraphPlan plan = compiled;
+            RunPlan(plan, nodes.ToArray(), values);
+            int at = 0;
+            foreach (Part p in parts)
+            {
+                HoldsItsRows(layer, p, Written(layer, p, rows, at), $"the ring of {p.Count} rows");
+                at += p.Count;
+            }
+        }
+        finally
+        {
+            foreach (Sequence ring in rings) ring.Dispose();
+        }
+    }
+
     /// <summary>Every row's raw key goes to its cell and, beside it, the key of the block it completes: the mean of the block's raw keys,
     /// normed and turned at the block's first position, whether the step's rows or earlier ones hold them.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
@@ -543,7 +718,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         int n = counts.Length, all = counts.Sum();
         var random = new Random(6);
         float[] raw = Normal(random, d * all, 1.3);
-        Halves[] caches = counts.Select((_, s) => new Halves(70 + s, 2 * d, capacity)).ToArray();
+        Cache[] caches = counts.Select((_, s) => new Cache(false, 70 + s, 2 * d, capacity)).ToArray();
         try
         {
             var g = new GraphProgramBuilder(record: true);
@@ -579,10 +754,10 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             for (int s = 0; s < n; s++)
             {
                 float[] now = caches[s].Read();
-                Half Raw(int cell, int i) => cell >= firsts[s] ? (Half)raw[(at + cell - firsts[s]) * d + i] : caches[s].Start[cell * 2 * d + i];
+                Half Raw(int cell, int i) => cell >= firsts[s] ? (Half)raw[(at + cell - firsts[s]) * d + i] : (Half)caches[s].Start[cell * 2 * d + i];
                 for (int cell = 0; cell < capacity; cell++)
                 {
-                    float[] was = Array.ConvertAll(caches[s].Start[(cell * 2 * d)..((cell + 1) * 2 * d)], v => (float)v), row = now[(cell * 2 * d)..((cell + 1) * 2 * d)];
+                    float[] was = caches[s].Start[(cell * 2 * d)..((cell + 1) * 2 * d)], row = now[(cell * 2 * d)..((cell + 1) * 2 * d)];
                     if (cell < firsts[s] || cell >= firsts[s] + counts[s])
                     {
                         SameBits(was, row, $"sequence {s}, cell {cell}");
@@ -604,7 +779,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
         finally
         {
-            foreach (Halves c in caches) c.Dispose();
+            foreach (Cache c in caches) c.Dispose();
         }
     }
 
@@ -616,10 +791,10 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         void Declined(Layer layer, Sequence[] sequences, int[] counts, int window, string what)
         {
             float[][] y = null;
-            Assert.True(Served(GraphFusion.StepAttention, () =>
+            Assert.True(Served(sequences[0].IsRing ? GraphFusion.RingStepAttention : GraphFusion.StepAttention, () =>
             {
                 using var step = new Step(layer, sequences, counts, window, packed: true);
-                y = step.Run(layer.Rows(counts.Sum(), 2), new int[counts.Length]);
+                y = step.Run(layer.Rows(counts.Sum(), 2), sequences.Select((s, i) => new Part(s, 0, counts[i], 0, Enumerable.Repeat((0, 1), counts[i]).ToArray())).ToArray());
             }) == 0, what);
             Assert.True(y.All(r => r.All(float.IsNaN)), what);
         }
@@ -633,6 +808,17 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(narrow, [other], [1], 64, "heads of 64");
         Declined(odd, [one], [1], 64, "a rotary over 124 columns");
         using (new Parts(OtherParts)) Declined(layer, [one], [1], 64, "the part switched off");
+        using var plain = new Layer(4, 2, 128, false, 128);
+        using var narrowPlain = new Layer(4, 2, 64, false, 64);
+        using var ring = new Sequence(plain, 64, 1, ring: true);
+        using var longer = new Sequence(plain, 65, 2, ring: true);
+        using var narrowRing = new Sequence(narrowPlain, 64, 3, ring: true);
+        Declined(plain, [ring], [17], 64, "17 rows of a ring");
+        Declined(plain, [ring, ring], [1, 1], 64, "one ring twice");
+        Declined(plain, [ring, longer], [1, 1], 64, "rings of two lengths");
+        Declined(plain, [ring, one], [1, 1], 64, "a ring beside a cache of halves");
+        Declined(narrowPlain, [narrowRing], [1], 64, "a ring of heads of 64");
+        using (new Parts(OtherParts)) Declined(plain, [ring], [1], 64, "a ring, the part switched off");
         Assert.Equal(1, Served(GraphFusion.StepAttention, () =>
         {
             using var step = new Step(layer, [one], [1], 64, packed: true);
@@ -652,12 +838,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     {
         if (!KernelsRun()) return;
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
-        string path = Path.Combine(_dir, family + ".gguf");
-        _ = family switch
-        {
-            "dense" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(path),
-            _ => Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: topK),
-        };
+        string path = Write(family, topK);
         var kernels = RunSteps(path, family, region: true);
         var ops = RunSteps(path, family, region: false);
         double alone = kernels.Alone.Zip(ops.Alone, Distance).Max(), together = kernels.Together.Zip(ops.Together, Distance).Max();
@@ -668,12 +849,20 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Assert.True(alone <= 5e-4 && together <= 3e-3, $"{alone:E2}, {together:E2}");
     }
 
+    private string Write(string family, int topK)
+    {
+        string path = Path.Combine(_dir, family + ".gguf");
+        return family == "qwen4exp" ? Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: topK) : new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(path);
+    }
+
+    private static Qwen35RuntimeModel Open(string path, string family)
+        => family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
+
     private static (List<float[]> Alone, List<float[]> Together, long Attentions, long Keys) RunSteps(string path, string family, bool region)
     {
-        Qwen35RuntimeModel Open() => family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
         long attentions = Executor.RegionsServed(GraphFusion.StepAttention), keys = Executor.RegionsServed(GraphFusion.BatchedQsaKeys);
         List<float[]> alone = [], together = [];
-        using (var model = Open())
+        using (var model = Open(path, family))
         {
             model.StepAttentionRegionDisabledForTests = !region;
             var target = (ISpeculativeTarget)model;
@@ -693,7 +882,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             }
             for (int d = 0; d < 6; d++) Forward([90 + d], every: false);
         }
-        using (var model = Open())
+        using (var model = Open(path, family))
         {
             model.StepAttentionRegionDisabledForTests = !region;
             var unified = (IUnifiedBatchModel)model;
@@ -726,6 +915,89 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         return (alone, together, Executor.RegionsServed(GraphFusion.StepAttention) - attentions, Executor.RegionsServed(GraphFusion.BatchedQsaKeys) - keys);
     }
 
+    /// <summary>A model's drafts, for one request and for several, the rings behind them written by the verify steps before them, are what
+    /// its ops draft, but for a slot that they decide by a hair; and the rings hold the same rows.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(1, true, 16)]
+    [InlineData(1, false, 200)]
+    [InlineData(3, true, 16)]
+    [InlineData(3, false, 16)]
+    [InlineData(3, true, 200)]
+    public void ADraftersBlocksAnswerAsItsOps(int requests, bool causal, int window)
+    {
+        if (!KernelsRun()) return;
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "target.gguf"));
+        // A drafter with convolutions whose blocks are causal is taken for Qwen4-35B-A3B's own, and by that model alone.
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, hidden: Qwen35DenseSyntheticModelBuilder.Hidden, layers: 2,
+            slidingWindow: window, dflash2: !causal, causal: causal, headDim: 128);
+        var kernels = RunDrafts(target, draft, requests, region: true);
+        var ops = RunDrafts(target, draft, requests, region: false);
+        Assert.Equal((0L, 0L), (ops.Attentions, ops.Keys));
+        Assert.True(kernels.Attentions > 0 && kernels.Keys > 0, $"{kernels.Attentions} attentions, {kernels.Keys} key writes served");
+        double confidence = 0;
+        int parted = 0;
+        for (int i = 0; i < ops.Drafts.Count; i++)
+            for (int e = 0; e < ops.Drafts[i].Ids.Length; e++)
+            {
+                if (kernels.Drafts[i].Ids[e] != ops.Drafts[i].Ids[e])
+                {
+                    parted++;
+                    break;   // the later slots follow another token
+                }
+                confidence = Math.Max(confidence, Math.Abs(kernels.Drafts[i].Confidences[e] - ops.Drafts[i].Confidences[e]));
+            }
+        double rings = kernels.Rings.Zip(ops.Rings, Distance).Max();
+        output.WriteLine($"{requests} requests, causal {causal}, window {window}: {kernels.Attentions} attentions and {kernels.Keys} key writes served; {ops.Drafts.Count} blocks, "
+            + $"{parted} parted, confidences within {confidence:E2}, rings within {rings:E2}");
+        Assert.True(parted <= ops.Drafts.Count / 10 && confidence <= 2e-3 && rings <= 1e-3, $"{parted} of {ops.Drafts.Count} blocks parted, {confidence:E2}, {rings:E2}");
+    }
+
+    private static (List<(int[] Ids, float[] Confidences)> Drafts, List<float[]> Rings, long Attentions, long Keys) RunDrafts(string target, string draft, int requests, bool region)
+    {
+        long attentions = Executor.RegionsServed(GraphFusion.RingStepAttention), keys = Executor.RegionsServed(GraphFusion.RingKeys);
+        List<(int[], float[])> drafts = [];
+        List<float[]> rings = [];
+        using (var model = new Qwen35RuntimeModel(target, BackendType.GgmlMetal, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true, DFlashRingRegionsDisabledForTests = !region })
+        {
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            string[] ids = ["a", "b", "c"];
+            int[] length = [20, 13, 57];
+            (ids, length) = (ids[..requests], length[..requests]);
+            for (int r = 0; r < requests; r++) Assert.Equal(0, unified.EnsureSequenceSlot(ids[r], 512));
+            Assert.True(unified.TryForwardUnified(ids, length.Select((n, r) => Enumerable.Range(0, n).Select(i => 40 + (i * (r + 3)) % 90).ToArray()).ToArray(), new int[requests], new float[requests][]));
+            int features = ((ISpeculativeModel)model).SpecFeatureSize;
+            foreach ((int width, int[] kept) in new[] { (3, new[] { 1, 3, 2 }), (3, [2, 1, 1]), (5, [4, 5, 1]), (5, [1, 2, 4]), (5, [5, 5, 5]), (5, [5, 3, 5]), (2, [2, 1, 2]), (16, [16, 9, 12]),
+                         (5, [3, 5, 1]), (5, [5, 5, 4]), (5, [4, 4, 5]) })
+            {
+                // Tokens of the test's own, so that both runs draft and verify the same text.
+                int Token(int i) => 60 + (drafts.Count * 5 + i * 7) % 80;
+                int[][] proposals = ids.Select(_ => new int[batched.BatchDraftBlockWidth]).ToArray();
+                float[][] confidences = ids.Select(_ => new float[batched.BatchDraftBlockWidth]).ToArray();
+                Assert.True(batched.TryDraftBatch(ids, ids.Select((_, r) => Token(r * width)).ToArray(), ids.Select(_ => new float[features]).ToArray(), (int[])length.Clone(), proposals, confidences),
+                    model.BatchedBlockDraftDeclineReason);
+                int[] tokens = Enumerable.Range(0, requests * width).Select(Token).ToArray();
+                for (int r = 0; r < requests; r++) drafts.Add((proposals[r], confidences[r]));
+                Assert.True(batched.TryBatchedSpecVerifyLogits(ids, (int[])length.Clone(), width, tokens, new float[tokens.Length * model.Config.VocabSize], null));
+                batched.CommitBatchedSpecVerify(ids, (int[])length.Clone(), kept[..requests]);
+                for (int r = 0; r < requests; r++)
+                {
+                    length[r] += kept[r];
+                    for (int layer = 0; layer < model.DFlashSettings.NumLayers; layer++)
+                    {
+                        (float[] k, float[] v) = model.DFlashRingContextForTests(ids[r], layer, out _);
+                        // What a draft can see: a block's own rows lie over positions that no row sees any more.
+                        int rows = Math.Min(k.Length / 256, model.DFlashSettings.SlidingWindow);
+                        rings.Add(k[^(rows * 256)..]);
+                        rings.Add(v[^(rows * 256)..]);
+                    }
+                }
+            }
+        }
+        return (drafts, rings, Executor.RegionsServed(GraphFusion.RingStepAttention) - attentions, Executor.RegionsServed(GraphFusion.RingKeys) - keys);
+    }
+
     private static double Distance(float[] a, float[] b)
     {
         double difference = 0, norm = 0;
@@ -734,6 +1006,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             difference += ((double)a[i] - b[i]) * ((double)a[i] - b[i]);
             norm += (double)b[i] * b[i];
         }
-        return double.IsFinite(difference) ? Math.Sqrt(difference / norm) : double.PositiveInfinity;
+        return double.IsFinite(difference) && norm > 0 ? Math.Sqrt(difference / norm) : double.PositiveInfinity;
     }
 }
