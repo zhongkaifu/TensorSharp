@@ -986,7 +986,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>The script of verify windows, commits, a restore and decode rows that the model-level tests run.</summary>
     private static (List<float[]> Logits, long Steps, long Commits, int Room) RunWindows(string path, string family, bool inPlace, bool regions,
-        int parts = EveryPart, bool queued = true, bool advance = true)
+        int parts = EveryPart, bool queued = true, bool advance = true, bool? rowsFirst = null)
     {
         using var _ = new Parts(parts);
         Qwen35RuntimeModel.WindowStatesInPlaceOffForTests = !inPlace;
@@ -1001,7 +1001,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         model.CommitRegionDisabledForTests = !regions;
         model.QueuedCommitsDisabledForTests = !queued;
         model.DecodeAdvanceDisabled = !advance;
-        if (model is Qwen4ExpRuntimeModel hashed) hashed.PleRowsFirstForTests = !advance;
+        if (model is Qwen4ExpRuntimeModel hashed) hashed.PleRowsFirstForTests = rowsFirst ?? !advance;
         long steps = Executor.RegionsServed(GraphFusion.DeltaNetStep), commits = Executor.DeltaNetCommits;
         var target = (ISpeculativeTarget)model;
         int vocab = model.Config.VocabSize;
@@ -1059,6 +1059,25 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         int ahead = GgmlBasicOps.LateInputNodesAhead();
         output.WriteLine($"at least {ahead} nodes ahead of a step's rows");
         Assert.InRange(ahead, 50, 1000);
+    }
+
+    /// <summary>Steps that cannot advance the one before them (a window of another width, a decode row after a window) start before
+    /// their rows of the n-gram table are there too, whether their plan is kept or made for them: the bits of steps that read
+    /// their rows first.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void EveryStepTakesItsRowsWhileItRuns()
+    {
+        if (!KernelsRun()) return;
+        string path = WindowModel("qwen4exp");
+        long landed = GgmlBasicOps.LateInputCounters().Landed;
+        var reference = RunWindows(path, "qwen4exp", inPlace: true, regions: true, advance: false);
+        Assert.Equal(landed, GgmlBasicOps.LateInputCounters().Landed);
+        long waited = GgmlBasicOps.LateInputCounters().Waited;
+        var late = RunWindows(path, "qwen4exp", inPlace: true, regions: true, advance: false, rowsFirst: false);
+        (long Landed, long Waited) reads = GgmlBasicOps.LateInputCounters();
+        for (int i = 0; i < reference.Logits.Count; i++) SameBits(reference.Logits[i], late.Logits[i], $"forward {i}");
+        // Every forward of the script is one graph, and none waited for its rows before it started.
+        Assert.Equal((reference.Logits.Count, waited), ((int)(reads.Landed - landed), reads.Waited));
     }
 
     private static double Distance(float[] a, float[] b)

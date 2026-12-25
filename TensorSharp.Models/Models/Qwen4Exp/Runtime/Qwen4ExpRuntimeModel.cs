@@ -774,19 +774,23 @@ namespace TensorSharp.Models
                 return step.Op(GraphOp.GetRows, input, step.ConstantInputI32(indices, indices.Length));
             }
 
-            bool late = ReadsPleRowsBehindTheStep(step);
-            if (late && !step.IsDecode && !step.RecurrentSnapshots && !PleExplicitReadDisabled)
-                return step.InputLate(BeginPromptPleRows(step, layer), Ple.Hidden, step.Rows);
+            bool prompt = !step.IsDecode && !step.RecurrentSnapshots;
+            if (ReadsPleRowsBehindTheStep(step) && !(prompt && PleExplicitReadDisabled))
+            {
+                if (prompt) return step.InputLate(BeginPromptPleRows(step, layer), Ple.Hidden, step.Rows);
+                int rows = step.InputLate(BeginPleRows(step, layer), Ple.Hidden, step.Rows);
+                step.RefillOnAdvance(rows, () =>
+                {
+                    step.BindLate(rows, BeginPleRows(step, layer));
+                    return true;
+                });
+                return rows;
+            }
             float[] gathered = GatherPleRows(step, layer).Floats;
             int embedded = step.InputF32(gathered, Ple.Hidden, step.Rows);
             bool refillInPlace = UseCudaPleRefill && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null && step.IsDecode;
             step.RefillOnAdvance(embedded, () =>
             {
-                if (late)
-                {
-                    step.BindLate(embedded, BeginPleRows(step, layer));
-                    return true;
-                }
                 float[] now = GatherPleRows(step, layer, destination: refillInPlace ? gathered : null).Floats;
                 if (!ReferenceEquals(now, gathered)) Array.Copy(now, gathered, gathered.Length);
                 return true;
@@ -794,7 +798,7 @@ namespace TensorSharp.Models
             return embedded;
         }
 
-        /// <summary>ggml_metal runs what is ahead of the n-gram layer while a prompt's or an advanced step's rows are read.</summary>
+        /// <summary>ggml_metal runs what is ahead of the n-gram layer while a step's rows are read.</summary>
         private bool ReadsPleRowsBehindTheStep(GraphStep step)
             => _backend == BackendType.GgmlMetal && step.TakesLateInputs && _quantWeights.ContainsKey(PleTable) && !PleRowsFirstForTests;
 
@@ -1187,13 +1191,14 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>The last advanced step's rows, read while its graph runs.</summary>
+        /// <summary>The last decode or verify step's rows, read while its graph is made and runs.</summary>
         private TensorSharp.GGML.HostTableRead _pleRead;
 
         /// <summary>
-        /// Starts reading an advanced step's rows: its graph starts without them and takes them where it first needs them. A
+        /// Starts reading a decode or verify step's rows: its graph starts without them and takes them where it first needs them. A
         /// verify window of 8 tokens reads 128 rows from pages scattered over 11.5 GB; for text that is new, half of them are not in
-        /// the page cache, and the device waited 1.0 ms (the median on an M5 Pro) for a step of 24.
+        /// the page cache, and the device waited 1.0 ms (the median on an M5 Pro) for a step of 24, or 3 ms for the windows of four
+        /// requests, where the step read them first.
         /// </summary>
         private TensorSharp.GGML.HostTableRead BeginPleRows(GraphStep step, int layer)
         {
