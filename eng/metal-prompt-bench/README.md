@@ -16,11 +16,11 @@ M5 Pro (20 GPU cores), ggml v1.3.0, 8 routes a row, GPU ms a layer (ggml-metal -
 
 | Rows | Q4_K gate and up, Q6_K down, 256 experts 2048 -> 512 | Q5_K, Q5_K, the same shape | Q4_0, Q4_0, 128 experts 2816 -> 704 |
 |---:|---:|---:|---:|
-| 32 | 1.36 -> 1.19 (1.14x) | 1.60 -> 1.20 (1.33x) | 1.50 -> 1.52 (0.99x) |
-| 128 | 2.66 -> 2.35 (1.13x) | 3.09 -> 2.36 (1.31x) | 2.20 -> 2.23 (0.98x) |
-| 512 | 3.86 -> 3.06 (1.26x) | 4.32 -> 3.09 (1.40x) | 3.71 -> 3.29 (1.13x) |
-| 2,048 | 9.78 -> 6.78 (1.44x) | 10.94 -> 6.83 (1.60x) | 11.86 -> 9.68 (1.23x) |
-| 4,096 | 17.84 -> 12.05 (1.48x) | 19.93 -> 12.19 (1.63x) | 22.91 -> 18.18 (1.26x) |
+| 32 | 1.48 -> 1.05 (1.40x) | 1.74 -> 1.13 (1.55x) | 1.51 -> 1.27 (1.19x) |
+| 128 | 2.64 -> 1.91 (1.38x) | 3.05 -> 2.02 (1.51x) | 2.15 -> 1.86 (1.16x) |
+| 512 | 3.87 -> 2.71 (1.43x) | 4.30 -> 2.85 (1.51x) | 3.70 -> 3.16 (1.17x) |
+| 2,048 | 9.67 -> 5.83 (1.66x) | 10.78 -> 6.00 (1.80x) | 11.87 -> 8.57 (1.39x) |
+| 4,096 | 17.81 -> 9.78 (1.82x) | 19.90 -> 9.97 (2.00x) | 22.98 -> 16.02 (1.43x) |
 
 `check` finds ggml-metal's bits in every result for Q8_0, Q4_0, Q5_K and Q6_K. With Q4_K weights it finds a difference of
 0.6% of the result: ggml-metal divides the scale of a block's upper nibbles by 16 as a half, a subnormal for scales below 1e-3
@@ -36,6 +36,11 @@ Time the kernels alone on the machine and in chains. A launch of a few milliseco
 model's step, which flatters the kernel that waits for memory less: launched one at a time the same layers measured 1.65 to
 1.87 times ggml-metal's speed.
 
+Two properties of the compiler cost the tiles a sixth of their time before they were known. A condition around `matmul2d`'s
+`run` is flattened: a tile pays for both its fragments whether it has 16 entries or 32, so each size has its own pipeline. And
+the walk over a block's eight groups of inputs has to stay a rolled loop: unrolled, a tile of two fragments took twice as long.
+
 What did not pay on this GPU, so that nobody tries it again without a reason: weights staged in threadgroup memory as
-ggml-metal stages them (1.4 to 1.6 times the time of the tiles), tiles of 64 entries (the registers spill), and the gated delta
-net's scan in blocks of rows (0.7 to 0.9 times ggml-metal's speed).
+ggml-metal stages them (1.4 to 1.6 times the time of the tiles), tiles of 64 entries (the registers spill), several tiles of the
+down product a simdgroup in turn (no gain), and the gated delta net's scan in blocks of rows on the shader cores (0.7 to 0.9
+times ggml-metal's speed).

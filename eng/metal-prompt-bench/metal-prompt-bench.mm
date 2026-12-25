@@ -110,11 +110,12 @@ namespace
     id<MTLDevice> g_device;
     id<MTLCommandQueue> g_queue;
 
-    id<MTLComputePipelineState> pipeline(int format, const char* name)
+    // `two`: the kernels for tiles of two fragments (TSG_PE_TWO).
+    id<MTLComputePipelineState> pipeline(int format, const char* name, bool two)
     {
         static std::map<int, id<MTLLibrary>> libraries;
         static std::map<std::string, id<MTLComputePipelineState>> pipelines;
-        const std::string key = std::to_string(format) + name;
+        const std::string key = std::to_string(format) + name + (two ? "2" : "1");
         if (pipelines.count(key)) return pipelines[key];
         NSError* error = nil;
         if (!libraries.count(format))
@@ -132,7 +133,10 @@ namespace
             if (library == nil) { std::printf("format %d: %.2000s\n", format, error.localizedDescription.UTF8String); std::exit(1); }
             libraries[format] = library;
         }
-        id<MTLComputePipelineState> p = [g_device newComputePipelineStateWithFunction:[libraries[format] newFunctionWithName:@(name)] error:&error];
+        MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+        [constants setConstantValue:&two type:MTLDataTypeBool atIndex:0];
+        id<MTLFunction> f = [libraries[format] newFunctionWithName:@(name) constantValues:constants error:&error];
+        id<MTLComputePipelineState> p = f != nil ? [g_device newComputePipelineStateWithFunction:f error:&error] : nil;
         if (p == nil) { std::printf("%s: %s\n", name, error.localizedDescription.UTF8String); std::exit(1); }
         return pipelines[key] = p;
     }
@@ -143,14 +147,17 @@ namespace
                                : [g_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     }
 
-    // One command buffer of kernel launches, each behind the one before.
+    using Buffers = std::vector<id<MTLBuffer>>;
+
+    // One command buffer of kernel launches, those past a barrier behind those before it.
     struct Pass
     {
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        void set(int format, const char* name, const Args& a, std::vector<id<MTLBuffer>> buffers)
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        void barrier() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+        void set(int format, const char* name, const Args& a, const Buffers& buffers, bool two = false)
         {
-            [enc setComputePipelineState:pipeline(format, name)];
+            [enc setComputePipelineState:pipeline(format, name, two)];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             for (std::size_t i = 0; i < buffers.size(); i++) [enc setBuffer:buffers[i] offset:0 atIndex:i + 1];
         }
@@ -272,7 +279,7 @@ namespace
         id<MTLBuffer> wg = buffer(gate.data(), gate.size()), wu = buffer(up.data(), up.size()), wd = buffer(down.data(), down.size());
         for (int T : row_counts)
         {
-            const std::int64_t entries = std::int64_t(T) * kRoutes, blocks = (entries + 1023) / 1024;
+            const std::int64_t entries = std::int64_t(T) * kRoutes, blocks = (entries + 255) / 256;
             const double flop = 6.0 * entries * H * F;
             const int chain = chained(check, flop);
             const std::vector<float> x = normals(std::int64_t(H) * T, 4.0f, rng);
@@ -312,7 +319,7 @@ namespace
             }
             id<MTLBuffer> in = buffer(x.data(), x.size() * sizeof(float)), h = buffer(nullptr, std::int64_t(T) * H * 2), scale = buffer(nullptr, T * 4),
                           id = buffer(ids.data(), ids.size() * sizeof(std::int32_t)), w = buffer(share.data(), share.size() * sizeof(float)),
-                          counts = buffer(nullptr, blocks * E * 4), tiles = buffer(nullptr, (entries / 32 + E + 1) * 12), grids = buffer(nullptr, 36),
+                          counts = buffer(nullptr, blocks * E * 4), full = buffer(nullptr, (entries / 17 + 1) * 12), small = buffer(nullptr, E * 12), grids = buffer(nullptr, 72),
                           order = buffer(nullptr, entries * 4), peak = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 4),
                           y = buffer(nullptr, theirs.size() * sizeof(float));
             const Args a{ (std::int64_t) ggml_row_size(gate_type, H) * F, (std::int64_t) ggml_row_size(down_type, F) * H, H, F, T, kRoutes, E,
@@ -323,22 +330,34 @@ namespace
                 Pass p;
                 for (int i = 0; i < chain; i++)
                 {
+                    // A list of tiles: those of two fragments, then those of one, with their grids 36 bytes on.
+                    const auto over = [&](const char* kernel, int format, const Args& args, Buffers buffers, int tiles, int grid, NSUInteger at) {
+                        for (int list = 0; list < 2; list++)
+                        {
+                            buffers[tiles] = list == 0 ? full : small;
+                            p.set(format, kernel, args, buffers, list == 0);
+                            if (grid >= 0) [p.enc setBufferOffset:36 * list atIndex:grid + 1];
+                            p.tiled(grids, 36 * list + at);
+                        }
+                        p.barrier();
+                    };
                     p.set(0, "tsg_pe_half_rows", a, { i % 2 != 0 ? y : in, h, scale });
                     p.groups(T, 256);
                     p.set(0, "tsg_pe_count", a, { id, counts });
-                    p.groups(blocks, 1024);
-                    p.set(0, "tsg_pe_tiles", a, { counts, tiles, grids });
+                    p.groups(blocks, 256);
+                    p.barrier();
+                    p.set(0, "tsg_pe_tiles", a, { counts, full, small, grids });
                     p.groups(1, 1024);
+                    p.barrier();
                     p.set(0, "tsg_pe_sort", a, { id, counts, order, peak });
-                    p.groups(blocks, 1024);
-                    p.set(gate_type, "tsg_pe_gated", a, { h, scale, wg, wu, tiles, order, inner, peak, grids });
-                    p.tiled(grids, 0);
-                    p.set(gate_type, "tsg_pe_gated", again, { h, scale, wg, wu, tiles, order, inner, peak, grids });
-                    p.tiled(grids, 24);
-                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, peak, products });
-                    p.tiled(grids, 12);
+                    p.groups(blocks, 256);
+                    p.barrier();
+                    over("tsg_pe_gated", gate_type, a, { h, scale, wg, wu, full, order, inner, peak, grids }, 4, 8, 0);
+                    over("tsg_pe_gated", gate_type, again, { h, scale, wg, wu, full, order, inner, peak, grids }, 4, 8, 24);
+                    over("tsg_pe_down", down_type, a, { inner, wd, full, order, peak, products }, 2, -1, 12);
                     p.set(0, "tsg_pe_sum", a, { products, w, i % 2 != 0 ? in : y });
                     [p.enc dispatchThreads:MTLSizeMake(H / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, H / 4), 1, 1)];
+                    p.barrier();
                 }
                 p.run();
             }) / chain;

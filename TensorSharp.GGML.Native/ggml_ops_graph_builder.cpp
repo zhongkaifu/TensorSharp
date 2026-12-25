@@ -1585,7 +1585,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
     // The rows from which a step's routed experts run on TensorSharp's tiles: where ggml-metal, too, leaves its row-by-row kernels
     // for matrix products of half rows (ggml_metal_op_mul_mat_id_use_mm: 32 rows, 64 inputs). On an M5 Pro, with 8 of 256 experts a
-    // row, the tiles take K-quants 1.1 to 1.3 times as fast from there on, and Q4_0 as fast up to some hundred rows and faster past them.
+    // row, the tiles are 1.4 times as fast with K-quants from there on (1.8 to 2 times at 4,096 rows), and 1.2 times with Q4_0 (1.4).
     constexpr std::int64_t kPromptExpertsRows = 32, kPromptExpertsInputs = 64;
 
     // A resident stack of experts (or the same rows of each of them) those kernels read.
@@ -2296,11 +2296,11 @@ namespace
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_DRAFT_CONV || owned_kind(node) == TSG_GRAPH_DRAFT_WALK)
             return tsg::metal_draft_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_PROMPT_EXPERTS)
+            return tsg::metal_prompt_experts_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_nodes_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if (owned_kind(node) == TSG_GRAPH_PROMPT_EXPERTS)
-            return tsg::metal_prompt_experts_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
     }
     bool owned_node_metal_run(ggml_tensor* node, void* backend)
@@ -2322,8 +2322,8 @@ namespace
     bool owned_node_metal_finish(void*)
     {
         const bool products = tsg::metal_w4a8_finish(), own = tsg::metal_nodes_finish(), attention = tsg::metal_gqa_attention_finish(),
-                   nodes = tsg::metal_graph_ops_finish(), decode = tsg::metal_decode_attn_finish(), experts = tsg::metal_prompt_experts_finish();
-        return products && own && attention && nodes && decode && experts;
+                   nodes = tsg::metal_graph_ops_finish(), decode = tsg::metal_decode_attn_finish();
+        return products && own && attention && nodes && decode;
     }
     // The streamed graph's inputs that are still being read (upload_run_inputs), by the first node that reads each: the work
     // from that node on is held back until the bytes are there, while the device runs the nodes before it.
