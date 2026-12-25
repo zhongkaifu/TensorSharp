@@ -66,8 +66,10 @@ bool metal_step_attn_runs(ggml_backend* backend);
 constexpr int kMetalStepAttnLanes = 64;   // the most sequences of a node
 constexpr int kMetalStepAttnRows = 16;    // the most rows of a sequence
 
-// Whether they take a layer of this shape, a rule over the shape alone; and the rows a node of so many has behind the output's.
+// Whether they take a layer of this shape, a rule over the shape alone, and heads of such a one; and the rows a node of so many has
+// behind the output's, enough for every cell of its window.
 bool metal_step_attn_takes(const tsg_metal_step_attn& a);
+bool metal_step_attn_takes_heads(int head_dim, int heads, int kv_heads);
 std::int64_t metal_step_attn_rows(const tsg_metal_step_attn& a);
 bool metal_step_index_takes(const tsg_metal_step_index& a);
 

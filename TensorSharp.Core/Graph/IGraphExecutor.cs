@@ -313,6 +313,10 @@ namespace TensorSharp.Graph
         /// <summary>Batch plain masked flash attention for one query row per sequence, without an attention sink.</summary>
         bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat) => false;
 
+        /// <summary>Whether it runs <see cref="GraphFusion.StepAttention"/> (<see cref="GraphCapabilities.StepAttentionRows"/>) over heads of
+        /// this shape. Each row then ends at its own cell, and the region's window may be the whole cache at no cost.</summary>
+        bool TakesStepAttention(int headDim, int heads, int kvHeads) => false;
+
         /// <summary>Host work to run while the device runs the next recorded step: after its launch, before anything waits for
         /// its outputs (a recorded step leaves the host idle for its whole run). False where the executor runs no recorded
         /// steps to hide it behind: the caller then does the work itself, or not at all.</summary>

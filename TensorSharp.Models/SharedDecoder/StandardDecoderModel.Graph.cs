@@ -4716,34 +4716,34 @@ namespace TensorSharp.Models
         /// <summary>Tests: a step's attention runs as its ops, not as a <see cref="GraphFusion.StepAttention"/> region.</summary>
         internal bool StepAttentionRegionDisabledForTests { get; set; }
 
-        /// <summary>The cells by which the window of a <see cref="GraphFusion.StepAttention"/> region grows.</summary>
-        private const int StepAttentionBucket = 256;
+        /// <summary>The cells past which no row attends densely, where a family selects the cells that later rows see: a
+        /// <see cref="GraphFusion.StepAttention"/> region need not span more of a longer cache.</summary>
+        protected virtual int DenseDecodeCells => int.MaxValue;
 
         /// <summary>Opens a <see cref="GraphFusion.StepAttention"/> region over the rest of <paramref name="layer"/>'s attention where the
         /// executor may take it: few text rows of each sequence, written by index and attending their sequence's cells up to their own.
-        /// Its projections' blocks are the arguments. <paramref name="window"/>: the cells that rows of any of its sequences see at the positions
-        /// this graph runs at, which its ops' masks cover too.</summary>
-        private bool BeginStepAttention(GraphStep step, int layer, int q, int k, int v, int gate, int d, int dv, int kvHeads, int kvType, out int window)
+        /// Its projections' blocks are the arguments. <paramref name="window"/>: the cells that its rows can see, which its ops' masks cover too.
+        /// The operation ends at each row's own cell whatever the window, so that is all the cells there are, and one graph of a width serves a
+        /// request wherever it stands. (In windows of 256 cells two fifths of the plans that Qwen4-35B-A3B's agent tasks built on an M5 Pro were
+        /// those of another window; with a window of its own for each sequence, sixteen verifying four rows were traced anew at every other step.)
+        /// </summary>
+        private bool BeginStepAttention(GraphStep step, int layer, int q, int k, int v, int gate, int d, int dv, int heads, int kvHeads, int kvType, out int window)
         {
             window = 0;
             int most = GraphExecutor.Capabilities.StepAttentionRows;
             if (most <= 0 || StepAttentionRegionDisabledForTests || step.Sequences > 64 || step.Degree != 1 || step.PositionTable >= 0 || step.OpensFullAttentionCells
                 || kvType != GraphFormat.F16 || d != dv || ValueIsKeyOf(layer) || SlidingWindow(layer) > 0 || _kvSharers[layer] || AttentionSinksWeight(layer) != null
-                || !HasPlainDenseDecodeAttention(step, layer) || AnyExpertLayerOffloaded())
+                || !HasPlainDenseDecodeAttention(step, layer) || AnyExpertLayerOffloaded() || !GraphExecutor.TakesStepAttention(d, heads, kvHeads))
                 return false;
             if (StepAttentionPrepOf(layer) is not { Rotary: { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null } rope } prep) return false;
             int n = step.Sequences;
-            // One window for all sequences, the longest's, in wide buckets: the operation ends at each row's own cell, whatever the window. With a
-            // bucket of its own for each sequence, sixteen verifying four rows left one of 64 cells, and were traced anew, at every other step.
-            int end = 0, cells = 0;
+            int cells = 0;
             for (int s = 0; s < n; s++)
             {
                 if (step.Counts[s] > most || step.FloorOf(s) > 0 || RingWrapped(layer, step.Starts[s], step.Counts[s])) return false;
-                end = Math.Max(end, step.Starts[s] + step.Counts[s]);
                 cells = Math.Max(cells, CacheCells(layer, step.Slots[s].Capacity));
             }
-            int bucket = DecodeWindowRowsOverride > 0 ? DecodeWindowRowsOverride : Math.Max(DecodeWindowStep, StepAttentionBucket);
-            window = CapacityWindow(step, d, dv, kvType) ? cells : Math.Min(cells, (end + bucket - 1) / bucket * bucket);
+            window = Math.Min(cells, DenseDecodeCells);
             var inputs = new List<int>(7 + 3 * n) { q, k, v, step.Weight(prep.QueryNorm), step.Weight(prep.KeyNorm), step.Positions };
             if (gate >= 0) inputs.Add(gate);
             for (int s = 0; s < n; s++)
@@ -4811,7 +4811,7 @@ namespace TensorSharp.Models
             IGraphExecutor executor = GraphExecutor;
             GraphCapabilities caps = executor.Capabilities;
             int wholeWindow = 0;
-            bool whole = !own && BeginStepAttention(step, layer, q, k, v, gate, d, dv, kvHeads, kvType, out wholeWindow);
+            bool whole = !own && BeginStepAttention(step, layer, q, k, v, gate, d, dv, heads, kvHeads, kvType, out wholeWindow);
             // Decode rows and short chunks (a verify window) are written by index.
             bool Indexed(int count) => count <= SmallChunkRows || caps.IndexedCacheWrites
                 || ((caps.PaddedCacheAttention || (PadsPromptWindowsOnVulkan && _backend == BackendType.GgmlVulkan)) && kvType != GraphFormat.F32);

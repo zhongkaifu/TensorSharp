@@ -5,6 +5,7 @@
 #include "tsg_metal_step_attn.h"
 #include "tsg_metal_encoder.h"
 #include "tsg_metal_step.h"
+#include "tsg_metal_stream.h"
 #include "ggml_ops_internal.h"
 #include <algorithm>
 #include <atomic>
@@ -21,7 +22,7 @@ namespace
     constexpr std::int64_t kIndexWidth = 128;
     constexpr std::int64_t kLines = 64;               // the query heads of a tile, over one key/value head
     constexpr std::int64_t kShares = 32;              // the most shares of a row's cells (tsg_step_attn_merge)
-    constexpr std::int64_t kShareCells = 128;
+    constexpr std::int64_t kShareCells = 128, kWideShareCells = 512, kWideThreadgroups = 40;
     constexpr std::int64_t kWindow = std::int64_t(1) << 20;   // the most cells of a cache that rows see
     constexpr std::size_t kLanes = tsg::kMetalStepAttnLanes, kRows = kLanes * tsg::kMetalStepAttnRows;
     constexpr NSUInteger kSimd = 32;
@@ -59,32 +60,63 @@ namespace
     std::size_t floats(std::int64_t n) { return static_cast<std::size_t>(n) * sizeof(float); }
     std::size_t halves(std::int64_t n) { return static_cast<std::size_t>(n) * 2; }
 
-    // How a node's work is cut: the rows of a tile (those of one sequence whose query heads over a key/value head fit its lines), and the
-    // cells of a share. A step of one sequence always takes the smallest share that its cells allow: many cores work on it, and the sums
-    // of a row are the same in a step of any rows. A wide step takes shares that leave some forty threadgroups, for fewer sums to join.
-    // A ring's shares cover all of it, whatever its rows see today: the shares past that have nothing to do. They stay small in a step of any
-    // width: measured up to three times as fast as wide ones while a ring fills, and at worst a fifteenth slower.
+    // How a node's work over the first `cells` of its caches is cut: the rows of a tile (those of one sequence whose query heads over a
+    // key/value head fit its lines), and the cells of a share. A step of one sequence always takes the smallest share that its cells allow:
+    // many cores work on it, and the sums of a row are the same in a step of any rows. A wide step takes shares that leave some forty
+    // threadgroups, for fewer sums to join. A ring's shares stay small in a step of any width: measured up to three times as fast as wide
+    // ones while a ring fills, and at worst a fifteenth slower.
     struct Plan
     {
         std::int64_t rows = 0, group, tile_rows, tiles = 0, share, shares;
-        explicit Plan(const tsg_metal_step_attn& a) : group(a.heads / a.kv_heads), tile_rows(kLines / group)
+        Plan(const tsg_metal_step_attn& a, std::int64_t cells) : group(a.heads / a.kv_heads), tile_rows(kLines / group)
         {
             for (const auto& l : a.lanes)
             {
                 rows += l.cells->ne[0];
                 tiles += (l.cells->ne[0] + tile_rows - 1) / tile_rows;
             }
-            share = std::max(kShareCells, (a.window + kShares - 1) / kShares);
-            if (a.lanes.size() > 1 && !a.ring)
-                while (share < 4 * kShareCells && tiles * a.kv_heads * a.window > 40 * share) share *= 2;
+            share = std::max(kShareCells, (cells + kShares - 1) / kShares);
+            if (wide(a))
+                while (share < kWideShareCells && tiles * a.kv_heads * cells > kWideThreadgroups * share) share *= 2;
             share = (share + 31) / 32 * 32;
-            shares = (a.window + share - 1) / share;
+            shares = (cells + share - 1) / share;
         }
+        static bool wide(const tsg_metal_step_attn& a) { return a.lanes.size() > 1 && !a.ring; }
         // The node's rows behind the output's, of heads * D floats each: the queries as halves, the shares' sums, and their tails of two floats.
         std::int64_t queries() const { return (rows + 1) / 2; }
         std::int64_t sums() const { return shares * rows; }
         std::int64_t tails(const tsg_metal_step_attn& a) const { const std::int64_t width = a.heads * a.head_dim; return (sums() * a.heads * 2 + width - 1) / width; }
+
+        // Room for the rows wherever in the window they end: as many shares as any of its cells take.
+        static Plan largest(const tsg_metal_step_attn& a)
+        {
+            Plan plan(a, a.window);
+            const auto of = [&](std::int64_t share) { return std::min(kShares, (a.window + share - 1) / share); };
+            plan.shares = !wide(a) ? of(kShareCells) : std::max(of(kWideShareCells), std::min(of(kShareCells), kWideThreadgroups / (plan.tiles * a.kv_heads) + 1));
+            return plan;
+        }
+        std::int64_t behind(const tsg_metal_step_attn& a) const { return queries() + sums() + tails(a); }
     };
+
+    // The cells up to the last that a row of this run sees, by the step's inputs, which are in place when it is encoded; the window where
+    // the host cannot read them.
+    std::int64_t cells_seen(const tsg_metal_step_attn& a)
+    {
+        std::int64_t end = 1;
+        if (a.ring)
+        {
+            if (!tsg::metal_host_visible(a.spans)) return a.window;
+            const auto* spans = static_cast<const std::int32_t*>(a.spans->data);
+            for (std::int64_t i = 0; i < ggml_nelements(a.spans); i += 2) end = std::max<std::int64_t>(end, std::int64_t(spans[i]) + spans[i + 1]);
+        }
+        else
+            for (const auto& l : a.lanes)
+            {
+                if (!tsg::metal_host_visible(l.cells)) return a.window;
+                end = std::max(end, static_cast<const std::int64_t*>(l.cells->data)[l.cells->ne[0] - 1] + 1);
+            }
+        return std::min(end, a.window);
+    }
 
     void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
 
@@ -180,9 +212,9 @@ namespace
     {
         using namespace tsg::metal;
         require(tsg::metal_step_attn_takes(a) && a.heads > 0, "a layer of another shape");
-        const Plan plan(a);
+        const Plan plan(a, cells_seen(a)), most_plan = Plan::largest(a);
         const std::int64_t D = a.head_dim, width = a.heads * D, rows = plan.rows;
-        require(node->ne[0] == width && node->ne[1] == rows + plan.queries() + plan.sums() + plan.tails(a), "a step of other rows");
+        require(node->ne[0] == width && node->ne[1] == rows + most_plan.behind(a) && plan.shares <= most_plan.shares, "a step of other rows");
         const Operands with(node, a);
         const Args args = with.args(plan.share);
         std::vector<Tile> tiles;
@@ -311,12 +343,17 @@ bool metal_step_attn_runs(ggml_backend* backend)
     @autoreleasepool { return s.pipelines.ready(dev); }
 }
 
+bool metal_step_attn_takes_heads(int head_dim, int heads, int kv_heads)
+{
+    return (head_dim == 128 || head_dim == 256) && kv_heads >= 1 && heads >= kv_heads && heads + kv_heads <= 1024 && heads % kv_heads == 0
+        && heads / kv_heads <= kLines;
+}
+
 bool metal_step_attn_takes(const tsg_metal_step_attn& a)
 {
-    if ((a.head_dim != 128 && a.head_dim != 256) || a.kv_heads < 1 || a.heads < 0 || a.heads + a.kv_heads > 1024 || !turns(a.turned, a.head_dim)
-        || a.lanes.empty() || a.lanes.size() > kLanes || a.window < 1 || a.window > kWindow)
-        return false;
-    if (a.heads == 0 ? !a.ring : a.heads < a.kv_heads || a.heads % a.kv_heads != 0 || a.heads / a.kv_heads > kLines) return false;
+    if (!turns(a.turned, a.head_dim) || a.lanes.empty() || a.lanes.size() > kLanes || a.window < 1 || a.window > kWindow) return false;
+    if (a.heads == 0 && !a.ring) return false;
+    if (!metal_step_attn_takes_heads(a.head_dim, a.heads == 0 ? a.kv_heads : a.heads, a.kv_heads)) return false;   // no query heads: keys and values alone
     std::int64_t rows = 0;
     for (const auto& l : a.lanes)
     {
@@ -331,11 +368,7 @@ bool metal_step_attn_takes(const tsg_metal_step_attn& a)
     return !a.ring || a.heads == 0 || (a.spans != nullptr && a.spans->type == GGML_TYPE_I32 && ggml_is_contiguous(a.spans) && ggml_nelements(a.spans) == 2 * rows);
 }
 
-std::int64_t metal_step_attn_rows(const tsg_metal_step_attn& a)
-{
-    const Plan plan(a);
-    return plan.queries() + plan.sums() + plan.tails(a);
-}
+std::int64_t metal_step_attn_rows(const tsg_metal_step_attn& a) { return Plan::largest(a).behind(a); }
 
 bool metal_step_index_takes(const tsg_metal_step_index& a)
 {

@@ -726,6 +726,10 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalStepAttentionTakes(int head_dim, int heads, int kv_heads);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_MetalDeltaNetBlocksRun();
 
         [LibraryImport(DllName)]

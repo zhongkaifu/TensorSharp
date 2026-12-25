@@ -329,6 +329,9 @@ namespace TensorSharp.GGML
         public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
             => _batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
 
+        public bool TakesStepAttention(int headDim, int heads, int kvHeads)
+            => Capabilities.StepAttentionRows > 0 && GgmlNative.TSGgml_MetalStepAttentionTakes(headDim, heads, kvHeads) != 0;
+
         public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
             => _batchDenseDecodeAttention && (Backend == GgmlBackendType.Metal ? heads % kvHeads == 0 : heads == 16)
                 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);

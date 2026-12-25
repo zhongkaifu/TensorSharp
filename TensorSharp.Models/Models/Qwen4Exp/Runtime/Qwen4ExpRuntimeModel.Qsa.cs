@@ -438,6 +438,9 @@ namespace TensorSharp.Models
         /// <summary>QSA layers open their own region over a window's attention (<see cref="BeginWindowAttention"/>).</summary>
         protected override bool WindowAttentionHasRegion => true;
 
+        /// <summary>The budget's cells, in whole blocks of 256 for the ops of an executor that does not take the region.</summary>
+        protected override int DenseDecodeCells => (int)Math.Min((Ple.QsaBudget + 255) / 256 * 256, int.MaxValue);
+
         protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer)
         {
             for (int s = 0; s < step.Sequences; s++)

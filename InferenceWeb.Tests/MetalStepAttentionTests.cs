@@ -858,8 +858,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     private static Qwen35RuntimeModel Open(string path, string family)
         => family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
 
-    /// <summary>Requests that verify their windows together run as the one kept graph until the longest of them leaves the cells it covers,
-    /// 256 more at a time: not anew whenever one of them leaves a narrower window of its own.</summary>
+    /// <summary>Requests that verify their windows together run as the one kept graph wherever they stand in their caches: not anew whenever one
+    /// of them leaves the window that its ops would have.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("dense")]
     [InlineData("qwen4exp")]
@@ -871,8 +871,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         var kernels = Run(region: true);
         var ops = Run(region: false);
         output.WriteLine($"{family}: graphs built at the steps {string.Join(", ", kernels.Built)}; from its ops at {string.Join(", ", ops.Built)}");
-        // The longest has 192 cells: its rows first reach past 256 in the 17th step.
-        Assert.Equal([0, 16], kernels.Built);
+        // The longest has 192 cells, and its rows reach past 256 in the 17th step.
+        Assert.Equal([0], kernels.Built);
         double distance = kernels.Rows.Zip(ops.Rows, Distance).Max();
         Assert.True(distance <= 3e-3, $"{distance:E2}");
 

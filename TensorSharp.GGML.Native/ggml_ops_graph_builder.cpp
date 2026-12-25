@@ -8164,6 +8164,19 @@ TSG_EXPORT int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts)
 #endif
 }
 
+/// Whether a step's attention kernels (tsg_metal_step_attn.h) take heads of this shape.
+TSG_EXPORT int TSGgml_MetalStepAttentionTakes(int head_dim, int heads, int kv_heads)
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_step_attn_takes_heads(head_dim, heads, kv_heads) ? 1 : 0;
+#else
+    (void) head_dim;
+    (void) heads;
+    (void) kv_heads;
+    return 0;
+#endif
+}
+
 /// The same for the kernels of a step's attention (tsg_metal_step_attn.h).
 TSG_EXPORT int TSGgml_MetalStepAttentionRuns(int whatever_the_parts)
 {
