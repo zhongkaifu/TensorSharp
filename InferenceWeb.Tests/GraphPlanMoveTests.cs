@@ -316,6 +316,32 @@ public sealed class GraphPlanMoveTests(ITestOutputHelper output) : IDisposable
         }
     }
 
+    /// <summary>With a block drafter the cache holds 64 plans, on a backend without a memory budget as well: each one more costs the oldest,
+    /// not all but the last eight.</summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void AFullCacheLosesOnePlanAtATime()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "target.gguf"));
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, hidden: Qwen35DenseSyntheticModelBuilder.Hidden, layers: 1, dflash2: true);
+        using var model = new Qwen35RuntimeModel(target, BackendType.GgmlCpu, 1, null, 1, draft);
+        Assert.True(model.KeepsDrafterGraphsForTests);
+        var unified = (IUnifiedBatchModel)model;
+        int most = 0;
+        for (int r = 0; r < 6; r++)   // sixteen widths over caches of six sizes
+        {
+            string id = "r" + r;
+            Assert.Equal(0, unified.EnsureSequenceSlot(id, 512 + 256 * r));
+            for (int count = 1, length = 0; count <= 16; length += count, count++)
+            {
+                Assert.True(unified.TryForwardUnified([id], [Enumerable.Range(0, count).Select(i => 40 + i).ToArray()], [length], new float[1][]));
+                Assert.True(model.CachedGraphCountForTests >= most, $"{most} plans cached, then {model.CachedGraphCountForTests}");
+                most = model.CachedGraphCountForTests;
+            }
+        }
+        Assert.Equal(64, most);
+    }
+
     [GgmlFact(BackendType.GgmlMetal)]
     public void APlanTakesOnlyStatesLikeItsOwnOnMetal() => AssertPlanTakesOnlyStatesLikeItsOwn(GgmlBackendType.Metal);
 

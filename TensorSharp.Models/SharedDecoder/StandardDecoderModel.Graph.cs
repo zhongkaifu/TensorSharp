@@ -426,7 +426,9 @@ namespace TensorSharp.Models
                 CachedGraph entry = _graphCache[node.Value];
                 if (entry.Stage == stage)
                 {
-                    spare += entry.ComputeBytes;
+                    // (Without a budget it is long.MaxValue. The first graph's bytes had wrapped it round, and the 65th graph dropped 57:
+                    // on an M5 Pro Qwen4-35B-A3B's agent tasks lost their plans every few seconds.)
+                    if (spare != long.MaxValue) spare += entry.ComputeBytes;
                     EvictGraph(node);
                     count--;
                 }
