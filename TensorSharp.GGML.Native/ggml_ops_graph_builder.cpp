@@ -408,6 +408,7 @@ namespace
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
         std::vector<Leaf> leaves;
+        std::unordered_map<const ggml_tensor*, std::size_t> leaf_at;   // each leaf's place among them (leaf_of)
         std::vector<CausalMask> causal_masks;   // per-run input patterns, filled only for allocated leaves
         std::vector<Output> outputs;
         std::vector<GreedyHead> greedy;
@@ -646,11 +647,11 @@ namespace
         return static_cast<int>(g->nodes.size()) - 1;
     }
 
+    // (Every product of a program asks what its operand is: Qwen4-35B-A3B's decode graphs have a thousand leaves.)
     Leaf* leaf_of(TsgGraph* g, const ggml_tensor* t)
     {
-        for (Leaf& leaf : g->leaves)
-            if (leaf.tensor == t) return &leaf;
-        return nullptr;
+        const auto at = g->leaf_at.find(t);
+        return at == g->leaf_at.end() ? nullptr : &g->leaves[at->second];
     }
 
     /// src copied into dst (GraphOp.Cpy). On ggml-cuda a state's new contents go in through a flat view of it, one row of all its
@@ -7796,6 +7797,7 @@ TSG_EXPORT int TSGgml_GraphLeaf(void* handle, int role, int type, int nd, const 
         if (static_cast<std::size_t>(bytes) < ggml_nbytes(t) && data != nullptr)
             throw std::runtime_error("graph builder: leaf host buffer is smaller than its tensor");
         const bool overwritten = role == LEAF_OVERWRITTEN_STATE;
+        g->leaf_at.emplace(t, g->leaves.size());
         g->leaves.push_back({ t, data, data != nullptr ? ggml_nbytes(t) : 0,
                               overwritten ? LEAF_STATE : role, true, false, false, overwritten });
         if (role == LEAF_INPUT) ggml_set_input(t);
