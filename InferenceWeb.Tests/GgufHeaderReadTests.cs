@@ -134,6 +134,47 @@ public sealed class GgufHeaderReadTests : IDisposable
         }
     }
 
+    /// <summary>The shapes a file with these dimensions in its tensor table reads as, by tensor.</summary>
+    private Dictionary<string, ulong[]> ShapesOf(string name, params int[][] dims)
+    {
+        string path = Path.Combine(_dir, name + ".gguf");
+        var tensors = new List<SyntheticGguf.Tensor>();
+        for (int i = 0; i < dims.Length; i++) tensors.Add(SyntheticGguf.Gen("t" + i, 0.5f, dims[i]));
+        SyntheticGguf.Write(path, new List<SyntheticGguf.Kv> { new SyntheticGguf.Str { Key = "general.architecture", V = "header-test" } }, tensors);
+        using var file = new GgufFile(path);
+        foreach (SyntheticGguf.Tensor tensor in tensors)
+        {
+            var values = new float[file.Tensors[tensor.Name].NumElements];
+            file.ReadTensorDataToFloat32(file.Tensors[tensor.Name], values, values.LongLength);
+            Assert.Equal(tensor.Data, values);
+        }
+        return file.Tensors.ToDictionary(t => t.Key, t => t.Value.Shape);
+    }
+
+    /// <summary>ggml 1.3.0 writes all four dimensions of every tensor. A drafter converted with it ran 2.5 ms a block slower than the
+    /// same weights in an older file: its matrices were not matrices to the engine, and a model's expert stacks no expert stacks.</summary>
+    [Fact]
+    public void InAFileGgmlPaddedToFourDimensions_TensorsHaveTheirOwn()
+    {
+        Dictionary<string, ulong[]> shapes = ShapesOf("padded", [8, 1, 1, 1], [8, 4, 1, 1], [8, 4, 3, 1], [4, 4, 3, 2], [8, 1, 3, 1], [1, 1, 1, 1]);
+        Assert.Equal([8UL], shapes["t0"]);
+        Assert.Equal([8UL, 4], shapes["t1"]);
+        Assert.Equal([8UL, 4, 3], shapes["t2"]);
+        Assert.Equal([4UL, 4, 3, 2], shapes["t3"]);
+        Assert.Equal([8UL, 1, 3], shapes["t4"]);
+        Assert.Equal([1UL], shapes["t5"]);
+    }
+
+    /// <summary>Where not every tensor has four, the file's writer chose each tensor's: a 1 at the end is part of the shape.</summary>
+    [Fact]
+    public void InAnyOtherFile_AOneAtTheEndStays()
+    {
+        Dictionary<string, ulong[]> shapes = ShapesOf("own", [8, 6, 1], [8, 4], [4, 4, 3, 1]);
+        Assert.Equal([8UL, 6, 1], shapes["t0"]);
+        Assert.Equal([8UL, 4], shapes["t1"]);
+        Assert.Equal([4UL, 4, 3, 1], shapes["t2"]);
+    }
+
     [Fact]
     public void ASecondOpenOfTheFileGetsItsOwnCopyOfTheVocabulary()
     {
