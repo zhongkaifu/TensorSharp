@@ -42,6 +42,22 @@
     <ReferenceNativeSymbol Include="TSGgml_CanInitializeBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClampF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClearHostBufferCache" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CommitDeltaNetWindows" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GetMetalStepKernels" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphDelayQueuedRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphLateInputNodesAhead" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphQueuedRunCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphRebindStates" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphRunQueued" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostReadBarrierFor" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetBlocksRun" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetStepRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalFullAttentionRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepAttentionRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepAttentionTakes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepKernelsRun" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepNodes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ResetSharedGraphCaches" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClearOffloadableState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Conv2dF32" SymbolType="Function" />
@@ -156,6 +172,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphShape" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphSupportsOverwrittenState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphTokenInt8Activations" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SetMetalStepKernels" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TokenInt8Products" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PackedInt4Copies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalPromptExperts" SymbolType="Function" />
