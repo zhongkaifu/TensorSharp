@@ -501,9 +501,8 @@ output tokens, median of three runs, the same texts in every row.
 The build was made with CUDA 13.2, where ggml's kernels start while the one before
 them finishes and the overlays' own kernels do not. The overlays were not measured
 again with longer prompts, with several requests at once, or in a build that has
-[this launch mode off](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl),
-such as the release packages. Which of their options still pay one by one is an open
-follow-up.
+[this launch mode off](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl).
+Which of their options still pay one by one is an open follow-up.
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \

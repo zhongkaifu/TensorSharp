@@ -491,6 +491,25 @@ jobs:
             cp "$lib" publish/desktop/
           fi
 
+      - name: Check the dependency waits of the CUDA kernels
+        # On Blackwell the library lets a kernel start while the one before it
+        # still runs. That is right only if no kernel reads such a result above
+        # its wait, which is the CUDA compiler's choice, so check the machine
+        # code that is about to ship (about five minutes). See "Programmatic
+        # dependent launch" in eng/validation/README-qwen-native-scales.md.
+        if: ${{ matrix.cuda && (!inputs.cuda_arch || contains(inputs.cuda_arch, '120-real')) }}
+        shell: bash
+        env:
+          CUDA_VERSION: "13.4.3"
+        run: |
+          set -euo pipefail
+          python eng/install-cuda-redist.py --version "$CUDA_VERSION" --dest "$CUDA_PATH" --components cuda_cuobjdump,cuda_nvdisasm
+          case "$RUNNER_OS" in
+            Windows) lib="publish/cli/GgmlOps.dll" ;;
+            *)       lib="publish/cli/libGgmlOps.so" ;;
+          esac
+          python eng/validation/cuda-pdl-scan.py "$lib" --arch sm_120 --allow mul_mat_q_few
+
       - name: Stage MLX native libraries
         if: ${{ runner.os == 'macOS' }}
         shell: bash

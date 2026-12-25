@@ -830,12 +830,16 @@ endif()
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     target_compile_definitions(GgmlOps PRIVATE TSG_GGML_USE_CUDA=1)
     # The launch policy goes by the compiler that makes the kernels: nvcc's own version, whatever toolkit the headers and
-    # libraries come from. A compiler that is not nvcc counts as version 0.0, which is on no list.
+    # libraries come from. A compiler that is not nvcc counts as version 0.0, which is on no list; so does a library without
+    # sm_120 machine code, because the driver then compiles the kernels from PTX on such a GPU.
     set(_tsg_cuda_compiler_major 0)
     set(_tsg_cuda_compiler_minor 0)
-    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.([0-9]+)")
-        set(_tsg_cuda_compiler_major ${CMAKE_MATCH_1})
-        set(_tsg_cuda_compiler_minor ${CMAKE_MATCH_2})
+    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+        "${CMAKE_CUDA_ARCHITECTURES}" MATCHES "(^|;)(120a?(-real)?|native|all|all-major)(;|$)")
+        if (CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.([0-9]+)")
+            set(_tsg_cuda_compiler_major ${CMAKE_MATCH_1})
+            set(_tsg_cuda_compiler_minor ${CMAKE_MATCH_2})
+        endif()
     endif()
     set_source_files_properties(ggml_ops_cuda_launch_policy.cpp PROPERTIES COMPILE_DEFINITIONS
         "TSG_CUDA_COMPILER_MAJOR=${_tsg_cuda_compiler_major};TSG_CUDA_COMPILER_MINOR=${_tsg_cuda_compiler_minor}")

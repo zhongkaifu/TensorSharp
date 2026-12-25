@@ -50,8 +50,11 @@ bool configure_cuda_launch_policy() {
             // A notice, not a diagnostic: stdout, beside the hosts' other load notices (ModelBase's "Backend: ..."). On
             // stderr it broke the documented refusal contract on every SM12 host (exit 2 and exactly one stderr line, which
             // only ggml's own device list may precede: USAGE.md "Exit codes").
-            std::fprintf(stdout, "[CUDA] Kernels built with CUDA %d.%d are not checked for programmatic dependent launch on this GPU: "
-                                 "default GGML_CUDA_PDL=0; CUDA graphs remain enabled.\n", TSG_CUDA_COMPILER_MAJOR, TSG_CUDA_COMPILER_MINOR);
+            // The compiler is 0.0 where nvcc did not make this GPU's machine code (CMakeLists.txt).
+            char compiler[32] = "";
+            if (TSG_CUDA_COMPILER_MAJOR > 0) std::snprintf(compiler, sizeof(compiler), " built with CUDA %d.%d", TSG_CUDA_COMPILER_MAJOR, TSG_CUDA_COMPILER_MINOR);
+            std::fprintf(stdout, "[CUDA] Kernels%s are not checked for programmatic dependent launch on this GPU: "
+                                 "default GGML_CUDA_PDL=0; CUDA graphs remain enabled.\n", compiler);
             std::fflush(stdout);
         }
     });

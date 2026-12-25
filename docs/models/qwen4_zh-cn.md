@@ -357,7 +357,7 @@ RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，同时启用共享专�
 | 预设 + 普通解码设置 + C1 设置 | 140.4 | 142.8 |
 
 该构建使用 CUDA 13.2：ggml 的内核可以在前一个内核收尾时就开始，而这两组设置自带的内核不会。
-更长的提示、多个并发请求，以及[关闭这种启动方式](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)的构建（例如发行包）
+更长的提示、多个并发请求，以及[关闭这种启动方式](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)的构建
 都没有重新测量。各选项单独使用时是否仍有收益，留待后续测量。
 
 ```bash

@@ -555,8 +555,8 @@ pp512 / tg128 为 6,041 / 191，llama.cpp Metal 为 5,871 / 188，MLX 为 6,598 
   与 q8 激活相比困惑度高 3.3%（ggml_cuda）与 3.6%（直连 cuda），换来快 1.5 倍的提示。只有 ggml_cuda 可以改用 q8 激活
   （ggml 自己的 `GGML_CUDA_MMQ_PREC=q8`）；`config/lfm3-1.7b-nvfp4.json` 的直连 CUDA 路径没有这个选项。
 - 在 CC 12 GPU（sm_120）上，如果构建所用的 CUDA 编译器尚未经过相应检查，TensorSharp 会对整个进程关闭 ggml-cuda 的程序化依赖启动
-  （`GGML_CUDA_PDL=0`），这让 LFM3 的解码慢约 3%；llama.cpp 保持开启。CUDA 13.0 与 13.2 已检查；用于构建发行包的 13.4
-  [尚未检查](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)。
+  （`GGML_CUDA_PDL=0`），这让 LFM3 的解码慢约 3%；llama.cpp 保持开启。CUDA 13.0、13.2 与用于构建发行包的 13.4
+  [均已检查](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)。
 - 直连 `cuda` 后端在其逐元素主机回退上运行 Omni 视觉与音频编码器的部分算子（abs、exp、neg、一次填充以及编码器的部分矩阵乘
   在那里没有适用于其操作数的内核）：图像或音频提示的首个 token 比 ggml_cuda 晚。
 - 不提供以实时流方式输入语音（实时端点）；音频整段编码（30 秒一块）。

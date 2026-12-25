@@ -146,9 +146,8 @@ tail latency. Record both off/on settings and kernel policy; consult the
 [THP probe and limitations](README-host-huge-pages.md).
 
 On compute capability 12 devices a build sets `GGML_CUDA_PDL=0` when the variable is
-unset, unless its kernels were checked for PDL (sm_120 from CUDA 13.0 and 13.2; those of
-13.4, which builds the release packages, were not). Builds from 2026-10-26 to 2026-12-24 always
-did. Record the launch value **and** the startup line that reports it: results of builds
+unset, unless its kernels were checked for PDL (sm_120 from CUDA 13.0, 13.2 and 13.4).
+Builds from 2026-10-26 to 2026-12-24 always did. Record the launch value **and** the startup line that reports it: results of builds
 that differ in it compare only at an explicit value. See
 [native validation](README-qwen-native-scales.md#programmatic-dependent-launch-pdl).
 

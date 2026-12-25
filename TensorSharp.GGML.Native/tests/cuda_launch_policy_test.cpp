@@ -12,8 +12,8 @@
 static int compilers() {
     const struct { int compiler_major, compiler_minor, capability_major, capability_minor; bool keep; } expected[] = {
         {13, 0, 12, 0, true}, {13, 2, 12, 0, true},   // scanned: sm_120 kernels of 13.0.88 and 13.2.86
-        {13, 4, 12, 0, false}, {13, 5, 12, 0, false}, // the release packages' compiler (release-binaries.yml) and what follows it
-        {13, 1, 12, 0, false}, {13, 3, 12, 0, false}, {14, 0, 12, 0, false}, {14, 2, 12, 0, false}, {0, 0, 12, 0, false}, // never scanned
+        {13, 4, 12, 0, true},                         // and of 13.4.92, the release packages' compiler (release-binaries.yml)
+        {13, 1, 12, 0, false}, {13, 3, 12, 0, false}, {13, 5, 12, 0, false}, {14, 0, 12, 0, false}, {14, 2, 12, 0, false}, {0, 0, 12, 0, false}, // never scanned
         {13, 0, 12, 1, false}, {13, 2, 12, 1, false}, {13, 4, 12, 1, false}, // GB10: no sm_121 kernel was scanned
         {13, 4, 8, 6, true}, {13, 4, 9, 0, true}, {13, 4, 10, 0, true},      // other architectures keep ggml's default
     };

@@ -823,8 +823,8 @@ results). In the same session ggml_metal ran Q4_K_M pp512 / tg128 at 6,041 / 191
   `GGML_CUDA_MMQ_PREC=q8`); the direct-CUDA route of `config/lfm3-1.7b-nvfp4.json` has no such option.
 - On CC 12 GPUs (sm_120) a build made with a CUDA compiler that is not checked for it turns ggml-cuda's
   programmatic dependent launch off for the whole process (`GGML_CUDA_PDL=0`), which costs LFM3 about 3% of its
-  decode speed; llama.cpp keeps it on. CUDA 13.0 and 13.2 are checked; 13.4, which builds the release packages, is
-  [not checked yet](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl).
+  decode speed; llama.cpp keeps it on. CUDA 13.0, 13.2 and 13.4, which builds the release packages, are
+  [checked](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl).
 - The direct `cuda` backend runs parts of the Omni vision and audio towers on its element-by-element
   host fallback (abs, exp, neg, a fill and some of the towers' products have no kernel for their
   operands there): an image or audio prompt's first token comes later than on ggml_cuda.
