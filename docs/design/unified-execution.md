@@ -1001,10 +1001,13 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   (22.7 before), 55-token TTFT 339-367 / 413-452 ms, 1,825-token prompt 1.70 / 16.07 s (same text),
   perplexity 14.7301 / 14.7150.
 * **A prompt's own nodes on ggml_metal:** from 17 rows on, the native builder serves `DeltaNetPrompt`, a delta-net layer's
-  whole mixer from its input projections to the gated output, conv window and state written in place (`tsm_gdn_prompt`;
-  sigmoid output gate only), and lowers `HcRead` and `HcScatter`, the hyper-connection read and write, and the dense
+  whole mixer from its input projections to the gated output, conv window and state written in place (sigmoid output gate
+  only), and lowers `HcRead` and `HcScatter`, the hyper-connection read and write, and the dense
   products to kernels on the tensor API (`tsg_step_rows`: products of halves in tiles of 32 rows, whose one conversion the
-  products of the same rows share). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on
+  products of the same rows share). The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
+  projections as halves and leave the gated output as the half rows its projection reads: the recurrence over blocks of 16
+  rows, each block's 16 x 16 system solved and its rank-16 update of the state a product of halves, then the gated norm.
+  Elsewhere it is one node that scans row by row (`tsm_gdn_prompt`). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on
   every mask row's finite cells) becomes, over a window of 8K cells or more, a node that compacts the mask into cell lists
   and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and verify rows pass the bound to ggml
   (`ggml_flash_attn_ext_set_n_kv_max`). All of them are nodes of the graph (`owned_node`), encoded in the command buffers of

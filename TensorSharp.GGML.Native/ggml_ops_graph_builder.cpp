@@ -1947,6 +1947,16 @@ namespace
         if (many)
         {
             ggml_tensor*& halves = g->half_rows[x];
+            // The outputs of a prompt's delta-net layer: their kernel writes the halves itself (try_serve_gdn_prompt_metal).
+            if (const ggml_tensor* y = x->view_src; halves == nullptr && y != nullptr && owned_kind(y) == TSG_GRAPH_GDN_OUTPUTS && x->view_offs == 0
+                && ggml_is_contiguous(x) && x->ne[0] == y->ne[0] && rows == y->ne[1])
+            {
+                const tsg_dsv4_fused_desc d = *static_cast<const tsg_dsv4_fused_desc*>(reinterpret_cast<const ggml_custom_op_params*>(y->op_params)->userdata);
+                halves = owned_node(g, TSG_GRAPH_GDN_OUTPUTS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { y->src[0], y->src[1], y->src[2] }, d.i0,
+                                    "a prompt's delta-net outputs", GGML_TYPE_F16);
+                g->owned_descs.back().i1 = d.i1;
+                g->owned_descs.back().f0 = d.f0;
+            }
             if (halves == nullptr)
                 halves = owned_node(g, TSG_GRAPH_HALF_ROWS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { matrix_rows() }, 0, "the rows of dense products", GGML_TYPE_F16);
             in = halves;
@@ -2075,7 +2085,7 @@ namespace
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
-            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_HALF_ROWS);
+            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_GDN_OUTPUTS);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2290,7 +2300,8 @@ namespace
             return tsm::gdn_prompt_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == tsm::TSG_METAL_SELECTED_ATTENTION)
             return tsm::selected_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if ((owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE) || owned_kind(node) == TSG_GRAPH_HALF_ROWS)
+        if ((owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE)
+            || (owned_kind(node) >= TSG_GRAPH_HALF_ROWS && owned_kind(node) <= TSG_GRAPH_GDN_OUTPUTS))
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_FOLD)
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -6568,6 +6579,30 @@ namespace
             const ggml_tensor* t = node_at(g, s[i]);
             if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != elements[i]) return false;
         }
+        // In blocks on the tensor API, where the products that feed it write the halves it reads. They are twins of the F32 products, which
+        // go unless something else reads them; and its outputs' rows are F32 unless a dense product takes them as halves (dense_rows).
+        const tsg::MetalStepGdn blocks{ kh, vh, T };
+        if (tsg::metal_step_takes_part(tsg::METAL_STEP_DELTA_NET) && tsg::metal_step_takes_gdn(blocks) && tsg::metal_step_gdn_runs(graph_backend(g)))
+        {
+            const auto as_halves = [&](ggml_tensor* t) {
+                ggml_tensor* p = t->view_src != nullptr ? t->view_src : t;
+                if (owned_kind(p) != TSG_GRAPH_DENSE_ROWS || p->type != GGML_TYPE_F32 || p->src[1]->type != GGML_TYPE_F16 || t->view_offs != 0 || ggml_nelements(t) != ggml_nelements(p)) return t;
+                return owned_node(g, TSG_GRAPH_DENSE_ROWS, p->ne[0], p->ne[1], 1, 1, { p->src[0], p->src[1] }, 0, "a dense product", GGML_TYPE_F16);
+            };
+            ggml_tensor* scan = owned_node(g, TSG_GRAPH_GDN_BLOCKS, V, tsg::metal_step_gdn_rows(blocks), 1, 1, { as_halves(node_at(g, s[0])), node_at(g, s[2]), node_at(g, s[3]),
+                node_at(g, s[4]), node_at(g, s[5]), node_at(g, s[6]), node_at(g, s[8]), node_at(g, s[9]) }, kh, "a prompt's delta-net recurrence", GGML_TYPE_F16);
+            tsg_dsv4_fused_desc& d = g->owned_descs.back();
+            d.i1 = vh;
+            d.i2 = static_cast<int>(T);
+            d.f0 = fp[0];
+            g->effects.push_back(scan);
+            g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
+            ggml_tensor* y = owned_node(g, TSG_GRAPH_GDN_OUTPUTS, V, T, 1, 1, { scan, as_halves(node_at(g, s[1])), node_at(g, s[7]) }, vh, "a prompt's delta-net outputs");
+            g->owned_descs.back().i1 = static_cast<int>(T);
+            g->owned_descs.back().f0 = fp[0];
+            results = { ggml_reshape_3d(g->ctx, y, dv, vh, T) };
+            return true;
+        }
         ggml_tensor* node = owned_node(g, tsm::TSG_METAL_GDN_PROMPT, V, tsm::gdn_prompt_rows(T, kh, vh), 1, 1,
                                        { node_at(g, s[0]), node_at(g, s[1]), node_at(g, s[2]), node_at(g, s[3]), node_at(g, s[4]), node_at(g, s[5]), node_at(g, s[6]), node_at(g, s[7]),
                                          node_at(g, s[8]), node_at(g, s[9]) }, kh, "a prompt's delta-net mixer");
@@ -7899,6 +7934,16 @@ TSG_EXPORT int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts)
     return (whatever_the_parts != 0 ? tsg::metal_gdn_step_runs(g_backend) : tsg::metal_gdn_step_available(g_backend)) ? 1 : 0;
 #else
     (void) whatever_the_parts;
+    return 0;
+#endif
+}
+
+/// Whether a prompt's delta-net layers can run in blocks on the initialized backend's GPU (tsg_gdn_blocks.metal), whatever the mask.
+TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return g_backend_type == BACKEND_TYPE_METAL && g_backend != nullptr && tsg::metal_step_gdn_runs(g_backend) ? 1 : 0;
+#else
     return 0;
 #endif
 }

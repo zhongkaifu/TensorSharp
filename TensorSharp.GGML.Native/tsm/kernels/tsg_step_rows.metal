@@ -142,11 +142,14 @@ static inline float4 tsg_rows_total(thread const TsgRowsSums& sum, threadgroup c
     return s;
 }
 
-// y [N, T] = scale[t] * w h[t]. Grid (rows / 32, columns / 32): a matrix's columns are read by every group of rows at about the same time,
-// from memory once. h holds whole groups of 32 rows; those past T are multiplied and not stored.
-template <typename W>
+static inline void tsg_rows_put(device float* to, float4 v) { *(device packed_float4*)to = packed_float4(v); }
+static inline void tsg_rows_put(device half* to, float4 v) { *(device packed_half4*)to = packed_half4(half4(clamp(v, -65504.0f, 65504.0f))); }
+
+// y [N, T] = scale[t] * w h[t], as floats or as halves. Grid (rows / 32, columns / 32): a matrix's columns are read by every group of rows
+// at about the same time, from memory once. h holds whole groups of 32 rows; those past T are multiplied and not stored.
+template <typename W, typename Y>
 kernel void tsg_rows_dense(constant TsgRowsArgs& a [[buffer(0)]], device half* h [[buffer(1)]], device const uchar* w [[buffer(2)]],
-                           device float* y [[buffer(3)]], device const float* scale [[buffer(4)]], threadgroup float4* parts [[threadgroup(0)]],
+                           device Y* y [[buffer(3)]], device const float* scale [[buffer(4)]], threadgroup float4* parts [[threadgroup(0)]],
                            uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
     const uint r0 = tg.x * 32, c0 = tg.y * 32, live = min(a.N - c0, 32u);
@@ -160,15 +163,18 @@ kernel void tsg_rows_dense(constant TsgRowsArgs& a [[buffer(0)]], device half* h
         const uint t = r0 + at.y;
         if (q % TSG_STEP_S != sg || t >= a.T || at.x >= live) continue;
         const float4 v = tsg_rows_total(sum, parts, q, lane) * scale[t];
-        device float* to = y + ulong(t) * a.ld_y + c0 + at.x;
-        if (!TSG_STEP_RAGGED || live - at.x >= 4) *(device packed_float4*)to = packed_float4(v);
-        else for (uint i = 0; i < live - at.x; ++i) to[i] = v[i];
+        device Y* to = y + ulong(t) * a.ld_y + c0 + at.x;
+        if (!TSG_STEP_RAGGED || live - at.x >= 4) tsg_rows_put(to, v);
+        else for (uint i = 0; i < live - at.x; ++i) to[i] = Y(clamp(v[i], -float(numeric_limits<Y>::max()), float(numeric_limits<Y>::max())));
     }
 }
-template [[host_name("tsg_rows_dense_q8")]] kernel decltype(tsg_rows_dense<TsgRowsQ8>) tsg_rows_dense<TsgRowsQ8>;
-template [[host_name("tsg_rows_dense_f32")]] kernel decltype(tsg_rows_dense<TsgRowsF32>) tsg_rows_dense<TsgRowsF32>;
-template [[host_name("tsg_rows_dense_f16")]] kernel decltype(tsg_rows_dense<TsgRowsF16>) tsg_rows_dense<TsgRowsF16>;
-template [[host_name("tsg_rows_dense_bf16")]] kernel decltype(tsg_rows_dense<TsgRowsBF16>) tsg_rows_dense<TsgRowsBF16>;
+#define TSG_ROWS_DENSE(name, W) \
+    template [[host_name("tsg_rows_dense_" name)]] kernel decltype(tsg_rows_dense<W, float>) tsg_rows_dense<W, float>; \
+    template [[host_name("tsg_rows_dense_" name "_halves")]] kernel decltype(tsg_rows_dense<W, half>) tsg_rows_dense<W, half>;
+TSG_ROWS_DENSE("q8", TsgRowsQ8)
+TSG_ROWS_DENSE("f32", TsgRowsF32)
+TSG_ROWS_DENSE("f16", TsgRowsF16)
+TSG_ROWS_DENSE("bf16", TsgRowsBF16)
 
 // Hyper-connections of more than 16 rows (TSG_GRAPH_STEP_HC_READ; tsg_step_hc.metal has the formula and the few rows' kernels):
 // the normed streams once as halves, which the down product and the mix both read, and silu(down x / hc) as halves for the up

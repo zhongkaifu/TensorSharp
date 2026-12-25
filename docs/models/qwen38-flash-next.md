@@ -1171,7 +1171,8 @@ Two kinds of a prompt's work moved from ggml's ops to TensorSharp's own Metal ke
   and three adds, scale; then scale, sigmoid, a repeat, product, add.
 
 (The graph was cut at each kernel then. Since 2026-12-25 the kernels are nodes of the graph from 17 rows on, and the
-hyper-connection reads and writes run on the kernels of `TS_METAL_STEP_KERNELS`; the switches they had are gone.)
+hyper-connection reads and writes run on the kernels of `TS_METAL_STEP_KERNELS`; the switches they had are gone. On an
+M5-class GPU the recurrence runs on those too, in blocks of 16 rows.)
 
 The span's graph arena is also kept across a prompt's chunk rebuilds. A new Metal buffer costs ~75 ms a GB to map and
 make resident, and the window grows every chunk (3.1 -> 3.5 -> 4.2 GB at 16K), so each rebuild paid 100-400 ms.

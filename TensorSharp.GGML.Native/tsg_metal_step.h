@@ -30,7 +30,8 @@ enum MetalStepPart : int
     METAL_STEP_DENSE = 1,       // products with dense Q8_0 matrices, past 16 rows F32 and BF16 ones too (TSG_GRAPH_DENSE_ROWS, TSG_GRAPH_HALF_ROWS)
     METAL_STEP_MOE = 2,         // whole expert layers (TSG_GRAPH_STEP_MOE)
     METAL_STEP_HC = 4,          // hyper-connections (TSG_GRAPH_STEP_HC_READ, TSG_GRAPH_STEP_HC_WRITE)
-    METAL_STEP_DELTA_NET = 8,   // gated delta-net layers: kernels of tsg_metal_gdn_step.h, for every Apple GPU ggml-metal runs on
+    METAL_STEP_DELTA_NET = 8,   // gated delta-net layers: kernels of tsg_metal_gdn_step.h, for every Apple GPU ggml-metal runs on, and
+                                // where the kernels here run a prompt's rows in blocks (TSG_GRAPH_GDN_BLOCKS, TSG_GRAPH_GDN_OUTPUTS)
     METAL_STEP_DRAFT = 16,      // a DFlash2 drafter's convolutions and selector walk: kernels of tsg_metal_draft.h, for every Apple GPU too
     METAL_STEP_ALL = 31,
 };
@@ -52,6 +53,13 @@ bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64
 // TSG_GRAPH_HALF_ROWS node [K, metal_step_half_rows] of the F32 rows [K, rows] that every product of the same rows shares.
 bool metal_step_takes_rows(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
 std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows);
+
+// A prompt's gated delta-net mixer in blocks of 16 rows (tsg_gdn_blocks.metal): heads of 128, a convolution of 4 taps, a sigmoid gate.
+struct MetalStepGdn { std::int64_t key_heads = 0, value_heads = 0, rows = 0; };
+bool metal_step_gdn_runs(ggml_backend* backend);            // the device runs the kernels, whatever the mask
+bool metal_step_takes_gdn(const MetalStepGdn& g);           // a rule over the shape alone
+std::int64_t metal_step_gdn_rows(const MetalStepGdn& g);   // the rows [value_heads * 128] of halves of a TSG_GRAPH_GDN_BLOCKS node
+std::int64_t metal_step_gdn_layers();                      // diagnostics: such nodes encoded since the process started
 
 // The expert layer of a step: `rows` rows of `hidden` floats, `routes` of `experts` experts each.
 struct MetalStepMoe

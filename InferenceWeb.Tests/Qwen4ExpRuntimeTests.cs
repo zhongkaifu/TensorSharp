@@ -2041,8 +2041,9 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
         }
     }
 
-    /// <summary>The delta-net layers' mixer (GraphFusion.DeltaNetPrompt) on tsm_gdn_prompt and, where the GPU has the tensor API,
-    /// every half-layer's hyper-connection read and write and the dense products on tsg_step_rows: the same rows as the ops on Metal,
+    /// <summary>The delta-net layers' mixer (GraphFusion.DeltaNetPrompt) on tsm_gdn_prompt or, where the GPU has the tensor API, on
+    /// tsg_gdn_blocks, there with every half-layer's hyper-connection read and write and the dense products on tsg_step_rows:
+    /// the same rows as the ops on Metal,
     /// in one chunk and in two of 33 rows, and as the managed runtime.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(66)]

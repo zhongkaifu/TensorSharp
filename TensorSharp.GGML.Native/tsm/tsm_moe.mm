@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #include "../tsg_metal_compile_options.h"
 #include "../tsg_metal_encoder.h"
+#include "../tsg_metal_step.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -2262,10 +2263,10 @@ TSG_EXPORT long long TSGgml_TsmSeamPasses()
     return tsm::seams_pass_count();
 }
 
-// ---- test hook: prompt GDN layers that ran on the tsm kernels in this process.
+// ---- test hook: prompt GDN layers that ran on TensorSharp's kernels in this process, row by row or in blocks (tsg_metal_step.h).
 TSG_EXPORT long long TSGgml_TsmGdnPromptCount()
 {
-    return tsm::gdn_prompt_count();
+    return tsm::gdn_prompt_count() + tsg::metal_step_gdn_layers();
 }
 
 // ---- test hook: prompt QSA attention passes that ran on the tsm kernels in this process.

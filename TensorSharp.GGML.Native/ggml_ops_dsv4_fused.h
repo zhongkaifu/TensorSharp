@@ -139,6 +139,15 @@ enum tsg_dsv4_fused_kind : int32_t
     // F32 rows src[0] [K, T] (strided rows) as halves, for the products of more than a few rows (TSG_GRAPH_DENSE_ROWS) -> F16
     // [K, metal_step_half_rows]: the rows in whole tiles of 32, then the F32 scale [T] a row's products are multiplied by.
     TSG_GRAPH_HALF_ROWS         = 46,
+    // The gated delta-net mixer over the i2 rows T of a prompt, with i0 key heads and i1 value heads of 128 (tsg_metal_step.h; no other
+    // backend builds the nodes): the projections' rows src[0] [channels, T] as F32 or F16, alphas src[1] and betas src[2] [i1, T], the
+    // convolution's taps src[3] [4, channels], dt src[4] and rates src[5] [i1], its window src[6] [3, channels] and the state src[7]
+    // [128, 128, i1], both moved on in place, f0 the norms' eps -> F16 [128 i1, metal_step_gdn_rows]: the recurrence's outputs as its
+    // scan leaves them, for TSG_GRAPH_GDN_OUTPUTS alone.
+    TSG_GRAPH_GDN_BLOCKS        = 47,
+    // Its rows, normed and gated: such a node src[0], the gates' rows src[1] [128 i0, i1] as F32 or F16 and the norm's weight src[2] [128]
+    // -> F32 [128 i0, i1], i0 the value heads and i1 the rows, or F16: the TSG_GRAPH_HALF_ROWS node of those rows.
+    TSG_GRAPH_GDN_OUTPUTS       = 48,
 };
 
 #define TSG_TOP_K_MAX 2048

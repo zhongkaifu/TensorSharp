@@ -580,7 +580,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     # The products of a decode or verify step on the tensor API (tsg_metal_step.mm): a library of its own too.
     set(TSG_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_tile.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_dense.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_rows.metal")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_rows.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_blocks.metal")
     set(TSG_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_source.inc")
     string(REPLACE ";" "\\;" TSG_STEP_FILES_ARG "${TSG_STEP_FILES}")
     add_custom_command(OUTPUT "${TSG_STEP_INC}"

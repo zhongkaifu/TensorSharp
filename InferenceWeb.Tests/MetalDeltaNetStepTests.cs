@@ -251,8 +251,35 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         return Enumerable.Range(0, n).Select(r => plan.Outputs[0][(r * layer.V)..((r + 1) * layer.V)]).ToArray();
     }
 
-    /// <summary>Runs a prompt's rows through the layer as one region (GraphFusion.DeltaNetPrompt), whose own ops return NaN.</summary>
-    private static float[][] Prompt(Layer layer, Weights weights, Sequence sequence, float[][] rows)
+    /// <summary>Matrices of ones on the diagonal, whose products are the rows of halves they are given.</summary>
+    private sealed class Identities : IDisposable
+    {
+        private readonly Dictionary<int, GCHandle> _pins = [];
+
+        public int Leaf(GraphProgramBuilder g, int width)
+        {
+            if (!_pins.TryGetValue(width, out GCHandle pin))
+            {
+                var ones = new float[(long)width * width];
+                for (long i = 0; i < width; i++) ones[i * (width + 1)] = 1;
+                _pins[width] = pin = GCHandle.Alloc(ones, GCHandleType.Pinned);
+            }
+            return g.Leaf(GraphLeafRole.Weight, GraphFormat.F32, [width, width], pin.AddrOfPinnedObject(), (long)Floats * width * width);
+        }
+
+        public void Dispose()
+        {
+            foreach (GCHandle pin in _pins.Values)
+            {
+                Executor.Invalidate(pin.AddrOfPinnedObject());
+                pin.Free();
+            }
+        }
+    }
+
+    /// <summary>Runs a prompt's rows through the layer as one region (GraphFusion.DeltaNetPrompt), whose own ops return NaN. With
+    /// <paramref name="products"/> its projections are products and its outputs a product's rows, as in a model.</summary>
+    private static float[][] Prompt(Layer layer, Weights weights, Sequence sequence, float[][] rows, Identities products = null)
     {
         int n = rows.Length, w = layer.HeadWidth;
         var g = new GraphProgramBuilder(record: true);
@@ -265,11 +292,14 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
             blocks[b] = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [width, n], IntPtr.Zero, (long)Floats * width * n);
             values[b] = rows.SelectMany(r => r[from..(from + width)]).ToArray();
         }
-        g.BeginFused(GraphFusion.DeltaNetPrompt, [.. blocks, .. weights.Leaves(g), sequence.WindowLeaf(g), sequence.StateView(g)],
+        int Projected(int b) => products == null || b > 1 ? blocks[b] : g.Op(GraphOp.MulMat, [products.Leaf(g, widths[b]), blocks[b]]);
+        int[] mixed = [Projected(0), Projected(1), blocks[2], blocks[3]];
+        g.BeginFused(GraphFusion.DeltaNetPrompt, [.. mixed, .. weights.Leaves(g), sequence.WindowLeaf(g), sequence.StateView(g)],
             [w, layer.KeyHeads, w, layer.ValueHeads, layer.Sigmoid ? 1 : 0, layer.Taps], [Eps]);
-        int result = g.Op(GraphOp.Reshape, [g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, blocks[1])], [], [float.NaN])], [w, layer.ValueHeads, n]);
+        int result = g.Op(GraphOp.Reshape, [g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, mixed[1])], [], [float.NaN])], [w, layer.ValueHeads, n]);
         g.EndFused([result]);
-        g.Output(g.Op(GraphOp.Reshape, [result], [layer.V, n]), (long)layer.V * n);
+        int y = g.Op(GraphOp.Reshape, [result], [layer.V, n]);
+        g.Output(products == null ? y : g.Op(GraphOp.MulMat, [products.Leaf(g, layer.V), y]), (long)layer.V * n);
         using IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: false, reorder: false));
         GCHandle[] pins = values.Select(v => GCHandle.Alloc(v, GCHandleType.Pinned)).ToArray();
         try
@@ -444,36 +474,113 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     }
 
     /// <summary>A prompt's rows, 17 at the least: every row's output is the recurrence's after the rows before it, and the state and the
-    /// convolution window they leave are what the next prompt and the steps behind it go on from.</summary>
+    /// convolution window they leave are what the next prompt and the steps behind it go on from. Row by row, in single precision.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(16, 32, 17, 40)]
     [InlineData(2, 4, 100, 33)]
     [InlineData(1, 2, 1100, 17)]
     [InlineData(3, 6, 257, 64)]
     public void APromptsRowsAreTheRecurrencesRows(int keyHeads, int valueHeads, int first, int second)
+        => PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: false, null, 0, 1e-5);
+
+    /// <summary>The same in blocks of 16 rows whose products run on the neural accelerators, in one pass and in several, the last block
+    /// full or not: keys, queries and values are rounded to halves once.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(16, 32, 17, 40)]
+    [InlineData(2, 4, 100, 33)]
+    [InlineData(1, 2, 1300, 17)]
+    [InlineData(3, 6, 257, 64)]
+    [InlineData(4, 12, 48, 770)]
+    [InlineData(2, 2, 32, 95)]
+    public void APromptsBlocksAreTheRecurrencesRows(int keyHeads, int valueHeads, int first, int second)
+        => PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: true, null, 2, 2e-3);
+
+    /// <summary>Between products, as in a model, the projections and the outputs are halves that no pass converts: the rows of the two
+    /// projections, their products, the blocks, the outputs and their product are all the nodes there are.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(2, 4, 100, 33)]
+    [InlineData(1, 2, 1300, 17)]
+    [InlineData(3, 6, 49, 64)]
+    public void APromptsBlocksPassHalvesBetweenProducts(int keyHeads, int valueHeads, int first, int second)
     {
-        if (!KernelsRun()) return;
+        using var products = new Identities();
+        PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: true, products, 7, 2e-3);
+    }
+
+    private bool BlocksRun()
+    {
+        if (!KernelsRun()) return false;
+        if (GgmlMetalStepKernels.PromptBlocksAvailable) return true;
+        output.WriteLine("NOT RUN: this GPU does not take the delta-net kernels in blocks");
+        return false;
+    }
+
+    private void PromptsAreTheRecurrence(int keyHeads, int valueHeads, int first, int second, bool blocks, Identities products, int nodes, double bound)
+    {
+        if (blocks ? !BlocksRun() : !KernelsRun()) return;
         var layer = new Layer(keyHeads, valueHeads, sigmoid: true);
         using var weights = new Weights(layer);
         using var sequence = new Sequence(layer, 7);
         float[][] rows = layer.Rows(first + second + 2, 19);
         var y = new List<float[]>();
-        long before = GgmlBasicOps.TsmGdnPromptCount();
-        Assert.Equal(2, Served(GraphFusion.DeltaNetPrompt, () =>
-        {
-            y.AddRange(Prompt(layer, weights, sequence, rows[..first]));
-            y.AddRange(Prompt(layer, weights, sequence, rows[first..(first + second)]));
-        }));
-        Assert.Equal(2, GgmlBasicOps.TsmGdnPromptCount() - before);
+        long before = GgmlBasicOps.TsmGdnPromptCount(), nodesBefore = GgmlMetalStepKernels.Nodes;
+        using (new Parts(blocks ? EveryPart : EveryPart & ~GgmlMetalStepKernels.DeltaNets))
+            Assert.Equal(2, Served(GraphFusion.DeltaNetPrompt, () =>
+            {
+                y.AddRange(Prompt(layer, weights, sequence, rows[..first], products));
+                y.AddRange(Prompt(layer, weights, sequence, rows[first..(first + second)], products));
+            }));
+        Assert.Equal((2, 2 * nodes), (GgmlBasicOps.TsmGdnPromptCount() - before, GgmlMetalStepKernels.Nodes - nodesBefore));
         for (int t = first + second; t < rows.Length; t++) y.Add(Step(layer, weights, [sequence], [rows[t]], window: false, packed: false)[0]);
         (float[] Window, float[] State) after = sequence.Read();
         var exact = new Exact(layer, sequence.InitialWindow, sequence.InitialState);
         double worst = 0;
         for (int t = 0; t < rows.Length; t++) worst = Math.Max(worst, Error(y[t], exact.Row(rows[t])));
-        double state = Error(after.State, exact.State);
-        output.WriteLine($"{keyHeads} key and {valueHeads} value heads, {first} and {second} rows: outputs within {worst:E2}, the state within {state:E2}");
-        Assert.True(worst <= 1e-5 && state <= 1e-5, $"outputs {worst:E2}, state {state:E2}");
-        Assert.Equal(0, Error(after.Window, exact.Window));
+        double state = Error(after.State, exact.State), window = Error(after.Window, exact.Window);
+        output.WriteLine($"{keyHeads} key and {valueHeads} value heads, {first} and {second} rows: outputs within {worst:E2}, the state within {state:E2}, the window within {window:E2}");
+        Assert.True(worst <= bound && state <= bound, $"outputs {worst:E2}, state {state:E2}");
+        Assert.True(products == null ? window == 0 : window <= 1e-3, $"window {window:E2}");
+    }
+
+    /// <summary>A head that falls silent after loud values, its keys all alike, forgets them only by the recurrence, and its outputs are
+    /// normed: what is left of an error is as large as they are. The blocks' is no larger than what projections off by their own
+    /// products' rounding (4.5e-4 of a head's values) make of the exact recurrence.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void AHeadFallenSilentKeepsItsRows()
+    {
+        if (!BlocksRun()) return;
+        var layer = new Layer(2, 4, sigmoid: true);
+        using var weights = new Weights(layer);
+        using var sequence = new Sequence(layer, 7);
+        var random = new Random(23);
+        float[][] rows = layer.Rows(300, 19);
+        float[] keys = Normal(random, 2 * layer.K, 1);
+        for (int t = 0; t < rows.Length; t++)
+            for (int i = 0; i < layer.Channels; i++)
+                rows[t][i] = i < 2 * layer.K ? keys[i] + 1e-3f * rows[t][i] : rows[t][i] * (t % 40 == 5 ? 46 : 1e-3f);
+        float[][] off = rows.Select(row =>
+        {
+            var moved = (float[])row.Clone();
+            for (int head = 0; head < layer.Channels; head += S)
+            {
+                float size = MathF.Sqrt(row.Skip(head).Take(S).Sum(v => v * v) / S);
+                float[] noise = Normal(random, S, 4.5e-4 * size);
+                for (int i = 0; i < S; i++) moved[head + i] += noise[i];
+            }
+            return moved;
+        }).ToArray();
+        float[][] y = Prompt(layer, weights, sequence, rows);
+        Exact exact = new(layer, sequence.InitialWindow, sequence.InitialState), moving = new(layer, sequence.InitialWindow, sequence.InitialState);
+        double worst = 0, allowed = 0;
+        for (int t = 0; t < rows.Length; t++)
+        {
+            double[] row = exact.Row(rows[t]);
+            worst = Math.Max(worst, Error(y[t], row));
+            allowed = Math.Max(allowed, Error(moving.Row(off[t]).Select(v => (float)v).ToArray(), row));
+        }
+        double state = Error(sequence.Read().State, exact.State), allowedState = Error(moving.State.Select(v => (float)v).ToArray(), exact.State);
+        output.WriteLine($"outputs within {worst:E2} (projections off: {allowed:E2}), the state within {state:E2} ({allowedState:E2})");
+        Assert.True(worst <= allowed && state <= allowedState, $"outputs {worst:E2} against {allowed:E2}, state {state:E2} against {allowedState:E2}");
     }
 
     /// <summary>A verify window: every row's output is the recurrence's after the rows before it, with the same bits in a window of
@@ -662,7 +769,10 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         string path = WindowModel(family);
         var kernels = RunWindows(path, family, inPlace: true, regions: true);
         var ops = RunWindows(path, family, inPlace: true, regions: false);
-        var declined = RunWindows(path, family, inPlace: true, regions: true, EveryPart & ~GgmlMetalStepKernels.DeltaNets);
+        // (Without the part a prompt's delta-net layers run row by row too, which rounds otherwise than the blocks do.)
+        const int without = EveryPart & ~GgmlMetalStepKernels.DeltaNets;
+        var declined = RunWindows(path, family, inPlace: true, regions: true, without);
+        var opsWithout = RunWindows(path, family, inPlace: true, regions: false, without);
         var snapshots = RunWindows(path, family, inPlace: false, regions: false);
         Assert.True(kernels.Steps > 0 && kernels.Commits > 0, $"served: {kernels.Steps} steps, {kernels.Commits} commits");
         Assert.Equal((0L, 0L), (ops.Steps, ops.Commits));
@@ -675,7 +785,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         for (int i = 0; i < ops.Logits.Count; i++)
         {
             SameBits(snapshots.Logits[i], ops.Logits[i], $"{family}, forward {i}, a window that leaves its state");
-            SameBits(ops.Logits[i], declined.Logits[i], $"{family}, forward {i}, declined regions");
+            SameBits(opsWithout.Logits[i], declined.Logits[i], $"{family}, forward {i}, declined regions");
         }
         Assert.True(worst <= 1e-4, $"{worst:E2}");
     }

@@ -28,8 +28,8 @@ namespace TensorSharp.GGML
         /// <summary>Hyper-connection reads and writes, whose weights may be of the types <see cref="Dense"/> takes.</summary>
         public const int HyperConnections = 4;
 
-        /// <summary>Gated delta-net layers: a step's whole mixer and a verify window's commit. An executor created without them has
-        /// its verify windows keep a state after every row.</summary>
+        /// <summary>Gated delta-net layers: a step's whole mixer and a verify window's commit, and a prompt's rows in blocks. An
+        /// executor created without them has its verify windows keep a state after every row.</summary>
         public const int DeltaNets = 8;
 
         /// <summary>A DFlash2 drafter's convolutions and its walk through the candidates.</summary>
@@ -49,6 +49,10 @@ namespace TensorSharp.GGML
         /// <summary>Whether the kernels of <see cref="DeltaNets"/> run on the initialized backend's GPU, whatever
         /// <see cref="Parts"/> says.</summary>
         public static bool DeltaNetsAvailable => GgmlNative.TSGgml_MetalDeltaNetStepRuns(1) != 0;
+
+        /// <summary>Whether a prompt's delta-net layers can run in blocks of rows on the initialized backend's GPU, with
+        /// <see cref="DeltaNets"/> among the parts; elsewhere they run row by row.</summary>
+        public static bool PromptBlocksAvailable => GgmlNative.TSGgml_MetalDeltaNetBlocksRun() != 0;
 
         /// <summary>The nodes they encoded since the process started.</summary>
         public static long Nodes => GgmlNative.TSGgml_MetalStepNodes();

@@ -234,7 +234,8 @@ padded to 64 rows, as `Qwen4ExpModel`'s does (ggml-metal's tensor-API flash atte
 | + padded F16 attention | 5.79-5.85 s | 5.69-5.83 s |
 
 Decode at that length is 24.2 against 24.6 tok/s. (Since 2026-12-25 the reads and writes of a prompt's hyper-connections and
-its dense products run on the tensor API as nodes of the graph, `tsg_step_rows`.)
+its dense products run on the tensor API as nodes of the graph, `tsg_step_rows`, and the delta-net recurrence there in
+blocks of 16 rows, `tsg_gdn_blocks`.)
 
 Decode and verify rows past the budget pass the selection's width to the attention (`AttentionKvMax`, ggml's
 `ggml_flash_attn_ext_set_n_kv_max`), so ggml-metal attends only the selected cells: at 14,769 tokens decode went

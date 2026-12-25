@@ -28,6 +28,8 @@ namespace
     constexpr std::int64_t kExpertColumns = 32;  // the weight rows of a threadgroup of an expert product
     constexpr std::int64_t kRowTile = 32;        // the rows, and the weight rows, of a threadgroup of tsg_step_rows.metal
     constexpr std::int64_t kHcBlock = 1024;      // the rows of a prompt's hyper-connection read that are between its passes at a time
+    constexpr std::int64_t kGdnRows = 16, kGdnWidth = 128, kGdnPass = 512;   // tsg_gdn_blocks.metal: a block's rows, a head's width; about the rows of a pass
+    constexpr std::size_t kGdnSolution = 2112;   // sizeof(TsgGdnSolution)
 
     // The kernels' argument blocks, byte for byte: tsg_step_dense.metal, tsg_step_experts.metal.
     struct DenseArgs { std::uint32_t K, N, T, row_bytes, ld_x, ld_y; };
@@ -40,6 +42,7 @@ namespace
     struct CombineArgs { std::uint32_t H, R, shared; };
     struct HcArgs { std::uint32_t n, hc, T, rank; float eps; };   // tsg_step_hc.metal
     struct MoeTile { std::uint16_t expert, rows, pair[8]; };
+    struct GdnArgs { std::uint32_t T, key_heads, value_heads, channels; float eps; std::uint32_t last, from; };   // tsg_gdn_blocks.metal
 
     struct State
     {
@@ -47,8 +50,9 @@ namespace
         id<MTLDevice> device = nil;
         id<MTLLibrary> library = nil;
         int ready = 0;   // 0 untried, 1 the kernels run here, -1 they do not
+        int gdn_blocks = 0;   // the same of tsg_gdn_blocks.metal's, where the others run
         std::map<std::tuple<std::string, int, bool>, id<MTLComputePipelineState>> pipelines;   // by kernel, simdgroups, ragged
-        std::atomic<std::int64_t> nodes{0};
+        std::atomic<std::int64_t> nodes{0}, gdn_layers{0};
     };
     State& state() { static State s; return s; }
 
@@ -85,16 +89,18 @@ namespace
         return s.pipelines[key] = p;
     }
 
-    // Whether this device keeps a cooperative matrix's elements where the kernels expect them (tsg_step_layout).
-    bool layout_matches(State& s, ggml_metal_device_t dev)
+    // Whether this device keeps a cooperative matrix's elements where the kernels expect them, by the kernel that looks (tsg_step_layout,
+    // tsg_gdn_blocks_layout).
+    bool layout_matches(State& s, ggml_metal_device_t dev, const char* probe)
     {
-        id<MTLBuffer> wrong = [s.device newBufferWithLength:sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wrong = [s.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
         if (wrong == nil) throw std::runtime_error("no memory");
         *static_cast<std::uint32_t*>(wrong.contents) = 0;
         id<MTLCommandBuffer> commands = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
         id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
-        [enc setComputePipelineState:pipeline(s, "tsg_step_layout", 1, false)];
+        [enc setComputePipelineState:pipeline(s, probe, 1, false)];
         [enc setBuffer:wrong offset:0 atIndex:0];
+        [enc setBuffer:wrong offset:128 atIndex:1];   // (tensors that are only asked for their layout)
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc endEncoding];
         [commands commit];
@@ -112,6 +118,7 @@ namespace
         s.pipelines.clear();
         s.library = nil;
         s.ready = -1;
+        s.gdn_blocks = 0;
         NSString* name = device.name;
         const bool recent = [name containsString:@"M5"] || [name containsString:@"M6"] || [name containsString:@"A19"] || [name containsString:@"A20"];
         const char* force = std::getenv("TS_METAL_TENSOR_ENABLE");
@@ -123,7 +130,7 @@ namespace
             NSError* error = nil;
             s.library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsgStepSource] options:options error:&error];
             if (s.library == nil) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "the kernels do not compile");
-            if (!layout_matches(s, dev)) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
+            if (!layout_matches(s, dev, "tsg_step_layout")) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
         }
         catch (const std::exception& e)
         {
@@ -132,6 +139,23 @@ namespace
         }
         s.ready = 1;
         return true;
+    }
+
+    // Under s.mu, where ready() holds: tsg_gdn_blocks.metal's kernels run here.
+    bool gdn_blocks_ready(State& s, ggml_metal_device_t dev)
+    {
+        if (s.gdn_blocks != 0) return s.gdn_blocks > 0;
+        s.gdn_blocks = -1;
+        try
+        {
+            if (!layout_matches(s, dev, "tsg_gdn_blocks_layout")) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
+            s.gdn_blocks = 1;
+        }
+        catch (const std::exception& e)
+        {
+            std::fprintf(stderr, "[%s] %s: a prompt's delta-net layers run row by row.\n", kWho, e.what());
+        }
+        return s.gdn_blocks > 0;
     }
 
     // The simdgroups that share a threadgroup's sums: few, as each adds to the sums' reduction, but enough of them on the GPU at
@@ -216,14 +240,15 @@ namespace
         using namespace tsg::metal;
         const ggml_tensor *w = node->src[0], *x = node->src[1];
         const std::int64_t K = w->ne[0], N = w->ne[1], T = node->ne[1];
-        if (w->ne[2] != 1 || w->ne[3] != 1 || node->type != GGML_TYPE_F32 || node->ne[0] != N || !ggml_is_contiguous(node) || !ggml_is_contiguous(x)
+        const bool half_sums = node->type == GGML_TYPE_F16;
+        if (w->ne[2] != 1 || w->ne[3] != 1 || (node->type != GGML_TYPE_F32 && !half_sums) || node->ne[0] != N || !ggml_is_contiguous(node) || !ggml_is_contiguous(x)
             || !tsg::metal_step_takes_rows(w->type, K, N, static_cast<std::int64_t>(w->nb[1]), T) || x->ne[0] != K || x->ne[1] != tsg::metal_step_half_rows(K, T))
             throw std::runtime_error("a dense product of another shape");
         const RowsArgs a{ static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(w->nb[1]), static_cast<std::uint32_t>(N) };
         const int groups = rows_simdgroups(K, N, T);
         const ggml_metal_buffer_id h = bytes_of(x, kWho), weights = bytes_of(w, kWho), y = bytes_of(node, kWho);
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(h, ggml_nbytes(x)), range_of(weights, static_cast<std::size_t>(N) * w->nb[1]) }, { range_of(y, ggml_nbytes(node)) });
-        [enc setComputePipelineState:pipeline(s, std::string("tsg_rows_dense_") + rows_type(w->type), groups, N % kRowTile != 0)];
+        [enc setComputePipelineState:pipeline(s, std::string("tsg_rows_dense_") + rows_type(w->type) + (half_sums ? "_halves" : ""), groups, N % kRowTile != 0)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         bind(enc, h, 1);
         bind(enc, weights, 2);
@@ -243,6 +268,122 @@ namespace
             throw std::runtime_error("a dense product of another shape");
         encode_dense(s, dev, tsg::metal::bytes_of(x, kWho), static_cast<std::int64_t>(x->nb[1] / sizeof(float)), tsg::metal::bytes_of(w, kWho),
                      tsg::metal::bytes_of(node, kWho), w->ne[0], w->ne[1], x->ne[1]);
+    }
+
+    // ---- a prompt's delta-net mixer in blocks of 16 rows (tsg_gdn_blocks.metal)
+
+    std::int64_t gdn_blocks(std::int64_t rows) { return (rows + kGdnRows - 1) / kGdnRows; }
+
+    // The blocks of a pass: rows enough that its launches cost little, few enough that what lies between its kernels stays in the caches.
+    std::int64_t gdn_pass_blocks(std::int64_t rows)
+    {
+        const std::int64_t passes = std::max<std::int64_t>(1, (rows + kGdnPass / 2) / kGdnPass);
+        return (gdn_blocks(rows) + passes - 1) / passes;
+    }
+
+    // What a TSG_GRAPH_GDN_BLOCKS node holds: every block's outputs, then a pass's keys, values, gates and solutions, then the window's
+    // next inputs. In bytes, each part on 256.
+    struct GdnLayout
+    {
+        std::size_t keys, values, gates, solutions, tail, bytes;
+        explicit GdnLayout(const tsg::MetalStepGdn& g)
+        {
+            const std::size_t pass = static_cast<std::size_t>(gdn_pass_blocks(g.rows)), hk = static_cast<std::size_t>(g.key_heads), hv = static_cast<std::size_t>(g.value_heads);
+            bytes = halves(gdn_blocks(g.rows) * kGdnRows * g.value_heads * kGdnWidth);
+            const auto place = [&](std::size_t n) { const std::size_t from = (bytes + 255) & ~std::size_t(255); bytes = from + n; return from; };
+            keys = place(pass * halves(static_cast<std::int64_t>(hk) * 2 * kGdnRows * kGdnWidth));
+            values = place(pass * halves(static_cast<std::int64_t>(hv) * kGdnRows * kGdnWidth));
+            gates = place(pass * hv * kGdnRows * 2 * sizeof(float));
+            solutions = place(pass * hv * kGdnSolution);
+            tail = place((2 * hk + hv) * kGdnWidth * 3 * sizeof(float));
+        }
+    };
+
+    // TSG_GRAPH_GDN_BLOCKS: the recurrence's outputs, as its scan leaves them, with the state and the convolution's window moved on.
+    void run_gdn_blocks(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_dsv4_fused_desc& d)
+    {
+        using namespace tsg::metal;
+        const tsg::MetalStepGdn g{ d.i0, d.i1, d.i2 };
+        const std::int64_t hk = g.key_heads, hv = g.value_heads, T = g.rows, V = hv * kGdnWidth, channels = 2 * hk * kGdnWidth + V;
+        const std::int64_t elements[] = { channels * T, hv * T, hv * T, 4 * channels, hv, hv, 3 * channels, kGdnWidth * V };
+        for (int i = 0; i < 8; ++i)
+            if (const ggml_tensor* t = node->src[i]; t == nullptr || (t->type != GGML_TYPE_F32 && !(i == 0 && t->type == GGML_TYPE_F16)) || !ggml_is_contiguous(t) || ggml_nelements(t) != elements[i])
+                throw std::runtime_error("a delta-net layer of another shape");
+        const GdnLayout l(g);
+        if (!tsg::metal_step_takes_gdn(g) || !gdn_blocks_ready(s, dev) || node->type != GGML_TYPE_F16 || ggml_nbytes(node) < l.bytes)
+            throw std::runtime_error("a delta-net layer the kernels do not take");
+        const bool half_rows = node->src[0]->type == GGML_TYPE_F16;
+        const ggml_metal_buffer_id qkv = bytes_of(node->src[0], kWho), alpha = bytes_of(node->src[1], kWho), beta = bytes_of(node->src[2], kWho), taps = bytes_of(node->src[3], kWho),
+            dt = bytes_of(node->src[4], kWho), rate = bytes_of(node->src[5], kWho), window = bytes_of(node->src[6], kWho), state = bytes_of(node->src[7], kWho), out = bytes_of(node, kWho),
+            keys = at(out, l.keys), values = at(out, l.values), gates = at(out, l.gates), solutions = at(out, l.solutions), tail = at(out, l.tail);
+        const std::int64_t all = gdn_blocks(T), pass = gdn_pass_blocks(T);
+        const NSUInteger solvers = static_cast<NSUInteger>((hv / hk + 1) / 2);
+        for (std::int64_t first = 0; first < all; first += pass)
+        {
+            const std::int64_t blocks = std::min(pass, all - first), from = first * kGdnRows, rows = std::min(T - from, blocks * kGdnRows);
+            const bool last = first + blocks == all;
+            const GdnArgs a{ static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(hk), static_cast<std::uint32_t>(hv), static_cast<std::uint32_t>(channels), d.f0,
+                             static_cast<std::uint32_t>(blocks - 1), static_cast<std::uint32_t>(from) };
+            const Range rkeys = range_of(keys, halves(blocks * hk * 2 * kGdnRows * kGdnWidth)), rvalues = range_of(values, halves(blocks * V * kGdnRows)),
+                rgates = range_of(gates, floats(blocks * hv * kGdnRows * 2)), rsolutions = range_of(solutions, static_cast<std::size_t>(blocks * hv) * kGdnSolution),
+                rtail = range_of(tail, floats(channels * 3)), rwindow = range_of(window, floats(channels * 3)), rstate = range_of(state, floats(kGdnWidth * V));
+            const std::int64_t before = from == 0 ? 0 : 3;   // the convolution's rows of the pass before
+            const std::size_t value = half_rows ? sizeof(std::uint16_t) : sizeof(float);
+            const Range rqkv = range_of(at(qkv, static_cast<std::size_t>((from - before) * channels) * value), static_cast<std::size_t>((rows + before) * channels) * value);
+
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { rqkv, rwindow, range_of(taps, floats(4 * channels)), range_of(alpha, floats(T * hv)), range_of(beta, floats(T * hv)),
+                range_of(dt, floats(hv)), range_of(rate, floats(hv)) }, { rkeys, rvalues, rgates, rtail });
+            [enc setComputePipelineState:pipeline(s, half_rows ? "tsg_gdn_blocks_inputs_f16" : "tsg_gdn_blocks_inputs_f32", 1, false, 8)];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            bind(enc, qkv, 1); bind(enc, window, 2); bind(enc, taps, 3); bind(enc, alpha, 4); bind(enc, beta, 5); bind(enc, dt, 6); bind(enc, rate, 7);
+            bind(enc, keys, 8); bind(enc, values, 9); bind(enc, gates, 10); bind(enc, tail, 11);
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hk + hv / 2), static_cast<NSUInteger>(blocks), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            enc = node_encoder().next(dev, { rkeys, rgates }, { rsolutions });
+            [enc setComputePipelineState:pipeline(s, "tsg_gdn_blocks_solve", 1, false, static_cast<int>(solvers))];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            bind(enc, keys, 1); bind(enc, gates, 2); bind(enc, solutions, 3);
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hk), static_cast<NSUInteger>(blocks), 1) threadsPerThreadgroup:MTLSizeMake(32 * solvers, 1, 1)];
+            if (last)
+            {
+                enc = node_encoder().next(dev, { rtail }, { rwindow });
+                [enc setComputePipelineState:pipeline(s, "tsg_gdn_blocks_history", 1, false, 8)];
+                bind(enc, tail, 0); bind(enc, window, 1);
+                [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(channels * 3), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            const ggml_metal_buffer_id to = at(out, halves(from * V));
+            enc = node_encoder().next(dev, { rkeys, rvalues, rsolutions, rstate }, { rstate, range_of(to, halves(blocks * kGdnRows * V)) });
+            [enc setComputePipelineState:pipeline(s, "tsg_gdn_blocks_scan", 1, false)];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            bind(enc, keys, 1); bind(enc, values, 2); bind(enc, solutions, 3); bind(enc, state, 4); bind(enc, to, 5);
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(V / 16), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        s.gdn_layers.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // TSG_GRAPH_GDN_OUTPUTS: the mixer's rows [V, T] from such a node's outputs, or the halves that a dense product of them takes.
+    void run_gdn_outputs(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_dsv4_fused_desc& d)
+    {
+        using namespace tsg::metal;
+        const ggml_tensor *o = node->src[0], *z = node->src[1], *gamma = node->src[2];
+        const std::int64_t hv = d.i0, T = d.i1, V = hv * kGdnWidth;
+        const bool half_rows = node->type == GGML_TYPE_F16, half_gates = z != nullptr && z->type == GGML_TYPE_F16;
+        if (o == nullptr || z == nullptr || gamma == nullptr || o->type != GGML_TYPE_F16 || (z->type != GGML_TYPE_F32 && !half_gates) || gamma->type != GGML_TYPE_F32
+            || !ggml_is_contiguous(o) || !ggml_is_contiguous(z) || !ggml_is_contiguous(gamma) || !ggml_is_contiguous(node) || ggml_nelements(z) != V * T || ggml_nelements(gamma) != kGdnWidth
+            || node->ne[0] != V || node->ne[1] != (half_rows ? tsg::metal_step_half_rows(V, T) : T) || (!half_rows && node->type != GGML_TYPE_F32)
+            || ggml_nbytes(o) < halves(gdn_blocks(T) * kGdnRows * V))
+            throw std::runtime_error("delta-net outputs of another shape");
+        const std::int64_t blocks = half_rows ? tiles(T) * (kRowTile / kGdnRows) : gdn_blocks(T);
+        const GdnArgs a{ static_cast<std::uint32_t>(T), 0, static_cast<std::uint32_t>(hv), 0, d.f0, static_cast<std::uint32_t>(blocks - 1), 0 };
+        const ggml_metal_buffer_id from = bytes_of(o, kWho), gate = bytes_of(z, kWho), norm = bytes_of(gamma, kWho), to = bytes_of(node, kWho);
+        id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(from, halves(gdn_blocks(T) * kGdnRows * V)), range_of(gate, ggml_nbytes(z)), range_of(norm, floats(kGdnWidth)) },
+            { range_of(to, ggml_nbytes(node)) });
+        [enc setComputePipelineState:pipeline(s, std::string("tsg_gdn_blocks_outputs_") + (half_gates ? "f16" : "f32") + (half_rows ? "_halves" : ""), 1, false, 4)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        bind(enc, from, 1); bind(enc, gate, 2); bind(enc, norm, 3); bind(enc, to, 4);
+        bind(enc, half_rows ? at(to, halves(V * tiles(T) * kRowTile)) : to, 5);
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hv), static_cast<NSUInteger>(blocks), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     // ---- a step's expert layer (TSG_GRAPH_STEP_MOE)
@@ -613,6 +754,27 @@ std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows)
     return tiles(rows) * kRowTile + (static_cast<std::int64_t>(floats(rows)) + 2 * K - 1) / (2 * K);
 }
 
+bool metal_step_gdn_runs(ggml_backend* backend)
+{
+    ggml_metal_device_t dev = metal::device_of(backend);
+    if (dev == nullptr) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    @autoreleasepool { return ready(s, dev) && gdn_blocks_ready(s, dev); }
+}
+
+bool metal_step_takes_gdn(const MetalStepGdn& g)
+{
+    return g.key_heads >= 1 && g.value_heads >= 2 && g.value_heads % 2 == 0 && g.value_heads % g.key_heads == 0 && g.value_heads / g.key_heads <= 64 && g.rows > kDenseRows
+        && g.rows * (2 * g.key_heads + g.value_heads) * kGdnWidth < (std::int64_t(1) << 31);
+}
+
+std::int64_t metal_step_gdn_rows(const MetalStepGdn& g)
+{
+    const std::size_t row = halves(g.value_heads * kGdnWidth);
+    return static_cast<std::int64_t>((GdnLayout(g).bytes + row - 1) / row);
+}
+
 bool metal_step_takes_moe(const MetalStepMoe& m)
 {
     const int gate_bits = k_bits(m.gate_type), down_bits = k_bits(m.down_type);
@@ -677,6 +839,8 @@ bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             case TSG_GRAPH_STEP_MOE: run_moe(s, dev, node, *d); break;
             case TSG_GRAPH_STEP_HC_READ: run_hc_read(s, dev, node, *d); break;
             case TSG_GRAPH_STEP_HC_WRITE: run_hc_write(s, dev, node, *d); break;
+            case TSG_GRAPH_GDN_BLOCKS: run_gdn_blocks(s, dev, node, *d); break;
+            case TSG_GRAPH_GDN_OUTPUTS: run_gdn_outputs(s, dev, node, *d); break;
             default: throw std::runtime_error("not one of its nodes");
             }
             metal::node_encoder().encoded();
@@ -694,4 +858,6 @@ bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 }
 
 std::int64_t metal_step_nodes() { return state().nodes.load(std::memory_order_relaxed); }
+
+std::int64_t metal_step_gdn_layers() { return state().gdn_layers.load(std::memory_order_relaxed); }
 } // namespace tsg
