@@ -363,11 +363,12 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Which numbering of Qwen4-35B-A3B's causal DFlash2 companion <paramref name="draft"/> is, on a target of
-        /// <paramref name="hidden"/> x <paramref name="layers"/>: 0 for the llama.cpp export TensorSharp admitted first (foobarbif's,
-        /// its taps [20, 24, 28, 32, 36] the streams entering those layers, Qwen/Qwen4-35B-A3B its recorded base model), 1 for
-        /// magnitudedev's export of the same checkpoint (its norms bit-equal, its projections within Q8_0 of the other's) whose
-        /// [19, 23, 27, 31, 35] Magnitude reads as the streams leaving those layers, -1 for any other drafter. Reads the header
-        /// without throwing: a mistyped key is FromGguf's to refuse.
+        /// <paramref name="hidden"/> x <paramref name="layers"/>: 0 for llama.cpp's exports, whose taps [20, 24, 28, 32, 36] name the
+        /// layers that they enter: those that say what of a layer they read (dflash.target_feature_tap = attn_input: incoai's drafter,
+        /// trained on from RadixArk's with long contexts), and the first that TensorSharp admitted (foobarbif's of RadixArk's, whose
+        /// header does not say, Qwen/Qwen4-35B-A3B its recorded base model); 1 for magnitudedev's export of RadixArk's (its norms
+        /// bit-equal, its projections within Q8_0 of the other's) whose [19, 23, 27, 31, 35] Magnitude reads as the streams leaving
+        /// those layers; -1 for any other drafter. Reads the header without throwing: a mistyped key is FromGguf's to refuse.
         /// </summary>
         internal static int CausalDFlash2CompanionOffset(int hidden, int layers, GgufFile draft)
         {
@@ -378,10 +379,11 @@ namespace TensorSharp.Models
                 return -1;
             int[] targets = draft.Metadata.TryGetValue("dflash.target_layers", out object t) && t is int[] or uint[] ? draft.GetInt32Array("dflash.target_layers") : null;
             if (targets == null) return -1;
-            if (targets.AsSpan().SequenceEqual(stackalloc int[] { 20, 24, 28, 32, 36 })
-                && draft.Metadata.TryGetValue("general.base_model.0.repo_url", out object repo) && repo as string == "https://huggingface.co/Qwen/Qwen4-35B-A3B")
-                return 0;
-            return targets.AsSpan().SequenceEqual(stackalloc int[] { 19, 23, 27, 31, 35 }) ? 1 : -1;
+            bool says = draft.Metadata.TryGetValue("dflash.target_feature_tap", out object tap);
+            if (targets.AsSpan().SequenceEqual(stackalloc int[] { 20, 24, 28, 32, 36 }))
+                return says ? tap as string == DFlashConfig.MixerInputTap ? 0 : -1
+                    : draft.Metadata.TryGetValue("general.base_model.0.repo_url", out object repo) && repo as string == "https://huggingface.co/Qwen/Qwen4-35B-A3B" ? 0 : -1;
+            return !says && targets.AsSpan().SequenceEqual(stackalloc int[] { 19, 23, 27, 31, 35 }) ? 1 : -1;
         }
 
         private protected override bool UsesExternalBlockDrafterOnly(string draftModelPath)
