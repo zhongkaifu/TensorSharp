@@ -21,9 +21,11 @@ namespace InferenceWeb.Tests;
 /// MiniMax-H3-Image on the diffusion runtime against the legacy oracle's numbers, frozen per lane before stage S10 deleted the
 /// legacy denoiser and decoder (<see cref="MiniMaxH3ImageGoldens"/>): the runtime denoiser's six steps and the runtime
 /// decoder's pixels on the synthetic fixtures, byte for byte on a lane where the runtime gave the legacy bytes when they were
-/// frozen (ggml_metal on the M5 Pro, ggml_cuda on the RTX PRO 4500), within the bound elsewhere; the managed executor within
+/// frozen (ggml_metal on the M5 Pro, ggml_cuda on the RTX PRO 4500), within the bound elsewhere (so the decoder's on ggml_metal with
+/// TensorSharp's kernels, whose products round another way than ggml-metal's, which the lane was frozen with); the managed executor within
 /// its bound; the step's host tables (C#).
 /// </summary>
+[Collection(MetalStepKernelTests.Serial)]
 public sealed class MiniMaxH3ImageFrozenLegacyTests(ITestOutputHelper output)
 {
     private const int F32 = MiniMaxH3ImageFixture.F32, BF16 = MiniMaxH3ImageFixture.BF16, Q8_0 = MiniMaxH3ImageFixture.Q8_0,
@@ -83,7 +85,7 @@ public sealed class MiniMaxH3ImageFrozenLegacyTests(ITestOutputHelper output)
 
     public static IEnumerable<object[]> VaeCases() => MiniMaxH3ImageGoldens.VaeCases.Select(c => new object[] { c.Name });
 
-    private void VerifyDecoder(BackendType backend, string name)
+    private void VerifyDecoder(BackendType backend, string name, bool otherKernels = false)
     {
         Pin(backend);
         MiniMaxH3ImageGoldens.VaeCase c = MiniMaxH3ImageGoldens.VaeCases.Single(v => v.Name == name);
@@ -94,7 +96,7 @@ public sealed class MiniMaxH3ImageFrozenLegacyTests(ITestOutputHelper output)
         Assert.Equal(c.LatentW * MiniMaxH3ImageVaeCodec.Downsample, got.Width);
         Assert.Equal(c.LatentH * MiniMaxH3ImageVaeCodec.Downsample, got.Height);
         MiniMaxH3ImageGoldens.Check(name, MiniMaxH3ImageGoldens.LaneKey(backend), MiniMaxH3ImageGoldens.FileSha(fx.VaePath),
-            new[] { got.Pixels }, 3e-3, output.WriteLine);
+            new[] { got.Pixels }, 3e-3, output.WriteLine, otherKernels);
     }
 
     [GgmlTheory(BackendType.GgmlCpu)]
@@ -103,7 +105,11 @@ public sealed class MiniMaxH3ImageFrozenLegacyTests(ITestOutputHelper output)
 
     [GgmlTheory(BackendType.GgmlMetal)]
     [MemberData(nameof(VaeCases))]
-    public void DecodedPixelsAreTheFrozenLegacyPixelsOnGgmlMetal(string name) => VerifyDecoder(BackendType.GgmlMetal, name);
+    public void DecodedPixelsAreTheFrozenLegacyPixelsOnGgmlMetal(string name)
+    {
+        using (new MetalStepParts(0)) VerifyDecoder(BackendType.GgmlMetal, name);
+        VerifyDecoder(BackendType.GgmlMetal, name, otherKernels: true);
+    }
 
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(VaeCases))]

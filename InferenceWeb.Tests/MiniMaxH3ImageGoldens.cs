@@ -191,8 +191,11 @@ internal static class MiniMaxH3ImageGoldens
     /// where they were frozen on this lane and the runtime gave their bytes then, else within <paramref name="bound"/> (the
     /// largest sampled difference over the output's largest magnitude, and the sample's relative L2). Returns what was checked.
     /// </summary>
+    /// <param name="otherKernels">The outputs come from other kernels than the lane was frozen with (TensorSharp's on ggml_metal, whose
+    /// products round another way than ggml-metal's): held like another lane's.</param>
     internal static string Check(string caseName, string lane, string fixtureSha256, IReadOnlyList<float[]> got, double bound,
-        Action<string> log) => CheckAgainst(Find(caseName, lane, fixtureSha256) ?? Find(caseName, lane), caseName, lane, fixtureSha256, got, bound, log);
+        Action<string> log, bool otherKernels = false) => CheckAgainst(Find(caseName, lane, fixtureSha256) ?? Find(caseName, lane), caseName,
+            otherKernels ? lane + ", TensorSharp's kernels" : lane, fixtureSha256, got, bound, log);
 
     /// <summary><see cref="Check"/> against a given frozen case (bytes only when it was frozen on <paramref name="lane"/>).</summary>
     internal static string CheckAgainst(Case frozen, string caseName, string lane, string fixtureSha256, IReadOnlyList<float[]> got,

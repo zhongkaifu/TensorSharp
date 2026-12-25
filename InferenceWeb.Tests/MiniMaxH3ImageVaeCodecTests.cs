@@ -70,11 +70,11 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
         if (backend == BackendType.GgmlMetal)
             using (new MetalStepParts(0))
             using (var frozen = new MiniMaxH3ImageVaeCodec(fx.VaePath, backend) { BatchLimit = batchLimit })
-                Check(frozen, bytes: true);
+                Check(frozen);
         var codec = new MiniMaxH3ImageVaeCodec(fx.VaePath, backend) { BatchLimit = batchLimit };
         try
         {
-            Check(codec, bytes: backend != BackendType.GgmlMetal);
+            Check(codec, otherKernels: backend == BackendType.GgmlMetal);
             return codec;
         }
         catch
@@ -83,12 +83,9 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
             throw;
         }
 
-        void Check(MiniMaxH3ImageVaeCodec decoder, bool bytes)
-        {
-            string lane = MiniMaxH3ImageGoldens.LaneKey(backend), fixture = MiniMaxH3ImageGoldens.FileSha(fx.VaePath);
-            MiniMaxH3ImageGoldens.CheckAgainst(MiniMaxH3ImageGoldens.Find(name, lane, fixture) ?? MiniMaxH3ImageGoldens.Find(name, lane), name,
-                bytes ? lane : lane + ", TensorSharp's kernels", fixture, new[] { decoder.Decode(latent, c.LatentH, c.LatentW).Pixels }, 3e-3, output.WriteLine);
-        }
+        void Check(MiniMaxH3ImageVaeCodec decoder, bool otherKernels = false)
+            => MiniMaxH3ImageGoldens.Check(name, MiniMaxH3ImageGoldens.LaneKey(backend), MiniMaxH3ImageGoldens.FileSha(fx.VaePath),
+                new[] { decoder.Decode(latent, c.LatentH, c.LatentW).Pixels }, 3e-3, output.WriteLine, otherKernels);
     }
 
     /// <summary>A row of 11 tiles (a 2048-pixel-wide canvas) is one program on ggml_cpu, whose graph the legacy decoder could
