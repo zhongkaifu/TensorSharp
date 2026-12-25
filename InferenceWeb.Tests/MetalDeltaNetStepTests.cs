@@ -251,6 +251,38 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         return Enumerable.Range(0, n).Select(r => plan.Outputs[0][(r * layer.V)..((r + 1) * layer.V)]).ToArray();
     }
 
+    /// <summary>Runs a prompt's rows through the layer as one region (GraphFusion.DeltaNetPrompt), whose own ops return NaN.</summary>
+    private static float[][] Prompt(Layer layer, Weights weights, Sequence sequence, float[][] rows)
+    {
+        int n = rows.Length, w = layer.HeadWidth;
+        var g = new GraphProgramBuilder(record: true);
+        int[] widths = [layer.Channels, layer.V, layer.ValueHeads, layer.ValueHeads];
+        var values = new float[4][];
+        var blocks = new int[4];
+        for (int b = 0, at = 0; b < 4; at += widths[b++])
+        {
+            int from = at, width = widths[b];
+            blocks[b] = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [width, n], IntPtr.Zero, (long)Floats * width * n);
+            values[b] = rows.SelectMany(r => r[from..(from + width)]).ToArray();
+        }
+        g.BeginFused(GraphFusion.DeltaNetPrompt, [.. blocks, .. weights.Leaves(g), sequence.WindowLeaf(g), sequence.StateView(g)],
+            [w, layer.KeyHeads, w, layer.ValueHeads, layer.Sigmoid ? 1 : 0, layer.Taps], [Eps]);
+        int result = g.Op(GraphOp.Reshape, [g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, blocks[1])], [], [float.NaN])], [w, layer.ValueHeads, n]);
+        g.EndFused([result]);
+        g.Output(g.Op(GraphOp.Reshape, [result], [layer.V, n]), (long)layer.V * n);
+        using IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: false, reorder: false));
+        GCHandle[] pins = values.Select(v => GCHandle.Alloc(v, GCHandleType.Pinned)).ToArray();
+        try
+        {
+            Assert.True(plan.Run(blocks, pins.Select(p => p.AddrOfPinnedObject()).ToArray(), values.Select(v => (long)Floats * v.Length).ToArray()), plan.LastError);
+        }
+        finally
+        {
+            foreach (GCHandle pin in pins) pin.Free();
+        }
+        return Enumerable.Range(0, n).Select(r => plan.Outputs[0][(r * layer.V)..((r + 1) * layer.V)]).ToArray();
+    }
+
     /// <summary>Takes the first rows of each layer's last window into its state and convolution window.</summary>
     private static void Commit(Layer layer, Sequence[] layers, int rows, int kept)
     {
@@ -409,6 +441,39 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         {
             foreach (Sequence s in sequences) s.Dispose();
         }
+    }
+
+    /// <summary>A prompt's rows, 17 at the least: every row's output is the recurrence's after the rows before it, and the state and the
+    /// convolution window they leave are what the next prompt and the steps behind it go on from.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(16, 32, 17, 40)]
+    [InlineData(2, 4, 100, 33)]
+    [InlineData(1, 2, 1100, 17)]
+    [InlineData(3, 6, 257, 64)]
+    public void APromptsRowsAreTheRecurrencesRows(int keyHeads, int valueHeads, int first, int second)
+    {
+        if (!KernelsRun()) return;
+        var layer = new Layer(keyHeads, valueHeads, sigmoid: true);
+        using var weights = new Weights(layer);
+        using var sequence = new Sequence(layer, 7);
+        float[][] rows = layer.Rows(first + second + 2, 19);
+        var y = new List<float[]>();
+        long before = GgmlBasicOps.TsmGdnPromptCount();
+        Assert.Equal(2, Served(GraphFusion.DeltaNetPrompt, () =>
+        {
+            y.AddRange(Prompt(layer, weights, sequence, rows[..first]));
+            y.AddRange(Prompt(layer, weights, sequence, rows[first..(first + second)]));
+        }));
+        Assert.Equal(2, GgmlBasicOps.TsmGdnPromptCount() - before);
+        for (int t = first + second; t < rows.Length; t++) y.Add(Step(layer, weights, [sequence], [rows[t]], window: false, packed: false)[0]);
+        (float[] Window, float[] State) after = sequence.Read();
+        var exact = new Exact(layer, sequence.InitialWindow, sequence.InitialState);
+        double worst = 0;
+        for (int t = 0; t < rows.Length; t++) worst = Math.Max(worst, Error(y[t], exact.Row(rows[t])));
+        double state = Error(after.State, exact.State);
+        output.WriteLine($"{keyHeads} key and {valueHeads} value heads, {first} and {second} rows: outputs within {worst:E2}, the state within {state:E2}");
+        Assert.True(worst <= 1e-5 && state <= 1e-5, $"outputs {worst:E2}, state {state:E2}");
+        Assert.Equal(0, Error(after.Window, exact.Window));
     }
 
     /// <summary>A verify window: every row's output is the recurrence's after the rows before it, with the same bits in a window of

@@ -11,6 +11,7 @@
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
 #include "../tsg_metal_compile_options.h"
+#include "../tsg_metal_encoder.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -71,12 +72,6 @@ namespace
         std::uint64_t event_value = 0;     // the last value a pass used
         std::size_t xp_bytes = 0, h_bytes = 0, ye_bytes = 0;
         std::vector<int> plan_host;
-        // gdn_prompt_encode's scratch: normalized q / k, conv'd v, gate+beta, k.q, the scan's output, the staged tail
-        id<MTLBuffer> gqn = nil, gkn = nil, gvc = nil, ggb = nil, gkq = nil, go = nil, ghist = nil;
-        std::size_t gqn_bytes = 0, gkn_bytes = 0, gvc_bytes = 0, ggb_bytes = 0, gkq_bytes = 0, go_bytes = 0, ghist_bytes = 0;
-        // qsa_select_encode's scratch: the per-token block scores; qsa_attn_encode's: the queries in half
-        id<MTLBuffer> qs = nil, qh = nil;
-        std::size_t qs_bytes = 0, qh_bytes = 0;
         // The tensor-API library (tsm_mpp_source.inc, Metal language 4.0), compiled on first use: 0 untried, 1 ready,
         // -1 not available on this device or SDK (the simdgroup kernels run instead).
         id<MTLLibrary> library_mpp = nil;
@@ -87,9 +82,6 @@ namespace
         id<MTLLibrary> library_mm = nil;
         int mm_state = 0;
         std::map<std::string, id<MTLComputePipelineState>> pipelines_mm;
-        // hc_read_encode's scratch: xn in fp16, the down GEMM's output, silu(down) in fp16, the fp16 weights
-        id<MTLBuffer> hr_xnh = nil, hr_v = nil, hr_lo = nil, hr_wd = nil, hr_wu = nil;
-        std::size_t hr_xnh_bytes = 0, hr_v_bytes = 0, hr_lo_bytes = 0, hr_wd_bytes = 0, hr_wu_bytes = 0;
         // df_tail_run's scratch: the head's operand in fp16 and its sub-block sums, the logits, the top-k partials, the
         // candidates and the lattice
         id<MTLBuffer> df_xh = nil, df_xs = nil, df_logits = nil, df_cval = nil, df_cidx = nil, df_tok = nil, df_out = nil;
@@ -139,10 +131,6 @@ namespace
         s.event = nil;
         s.event_value = 0;
         s.xp_bytes = s.h_bytes = s.ye_bytes = 0;
-        s.gqn = s.gkn = s.gvc = s.ggb = s.gkq = s.go = s.ghist = nil;
-        s.gqn_bytes = s.gkn_bytes = s.gvc_bytes = s.ggb_bytes = s.gkq_bytes = s.go_bytes = s.ghist_bytes = 0;
-        s.qs = s.qh = nil;
-        s.qs_bytes = s.qh_bytes = 0;
         s.library_mpp = nil;
         s.mpp_state = 0;
         s.pipelines_mpp.clear();
@@ -926,7 +914,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         p.event = nil;
     }
 
-    // ---- prompt GDN (tsm_moe.h GdnPromptIO)
+    // ---- prompt GDN (tsm_moe.h TSG_METAL_GDN_PROMPT)
     namespace
     {
         struct TsmGdnArgs { std::uint32_t n_tok, h_k, h_v, channels; float eps; std::uint32_t pad; };
@@ -978,134 +966,28 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             && h_k > 0 && h_v > 0 && h_v % 2 == 0 && h_v % h_k == 0;
     }
 
-    bool gdn_prompt_encode(ggml_backend* backend, const GdnPromptIO& io)
-    {
-        try
-        {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm gdn: not a Metal backend");
-            if (io.T <= 0 || io.channels != 2 * io.h_k * 128 + io.h_v * 128)
-                throw std::runtime_error("tsm gdn: shapes do not match the kernels");
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            @autoreleasepool
-            {
-                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                ensure_library(s, device);
-                const std::size_t T = static_cast<std::size_t>(io.T);
-                s.gqn = grow(s, s.gqn, s.gqn_bytes, T * io.h_k * 128 * sizeof(float));
-                s.gkn = grow(s, s.gkn, s.gkn_bytes, T * io.h_k * 128 * sizeof(float));
-                s.gvc = grow(s, s.gvc, s.gvc_bytes, T * io.h_v * 128 * sizeof(float));
-                s.ggb = grow(s, s.ggb, s.ggb_bytes, T * io.h_v * 2 * sizeof(float));
-                s.gkq = grow(s, s.gkq, s.gkq_bytes, T * io.h_k * sizeof(float));
-                s.go = grow(s, s.go, s.go_bytes, T * io.h_v * 128 * sizeof(float));
-                s.ghist = grow(s, s.ghist, s.ghist_bytes, static_cast<std::size_t>(io.channels) * 3 * sizeof(float));
-                const TsmGdnArgs args{static_cast<std::uint32_t>(io.T), static_cast<std::uint32_t>(io.h_k),
-                    static_cast<std::uint32_t>(io.h_v), static_cast<std::uint32_t>(io.channels), io.eps, 0};
-                const ggml_metal_buffer_id qkv = tensor_id(io.qkv), z = tensor_id(io.z), al = tensor_id(io.alpha),
-                    be = tensor_id(io.beta), cw = tensor_id(io.conv_w), dt = tensor_id(io.dt), sa = tensor_id(io.a),
-                    nw = tensor_id(io.norm_w), hist = tensor_id(io.conv_state), st = tensor_id(io.ssm_state),
-                    y = tensor_id(io.y);
-
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];   // serial: each pass sees the last
-                [enc setComputePipelineState:pipeline(s, "tsm_gdn_pre")];
-                bind(enc, qkv, 0, 0); bind(enc, hist, 0, 1); bind(enc, cw, 0, 2); bind(enc, al, 0, 3); bind(enc, be, 0, 4);
-                bind(enc, dt, 0, 5); bind(enc, sa, 0, 6);
-                [enc setBuffer:s.gqn offset:0 atIndex:7]; [enc setBuffer:s.gkn offset:0 atIndex:8];
-                [enc setBuffer:s.gvc offset:0 atIndex:9]; [enc setBuffer:s.ggb offset:0 atIndex:10];
-                [enc setBuffer:s.gkq offset:0 atIndex:11]; [enc setBuffer:s.ghist offset:0 atIndex:12];
-                [enc setBytes:&args length:sizeof(args) atIndex:13];
-                [enc dispatchThreadgroups:MTLSizeMake(io.h_k + io.h_v / 2, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                [enc setComputePipelineState:pipeline(s, "tsm_gdn_hist_store")];
-                [enc setBuffer:s.ghist offset:0 atIndex:0]; bind(enc, hist, 0, 1);
-                [enc setBytes:&args length:sizeof(args) atIndex:2];
-                const NSUInteger hist_n = static_cast<NSUInteger>(io.channels) * 3;
-                [enc dispatchThreadgroups:MTLSizeMake((hist_n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                [enc setComputePipelineState:pipeline(s, "tsm_gdn_scan")];
-                bind(enc, st, 0, 0);
-                [enc setBuffer:s.gqn offset:0 atIndex:1]; [enc setBuffer:s.gkn offset:0 atIndex:2];
-                [enc setBuffer:s.gvc offset:0 atIndex:3]; [enc setBuffer:s.ggb offset:0 atIndex:4];
-                [enc setBuffer:s.gkq offset:0 atIndex:5]; [enc setBuffer:s.go offset:0 atIndex:6];
-                [enc setBytes:&args length:sizeof(args) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(io.h_v) * 4, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                [enc setComputePipelineState:pipeline(s, "tsm_gdn_post")];
-                [enc setBuffer:s.go offset:0 atIndex:0]; bind(enc, z, 0, 1); bind(enc, nw, 0, 2); bind(enc, y, 0, 3);
-                [enc setBytes:&args length:sizeof(args) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(io.h_v, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                [enc endEncoding];
-                [cb commit];
-                s.last = cb;
-            }
-            g_gdn_prompt_count.fetch_add(1, std::memory_order_relaxed);
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true))
-                std::fprintf(stderr, "[tsm] prompt GDN layers run on TensorSharp's kernels (Strata's gdn_prompt: pre, scan, "
-                    "post; TS_METAL_GDN_PROMPT=0 keeps ggml's ops)\n");
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return false;
-        }
-    }
-
-    long long gdn_prompt_count() { return g_gdn_prompt_count.load(std::memory_order_relaxed); }
-
-    // ---- prompt hyper-connection passes (tsm_moe.h hc_*)
     namespace
     {
-        struct TsmHcArgs { std::uint32_t n_tok, n_embd, hc, pad; };
-        static_assert(sizeof(TsmHcArgs) == 16, "TsmHcArgs must match tsm_hc_prompt.metal");
-        std::atomic<long long> g_hc_prompt_count{0};
-
-        void require_f32(const ggml_tensor* t, std::int64_t elems, const char* what)
-        {
-            if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != elems)
-                throw std::runtime_error(std::string("tsm hc: ") + what + " is not a contiguous F32 tensor of the shape");
-        }
-
-        // One dispatch of `name` over (ceil(n / 256), T) threadgroups of 256, on ggml-metal's queue.
-        bool hc_encode(ggml_backend* backend, const char* name, std::initializer_list<const ggml_tensor*> tensors,
-                       const TsmHcArgs& args)
+        // One of the graph builder's own nodes: `encode` puts its passes in the encoder the nodes share (tsg_metal_encoder.h). With
+        // `wait`, submits and waits. False with set_last_error on a failure.
+        template <typename Encode>
+        bool run_node(ggml_backend* backend, bool wait, Encode encode)
         {
             try
             {
                 ggml_metal_device_t dev = metal_device(backend);
-                if (dev == nullptr) throw std::runtime_error("tsm hc: not a Metal backend");
-                std::vector<ggml_metal_buffer_id> ids;
-                for (const ggml_tensor* t : tensors) ids.push_back(tensor_id(t));
+                if (dev == nullptr) throw std::runtime_error("tsm: not a Metal backend");
                 State& s = state();
                 std::lock_guard<std::mutex> lock(s.mu);
                 @autoreleasepool
                 {
                     id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
                     ensure_library(s, device);
-                    id<MTLCommandBuffer> cb = [queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:pipeline(s, name)];
-                    int index = 0;
-                    for (const ggml_metal_buffer_id& bid : ids) bind(enc, bid, 0, index++);
-                    [enc setBytes:&args length:sizeof(args) atIndex:index];
-                    [enc dispatchThreadgroups:MTLSizeMake((args.n_embd + 255) / 256, args.n_tok, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc endEncoding];
-                    [cb commit];
-                    s.last = cb;
+                    encode(s, dev, device);
+                    tsg::metal::node_encoder().encoded();
+                    if (wait) tsg::metal::node_encoder().wait();
                 }
-                g_hc_prompt_count.fetch_add(1, std::memory_order_relaxed);
-                static std::atomic<bool> reported{false};
-                if (!reported.exchange(true))
-                    std::fprintf(stderr, "[tsm] prompt hyper-connection passes run on TensorSharp's kernels (mix, scatter; "
-                        "TS_METAL_HC_PROMPT=0 keeps ggml's ops)\n");
-                return true;
+                return !(wait && tsg::metal::node_encoder().failed());
             }
             catch (const std::exception& e)
             {
@@ -1113,48 +995,114 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 return false;
             }
         }
-    }
 
-    bool hc_prompt_supported(ggml_backend* backend)
-    {
-        const char* e = std::getenv("TS_METAL_HC_PROMPT");
-        if (e && e[0] == '0') return false;
-        return metal_device(backend) != nullptr;
-    }
-
-    bool hc_mix_encode(ggml_backend* backend, const ggml_tensor* xn, const ggml_tensor* G, ggml_tensor* mixed,
-                       int n_embd, int hc, int T)
-    {
-        try
+        // What lies behind a node's output rows, each part on 256 bytes.
+        struct Behind
         {
-            const std::int64_t n = n_embd, wide = static_cast<std::int64_t>(hc) * n_embd * T;
-            require_f32(xn, wide, "xn"); require_f32(G, wide, "G"); require_f32(mixed, n * T, "mixed");
-        }
-        catch (const std::exception& e) { tsg::set_last_error(e.what()); return false; }
-        const TsmHcArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_embd), static_cast<std::uint32_t>(hc), 0};
-        return hc_encode(backend, "tsm_hc_mix", {xn, G, mixed}, args);
-    }
+            std::size_t end;
+            std::size_t place(std::size_t bytes) { const std::size_t from = (end + 255) & ~std::size_t(255); end = from + bytes; return from; }
+        };
 
-    bool hc_scatter_encode(ggml_backend* backend, const ggml_tensor* res, const ggml_tensor* b, const ggml_tensor* inject,
-                           ggml_tensor* out, int n_embd, int hc, int T)
-    {
-        try
+        constexpr std::int64_t kGdnBlock = 1024;   // the rows of a prompt that a layer's passes keep between them at a time
+
+        struct GdnPromptLayout
         {
-            const std::int64_t n = n_embd, wide = static_cast<std::int64_t>(hc) * n_embd * T;
-            require_f32(res, wide, "res"); require_f32(b, n * T, "b");
-            require_f32(inject, static_cast<std::int64_t>(hc) * T, "inject"); require_f32(out, wide, "out");
-        }
-        catch (const std::exception& e) { tsg::set_last_error(e.what()); return false; }
-        const TsmHcArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_embd), static_cast<std::uint32_t>(hc), 0};
-        return hc_encode(backend, "tsm_hc_scatter", {res, b, inject, out}, args);
+            std::size_t qn, kn, vc, gb, kq, o, hist, bytes;
+            GdnPromptLayout(std::int64_t T, std::int64_t h_k, std::int64_t h_v)
+            {
+                const std::size_t rows = static_cast<std::size_t>(std::min(T, kGdnBlock)) * sizeof(float);
+                Behind b{static_cast<std::size_t>(T * h_v * 128) * sizeof(float)};
+                qn = b.place(rows * h_k * 128);
+                kn = b.place(rows * h_k * 128);
+                vc = b.place(rows * h_v * 128);
+                gb = b.place(rows * h_v * 2);
+                kq = b.place(rows * h_k);
+                o = b.place(rows * h_v * 128);
+                hist = b.place(static_cast<std::size_t>(2 * h_k + h_v) * 128 * 3 * sizeof(float));
+                bytes = b.end;
+            }
+        };
     }
 
-    long long hc_prompt_count() { return g_hc_prompt_count.load(std::memory_order_relaxed); }
+    std::int64_t gdn_prompt_rows(std::int64_t T, int h_k, int h_v)
+    {
+        const std::size_t row = static_cast<std::size_t>(h_v) * 128 * sizeof(float);
+        return static_cast<std::int64_t>((GdnPromptLayout(T, h_k, h_v).bytes + row - 1) / row);
+    }
 
-    // ---- prompt QSA selection (tsm_moe.h qsa_select_*)
+    bool gdn_prompt_run(ggml_backend* backend, ggml_tensor* node, bool wait)
+    {
+        const bool ran = run_node(backend, wait, [&](State& s, ggml_metal_device_t dev, id<MTLDevice>) {
+            using tsg::metal::Range;
+            const tsg_dsv4_fused_desc* d = tsg::metal::own_desc(node);
+            const std::int64_t h_k = d->i0, h_v = d->i1, V = h_v * 128, channels = 2 * h_k * 128 + V, rows = node->src[0]->ne[1];
+            const std::int64_t widths[] = {channels, V, h_v, h_v, 4 * channels, h_v, h_v, 128, 3 * channels, 128 * V};
+            for (int i = 0; i < 10; i++)
+                if (const ggml_tensor* t = node->src[i]; t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != widths[i] * (i < 4 ? rows : 1))
+                    throw std::runtime_error("tsm gdn: shapes do not match the kernels");
+            const GdnPromptLayout l(rows, h_k, h_v);
+            if (ggml_nbytes(node) < l.bytes) throw std::runtime_error("tsm gdn: the node has no room for its passes");
+            const auto at = [](ggml_metal_buffer_id id, std::size_t offset) { id.offs += offset; return id; };
+            const auto floats = [](std::int64_t n) { return static_cast<std::size_t>(n) * sizeof(float); };
+            const auto range = [](const ggml_metal_buffer_id& id, std::size_t bytes) { return tsg::metal::range_of(id, bytes); };
+            const ggml_metal_buffer_id out = tensor_id(node), qn = at(out, l.qn), kn = at(out, l.kn), vc = at(out, l.vc), gb = at(out, l.gb), kq = at(out, l.kq),
+                o = at(out, l.o), tail = at(out, l.hist), cw = tensor_id(node->src[4]), dt = tensor_id(node->src[5]), sa = tensor_id(node->src[6]),
+                nw = tensor_id(node->src[7]), hist = tensor_id(node->src[8]), st = tensor_id(node->src[9]);
+            // A block's convolution begins with the history the block before it stored, as a chunk's does with the chunk's before.
+            for (std::int64_t from = 0; from < rows; from += kGdnBlock)
+            {
+                const std::int64_t T = std::min(kGdnBlock, rows - from);
+                const TsmGdnArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(h_k), static_cast<std::uint32_t>(h_v),
+                    static_cast<std::uint32_t>(channels), d->f0, 0};
+                const ggml_metal_buffer_id qkv = at(tensor_id(node->src[0]), floats(from * channels)), z = at(tensor_id(node->src[1]), floats(from * V)),
+                    al = at(tensor_id(node->src[2]), floats(from * h_v)), be = at(tensor_id(node->src[3]), floats(from * h_v)), y = at(out, floats(from * V));
+                const Range rqn = range(qn, floats(T * h_k * 128)), rkn = range(kn, floats(T * h_k * 128)), rvc = range(vc, floats(T * V)),
+                    rgb = range(gb, floats(T * h_v * 2)), rkq = range(kq, floats(T * h_k)), ro = range(o, floats(T * V)),
+                    rtail = range(tail, floats(channels * 3)), rhist = range(hist, floats(channels * 3)), rst = range(st, floats(128 * V));
+
+                id<MTLComputeCommandEncoder> enc = tsg::metal::node_encoder().next(dev, {range(qkv, floats(T * channels)), rhist, range(cw, floats(4 * channels)),
+                    range(al, floats(T * h_v)), range(be, floats(T * h_v)), range(dt, floats(h_v)), range(sa, floats(h_v))}, {rqn, rkn, rvc, rgb, rkq, rtail});
+                [enc setComputePipelineState:pipeline(s, "tsm_gdn_pre")];
+                bind(enc, qkv, 0, 0); bind(enc, hist, 0, 1); bind(enc, cw, 0, 2); bind(enc, al, 0, 3); bind(enc, be, 0, 4);
+                bind(enc, dt, 0, 5); bind(enc, sa, 0, 6); bind(enc, qn, 0, 7); bind(enc, kn, 0, 8); bind(enc, vc, 0, 9); bind(enc, gb, 0, 10);
+                bind(enc, kq, 0, 11); bind(enc, tail, 0, 12);
+                [enc setBytes:&args length:sizeof(args) atIndex:13];
+                [enc dispatchThreadgroups:MTLSizeMake(h_k + h_v / 2, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc = tsg::metal::node_encoder().next(dev, {rtail}, {rhist});
+                [enc setComputePipelineState:pipeline(s, "tsm_gdn_hist_store")];
+                bind(enc, tail, 0, 0); bind(enc, hist, 0, 1);
+                [enc setBytes:&args length:sizeof(args) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((channels * 3 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc = tsg::metal::node_encoder().next(dev, {rst, rqn, rkn, rvc, rgb, rkq}, {rst, ro});
+                [enc setComputePipelineState:pipeline(s, "tsm_gdn_scan")];
+                bind(enc, st, 0, 0); bind(enc, qn, 0, 1); bind(enc, kn, 0, 2); bind(enc, vc, 0, 3); bind(enc, gb, 0, 4); bind(enc, kq, 0, 5);
+                bind(enc, o, 0, 6);
+                [enc setBytes:&args length:sizeof(args) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(h_v * 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                enc = tsg::metal::node_encoder().next(dev, {ro, range(z, floats(T * V)), range(nw, floats(128))}, {range(y, floats(T * V))});
+                [enc setComputePipelineState:pipeline(s, "tsm_gdn_post")];
+                bind(enc, o, 0, 0); bind(enc, z, 0, 1); bind(enc, nw, 0, 2); bind(enc, y, 0, 3);
+                [enc setBytes:&args length:sizeof(args) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(h_v, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        });
+        if (!ran) return false;
+        g_gdn_prompt_count.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true))
+            std::fprintf(stderr, "[tsm] prompt GDN layers run on TensorSharp's kernels (Strata's gdn_prompt: pre, scan, "
+                "post; TS_METAL_GDN_PROMPT=0 keeps ggml's ops)\n");
+        return true;
+    }
+
+    long long gdn_prompt_count() { return g_gdn_prompt_count.load(std::memory_order_relaxed); }
+
+    // ---- a prompt's attention over chosen cells (tsm_moe.h TSG_METAL_SELECTED_ATTENTION)
     namespace
     {
-        struct TsmQsaArgs { std::uint32_t n_tok, n_cells, n_blocks, heads, width, write_mask, write_idx, pad; };
         struct TsmQsaAttnArgs
         {
             std::uint32_t n_tok, n_head, n_head_kv, n_cells, width, k_row, k_head, v_row, v_head;
@@ -1163,8 +1111,6 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         };
         static_assert(sizeof(TsmQsaAttnArgs) == 48, "TsmQsaAttnArgs must match tsm_qsa_prompt.metal");
         std::atomic<long long> g_qsa_attn_count{0};
-        static_assert(sizeof(TsmQsaArgs) == 32, "TsmQsaArgs must match tsm_qsa_prompt.metal");
-        std::atomic<long long> g_qsa_select_count{0};
 
         void require_type(const ggml_tensor* t, ggml_type type, std::int64_t elems, const char* what)
         {
@@ -1172,84 +1118,6 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 throw std::runtime_error(std::string("tsm qsa: ") + what + " is not a contiguous tensor of the type and shape");
         }
     }
-
-    bool qsa_select_supported(ggml_backend* backend)
-    {
-        const char* e = std::getenv("TS_METAL_QSA_SELECT");
-        if (e && e[0] == '0') return false;
-        return metal_device(backend) != nullptr;
-    }
-
-    bool qsa_select_encode(ggml_backend* backend, const ggml_tensor* scores, const ggml_tensor* bias,
-                           const ggml_tensor* cell_blocks, const ggml_tensor* mask_in, ggml_tensor* mask_out,
-                           ggml_tensor* idx, ggml_tensor* cnt, int T, int n_cells, int n_blocks, int heads, int width)
-    {
-        try
-        {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm qsa: not a Metal backend");
-            if (T <= 0 || n_cells <= 0 || n_blocks <= 0 || heads <= 0 || width <= 0)
-                throw std::runtime_error("tsm qsa: empty selection");
-            const std::int64_t t = T, cells = n_cells, blocks = n_blocks;
-            require_type(scores, GGML_TYPE_F32, blocks * heads * t, "scores");
-            require_type(bias, GGML_TYPE_F32, blocks * t, "bias");
-            require_type(cell_blocks, GGML_TYPE_I32, cells, "cell_blocks");
-            require_type(mask_in, GGML_TYPE_F16, cells * t, "mask_in");
-            if (mask_out == nullptr && idx == nullptr) throw std::runtime_error("tsm qsa: nothing to write");
-            if (mask_out) require_type(mask_out, GGML_TYPE_F16, cells * t, "mask_out");
-            if (idx)
-            {
-                require_type(idx, GGML_TYPE_I32, static_cast<std::int64_t>(width) * t, "idx");
-                require_type(cnt, GGML_TYPE_I32, t, "cnt");
-            }
-            const ggml_metal_buffer_id sc = tensor_id(scores), bi = tensor_id(bias), cb = tensor_id(cell_blocks),
-                mi = tensor_id(mask_in);
-            // Unwritten outputs are bound to an input (nothing reads or writes them).
-            const ggml_metal_buffer_id mo = mask_out ? tensor_id(mask_out) : mi;
-            const ggml_metal_buffer_id ix = idx ? tensor_id(idx) : cb, cn = idx ? tensor_id(cnt) : cb;
-            const TsmQsaArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_cells),
-                static_cast<std::uint32_t>(n_blocks), static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(width),
-                mask_out ? 1u : 0u, idx ? 1u : 0u, 0};
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            @autoreleasepool
-            {
-                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                ensure_library(s, device);
-                s.qs = grow(s, s.qs, s.qs_bytes, static_cast<std::size_t>(blocks * t) * sizeof(float));
-                id<MTLCommandBuffer> cmd = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];   // serial: select reads the scores
-                [enc setComputePipelineState:pipeline(s, "tsm_qsa_block_scores")];
-                bind(enc, sc, 0, 0); bind(enc, bi, 0, 1);
-                [enc setBuffer:s.qs offset:0 atIndex:2];
-                [enc setBytes:&args length:sizeof(args) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((n_blocks + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc setComputePipelineState:pipeline(s, "tsm_qsa_select")];
-                [enc setBuffer:s.qs offset:0 atIndex:0];
-                bind(enc, cb, 0, 1); bind(enc, mi, 0, 2); bind(enc, mo, 0, 3);
-                [enc setBytes:&args length:sizeof(args) atIndex:4];
-                bind(enc, ix, 0, 5); bind(enc, cn, 0, 6);
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
-                [cmd commit];
-                s.last = cmd;
-            }
-            g_qsa_select_count.fetch_add(1, std::memory_order_relaxed);
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true))
-                std::fprintf(stderr, "[tsm] prompt QSA selection runs on TensorSharp's kernels (block scores, radix select; "
-                    "TS_METAL_QSA_SELECT=0 keeps ggml's ops)\n");
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return false;
-        }
-    }
-
-    long long qsa_select_count() { return g_qsa_select_count.load(std::memory_order_relaxed); }
 
     // Whether the attention over the chosen cells runs on the tensor-API kernel here (compiles it on first use).
     bool qsa_attn_tensor_api(ggml_backend* backend)
@@ -1290,69 +1158,6 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             && n_head / n_head_kv <= 16 && kv_type == GGML_TYPE_F16 && n_cells >= min_cells;
     }
 
-    bool qsa_attn_encode(ggml_backend* backend, const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
-                         const ggml_tensor* idx, const ggml_tensor* cnt, const ggml_tensor* mask_in, ggml_tensor* out,
-                         int T, int n_head, int n_head_kv, int n_cells, int width, float scale)
-    {
-        try
-        {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm qsa attn: not a Metal backend");
-            const std::int64_t t = T, D = 256;
-            require_type(q, GGML_TYPE_F32, D * t * n_head, "q");
-            require_type(out, GGML_TYPE_F32, D * n_head * t, "out");
-            require_type(idx, GGML_TYPE_I32, static_cast<std::int64_t>(width) * t, "idx");
-            require_type(cnt, GGML_TYPE_I32, t, "cnt");
-            require_type(mask_in, GGML_TYPE_F16, static_cast<std::int64_t>(n_cells) * t, "mask_in");
-            for (const ggml_tensor* c : {k, v})
-                if (c == nullptr || c->type != GGML_TYPE_F16 || c->ne[0] != D || c->nb[0] != 2 || c->ne[2] != n_head_kv
-                    || c->ne[1] < n_cells || c->nb[1] % 8 != 0 || c->nb[2] % 8 != 0)
-                    throw std::runtime_error("tsm qsa attn: the cache is not F16 [256, cells, kv heads] with aligned rows");
-            const ggml_metal_buffer_id qi = tensor_id(q), ki = tensor_id(k), vi = tensor_id(v), xi = tensor_id(idx),
-                ci = tensor_id(cnt), mi = tensor_id(mask_in), oi = tensor_id(out);
-            const TsmQsaAttnArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_head),
-                static_cast<std::uint32_t>(n_head_kv), static_cast<std::uint32_t>(n_cells), static_cast<std::uint32_t>(width),
-                static_cast<std::uint32_t>(k->nb[1] / 2), static_cast<std::uint32_t>(k->nb[2] / 2),
-                static_cast<std::uint32_t>(v->nb[1] / 2), static_cast<std::uint32_t>(v->nb[2] / 2), scale, 0, 0};
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            @autoreleasepool
-            {
-                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                ensure_library(s, device);
-                s.qh = grow(s, s.qh, s.qh_bytes, static_cast<std::size_t>(n_head_kv) * 16 * t * D * sizeof(std::uint16_t));
-                id<MTLCommandBuffer> cmd = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];   // serial: the attention reads qh
-                [enc setComputePipelineState:pipeline(s, "tsm_qsa_q_half")];
-                bind(enc, qi, 0, 0);
-                [enc setBuffer:s.qh offset:0 atIndex:1];
-                [enc setBytes:&args length:sizeof(args) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(16, T, n_head_kv) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc setComputePipelineState:mpp_available(s, device) ? pipeline_mpp(s, "tsm_qsa_attn_mm")
-                                                                       : pipeline(s, "tsm_qsa_attn")];
-                [enc setBuffer:s.qh offset:0 atIndex:0]; bind(enc, ki, 0, 1); bind(enc, vi, 0, 2); bind(enc, xi, 0, 3);
-                bind(enc, ci, 0, 4); bind(enc, mi, 0, 5); bind(enc, oi, 0, 6);
-                [enc setBytes:&args length:sizeof(args) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(T, n_head_kv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                [enc endEncoding];
-                [cmd commit];
-                s.last = cmd;
-            }
-            g_qsa_attn_count.fetch_add(1, std::memory_order_relaxed);
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true))
-                std::fprintf(stderr, "[tsm] prompt QSA attention reads only the chosen cells (TS_METAL_QSA_ATTN=0 keeps "
-                    "ggml's flash attention)\n");
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return false;
-        }
-    }
-
     long long qsa_attn_count() { return g_qsa_attn_count.load(std::memory_order_relaxed); }
 
     namespace
@@ -1390,102 +1195,110 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         return candidates <= mask->ne[0] / 2;
     }
 
-    bool qsa_compact_picks_encode(ggml_backend* backend, const ggml_tensor* selection, ggml_tensor* idx,
-                                  ggml_tensor* cnt, int width)
+    namespace
     {
-        try
+        struct SelectedLayout
         {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm qsa compact picks: not a Metal backend");
-            const ggml_tensor *mask = selection->src[0], *picks = selection->src[1], *scores = selection->src[2],
-                *blocks = selection->src[3], *extra = selection->src[4];
-            const auto cells = static_cast<std::uint32_t>(mask->ne[0]);
-            const auto rows = static_cast<std::uint32_t>(picks->ne[1]);
-            // Leave room for the eight simdgroup counts within a 16 KiB threadgroup allocation.
-            constexpr std::uint32_t max_words = 4096 - 8;
-            const auto stride = [](const ggml_tensor* t) {
-                return t == nullptr ? 0u : static_cast<std::uint32_t>(t->nb[1] / t->nb[0]);
-            };
-            const TsmQsaCompactPicksArgs args{cells, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(picks->ne[0]),
-                static_cast<std::uint32_t>(blocks ? blocks->ne[1] : scores ? scores->ne[0] : mask->ne[0]),
-                static_cast<std::uint32_t>(blocks ? blocks->ne[0] : 0), static_cast<std::uint32_t>(extra ? extra->ne[0] : 0),
-                std::min(max_words, (cells + 31) / 32), stride(picks), stride(scores), stride(blocks), stride(extra)};
-
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            @autoreleasepool
+            std::size_t idx, cnt, qh, bytes;
+            SelectedLayout(std::int64_t T, std::int64_t n_head, std::int64_t n_head_kv, std::int64_t width)
             {
-                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                ensure_library(s, device);
-                id<MTLCommandBuffer> cmd = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                Behind b{static_cast<std::size_t>(T * n_head * 256) * sizeof(float)};
+                idx = b.place(static_cast<std::size_t>(T * width) * sizeof(std::int32_t));
+                cnt = b.place(static_cast<std::size_t>(T) * sizeof(std::int32_t));
+                qh = b.place(static_cast<std::size_t>(n_head_kv * 16 * T * 256) * sizeof(std::uint16_t));
+                bytes = b.end;
+            }
+        };
+    }
+
+    std::int64_t selected_attention_rows(std::int64_t T, int n_head, int n_head_kv, int width)
+    {
+        const std::size_t row = static_cast<std::size_t>(n_head) * 256 * sizeof(float);
+        return static_cast<std::int64_t>((SelectedLayout(T, n_head, n_head_kv, width).bytes + row - 1) / row);
+    }
+
+    bool selected_attention_run(ggml_backend* backend, ggml_tensor* node, bool wait)
+    {
+        const bool ran = run_node(backend, wait, [&](State& s, ggml_metal_device_t dev, id<MTLDevice> device) {
+            using tsg::metal::Range;
+            const tsg_dsv4_fused_desc* d = tsg::metal::own_desc(node);
+            const ggml_tensor *q = node->src[0], *k = node->src[1], *v = node->src[2], *mask = node->src[3], *picks = node->src[4];
+            const std::int64_t D = 256, T = q->ne[1], n_head = q->ne[2], n_head_kv = k->ne[2], n_cells = k->ne[1], width = d->i0;
+            if (T <= 0 || n_cells <= 0 || width <= 0) throw std::runtime_error("tsm qsa attn: empty selection");
+            require_type(q, GGML_TYPE_F32, D * T * n_head, "q");
+            require_type(mask, GGML_TYPE_F16, n_cells * T, "mask");
+            for (const ggml_tensor* c : {k, v})
+                if (c->type != GGML_TYPE_F16 || c->ne[0] != D || c->nb[0] != 2 || c->ne[2] != n_head_kv || c->ne[1] < n_cells || c->nb[1] % 8 != 0 || c->nb[2] % 8 != 0)
+                    throw std::runtime_error("tsm qsa attn: the cache is not F16 [256, cells, kv heads] with aligned rows");
+            const SelectedLayout l(T, n_head, n_head_kv, width);
+            if (ggml_nbytes(node) < l.bytes) throw std::runtime_error("tsm qsa attn: the node has no room for its passes");
+            const auto at = [](ggml_metal_buffer_id id, std::size_t offset) { id.offs += offset; return id; };
+            const auto all = [](const ggml_tensor* t) { return tsg::metal::range_of(tensor_id(t), ggml_nbytes(t)); };
+            const ggml_metal_buffer_id out = tensor_id(node), idx = at(out, l.idx), cnt = at(out, l.cnt), qh = at(out, l.qh);
+            const Range ridx = tsg::metal::range_of(idx, static_cast<std::size_t>(T * width) * 4), rcnt = tsg::metal::range_of(cnt, static_cast<std::size_t>(T) * 4),
+                rqh = tsg::metal::range_of(qh, static_cast<std::size_t>(n_head_kv * 16 * T * D) * 2);
+
+            if (picks != nullptr)
+            {
+                // The selection a TOP_K_MASK would have written into the mask, from its operands: its picks and what they mean.
+                const ggml_tensor *scores = d->i1 & 1 ? node->src[5] : nullptr, *blocks = d->i1 & 2 ? node->src[6] : nullptr, *extra = d->i1 & 4 ? node->src[7] : nullptr;
+                const auto cells = static_cast<std::uint32_t>(mask->ne[0]);
+                // Leave room for the eight simdgroup counts within a 16 KiB threadgroup allocation.
+                constexpr std::uint32_t max_words = 4096 - 8;
+                const auto stride = [](const ggml_tensor* t) { return t == nullptr ? 0u : static_cast<std::uint32_t>(t->nb[1] / t->nb[0]); };
+                const TsmQsaCompactPicksArgs args{cells, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(picks->ne[0]),
+                    static_cast<std::uint32_t>(blocks ? blocks->ne[1] : scores ? scores->ne[0] : mask->ne[0]),
+                    static_cast<std::uint32_t>(blocks ? blocks->ne[0] : 0), static_cast<std::uint32_t>(extra ? extra->ne[0] : 0),
+                    std::min(max_words, (cells + 31) / 32), stride(picks), stride(scores), stride(blocks), stride(extra)};
+                id<MTLComputeCommandEncoder> enc = tsg::metal::node_encoder().next(dev, {all(mask), all(picks), all(scores ? scores : picks), all(blocks ? blocks : picks),
+                    all(extra ? extra : picks)}, {ridx, rcnt});
                 [enc setComputePipelineState:pipeline(s, "tsm_qsa_compact_picks")];
                 bind(enc, tensor_id(mask), 0, 0);
                 bind(enc, tensor_id(picks), 0, 1);
                 bind(enc, tensor_id(scores ? scores : picks), 0, 2);
                 bind(enc, tensor_id(blocks ? blocks : picks), 0, 3);
                 bind(enc, tensor_id(extra ? extra : picks), 0, 4);
-                bind(enc, tensor_id(idx), 0, 5);
-                bind(enc, tensor_id(cnt), 0, 6);
+                bind(enc, idx, 0, 5);
+                bind(enc, cnt, 0, 6);
                 [enc setBytes:&args length:sizeof(args) atIndex:7];
                 [enc setThreadgroupMemoryLength:((args.words + 3) & ~3u) * sizeof(std::uint32_t) atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
-                [cmd commit];
-                s.last = cmd;
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true))
-                std::fprintf(stderr, "[tsm] prompt QSA compacts the picked cells directly (TS_METAL_QSA_COMPACT_PICKS=0 materializes the mask)\n");
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return false;
-        }
-    }
-
-    bool qsa_compact_encode(ggml_backend* backend, const ggml_tensor* mask, ggml_tensor* idx, ggml_tensor* cnt,
-                            int T, int n_cells, int width)
-    {
-        try
-        {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm qsa compact: not a Metal backend");
-            if (T <= 0 || n_cells <= 0 || width <= 0) throw std::runtime_error("tsm qsa compact: empty selection");
-            const std::int64_t t = T;
-            require_type(mask, GGML_TYPE_F16, static_cast<std::int64_t>(n_cells) * t, "mask");
-            require_type(idx, GGML_TYPE_I32, static_cast<std::int64_t>(width) * t, "idx");
-            require_type(cnt, GGML_TYPE_I32, t, "cnt");
-            const ggml_metal_buffer_id mi = tensor_id(mask), xi = tensor_id(idx), ci = tensor_id(cnt);
-            const TsmQsaCompactArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_cells),
-                static_cast<std::uint32_t>(width), 0};
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            @autoreleasepool
+            else
             {
-                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                ensure_library(s, device);
-                id<MTLCommandBuffer> cmd = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                const TsmQsaCompactArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_cells), static_cast<std::uint32_t>(width), 0};
+                id<MTLComputeCommandEncoder> enc = tsg::metal::node_encoder().next(dev, {all(mask)}, {ridx, rcnt});
                 [enc setComputePipelineState:pipeline(s, "tsm_qsa_compact")];
-                bind(enc, mi, 0, 0); bind(enc, xi, 0, 1); bind(enc, ci, 0, 2);
+                bind(enc, tensor_id(mask), 0, 0); bind(enc, idx, 0, 1); bind(enc, cnt, 0, 2);
                 [enc setBytes:&args length:sizeof(args) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
-                [cmd commit];
-                s.last = cmd;
             }
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return false;
-        }
+
+            const TsmQsaAttnArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n_head),
+                static_cast<std::uint32_t>(n_head_kv), static_cast<std::uint32_t>(n_cells), static_cast<std::uint32_t>(width),
+                static_cast<std::uint32_t>(k->nb[1] / 2), static_cast<std::uint32_t>(k->nb[2] / 2),
+                static_cast<std::uint32_t>(v->nb[1] / 2), static_cast<std::uint32_t>(v->nb[2] / 2), d->f0, 0, 0};
+            id<MTLComputeCommandEncoder> enc = tsg::metal::node_encoder().next(dev, {all(q)}, {rqh});
+            [enc setComputePipelineState:pipeline(s, "tsm_qsa_q_half")];
+            bind(enc, tensor_id(q), 0, 0);
+            bind(enc, qh, 0, 1);
+            [enc setBytes:&args length:sizeof(args) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(16, T, n_head_kv) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            enc = tsg::metal::node_encoder().next(dev, {rqh, all(k), all(v), ridx, rcnt, all(mask)}, {tsg::metal::range_of(out, static_cast<std::size_t>(T * n_head * D) * 4)});
+            [enc setComputePipelineState:mpp_available(s, device) ? pipeline_mpp(s, "tsm_qsa_attn_mm") : pipeline(s, "tsm_qsa_attn")];
+            bind(enc, qh, 0, 0); bind(enc, tensor_id(k), 0, 1); bind(enc, tensor_id(v), 0, 2); bind(enc, idx, 0, 3);
+            bind(enc, cnt, 0, 4); bind(enc, tensor_id(mask), 0, 5); bind(enc, out, 0, 6);
+            [enc setBytes:&args length:sizeof(args) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(T, n_head_kv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        if (!ran) return false;
+        g_qsa_attn_count.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true))
+            std::fprintf(stderr, "[tsm] prompt QSA attention reads only the chosen cells (TS_METAL_QSA_ATTN=0 keeps "
+                "ggml's flash attention)\n");
+        return true;
     }
 
     // ---- the prompt expert GEMM (Strata's moe_mm: tsm/kernels/tsm_moe_mm.metal) ---------------------------------
@@ -1947,179 +1760,10 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         (void)cb;
     }
 
-    // ---- the fused hyper-connection read (tsm_moe.h hc_read_*)
-    namespace
-    {
-        struct TsmHrArgs { std::uint32_t n_tok, n_embd, hc, lr; float eps; std::uint32_t pad0, pad1, pad2; };
-        static_assert(sizeof(TsmHrArgs) == 32, "TsmHrArgs must match tsm_hc_read.metal");
-        struct TsmDqArgs { std::uint32_t n_in, n_out, row_bytes, perm, dst_row0, pad0, pad1, pad2; };
-        static_assert(sizeof(TsmDqArgs) == 32, "TsmDqArgs must match tsm_hc_read.metal");
-        struct TsmGemmArgs { std::int32_t M, N, K, pad; };
-        // The rows of a read that share its scratch, small enough to stay in the GPU's cache from pass to pass. A read of 4,096 rows
-        // (Qwen4: 4 streams of 2,048, rank 256, Q8_0; M5 Pro) took 2.98 ms in one piece and 2.59, 2.36, 2.69 and 3.59 ms in blocks of
-        // 2,048, 1,024, 512 and 256 rows, with the same bits.
-        constexpr std::size_t kHcReadRows = 1024;
-        std::atomic<long long> g_hc_read_count{0};
-
-        const char* dq_kernel(int type)
-        {
-            switch (type)
-            {
-                case GGML_TYPE_F32: return "tsm_dq_f32";
-                case GGML_TYPE_F16: return "tsm_dq_f16";
-                case GGML_TYPE_BF16: return "tsm_dq_bf16";
-                case GGML_TYPE_Q8_0: return "tsm_dq_q8_0";
-                default: return nullptr;
-            }
-        }
-
-        bool hc_read_enabled()
-        {
-            const char* e = std::getenv("TS_METAL_HC_READ");   // read per span build (tests switch it)
-            return !(e && e[0] == '0');
-        }
-
-        // One weight's rows into the fp16 matrix at dst_row0 (perm: see tsm_hc_read.metal).
-        void encode_dq(State& s, id<MTLComputeCommandEncoder> enc, const ggml_tensor* w, id<MTLBuffer> dst,
-                       std::uint32_t dst_row0, std::uint32_t perm)
-        {
-            const TsmDqArgs a{static_cast<std::uint32_t>(w->ne[0]), static_cast<std::uint32_t>(w->ne[1]),
-                static_cast<std::uint32_t>(w->nb[1]), perm, dst_row0, 0, 0, 0};
-            [enc setComputePipelineState:pipeline_mm(s, dq_kernel(w->type))];
-            bind(enc, tensor_id(w), 0, 0);
-            [enc setBuffer:dst offset:0 atIndex:1];
-            [enc setBytes:&a length:sizeof(a) atIndex:2];
-            const NSUInteger runs = static_cast<NSUInteger>(w->ne[0] / 32);
-            [enc dispatchThreads:MTLSizeMake(runs, static_cast<NSUInteger>(w->ne[1]), 1)
-                threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(runs, 64), 1, 1)];
-        }
-    }
-
-    bool hc_read_supported(ggml_backend* backend, int down_type, int inject_type, int up_type, int n_embd, int hc, int lr)
-    {
-        if (!hc_read_enabled()) return false;
-        ggml_metal_device_t dev = metal_device(backend);
-        if (dev == nullptr) return false;
-        if (dq_kernel(down_type) == nullptr || dq_kernel(inject_type) == nullptr || dq_kernel(up_type) == nullptr) return false;
-        // Rows dequantize in runs of 32; the up GEMM's 64-column tiles hold 64 / hc whole outputs; the norm's
-        // threadgroup reduces with 8 simdgroups.
-        if (n_embd <= 0 || hc <= 0 || lr <= 0 || (static_cast<std::int64_t>(n_embd) * hc) % 64 != 0 || 64 % hc != 0
-            || lr % 32 != 0)
-            return false;
-        try
-        {
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-            ensure_library(s, device);
-            return mm_library(s, device);
-        }
-        catch (const std::exception&)
-        {
-            return false;
-        }
-    }
-
-    bool hc_read_encode(ggml_backend* backend, const HcReadIO& io)
-    {
-        try
-        {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm hc read: not a Metal backend");
-            const std::int64_t n = io.n_embd, hc = io.hc, lr = io.lr, T = io.T, wide = n * hc;
-            auto need = [](const ggml_tensor* t, const char* what, bool ok) {
-                if (t == nullptr || !ok) throw std::runtime_error(std::string("tsm hc read: ") + what + " does not match the kernels");
-            };
-            need(io.res, "res", io.res && io.res->type == GGML_TYPE_F32 && ggml_is_contiguous(io.res) && ggml_nelements(io.res) == wide * T);
-            need(io.gamma, "gamma", io.gamma && io.gamma->type == GGML_TYPE_F32 && ggml_nelements(io.gamma) == wide);
-            need(io.w_down, "w_down", io.w_down && io.w_down->ne[0] == wide && io.w_down->ne[1] == lr);
-            need(io.w_inject, "w_inject", io.w_inject && io.w_inject->ne[0] == wide && io.w_inject->ne[1] == hc);
-            need(io.w_up, "w_up", io.w_up && io.w_up->ne[0] == lr && io.w_up->ne[1] == wide);
-            need(io.mixed, "mixed", io.mixed && io.mixed->type == GGML_TYPE_F32 && ggml_nelements(io.mixed) == n * T);
-            need(io.inject, "inject", io.inject && io.inject->type == GGML_TYPE_F32 && ggml_nelements(io.inject) == hc * T);
-            const ggml_metal_buffer_id res = tensor_id(io.res), gamma = tensor_id(io.gamma), mixed = tensor_id(io.mixed),
-                inject = tensor_id(io.inject);
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            @autoreleasepool
-            {
-                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                ensure_library(s, device);
-                if (!mm_library(s, device)) throw std::runtime_error("tsm hc read: the tensor-API library is not available");
-                const std::size_t w = static_cast<std::size_t>(wide), nr = static_cast<std::size_t>(lr + hc);
-                const std::size_t block = std::min(static_cast<std::size_t>(T), kHcReadRows);
-                s.hr_xnh = grow(s, s.hr_xnh, s.hr_xnh_bytes, block * w * 2);
-                s.hr_v = grow(s, s.hr_v, s.hr_v_bytes, block * nr * 4);
-                s.hr_lo = grow(s, s.hr_lo, s.hr_lo_bytes, block * static_cast<std::size_t>(lr) * 2);
-                s.hr_wd = grow(s, s.hr_wd, s.hr_wd_bytes, nr * w * 2);
-                s.hr_wu = grow(s, s.hr_wu, s.hr_wu_bytes, w * static_cast<std::size_t>(lr) * 2);
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];   // serial: each pass sees the last
-                // the weights in fp16: [down rows | injection rows] and the up rows with the streams interleaved
-                encode_dq(s, enc, io.w_down, s.hr_wd, 0, 0);
-                encode_dq(s, enc, io.w_inject, s.hr_wd, static_cast<std::uint32_t>(lr), 0);
-                encode_dq(s, enc, io.w_up, s.hr_wu, 0, static_cast<std::uint32_t>(hc));
-
-                for (std::size_t first = 0; first < static_cast<std::size_t>(T); first += block)
-                {
-                    const std::size_t t = std::min(block, static_cast<std::size_t>(T) - first);
-                    const TsmHrArgs ha{static_cast<std::uint32_t>(t), static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(hc),
-                        static_cast<std::uint32_t>(lr), io.eps, 0, 0, 0};
-                    [enc setComputePipelineState:pipeline_mm(s, "tsm_hr_norm")];
-                    bind(enc, res, first * w * sizeof(float), 0); bind(enc, gamma, 0, 1);
-                    [enc setBuffer:s.hr_xnh offset:0 atIndex:2];
-                    [enc setBytes:&ha length:sizeof(ha) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc), t, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    const TsmGemmArgs gd{static_cast<std::int32_t>(t), static_cast<std::int32_t>(nr), static_cast<std::int32_t>(wide), 0};
-                    [enc setComputePipelineState:pipeline_mm(s, "tsm_gemm_f16_64_64_4")];
-                    [enc setBuffer:s.hr_xnh offset:0 atIndex:0]; [enc setBuffer:s.hr_wd offset:0 atIndex:1];
-                    [enc setBuffer:s.hr_v offset:0 atIndex:2];
-                    [enc setBytes:&gd length:sizeof(gd) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake((nr + 63) / 64, (t + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                    [enc setComputePipelineState:pipeline_mm(s, "tsm_hr_epi_down")];
-                    [enc setBuffer:s.hr_v offset:0 atIndex:0]; [enc setBuffer:s.hr_lo offset:0 atIndex:1];
-                    bind(enc, inject, first * static_cast<std::size_t>(hc) * sizeof(float), 2);
-                    [enc setBytes:&ha length:sizeof(ha) atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(t * nr, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    const TsmGemmArgs gu{static_cast<std::int32_t>(t), static_cast<std::int32_t>(wide), static_cast<std::int32_t>(lr), 0};
-                    [enc setComputePipelineState:pipeline_mm(s, "tsm_gemm_hc_up_64_64_4")];
-                    [enc setBuffer:s.hr_lo offset:0 atIndex:0]; [enc setBuffer:s.hr_wu offset:0 atIndex:1];
-                    [enc setBuffer:s.hr_xnh offset:0 atIndex:2]; bind(enc, mixed, first * static_cast<std::size_t>(n) * sizeof(float), 3);
-                    [enc setBytes:&gu length:sizeof(gu) atIndex:4];
-                    [enc setBytes:&ha length:sizeof(ha) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(w / 64, (t + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-                [enc endEncoding];
-                [cb commit];
-                s.last = cb;
-            }
-            g_hc_read_count.fetch_add(1, std::memory_order_relaxed);
-            g_hc_prompt_count.fetch_add(1, std::memory_order_relaxed);   // a hyper-connection pass on these kernels
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true))
-                std::fprintf(stderr, "[tsm] prompt hyper-connection reads run fused on the matrix units (norm, fp16 GEMMs, "
-                    "the mix in the up projection's epilogue; TS_METAL_HC_READ=0 keeps ggml's ops)\n");
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return false;
-        }
-    }
-
-    long long hc_read_count() { return g_hc_read_count.load(std::memory_order_relaxed); }
-
     void moe_mm_release()
     {
         State& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
-        s.hr_xnh = s.hr_v = s.hr_lo = s.hr_wd = s.hr_wu = nil;
-        s.hr_xnh_bytes = s.hr_v_bytes = s.hr_lo_bytes = s.hr_wd_bytes = s.hr_wu_bytes = 0;
         if (s.mm_xs == nil && s.mm_ye == nil) return;
         // The last pass's command buffer holds its own references; dropping ours frees the scratch once it completes.
         s.mm_bcnt = s.mm_boff = s.mm_eoff = s.mm_tiles = s.mm_stok = s.mm_sw = s.mm_pos = nil;
@@ -2487,69 +2131,6 @@ TSG_EXPORT int TSGgml_TsmConveyorProbe(int hidden, int n_ff, int n_expert, const
 // Test hook: the prompt expert layers that ran on moe_mm_encode in this process.
 TSG_EXPORT long long TSGgml_TsmMoeMmCount() { return tsm::moe_mm_count(); }
 
-// ---- test probe: one hyper-connection read through hc_read_encode on weights the caller gives in ggml's layout
-// (w_down [n_embd * hc] x lr rows, w_inject [n_embd * hc] x hc rows, w_up [lr] x (n_embd * hc) rows, each of its own
-// type: F32, F16, BF16 or Q8_0 bytes), T rows of the residual and gamma, into mixed [T][n_embd] and inject [T][hc].
-// Returns 1, or 0 with the last error set.
-TSG_EXPORT int TSGgml_TsmHcReadProbe(int n_embd, int hc, int lr, int down_type, const void* w_down, int inject_type,
-    const void* w_inject, int up_type, const void* w_up, const float* gamma, int T, const float* res, float eps,
-    float* mixed, float* inject)
-{
-    using namespace tsg;
-    if (!ensure_backend()) return 0;
-    ggml_backend_t backend = g_backend;
-    ggml_backend_buffer_t buf = nullptr;
-    ggml_context* ctx = nullptr;
-    try
-    {
-        if (!tsm::hc_read_supported(backend, down_type, inject_type, up_type, n_embd, hc, lr))
-            throw std::runtime_error("tsm hc read probe: the kernels do not run here or take these types and shapes");
-        const int wide = n_embd * hc;
-        ggml_init_params ip{};
-        ip.mem_size = 16 * ggml_tensor_overhead();
-        ip.no_alloc = true;
-        ctx = ggml_init(ip);
-        ggml_tensor* wd = ggml_new_tensor_2d(ctx, static_cast<ggml_type>(down_type), wide, lr);
-        ggml_tensor* wi = ggml_new_tensor_2d(ctx, static_cast<ggml_type>(inject_type), wide, hc);
-        ggml_tensor* wu = ggml_new_tensor_2d(ctx, static_cast<ggml_type>(up_type), lr, wide);
-        ggml_tensor* g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, wide);
-        ggml_tensor* r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wide, T);
-        ggml_tensor* m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
-        ggml_tensor* inj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, T);
-        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-        if (buf == nullptr) throw std::runtime_error("tsm hc read probe: buffer");
-        ggml_backend_tensor_set(wd, w_down, 0, ggml_nbytes(wd));
-        ggml_backend_tensor_set(wi, w_inject, 0, ggml_nbytes(wi));
-        ggml_backend_tensor_set(wu, w_up, 0, ggml_nbytes(wu));
-        ggml_backend_tensor_set(g, gamma, 0, ggml_nbytes(g));
-        ggml_backend_tensor_set(r, res, 0, ggml_nbytes(r));
-        tsm::HcReadIO io;
-        io.res = r; io.gamma = g; io.w_down = wd; io.w_inject = wi; io.w_up = wu; io.mixed = m; io.inject = inj;
-        io.T = T; io.n_embd = n_embd; io.hc = hc; io.lr = lr; io.eps = eps;
-        const bool ok = tsm::hc_read_encode(backend, io);
-        if (ok)
-        {
-            tsm::wait_last();
-            ggml_backend_tensor_get(m, mixed, 0, ggml_nbytes(m));
-            ggml_backend_tensor_get(inj, inject, 0, ggml_nbytes(inj));
-        }
-        tsm::moe_mm_release();
-        ggml_backend_buffer_free(buf);
-        ggml_free(ctx);
-        return ok ? 1 : 0;
-    }
-    catch (const std::exception& e)
-    {
-        if (buf) ggml_backend_buffer_free(buf);
-        if (ctx) ggml_free(ctx);
-        tsg::set_last_error(e.what());
-        return 0;
-    }
-}
-
-// Test hook: the hyper-connection reads that ran on hc_read_encode in this process.
-TSG_EXPORT long long TSGgml_TsmHcReadCount() { return tsm::hc_read_count(); }
-
 // ---- test probe: a DFlash2 draft's tail (tsm::df_tail_run) on bytes the caller gives: the q5_K head [vocab][hidden],
 // the q4_K predecessor and successor codebooks [vocab][rank], gamma + 1 final rows h (row 0 the anchor's, unused), the
 // selector's hidden projection ph [gamma][rank]; out: the candidates [gamma][16], the lattice (16 + 16 * 16 * (gamma - 1)
@@ -2687,67 +2268,6 @@ TSG_EXPORT long long TSGgml_TsmGdnPromptCount()
     return tsm::gdn_prompt_count();
 }
 
-// ---- test hook: prompt hyper-connection passes that ran on the tsm kernels in this process.
-TSG_EXPORT long long TSGgml_TsmHcPromptCount()
-{
-    return tsm::hc_prompt_count();
-}
-
-// ---- test hook: prompt QSA selections that ran on the tsm kernels in this process.
-TSG_EXPORT long long TSGgml_TsmQsaSelectCount()
-{
-    return tsm::qsa_select_count();
-}
-
-// ---- test probe: one QSA selection through qsa_select_encode on inputs the caller gives (scores F32 [B, H, T], bias
-// F32 [B, T], cell_blocks I32 [cells], mask F16 bits [cells, T]); the selected mask (F16 bits) comes back. Returns 1, or
-// 0 with the last error set.
-TSG_EXPORT int TSGgml_TsmQsaSelectProbe(int T, int n_cells, int n_blocks, int heads, int width, const float* scores,
-    const float* bias, const std::int32_t* cell_blocks, const std::uint16_t* mask_in, std::uint16_t* mask_out)
-{
-    using namespace tsg;
-    if (!ensure_backend()) return 0;
-    ggml_backend_t backend = g_backend;
-    ggml_backend_buffer_t buf = nullptr;
-    ggml_context* ctx = nullptr;
-    try
-    {
-        ggml_init_params ip{};
-        ip.mem_size = 8 * ggml_tensor_overhead();
-        ip.no_alloc = true;
-        ctx = ggml_init(ip);
-        ggml_tensor* sc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, heads, T);
-        ggml_tensor* bi = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_blocks, T);
-        ggml_tensor* cb = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cells);
-        ggml_tensor* mi = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_cells, T);
-        ggml_tensor* mo = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_cells, T);
-        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-        if (buf == nullptr) throw std::runtime_error("tsm qsa probe: buffer");
-        ggml_backend_tensor_set(sc, scores, 0, ggml_nbytes(sc));
-        ggml_backend_tensor_set(bi, bias, 0, ggml_nbytes(bi));
-        ggml_backend_tensor_set(cb, cell_blocks, 0, ggml_nbytes(cb));
-        ggml_backend_tensor_set(mi, mask_in, 0, ggml_nbytes(mi));
-        if (!tsm::qsa_select_encode(backend, sc, bi, cb, mi, mo, nullptr, nullptr, T, n_cells, n_blocks, heads, width))
-            throw std::runtime_error(g_last_error);
-        {
-            State& st = state();
-            std::lock_guard<std::mutex> lock(st.mu);
-            if (st.last != nil) [st.last waitUntilCompleted];
-        }
-        ggml_backend_tensor_get(mo, mask_out, 0, ggml_nbytes(mo));
-        ggml_backend_buffer_free(buf);
-        ggml_free(ctx);
-        return 1;
-    }
-    catch (const std::exception& e)
-    {
-        if (buf) ggml_backend_buffer_free(buf);
-        if (ctx) ggml_free(ctx);
-        set_last_error(e.what());
-        return 0;
-    }
-}
-
 // ---- test hook: prompt QSA attention passes that ran on the tsm kernels in this process.
 TSG_EXPORT long long TSGgml_TsmQsaAttnCount()
 {
@@ -2761,67 +2281,3 @@ TSG_EXPORT void TSGgml_TsmQsaAttnSetMinCells(int cells)
     tsm::qsa_attn_set_min_cells(cells);
 }
 
-// ---- test probe: one QSA attention over the chosen cells (qsa_attn_encode) on inputs the caller gives - q F32
-// [256, T, H], k and v F16 bits [256, cells, kv heads], idx I32 [width, T], cnt I32 [T], mask F16 bits [cells, T] -
-// into out F32 [256, H, T]. With iterations > 0 it then times that many back-to-back passes (*ms_per_pass). Returns 1,
-// or 0 with the last error set.
-TSG_EXPORT int TSGgml_TsmQsaAttnProbe(int T, int n_head, int n_head_kv, int n_cells, int width, float scale,
-    const float* q, const std::uint16_t* k, const std::uint16_t* v, const std::int32_t* idx, const std::int32_t* cnt,
-    const std::uint16_t* mask, float* out, int iterations, double* ms_per_pass)
-{
-    using namespace tsg;
-    if (!ensure_backend()) return 0;
-    ggml_backend_t backend = g_backend;
-    ggml_backend_buffer_t buf = nullptr;
-    ggml_context* ctx = nullptr;
-    try
-    {
-        ggml_init_params ip{};
-        ip.mem_size = 10 * ggml_tensor_overhead();
-        ip.no_alloc = true;
-        ctx = ggml_init(ip);
-        ggml_tensor* tq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, T, n_head);
-        ggml_tensor* tk = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, n_cells, n_head_kv);
-        ggml_tensor* tv = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, n_cells, n_head_kv);
-        ggml_tensor* ti = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, T);
-        ggml_tensor* tc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
-        ggml_tensor* tm = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_cells, T);
-        ggml_tensor* to = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, n_head, T);
-        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-        if (buf == nullptr) throw std::runtime_error("tsm qsa attn probe: buffer");
-        ggml_backend_tensor_set(tq, q, 0, ggml_nbytes(tq));
-        ggml_backend_tensor_set(tk, k, 0, ggml_nbytes(tk));
-        ggml_backend_tensor_set(tv, v, 0, ggml_nbytes(tv));
-        ggml_backend_tensor_set(ti, idx, 0, ggml_nbytes(ti));
-        ggml_backend_tensor_set(tc, cnt, 0, ggml_nbytes(tc));
-        ggml_backend_tensor_set(tm, mask, 0, ggml_nbytes(tm));
-        auto wait_last = [] {
-            State& st = state();
-            std::lock_guard<std::mutex> lock(st.mu);
-            if (st.last != nil) [st.last waitUntilCompleted];
-        };
-        if (!tsm::qsa_attn_encode(backend, tq, tk, tv, ti, tc, tm, to, T, n_head, n_head_kv, n_cells, width, scale))
-            throw std::runtime_error(g_last_error);
-        wait_last();
-        ggml_backend_tensor_get(to, out, 0, ggml_nbytes(to));
-        if (iterations > 0 && ms_per_pass != nullptr)
-        {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < iterations; ++i)
-                if (!tsm::qsa_attn_encode(backend, tq, tk, tv, ti, tc, tm, to, T, n_head, n_head_kv, n_cells, width, scale))
-                    throw std::runtime_error(g_last_error);
-            wait_last();
-            *ms_per_pass = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iterations;
-        }
-        ggml_backend_buffer_free(buf);
-        ggml_free(ctx);
-        return 1;
-    }
-    catch (const std::exception& e)
-    {
-        if (buf) ggml_backend_buffer_free(buf);
-        if (ctx) ggml_free(ctx);
-        set_last_error(e.what());
-        return 0;
-    }
-}

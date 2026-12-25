@@ -439,9 +439,9 @@ namespace TensorSharp.GGML
                             break;
                         case GraphNodeKind.Effect: g.Effect(n.Node); break;
                         case GraphNodeKind.Alias: g.Alias(n.Node, n.Srcs[0], n.Bytes, n.Srcs[1]); break;
-                        // A region the backend has a kernel for (Metal's prompt-width delta-net layers) runs as one
-                        // device operation between graph segments, a diffusion-transformer region of a wide program on
-                        // CUDA as the DiT offload's nodes inside the graph; any other builds its ops.
+                        // A region the backend has a kernel for (Metal's prompt-width delta-net layers) is one node of
+                        // the graph, a diffusion-transformer region of a wide program on CUDA the DiT offload's nodes;
+                        // any other builds its ops.
                         case GraphNodeKind.Fused:
                             if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low))
                             {

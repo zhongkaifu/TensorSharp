@@ -216,10 +216,9 @@ products) and within the bound elsewhere (`MiniMaxH3ImageFrozenLegacyTests`).
   (weights, inputs, ops, regions such as `SwigluFfn`, `RoutedExperts` and `SigmoidGate`).
   Tensor parallelism is per-rank programs with `GraphOp.AllReduce` (`EmitRankedStep`,
   `IRankedGraphExecutor`, `TSGgml_GraphRunRanked`).
-* **How regions are served on GGML today.** `TSGgml_GraphFusedBegin` / `try_serve_region`. A
-  served region becomes a *device operation between graph segments*, with operands in an IO
-  buffer outside the graph allocator. This is implemented only for the Metal kinds (`FUSED_DELTA_NET_PROMPT`,
-  `FUSED_HC_*`) and the selected attention. `TSGgml_GraphRun` runs the graph with
+* **How regions are served on GGML.** `TSGgml_GraphFusedBegin`: a served region becomes one of TensorSharp's own nodes in the
+  graph (`owned_node`). When this was written it was implemented only for a few Metal kinds, as device operations between graph
+  segments. `TSGgml_GraphRun` runs the graph with
   `ggml_backend_graph_compute_async` or `graph_compute_profiled`. It has **no node offload**.
 
 By contrast, the H3 graph (`h3_compute`, ggml_ops_minimax_h3.cpp ~800) runs through

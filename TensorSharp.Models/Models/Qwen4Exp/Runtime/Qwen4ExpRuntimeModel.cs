@@ -551,9 +551,8 @@ namespace TensorSharp.Models
             PleSpec p = Ple;
             int rows = step.Rows, hc = p.Hc;
             int block = step.Cont(output);
-            // A prompt chunk's scatter is one region a backend may run as one pass (GraphFusion.HcScatter: Metal's
-            // prompt-width hyper-connection scatter, Qwen4ExpModel's tsm_hc_scatter: 4.85 -> 3.89 s on a 3.6K prompt); the
-            // GGML backends take decode rows as one ggml_dsv4_hc_post node too (HcRegionsAtAnyWidth).
+            // A prompt chunk's scatter is one region a backend may run as one pass (GraphFusion.HcScatter); the GGML backends
+            // take decode rows as one node too (HcRegionsAtAnyWidth).
             bool region = rows > 1 || HcRegionsAtAnyWidth(step);
             if (region)
             {
@@ -643,10 +642,9 @@ namespace TensorSharp.Models
             if (thinQ6) step.BeginFused(GraphFusion.HcThinQ6Up, stackalloc[] { lo, step.Weight(up) });
             int gates = step.MatMul(up, lo);
             if (thinQ6) step.EndFused(stackalloc[] { gates });
-            // A prompt chunk's block read mixes in one region a backend may run as one kernel (GraphFusion.HcMix: Metal's,
-            // where the whole read cannot run fused); the output mixer's stays ops on Metal's prompt kernels, as
-            // Qwen4ExpModel ran it (ip[2] = 1: lowered, never served). On the GGML backends every width's mix is one
-            // ggml_dsv4_hc_pre_gated node where no device operation serves it (HcRegionsAtAnyWidth).
+            // A prompt chunk's block read mixes in one region a backend may run as one kernel (GraphFusion.HcMix), where the
+            // whole read (GraphFusion.HcRead) does not; ip[2] = 1 is the output mixer's. On the GGML backends every width's
+            // mix is one ggml_dsv4_hc_pre_gated node then (HcRegionsAtAnyWidth).
             bool region = (rows > 1 && inject != null) || HcRegionsAtAnyWidth(step);
             if (region) step.BeginFused(GraphFusion.HcMix, stackalloc[] { xn, gates }, stackalloc long[] { n, hc, inject == null ? 1 : 0 });
             int gated = step.Op(GraphOp.Mul, xn, step.Op(GraphOp.Sigmoid, gates));
@@ -668,10 +666,7 @@ namespace TensorSharp.Models
         /// <summary>RMS norm of each stream of x [hc·n, rows], times the [hc·n] gammas of <paramref name="weight"/>. On the GGML
         /// backends the gammas multiply the [n, hc, rows] norm as [n, hc] (llama.cpp's grouped norm), so a backend that fuses
         /// a norm with its multiply runs one kernel (ggml-metal's NORM_MUL; a reshape between them kept them two, 160 kernels
-        /// a decode step). The normed streams are then a view, which Metal's prompt-width mix kernel (tsm_hc_mix, used where
-        /// the fused read is off) cannot bind: that mix runs as ggml's ggml_dsv4_hc_pre_gated node (try_lower_hc) instead,
-        /// and a tiered-expert prompt then answers as the all-accelerator one (the tsm mix under host-expert segments
-        /// strayed 1.3e-2: TieredExperts_PromptOverflow_RunsOnTheAccelerator_Metal).</summary>
+        /// a decode step).</summary>
         private int GroupedNorm(GraphStep step, int x, int rows, string weight)
         {
             PleSpec p = Ple;

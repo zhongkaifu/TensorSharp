@@ -160,7 +160,22 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
     [InlineData("dflash-wide")]
-    public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant) => DraftsMatch(BackendType.GgmlMetal, variant);
+    public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant)
+    {
+        // By default the graph's dense products run on TensorSharp's kernels and the per-op drafter's on ggml's: past 16 rows both
+        // round their operands to halves, but not to the same ones.
+        DraftsMatch(BackendType.GgmlMetal, variant, ringTolerance: 1e-3);
+        int parts = GgmlMetalStepKernels.Parts;
+        try
+        {
+            GgmlMetalStepKernels.Parts = 0;
+            DraftsMatch(BackendType.GgmlMetal, variant);
+        }
+        finally
+        {
+            GgmlMetalStepKernels.Parts = parts;
+        }
+    }
 
     [MlxTheory]
     [InlineData("dflash")]
@@ -1362,7 +1377,8 @@ public sealed class GraphBlockDraftTests : IDisposable
 
     /// <summary>The graph drafter on <paramref name="backend"/> against the per-op drafter on <paramref name="reference"/>
     /// (the same backend unless named).</summary>
-    private void DraftsMatch(BackendType backend, string variant, BackendType? reference = null, bool ringKernel = true)
+    private void DraftsMatch(BackendType backend, string variant, BackendType? reference = null, bool ringKernel = true,
+        double ringTolerance = RingTolerance)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
@@ -1395,7 +1411,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         var mismatches = new List<string>();
         double worstConfidence = 0, worstRing = 0;
         int partings = 0;
-        worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, "prompt", mismatches));
+        worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, "prompt", mismatches, ringTolerance));
 
         for (int cycle = 0; cycle < Cycles; cycle++)
         {
@@ -1427,7 +1443,7 @@ public sealed class GraphBlockDraftTests : IDisposable
                     partings++;
                 break;
             }
-            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} draft", mismatches));
+            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} draft", mismatches, ringTolerance));
 
             // Verify [last, drafts] on the trunk and keep an accept count that walks 0 .. gamma, so the catch-ups take
             // every width (the tokens kept are the window's whatever the trunk predicted: the drafters see one stream).
@@ -1442,7 +1458,7 @@ public sealed class GraphBlockDraftTests : IDisposable
             Array.Copy(pending, catchUp, feat);
             Array.Copy(hWindow, 0, catchUp, feat, (long)accepted * feat);
             foreach (IDraftHead d in drafters) d.DraftCatchUp(window[..(accepted + 1)], catchUp, position);
-            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} commit", mismatches));
+            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} commit", mismatches, ringTolerance));
 
             pending = hWindow[(accepted * feat)..((accepted + 1) * feat)];
             last = Argmax(windowLogits, (long)accepted * vocab, vocab);

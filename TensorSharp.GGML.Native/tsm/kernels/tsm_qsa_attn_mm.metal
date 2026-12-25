@@ -7,7 +7,7 @@
 // qsa_attn_mm arrangement, metal/kernels/qsa_prompt.metal, MIT).
 //
 // qd: the queries in half, [t][kv head][16][D] (tsm_qsa_q_half: the kv head's query heads, then zero rows); the caches
-// F16 [D, cells, kv heads] (strides in elements); idx [t][width] and cnt [t] (tsm_qsa_select); the mask [t][cells];
+// F16 [D, cells, kv heads] (strides in elements); idx [t][width] and cnt [t] (tsm_qsa_compact, tsm_qsa_compact_picks); the mask [t][cells];
 // out [t][H][D] (ggml's flash-attention layout [D, H, T]).
 
 struct TsmQsaAttnArgs {

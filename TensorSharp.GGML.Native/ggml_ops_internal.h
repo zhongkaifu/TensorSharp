@@ -1154,20 +1154,6 @@ namespace tsg
         // Strata's read-ahead). Null when the next layer has no window or TS_MOE_TIER_PREFETCH=0.
         ggml_tensor* pred_next = nullptr;
 
-        // A device operation in place of host experts (no host work, no transfers): the cut follows the last of
-        // device_inputs in graph order, and device_op encodes its work on the accelerator's queue right after that
-        // segment is submitted, before the next one, which reads what it writes (the graph builder's prompt-width GDN,
-        // hyper-connection and selected-attention operations on TensorSharp's Metal kernels). False with set_last_error on
-        // a failure.
-        std::function<bool(ggml_backend_t)> device_op;
-        const char* device_name = "device op";   // what TS_GGML_NODE_PROFILE's prompt-pass report calls it
-        std::vector<ggml_tensor*> device_inputs;
-        // What it writes (tensors bound outside the allocator): no node before the cut may read them, which
-        // host_moe_build_segment_ends checks - a node order that put a reader first would read stale values.
-        std::vector<ggml_tensor*> device_outputs;
-        // It writes nothing but device_outputs (no state): the graph builder drops it where nothing reads them, as it drops a
-        // pause whose result nothing reads (drop_unread_host_moe). False: it always runs.
-        bool device_pure = false;
     };
 
     // Page-locked host copies of the experts a discrete tier does not hold in a fixed slot (ggml_ops_moe_pinned_window.cpp):

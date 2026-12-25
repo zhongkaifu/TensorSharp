@@ -499,7 +499,6 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_formats.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_glue.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_gdn_prompt.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_qsa_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_causal_mask.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_df_tail.metal")
@@ -521,14 +520,12 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
                 "-DFILES=${TSM_MPP_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         DEPENDS ${TSM_MPP_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal tensor-API kernels")
-    # Strata's grouped expert GEMM for prompt chunks (tsm_moe_mm.metal) and the fused hyper-connection read
-    # (tsm_hc_read.metal) on the tensor API: a library of its own with ggml-common.h and quant.metal, compiled on first
-    # use where the tensor API runs.
+    # Strata's grouped expert GEMM for prompt chunks (tsm_moe_mm.metal) on the tensor API: a library of its own with
+    # ggml-common.h and quant.metal, compiled on first use where the tensor API runs.
     set(TSM_MOEMM_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/quant.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm_ragged.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_read.metal")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm_ragged.metal")
     set(TSM_MOEMM_INC "${CMAKE_CURRENT_BINARY_DIR}/tsm_moe_mm_source.inc")
     string(REPLACE ";" "\\;" TSM_MOEMM_FILES_ARG "${TSM_MOEMM_FILES}")
     add_custom_command(OUTPUT "${TSM_MOEMM_INC}"
@@ -582,7 +579,8 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC}")
     # The products of a decode or verify step on the tensor API (tsg_metal_step.mm): a library of its own too.
     set(TSG_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_tile.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_dense.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_rows.metal")
     set(TSG_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_source.inc")
     string(REPLACE ";" "\\;" TSG_STEP_FILES_ARG "${TSG_STEP_FILES}")
     add_custom_command(OUTPUT "${TSG_STEP_INC}"

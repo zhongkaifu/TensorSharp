@@ -4204,37 +4204,7 @@ namespace tsg
         seg_end.reserve(segments.size() + 1);
         for (const HostMoeSegment& hm : segments)
         {
-            if (hm.device_op)
-            {
-                // The operation runs after the last node it reads. An input that is a leaf (the span's input, or an
-                // earlier device operation's output bound outside the allocator) is whole before the pass or before
-                // any later operation, so it places no cut: two operations in a row (a scatter, then the next
-                // half-layer's read) run with an empty segment between them.
-                int cut = seg_end.empty() ? 0 : seg_end.back();
-                bool any_node = false;
-                for (ggml_tensor* t : hm.device_inputs)
-                {
-                    const int i = host_moe_graph_node_index(graph, t);
-                    if (i < 0 && (t == nullptr || t->op != GGML_OP_NONE))
-                    {
-                        set_last_error(std::string(kernel_name) + ": a device operation's input is missing from the graph.");
-                        seg_end.clear();
-                        return false;
-                    }
-                    if (i >= 0) any_node = true;
-                    if (i + 1 > cut) cut = i + 1;
-                }
-                if (hm.device_inputs.empty() || (!seg_end.empty() && (cut < seg_end.back() || (any_node && cut == seg_end.back()))))
-                {
-                    set_last_error(std::string(kernel_name) + ": host-MoE segments are not in graph order.");
-                    seg_end.clear();
-                    return false;
-                }
-                seg_end.push_back(cut);
-                continue;
-            }
-            // A leaf (an input, or a device operation's output bound outside the allocator) is whole before the
-            // pass, or before any segment after the operation: only computed tensors place the cut.
+            // A leaf (an input) is whole before the pass: only computed tensors place the cut.
             auto placed = [&](const ggml_tensor* t, int i) { return i >= 0 || (t != nullptr && t->op == GGML_OP_NONE); };
             const int i_in = host_moe_graph_node_index(graph, hm.moe_in);
             const int i_id = host_moe_graph_node_index(graph, hm.sel_ids);
@@ -4266,28 +4236,6 @@ namespace tsg
             seg_end.push_back(cut);
         }
         seg_end.push_back(n_nodes);
-        // A device operation's outputs are read only after it runs.
-        for (std::size_t k = 0; k < segments.size(); ++k)
-        {
-            const std::vector<ggml_tensor*>& outs = segments[k].device_outputs;
-            if (!segments[k].device_op || outs.empty()) continue;
-            for (int i = 0; i < seg_end[k]; ++i)
-            {
-                const ggml_tensor* node = ggml_graph_node(graph, i);
-                for (const ggml_tensor* src : node->src)
-                {
-                    if (src == nullptr) continue;
-                    const ggml_tensor* base = src->view_src ? src->view_src : src;
-                    if (std::find(outs.begin(), outs.end(), base) != outs.end())
-                    {
-                        set_last_error(std::string(kernel_name) + ": node " + std::to_string(i) + " (" + ggml_op_desc(node)
-                            + ") reads a device operation's output before the operation runs (cut " + std::to_string(seg_end[k]) + ").");
-                        seg_end.clear();
-                        return false;
-                    }
-                }
-            }
-        }
         return true;
     }
 
@@ -4409,7 +4357,7 @@ namespace tsg
             std::size_t need = 0;
             for (const HostMoeSegment& hm : segments)
             {
-                if (hm.device_op || hm.io_wait) continue;
+                if (hm.io_wait) continue;
                 if (hm.seq_len > kSeamIoMaxRows) return false;
                 const std::size_t act = seam_io_round(static_cast<std::size_t>(hm.hidden) * hm.seq_len * sizeof(float));
                 const std::size_t routes = seam_io_round(static_cast<std::size_t>(hm.n_used) * hm.seq_len * sizeof(float));
@@ -5181,11 +5129,7 @@ namespace tsg
         auto ms_since = [](pass_clock::time_point t) {
             return std::chrono::duration<double, std::milli>(pass_clock::now() - t).count();
         };
-        // TS_GGML_NODE_PROFILE: a prompt-width pass reports its wall time and the TS device operations between its
-        // segments (the segments themselves go to the node profile), so a prompt chunk's time is attributed.
-        static thread_local double s_prof_device_op_ms = 0;
-        static thread_local int s_prof_device_ops = 0;
-        static thread_local std::map<std::string, std::pair<double, int>> s_prof_device_by_name;
+        // TS_GGML_NODE_PROFILE: a prompt-width pass reports its wall time beside its segments' nodes.
         struct ProfPassReport
         {
             bool on; int seq; pass_clock::time_point t0;
@@ -5193,15 +5137,9 @@ namespace tsg
             ~ProfPassReport()
             {
                 if (!on) return;
-                std::fprintf(stderr, "[node-profile] host-MoE pass T=%d: %.1f ms wall, TS device ops %.1f ms over %d\n", seq,
-                             std::chrono::duration<double, std::milli>(pass_clock::now() - t0).count(),
-                             s_prof_device_op_ms, s_prof_device_ops);
-                for (const auto& kv : s_prof_device_by_name)
-                    std::fprintf(stderr, "    %-12s %8.1f ms over %d\n", kv.first.c_str(), kv.second.first, kv.second.second);
+                std::fprintf(stderr, "[node-profile] host-MoE pass T=%d: %.1f ms wall\n", seq,
+                             std::chrono::duration<double, std::milli>(pass_clock::now() - t0).count());
                 node_profile_print_since(nodes0, "this pass's segments", 40);
-                s_prof_device_op_ms = 0;
-                s_prof_device_ops = 0;
-                s_prof_device_by_name.clear();
             }
         } prof_report{graph_node_profile_enabled() && pass_seq >= 64, pass_seq, pass_clock::now()};
 
@@ -5209,11 +5147,6 @@ namespace tsg
         // moe_stage_prefetch_start); every staging thread is joined before this returns.
         struct PrefetchJoin { ~PrefetchJoin() { moe_stage_prefetch_retire(); } } prefetch_join;
         const int stream_threshold = moe_offload_stream_batch_threshold();
-        // The next host-expert segment at or after i (device operations have no experts to stage).
-        auto next_host = [&](std::size_t i) {
-            while (i < segments.size() && segments[i].device_op) ++i;
-            return i;
-        };
         auto prefetchable = [&](std::size_t i) {
             return i < segments.size() && !segments[i].io_wait && stream_threshold > 0
                 && segments[i].seq_len >= stream_threshold
@@ -5248,7 +5181,7 @@ namespace tsg
             }
         } prompt_expert_scope{ pass_seq > 8 };
 #endif
-        stage_next(next_host(0));
+        stage_next(0);
 
         // ggml_cuda and discrete ggml_vulkan: the seams' transfers queued through pinned memory (HostMoeSeamIo), installed for this thread's
         // split and upload while the pass runs. The pass ends on a synchronize (an early return too), so no copy it queued
@@ -5345,39 +5278,6 @@ namespace tsg
             // flight is not a cut at all: run on to the next one in the same submit.
             if (seg < segments.size() && segments[seg].io_wait && !host_expert_io_async_pending())
                 continue;
-            if (seg < segments.size() && segments[seg].device_op)
-            {
-                // Submitted without a wait: the operation is queued behind the segment (the queue and the buffers'
-                // hazard tracking order it) and the next segment behind it. Under TS_GGML_NODE_PROFILE the segment
-                // runs profiled (synchronously) and the operation is timed on its own, so a prompt chunk's ops and
-                // the TS kernels between them are attributed instead of hidden in one asynchronous span.
-                const bool prof = graph_node_profile_enabled();
-                if (end > begin && !run_slice(begin, end, /*wait*/ false))
-                    return false;
-                begin = end;
-                const auto t_op = pass_clock::now();
-                if (!segments[seg].device_op(backend))
-                {
-                    sync_backend(backend);
-                    return false;
-                }
-                if (prof)
-                {
-                    // The operation's own command buffers, which ggml's synchronize does not wait for: their GPU time
-                    // goes to the operation, not to the next segment's first node.
-                    sync_backend(backend);
-#if defined(TSG_GGML_USE_METAL)
-                    tsm::wait_last();
-#endif
-                    const double op_ms = ms_since(t_op);
-                    s_prof_device_op_ms += op_ms;
-                    ++s_prof_device_ops;
-                    auto& by = s_prof_device_by_name[segments[seg].device_name ? segments[seg].device_name : "device op"];
-                    by.first += op_ms;
-                    ++by.second;
-                }
-                continue;
-            }
             // Queued I/O: the seam's inputs read behind its segment, one synchronize for both.
             const bool read_behind = queued_io && seg < segments.size() && !segments[seg].io_wait;
             if (end > begin || read_behind)
@@ -5457,18 +5357,18 @@ namespace tsg
 #if defined(TSG_GGML_USE_METAL)
             // A tiered prompt span the conveyor takes: every route computed on the accelerator into moe_out, nothing to
             // upload. Declined (its plan or staging failed), the layer runs as an untiered one below.
-            const std::size_t after = next_host(seg + 1);
+            const std::size_t after = seg + 1;
             const HostMoeSegment* following = prefetch && after < segments.size() && !segments[after].io_wait ? &segments[after] : nullptr;
             if (!debug_this_call && hm.prompt_tier != nullptr && host_moe_prompt_conveyor(hm, following, backend))
             {
                 if (s_pass_timing) s_acc_host += ms_since(t_host);
-                stage_next(next_host(seg + 1));
+                stage_next(seg + 1);
                 continue;
             }
             if (!debug_this_call && hot.end <= hot.begin && host_moe_prompt_mm(hm, backend))
             {
                 if (s_pass_timing) s_acc_host += ms_since(t_host);
-                stage_next(next_host(seg + 1));
+                stage_next(seg + 1);
                 continue;
             }
 #endif
@@ -5477,7 +5377,7 @@ namespace tsg
                                           debug_this_call ? &staged : nullptr, true,
                                           hot.end > hot.begin ? +launch_hot : nullptr, &hot,
                                           debug_this_call ? nullptr : &in_place,
-                                          spills_ahead(next_host(seg + 1))))
+                                          spills_ahead(seg + 1)))
             {
                 if (hot.launched) sync_backend(backend);
                 return false;
@@ -5485,9 +5385,9 @@ namespace tsg
             if (s_pass_timing) s_acc_host += ms_since(t_host);
             if (hot.launched) begin = hot.end;   // the next slice starts after what already ran
             // This layer's experts are computed: stage the next one's while the accelerator runs on.
-            stage_next(next_host(seg + 1));
+            stage_next(seg + 1);
             if (hm.pred_next != nullptr && hm.hot_tier != nullptr && !debug_this_call)
-                if (const std::size_t next = next_host(seg + 1); next < segments.size() && segments[next].hot_tier != nullptr
+                if (const std::size_t next = seg + 1; next < segments.size() && segments[next].hot_tier != nullptr
                     && host_moe_tensor_placed(hm.pred_next))
                 {
                     static thread_local std::vector<float> s_pred;

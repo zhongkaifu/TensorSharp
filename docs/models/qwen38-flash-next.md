@@ -44,11 +44,11 @@ One implementation serves the family:
   - QSA: dense up to the indexer's budget (2,051 cells on the shipped checkpoint), selecting whole blocks past it.
 - `--backend mlx` is refused.
 
-A step runs as one graph, with the Metal prompt kernels as device operations between graph segments:
+A step runs as one graph. On Metal, a step of more than 16 rows has nodes of TensorSharp's own in it, in the same command
+buffers as ggml's:
 
-- the GDN recurrence;
-- the fused hyper-connection read;
-- the hyper-connection scatter;
+- a GDN layer's whole recurrence;
+- the hyper-connection reads and writes, and the dense products (GPUs with the Metal 4 tensor API: M5 and newer);
 - the selected QSA attention over wide windows.
 
 Every request has its own slot, so continuous batching, the prefix cache and tensor parallelism come from the shared
@@ -1159,31 +1159,25 @@ those as fused prompt kernels (`gdn_prompt.metal`: conv + norms + gates, a colum
 
 #### Prompt kernels: the GDN recurrence and the hyper-connection passes, 2026-11-08
 
-A prompt-width span (64+ rows, `TS_METAL_PROMPT_OPS_MIN_ROWS`) on `ggml_metal` runs two kinds of work on TensorSharp's
-own Metal kernels (`tsm/`), encoded on ggml-metal's queue between graph segments:
+Two kinds of a prompt's work moved from ggml's ops to TensorSharp's own Metal kernels (`tsm/`):
 
 - The GDN recurrence (`tsm_gdn_prompt.metal`, ported from Strata's `gdn_prompt.metal`): conv + SiLU + q/k L2 norms +
   gates in one pass, a column-parallel state scan (a threadgroup keeps 32 columns of a head's state in registers), and
   the gated RMS norm. It replaces ggml's `[T, conv_dim]` transpose, the conv-input concat, `ssm_conv`, the q/k/v
   copies, the q/k head repeat, the gated delta net and the norm. The conv history and the state are updated in place in
   ggml's layout, so decode, which runs ggml's ops, continues from them (`TS_METAL_GDN_PROMPT`).
-- The hyper-connection passes (`tsm_hc_prompt.metal`, after Strata's `gr_epi_up`): every half-layer's gated stream mean
-  after the up projection and its scatter `res + b * 2 sigmoid(inject / hc)`, one pass each. ggml ran chains over
-  `[hc * n, T]` for these: sigmoid, product, a copy and three adds, scale; then scale, sigmoid, a repeat, product, add
-  (`TS_METAL_HC_PROMPT`).
+- The hyper-connection passes: every half-layer's gated stream mean after the up projection and its scatter
+  `res + b * 2 sigmoid(inject / hc)`, one pass each. ggml ran chains over `[hc * n, T]` for these: sigmoid, product, a copy
+  and three adds, scale; then scale, sigmoid, a repeat, product, add.
 
-The span cuts its graph at each kernel, as the device operations of the host-MoE segment executor. The kernels'
-operands live in a per-slot IO buffer: the graph allocator frees a tensor after its last graph consumer, or never when
-it has none, so leaving them in the graph would either hand their memory to later nodes or keep every layer's copy
-alive. The residual stays in that buffer for the whole span, updated in place by each scatter. A build check fails the
-span if a node reads a kernel's output before the kernel runs.
+(The graph was cut at each kernel then. Since 2026-12-25 the kernels are nodes of the graph from 17 rows on, and the
+hyper-connection reads and writes run on the kernels of `TS_METAL_STEP_KERNELS`; the switches they had are gone.)
 
 The span's graph arena is also kept across a prompt's chunk rebuilds. A new Metal buffer costs ~75 ms a GB to map and
 make resident, and the window grows every chunk (3.1 -> 3.5 -> 4.2 GB at 16K), so each rebuild paid 100-400 ms.
 
-Parity (`PromptKernels_OnTsm_AnswerAsGgml_Metal`: a 160-token prompt and six decode steps on the synthetic fixture):
-GDN 6.4e-5, HC 5.3e-5, both 6.9e-5 relative error, every argmax equal; 3.0e-4 with every expert on the host, where
-the Q8_K activations amplify the difference.
+Parity (`PromptKernels_AnswerAsGgmlsOps_Metal`: a 160-token prompt and six decode steps on the synthetic fixture): 4.3e-5
+relative error with the GDN kernels, every argmax equal.
 
 | 16K prompt, phase timing (M5 Pro) | compute per 4096-token chunk | prompt + 50-70 tokens |
 | --- | --- | --- |
@@ -1201,15 +1195,10 @@ A 4K prompt now reads as fast as Strata's. At 16K each chunk still costs ~0.55 s
 before: the QSA layers gather every cell's block score into `[cells, T]`, sort each row for its top 2051 cells, and
 attend the whole window densely.
 
-The selection now runs on TensorSharp's kernels as well (`tsm_qsa_prompt.metal`, `TS_METAL_QSA_SELECT`): the heads'
-relu score sum and bias per block, then a per-token radix select of the best 2051 allowed cells, written straight into
-the attention mask. Cells are compared exactly as ggml computes them, so the kept cells are the same except where a
-block's cells tie at the cutoff (the window keeps 2048 + 3 cells, so most rows split a block): ggml's top-k fills ties
-in atomic order, the kernels lowest index first, which also makes the choice reproducible
-(`QsaSelection_KeepsTheBestCells_TiesLowestFirst` checks the contract cell by cell). The span's arena no longer grows
-with the window (3.4 GB at every chunk of a 16K prompt). 16K, phase timing: chunk compute 5.2 / 5.7 / 6.3 / 6.9 s
--> 5.1 / 5.3 / 5.8 / 6.3 s, prompt + ~50 tokens 32.3 -> 30.4 s. What grows with the window now is the attention
-itself, which reads every cell of it.
+Selecting on TensorSharp's kernels, a per-token radix select of the best 2051 allowed cells written straight into the
+attention mask, took the window out of the span's arena (3.4 GB at every chunk of a 16K prompt) and 0.1-0.6 s out of a chunk.
+(The shared runtime selects whole blocks with ggml's indexer instead, so those kernels are gone.) What grew with the window
+then was the attention itself, which read every cell of it.
 
 From a 12K window on, the attention reads only each token's chosen cells too (`TS_METAL_QSA_ATTN`): the selection
 writes them as ascending lists, and one threadgroup per (token, kv head) gathers them 32 at a time, with the kv head's
@@ -1223,9 +1212,9 @@ ggml's attention runs on the Metal 4 tensor API (the matrix units). The kernel w
 (`tsm_qsa_attn_mm.metal`, `TS_METAL_QSA_ATTN_MM`): the structure of ggml's tensor flash attention (`matmul2d` for Q.K^T
 and P.V over four simdgroups, lazy rescaling, O in a cooperative tensor) with the chosen cells' keys and values
 gathered into threadgroup memory. It is compiled as its own library at Metal language 4.0, on M5-class devices only
-(ggml's rule), so a device or SDK without the API keeps every other kernel and falls back to the simdgroup one. A
-probe at Flash Next's shapes (`QsaAttention_FlashNextShape_Timing`: 4096 tokens, 24 query heads over 2 kv heads, a 16K
-window) takes 42 ms a layer instead of 79; it answers as a double-precision reference to 1.9e-4. Against ggml's flash
+(ggml's rule), so a device or SDK without the API keeps every other kernel and falls back to the simdgroup one. At Flash
+Next's shapes (4096 tokens, 24 query heads over 2 kv heads, a 16K window) a layer takes 42 ms instead of 79; it answers as a
+double-precision reference to 1.9e-4. Against ggml's flash
 attention per chunk: +0.18 s at a 4K window, -0.20 s at 8K, -0.57 s at 12K, -0.97 s at 16K, so the threshold is 8K
 there. 16K smoke: chunks 5.06 / 5.24 / 5.29 / 5.34 s instead of 5.06 / 5.44 / 5.86 / 6.31 s with ggml's attention.
 

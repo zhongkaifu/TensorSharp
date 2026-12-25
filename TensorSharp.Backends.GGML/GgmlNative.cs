@@ -1757,11 +1757,6 @@ internal enum GgmlIndexReductionOp
             IntPtr down, int rows, int nUsed, IntPtr ids, IntPtr weights, IntPtr x, float swigluLimit, int passes, int repeats,
             IntPtr output, out double milliseconds);
         [LibraryImport(DllName)]
-        internal static partial int TSGgml_TsmHcReadProbe(int nEmbd, int hc, int lr, int downType, IntPtr wDown, int injectType,
-            IntPtr wInject, int upType, IntPtr wUp, IntPtr gamma, int rows, IntPtr res, float eps, IntPtr mixed, IntPtr inject);
-        [LibraryImport(DllName)]
-        internal static partial long TSGgml_TsmHcReadCount();
-        [LibraryImport(DllName)]
         internal static partial int TSGgml_TsmDfTailProbe(int hidden, int vocab, int rank, int gamma, IntPtr head, IntPtr pred,
             IntPtr succ, IntPtr h, IntPtr ph, int anchor, float headScale, float predScale, float succScale, float logitScale,
             float softcap, IntPtr cand, IntPtr scores, IntPtr logits, int repeat);
@@ -1770,19 +1765,9 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial long TSGgml_TsmGdnPromptCount();
         [LibraryImport(DllName)]
-        internal static partial long TSGgml_TsmHcPromptCount();
-        [LibraryImport(DllName)]
-        internal static partial long TSGgml_TsmQsaSelectCount();
-        [LibraryImport(DllName)]
         internal static partial long TSGgml_TsmQsaAttnCount();
         [LibraryImport(DllName)]
         internal static partial void TSGgml_TsmQsaAttnSetMinCells(int cells);
-        [LibraryImport(DllName)]
-        internal static partial int TSGgml_TsmQsaSelectProbe(int T, int nCells, int nBlocks, int heads, int width,
-            IntPtr scores, IntPtr bias, IntPtr cellBlocks, IntPtr maskIn, IntPtr maskOut);
-        [LibraryImport(DllName)]
-        internal static partial int TSGgml_TsmQsaAttnProbe(int T, int nHead, int nHeadKv, int nCells, int width, float scale,
-            IntPtr q, IntPtr k, IntPtr v, IntPtr idx, IntPtr cnt, IntPtr mask, IntPtr output, int iterations, IntPtr msPerPass);
         [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeStagePrefetchHits();
         [LibraryImport(DllName)]

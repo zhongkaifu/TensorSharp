@@ -496,72 +496,60 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.True(heldSkip[i].AsSpan().SequenceEqual(heldExact[i]), $"row {i}: a tier holding every expert skipped routes");
     }
 
-    /// <summary>A prompt-width span runs its GDN layers' recurrence (conv, L2 norms, gates, the state scan, the gated
-    /// norm) and its hyper-connection passes (the gated stream mean after the up projection, the scatter) on
-    /// TensorSharp's Metal kernels (tsm/kernels/tsm_gdn_prompt.metal after Strata's gdn_prompt, tsm_hc_prompt.metal)
-    /// between graph segments, instead of ggml's ops. The decode steps run ggml's gated delta net on the state the
-    /// kernels left, so they also prove the conv history and the state are written in ggml's layout. Only the rounding
-    /// differs (this fixture amplifies it): measured on an M5 Pro, at most 6.4e-5 relative error with the GDN kernels,
-    /// every argmax equal. With every expert on the host the kernels share the pass with the host seams, whose Q8_K
-    /// activations amplify the difference to 3.0e-4. With the QSA selection kernels (tsm_qsa_prompt.metal) the cells a
-    /// row keeps can differ where a block's cells tie at the cutoff: ggml's top_k fills ties in atomic order, the
-    /// kernels lowest index first (QsaSelection_KeepsTheBestCells_TiesLowestFirst proves the contract), so the bound
-    /// is a valid choice's, not rounding's: measured 8.5e-3 at the first decode step, every argmax equal. The
-    /// hyper-connection read runs fused on fp16 operands (tsm_hc_read.metal, HcRead_AnswersAsTheDoublePrecisionReference):
-    /// with it alone 9.5e-4 at the prefill and 1.06e-3 at the first decode step, every argmax equal. The counters
-    /// prove the kernels ran. The shared runtime selects QSA blocks with ggml's lightning indexer and top-k mask (llama.cpp's
-    /// whole-block selection over pooled block scores, not Qwen4ExpModel's per-cell select), so the selection kernels
-    /// never run (TS_METAL_QSA_SELECT has nothing to replace); its selected attention still runs on tsm_qsa_attn.</summary>
+    /// <summary>A prompt-width span runs its GDN layers' whole mixer (conv, L2 norms, gates, the state scan, the gated norm:
+    /// tsm_gdn_prompt.metal after Strata's gdn_prompt), its hyper-connection reads and writes (tsg_step_rows.metal on the
+    /// tensor API) and its attention over the QSA selection's cells (tsm_qsa_attn) as nodes of TensorSharp's own, instead of
+    /// ggml's ops. The decode steps run ggml's gated delta net on the state the kernels left, so they also prove the conv
+    /// history and the state are written in ggml's layout. Only the rounding differs (this fixture amplifies it, the read's
+    /// halves most of all), with every expert on the accelerator and with every expert at a host seam, whose Q8_K activations
+    /// amplify it again. Rounding can also settle a near-tie of the QSA selection the other way (1.3e-2 on one prompt here, the
+    /// managed runtime on the kernels' side), which is no kernel's error: the mixers and hyper-connections run with a budget of
+    /// every cell, and the attention over a selection is compared with ggml's over the same one. The counters prove the kernels
+    /// ran, and that they did not in the run they are compared with.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("gdn", false)]
     [InlineData("hc", false)]
-    [InlineData("hcmix", false)]
     [InlineData("gdn,hc", false)]
     [InlineData("gdn,hc", true)]
-    [InlineData("qsa", false)]
-    [InlineData("gdn,hc,qsa", false)]
-    [InlineData("gdn,hc,qsa", true)]
-    [InlineData("qsa,attn", false)]
-    [InlineData("gdn,hc,qsa,attn", true)]
-    public void PromptKernels_OnTsm_AnswerAsGgml_Metal(string kernels, bool hostExperts)
+    [InlineData("attn", false)]
+    [InlineData("gdn,hc,attn", false)]
+    [InlineData("gdn,hc,attn", true)]
+    public void PromptKernels_AnswerAsGgmlsOps_Metal(string kernels, bool hostExperts)
     {
-        bool gdn = kernels.Contains("gdn"), hc = kernels.Contains("hc"), qsa = kernels.Contains("qsa");
-        bool attn = kernels.Contains("attn"), fusedRead = hc && !kernels.Contains("hcmix");
-        // tsm's QSA attention reads only F16 caches: the cache type the run had says why no attention pass ran, if none did.
+        bool gdn = kernels.Contains("gdn"), hc = kernels.Contains("hc"), attn = kernels.Contains("attn");
+        // The attention kernels read only F16 caches: the cache type the run had says why no attention pass ran, if none did.
         KvCacheDtype cache = default;
-        float[][] Answer(bool useGdn, bool useHc, bool useQsa, bool useAttn)
+        int parts = GgmlMetalStepKernels.Parts;
+        string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-prompt.gguf"), attn ? 16 : 512);
+        (float[][] Rows, long Gdn, long Hc, long Attn) Answer(bool useGdn, bool useHc, bool useAttn)
         {
             using var env = new NativeEnvScope();
             env.Set("TS_METAL_GDN_PROMPT", useGdn ? "1" : "0");
-            env.Set("TS_METAL_HC_PROMPT", useHc ? "1" : "0");
-            env.Set("TS_METAL_HC_READ", fusedRead ? "1" : "0");   // hcmix: the read's mix pass after ggml's matmuls
-            env.Set("TS_METAL_QSA_SELECT", useQsa ? "1" : "0");
             env.Set("TS_METAL_QSA_ATTN", useAttn ? "1" : "0");
             env.Set("TS_METAL_QSA_ATTN_MIN_CELLS", "1");   // the fixture's window is a few hundred cells
-            return Run(BackendType.GgmlMetal, hostExperts ? MoeCpuOffloadConfig.SetAllLayers : () => { }, LongPrompt,
-                model => cache = model.KvCacheDtype);
+            GgmlMetalStepKernels.Parts = useHc ? GgmlMetalStepKernels.HyperConnections : 0;
+            try
+            {
+                long layers = GgmlBasicOps.TsmGdnPromptCount(), nodes = GgmlMetalStepKernels.Nodes, passes = GgmlBasicOps.TsmQsaAttnCount();
+                float[][] rows = Run(BackendType.GgmlMetal, hostExperts ? MoeCpuOffloadConfig.SetAllLayers : () => { }, LongPrompt, Steps,
+                    model => cache = model.KvCacheDtype, null, fixture);
+                return (rows, GgmlBasicOps.TsmGdnPromptCount() - layers, GgmlMetalStepKernels.Nodes - nodes, GgmlBasicOps.TsmQsaAttnCount() - passes);
+            }
+            finally
+            {
+                GgmlMetalStepKernels.Parts = parts;
+            }
         }
-        // The attention over the chosen cells is compared with ggml's flash attention over the same (deterministic)
-        // selection, so the tie freedom of the selection drops out of that comparison.
-        float[][] ggml = Answer(attn && gdn, attn && hc, attn, false);
-        long gdnBefore = GgmlBasicOps.TsmGdnPromptCount(), hcBefore = GgmlBasicOps.TsmHcPromptCount();
-        long readBefore = GgmlBasicOps.TsmHcReadCount();
-        long qsaBefore = GgmlBasicOps.TsmQsaSelectCount(), attnBefore = GgmlBasicOps.TsmQsaAttnCount();
-        float[][] tsm = Answer(gdn, hc, qsa, attn);
-        long gdnLayers = GgmlBasicOps.TsmGdnPromptCount() - gdnBefore, hcPasses = GgmlBasicOps.TsmHcPromptCount() - hcBefore;
-        long qsaLayers = GgmlBasicOps.TsmQsaSelectCount() - qsaBefore, attnLayers = GgmlBasicOps.TsmQsaAttnCount() - attnBefore;
-        _output.WriteLine($"tsm kernels: {gdnLayers} GDN layers, {hcPasses} hyper-connection passes, {qsaLayers} QSA selections, "
-            + $"{attnLayers} QSA attention passes ({cache} cache)");
-        // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read (fused, tsm::hc_read_encode) and a scatter each.
-        // Without the fused read ("hcmix") the read's mix is ggml's ggml_dsv4_hc_pre_gated node (the grouped norm's
-        // [n, hc] view is no operand the mix kernel binds): the 16 scatters are the hyper-connection passes.
-        Assert.Equal(gdn ? 6 : 0, gdnLayers);
-        Assert.Equal(hc ? (fusedRead ? 32 : 16) : 0, hcPasses);
-        Assert.Equal(fusedRead ? 16 : 0, GgmlBasicOps.TsmHcReadCount() - readBefore);
-        Assert.Equal(0, qsaLayers);
-        Assert.Equal(attn ? 2 : 0, attnLayers);
-        double bound = attn ? (hostExperts ? 1e-3 : 2e-4) : qsa ? 2e-2 : fusedRead ? 2e-3 : hostExperts ? 1e-3 : 2e-4;
-        AssertClose($"tsm {kernels}", tsm, ggml, bound);
+        var ggml = Answer(attn && gdn, attn && hc, false);
+        var own = Answer(gdn, hc, attn);
+        _output.WriteLine($"{own.Gdn} GDN layers, {own.Hc} hyper-connection nodes, {own.Attn} attention passes ({cache} cache)");
+        Assert.Equal((attn ? own.Gdn : 0, attn ? own.Hc : 0, 0L), (ggml.Gdn, ggml.Hc, ggml.Attn));
+        // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read and a write each. A step of one row leaves the reads to
+        // ggml, whose weights here are not the Q8_0 the kernels of few rows take.
+        Assert.Equal(gdn ? 6 : 0, own.Gdn);
+        Assert.Equal(hc && GgmlMetalStepKernels.Available ? 32 + 16 * Steps.Length : 0, own.Hc);
+        Assert.Equal(attn ? 2 : 0, own.Attn);
+        AssertClose($"own {kernels}", own.Rows, ggml.Rows, hostExperts ? 2e-3 : hc && !attn ? 1e-3 : 2e-4);
     }
 
     /// <summary>A prompt the scheduler feeds in chunks hints each next chunk (IModelArchitecture.PrepareNextPrefillChunk):
@@ -765,11 +753,6 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void TieredExperts_PromptOverflow_RunsOnTheAccelerator_Metal()
     {
-        // The seamed pass reads its hyper connections fused on fp16 operands (TS_METAL_HC_READ, ~1e-3 on this fixture:
-        // PromptKernels_OnTsm_AnswerAsGgml_Metal), which the all-accelerator span does not; the bound here is the
-        // expert placement's, so both read as ggml does.
-        using var env = new NativeEnvScope();
-        env.Set("TS_METAL_HC_READ", "0");
         float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt);
         // (2, 2) leaves rows with three overflow routes, which ggml-metal's MUL_MAT_ID has no kernel for: they are
         // padded to four (an abort before the padding).
@@ -993,8 +976,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// those steps, as ggml leaves that layer's device nodes out. It had run anyway, every route of the chunk on the host,
     /// the tier part being unreached too ("the tier part is not in the step's graph": Qwen3.8 Flash Next's layer 47 over
     /// the first 4,096 rows of a longer prompt); on ggml_metal a chunk of 8 rows or fewer, whose tier routes tsm computes at
-    /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part), and in wider chunks the
-    /// last layer's hyper-connection scatter, a device operation there, kept the seam it reads. A 134-token prompt in
+    /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part). A 134-token prompt in
     /// 64-row chunks (the last of 5 rows) with every layer at a host seam, tiered and not: the last layer's seams route the
     /// prompt's last token and the decode steps only, the first layer's every token; no layer is computed untiered; and the
     /// answers are the accelerator's within the host bound.
@@ -1013,8 +995,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
 
     private void ChunkedPromptRunsNoUnreadSeam(BackendType backend)
     {
-        // Two 64-row chunks (ggml_metal serves their hyper-connections as device operations, the last layer's scatter reading
-        // its FFN result) and a 5-row one (tsm's seam width), then the last token.
+        // Two 64-row chunks and a 5-row one (tsm's seam width), then the last token.
         const int chunk = 64;
         int[] prompt = LongPrompt[..(2 * chunk + 6)];
         static void Chunked(ModelBase model) => ((StandardDecoderModel)model).PromptChunkTokensForTests = chunk;

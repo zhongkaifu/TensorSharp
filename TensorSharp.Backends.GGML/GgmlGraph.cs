@@ -214,14 +214,14 @@ namespace TensorSharp.GGML
                 return Check(GgmlNative.TSGgml_GraphOp(Handle, (int)op, ps, srcs.Length, pi, ip.Length, pf, fp.Length), op.ToString());
         }
 
-        /// <summary>A fused region of <paramref name="kind"/> (GraphFusion) begins: true when a device operation computes
+        /// <summary>A fused region of <paramref name="kind"/> (GraphFusion) begins: true when a kernel of the backend's computes
         /// it (its ops up to <see cref="FusedEnd"/> are numbered but not built).</summary>
         public bool FusedBegin(int kind, ReadOnlySpan<int> srcs, ReadOnlySpan<long> ip, ReadOnlySpan<float> fp)
             => FusedBegin(kind, srcs, ip, fp, out _);
 
         /// <summary>As <see cref="FusedBegin(int, ReadOnlySpan{int}, ReadOnlySpan{long}, ReadOnlySpan{float})"/>;
-        /// <paramref name="lowered"/> is true when the backend builds the region as graph nodes of its own instead of its ops
-        /// (GraphFusion.DitAttention: MiniMax-H3's attention nodes), which no device operation serves.</summary>
+        /// <paramref name="lowered"/> is true when the backend builds the region as other graph nodes instead of its ops
+        /// (GraphFusion.DitAttention: MiniMax-H3's attention nodes), which does not count as served.</summary>
         public unsafe bool FusedBegin(int kind, ReadOnlySpan<int> srcs, ReadOnlySpan<long> ip, ReadOnlySpan<float> fp, out bool lowered)
         {
             fixed (int* ps = srcs)

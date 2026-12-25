@@ -886,7 +886,6 @@ still use needs an explicit wait):
 | A link's creation (the process's first hand-off of a pair) | the stage the hand-off follows | nothing toggles device state under it any more: the peer self-test that enabled and disabled peer access with that stage in flight corrupted its results on the A40 VMs (S5-10); the link now only makes its two events and staging |
 | Page-locked staging growth | the link's last copies through the old buffer | before the old buffer is freed the host waits for the link's `consumed` (the copy out of it; the copy into it precedes it on the event chain), and `cudaFreeHost` synchronizes too; the new size at least doubles (the old size read before it is cleared) |
 | A replaying graph's staged inputs (pinned block) | the block's copy, queued on the graph's stream | rewritten only after the graph's fence (its last run's end, or a later hand-off copy out of it) |
-| Device-operation IO buffers (`device_io`, served regions) | operands written and read by device operations | the graph's stream only (no host upload into them) |
 
 **Exact F32 on ggml_cuda, one table** (the three mechanisms after the S4/S7 merge; one lowering point each, kept apart because
 their bit targets differ):

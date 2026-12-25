@@ -217,13 +217,13 @@ first lines, 2 runs each, 2026-11-11):
 Both answer the retrieval questions correctly, and the first 64 tokens match one of `Qwen4ExpModel`'s two runs
 (its runs differ from each other). The selection costs 0.2-0.5 s of a 3.6K prompt and about 4% of decode at that
 length. The rest of the prompt gap is not QSA: the runtime emits the GDN layers and the hyper connections as ggml
-ops, where `Qwen4ExpModel` encodes TensorSharp's Metal prompt kernels between graph segments (`tsm_gdn_prompt`,
-`tsm_hc_read`, `tsm_hc_prompt`). At 1.8K tokens, where expert reads dominate, the two are even (4.6-5.1 s against
+ops, where `Qwen4ExpModel` encodes TensorSharp's Metal prompt kernels between graph segments (the delta-net recurrence, the
+hyper-connection read, the scatter and the stream mix). At 1.8K tokens, where expert reads dominate, the two are even (4.6-5.1 s against
 5.1-5.2 s).
 
-The runtime now runs them too, as fused regions the GGML executor serves on Metal (unified-execution.md, "Device
-operations on GGML"): the delta-net mixer (`GraphFusion.DeltaNetPrompt`, `tsm_gdn_prompt`) and every half-layer's
-hyper-connection read (`GraphFusion.HcRead`, `tsm_hc_read`), and its prompt attention reads the F16 cache over a window
+The runtime now runs them too, as fused regions the GGML executor serves on Metal (unified-execution.md, "A prompt's own
+nodes on ggml_metal"): the delta-net mixer (`GraphFusion.DeltaNetPrompt`, `tsm_gdn_prompt`) and every half-layer's
+hyper-connection read (`GraphFusion.HcRead`), and its prompt attention reads the F16 cache over a window
 padded to 64 rows, as `Qwen4ExpModel`'s does (ggml-metal's tensor-API flash attention). Same prompt, interleaved runs:
 
 | step | runtime prompt | `Qwen4ExpModel` |
@@ -233,8 +233,8 @@ padded to 64 rows, as `Qwen4ExpModel`'s does (ggml-metal's tensor-API flash atte
 | + hyper-connection read | 6.07-6.40 s | 5.71-6.24 s |
 | + padded F16 attention | 5.79-5.85 s | 5.69-5.83 s |
 
-Decode at that length is 24.2 against 24.6 tok/s. Left: the scatter and the stream mix (`tsm_hc_prompt`), which
-`Qwen4ExpModel` runs in place in its span's residual region.
+Decode at that length is 24.2 against 24.6 tok/s. (Since 2026-12-25 the reads and writes of a prompt's hyper-connections and
+its dense products run on the tensor API as nodes of the graph, `tsg_step_rows`.)
 
 Decode and verify rows past the budget pass the selection's width to the attention (`AttentionKvMax`, ggml's
 `ggml_flash_attn_ext_set_n_kv_max`), so ggml-metal attends only the selected cells: at 14,769 tokens decode went
@@ -246,7 +246,7 @@ selection's mask (919 ms of a 2,480-row chunk's synchronized node time at 14.8K 
 
 A prompt chunk's attention past the budget now does too: the GGML builder lowers a flash attention that carries the
 selection's width, at prompt width and over a window `tsm::qsa_attn_supported` takes (8K cells on the tensor API),
-to one device operation that compacts the mask into each row's cell list (`tsm_qsa_compact`) and runs `tsm_qsa_attn`
+to one node that compacts the mask into each row's cell list (`tsm_qsa_compact`) and runs `tsm_qsa_attn`
 over those cells. On the synthetic checkpoint it answers within 4.8e-5 of ggml's flash attention under the same mask
 (`SelectedAttentionAnswersAsTheMaskedFlashAttention`, the window threshold lowered by a test hook). At 14,769 tokens
 the prompt takes 24.7-24.8 s against `Qwen4ExpModel`'s 23.5-24.3 s (two interleaved runs each). Decode at that

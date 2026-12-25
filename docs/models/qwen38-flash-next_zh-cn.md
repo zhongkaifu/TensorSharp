@@ -38,11 +38,10 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
   - QSA：在 indexer 预算内（发布 checkpoint 为 2,051 个 cell）为稠密注意力，超出后按整块选择。
 - `--backend mlx` 会被拒绝。
 
-每一步运行为一张图。Metal 的 prompt kernel 作为图分段之间的设备操作运行：
+每一步运行为一张图。在 Metal 上，超过 16 行的步骤含有 TensorSharp 自己的节点，与 ggml 的节点共用命令缓冲区：
 
-- GDN 递归；
-- 融合的 hyper-connection read；
-- hyper-connection scatter；
+- GDN 层的整个递推；
+- 超连接的读取与写入，以及稠密乘积（具有 Metal 4 tensor API 的 GPU：M5 及更新）；
 - 宽窗口上的 QSA 选择注意力。
 
 每个请求各有 slot，因此连续批处理、前缀缓存与张量并行都由共享运行时提供，不是模型族代码。下列能力同样如此：
@@ -785,26 +784,22 @@ M5 Pro、ISTA `Q2_0`、DFlash2，两组交替的关/开：每次解码的窗口�
 
 #### 提示内核：GDN 递推与 hyper-connection 逐元素步骤，2026-11-08
 
-`ggml_metal` 上提示规模的 span（64 行以上，`TS_METAL_PROMPT_OPS_MIN_ROWS`）把两类工作交给 TensorSharp 自有的 Metal 内核（`tsm/`），
-在图分段之间编码到 ggml-metal 的队列上：
+提示的两类工作从 ggml 的算子移到了 TensorSharp 自有的 Metal 内核（`tsm/`）：
 
 - GDN 递推（`tsm_gdn_prompt.metal`，移植自 Strata 的 `gdn_prompt.metal`）：conv + SiLU + q/k L2 归一化 + 门控一遍完成，按列并行的状态扫描
   （一个线程组在寄存器中保存一个头的 32 列状态），以及门控 RMS 归一化。它替代 ggml 的 `[T, conv_dim]` 转置、conv 输入拼接、`ssm_conv`、
   q/k/v 拷贝、q/k 头重复、gated delta net 与归一化。conv 历史与状态按 ggml 的布局原地更新，因此运行 ggml 算子的解码可以直接接着用
   （`TS_METAL_GDN_PROMPT`）。
-- hyper-connection 步骤（`tsm_hc_prompt.metal`，参照 Strata 的 `gr_epi_up`）：每个半层在 up 投影之后的门控流均值，以及其散射
-  `res + b * 2 sigmoid(inject / hc)`，各一遍完成。ggml 原来在 `[hc * n, T]` 上运行算子链：sigmoid、乘积、一次拷贝和三次加法、缩放；
-  然后是缩放、sigmoid、一次 repeat、乘积、加法（`TS_METAL_HC_PROMPT`）。
+- hyper-connection 步骤：每个半层在 up 投影之后的门控流均值，以及其散射 `res + b * 2 sigmoid(inject / hc)`，各一遍完成。ggml 原来在
+  `[hc * n, T]` 上运行算子链：sigmoid、乘积、一次拷贝和三次加法、缩放；然后是缩放、sigmoid、一次 repeat、乘积、加法。
 
-span 在每个内核处切分图，作为 host-MoE 分段执行器的设备操作。内核的操作数放在每个槽位的 IO 缓冲区中：图分配器在张量的最后一个图消费者之后释放它，
-没有消费者时则永不释放，所以留在图中要么把它们的内存交给后面的节点，要么让每一层的副本一直存活。残差在整个 span 期间留在该缓冲区里，由每次散射
-原地更新。如果某个节点在内核运行之前读取其输出，构建检查会让该 span 失败。
+（当时图在每个内核处切分。自 2026-12-25 起，这些内核从 17 行起就是图中的节点，超连接的读取与写入运行在 `TS_METAL_STEP_KERNELS` 的内核上；
+它们各自的开关已删除。）
 
 span 的图 arena 也在提示的各块重建之间保留。新建 Metal 缓冲区映射并驻留约每 GB 75 ms，而窗口每块都在增长（16K 时 3.1 -> 3.5 -> 4.2 GB），
 所以每次重建要付出 100-400 ms。
 
-一致性（`PromptKernels_OnTsm_AnswerAsGgml_Metal`：合成夹具上 160 token 的提示和六步解码）：GDN 6.4e-5、HC 5.3e-5、两者同时 6.9e-5 相对误差，
-argmax 全部相同；所有专家都在主机上时为 3.0e-4，Q8_K 激活放大了差异。
+一致性（`PromptKernels_AnswerAsGgmlsOps_Metal`：合成夹具上 160 token 的提示和六步解码）：使用 GDN 内核时相对误差 4.3e-5，argmax 全部相同。
 
 | 16K 提示，按阶段计时（M5 Pro） | 每个 4096 token 块的计算 | 提示 + 50-70 token |
 | --- | --- | --- |
@@ -821,12 +816,9 @@ argmax 全部相同；所有专家都在主机上时为 3.0e-4，Q8_K 激活放�
 4K 提示的读取速度现在与 Strata 相当。16K 时，每块仍比前一块多出约每 4K 窗口 0.55 s：QSA 层把每个 cell 的块分数收集到 `[cells, T]`，
 对每一行排序取前 2051 个 cell，并对整个窗口做稠密注意力。
 
-选择现在也由 TensorSharp 内核完成（`tsm_qsa_prompt.metal`，`TS_METAL_QSA_SELECT`）：每块的各头 relu 分数之和加 bias，然后逐 token 基数选择
-允许的最佳 2051 个 cell，直接写入注意力掩码。cell 的比较方式与 ggml 的计算完全相同，所以保留的 cell 相同，只有截断处同一块内并列的 cell 可能不同
-（窗口保留 2048 + 3 个 cell，所以大多数行会切开一个块）：ggml 的 top-k 按原子操作的顺序填入并列项，内核按最小下标优先，这也让选择可复现
-（`QsaSelection_KeepsTheBestCells_TiesLowestFirst` 逐 cell 检查约定）。span 的 arena 不再随窗口增长（16K 提示的每一块都是 3.4 GB）。
-16K，按阶段计时：块计算 5.2 / 5.7 / 6.3 / 6.9 s -> 5.1 / 5.3 / 5.8 / 6.3 s，提示 + 约 50 token 32.3 -> 30.4 s。现在随窗口增长的是
-注意力本身，它会读取窗口中的每个 cell。
+选择改由 TensorSharp 内核完成（逐 token 基数选择允许的最佳 2051 个 cell，直接写入注意力掩码）之后，span 的 arena 不再随窗口增长（16K 提示的
+每一块都是 3.4 GB），每块减少 0.1-0.6 s。（共享运行时改用 ggml 的 indexer 按整块选择，这些内核已删除。）此后随窗口增长的是注意力本身，它会
+读取窗口中的每个 cell。
 
 从 12K 窗口起，注意力也只读取每个 token 所选的 cell（`TS_METAL_QSA_ATTN`）：选择内核把它们写成升序列表，每个（token，kv 头）一个线程组每次收集
 32 个，以该 kv 头的 12 个查询头作为矩阵乘的行（Strata `qsa_attn_mm` 的排布，用于 F16 缓存）。与 ggml 在相同 cell 上的 flash attention 相比仅有舍入
@@ -836,8 +828,8 @@ argmax 全部相同；所有专家都在主机上时为 3.0e-4，Q8_K 激活放�
 第一版内核用 simdgroup 矩阵计算，单位工作量比 ggml 的 flash attention 慢约 3 倍：在 M5 上，ggml 的注意力运行在 Metal 4 tensor API（矩阵单元）上。
 该内核也改写到了这个 API 上（`tsm_qsa_attn_mm.metal`，`TS_METAL_QSA_ATTN_MM`）：采用 ggml tensor flash attention 的结构（四个 simdgroup 上
 用 `matmul2d` 计算 Q.K^T 与 P.V，惰性重缩放，O 存于 cooperative tensor），所选 cell 的 key 与 value 收集到线程组内存。它以 Metal 语言 4.0 编译为
-独立的库，只在 M5 级设备上使用（ggml 的规则），因此没有该 API 的设备或 SDK 不影响其他内核，并回退到 simdgroup 内核。按 Flash Next 形状的探针
-（`QsaAttention_FlashNextShape_Timing`：4096 token、24 个查询头对 2 个 kv 头、16K 窗口）每层 42 ms，此前 79 ms；与双精度参考相比误差 1.9e-4。
+独立的库，只在 M5 级设备上使用（ggml 的规则），因此没有该 API 的设备或 SDK 不影响其他内核，并回退到 simdgroup 内核。按 Flash Next 的形状
+（4096 token、24 个查询头对 2 个 kv 头、16K 窗口）每层 42 ms，此前 79 ms；与双精度参考相比误差 1.9e-4。
 相对 ggml 的 flash attention，每块：4K 窗口 +0.18 s，8K -0.20 s，12K -0.57 s，16K -0.97 s，因此这里的阈值为 8K。16K 冒烟测试：各块
 5.06 / 5.24 / 5.29 / 5.34 s，用 ggml 的注意力时为 5.06 / 5.44 / 5.86 / 6.31 s。
 

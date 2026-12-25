@@ -34,7 +34,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         public void Dispose() => GgmlMetalStepKernels.Parts = _before;
     }
 
-    private const int MaxRows = 16;
+    private const int MaxRows = 16, Q8 = 8;
 
     /// <summary>A Q8_0 matrix [columns, rows] of random codes, among them -128 and 127, its scales over two decades.</summary>
     private static byte[] Matrix(int columns, int rows, int seed)
@@ -171,8 +171,85 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>What the kernels leave to ggml: a row alone, more rows than a tile holds, matrices whose rows they cannot
-    /// write four at a time, and everything when they are off.</summary>
+    /// <summary>A matrix [columns, rows] in a format a prompt's products take, its values about <paramref name="scale"/>.</summary>
+    private static byte[] Weights(int format, int columns, int rows, double scale, int seed)
+    {
+        if (format == Q8) return Matrix(columns, rows, seed);
+        float[] values = Normal(new Random(seed), columns * rows, scale);
+        return format == GraphFormat.F32 ? MemoryMarshal.AsBytes<float>(values).ToArray()
+            : format == GraphFormat.BF16 ? MemoryMarshal.AsBytes<ushort>(Array.ConvertAll(values, v => (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16))).ToArray()
+            : MemoryMarshal.AsBytes<Half>(Array.ConvertAll(values, v => (Half)v)).ToArray();
+    }
+
+    /// <summary>Row <paramref name="row"/> of such a matrix in double precision.</summary>
+    private static double[] WeightRow(int format, byte[] matrix, int columns, int row)
+    {
+        var values = new double[columns];
+        for (int k = 0; k < columns; k++)
+        {
+            int at = row * columns + k, block = (row * (columns / 32) + k / 32) * 34;
+            values[k] = format switch
+            {
+                Q8 => (double)BitConverter.ToHalf(matrix, block) * (sbyte)matrix[block + 2 + k % 32],
+                GraphFormat.F32 => BitConverter.ToSingle(matrix, 4 * at),
+                GraphFormat.BF16 => BitConverter.UInt32BitsToSingle((uint)BitConverter.ToUInt16(matrix, 2 * at) << 16),
+                _ => (double)BitConverter.ToHalf(matrix, 2 * at),
+            };
+        }
+        return values;
+    }
+
+    /// <summary>A prompt's rows go into their products as halves, each row with a power of two of its own (one node for all products of
+    /// the same rows): a value is off the exact one by the rounding of its operands, whatever the format, the rows of the step and the
+    /// size of the row's values. A row's values hardly depend on the rows beside it.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(Q8, 2048, 512, 100)]
+    [InlineData(Q8, 512, 2048, 17)]
+    [InlineData(Q8, 4096, 34, 33)]
+    [InlineData(Q8, 128, 7, 1100)]
+    [InlineData(GraphFormat.F32, 2048, 256, 64)]
+    [InlineData(GraphFormat.F32, 1024, 1, 40)]
+    [InlineData(GraphFormat.F16, 1152, 200, 50)]
+    [InlineData(GraphFormat.BF16, 2048, 130, 45)]
+    public void APromptsDenseProductIsAsExactAsItsHalves(int format, int columns, int matrixRows, int rows)
+    {
+        if (!KernelsRun()) return;
+        byte[] first = Weights(format, columns, matrixRows, 0.02, 3), second = Weights(format, columns, 2, 0.5, 4);
+        float[][] pool = Rows(columns, 41);
+        float[] x = Enumerable.Range(0, rows).SelectMany(t => pool[t % MaxRows]).ToArray();
+        float[][] y = null, few = null;
+        float[][] Products(int count) => Step([(format, [columns, matrixRows], first), (format, [columns, 2], second)], [([columns, count], x[..(columns * count)])],
+            (g, w, i) => [(g.Op(GraphOp.MulMat, w[0], i[0]), (long)matrixRows * count), (g.Op(GraphOp.MulMat, w[1], i[0]), 2L * count)]);
+        using (new Parts(GgmlMetalStepKernels.Dense))
+        {
+            Assert.Equal(3, Taken(() => y = Products(rows)));   // the rows' halves and the two products
+            few = Products(17);
+        }
+        foreach ((byte[] matrix, int height, float[] values, float[] others) in new[] { (first, matrixRows, y[0], few[0]), (second, 2, y[1], few[1]) })
+        {
+            double worst = 0, sum = 0, apart = 0;
+            for (int n = 0; n < height; n++)
+            {
+                double[] w = WeightRow(format, matrix, columns, n);
+                for (int t = 0; t < rows; t++)
+                {
+                    float[] row = pool[t % MaxRows];
+                    double exact = 0, size = 0;
+                    for (int k = 0; k < columns; k++) { double term = w[k] * row[k]; exact += term; size += term * term; }
+                    double off = Math.Abs(values[t * height + n] - exact) / Math.Max(Math.Sqrt(size), 1e-300);
+                    (worst, sum) = (Math.Max(worst, double.IsNaN(off) ? double.PositiveInfinity : off), sum + off * off);
+                    if (t < 17) apart = Math.Max(apart, Math.Abs((double)values[t * height + n] - others[t * height + n]) / Math.Max(Math.Sqrt(size), 1e-300));
+                }
+            }
+            string line = $"format {format} [{columns}, {height}], {rows} rows: {Math.Sqrt(sum / height / rows):E2} of the terms' root sum of squares off the exact product, at worst {worst:E2}; "
+                + $"{apart:E2} from the same row in a step of 17";
+            output.WriteLine(line);
+            Assert.True(Math.Sqrt(sum / height / rows) < 6e-4 && worst < 4e-3 && apart < 2e-5, line);
+        }
+    }
+
+    /// <summary>What the kernels leave to ggml: a row alone, matrices whose rows they cannot write four at a time in a step of few rows,
+    /// narrow ones in a step of many, and everything when they are off.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
     public void OtherProductsStayGgmls()
     {
@@ -183,11 +260,18 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         using (new Parts(GgmlMetalStepKernels.Dense))
         {
             Assert.Equal(1, Taken(() => Run(matrix, 256, 64, pool, 256, Window(16))));
-            Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(17))));
             Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(1))));
             Assert.Equal(0, Taken(() => Run(matrix, 256, 62, pool, 256, Window(4))));
+            Assert.Equal(2, Taken(() => Run(matrix, 256, 62, pool, 256, Window(17))));
+            Assert.Equal(0, Taken(() => Run(matrix, 64, 128, Rows(64, 33), 64, Window(17))));
+            Assert.Equal(0, Taken(() => Step([(GraphFormat.F32, [1000, 2], new float[2000])], [([1000, 40], new float[40000])],
+                (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 80L)])));   // no whole tiles of columns
         }
-        using (new Parts(0)) Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(4))));
+        using (new Parts(0))
+        {
+            Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(4))));
+            Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(17))));
+        }
     }
 
     // ---- graphs of more than one operand
@@ -509,34 +593,8 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         Array.Clear(block[7]);
         streams[2][3] = 4000;
 
-        float[][] Run(int[] window, bool write)
-        {
-            int rows = window.Length;
-            return Step([(GraphFormat.F32, [width], gamma), (8, [width, rank], down), (8, [width, hc], inject), (8, [rank, width], up)],
-                write ? [([width, rows], Pick(streams, window)), ([n, rows], Pick(block, window)), ([hc, rows], Pick(weight, window))] : [([width, rows], Pick(streams, window))],
-                (g, w, x) =>
-                {
-                    int s = x[0];
-                    if (write)
-                    {
-                        g.BeginFused(GraphFusion.HcScatter, [x[0], x[1], x[2]], [n, hc]);
-                        int v = g.Op(GraphOp.Scale, [g.Op(GraphOp.Sigmoid, g.Op(GraphOp.Scale, [x[2]], default, [1f / hc]))], default, [2f]);
-                        s = g.Op(GraphOp.Add, x[0], Reshape(g, g.Op(GraphOp.MulMat, Reshape(g, x[1], 1, n, rows), Reshape(g, v, 1, hc, rows)), width, rows));
-                        g.EndFused([s]);
-                    }
-                    g.BeginFused(GraphFusion.HcRead, [s, w[0], w[1], w[2], w[3]], [n, hc, rank, 0], [eps]);
-                    int norm = g.Op(GraphOp.RmsNorm, [Reshape(g, s, n, hc, rows)], default, [eps]);
-                    int xn = Reshape(g, g.Op(GraphOp.Mul, norm, Reshape(g, w[0], n, hc)), width, rows);
-                    int low = g.Op(GraphOp.Silu, g.Op(GraphOp.Scale, [g.Op(GraphOp.MulMat, w[1], xn)], default, [1f / hc]));
-                    int gated = g.Op(GraphOp.Mul, xn, g.Op(GraphOp.Sigmoid, g.Op(GraphOp.MulMat, w[3], low)));
-                    int mixed = View2(g, gated, n, rows, width * F, 0);
-                    for (int c = 1; c < hc; c++) mixed = g.Op(GraphOp.Add, mixed, View2(g, gated, n, rows, width * F, c * n * F));
-                    mixed = g.Op(GraphOp.Scale, [mixed], default, [1f / hc]);
-                    int injected = g.Op(GraphOp.MulMat, w[2], xn);
-                    g.EndFused([mixed, injected]);
-                    return write ? [(mixed, (long)n * rows), (injected, (long)hc * rows), (s, (long)width * rows)] : [(mixed, (long)n * rows), (injected, (long)hc * rows)];
-                });
-        }
+        float[][] Run(int[] window, bool write) => HyperConnections(n, hc, rank, eps, gamma, (Q8, down), (Q8, inject), (Q8, up),
+            Pick(streams, window), write ? Pick(block, window) : null, write ? Pick(weight, window) : null);
 
         int[][] windows = [.. Enumerable.Range(0, MaxRows).Select(r => new[] { r }), .. Windows];
         foreach (bool write in new[] { true, false })
@@ -571,7 +629,93 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>More rows than a tile's, and weights of another format, stay ggml's.</summary>
+    /// <summary>A hyper-connection's read of the rows' streams, or of what a write with a block's output leaves: the gated mean, the next
+    /// write's weights and, behind a write, the streams.</summary>
+    private static float[][] HyperConnections(int n, int hc, int rank, float eps, float[] gamma, (int Format, byte[] Data) down, (int Format, byte[] Data) inject,
+        (int Format, byte[] Data) up, float[] streams, float[] block, float[] weight)
+    {
+        int width = n * hc, rows = streams.Length / width;
+        bool write = block != null;
+        return Step([(GraphFormat.F32, [width], gamma), (down.Format, [width, rank], down.Data), (inject.Format, [width, hc], inject.Data), (up.Format, [rank, width], up.Data)],
+            write ? [([width, rows], streams), ([n, rows], block), ([hc, rows], weight)] : [([width, rows], streams)],
+            (g, w, x) =>
+            {
+                int s = x[0];
+                if (write)
+                {
+                    g.BeginFused(GraphFusion.HcScatter, [x[0], x[1], x[2]], [n, hc]);
+                    int v = g.Op(GraphOp.Scale, [g.Op(GraphOp.Sigmoid, g.Op(GraphOp.Scale, [x[2]], default, [1f / hc]))], default, [2f]);
+                    s = g.Op(GraphOp.Add, x[0], Reshape(g, g.Op(GraphOp.MulMat, Reshape(g, x[1], 1, n, rows), Reshape(g, v, 1, hc, rows)), width, rows));
+                    g.EndFused([s]);
+                }
+                g.BeginFused(GraphFusion.HcRead, [s, w[0], w[1], w[2], w[3]], [n, hc, rank, 0], [eps]);
+                int norm = g.Op(GraphOp.RmsNorm, [Reshape(g, s, n, hc, rows)], default, [eps]);
+                int xn = Reshape(g, g.Op(GraphOp.Mul, norm, Reshape(g, w[0], n, hc)), width, rows);
+                int low = g.Op(GraphOp.Silu, g.Op(GraphOp.Scale, [g.Op(GraphOp.MulMat, w[1], xn)], default, [1f / hc]));
+                int gated = g.Op(GraphOp.Mul, xn, g.Op(GraphOp.Sigmoid, g.Op(GraphOp.MulMat, w[3], low)));
+                int mixed = View2(g, gated, n, rows, width * F, 0);
+                for (int c = 1; c < hc; c++) mixed = g.Op(GraphOp.Add, mixed, View2(g, gated, n, rows, width * F, c * n * F));
+                mixed = g.Op(GraphOp.Scale, [mixed], default, [1f / hc]);
+                int injected = g.Op(GraphOp.MulMat, w[2], xn);
+                g.EndFused([mixed, injected]);
+                return write ? [(mixed, (long)n * rows), (injected, (long)hc * rows), (s, (long)width * rows)] : [(mixed, (long)n * rows), (injected, (long)hc * rows)];
+            });
+    }
+
+    /// <summary>The read's mean and weights of one row's streams in double precision.</summary>
+    private static (double[] Mean, double[] Weights) ExactRead(int n, int hc, int rank, double eps, float[] gamma, (int Format, byte[] Data) down, (int Format, byte[] Data) inject,
+        (int Format, byte[] Data) up, double[] streams)
+    {
+        int width = n * hc;
+        double[] xn = new double[width], mean = new double[n];
+        double[] Times((int Format, byte[] Data) w, int rows, double[] x)
+            => Enumerable.Range(0, rows).Select(r => WeightRow(w.Format, w.Data, x.Length, r).Zip(x, (a, b) => a * b).Sum()).ToArray();
+        for (int c = 0; c < hc; c++)
+        {
+            double factor = 1 / Math.Sqrt(Enumerable.Range(c * n, n).Sum(i => streams[i] * streams[i]) / n + eps);
+            for (int i = c * n; i < (c + 1) * n; i++) xn[i] = streams[i] * factor * gamma[i];
+        }
+        double[] gate = Times(up, width, Times(down, rank, xn).Select(v => v / hc / (1 + Math.Exp(-v / hc))).ToArray());
+        for (int i = 0; i < width; i++) mean[i % n] += xn[i] / (1 + Math.Exp(-gate[i])) / hc;
+        return (mean, Times(inject, hc, xn));
+    }
+
+    /// <summary>More rows than a few-row tile's: the streams' halves go through the read's products (blocks of 1,024 rows), the write is
+    /// exact in F32. The weights in every format the dense products take.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(512, 4, 64, 17, Q8, Q8, Q8, true)]
+    [InlineData(512, 4, 64, 70, Q8, GraphFormat.BF16, Q8, true)]
+    [InlineData(256, 8, 32, 40, GraphFormat.F16, GraphFormat.F32, GraphFormat.BF16, false)]
+    [InlineData(256, 4, 32, 1100, Q8, GraphFormat.BF16, Q8, true)]
+    public void APromptsHyperConnectionsAreAsExactAsTheirHalves(int n, int hc, int rank, int rows, int downFormat, int injectFormat, int upFormat, bool write)
+    {
+        if (!KernelsRun()) return;
+        const float eps = 1e-6f;
+        int width = n * hc;
+        var rng = new Random(n + rows);
+        float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray();
+        (int, byte[]) down = (downFormat, Weights(downFormat, width, rank, 0.02, 51)), inject = (injectFormat, Weights(injectFormat, width, hc, 0.02, 52)),
+            up = (upFormat, Weights(upFormat, rank, width, 0.1, 53));
+        float[] streams = Normal(rng, width * rows), block = Normal(rng, n * rows), weight = Normal(rng, hc * rows, 5);
+        for (int i = 0; i < width; i++) (streams[4 * width + i], streams[5 * width + i], streams[7 * width + i]) = (streams[4 * width + i] * 1e-3f, streams[5 * width + i] * 500, 0);
+        Array.Clear(block, 7 * n, n);
+        float[][] y = null;
+        using (new Parts(GgmlMetalStepKernels.HyperConnections))
+            Assert.Equal(write ? 2 : 1, Taken(() => y = HyperConnections(n, hc, rank, eps, gamma, down, inject, up, streams, write ? block : null, write ? weight : null)));
+        foreach (int t in Enumerable.Range(0, rows).Where(t => rows < 100 || t < 9 || t is 500 or >= 1020 and < 1028 || t == rows - 1))
+        {
+            double[] s = streams[(t * width)..((t + 1) * width)].Select(v => (double)v).ToArray();
+            if (write)
+                for (int i = 0; i < width; i++) s[i] += block[t * n + i % n] * 2 / (1 + Math.Exp(-(double)weight[t * hc + i / n] / hc));
+            (double[] mean, double[] into) = ExactRead(n, hc, rank, eps, gamma, down, inject, up, s);
+            double m = Distance(y[0][(t * n)..((t + 1) * n)], mean), i2 = Distance(y[1][(t * hc)..((t + 1) * hc)], into), w2 = write ? Distance(y[2][(t * width)..((t + 1) * width)], s) : 0;
+            string line = $"{hc} streams of {n}, rank {rank}, row {t} of {rows}: mean {m:E2}, weights {i2:E2}, streams {w2:E2} off the exact ones";
+            output.WriteLine(line);
+            Assert.True(m < 1.5e-3 && i2 < 5e-3 && w2 < 1e-6, line);
+        }
+    }
+
+    /// <summary>Streams the kernels do not hold in whole tiles stay ggml's, and all when they are off.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
     public void OtherHyperConnectionsStayGgmls()
     {
@@ -592,11 +736,16 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         using (new Parts(GgmlMetalStepKernels.HyperConnections))
         {
             Assert.Equal(1, Nodes(16, 256, 4));
-            Assert.Equal(0, Nodes(17, 256, 4));
+            Assert.Equal(1, Nodes(17, 256, 4));
             Assert.Equal(0, Nodes(4, 256, 2));
+            Assert.Equal(0, Nodes(17, 256, 2));
             Assert.Equal(0, Nodes(4, 240, 4));
         }
-        using (new Parts(0)) Assert.Equal(0, Nodes(4, 256, 4));
+        using (new Parts(0))
+        {
+            Assert.Equal(0, Nodes(4, 256, 4));
+            Assert.Equal(0, Nodes(17, 256, 4));
+        }
     }
 }
 

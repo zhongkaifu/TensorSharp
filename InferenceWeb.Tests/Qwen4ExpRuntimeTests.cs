@@ -2000,10 +2000,9 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
 }
 
 /// <summary>
-/// The runtime's prompt chunks on Metal's prompt-width kernels (TensorSharp's tsm kernels as device operations between
-/// graph segments, as Qwen4ExpModel runs them): a 66-row prompt is wide enough for them (64 rows,
-/// TS_METAL_PROMPT_OPS_MIN_ROWS) and within the dense QSA budget of a top-k of 64 (67 cells). In the collection of
-/// the other tests that count the kernels' passes.
+/// The runtime's prompt chunks on Metal's prompt-width kernels (nodes of TensorSharp's own past 16 rows): a 66-row prompt is
+/// wide enough for them and within the dense QSA budget of a top-k of 64 (67 cells). In the collection of the other tests that
+/// count the kernels' passes.
 /// </summary>
 [Collection("MoeCpuOffloadConfig")]
 public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
@@ -2042,23 +2041,41 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
         }
     }
 
-    /// <summary>The delta-net layers' mixer (GraphFusion.DeltaNetPrompt) on tsm_gdn_prompt and every half-layer's
-    /// hyper-connection read (GraphFusion.HcRead) on tsm_hc_read: the same rows as the ops on Metal (the prompt in
-    /// two 33-row chunks, below the kernels' width), and as the managed runtime.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void PromptKernelsAnswerAsTheirOps()
+    /// <summary>The delta-net layers' mixer (GraphFusion.DeltaNetPrompt) on tsm_gdn_prompt and, where the GPU has the tensor API,
+    /// every half-layer's hyper-connection read and write and the dense products on tsg_step_rows: the same rows as the ops on Metal,
+    /// in one chunk and in two of 33 rows, and as the managed runtime.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(66)]
+    [InlineData(33)]
+    public void PromptKernelsAnswerAsTheirOps(int firstChunk)
     {
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"), indexerTopK: 64, qsa: true);
-        float[][] ops = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), 33);
-        long gdnBefore = GgmlBasicOps.TsmGdnPromptCount(), readBefore = GgmlBasicOps.TsmHcReadCount();
-        float[][] kernel = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
-        long layers = GgmlBasicOps.TsmGdnPromptCount() - gdnBefore, reads = GgmlBasicOps.TsmHcReadCount() - readBefore;
-        float[][] managed = Rows(new Qwen4ExpRuntimeModel(path, BackendType.Cpu), Prompt.Length);
-        _output.WriteLine($"gdn kernel layers {layers}, hc reads {reads}; kernel vs ops {string.Join(" ", Qwen4ExpRuntimeTests.RowErrors(ops, kernel).Select(e => e.ToString("E1")))}; "
+        int parts = GgmlMetalStepKernels.Parts;
+        float[][] ops;
+        using (var env = new NativeEnvScope())
+        {
+            env.Set("TS_METAL_GDN_PROMPT", "0");
+            GgmlMetalStepKernels.Parts = 0;
+            try
+            {
+                long none = GgmlBasicOps.TsmGdnPromptCount() + GgmlMetalStepKernels.Nodes;
+                ops = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), firstChunk);
+                Assert.Equal(none, GgmlBasicOps.TsmGdnPromptCount() + GgmlMetalStepKernels.Nodes);
+            }
+            finally
+            {
+                GgmlMetalStepKernels.Parts = parts;
+            }
+        }
+        long gdnBefore = GgmlBasicOps.TsmGdnPromptCount(), nodesBefore = GgmlMetalStepKernels.Nodes;
+        float[][] kernel = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), firstChunk);
+        long layers = GgmlBasicOps.TsmGdnPromptCount() - gdnBefore, nodes = GgmlMetalStepKernels.Nodes - nodesBefore;
+        float[][] managed = Rows(new Qwen4ExpRuntimeModel(path, BackendType.Cpu), firstChunk);
+        _output.WriteLine($"gdn kernel layers {layers}, step-kernel nodes {nodes}; kernel vs ops {string.Join(" ", Qwen4ExpRuntimeTests.RowErrors(ops, kernel).Select(e => e.ToString("E1")))}; "
             + $"kernel vs managed {string.Join(" ", Qwen4ExpRuntimeTests.RowErrors(managed, kernel).Select(e => e.ToString("E1")))}");
-        Assert.Equal(6, layers);   // the fixture's six delta-net layers, once each
-        Assert.Equal(16, reads);   // its eight layers' two half-layers
-        Qwen4ExpRuntimeTests.AssertClose(ops, kernel, 1e-3, "metal kernel vs ops");   // 4.5e-5 measured (M5 Pro)
+        Assert.Equal(6 * (Prompt.Length / firstChunk), layers);   // the fixture's six delta-net layers, once a chunk
+        Assert.True(!GgmlMetalStepKernels.Available || nodes >= 32 * (Prompt.Length / firstChunk), $"{nodes} nodes: eight layers' two half-layers read and write in every chunk");
+        Qwen4ExpRuntimeTests.AssertClose(ops, kernel, 2e-3, "metal kernel vs ops");
         Qwen4ExpRuntimeTests.AssertClose(managed, kernel, 2e-2, "metal kernel vs managed");
     }
 

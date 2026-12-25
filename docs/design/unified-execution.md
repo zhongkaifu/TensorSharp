@@ -1000,18 +1000,16 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   projections IQ3_S / IQ2_S) on an M5 Pro, runtime / `Qwen35Model`: decode 35.4-36.9 / 28.7-33.2 tok/s
   (22.7 before), 55-token TTFT 339-367 / 413-452 ms, 1,825-token prompt 1.70 / 16.07 s (same text),
   perplexity 14.7301 / 14.7150.
-* **Device operations on GGML (Metal):** the native builder serves two kinds at prompt width (64 rows,
-  `TS_METAL_PROMPT_OPS_MIN_ROWS`) with TensorSharp's Metal kernels, encoded on ggml-metal's queue between
-  graph segments as `Qwen4ExpModel` runs them (`HostMoeSegment::device_op`): `DeltaNetPrompt`, a delta-net
-  layer's whole mixer from its input projections to the gated output, conv window and state written in
-  place (`tsm_gdn_prompt`; sigmoid output gate only), and `HcRead`, a hyper-connection read
-  (`tsm_hc_read`, in blocks of 1,024 rows whose scratch stays in the GPU's cache). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every
-  mask row's finite cells) runs, at prompt width over a window of 8K cells or more, as a device operation that
-  compacts the mask into cell lists and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and
-  verify rows pass the bound to ggml (`ggml_flash_attn_ext_set_n_kv_max`). The region's ops are numbered but not built; the operands the kernel reads and its
-  results live in an IO buffer outside the graph allocator (one region per role, reused by every layer,
-  kept for the next prompt chunk and released by `TSGgml_Shutdown`). Prompt chunks on Metal over an F16
-  or block-quantized cache also write K/V by index and attend its window padded to 64 rows
+* **A prompt's own nodes on ggml_metal:** from 17 rows on, the native builder serves `DeltaNetPrompt`, a delta-net layer's
+  whole mixer from its input projections to the gated output, conv window and state written in place (`tsm_gdn_prompt`;
+  sigmoid output gate only), and lowers `HcRead` and `HcScatter`, the hyper-connection read and write, and the dense
+  products to kernels on the tensor API (`tsg_step_rows`: products of halves in tiles of 32 rows, whose one conversion the
+  products of the same rows share). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on
+  every mask row's finite cells) becomes, over a window of 8K cells or more, a node that compacts the mask into cell lists
+  and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and verify rows pass the bound to ggml
+  (`ggml_flash_attn_ext_set_n_kv_max`). All of them are nodes of the graph (`owned_node`), encoded in the command buffers of
+  ggml's nodes, their operands and results in the graph's memory. The region's ops are numbered but not built.
+  Prompt chunks on Metal over an F16 or block-quantized cache also write K/V by index and attend its window padded to 64 rows
   (`PaddedCacheAttention`): ggml-metal's tensor-API flash attention takes F16 K/V in windows of 64 only. An
   F32 cache keeps the fresh F32 rows (exact, and no faster the other way). Flash Next UD-Q2_K_XL, 3,608-token
   prompt, M5 Pro: 7.3-7.5 s before, 5.79-5.85 s after, `Qwen4ExpModel` 5.69-5.83 s (same text as before);
@@ -1162,9 +1160,8 @@ expert weights are the program's, the products are the host's. An executor with
 effects in program order (a pause's boundary tensors must precede every node that reads its result, since
 `moe_out` has no producer), runs the graph with `host_moe_execute_segments`, and never binds the expert stacks
 to the device. A pause whose result nothing reads (a step's last MoE layer in a prompt chunk that runs no head, or in
-a piece before a row replay's start) is dropped before the graph is expanded (`drop_unread_host_moe`), and so is a
-ggml_metal prompt-width device operation that writes nothing but outputs no one reads: ggml leaves that layer's
-device nodes out by itself, but every pause had been expanded, so the host computed the layer for nothing. An
+a piece before a row replay's start) is dropped before the graph is expanded (`drop_unread_host_moe`): ggml leaves that layer's device nodes out by
+itself, but every pause had been expanded, so the host computed the layer for nothing. An
 accelerator tier registered for the gate stack (`MoeHotTierRegister`) runs the routes it
 holds in the next segment, as in the fused graphs. Qwen 3.5 MoE (`Qwen35RuntimeTests`): the host experts
 answer as the accelerator's (BF16 within 1e-2) and keep the runtime as close to `Qwen35Model`'s offloaded

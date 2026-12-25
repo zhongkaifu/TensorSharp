@@ -1,12 +1,15 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// The products of a decode or verify step on ggml_metal's tensor API: a few F32 rows (a token of each request, a window of
+// Products of a step on ggml_metal's tensor API. First a decode or verify step's: a few F32 rows (a token of each request, a window of
 // drafted tokens) times quantized weights, read as the model file holds them. ggml-metal computes a step of 2 to 8 rows on the
 // shader cores and pays for every row; these kernels (tsm/kernels/tsg_step_*.metal) multiply on the GPU's neural accelerators
 // with both operands in registers, where up to 16 rows cost the one pass over the weights that a single row needs. The values
 // are the F32 products to about 1e-7, and a row's bits depend neither on how many rows the step has nor on the others. A row
 // alone stays with ggml's matrix-vector kernels, but for the hyper-connections, which are fewer passes here.
+//
+// Past 16 rows (a prompt, a wide batch) the matrix units read the rows from memory, as halves: 0.6 to 0.7 of the time of
+// ggml-metal's own tensor kernels for a wide matrix, a sixth for a narrow one, and half their rounding error.
 //
 // ggml is not changed: a product is a node of TensorSharp's own, encoded between the stretches of ggml's nodes
 // (tsg::NodeOffload) in the graph's shared command buffers (tsg_metal_stream.h).
@@ -24,7 +27,7 @@ namespace tsg
 // it off, another number takes the parts of that mask (measurements). A graph built before a change keeps its nodes.
 enum MetalStepPart : int
 {
-    METAL_STEP_DENSE = 1,       // products with dense Q8_0 matrices (TSG_GRAPH_DENSE_ROWS)
+    METAL_STEP_DENSE = 1,       // products with dense Q8_0 matrices, past 16 rows F32 and BF16 ones too (TSG_GRAPH_DENSE_ROWS, TSG_GRAPH_HALF_ROWS)
     METAL_STEP_MOE = 2,         // whole expert layers (TSG_GRAPH_STEP_MOE)
     METAL_STEP_HC = 4,          // hyper-connections (TSG_GRAPH_STEP_HC_READ, TSG_GRAPH_STEP_HC_WRITE)
     METAL_STEP_DELTA_NET = 8,   // gated delta-net layers: kernels of tsg_metal_gdn_step.h, for every Apple GPU ggml-metal runs on
@@ -45,6 +48,11 @@ bool metal_step_runs(ggml_backend* backend);   // the same whatever the mask
 // shape alone, fixed when the graph is built.
 bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
 
+// The same for more rows than those, a prompt's (tsg_step_rows.metal): the product then takes its rows as halves, a
+// TSG_GRAPH_HALF_ROWS node [K, metal_step_half_rows] of the F32 rows [K, rows] that every product of the same rows shares.
+bool metal_step_takes_rows(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
+std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows);
+
 // The expert layer of a step: `rows` rows of `hidden` floats, `routes` of `experts` experts each.
 struct MetalStepMoe
 {
@@ -62,6 +70,7 @@ std::int64_t metal_step_moe_rows(const MetalStepMoe& m);
 // A hyper-connection of a step: `rows` rows of `hc` streams of `hidden` floats, a gate of `rank`.
 struct MetalStepHc { std::int64_t hidden = 0, hc = 0, rank = 0, rows = 0; };
 bool metal_step_takes_hc(const MetalStepHc& h);
+bool metal_step_takes_hc_weights(const MetalStepHc& h, int type, std::int64_t K, std::int64_t row_bytes);   // a matrix of the read
 std::int64_t metal_step_hc_read_rows(const MetalStepHc& h);    // the rows of `hidden` floats a read's node has behind the mix
 std::size_t metal_step_hc_weights_at(const MetalStepHc& h);    // where in it the write's weights begin, in bytes
 std::int64_t metal_step_hc_write_rows(const MetalStepHc& h);   // the rows of hc * hidden floats a write's node has behind the streams

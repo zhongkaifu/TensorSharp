@@ -282,10 +282,8 @@ namespace
     // contexts (tier copies). Sized from the program's node count alone, a 48-layer tiered prefill overflowed it.
     std::size_t graph_slots(int max_nodes) { return static_cast<std::size_t>(max_nodes) * 2 + 256; }
 
-    // Fused regions (GraphFusion, TSGgml_GraphFusedBegin) a backend kernel computes as one device operation between
-    // graph segments, in place of the region's ops: the operands it reads and writes live in an IO buffer outside the
-    // graph allocator (which frees a tensor after its last graph consumer and never frees one without consumers), one
-    // region per role that every such region of the graph reuses (the queue orders the kernels and the segments).
+    // Fused regions (GraphFusion, TSGgml_GraphFusedBegin) that a backend's kernels compute in place of the region's ops, as nodes
+    // of the graph built when the region opens.
     enum FusedKind
     {
         FUSED_GATED_RMS_NORM = 2,     // GraphFusion.GatedRmsNorm
@@ -363,99 +361,14 @@ namespace
         FUSED_DFLASH_CONV = 17,                     // GraphFusion.DFlashConv
         FUSED_DFLASH_SELECTOR_WALK = 77,            // GraphFusion.DFlashSelectorWalk
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
-        SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
-    struct DeviceIo
-    {
-        ggml_backend_buffer_t buf = nullptr;
-        std::size_t size = 0;
-        ~DeviceIo() { if (buf != nullptr) ggml_backend_buffer_free(buf); }
-    };
-
-    // The newest IO buffer per backend, reused by every graph while it is big enough (a new Metal buffer costs ~75 ms
-    // a GB); a graph keeps the one it bound to, so growing never frees memory a built graph still points into. Like
-    // the reused compute allocator one-shot graphs share (alloc_graph_reuse_gallocr), it assumes a backend runs one
-    // graph at a time.
-    std::mutex g_device_io_mu;
-    std::map<ggml_backend_t, std::shared_ptr<DeviceIo>> g_device_io;
-
-    std::shared_ptr<DeviceIo> device_io(ggml_backend_t backend, std::size_t bytes)
-    {
-        std::lock_guard<std::mutex> lk(g_device_io_mu);
-        std::shared_ptr<DeviceIo>& io = g_device_io[backend];
-        if (io != nullptr && io->size >= bytes) return io;
-        io.reset();
-        auto fresh = std::make_shared<DeviceIo>();
-        fresh->size = bytes + bytes / 4;   // headroom: a prompt's chunks grow by a few rows at a time
-        fresh->buf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), fresh->size);
-        if (fresh->buf == nullptr) throw std::runtime_error("graph builder: the device operations' IO buffer could not be allocated");
-        io = fresh;
-        return io;
-    }
-
-    // A served region: its operands (the program's inputs to it, in the kind's order) and its results.
-    struct DeviceRegion
+    // A served region: the nodes built when it opened, which are its results.
+    struct ServedRegion
     {
         int kind = 0;
-        std::vector<ggml_tensor*> in;
-        std::vector<std::int64_t> ip;
-        std::vector<float> fp;
         std::vector<ggml_tensor*> results;
-        // A hyper-connection scatter's residual regions (IoRole): the one its input is read from (bound here when a
-        // graph op produced it, -1 when an earlier scatter's output already lives there) and the one it writes.
-        int res_role = -1, out_role = -1;
-        bool bind_inject = false;   // a scatter's inject a graph op produced (no served read wrote it)
-        // Served inside the graph: its results are the DiT offload's nodes, built when the region opened (no device
-        // operation between segments, no IO buffer).
-        bool in_graph = false;
     };
-
-    // The IO buffer's scratch roles: one region per role, reused by that kind's operations.
-    enum IoRole
-    {
-        IO_GDN_QKV, IO_GDN_Z, IO_GDN_ALPHA, IO_GDN_BETA, IO_GDN_Y, IO_HC_MIXED, IO_HC_INJECT,
-        IO_SEL_Q, IO_SEL_MASK, IO_SEL_IDX, IO_SEL_CNT,
-        // The residual streams a prompt's hyper-connection scatters read and write, alternating between two regions
-        // (a scatter reads one and writes the other: the version it reads is still the hyper-connection read's input),
-        // and the block output each scatter adds.
-        IO_HC_RES0, IO_HC_RES1, IO_HC_B,
-        // A read's mix pass without the fused read (devices without the tensor API): the normed streams and the gates.
-        IO_HC_XN, IO_HC_G, IO_ROLES
-    };
-
-    // A served region's operands in the IO buffer, by role.
-    std::vector<std::pair<IoRole, ggml_tensor*>> io_operands(const DeviceRegion& r)
-    {
-        // A region served inside the graph (try_lower_hc's hyper-connection nodes, the DiT kinds) binds nothing.
-        if (r.in_graph) return {};
-        switch (r.kind)
-        {
-        case FUSED_DELTA_NET_PROMPT:
-            return { { IO_GDN_QKV, r.in[0] }, { IO_GDN_Z, r.in[1] }, { IO_GDN_ALPHA, r.in[2] }, { IO_GDN_BETA, r.in[3] },
-                     { IO_GDN_Y, r.results[0] } };
-        case FUSED_HC_READ:
-            return { { IO_HC_MIXED, r.results[0] }, { IO_HC_INJECT, r.results[1] } };
-        case FUSED_HC_SCATTER:
-        {
-            std::vector<std::pair<IoRole, ggml_tensor*>> ops{ { IO_HC_B, r.in[1] }, { static_cast<IoRole>(r.out_role), r.results[0] } };
-            if (r.res_role >= 0) ops.emplace_back(static_cast<IoRole>(r.res_role), r.in[0]);
-            if (r.bind_inject) ops.emplace_back(IO_HC_INJECT, r.in[2]);
-            return ops;
-        }
-        case FUSED_HC_MIX:
-            return { { IO_HC_XN, r.in[0] }, { IO_HC_G, r.in[1] }, { IO_HC_MIXED, r.results[0] } };
-        case SELECTED_ATTENTION:
-        {
-            std::vector<std::pair<IoRole, ggml_tensor*>> ops{ { IO_SEL_Q, r.in[0] }, { IO_SEL_IDX, r.results[0] },
-                { IO_SEL_CNT, r.results[1] } };
-            if (r.in[3] != nullptr) ops.emplace_back(IO_SEL_MASK, r.in[3]);
-            return ops;
-        }
-        default:
-            return {};
-        }
-    }
 
     // A segment table a served DiT region reads on the host (the fused kernels take the segments by value): the I32 [3, n]
     // leaf's values as TSGH3DitSegment rows {start, end, column, 0}, at a stable address the nodes' parameters point at,
@@ -524,14 +437,13 @@ namespace
         // Effects and pauses in program order (kind 0: effects[i], 1: host_moe[i]): the graph is expanded in this
         // order, so a pause's boundary tensors precede everything that reads its result.
         std::vector<std::pair<int, int>> order;
-        // Fused regions served by a device operation (TSGgml_GraphFusedBegin), the open regions (the served one's
-        // index, -1 for one whose ops are built), the served region being recorded (-1: none) and the nodes its ops
-        // would have produced (no tensor: nothing outside the region reads them).
-        std::vector<DeviceRegion> regions;
+        // The served fused regions (TSGgml_GraphFusedBegin), the open regions (the served one's index, -1 for one whose ops are
+        // built), the served region being recorded (-1: none) and the nodes its ops would have produced (no tensor: nothing
+        // outside the region reads them).
+        std::vector<ServedRegion> regions;
         std::vector<int> open_regions;
         int serving = -1;
         std::vector<char> skipped;
-        std::shared_ptr<DeviceIo> io;
         // The program's products have thousands of rows (GraphProgram.WideTokenProducts): on ggml_cuda its run takes the DiT
         // offload's wide routes and it may serve the DiT regions in the graph. Set before the first node.
         bool wide_token_products = false;
@@ -549,6 +461,8 @@ namespace
         std::vector<std::shared_ptr<const tsg::Int4Groups>> int4_weights;
         // ggml_cuda: the codes node of each token tensor those products read, and the gated products' operands.
         std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_tokens;
+        // F32 rows as TSG_GRAPH_HALF_ROWS nodes, by the rows: one for every product that takes them (dense_rows).
+        std::unordered_map<const ggml_tensor*, ggml_tensor*> half_rows;
         std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // The rotated INT8 form of --diffusion-products int8 (tsg_int8_rot.h, int8rot_product): the weights' rotated rows
@@ -631,10 +545,6 @@ namespace
         // The key-padding masks of the graph's lowered DiT attentions (h3_attend on ggml-metal), one per sequence length.
         tsg::H3FlashMasks flash_masks;
         std::vector<std::unique_ptr<HostSegments>> host_segments;
-        // The residual versions bound to a hyper-connection scatter region (IO_HC_RES0 / IO_HC_RES1), and the region the
-        // newest one lives in (-1: none yet).
-        std::map<const ggml_tensor*, int> hc_res_role;
-        int hc_last_role = -1;
         // Bonsai2 PRISM: the rotated activation each (input, transform) products share (see weight_product).
         tsg::BonsaiMemo bonsai;
         // ggml-cpu: the repacked weight copies this graph's leaves are bound to (kept alive while it lives), and the most
@@ -705,7 +615,7 @@ namespace
             throw std::runtime_error("graph builder: source node index out of range");
         if (g->skipped[static_cast<std::size_t>(index)])
             throw std::runtime_error("graph builder: node " + std::to_string(index)
-                                     + " is inside a region a device operation computes; only the region's results are read after it");
+                                     + " is inside a region that one kernel computes; only the region's results are read after it");
         return g->nodes[static_cast<std::size_t>(index)];
     }
 
@@ -798,7 +708,7 @@ namespace
     /// Rows of a step the row-invariant products compute as one-row steps (one row is already its own step).
     bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= kRowInvariantRows; }
 
-    ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+    ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, bool own);
 
     /// The most decode rows of quantized matrix <paramref name="w"/> ggml-cuda computes with mul_mat_vec_q's one-column warp
     /// layout: four (calc_nwarps at bb877c0: four warps for one to four columns, two for five to eight), fewer for the types
@@ -1061,7 +971,7 @@ namespace
                 return out;
             }
         }
-        ggml_tensor* r = weight_product_as_ggml(g, w, x);
+        ggml_tensor* r = weight_product_as_ggml(g, w, x, /*own*/ prec == 0);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
         return r;
     }
@@ -1069,7 +979,8 @@ namespace
     ggml_tensor* dense_rows(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
     int owned_kind(const ggml_tensor* t);
 
-    ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    // `own`: the product may be a node of TensorSharp's (dense_rows), which takes no accumulation precision of ggml's.
+    ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, bool own)
     {
         if (tsg::bonsai_any_transform())
         {
@@ -1079,7 +990,8 @@ namespace
                 && tsg::bonsai_weight_has_transform(leaf->data))
                 return tsg::bonsai_mul_mat_memo(g->ctx, w, x, leaf->data, g->bonsai);
         }
-        if (ggml_tensor* r = dense_rows(g, w, x)) return r;
+        if (own)
+            if (ggml_tensor* r = dense_rows(g, w, x)) return r;
         // ggml-cpu: weights it has no fast kernel for here (BF16 on ARM64; BF16 and NVFP4 prompt products on Apple).
         if (g_backend_type == BACKEND_TYPE_CPU)
         {
@@ -1651,11 +1563,14 @@ namespace
         tsg_dsv4_fused_desc& d = g->owned_descs.back();
         d.kind = kind;
         d.i0 = i0;
+        if (args.size() > GGML_MAX_SRC) throw std::runtime_error(std::string("graph builder: ") + what + " has more operands than a node");
         ggml_tensor* a[GGML_MAX_SRC];
         int n = 0;
         for (ggml_tensor* t : args)
             if (t != nullptr) a[n++] = t;   // optional operands come last
-        ggml_tensor* out = ggml_custom_4d(g->ctx, type, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
+        // (A node has room for one operand more than ggml_custom_4d takes.)
+        ggml_tensor* out = ggml_custom_4d(g->ctx, type, ne0, ne1, ne2, ne3, a, std::min(n, GGML_MAX_SRC - 1), tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
+        if (n == GGML_MAX_SRC) out->src[n - 1] = a[n - 1];
         g->owned_nodes++;
         return out;
     }
@@ -1840,9 +1755,9 @@ namespace
 #endif
     }
 
-    // GraphFusion.HcRead and HcScatter in a step of few rows on ggml_metal as one node each (TSG_GRAPH_STEP_HC_READ, _WRITE,
+    // GraphFusion.HcRead and HcScatter on ggml_metal as one node each (TSG_GRAPH_STEP_HC_READ, _WRITE,
     // tsg_metal_step.h); a read behind a write takes the streams' squares the write left. False, and the region's own ops: other
-    // weights than Q8_0, other shapes, or a device without the kernels.
+    // weights than the kernels take, other shapes, or a device without the kernels.
     bool try_lower_step_hc(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
         if ((kind != FUSED_HC_READ && kind != FUSED_HC_SCATTER) || g_backend_type != BACKEND_TYPE_METAL || nip < 2) return false;
@@ -1876,7 +1791,8 @@ namespace
             const ggml_tensor* base = w;
             while (base->view_src != nullptr) base = base->view_src;
             const Leaf* leaf = leaf_of(g, base);
-            return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && w->type == GGML_TYPE_Q8_0 && w->ne[0] == k && w->ne[1] == n && ggml_is_contiguous(w);
+            return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && w->ne[0] == k && w->ne[1] == n && ggml_is_contiguous(w)
+                && tsg::metal_step_takes_hc_weights(h, w->type, k, static_cast<std::int64_t>(w->nb[1]));
         };
         if (!floats(gamma, width) || !matrix(down, width, h.rank) || !matrix(inject, width, h.hc) || !matrix(up, h.rank, width) || !available()) return false;
         const ggml_tensor* written = streams->view_src;
@@ -2007,17 +1923,18 @@ namespace
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
     }
 
-    // A product of a few F32 rows [K, ...] and a bound Q8_0 matrix [K, N] on ggml_metal, as TensorSharp's kernel (tsg_metal_step.h):
-    // a decode step, a verify window, a batched step, a prompt's last rows. Not in a diffusion program's graphs or a rank's,
-    // whose runs take no nodes of TensorSharp's own. Null: the backend's own product.
+    // A product of F32 rows [K, ...] and a bound matrix [K, N] on ggml_metal, as TensorSharp's kernel (tsg_metal_step.h): a few rows
+    // of a Q8_0 one (a decode step, a verify window, a batched step), or a prompt's rows, whose halves its products share. Not in a
+    // diffusion program's graphs or a rank's, whose runs take no nodes of TensorSharp's own. Null: the backend's own product.
     ggml_tensor* dense_rows(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
     {
 #if defined(TSG_GGML_USE_METAL)
         const std::int64_t rows = x->ne[1] * x->ne[2] * x->ne[3];
         if (g_backend_type != BACKEND_TYPE_METAL || g->ranked || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0
-            || w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != w->ne[0]
-            || !tsg::metal_step_takes_dense(w->type, w->ne[0], w->ne[1], static_cast<std::int64_t>(w->nb[1]), rows))
+            || w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != w->ne[0])
             return nullptr;
+        const bool many = tsg::metal_step_takes_rows(w->type, w->ne[0], w->ne[1], static_cast<std::int64_t>(w->nb[1]), rows);
+        if (!many && !tsg::metal_step_takes_dense(w->type, w->ne[0], w->ne[1], static_cast<std::int64_t>(w->nb[1]), rows)) return nullptr;
         const ggml_tensor* base = w;
         while (base->view_src != nullptr) base = base->view_src;
         const Leaf* leaf = leaf_of(g, base);
@@ -2025,8 +1942,17 @@ namespace
             || !tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_DENSE) || !tsg::metal_graph_ops_available(graph_backend(g)))
             return nullptr;
         const bool flat = x->ne[2] == 1 && x->ne[3] == 1;
-        ggml_tensor* in = flat ? x : ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], rows);
-        ggml_tensor* out = owned_node(g, TSG_GRAPH_DENSE_ROWS, w->ne[1], rows, 1, 1, { w, in }, 0, "a product of a few rows");
+        const auto matrix_rows = [&] { return flat ? x : ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], rows); };
+        ggml_tensor* in = nullptr;
+        if (many)
+        {
+            ggml_tensor*& halves = g->half_rows[x];
+            if (halves == nullptr)
+                halves = owned_node(g, TSG_GRAPH_HALF_ROWS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { matrix_rows() }, 0, "the rows of dense products", GGML_TYPE_F16);
+            in = halves;
+        }
+        else in = matrix_rows();
+        ggml_tensor* out = owned_node(g, TSG_GRAPH_DENSE_ROWS, w->ne[1], rows, 1, 1, { w, in }, 0, "a dense product");
         return flat ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
 #else
         (void) g; (void) w; (void) x;
@@ -2143,13 +2069,13 @@ namespace
     {
         const int kind = owned_kind(t);
 #if defined(TSG_GGML_USE_METAL)
-        // try_serve_decode_attention_metal, try_serve_sequence_rows_metal, try_serve_gdn_step_metal
+        // try_serve_decode_attention_metal, try_serve_sequence_rows_metal, try_serve_gdn_step_metal, try_serve_gdn_prompt_metal, try_selected_attention
         if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS)
-            || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_FOLD)) return true;
+            || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_FOLD) || (kind >= tsm::TSG_METAL_GDN_PROMPT && kind <= tsm::TSG_METAL_SELECTED_ATTENTION)) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
-            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_DRAFT_WALK);
+            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_HALF_ROWS);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2360,7 +2286,11 @@ namespace
         tsg::metal_w4a8_flush();
         if (owned_kind(node) == TSG_GRAPH_KQ_EXPERTS)
             return tsg::metal_kq_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if (owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE)
+        if (owned_kind(node) == tsm::TSG_METAL_GDN_PROMPT)
+            return tsm::gdn_prompt_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == tsm::TSG_METAL_SELECTED_ATTENTION)
+            return tsm::selected_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if ((owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE) || owned_kind(node) == TSG_GRAPH_HALF_ROWS)
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_FOLD)
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -3495,24 +3425,8 @@ namespace
         }
     }
 
-    // Prompt-width device operations from this many rows (the kernels' own switches are TS_METAL_GDN_PROMPT and
-    // TS_METAL_HC_READ).
-    int device_ops_min_rows()
-    {
-        static const int v = [] {
-            const char* e = std::getenv("TS_METAL_PROMPT_OPS_MIN_ROWS");
-            const int n = e != nullptr ? std::atoi(e) : 0;
-            return n > 0 ? n : 64;
-        }();
-        return v;
-    }
-
-    // A computed result the IO buffer can hold in place of the allocator (not a view, not yet placed).
-    bool io_bindable(const ggml_tensor* t, ggml_type type = GGML_TYPE_F32)
-    {
-        return t != nullptr && t->op != GGML_OP_NONE && t->view_src == nullptr && t->data == nullptr && t->buffer == nullptr
-            && t->type == type && ggml_is_contiguous(t);
-    }
+    // The rows from which ggml_metal's prompt kernels run (tsm_moe.h): more than a step's take (tsg_metal_step.h, tsg_metal_gdn_step.h).
+    constexpr std::int64_t kPromptRows = 17;
 
     // An attention every product of which is F32 (GraphAttentionPrecision.ExactF32) on ggml_cuda: TensorSharp's F32 attention
     // (first written for the removed DeepSeek V4.1 engine) on the fused-op backend - split-key online softmax up to TSG_PRECISION_DECODE_COLUMNS
@@ -3679,58 +3593,28 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         if (g_backend_type != BACKEND_TYPE_METAL || mask == nullptr || width <= 0) return nullptr;
         const std::int64_t D = q->ne[0], T = q->ne[1], heads = q->ne[2], cells = k->ne[1], kv_heads = k->ne[2];
-        if (T < device_ops_min_rows() || q->type != GGML_TYPE_F32 || q->ne[3] != 1 || v->ne[0] != D || v->ne[1] != cells
-            || v->ne[2] != kv_heads || mask->ne[0] != cells || mask->ne[1] != T || !io_bindable(mask, GGML_TYPE_F16))
+        if (T < kPromptRows || g->ranked || q->type != GGML_TYPE_F32 || q->ne[3] != 1 || v->ne[0] != D || v->ne[1] != cells || v->ne[2] != kv_heads
+            || mask->ne[0] != cells || mask->ne[1] != T || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || !tsg::metal_graph_ops_available(graph_backend(g)))
             return nullptr;
         for (const ggml_tensor* c : { k, v })
             if (c->type != GGML_TYPE_F16 || c->nb[0] != 2 || c->nb[1] % 8 != 0 || c->nb[2] % 8 != 0) return nullptr;
         if (!tsm::qsa_attn_supported(graph_backend(g), static_cast<int>(D), static_cast<int>(heads), static_cast<int>(kv_heads),
                                      k->type, static_cast<int>(cells)))
             return nullptr;
-        ggml_context* ctx = g->ctx;
-        const bool compact_picks = tsm::qsa_compact_picks_supported(mask);
-        ggml_tensor* mask_in = compact_picks ? mask->src[0] : mask;
-        DeviceRegion r;
-        r.kind = SELECTED_ATTENTION;
-        r.in = { ggml_cont(ctx, q), k, v, compact_picks ? nullptr : mask };  // queries as the kernel reads them, [D, T, H]
-        r.results = { ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, T), ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T),
-                      ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, heads, T) };   // the flash attention's [D, H, T]
-        ggml_tensor *qc = r.in[0], *idx = r.results[0], *cnt = r.results[1], *out = r.results[2];
-        const int t = static_cast<int>(T), n_cells = static_cast<int>(cells), w = static_cast<int>(width);
-        const int n_head = static_cast<int>(heads), n_head_kv = static_cast<int>(kv_heads);
-        tsg::HostMoeSegment seg;
-        seg.layer = static_cast<int>(g->regions.size());
-        seg.device_name = "selected attention";
-        seg.seq_len = t;
-        // After the queries, the selection inputs and this layer's cache writes (effects, expanded before in program order).
-        seg.device_inputs = { qc, mask_in, k, v };
-        if (compact_picks)
+        const int w = static_cast<int>(width), n_head = static_cast<int>(heads), n_head_kv = static_cast<int>(kv_heads);
+        const std::int64_t rows = tsm::selected_attention_rows(T, n_head, n_head_kv, w);
+        ggml_tensor* queries = ggml_cont(g->ctx, q);   // as the kernel reads them, [D, T, H]
+        ggml_tensor* node;
+        if (tsm::qsa_compact_picks_supported(mask))
         {
-            // Like the host expert seam's router view, this no-op extends the operands' allocation lifetimes to the
-            // seam. The source queries already live in the seam buffer, so the marker itself needs no allocation.
-            auto* hold = ggml_view_1d(ctx, qc, 1, 0);
-            for (int i = 0; i < 5; ++i)
-                if (ggml_tensor* input = mask->src[i])
-                {
-                    hold->src[1 + i] = input;
-                    if (i > 0) seg.device_inputs.push_back(input);
-                }
-            seg.device_inputs.push_back(hold);
+            ggml_tensor *picks = mask->src[1], *scores = mask->src[2], *blocks = mask->src[3], *extra = mask->src[4];
+            node = owned_node(g, tsm::TSG_METAL_SELECTED_ATTENTION, D * heads, rows, 1, 1,
+                              { queries, k, v, mask->src[0], picks, scores ? scores : picks, blocks ? blocks : picks, extra ? extra : picks }, w, "a prompt's attention over chosen cells");
+            g->owned_descs.back().i1 = (scores ? 1 : 0) | (blocks ? 2 : 0) | (extra ? 4 : 0);
         }
-        seg.device_outputs = { idx, cnt, out };
-        seg.device_pure = true;   // the selection and the attention's output only
-        seg.device_op = [qc, k, v, mask, mask_in, idx, cnt, out, t, n_cells, w, n_head, n_head_kv, scale, compact_picks]
-            (ggml_backend_t backend)
-        {
-            const bool compacted = compact_picks ? tsm::qsa_compact_picks_encode(backend, mask, idx, cnt, w)
-                : tsm::qsa_compact_encode(backend, mask, idx, cnt, t, n_cells, w);
-            return compacted && tsm::qsa_attn_encode(backend, qc, k, v, idx, cnt, mask_in, out, t, n_head, n_head_kv, n_cells, w, scale);
-        };
-        g->regions.push_back(std::move(r));
-        g->host_moe.push_back(std::move(seg));
-        g->host_moe_holds.emplace_back(nullptr, nullptr);
-        g->order.emplace_back(1, static_cast<int>(g->host_moe.size()) - 1);
-        return out;
+        else node = owned_node(g, tsm::TSG_METAL_SELECTED_ATTENTION, D * heads, rows, 1, 1, { queries, k, v, mask }, w, "a prompt's attention over chosen cells");
+        g->owned_descs.back().f0 = scale;
+        return ggml_view_3d(g->ctx, node, D, heads, T, static_cast<std::size_t>(D) * sizeof(float), node->nb[1], 0);
 #else
         (void) g; (void) q; (void) k; (void) v; (void) mask; (void) scale; (void) width;
         return nullptr;
@@ -6309,9 +6193,9 @@ namespace
     // GraphFusion.HcMix and GraphFusion.HcScatter as upstream ggml's hyper-connection ops (ggml_dsv4_hc_pre_gated,
     // ggml_dsv4_hc_post), on every backend whose ggml runs them: the stream mix is one node instead of the region's
     // sigmoid, multiply, three stream adds and scale, and the scatter one instead of its outer-product matmul and add,
-    // as llama.cpp's qwen4exp graph builds them. Asked only where no device operation serves the region (Metal's prompt
-    // kernels keep theirs), so decode and verify rows on Metal and every width elsewhere. TS_GGML_HC_OPS=0 keeps the
-    // region's ops (A/B).
+    // as llama.cpp's qwen4exp graph builds them. Asked last, so where neither ggml_cuda's nor Metal's own kernels
+    // (tsg_metal_step.h: on the neural accelerators of an M5-class GPU) take the whole read or write.
+    // TS_GGML_HC_OPS=0 keeps the region's ops (A/B).
     bool hc_ops_disabled()
     {
         static const bool off = [] {
@@ -6665,314 +6549,63 @@ namespace
         return true;
     }
 
-    // Whether this graph's backend runs region `kind` over these operands as one device operation; if so, records
-    // the region (its ops are then skipped until its end).
-    bool try_serve_region(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp)
+    // GraphFusion.DeltaNetPrompt on ggml_metal as one node for the rows of a prompt, more than a step's kernels take (tsm_moe.h).
+    // False, and the region's own ops: other shapes, or a device without the kernels.
+    bool try_serve_gdn_prompt_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
+        // qkv, z, alpha, beta, conv kernel, dt, a, norm weight, conv window, recurrent state; ip dk, kHeads, dv, vHeads, gate
+        // (1 sigmoid: the kernels gate with sigmoid(z) only), conv width; fp eps.
+        if (kind != FUSED_DELTA_NET_PROMPT || g_backend_type != BACKEND_TYPE_METAL || g->ranked || ns != 10 || nip < 6 || nfp < 1 || ip[4] != 1) return false;
 #if defined(TSG_GGML_USE_METAL)
-        if (g_backend_type != BACKEND_TYPE_METAL) return false;
-        std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
-        for (int i = 0; i < ns; i++) in[static_cast<std::size_t>(i)] = node_at(g, s[i]);
-        if (kind == FUSED_DELTA_NET_PROMPT)
+        const std::int64_t T = node_at(g, s[0])->ne[1];
+        if (T < kPromptRows || !tsg::metal_graph_ops_available(graph_backend(g))) return false;
+        const int dk = static_cast<int>(ip[0]), kh = static_cast<int>(ip[1]), dv = static_cast<int>(ip[2]), vh = static_cast<int>(ip[3]), width = static_cast<int>(ip[5]);
+        if (!tsm::gdn_prompt_supported(graph_backend(g), dk, dv, kh, vh, width)) return false;
+        const std::int64_t V = static_cast<std::int64_t>(vh) * dv, channels = 2 * static_cast<std::int64_t>(kh) * dk + V;
+        const std::int64_t elements[10] = { channels * T, V * T, vh * T, vh * T, width * channels, vh, vh, dv, (width - 1) * channels, dk * V };
+        for (int i = 0; i < 10; i++)
         {
-            // qkv, z, alpha, beta, conv kernel, dt, a, norm weight, conv window, recurrent state; ip dk, kHeads, dv,
-            // vHeads, gate (1 sigmoid), conv width; fp eps.
-            if (ns != 10 || nip < 6 || nfp < 1) return false;
-            const std::int64_t dk = ip[0], kh = ip[1], dv = ip[2], vh = ip[3], width = ip[5];
-            const std::int64_t T = in[0]->ne[1], channels = in[0]->ne[0];
-            if (ip[4] != 1 || T < device_ops_min_rows()) return false;   // the kernels gate with sigmoid(z) only
-            if (!tsm::gdn_prompt_supported(graph_backend(g), static_cast<int>(dk), static_cast<int>(dv), static_cast<int>(kh),
-                                           static_cast<int>(vh), static_cast<int>(width)))
-                return false;
-            for (int i = 0; i < 4; i++) if (!io_bindable(in[i]) || in[i]->ne[1] != T) return false;
-            if (channels != 2 * kh * dk + vh * dv || in[1]->ne[0] != vh * dv || in[2]->ne[0] != vh || in[3]->ne[0] != vh)
-                return false;
-            for (int i = 4; i < 10; i++) if (in[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(in[i])) return false;
-            if (in[4]->ne[0] != width || in[4]->ne[1] != channels || in[8]->ne[0] != width - 1 || in[8]->ne[1] != channels
-                || ggml_nelements(in[9]) != dk * dv * vh || in[7]->ne[0] != dv)
-                return false;
+            const ggml_tensor* t = node_at(g, s[i]);
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != elements[i]) return false;
         }
-        else if (kind == FUSED_HC_SCATTER)
-        {
-            // the residual streams [hc * n, T], the block output [n, T] and the read's inject [hc, T]; ip n, hc.
-            if (ns != 3 || nip < 2) return false;
-            const std::int64_t n = ip[0], hc = ip[1];
-            const std::int64_t T = in[0]->ne[1];
-            if (T < device_ops_min_rows() || !tsm::hc_prompt_supported(graph_backend(g))) return false;
-            if (in[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(in[0]) || in[0]->ne[0] != n * hc
-                || !io_bindable(in[1]) || ggml_nelements(in[1]) != n * T || in[2]->ne[0] != hc || in[2]->ne[1] != T)
-                return false;
-            // The inject is the served read's result (it lives in the IO buffer); a residual either an earlier scatter
-            // wrote there or one a graph op produces, which is bound into the region the newest version is not in.
-            bool inject_served = false;
-            for (const DeviceRegion& prior : g->regions)
-                inject_served |= prior.kind == FUSED_HC_READ && prior.results.size() == 2 && prior.results[1] == in[2];
-            if (!inject_served && !io_bindable(in[2])) return false;
-            DeviceRegion r;
-            r.bind_inject = !inject_served;
-            auto bound = g->hc_res_role.find(in[0]);
-            if (bound != g->hc_res_role.end())
-            {
-                r.out_role = bound->second == IO_HC_RES0 ? IO_HC_RES1 : IO_HC_RES0;
-            }
-            else
-            {
-                if (!io_bindable(in[0])) return false;
-                r.res_role = g->hc_last_role == IO_HC_RES0 ? IO_HC_RES1 : IO_HC_RES0;
-                r.out_role = r.res_role == IO_HC_RES0 ? IO_HC_RES1 : IO_HC_RES0;
-                g->hc_res_role[in[0]] = r.res_role;
-            }
-            r.kind = kind;
-            r.in = std::move(in);
-            r.ip.assign(ip, ip + nip);
-            r.fp.assign(fp, fp + nfp);
-            g->regions.push_back(std::move(r));
-            return true;
-        }
-        else if (kind == FUSED_HC_MIX)
-        {
-            // the normed streams and the gates before their sigmoid, both [hc * n, T]; ip n, hc[, 1: the output mixer, which
-            // the prompt kernels do not serve].
-            if (ns != 2 || nip < 2 || (nip > 2 && ip[2] == 1)) return false;
-            const std::int64_t n = ip[0], hc = ip[1];
-            const std::int64_t T = in[0]->ne[1];
-            if (T < device_ops_min_rows() || !tsm::hc_prompt_supported(graph_backend(g))) return false;
-            for (int i = 0; i < 2; i++)
-                if (!io_bindable(in[i]) || in[i]->ne[0] != n * hc || in[i]->ne[1] != T) return false;
-        }
-        else if (kind == FUSED_HC_READ)
-        {
-            // the residual streams [hc * n, T], the norm's gammas [hc * n], the down, inject and up weights; ip n, hc,
-            // low rank; fp eps.
-            if (ns != 5 || nip < 3 || nfp < 1) return false;
-            const std::int64_t n = ip[0], hc = ip[1], lr = ip[2];
-            const std::int64_t T = in[0]->ne[1];
-            if (T < device_ops_min_rows() || in[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(in[0]) || in[0]->ne[0] != n * hc
-                || in[1]->type != GGML_TYPE_F32 || ggml_nelements(in[1]) != n * hc)
-                return false;
-            if (in[2]->ne[0] != n * hc || in[2]->ne[1] != lr || in[3]->ne[0] != n * hc || in[3]->ne[1] != hc
-                || in[4]->ne[0] != lr || in[4]->ne[1] != n * hc)
-                return false;
-            if (!tsm::hc_read_supported(graph_backend(g), in[2]->type, in[3]->type, in[4]->type, static_cast<int>(n),
-                                        static_cast<int>(hc), static_cast<int>(lr)))
-                return false;
-        }
-        else
-        {
-            return false;
-        }
-        DeviceRegion r;
-        r.kind = kind;
-        r.in = std::move(in);
-        r.ip.assign(ip, ip + nip);
-        r.fp.assign(fp, fp + nfp);
-        g->regions.push_back(std::move(r));
+        ggml_tensor* node = owned_node(g, tsm::TSG_METAL_GDN_PROMPT, V, tsm::gdn_prompt_rows(T, kh, vh), 1, 1,
+                                       { node_at(g, s[0]), node_at(g, s[1]), node_at(g, s[2]), node_at(g, s[3]), node_at(g, s[4]), node_at(g, s[5]), node_at(g, s[6]), node_at(g, s[7]),
+                                         node_at(g, s[8]), node_at(g, s[9]) }, kh, "a prompt's delta-net mixer");
+        g->owned_descs.back().i1 = vh;
+        g->owned_descs.back().f0 = fp[0];
+        // It updates the layer's states: at its place in the program, whoever reads its output.
+        g->effects.push_back(node);
+        g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
+        results = { ggml_view_3d(g->ctx, node, dv, vh, T, static_cast<std::size_t>(dv) * sizeof(float), node->nb[1], 0) };
         return true;
 #else
-        (void) g; (void) kind; (void) s; (void) ns; (void) ip; (void) nip; (void) fp; (void) nfp;
+        (void) s; (void) fp; (void) results;
         return false;
 #endif
     }
 
-    // The served region's end: its results are the device operation's outputs, which the next segment reads.
+    // A region that `results` compute opens: until it ends its own ops are numbered, not built.
+    void open_served(TsgGraph* g, int kind, std::vector<ggml_tensor*>&& results)
+    {
+        g->regions.push_back({ kind, std::move(results) });
+        g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
+        g->serving = g->open_regions.back();
+    }
+
+    // The served region's end: the nodes made when it opened are its results.
     void finish_region(TsgGraph* g, const int* results, int nresults)
     {
-        if (DeviceRegion& served = g->regions[static_cast<std::size_t>(g->serving)]; served.in_graph)
-        {
-            // Served inside the graph: the nodes made when it opened are its results.
-            if (nresults != static_cast<int>(served.results.size()))
-                throw std::runtime_error("graph builder: a served region closes with " + std::to_string(nresults) + " results, its kind has "
-                                         + std::to_string(served.results.size()));
-            for (int i = 0; i < nresults; i++)
-            {
-                if (results[i] < 0 || results[i] >= static_cast<int>(g->nodes.size()))
-                    throw std::runtime_error("graph builder: a fused region's result is not a node");
-                g->nodes[static_cast<std::size_t>(results[i])] = served.results[static_cast<std::size_t>(i)];
-                g->skipped[static_cast<std::size_t>(results[i])] = 0;
-            }
-            return;
-        }
-#if defined(TSG_GGML_USE_METAL)
-        DeviceRegion& r = g->regions[static_cast<std::size_t>(g->serving)];
-        const std::int64_t T = r.in[0]->ne[1];
-        tsg::HostMoeSegment seg;
-        seg.layer = static_cast<int>(g->regions.size()) - 1;
-        seg.seq_len = static_cast<int>(T);
-        if (r.kind == FUSED_DELTA_NET_PROMPT)
-        {
-            if (nresults != 1) throw std::runtime_error("graph builder: a delta-net prompt region has one result, the gated output");
-            const std::int64_t dv = r.ip[2], vh = r.ip[3];
-            r.results = { ggml_new_tensor_3d(g->ctx, GGML_TYPE_F32, dv, vh, T) };   // bound into the IO buffer at build
-            tsm::GdnPromptIO io;
-            io.qkv = r.in[0]; io.z = r.in[1]; io.alpha = r.in[2]; io.beta = r.in[3];
-            io.conv_w = r.in[4]; io.dt = r.in[5]; io.a = r.in[6]; io.norm_w = r.in[7];
-            io.conv_state = r.in[8]; io.ssm_state = r.in[9]; io.y = r.results[0];
-            io.T = static_cast<int>(T); io.h_k = static_cast<int>(r.ip[1]); io.h_v = static_cast<int>(vh);
-            io.channels = static_cast<int>(r.in[0]->ne[0]); io.eps = r.fp[0];
-            seg.device_name = "gdn prompt";
-            // Everything the kernels read or write: the projections end the segment before them; the state view and
-            // the leaves join the graph so the allocator places them (leaves place no cut).
-            seg.device_inputs = { r.in[0], r.in[1], r.in[2], r.in[3], r.in[9], r.in[8], r.in[4], r.in[5], r.in[6], r.in[7] };
-            seg.device_op = [io](ggml_backend_t backend) { return tsm::gdn_prompt_encode(backend, io); };
-        }
-        else if (r.kind == FUSED_HC_MIX)
-        {
-            if (nresults != 1) throw std::runtime_error("graph builder: a hyper-connection mix has one result, the mix");
-            const std::int64_t n = r.ip[0], hc = r.ip[1];
-            r.results = { ggml_new_tensor_2d(g->ctx, GGML_TYPE_F32, n, T) };
-            ggml_tensor *xn = r.in[0], *gates = r.in[1], *mixed = r.results[0];
-            const int t = static_cast<int>(T), ni = static_cast<int>(n), hci = static_cast<int>(hc);
-            seg.device_name = "hc mix";
-            seg.device_inputs = { xn, gates };
-            seg.device_op = [xn, gates, mixed, ni, hci, t](ggml_backend_t backend) {
-                return tsm::hc_mix_encode(backend, xn, gates, mixed, ni, hci, t);
-            };
-        }
-        else if (r.kind == FUSED_HC_SCATTER)
-        {
-            if (nresults != 1) throw std::runtime_error("graph builder: a hyper-connection scatter has one result, the residual streams");
-            const std::int64_t n = r.ip[0], hc = r.ip[1];
-            r.results = { ggml_new_tensor_2d(g->ctx, GGML_TYPE_F32, n * hc, T) };   // bound into its region at build
-            g->hc_res_role[r.results[0]] = r.out_role;
-            g->hc_last_role = r.out_role;
-            ggml_tensor *res = r.in[0], *b = r.in[1], *inject = r.in[2], *out = r.results[0];
-            const int t = static_cast<int>(T), ni = static_cast<int>(n), hci = static_cast<int>(hc);
-            seg.device_name = "hc scatter";
-            // The block output ends the segment before it; the residual and the inject are already in the IO buffer
-            // (or bound there at build), so nothing the allocator places is read after the cut.
-            seg.device_inputs = { res, b, inject };
-            seg.device_op = [res, b, inject, out, ni, hci, t](ggml_backend_t backend) {
-                return tsm::hc_scatter_encode(backend, res, b, inject, out, ni, hci, t);
-            };
-        }
-        else
-        {
-            if (nresults != 2) throw std::runtime_error("graph builder: a hyper-connection read has two results, the mix and the inject");
-            const std::int64_t n = r.ip[0], hc = r.ip[1];
-            r.results = { ggml_new_tensor_2d(g->ctx, GGML_TYPE_F32, n, T), ggml_new_tensor_2d(g->ctx, GGML_TYPE_F32, hc, T) };
-            tsm::HcReadIO io;
-            io.res = r.in[0]; io.gamma = r.in[1]; io.w_down = r.in[2]; io.w_inject = r.in[3]; io.w_up = r.in[4];
-            io.mixed = r.results[0]; io.inject = r.results[1];
-            io.T = static_cast<int>(T); io.n_embd = static_cast<int>(n); io.hc = static_cast<int>(hc);
-            io.lr = static_cast<int>(r.ip[2]); io.eps = r.fp[0];
-            seg.device_name = "hc read";
-            // The residual is read only: its last graph reader (the block's scatter) comes after the cut, so the
-            // allocator keeps it.
-            seg.device_inputs = { r.in[0], r.in[1], r.in[2], r.in[3], r.in[4] };
-            seg.device_op = [io](ggml_backend_t backend) { return tsm::hc_read_encode(backend, io); };
-        }
+        const ServedRegion& served = g->regions[static_cast<std::size_t>(g->serving)];
+        if (nresults != static_cast<int>(served.results.size()))
+            throw std::runtime_error("graph builder: a served region closes with " + std::to_string(nresults) + " results, its kind has "
+                                     + std::to_string(served.results.size()));
         for (int i = 0; i < nresults; i++)
         {
             if (results[i] < 0 || results[i] >= static_cast<int>(g->nodes.size()))
                 throw std::runtime_error("graph builder: a fused region's result is not a node");
-            g->nodes[static_cast<std::size_t>(results[i])] = r.results[static_cast<std::size_t>(i)];
+            g->nodes[static_cast<std::size_t>(results[i])] = served.results[static_cast<std::size_t>(i)];
             g->skipped[static_cast<std::size_t>(results[i])] = 0;
         }
-        seg.device_outputs = r.results;
-        // The hyper-connection kinds write their results only; the delta net also writes the layer's states.
-        seg.device_pure = r.kind != FUSED_DELTA_NET_PROMPT;
-        g->host_moe.push_back(std::move(seg));
-        g->host_moe_holds.emplace_back(nullptr, nullptr);
-        g->order.emplace_back(1, static_cast<int>(g->host_moe.size()) - 1);
-#else
-        (void) g; (void) results; (void) nresults;
-#endif
-    }
-
-    // Concurrent prompt lanes' selected-attention outputs stay live until their rows are joined. Place them
-    // after the shared scratch, reusing slots only once the preceding output's consumers have run.
-    void plan_selected_outputs(TsgGraph* g, std::vector<std::pair<ggml_tensor*, std::size_t>>& bindings)
-    {
-        std::unordered_map<const ggml_tensor*, std::size_t> last_use;
-        for (const DeviceRegion& r : g->regions)
-            if (r.kind == SELECTED_ATTENTION) last_use.emplace(r.results[2], 0);
-        if (last_use.empty()) return;
-
-        auto use = [&](const ggml_tensor* t, std::size_t segment) {
-            if (t == nullptr) return;
-            if (t->view_src != nullptr) t = t->view_src;
-            if (auto it = last_use.find(t); it != last_use.end()) it->second = std::max(it->second, segment);
-        };
-        const std::size_t seams = g->host_moe.size();
-        int node = 0;
-        for (std::size_t seg = 0; seg <= seams; seg++)
-        {
-            for (; node < g->seg_end[seg]; node++)
-            {
-                const ggml_tensor* op = ggml_graph_node(g->graph, node);
-                use(op->view_src, seg);
-                for (const ggml_tensor* src : op->src) use(src, seg);
-            }
-            if (seg == seams) break;
-            const tsg::HostMoeSegment& hm = g->host_moe[seg];
-            // The graph nodes in this segment run before its seam. An operand read by the seam itself must
-            // stay separate from what the same seam writes.
-            for (const ggml_tensor* input : hm.device_inputs) use(input, seg + 1);
-            for (const ggml_tensor* input : { hm.moe_in, hm.sel_ids, hm.weights, hm.up_scales, hm.pred_next })
-                use(input, seg + 1);
-        }
-        for (const Output& o : g->outputs) use(o.tensor, seams);
-        for (const GreedyHead& h : g->greedy)
-            for (const ggml_tensor* t : { h.logits, h.mask, h.ids, h.values, h.sums }) use(t, seams);
-        for (const ggml_tensor* t : g->tp_partials) use(t, seams);
-
-        std::vector<std::size_t> slot_live_until;
-        for (std::size_t seg = 0; seg < seams; seg++)
-            for (ggml_tensor* t : g->host_moe[seg].device_outputs)
-            {
-                const auto it = last_use.find(t);
-                if (it == last_use.end()) continue;
-                const auto free = std::find_if(slot_live_until.begin(), slot_live_until.end(),
-                    [seg](std::size_t end) { return end <= seg; });
-                const std::size_t slot = static_cast<std::size_t>(free - slot_live_until.begin());
-                const std::size_t end = std::max(it->second, seg + 1);
-                if (free == slot_live_until.end()) slot_live_until.push_back(end);
-                else *free = end;
-                bindings.emplace_back(t, slot);
-            }
-        if (bindings.size() != last_use.size())
-            throw std::runtime_error("graph builder: selected attention outputs do not match their device operations");
-    }
-
-    // The served regions' operands into the IO buffer, shared by role for scratch or by live interval for results.
-    void bind_regions(TsgGraph* g)
-    {
-        if (g->regions.empty()) return;
-        auto aligned = [](std::size_t b) { return (b + 255) & ~static_cast<std::size_t>(255); };
-        std::size_t size[IO_ROLES] = {};
-        for (const DeviceRegion& r : g->regions)
-            for (const auto& [role, t] : io_operands(r))
-                size[role] = std::max(size[role], aligned(ggml_nbytes(t)));
-        std::size_t off[IO_ROLES] = {}, bytes = 0;
-        for (int role = 0; role < IO_ROLES; role++)
-        {
-            off[role] = bytes;
-            bytes += size[role];
-        }
-        std::vector<std::pair<ggml_tensor*, std::size_t>> selected_outputs;
-        plan_selected_outputs(g, selected_outputs);
-        std::vector<std::size_t> selected_offsets;
-        for (const auto& [t, slot] : selected_outputs)
-        {
-            if (slot == selected_offsets.size()) selected_offsets.push_back(0);
-            selected_offsets[slot] = std::max(selected_offsets[slot], aligned(ggml_nbytes(t)));
-        }
-        for (std::size_t& offset : selected_offsets)
-        {
-            const std::size_t length = offset;
-            offset = bytes;
-            bytes += length;
-        }
-        if (bytes == 0) return;   // regions served inside the graph only
-        g->io = device_io(graph_backend(g), bytes);
-        auto* base = static_cast<char*>(ggml_backend_buffer_get_base(g->io->buf));
-        for (const DeviceRegion& r : g->regions)
-            for (const auto& [role, t] : io_operands(r))
-                if (ggml_backend_tensor_alloc(g->io->buf, t, base + off[role]) != GGML_STATUS_SUCCESS)
-                    throw std::runtime_error("graph builder: binding a device operation's operand failed");
-        for (const auto& [t, slot] : selected_outputs)
-            if (ggml_backend_tensor_alloc(g->io->buf, t, base + selected_offsets[slot]) != GGML_STATUS_SUCCESS)
-                throw std::runtime_error("graph builder: binding a selected attention output failed");
     }
 
     // ggml-cpu (ggml_ops_cpu_graph.h): weights only products read go into its repacked layout, and the graph's widest
@@ -7125,13 +6758,10 @@ namespace
     // rows no node read, after the device nodes that feed the pause alone (the layer's router, the stream into its FFN).
     // Qwen3.8 Flash Next's layer 47 did so over the first 4,096 rows of every longer prompt, DeepSeek V4.1's layer 39 over
     // YOCO's cut pieces; on ggml_metal a piece of up to 8 rows failed its step, its event seams enqueuing the unplaced tier
-    // part for tsm ("tsm: an unbound tensor"). Such pauses are dropped here, and so are the device operations (ggml_metal's
-    // prompt-width hyper-connection and selected-attention operations) that write nothing but outputs no one reads: on a
-    // hyper-connection model the last layer's scatter reads its FFN result, and it ran in the same pieces for nothing. Going
-    // backwards over the entries, an entry stays when an output, an effect, a state alias or an entry that stays reaches its
-    // result (what the expansions below reach), a pause with its overlap cut; a device operation that writes a state always
-    // stays. Not under tensor parallelism (every rank's seam is a summed partial, reduced whether read or not), nor where no
-    // entry would remain (the run keeps the graph's segmented path, which a ranked run decided before the build). Returns the
+    // part for tsm ("tsm: an unbound tensor"). Such pauses are dropped here. Going backwards over them, a pause stays when an
+    // output, an effect, a state alias or a pause that stays reaches its result (what the expansions below reach), with its
+    // overlap cut. Not under tensor parallelism (every rank's seam is a summed partial, reduced whether read or not), nor where no
+    // pause would remain (the run keeps the graph's segmented path, which a ranked run decided before the build). Returns the
     // pauses dropped (tsg::host_moe_seam_count(1) counts them too).
     int drop_unread_host_moe(TsgGraph* g)
     {
@@ -7163,25 +6793,11 @@ namespace
         for (const auto& a : g->aliases) { reach(a.node); reach(a.fallback); }
         const std::size_t n = g->host_moe.size();
         std::vector<char> keep(n, 1);
-        int dropped = 0, dropped_ops = 0;
+        int dropped = 0;
         for (std::size_t k = n; k-- > 0;)
         {
             const tsg::HostMoeSegment& hm = g->host_moe[k];
             if (hm.io_wait) continue;   // an overlap cut goes with its pause
-            if (hm.device_op)
-            {
-                // A device operation that writes a state always runs; one that writes its outputs only, where they are read.
-                const bool read = !hm.device_pure || std::any_of(hm.device_outputs.begin(), hm.device_outputs.end(),
-                    [&](const ggml_tensor* t) { return reached.count(t) != 0; });
-                if (!read)
-                {
-                    keep[k] = 0;
-                    ++dropped_ops;
-                    continue;
-                }
-                for (const ggml_tensor* t : hm.device_inputs) reach(t);
-                continue;
-            }
             const bool read = hm.result == nullptr || reached.count(hm.result) != 0;
             if (k + 1 < n && g->host_moe[k + 1].io_wait) keep[k + 1] = read;
             if (!read)
@@ -7196,7 +6812,7 @@ namespace
                 reach(t);
             for (const ggml_tensor* view : hm.hot_scale_views) reach(view);
         }
-        if (dropped + dropped_ops == 0 || std::count(keep.begin(), keep.end(), 1) == 0) return 0;
+        if (dropped == 0 || std::count(keep.begin(), keep.end(), 1) == 0) return 0;
         std::vector<int> index(n, -1);
         std::vector<tsg::HostMoeSegment> kept_moe;
         std::vector<std::pair<ggml_tensor*, ggml_tensor*>> kept_holds;
@@ -7206,7 +6822,7 @@ namespace
             {
                 static std::atomic<bool> s_noted{false};
                 const tsg::HostMoeSegment& hm = g->host_moe[k];
-                if (!hm.io_wait && !hm.device_op && !s_noted.exchange(true, std::memory_order_relaxed))
+                if (!hm.io_wait && !s_noted.exchange(true, std::memory_order_relaxed))
                     std::fprintf(stderr, "[host-moe] graph builder: layer %d (%d rows): nothing reads the layer's result; "
                         "its host-expert pause is dropped (noted once)\n", hm.layer, hm.seq_len);
                 continue;
@@ -7381,11 +6997,6 @@ namespace
                 continue;
             }
             const tsg::HostMoeSegment& hm = g->host_moe[static_cast<std::size_t>(index)];
-            if (hm.device_op)
-            {
-                for (ggml_tensor* t : hm.device_inputs) ggml_build_forward_expand(g->graph, t);
-                continue;
-            }
             const auto& [keep_logits, hold_ids] = g->host_moe_holds[static_cast<std::size_t>(index)];
             ggml_build_forward_expand(g->graph, hm.moe_in);
             // The route weights before the ids: their parents then come in llama.cpp's order (softmax, reshape,
@@ -7602,7 +7213,6 @@ namespace
         }
         if (!g->host_moe.empty() && !tsg::host_moe_build_segment_ends(g->graph, g->host_moe, g->seg_end, "graph builder"))
             return false;
-        bind_regions(g);
         pack_run_inputs(g);
 
         // Once the graph is allocated (an output flag set before would keep the node's memory to the graph's end): no
@@ -7803,7 +7413,7 @@ TSG_EXPORT int TSGgml_GraphOp(void* handle, int op, const int* srcs, int nsrc,
         // managed side built from another schema).
         const std::string malformed = tsg::graph_schema::check(op, nsrc, nip, nfp);
         if (!malformed.empty()) throw std::runtime_error(malformed);
-        if (g->serving >= 0) return push_skipped(g);   // a device operation computes the region
+        if (g->serving >= 0) return push_skipped(g);   // one kernel computes the region
         return push(g, build_op(g, op, srcs, nsrc, ip, nip, fp, nfp));
     }
     catch (const std::exception& ex)
@@ -8054,7 +7664,7 @@ TSG_EXPORT int TSGgml_GraphEffect(void* handle, int node)
     try
     {
         if (g == nullptr || g->built) throw std::runtime_error("graph builder: no graph, or graph already built");
-        if (g->serving >= 0) return 1;   // the region's state writes are the device operation's
+        if (g->serving >= 0) return 1;   // the region's state writes are its kernel's
         ggml_tensor* effect = node_at(g, node);
         // A store through a flat view (copy_into) enters the graph without the reshape nothing reads: ggml-cuda takes the
         // store into the kernel before it only where no other node reads the copy.
@@ -9491,14 +9101,6 @@ TSG_EXPORT int TSGgml_GraphRunRankedDistributed(void* const* handles, int nranks
     return graph_run_ranked(handles, nranks, inputs, input_data, input_bytes, ninputs, exact_f32, reduce, &bridge);
 }
 
-// Drops the kept device-operation IO buffers (graphs still holding one keep it until they are freed): before the
-// backends are torn down (TSGgml_Shutdown), whose device asserts at exit that no buffer is left.
-extern "C" void TSGgml_GraphReleaseDeviceIo()
-{
-    std::lock_guard<std::mutex> lk(g_device_io_mu);
-    g_device_io.clear();
-}
-
 TSG_EXPORT std::int64_t TSGgml_Q6GreedyScreenBytes()
 {
 #if defined(TSG_GGML_USE_CUDA)
@@ -9521,10 +9123,9 @@ TSG_EXPORT int TSGgml_Q6GreedyScreenPack(const void* raw, std::int64_t raw_bytes
     return 0;
 }
 
-// A fused region of GraphFusion `kind` over `srcs` begins: 1 when a device operation computes it (its ops, effects and
-// aliases up to the matching TSGgml_GraphFusedEnd are then numbered but not built), 2 when the backend lowers it to graph
-// nodes of its own (GraphFusion.DitAttention, PairRotary: the ops are numbered but not built either), 0 when its ops are built. A
-// region nested in a served one is part of it.
+// A fused region of GraphFusion `kind` over `srcs` begins: 1 or 2 when nodes of the backend's own compute it (its ops, effects
+// and aliases up to the matching TSGgml_GraphFusedEnd are then numbered but not built; 2 where a caller that counts the served
+// regions leaves it out, as GraphFusion.DitAttention's), 0 when its ops are built. A region nested in a served one is part of it.
 TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, int nsrc,
                                       const std::int64_t* ip, int nip, const float* fp, int nfp)
 {
@@ -9544,13 +9145,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
                 || try_serve_decode_attention_metal(g, kind, srcs, nsrc, fp, nfp, in_graph)
                 || try_serve_sequence_rows_metal(g, kind, srcs, nsrc, ip, nip, in_graph))
             {
-                DeviceRegion r;
-                r.kind = kind;
-                r.in_graph = true;
-                r.results = std::move(in_graph);
-                g->regions.push_back(std::move(r));
-                g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
-                g->serving = g->open_regions.back();
+                open_served(g, kind, std::move(in_graph));
                 return 1;
             }
         }
@@ -9581,13 +9176,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_gdn_prefill_scans(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
-            DeviceRegion r;
-            r.kind = kind;
-            r.in_graph = true;
-            r.results = std::move(in_graph);
-            g->regions.push_back(std::move(r));
-            g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
-            g->serving = g->open_regions.back();
+            open_served(g, kind, std::move(in_graph));
             return 1;
         }
         if (kind == FUSED_INKLING_ATTENTION)
@@ -9595,14 +9184,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
                                      + "); its ops are a placeholder");
         if (try_serve_in_graph(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
-            DeviceRegion r;
-            r.kind = kind;
-            r.in_graph = true;
-            r.results = std::move(in_graph);
-            g->regions.push_back(std::move(r));
+            open_served(g, kind, std::move(in_graph));
             g->dit_regions++;
-            g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
-            g->serving = g->open_regions.back();
             return 1;
         }
 #endif
@@ -9617,30 +9200,21 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered) || try_lower_step_experts(g, kind, srcs, nsrc, ip, nip, nfp, lowered)
             || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_draft(g, kind, srcs, nsrc, ip, nip, lowered))
         {
-            DeviceRegion r;
-            r.kind = kind;
-            r.in_graph = true;
-            r.results = std::move(lowered);
-            g->regions.push_back(std::move(r));
-            g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
-            g->serving = g->open_regions.back();
+            open_served(g, kind, std::move(lowered));
             return 2;
         }
-        const bool served = try_serve_region(g, kind, srcs, nsrc, ip, nip, fp, nfp);
-        if (!served && try_lower_hc(g, kind, srcs, nsrc, ip, nip, lowered))
+        if (try_serve_gdn_prompt_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
         {
-            DeviceRegion r;
-            r.kind = kind;
-            r.in_graph = true;
-            r.results = std::move(lowered);
-            g->regions.push_back(std::move(r));
-            g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
-            g->serving = g->open_regions.back();
+            open_served(g, kind, std::move(lowered));
+            return 1;
+        }
+        if (try_lower_hc(g, kind, srcs, nsrc, ip, nip, lowered))
+        {
+            open_served(g, kind, std::move(lowered));
             return 2;
         }
-        g->open_regions.push_back(served ? static_cast<int>(g->regions.size()) - 1 : -1);
-        if (served) g->serving = g->open_regions.back();
-        return served ? 1 : 0;
+        g->open_regions.push_back(-1);
+        return 0;
     }
     catch (const std::exception& ex)
     {
