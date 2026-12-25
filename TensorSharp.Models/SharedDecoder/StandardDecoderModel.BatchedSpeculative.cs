@@ -42,7 +42,8 @@ namespace TensorSharp.Models
                     : Math.Max(ExpertVerifyRowBudget / sequences, ExpertVerifyMinimumSequenceRows);
                 perSequence = Math.Min(budgetShare, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
             }
-            perSequence = Math.Min(perSequence, withRoom);
+            // (A wider window than a verify takes would be declined once it was drafted, and its step decode plainly.)
+            perSequence = Math.Min(Math.Min(perSequence, SmallChunkRows), withRoom);
             return perSequence < 2 ? 0 : perSequence;
         }
 

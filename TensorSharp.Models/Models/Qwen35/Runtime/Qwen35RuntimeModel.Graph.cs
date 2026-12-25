@@ -118,7 +118,7 @@ namespace TensorSharp.Models
 
         /// <summary>Whether windows that left their states to the commit (<see cref="DeviceGdnState.WindowInPlace"/>) are committed by
         /// the executor's own call, not by a program for every sequence, width and kept count.</summary>
-        private bool CommitsWindowsDirectly => InPlaceRecurrentState && TensorRecurrence && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null
+        private protected bool CommitsWindowsDirectly => InPlaceRecurrentState && TensorRecurrence && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null
             && !CommitRegionDisabledForTests && !ResidentStateCommitDisabledForTests && InjectedRecurrentCommitAllocationFailures == 0
             && GraphExecutor is IHostStateGraphExecutor { CanCommitDeltaNetWindows: true };
 

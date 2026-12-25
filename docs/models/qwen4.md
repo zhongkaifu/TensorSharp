@@ -398,9 +398,12 @@ passed a request with 16,407 input tokens followed by two active requests at
 once with the vision projector and DFlash2 both available.
 
 The causal DFlash2 runtime compares drafting and anchor-only decode for each
-eligible concurrent batch size. With the default verify budget, three or more
-simultaneous Qwen4 decode streams can each verify one draft token per step.
-The cost governor can temporarily pause drafting for a batch size when its
+eligible concurrent batch size. The verify budget is six rows for all requests
+together, so three or more simultaneous Qwen4 decode streams can each verify one
+draft token per step. On a Mac with an M5-class GPU and the experts in GPU
+memory it is 64 rows: up to four streams verify up to 16 rows each, eight
+streams 8 and sixteen 4, and the measured step costs choose the width within
+that. The cost governor can temporarily pause drafting for a batch size when its
 measurements favor anchor-only decode.
 
 On Metal, the selected-cell attention used in long prompts keeps each concurrent

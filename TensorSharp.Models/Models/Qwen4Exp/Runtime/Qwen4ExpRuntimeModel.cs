@@ -392,9 +392,13 @@ namespace TensorSharp.Models
             return DFlashConfig.DeclaresEveryLayerCausal(draft) && AllowsCausalDFlash2(draft);
         }
 
-        /// <summary>Keep the verify window narrow when the rows route different experts: a pair gets three rows
-        /// each, and larger batches get an anchor and one proposal per sequence.</summary>
-        protected override int ExpertVerifyRowBudget => 6;
+        /// <summary>A verify's rows, every sequence's together. Narrow where a verify costs nearly in proportion to them, as with
+        /// experts read from host memory: a pair gets three rows each, and larger batches get an anchor and one proposal per
+        /// sequence. Where the whole step runs on the device's kernels for few rows, which leave the windows' states to the commit
+        /// (ggml_metal on an M5), 64 rows cost three times what 4 do, and the measured costs choose within them: four agents at
+        /// once on an M5 Pro, whose replies repeat much of their files, took 9.8 s a task against 11.0 with 6 rows; 2 to 16 chats
+        /// decoded as fast with either.</summary>
+        protected override int ExpertVerifyRowBudget => CommitsWindowsDirectly && !ServesExpertsFromHost ? 64 : 6;
 
         protected override int ExpertVerifyMinimumSequenceRows => 2;
 

@@ -527,6 +527,28 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         }
     }
 
+    /// <summary>Where the windows leave their states to the commit (ggml_metal's kernels for a step), several sequences share
+    /// 64 rows, no sequence more than a verify takes. Six, as on the other backends, where the experts are read from the host.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void BatchedVerifyWindowsAreWideOnTheStepKernels()
+    {
+        if (!TensorSharp.GGML.GgmlMetalStepKernels.DeltaNetsAvailable) return;   // another GPU
+        string wide = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-64x4.gguf"), qsa: false, expertCount: 64, expertUsedCount: 4);
+        using (var model = new Qwen4ExpRuntimeModel(wide, BackendType.GgmlMetal))
+        {
+            var batched = (TensorSharp.Runtime.Speculative.IBatchedSpeculativeTarget)model;
+            int whole = batched.BatchedSpecWindow(1);
+            Assert.Equal((whole, whole, whole), (batched.BatchedSpecWindow(2), batched.BatchedSpecWindow(3), batched.BatchedSpecWindow(4)));
+            Assert.Equal((8, 4, 2), (batched.BatchedSpecWindow(8), batched.BatchedSpecWindow(16), batched.BatchedSpecWindow(40)));
+        }
+        using (MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests())
+        using (var model = new Qwen4ExpRuntimeModel(wide, BackendType.GgmlMetal))
+        {
+            var batched = (TensorSharp.Runtime.Speculative.IBatchedSpeculativeTarget)model;
+            Assert.Equal((3, 2, 2), (batched.BatchedSpecWindow(2), batched.BatchedSpecWindow(3), batched.BatchedSpecWindow(8)));
+        }
+    }
+
     /// <summary>TS_Q4E_HC_Q8=1 on the shared runtime: the BF16 hyper-connection matrices become Q8_0 at load for every
     /// backend (the managed CPU here), and the answers stay within Q8_0's rounding of the BF16 read.</summary>
     [Fact]
