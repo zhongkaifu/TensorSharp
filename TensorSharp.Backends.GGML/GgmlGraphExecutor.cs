@@ -99,7 +99,7 @@ namespace TensorSharp.GGML
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
             bool metalGreedyIds = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
-            bool deltaNetSteps = _deltaNetSteps = metal && OperatingSystem.IsMacOS() && MetalDeltaNetSteps();
+            bool deltaNetSteps = _deltaNetSteps = metal && OperatingSystem.IsMacOS() && MetalStepKernels(() => GgmlNative.TSGgml_MetalDeltaNetStepRuns(0));
             if (backend == GgmlBackendType.Cuda)
             {
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
@@ -147,6 +147,9 @@ namespace TensorSharp.GGML
                 WindowStateInPlace = deltaNetSteps,
                 WindowStateRows = 16,
                 DeltaNetStepRows = deltaNetSteps ? 16 : 0,
+                // The same of the attention (tsg_metal_step_attn.h): a verify of 16 requests' 4-row windows of Qwen4-35B-A3B took 81 ms with
+                // the node and 89 ms with the ops, an 8-row window of one request about 0.8 ms less (M5 Pro).
+                StepAttentionRows = metal && OperatingSystem.IsMacOS() && MetalStepKernels(() => GgmlNative.TSGgml_MetalStepAttentionRuns(0)) ? 16 : 0,
                 // Metal's concurrency reorder (+8% decode on Qwen 3.5 A3B).
                 ConcurrencyReorder = metal,
                 DecodeWindowRows = metal ? 64 : 256,
@@ -224,14 +227,15 @@ namespace TensorSharp.GGML
         private static bool CudaFeatureEnabled(string feature)
             => Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}") == "1";
 
-        /// <summary>TensorSharp's delta-net step kernels run on this Metal device, and TS_METAL_STEP_KERNELS takes them.</summary>
-        private static bool MetalDeltaNetSteps()
+        /// <summary>Whether some of TensorSharp's step kernels run on this Metal device and TS_METAL_STEP_KERNELS takes them, by the
+        /// native library's own answer.</summary>
+        private static bool MetalStepKernels(Func<int> answer)
         {
             try
             {
                 // An executor may be made for a backend this process does not run (its capabilities read beside another's).
                 GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-                return GgmlNative.TSGgml_MetalDeltaNetStepRuns(0) != 0;
+                return answer() != 0;
             }
             catch (Exception ex) when (ex is PlatformNotSupportedException or InvalidOperationException or EntryPointNotFoundException
                 or DllNotFoundException or BadImageFormatException)

@@ -48,6 +48,9 @@ namespace TensorSharp.Models
             k = step.Rope(step.RmsNorm(k, LayerName(layer, "attn_k_norm.weight")), _rotary);
         }
 
+        protected override StepAttentionPrep? StepAttentionPrepOf(int layer)
+            => new(LayerName(layer, "attn_q_norm.weight"), LayerName(layer, "attn_k_norm.weight"), _rotary);
+
         /// <summary>Tests: a step's query/key prep and cache writes run as their ops, not as a
         /// <see cref="GraphFusion.AttentionPrep"/> region.</summary>
         internal bool AttentionPrepRegionDisabledForTests { get; set; }

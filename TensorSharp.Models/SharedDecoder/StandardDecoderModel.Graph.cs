@@ -4689,6 +4689,52 @@ namespace TensorSharp.Models
         protected virtual void BeginAttentionPrep(GraphStep step, int layer, in AttentionPrepOperands prep)
             => throw new NotSupportedException($"{Config.Architecture} takes no attention prep region.");
 
+        /// <summary>The norms and the rotary of a layer's queries and keys, by their weights' names.</summary>
+        protected readonly record struct StepAttentionPrep(string QueryNorm, string KeyNorm, RotarySpec Rotary);
+
+        /// <summary>What <see cref="EmitQueryKey"/> emits for <paramref name="layer"/>, where that is the RMS norm of each head and the
+        /// rotary at the step's positions and nothing else: an executor may then run the layer's whole attention in a step of few rows
+        /// as one operation (<see cref="GraphFusion.StepAttention"/>). Default: null, the region is not opened.</summary>
+        protected virtual StepAttentionPrep? StepAttentionPrepOf(int layer) => null;
+
+        /// <summary>Tests: a step's attention runs as its ops, not as a <see cref="GraphFusion.StepAttention"/> region.</summary>
+        internal bool StepAttentionRegionDisabledForTests { get; set; }
+
+        /// <summary>Opens a <see cref="GraphFusion.StepAttention"/> region over the rest of <paramref name="layer"/>'s attention where the
+        /// executor may take it: few text rows of each sequence, written by index and attending their sequence's cells up to their own.
+        /// Its projections' blocks are the arguments.</summary>
+        private bool BeginStepAttention(GraphStep step, int layer, int q, int k, int v, int gate, int d, int dv, int kvHeads, int kvType)
+        {
+            int most = GraphExecutor.Capabilities.StepAttentionRows;
+            if (most <= 0 || StepAttentionRegionDisabledForTests || step.Sequences > 64 || step.Degree != 1 || step.PositionTable >= 0 || step.OpensFullAttentionCells
+                || kvType != GraphFormat.F16 || d != dv || ValueIsKeyOf(layer) || SlidingWindow(layer) > 0 || _kvSharers[layer] || AttentionSinksWeight(layer) != null
+                || !HasPlainDenseDecodeAttention(step, layer) || AnyExpertLayerOffloaded())
+                return false;
+            if (StepAttentionPrepOf(layer) is not { Rotary: { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null } rope } prep) return false;
+            int n = step.Sequences;
+            // The cells its rows reach at any position this graph runs at: the longest of the windows its ops' masks cover.
+            int window = 0;
+            bool capacity = CapacityWindow(step, d, dv, kvType);
+            for (int s = 0; s < n; s++)
+            {
+                if (step.Counts[s] > most || step.FloorOf(s) > 0 || RingWrapped(layer, step.Starts[s], step.Counts[s])) return false;
+                window = Math.Max(window, WindowEnd(step.Starts[s] + step.Counts[s], CacheCells(layer, step.Slots[s].Capacity), capacity));
+            }
+            var inputs = new List<int>(7 + 3 * n) { q, k, v, step.Weight(prep.QueryNorm), step.Weight(prep.KeyNorm), step.Positions };
+            if (gate >= 0) inputs.Add(gate);
+            for (int s = 0; s < n; s++)
+            {
+                Slot slot = step.Slots[s];
+                int cells = CacheCells(layer, slot.Capacity);
+                inputs.Add(step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads));
+                inputs.Add(step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads));
+                inputs.Add(step.WriteRows(step.Starts[s], step.Counts[s], s));
+            }
+            step.BeginFused(GraphFusion.StepAttention, CollectionsMarshal.AsSpan(inputs), stackalloc long[] { gate >= 0 ? 1 : 0, rope.Dims, window, n },
+                stackalloc[] { Config.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor, AttentionScale(layer) });
+            return true;
+        }
+
         /// <summary>The query heads <paramref name="step"/> traces: one rank's share on a rank's step, every head on a step of no
         /// rank (one device, a whole-layer stage, or the unsharded draft layer under tensor parallelism).</summary>
         private protected int StepHeads(GraphStep step) => step.Rank < 0 ? Config.NumHeads : _localHeads;
@@ -4710,7 +4756,8 @@ namespace TensorSharp.Models
             if (SharesKv(layer)) return EmitSharedKvAttention(step, layer, x);
 
             int q, k, v, gate = -1;
-            if (EmitAttentionProjections(step, layer, x, out q, out k, out v))
+            bool own = EmitAttentionProjections(step, layer, x, out q, out k, out v);
+            if (own)
             {
                 // The family's own q [d, heads, rows], k [d, kvHeads, rows] and v [dv, kvHeads, rows], prepared.
             }
@@ -4739,6 +4786,7 @@ namespace TensorSharp.Models
             bool valueIsKey = ValueIsKeyOf(layer);
             IGraphExecutor executor = GraphExecutor;
             GraphCapabilities caps = executor.Capabilities;
+            bool whole = !own && BeginStepAttention(step, layer, q, k, v, gate, d, dv, kvHeads, kvType);
             // Decode rows and short chunks (a verify window) are written by index.
             bool Indexed(int count) => count <= SmallChunkRows || caps.IndexedCacheWrites
                 || ((caps.PaddedCacheAttention || (PadsPromptWindowsOnVulkan && _backend == BackendType.GgmlVulkan)) && kvType != GraphFormat.F32);
@@ -5030,7 +5078,7 @@ namespace TensorSharp.Models
                     }
                     int stepRows = DecodeWindowStep;
                     bool capacity = CapacityWindow(step, d, dv, kvType);
-                    int window = capacity ? cap : Math.Min(cap, (start + count + stepRows - 1) / stepRows * stepRows);
+                    int window = WindowEnd(start + count, cap, capacity);
                     // A sliding-window layer reads only the cells its rows attend: from the bucket below the first row's
                     // window (so the graph is the same for a bucket's positions, as the window's end is) to the window's end.
                     // A capacity window keeps the slot's whole extent (one graph at every position) and masks the band.
@@ -5123,6 +5171,7 @@ namespace TensorSharp.Models
                 attn = step.Op(GraphOp.Mul, attn, g);
                 step.EndFused(stackalloc[] { attn });
             }
+            if (whole) step.EndFused(stackalloc[] { attn });
             attn = EmitAttentionOutput(step, layer, x, attn);
             // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
             return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
@@ -5313,7 +5362,7 @@ namespace TensorSharp.Models
             {
                 int stepRows = DecodeWindowStep;
                 bool capacity = CapacityWindow(step, d, dv, kvType);
-                int window = capacity ? cap : Math.Min(cap, (start + count + stepRows - 1) / stepRows * stepRows);
+                int window = WindowEnd(start + count, cap, capacity);
                 int first = band > 0 && !capacity ? SlidingWindowFirstCell(start, band, stepRows) : 0;
                 if (band > 0 && !capacity) step.LimitAdvance(start, first + stepRows + band - 1, s);
                 int keys = window - first;
@@ -6028,6 +6077,14 @@ namespace TensorSharp.Models
             return step.Sequences == 1 || (GraphExecutor is IDecodeCaptureExecutor recorder && step.Sequences <= recorder.MaxRecordedSequences);
         }
 
+        /// <summary>The cells of the window that rows written by index attend, those up to cell <paramref name="end"/> of a cache of
+        /// <paramref name="cells"/>: the whole cache (<see cref="CapacityWindow"/>), or the bucket around them.</summary>
+        private int WindowEnd(int end, int cells, bool capacity)
+        {
+            int bucket = DecodeWindowStep;
+            return capacity ? cells : Math.Min(cells, (end + bucket - 1) / bucket * bucket);
+        }
+
         /// <summary>Tests: short chunks attend the bucket window around their length, as before capacity windows.</summary>
         internal bool CapacityWindowsDisabledForTests { get; set; }
 
@@ -6256,7 +6313,7 @@ namespace TensorSharp.Models
 
             /// <summary>Whether a full-attention layer's mask of this step opens cells past the causal pattern (block rows, or
             /// media rows that read each other on every layer): such a mask has host values, never an executor's causal pattern.</summary>
-            private bool OpensFullAttentionCells => BlockRows || (VisionRows != null && _m.MediaAttentionInEffect == MediaAttention.EveryLayerJointly);
+            internal bool OpensFullAttentionCells => BlockRows || (VisionRows != null && _m.MediaAttentionInEffect == MediaAttention.EveryLayerJointly);
 
             /// <summary>Tests: the mask sequence <paramref name="sequence"/> reads in <paramref name="layer"/>
             /// (<see cref="AttentionMasksForTests"/>).</summary>

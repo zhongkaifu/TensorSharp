@@ -545,7 +545,10 @@ namespace TensorSharp.Graph
         /// <summary>One raw QSA indexer key and its last complete pooled block per sequence. Inputs: raw keys
         /// [128, sequences], F32 norm weight, then each sequence's F16 [256, capacity] cache, scalar I64 write row
         /// and I32 rotary position of its last complete block. Ip: NeoX rotary width. Fp: RMS epsilon, frequency base,
-        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect.</summary>
+        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect. Where the executor
+        /// takes steps of more rows (<see cref="GraphCapabilities.StepAttentionRows"/>): the raw keys of every sequence's rows, one
+        /// sequence after another, each with its I64 write rows and the rotary positions of its last complete blocks (its write rows
+        /// again where it has none); Ip goes on with the cells of a block and then the blocks of each sequence.</summary>
         BatchedQsaKeys = 55,
         /// <summary>Store one prepared K/V row into each sequence's own F16 caches. Inputs: F32 K and V rows
         /// [d, kvHeads, sequences], followed by each sequence's F16 K and V caches and scalar I64 write row.
@@ -645,6 +648,16 @@ namespace TensorSharp.Graph
         /// [rank, positions * requests] and the anchors' predecessor rows [rank, requests]. Ip: k, rank, positions, requests. Results:
         /// every position's token ids [requests], then the probability of every position's choice [requests].</summary>
         DFlashSelectorWalk = 77,
+
+        /// <summary>A layer's attention in a step of few rows a sequence, from its projections to the gated output: the norms and the
+        /// rotary of Q and K, the writes into each sequence's F16 caches, every row's attention over its own sequence's cells up to its
+        /// own, and the output times the sigmoid of the gate. Its ops are what the layer emits without it, the regions among them nested
+        /// in it. Inputs: q [d, heads, rows], k and v [d, kvHeads, rows] (blocks of the projections, at any stride from one row to the
+        /// next), the F32 norm weights of q and k [d], the I32 positions [rows], the gate like q where there is one; then each sequence's
+        /// K and V caches [d, capacity, kvHeads] and the I64 cells of its rows. Ip: whether there is a gate, the NeoX rotary's width, the
+        /// cells of the longest window, the sequences. Fp: the norms' eps, the rotary's base, frequency scale and attention factor, the
+        /// scores' scale. Result: [d * heads, rows].</summary>
+        StepAttention = 78,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

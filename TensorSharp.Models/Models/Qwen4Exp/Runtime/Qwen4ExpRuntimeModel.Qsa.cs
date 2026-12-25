@@ -143,6 +143,29 @@ namespace TensorSharp.Models
                 step.Effect(last);
                 return;
             }
+            if (WritesKeysTogether(step, d, kvType, rope))
+            {
+                int n = step.Sequences;
+                var writes = new QsaKeyWrite[n];
+                var inputs = new int[2 + 3 * n];
+                var ip = new long[2 + n];
+                (inputs[0], inputs[1], ip[0], ip[1]) = (raw, step.Weight(norm), rope.Dims, ratio);
+                bool text = true;
+                for (int s = 0; s < n; s++)
+                {
+                    var write = writes[s] = Prepare(s, sharePoolInputs: true);
+                    (inputs[2 + 3 * s], inputs[3 + 3 * s], inputs[4 + 3 * s]) = (write.Cache, write.WriteRows, write.Pools > 0 ? write.Table : write.WriteRows);
+                    ip[2 + s] = write.Pools;
+                    text &= !write.MultiAxis;
+                }
+                if (text) step.BeginFused(GraphFusion.BatchedQsaKeys, inputs, ip, stackalloc[] { Config.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor });
+                int last = -1;
+                for (int s = 0; s < n; s++) last = EmitWrite(writes[s], effect: s + 1 < n || !text);
+                if (!text) return;
+                step.EndFused(stackalloc[] { last });
+                step.Effect(last);
+                return;
+            }
             if (PoolsTogether(step, ratio, kvType))
             {
                 var (members, lastRows, table) = PoolInputsTogether(step, ratio);
@@ -257,6 +280,16 @@ namespace TensorSharp.Models
             for (int s = 0; s < step.Sequences; s++)
                 if (step.Starts[s] + 1 > Ple.QsaBudget) return false;
             return EverySequencePoolsOneTextBlock(step, ratio);
+        }
+
+        /// <summary>Whether the rows of a step, few of each sequence, write their indexer keys as one region of the executor's
+        /// (<see cref="GraphCapabilities.StepAttentionRows"/>).</summary>
+        private bool WritesKeysTogether(GraphStep step, int dim, int kvType, RotarySpec rope)
+        {
+            int most = GraphExecutor.Capabilities.StepAttentionRows;
+            return most > 0 && !StepAttentionRegionDisabledForTests && !QsaKeysRegionDisabledForTests && step.Degree == 1 && step.Sequences <= 64
+                && step.PositionTable < 0 && dim == 128 && kvType == GraphFormat.F16 && rope is { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null }
+                && Array.TrueForAll(step.Counts, count => count <= most) && !AnyExpertLayerOffloaded();
         }
 
         /// <summary>Whether every sequence of the step has one row and pools one block, at text positions.</summary>

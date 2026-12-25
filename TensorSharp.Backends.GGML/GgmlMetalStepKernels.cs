@@ -35,6 +35,10 @@ namespace TensorSharp.GGML
         /// <summary>A DFlash2 drafter's convolutions and its walk through the candidates.</summary>
         public const int Draft = 16;
 
+        /// <summary>The attention of a step's few rows over dense caches, every sequence's at once, and the keys of an index of
+        /// blocks.</summary>
+        public const int Attention = 32;
+
         /// <summary>The parts of a step the kernels take, a mask of the constants above; 0 none, -1 the default (all of them,
         /// or what TS_METAL_STEP_KERNELS says). A graph compiled before a change keeps the nodes it was built with.</summary>
         public static int Parts
@@ -49,6 +53,10 @@ namespace TensorSharp.GGML
         /// <summary>Whether the kernels of <see cref="DeltaNets"/> run on the initialized backend's GPU, whatever
         /// <see cref="Parts"/> says.</summary>
         public static bool DeltaNetsAvailable => GgmlNative.TSGgml_MetalDeltaNetStepRuns(1) != 0;
+
+        /// <summary>Whether the kernels of <see cref="Attention"/> run on the initialized backend's GPU, whatever
+        /// <see cref="Parts"/> says.</summary>
+        public static bool AttentionAvailable => GgmlNative.TSGgml_MetalStepAttentionRuns(1) != 0;
 
         /// <summary>Whether a prompt's delta-net layers can run in blocks of rows on the initialized backend's GPU, with
         /// <see cref="DeltaNets"/> among the parts; elsewhere they run row by row.</summary>

@@ -33,7 +33,9 @@ enum MetalStepPart : int
     METAL_STEP_DELTA_NET = 8,   // gated delta-net layers: kernels of tsg_metal_gdn_step.h, for every Apple GPU ggml-metal runs on, and
                                 // where the kernels here run a prompt's rows in blocks (TSG_GRAPH_GDN_BLOCKS, TSG_GRAPH_GDN_OUTPUTS)
     METAL_STEP_DRAFT = 16,      // a DFlash2 drafter's convolutions and selector walk: kernels of tsg_metal_draft.h, for every Apple GPU too
-    METAL_STEP_ALL = 31,
+    METAL_STEP_ATTENTION = 32,  // the attention of a step's few rows over dense caches, from the projections to the gated output, and the
+                                // keys of an index of its blocks: kernels of tsg_metal_step_attn.h
+    METAL_STEP_ALL = 63,
 };
 void metal_step_set_parts(int mask);   // -1: the default
 int metal_step_parts();

@@ -245,6 +245,8 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
                 long mixers = executor.RegionsServed(GraphFusion.DeltaNetStep);
                 using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
                 ((StandardDecoderModel)model).BatchedDecodeAttentionDisabledForTests = !together;
+                // The regions of a GPU without the tensor API; with it a step's attention is one (MetalStepAttentionTests).
+                ((StandardDecoderModel)model).StepAttentionRegionDisabledForTests = true;
                 if (model is Qwen35RuntimeModel qwen) qwen.BatchedDecodeRegionsDisabledForTests = !together;
                 var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
                 string[] ids = ["a", "b", "c"];

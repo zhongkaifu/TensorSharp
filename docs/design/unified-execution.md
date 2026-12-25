@@ -1020,6 +1020,24 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   prompt, M5 Pro: 7.3-7.5 s before, 5.79-5.85 s after, `Qwen4ExpModel` 5.69-5.83 s (same text as before);
   Qwen3.5-0.8B perplexity 19.8009 for both paths, Qwen3.6-35B-A3B Q4_K_M 1,825 tokens 1.03 s against
   1.05 s.
+* **A few-row step's own nodes on ggml_metal:** a decode or verify step takes a few rows through many small kernels, each behind a
+  barrier of its own, and on the shader cores a second row costs as much as the first. The native builder serves whole regions of such
+  a step as nodes of TensorSharp's own (`TS_METAL_STEP_KERNELS` has a bit for each), whose products run on the neural accelerators of
+  an M5-class GPU: a routed expert layer from its router to the weighted sum, a hyper-connection read and write, a dense Q8_0
+  product (`tsg_metal_step.h`), and a layer's attention (`StepAttention`, `tsg_metal_step_attn.h`). Two more need no tensor API:
+  a delta-net layer (`DeltaNetStep`, `tsg_metal_gdn_step.h`: a window reads the state once and saves its scan inputs, from which the
+  commit moves the state past the rows kept, for all sequences at once and without a graph) and a DFlash2 drafter's convolutions and
+  walk. One node serves every sequence of the step: it finds their caches and states through a table of device addresses, so several
+  requests' windows are as many nodes as one's.
+  `StepAttention` runs from the projections to the gated output: the norms and the rotary of Q and K, the writes into each sequence's
+  F16 caches, the attention, the gate. Its tiles are 16 or 32 rows of (step row, query head) by 32 cells; a row attends the cells up to
+  its own by the cells' order, so no mask is read; the exponentials follow each row's largest score so far, which spares a pass over the
+  scores; and a long window goes in shares of cells that run side by side and join weighted. It takes heads of 128 or 256 columns,
+  up to 16 rows of up to 64 sequences, and dense windows: layers that select cells keep ggml's flash attention, and
+  `BatchedQsaKeys` keeps their index in one node. A verify of 16 requests' 4-row windows of Qwen4-35B-A3B takes 81 ms with the node
+  and 89 ms with the ops, one of 16 requests' single rows 46.5 and 49.9 ms (M5 Pro). Over long windows the node is level with
+  ggml-metal's flash attention: Qwen3.5-9B decodes 32.7-32.9 tok/s against 32.4-32.5 behind 1.7K tokens, and 25.7-26.7 against
+  25.9-26.6 behind 34.7K.
 * **Products of experts on GGML (Metal):** ggml-metal's matrix-matrix `mul_mat_id`, which it takes from 32 rows over
   experts of 64 columns or more, has kernels for 1, 2, 4, 5, 6, 8, 9, 10, 16 and 22 routes a row only. Its
   `supports_op` does not check, and a product of another count aborts the process when it is encoded (Inkling 2's

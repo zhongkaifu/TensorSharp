@@ -43,6 +43,7 @@
 #include "tsg_metal_dit_segments.h"
 #include "tsg_metal_graph_ops.h"
 #include "tsg_metal_gdn_step.h"
+#include "tsg_metal_step_attn.h"
 #include "tsg_metal_draft.h"
 #include "tsg_metal_decode_attn.h"
 #include "tsg_gdn_batch.h"
@@ -360,6 +361,9 @@ namespace
         // A DFlash2 drafter's convolutions and its walk through the candidates, one node each on ggml_metal (try_lower_draft).
         FUSED_DFLASH_CONV = 17,                     // GraphFusion.DFlashConv
         FUSED_DFLASH_SELECTOR_WALK = 77,            // GraphFusion.DFlashSelectorWalk
+        // The attention of a step of few rows a sequence, from its projections to the gated output, served on ggml_metal inside the
+        // graph (try_serve_step_attention_metal, tsg_metal_step_attn.h); declined, it runs its ops.
+        FUSED_STEP_ATTENTION = 78,                  // GraphFusion.StepAttention
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
     };
 
@@ -486,6 +490,9 @@ namespace
         std::deque<tsg_decode_attn_batch> metal_attn_batches;
         std::deque<tsg_decode_kv_batch> metal_kv_batches;
         std::deque<tsg_decode_row_batch> metal_row_batches;
+        // The sequences of try_serve_step_attention_metal's and try_serve_index_keys_metal's nodes.
+        std::deque<tsg_metal_step_attn> metal_step_attns;
+        std::deque<tsg_metal_step_index> metal_step_indexes;
 #endif
 #if defined(TSG_GGML_USE_CUDA)
         // Inkling 2's fused nodes (try_serve_inkling) and their descriptors (the nodes' userdata, so their addresses must
@@ -2153,8 +2160,9 @@ namespace
     {
         const int kind = owned_kind(t);
 #if defined(TSG_GGML_USE_METAL)
-        // try_serve_decode_attention_metal, try_serve_sequence_rows_metal, try_serve_gdn_step_metal, try_serve_gdn_prompt_metal, try_selected_attention
-        if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS)
+        // try_serve_decode_attention_metal, try_serve_sequence_rows_metal, try_serve_step_attention_metal, try_serve_index_keys_metal,
+        // try_serve_gdn_step_metal, try_serve_gdn_prompt_metal, try_selected_attention
+        if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_STEP_INDEX_KEYS)
             || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_WINDOWS) || (kind >= tsm::TSG_METAL_GDN_PROMPT && kind <= tsm::TSG_METAL_SELECTED_ATTENTION)) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
@@ -2379,6 +2387,8 @@ namespace
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_WINDOWS)
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_METAL_STEP_ATTENTION || owned_kind(node) == TSG_METAL_STEP_INDEX_KEYS)
+            return tsg::metal_step_attn_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_DRAFT_CONV || owned_kind(node) == TSG_GRAPH_DRAFT_WALK)
             return tsg::metal_draft_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_PROMPT_EXPERTS)
@@ -6172,6 +6182,111 @@ namespace
         return true;
     }
 
+    // A step's input that a node reads through its object: contiguous, of this type and so many elements, and written before the run.
+    bool own_input_leaf(TsgGraph* g, const ggml_tensor* t, ggml_type type, std::int64_t elements)
+    {
+        if (t == nullptr || t->type != type || !ggml_is_contiguous(t) || ggml_nelements(t) != elements) return false;
+        const Leaf* leaf = leaf_of(g, t);
+        return leaf != nullptr && leaf->role == LEAF_INPUT && !leaf->host_only;
+    }
+
+    // Whether two of a graph's state leaves are the same memory (a leaf may be made more than once).
+    bool same_state(TsgGraph* g, const ggml_tensor* a, const ggml_tensor* b) { return a == b || leaf_of(g, a)->data == leaf_of(g, b)->data; }
+
+    // GraphFusion.StepAttention on ggml_metal: the attention of a step of few rows a sequence, every sequence's in one node
+    // (tsg_metal_step_attn.h). A region the kernels do not take runs its ops.
+    bool try_serve_step_attention_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
+                                        std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_STEP_ATTENTION || g_backend_type != BACKEND_TYPE_METAL || g->ranked || nip != 4 || nfp != 5) return false;
+        if (!tsg::metal_step_attn_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g))) return false;
+        // q, k, v, the norms of q and k, the positions, the gates (where Ip says so), then each sequence's K and V caches and the cells of
+        // its rows. Ip: gated, the rotary's columns, the cells the rows reach, the sequences. Fp: eps, the rotary's base, frequency scale
+        // and factor, the scores' scale.
+        const bool gated = ip[0] != 0;
+        const int shared = gated ? 7 : 6, n = (ns - shared) / 3;
+        if (n < 1 || n > tsg::kMetalStepAttnLanes || ns != shared + 3 * n || ip[3] != n || ip[1] < 0 || ip[1] > 4096) return false;
+        ggml_tensor* in[7] = {};
+        for (int i = 0; i < shared; i++) in[i] = node_at(g, s[i]);
+        const ggml_tensor *q = in[0], *k = in[1];
+        tsg_metal_step_attn a;
+        a.head_dim = static_cast<int>(q->ne[0]);
+        a.heads = static_cast<int>(q->ne[1]);
+        a.kv_heads = static_cast<int>(k->ne[1]);
+        a.gated = gated;
+        a.turned = static_cast<int>(ip[1]);
+        a.window = ip[2];
+        a.eps = fp[0]; a.base = fp[1]; a.freq = fp[2]; a.amp = fp[3]; a.scale = fp[4];
+        std::int64_t rows = 0;
+        for (int i = 0; i < n; i++)
+        {
+            tsg_metal_step_attn::Lane l{ node_at(g, s[shared + 3 * i]), node_at(g, s[shared + 1 + 3 * i]), node_at(g, s[shared + 2 + 3 * i]) };
+            if (!own_cache_leaf(g, l.k) || !own_cache_leaf(g, l.v) || l.cells == nullptr || !own_input_leaf(g, l.cells, GGML_TYPE_I64, l.cells->ne[0])) return false;
+            for (const auto& other : a.lanes)
+                if (same_state(g, other.k, l.k) || same_state(g, other.v, l.v) || same_state(g, other.k, l.v) || same_state(g, other.v, l.k)) return false;
+            rows += l.cells->ne[0];
+            a.lanes.push_back(l);
+        }
+        if (!tsg::metal_step_attn_takes(a)) return false;
+        for (int i = 0; i < shared; i++)
+        {
+            const ggml_tensor* t = in[i];
+            if (i == 5 ? !own_input_leaf(g, t, GGML_TYPE_I32, rows)
+                : i == 3 || i == 4 ? !f32_contiguous(t) || ggml_nelements(t) != a.head_dim
+                : t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[0] != a.head_dim || t->ne[1] != (i == 0 || i == 6 ? a.heads : a.kv_heads) || t->ne[2] != rows
+                  || t->ne[3] != 1 || t->nb[1] != (i == 0 || i == 6 ? q->nb[1] : static_cast<std::size_t>(a.head_dim) * sizeof(float)))
+                return false;
+        }
+        for (const auto& l : a.lanes)
+            for (ggml_tensor* leaf : { l.k, l.v, l.cells }) keep_indirect_graph_leaf(g, leaf);
+        const std::int64_t width = static_cast<std::int64_t>(a.heads) * a.head_dim, behind = tsg::metal_step_attn_rows(a);
+        g->metal_step_attns.push_back(std::move(a));
+        ggml_tensor* node = gated ? owned_node(g, TSG_METAL_STEP_ATTENTION, width, rows + behind, 1, 1, { in[0], in[1], in[2], in[3], in[4], in[5], in[6] }, 0, "a step's attention")
+                                  : owned_node(g, TSG_METAL_STEP_ATTENTION, width, rows + behind, 1, 1, { in[0], in[1], in[2], in[3], in[4], in[5] }, 0, "a step's attention");
+        g->owned_descs.back().object = &g->metal_step_attns.back();
+        results = { ggml_view_2d(g->ctx, node, width, rows, node->nb[1], 0) };
+        return true;
+    }
+
+    // GraphFusion.BatchedQsaKeys on ggml_metal: the rows' keys and those of the blocks they complete into every sequence's own cache.
+    bool try_serve_index_keys_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
+                                    std::vector<ggml_tensor*>& results)
+    {
+        const int n = (ns - 2) / 3;
+        if (kind != FUSED_BATCHED_QSA_KEYS || g_backend_type != BACKEND_TYPE_METAL || g->ranked || n < 1 || ns != 2 + 3 * n || nip != 2 + n || nfp != 4) return false;
+        if (!tsg::metal_step_attn_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g))) return false;
+        tsg_metal_step_index a;
+        if (ip[0] < 0 || ip[0] > 4096 || ip[1] < 1 || ip[1] > 4096) return false;
+        a.turned = static_cast<int>(ip[0]);
+        a.ratio = static_cast<int>(ip[1]);
+        a.eps = fp[0]; a.base = fp[1]; a.freq = fp[2]; a.amp = fp[3];
+        ggml_tensor *raw = node_at(g, s[0]), *norm = node_at(g, s[1]);
+        std::int64_t rows = 0;
+        for (int i = 0; i < n; i++)
+        {
+            const std::int64_t blocks = ip[2 + i];
+            tsg_metal_step_index::Lane l{ node_at(g, s[2 + 3 * i]), node_at(g, s[3 + 3 * i]), blocks > 0 ? node_at(g, s[4 + 3 * i]) : nullptr };
+            if (!own_cache_leaf(g, l.cache) || l.cells == nullptr || !own_input_leaf(g, l.cells, GGML_TYPE_I64, l.cells->ne[0])
+                || blocks < 0 || (blocks > 0 && !own_input_leaf(g, l.positions, GGML_TYPE_I32, blocks)))
+                return false;
+            for (const auto& other : a.lanes)
+                if (same_state(g, other.cache, l.cache)) return false;
+            rows += l.cells->ne[0];
+            a.lanes.push_back(l);
+        }
+        if (!tsg::metal_step_index_takes(a) || !f32_contiguous(raw) || !f32_contiguous(norm) || 2 * raw->ne[0] != a.lanes[0].cache->ne[0] || ggml_nelements(raw) != raw->ne[0] * rows
+            || ggml_nelements(norm) != raw->ne[0])
+            return false;
+        for (const auto& l : a.lanes)
+            for (ggml_tensor* leaf : { l.cache, l.cells, l.positions })
+                if (leaf != nullptr) keep_indirect_graph_leaf(g, leaf);
+        g->metal_step_indexes.push_back(std::move(a));
+        ggml_tensor* node = owned_node(g, TSG_METAL_STEP_INDEX_KEYS, 1, 1, 1, 1, { raw, norm }, 0, "a step's index keys");
+        g->owned_descs.back().object = &g->metal_step_indexes.back();
+        results = { node };
+        return true;
+    }
+
     // Several sequences' rows into or out of caches of their own (GraphFusion.SequenceRowWrites, SequenceRowReads) on ggml_metal:
     // one node (tsg_metal_decode_attn.h) that copies as ggml-metal's set_rows and get_rows do.
     bool try_serve_sequence_rows_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, std::vector<ggml_tensor*>& results)
@@ -6988,6 +7103,20 @@ namespace
                 visit(b.lane[i].cells, false);
             }
         }
+        else if (kind == TSG_METAL_STEP_ATTENTION)
+            for (const auto& l : static_cast<const tsg_metal_step_attn*>(object)->lanes)
+            {
+                visit(l.k, true);
+                visit(l.v, true);
+                visit(l.cells, false);
+            }
+        else if (kind == TSG_METAL_STEP_INDEX_KEYS)
+            for (const auto& l : static_cast<const tsg_metal_step_index*>(object)->lanes)
+            {
+                visit(l.cache, true);
+                visit(l.cells, false);
+                if (l.positions != nullptr) visit(l.positions, false);
+            }
         else return false;
         return true;
     }
@@ -7000,7 +7129,9 @@ namespace
     public:
         explicit SequenceNodeOrder(TsgGraph* g)
         {
-            if (g->metal_gdn_steps.empty() && g->metal_attn_batches.empty() && g->metal_kv_batches.empty() && g->metal_row_batches.empty()) return;
+            if (g->metal_gdn_steps.empty() && g->metal_attn_batches.empty() && g->metal_kv_batches.empty() && g->metal_row_batches.empty()
+                && g->metal_step_attns.empty() && g->metal_step_indexes.empty())
+                return;
             struct Last { ggml_tensor* node; int at; };
             std::unordered_map<const ggml_tensor*, Last> writers, readers;   // of a tensor's memory, among the nodes so far
             auto memory = [](const ggml_tensor* t) { return t->view_src != nullptr ? t->view_src : t; };
@@ -8016,6 +8147,18 @@ TSG_EXPORT int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts)
 #endif
 }
 
+/// The same for the kernels of a step's attention (tsg_metal_step_attn.h).
+TSG_EXPORT int TSGgml_MetalStepAttentionRuns(int whatever_the_parts)
+{
+#if defined(TSG_GGML_USE_METAL)
+    if (g_backend == nullptr || g_backend_type != BACKEND_TYPE_METAL) return 0;
+    return (whatever_the_parts != 0 ? tsg::metal_step_attn_runs(g_backend) : tsg::metal_step_attn_available(g_backend)) ? 1 : 0;
+#else
+    (void) whatever_the_parts;
+    return 0;
+#endif
+}
+
 /// Whether a prompt's delta-net layers can run in blocks on the initialized backend's GPU (tsg_gdn_blocks.metal), whatever the mask.
 TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 {
@@ -8030,7 +8173,7 @@ TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 TSG_EXPORT std::int64_t TSGgml_MetalStepNodes()
 {
 #if defined(TSG_GGML_USE_METAL)
-    return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes();
+    return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes() + tsg::metal_step_attn_nodes();
 #else
     return 0;
 #endif
@@ -9395,7 +9538,9 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             std::vector<ggml_tensor*> in_graph;
             if (try_serve_gdn_step_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
                 || try_serve_decode_attention_metal(g, kind, srcs, nsrc, fp, nfp, in_graph)
-                || try_serve_sequence_rows_metal(g, kind, srcs, nsrc, ip, nip, in_graph))
+                || try_serve_sequence_rows_metal(g, kind, srcs, nsrc, ip, nip, in_graph)
+                || try_serve_step_attention_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+                || try_serve_index_keys_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
             {
                 open_served(g, kind, std::move(in_graph));
                 return 1;

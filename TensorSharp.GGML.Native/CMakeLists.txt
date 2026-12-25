@@ -637,6 +637,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal delta-net step kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn_step.mm "${TSG_GDN_STEP_INC}")
     set_source_files_properties(tsg_metal_gdn_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_STEP_INC}")
+    # The attention of a step of few rows, every sequence's at once (tsg_metal_step_attn.mm).
+    set(TSG_STEP_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_attn.metal")
+    set(TSG_STEP_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_STEP_ATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_STEP_ATTN_INC} -DVAR=kTsgStepAttnSource -DMPP=1
+                "-DFILES=${TSG_STEP_ATTN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_STEP_ATTN_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal step attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_step_attn.mm "${TSG_STEP_ATTN_INC}")
+    set_source_files_properties(tsg_metal_step_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_STEP_ATTN_INC}")
     # A DFlash2 drafter's convolutions and its walk through the candidates (tsg_metal_draft.mm).
     set(TSG_DRAFT_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_draft.metal")
     set(TSG_DRAFT_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_draft_source.inc")
