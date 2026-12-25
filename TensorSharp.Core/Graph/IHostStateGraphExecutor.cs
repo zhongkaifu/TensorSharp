@@ -30,7 +30,28 @@ namespace TensorSharp.Graph
         /// <summary>Copy all rectangles before returning. Their device copies remain authoritative. Return false only
         /// when the operation declined before writing any destination, so the caller can run its ordinary graph.</summary>
         bool TryCopyResidentF32State(ReadOnlySpan<ResidentF32StateCopy> copies) => false;
+
+        /// <summary>Whether the executor commits delta-net verify windows without a program (<see cref="TryCommitDeltaNetWindows"/>).</summary>
+        bool CanCommitDeltaNetWindows => false;
+
+        /// <summary>Commit verify windows that left their states for it (<see cref="GraphFusion.DeltaNetStep"/>'s window form), any
+        /// number of sequences' on any layers of one shape, as one operation: each sequence's state and convolution window after the
+        /// rows its window kept, and the copies of other states that go with them (rows without gaps). Unless <paramref name="wait"/>
+        /// is set the device may still be at work when this returns, as after <see cref="IGraphPlan.RunQueued"/>: what reads the
+        /// states next comes after it. Return false only when nothing was written, so the caller can run its ordinary program.</summary>
+        bool TryCommitDeltaNetWindows(in DeltaNetShape shape, ReadOnlySpan<DeltaNetWindowCommit> windows,
+            ReadOnlySpan<ResidentF32StateCopy> copies, bool wait) => false;
     }
+
+    /// <summary>The heads of a gated delta-net layer, their widths and the taps of its convolution.</summary>
+    public readonly record struct DeltaNetShape(int KeyDim, int KeyHeads, int ValueDim, int ValueHeads, int ConvWidth);
+
+    /// <summary>One sequence's verify window on one gated delta-net layer, its memory by the host addresses that programs bind it by:
+    /// the convolution window, the buffer that holds the state <paramref name="StateOffset"/> bytes from its start, the scan inputs
+    /// the window saved (planes of <paramref name="SavedRows"/> rows) and its convolution history; the window's rows and how many of
+    /// them, at least one, the sequence keeps.</summary>
+    public readonly record struct DeltaNetWindowCommit(IntPtr Window, IntPtr State, IntPtr SavedInputs, IntPtr History, long StateOffset,
+        int Rows, int SavedRows, int Kept);
 
     /// <summary>A rectangular copy between resident F32 state tensors. Offsets and pitches are byte counts relative to
     /// the given tensor's first element, including when the tensor is a bound view. Destinations must be disjoint.</summary>

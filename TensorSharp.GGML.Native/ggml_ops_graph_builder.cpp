@@ -55,6 +55,7 @@
 #include "ggml_ops_attention_precision.h"
 #include "ggml_ops_matmul_precision.h"
 #include "tsg_rowinv.h"
+#include "tsg_cuda_resident_copy.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_cuda_int4_groups.h"
 #include "tsg_cuda_int8_rot.h"
@@ -353,10 +354,9 @@ namespace
         FUSED_SHARED_GDN_DECODE_PROJECTIONS = 69,  // GraphFusion.SharedGdnDecodeProjections
         FUSED_SEQUENCE_ROW_WRITES = 74,             // GraphFusion.SequenceRowWrites
         FUSED_SEQUENCE_ROW_READS = 75,              // GraphFusion.SequenceRowReads
-        // A delta-net layer's whole mixer in a step of few rows, and a verify window's commit over its layers, served on
-        // ggml_metal inside the graph (try_serve_gdn_step_metal, tsg_metal_gdn_step.h); declined, they run their ops.
+        // A delta-net layer's whole mixer in a step of few rows a sequence, served on ggml_metal inside the graph
+        // (try_serve_gdn_step_metal, tsg_metal_gdn_step.h); declined, it runs its ops.
         FUSED_DELTA_NET_STEP = 76,                  // GraphFusion.DeltaNetStep
-        FUSED_DELTA_NET_COMMIT = 15,                // GraphFusion.DeltaNetCommit
         // A DFlash2 drafter's convolutions and its walk through the candidates, one node each on ggml_metal (try_lower_draft).
         FUSED_DFLASH_CONV = 17,                     // GraphFusion.DFlashConv
         FUSED_DFLASH_SELECTOR_WALK = 77,            // GraphFusion.DFlashSelectorWalk
@@ -2153,7 +2153,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         // try_serve_decode_attention_metal, try_serve_sequence_rows_metal, try_serve_gdn_step_metal, try_serve_gdn_prompt_metal, try_selected_attention
         if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS)
-            || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_FOLD) || (kind >= tsm::TSG_METAL_GDN_PROMPT && kind <= tsm::TSG_METAL_SELECTED_ATTENTION)) return true;
+            || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_WINDOWS) || (kind >= tsm::TSG_METAL_GDN_PROMPT && kind <= tsm::TSG_METAL_SELECTED_ATTENTION)) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
@@ -2375,7 +2375,7 @@ namespace
         if ((owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE)
             || (owned_kind(node) >= TSG_GRAPH_HALF_ROWS && owned_kind(node) <= TSG_GRAPH_GDN_OUTPUTS))
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_FOLD)
+        if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_WINDOWS)
             return tsg::metal_gdn_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_DRAFT_CONV || owned_kind(node) == TSG_GRAPH_DRAFT_WALK)
             return tsg::metal_draft_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -6029,58 +6029,43 @@ namespace
         return true;
     }
 
-    // GraphFusion.DeltaNetStep and DeltaNetCommit on ggml_metal: a delta-net layer's whole mixer in a step of few rows as one node, a
-    // verify window's commit over all of its layers as another (tsg_metal_gdn_step.h). A region the kernels do not take runs its ops.
+    // GraphFusion.DeltaNetStep on ggml_metal: a delta-net layer's whole mixer in a step of few rows a sequence, every sequence's in one
+    // node (tsg_metal_gdn_step.h). A region the kernels do not take runs its ops.
     bool try_serve_gdn_step_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
-        if ((kind != FUSED_DELTA_NET_STEP && kind != FUSED_DELTA_NET_COMMIT) || g_backend_type != BACKEND_TYPE_METAL || g->ranked || nip < 8) return false;
+        if (kind != FUSED_DELTA_NET_STEP || g_backend_type != BACKEND_TYPE_METAL || g->ranked || nip < 7 || nfp < 1) return false;
         if (!tsg::metal_gdn_step_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g))) return false;
+        // qkv, z, alpha, beta (the step's rows), the taps, dt, a, the norm's weight; then each sequence's convolution window and state and,
+        // of its verify window, the saved rows and the history. Ip: dk, kHeads, dv, vHeads, the sigmoid gate, the taps, the verify windows
+        // (0: a row of each sequence); then a window's rows and the room of its saved rows. Fp: eps.
+        const std::int64_t windows = ip[6];
+        const int each = windows != 0 ? 4 : 2;
+        if (ns < 8 + each || (ns - 8) % each != 0 || windows < 0 || (windows != 0 && ns != 8 + 4 * windows) || nip < 7 + 2 * windows
+            || (ns - 8) / each > tsg::kMetalGdnStepSequences || !tsg::metal_gdn_step_takes(ip[0], ip[2], ip[1], ip[3], ip[5]))
+            return false;
+        const std::int64_t width = ip[2], kHeads = ip[1], vHeads = ip[3], V = vHeads * width, channels = 2 * kHeads * width + V;
         tsg_metal_gdn_step d;
-        if (kind == FUSED_DELTA_NET_COMMIT)
+        d.key_heads = static_cast<int>(kHeads);
+        d.value_heads = static_cast<int>(vHeads);
+        d.sigmoid_gate = ip[4] != 0;
+        d.eps = fp[0];
+        std::int64_t rows = 0;
+        for (int i = 8; i < ns; i += each)
         {
-            // Five inputs a layer: the state's source and target, the saved rows, the history, the convolution window. Ip: the head's
-            // width, vHeads, kHeads, the saved rows, convRows, channels, the history's pitch, kept; then a layer's steps, from and to.
-            const std::int64_t width = ip[0], vHeads = ip[1], kHeads = ip[2], room = ip[3], convRows = ip[4], channels = ip[5], pitch = ip[6], kept = ip[7];
-            const int layers = ns / 5;
-            if (layers < 1 || ns != 5 * layers || nip != 8 + 3 * layers || channels != (2 * kHeads + vHeads) * width || kept < 1 || kept > pitch - convRows
-                || pitch - convRows > room || !tsg::metal_gdn_step_takes(width, width, kHeads, vHeads, convRows + 1, pitch - convRows, true))
-                return false;
-            d.key_heads = static_cast<int>(kHeads);
-            d.value_heads = static_cast<int>(vHeads);
-            d.rows = static_cast<int>(pitch - convRows);
-            d.saved_rows = static_cast<int>(room);
-            d.kept = static_cast<int>(kept);
-            for (int l = 0; l < layers; l++)
+            tsg_metal_gdn_layer layer;
+            if (!own_cells(g, node_at(g, s[i]), 3 * channels, layer.window) || !own_cells(g, node_at(g, s[i + 1]), width * V, layer.state)) return false;
+            if (windows != 0)
             {
-                // The kept rows step on the state where it lies ([kept rows' outputs | state] ends on it).
-                const std::int64_t steps = ip[8 + 3 * l], from = ip[9 + 3 * l], to = ip[10 + 3 * l], cells = vHeads * width * width;
-                ggml_tensor *state = node_at(g, s[5 * l]), *saved = node_at(g, s[5 * l + 2]), *history = node_at(g, s[5 * l + 3]);
-                tsg_metal_gdn_layer layer;
-                if (steps != kept || state != node_at(g, s[5 * l + 1]) || to != from - kept * vHeads * width || state->type != GGML_TYPE_F32
-                    || ggml_nelements(state) != from + cells || !own_cells(g, state, from + cells, layer.state)
-                    || !own_cells(g, saved, room * (channels + 2 * vHeads), layer.saved) || ggml_nelements(history) < pitch * channels
-                    || !own_cells(g, history, ggml_nelements(history), layer.history) || !own_cells(g, node_at(g, s[5 * l + 4]), convRows * channels, layer.window))
+                const std::int64_t *sizes = ip + 7 + 2 * ((i - 8) / 4), count = sizes[0], room = sizes[1];
+                if (!tsg::metal_gdn_step_takes_window(count, room) || !own_cells(g, node_at(g, s[i + 2]), room * (channels + 2 * vHeads), layer.saved)
+                    || !own_cells(g, node_at(g, s[i + 3]), (3 + count) * channels, layer.history))
                     return false;
-                layer.state.offset += static_cast<std::size_t>(from) * sizeof(float);
-                d.layers.push_back(layer);
+                layer.rows = static_cast<int>(count);
+                layer.saved_rows = static_cast<int>(room);
             }
-            g->metal_gdn_steps.push_back(std::move(d));
-            ggml_tensor* node = owned_node(g, TSG_METAL_GDN_FOLD, 1, 1, 1, 1, {}, 0, "a verify window's delta-net commit");
-            g->owned_descs.back().object = &g->metal_gdn_steps.back();
-            // Its writes are what it is for: the region's own effects are left out.
-            g->effects.push_back(node);
-            g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
-            results = { node };
-            return true;
+            rows += layer.rows;
+            d.layers.push_back(layer);
         }
-        // qkv, z, alpha, beta (the step's rows), the taps, dt, a, the norm's weight; then each sequence's convolution window and state, or
-        // a window's with its saved rows and its history. Ip: dk, kHeads, dv, vHeads, the sigmoid gate, the taps, the window form, the
-        // saved rows. Fp: eps.
-        const bool window = ip[6] != 0;
-        if (ns < 10 || nfp < 1 || (window ? ns != 12 : ns % 2 != 0)) return false;
-        const std::int64_t width = ip[2], kHeads = ip[1], vHeads = ip[3], room = ip[7], V = vHeads * width, channels = 2 * kHeads * width + V;
-        const std::int64_t rows = window ? node_at(g, s[0])->ne[1] : (ns - 8) / 2;
-        if (!tsg::metal_gdn_step_takes(ip[0], width, kHeads, vHeads, ip[5], rows, window) || (window && rows > room)) return false;
         const std::int64_t widths[4] = { channels, V, vHeads, vHeads }, elements[4] = { 4 * channels, vHeads, vHeads, width };
         for (int i = 0; i < 8; i++)
         {
@@ -6089,23 +6074,8 @@ namespace
                                                    : !ggml_is_contiguous(t) || ggml_nelements(t) != elements[i - 4]))
                 return false;
         }
-        d.key_heads = static_cast<int>(kHeads);
-        d.value_heads = static_cast<int>(vHeads);
-        d.rows = static_cast<int>(rows);
-        d.saved_rows = window ? static_cast<int>(room) : 0;
-        d.sigmoid_gate = ip[4] != 0;
-        d.eps = fp[0];
-        for (int i = 8; i < ns; i += window ? 4 : 2)
-        {
-            tsg_metal_gdn_layer layer;
-            if (!own_cells(g, node_at(g, s[i]), 3 * channels, layer.window) || !own_cells(g, node_at(g, s[i + 1]), width * V, layer.state)) return false;
-            if (window && (!own_cells(g, node_at(g, s[i + 2]), room * (channels + 2 * vHeads), layer.saved)
-                           || !own_cells(g, node_at(g, s[i + 3]), (3 + rows) * channels, layer.history)))
-                return false;
-            d.layers.push_back(layer);
-        }
         g->metal_gdn_steps.push_back(std::move(d));
-        ggml_tensor* node = owned_node(g, window ? TSG_METAL_GDN_WINDOW : TSG_METAL_GDN_ROWS, V, window ? 2 * rows : rows, 1, 1,
+        ggml_tensor* node = owned_node(g, windows != 0 ? TSG_METAL_GDN_WINDOWS : TSG_METAL_GDN_ROWS, V, windows != 0 ? 2 * rows : rows, 1, 1,
                                        { node_at(g, s[0]), node_at(g, s[1]), node_at(g, s[2]), node_at(g, s[3]), node_at(g, s[4]), node_at(g, s[5]), node_at(g, s[6]), node_at(g, s[7]) },
                                        0, "a step's delta-net mixer");
         g->owned_descs.back().object = &g->metal_gdn_steps.back();
@@ -6981,14 +6951,14 @@ namespace
         const int kind = owned_kind(node);
         const void* object = kind != 0 ? static_cast<const tsg_dsv4_fused_desc*>(
             reinterpret_cast<const ggml_custom_op_params*>(node->op_params)->userdata)->object : nullptr;
-        if (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_FOLD)
+        if (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_WINDOWS)
         {
             for (const tsg_metal_gdn_layer& l : static_cast<const tsg_metal_gdn_step*>(object)->layers)
             {
-                visit(l.window.leaf, kind != TSG_METAL_GDN_WINDOW);
-                visit(l.state.leaf, kind != TSG_METAL_GDN_WINDOW);
-                if (l.saved.leaf != nullptr) visit(l.saved.leaf, kind == TSG_METAL_GDN_WINDOW);
-                if (l.history.leaf != nullptr) visit(l.history.leaf, kind == TSG_METAL_GDN_WINDOW);
+                visit(l.window.leaf, kind == TSG_METAL_GDN_ROWS);
+                visit(l.state.leaf, kind == TSG_METAL_GDN_ROWS);
+                if (l.saved.leaf != nullptr) visit(l.saved.leaf, true);
+                if (l.history.leaf != nullptr) visit(l.history.leaf, true);
             }
         }
         else if (kind == TSG_METAL_DECODE_ATTENTION)
@@ -8982,6 +8952,113 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 TSG_EXPORT int TSGgml_GraphRunQueued(void* handle)
 {
     return graph_run(static_cast<TsgGraph*>(handle), nullptr, nullptr, nullptr, 0, /*queue =*/ true);
+}
+
+// One sequence's verify window on one gated delta-net layer. The pointers are exact host cache keys; the state begins
+// `state_offset` bytes into its buffer.
+struct TsgDeltaNetWindow
+{
+    void *window, *state, *saved, *history;
+    std::int64_t state_offset;
+    std::int32_t rows, saved_rows, kept, reserved;
+};
+
+// The commit of verify windows that left their state for it (GraphFusion.DeltaNetStep), any number of sequences' on any layers of
+// one shape, without a graph (ggml_metal, tsg_metal_gdn_step.h): each state and convolution window after the rows its window kept,
+// and `copies` of other states (rows without gaps). Returns with the work queued as TSGgml_GraphRunQueued does, or done (`wait`).
+// 0: nothing was written, for a state without a copy on the device or a layer the kernels do not take: the caller's commit graph
+// does it. -1: it failed.
+TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int value_heads, int taps, const TsgDeltaNetWindow* windows,
+                                            int count, const TsgResidentF32Copy* copies, int ncopies, int wait)
+{
+#if defined(TSG_GGML_USE_METAL)
+    constexpr std::int64_t kFloat = sizeof(float);
+    ggml_backend_t backend = g_backend;
+    if (backend == nullptr || g_backend_type != BACKEND_TYPE_METAL || windows == nullptr || count <= 0 || ncopies < 0
+        || (ncopies > 0 && copies == nullptr) || !tsg::metal_gdn_step_available(backend)
+        || !tsg::metal_gdn_step_takes(dk, dv, key_heads, value_heads, taps))
+        return 0;
+    try
+    {
+        std::deque<ggml_tensor> memory;   // the states on the device
+        std::vector<HostRange> used;      // and on the host: a command buffer keeps no reference, so whoever frees or reads one waits
+        const auto resolve = [&](void* key, std::int64_t offset, std::int64_t floats, tsg_metal_gdn_cells& cells) {
+            const auto it = g_host_buffer_cache.find(key);
+            if (it == g_host_buffer_cache.end() || it->second.mode != CachedBufferMode::DeviceCopy || it->second.buffer == nullptr
+                || offset < 0 || offset % kFloat != 0 || floats <= 0
+                || static_cast<std::uint64_t>(offset + floats * kFloat) > it->second.bytes)
+                return false;
+            ggml_tensor& t = memory.emplace_back();
+            t.type = GGML_TYPE_F32;
+            t.ne[0] = floats;
+            t.ne[1] = t.ne[2] = t.ne[3] = 1;
+            t.nb[0] = kFloat;
+            t.nb[1] = t.nb[2] = t.nb[3] = static_cast<std::size_t>(floats * kFloat);
+            t.buffer = it->second.buffer;
+            t.data = static_cast<char*>(cached_buffer_addr(it->second)) + offset;
+            cells.leaf = &t;
+            used.push_back({ key, it->second.bytes });
+            return true;
+        };
+        tsg_metal_gdn_step step;
+        step.key_heads = key_heads;
+        step.value_heads = value_heads;
+        std::vector<tsg_metal_gdn_copy> moves;
+        {
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            const std::int64_t V = std::int64_t{ value_heads } * dv, channels = 2 * std::int64_t{ key_heads } * dk + V;
+            for (int i = 0; i < count; i++)
+            {
+                const TsgDeltaNetWindow& w = windows[i];
+                tsg_metal_gdn_layer& l = step.layers.emplace_back();
+                if (!tsg::metal_gdn_step_takes_window(w.rows, w.saved_rows) || w.kept < 1 || w.kept > w.rows
+                    || !resolve(w.window, 0, 3 * channels, l.window) || !resolve(w.state, w.state_offset, dk * V, l.state)
+                    || !resolve(w.saved, 0, w.saved_rows * (channels + 2 * value_heads), l.saved) || !resolve(w.history, 0, (3 + w.rows) * channels, l.history))
+                    return 0;
+                l.rows = w.rows;
+                l.saved_rows = w.saved_rows;
+                l.kept = w.kept;
+            }
+            for (int i = 0; i < ncopies; i++)
+            {
+                const TsgResidentF32Copy& c = copies[i];
+                tsg_metal_gdn_copy& m = moves.emplace_back();
+                m.floats = c.row_bytes / kFloat * c.rows;
+                if (c.rows < 1 || m.floats < 4 || m.floats % 4 != 0 || c.row_bytes % kFloat != 0
+                    || (c.rows > 1 && (c.source_stride != c.row_bytes || c.target_stride != c.row_bytes))
+                    || !resolve(c.source, c.source_offset, m.floats, m.from) || !resolve(c.target, c.target_offset, m.floats, m.to))
+                    return 0;
+            }
+        }
+        const bool streamed = tsg::metal_stream_begin(backend, nullptr, "delta-net commit"), queue = streamed && wait == 0;
+        if (queue) tsg::metal_stream_delay();   // (tests)
+        if (!streamed) host_read_barrier();
+        bool ok = tsg::metal_gdn_step_commit(backend, step, moves);
+        tsg::metal_nodes_flush();
+        if (streamed) ok = tsg::metal_stream_end(/*wait =*/ !queue, /*leave =*/ queue) && ok;
+        ok = tsg::metal_nodes_finish() && ok;
+        if (!ok)
+        {
+            stream_failed();
+            return -1;
+        }
+        if (queue)
+        {
+            mark_pending_device_work(used);
+            g_queued_runs.fetch_add(1, std::memory_order_relaxed);
+        }
+        clear_last_error();
+        return 1;
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return -1;
+    }
+#else
+    (void) dk; (void) key_heads; (void) dv; (void) value_heads; (void) taps; (void) windows; (void) count; (void) copies; (void) ncopies; (void) wait;
+    return 0;
+#endif
 }
 
 // Tests: runs that returned with their work queued, and runs that started behind such work without waiting for it.

@@ -2181,6 +2181,27 @@ internal enum GgmlIndexReductionOp
             return result == 1;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal readonly record struct DeltaNetWindow(IntPtr Window, IntPtr State, IntPtr Saved, IntPtr History, long StateOffset,
+            int Rows, int SavedRows, int Kept, int Reserved = 0);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CommitDeltaNetWindows(int keyDim, int keyHeads, int valueDim, int valueHeads, int convWidth,
+            DeltaNetWindow* windows, int count, ResidentF32Copy* copies, int copyCount, int wait);
+
+        internal static unsafe bool TryCommitDeltaNetWindows(in TensorSharp.Graph.DeltaNetShape shape, ReadOnlySpan<DeltaNetWindow> windows,
+            ReadOnlySpan<ResidentF32Copy> copies, bool wait)
+        {
+            int result;
+            fixed (DeltaNetWindow* w = windows)
+            fixed (ResidentF32Copy* c = copies)
+                result = TSGgml_CommitDeltaNetWindows(shape.KeyDim, shape.KeyHeads, shape.ValueDim, shape.ValueHeads, shape.ConvWidth,
+                    w, windows.Length, c, copies.Length, wait ? 1 : 0);
+            if (result < 0) throw new InvalidOperationException("GGML delta-net commit failed: " + GgmlBasicOps.LastNativeError());
+            return result == 1;
+        }
+
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_CopyDeviceCopyRanges(

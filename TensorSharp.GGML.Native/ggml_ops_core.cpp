@@ -186,7 +186,7 @@ namespace tsg
     std::atomic<bool> g_async_compute_enabled{false};
     HostReadGate g_pending_gpu_work;
 
-    // What the queued work on device state writes (mark_pending_device_work). Added before the mark that makes it pending; a
+    // The states that queued work on the device reads or writes (mark_pending_device_work). Added before the mark that makes it pending; a
     // drain forgets it before its sync, which covers what had been submitted by then, and a reader that finds a drain under
     // way waits for that.
     static std::mutex g_queued_states_mutex;

@@ -41,8 +41,9 @@ namespace TensorSharp.Graph
         /// the saved inputs: a wider one keeps a state after every row.</summary>
         public int WindowStateRows { get; init; } = 8;
         /// <summary>The widest verify window for which it serves <see cref="GraphFusion.DeltaNetStep"/>, a gated delta-net layer's
-        /// whole mixer as one operation, as it does for the rows of decoding sequences; 0 where it has no such operation. A family
-        /// emits the region, and a window's in-projection as one packed product, only up to it.</summary>
+        /// whole mixer as one operation, for the windows of one sequence or of several at once, as it does for the rows of decoding
+        /// sequences; 0 where it has no such operation. A family emits the region, and the windows' in-projection as one packed
+        /// product, only up to it.</summary>
         public int DeltaNetStepRows { get; init; }
         /// <summary>A verify window's delta-net regions (prep, gated norm) read their inputs where a packed in-projection put
         /// them, a packed row apart: the window takes the projection as one product, as decode rows do, instead of a product

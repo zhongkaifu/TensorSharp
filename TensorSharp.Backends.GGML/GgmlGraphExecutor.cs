@@ -29,6 +29,7 @@ namespace TensorSharp.GGML
         private readonly bool _fastSlotReset;
         private readonly bool _lazyRecurrentState;
         private bool _residentStateCopy;
+        private readonly bool _deltaNetSteps;
         private readonly bool _batchDecodeKvStores;
         private readonly bool _batchDenseDecodeAttention;
         private readonly bool _sharedExpertOverlap;
@@ -98,7 +99,7 @@ namespace TensorSharp.GGML
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
             bool metalGreedyIds = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
-            bool deltaNetSteps = metal && OperatingSystem.IsMacOS() && MetalDeltaNetSteps();
+            bool deltaNetSteps = _deltaNetSteps = metal && OperatingSystem.IsMacOS() && MetalDeltaNetSteps();
             if (backend == GgmlBackendType.Cuda)
             {
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
@@ -273,6 +274,42 @@ namespace TensorSharp.GGML
             if (!CanCopyResidentF32State || copies.IsEmpty) return false;
             Span<GgmlNative.ResidentF32Copy> native = copies.Length <= 128
                 ? stackalloc GgmlNative.ResidentF32Copy[copies.Length] : new GgmlNative.ResidentF32Copy[copies.Length];
+            if (!TakeResidentCopies(copies, native)) return false;
+            try { return GgmlNative.TryCopyResidentF32State(native); }
+            catch (EntryPointNotFoundException)
+            {
+                _residentStateCopy = false;
+                return false;
+            }
+        }
+
+        private long _deltaNetCommits;
+
+        /// <summary>The commits that <see cref="TryCommitDeltaNetWindows"/> ran, each of any number of windows.</summary>
+        public long DeltaNetCommits => Interlocked.Read(ref _deltaNetCommits);
+
+        public bool CanCommitDeltaNetWindows => _deltaNetSteps;
+
+        /// <summary>On Metal, behind the kernels that ran the windows (tsg_metal_gdn_step.h). A program for them is compiled for every
+        /// sequence, width and kept count: 16 requests' commits were 16 graphs and 4.8 ms of the host's time a cycle.</summary>
+        public bool TryCommitDeltaNetWindows(in DeltaNetShape shape, ReadOnlySpan<DeltaNetWindowCommit> windows,
+            ReadOnlySpan<ResidentF32StateCopy> copies, bool wait)
+        {
+            if (!CanCommitDeltaNetWindows || windows.IsEmpty) return false;
+            var native = new GgmlNative.DeltaNetWindow[windows.Length];
+            for (int i = 0; i < windows.Length; i++)
+            {
+                ref readonly DeltaNetWindowCommit w = ref windows[i];
+                native[i] = new(w.Window, w.State, w.SavedInputs, w.History, w.StateOffset, w.Rows, w.SavedRows, w.Kept);
+            }
+            var moves = new GgmlNative.ResidentF32Copy[copies.Length];
+            if (!TakeResidentCopies(copies, moves) || !GgmlNative.TryCommitDeltaNetWindows(shape, native, moves, wait)) return false;
+            Interlocked.Increment(ref _deltaNetCommits);
+            return true;
+        }
+
+        private static bool TakeResidentCopies(ReadOnlySpan<ResidentF32StateCopy> copies, Span<GgmlNative.ResidentF32Copy> native)
+        {
             for (int i = 0; i < copies.Length; i++)
             {
                 ref readonly ResidentF32StateCopy copy = ref copies[i];
@@ -282,12 +319,7 @@ namespace TensorSharp.GGML
                 native[i] = new(TensorComputePrimitives.GetStoragePointer(copy.Source), TensorComputePrimitives.GetStoragePointer(copy.Target),
                     copy.SourceOffset, copy.TargetOffset, copy.RowBytes, copy.Rows, copy.SourceStride, copy.TargetStride);
             }
-            try { return GgmlNative.TryCopyResidentF32State(native); }
-            catch (EntryPointNotFoundException)
-            {
-                _residentStateCopy = false;
-                return false;
-            }
+            return true;
         }
 
         public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)

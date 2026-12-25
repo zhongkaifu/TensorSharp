@@ -9,25 +9,31 @@
 // A step of one row a sequence advances the sequence's state and convolution window in place. A verify window reads the state that
 // it leaves as it was: with z = q_r and, up the row's path, c = b (k_j . z) and z = g (z - c k_j), the output of row r is
 // S_-1 z + sum_j c_j v_j, so all of its rows take one pass over the state and none is written; the rows' scan inputs and convolution
-// inputs are saved, and the commit advances the state over the accepted ones (TSG_METAL_GDN_FOLD), with the arithmetic of a row's
+// inputs are saved, and the commit advances the state over the accepted ones (metal_gdn_step_commit), with the arithmetic of a row's
 // step. A row's bits depend on the rows of its path alone. (The transform is the one of block Householder products; Splash 1.9.1,
 // Apache-2.0, reads its verify rows with it too.)
 
 constexpr constant uint TSG_GDN_S = 128;          // a head's keys and values, a multiple of 32 lanes by four
 constexpr constant ushort TSG_GDN_GROUPS = 8;   // the simdgroups of a value head: 16 rows of its state each
 
-// The sequences' convolution windows or states, in sequence order.
-struct tsg_gdn_step_table { device float* p[64]; };
-
 struct tsg_gdn_step_args
 {
-    uint rows;                              // the window's rows, or the sequences of a step of one row each
+    uint rows;                              // of the step, every sequence's one after another
     uint key_heads, value_heads;            // value head h reads key head h % key_heads
     uint ld_qkv, ld_z, ld_alpha, ld_beta;   // floats between two rows
-    uint saved_rows;                        // the rows that each plane of the saved inputs has room for
-    uint kept;                              // a commit: the rows of the path
     uint sigmoid_gate;                      // the output's gate: sigmoid(z), else silu(z)
     float l2_eps, rms_eps;
+};
+
+// A sequence's memory (tsg_metal_gdn_layer): its convolution window and state and, of a verify window, the planes of its saved inputs
+// and its history; its rows of the step, the rows that each plane has room for and, in a commit, the rows of the path.
+struct tsg_gdn_step_sequence
+{
+    device float* window;
+    device float* state;
+    device float* saved;
+    device float* history;
+    uint first, rows, saved_rows, kept;
 };
 
 // ln(1 + exp(x)), precise where exp(x) vanishes beside one too: the logarithm's series in e / (2 + e).
@@ -111,7 +117,7 @@ struct tsg_gdn_step_shared
 kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], device const float* qkv [[buffer(1)]], device const float* z [[buffer(2)]],
                               device const float* alpha [[buffer(3)]], device const float* betas [[buffer(4)]], device const float* taps [[buffer(5)]],
                               device const float* dt [[buffer(6)]], device const float* scale [[buffer(7)]], device const float* norm [[buffer(8)]],
-                              constant tsg_gdn_step_table& windows [[buffer(9)]], constant tsg_gdn_step_table& states [[buffer(10)]], device float* out [[buffer(11)]],
+                              constant tsg_gdn_step_sequence* sequences [[buffer(9)]], device float* out [[buffer(10)]],
                               threadgroup tsg_gdn_step_shared& t [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
@@ -121,7 +127,7 @@ kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], devic
         // q, k, then the v of each value head: four channels a lane, whose window moves on past the row.
         const uint head = sg < 2 ? key_head : key_head + (sg - 2) * a.key_heads;
         const uint channel = min(uint(sg), 2u) * K + head * TSG_GDN_S + 4 * lane;
-        device float* w = windows.p[row] + 3 * channel;
+        device float* w = sequences[row].window + 3 * channel;
         const float4 x[4] = { tsg_gdn_window(w, 0, 0), tsg_gdn_window(w, 0, 1), tsg_gdn_window(w, 0, 2), tsg_gdn_load(qkv + ulong(row) * a.ld_qkv + channel) };
         const float4 c = tsg_gdn_conv(x, taps, channel);
 #pragma unroll
@@ -145,7 +151,7 @@ kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], devic
     for (uint first = 16 * part; first < 16 * part + 16; first += 8)
     {
         const uint cell = first + lane / 4;
-        device float* cells = states.p[row] + (ulong(head) * TSG_GDN_S + cell) * TSG_GDN_S + 32 * (lane % 4);
+        device float* cells = sequences[row].state + (ulong(head) * TSG_GDN_S + cell) * TSG_GDN_S + 32 * (lane % 4);
         tsg_gdn_cells s;
         s.load(cells);
         s.advance(t.k + 8 * (lane % 4), ((threadgroup const float*) t.v[m])[cell], t.decay[m], t.beta[m]);
@@ -162,7 +168,8 @@ kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], devic
     *(device packed_float4*)(out + ulong(row) * (a.value_heads * TSG_GDN_S) + column) = packed_float4(y * inverse * tsg_gdn_load(norm + 4 * lane) * gate);
 }
 
-// ---- a verify window of one sequence. Grid {value heads}: eight simdgroups, a row each (two of a window of up to 16).
+// ---- the verify windows of the step's sequences. Grid {value heads, sequences}: eight simdgroups, a row each (two of a window of up
+// to 16).
 
 template <ushort R>
 struct tsg_gdn_window_shared
@@ -186,20 +193,29 @@ template <ushort R, ushort G>
 kernel void tsg_gdn_step_window(constant tsg_gdn_step_args& a [[buffer(0)]], device const float* qkv [[buffer(1)]], device const float* z [[buffer(2)]],
                                 device const float* alpha [[buffer(3)]], device const float* betas [[buffer(4)]], device const float* taps [[buffer(5)]],
                                 device const float* dt [[buffer(6)]], device const float* scale [[buffer(7)]], device const float* norm [[buffer(8)]],
-                                device const float* window [[buffer(9)]], device const float* state [[buffer(10)]], device float* out [[buffer(11)]],
-                                device float* saved [[buffer(12)]], device float* history [[buffer(13)]], constant uint* paths [[buffer(14)]],
-                                device float* keys_of [[buffer(15)]],
-                                threadgroup tsg_gdn_window_shared<R>& t [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]],
+                                constant tsg_gdn_step_sequence* sequences [[buffer(9)]], device float* out [[buffer(10)]], constant uint* paths [[buffer(11)]],
+                                threadgroup tsg_gdn_window_shared<R>& t [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                                 ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
     constexpr ushort passes = R / G, share = TSG_GDN_S / G;
-    const uint head = tg, key_head = head % a.key_heads, K = a.key_heads * TSG_GDN_S, V = a.value_heads * TSG_GDN_S, rows = a.rows;
+    constant tsg_gdn_step_sequence& of = sequences[tg.y];
+    const uint head = tg.x, key_head = head % a.key_heads, K = a.key_heads * TSG_GDN_S, V = a.value_heads * TSG_GDN_S, rows = of.rows;
     const bool keys = head < a.key_heads;   // the first value head of a key head saves what they share
     const uint pitch = 3 + rows;            // a channel of the history: its window, then its rows
-    device float* saved_k = saved + ulong(a.saved_rows) * K;
-    device float* saved_v = saved_k + ulong(a.saved_rows) * K;
-    device float* saved_g = saved_v + ulong(a.saved_rows) * V;
-    device float* saved_b = saved_g + ulong(a.saved_rows) * a.value_heads;
+    device const float* window = of.window;
+    device const float* state = of.state;
+    device float* history = of.history;
+    device float* saved = of.saved;
+    device float* saved_k = saved + ulong(of.saved_rows) * K;
+    device float* saved_v = saved_k + ulong(of.saved_rows) * K;
+    device float* saved_g = saved_v + ulong(of.saved_rows) * V;
+    device float* saved_b = saved_g + ulong(of.saved_rows) * a.value_heads;
+    qkv += ulong(of.first) * a.ld_qkv;
+    z += ulong(of.first) * a.ld_z;
+    alpha += ulong(of.first) * a.ld_alpha;
+    betas += ulong(of.first) * a.ld_beta;
+    out += ulong(of.first) * V;
+    device float* keys_of = out + ulong(a.rows) * V;   // the node's rows past its results
     const uint column = head * TSG_GDN_S + 4 * lane;
     const uint channels[3] = { key_head * TSG_GDN_S + 4 * lane, K + key_head * TSG_GDN_S + 4 * lane, 2 * K + column };
     if (sg < 3)
@@ -317,25 +333,30 @@ kernel void tsg_gdn_step_window(constant tsg_gdn_step_args& a [[buffer(0)]], dev
 template [[host_name("tsg_gdn_step_window_8")]] kernel decltype(tsg_gdn_step_window<8, 8>) tsg_gdn_step_window<8, 8>;
 template [[host_name("tsg_gdn_step_window_16")]] kernel decltype(tsg_gdn_step_window<16, 8>) tsg_gdn_step_window<16, 8>;
 
-// ---- the commit of a window: the state over the kept rows of its saved inputs, in the order of the path, and the convolution
-// window after them. Grid {value heads}, eight simdgroups.
+// ---- the commit of windows, of any layers and sequences: the state over the kept rows of its saved inputs, in the order of the path,
+// and the convolution window after them. Grid {value heads, windows}, eight simdgroups.
 
-kernel void tsg_gdn_step_fold(constant tsg_gdn_step_args& a [[buffer(0)]], device const float* saved [[buffer(1)]], device const float* history [[buffer(2)]],
-                              constant uint* path [[buffer(3)]], device float* state [[buffer(4)]], device float* window [[buffer(5)]],
-                              uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+kernel void tsg_gdn_step_fold(constant tsg_gdn_step_args& a [[buffer(0)]], constant tsg_gdn_step_sequence* sequences [[buffer(1)]],
+                              constant uint* path [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
-    const uint head = tg, key_head = head % a.key_heads, K = a.key_heads * TSG_GDN_S, V = a.value_heads * TSG_GDN_S;
-    device const float* saved_k = saved + ulong(a.saved_rows) * K;
-    device const float* saved_v = saved_k + ulong(a.saved_rows) * K;
-    device const float* saved_g = saved_v + ulong(a.saved_rows) * V;
-    device const float* saved_b = saved_g + ulong(a.saved_rows) * a.value_heads;
+    constant tsg_gdn_step_sequence& of = sequences[tg.y];
+    const uint head = tg.x, key_head = head % a.key_heads, K = a.key_heads * TSG_GDN_S, V = a.value_heads * TSG_GDN_S, kept = of.kept;
+    device float* state = of.state;
+    device float* window = of.window;
+    device const float* history = of.history;
+    device const float* saved = of.saved;
+    device const float* saved_k = saved + ulong(of.saved_rows) * K;
+    device const float* saved_v = saved_k + ulong(of.saved_rows) * K;
+    device const float* saved_g = saved_v + ulong(of.saved_rows) * V;
+    device const float* saved_b = saved_g + ulong(of.saved_rows) * a.value_heads;
     for (uint first = 16 * sg; first < 16u * sg + 16; first += 8)
     {
         const uint cell = head * TSG_GDN_S + first + lane / 4;
         device float* cells = state + ulong(cell) * TSG_GDN_S + 32 * (lane % 4);
         tsg_gdn_cells s;
         s.load(cells);
-        for (uint i = 0; i < a.kept; ++i)
+        for (uint i = 0; i < kept; ++i)
         {
             const ulong r = path[i];
             s.advance((device const packed_float4*)(saved_k + r * K + key_head * TSG_GDN_S + 32 * (lane % 4)), saved_v[r * V + cell],
@@ -345,13 +366,29 @@ kernel void tsg_gdn_step_fold(constant tsg_gdn_step_args& a [[buffer(0)]], devic
     }
     // The three newest inputs of [the window before | the path's rows], a simdgroup for q's channels, k's and the head's v.
     if (sg >= 3 || (sg < 2 && head >= a.key_heads)) return;
-    const uint pitch = 3 + a.rows, first = sg * K + (sg < 2 ? key_head : head) * TSG_GDN_S + 4 * lane;
+    const uint pitch = 3 + of.rows, first = sg * K + (sg < 2 ? key_head : head) * TSG_GDN_S + 4 * lane;
 #pragma unroll
     for (uint channel = first; channel < first + 4; ++channel)
 #pragma unroll
         for (uint e = 0; e < 3; ++e)
         {
-            const uint at = a.kept + e;
+            const uint at = kept + e;
             window[3 * channel + e] = history[ulong(channel) * pitch + (at < 3 ? at : 3 + path[at - 3])];
         }
+}
+
+// ---- floats of one state to another's cells. Grid {groups of 1,024, copies}, 256 threads.
+
+struct tsg_gdn_step_copy
+{
+    device const float* from;
+    device float* to;
+    ulong floats;   // a multiple of 4
+};
+
+kernel void tsg_gdn_step_copies(constant tsg_gdn_step_copy* copies [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]], ushort thread_index [[thread_index_in_threadgroup]])
+{
+    constant tsg_gdn_step_copy& c = copies[tg.y];
+    const ulong at = ulong(tg.x) * 1024 + 4 * thread_index;
+    if (at < c.floats) *(device packed_float4*)(c.to + at) = *(device const packed_float4*)(c.from + at);
 }
