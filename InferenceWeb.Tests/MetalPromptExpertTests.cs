@@ -356,7 +356,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             var layer = new Layer(Gate.Swiglu, format, format, h, 256, 24);
             (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
             float[] x = Rows(5, h, rows, 2), whole = layer.Run(true, x, ids, weights, routes);
-            foreach ((int first, int count) in new[] { (0, 64), (37, 90), (111, 189) })
+            foreach ((int first, int count) in new[] { (0, 64), (37, 90), (111, 189), (200, 17), (61, 24), (7, 31) })
                 Assert.True(Same(whole.AsSpan(first * h, count * h), layer.Run(true, x.AsSpan(first * h, count * h).ToArray(),
                     ids.AsSpan(first * routes, count * routes).ToArray(), weights.AsSpan(first * routes, count * routes).ToArray(), routes)),
                     $"format {format}, rows {first}..{first + count}");

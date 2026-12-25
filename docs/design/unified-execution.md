@@ -1054,11 +1054,12 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   80 -> 68; Qwen3-VL 8B (4 heads a key/value head) prefills 12K tokens 3.4% faster. `TS_METAL_GQA_ATTENTION=0` turns it off.
 * **A prompt step's routed experts on GGML (Metal):** ggml-metal's expert products stage both operands in threadgroup memory for
   four simdgroups that wait for one another, and reach 10-12 TFLOP/s on an M5 Pro whose matrix units give a plain product 23-25. On
-  a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 32 rows (the gate and up products, a
+  a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 17 rows (the gate and up products, a
   SwiGLU, clamped SwiGLU or GeGLU, the down product, the route weights and their sum) as one node of TensorSharp's own
   (`tsg_metal_prompt_experts.h`): it sorts the (row, route) pairs by expert and computes tiles of 32 pairs by 32 columns, one
   simdgroup each. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
-  and other devices keep the region's ops. The results are ggml-metal's bits with two exceptions. In Q4_K, ggml-metal's matrix
+  and other devices keep the region's ops. (ggml-metal multiplies fewer than 32 rows one by one: a chat turn that adds 20 to 28
+  tokens to a cached Qwen4-35B-A3B conversation has its first token after 60 ms instead of 90.) The results are ggml-metal's bits with two exceptions. In Q4_K, ggml-metal's matrix
   kernels divide the scale of every other group of 32 weights by 16 as a half, a subnormal that loses bits: Qwen4-35B-A3B's Q4_K
   experts come out 0.30% off (rms), here 0.02%. And rows or products past a half's range, which there become infinities or zeros,
   the node divides by a power of two. Qwen4-35B-A3B's prompts of 0.5K to 32K tokens gain 10 to 17 per cent with it, the next item
