@@ -230,6 +230,30 @@ namespace TensorSharp.Server
             return true;
         }
 
+        /// <summary>
+        /// The next loads defer their companions' warm-up encodes (<see cref="ModelBase.DefersMediaWarmUps"/>): the caller
+        /// runs them later (<see cref="ModelBase.RunMediaWarmUps"/>). Off by default: they run inside the load.
+        /// </summary>
+        public bool DeferMediaWarmUps { get; set; }
+
+        /// <summary>
+        /// The next loads return while their companions' weights are still being read (<see cref="TensorSharp.Models.CompanionReads"/>):
+        /// the caller has something to do that needs only the trunk (its warm-up), and then waits for them
+        /// (<see cref="CompleteCompanionReads"/>) before the model serves anything. Off by default: they are read inside the load.
+        /// </summary>
+        public bool ReadCompanionsInBackground { get; set; }
+
+        private TensorSharp.Models.CompanionReads _companionReads;
+
+        /// <summary>Wait for the companions' weights the last load left being read (<see cref="ReadCompanionsInBackground"/>); a
+        /// read that failed throws here, as it would have from the load.</summary>
+        public void CompleteCompanionReads()
+        {
+            TensorSharp.Models.CompanionReads reads = _companionReads;
+            _companionReads = null;
+            reads?.Wait();
+        }
+
         public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
         {
             _logger.LogInformation(LogEventIds.ModelLoadStarted,
@@ -237,9 +261,14 @@ namespace TensorSharp.Server
                 Path.GetFileName(modelPath), Path.GetFileName(mmProjPath ?? string.Empty),
                 backendStr ?? "(default)", modelPath, mmProjPath ?? "(none)");
 
+            // The device opens beside the header checks and the host's part of the load, and is waited for when this load is
+            // over (an unknown backend's name is the load's to report).
+            using IDisposable devices = TryResolveBackend(backendStr, out BackendType devicesOf)
+                ? TensorSharp.Models.LoadDevices.OpenAhead(devicesOf, Placement) : null;
             try
             {
-                ValidateModelFiles(modelPath, mmProjPath);
+                using (TensorSharp.Runtime.StartupTimeline.Begin("file headers checked"))
+                    ValidateModelFiles(modelPath, mmProjPath);
             }
             catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string reason))
             {
@@ -441,7 +470,10 @@ namespace TensorSharp.Server
                 string blockDraftPath = SpeculativeDraftHeadLoader.ConfiguredDraftHeadPath();
                 // The load's diffusion options, taken once: the model keeps them, and the warnings below read them.
                 _loadDiffusion = Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
-                _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
+                using (TensorSharp.Runtime.StartupTimeline.Begin("trunk"))
+                    _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
+                // A host that warms the companions up after it is ready (the startup load) says so before they load.
+                _model.DefersMediaWarmUps = DeferMediaWarmUps;
                 ApplyChatTemplateOverride(modelPath);
 
                 // A worker node (--tp-node-id > 0) spends its life blocked in a
@@ -461,7 +493,9 @@ namespace TensorSharp.Server
 
                 if (!string.IsNullOrEmpty(mmProjPath) && File.Exists(mmProjPath))
                 {
-                    LoadEncoders(mmProjPath);
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("companions (projector file)"))
+                    using (_companionReads = ReadCompanionsInBackground ? TensorSharp.Models.CompanionReads.Begin() : null)
+                        LoadEncoders(mmProjPath);
                     _loadedMmProjPath = mmProjPath;
                 }
 
@@ -469,7 +503,12 @@ namespace TensorSharp.Server
                 // gemma4-assistant draft head) are attached here, by the same
                 // shared loader the CLI uses. DraftHeadActivationError was
                 // cleared when the previous model was unloaded.
-                if (!SpeculativeDraftHeadLoader.TryAttachConfiguredDraftHead(_model, out string draftError, out bool draftRefusedByModel))
+                bool draftAttached;
+                string draftError;
+                bool draftRefusedByModel;
+                using (TensorSharp.Runtime.StartupTimeline.Begin("draft head"))
+                    draftAttached = SpeculativeDraftHeadLoader.TryAttachConfiguredDraftHead(_model, out draftError, out draftRefusedByModel);
+                if (!draftAttached)
                 {
                     DraftHeadActivationError = draftError;
                     // The model's own decline (a trunk that refuses speculation, a DFlash
@@ -547,6 +586,7 @@ namespace TensorSharp.Server
                 _model?.Dispose();
                 tpGroup?.Dispose();
                 _model = null;
+                _companionReads = null;
                 _loadedModelPath = null;
                 _loadedMmProjPath = null;
                 DraftHeadActivationError = null;
@@ -628,8 +668,17 @@ namespace TensorSharp.Server
         }
 
         private static BackendType ResolveBackend(string backendStr)
+            => TryResolveBackend(backendStr, out BackendType backend) ? backend
+                // A name we do not recognise used to fall back to ggml_cpu in silence,
+                // hiding a typo behind a CPU-speed model. Both callers turn this into a
+                // clean error (the Web UI's 500 JSON, the startup loader's fail-fast).
+                : throw new ArgumentException(
+                    $"Unrecognised backend '{BackendCatalog.Canonicalize(backendStr)}'. Valid backends: mlx, cuda, ggml_metal, ggml_cuda, ggml_vulkan, ggml_cpu, cpu.",
+                    nameof(backendStr));
+
+        private static bool TryResolveBackend(string backendStr, out BackendType backend)
         {
-            return BackendCatalog.Canonicalize(backendStr) switch
+            BackendType? named = BackendCatalog.Canonicalize(backendStr) switch
             {
                 "mlx" => BackendType.Mlx,
                 "cuda" => BackendType.Cuda,
@@ -640,13 +689,10 @@ namespace TensorSharp.Server
                 "cpu" => BackendType.Cpu,
                 // No backend named at all: the documented server default.
                 null => BackendType.GgmlCpu,
-                // A name we do not recognise used to fall back to ggml_cpu in silence,
-                // hiding a typo behind a CPU-speed model. Both callers turn this into a
-                // clean error (the Web UI's 500 JSON, the startup loader's fail-fast).
-                var other => throw new ArgumentException(
-                    $"Unrecognised backend '{other}'. Valid backends: mlx, cuda, ggml_metal, ggml_cuda, ggml_vulkan, ggml_cpu, cpu.",
-                    nameof(backendStr)),
+                _ => null,
             };
+            backend = named.GetValueOrDefault();
+            return named.HasValue;
         }
 
         private static long SafeGetFileSize(string path)

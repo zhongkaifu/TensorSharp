@@ -244,7 +244,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
     </tbody>
   </table>
   </div>
-  <p>The two levers are independent: ~1.7× per pass from keeping the DiT's flash-attention keys and values in F16 (2.02× on a single 27 k-token self-attention, at cosine 0.999964 against the diffusers reference — <code>TS_WAN_DIT_KV_F16=0</code> restores F32) and from running the Metal VAE convolutions through MPSGraph instead of ggml's im2col+GEMM lowering (VAE decode 159 s → 80 s at 736×544 × 81f, numerics unchanged at 93.9 dB PSNR — <code>TS_WAN_VAE_MPS_CONV=0</code> reverts), and 25× fewer passes from the distilled checkpoint. Once distilled, the <strong>VAE decode is the bottleneck</strong> at ~55% of the run, not the DiT.</p>
+  <p>The two levers are independent: ~1.7× per pass from keeping the DiT's flash-attention keys and values in F16 (2.02× on a single 27 k-token self-attention, at cosine 0.999964 against the diffusers reference) and from running the Metal VAE convolutions through MPSGraph instead of ggml's im2col+GEMM lowering (VAE decode 159 s → 80 s at 736×544 × 81f, numerics unchanged at 93.9 dB PSNR — <code>TS_WAN_VAE_MPS_CONV=0</code> reverts), and 25× fewer passes from the distilled checkpoint. Once distilled, the <strong>VAE decode is the bottleneck</strong> at ~55% of the run, not the DiT.</p>
 
   <h3 id="video-resolution">Frames and resolution set the rest</h3>
   <div class="table-scroll">

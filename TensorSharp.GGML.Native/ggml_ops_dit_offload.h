@@ -73,14 +73,25 @@ namespace tsg
 //   H3_FUSED_RESIDUAL   base, mm, bias, delta, mods -> base + (delta+(mm+bias))*gate
 //   H3_FUSED_SEG_MODULATE  n, mods -> (n + n*scale) + shift per segment, n being ggml's RMSNorm(x)*w (a = shift, b = scale)
 //   H3_FUSED_SEG_RESIDUAL  base, mods, u -> base + u*gate per segment, u being the update ggml's ops made (a = gate)
+//   H3_FUSED_PAIR_ROTARY   x [D, heads, rows] (a = heads; any head and row strides), cos, sin [D/2, rows] -> [D * heads, rows]:
+//                       per head out[j] = x[2j] cos[j] - x[2j+1] sin[j], out[D/2 + j] = x[2j+1] cos[j] + x[2j] sin[j]
 // TS_H3_FUSED=0 builds the unfused graph. The two SEG kinds are the ops of GraphDitRegions' AdaLnModulate and GatedResidual
 // bit for bit, each multiply and add rounded on its own (ggml_ops_graph_builder.cpp try_lower_dit_segments); they run on
 // ggml_cuda (tsg_cuda_h3_fused.cu) and ggml_metal (tsg_metal_dit_segments.mm), for any number of segments up to
-// kH3SegmentNodeMax.
+// kH3SegmentNodeMax. PAIR_ROTARY is GraphFusion.PairRotary's ops bit for bit the same way (try_lower_pair_rotary), on
+// ggml_metal, where the ops' rows of one value cost a threadgroup each.
 // ---------------------------------------------------------------------------
+//
+// The rotated INT8 weight form of --diffusion-products int8 (tsg_int8_rot.h; ggml_cuda, and the CPU backend's reference):
+//   H3_FUSED_I8ROT_TOKENS  x (F32 rows of K values or, with f0 = 1, fc1's [gate | value] rows of 2K read through their
+//                          SwiGLU) -> each token rotated in blocks of b and rounded to int8 against its own peak: an I8
+//                          node of int8_rot_tokens_bytes(K, T) bytes, made once for every product that reads x
+//   H3_FUSED_I8ROT_GEMM    a tokens node, and in `segments` the weight's tsg::Int8Rot (its rotated rows, made once when
+//                          the model loads and kept in the stored weight's place) -> W x, F32 [N, T]
 enum H3FusedKind : std::int32_t { H3_FUSED_NONE = 0, H3_FUSED_ATTENTION = 1, H3_FUSED_MODULATE = 2, H3_FUSED_RESIDUAL = 3,
                                    H3_FUSED_LORA_GEMM = 4, H3_FUSED_F16_GEMM = 5, H3_FUSED_SCALED_RESIDUAL = 6,
-                                   H3_FUSED_LORA_KCAT = 7, H3_FUSED_SEG_MODULATE = 8, H3_FUSED_SEG_RESIDUAL = 9 };
+                                   H3_FUSED_LORA_KCAT = 7, H3_FUSED_SEG_MODULATE = 8, H3_FUSED_SEG_RESIDUAL = 9,
+                                   H3_FUSED_PAIR_ROTARY = 10, H3_FUSED_I8ROT_TOKENS = 11, H3_FUSED_I8ROT_GEMM = 12 };
 
 // The segments a SEG node's table may hold (an edit's packed sequence: a text run a picture block and a run between them,
 // the references, the target). The kernels take them by value.
@@ -127,8 +138,26 @@ H3FusedParams h3_fused_params(const ggml_tensor* node);
 
 inline bool h3_segment_kind(std::int32_t kind) { return kind == H3_FUSED_SEG_MODULATE || kind == H3_FUSED_SEG_RESIDUAL; }
 
-// Whether the graph holds a SEG node.
-bool h3_has_segment_nodes(ggml_cgraph* graph);
+// The kinds TensorSharp's Metal DiT kernels run (tsg_metal_dit_segments.h): the SEG kinds and the pair rotary.
+inline bool h3_metal_kind(std::int32_t kind) { return h3_segment_kind(kind) || kind == H3_FUSED_PAIR_ROTARY; }
+
+// Whether the graph holds a node of those kinds.
+bool h3_has_metal_nodes(ggml_cgraph* graph);
+
+inline bool h3_int8rot_kind(std::int32_t kind) { return kind == H3_FUSED_I8ROT_TOKENS || kind == H3_FUSED_I8ROT_GEMM; }
+
+struct Int8Rot;
+
+// The rotated INT8 form's nodes: the tokens of x (F32 [K, T], or [2K, T] with swiglu) rotated in blocks of `group` and
+// rounded, and their product with `weight` ([N, T]). The offload runs them on ggml_cuda and on the CPU backend; a graph
+// holds them only where the builder found the form available (ggml_ops_graph_builder.cpp int8rot_product).
+ggml_tensor* h3_int8rot_tokens_node(ggml_context* ctx, ggml_tensor* x, int group, bool swiglu);
+ggml_tensor* h3_int8rot_gemm_node(ggml_context* ctx, ggml_tensor* tokens, const Int8Rot* weight, std::int64_t T);
+// The product with a LoRA update unmerged in its kernel (ggml_cuda: tsg_cuda_int8_rot.h cuda_int8_rot_gemm_lora): `lora` is
+// x (the rows the tokens were made from) then (down, up) per part; a = the slots with a part, b = the slot rows, f0 = 1
+// where x is fc1's [gate | value] read through its SwiGLU.
+ggml_tensor* h3_int8rot_lora_node(ggml_context* ctx, ggml_tensor* tokens, const Int8Rot* weight, std::int64_t T,
+                                  const std::vector<ggml_tensor*>& lora, int mask, std::int64_t slot_rows, bool swiglu);
 
 // A fused node of ne0 x ne1 F32 over `srcs` (null entries allowed); see above.
 ggml_tensor* h3_fused_node(ggml_context* ctx, std::int64_t ne0, std::int64_t ne1,
@@ -140,7 +169,8 @@ bool h3_fused_enabled();
 // cuDNN's fused SDPA serves the attentions it takes (ggml_cuda with cuDNN, TS_H3_CUDNN_ATTENTION not 0).
 bool h3_cudnn_attention_enabled();
 
-// TS_H3_CUDA_F32_PRODUCTS=1: the weight products of a wide graph on a pedantic F32 cuBLAS handle (ggml_cuda only).
+// TS_H3_CUDA_F32_PRODUCTS=1: the weight products of a wide graph in F32 on a pedantic cuBLAS handle (ggml_cuda only), the
+// block-quantized weights' included (dequantized per call): the F32 reference of the faster routes.
 bool h3_f32_products_enabled();
 
 #if defined(TSG_GGML_USE_CUDA)
@@ -150,8 +180,19 @@ bool h3_cublas_matmul_enabled();
 std::int64_t h3_cublas_min_rows();
 
 // Whether a DiT projection being built will run on cuBLAS BF16 or, with --diffusion-products int8, on the int8 route
-// (it then needs no q8_1 overflow guard; int8 takes Q6_K weights too).
+// (it then needs no q8_1 overflow guard; int8 takes Q6_K weights too), under MiniMax-H3's routes.
 bool h3_q4k_gemm_takes(const ggml_tensor* w, const ggml_tensor* x);
+
+// The same under a program's own routes (null: MiniMax-H3's): the predicate the run applies to the product
+// (dit_offload_compute), so a guard dropped at build time is dropped only where the run takes the product.
+struct DitWideRoutes;
+bool h3_wide_quant_takes(const ggml_tensor* w, const ggml_tensor* x, const DitWideRoutes* routes);
+
+// Whether a block-quantized `down` over the SwiGLU of the [gate | value] rows `gv` runs as one fused node on cuBLAS BF16
+// under `routes` (null: MiniMax-H3's): H3_FUSED_F16_GEMM over the quantized weight with f0 = 1, its GEMM reading the SwiGLU
+// as it narrows gv (ggml_cuda with the fused stages and the cuBLAS route on, gv wide enough; not under
+// --diffusion-products int8, whose SwigluFfn form is h3_int8_swiglu_ffn_takes, nor TS_H3_CUDA_F32_PRODUCTS).
+bool h3_wide_swiglu_takes(const ggml_tensor* down, const ggml_tensor* gv, const DitWideRoutes* routes);
 
 // Whether a projection with LoRA parts runs them unmerged in its own GEMM (H3_FUSED_LORA_KCAT): a Q4_K, Q6_K or BF16 w on
 // the BF16 route or, with --diffusion-products int8, in the int8 kernel (sm_80+, TS_H3_CUBLAS_MATMUL not 0, at least
@@ -175,7 +216,8 @@ struct DitWideRoutes
 {
     std::int64_t min_rows = 0;      // products take cuBLAS BF16 from this many rows (0: h3_cublas_min_rows())
     bool q6k = false;               // Q6_K weights take it as well as Q4_K (tsg_cuda_q6k_gemm_bf16)
-    bool strided_attention = false; // cuDNN also takes a query that is a strided view (cudnn_sdpa_node_wants)
+    bool q5k = false;               // Q5_K weights take it too (tsg_cuda_q5k_gemm_bf16)
+    bool strided_attention = false; // cuDNN also takes a query that is a strided view
     bool float_weights_on_ggml = false;   // BF16 weights keep ggml's products
 };
 

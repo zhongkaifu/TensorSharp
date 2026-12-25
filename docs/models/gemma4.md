@@ -243,8 +243,8 @@ residual += combined
 ### 3.3 Decode vs prefill
 
 Both are the same graph program at different widths (§8): a prompt chunk attends the cached prefix and its own rows, a
-decode row the padded cache window under a causal (or band) mask, and media soft tokens attend each other in both
-directions within their forward.
+decode row the padded cache window under a causal (or band) mask, and media soft tokens attend under the checkpoint's
+masks (§4.9, "How image rows attend").
 
 ## 4. Components in detail
 
@@ -434,6 +434,74 @@ learned 2D positions, an RMSNorm and a linear projection) rather than the SigLIP
 stack above, keeps the older letterboxed sizing it was validated on. Video frames
 use a fixed 70-soft-token budget with that older sizing.
 
+#### How image rows attend
+
+The towers' rows replace their placeholders in the prompt. What they read in the language model follows the
+checkpoint. The publisher's implementation (transformers `modeling_gemma4.py`: `Gemma4Model.forward` and
+`create_masks_for_vision_model`) reads `text_config.use_bidirectional_attention`:
+
+| Checkpoints | Published value | Reference masks | TensorSharp |
+|---|---|---|---|
+| E2B, E4B | `null` | causal on every layer, as text | the same |
+| 12B, 26B-A4B, 31B | `"vision"` | sliding-window layers: a row also reads the later rows of its own image, inside the window; full-attention layers: causal | every media row of a prompt step reads every other one, on every layer; a media prompt's steps lie on a fixed 512-row grid (not the reference's masks) |
+
+In the reference an image, or a video frame, is one block: the soft tokens between its begin and end markers. Blocks
+never read each other's later rows, audio rows are causal, and the rows generated after the prompt are causal. A GGUF
+does not carry the key. The published configs give `null` to exactly the two checkpoints with per-layer input embeddings
+(`hidden_size_per_layer_input` 256) and `"vision"` to the three without, so TensorSharp reads
+`gemma4.embedding_length_per_layer_input` (llama.cpp tells the same two checkpoints by their projector's width). The load
+line names the masks in use: `image rows attend causally` or `image rows attend every media row of their prompt step
+on every layer (a media prompt's steps lie on a fixed grid of positions)`.
+
+E2B and E4B attended under the second row's masks until this was measured against the reference. On 42 program-scored
+picture, frame-sequence, audio and video questions in 3 variants each (126 answers; M5 Pro, `ggml_metal`, greedy,
+`gemma-4-E4B-it-Q8_0.gguf` with its BF16 projector, llama.cpp b13665 on the same two files):
+
+| Gemma 4 E4B | Earlier masks | Causal (the reference) | llama.cpp b13665 |
+|---|---|---|---|
+| All 126 answers | 109 | 117 | 118 |
+| Charts (15), counting (6), frame sequences (9) | 12, 1, 3 | 15, 5, 5 | 15, 5, 6 |
+| Time to first token of an image request, median of 114 | 0.254 s | 0.253 s | 0.243 s |
+
+With causal masks every still-image answer is llama.cpp's answer, the wrong ones included; the one frame-sequence
+answer that still differs has 256 soft tokens a frame here (the reference processor's sizing) against llama.cpp's 121.
+A prefix cache written by a build that used the earlier masks on E2B or E4B is not reused.
+
+The 12B, 26B-A4B and 31B keep the masks they had. The reference's masks are implemented and tested for them (they are
+DiffusionGemma's), and were measured on the same questions without audio (120 answers; QAT UD-Q4_K_XL files):
+
+| Masks | 12B | 26B-A4B |
+|---|---|---|
+| TensorSharp's (every media row, every layer) | 113 | 118 |
+| The reference's (each image, sliding-window layers) | 116 | 112 |
+| Causal | 36 | 112 |
+| llama.cpp b13665 (the reference's) | 113 | 111 |
+
+The 12B's rows must read their image: its tower is an embedder, and the language model does the rest. On the 26B-A4B
+the reference's masks give llama.cpp's answers and lose six answers of TensorSharp's, five of them about a sequence of
+frames.
+
+Under these masks, which rows read each other is part of an answer, so it must not depend on what else the server does.
+The prompt fixes it: the media rows of one 512-row window of its positions read each other. A prefill step never ends
+between them, and the prefix cache shares a picture's rows only between prompts that hold the same media to the end of
+the window, as
+[prompts with media](../PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together)
+describes for every model. Before that, a prompt beside other requests' decode steps was prefilled 256 tokens at a time
+wherever that cut it, and the 26B-A4B answered differently on a busy server. The same 120 questions, one run of each
+arm, alone and while another client keeps a text request decoding (M5 Pro, `ggml_metal`, greedy, drafter off):
+
+| Gemma 4 26B-A4B | Steps end anywhere | Steps keep the rows together |
+|---|---|---|
+| Right answers alone | 118 | 118 |
+| Right answers beside a decoding request | 113 | 118, each of the 120 the same text as alone |
+| Time to first token beside it, median of 120 | 0.726 s | 0.746 s |
+| The same, prompts over 1,000 tokens, median of 9 | 3.83 s | 3.70 s |
+| The decoding request's rate over the run | 21.8 tokens/s | 21.5 tokens/s |
+| Its gap between tokens: median, 99th percentile, longest | 12.5, 372, 406 ms | 12.5, 373, 410 ms |
+
+With the preset's drafter on, the answers beside a decoding request are the same 120 again. E4B's causal masks have no
+such rows: it answers 117 of 126 alone and beside a decoding request, with the same answers.
+
 ### 4.10 Audio pipeline
 
 `Gemma4AudioPreprocessor` decodes WAV / MP3 / OGG, resamples to 16 kHz mono,
@@ -487,7 +555,7 @@ blk.{L}.attn_k_norm.weight
 blk.{L}.attn_output.weight
 blk.{L}.post_attention_norm.weight         # or attn_post_norm.weight
 blk.{L}.ffn_norm.weight
-blk.{L}.ffn_gate_up.weight                 # fused gate+up
+blk.{L}.ffn_gate_up.weight                 # fused gate+up (ggml_cuda keeps Q8_0 and Q4_K ones apart, §8)
 blk.{L}.ffn_down.weight
 blk.{L}.post_ffw_norm.weight               # or ffn_post_norm.weight
 blk.{L}.layer_output_scale.weight          # scalar [1]
@@ -530,12 +598,12 @@ the recipe through the runtime's hooks:
 | Rotary | `RotarySpec` with `rope_freqs` factors (`GraphOp.RopeExt` with a factor input) | NeoX local rotary at base 10 000; global rotary over 512 dims with the proportional factors |
 | Feed-forward | `EmitFeedForward`, `EmitRoutedExperts` | GeGLU; MoE layers: dense branch beside routed GeGLU experts over the fused `ffn_gate_up_exps` stack, with the router scale and per-expert output scale |
 | Per-layer embeddings | `EmitStreamInput` / `EmitPerLayerInputs` / `EmitBlockOutput` | token rows of `per_layer_token_embd` plus the normed model projection, gated into the stream after each layer |
-| Media | [`Gemma4RuntimeModel.Multimodal.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Multimodal.cs) | the towers' soft-token rows replace their placeholders before the `sqrt(n_embd)` scale (which skips them) and attend each other in both directions |
+| Media | [`Gemma4RuntimeModel.Multimodal.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Multimodal.cs) | the towers' soft-token rows replace their placeholders before the `sqrt(n_embd)` scale (which skips them) and attend under the checkpoint's masks (§4.9) |
 | MTP head | [`Gemma4RuntimeModel.Assistant.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Assistant.cs) | the gemma4-assistant drafter (§12) |
 
 The runtime pieces Gemma 4 added for everyone: per-layer key/value widths and KV head counts, KV-shared layers, rotary
-frequency factors on every executor (`Ops.RoPEExFactors`, a CUDA kernel, MLX `fast.rope` with frequencies), bidirectional
-media spans, a stage carry for values the stream input makes that later stages read, read-only attention over a trunk
+frequency factors on every executor (`Ops.RoPEExFactors`, a CUDA kernel, MLX `fast.rope` with frequencies), per-checkpoint
+masks over media rows (causal, each image's block on the sliding-window layers, or every media row of a forward), a stage carry for values the stream input makes that later stages read, read-only attention over a trunk
 layer's cache (`EmitCacheReadAttention`) and per-token family drafters (`FamilyTokenDrafter`).
 
 ## 8. Prefill and decode
@@ -554,9 +622,22 @@ its source's mask. On an M5 Pro (`ggml_metal`) E2B Q8_0 pp512 went 4,439 -> 10,5
 2,231 -> 3,662 (llama.cpp 3,660), with the greedy text of every check prompt byte-identical; a 3.3K-token prompt's TTFT 771 -> 319 ms
 (E2B) and 1,449 -> 927 ms (E4B). Decode steps, verify windows, drafting steps and steps that read every row's logits keep every row.
 
+A prompt's steps before its last (the 512-row steps of its rings and the scheduler's chunks) run for the caches they write
+alone: the walk ends before the KV-shared tail, without the last layer's feed-forward and without the head
+(`StandardDecoderModel.UnreadStreamFrom`), and on `ggml_cuda` and `ggml_vulkan` they overlap, the next one embedded, traced
+and built while the device runs the last (`OverlapsPromptSteps`). On `ggml_cuda` the causal masks are made on the device, and
+Q8_0 and Q4_K gate and up stay two weights, whose products and GeGLU ggml-cuda runs as one kernel. E4B Q8_0 on an A40, prompt
+tok/s before / after / llama.cpp b13665: 2K 7,982 / 9,641 / 6,993; 8K 7,982 / 10,424 / 9,410; 32K 7,203 / 9,923 / 8,799; 128K
+4,367 / 5,965 / 5,431.
+
 On one device a MoE layer norms its dense and routed outputs and adds them, as llama.cpp's graph does; tensor-parallel ranks
 keep `[dense | routed]` for their single all-reduce (one device had concatenated them too, and copied both halves back out).
 26B-A4B `ggml_metal` pp512 2,088 -> 2,228 tok/s (llama.cpp 2,218), the greedy text unchanged.
+
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs the routed experts of 26B-A4B's prompt steps
+on TensorSharp's own kernels ([design](../design/unified-execution.md)). Requests to the server on the 48 GB M5 Pro with the QAT
+`UD-Q4_K_XL` file (its experts are Q4_0): prompts of 507 / 2,178 / 8,536 tokens 1,663 / 1,812 / 1,750 -> 1,752 / 1,956 / 1,894
+tok/s (medians of 2 before, 4 after), decode 81.7 -> 81.6 tok/s, the same memory and the same greedy texts (16 of 16).
 
 On MLX the routed experts of one of MLX's own layouts (the QAT Q4_0 of 26B-A4B, Q4_K, Q8_0, ...) run from ONE device copy of
 each stack, which the loader makes in place of the members' copies: a decode row's top K and their weights stay on the device

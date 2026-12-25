@@ -56,15 +56,6 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- caches and state
 
-        /// <summary>A CSA layer keeps its compressed keys and its indexer's (both one row per 4 cells), an HCA layer its compressed
-        /// keys (one row per 128), in multiples of <see cref="CompressedRowAlignment"/> rows.</summary>
-        protected override ExtraCache[] ExtraCaches(int layer) => Ratio(layer) switch
-        {
-            CsaRatio => new[] { new ExtraCache(_headDim, CsaRatio, CompressedRowAlignment), new ExtraCache(_indexerDim, CsaRatio, CompressedRowAlignment) },
-            HcaRatio => new[] { new ExtraCache(_headDim, HcaRatio, CompressedRowAlignment) },
-            _ => Array.Empty<ExtraCache>(),
-        };
-
         /// <summary>
         /// The attention reads the compressed rows in views of this many (padded past the visible ones, masked): the caches hold
         /// whole multiples of it, so a short slot's view is a long one's (an HCA cache of a 512-cell slot held 4 rows, and read 4
@@ -92,17 +83,8 @@ namespace TensorSharp.Models
         private protected static int AttendedRawCells(int cells, int end)
             => (int)Math.Min(cells, ((long)end + RawCellAlignment - 1) / RawCellAlignment * RawCellAlignment);
 
-        protected override bool AttentionLayerHasState(int layer) => Ratio(layer) != 0;
-
         /// <summary>The compressors' states are read and written by the attention layers' own graph ops.</summary>
         protected override bool RecurrentMixerLowers => true;
-
-        protected override RecurrentState CreateRecurrentState(RankScope scope, int layer)
-        {
-            int ratio = Ratio(layer), cw = (ratio == CsaRatio ? 2 : 1) * _headDim;
-            return new CompressorState(scope.Allocator, ExecutorFor(scope.Allocator), StateRingRows(ratio), cw,
-                ratio == CsaRatio ? 2 * _indexerDim : 0);
-        }
 
         /// <summary>
         /// A rewind to <paramref name="target"/> keeps every compressor's window: the rows before it that the next block
@@ -125,16 +107,6 @@ namespace TensorSharp.Models
         /// <summary>The compressor rings are addressed by position: the prefix cache truncates a cached conversation where
         /// <see cref="LayerStatesKeepTruncation"/>, the raw rings (and V4.1's row replay) allow.</summary>
         protected override bool StatesRewindByPosition => true;
-
-        /// <summary>Each sequence's CSA attention, dense (all visible compressed rows within top-k) or selecting: the two emit
-        /// different graphs.</summary>
-        protected override string EmissionVariant(int[] counts, int[] starts)
-        {
-            if (!_ratios.Take(Config.NumLayers).Contains(CsaRatio)) return null;
-            var modes = new char[counts.Length];
-            for (int s = 0; s < counts.Length; s++) modes[s] = (starts[s] + counts[s]) / CsaRatio > _indexerTopK ? 's' : 'd';
-            return new string(modes);
-        }
 
         /// <summary>
         /// A compressed layer's per-sequence state: the projections of its compressor's last <see cref="StateRingRows"/> rows
@@ -322,7 +294,7 @@ namespace TensorSharp.Models
         private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GraphStep, StepFrame> _frames = new();
 
         /// <summary>A new step's values (the derived family's frame).</summary>
-        private protected virtual StepFrame NewFrame() => new StepFrame();
+        private protected abstract StepFrame NewFrame();
 
         /// <summary>The values of <paramref name="step"/> (empty on its first use).</summary>
         private protected StepFrame FrameOf(GraphStep step) => _frames.GetValue(step, _ => NewFrame());
@@ -335,55 +307,6 @@ namespace TensorSharp.Models
         }
 
         // ---------------------------------------------------------------- compressors
-
-        /// <summary>The compressors of a compressed layer over the step's rows <paramref name="x"/> (the block's normed input),
-        /// per sequence, before the attention reads their caches.</summary>
-        protected override void EmitAttentionInput(GraphStep step, int layer, int x)
-        {
-            NodesOf(step, layer);
-            int ratio = Ratio(layer);
-            if (ratio == 0) return;
-            EmitCompressor(step, layer, x, ratio, "attn_compressor", _headDim, cacheIndex: 0, indexer: false);
-            if (ratio == CsaRatio)
-                EmitCompressor(step, layer, x, ratio, "indexer_compressor", _indexerDim, cacheIndex: 1, indexer: true);
-        }
-
-        private void EmitCompressor(GraphStep step, int layer, int x, int ratio, string prefix, int head, int cacheIndex, bool indexer)
-        {
-            bool overlap = ratio == CsaRatio;
-            int rows = step.Rows;
-            int kvType = KvCacheGraphType;
-            // Every row's parts: the key part, and the score part plus the position embedding of the row's place in its block.
-            int kvAll = step.MatMul(LayerName(layer, prefix + "_kv.weight"), x);                            // [cw, rows]
-            int places = Follow(step, () =>
-            {
-                var values = new int[step.Rows];
-                for (int s = 0; s < step.Sequences; s++)
-                    for (int i = 0; i < step.Counts[s]; i++) values[step.First[s] + i] = (step.Starts[s] + i) % ratio;
-                return values;
-            });
-            int ape = step.Op(GraphOp.GetRows, step.Weight(LayerName(layer, prefix + "_ape.weight")), places);
-            int scoreAll = step.Op(GraphOp.Add, step.MatMul(LayerName(layer, prefix + "_gate.weight"), x), ape);
-            string norm = LayerName(layer, prefix + "_norm.weight");
-
-            for (int s = 0; s < step.Sequences; s++)
-            {
-                Slot slot = step.Slots[s];
-                var state = (CompressorState)step.SequenceState(s, layer);
-                int pooled = PoolCompressorBlocks(step, s, kvAll, scoreAll, indexer ? state.IndexerKv : state.Kv,
-                    indexer ? state.IndexerScore : state.Score, ratio, head, overlap, out CompressorBlocks blocks);
-                if (pooled >= 0)
-                {
-                    int n = blocks.Blocks;
-                    pooled = step.RmsNorm(pooled, norm);
-                    int rotated = RotateTail(step, step.Reshape(pooled, head, 1, n), head, 1, n, _ropeCompressed, blocks.Positions);
-                    int cacheTensorRows = (int)ExtraCacheOf(slot.K, layer, cacheIndex, step.RankIndex).Sizes[1];
-                    int cache = step.State(ExtraCacheOf(slot.K, layer, cacheIndex, step.RankIndex), kvType, head, cacheTensorRows, 1);
-                    step.Effect(step.Op(GraphOp.SetRows, cache, step.Reshape(rotated, head, n, 1), blocks.WriteRows));
-                }
-                PersistCompressorRing(step, blocks);
-            }
-        }
 
         /// <summary>What <see cref="PoolCompressorBlocks"/> made for one sequence: the number of blocks it pools, the inputs of their
         /// cache rows and rotary positions (and <see cref="RowsOf"/>, their cache rows at the step's current positions), and the
@@ -551,31 +474,6 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- projections and rotary
 
-        /// <summary>q: wq_a, its norm (kept: the indexer reads it), wq_b, a weightless RMS norm per head; k = v: wkv and its
-        /// norm. On a CSA layer also the indexer's queries (from the normed low-rank query) and head weights.</summary>
-        protected override bool EmitAttentionProjections(GraphStep step, int layer, int x, out int q, out int k, out int v)
-        {
-            LayerNodes nodes = NodesOf(step, layer);
-            // A tensor-parallel rank projects its own heads (attn_q_b's shard); the low-rank query, the K=V head and the
-            // indexer run whole on every rank (DeepSeek4RuntimeModel.TensorParallel.cs).
-            int rows = step.Rows, heads = StepHeads(step);
-            int qr = step.RmsNorm(step.MatMul(LayerName(layer, "attn_q_a.weight"), x), LayerName(layer, "attn_q_a_norm.weight"));
-            nodes.Qr = qr;
-            q = step.Reshape(step.MatMul(LayerName(layer, "attn_q_b.weight"), qr), _headDim, heads, rows);
-            q = step.Op(GraphOp.RmsNorm, stackalloc[] { q }, default, stackalloc[] { Config.Eps });
-            k = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv.weight"), x), LayerName(layer, "attn_kv_a_norm.weight"));
-            k = step.Reshape(k, _headDim, 1, rows);
-            v = k;
-            if (Ratio(layer) == CsaRatio)
-            {
-                int iq = step.Reshape(step.MatMul(LayerName(layer, "indexer.attn_q_b.weight"), qr), _indexerDim, _indexerHeads, rows);
-                nodes.IndexerQueries = RotateTail(step, iq, _indexerDim, _indexerHeads, rows, _ropeCompressed, step.Positions);
-                nodes.IndexerWeights = step.Op(GraphOp.Scale, stackalloc[] { step.MatMul(LayerName(layer, "indexer.proj.weight"), x) }, default,
-                    stackalloc[] { 1f / MathF.Sqrt((float)_indexerDim * _indexerHeads) });
-            }
-            return true;
-        }
-
         /// <summary>The layer's rotary on the queries' and the key's last dims; the key is rounded to F16 as the cache holds it
         /// (the rows a prompt chunk attends are the cached ones, as the legacy engines read them).</summary>
         protected override void EmitQueryKey(GraphStep step, int layer, ref int q, ref int k)
@@ -589,8 +487,8 @@ namespace TensorSharp.Models
                 stackalloc long[] { GraphFormat.F32 });
         }
 
-        /// <summary>The rotated key rows as the cache's trained rounding leaves them before its F16 store (V4: as they are).</summary>
-        private protected virtual int RoundKey(GraphStep step, int k) => k;
+        /// <summary>The rotated key rows as the cache's trained rounding leaves them before its F16 store.</summary>
+        private protected abstract int RoundKey(GraphStep step, int k);
 
         /// <summary>x [d, heads, n] (contiguous) with its last rotary dims rotated at <paramref name="positions"/> (I32 [n]): the
         /// rest as it is, the tail through ggml_rope_ext, joined again. Both parts are read as strided views of x (as the legacy
@@ -626,61 +524,8 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- attention
 
-        protected override int EmitAttentionCore(GraphStep step, int layer, int x, int s, int q, int k, int v, int mask, int keys,
-            in AttentionKeys layout, float scale)
-        {
-            if (step.FloorOf(s) > 0)
-                throw new NotSupportedException($"{Family}: an attention floor (a draft layer's) is not supported.");
-            int count = step.Counts[s], start = step.Starts[s], end = start + count, ratio = Ratio(layer);
-            Slot slot = step.Slots[s];
-            int kvType = KvCacheGraphType;
-            Tensor raw = slot.K[layer][step.RankIndex];
-            int cells = (int)raw.Sizes[1], attended = AttendedRawCells(cells, end);
-            int keysAll = RawKeys(step, raw, cells, attended);
-            int maskAll = RawMask(step, s, cells, attended);
-            int visible = ratio == 0 ? 0 : end / ratio;
-            bool gathered = false;
-            if (visible > 0)
-            {
-                Tensor compressed = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
-                int compressedRows = (int)compressed.Sizes[1];
-                int padded = PaddedCompressedRows(compressedRows, end, ratio);
-                long rowBytes = RowBytes(kvType, _headDim);
-                int cache = step.State(compressed, kvType, _headDim, compressedRows, 1);
-                int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);
-                int compressedMask = CompressedMask(step, s, ratio, padded, e => PaddedCompressedRows(compressedRows, e, ratio));
-                bool selects = ratio == CsaRatio && visible > _indexerTopK;
-                if (selects && GathersDecodeKeys(step, s))
-                {
-                    // A decode row past top-k on ggml_cuda: its selection's rows gathered after the raw cells (the legacy's KGATHER),
-                    // each with its visibility, instead of every compressed row concatenated under the selection's mask: the keys a
-                    // step copies and attends stop growing with the context. Every pick is live here (more rows are visible than
-                    // top-k, and each visible row's score is finite), so a pick's visibility is the selection mask's value at it.
-                    int topK = Math.Min(padded, _indexerTopK);
-                    int ids = step.Reshape(SelectPicks(step, layer, s, compressedMask, padded, out _), topK);
-                    int rows = step.Op(GraphOp.Cast, stackalloc[] { step.Op(GraphOp.GetRows, step.View2(cache, _headDim, padded, rowBytes, 0), ids) },
-                        stackalloc long[] { kvType });                                                         // [head, top-k]
-                    int seen = step.Op(GraphOp.GetRows, step.Reshape(compressedMask, 1, padded), ids);             // [1, top-k]
-                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, step.Reshape(rows, _headDim, topK, 1) }, stackalloc long[] { 1 });
-                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll,
-                        step.Op(GraphOp.Cast, stackalloc[] { step.Reshape(seen, topK, 1) }, stackalloc long[] { GraphFormat.F16 }) }, stackalloc long[] { 0 });
-                    gathered = true;
-                }
-                else
-                {
-                    if (selects) compressedMask = SelectRows(step, layer, s, compressedMask, padded);
-                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
-                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, compressedMask }, stackalloc long[] { 0 });
-                }
-            }
-            bool promptChunk = step.PromptChunks && count > SmallChunkRows;
-            // A selecting CSA layer's rows see at most the window and the top-k: on ggml_cuda that bound lets a prompt chunk's rows
-            // over a long window attend only those keys (ggml's sparse flash attention, from 4,096 keys on). A gathered decode row's
-            // keys are only those.
-            int kvMax = _backend == BackendType.GgmlCuda && !gathered && ratio == CsaRatio && visible > _indexerTopK ? _window + _indexerTopK : 0;
-            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, kvMax: kvMax, promptChunk: promptChunk,
-                sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
-        }
+        /// <summary>Every layer attends through the family's own core (<see cref="EmitAttentionCore"/>).</summary>
+        protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => false;
 
         /// <summary>The first <paramref name="attended"/> of the raw cache's <paramref name="cells"/> cells as keys [d, attended, 1].</summary>
         private protected int RawKeys(GraphStep step, Tensor raw, int cells, int attended)
@@ -763,14 +608,6 @@ namespace TensorSharp.Models
             return node;
         }
 
-        /// <summary>A CSA layer's selection past top-k: the lightning indexer's scores of the visible rows (the heads' rectified
-        /// dot products with the indexer keys, weighted), its top-k, and the mask kept to those.</summary>
-        private int SelectRows(GraphStep step, int layer, int s, int mask, int padded)
-        {
-            int picks = SelectPicks(step, layer, s, mask, padded, out int score);
-            return step.Op(GraphOp.TopKMask, stackalloc[] { mask, picks, score }, stackalloc long[] { 1, 0, 0 });
-        }
-
         /// <summary>Whether sequence <paramref name="s"/>'s attention past top-k reads its selection's rows gathered: one decode row
         /// on ggml_cuda (the legacy's KGATHER) and on direct CUDA (the legacy direct-CUDA engine's top-k list); the keys stop
         /// growing with the context. Elsewhere the selection masks every compressed row (the frozen lanes' arithmetic).</summary>
@@ -779,30 +616,6 @@ namespace TensorSharp.Models
 
         /// <summary>Tests and diagnosis: a decode row's selection masks every compressed row, as on the frozen lanes.</summary>
         internal bool DecodeGatherDisabledForTests { get; set; }
-
-        /// <summary>The lightning indexer's scores [padded, count] of sequence <paramref name="s"/>'s rows (in <paramref name="score"/>)
-        /// and each row's top-k picks of them [top-k, count] (I32).</summary>
-        private int SelectPicks(GraphStep step, int layer, int s, int mask, int padded, out int score)
-        {
-            LayerNodes nodes = NodesOf(step, layer);
-            int count = step.Counts[s], first = step.First[s];
-            const long f = sizeof(float);
-            int queries = nodes.IndexerQueries, weights = nodes.IndexerWeights;
-            if (step.Sequences > 1)
-            {
-                queries = step.Cont(step.View3(queries, _indexerDim, _indexerHeads, count, _indexerDim * f, (long)_indexerDim * _indexerHeads * f,
-                    first * (long)_indexerDim * _indexerHeads * f));
-                weights = step.Cont(step.View2(weights, _indexerHeads, count, _indexerHeads * f, first * _indexerHeads * f));
-            }
-            Tensor indexerCache = ExtraCacheOf(step.Slots[s].K, layer, 1, step.RankIndex);
-            int kvType = KvCacheGraphType;
-            long rowBytes = RowBytes(kvType, _indexerDim);
-            int cache = step.State(indexerCache, kvType, _indexerDim, indexerCache.Sizes[1], 1);
-            int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
-                stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
-            score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, mask });      // [padded, count]
-            return RowPicks(step, score, Math.Min(padded, _indexerTopK));
-        }
 
         /// <summary>
         /// Each row's <paramref name="k"/> best picks of <paramref name="score"/> [n, rows], as a contiguous I32 [k, rows]. TopK

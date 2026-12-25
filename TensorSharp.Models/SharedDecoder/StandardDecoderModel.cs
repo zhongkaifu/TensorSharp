@@ -62,15 +62,18 @@ namespace TensorSharp.Models
 
         private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
 
-        /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes (all of a step's pipelined
+        /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows that ends at position
+        /// <paramref name="end"/> takes (all of a step's pipelined
         /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>; on direct CUDA at most its lone prompt
-        /// step, the rows the device's room holds), else on direct CUDA its lone prompt
+        /// step, the rows the device's room holds), else for a mixture of many routed experts on ggml_cuda the chunks that take the
+        /// least time (<see cref="ExpertPromptChunkRows"/>), else on direct CUDA its lone prompt
         /// step (the activations the device's room holds, at most 2,048 rows: its products of prompt rows cost about the same at
         /// any rows, so 256-row chunks were slower than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere
-        /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides both.</summary>
-        private int PipelinedChunkRows(int rows) => PromptChunkTokensForTests
+        /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides them all.</summary>
+        private int PipelinedChunkRows(int rows, int end = 0) => PromptChunkTokensForTests
             ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
                 : PipelinedPromptChunkRows(rows) is > 0 and int family ? (_backend == BackendType.Cuda ? Math.Min(family, CudaPipelinedChunkRows) : family)
+                : ChunksByExpertCost ? ExpertPromptChunkRows(rows, end)
                 : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
 
         /// <summary>A family's rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes on its placement (0: the
@@ -300,9 +303,6 @@ namespace TensorSharp.Models
 
         /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>, draft layers included).</summary>
         private protected bool ValueIsKeyOf(int layer) => (uint)layer < (uint)_valueIsKey.Length && _valueIsKey[layer];
-
-        /// <summary>Whether some layer's attention geometry differs from the default or shares another layer's cache.</summary>
-        private protected bool HeterogeneousAttention => _heterogeneousAttention;
 
         /// <summary>Read the family's per-layer geometry and KV sources once (decoder and draft layers).</summary>
         private void BuildAttentionGeometry()
@@ -797,6 +797,7 @@ namespace TensorSharp.Models
             if (_backend == BackendType.GgmlMetal && GgmlBasicOps.GetAsyncCompute())
                 GgmlBasicOps.SetAsyncCompute(false);
             System.Threading.Tasks.Task prefault = null, kernels = null;
+            TensorSharp.Runtime.StartupTimeline.Lap("family configuration and tokenizer");
             try
             {
                 BuildAttentionGeometry();
@@ -815,15 +816,24 @@ namespace TensorSharp.Models
                 BuildMesh(executionIdentity);
                 ValidateSharedKvStages();
                 double meshSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("devices");
                 JoinWeightPrefault(prefault);
                 prefault = null;
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: page-cache warm-up joined");
                 LoadWeights();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: tensors mapped and read");
                 FuseProjections();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: projections fused");
                 DetectMoeLayers();
                 StartExpertPrefetch();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: expert layers found, their read-ahead started");
                 // Families reshape loaded weights here, while every host copy still exists:
                 // residency below may release them (direct and GGML CUDA preloads).
                 PrepareLoadedWeights();
+                // The bytes of what was fused, here and by the family, all together; a device that takes them from the files
+                // leaves them there (UploadDeviceWeights).
+                if (!UploadsFusedWeightsFromTheFiles) CompleteFusionCopies();
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: family reshapes, fused bytes");
                 if (!multiDevice)
                     ApplyModelAlignedKvCacheDefault(_quantWeights);
                 if (_mesh.TensorParallel > 1)
@@ -836,6 +846,7 @@ namespace TensorSharp.Models
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
                 double weightsSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("weights: shards and explicit placement");
                 // The devices' lazily loaded kernel modules load beside the weight upload (GLM-5.3 Flash, direct CUDA over four
                 // A40s: 153-175 ms a device that the warm-up's first stage runs spent one device after another).
                 kernels = StartKernelPreload();
@@ -843,14 +854,17 @@ namespace TensorSharp.Models
                 JoinKernelPreload(kernels);
                 kernels = null;
                 double residencySeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("weights resident (kernel modules beside)");
 
                 int maxContext = ResolveConfiguredContextLength();
-                int initial = PrimaryCacheAllocationLength(InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext), maxContext);
+                _plannedCacheCells = InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext);
+                int initial = PrimaryCacheAllocationLength(_plannedCacheCells, maxContext);
                 if (initial < maxContext)
                     Console.WriteLine($"Initial {_backend} KV cache allocation: {initial} tokens (grows on demand up to {maxContext}).");
                 InitCaches(initial, maxContext);
                 InitRecurrentStates();
                 double cachesSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("caches and recurrent states");
                 if (IsGgmlBackend)
                 {
                     PlanExpertPlacement();
@@ -865,6 +879,7 @@ namespace TensorSharp.Models
                 }
                 RefuseHostServedExpertScales();
                 double expertsSeconds = phases.Elapsed.TotalSeconds;
+                TensorSharp.Runtime.StartupTimeline.Lap("expert plan and device uploads");
                 StartHostWarm();
                 PreReplicateNormWeights();
                 // A multi-node pipeline's nodes agree whether its prompts pipeline over them (PipelinedPrompt.cs).
@@ -876,6 +891,7 @@ namespace TensorSharp.Models
                     $", the rest {phases.Elapsed.TotalSeconds - expertsSeconds:F1}s.");
                 if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
                     Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");
+                TensorSharp.Runtime.StartupTimeline.Lap("the rest of the decoder's load");
             }
             catch
             {
@@ -937,7 +953,7 @@ namespace TensorSharp.Models
         private void BeginEmbeddingStep(int[] tokens)
         {
             StepTokens = tokens;
-            _mediaRows = null;   // the media rows a forward opens its masks for are its own (InjectMedia)
+            _visionRows = null;   // the vision rows a forward opens its masks for are its own (InjectMedia)
             _injectedRows = null;
         }
 
@@ -950,17 +966,29 @@ namespace TensorSharp.Models
 
         private void FuseProjections()
         {
-            int fusedQkv = 0;
-            for (int l = 0; l < TotalLayers; l++)
+            // The fusions' bytes are read together, by several workers, once the family has reshaped its weights too, or left in
+            // the files for the device's upload to read (ModelBase.BeginFusionCopies).
+            BeginFusionCopies();
+            try
             {
-                if (OwnsLayer(l) && PhysicalLayer(l) == l && FusesQkv(l) && TryFuseQkvWeights(l))
-                    fusedQkv++;
+                int fusedQkv = 0;
+                for (int l = 0; l < TotalLayers; l++)
+                {
+                    if (OwnsLayer(l) && PhysicalLayer(l) == l && FusesQkv(l) && TryFuseQkvWeights(l))
+                        fusedQkv++;
+                }
+                if (fusedQkv > 0)
+                    Console.WriteLine($"  Fused projections: {fusedQkv} QKV");
+                if (AttentionProjectionsHaveBiases)
+                    FuseProjectionBiases();
+                FuseGateUpWeights();
             }
-            if (fusedQkv > 0)
-                Console.WriteLine($"  Fused projections: {fusedQkv} QKV");
-            if (AttentionProjectionsHaveBiases)
-                FuseProjectionBiases();
-            FuseGateUpWeights();
+            catch
+            {
+                // The load is failing: the listed copies are not made (the model is disposed with its buffers).
+                AbandonFusionCopies();
+                throw;
+            }
 
             _qkvFused = new bool[TotalLayers];
             _gateUpFused = new bool[TotalLayers];
@@ -1024,22 +1052,35 @@ namespace TensorSharp.Models
         internal static readonly System.Threading.AsyncLocal<int?> InitialCacheLengthForTests = new();
 
         /// <summary>
-        /// The primary cache's cells at load. Where recorded steps bind slots (<see cref="SlotBoundPolicies"/>, the CUDA executor)
-        /// a unified model serves every request in a slot of its own (<see cref="EnsureSequenceSlot"/>), and the primary serves
-        /// only the warm-up and the paths outside the scheduler, growing on demand (<see cref="EnsureCacheCapacity"/>): it starts
-        /// at a fresh slot's size, and MAX_CONTEXT bounds the window without committing it. Allocated at an explicit 131,072-token
-        /// window, Qwen3.8-27B's primary held 8.5 GB no request used (26,297 against 19,769 MiB at 32,768 tokens), and a 24 or
-        /// 32 GB card then had no room for a 47K-token request's slot (CUDA error 2, HTTP 500; issue #376). An explicit
-        /// TS_KV_INITIAL_TOKENS (<paramref name="initial"/> holds it) bounds it but never makes it larger than a fresh slot: the
-        /// issue #383 configuration's TS_KV_INITIAL_TOKENS=8192 held an 8,192-cell primary (730 MiB of Qwen3.8-27B's F16 K/V
-        /// and states) no request ran in.
+        /// The primary cache's cells at load. A unified model serves every request in a slot of its own
+        /// (<see cref="EnsureSequenceSlot"/>), and the primary serves only the warm-up and the paths outside the scheduler, growing
+        /// on demand (<see cref="EnsureCacheCapacity"/>). Where recorded steps bind slots (<see cref="SlotBoundPolicies"/>, the
+        /// CUDA executor) and where the executor keeps device copies apart from the host tensors (<see cref="KeepsSlotMirrors"/>:
+        /// ggml_cuda, ggml_vulkan) it starts at a fresh slot's size, and MAX_CONTEXT bounds the window without committing it.
+        /// Allocated at an explicit 131,072-token window, Qwen3.8-27B's primary held 8.5 GB no request used (26,297 against
+        /// 19,769 MiB at 32,768 tokens), and a 24 or 32 GB card then had no room for a 47K-token request's slot (CUDA error 2,
+        /// HTTP 500; issue #376); on ggml_cuda the load's warm-up bound the primary whole, 2,760 MiB of a 24 GB card for Gemma 4
+        /// 26B-A4B, and the third 128K-token prompt found no room for its slot. An explicit TS_KV_INITIAL_TOKENS
+        /// (<paramref name="initial"/> holds it) bounds it but never makes it larger than a fresh slot: the issue #383
+        /// configuration's TS_KV_INITIAL_TOKENS=8192 held an 8,192-cell primary (730 MiB of Qwen3.8-27B's F16 K/V and states)
+        /// no request ran in. Elsewhere (Metal, whose caches are the host tensors, committed as they are written; the CPUs; a
+        /// placement whose requests run on the primary) it takes <paramref name="initial"/>.
         /// </summary>
         private int PrimaryCacheAllocationLength(int initial, int maxContext)
         {
-            if (!SlotBoundPolicies || LayerSplitGroup != null)
+            if (LayerSplitGroup != null || !(SlotBoundPolicies || (KeepsSlotMirrors && !(_tpGroup?.NodeCount > 1))))
                 return initial;
             return Math.Max(1, Math.Min(Math.Min(maxContext, FreshSlotTokens), initial));
         }
+
+        /// <summary>The cells the load would have given the primary cache (<see cref="PrimaryCacheAllocationLength"/>'s first
+        /// answer: an explicit window whole), which the expert placement keeps room for beside the experts
+        /// (<see cref="CacheBytes"/>): a request at that window takes them in a slot of its own.</summary>
+        private int _plannedCacheCells;
+
+        /// <summary>The executor binds host tensors into device copies of their own (ggml_cuda, ggml_vulkan): what a cache holds on
+        /// the device is a mirror, made when a graph first binds it.</summary>
+        private bool KeepsSlotMirrors => GraphExecutor is { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } };
 
         /// <summary>The primary cache's cells, whichever cache is active (tests).</summary>
         internal int PrimaryCacheCapacityForTests => _activeKey == null ? _cacheCapacity : _primary?.Capacity ?? 0;
@@ -1052,6 +1093,7 @@ namespace TensorSharp.Models
             InitRingCaches();
             (_cacheK, _cacheV) = AllocateCaches(initial);
             _cacheSeqLen = 0;
+            _cacheReached = 0;
             _cacheTouched = 0;
         }
 
@@ -1128,6 +1170,7 @@ namespace TensorSharp.Models
             _pendingPositionTable = null;
             _replaySkipped.Clear();
             _cacheSeqLen = 0;
+            _cacheReached = 0;
             _linearTicks = _attnTicks = _normTicks = _embTicks = _lmHeadTicks = _logitsCopyTicks = 0;
             _forwardCount = 0;
             _forwardSw.Reset();
@@ -1157,18 +1200,20 @@ namespace TensorSharp.Models
             if (_anyRecurrent && tokenCount != _cacheSeqLen)
             {
                 // A family whose states keep a rewind (LayerStatesKeepTruncation: states addressed by position) keeps them.
-                if (tokenCount != 0 && !StatesKeepTruncation(_cacheSeqLen, tokenCount))
+                if (tokenCount != 0 && !StatesKeepTruncation(_cacheSeqLen, tokenCount, ActiveReached))
                     throw new NotSupportedException(
                         $"{Config.Architecture} has recurrent layers: its cache truncates only to its length or to zero, not {tokenCount}.");
                 if (tokenCount == 0) ResetRecurrentPrimary();
             }
-            if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))
+            if (tokenCount != _cacheSeqLen && !RingsKeepTruncation(ActiveReached, tokenCount))
                 throw new NotSupportedException(
-                    $"{Config.Architecture}: its sliding-window rings overwrote positions a {tokenCount}-token history reads (length {_cacheSeqLen}).");
+                    $"{Config.Architecture}: its sliding-window rings overwrote positions a {tokenCount}-token history reads (length {_cacheSeqLen}, " +
+                    $"written up to {ActiveReached}).");
             if (tokenCount != _cacheSeqLen && ReplaySkipBlocks(_replaySkipped, tokenCount))
                 throw new NotSupportedException(
                     $"{Config.Architecture}: a {tokenCount}-token history's window reaches positions its row replay skipped.");
             TrimReplaySkipped(_replaySkipped, tokenCount);
+            NoteActiveRewind(tokenCount);
             base.TruncateKVCacheCore(tokenCount);
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
             foreach (Tensor t in AllCacheTensors(_cacheV)) InvalidateTensorDeviceCache(t);
@@ -1247,7 +1292,7 @@ namespace TensorSharp.Models
             try
             {
                 // Over local whole-layer stages the chunks pipeline: each stage works on its own chunk at once.
-                if (tokens is { Length: > 2 } && PipelinesPrompt(tokens.Length - 1))
+                if (tokens is { Length: > 2 } && PipelinesPrompt(tokens.Length - 1, _cacheSeqLen + tokens.Length - 1))
                 {
                     TryRunPipelinedPrompt(tokens, tokens.Length - 1);
                     return ForwardCore(new[] { tokens[^1] });
@@ -1256,7 +1301,22 @@ namespace TensorSharp.Models
                 // (~heads x chunk x context). Media carry positions within one forward, so they are not chunked, and a
                 // multi-node pipeline's per-op stage protocol is not chunked (its graph steps are, as one process's).
                 if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || (IsMultiNodePipeline && !RunsNodeGraphs))
-                    return ForwardCore(tokens);
+                {
+                    long arenas = _inWarmup && ChunksTeachPromptRows ? StepArenaBytesMost() : -1;
+                    float[] logits;
+                    try { logits = ForwardCore(tokens); }
+                    catch (InvalidOperationException ex) when (_inWarmup && ChunksByExpertCost && tokens is { Length: > 2 } && IsGraphAllocationFailure(ex))
+                    {
+                        // The devices have no room for the widest chunk (a model that only just fits): the warm-up leaves the stages'
+                        // arenas the size of the chunks they do have room for. (Its state is thrown away, so a stage may run rows twice.)
+                        LearnPromptRowBytesFromFailure(ex.Message, tokens.Length);
+                        FreeGraphMemory();
+                        TryRunPipelinedPrompt(tokens, tokens.Length - 1);
+                        return ForwardCore(new[] { tokens[^1] });
+                    }
+                    if (arenas >= 0) LearnPromptRowBytes(arenas, tokens.Length);
+                    return logits;
+                }
                 int last = tokens.Length - 1;
                 // The chunks' steps overlap on the device across chunk boundaries too (InRingSteps' scopes nest in this one).
                 IDisposable overlap = null;
@@ -1292,14 +1352,14 @@ namespace TensorSharp.Models
             if (tokens.Length == 0) throw new ArgumentException("A forward needs at least one token.", nameof(tokens));
             // A multi-node pipeline runs the per-op stage protocol where its stages do not run as graphs (NodePipeline).
             if (IsMultiNodePipeline && !RunsNodeGraphs)
-                return tokens.Length > _maxSequenceStepRows
+                return RunsInPieces(tokens.Length)
                     ? InRingSteps(tokens, true, (piece, _) => ForwardDistributedPipeline(piece))
                     : ForwardDistributedPipeline(tokens);
             // A long plain forward over local whole-layer stages (a prefill the CLI or a library caller hands in one call) runs
             // as a refill does: its rows but the last pipelined over the stages, which would otherwise take its steps one stage
             // after another (DeepSeek V4.1 UD-IQ2_XXS over four ggml_cuda A40 stages: a 4,096-token prompt in 5.1 s one stage
             // after another and 3.8 s pipelined, against the legacy engine's 4.0 s).
-            if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1))
+            if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1, _cacheSeqLen + tokens.Length - 1))
                 return ForwardRefillCore(tokens);
             bool call = BeginReplayCall(tokens.Length);
             try
@@ -1316,7 +1376,7 @@ namespace TensorSharp.Models
 
         private float[] RunSequence(int[] tokens, bool wantLogits)
         {
-            if (tokens.Length > _maxSequenceStepRows)
+            if (RunsInPieces(tokens.Length))
                 return InRingSteps(tokens, wantLogits, RunSequence, overlapSteps: true);
             SettlePendingVerify();
             int seqLen = tokens.Length;
@@ -1324,6 +1384,8 @@ namespace TensorSharp.Models
             EnsureCacheCapacity(checked(start + seqLen));
             PrepareWrite(_cacheK, start);
             _forwardSw.Start();
+            int ropeDelta = _ropeDelta;
+            Tensor hidden = null;
             try
             {
                 var positions = BeginRotaryPositions(start, seqLen);
@@ -1334,7 +1396,7 @@ namespace TensorSharp.Models
                 PackedPromptEmbedding packed = prompt && !media && positions.Table == null
                     ? PreparePackedPromptEmbedding(tokens) : null;
                 // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
-                Tensor hidden = packed == null ? EmbedForNode(tokens) : null;
+                hidden = packed == null ? EmbedForNode(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
                 if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
@@ -1351,8 +1413,25 @@ namespace TensorSharp.Models
                 float[][] graphLogits = null;
                 // A driven request's media prompt also returns its last final hidden row (ForwardUnifiedMediaRows).
                 float[][] lastHidden = wantLogits && _promptHiddenOut != null ? new[] { _promptHiddenOut } : null;
-                if (RunFollowingDFlash(ref dflash, plan => TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
-                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed)))
+                bool RunGraph(DFlashFollowPlan plan)
+                {
+                    for (int attempt = 0; ; attempt++)
+                        try
+                        {
+                            if (_activeKey != null && ForwardAllocationFailureForTests?.Invoke(new[] { _activeKey }, new[] { seqLen }) == true)
+                                throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+                            return TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
+                                wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed);
+                        }
+                        // A request's chunk that runs here and not as a step over slots (a prompt with media): what no running
+                        // request uses makes its graph's room as it does theirs (TryForwardSlotsInCalls). The failed allocation
+                        // wrote no state.
+                        catch (InvalidOperationException ex) when (_activeKey != null && attempt < 2 && _mesh.IsSingleDevice && IsGraphAllocationFailure(ex))
+                        {
+                            FreeGraphMemory(last: attempt > 0);
+                        }
+                }
+                if (RunFollowingDFlash(ref dflash, RunGraph))
                 {
                     hidden?.Dispose();
                     _cacheDeviceDirty = true;
@@ -1378,6 +1457,12 @@ namespace TensorSharp.Models
                 hidden.Dispose();
                 _cacheSeqLen += seqLen;
                 return logits;
+            }
+            catch
+            {
+                hidden?.Dispose();
+                _ropeDelta = ropeDelta;   // none of these rows ran: the next forward continues where the last one ended
+                throw;
             }
             finally
             {
@@ -1463,6 +1548,8 @@ namespace TensorSharp.Models
         /// <paramref name="hidden"/> is the embedded rows, which become the residual stream first (<see cref="ApplyStreamInput"/>).</summary>
         private Tensor RunLayers(Tensor hidden, TokenPositions positions, SlotBatch batch, Action<int, Tensor> beforeLayer = null)
         {
+            if (batch != null) NoteRowsWritten(batch.Slots, batch.Starts, batch.Counts);
+            else _cacheReached = Math.Max(ActiveReached, _cacheSeqLen + (int)hidden.Sizes[0]);
             int stage = 0;
             Tensor[] ranks = null;
             // A node of a multi-node pipeline runs its own layers, starting on its first local stage.

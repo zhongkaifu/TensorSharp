@@ -374,7 +374,10 @@ phase, as the earlier bespoke pipeline did:
   `WanTransformer` emits the DiT as one `GraphProgram` a step. A replayable plan per
   shape is compiled on the first step and replayed on the later ones.
   - On the GGML backends (`GgmlGraphExecutor`) the program is the earlier native
-    DiT graph node for node. That covers flash attention over F16 keys and values
+    DiT graph node for node, except that the interleaved rotary embedding of q and
+    k is a `PairRotary` region the executor lowers (one Metal kernel on
+    `ggml_metal`; the same bits as the earlier graph's stride-2 views). That
+    covers flash attention over F16 keys and values
     on the 3D-RoPE self-attention, feed-forward chunks of 256 MB over tokens, and
     two token segments at different timesteps for TI2V-5B image-to-video (the
     conditioning frame's tokens at t=0, diffusers `expand_timesteps` semantics,

@@ -708,4 +708,60 @@ public sealed class QwenImage21DenoiserTests : IDisposable
         // As the model's session does when it retires: the devices' configuration ends with the denoiser.
         finally { context.ReleasePoolForDisposal(); }
     }
+
+    /// <summary>
+    /// The transformer sharded over two GPUs (--tp 2: half the heads and MLP columns a rank, two exact sums a block): every
+    /// prediction of a guided request against one GPU's, both branches over three steps, the later ones from the prefix cache.
+    /// Those cached steps ended the process: a rank's graph took the offload's segment node for a gated residual, which only a
+    /// graph run alone executes (GraphRankedWideProgramTests). Plain and with a LoRA plug-in (each rank's own factors), on the
+    /// small transformer (explicit attention) and the wide one (flash attention, a DoRA and norm replacements). A rank computes
+    /// fewer heads and columns a product and on ggml's own kernels, so its values round differently: 7e-4 of the largest value
+    /// apart at most on an A40, the same on two GPUs and on two emulated ones. A missing or doubled sum is off by O(1).
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TensorParallelStepsOnTwoGpusMatchOneGpu(bool wide)
+    {
+        const double Tolerance = 2e-3;
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        string dit = wide ? QwenImage21WideFixture.WriteTransformer(_dir, fused: true) : WriteTransformer(_dir, fused: true);
+        string loraPath = wide ? QwenImage21WideFixture.WriteLora(_dir) : WriteLora(_dir);
+        var request = wide ? QwenImage21WideFixture.Request(1, 31) : Request(1, 31);
+        var branches = CfgBranches(request, wide ? QwenImage21WideFixture.HeadDim : HeadDim, 77);
+        List<float[]> want, wantLora;
+        using (var one = new QwenImage21Denoiser(dit, BackendType.GgmlCuda) { FreeMemory = () => -1 })
+        using (var set = QwenImage21LoraSet.Load(new[] { new LoraSpec(loraPath, 0.8f) }, one.Weights.Gguf, "", BackendType.GgmlCuda, 1))
+        {
+            want = CfgTrajectory(one, branches, request.References, request.Target, null).Velocities;
+            wantLora = CfgTrajectory(one, branches, request.References, request.Target, set).Velocities;
+        }
+        var context = new GgmlContext(new[] { 0, 1 }, GgmlBackendType.Cuda);
+        var group = new GgmlTensorParallelGroup(context);
+        try
+        {
+            using var sharded = new QwenImage21Denoiser(new QwenImage21Weights(dit), BackendType.GgmlCuda, null, null, group) { FreeMemory = () => -1 };
+            Assert.Equal(2, sharded.TensorParallelRanks);
+            using var set = QwenImage21LoraSet.Load(new[] { new LoraSpec(loraPath, 0.8f) }, sharded.Weights.Gguf, "", BackendType.GgmlCuda, 2);
+            var (got, modes) = CfgTrajectory(sharded, branches, request.References, request.Target, null);
+            Assert.Equal(new[] { QwenImage21Denoiser.Mode.Extract, QwenImage21Denoiser.Mode.Cached, QwenImage21Denoiser.Mode.Cached },
+                modes.Where((_, i) => i % 2 == 0));
+            List<float[]> gotLora = CfgTrajectory(sharded, branches, request.References, request.Target, set).Velocities;
+            double worst = 0;
+            for (int i = 0; i < want.Count; i++)
+            {
+                var (rel, relL2) = Compare(want[i], got[i]);
+                var (relLora, relL2Lora) = Compare(wantLora[i], gotLora[i]);
+                _output.WriteLine($"{(wide ? "wide" : "small")} step {i / 2 + 1} branch {i % 2}: two ranks vs one GPU max {rel:E3} (L2 {relL2:E3}); " +
+                                  $"with LoRA max {relLora:E3} (L2 {relL2Lora:E3})");
+                worst = Math.Max(worst, Math.Max(rel, relLora));
+            }
+            Assert.True(worst <= Tolerance, $"two ranks are {worst:E3} of the largest value from one GPU");
+        }
+        finally
+        {
+            group.Dispose();
+            context.ReleasePoolForDisposal();
+        }
+    }
 }

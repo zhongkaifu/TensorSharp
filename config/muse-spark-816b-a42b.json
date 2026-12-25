@@ -8,7 +8,7 @@
     "root": "${modelRoot}/muse-spark-816b-a42b"
   },
   "backend": "ggml_cuda",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0,
   "top-k": 1,
   "top-p": 1,

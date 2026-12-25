@@ -150,6 +150,15 @@ namespace TensorSharp.Runtime
         bool SupportsReuseAcrossMediaSpan => true;
 
         /// <summary>
+        /// Which rows of a prompt's media one forward must hold together (<see cref="Scheduling.MediaStepPolicy"/>): none
+        /// for a model whose media rows attend causally, as text (the default, and every model without media). A model
+        /// whose media rows read rows after them declares the groups those rows form; the scheduler's prefill steps, the
+        /// executor's replays and the prefix a request continues from then end inside none of them, alone or beside other
+        /// requests (<see cref="Scheduling.MediaStepPlanner"/>).
+        /// </summary>
+        Scheduling.MediaStepPolicy MediaStepPolicy => default;
+
+        /// <summary>
         /// Whether a prompt of <paramref name="promptTokens"/> tokens whose media span
         /// lies in the part still to prefill may continue a reused prefix, i.e. prefill
         /// that media at a non-zero start position and still match a fresh prefill. True
@@ -310,6 +319,15 @@ namespace TensorSharp.Runtime
         /// (the single-threaded path) they go into a shared default bucket.
         /// </summary>
         List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string? requestId = null);
+
+        /// <summary>
+        /// <see cref="ProcessPromptTokens(List{ChatMessage}, List{int}, string?)"/> for a request that continues the conversation
+        /// <paramref name="cacheScope"/> names (null: none known): an encoder the device has no memory for gets what no running
+        /// request uses, never that conversation's cached state, and waits for a running request to finish where that is not
+        /// enough, until <paramref name="cancellationToken"/> ends it.
+        /// </summary>
+        List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string? requestId, string? cacheScope,
+            System.Threading.CancellationToken cancellationToken) => ProcessPromptTokens(history, inputTokens, requestId);
 
         /// <summary>
         /// Queue any media embeddings whose insertion span lies AFTER <paramref name="reusablePrefixTokenCount"/>.

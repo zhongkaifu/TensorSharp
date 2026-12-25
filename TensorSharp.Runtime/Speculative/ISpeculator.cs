@@ -190,6 +190,31 @@ namespace TensorSharp.Runtime.Speculative
         int Propose(in DraftContext ctx, List<int> draftOut);
 
         /// <summary>
+        /// The step's proposals BEFORE the algorithm's own gate, for a caller that chooses how many to verify from
+        /// measured cost (<see cref="SpeculationYieldPolicy"/>): up to <see cref="DraftContext.MaxTokens"/> tokens in
+        /// <paramref name="draftOut"/> and, for each, the algorithm's own estimate in <paramref name="confidenceOut"/>
+        /// that it is accepted given the ones before it (NaN where it has none). Both lists arrive cleared. The default
+        /// is <see cref="Propose"/> with no estimates (an algorithm whose gate is not a confidence, such as a lookup's
+        /// match length).
+        /// </summary>
+        int ProposeScored(in DraftContext ctx, List<int> draftOut, List<float> confidenceOut)
+        {
+            int n = Propose(ctx, draftOut);
+            for (int i = 0; i < n; i++)
+                confidenceOut.Add(float.NaN);
+            return n;
+        }
+
+        /// <summary>The most tokens <see cref="ProposeScored"/> can propose in a step when nothing narrower was asked
+        /// for: what the drafter makes in one pass (a block drafter's whole block), where <see cref="MaxDraftTokens"/> is
+        /// the window it was constructed for.</summary>
+        int ScoredDraftCapacity => MaxDraftTokens;
+
+        /// <summary>Whether each proposed token costs a drafter pass of its own (a per-token head's chain), so that how
+        /// many to draft is decided before drafting; false when one pass makes them all (a block, a lookup).</summary>
+        bool DraftsPerToken => false;
+
+        /// <summary>
         /// Tokens <paramref name="tokens"/> have been COMMITTED to the trunk at
         /// <paramref name="startPos"/>; bring the speculator's own state up to
         /// date. Row k of <paramref name="hRows"/> is the trunk hidden state of

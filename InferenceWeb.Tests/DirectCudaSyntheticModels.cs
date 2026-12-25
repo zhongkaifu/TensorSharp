@@ -360,6 +360,10 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
     /// <summary>Append a NextN/MTP block (blk.{Layers}: gated full attention, dense FFN and the
     /// nextn projection and norms), as Qwen 3.6 / 3.8 checkpoints ship.</summary>
     public bool NextN { get; init; }
+    /// <summary>Qwen-VL's picture tokens as the last three of the vocabulary (<see cref="VisionStart"/>, <see cref="ImagePad"/>,
+    /// <see cref="VisionEnd"/>), for a fixture with a vision tower.</summary>
+    public bool ImageTokens { get; init; }
+    public const int VisionStart = Vocab - 3, ImagePad = Vocab - 2, VisionEnd = Vocab - 1;
 
     /// <summary>A file whose greedy continuation depends on the history: with the tied head these
     /// small files repeat their last token (0/12 argmax changes when only the history changes);
@@ -393,6 +397,13 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
             new U32 { Key = $"{a}.rope.dimension_count", V = 64 },
         };
         AddByteTokenizer(kv, Vocab, bos: 1, eos: 2);
+        if (ImageTokens)
+        {
+            var tokens = (List<string>)((StrArr)kv.Find(k => k.Key == "tokenizer.ggml.tokens")!).V;
+            int[] types = (int[])((I32Arr)kv.Find(k => k.Key == "tokenizer.ggml.token_type")!).V;
+            (tokens[VisionStart], tokens[ImagePad], tokens[VisionEnd]) = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>");
+            types[VisionStart] = types[ImagePad] = types[VisionEnd] = 3;   // control
+        }
 
         var t = new List<Tensor>
         {
@@ -532,6 +543,12 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
     /// embedding; with the tie, the greedy continuation of these small files settles on repeating
     /// one token whatever the context).</summary>
     public bool UntiedOutput { get; init; }
+    /// <summary>Write the Q4_0 and Q8_0 matrices as F32 values, and the expert stacks as F16 (a stack in F32 is not kept as
+    /// one). The products of a quantized matrix quantize the activations to 8 bits, so a last-bit difference (another row
+    /// count, another device) can move a code by a step, up to 4.9e-3 of the logits
+    /// (<see cref="RowCountRounding.GemmaFixtureNoise"/>); a float matrix carries it as the last bit it is
+    /// (<see cref="RowCountRounding.GemmaFloatFixtureNoise"/>). For a test of an effect that is not far above the first.</summary>
+    public bool FloatWeights { get; init; }
 
     /// <summary>Write a DiffusionGemma file (architecture <c>diffusion-gemma</c>) on this backbone: a canvas of
     /// <see cref="CanvasLength"/> rows, a mask token, the self-conditioning MLP and each layer's encoder scale.</summary>
@@ -604,12 +621,12 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
             ropeFreqs[i] = i < ropeFreqs.Length / 4 ? 1f : 1e30f;
         var t = new List<Tensor>
         {
-            GptOssSyntheticModelBuilder.Q8(Gen("token_embd.weight", EmbeddingScale, Hidden, Vocab)),
+            Table(Gen("token_embd.weight", EmbeddingScale, Hidden, Vocab)),
             GenAround("output_norm.weight", 1f, 0.1f, Hidden),
             new Tensor { Name = "rope_freqs.weight", Dims = new[] { (ulong)ropeFreqs.Length }, Data = ropeFreqs },
         };
         if (UntiedOutput)
-            t.Add(GptOssSyntheticModelBuilder.Q8(Gen("output.weight", 0.08f, Hidden, Vocab)));
+            t.Add(Table(Gen("output.weight", 0.08f, Hidden, Vocab)));
         if (Diffusion)
         {
             t.Add(GenAround("self_cond_pre_norm.weight", 1f, 0.1f, Hidden));
@@ -659,5 +676,16 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
         }
         SyntheticGguf.Write(path, kv, t);
         return path;
+    }
+
+    private Tensor Table(Tensor x) => FloatWeights ? x : GptOssSyntheticModelBuilder.Q8(x);
+
+    /// <summary><see cref="SyntheticGguf.Blocks"/>, or with <see cref="FloatWeights"/> values of the same scale.</summary>
+    private Tensor Blocks(string name, GgmlType type, float scale, params int[] dims)
+    {
+        if (!FloatWeights) return SyntheticGguf.Blocks(name, type, scale, dims);
+        Tensor x = Gen(name, scale, dims);
+        if (dims.Length == 3) x.Type = GgmlType.F16;
+        return x;
     }
 }

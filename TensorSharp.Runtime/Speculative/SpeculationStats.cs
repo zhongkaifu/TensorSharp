@@ -46,6 +46,15 @@ namespace TensorSharp.Runtime.Speculative
         public int GovernorLosses { get; internal set; }
         public int GovernorParkedSteps { get; internal set; }
 
+        /// <summary>The request's drafts and verify windows were sized from the trunk's cost table
+        /// (<see cref="SpeculationYieldPolicy"/>) rather than by the speculator's own window and gate.</summary>
+        public bool SizedFromCostTable { get; internal set; }
+
+        /// <summary>Verify steps whose proposal was a prompt lookup's (<see cref="ContextLookup"/>) rather than the drafter's,
+        /// and the tokens accepted from them.</summary>
+        public int LookupSteps { get; internal set; }
+        public int LookupAccepted { get; internal set; }
+
         public double AcceptanceRate => TokensDrafted > 0 ? (double)TokensAccepted / TokensDrafted : 0;
 
         // Wall-clock phase breakdown (Stopwatch ticks) so a slow speculative

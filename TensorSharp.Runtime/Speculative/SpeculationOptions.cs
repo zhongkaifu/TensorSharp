@@ -20,9 +20,9 @@ namespace TensorSharp.Runtime.Speculative
     /// </summary>
     public sealed record SpeculationOptions
     {
-        /// <summary>Speculative decoding requested. Default OFF - a per-token
-        /// head is resident in every checkpoint that ships one, so engaging by
-        /// its mere presence would silently change what a plain run does.
+        /// <summary>Speculative decoding requested. Default OFF - many
+        /// checkpoints ship with a per-token head, so engaging by its mere
+        /// presence would silently change what a plain run does.
         /// CLI: <c>--spec</c>; env: <c>TS_SPEC</c>.</summary>
         public bool Enabled { get; init; }
 
@@ -67,6 +67,10 @@ namespace TensorSharp.Runtime.Speculative
         /// environment), so an engine test's drafts do not depend on how long its steps took on the machine. No host sets it.
         /// </summary>
         internal bool GovernorDisabledForTests { get; init; }
+
+        /// <summary>Tests: no prompt-lookup proposals beside the drafter (a fixture whose stream repeats would be served
+        /// by them alone).</summary>
+        internal bool LookupDisabledForTests { get; init; }
 
         /// <summary>Default draft window: 8. A confidence gate stops drafting at
         /// the first low-confidence token, so a longer window only extends

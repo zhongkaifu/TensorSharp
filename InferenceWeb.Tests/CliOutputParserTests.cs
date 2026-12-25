@@ -57,6 +57,25 @@ public class CliOutputParserTests
         Assert.Empty(output.Thinking);
     }
 
+    /// <summary>A Muse prompt without thinking opens the answer: its first character is printed, and nothing is held back as a
+    /// header the model never writes.</summary>
+    [Theory]
+    [InlineData("muse-spark")]
+    [InlineData("muse-glimmer")]
+    [InlineData("muse-glimmer-1.5")]
+    public void AnAnswerThePromptOpened_IsPrintedFromItsFirstCharacter(string architecture)
+    {
+        var tokenizer = new CharacterTokenizer();
+        List<int> open = tokenizer.Encode(new string('x', 10000) + "<|eot|><|start|>assistant");
+        List<int> answered = [.. open, .. tokenizer.Encode(ChatProtocolRegistry.For(architecture).DirectAnswerGenerationSuffix)];
+
+        Assert.Equal("I", Create(architecture, false, tokenizer, answered).Add("I", false).Content);
+        Assert.Equal(new[] { 64 }, tokenizer.DecodeLengths);
+        IOutputParser parser = Create(architecture, true, tokenizer, open);
+        Assert.Empty(parser.Add(" to=self<|message|>", false).Content);
+        Assert.Equal("Plan", parser.Add("Plan", false).Thinking);
+    }
+
     [Fact]
     public void OtherParsers_DoNotDecodeThePromptAgain()
     {

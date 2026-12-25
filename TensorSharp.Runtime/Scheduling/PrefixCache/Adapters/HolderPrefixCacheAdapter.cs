@@ -66,25 +66,6 @@ public interface IHolderPrefixCacheModel : IPrefixCacheModel, IBatchedPagedModel
     bool IPrefixCacheModel.TryExport(string payloadKey, Stream destination)
         => !string.IsNullOrEmpty(payloadKey) && destination != null && TryExportRetainedCache(payloadKey, destination);
 
-    bool IPrefixCacheModel.TryPrepareBackgroundExport(string payloadKey, out Action<Stream>? write)
-    {
-        write = null;
-        return !string.IsNullOrEmpty(payloadKey) && TryPrepareBackgroundRetainedExport(payloadKey, out write);
-    }
-
-    void IPrefixCacheModel.NoteBackgroundExport(string payloadKey, System.Threading.Tasks.Task task)
-        => NoteBackgroundRetainedExport(payloadKey, task);
-
-    /// <summary>See <see cref="IPrefixCacheModel.TryPrepareBackgroundExport"/>; a retained holder
-    /// whose bytes stay readable until <see cref="NoteBackgroundRetainedExport"/>'s task completes.</summary>
-    bool TryPrepareBackgroundRetainedExport(string payloadKey, out Action<Stream>? write)
-    {
-        write = null;
-        return false;
-    }
-
-    void NoteBackgroundRetainedExport(string payloadKey, System.Threading.Tasks.Task task) { }
-
     bool IPrefixCacheModel.TryImport(string payloadKey, int tokens, Stream source, out PayloadFootprint footprint)
         => HolderPrefixCacheAdapter.TryImport(this, payloadKey, tokens, source, out footprint);
 

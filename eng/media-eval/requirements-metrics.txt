@@ -1,0 +1,14 @@
+# Metric models' Python packages for eng/media-eval/score.py and sheets.py (their own venv; see setup-metrics.sh).
+# setup-metrics.sh installs these and writes the resolved versions to <venv>/media-eval-freeze.txt; a run records that list.
+# torch comes from the CPU wheel index on Linux (metrics never take the GPU the engines are being timed on).
+torch
+torchvision
+open-clip-torch
+lpips
+rapidocr
+onnxruntime
+scikit-image
+opencv-python-headless
+av
+numpy
+pillow

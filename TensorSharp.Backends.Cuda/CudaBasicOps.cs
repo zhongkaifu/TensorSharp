@@ -546,16 +546,6 @@ namespace TensorSharp.Cuda
             return CudaCpuFallback.InvokeTensor(opName, writeTarget, writeTarget, lhs, rhs);
         }
 
-        private static Tensor BinaryFallback(string opName, Tensor result, Tensor lhs, Tensor rhs)
-        {
-            return CudaCpuFallback.InvokeTensor(opName, result, result, lhs, rhs);
-        }
-
-        private static Tensor ScalarFallback(string opName, Tensor result, Tensor lhs, float rhs)
-        {
-            return CudaCpuFallback.InvokeTensor(opName, result, result, lhs, rhs);
-        }
-
         private static Tensor Reduce(string opName, Tensor result, Tensor src, int dimension)
         {
             return CudaCpuFallback.InvokeTensor(opName, result, result, src, dimension);

@@ -615,6 +615,14 @@ namespace TensorSharp.Graph
         /// [d · heads, rows], dt its bias [d · heads], a the per-head <c>ssm_a</c> [heads]. Inputs: f, dt, a. Ip: d, heads. Fp: lb.
         /// Result: [d, heads, rows].</summary>
         KdaDecay = 73,
+        /// <summary>One row of each of several sequences into a cache of its own. Inputs: F32 rows [width, sequences], then each
+        /// sequence's F16 cache [cacheWidth, cells] and the scalar I64 cell its row goes to. Ip: the cache column the rows begin
+        /// at. The ops are a SetRows a sequence; the caller schedules the region's sole result as an effect.</summary>
+        SequenceRowWrites = 74,
+        /// <summary>Rows of several sequences' own caches, side by side. Inputs: each sequence's F16 cache [cacheWidth, cells] and
+        /// I32 cells [rows]. Ip: the columns read, from the first on. Result: F32 [columns, rows * sequences]. The ops are a
+        /// GetRows a sequence and their join.</summary>
+        SequenceRowReads = 75,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

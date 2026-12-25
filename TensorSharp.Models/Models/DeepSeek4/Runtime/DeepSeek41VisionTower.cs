@@ -589,16 +589,6 @@ namespace TensorSharp.Models
 
         private NetValue Norm(NetworkBuilder b, NetValue x, string weight) => Round(b, b.RmsNorm(x, NormEps, b.Vector(weight, Dim)));
 
-        /// <summary>The activations [<see cref="Dim"/>, patches] after the patch linear and the first <paramref name="layers"/>
-        /// blocks (before the final norm), host values: probes compare them with the legacy encoder's traces.</summary>
-        internal float[] BlocksForTests(float[] patches, int patchRows, int patchColumns, int layers)
-        {
-            Geometry geo = GeometryOf(patchRows, patchColumns);
-            int values = 3 * PatchSize * PatchSize;
-            lock (_sync)
-                return (float[])Graph.Run(b => b.Output(EmitTower(b, b.Input(patches, values, geo.Patches), geo, layers)))[0].Clone();
-        }
-
         /// <summary>The whole tower over [3 p p, patches] patches: [<see cref="TextDim"/>, merged rows * merged columns]; with
         /// <paramref name="blocksOnly"/> &gt;= 0 the activations after that many blocks instead.</summary>
         internal NetValue EmitTower(NetworkBuilder b, NetValue patches, Geometry geo, int blocksOnly = -1)

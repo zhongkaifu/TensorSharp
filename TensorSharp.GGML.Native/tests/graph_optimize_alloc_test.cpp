@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -165,6 +166,7 @@ void scratch_test(ggml_backend_t backend, int placement, int home) {
     auto * graph = ggml_new_graph_custom(ctx, 64, false);
     ggml_build_forward_expand(graph, output);
     const int original_count = graph->n_nodes;
+    const std::vector<ggml_tensor *> built(graph->nodes, graph->nodes + graph->n_nodes);
     request.first = placement == 2 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : placement == 3 ? last : first;
     request.last = placement == 3 ? first : placement == 4 ? nullptr : last;
     scratch_active = &request;
@@ -206,6 +208,13 @@ void scratch_test(ggml_backend_t backend, int placement, int home) {
         require(scratch->data != nullptr, "scratch not allocated");
         for (auto * live : {first, b, c, d, last})
             require(!overlaps(scratch, live), "scratch shares memory with a node it must outlive");
+    }
+    // The storage knows what was put in for the allocator. Taken out, the graph is the one that was built, and the scratch keeps
+    // its memory (computed below).
+    if (home == 1) {
+        require(tsg_drop_allocation_nodes(graph, storage) == int(placed) + int(placement == 0), "the allocator's nodes were not dropped");
+        require(std::equal(built.begin(), built.end(), graph->nodes, graph->nodes + graph->n_nodes), "the built graph was not restored");
+        require(tsg_drop_allocation_nodes(graph, storage) == 0, "a node was dropped twice");
     }
     std::vector<float> values(scratch_count), actual(scratch_count);
     for (int64_t i = 0; i < scratch_count; ++i) values[i] = float(i % 29 - 14) / 8.0f;

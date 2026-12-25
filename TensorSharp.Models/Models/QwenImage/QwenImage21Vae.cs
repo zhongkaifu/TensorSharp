@@ -21,14 +21,17 @@ namespace TensorSharp.Models.QwenImage
             bool ggml = backend is BackendType.GgmlCpu or BackendType.GgmlCuda or BackendType.GgmlMetal
                 or BackendType.GgmlVulkan;
             // This VAE's own switches, applied while it encodes or decodes (VaeReferenceMath.Use).
-            // The whole-VAE graph on CUDA and Metal. On an M5 Pro at 2048x2048 it decodes in
+            // The whole-VAE graph on CUDA, Metal and Vulkan. On an M5 Pro at 2048x2048 it decodes in
             // 25 s instead of 85 s with a 45 GB instead of 64 GB peak footprint, at 97-100 dB
             // PSNR to the per-op path (1024x1024: 5 s instead of 13-15 s, where
-            // stable-diffusion.cpp takes 7 s). Per convolution on ggml-cpu, and on Vulkan:
-            // NVIDIA Vulkan multiplies through F16 cooperative-matrix operands and only the
-            // per-convolution path rescales for that (the fused graph turns the decoder's
-            // >65504 activations into NaN there).
-            _switches = new VaeReferenceMath.Switches(ggml, FusedGraph: backend is BackendType.GgmlCuda or BackendType.GgmlMetal);
+            // stable-diffusion.cpp takes 7 s). Per convolution on ggml-cpu. NVIDIA Vulkan
+            // multiplies through F16 cooperative-matrix operands, which the decoder's >65504
+            // activations overflow: there each convolution of the graph divides its input by a
+            // bound computed on the device and multiplies the result back (native
+            // vae_half_safe_input), as the per-convolution path rescales by the peak it reads on
+            // the host; a direction the device cannot run as one graph keeps that path.
+            _switches = new VaeReferenceMath.Switches(ggml,
+                FusedGraph: backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan);
             if (ggml) GgmlBasicOps.EnsureBackendAvailable(backend switch
             {
                 BackendType.GgmlCuda => GgmlBackendType.Cuda,
@@ -48,6 +51,16 @@ namespace TensorSharp.Models.QwenImage
             using var _ = VaeReferenceMath.Use(_switches);
             return VaeReferenceMath.Decode21(_weights, latent);
         }
+        /// <summary>Reads the weights of the whole-VAE graph's decoder (or encoder) now, where this VAE runs that graph,
+        /// so its first run finds them ready: host work only, on any thread. Nothing on a per-convolution backend.</summary>
+        public void Prepare(bool decoder)
+        {
+            VaeWeights weights = _weights;
+            if (weights == null) return;
+            using var _ = VaeReferenceMath.Use(_switches);
+            VaeReferenceMath.PrepareFusedGraph21(weights, decoder);
+        }
+
         public void Dispose() { _weights?.FusedGraph?.Dispose(); _weights = null; }
 
         /// <summary>The fused graph's weight copies (the decoder's GGUF mapping is the model's).</summary>
@@ -57,15 +70,21 @@ namespace TensorSharp.Models.QwenImage
 
     internal static partial class VaeReferenceMath
     {
+        internal static void PrepareFusedGraph21(VaeWeights weights, bool decoder) => FusedGraph21(weights)?.Prepare(decoder);
+
         private static QwenImageVaeGraph FusedGraph21(VaeWeights weights)
         {
             if (!UseGpuConv || !UseFusedGraph21 || weights.FusedGraphBuildFailed) return null;
-            if (weights.FusedGraph == null)
+            // One graph a weight set, whichever thread asks first (a decode, or a pipeline preparing the decoder ahead).
+            lock (weights)
             {
-                weights.FusedGraph = QwenImageVaeGraph.TryBuild(weights);
-                if (weights.FusedGraph == null) weights.FusedGraphBuildFailed = true;
+                if (weights.FusedGraph == null)
+                {
+                    weights.FusedGraph = QwenImageVaeGraph.TryBuild(weights);
+                    if (weights.FusedGraph == null) weights.FusedGraphBuildFailed = true;
+                }
+                return weights.FusedGraph;
             }
-            return weights.FusedGraph;
         }
 
         internal static readonly float[] Qwen21Mean = { 0.5126f, 0.7721f, -0.0631f, 1.3506f, -0.7855f, -2.1025f, -0.3458f, 1.3722f, 1.8873f, -1.7177f, -0.6510f, 0.2732f, 0.7562f, -0.6163f, -1.0277f, 3.8363f, 2.0210f, 0.0472f, 0.9320f, 2.0087f, 2.4954f, -0.1391f, -1.4249f, 1.8464f, -0.5236f, 1.2826f, 3.7046f, -1.3035f, 2.7286f, -1.4518f, -1.9036f, -1.9955f, -0.0342f, -1.0265f, -0.7636f, 3.0555f, 0.0746f, -3.0751f, -0.1076f, 1.7376f, -1.0914f, -1.9435f, -0.2784f, -1.3680f, 0.4809f, -0.4433f, 0.3764f, 0.5729f, -2.0595f, 1.0960f, -1.3260f, -2.0211f, -5.0179f, 0.5275f, 4.0162f, 1.8505f, 0.3026f, 1.9373f, 1.4937f, 0.2632f, 0.5547f, -1.7121f, -0.1562f, 0.0304f };
@@ -266,6 +285,31 @@ namespace TensorSharp.Models.QwenImage
 
         internal static RgbImage Decode21(VaeWeights w, VaeLatent latent)
         {
+            using var pool = VaeFeaturePool.Enter(FastCpu);
+            Feature x = Decode21Planes(w, latent);
+            int pixels = x.H * x.W;
+            var rgb = new float[3 * pixels];
+            var alpha = new float[pixels];
+            for (int i = 0; i < pixels; i++)
+            {
+                alpha[i] = Math.Clamp((x.D[3 * pixels + i] + 1f) * .5f, 0f, 1f);
+                for (int c = 0; c < 3; c++) rgb[i * 3 + c] = Math.Clamp((x.D[c * pixels + i] + 1f) * .5f, 0f, 1f);
+            }
+            VaeFeaturePool.Release(x);
+            return new RgbImage(x.W, x.H, rgb, alpha);
+        }
+
+        /// <summary>The decoder's four output planes (R, G, B, alpha in [-1, 1], before <see cref="Decode21"/> maps and
+        /// clamps them to [0, 1]): the values a test compares one path's decode against another's with.</summary>
+        internal static Feature Decode21Rgba(VaeWeights w, VaeLatent latent)
+        {
+            using var pool = VaeFeaturePool.Enter(FastCpu);
+            return Decode21Planes(w, latent);
+        }
+
+        /// <summary>The decode up to its output planes, inside the caller's feature pool.</summary>
+        private static Feature Decode21Planes(VaeWeights w, VaeLatent latent)
+        {
             if (latent.Channels != 64 || latent.Data.Length != 64L * latent.Height * latent.Width)
                 throw new ArgumentException("Qwen-Image-2.1 VAE requires 64 latent channels.");
             int pixels = latent.Height * latent.Width;
@@ -273,7 +317,6 @@ namespace TensorSharp.Models.QwenImage
             for (int c = 0; c < 64; c++)
                 for (int i = 0; i < pixels; i++) x.D[c * pixels + i] = latent.Data[c * pixels + i] * Qwen21Std[c] + Qwen21Mean[c];
             var fused = FusedGraph21(w);
-            using var pool = VaeFeaturePool.Enter(FastCpu);
             if (fused != null && fused.TryDecode(x.D, x.H, x.W, out var rgba, out int oh, out int ow))
                 x = new Feature(4, oh, ow, rgba);
             else
@@ -304,16 +347,7 @@ namespace TensorSharp.Models.QwenImage
             }
             if (Array.Exists(x.D, v => !float.IsFinite(v)))
                 throw new InvalidOperationException("Qwen-Image-2.1 VAE produced non-finite RGBA values.");
-            pixels = x.H * x.W;
-            var rgb = new float[3 * pixels];
-            var alpha = new float[pixels];
-            for (int i = 0; i < pixels; i++)
-            {
-                alpha[i] = Math.Clamp((x.D[3 * pixels + i] + 1f) * .5f, 0f, 1f);
-                for (int c = 0; c < 3; c++) rgb[i * 3 + c] = Math.Clamp((x.D[c * pixels + i] + 1f) * .5f, 0f, 1f);
-            }
-            VaeFeaturePool.Release(x);
-            return new RgbImage(x.W, x.H, rgb, alpha);
+            return x;
         }
     }
 }

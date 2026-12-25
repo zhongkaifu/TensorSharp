@@ -573,6 +573,20 @@ activations are rounded to int8 against their own peak, cuBLASLt multiplies them
 exact int32 sum, and the sums times the two scales are the F32 product. A shape cuBLASLt
 has no int8 kernel for runs on BF16.
 
+Since 2026-12 the option holds the denoiser's block projections as rotated INT8 rows made once
+at load (the ConvRot form of ComfyUI's `*_int8_convrot` files; see
+[MiniMax-H3-Image](minimax-h3-image.md#int8-products-as-rotated-int8-rows)), on `ggml_cuda`
+and `ggml_metal`, at any clip size: before, a short clip's products stayed as stored and the
+option changed nothing (a 384x256, 22-frame clip made the same bytes with and without it). On
+an RTX PRO 4000 Blackwell that clip's denoising step went from 0.46 s to 0.24 s (one request an
+arm). On an A40 a 640x384, 22-frame clip (20 steps; one warm-up and two measured requests an
+arm) steps in 0.48 s with the option, as it did before the rows (0.88 s by default;
+stable-diffusion.cpp `--linear-type dit=i8` on the same GGUF 0.74 s), and frame 10 is 28.2 dB
+(SSIM 0.890) from the default clip's where it was 20.7 dB (0.673). The rows are a byte a weight, 1.8 times a Q4_K file's; where they and a phase's memory do
+not fit the device, the denoiser keeps its weights as stored and says so on stderr.
+`minimax_h3_fl2va_pruned_int8_convrot.safetensors` and `minimax_h3_fl2va_pruned_w6a8.safetensors`
+are accepted as `--model`.
+
 `--diffusion-products int8-all` (the DiT and the VAE) does the same for the F16 projections of the
 video VAE decoder, keeping the int8 rows of each weight on the device between tiles. On an
 A100 80 GB the 196 tiles of a 1344x768, 124-frame clip took 11.6 s instead of 15.5 s (13.7 s
@@ -1331,7 +1345,7 @@ but a track that is spectrally plausible and merely wrong.
 | `TS_H3_CUBLAS_MATMUL=0` | `ggml_cuda`: keeps the DiT's wide Q4_K projections on MMQ instead of cuBLAS BF16; `TS_H3_CUBLAS_MIN_ROWS` (default 1024) is the token threshold |
 | `TS_H3_FUSED=0` | `ggml_cuda`: runs the denoiser program's diffusion-transformer regions as their unfused ops, and builds the unfused VAE graphs |
 | `TS_H3_LINEAR_TRACE_FILE` | Direct CUDA: appends one JSON line per H3 projection (its route and shapes); a synchronizing diagnostic, excluded from formal timings |
-| `TS_H3_CUDA_F32_PRODUCTS=1` | `ggml_cuda`: runs the denoiser step's weight products (F32/F16/BF16 weights and LoRA factors; quantized weights and the attention's own products excluded) on TensorSharp's F32 GEMM over a pedantic cuBLAS handle instead of ggml-cuda's TF32 cuBLAS. Off by default (its cost on a real checkpoint is not measured); on the all-F32 LoRA parity fixture the native-vs-direct-CPU floor went from 6.08e-4 to 8.07e-6. A product that cannot take the path is named once on stderr and runs on ggml |
+| `TS_H3_CUDA_F32_PRODUCTS=1` | `ggml_cuda`: runs the denoiser step's weight products (F32/F16/BF16 weights and LoRA factors, and Q4_K/Q5_K/Q6_K/Q8_0 weights dequantized per call without rounding; the attention's own products excluded) on TensorSharp's F32 GEMM over a pedantic cuBLAS handle instead of ggml-cuda's TF32 cuBLAS and the BF16, int8 or MMQ routes. Off by default (a reference to measure those routes against, several times slower a step); on the all-F32 LoRA parity fixture the native-vs-direct-CPU floor went from 6.08e-4 to 8.07e-6. A product that cannot take the path is named once on stderr and runs on ggml |
 | `TS_H3_DIRECT_READ=0` | `ggml_cuda` on Windows: uploads weights from the mapping instead of reading the file unbuffered; `TS_H3_DIRECT_READ_THREADS` (1–32, default 8) is the reader count |
 | `TS_H3_FP8_MATMUL` | `ggml_cuda`: opt-in FP8 (E4M3) projections through cuBLASLt; `1` for the DiT, `vae` for the video VAE, `all` for both. Changes the output |
 | `TS_H3_INT8_MATMUL` | **Removed** (stage S10, design D4): the option `--diffusion-products` (config key `diffusion-products`, variable `TS_DIFFUSION_PRODUCTS`) replaces it, `int8` for the DiT's projections (the variable's `1`), `int8-all` with the VAE decoders' too (its `all`); its `vae` alone has no replacement. Both hosts refuse to start with it set. The option also covers Qwen-Image-2.1's Q4_K projections on cuBLAS and MiniMax-H3-Image's BF16 ones ([its card](minimax-h3-image.md)). Changes the output |

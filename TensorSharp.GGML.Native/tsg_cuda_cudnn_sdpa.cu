@@ -509,28 +509,13 @@ bool tsg_cudnn_sdpa_prepare_batched(int64_t heads, int64_t seq, int64_t head_dim
 }
 
 // O = softmax(scale * Q K^T) V over one batch, without a mask.
-//   q: F32, contiguous, element (d, s, h) at d + s*D + h*D*Sq   (ggml [D, Sq, H])
+//   q: F32, element (d, s, h) at d + s*q_stride_s + h*q_stride_h floats (it need not be contiguous: a permuted
+//      view of [D, H, Sq], say)
 //   k, v: F16, element (d, s, h) at d*1 + s*kv_s + h*kv_h      (strides in elements)
 //   out: F32, contiguous, element (d, h, s) at d + h*D + s*D*H  (ggml [D, H, Sq])
 // Returns false (having touched nothing the caller relies on) when cuDNN or an
 // engine for the shape is unavailable; the caller then runs the node on ggml.
 // Synchronizes the default stream before returning.
-bool tsg_cudnn_sdpa_f32_strided(const float* q, int64_t q_stride_s, int64_t q_stride_h, const void* k, const void* v,
-                                float* out, int64_t heads, int64_t seq_q, int64_t seq_kv, int64_t head_dim,
-                                int64_t k_stride_s, int64_t k_stride_h, int64_t v_stride_s, int64_t v_stride_h,
-                                float scale);
-
-bool tsg_cudnn_sdpa_f32(const float* q, const void* k, const void* v, float* out,
-                        int64_t heads, int64_t seq_q, int64_t seq_kv, int64_t head_dim,
-                        int64_t k_stride_s, int64_t k_stride_h, int64_t v_stride_s, int64_t v_stride_h,
-                        float scale)
-{
-    return tsg_cudnn_sdpa_f32_strided(q, head_dim, seq_q * head_dim, k, v, out, heads, seq_q, seq_kv, head_dim,
-                                      k_stride_s, k_stride_h, v_stride_s, v_stride_h, scale);
-}
-
-// tsg_cudnn_sdpa_f32 for a Q that need not be contiguous: element (d, s, h) at
-// d + s*q_stride_s + h*q_stride_h floats (a permuted view of [D, H, Sq], say).
 bool tsg_cudnn_sdpa_f32_strided(const float* q, int64_t q_stride_s, int64_t q_stride_h, const void* k, const void* v,
                                 float* out, int64_t heads, int64_t seq_q, int64_t seq_kv, int64_t head_dim,
                                 int64_t k_stride_s, int64_t k_stride_h, int64_t v_stride_s, int64_t v_stride_h,

@@ -13,6 +13,8 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Server.ResponseSerializers;
 
 namespace TensorSharp.Server.Logging;
 
@@ -39,7 +41,11 @@ namespace TensorSharp.Server.Logging;
 /// ever sees it, and <i>above</i>
 /// <see cref="RequestLoggingMiddleware"/>, which has already logged the
 /// failure with its full detail server-side by the time it arrives here.
-/// Nothing about the exception reaches the client.
+/// Nothing about the exception reaches the client, with one kind of exception:
+/// a request the device has no memory for (<see cref="DeviceMemoryRefusal"/>)
+/// answers 507, as the image routes refuse one, with what it needed and what
+/// was free. A lone 128K-token prompt that did not fit used to answer the bare
+/// 500 of whichever native call ran out first.
 /// </para>
 /// </summary>
 public static class ApiExceptionMiddleware
@@ -78,7 +84,7 @@ public static class ApiExceptionMiddleware
             // stream gets its protocol's terminal error frame instead; a
             // started body that is not a stream keeps propagating, and the
             // connection drops.
-            if (!await TryEndStreamWithErrorAsync(context).ConfigureAwait(false))
+            if (!await TryEndStreamWithErrorAsync(context, ex).ConfigureAwait(false))
                 throw;
         }
     }
@@ -97,12 +103,15 @@ public static class ApiExceptionMiddleware
     /// the OpenAI chat routes (OpenAI's own mid-stream error, which its SDKs
     /// raise on), the Responses API's <c>error</c> event on
     /// <c>/v1/responses</c>, a final <c>{done,error}</c> frame on the Web UI's
-    /// event streams and an <c>{error}</c> line on Ollama's NDJSON. False when
-    /// the body is not a stream, or the frame cannot be written (the client
-    /// is gone).
+    /// event streams and an <c>{error}</c> line on Ollama's NDJSON. The message
+    /// is <see cref="StreamFailureMessage"/>, or a device-memory refusal's
+    /// own. False when the body is not a stream, or the frame cannot be
+    /// written (the client is gone).
     /// </summary>
-    private static async Task<bool> TryEndStreamWithErrorAsync(HttpContext context)
+    private static async Task<bool> TryEndStreamWithErrorAsync(HttpContext context, Exception ex)
     {
+        bool refused = DeviceMemoryRefusal.TryDescribe(ex, out string refusal);
+        string message = refused ? refusal : StreamFailureMessage;
         string contentType = context.Response.ContentType ?? "";
         string? frame = null;
         if (contentType.StartsWith("text/event-stream", StringComparison.OrdinalIgnoreCase))
@@ -112,27 +121,27 @@ public static class ApiExceptionMiddleware
                 frame = "event: error\ndata: " + JsonSerializer.Serialize(new
                 {
                     type = "error",
-                    error = new { type = "api_error", message = StreamFailureMessage },
+                    error = new { type = "api_error", message },
                 }) + "\n\n";
             else if (context.Request.Path.StartsWithSegments("/v1/responses"))
                 frame = "event: error\ndata: " + JsonSerializer.Serialize(new
                 {
                     type = "error",
                     code = "server_error",
-                    message = StreamFailureMessage,
+                    message,
                     param = (string?)null,
                 }) + "\n\n";
             else if (context.Request.Path.StartsWithSegments("/v1"))
                 frame = "data: " + JsonSerializer.Serialize(new
                 {
-                    error = new { message = StreamFailureMessage, type = "internal_error" },
+                    error = new { message, type = refused ? "invalid_request_error" : "internal_error" },
                 }) + "\n\ndata: [DONE]\n\n";
             else
-                frame = "data: " + JsonSerializer.Serialize(new { done = true, error = StreamFailureMessage }) + "\n\n";
+                frame = "data: " + JsonSerializer.Serialize(new { done = true, error = message }) + "\n\n";
         }
         else if (contentType.StartsWith("application/x-ndjson", StringComparison.OrdinalIgnoreCase))
         {
-            frame = JsonSerializer.Serialize(new { error = StreamFailureMessage }) + "\n";
+            frame = JsonSerializer.Serialize(new { error = message }) + "\n";
         }
         if (frame == null)
             return false;
@@ -186,6 +195,9 @@ public static class ApiExceptionMiddleware
         // Media the request carried that no decoder could read: the caller's input, and its message names the attachment
         // (by file name only), so it is returned as the 400's reason.
         bool malformed = IsMalformedRequest(ex) || ex is TensorSharp.Models.Media.MediaInputException;
+        // A request the device has no memory for: the server's own capacity, with the numbers the caller can act on.
+        string refusal = "";
+        bool refused = !malformed && DeviceMemoryRefusal.TryDescribe(ex, out refusal);
 
         // Response.Clear() drops headers as well as the body, and the
         // correlation id RequestLoggingMiddleware promises on every response
@@ -198,6 +210,7 @@ public static class ApiExceptionMiddleware
 
         context.Response.StatusCode = malformed
             ? StatusCodes.Status400BadRequest
+            : refused ? StatusCodes.Status507InsufficientStorage
             : StatusCodes.Status500InternalServerError;
 
         // A malformed-body message describes the caller's own JSON ("the
@@ -208,6 +221,7 @@ public static class ApiExceptionMiddleware
             ? ex.Message
             : malformed
             ? $"Could not read the request body: {ex.Message}"
+            : refused ? refusal
             : "The server failed to handle the request.";
 
         // OpenAI SDKs parse {error:{message,type}}; Anthropic's parse
@@ -219,7 +233,7 @@ public static class ApiExceptionMiddleware
             await context.Response.WriteAsJsonAsync(new
             {
                 type = "error",
-                error = new { type = malformed ? "invalid_request_error" : "api_error", message },
+                error = new { type = AnthropicResponseFactory.ErrorType(context.Response.StatusCode), message },
             }).ConfigureAwait(false);
         }
         else if (context.Request.Path.StartsWithSegments("/v1"))
@@ -229,7 +243,8 @@ public static class ApiExceptionMiddleware
                 error = new
                 {
                     message,
-                    type = malformed ? "invalid_request_error" : "internal_error"
+                    // (A 507's type is the image routes', WebUiAdapter.OpenAIError.)
+                    type = malformed || refused ? "invalid_request_error" : "internal_error"
                 }
             }).ConfigureAwait(false);
         }

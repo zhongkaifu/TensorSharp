@@ -27,6 +27,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TensorSharp.AgentHost.Agents;
 using TensorSharp.Models.Architecture;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Telemetry;
 
@@ -738,7 +739,7 @@ namespace TensorSharp.Server
                     // image/audio preparation cannot leak tensors on overflow
                     // or any other exception before engine submission.
                     injectorBucketCreated = true;
-                    inputTokens = PrepareMediaPrompt(model, cancellationToken, renderHistory, inputTokens, requestId);
+                    inputTokens = PrepareMediaPrompt(model, cancellationToken, renderHistory, inputTokens, requestId, cacheScope);
                     mediaPreparation.Preparations++;
 
                     // Media placeholders expand only after the encoder runs. If that
@@ -767,7 +768,7 @@ namespace TensorSharp.Server
                                 out preparedTrailingWhitespace,
                                 tools: tools, enableThinking: enableThinking, reasoningEffort: reasoningEffort);
                             preparedExpanded = PrepareMediaPrompt(model, cancellationToken,
-                                candidate, preparedUnexpanded, requestId);
+                                candidate, preparedUnexpanded, requestId, cacheScope);
                             mediaPreparation.Preparations++;
                             prepared = candidate;
                             return preparedExpanded.Count;
@@ -876,6 +877,7 @@ namespace TensorSharp.Server
                 model.Config.ChatTemplate);
             cfg = WithThinkingBudget(cfg, model.Tokenizer, arch, channelBudget, out bool samplingEndsThinking,
                 budgetThinking, inputTokens, recordedSuffix, tools?.Count > 0);
+            cfg = WithToolCallGrammar(cfg, model.Tokenizer, arch, model.Config.ChatTemplate, tools, enableThinking, _logger);
 
             // Where the prompt every conversation on this host shares ends, so the
             // engine can checkpoint its state there once and start the next new chat
@@ -1192,7 +1194,8 @@ namespace TensorSharp.Server
                 // pipeline announced it (above); mirror that, or the recorded content
                 // would differ from what the adapters parsed.
                 announceSuffix ? recordedSuffix : null,
-                wasCancelled);
+                wasCancelled,
+                replyWasCut: ProtocolAdapters.FinishReasonMapper.IsTruncated(finishReason));
             // The reasoning, the answer and its tool calls as their own parts, as the client got them apart.
             if (CapturesContent(requestTelemetry))
                 CaptureOutputMessage(requestTelemetry, emittedTurn.Content, emittedTurn.Thinking, emittedTurn.ToolCalls);
@@ -2223,11 +2226,11 @@ namespace TensorSharp.Server
 
         private static List<int> PrepareMediaPrompt(
             ModelBase model, CancellationToken cancellationToken,
-            List<ChatMessage> history, List<int> inputTokens, string requestId)
+            List<ChatMessage> history, List<int> inputTokens, string requestId, string cacheScope = null)
         {
             try
             {
-                return model.MultimodalInjector.ProcessPromptTokens(history, inputTokens, requestId);
+                return model.MultimodalInjector.ProcessPromptTokens(history, inputTokens, requestId, cacheScope, cancellationToken);
             }
             catch (ModelUnloadedException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -2253,7 +2256,9 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// Whether every parser of this turn is told what the prompt ended with before the
-        /// first piece: a Gemma 4 prompt that opened the thought channel, or any tail of a
+        /// first piece: a prompt that opened the answer
+        /// (<see cref="ChatProtocol.DirectAnswerGenerationSuffix"/>, or the header it ends with),
+        /// a Gemma 4 prompt that opened the thought channel, or any tail of a
         /// template whose thinking-off replies may reason past a closed block
         /// (<see cref="ChatProtocol.ThinkingOffReplyMayReason"/>), where the tail rather than
         /// the request's flag says whether the block is open. Not the latter when
@@ -2267,7 +2272,7 @@ namespace TensorSharp.Server
         {
             if (string.IsNullOrEmpty(recordedSuffix))
                 return false;
-            if (recordedSuffix == ChatProtocolRegistry.For(arch)?.DirectAnswerGenerationSuffix)
+            if (ChatProtocolRegistry.For(arch)?.DirectAnswerGenerationSuffix?.EndsWith(recordedSuffix, StringComparison.Ordinal) == true)
                 return true;
             if (arch == "gemma4")
                 return recordedSuffix.EndsWith("<|channel>thought\n", StringComparison.Ordinal);
@@ -2289,17 +2294,20 @@ namespace TensorSharp.Server
         /// client that runs no parser. When reasoning was told apart with thinking off, the
         /// content an append-only stream sent instead (<see cref="EmittedAssistantTurn.StreamedContent"/>:
         /// LFM3 streams such a reply as generated, and returns a whole reply cut short the
-        /// same way). A parser failure leaves the raw text as content.
+        /// same way). A call a cut-off reply (<paramref name="replyWasCut"/>) ended in was not
+        /// sent as one. A parser failure leaves the raw text as content.
         /// </summary>
         internal static EmittedAssistantTurn BuildEmittedTurn(
             string arch, string rawText, bool enableThinking, List<ToolFunction> tools,
-            string generationSuffix, bool cancelled)
+            string generationSuffix, bool cancelled, bool replyWasCut = false)
         {
             rawText ??= string.Empty;
             try
             {
                 ParsedOutput parsed = ProtocolAdapters.ChatStreamCollector.ParseWhole(
                     arch, rawText, enableThinking, tools, generationSuffix, asStreamed: false);
+                if (replyWasCut)
+                    parsed.DropCutOffCalls();
                 string streamedContent = null, streamedThinking = null;
                 if (!enableThinking && !string.IsNullOrEmpty(parsed.Thinking))
                 {
@@ -2519,7 +2527,8 @@ namespace TensorSharp.Server
             ITokenizer tokenizer, List<int> promptTokens, string arch, bool enableThinking, string chatTemplate = null)
         {
             string suffix = KVCachePromptRenderer.GetAssistantGenerationSuffix(arch, enableThinking, chatTemplate);
-            string directAnswerSuffix = ChatProtocolRegistry.For(arch)?.DirectAnswerGenerationSuffix;
+            ChatProtocol protocol = ChatProtocolRegistry.For(arch);
+            string directAnswerSuffix = protocol?.DirectAnswerGenerationSuffix;
             // DiffusionGemma renders through the same channel-priming template family.
             bool gemma = arch == "gemma4" || arch == "diffusion-gemma" || arch == "diffusion_gemma";
             if ((!gemma && string.IsNullOrEmpty(suffix) && string.IsNullOrEmpty(directAnswerSuffix))
@@ -2529,8 +2538,16 @@ namespace TensorSharp.Server
             {
                 int take = Math.Min(promptTokens.Count, 64);
                 string tail = tokenizer.Decode(promptTokens.GetRange(promptTokens.Count - take, take));
-                if (!string.IsNullOrEmpty(directAnswerSuffix) && tail.EndsWith(directAnswerSuffix, StringComparison.Ordinal))
-                    return directAnswerSuffix;
+                if (!string.IsNullOrEmpty(directAnswerSuffix))
+                {
+                    if (tail.EndsWith(directAnswerSuffix, StringComparison.Ordinal))
+                        return directAnswerSuffix;
+                    // A template that opens the answer itself writes only the last header.
+                    string anchor = protocol.TemplateAssistantHeaderAnchor;
+                    int header = string.IsNullOrEmpty(anchor) ? -1 : directAnswerSuffix.LastIndexOf(anchor, StringComparison.Ordinal);
+                    if (header >= 0 && tail.EndsWith(directAnswerSuffix[header..], StringComparison.Ordinal))
+                        return directAnswerSuffix[(header + anchor.Length)..];
+                }
                 if (gemma)
                 {
                     // A publisher template may prime a channel, and older tracked
@@ -3678,6 +3695,27 @@ namespace TensorSharp.Server
         }
 
         internal const int MaxUnrequestedThinkingTokens = 64;
+
+        /// <summary>
+        /// Holds a reply that may call <paramref name="tools"/> to a call it opens (<see cref="QwenXmlToolGrammar.OnDemand"/>),
+        /// where the family's calls have such a grammar. Qwen4 ends some replies inside their call, with nothing wrong
+        /// but the choice between two close tokens, and the call was lost. Every route and every round of the host's own
+        /// tool loop comes through here with the tools its prompt shows. A grammar the caller installed (a required or a
+        /// named tool, a response format) stands.
+        /// </summary>
+        internal static SamplingConfig WithToolCallGrammar(SamplingConfig config, ITokenizer tokenizer, string architecture,
+            string template, List<ToolFunction> tools, bool thinking, ILogger logger)
+        {
+            if (config.Grammar != null || tools is not { Count: > 0 } || tokenizer == null
+                || !QwenXmlToolGrammar.AppliesTo(architecture, template))
+                return config;
+            SamplingConfig result = config.Clone();   // the caller's may serve other requests
+            result.Grammar = QwenXmlToolGrammar.OnDemand(tools, tokenizer, thinking, config.ParallelToolCalls,
+                reason => logger.LogWarning(LogEventIds.RequestContentDropped,
+                    "Tool calls are not held to their schemas for a request with {Tools} tools, and a call the model breaks off is lost: {Reason}",
+                    tools.Count, reason));
+            return result;
+        }
 
         internal static SamplingConfig WithThinkingBudget(SamplingConfig config, ITokenizer tokenizer,
             string architecture, int tokenBudget, out bool installed,

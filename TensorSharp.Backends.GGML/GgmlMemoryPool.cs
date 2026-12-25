@@ -68,6 +68,7 @@ namespace TensorSharp.GGML
         // "free(): invalid pointer" / "munmap_chunk(): invalid pointer".
         private readonly Dictionary<IntPtr, PoolBlock> _outstanding = new Dictionary<IntPtr, PoolBlock>();
         private readonly bool _useVirtualAlloc;
+        private readonly bool _notesMappings;   // devices with their own memory: NoteMapping
         private readonly int _pageSize;
         private readonly int _initialBlockCount;
         private readonly GgmlBackendType _backendType;
@@ -129,6 +130,7 @@ namespace TensorSharp.GGML
                 ? Math.Max(MetalPageSize, systemPageSize)
                 : Math.Max(GgmlHostPtrAlignment, systemPageSize);
             _useVirtualAlloc = true;
+            _notesMappings = OperatingSystem.IsLinux() && backendType is (GgmlBackendType.Cuda or GgmlBackendType.Vulkan);
 
             if (backendType == GgmlBackendType.Cuda || backendType == GgmlBackendType.Vulkan)
             {
@@ -436,11 +438,20 @@ namespace TensorSharp.GGML
                     // Heap fallbacks and borrowed pointers never reach this path.
                     if (_hostHugePageAdviceEnabled && alignedSize >= (nuint)HostHugePageMinimumBytes)
                         AdviseHostHugePages(ptr, alignedSize);
+                    if (_notesMappings) NoteMapping(ptr, (long)alignedSize);
                     return new PoolBlock(ptr, alignedSize, isVirtual: true, ownsMapping: true);
                 }
             }
 
             return new PoolBlock(Marshal.AllocHGlobal((nint)alignedSize), alignedSize, isVirtual: false);
+        }
+
+        /// <summary>Tell the native library of an anonymous mapping, or (<paramref name="bytes"/> 0) that it goes: a new cache in
+        /// one is zeroed on the device instead of copied there (ggml_ops_unwritten_pages.cpp).</summary>
+        private static void NoteMapping(IntPtr ptr, long bytes)
+        {
+            try { GgmlNative.TSGgml_NoteAnonymousMapping(ptr, bytes); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
         }
 
         private void AdviseHostHugePages(IntPtr ptr, nuint size)
@@ -469,6 +480,7 @@ namespace TensorSharp.GGML
             // The OS operation remains outside the pool lock. Count completed
             // releases separately from failed unmaps; never claim a failed
             // release was reclaimed. Snapshots are exact once workers join.
+            if (_notesMappings && block.OwnsMapping) NoteMapping(block.Ptr, 0);   // (before its addresses can be another mapping's)
             bool freed = FreeToSystem(block);
             lock (_lock)
             {

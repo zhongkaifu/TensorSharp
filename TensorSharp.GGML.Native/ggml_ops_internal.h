@@ -350,12 +350,6 @@ namespace tsg
         return g > 0 ? g : local_degree;
     }
 
-    // This thread's rank within the whole group.
-    inline int tp_global_rank()
-    {
-        return g_tp_rank_offset.load(std::memory_order_relaxed) + g_active_rank;
-    }
-
     inline DeviceState& dev() { return g_device_states[g_active_rank]; }
     inline DeviceState& dev(int rank) { return g_device_states[rank]; }
     inline ggml_backend_t& active_backend() { return g_device_states[g_active_rank].backend; }
@@ -661,19 +655,6 @@ namespace tsg
         }
     }
 
-    // Same as finalize_compute() but for ops that already drained their own data
-    // back to the host inside the impl (e.g. a partial argmax download). They just
-    // need to remember to either sync or mark-pending depending on async mode.
-    inline void finalize_compute_no_download()
-    {
-        if (g_async_compute_enabled.load(std::memory_order_acquire) && g_backend_type == BACKEND_TYPE_METAL)
-        {
-            mark_pending_gpu_work();
-            return;
-        }
-        sync_backend(g_backend);
-    }
-
     // Variant for ops whose result lives in a ggml-owned backend buffer (no
     // zero-copy host binding) and therefore *must* be copied back to the caller's
     // host buffer. In async mode we queue an async blit-download on the Metal
@@ -710,6 +691,11 @@ namespace tsg
     // The check stays inline (two atomic loads); the drain is out of line in
     // ggml_ops_core.cpp so ~200 call sites do not each carry the lock.
     bool host_read_barrier_drain();
+
+    // ggml_ops_unwritten_pages.cpp: the bytes lie in one of the managed allocator's anonymous mappings and no page of them has
+    // ever been touched, so they are zero. False where that is not known (and off Linux).
+    bool never_written(const void* data, std::size_t bytes);
+
 
     inline bool host_read_barrier()
     {
@@ -894,15 +880,6 @@ namespace tsg
     bool vram_log_enabled();
     void vram_log(const char* tag, std::int64_t bytes);
 
-    // TS_GGML_LOG_VRAM=2 additionally breaks a persistent graph buffer down by
-    // tensor. A whole-model graph allocated with ggml_backend_alloc_ctx_tensors
-    // gives every intermediate its own slot, so a single "500 MB" line hides
-    // which tensor shape actually owns the buffer; this aggregates the still
-    // unbound (= about to be allocated) tensors by name, largest first, so the
-    // per-layer offender is named rather than guessed at. Call it on the graph's
-    // context immediately BEFORE the allocation.
-    bool vram_log_verbose();
-    void vram_log_ctx_breakdown(const char* tag, ggml_context* ctx, int top_n);
 
     // --- Backend management ---
 
@@ -1063,8 +1040,6 @@ namespace tsg
         // after their last consumer, and this one is written from outside the
         // graph, so it has to stay pinned for the whole pass.
         ggml_tensor* moe_out = nullptr;    // F32 [hidden, seq]
-        // Optional on-GPU reference chain (TS_HOST_MOE_VERIFY=1).
-        ggml_tensor* verify_gpu = nullptr;
         // The tensor the step's graph reads as the layer's output: a view of moe_out of its own (the graph builder's pauses
         // share their moe_out rows), or moe_out's sum with the tier part. The graph builder drops a pause whose result no
         // output, effect or later pause reads (drop_unread_host_moe). Null: the pause is always kept.
@@ -1314,8 +1289,6 @@ namespace tsg
     void moe_stage_prefetch_start(const HostMoeSegment& hm);
     void moe_stage_prefetch_join();
     void moe_stage_prefetch_retire();
-    bool moe_stage_prefetch_take(const void* gate, const void* up, const void* down, ggml_backend_buffer_t& buf,
-                                 std::size_t offset[3], std::size_t bytes[3]);
     long long moe_stage_prefetch_hits();
     void moe_stage_prefetch_release();
     // Decode / verify routes the route tail skip dropped in this process (ggml_ops_moe_hot_tier.cpp).
@@ -1329,19 +1302,6 @@ namespace tsg
     void moe_tier_prefetch_count(int reads);
     void moe_hot_tier_prefetch(MoeHotTier& tier, const float* logits, int T);
 
-    // A buffer type over `inner` that keeps the one buffer its owner freed last and hands it to the owner's next
-    // allocation it serves (ggml_ops_buffer_reuse.cpp): a graph slot rebuilt for every prompt chunk reuses its arena
-    // instead of mapping and making resident a new one each time. One per owner; release it after the owner's
-    // allocator is freed (buffers still out are freed when they come back).
-    struct ReuseBufferType;
-    ReuseBufferType* reuse_buffer_type_new(ggml_backend_buffer_type_t inner);
-    ggml_backend_buffer_type_t reuse_buffer_type_get(ReuseBufferType* type);
-    ggml_backend_buffer_type_t reuse_buffer_type_inner(const ReuseBufferType* type);
-    // The bytes of every reusing type's kept arena (diagnostics: TSGgml_SharedArenaBytes).
-    long long kept_arena_bytes();
-    // Frees the kept buffer.
-    void reuse_buffer_type_trim(ReuseBufferType* type);
-    void reuse_buffer_type_release(ReuseBufferType* type);
     void moe_hot_tier_bind(const MoeHotTier& tier, int part, ggml_tensor* tensor);
     // Builds the accelerator half of a tiered layer: allocates hm's hot_slot /
     // hot_weight inputs and returns the F32 [hidden, seq] sum of the tier's
@@ -1375,7 +1335,6 @@ namespace tsg
     // (host_moe_prefetch_experts takes it). Stats: slices read ahead, and how many
     // of them a later resolve used.
     void host_expert_io_prefetch(const void* const* sources, const std::size_t* bytes, int count);
-    void host_expert_io_prefetch_stats(std::uint64_t& reads, std::uint64_t& used);
     // Bytes read from the model file by the file batches (ggml_ops_file_batches.h), added to the statistics.
     void host_expert_io_count_read(std::size_t bytes);
     // Prefill streaming: read `ranges` (offsets from source_base, a registered
@@ -1790,10 +1749,6 @@ namespace tsg
     // parallel plan carries the offloaded layers' seams, so the two segment
     // schedules merge into one and the type has to precede both.
 
-    // TS_HOST_MOE_VERIFY=1: build the on-GPU expert chain alongside the host one
-    // and print their divergence per layer. Only for A/B validating the seam on
-    // a model that also fits in VRAM; it defeats the memory saving by design.
-    bool host_moe_verify_enabled();
 
     // Node index of `t` in `graph`, or -1 when the builder never emitted it.
     int host_moe_graph_node_index(ggml_cgraph* graph, ggml_tensor* t);
@@ -1840,13 +1795,6 @@ namespace tsg
         // graph compute): ggml_metal's stream (tsg_metal_stream.h). For a queued offload.
         ggml_status (*stretch)(ggml_cgraph* graph, int from, int to, void* ctx) = nullptr;
     };
-    // A GGML_OP_FLASH_ATTN_EXT node on cuDNN's fused SDPA (ggml_cuda with cuDNN; see
-    // ggml_ops_minimax_h3.cpp): whether cuDNN can take the node (F32 Q, F16 K/V, no
-    // mask, sinks, bias or softcap), and its execution into the node's own buffer,
-    // false when cuDNN declines so that the caller leaves the node to ggml. For a
-    // NodeOffload of another model's graph.
-    bool cudnn_sdpa_node_wants(const ggml_tensor* node);
-    bool cudnn_sdpa_node_run(ggml_tensor* node);
     // With `offload`, the profiler times an offloaded node under "<OP>:offload".
     ggml_status graph_compute_profiled(ggml_backend_t backend, ggml_cgraph* graph, const char* tag,
                                        const NodeOffload* offload = nullptr);
@@ -2515,7 +2463,6 @@ namespace tsg
     TensorBinding create_standard_binding(ggml_context* ctx, const TensorView2DDesc& desc);
     TensorBinding create_standard_binding(ggml_context* ctx, const TensorView3DDesc& desc);
     TensorBinding create_standard_binding(ggml_context* ctx, const TensorView4DDesc& desc);
-    TensorBinding create_contiguous_binding(ggml_context* ctx, const ContiguousTensorDesc& desc);
     TensorBinding create_direct_m2_binding(ggml_context* ctx, const TensorView2DDesc& desc);
     TensorBinding create_direct_m2_binding(ggml_context* ctx, const TensorView3DDesc& desc);
 
@@ -2558,10 +2505,6 @@ namespace tsg
         ggml_context* ctx, ggml_backend_t backend, const TensorView4DDesc& desc,
         TensorBinding& out_binding, ggml_backend_buffer_t& out_buffer);
 
-    bool create_binding_from_host_ptr_contiguous(
-        ggml_context* ctx, ggml_backend_t backend, const ContiguousTensorDesc& desc,
-        TensorBinding& out_binding, ggml_backend_buffer_t& out_buffer);
-
     // --- Shape queries ---
 
     inline bool same_shape(const TensorView4DDesc& lhs, const TensorView4DDesc& rhs)
@@ -2584,11 +2527,6 @@ namespace tsg
             (target.ne3 % repeated.ne3) == 0;
     }
 
-    inline bool is_vector_like(const TensorView4DDesc& desc, std::int64_t width)
-    {
-        return desc.ne0 == width && desc.ne1 == 1 && desc.ne2 == 1 && desc.ne3 == 1;
-    }
-
     inline std::int64_t flat_row_count(const TensorView4DDesc& desc)
     {
         return static_cast<std::int64_t>(desc.ne1) * desc.ne2 * desc.ne3;
@@ -2602,20 +2540,12 @@ namespace tsg
         return { tensor, tensor, sizeof(float) };
     }
 
-    inline TensorBinding create_matrix_binding(ggml_context* ctx, std::int64_t cols, std::int64_t rows)
-    {
-        ggml_tensor* tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, rows);
-        return { tensor, tensor, static_cast<std::size_t>(cols * rows * static_cast<std::int64_t>(sizeof(float))) };
-    }
-
     // --- Tensor reshape helpers ---
 
     inline ggml_tensor* flatten_to_rows(ggml_context* ctx, ggml_tensor* tensor, std::int64_t cols, std::int64_t rows)
     {
         return ggml_reshape_2d(ctx, tensor, cols, rows);
     }
-
-    ggml_tensor* sum_rows_to_feature_vector(ggml_context* ctx, ggml_tensor* tensor);
 
     // --- Op-code dispatch helpers ---
 
@@ -2626,10 +2556,5 @@ namespace tsg
     ggml_tensor* make_reduction_tensor(ggml_context* ctx, ReductionOpCode op, ggml_tensor* src);
 
     // --- Cross-entropy label buffer ---
-
-    bool build_cross_entropy_label_buffer(
-        std::vector<float>& labels,
-        const ContiguousTensorDesc& target_indices_desc,
-        std::int64_t rows, std::int64_t cols, float label_smooth);
 
 } // namespace tsg

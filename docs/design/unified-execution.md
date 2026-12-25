@@ -596,6 +596,24 @@ over a pooled slot replay for its next request. A warmed slot waits in the pool 
 M5 Pro (Qwen3.6-35B-A3B UD-Q4_K_M, `ggml_metal`, 55-token prompt) these took the first request's one-row
 step from 23.9 to 15.9 ms.
 
+**Idle state gives the device back.** Where device copies are mirrors of host tensors (ggml_cuda, ggml_vulkan),
+a request's slot - new, cloned or grown - first takes back what no running request uses, as much as it lacks
+(`GiveBackIdleDeviceMemory`): kept graph arenas, pooled slots' copies, idle graphs, then the least recently used
+conversations, whose rows go to the host within the process's memory limit or, without room there, which are
+released. A lone request had taken nothing back, and beside running ones every idle slot's copies went at once. A
+prompt's optional checkpoint makes its room the same way where that reaches it (`RoomForUnmanagedSlotCopy`), and is
+declined otherwise: releasing conversations for it cost the next one in line its state on every turn of a full device.
+The primary cache, which no request runs on, starts at a fresh slot's cells and gives its copies back after the
+warm-up; the expert placement still reserves the window. A slot the device has no memory for with everything idle
+given back is refused with the bytes needed and free (`PlaceRefusedCopies`; HTTP 507), or waits beside running
+requests; a request that waits hands the conversation it adopted back to the prefix cache. Encoders ask through one
+place for every family (`ModelMultimodalInjector.Expand`): the expansion whose encoder found no memory runs again
+once `MakeRoomForMedia` gave idle state back or a running request finished, what it encoded before coming from the
+media caches, or ends with the model's refusal. A tower run as a `NetworkGraph` names the weights that have no device copy
+yet before it places them (`MediaRoomRequest.Places`), so that they never take a running request's last free bytes. A
+prompt step with media that finds no graph memory gives idle state back as a step over slots does and, beside running
+requests, its slot (`BatchExecutor.CompleteMediaWithoutMemory`).
+
 **Decode steps without a trace.** A replayed step was still traced to find its cached graph: about 3,400
 nodes and 0.28 ms per token on Qwen3.6-35B-A3B, 2% of a decode step. `TryAdvanceDecode` skips the trace
 when a decode step repeats the previous one a position on. That needs the same slots (caches, states and
@@ -776,7 +794,11 @@ executor capabilities. Indexed KV writes and dense decode attention have separat
 four-query-head decoder can use the former with two KV heads. An executor that implements
 `IHostStateGraphExecutor` may clear the cached device copies for a recycled slot. Each recurrent state
 enumerates its own buffers and alias keys and resets its own metadata. The graph's ordinary operations
-and the state's ordinary reset supply the fallback when the executor declines a request.
+and the state's ordinary reset supply the fallback when the executor declines a request. A state class
+that enumerates nothing takes that fallback for every request, unnoticed: its states are cleared on the
+host one after the other and uploaded whole. `PooledSlotHandOverTests` therefore knows every class of
+state, whether it enumerates its buffers, and the families whose slots it hands over: the next request
+finds an unused slot's states in host and device memory, and its logits.
 
 Prompt graphs can also describe causal masks by their bounds. A capable executor materializes a mask
 on its compute stream only when the compiled graph reads it. For a sparse selection region with
@@ -983,7 +1005,7 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   graph segments as `Qwen4ExpModel` runs them (`HostMoeSegment::device_op`): `DeltaNetPrompt`, a delta-net
   layer's whole mixer from its input projections to the gated output, conv window and state written in
   place (`tsm_gdn_prompt`; sigmoid output gate only), and `HcRead`, a hyper-connection read
-  (`tsm_hc_read`). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every
+  (`tsm_hc_read`, in blocks of 1,024 rows whose scratch stays in the GPU's cache). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every
   mask row's finite cells) runs, at prompt width over a window of 8K cells or more, as a device operation that
   compacts the mask into cell lists and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and
   verify rows pass the bound to ggml (`ggml_flash_attn_ext_set_n_kv_max`). The region's ops are numbered but not built; the operands the kernel reads and its
@@ -1028,7 +1050,23 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   threadgroups hold the heads of one key/value head over 4 tokens, and which cuts the cache in shares where a verify window has
   too few queries to fill the GPU. On an M5 Pro, Muse-Glimmer 1.5 30B: a 16-row verify behind 20K tokens 97 -> 72 ms, behind 5K
   80 -> 68; Qwen3-VL 8B (4 heads a key/value head) prefills 12K tokens 3.4% faster. `TS_METAL_GQA_ATTENTION=0` turns it off.
-* **TensorSharp's own nodes on ggml_metal** (`QuantRound`, `PoolMax1d`, the vocabulary-wide `TopK`, the INT4 products, the grouped-query attention) run
+* **A prompt step's routed experts on GGML (Metal):** ggml-metal's expert products stage both operands in threadgroup memory for
+  four simdgroups that wait for one another, and reach 10-12 TFLOP/s on an M5 Pro whose matrix units give a plain product 23-25. On
+  a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 32 rows (the gate and up products, a
+  SwiGLU, clamped SwiGLU or GeGLU, the down product, the route weights and their sum) as one node of TensorSharp's own
+  (`tsg_metal_prompt_experts.h`): it sorts the (row, route) pairs by expert and computes tiles of 32 pairs by 32 columns, one
+  simdgroup each. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
+  and other devices keep the region's ops. The results are ggml-metal's bits with two exceptions. In Q4_K, ggml-metal's matrix
+  kernels divide the scale of every other group of 32 weights by 16 as a half, a subnormal that loses bits: Qwen4-35B-A3B's Q4_K
+  experts come out 0.30% off (rms), here 0.02%. And rows or products past a half's range, which there become infinities or zeros,
+  the node divides by a power of two. Qwen4-35B-A3B's prompts of 0.5K to 32K tokens gain 10 to 17 per cent with it, the next item
+  and `HcRead`'s blocks, Gemma 4 26B-A4B's of 0.5K to 8K tokens 5 to 8 per cent (M5 Pro, [qwen4.md](../models/qwen4.md),
+  [gemma4.md](../models/gemma4.md)). `eng/metal-prompt-bench` times and checks the kernels without a model.
+* **Packed attention blocks in place (GGML Metal):** a prompt chunk's queries, keys, values and output gate are blocks of one
+  projection's rows. ggml-metal's RMS norm, rotary, row-scatter and sigmoid kernels read rows that lie apart, so a chunk of more
+  than 16 rows reads the blocks where the product wrote them (`GraphCapabilities.PromptBlocksInPlace`); the other backends copy each
+  block first, which their kernels need or were measured with. The bits are the same.
+* **TensorSharp's own nodes on ggml_metal** (`QuantRound`, `PoolMax1d`, the vocabulary-wide `TopK`, the INT4 products, the grouped-query attention, a prompt step's routed experts) run
   between ggml's stretches in shared command buffers (`tsg_metal_stream.h`): ggml's nodes are encoded by ggml-metal's unchanged
   op encoder on TensorSharp's command buffer, as ggml-metal's own graph compute does on its own. `TS_METAL_STREAM=0` submits
   each stretch and kernel by itself.
@@ -1300,9 +1338,8 @@ direct `cuda`, on one GPU, `--tp 2` and `--layer-split 2`: a 64-token greedy rep
 * **Slot admission ignored meshes.** Device memory gated new requests' slots on one ggml device only; a layer split or a
   tensor-parallel mesh (on `ggml_cuda` or direct CUDA) gave every concurrent request a slot until a GPU filled. Each
   device of a mesh is now asked for its own share of a slot (`SlotDeficit`, the shares `MeasureSlotBytes` records): a
-  request whose share does not fit waits for a running one (`SequenceSlotUnavailableException`), the prefix cache sees
-  the deficit, and idle slots' device copies are dropped first, as on one device (the native sync and invalidation visit
-  every rank's cache).
+  request whose share does not fit waits for a running one (`SequenceSlotUnavailableException`), after idle slots gave
+  back the device copies it lacks, as on one device (the native sync and invalidation visit every rank's cache).
 * **Direct-CUDA layer split ran Gemma 4's rotary on the host.** A graph of stage 1 read the model's rotary frequency
   factors (and its norms outside the layers) on stage 0's device; direct CUDA then took the host fallback for the
   frequency-scaled rotary. `Replicated` now reads the active stage's copy: `--backend cuda --layer-split 2` prefill
@@ -1747,9 +1784,30 @@ best of two runs), prefill tok/s for a 1,024- and an 8,192-token prompt:
 * Both routes: `ForwardRefill`, and the engine's lone prompt step (`TryForwardSlotPromptPipelined`: one request, a plain
   prompt, no rows handed in or out, no drafter features, no draft layer or DFlash ring following it), which runs its last
   row as a one-row step for the logits.
-* The chunks: on `ggml_cuda` (and `ggml_vulkan`) `TS_PIPELINED_CHUNK` rows, 256 by default; on direct CUDA its own lone
+* The chunks: on `ggml_cuda` (and `ggml_vulkan`) `TS_PIPELINED_CHUNK` rows, 256 by default; a mixture of many routed experts
+  on `ggml_cuda` chooses them by its step's cost, and three families have measured numbers of their own (**Mixtures: chunks
+  by the step's cost** below); on direct CUDA its own lone
   prompt step (the activations the device's room holds, at most 2,048 rows) unless `TS_PIPELINED_CHUNK` is set. A step
   pipelines from two chunks on. `TS_PREFILL_CHUNK` (2,048) remains the chunk of a refill run one after another.
+* A wavefront that finds no device memory: every stage's graph is allocated before any computes, so nothing of it ran. The
+  chunks between the stages go through the stages they still miss and the rest of the prompt pipelines on in chunks of half the
+  rows or fewer (`FinishInNarrowerChunks`); no stage runs a row twice, so recurrent states stay right. Down to 256 rows, then
+  idle conversations are given up once, then the request fails as a step without memory does. Not over nodes, with experts on
+  the host, or where a stage hands on values of a whole chunk (DeepSeek V4.1). The engine serves such a prompt again later from
+  its start, unless the wavefronts before that one took the place of something its first rows read: recurrent states have moved
+  on, and a sliding window's ring may hold the prompt's rows in the cells of the conversation's rows before it (Gemma 4's test
+  model: 3.4e-2 to 9.5e-2 away, without a message). That request ends as in the next point (`MayRunRowsAgain`).
+* A step that passes the stages one after another (a short prompt, a decode step, a draft window's verify) and finds no memory
+  on a later stage repeats that stage alone, twice, with more given up each time. A prompt or decode step cannot go back to its
+  first stage where the model keeps recurrent states: those of the stages before have moved on, and the step repeated on them
+  gave other logits without a message (Qwen4's test model: up to 5.9e-2 away). So where the third try fails too, the step ends
+  there: its slots are marked (`Slot.StatesAhead`), no caller repeats it (`MayRunAgain`), `DeviceMemoryExhaustedException.RowsRun`
+  names their requests with -1, and the engine ends those requests with the memory's error (HTTP 507 on the server), keeps
+  nothing of them for later turns, and lets the other requests go on. A tensor-parallel group's stage (`--tp` with
+  `--layer-split`) ends the step at its first shortage. A model without such states repeats the step as before, and so does a
+  verify of two or more rows on any model: it reads the recurrent states and writes its rows' into the window's own buffers (kept
+  while a stage repeats, since the commit reads what the stages before wrote), so it runs again from its first stage and,
+  refused again, is declined: its requests decode plainly.
 * The steps: a model whose lone prompts pipeline asks the scheduler for steps of 8,192 tokens (`ISoloPrefillBudgetModel`,
   Muse Spark's rule: a remainder of at most 2,048 joins the step before it), since the stages fill and drain once a step.
   It keeps the scheduler's steps once a prompt was followed (the engine speculates or feeds a DFlash ring: those steps do not
@@ -1774,6 +1832,42 @@ Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5, Mistral-Small-3.1-24B Q4_K_M 14.0 s 
 cost about the same at any rows. In one 5,131-row step (the scheduler's solo step raised by `TS_SCHED_SOLO_PREFILL_CHUNK` and
 `TS_SCHED_MAX_BATCHED_TOKENS`, as the chosen steps now do), 2,048-row chunks took 2.39 s, 3.61 s, 8.26 s and 7.02 s (1,024:
 2.21, 3.60, 8.96 and 7.48 s), and `ggml_cuda`'s 256-row chunks 1.76 s (Qwen3.5-9B) and 6.43 s (Qwen3.8-27B).
+
+**Mixtures: chunks by the step's cost** (`StandardDecoderModel.PipelinedChunks.cs`). A mixture's step reads every routed
+expert's weights once a layer whatever its rows, so 256-row chunks lost more than the second GPU gave. Qwen4-35B-A3B (256
+experts a layer, 8 a row) on two A40s, `--layer-split 2`, first token in s, means of three (2026-12-24):
+
+| Prompt | One card | Off | 256 | 512 | 1,024 | 2,048 | The rule |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.5K | 0.180 | 0.176 | 0.243 | 0.250 | 0.173 | 0.178 | 0.177 |
+| 1K | 0.276 | 0.275 | 0.417 | 0.341 | 0.319 | 0.271 | 0.273 |
+| 2K | 0.491 | 0.499 | 0.780 | 0.595 | 0.509 | 0.527 | 0.535 |
+| 4K | 0.883 | 0.888 | 1.449 | 1.024 | 0.833 | 0.781 | 0.800 |
+| 8K | 1.738 | 1.741 | 2.783 | 1.984 | 1.566 | 1.355 | 1.385 |
+| 32K | 8.08 | 8.05 | 11.99 | 8.45 | 7.11 | 6.18 | 5.97 |
+| 4 x 8K at once, last | 7.34 | 7.28 | 11.63 | 8.39 | 6.85 | 7.54 | 7.02 |
+
+A wavefront at 8K took 83 / 114 / 170 / 263 ms for 256 / 512 / 1,024 / 2,048 rows: a fixed part of about 700 rows' time plus
+the rows. The rule is that one number: k chunks of a prompt take k + stages - 1 wavefronts of 700 rows and a chunk's, and the k
+of least time is taken, the prompt cut evenly. Over two stages that is one step up to about 1,400 rows, two chunks at 2K and 4K,
+four at 8K (an 8,192-token step). A chunk has at most 2,048 rows, as many as the startup warm-up's prompt, which runs as one step
+and so sizes every stage's arena for them (only a longer window grows it after that), and no more than the sliding-window rings
+take, the family's steps carry at that window, and every card has room for (the bytes a row took, learned from the warm-up on).
+Of several prompts in a step each with 700 rows or more is chunks of its own; shorter ones stay in the step of the last rows.
+Where a card has not room for twice the rows (by the bytes a row took), prompts of more than 256 rows go pipelined even where
+one step is the faster way: only wavefronts can go on narrower.
+The rule holds for models with at least 16 times as many experts a layer
+as a row uses, all of them on the `ggml_cuda` stages of one process. By their expert counts the shared runtime's Qwen3.5 and
+3.6 mixtures, Qwen 3.8 Flash Next, Qwen3-VL's mixtures, GPT-OSS 120B and Nemotron's Bolt and Super take it too; they were not
+measured.
+
+Two other mixtures fit the same number (first token in s at 2K / 8K / 32K, 256 rows against the best column and what the rule
+takes): Nemotron 3.5 Lightning (128 experts, 6 a row) 0.58 / 1.87 / 7.91 against 0.35 / 0.91 / 3.90 in 2,048-row chunks (a
+fixed part of 690 rows); Gemma 4 26B-A4B (128, 8 a row), whose rings take 512 rows a step, 0.45 / 1.65 / 7.15 against 0.34 /
+1.24 / 5.49 in 512-row chunks. Muse-Glimmer 1.5 30B is dense, its fixed part about 100 rows: 512-row chunks from 1,024 rows on,
+2K / 8K / 32K 0.54 / 1.91 / 8.14 against 0.57 / 2.13 / 8.88 at 256, and four 8K prompts at once 3,699 tok/s of prompt against
+3,047. GLM-5.3 and DeepSeek V4 keep their own rules. A wide chunk needs memory: Qwen4's 2,048 rows 538-649 MiB a card (its
+one-card prompt steps of 4,096 rows take 1.1-1.2 GiB).
 
 **After** (the defaults; the 5,131-token chat prompt through the CLI, prompt time; decode tok/s after it):
 

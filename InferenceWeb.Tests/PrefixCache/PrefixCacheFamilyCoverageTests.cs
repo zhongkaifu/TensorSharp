@@ -73,8 +73,9 @@ public sealed class PrefixCacheFamilyCoverageTests
             Assert.True(typeof(IPrefixCacheModel).IsAssignableFrom(family), $"{family.Name} does not implement IPrefixCacheModel");
             Assert.True(typeof(IPrefixCacheModelDiagnostics).IsAssignableFrom(family), $"{family.Name} does not implement IPrefixCacheModelDiagnostics");
         }
+        // DeepSeek4RuntimeModel is not in the list: it is the abstract base of V4.1, the one DeepSeek family that is served.
         Assert.Equal(
-            new[] { "DeepSeek41RuntimeModel", "DeepSeek4RuntimeModel", "DiffusionGemmaModel", "Gemma4RuntimeModel", "Glm5NextRuntimeModel", "GlmDsaModel", "GptOssRuntimeModel", "HunyuanDenseModel",
+            new[] { "DeepSeek41RuntimeModel", "DiffusionGemmaModel", "Gemma4RuntimeModel", "Glm5NextRuntimeModel", "GlmDsaModel", "GptOssRuntimeModel", "HunyuanDenseModel",
                     "Inkling2RuntimeModel", "Lfm3RuntimeModel", "MiniMaxM3Model", "Mistral3Model", "MuseGlimmerRuntimeModel",
                     "MuseSparkModel", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3VLModel", "Qwen4ExpRuntimeModel", "RaonRuntimeModel" },
             engineServed.Select(t => t.Name).ToArray());

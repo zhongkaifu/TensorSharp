@@ -12,6 +12,7 @@ using System.Text;
 
 using TensorSharp.GGML;
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace TensorSharp.Models
 {
@@ -115,6 +116,7 @@ namespace TensorSharp.Models
             // prefills its prompt instead of running out of memory part way through the copy.
             int capacity = Math.Max(source.Length, requiredContextTokens);
             if (!RoomForSlotCopy(source, capacity, mayEvict: true, needed: true, "a clone of a cached prefix", out int copyCapacity)) return false;
+            if (!DeviceRoomManaged) MakeRoomForClone(copyCapacity, retainedKey);
             // A copy that finds no device memory for its program is tried again once the cached graphs, the kept arenas and
             // the idle slots' device copies are freed (the source's among them: the copy then goes through the host), and
             // declined where that made no room: the request prefills its prompt. The failure had failed the request: a
@@ -123,16 +125,22 @@ namespace TensorSharp.Models
             try { copy = CopySlot(source, copyCapacity); }
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
-                FreeGraphMemory();
+                FreeGraphMemory(keepKey: retainedKey);
                 try { copy = CopySlot(source, copyCapacity); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
                 {
-                    FreeGraphMemory();
+                    FreeGraphMemory(keepKey: retainedKey);
                     ClonesDeclinedForRoom++;
                     return false;
                 }
             }
             _slots.Add(newRequestId, copy);
+            if (!DeviceRoomManaged)
+            {
+                // Used: the state is the last to go for room, and never for the request that runs on its copy.
+                source.RetainedAt = System.Threading.Interlocked.Increment(ref s_retainSerial);
+                (_clonedFrom ??= new Dictionary<string, string>(StringComparer.Ordinal))[newRequestId] = retainedKey;
+            }
             return true;
         }
 
@@ -141,6 +149,9 @@ namespace TensorSharp.Models
 
         /// <summary>Slot copies that fail as a copy program's compute allocation would, before copying (tests).</summary>
         internal int InjectedSlotCopyAllocationFailures { get; set; }
+
+        /// <summary>Slot growths on the device that fail as their copy program's compute allocation would, before copying (tests).</summary>
+        internal int InjectedSlotGrowthAllocationFailures { get; set; }
 
         /// <summary>The retained slot can be copied (<see cref="CopySlot"/> reads its bytes wherever they are current).</summary>
         public bool SettleForCopy(string payloadKey)
@@ -202,14 +213,6 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A slot's cache tensors on one rank (an entry the rank does not run has none).</summary>
-        private static IEnumerable<Tensor> RankCacheTensors(Tensor[][] caches, int rank)
-        {
-            if (caches == null) yield break;
-            foreach (Tensor[] entry in caches)
-                if (entry != null && rank < entry.Length && entry[rank] != null) yield return entry[rank];
-        }
-
         /// <summary>The GGML backend keeps device copies of what graphs bind (Metal, CUDA, Vulkan; not the CPU, whose
         /// graphs read the host bytes): a host-current slot can still be copied on the device.</summary>
         internal bool KeepsDeviceCopies => IsGgmlBackend && _backend != BackendType.GgmlCpu;
@@ -258,6 +261,7 @@ namespace TensorSharp.Models
             // bind them), so the host route writes them in place.
             Slot slot = TakePooledSlot(capacity, mustFit: true, spare: !runSlotFirst);
             bool inPlace = slot != null;
+            if (slot != null) slot.DeviceCopiesRefused = false;   // (the copy's own binding finds the room or fails)
             if (slot == null)
             {
                 slot = new Slot { Capacity = capacity, Recurrent = _anyRecurrent ? NewRecurrentStates() : null };
@@ -265,6 +269,7 @@ namespace TensorSharp.Models
                 (slot.K, slot.V) = AllocateCaches(capacity, SizesSlotsToRoom ? source.Length : 0);
             }
             slot.Length = source.Length;
+            slot.Reached = source.Reached;   // (a ring is copied whole, cells in place)
             slot.DraftStart = source.DraftStart;
             slot.DraftFollowed = -1;   // the copy has no carry
             slot.RopeDelta = source.RopeDelta;
@@ -438,6 +443,11 @@ namespace TensorSharp.Models
             int kvType = KvGgmlType(_kvCacheDtype.ToDType());
             if (kvType != GraphFormat.F32 && kvType != GraphFormat.F16) return false;
             if (!slot.DeviceDirty && !DeviceCopiesResident(slot)) return false;
+            if (InjectedSlotGrowthAllocationFailures > 0)
+            {
+                InjectedSlotGrowthAllocationFailures--;
+                throw new InvalidOperationException($"{Config.Architecture} slot copy failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            }
             (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity);
             var grown = new Slot { Capacity = capacity, K = k, V = v };
             try
@@ -521,43 +531,92 @@ namespace TensorSharp.Models
 
         public bool TryExportRetainedCache(string key, Stream destination)
         {
-            if (!SupportsRetainedCacheSerialization || _retainedSlots == null || key == null || destination == null) return false;
-            if (!_retainedSlots.TryGetValue(key, out Slot slot) || slot.K == null || slot.Length <= 0) return false;
-            SyncToHost(slot);
+            using IEnumerator<bool> pieces = ((IPrefixCacheModel)this).ExportInPieces(key, destination);
+            while (pieces.MoveNext())
+                if (!pieces.Current) return false;
+            return true;
+        }
+
+        IEnumerator<bool> IPrefixCacheModel.ExportInPieces(string key, Stream destination)
+        {
+            if (!SupportsRetainedCacheSerialization || key == null || destination == null
+                || _retainedSlots?.GetValueOrDefault(key) is not { K: not null, Length: > 0 } slot)
+            {
+                yield return false;
+                yield break;
+            }
             using var writer = new BinaryWriter(destination, Encoding.UTF8, leaveOpen: true);
+            foreach (bool written in WriteCheckpoint(slot, writer))
+            {
+                yield return written;
+                if (!written) yield break;
+                if (ReferenceEquals(_retainedSlots?.GetValueOrDefault(key), slot)) continue;
+                yield return false;
+                yield break;
+            }
+        }
+
+        /// <summary>A slot's checkpoint file, a cache or a state a step, each brought to the host in its own; false for a slot
+        /// the format does not hold.</summary>
+        private IEnumerable<bool> WriteCheckpoint(Slot slot, BinaryWriter writer)
+        {
             writer.Write(CheckpointMagic);
             writer.Write(CheckpointFormat);
             writer.Write(CheckpointNamespace);
-            writer.Write(slot.Length);
+            // Rows were written past the length (Slot.Reached): the length's complement, then their end. A reader that does not know
+            // it takes that for no length and refuses the file.
+            if (slot.Reached > slot.Length)
+            {
+                writer.Write(~slot.Length);
+                writer.Write(slot.Reached);
+            }
+            else writer.Write(slot.Length);
             writer.Write(slot.RopeDelta);
             if (HasRingCaches)
             {
                 foreach (Tensor t in FlatCaches(slot.K).Concat(FlatCaches(slot.V)))
                 {
-                    byte[] rows = CacheHeadRows(t, (int)Math.Min(slot.Length, t.Sizes[1]));
-                    writer.Write(rows.Length);
-                    writer.Write(rows);
+                    int rows = (int)Math.Min(slot.Length, t.Sizes[1]);
+                    writer.Write(checked((int)CacheHeadRowBytes(t, rows)));
+                    WriteCacheRows(slot, t, rows, writer);
+                    yield return true;
                 }
             }
             else
             {
-                var block = new byte[ComputeBlockBytes(slot, slot.Length)];
-                if (!KvBlockTransfer.Extract(_allocator, FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), slot.Length, 0, slot.Length, block))
-                    return false;
-                writer.Write(block.Length);
-                writer.Write(block);
+                List<Tensor> caches = KvBlockTransfer.BlockTensors(FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), slot.Length);
+                long block = ComputeBlockBytes(slot, slot.Length);
+                if (caches == null || block > int.MaxValue)
+                {
+                    yield return false;
+                    yield break;
+                }
+                writer.Write((int)block);
+                foreach (Tensor t in caches)
+                {
+                    WriteCacheRows(slot, t, slot.Length, writer);
+                    yield return true;
+                }
             }
-            foreach (Tensor t in CheckpointStateTensors(slot))
+            foreach (RecurrentState state in CheckpointStates(slot))
             {
-                byte[] bytes = StateBytes(t);
-                writer.Write(bytes.Length);
-                writer.Write(bytes);
+                if (slot.DeviceDirty)
+                    foreach (Tensor t in state.HostTensors) SyncStateTensor(t);
+                foreach (Tensor t in state.CheckpointTensors)
+                {
+                    byte[] bytes = StateBytes(t);
+                    writer.Write(bytes.Length);
+                    writer.Write(bytes);
+                }
+                yield return true;
             }
             foreach ((Tensor t, int entry) in ExtraCacheEntries(slot))
             {
+                if (slot.DeviceDirty) SyncTensorHostCache(t);
                 byte[] bytes = CacheRowBytes(t, ExtraCacheRowsAt(entry, slot.Length, t));
                 writer.Write(bytes.Length);
                 writer.Write(bytes);
+                yield return true;
             }
             if (CheckpointCarriesSlotExtras)
             {
@@ -575,8 +634,8 @@ namespace TensorSharp.Models
                     writer.Write(bytes.Length);
                     writer.Write(bytes);
                 }
+                yield return true;
             }
-            return true;
         }
 
         private IEnumerable<(Tensor Tensor, int Entry)> ExtraCacheEntries(Slot slot)
@@ -603,20 +662,17 @@ namespace TensorSharp.Models
         /// <summary>Bytes of rows [0, <paramref name="rows"/>) of every head of a [heads, cells, dim] cache.</summary>
         private long CacheHeadRowBytes(Tensor cache, int rows) => cache.Storage.ByteLength / cache.Sizes[1] * rows;
 
-        /// <summary>Rows [0, <paramref name="rows"/>) of every head of a cache, head after head, as stored.</summary>
-        private unsafe byte[] CacheHeadRows(Tensor cache, int rows)
+        /// <summary>Rows [0, <paramref name="rows"/>) of every head of a slot's cache, head after head, as stored.</summary>
+        private unsafe void WriteCacheRows(Slot slot, Tensor cache, int rows, BinaryWriter writer)
         {
-            long heads = cache.Sizes[0], headBytes = cache.Storage.ByteLength / heads, rowBytes = headBytes / cache.Sizes[1];
-            var bytes = new byte[CacheHeadRowBytes(cache, rows)];
+            if (slot.DeviceDirty) SyncTensorHostCache(cache);
             cache.Storage.EnsureHostReadable();
-            byte* src = (byte*)TensorComputePrimitives.GetStoragePointer(cache);
-            fixed (byte* dst = bytes)
-                for (long h = 0; h < heads; h++)
-                    Buffer.MemoryCopy(src + h * headBytes, dst + h * rows * rowBytes, rows * rowBytes, rows * rowBytes);
-            return bytes;
+            long heads = cache.Sizes[0], headBytes = cache.Storage.ByteLength / heads, bytes = headBytes / cache.Sizes[1] * rows;
+            byte* src = (byte*)cache.Storage.PtrAtElementForRead(0);
+            for (long h = 0; h < heads; h++) writer.Write(new ReadOnlySpan<byte>(src + h * headBytes, checked((int)bytes)));
         }
 
-        /// <summary>The inverse of <see cref="CacheHeadRows"/>.</summary>
+        /// <summary>The inverse of <see cref="WriteCacheRows"/>.</summary>
         private unsafe void WriteCacheHeadRows(Tensor cache, byte[] bytes, int rows)
         {
             long heads = cache.Sizes[0], headBytes = cache.Storage.ByteLength / heads, rowBytes = headBytes / cache.Sizes[1];
@@ -645,7 +701,8 @@ namespace TensorSharp.Models
                 using var reader = new BinaryReader(source, Encoding.UTF8, leaveOpen: true);
                 if (reader.ReadUInt32() != CheckpointMagic || reader.ReadInt32() != CheckpointFormat) return false;
                 if (reader.ReadString() != CheckpointNamespace) return false;
-                int length = reader.ReadInt32();
+                int length = reader.ReadInt32(), reached = length;
+                if (length < 0) (length, reached) = (~length, reader.ReadInt32());
                 int ropeDelta = reader.ReadInt32();
                 if (length <= 0 || length > _maxContextLength) return false;
                 int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, length));
@@ -696,6 +753,7 @@ namespace TensorSharp.Models
                         if (layer != null)
                             foreach (RecurrentState state in layer) state?.OnHostWritten();
                 slot.Length = length;
+                slot.Reached = Math.Max(length, reached);
                 slot.RopeDelta = ropeDelta;
                 slot.ReplaySkipped = skipped;
                 slot.DraftStart = length;   // the file holds no draft-layer rows

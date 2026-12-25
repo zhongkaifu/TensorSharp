@@ -130,6 +130,14 @@ namespace TensorSharp.Models
 
             protected internal override IEnumerable<Tensor> HostTensors => new[] { Conv, Ssm };
 
+            /// <summary>Both tensors are zeroed where their device copies live (ggml_cuda, ggml_vulkan). Without this a pooled slot's
+            /// next request cleared them on the host one after the other and uploaded the zeros, 47 MiB a slot of Nemotron 3.5
+            /// Lightning.</summary>
+            protected internal override int CachedResetTargetCount => _host ? 2 : 0;
+
+            protected internal override (Tensor Tensor, bool ClearHost) CachedResetTarget(int index)
+                => index switch { 0 => (Conv, true), 1 => (Ssm, true), _ => base.CachedResetTarget(index) };
+
             protected internal override bool CanCopy => true;
 
             protected internal override bool GraphTensorsResetToZero => true;

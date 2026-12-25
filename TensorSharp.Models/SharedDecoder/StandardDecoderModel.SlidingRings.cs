@@ -26,7 +26,8 @@ namespace TensorSharp.Models
     /// <item>A verify window rolls back exactly: R &gt;= W + its rows - 1 keeps every kept row's window intact. Copies
     /// (slot growth, checkpoints, prefix clones, checkpoint files) move a ring whole, cells in place.</item>
     /// <item>A truncation keeps the positions the next row's window reads: refused (CanTruncateKVCache, TryTruncateKVCacheCore) when
-    /// the ring has overwritten them.</item>
+    /// the ring has overwritten them, by how far the slot was ever written (<see cref="Slot.Reached"/>), not by its length: the rows
+    /// an earlier truncation cut off, or a refused verify wrote, lie in the cells of older ones.</item>
     /// </list>
     /// </summary>
     public abstract partial class StandardDecoderModel
@@ -243,16 +244,24 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- steps of at most MaxSequenceStepRows rows
 
         /// <summary>
-        /// A forward of more rows than a ring holds beside its window, as consecutive steps of
+        /// A forward of more rows than a ring holds beside its window, as consecutive steps of at most
         /// <see cref="MaxSequenceStepRows"/> rows (each <paramref name="run"/>(piece, wants its logits)): queued media rows go
         /// with the piece that holds them, a staged position table is consumed piece by piece (BeginRotaryPositions), and a
         /// speculating request's follow of its prompt holds for every piece. Returns the last piece's result.
+        /// <para>Where the family's masks open each block of vision rows for itself (<see cref="MediaAttention.SlidingLayers"/>),
+        /// a block stays in one piece: its rows read each other within their forward only, so a piece that would end inside a
+        /// block ends before it. A block of more rows than a step carries cannot be read whole and is refused
+        /// (<see cref="RefuseSplitBlock"/>; Gemma 4's images are at most 280 rows, its rings' steps 512).</para>
+        /// <para>Where every media row of a step reads the others (<see cref="MediaAttention.EveryLayerJointly"/>), a forward
+        /// that carries media is cut on the grid of <see cref="MediaJointRows"/> rows over absolute positions, so the rows
+        /// that share a piece do not depend on where the forward started.</para>
         /// </summary>
         private float[] InRingSteps(int[] tokens, bool wantLogits, Func<int[], bool, float[]> run, bool overlapSteps = false)
         {
-            int step = _maxSequenceStepRows;
+            int step = _maxSequenceStepRows, grid = PendingMediaGrid, origin = _cacheSeqLen;
             var media = _pendingMedia.ToArray();
             _pendingMedia.Clear();
+            bool[] blocks = MediaAttentionInEffect == MediaAttention.SlidingLayers ? VisionRowsOf(media, tokens.Length) : null;
             bool follow = _followPlainPrompt;
             float[] result = null;
             // A plain prompt's pieces overlap on the device (IGraphExecutor.OverlapSteps): each piece's run returns with its work
@@ -265,13 +274,15 @@ namespace TensorSharp.Models
             }
             try
             {
-                for (int at = 0; at < tokens.Length; at += step)
+                for (int at = 0, n; at < tokens.Length; at += n)
                 {
-                    int n = Math.Min(step, tokens.Length - at);
-                    foreach (var (rows, offset) in media)
+                    n = PieceRows(blocks, at, Math.Min(step, tokens.Length - at));
+                    RefuseSplitBlock(blocks, at, n, step);
+                    if (grid > 0) n = Math.Min(n, grid - (origin + at) % grid);
+                    foreach (var (rows, offset, vision) in media)
                     {
                         int from = Math.Max(offset, at), to = Math.Min(offset + (int)rows.Sizes[0], at + n);
-                        if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at));
+                        if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at, vision));
                     }
                     _followPlainPrompt = follow;
                     if (media.Length == 0 && at + n < tokens.Length)
@@ -282,9 +293,54 @@ namespace TensorSharp.Models
             finally
             {
                 overlap?.Dispose();
-                foreach (var (rows, _) in media) rows.Dispose();
+                foreach (var (rows, _, _) in media) rows.Dispose();
             }
             return result;
+        }
+
+        /// <summary>The vision rows of a forward of <paramref name="rows"/> rows that carries <paramref name="media"/>, or null
+        /// without any.</summary>
+        private static bool[] VisionRowsOf((Tensor Rows, int Offset, bool Vision)[] media, int rows)
+        {
+            bool[] vision = null;
+            foreach (var (span, offset, isVision) in media)
+            {
+                if (!isVision) continue;
+                vision ??= new bool[rows];
+                for (int i = 0; i < span.Sizes[0] && offset + i < rows; i++) vision[offset + i] = true;
+            }
+            return vision;
+        }
+
+        /// <summary>
+        /// The rows of a forward's piece that starts at row <paramref name="at"/> and may carry <paramref name="rows"/> rows,
+        /// given the forward's vision rows <paramref name="vision"/> (null: none): <paramref name="rows"/>, or fewer so that the
+        /// piece ends before the block of vision rows its last row would split (rows end - 1 and end both in one run). A block
+        /// that starts at the piece's first row and does not fit is split at <paramref name="rows"/>.
+        /// </summary>
+        internal static int PieceRows(bool[] vision, int at, int rows)
+        {
+            int end = at + rows;
+            if (vision == null || end >= vision.Length) return rows;
+            while (end > at && vision[end - 1] && vision[end]) end--;
+            return end > at ? end - at : rows;
+        }
+
+        /// <summary>
+        /// A piece of <paramref name="rows"/> rows at row <paramref name="at"/> that ends inside a block of
+        /// <paramref name="vision"/> rows holds a block of more rows than a step carries (<see cref="PieceRows"/> ends a piece
+        /// before any block that fits): its first rows would be computed without its last. Refused, not cut: the block's rows
+        /// read one another in one forward or not at all.
+        /// </summary>
+        private void RefuseSplitBlock(bool[] vision, int at, int rows, int step)
+        {
+            if (vision == null || at + rows >= vision.Length || !vision[at + rows - 1] || !vision[at + rows]) return;
+            int first = at + rows - 1, last = at + rows;
+            while (first > 0 && vision[first - 1]) first--;
+            while (last + 1 < vision.Length && vision[last + 1]) last++;
+            throw new NotSupportedException(
+                $"{Config.Architecture}: an image's {last - first + 1} rows do not fit one prompt step of {step} rows, and its rows " +
+                "read one another within a step only. Use a smaller image, or a placement whose prompt steps carry it.");
         }
 
         /// <summary>The prompt piece after the one about to run: rows [<paramref name="at"/>, + <paramref name="count"/>) of
@@ -294,18 +350,38 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- truncation
 
-        /// <summary>Whether a ring sequence of <paramref name="cached"/> rows truncated to <paramref name="target"/> keeps every
-        /// position the next row's window reads (positions (target - W, target)).</summary>
-        private bool RingsKeepTruncation(int cached, int target)
+        /// <summary>Whether a ring sequence written up to <paramref name="reached"/> (<see cref="Slot.Reached"/>), truncated to
+        /// <paramref name="target"/>, keeps every position the next row's window reads (positions (target - W, target)).</summary>
+        private bool RingsKeepTruncation(int reached, int target)
         {
-            if (target == 0 || target == cached) return true;
+            if (target == 0 || target == reached) return true;
             for (int l = 0; l < _ringCells.Length; l++)
             {
                 if (_ringCells[l] == 0) continue;
                 int needed = Math.Max(0, target - SlidingWindow(l) + 1);
-                if (needed < cached - _ringCells[l]) return false;
+                if (needed < reached - _ringCells[l]) return false;
             }
             return true;
+        }
+
+        /// <summary><see cref="Slot.Reached"/> of the active cache, set where its length goes back; <see cref="ActiveReached"/> reads it.</summary>
+        private int _cacheReached;
+
+        private int ActiveReached => Math.Max(_cacheReached, _cacheSeqLen);
+
+        /// <summary>The active cache is about to go back to <paramref name="length"/> rows.</summary>
+        private void NoteActiveRewind(int length) => _cacheReached = length == 0 ? 0 : ActiveReached;
+
+        /// <summary>A step, or one stage's part of it, has written its rows into these slots' caches, whether or not it ended well and they
+        /// are kept (<see cref="Slot.Reached"/>). The active cache runs in a slot made for the step.</summary>
+        private void NoteRowsWritten(Slot[] slots, int[] starts, int[] counts)
+        {
+            for (int s = 0; s < slots.Length; s++)
+            {
+                int end = starts[s] + counts[s];
+                slots[s].Reached = Math.Max(slots[s].Reached, end);
+                if (_cacheReached < end && ReferenceEquals(slots[s].K, _cacheK)) _cacheReached = end;
+            }
         }
 
         // ---------------------------------------------------------------- per-op attention over a wrapped ring

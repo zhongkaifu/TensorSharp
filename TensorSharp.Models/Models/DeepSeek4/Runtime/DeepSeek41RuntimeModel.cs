@@ -151,8 +151,6 @@ namespace TensorSharp.Models
         /// <summary>Tests: whether YOCO runs (on by default; off where a drafter reads a layer at or before the replay layer).</summary>
         internal bool RowReplayActiveForTests => _replay.Active;
 
-        private protected override bool HasHeadMixer => false;
-
         // ---------------------------------------------------------------- DSpark
 
         private protected override bool DrafterTargetsLayerInputs => true;

@@ -690,8 +690,12 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     public bool TryExport(string payloadKey, Stream destination)
     {
         StateMemberCalls++;
+        Exports++;
         return !Fault("export") && TryExportRetainedCache(payloadKey, destination);
     }
+
+    /// <summary>Exports asked for (tests: when the engine writes its checkpoints).</summary>
+    internal int Exports { get; private set; }
 
     public bool TryImport(string payloadKey, int tokens, Stream source, out PayloadFootprint footprint)
     {

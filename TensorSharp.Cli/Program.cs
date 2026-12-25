@@ -212,6 +212,15 @@ namespace TensorSharp.Cli
                 Console.Error.WriteLine("Configuration error: " + ex.Message);
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
             }
+            catch (Exception ex) when (DeviceMemoryRefusal.TryDescribe(ex, out string refusal))
+            {
+                // The device has no memory for this prompt or its reply, with everything else given back: the operator's to act
+                // on (a shorter input, a smaller --max-tokens), as a refused picture is, not a crash with a stack trace.
+                _log.LogError(LogEventIds.CliFailed, "Request refused: {Reason}", refusal);
+                _log.LogDebug(LogEventIds.CliFailed, ex, "Request refused");
+                Console.Error.WriteLine(RequestRefusedException.FormatErrorLine(refusal));
+                Environment.ExitCode = HostExitCodes.RequestRefused;
+            }
             catch (Exception ex)
             {
                 _log.LogCritical(LogEventIds.CliFailed, ex,
@@ -2250,6 +2259,7 @@ namespace TensorSharp.Cli
                     Content = content,
                     Thinking = thinking,
                     RawOutputTokens = generatedTokens,
+                    RawGenerationSuffix = CliOutputParser.GenerationSuffix(model, inputTokens, enableThinking),
                     RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                 });
             }
@@ -4302,6 +4312,7 @@ namespace TensorSharp.Cli
                     Content = parsed.Content ?? "",
                     Thinking = parsed.Thinking ?? "",
                     RawOutputTokens = generatedTokens,
+                    RawGenerationSuffix = CliOutputParser.GenerationSuffix(model, inputTokens, enableThinking),
                     RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                 });
             }
@@ -4596,12 +4607,6 @@ namespace TensorSharp.Cli
             Array.Sort(copy);
             int n = copy.Length;
             return n % 2 == 0 ? (copy[n / 2 - 1] + copy[n / 2]) / 2.0 : copy[n / 2];
-        }
-
-        private static long WorkingSetBytes()
-        {
-            try { return Process.GetCurrentProcess().WorkingSet64; }
-            catch { return 0; }
         }
 
         static void TestTokenizer(ModelBase model)

@@ -48,26 +48,6 @@
 #define TSG_F4_CP_ASYNC 1
 #endif
 
-    __device__ __forceinline__ void f4_cp16(void* smem, const void* gmem, int bytes)
-    {
-#if TSG_F4_CP_ASYNC
-        const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem), "r"(bytes));
-#else
-        __trap();
-#endif
-    }
-
-    __device__ __forceinline__ void f4_cp4(void* smem, const void* gmem, int bytes)
-    {
-#if TSG_F4_CP_ASYNC
-        const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(gmem), "r"(bytes));
-#else
-        __trap();
-#endif
-    }
-
     __device__ __forceinline__ void f4_cp8(void* smem, const void* gmem, int bytes)
     {
 #if TSG_F4_CP_ASYNC
@@ -91,19 +71,6 @@
 #if TSG_F4_CP_ASYNC
         asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 #endif
-    }
-
-    __device__ __forceinline__ void f4_ldsm_x4(uint32_t (&r)[4], const void* smem)
-    {
-        const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
-    }
-
-    __device__ __forceinline__ void f4_ldsm_x2(uint32_t& r0, uint32_t& r1, const void* smem)
-    {
-        const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(s));
     }
 
     // The block-scaled FP4 MMA exists on the architecture-specific ("a") targets only.

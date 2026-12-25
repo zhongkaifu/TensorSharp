@@ -114,7 +114,7 @@ the kernel and stream organization used by SGLang for Qwen4.
   inside the dense QSA budget. It requires the d128, ratio-4 indexer.
 - `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` batches indexed d256 F16 K/V writes
   at 2–16 requests independently of the attention kernel.
-- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
+- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
   update, and residual for single-token CUDA decode. `TS_Q4E_CUDA_PLE_REFILL=1`
   refills the existing Safetensors PLE input buffer on replay.
 - `TS_GGML_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next
@@ -148,8 +148,8 @@ the kernel and stream organization used by SGLang for Qwen4.
   can then normalize the entire score matrix in a single pass.
 - `TS_GGML_CUDA_SPARSE_PREFILL=1` lets the executor attend to selected cells
   directly during eligible single-GPU F16 KV prefill. It reuses the graph's
-  QSA picks and causal tail. `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` creates
-  live causal masks on the device and skips masks that the lowered graph no longer reads.
+  QSA picks and causal tail. (Prompt steps on `ggml_cuda` always create their live
+  causal masks on the device and skip masks that the lowered graph no longer reads.)
 - `TS_GGML_CUDA_QSA_PREFILL_TOP_K=1` fuses exact TopK512 selection with the
   expansion into visible K/V cells for eligible sparse prefill with at least
   256 query rows, 4,096 score columns, and a 64 MiB FP32 score matrix. Equal
@@ -239,7 +239,7 @@ On Apple Silicon, the MLX tensor executor can score `LightningIndexer` in
 FP32 on Metal. Published Qwen4 checkpoints use `--backend ggml_metal` for
 their mapped n-gram tables and supported expert formats.
 
-MLX and GGML Metal consume structural causal-mask descriptors from the shared runtime and construct the mask on
+GGML CUDA, MLX and GGML Metal consume structural causal-mask descriptors from the shared runtime and construct the mask on
 the device. Set `TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` or `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` to retain host
 construction. The common weight loader excludes host-only lookup tables from MLX eager preload and mmap wiring;
 this memory policy does not by itself enable production Qwen4 on MLX.
@@ -379,7 +379,7 @@ Serve browser chat and the OpenAI/Ollama-compatible APIs:
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --max-tokens 512
+  --config config/qwen4-35b-a3b.json
 ```
 
 On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`. Its source build needs
@@ -486,6 +486,24 @@ With 4K input and 128 output tokens, adding the C1/C2 routed-expert kernel and
 the batch-specific Q6_K kernels raised C2 decode from 88.9 to 93.4 tok/s per
 stream. The median four-request decode step fell from 15.5 to 14.9 ms.
 
+Those figures are from builds before 2026-12-24. Since then the preset itself
+decodes faster, and the ordinary decode overlay alone makes a single request
+slightly slower. Together with the C1 overlay below it still helps. Measured on
+2026-12-24 on an RTX PRO 4000 Blackwell with UD-IQ4_XS: short prompts, 384 greedy
+output tokens, median of three runs, the same texts in every row.
+
+| Decode, tok/s | Prose | Code |
+|---|---|---|
+| Preset | 134.5 | 134.2 |
+| Preset + ordinary decode overlay | 132.1 | 132.5 |
+| Preset + ordinary decode overlay + C1 overlay | 140.4 | 142.8 |
+
+The build was made with CUDA 13.2, where ggml's kernels start while the one before
+them finishes and the overlays' own kernels do not. The overlays were not measured
+again with longer prompts, with several requests at once, or in a build that has
+[this launch mode off](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl).
+Which of their options still pay one by one is an open follow-up.
+
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
   --config config/qwen4-35b-a3b-cuda.json \
@@ -520,7 +538,8 @@ measured 152.39 and 150.80 tok/s in the same conditions. TensorSharp median
 TTFT was 2.04 s for either length, and Strata took 2.89 s. All 14 TensorSharp
 pairs, including two held-out prompts that ended naturally, matched byte for
 byte and preserved every correct answer. Both TensorSharp builds peaked at
-21,460 MiB of sampled VRAM.
+21,460 MiB of sampled VRAM. These runs predate the faster preset of 2026-12-24 and
+were not repeated.
 
 The CUDA DFlash2 preset can also use opt-in execution changes.
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` reserves the preferred short recurrent
@@ -673,12 +692,39 @@ recognizes Qwen4's template separately from Flash Next's. It uses compact
 `role: "tool"` turns and preserves prior assistant reasoning as the template
 specifies.
 
+The template writes a scalar argument with Python's `str`, so the model writes
+`<parameter=recursive>` `True` for a boolean. Arguments are typed by the tool's
+declared schema: that call reaches the client as `"recursive": true`, and a
+string parameter keeps text such as `2026` or `true` as a string
+([rules](../../FEATURES.md#tool-calling--function-calling)).
+
 On `/v1/chat/completions`, setting `tool_choice` to `"required"` or a named
 function activates the [XML tool grammar](../../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs).
 It restricts calls to the client's declared functions from the first token with
 thinking off, or after `</think>` with thinking on. Set `parallel_tool_calls: false`
 to allow a single call. Required calls cannot be combined with `response_format`.
 The adapter identifies Qwen4 by its template so Flash Next is unaffected.
+
+With the default `auto`, on every route, a call the model opens is
+[held to its close tag](../structured_output_grammar.md#calls-the-model-opens-itself).
+Without that, Qwen4 ended some turns inside the call. A reply that never writes
+`<tool_call>` is not held: no grammar starts, and llama.cpp's would not either.
+
+Qwen4 sometimes writes a call in a form its template does not ask for:
+
+```xml
+<function_calls>
+<invoke name="lookup_order">
+<parameter name="order_id">ORD-162639</parameter>
+</invoke>
+</function_calls>
+```
+
+The parser reads this block as the call when it is complete and the request
+declares every function it names. Values are typed by the schema as above. A
+stream sends the call whole when the block closes, not its name first. Inside
+reasoning, a Markdown code block or a code span, the block is text, and so is one
+with a part missing or a tag with the function's name (`<lookup_order>`).
 
 The API accepts `low`, `medium`, `high` and `xhigh` reasoning efforts. For
 Qwen4, `medium` renders as `high`; `xhigh` remains a distinct level. An `off`
@@ -748,6 +794,25 @@ With the DFlash2 companion, paired greedy text tests matched the plain-decoding
 grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
 4000 Blackwell (80 of 80). On the M5 Pro the code fixture increased from 39.2 to
 61.5 decoded tokens/s. The speedup varied with the prompt.
+
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs a prompt step's routed experts on
+TensorSharp's own kernels and reads the packed attention projection without copying its blocks, and the
+hyper-connection streams in blocks that stay in the GPU's cache ([design](../design/unified-execution.md)). Prompt
+speed of `UD-Q4_K_XL` on the 48 GB M5 Pro, one request at a time, F16 cache, no drafter, medians of 4 requests over two
+prompts a row (2 requests in the last):
+
+| Prompt tokens | Before (tok/s) | After (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 500 | 1,329 | 1,465 | 1.10x |
+| 2,139 | 1,796 | 2,012 | 1.12x |
+| 8,288 | 1,668 | 1,944 | 1.17x |
+| 31,944 | 1,555 | 1,775 | 1.14x |
+
+Decode speed (58 tok/s) and memory did not change. The prompt step also follows the file's weights more closely: ggml-metal's
+matrix kernels decode its Q4_K experts 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore differ from those of
+earlier builds: over two 4,096-token windows of prose another token came out on top at 5.2% of the positions (reading the same
+windows one token at a time instead of in a prompt step differs from the build before at 9.0% and from this one at 8.5%). The
+mean negative log-likelihood stayed within its error: 2.2531 before, 2.2520 after, 2.2572 one token at a time.
 
 Earlier full-model checks on December 4, 2026 used plain decoding or embedded MTP:
 

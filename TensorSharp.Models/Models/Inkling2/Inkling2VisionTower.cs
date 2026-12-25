@@ -300,7 +300,11 @@ namespace TensorSharp.Models
                     for (int part = 0; part < parts; part++)
                     {
                         int first = part * BlockCount / parts, last = (part + 1) * BlockCount / parts;
-                        if (part > 0) betweenParts();
+                        if (part > 0)
+                        {
+                            x = SplitEncode.Pause(_sync, betweenParts, Graph, x);
+                            ObjectDisposedException.ThrowIf(_disposed, this);
+                        }
                         float[] input = x;
                         x = Graph.Run(b => b.Output(part == 0
                             ? EmitTower(b, b.Input(patches, values, n), geo, first, last, stem: true, head: false)

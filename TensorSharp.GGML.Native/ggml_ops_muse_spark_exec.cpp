@@ -3993,24 +3993,9 @@ using namespace tsg_mspark;
 // ---------------------------------------------------------------------------
 // C ABI
 // ---------------------------------------------------------------------------
-TSG_EXPORT void * TSGgml_MuseSparkLoadModel(const char * gguf_path, int n_gpu, int n_ctx, int n_ubatch, int n_threads,
-                                            int n_cpu_moe, const char * backend_name, int ctx_is_hard_limit,
-                                            const char * layer_split)
-{
-    try
-    {
-        return load(gguf_path, n_gpu, n_ctx, n_ubatch, n_threads, n_cpu_moe, backend_name, ctx_is_hard_limit != 0, layer_split, 0);
-    }
-    catch (const std::exception & e)
-    {
-        tsg::report_load_refusal("[muse-spark] load failed: %s\n", e.what());
-        return nullptr;
-    }
-}
-
-/// TSGgml_MuseSparkLoadModel with tensor parallelism: tp > 1 splits every
-/// layer over the first tp CUDA GPUs (n_gpu and layer_split then do not apply);
-/// tp <= 1 is the layer split.
+/// Load a model. tp > 1 is tensor parallelism: it splits every layer over the
+/// first tp CUDA GPUs (n_gpu and layer_split then do not apply); tp <= 1 is the
+/// layer split.
 TSG_EXPORT void * TSGgml_MuseSparkLoadModelTp(const char * gguf_path, int n_gpu, int n_ctx, int n_ubatch, int n_threads,
                                               int n_cpu_moe, const char * backend_name, int ctx_is_hard_limit,
                                               const char * layer_split, int tp)

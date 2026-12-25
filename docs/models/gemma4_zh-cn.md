@@ -222,7 +222,7 @@ residual += combined
 ### 3.3 Decode vs prefill
 
 两者是同一计算图程序的不同宽度（§8）：prompt 分块注意已缓存的前缀与自身的行，decode 行在因果（或滑窗带状）掩码下注意填充后的
-缓存窗口，多模态 soft token 在其前向内彼此双向注意。
+缓存窗口，多模态 soft token 按检查点对应的掩码注意（§4.9“图像行如何注意”）。
 
 ## 4. 组件细节
 
@@ -325,6 +325,69 @@ V 投影后，`ApplyUnweightedRMSNorm()` 用全 1 权重张量（`_onesForVNorm`
 
 静态图像的尺寸处理取决于投影器类型。`gemma4v`（SigLIP）视觉塔（例如 E4B 或 DiffusionGemma 的塔）采用参考实现 `Gemma4ImageProcessor` 的尺寸处理：把图像放大或缩小到 280 软 token 预算内、边长为 48 像素倍数（patch 16 × pooling 3）的最大画布，再用带抗锯齿的 bicubic 滤波拉伸填满，不加 letterbox 黑边。早期构建使用的是 llama.cpp smart resize 的 letterbox 移植版，会给图像补黑边；因此连同上面的激活函数与归一化修复，升级后这些视觉塔上的图像回答会发生变化。缩放后的像素与参考实现的 numpy 转写版做过比对（`Gemma4VisionOracleTests`，需要本地 fixture 目录，没有时跳过）。12B 使用的 `gemma4uv` 统一 embedder 是一条无 block 的路径（一个大 patch 卷积、若干 LayerNorm、学习的二维位置 embedding、一次 RMSNorm 与线性投影），而不是上面的 SigLIP 堆叠，它保留了经过验证的旧 letterbox 尺寸处理。视频帧使用固定的 70 软 token 预算，同样采用旧的尺寸处理。
 
+#### 图像行如何注意
+
+视觉塔输出的行替换 prompt 中的占位行。它们在语言模型里能读到哪些行，取决于检查点。发布方的实现（transformers
+`modeling_gemma4.py` 的 `Gemma4Model.forward` 与 `create_masks_for_vision_model`）读取
+`text_config.use_bidirectional_attention`：
+
+| 检查点 | 发布的取值 | 参考实现的掩码 | TensorSharp |
+|---|---|---|---|
+| E2B、E4B | `null` | 所有层都是因果掩码，与文本相同 | 相同 |
+| 12B、26B-A4B、31B | `"vision"` | 滑动窗口层：一行还能读到同一张图像中位于它之后的行（仍受窗口限制）；全局层：因果 | 同一个 prompt 步中的每个多模态行在所有层上互相可见；带多模态输入的 prompt 的各步落在固定的 512 行网格上（不是参考实现的掩码） |
+
+在参考实现中，一张图像或一个视频帧是一个 block：起止标记之间的 soft token。不同 block 之间不会读到对方靠后的行，
+音频行是因果的，prompt 之后生成的行也是因果的。GGUF 不携带这个键。已发布的配置中，取值为 `null` 的恰好是带
+per-layer 输入嵌入的两个检查点（`hidden_size_per_layer_input` 为 256），其余三个为 `"vision"`，因此 TensorSharp 读取
+`gemma4.embedding_length_per_layer_input`（llama.cpp 按投影器宽度区分同样的两个检查点）。加载时的日志行会写明所用的掩码：
+`image rows attend causally` 或 `image rows attend every media row of their prompt step on every layer (a media prompt's
+steps lie on a fixed grid of positions)`。
+
+在对照参考实现做测量之前，E2B 与 E4B 使用的是表中第二行的掩码。测试集为 42 个由程序评分的图片、帧序列、音频和视频问题，
+每个问题 3 个变体（共 126 个回答；M5 Pro，`ggml_metal`，贪心解码，`gemma-4-E4B-it-Q8_0.gguf` 及其 BF16 投影器，
+llama.cpp b13665 使用同样的两个文件）：
+
+| Gemma 4 E4B | 此前的掩码 | 因果掩码（参考实现） | llama.cpp b13665 |
+|---|---|---|---|
+| 全部 126 个回答 | 109 | 117 | 118 |
+| 图表（15）、计数（6）、帧序列（9） | 12、1、3 | 15、5、5 | 15、5、6 |
+| 图像请求的首 token 时间，114 次的中位数 | 0.254 s | 0.253 s | 0.243 s |
+
+改为因果掩码后，每个静态图像问题的回答都与 llama.cpp 相同，包括答错的那些；仍然不同的一个帧序列回答，这里每帧是
+256 个 soft token（参考处理器的尺寸），llama.cpp 是 121 个。用此前掩码的构建为 E2B 或 E4B 写下的前缀缓存不会被复用。
+
+12B、26B-A4B 与 31B 保持原有掩码。参考实现的掩码已为它们实现并测试（DiffusionGemma 使用的就是这一种），并在同一批
+问题（不含音频，共 120 个回答；QAT UD-Q4_K_XL 文件）上测量过：
+
+| 掩码 | 12B | 26B-A4B |
+|---|---|---|
+| TensorSharp 的（所有多模态行、所有层） | 113 | 118 |
+| 参考实现的（每张图像各自、滑动窗口层） | 116 | 112 |
+| 因果 | 36 | 112 |
+| llama.cpp b13665（参考实现的掩码） | 113 | 111 |
+
+12B 的图像行必须能读到自己所在的图像：它的视觉塔只是一个嵌入层，其余处理由语言模型完成。在 26B-A4B 上，参考实现的
+掩码给出与 llama.cpp 相同的回答，比 TensorSharp 少答对 6 个，其中 5 个是关于帧序列的问题。
+
+在这些掩码下，哪些行互相可见是回答的一部分，因此它不能取决于服务器同时在做什么。它由 prompt 决定：prompt 位置上同一个 512 行窗口内的
+多模态行互相可见。prefill 步不会在它们之间结束，前缀缓存也只在到窗口末尾为止多模态内容都相同的 prompt 之间共享一张图片的行
+（见[带多模态输入的 prompt](../PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#带多模态输入的-prompt分步不落在模型一起读取的行之间)）。
+在此之前，与其他请求的 decode 步并行的 prompt 每步 prefill 256 个 token，落在哪里就在哪里切开，26B-A4B 因此在繁忙的服务器上
+给出不同的回答。同样的 120 个问题，每种情形运行一次，分别为单独服务和另一个客户端的文本请求持续解码时（M5 Pro，
+`ggml_metal`，贪心解码，关闭草稿器）：
+
+| Gemma 4 26B-A4B | 分步可在任意位置结束 | 分步保持这些行在一起 |
+|---|---|---|
+| 单独服务答对 | 118 | 118 |
+| 与解码请求并行时答对 | 113 | 118，120 个回答的文本都与单独服务时相同 |
+| 并行时的首 token 时间，120 个的中位数 | 0.726 s | 0.746 s |
+| 同上，超过 1,000 token 的 prompt，9 个的中位数 | 3.83 s | 3.70 s |
+| 解码请求在整个运行中的速率 | 21.8 token/s | 21.5 token/s |
+| 它的 token 间隔：中位数、第 99 百分位、最长 | 12.5、372、406 ms | 12.5、373、410 ms |
+
+启用预设的草稿器时，与解码请求并行的 120 个回答仍然完全相同。E4B 的因果掩码没有这样的行：单独服务与并行解码请求时它都答对
+126 个中的 117 个，回答完全相同。
+
 ### 4.10 音频管线
 
 `Gemma4AudioPreprocessor` 解码 WAV / MP3 / OGG，重采样到 16 kHz 单声道，输出 128-bin log-mel（10 ms hop），并 pad 到编码器的 chunk size（12 帧 × 12 chunks）。
@@ -373,7 +436,7 @@ blk.{L}.attn_k_norm.weight
 blk.{L}.attn_output.weight
 blk.{L}.post_attention_norm.weight         # 或 attn_post_norm.weight
 blk.{L}.ffn_norm.weight
-blk.{L}.ffn_gate_up.weight                 # 融合 gate+up
+blk.{L}.ffn_gate_up.weight                 # 融合 gate+up（ggml_cuda 上 Q8_0 与 Q4_K 的 gate 和 up 保持分开，见 §8）
 blk.{L}.ffn_down.weight
 blk.{L}.post_ffw_norm.weight               # 或 ffn_post_norm.weight
 blk.{L}.layer_output_scale.weight          # 标量 [1]
@@ -415,11 +478,12 @@ Gemma 4 运行在共享解码器运行时上：[`Gemma4RuntimeModel`](../../Tens
 | 旋转位置编码 | 带 `rope_freqs` 因子的 `RotarySpec`（带因子输入的 `GraphOp.RopeExt`） | 局部层 NeoX、基数 10 000；全局层在 512 维上按比例因子旋转 |
 | 前馈 | `EmitFeedForward`、`EmitRoutedExperts` | GeGLU；MoE 层：稠密分支与基于融合 `ffn_gate_up_exps` 的路由 GeGLU 专家并列，带路由缩放与逐专家输出缩放 |
 | Per-layer embedding | `EmitStreamInput` / `EmitPerLayerInputs` / `EmitBlockOutput` | `per_layer_token_embd` 的 token 行加上归一化的模型投影，在每层之后经门控加入残差流 |
-| 多模态 | [`Gemma4RuntimeModel.Multimodal.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Multimodal.cs) | 编码器的 soft token 行在 `sqrt(n_embd)` 缩放之前替换占位行（缩放跳过它们），并且彼此双向注意 |
+| 多模态 | [`Gemma4RuntimeModel.Multimodal.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Multimodal.cs) | 编码器的 soft token 行在 `sqrt(n_embd)` 缩放之前替换占位行（缩放跳过它们），并按检查点对应的掩码注意（§4.9） |
 | MTP 草稿头 | [`Gemma4RuntimeModel.Assistant.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.Assistant.cs) | gemma4-assistant 草稿器（§12） |
 
 Gemma 4 为运行时新增、所有家族可用的部分：逐层的 key/value 宽度与 KV head 数、KV 共享层、所有执行器上的旋转频率因子
-（`Ops.RoPEExFactors`、CUDA kernel、带频率的 MLX `fast.rope`）、双向多模态区段、在流水线阶段之间随残差流传递的 stage carry、
+（`Ops.RoPEExFactors`、CUDA kernel、带频率的 MLX `fast.rope`）、按检查点选择的多模态行掩码（因果、滑动窗口层上的逐图像 block，
+或同一次前向的所有多模态行）、在流水线阶段之间随残差流传递的 stage carry、
 对主干层缓存的只读注意力（`EmitCacheReadAttention`），以及逐 token 的家族草稿器（`FamilyTokenDrafter`）。
 
 ## 8. Prefill 与 decode
@@ -431,7 +495,14 @@ prompt 分块与 decode 行是同一个计算图程序的不同宽度。同一�
 
 只读取各序列最后一行的 prompt 步，只在这些行上运行 E 系列的 KV 共享尾部层，与 llama.cpp 计算图从 `n_layer_kv_from_start` 起的做法相同（`StandardDecoderModel.PrunesKvSharedRows`）：E2B 35 层中的后 20 层、E4B 42 层中的后 18 层只读取更早层的缓存、不写入缓存，其余行在这些层上的计算没有任何读者。尾部之前，残差流、per-layer embedding 与位置都裁到最后一行，每个共享层读取其源层掩码的最后一行。在 M5 Pro（`ggml_metal`）上，E2B Q8_0 的 pp512 从 4,439 提高到 10,529 tok/s（llama.cpp 9,867），E4B IQ4_XS 从 2,231 提高到 3,662（llama.cpp 3,660），所有检查提示的贪心输出逐字节不变；3.3K token 提示的首 token 时间 E2B 771 -> 319 ms，E4B 1,449 -> 927 ms。decode 步、验证窗口、起草步以及读取每一行 logits 的步保留全部行。
 
+prompt 最后一步之前的各步（环形缓存的 512 行步与调度器的分块）只为写入缓存而运行：计算在 KV 共享尾部层之前结束，不运行最后一层的前馈，也不运行输出头（`StandardDecoderModel.UnreadStreamFrom`）；在 `ggml_cuda` 与 `ggml_vulkan` 上这些步相互重叠：设备运行上一步时，主机完成下一步的 embedding、trace 与构图（`OverlapsPromptSteps`）。在 `ggml_cuda` 上，因果掩码在设备上生成；Q8_0 与 Q4_K 的 gate 和 up 保持为两个权重，由 ggml-cuda 用一个 kernel 完成两个乘积及其 GeGLU。E4B Q8_0 在 A40 上的 prompt tok/s（改动前 / 改动后 / llama.cpp b13665）：2K 7,982 / 9,641 / 6,993；8K 7,982 / 10,424 / 9,410；32K 7,203 / 9,923 / 8,799；128K 4,367 / 5,965 / 5,431。
+
 单设备上，MoE 层对 dense 与路由两路输出分别做 norm 后相加，与 llama.cpp 计算图一致；张量并行的各 rank 仍保留 `[dense | routed]`，以便只做一次 all-reduce（此前单设备也先拼接，再把两半各复制出来）。26B-A4B `ggml_metal` 的 pp512 从 2,088 提高到 2,228 tok/s（llama.cpp 2,218），贪心输出不变。
+
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算 26B-A4B 提示步的路由专家
+（[设计文档](../design/unified-execution.md)）。在 48 GB M5 Pro 上向服务器发送请求，使用 QAT `UD-Q4_K_XL` 文件（专家为 Q4_0）：
+507 / 2,178 / 8,536 token 的提示从 1,663 / 1,812 / 1,750 提升到 1,752 / 1,956 / 1,894 tok/s（之前 2 次、之后 4 次的中位数），
+解码 81.7 -> 81.6 tok/s，内存占用不变，贪心文本 16 次全部相同。
 
 在 MLX 上，属于 MLX 自有布局的路由专家（26B-A4B 的 QAT Q4_0、Q4_K、Q8_0 等）从每个 stack 的**一份**设备副本运行，由加载器代替各成员的副本创建：decode 行的 top K 及其权重留在设备上，专家以 gather 乘积运行（`MlxGraphExecutor.TryGegluRoutedExperts`，MLX 的 `gather_qmm`，激活为 F16，避免每次调用都把整个 stack 的 F16 scale 扩宽），prompt 的专家乘积则使用 stack 的切片。26B-A4B 的 decode 从 31.2 提高到 73.5 tok/s（`ggml_metal` 80.3），峰值 wired 内存不变（22 GB）。在 MLX 上 per-layer token 表保留为文件中的块，在主机上精确 gather（少用 2.3-2.8 GB MLX 内存）；主机块已释放的表从执行器的副本 gather（`MlxGraphExecutor.QuantizedRows`），此前第一步就会失败。
 

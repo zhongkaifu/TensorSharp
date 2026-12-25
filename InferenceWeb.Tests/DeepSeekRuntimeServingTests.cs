@@ -465,6 +465,9 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             try
             {
                 using StandardDecoderModel model = Create(fixture, backend);
+                // Where every request runs in a slot of its own the primary starts at a fresh slot's cells at most
+                // (PrimaryCacheAllocationLength); grown before any row is written, its caches are as never grown.
+                if (model.PrimaryCacheCapacityForTests < initial) model.PrepareForPrefill(initial);
                 Assert.Equal(initial, model.PrimaryCacheCapacityForTests);
                 return plan.Select(s => (float[])model.Forward(tokens[s.From..s.To]).Clone()).ToList();
             }
@@ -558,6 +561,9 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             engine.ComputeGate = gate;
             var handles = prompts.Select((p, r) => engine.SubmitRequest(new SequenceState($"req{r}", p, maxNew, cfg.BlockSize, SamplingConfig.Greedy)))
                 .ToArray();
+            // The engine reads its queue again after it was held at the gate, so every request is in its first step. Opened while the
+            // engine stood between its queue and the gate, the last request came a step late, and no step had two long prompts.
+            Assert.True(SpinWait.SpinUntil(() => engine.StepsHeldByGate > 0, TimeSpan.FromMinutes(1)), "the engine was not held at the gate");
             gate.Open();
             concurrent = (await Task.WhenAll(handles.Select(Collect)).WaitAsync(TimeSpan.FromMinutes(10))).Select(t => t.ToArray()).ToArray();
             Assert.True(together.MultiSequenceForwardCount > 0, "the engine must serve the requests in batched steps over their slots");

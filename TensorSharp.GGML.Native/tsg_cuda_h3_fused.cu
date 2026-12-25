@@ -21,6 +21,7 @@
 //   tsg_h3_seg_modulate   (n + n*scale) + shift per segment over ggml's n = RMSNorm(x) * w, any table of up
 //                         to 64 segments (an edit's), bit for bit the ops it replaces
 //   tsg_h3_seg_residual   base + u*gate per segment, likewise
+//   tsg_h3_pair_rotary    GraphFusion.PairRotary: interleaved pairs rotated by tables, the results half-split
 //
 // The reductions run in a different order than ggml's, so RMSNorm results can
 // differ in the last bit; everything else matches the graph operation for
@@ -320,6 +321,26 @@ __global__ void seg_residual(const T* __restrict__ base, long long b_rs, const T
         o[c] = seg_add(b[c], seg_mul(d[c], g[c]));
 }
 
+// GraphFusion.PairRotary: per head out[j] = x[2j] cos[j] - x[2j+1] sin[j] and out[pairs + j] = x[2j+1] cos[j] + x[2j] sin[j],
+// each product and each sum rounded on its own (the region's ops compute one of them a kernel). Pair i is pair
+// i % pairs of head (i / pairs) % heads of row i / (pairs * heads); a thread takes every grid-th pair. Strides in floats.
+__global__ void pair_rotary(const float* __restrict__ x, long long x_hs, long long x_rs, const float* __restrict__ cosT,
+                            const float* __restrict__ sinT, long long t_rs, long long pairs, long long heads, long long total,
+                            float* __restrict__ out, long long o_hs, long long o_rs)
+{
+    const long long step = (long long) gridDim.x * blockDim.x;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step)
+    {
+        const long long j = i % pairs, hr = i / pairs, h = hr % heads, r = hr / heads;
+        const float* xi = x + r * x_rs + h * x_hs + 2 * j;
+        const float c = cosT[r * t_rs + j], s = sinT[r * t_rs + j];
+        const float e = xi[0], o = xi[1];
+        float* y = out + r * o_rs + h * o_hs;
+        y[j] = __fsub_rn(__fmul_rn(e, c), __fmul_rn(o, s));
+        y[pairs + j] = __fadd_rn(__fmul_rn(o, c), __fmul_rn(e, s));
+    }
+}
+
 bool seg_table(const int32_t* segs, int nseg, SegTable& s)
 {
     if (nseg <= 0 || nseg > kSegNodeMax) return false;
@@ -459,6 +480,17 @@ bool tsg_h3_scaled_residual(const float* base, int64_t b_rs, const float* mm, in
 bool tsg_h3_widen_scaled(const void* src16, float* dst, int64_t n, float scale)
 {
     widen_scaled<<<grid_for(n), 256>>>((const __half*) src16, dst, n, scale);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// GraphFusion.PairRotary (H3_FUSED_PAIR_ROTARY): x [2 * pairs, heads, rows] at head stride x_hs and row stride x_rs (floats),
+// the tables [pairs, rows] at row stride t_rs -> out at head stride o_hs and row stride o_rs. One thread a pair.
+bool tsg_h3_pair_rotary(const float* x, int64_t x_hs, int64_t x_rs, const float* cosT, const float* sinT, int64_t t_rs,
+                        int64_t pairs, int64_t heads, int64_t rows, float* out, int64_t o_hs, int64_t o_rs)
+{
+    const long long total = (long long) pairs * heads * rows;
+    if (pairs <= 0 || heads <= 0 || rows <= 0) return false;
+    pair_rotary<<<grid_for(total), 256>>>(x, x_hs, x_rs, cosT, sinT, t_rs, pairs, heads, total, out, o_hs, o_rs);
     return cudaGetLastError() == cudaSuccess;
 }
 

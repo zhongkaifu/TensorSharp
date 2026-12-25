@@ -123,6 +123,37 @@ public partial class SpeculativeExecutionTests
         Assert.Empty(candidate.ProtocolViolations);
     }
 
+    /// <summary>A grammar the reply brings in itself (<see cref="GrammarConstraint.OnDemand"/>: a tool call opens), its marker
+    /// complete with each of the first tokens in turn, wherever in a window that is: a verify that returns picks alone goes
+    /// no further than the marker, and every later token is drawn under the grammar.</summary>
+    [Fact]
+    public void GreedyVerify_AGrammarTheReplyBringsInIsFollowed()
+    {
+        List<int> free = RunEngineRequest(new FakeSpeculativeModel(), 5, 24, false).OutputTokens.ToList();
+        var tokens = new SpeculativeRuntimeChecks.IdTokenizer(new FakeSpeculativeModel().Config.VocabSize);
+        var cache = new GrammarMaskCache(GbnfParser.Parse("root ::= (\"(\" [0-9]* [02468] \")\")*"), GrammarTokenVocabulary.ForTokenizer(tokens));
+        int greedyVerifies = 0, changed = 0;
+        for (int at = 0; at < 12; at++)
+        {
+            SamplingConfig Config()
+            {
+                var config = SamplingConfig.Greedy;
+                config.Grammar = GrammarConstraint.OnDemand(Task.FromResult(cache), tokens, free.Take(at + 1).Select(id => tokens.Vocab[id]).ToArray());
+                return config;
+            }
+            var plain = RunEngineRequest(new FakeSpeculativeModel(), 5, 24, false, sampling: Config());
+            var candidate = new FakeSpeculativeModel { EnableGreedyVerify = true };
+            var drafted = RunEngineRequest(candidate, 5, 24, true, sampling: Config());
+            Assert.Equal(plain.OutputTokens, drafted.OutputTokens);
+            Assert.Equal(free.Take(at + 1), drafted.OutputTokens.Take(at + 1));
+            Assert.All(drafted.OutputTokens.Skip(at + 1), id => Assert.Equal(0, id % 2));
+            Assert.Empty(candidate.ProtocolViolations);
+            greedyVerifies += candidate.GreedyVerifyCalls;
+            if (!free.SequenceEqual(drafted.OutputTokens)) changed++;
+        }
+        Assert.True(greedyVerifies > 0 && changed > 0, $"{greedyVerifies} token-only verifies, {changed} replies changed by the grammar");
+    }
+
     [Fact]
     public void GreedyVerify_EosInAcceptedWindowStopsAtExactCachePrefix()
     {

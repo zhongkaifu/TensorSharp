@@ -2586,47 +2586,6 @@ namespace TensorSharp.Models
             return HorizontalSum(acc) + tail;
         }
 
-        private static unsafe float VecDotQ4_0Q8_0Avx512(byte* q4, byte* q8, int blockCount)
-        {
-            // Two independent FMA accumulators break the loop-carried dependency
-            // on `acc` so the int8 widen/madd pipeline isn't stalled on FMA
-            // latency; this lifts the Q4_0 matmul closer to the memory wall.
-            Vector512<float> acc0 = Vector512<float>.Zero;
-            Vector512<float> acc1 = Vector512<float>.Zero;
-            Vector512<short> ones = Vector512.Create((short)1);
-            Vector256<sbyte> offset8 = Vector256.Create((sbyte)8);
-
-            int block = 0;
-            int pairEnd = blockCount & ~1;
-            for (; block < pairEnd; block += 2)
-            {
-                acc0 = AccumQ40BlockAvx512(q4, q8, block, ones, offset8, acc0);
-                acc1 = AccumQ40BlockAvx512(q4, q8, block + 1, ones, offset8, acc1);
-            }
-            if (block < blockCount)
-                acc0 = AccumQ40BlockAvx512(q4, q8, block, ones, offset8, acc0);
-
-            return HorizontalSum(acc0 + acc1);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static unsafe Vector512<float> AccumQ40BlockAvx512(
-            byte* q4, byte* q8, int block, Vector512<short> ones, Vector256<sbyte> offset8, Vector512<float> acc)
-        {
-            byte* wb = q4 + block * Q4_0BlockBytes;
-            byte* xb = q8 + block * Q8_0BlockBytes;
-            float scale = HalfToSingle(ReadUInt16(wb)) * HalfToSingle(ReadUInt16(xb));
-
-            Vector256<sbyte> qwBytes = UnpackQ40Nibbles(wb + 2, offset8);
-            Vector256<sbyte> qxBytes = Unsafe.ReadUnaligned<Vector256<sbyte>>(xb + 2);
-            Vector512<short> qw = Avx512BW.ConvertToVector512Int16(qwBytes);
-            Vector512<short> qx = Avx512BW.ConvertToVector512Int16(qxBytes);
-            Vector512<short> products = Avx512BW.MultiplyLow(qw, qx);
-            Vector512<int> pairSums = Avx512BW.MultiplyAddAdjacent(products, ones);
-            Vector512<float> dotParts = Avx512F.ConvertToVector512Single(pairSums);
-            return Avx512F.FusedMultiplyAdd(Vector512.Create(scale), dotParts, acc);
-        }
-
         private static unsafe float VecDotQ4_0Q8_0Avx2(byte* q4, byte* q8, int blockCount)
         {
             Vector256<float> acc = Vector256<float>.Zero;

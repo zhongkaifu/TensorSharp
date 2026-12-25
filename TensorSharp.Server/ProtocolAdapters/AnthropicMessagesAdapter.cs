@@ -400,7 +400,7 @@ public sealed class AnthropicMessagesAdapter
                 toolGrammar = OpenAIChatAdapter.PrepareDeepSeek41ToolGrammar(shim, request.Tools, effectiveTools, null);
             else if (ChatProtocolRegistry.For(_svc.Architecture)?.Id == "minimax-m3")
                 toolGrammar = OpenAIChatAdapter.PrepareMiniMaxM3ToolGrammar(shim, request.Tools, null);
-            else if (OpenAIChatAdapter.UsesQwenXmlToolGrammar(_svc.Architecture, _svc.ChatTemplate))
+            else if (TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(_svc.Architecture, _svc.ChatTemplate))
                 toolGrammar = OpenAIChatAdapter.PrepareQwenXmlToolGrammar(shim, request.Tools, null);
         }
         catch (Exception ex) when (ex is NotSupportedException or JsonException or ArgumentException)
@@ -606,10 +606,7 @@ public sealed class AnthropicMessagesAdapter
             }
             if (parser != null)
             {
-                ParsedOutput parsed = parser.Add(update.Piece, false);
-                await events.ThinkingAsync(parsed.Thinking).ConfigureAwait(false);
-                await events.TextAsync(parsed.Content).ConfigureAwait(false);
-                await events.ToolUsesAsync(parsed.ToolCalls).ConfigureAwait(false);
+                await events.ParsedAsync(parser.Add(update.Piece, false)).ConfigureAwait(false);
                 continue;
             }
             await events.TextAsync(update.Piece).ConfigureAwait(false);
@@ -617,10 +614,7 @@ public sealed class AnthropicMessagesAdapter
 
         if (parser != null && !preParsed)
         {
-            ParsedOutput final = parser.Add(string.Empty, true);
-            await events.ThinkingAsync(final.Thinking).ConfigureAwait(false);
-            await events.TextAsync(final.Content).ConfigureAwait(false);
-            await events.ToolUsesAsync(final.ToolCalls).ConfigureAwait(false);
+            await events.ParsedAsync(FinishReasonMapper.EndReply(parser, finishReason)).ConfigureAwait(false);
         }
 
         string stopReason = FinishReasonMapper.ToAnthropicStopReason(finishReason, events.ToolUseCount > 0, stopSequence);
@@ -632,17 +626,23 @@ public sealed class AnthropicMessagesAdapter
     /// Writes one message as Anthropic's event stream: <c>message_start</c> once, then one content
     /// block at a time (a run of reasoning is a <c>thinking</c> block, a run of answer text a
     /// <c>text</c> block, each call a <c>tool_use</c> block whose input is one
-    /// <c>input_json_delta</c>), then <c>message_delta</c> and <c>message_stop</c>.
+    /// <c>input_json_delta</c>), then <c>message_delta</c> and <c>message_stop</c>. A call's
+    /// block starts when the model has written the call's name and gets its input when the call
+    /// is complete (<see cref="StreamedToolCalls"/>); a call cut off before that is a block
+    /// with no input, in a message whose stop reason is not <c>tool_use</c> on its account.
     /// </summary>
     private sealed class AnthropicEventStream(HttpResponse response, string id, string model, bool disableParallel,
         CancellationToken cancellationToken)
     {
+        private const string ToolUse = "tool_use";
         private bool _started;
         private int _nextIndex;
         private int _openIndex = -1;
         private string? _openType;
         private readonly StringBuilder _thinking = new();
+        private readonly StreamedToolCalls _calls = new(AnthropicResponseFactory.NewToolUseId);
 
+        /// <summary>The calls whose input was written: the ones a client can run.</summary>
         public int ToolUseCount { get; private set; }
 
         public async Task StartAsync()
@@ -674,6 +674,46 @@ public sealed class AnthropicMessagesAdapter
             int index = await OpenAsync("thinking", AnthropicResponseFactory.ThinkingBlock(string.Empty, string.Empty)).ConfigureAwait(false);
             _thinking.Append(thinking);
             await WriteAsync("content_block_delta", AnthropicResponseFactory.ThinkingDelta(index, thinking)).ConfigureAwait(false);
+        }
+
+        /// <summary>One result of the output parser, in the order it happened: the end of the
+        /// call that was open, then reasoning and text, then whole calls, then a call the model
+        /// has begun.</summary>
+        public async Task ParsedAsync(ParsedOutput parsed)
+        {
+            StreamedToolCalls.Steps steps = _calls.Observe(parsed);
+            if (steps.Closed is { } closed)
+            {
+                if (_openType != ToolUse)
+                {
+                    // Its block was never opened (a second call under disable_parallel_tool_use).
+                    if (closed.Step == StreamedToolCallStep.Arguments)
+                        await ToolUsesAsync(new[] { closed.Call! }).ConfigureAwait(false);
+                }
+                else
+                {
+                    if (closed.Step == StreamedToolCallStep.Arguments)
+                    {
+                        await WriteAsync("content_block_delta", AnthropicResponseFactory.InputJsonDelta(_openIndex,
+                            AnthropicResponseFactory.ToolInputJson(closed.Call!))).ConfigureAwait(false);
+                        ToolUseCount++;
+                    }
+                    await CloseAsync().ConfigureAwait(false);
+                }
+            }
+            await ThinkingAsync(parsed.Thinking).ConfigureAwait(false);
+            await TextAsync(parsed.Content).ConfigureAwait(false);
+            foreach (StreamedToolCall whole in steps.Whole)
+                await ToolUsesAsync(new[] { whole.Call! }).ConfigureAwait(false);
+            if (steps.Opened is { } opened && !(disableParallel && ToolUseCount > 0))
+            {
+                await CloseAsync().ConfigureAwait(false);
+                await StartAsync().ConfigureAwait(false);
+                _openIndex = _nextIndex++;
+                _openType = ToolUse;
+                var block = new { type = "tool_use", id = opened.Id, name = opened.Name, input = new { } };
+                await WriteAsync("content_block_start", AnthropicResponseFactory.ContentBlockStart(_openIndex, block)).ConfigureAwait(false);
+            }
         }
 
         public async Task ToolUsesAsync(IReadOnlyList<ToolCall>? calls)

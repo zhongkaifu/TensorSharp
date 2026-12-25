@@ -249,7 +249,6 @@ namespace tsg
         // every call wakes the whole team, which a decode step's few window reads would pay for.
         IoTeam* g_rows_team = nullptr;
         std::vector<const void*> g_prefetch_keys;
-        std::uint64_t g_prefetch_reads = 0, g_prefetch_used = 0;
 
         const MappedFile* find_file(const void* p, std::size_t bytes)
         {
@@ -375,7 +374,7 @@ namespace tsg
                 s->lru = g_lru.begin();
                 resolved[i] = s->data;
                 ++g_hits;
-                if (s->prefetched) { s->prefetched = false; ++g_prefetch_used; }
+                s->prefetched = false;
                 continue;
             }
             const MappedFile* file = find_file(sources[i], bytes[i]);
@@ -450,7 +449,6 @@ namespace tsg
             g_prefetch_keys.push_back(sources[i]);
             requests.push_back({file->fd, s->data, bytes[i],
                 static_cast<off_t>(static_cast<const std::uint8_t*>(sources[i]) - file->base)});
-            ++g_prefetch_reads;
             g_read_bytes += bytes[i];
         }
         if (requests.empty()) return;
@@ -463,17 +461,6 @@ namespace tsg
         g_prefetch_team->start(std::move(requests));
 #else
         (void)sources; (void)bytes; (void)count;
-#endif
-    }
-
-    void host_expert_io_prefetch_stats(std::uint64_t& reads, std::uint64_t& used)
-    {
-#if !defined(_WIN32)
-        std::lock_guard<std::mutex> lock(g_mutex);
-        reads = g_prefetch_reads;
-        used = g_prefetch_used;
-#else
-        reads = used = 0;
 #endif
     }
 

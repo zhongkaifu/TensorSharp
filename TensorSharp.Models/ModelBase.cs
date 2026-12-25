@@ -46,6 +46,9 @@ namespace TensorSharp.Models
 
         protected readonly GgufFile _gguf;
         private readonly GgmlContext _ggmlContext;
+
+        /// <summary>The ggml context the model runs on (null on other backends): its backend type and device indices.</summary>
+        private protected GgmlContext GgmlDeviceContext => _ggmlContext;
         // False when the context belongs to a caller-supplied tensor-parallel group, which
         // outlives this model; the owner releases the context's pool when it is disposed.
         private readonly bool _ownsGgmlContext;
@@ -520,6 +523,7 @@ namespace TensorSharp.Models
                 session.Release();
                 throw new ArgumentException($"A {backend} model cannot run on a {session.Backend} backend session.", nameof(backend));
             }
+            TensorSharp.Runtime.StartupTimeline.Lap("backend session (device context)");
             _backendSession = session;
             // A group this model was handed (a host-built local group, a multi-node group) is retired with the session, by its
             // last owner: two models on one session each disposed it when they were, so the first one tore the communicator,
@@ -568,6 +572,7 @@ namespace TensorSharp.Models
             }
             else
                 _externalModelFilePaths = Array.AsReadOnly(new[] { System.IO.Path.GetFullPath(ggufPath) });
+            TensorSharp.Runtime.StartupTimeline.Lap("model file mapped");
         }
 
         /// <summary>
@@ -2651,15 +2656,9 @@ namespace TensorSharp.Models
 
 
 
-        protected void RMSNormInPlace(Tensor data, Tensor alpha, int numHeads, int headDim, float eps)
-        {
-            using var reshaped = data.View(numHeads, headDim);
-            Ops.RMSNorm(reshaped, reshaped, alpha, null, eps);
-        }
-
         /// <summary>
         /// CPU SIMD in-place RMSNorm for the single-row decode hot path. Avoids the GPU
-        /// dispatch overhead of <see cref="RMSNormInPlace"/> for a tiny tensor (e.g. QK
+        /// dispatch overhead of the backend's RMSNorm op for a tiny tensor (e.g. QK
         /// norm: 16x256 floats). Each "row" (head) is normalized independently using its
         /// own scale factor and the shared <paramref name="alpha"/> per-element weight.
         /// Safe only when <paramref name="data"/> and <paramref name="alpha"/> are
@@ -2692,61 +2691,6 @@ namespace TensorSharp.Models
             }
 
             InvalidateTensorDeviceCache(data);
-        }
-
-        /// <summary>
-        /// SiLU(gate) * up in place: <c>gate[i] = gate[i] / (1 + exp(-gate[i])) * up[i]</c>.
-        /// For the single-row FFN decode path the GPU dispatch overhead is comparable to
-        /// the actual compute, so doing it on CPU and saving one Metal command buffer
-        /// per FFN layer per token is a net win on Apple unified memory. The inner loop
-        /// is dominated by MathF.Exp which has no vectorized intrinsic, so we keep it
-        /// scalar but allow the JIT to unroll it.
-        /// </summary>
-        protected unsafe void SiLUMulInPlaceCpu(Tensor gate, Tensor up)
-        {
-            float* gPtr = GetFloatPtr(gate);
-            float* uPtr = GetFloatPtr(up);
-            int n = (int)gate.ElementCount();
-
-            for (int i = 0; i < n; i++)
-            {
-                float g = gPtr[i];
-                float silu = g / (1.0f + MathF.Exp(-g));
-                gPtr[i] = silu * uPtr[i];
-            }
-
-            InvalidateTensorDeviceCache(gate);
-        }
-
-        /// <summary>
-        /// CPU SIMD RMSNorm that writes to a separate output tensor (does not modify the
-        /// input). Used for the MoE post-attention norm in the decode hot path where the
-        /// residual must be preserved for the later residual add. Treats <paramref name="input"/>
-        /// as a single row of length <paramref name="dim"/> and applies the per-element
-        /// alpha weight to the normalized output.
-        /// </summary>
-        protected unsafe void RMSNormToBufferCpu(Tensor output, Tensor input, Tensor alpha, int dim, float eps)
-        {
-            float* outPtr = GetFloatPtr(output);
-            float* inPtr = GetFloatPtr(input);
-            float* alphaPtr = GetFloatPtr(alpha);
-            int vLen = Vector<float>.Count;
-
-            float ssq = VecSumSq(inPtr, dim);
-            float invRms = 1.0f / MathF.Sqrt(ssq / dim + eps);
-            var vScale = new Vector<float>(invRms);
-
-            int i = 0;
-            for (; i <= dim - vLen; i += vLen)
-            {
-                var x = LdVec(inPtr + i);
-                var a = LdVec(alphaPtr + i);
-                StVec(outPtr + i, x * vScale * a);
-            }
-            for (; i < dim; i++)
-                outPtr[i] = inPtr[i] * invRms * alphaPtr[i];
-
-            InvalidateTensorDeviceCache(output);
         }
 
         protected Tensor ReshapeToHeads(Tensor data, int numHeads, int seqLen, int headDim)
@@ -2884,32 +2828,6 @@ namespace TensorSharp.Models
             long perHead = rows * rowBytes;
             for (long h = 0; h < heads; h++)
                 HostMemory.Copy(src + h * sourceCap * rowBytes, dst + h * destCap * rowBytes, perHead);
-        }
-
-        /// <summary>A capacity that holds <paramref name="rows"/> with one 256-row
-        /// window of finite padding beyond them, on a 256 boundary.</summary>
-        protected static int CacheCapacityFor(int rows)
-            => checked(((Math.Max(rows, 0) + 255) / 256) * 256 + 256);
-
-        protected static unsafe void CopyCacheTensorBytes(Tensor source, Tensor destination)
-        {
-            if (source == null || destination == null)
-                throw new ArgumentNullException(source == null ? nameof(source) : nameof(destination));
-            long bytes = source.Storage.ByteLength;
-            if (bytes != destination.Storage.ByteLength || source.ElementType != destination.ElementType)
-            {
-                throw new InvalidOperationException(
-                    $"cache tensors differ: {source.ElementType}/{bytes} bytes vs " +
-                    $"{destination.ElementType}/{destination.Storage.ByteLength} bytes");
-            }
-            if (bytes == 0)
-                return;
-            source.Storage.EnsureHostReadable();
-            destination.Storage.EnsureHostReadable();
-            Buffer.MemoryCopy(
-                (void*)source.Storage.PtrAtElementForRead(0),   // read only: the source is not re-uploaded
-                (void*)destination.Storage.PtrAtElement(0),
-                bytes, bytes);
         }
 
         /// <summary>
@@ -3080,17 +2998,7 @@ namespace TensorSharp.Models
 
         /// <summary>A prompt chunk whose logits the caller will not read when <paramref name="morePromptFollows"/>
         /// (<see cref="IModelArchitecture.ForwardPrompt(int[], bool)"/>): a model that can skip them returns null.</summary>
-        public float[] ForwardPrompt(int[] tokens, bool morePromptFollows)
-        {
-            _promptLogitsUnused = morePromptFollows;
-            try { return ForwardPrompt(tokens); }
-            finally { _promptLogitsUnused = false; }
-        }
-
-        private bool _promptLogitsUnused;
-        /// <summary>Inside <see cref="ForwardCore"/>: this prompt chunk's logits have no reader, so the model may return
-        /// null instead of computing them.</summary>
-        protected bool PromptLogitsUnused => _promptLogitsUnused;
+        public float[] ForwardPrompt(int[] tokens, bool morePromptFollows) => ForwardPrompt(tokens);
 
         public float[] Forward(int[] tokens)
         {
@@ -3472,7 +3380,8 @@ namespace TensorSharp.Models
             catch (SynchronizationLockException) { return; } // not held — nothing to yield
             try
             {
-                System.Threading.Thread.Sleep(0);
+                if (GpuLockYieldedForTests is { } others) others();
+                else System.Threading.Thread.Sleep(0);
             }
             finally
             {
@@ -3484,6 +3393,10 @@ namespace TensorSharp.Models
             if (_retiring)
                 throw new ModelUnloadedException();
         }
+
+        /// <summary>Tests: runs in <see cref="YieldGpuComputeLock"/> while the lock is given away, for as long as another request's
+        /// turn takes.</summary>
+        internal Action GpuLockYieldedForTests { get; set; }
 
         /// <summary>
         /// Run host-only <paramref name="work"/> - decoding a file, resizing pictures, computing audio features - with
@@ -3604,6 +3517,10 @@ namespace TensorSharp.Models
         /// rope delta with the cache (Qwen 3.5 / 3.6).</summary>
         public virtual bool SupportsReuseAcrossMediaSpan => true;
 
+        /// <summary>Which rows of a prompt's media one forward must hold together (see
+        /// <see cref="IModelArchitecture.MediaStepPolicy"/>). None: media rows attend causally, as text.</summary>
+        public virtual MediaStepPolicy MediaStepPolicy => MediaStepPolicy.Any;
+
         /// <summary>See <see cref="IModelArchitecture.CanPrefillMediaAfterReusedPrefix"/>.</summary>
         public virtual bool CanPrefillMediaAfterReusedPrefix(int promptTokens) => true;
 
@@ -3722,7 +3639,7 @@ namespace TensorSharp.Models
                 // would make constrained decoding silently do nothing in the case
                 // that needs it most.
                 var g = config?.Grammar;
-                if (g != null && !g.IsDead)
+                if (g is { IsIdle: false })
                 {
                     // The first largest is the masked draw too when the grammar keeps it (TokenSampler.Draw).
                     int pick = SampleGreedy(logits);
@@ -4210,6 +4127,7 @@ namespace TensorSharp.Models
             }
             ModelPlacementOptions previous = t_creatingPlacement;
             t_creatingPlacement = placement;
+            using IDisposable devices = LoadDevices.OpenAhead(backend, placement);
             try
             {
                 return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion, speculation);
@@ -4273,10 +4191,12 @@ namespace TensorSharp.Models
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
             // alone. Either file is loaded under the same one decision below.
+            TensorSharp.Runtime.StartupTimeline.LapStart();
             ModelArchitectureDescriptor architecture = ModelArchitectureRegistry.ResolveSafetensors(ggufPath);
             using SafetensorsFile header = architecture != null ? new SafetensorsFile(ggufPath) : null;
             using GgufFile probe = architecture == null ? new GgufFile(ggufPath) : null;
             architecture ??= ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
+            TensorSharp.Runtime.StartupTimeline.Lap("model file header read, architecture resolved");
 
             // One decision for the load (D07): placement and expert offload, refused here or printed and kept on the model.
             ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree,
@@ -4288,7 +4208,9 @@ namespace TensorSharp.Models
             var context = new ModelCreateContext(probe?.FilePaths[0] ?? ggufPath, backend, probe, plan.TpDegree, tpGroup, draftModelPath,
                 plan.LayerSplitDegree) { SafetensorsProbe = header, Diffusion = diffusion, Speculation = speculation };
             architecture.ApplyNativeTunables?.Invoke(context);
+            TensorSharp.Runtime.StartupTimeline.Lap("load plan");
             ModelBase model = architecture.Factory(context);
+            TensorSharp.Runtime.StartupTimeline.Lap("model construction, the rest");
             model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
             model.VerifyTensorParallelShardedWeights(architecture.Id);
             return model;

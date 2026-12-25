@@ -689,56 +689,6 @@ namespace TensorSharp.GGML
         /// <summary>The tensor-parallel exchange census (<see cref="GgmlNative.TensorParallelExchangeCensus"/>), or null.</summary>
         public static long[] TensorParallelExchangeCensus() => GgmlNative.TensorParallelExchangeCensus();
 
-        /// <summary>Fused availability for a distributed (multi-node) run.</summary>
-        public static bool TensorParallelFusedAvailableDistributed(int rankCount)
-            => GgmlNative.TensorParallelFusedAvailableDistributed(rankCount);
-
-        /// <summary>
-        /// Execute one fused per-rank graph plan per rank, AllReducing the
-        /// row-parallel partials on-device between segments.
-        /// </summary>
-        public static void TensorParallelExecutePlans(IntPtr[] plans)
-            => GgmlNative.TensorParallelExecutePlans(plans);
-
-        /// <summary>Cross-node AllReduce hook for a distributed fused run: sums
-        /// <paramref name="data"/> element-wise across every NODE and leaves the
-        /// result in place. Return false to abort the forward pass.</summary>
-        public delegate bool CrossNodeAllReduce(IntPtr user, IntPtr data, int count);
-
-        /// <summary>
-        /// The same fused segmented schedule, with each boundary's partial also
-        /// reduced across the cluster. Lets a multi-node run keep the fused
-        /// per-rank graphs instead of degrading to the per-op chain.
-        /// </summary>
-        public static void TensorParallelExecutePlansDistributed(IntPtr[] plans, CrossNodeAllReduce crossNode)
-            => GgmlNative.TensorParallelExecutePlansDistributed(
-                plans, new GgmlNative.CrossNodeAllReduce(crossNode));
-
-        /// <summary>
-        /// Fused RMSNorm + quantized MatMul in a single GPU dispatch.
-        /// result = matmul(rms_norm(input, normWeight, eps), quantWeight)
-        /// </summary>
-        public static void FusedRmsNormMatMulQuant(Tensor result, Tensor input, Tensor normWeight, float eps,
-            IntPtr weightData, int ggmlType, long ne0, long ne1, long rawBytes)
-        {
-            if (result.DimensionCount != 2 || input.DimensionCount != 2)
-                throw new ArgumentException("FusedRmsNormMatMulQuant requires 2D tensors.");
-            if (input.ElementType != DType.Float32 || result.ElementType != DType.Float32)
-                throw new ArgumentException("FusedRmsNormMatMulQuant requires Float32 tensors.");
-            if (!HasNativeBufferStorage(input) || !HasNativeBufferStorage(result) || !HasNativeBufferStorage(normWeight))
-                throw new ArgumentException("FusedRmsNormMatMulQuant requires native-backed tensors.");
-
-            if (!TryCreateStandardView(result, out GgmlTensorView2D resultView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
-                throw new NotSupportedException("FusedRmsNormMatMulQuant requires supported layouts.");
-
-            int normCount = (int)normWeight.ElementCount();
-            IntPtr normPtr = GetBufferStart(normWeight);
-
-            GgmlNative.FusedRmsNormMatMulQuant(resultView, inputView, normPtr, normCount, eps,
-                weightData, ggmlType, ne0, ne1, rawBytes);
-        }
-
         /// <summary>Prepare Q/K from packed [Q|K|V|gate] rows in one graph.
         /// Learned per-head RMS scales precede optional interleaved RoPE. KV storage is unchanged.</summary>
         public static void MuseSparkPrepareQK(Tensor query, Tensor key, Tensor packed,
@@ -838,59 +788,6 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>
-        /// Fused RMSNorm + residual add in a single GGML graph dispatch:
-        /// residual += rms_norm(input, normWeight, eps). <paramref name="residual"/> and
-        /// <paramref name="input"/> are distinct 2D Float32 tensors. Collapses the
-        /// Ops.RMSNorm + Ops.Add pair (Gemma's 3 post-norm-add sites per layer) into one
-        /// dispatch on the GGML backend, mirroring the MLX / pure-CUDA fused paths.
-        /// </summary>
-        public static void RmsNormResidualAdd(Tensor residual, Tensor input, Tensor normWeight, float eps)
-        {
-            if (residual.DimensionCount != 2 || input.DimensionCount != 2)
-                throw new ArgumentException("RmsNormResidualAdd requires 2D tensors.");
-            if (input.ElementType != DType.Float32 || residual.ElementType != DType.Float32 || normWeight.ElementType != DType.Float32)
-                throw new ArgumentException("RmsNormResidualAdd requires Float32 tensors.");
-            if (!HasNativeBufferStorage(input) || !HasNativeBufferStorage(residual) || !HasNativeBufferStorage(normWeight))
-                throw new ArgumentException("RmsNormResidualAdd requires native-backed tensors.");
-
-            if (!TryCreateStandardView(residual, out GgmlTensorView2D residualView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
-                throw new NotSupportedException("RmsNormResidualAdd requires supported layouts.");
-
-            GgmlNative.FusedRmsNormResidualAdd(residualView, inputView,
-                GetBufferStart(normWeight), (int)normWeight.ElementCount(), eps);
-        }
-
-        /// <summary>
-        /// Fused Gemma Per-Layer-Embeddings block in one GGML graph:
-        ///   residual += rms_norm(proj_W^T @ (gelu(inp_gate_W^T @ residual) * perLayerInput), postNorm).
-        /// inp_gate is [hidden, ple_dim], proj is [ple_dim, hidden]; perLayerInput is
-        /// [rows, ple_dim] F32. Collapses the PLE matmul/gelu/mul/proj/norm/add chain
-        /// into one dispatch. residual is the inp_gate input AND the accumulator.
-        /// </summary>
-        public static void FusedPleBlockQuant(Tensor residual, Tensor perLayerInput,
-            IntPtr inpGateData, int inpGateGgmlType, long inpGateNe0, long inpGateNe1, long inpGateRawBytes,
-            IntPtr projData, int projGgmlType, long projNe0, long projNe1, long projRawBytes,
-            Tensor postNorm, float eps)
-        {
-            if (residual.DimensionCount != 2 || perLayerInput.DimensionCount != 2)
-                throw new ArgumentException("FusedPleBlockQuant requires 2D residual/perLayerInput tensors.");
-            if (residual.ElementType != DType.Float32 || perLayerInput.ElementType != DType.Float32 || postNorm.ElementType != DType.Float32)
-                throw new ArgumentException("FusedPleBlockQuant requires Float32 residual/perLayerInput/postNorm.");
-            if (!HasNativeBufferStorage(residual) || !HasNativeBufferStorage(perLayerInput) || !HasNativeBufferStorage(postNorm))
-                throw new ArgumentException("FusedPleBlockQuant requires native-backed tensors.");
-
-            if (!TryCreateStandardView(residual, out GgmlTensorView2D residualView)
-                || !TryCreateRawView(perLayerInput, out GgmlTensorView2D pliView))
-                throw new NotSupportedException("FusedPleBlockQuant requires supported tensor layouts.");
-
-            GgmlNative.FusedPleBlockQuant(residualView, pliView,
-                inpGateData, inpGateGgmlType, inpGateNe0, inpGateNe1, inpGateRawBytes,
-                projData, projGgmlType, projNe0, projNe1, projRawBytes,
-                GetBufferStart(postNorm), (int)postNorm.ElementCount(), eps);
-        }
-
-        /// <summary>
         /// Fully fused dense SwiGLU FFN with residual add in a single GGML graph dispatch.
         /// residual += down_W^T @ ( silu(gate_part) * up_part ),
         ///   where [gate_part | up_part] = gate_up_W^T @ rms_norm(input, normW, eps).
@@ -926,11 +823,6 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>
-        /// Release every rank's parked tensor-parallel fused-FFN graph.
-        /// </summary>
-        public static void ReleaseFusedFfnTpGraphs() => GgmlNative.ReleaseFusedFfnTpGraphs();
-
-        /// <summary>
         /// Fused dense FFN projection (no residual fold) in a single GGML graph dispatch:
         ///   output = down_W^T @ ( act(gate_part) * up_part ),
         ///   where [gate_part | up_part] = gate_up_W^T @ rms_norm(input, normW, eps).
@@ -963,69 +855,6 @@ namespace TensorSharp.GGML
                 gateUpData, gateUpGgmlType, gateUpNe0, gateUpNe1, gateUpRawBytes,
                 downData, downGgmlType, downNe0, downNe1, downRawBytes,
                 halfDim, actType);
-        }
-
-        /// <summary>
-        /// Fused output projection + residual + RMSNorm + router projection in one dispatch.
-        /// For MoE decode: replaces TryLinearAddInto + RMSNorm + LinearForwardCached (3 ops -> 1).
-        /// </summary>
-        public static void FusedOutProjNormRouter(
-            Tensor residual, Tensor input,
-            IntPtr outProjData, int outProjType, long outNe0, long outNe1, long outRawBytes,
-            Tensor normWeight, float eps,
-            Tensor normedOutput,
-            IntPtr routerData, int routerType, long routerNe0, long routerNe1, long routerRawBytes,
-            Tensor routerOutput)
-        {
-            if (!HasNativeBufferStorage(residual) || !HasNativeBufferStorage(input)
-                || !HasNativeBufferStorage(normWeight) || !HasNativeBufferStorage(normedOutput)
-                || !HasNativeBufferStorage(routerOutput))
-                throw new ArgumentException("FusedOutProjNormRouter requires native-backed tensors.");
-
-            if (!TryCreateStandardView(residual, out GgmlTensorView2D residualView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView)
-                || !TryCreateStandardView(normedOutput, out GgmlTensorView2D normedView)
-                || !TryCreateStandardView(routerOutput, out GgmlTensorView2D routerView))
-                throw new NotSupportedException("FusedOutProjNormRouter requires supported layouts.");
-
-            int normCount = (int)normWeight.ElementCount();
-            IntPtr normPtr = GetBufferStart(normWeight);
-
-            GgmlNative.FusedOutProjNormRouter(residualView, inputView,
-                outProjData, outProjType, outNe0, outNe1, outRawBytes,
-                normPtr, normCount, eps, normedView,
-                routerData, routerType, routerNe0, routerNe1, routerRawBytes,
-                routerView);
-        }
-
-        /// <summary>
-        /// Fused output projection + residual + RMSNorm + FFN SwiGLU + residual in one dispatch.
-        /// Replaces TryLinearAddInto + FusedFFNSwiGLUQuant (2 dispatches -> 1).
-        /// </summary>
-        public static void FusedOutProjFFN(
-            Tensor residual, Tensor input,
-            IntPtr outProjData, int outProjType, long outNe0, long outNe1, long outRawBytes,
-            Tensor ffnNormWeight, float eps,
-            IntPtr guData, int guType, long guNe0, long guNe1, long guRawBytes,
-            IntPtr dnData, int dnType, long dnNe0, long dnNe1, long dnRawBytes,
-            int halfDim)
-        {
-            if (!HasNativeBufferStorage(residual) || !HasNativeBufferStorage(input) || !HasNativeBufferStorage(ffnNormWeight))
-                throw new ArgumentException("FusedOutProjFFN requires native-backed tensors.");
-
-            if (!TryCreateStandardView(residual, out GgmlTensorView2D residualView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
-                throw new NotSupportedException("FusedOutProjFFN requires supported layouts.");
-
-            int normCount = (int)ffnNormWeight.ElementCount();
-            IntPtr normPtr = GetBufferStart(ffnNormWeight);
-
-            GgmlNative.FusedOutProjFFN(residualView, inputView,
-                outProjData, outProjType, outNe0, outNe1, outRawBytes,
-                normPtr, normCount, eps,
-                guData, guType, guNe0, guNe1, guRawBytes,
-                dnData, dnType, dnNe0, dnNe1, dnRawBytes,
-                halfDim);
         }
 
         /// <summary>MiniMax M3's Qwen-style ViT, every block as one GGML graph (<see cref="GgmlNative.QwenStyleVisionEncoder"/>):
@@ -1116,100 +945,71 @@ namespace TensorSharp.GGML
             GgmlNative.GetRowsQuant(resultView, weightData, ggmlType, ne0, ne1, rawBytes, indexTensor);
         }
 
-        /// <summary>
-        /// Batched MoE expert forward with SwiGLU activation (Qwen-family / Mixtral style).
-        /// For each expert: gate_proj -> silu(gate) * up_proj(input) -> down_proj -> scale(route_weight) -> accumulate.
-        /// Reduces 4*N GPU dispatches to 1 per MoE layer.
-        /// </summary>
-        public static void MoEExpertsSwiGLUForward(Tensor result, Tensor input,
-            int numExperts,
-            IntPtr[] gateDataPtrs, IntPtr[] upDataPtrs, IntPtr[] downDataPtrs,
-            int gateGgmlType, long gateNe0, long gateNe1, long gateRawBytesEach,
-            int upGgmlType, long upNe0, long upNe1, long upRawBytesEach,
-            int downGgmlType, long downNe0, long downNe1, long downRawBytesEach,
-            float[] routeWeights)
+        /// <summary>Whether <paramref name="bytes"/> at <paramref name="data"/> lie in memory a pool of this library mapped and
+        /// nothing has touched any page of them since: they are zero, and a device copy of them is made of zeros without reading
+        /// them (ggml_ops_unwritten_pages.cpp). False where that is not known, and off Linux.</summary>
+        public static bool NeverWritten(IntPtr data, long bytes)
         {
-            if (result.DimensionCount != 2 || input.DimensionCount != 2)
-                throw new ArgumentException("MoEExpertsSwiGLUForward requires 2D tensors.");
-            if (!HasNativeBufferStorage(input) || !HasNativeBufferStorage(result))
-                throw new ArgumentException("MoEExpertsSwiGLUForward requires tensors backed by native CPU-accessible storage.");
-
-            if (!TryCreateStandardView(result, out GgmlTensorView2D resultView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
-            {
-                throw new NotSupportedException("MoEExpertsSwiGLUForward requires tensors with supported row-contiguous layouts.");
-            }
-
-            GgmlNative.MoEExpertsSwiGLUForward(resultView, inputView, numExperts,
-                gateDataPtrs, upDataPtrs, downDataPtrs,
-                gateGgmlType, gateNe0, gateNe1, gateRawBytesEach,
-                upGgmlType, upNe0, upNe1, upRawBytesEach,
-                downGgmlType, downNe0, downNe1, downRawBytesEach,
-                routeWeights);
+            try { return GgmlNative.TSGgml_NeverWritten(data, bytes) == 1; }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { return false; }
         }
 
-        /// <summary>
-        /// Extended SwiGLU MoE forward that fuses (a) routed expert computation, (b) optional
-        /// shared expert computation, and (c) residual accumulation into one GGML graph dispatch.
-        /// Saves up to 4*N + 4 + 1 dispatches per MoE layer (versus the per-expert path).
-        /// </summary>
-        public static void MoEExpertsSwiGLUResidual(Tensor residual, Tensor input,
-            int numExperts,
-            IntPtr[] gateDataPtrs, IntPtr[] upDataPtrs, IntPtr[] downDataPtrs,
-            int gateGgmlType, long gateNe0, long gateNe1, long gateRawBytesEach,
-            int upGgmlType, long upNe0, long upNe1, long upRawBytesEach,
-            int downGgmlType, long downNe0, long downNe1, long downRawBytesEach,
-            float[] routeWeights,
-            bool useShared,
-            IntPtr sharedGateData, IntPtr sharedUpData, IntPtr sharedDownData,
-            int sharedGateGgmlType, long sharedGateNe0, long sharedGateNe1, long sharedGateRawBytes,
-            int sharedUpGgmlType, long sharedUpNe0, long sharedUpNe1, long sharedUpRawBytes,
-            int sharedDownGgmlType, long sharedDownNe0, long sharedDownNe1, long sharedDownRawBytes,
-            float sharedScalar)
+        /// <summary>The CUDA kernels this process has used so far, each by a number that names it in every process running the same
+        /// native library file (tsg_cuda_kernels_ahead.cu), in the order of their first use; empty without CUDA, without the
+        /// native library, and where the toolkit does not tell.</summary>
+        public static unsafe long[] CudaKernelsUsed()
         {
-            if (residual.DimensionCount != 2 || input.DimensionCount != 2)
-                throw new ArgumentException("MoEExpertsSwiGLUResidual requires 2D tensors.");
-            if (!HasNativeBufferStorage(input) || !HasNativeBufferStorage(residual))
-                throw new ArgumentException("MoEExpertsSwiGLUResidual requires tensors backed by native CPU-accessible storage.");
-
-            if (!TryCreateStandardView(residual, out GgmlTensorView2D residualView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
+            try
             {
-                throw new NotSupportedException("MoEExpertsSwiGLUResidual requires tensors with supported row-contiguous layouts.");
+                int count = GgmlNative.TSGgml_CudaKernelsUsed(null, 0);
+                if (count <= 0) return Array.Empty<long>();
+                var kernels = new long[count];
+                fixed (long* k = kernels) count = Math.Min(count, GgmlNative.TSGgml_CudaKernelsUsed(k, kernels.Length));
+                return kernels.AsSpan(0, count).ToArray();
             }
-
-            GgmlNative.MoEExpertsSwiGLUResidual(residualView, inputView, numExperts,
-                gateDataPtrs, upDataPtrs, downDataPtrs,
-                gateGgmlType, gateNe0, gateNe1, gateRawBytesEach,
-                upGgmlType, upNe0, upNe1, upRawBytesEach,
-                downGgmlType, downNe0, downNe1, downRawBytesEach,
-                routeWeights,
-                useShared,
-                sharedGateData, sharedUpData, sharedDownData,
-                sharedGateGgmlType, sharedGateNe0, sharedGateNe1, sharedGateRawBytes,
-                sharedUpGgmlType, sharedUpNe0, sharedUpNe1, sharedUpRawBytes,
-                sharedDownGgmlType, sharedDownNe0, sharedDownNe1, sharedDownRawBytes,
-                sharedScalar);
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return Array.Empty<long>();
+            }
         }
 
-        /// <summary>
-        /// Batched quantized matmul: processes multiple sub-weights at different offsets within a single quantized blob.
-        /// </summary>
-        public static void AddmmQuantBatch(Tensor result, Tensor m1, IntPtr weightData, int ggmlType, long ne0, long rawBytes,
-            int batchCount, long[] weightOffsets, long[] weightNe1Arr)
+        /// <summary>Put <paramref name="kernels"/> (<see cref="CudaKernelsUsed"/>, of the same library file) on CUDA device
+        /// <paramref name="device"/> on the calling thread, before anything launches them; returns how many are there. A number
+        /// that names no kernel is passed over.</summary>
+        public static unsafe int LoadCudaKernels(int device, ReadOnlySpan<long> kernels)
         {
-            if (result.DimensionCount != 2 || m1.DimensionCount != 2)
-                throw new ArgumentException("AddmmQuantBatch requires 2D tensors.");
-            if (!HasNativeBufferStorage(m1) || !HasNativeBufferStorage(result))
-                throw new ArgumentException("AddmmQuantBatch requires tensors backed by native CPU-accessible storage.");
-
-            if (!TryCreateStandardView(result, out GgmlTensorView2D resultView)
-                || !TryCreateRawView(m1, out GgmlTensorView2D m1View))
+            try
             {
-                throw new NotSupportedException("GGML AddmmQuantBatch requires tensors with supported row-contiguous layouts.");
+                fixed (long* k = kernels) return kernels.Length == 0 ? 0 : GgmlNative.TSGgml_LoadCudaKernels(device, k, kernels.Length);
             }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return 0;
+            }
+        }
 
-            GgmlNative.AddmmQuantBatch(resultView, m1View, weightData, ggmlType, ne0, rawBytes, batchCount, weightOffsets, weightNe1Arr);
+        /// <summary>Make the environment variables this library sets for ggml-cuda on one device, before another thread is in the
+        /// driver (tsg_cuda_contexts.cu). Nothing without CUDA or without the native library.</summary>
+        public static void PrepareCudaEnvironment()
+        {
+            try { GgmlNative.TSGgml_PrepareCudaEnvironment(); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+        }
+
+        /// <summary>Open the CUDA contexts of <paramref name="devices"/> (CUDA's own numbering) on the calling thread, without
+        /// initializing a backend (tsg_cuda_contexts.cu): the driver's work the first CUDA call of a load otherwise waits for.
+        /// Returns how many are open; 0 without CUDA or without the native library. A device that cannot be opened is left to
+        /// the call that needs it, which reports it.</summary>
+        public static unsafe int OpenCudaContexts(ReadOnlySpan<int> devices)
+        {
+            try
+            {
+                fixed (int* d = devices) return devices.Length == 0 ? 0 : GgmlNative.TSGgml_OpenCudaContexts(d, devices.Length);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                return 0;
+            }
         }
 
         /// <summary>
@@ -1225,7 +1025,6 @@ namespace TensorSharp.GGML
         public static void RegisterOffloadable(IntPtr key) => GgmlNative.RegisterOffloadable(key);
         public static void SetOffloadableBudget(long bytes) => GgmlNative.SetOffloadableBudget(bytes);
         public static void ClearOffloadableState() => GgmlNative.ClearOffloadableState();
-        public static void SetDeviceCopyBudget(long bytes) => GgmlNative.SetDeviceCopyBudget(bytes);
         public static bool TryGetDeviceMemoryInfo(out long freeBytes, out long totalBytes)
             => GgmlNative.TryGetDeviceMemoryInfo(out freeBytes, out totalBytes);
         /// <summary>The free and total bytes of the device of <paramref name="rank"/> (a mesh's tensor-parallel rank or layer-split
@@ -1234,9 +1033,6 @@ namespace TensorSharp.GGML
         /// no backend or the device cannot say.</summary>
         public static bool TryGetDeviceMemoryInfo(int rank, out long freeBytes, out long totalBytes)
             => GgmlNative.TryGetDeviceMemoryInfo(rank, out freeBytes, out totalBytes);
-        public static bool TryRegisterPinnedHostBuffer(IntPtr ptr, long bytes)
-            => GgmlNative.TryRegisterPinnedHostBuffer(ptr, bytes);
-        public static void UnregisterPinnedHostBuffer(IntPtr ptr) => GgmlNative.UnregisterPinnedHostBuffer(ptr);
 
         public static IntPtr AlignedAlloc(long size) => GgmlNative.AlignedAlloc(size);
         public static void AlignedFree(IntPtr ptr) => GgmlNative.AlignedFree(ptr);
@@ -1371,11 +1167,8 @@ namespace TensorSharp.GGML
                 return read == 1 ? bytes : null;
             }
         }
-        public static void PrefaultHostSpans(IntPtr[] ptrs, long[] lengths) => GgmlNative.PrefaultHostSpans(ptrs, lengths);
         public static void SyncHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.SyncHostBufferRanges(ptr, offsets, lengths);
-        public static int SyncIdleHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
-            => GgmlNative.SyncIdleHostBufferRanges(ptr, offsets, lengths);
         public static int DownloadDeviceCopyRanges(IntPtr srcKey, IntPtr dst,
             ReadOnlySpan<long> srcOffsets, ReadOnlySpan<long> dstOffsets, ReadOnlySpan<long> lengths)
             => GgmlNative.DownloadDeviceCopyRanges(srcKey, dst, srcOffsets, dstOffsets, lengths);
@@ -1551,20 +1344,6 @@ namespace TensorSharp.GGML
         /// <summary>Drop the persistent DFlash graphs.</summary>
         public static void DFlashResetCaches() => GgmlNative.DFlashResetCaches();
 
-        /// <summary>KV-cache dtypes the native kernels accept (kv_cache_type is a raw
-        /// ggml_type id: F32=0, F16=1, Q4_0=2, Q8_0=8 — must match ggml.h).</summary>
-        private static bool IsSupportedKvCacheDType(DType dt) =>
-            dt == DType.Float32 || dt == DType.Float16 || dt == DType.Q8_0 || dt == DType.Q4_0;
-
-        private static int KvCacheGgmlTypeId(DType dt) => dt switch
-        {
-            DType.Float32 => 0,
-            DType.Float16 => 1,
-            DType.Q4_0 => 2,
-            DType.Q8_0 => 8,
-            _ => throw new ArgumentException($"Unsupported KV cache dtype: {dt}"),
-        };
-
         /// <summary>
         /// Native batched paged-attention forward. Public wrapper around
         /// <see cref="GgmlNative.PagedAttentionForward(float[], float[], float[], float[], int[], int[], int[], int[], int[], int, int, int, int, int, int, float)"/>.
@@ -1625,12 +1404,6 @@ namespace TensorSharp.GGML
         public static bool TryMiniMaxH3TextEncode(in H3TextEncodeArgs args)
         {
             return GgmlNative.TryMiniMaxH3TextEncode(in args);
-        }
-
-        /// <summary>Single-frame MiniMax-H3 video VAE encode in ONE ggml graph.</summary>
-        public static bool TryMiniMaxH3VideoVaeEncode(in H3VideoVaeEncodeArgs args)
-        {
-            return GgmlNative.TryMiniMaxH3VideoVaeEncode(in args);
         }
 
         /// <summary>Mono MiniMax-H3 audio VAE (BigVGAN) decode in ONE ggml graph.</summary>
@@ -2140,8 +1913,6 @@ namespace TensorSharp.GGML
             return (s[0], s[1], s[2], s[3]);
         }
 
-        public static long MoeHotTierTotalBytes() => GgmlNative.TSGgml_MoeHotTierTotalBytes();
-
         /// <summary>Strata's read-ahead into the tiers' windows since the process started: experts read ahead from
         /// the next layer's predicted routing, those a route then used, and reads that failed
         /// (<c>TS_MOE_TIER_PREFETCH</c>).</summary>
@@ -2203,8 +1974,8 @@ namespace TensorSharp.GGML
         /// purgeable and clean file-cache pages); -1 where it is not measured.</summary>
         public static long HostAvailableMemoryBytes() => GgmlNative.TSGgml_HostAvailableMemoryBytes();
 
-        /// <summary>Frees the idle arenas the graph slots keep for their next build (Metal) and returns the bytes freed;
-        /// 0 when there were none or the native library predates the export.</summary>
+        /// <summary>Frees the idle arena the MoE-offload streaming graphs keep for their next build and returns the bytes
+        /// freed; 0 when there was none or the native library predates the export.</summary>
         public static long ReleaseKeptArenas()
         {
             try { return GgmlNative.TSGgml_ReleaseKeptArenas(); }
@@ -2213,7 +1984,8 @@ namespace TensorSharp.GGML
 
         /// <summary>The device bytes the shared compute arenas of the active device hold now (diagnostics): the one-shot
         /// graphs' reused allocator (a prompt step's arena), the per-op reuse buffer, the MoE-offload streaming graphs'
-        /// allocator, and the graph slots' kept arenas; zeros where the native library predates the export.</summary>
+        /// allocator, and a fourth value that is always 0 (no graph slot keeps an arena); zeros where the native library
+        /// predates the export.</summary>
         public static unsafe (long Prompt, long PerOp, long MoeStream, long Kept) SharedArenaBytes()
         {
             long* values = stackalloc long[4];
@@ -2481,56 +2253,6 @@ namespace TensorSharp.GGML
             long* s = stackalloc long[4];
             GgmlNative.TSGgml_HostExpertIoStats(s);
             return (s[0], s[1], s[2], s[3]);
-        }
-
-        /// <summary>
-        /// Fused chunked GatedDeltaNet for Qwen3.5/Qwen3-Next. Runs the prefill recurrent
-        /// path entirely on the GGML backend (Metal/CUDA) so the per-token CPU loop in
-        /// <see cref="GgmlBasicOps"/> consumers is replaced by a single graph dispatch.
-        /// </summary>
-        /// <param name="q">Q tensor [seqLen, numVHeads, headDim] (after K-head expansion).</param>
-        /// <param name="k">K tensor [seqLen, numVHeads, headDim] (after K-head expansion).</param>
-        /// <param name="v">V tensor [seqLen, numVHeads, headDim].</param>
-        /// <param name="z">Pre-output gate tensor [seqLen, numVHeads, headDim].</param>
-        /// <param name="alpha">Raw alpha [seqLen, numVHeads] (before bias and softplus).</param>
-        /// <param name="beta">Raw beta [seqLen, numVHeads] (before sigmoid).</param>
-        /// <param name="state">Recurrent state [numVHeads, headDim, headDim], updated in place.</param>
-        /// <param name="gatedOut">Output [seqLen, numVHeads, headDim], written into.</param>
-        /// <param name="dtBiasData">Per-head bias for alpha [numVHeads].</param>
-        /// <param name="aLogData">Per-head -A_log [numVHeads].</param>
-        /// <param name="ssmNormWData">Per-D RMSNorm weights [headDim].</param>
-        /// <param name="chunkSize">Chunk size (must be a positive power of two).</param>
-        /// <param name="eps">Epsilon used for L2Norm and RMSNorm.</param>
-        public static void GatedDeltaNetChunked(
-            Tensor q, Tensor k, Tensor v, Tensor z,
-            Tensor alpha, Tensor beta,
-            Tensor state, Tensor gatedOut,
-            IntPtr dtBiasData, IntPtr aLogData, IntPtr ssmNormWData,
-            int chunkSize, float eps, int gateMode = 0)
-        {
-            if (q == null || k == null || v == null || z == null
-                || alpha == null || beta == null || state == null || gatedOut == null)
-                throw new ArgumentNullException(nameof(q), "All tensor arguments must be non-null.");
-            if (dtBiasData == IntPtr.Zero || aLogData == IntPtr.Zero || ssmNormWData == IntPtr.Zero)
-                throw new ArgumentException("dt_bias, a_log, ssm_norm_w must be non-null pointers.");
-
-            if (!TryCreateStandardView(q, out GgmlTensorView3D qView)
-                || !TryCreateStandardView(k, out GgmlTensorView3D kView)
-                || !TryCreateStandardView(v, out GgmlTensorView3D vView)
-                || !TryCreateStandardView(z, out GgmlTensorView3D zView)
-                || !TryCreateStandardView(alpha, out GgmlTensorView2D alphaView)
-                || !TryCreateStandardView(beta, out GgmlTensorView2D betaView)
-                || !TryCreateStandardView(state, out GgmlTensorView3D stateView)
-                || !TryCreateStandardView(gatedOut, out GgmlTensorView3D gatedOutView))
-            {
-                throw new NotSupportedException("GatedDeltaNetChunked requires Float32 tensors with row-contiguous layouts.");
-            }
-
-            GgmlNative.GatedDeltaNetChunked(
-                qView, kView, vView, zView,
-                alphaView, betaView, stateView, gatedOutView,
-                dtBiasData, aLogData, ssmNormWData,
-                chunkSize, eps, gateMode);
         }
 
         [RegisterOpStorageType("addmmbatch", typeof(GgmlStorage))]
@@ -3498,80 +3220,6 @@ namespace TensorSharp.GGML
                 invertPositions,
                 freqFactorsPtr,
                 freqFactorsLen);
-
-            return writeTarget;
-        }
-
-        // GGML-only helper: interleaved/blocked multi-axis RoPE (ggml_rope_multi
-        // / kernel_rope_multi). Input shape must be [headDim, numHeads, seqLen, 1]
-        // (4-D, batch=1). Positions must be a contiguous I32 vector of length
-        // 4*seqLen, with per-axis-concatenated layout
-        //   pos[0..n-1]   = T  positions
-        //   pos[n..2n-1]  = H  positions
-        //   pos[2n..3n-1] = W  positions
-        //   pos[3n..4n-1] = 4th axis (zeros for static images)
-        // `sections` is the four mrope_section entries (Qwen3.5 ships
-        // [11,11,10,0]). `mode` should include GGML_ROPE_TYPE_MROPE (8) for
-        // blocked-section MRoPE or GGML_ROPE_TYPE_IMROPE (40) for interleaved.
-        public static Tensor RoPEMRoPE(
-            Tensor result,
-            Tensor src,
-            Tensor positions,
-            int[] sections,
-            int ropeDim,
-            int mode,
-            int originalContextLength,
-            float freqBase,
-            float freqScale,
-            float extFactor = 0f,
-            float attnFactor = 1f,
-            float betaFast = 0f,
-            float betaSlow = 0f)
-        {
-            if (sections == null || sections.Length != 4)
-                throw new ArgumentException("sections must be a length-4 int[] (Qwen3.5 ships [11,11,10,0]).", nameof(sections));
-            // Custom validation: ggml_rope_multi expects 4 positions per token
-            // (T, H, W, +1 extra axis), so the positions tensor length is 4*seqLen
-            // rather than the seqLen*numHeads rope_ex convention.
-            ValidateGgmlTensor(src, nameof(src), "rope_mrope");
-            ValidateGgmlIndexTensor(positions, nameof(positions), "rope_mrope");
-            if (src.DimensionCount != 4)
-                throw new NotSupportedException("rope_mrope requires a 4D input tensor [batch=1, seqLen, numHeads, headDim].");
-            if (ropeDim <= 0 || ropeDim > src.Sizes[^1] || (ropeDim & 1) != 0)
-                throw new ArgumentOutOfRangeException(nameof(ropeDim), "rope_mrope requires an even ropeDim within the last tensor dimension.");
-            long seqLen = src.Sizes[1]; // C# View(batch, seqLen, numHeads, headDim) → Sizes[1] = seqLen
-            if (positions.ElementCount() != 4 * seqLen)
-                throw new InvalidOperationException(
-                    $"rope_mrope expects positions length 4*seqLen ({4 * seqLen}); got {positions.ElementCount()}.");
-            if (result != null)
-            {
-                ValidateGgmlTensor(result, nameof(result), "rope_mrope");
-                if (!HasSameShape(result, src))
-                    throw new InvalidOperationException("rope_mrope expects result and src to have the same shape.");
-            }
-
-            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, false, src.Sizes);
-            if (!TryCreateStandardView(writeTarget, out GgmlTensorView4D resultView)
-                || !TryCreateStandardView(src, out GgmlTensorView4D srcView)
-                || !TryCreateContiguousTensor(positions, out GgmlContiguousTensor positionTensor, DType.Float32, DType.Int32))
-            {
-                throw new NotSupportedException("GGML rope_mrope requires Float32 source/result tensors and contiguous Float32/Int32 positions.");
-            }
-
-            GgmlNative.RoPEMRoPE(
-                resultView,
-                srcView,
-                positionTensor,
-                ropeDim,
-                mode,
-                sections[0], sections[1], sections[2], sections[3],
-                originalContextLength,
-                freqBase,
-                freqScale,
-                extFactor,
-                attnFactor,
-                betaFast,
-                betaSlow);
 
             return writeTarget;
         }

@@ -46,7 +46,24 @@ namespace TensorSharp.Models
             observer(name, flattened, time, checked(frequency * channels));
         }
 
-        private readonly Dictionary<string, Tensor> _weights = new();
+        private readonly Dictionary<string, Tensor> _tensors = new();
+        /// <summary>The reads that fill <see cref="_tensors"/> while they may still run (CompanionReads).</summary>
+        private System.Threading.Tasks.Task _reads;
+
+        /// <summary>The tower's tensors by their names in the file, with their values: waits for them where they are still being
+        /// read (a failed read throws here).</summary>
+        private Dictionary<string, Tensor> Weights
+        {
+            get
+            {
+                if (System.Threading.Volatile.Read(ref _reads) is { } reads)
+                {
+                    reads.GetAwaiter().GetResult();
+                    System.Threading.Volatile.Write(ref _reads, null);
+                }
+                return _tensors;
+            }
+        }
         private readonly Dictionary<string, Tensor> _transposedWeights = new();
         private sealed class CompressedMatrix
         {
@@ -178,7 +195,7 @@ namespace TensorSharp.Models
             try { LoadWeights(gguf); }
             catch { Dispose(); throw; }
 
-            _useOllamaNames = _weights.ContainsKey("a.blk.0.ln1.weight");
+            _useOllamaNames = _tensors.ContainsKey("a.blk.0.ln1.weight");
             _causalMask = BuildCausalValidMask();
             Console.WriteLine($"  GGUF naming: {(_useOllamaNames ? "Ollama" : "mmproj/Unsloth")}");
             Console.WriteLine($"  projector_type: {_projectorType}" +
@@ -204,50 +221,57 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>One end of a linear's clamp range (a scalar the constructor reads).</summary>
+        private static bool IsClampRange(string name)
+            => name.Contains("input_min") || name.Contains("input_max") || name.Contains("output_min") || name.Contains("output_max");
+
         private void LoadWeights(GgufFile gguf)
         {
             Console.Write("Loading audio encoder weights...");
-            int count = 0;
+            // Every tensor's F32 tensor first, in the file's order (each is the set's from here: a failed load disposes it),
+            // then their values by several workers straight into them (DenseTensorReads: no array of the file's bytes and
+            // none of the values on the way; the same conversion as before): the clamp ranges read below at once, the rest
+            // with them or beside what the host does next (CompanionReads).
+            var infos = new List<GgufTensorInfo>();
+            var requests = new List<DenseTensorReads.Request>();
+            var clamps = new List<DenseTensorReads.Request>();
             foreach (var kv in gguf.Tensors)
             {
                 var info = kv.Value;
                 if (!info.Name.StartsWith("a.") && !info.Name.StartsWith("mm.a."))
                     continue;
+                Tensor tensor = DenseTensorReads.NewTensorFor(_allocator, info);
+                if (_tensors.Remove(info.Name, out Tensor old)) old.Dispose();
+                _tensors[info.Name] = tensor;
+                infos.Add(info);
+                (IsClampRange(info.Name) ? clamps : requests).Add(new DenseTensorReads.Request(info, tensor));
+            }
+            bool managed = _allocator is not GgmlAllocator;
+            DenseTensorReads.Fill(gguf, clamps, managedConversion: managed);
+            long denseBytes = 0;
+            foreach (DenseTensorReads.Request request in requests) denseBytes += request.Info.NumElements * sizeof(float);
+            Action<int> read = DenseTensorReads.Prepare(gguf, requests, managedConversion: managed);
+            _reads = CompanionReads.Run(gguf, workers =>
+            {
+                long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                read(workers);
+                TensorSharp.Runtime.StartupTimeline.Add("audio encoder weights: read as F32 in place", readStart, denseBytes);
+            });
 
-                byte[] raw = gguf.ReadTensorData(info);
-                long numElements = info.NumElements;
-                float[] f32 = new float[numElements];
-
-                if (info.Type == GgmlTensorType.F32)
-                    Buffer.BlockCopy(raw, 0, f32, 0, raw.Length);
-                else if (_allocator is GgmlAllocator)
-                    NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, f32, 0, numElements);
-                else
-                    ManagedQuantizedOps.DequantizeToFloat32((int)info.Type, raw, 0, f32, 0, numElements);
-
-                long[] ggufShape = new long[info.Shape.Length];
-                for (int i = 0; i < info.Shape.Length; i++)
-                    ggufShape[i] = (long)info.Shape[i];
-
-                long[] tsShape = new long[ggufShape.Length];
-                for (int i = 0; i < ggufShape.Length; i++)
-                    tsShape[i] = ggufShape[ggufShape.Length - 1 - i];
-
-                var tensor = new Tensor(_allocator, DType.Float32, tsShape);
-                tensor.SetElementsAsFloat(f32);
-                _weights[info.Name] = tensor;
+            int count = 0;
+            foreach (GgufTensorInfo info in infos)
+            {
                 // Keep the exact GGUF blocks alongside the scalar-oracle
                 // weights. Weight-only kernels consume F32 activations and
                 // produce F32 outputs; no conformer hidden state is narrowed.
                 // CPU and unvalidated CUDA paths retain the dense F32 math.
                 if (info.Type == GgmlTensorType.Q8_0 && info.Shape.Length == 2 &&
                     ShouldRetainCompressedMatrix(info.Name))
-                    _compressedMatrices.Add(info.Name, new CompressedMatrix(raw,
+                    _compressedMatrices.Add(info.Name, new CompressedMatrix(gguf.ReadTensorData(info),
                         checked((int)info.Shape[0]), checked((int)info.Shape[1])));
                 count++;
 
-                if (info.Name.Contains("input_min") || info.Name.Contains("input_max") ||
-                    info.Name.Contains("output_min") || info.Name.Contains("output_max"))
+                if (IsClampRange(info.Name))
                 {
                     string linearKey = info.Name.Substring(0, info.Name.LastIndexOf('.'));
                     if (!_clampParams.ContainsKey(linearKey))
@@ -258,12 +282,15 @@ namespace TensorSharp.Models
                             HasClamp = false
                         };
 
+                    // The tensor's first value, whatever its shape (a scalar stored as one value).
+                    Tensor scalar = _tensors[info.Name];
+                    float value = scalar.Storage.GetElementAsFloat(scalar.StorageOffset);
                     var cp = _clampParams[linearKey];
                     cp.HasClamp = true;
-                    if (info.Name.EndsWith("input_min")) cp.InMin = f32[0];
-                    else if (info.Name.EndsWith("input_max")) cp.InMax = f32[0];
-                    else if (info.Name.EndsWith("output_min")) cp.OutMin = f32[0];
-                    else if (info.Name.EndsWith("output_max")) cp.OutMax = f32[0];
+                    if (info.Name.EndsWith("input_min")) cp.InMin = value;
+                    else if (info.Name.EndsWith("input_max")) cp.InMax = value;
+                    else if (info.Name.EndsWith("output_min")) cp.OutMin = value;
+                    else if (info.Name.EndsWith("output_max")) cp.OutMax = value;
                     _clampParams[linearKey] = cp;
                 }
             }
@@ -335,11 +362,11 @@ namespace TensorSharp.Models
             var projTensor = new Tensor(_allocator, DType.Float32, t1Out, sscpDim);
             projTensor.SetElementsAsFloat(projected);
 
-            string sscpWeightName = _weights.ContainsKey("a.input_projection.weight")
+            string sscpWeightName = Weights.ContainsKey("a.input_projection.weight")
                 ? "a.input_projection.weight"
                 : "a.pre_encode.out.weight";
 
-            if (_weights.TryGetValue(sscpWeightName, out var sscpWeight))
+            if (Weights.TryGetValue(sscpWeightName, out var sscpWeight))
             {
                 int outDim = (int)sscpWeight.Sizes[0];
                 hidDim = outDim;
@@ -348,7 +375,7 @@ namespace TensorSharp.Models
                 projTensor.Dispose();
 
                 string biasName = sscpWeightName.Replace(".weight", ".bias");
-                if (_weights.TryGetValue(biasName, out var sscpBias))
+                if (Weights.TryGetValue(biasName, out var sscpBias))
                     AddBias(hiddenTensor, sscpBias, t1Out, hidDim);
             }
             else
@@ -390,12 +417,12 @@ namespace TensorSharp.Models
             Console.Write("\r  Audio conformer done.                                         \n");
 
             // Output projection: Ollama uses a.output_proj.weight, neither file has it currently.
-            if (_weights.TryGetValue("a.output_proj.weight", out var outProjWeight))
+            if (Weights.TryGetValue("a.output_proj.weight", out var outProjWeight))
             {
                 int outDim = (int)outProjWeight.Sizes[0];
                 var outProj = new Tensor(_allocator, DType.Float32, seqLen, outDim);
                 Project(outProj, hiddenTensor, "a.output_proj.weight");
-                if (_weights.TryGetValue("a.output_proj.bias", out var outProjBias))
+                if (Weights.TryGetValue("a.output_proj.bias", out var outProjBias))
                     AddBias(outProj, outProjBias, seqLen, outDim);
                 hiddenTensor.Dispose();
                 hiddenTensor = outProj;
@@ -405,20 +432,20 @@ namespace TensorSharp.Models
             // Audio multimodal projector FC layer.
             // Ollama GGUF: mm.a.fc.weight [hiddenSize, fcDim]
             // mmproj/Unsloth: a.pre_encode.out.weight [hiddenSize, fcDim] (repurposed)
-            string fcWeightName = _weights.ContainsKey("mm.a.fc.weight")
+            string fcWeightName = Weights.ContainsKey("mm.a.fc.weight")
                 ? "mm.a.fc.weight"
-                : (_weights.ContainsKey("a.pre_encode.out.weight") &&
-                   (int)_weights["a.pre_encode.out.weight"].Sizes[0] != _hiddenSize
+                : (Weights.ContainsKey("a.pre_encode.out.weight") &&
+                   (int)Weights["a.pre_encode.out.weight"].Sizes[0] != _hiddenSize
                     ? "a.pre_encode.out.weight"
                     : null);
-            if (fcWeightName != null && _weights.TryGetValue(fcWeightName, out var fcWeight))
+            if (fcWeightName != null && Weights.TryGetValue(fcWeightName, out var fcWeight))
             {
                 int fcOutDim = (int)fcWeight.Sizes[0];
                 var fcOut = new Tensor(_allocator, DType.Float32, seqLen, fcOutDim);
                 Project(fcOut, hiddenTensor, fcWeightName);
 
                 string fcBiasName = fcWeightName.Replace(".weight", ".bias");
-                if (_weights.TryGetValue(fcBiasName, out var fcBias))
+                if (Weights.TryGetValue(fcBiasName, out var fcBias))
                     AddBias(fcOut, fcBias, seqLen, fcOutDim);
                 hiddenTensor.Dispose();
                 hiddenTensor = fcOut;
@@ -431,7 +458,7 @@ namespace TensorSharp.Models
             TraceTensor("embedding_norm", hiddenTensor);
 
             // Embedding projection to text hidden size
-            if (_weights.ContainsKey("mm.a.input_projection.weight"))
+            if (Weights.ContainsKey("mm.a.input_projection.weight"))
             {
                 var old = hiddenTensor;
                 hiddenTensor = AudioClippableLinearForward(hiddenTensor, "mm.a.input_projection", seqLen);
@@ -457,7 +484,7 @@ namespace TensorSharp.Models
         public unsafe Tensor EncodeRawWaveform(float[] samples)
         {
             const string projName = "mm.a.input_projection.weight";
-            if (!_weights.TryGetValue(projName, out var projWeight))
+            if (!Weights.TryGetValue(projName, out var projWeight))
                 throw new InvalidOperationException(
                     $"Gemma4 unified audio encoder requires '{projName}' in the mmproj file.");
 
@@ -492,7 +519,7 @@ namespace TensorSharp.Models
 
         private int GetConvOutChannels(string prefix)
         {
-            var w = _weights[$"{prefix}.weight"];
+            var w = Weights[$"{prefix}.weight"];
             return (int)w.Sizes[0]; // TensorSharp reversed: GGUF [kW, kH, C_in, C_out] -> TS [C_out, C_in, kH, kW]
         }
 
@@ -560,15 +587,15 @@ namespace TensorSharp.Models
                 for (int layer = 0; layer < 2; ++layer)
                 {
                     string prefix = $"a.conv1d.{layer}";
-                    var weight = _weights[prefix + ".weight"];
-                    _weights.TryGetValue(prefix + ".norm.weight", out var norm);
-                    _weights.TryGetValue(prefix + ".norm.bias", out var bias);
+                    var weight = Weights[prefix + ".weight"];
+                    Weights.TryGetValue(prefix + ".norm.weight", out var norm);
+                    Weights.TryGetValue(prefix + ".norm.bias", out var bias);
                     _sscpConvolutions[layer] = new(weight, checked((int)weight.Sizes[1]), checked((int)weight.Sizes[0]),
                         checked((int)weight.Sizes[3]), checked((int)weight.Sizes[2]), norm, bias);
                 }
-                string name = _weights.ContainsKey("a.input_projection.weight") ? "a.input_projection.weight" : "a.pre_encode.out.weight";
-                _weights.TryGetValue(name.Replace(".weight", ".bias"), out var projectionBias);
-                _sscpProjection = new(_weights[name], projectionBias);
+                string name = Weights.ContainsKey("a.input_projection.weight") ? "a.input_projection.weight" : "a.pre_encode.out.weight";
+                Weights.TryGetValue(name.Replace(".weight", ".bias"), out var projectionBias);
+                _sscpProjection = new(Weights[name], projectionBias);
                 if (_compressedMatrices.TryGetValue(name, out var compressed))
                     _sscpProjection = _sscpProjection with
                     {
@@ -596,7 +623,7 @@ namespace TensorSharp.Models
             // In flat array: element(f, t, c) = input[f + t * inW + c * inW * inH]
             // melData is [numFrames, melBins] row-major = [T, F] = GGML [F, T] which gives
             //   melData[t * F + f] = input[f + t * F] ✓
-            var kernelTensor = _weights[$"{prefix}.weight"];
+            var kernelTensor = Weights[$"{prefix}.weight"];
             int cOut = (int)kernelTensor.Sizes[0];
             int cIn = (int)kernelTensor.Sizes[1];
             int kH = (int)kernelTensor.Sizes[2];
@@ -617,8 +644,8 @@ namespace TensorSharp.Models
                 projection = Ops.NewContiguous(transposed);
                 _transposedWeights.Add(projectionKey, projection);
             }
-            _weights.TryGetValue(prefix + ".norm.weight", out var channelNorm);
-            _weights.TryGetValue(prefix + ".norm.bias", out var channelBias);
+            Weights.TryGetValue(prefix + ".norm.weight", out var channelNorm);
+            Weights.TryGetValue(prefix + ".norm.bias", out var channelBias);
             using var result = SscpConvolution(_allocator, input, inW, inH, inC, kW, kH,
                 projection, channelNorm, channelBias, _eps, _usePreciseCudaSscp);
             var rowMajor = result.GetElementsAsFloat(checked(outW * outH * cOut));
@@ -671,7 +698,7 @@ namespace TensorSharp.Models
         {
             if (_conformerBlocks.TryGetValue(blockIdx, out var block)) return block;
             string prefix = $"a.blk.{blockIdx}";
-            Tensor Weight(string name) => _weights.GetValueOrDefault(name + ".weight");
+            Tensor Weight(string name) => Weights.GetValueOrDefault(name + ".weight");
             Tensor[] norms = [Weight(prefix + ".ffn_norm"), Weight(prefix + ".ffn_post_norm"),
                 Weight(ResolveName(prefix, "attn_pre_norm")), Weight(ResolveName(prefix, "attn_post_norm")),
                 Weight(prefix + ".conv_norm"), Weight(prefix + ".norm_conv"),
@@ -683,7 +710,7 @@ namespace TensorSharp.Models
             {
                 string name = prefix + "." + names[index];
                 bool clamp = _clampParams.TryGetValue(name, out var cp) && cp.HasClamp;
-                linears[index] = new(Weight(name), _weights.GetValueOrDefault(name + ".bias"), clamp,
+                linears[index] = new(Weight(name), Weights.GetValueOrDefault(name + ".bias"), clamp,
                     cp.InMin, cp.InMax, cp.OutMin, cp.OutMax);
                 if (_compressedMatrices.TryGetValue(name + ".weight", out var compressed))
                     linears[index] = linears[index] with { CompressedWeight = compressed.Pointer,
@@ -754,7 +781,7 @@ namespace TensorSharp.Models
             // Per-dim scaling for Q
             float qScale = (float)(Math.Pow(_headDim, -0.5) / Math.Log(2));
             Ops.Mul(q, q, qScale);
-            if (_weights.TryGetValue($"{prefix}.per_dim_scale.weight", out var perDimScale))
+            if (Weights.TryGetValue($"{prefix}.per_dim_scale.weight", out var perDimScale))
                 ApplyPerDimScale(q, perDimScale, seqLen);
 
             // Key scaling
@@ -967,7 +994,7 @@ namespace TensorSharp.Models
             }
 
             string relKey = ResolveName(prefix, "attn_k_rel") + ".weight";
-            if (!_weights.TryGetValue(relKey, out var relWeight))
+            if (!Weights.TryGetValue(relKey, out var relWeight))
             {
                 _positionEmbeddingCache[prefix] = sinEmb;
                 return sinEmb;
@@ -1012,7 +1039,7 @@ namespace TensorSharp.Models
             {
                 sinusoidal.SetElementsAsFloat(values);
                 string name = ResolveName(prefix, "attn_k_rel") + ".weight";
-                if (!_weights.TryGetValue(name, out var weight))
+                if (!Weights.TryGetValue(name, out var weight))
                 {
                     _devicePositionEmbeddingCache.Add(prefix, sinusoidal);
                     return sinusoidal;
@@ -1068,7 +1095,7 @@ namespace TensorSharp.Models
             pw1Out.Dispose();
 
             // Depthwise Conv1d (kernel size 5)
-            if (_weights.TryGetValue($"{prefix}.conv_dw.weight", out var dwWeight))
+            if (Weights.TryGetValue($"{prefix}.conv_dw.weight", out var dwWeight))
             {
                 int kSize = (int)dwWeight.Sizes[1];
                 var convOut = new Tensor(_allocator, DType.Float32, seqLen, halfDim);
@@ -1150,7 +1177,7 @@ namespace TensorSharp.Models
         private Tensor AudioClippableLinearForward(Tensor input, string prefix, int seqLen)
         {
             string weightName = $"{prefix}.weight";
-            var weight = _weights[weightName];
+            var weight = Weights[weightName];
             int outDim = (int)weight.Sizes[0];
 
             bool hasClamp = _clampParams.TryGetValue(prefix, out var cp) && cp.HasClamp;
@@ -1167,7 +1194,7 @@ namespace TensorSharp.Models
             if (hasClamp && src != input) src.Dispose();
 
             // Add bias if present
-            if (_weights.TryGetValue($"{prefix}.bias", out var bias))
+            if (Weights.TryGetValue($"{prefix}.bias", out var bias))
                 AddBias(result, bias, seqLen, outDim);
 
             if (hasClamp)
@@ -1183,7 +1210,7 @@ namespace TensorSharp.Models
 
         private Tensor ApplyRMSNorm(Tensor input, string weightName, int seqLen, int dim)
         {
-            if (!_weights.TryGetValue(weightName, out var normWeight))
+            if (!Weights.TryGetValue(weightName, out var normWeight))
                 return Ops.NewContiguous(input);
 
             return Ops.RMSNorm(null, input, normWeight, null, _eps);
@@ -1265,7 +1292,7 @@ namespace TensorSharp.Models
             if (_transposedWeights.TryGetValue(weightName, out var transposed))
                 return transposed;
 
-            using var weightViewT = _weights[weightName].Transpose();
+            using var weightViewT = Weights[weightName].Transpose();
             // GGML consumes the original [out,in] storage through a logical
             // [in,out] column-strided view. Materializing that transpose would
             // force the native GEMM bridge to repack the whole weight each call.
@@ -1279,7 +1306,7 @@ namespace TensorSharp.Models
             if (_requireGgmlFloat32Precision && _allocator is GgmlAllocator ga &&
                 ga.Context.BackendType == GgmlBackendType.Metal)
             {
-                if (!GgmlBasicOps.TryGemma4ProjectionFloat32(result, input, _weights[weightName]))
+                if (!GgmlBasicOps.TryGemma4ProjectionFloat32(result, input, Weights[weightName]))
                     throw new NotSupportedException("Metal precise audio projection requires compatible F32 operands: " + weightName);
                 return;
             }
@@ -1298,7 +1325,7 @@ namespace TensorSharp.Models
                 // The native descriptor cache accepts F32 as well as GGUF
                 // quantization. Keep immutable [out,in] weights resident across
                 // calls, including CUDA where Metal's host zero-copy is absent.
-                var weight = _weights[weightName];
+                var weight = Weights[weightName];
                 GgmlBasicOps.AddmmQuant(result, input, weight.Storage.PtrAtElement(weight.StorageOffset),
                     (int)GgmlTensorType.F32, weight.Sizes[1], weight.Sizes[0], checked(weight.ElementCount() * sizeof(float)));
             }
@@ -1343,12 +1370,15 @@ namespace TensorSharp.Models
             _positionEmbeddingCache.Clear();
             foreach (var position in _devicePositionEmbeddingCache.Values) Release(position);
             _devicePositionEmbeddingCache.Clear();
-            foreach (var w in _weights.Values)
+            // (Nothing writes them once their reads are over, however those ended.)
+            try { _reads?.Wait(); }
+            catch (AggregateException) { }
+            foreach (var w in _tensors.Values)
             {
                 if (_allocator is GgmlAllocator) GgmlBasicOps.InvalidateTensorHostBuffer(w);
                 w.Dispose();
             }
-            _weights.Clear();
+            _tensors.Clear();
         }
     }
 }

@@ -74,11 +74,16 @@ namespace TensorSharp.Server.Hosting
             // restore from.
             AttachPrefixCheckpointStore(options, modelService, logger);
 
-            // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off).
-            TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend);
+            // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off); where
+            // the start's own methods are being recorded for the next start to compile ahead (StartupJitProfile), once that
+            // record is closed: compiled here, the whole of the runtime would fill it in its own order.
+            TensorSharp.Runtime.StartupJitProfile.AfterRecording(() => TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend));
+            TensorSharp.Runtime.StartupTimeline.Lap("host: load checks");
             try
             {
-                modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
+                using (TensorSharp.Runtime.StartupTimeline.Begin("model load"))
+                    modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend,
+                        companionsInBackground: true);
             }
             catch
             {
@@ -106,8 +111,14 @@ namespace TensorSharp.Server.Hosting
             if (modelService.Model != null)
             {
                 var warmupSw = Stopwatch.StartNew();
-                modelService.Model.WarmUpKernels();
+                using (TensorSharp.Runtime.StartupTimeline.Begin("kernel warm-up"))
+                    modelService.Model.WarmUpKernels();
+                // The companions' weights, read meanwhile: all there (or the start fails) before anything is served.
+                using (TensorSharp.Runtime.StartupTimeline.Begin("companion weights waited for"))
+                    modelService.CompleteCompanionReads();
                 warmupSw.Stop();
+                // Which kernels that took, for the next start with these arguments to load ahead.
+                TensorSharp.Models.StartupKernels.Record();
                 logger.LogInformation(LogEventIds.HostConfiguration,
                     "Kernel warmup completed in {ElapsedMs:F1} ms", warmupSw.Elapsed.TotalMilliseconds);
                 modelService.Model.LogVramSnapshot("after kernel warmup");

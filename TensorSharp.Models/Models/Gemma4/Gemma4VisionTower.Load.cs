@@ -9,6 +9,7 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
@@ -57,10 +58,9 @@ namespace TensorSharp.Models
             if (IsUnified) BlockCount = 0;
             CheckGeometry(path);
 
-            Weights.LoadGguf(gguf, name => name == "mm.input_projection.weight"
-                || (name.StartsWith("v.", StringComparison.Ordinal) && name != "v.patch_embd.weight" && name != "v.position_embd.weight"
-                    && !IsClampScalar(name) && !IsRotaryOrdered(name)));
-            // q and k in the rotary's channel order (RotaryChannelOrder): their rows' raw blocks reordered, the norms' values.
+            // q and k in the rotary's channel order (RotaryChannelOrder): their rows' raw blocks reordered as they are read (with
+            // the tower's other weights, several at a time: NetworkWeights.LoadGguf's transform), the norms' values below.
+            var rotaryOrdered = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < BlockCount; i++)
                 foreach (string linear in new[] { "attn_q", "attn_k" })
                 {
@@ -68,15 +68,16 @@ namespace TensorSharp.Models
                     GgufTensorInfo info = Tensor(gguf, name);
                     if (info.Shape.Length != 2 || (long)info.Shape[0] != HiddenSize || (long)info.Shape[1] != HiddenSize)
                         throw new InvalidDataException($"'{path}': '{name}' is not [{HiddenSize}, {HiddenSize}].");
-                    byte[] raw = gguf.ReadTensorData(info);
-                    RotaryChannelOrder(raw, raw.Length / HiddenSize, HeadCount, HeadDim);
-                    if (info.Type == GgmlTensorType.F32)
-                    {
-                        var values = new float[(long)HiddenSize * HiddenSize];
-                        Buffer.BlockCopy(raw, 0, values, 0, raw.Length);
-                        Weights.AddF32(name, values, HiddenSize, HiddenSize);
-                    }
-                    else Weights.AddRaw(name, (int)info.Type, raw, HiddenSize, HiddenSize);
+                    rotaryOrdered.Add(name);
+                }
+            int hidden = HiddenSize, heads = HeadCount, headDim = HeadDim;
+            Weights.LoadGguf(gguf, name => name == "mm.input_projection.weight" || rotaryOrdered.Contains(name)
+                || (name.StartsWith("v.", StringComparison.Ordinal) && name != "v.patch_embd.weight" && name != "v.position_embd.weight"
+                    && !IsClampScalar(name) && !IsRotaryOrdered(name)),
+                name => rotaryOrdered.Contains(name) ? (RawBytesTransform)(raw => RotaryChannelOrder(raw, raw.Length / hidden, heads, headDim)) : null);
+            for (int i = 0; i < BlockCount; i++)
+                foreach (string linear in new[] { "attn_q", "attn_k" })
+                {
                     string norm = $"v.blk.{i}.{linear}_norm.weight";
                     float[] scale = ReadFloats(gguf, Tensor(gguf, norm));
                     if (scale.Length != HeadDim) throw new InvalidDataException($"'{path}': '{norm}' holds {scale.Length} values, not {HeadDim}.");
@@ -102,14 +103,14 @@ namespace TensorSharp.Models
             int unit = IsUnified ? PatchSize * NMerge : PatchSize;
             if (patch.NumElements != 3L * unit * unit * HiddenSize)
                 throw new InvalidDataException($"'{path}': v.patch_embd.weight holds {patch.NumElements} values, not 3 x {unit} x {unit} x {HiddenSize}.");
-            Weights.AddF32(PatchRows, ReadFloats(gguf, patch), 3L * unit * unit, HiddenSize);
+            Weights.LoadF32(gguf, "v.patch_embd.weight", PatchRows, 3L * unit * unit, HiddenSize);
 
             // The position tables [width, positions, 2] (ggml extents): the column table's rows, then the row table's.
             GgufTensorInfo position = Tensor(gguf, "v.position_embd.weight");
             if (position.Shape.Length < 2 || (long)position.Shape[0] != HiddenSize || position.NumElements % (2L * HiddenSize) != 0)
                 throw new InvalidDataException($"'{path}': v.position_embd.weight is not two [{HiddenSize}, positions] tables.");
             _maxPosition = checked((int)(position.NumElements / (2L * HiddenSize)));
-            Weights.AddF32(PositionRows, ReadFloats(gguf, position), HiddenSize, 2L * _maxPosition);
+            Weights.LoadF32(gguf, "v.position_embd.weight", PositionRows, HiddenSize, 2L * _maxPosition);
             FinishLoad(path);
         }
 
@@ -125,18 +126,24 @@ namespace TensorSharp.Models
         /// a row's elements (its bytes for raw blocks).
         /// </summary>
         internal static void RotaryChannelOrder<T>(T[] rows, long rowLength, int heads, int headDim)
+            => RotaryChannelOrder(rows.AsSpan(), rowLength, heads, headDim);
+
+        /// <summary><see cref="RotaryChannelOrder{T}(T[], long, int, int)"/> over a span (a tensor's bytes where they were
+        /// read).</summary>
+        internal static void RotaryChannelOrder<T>(Span<T> rows, long rowLength, int heads, int headDim)
         {
             int quarter = headDim / 4;
             long span = quarter * rowLength;
-            if (rows.LongLength != (long)heads * headDim * rowLength)
-                throw new ArgumentException($"{rows.LongLength} elements are not {heads} heads of {headDim} rows of {rowLength}.");
-            var swap = new T[span];
+            if (rows.Length != (long)heads * headDim * rowLength)
+                throw new ArgumentException($"{rows.Length} elements are not {heads} heads of {headDim} rows of {rowLength}.");
+            int width = checked((int)span);
+            var swap = new T[width];
             for (int h = 0; h < heads; h++)
             {
-                long second = ((long)h * headDim + quarter) * rowLength, third = second + span;
-                Array.Copy(rows, second, swap, 0, span);
-                Array.Copy(rows, third, rows, second, span);
-                Array.Copy(swap, 0, rows, third, span);
+                int second = checked((int)(((long)h * headDim + quarter) * rowLength)), third = second + width;
+                rows.Slice(second, width).CopyTo(swap);
+                rows.Slice(third, width).CopyTo(rows.Slice(second, width));
+                swap.CopyTo(rows.Slice(third, width));
             }
         }
 

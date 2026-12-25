@@ -137,8 +137,8 @@ new so stale reports cannot satisfy validation.
 
 `benchmark_launch_environment` records an exact allowlist of relevant inherited,
 overridden and unset settings without collecting unrelated environment secrets.
-Unset means absent at launch, not disabled: the native SM12 PDL default is
-applied inside the server and is reported in its startup log. Explicitly set
+Unset means absent at launch, not disabled: a build may apply a default of its own
+inside the server and report it in its startup log. Explicitly set
 `TS_PREFIX_CACHE_ISOLATION=lineage` and `TS_GGML_HOST_HUGEPAGES=0` for default-policy
 controls. Older reports without the launch snapshot cannot rule out inherited
 overrides from their configuration file alone.

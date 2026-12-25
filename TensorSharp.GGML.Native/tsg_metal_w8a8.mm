@@ -9,6 +9,7 @@
 // weights over F32 activations runs 20.0-21.4 TFLOP/s and of Q8_0 21.8-23.7; the tensor unit itself peaks near 66 TOPS
 // (int8) and 33 TFLOP/s (F16) on cache-resident tiles. eng/validation/MetalW8a8/run.sh reproduces the table.
 #include "tsg_metal_w8a8.h"
+#include "tsg_int8_rot.h"
 #include "ggml_ops_internal.h"
 #include "ggml-backend-impl.h"
 #include "ggml-metal.h"
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "tsg_w8a8_source.inc"
 
@@ -41,6 +43,7 @@ namespace
     struct CastArgs { std::int64_t n, f32; };
     struct ShrinkArgs { std::int32_t M, N, K, ld; };
     struct LoraArgs { std::int32_t nparts; std::int32_t row0[3], rows[3], rank[3]; std::int64_t s_off[3], u_off[3]; };
+    struct RotArgs { std::int64_t K, ld, T; std::int32_t group, swiglu; };
     static_assert(sizeof(LoraArgs) == 88, "TsgLoraArgs");
 
     // Device memory the route owns, as ggml-metal buffers: ggml's residency sets keep them wired between command buffers
@@ -79,6 +82,7 @@ namespace
         // Scratch: the tokens' codes and peaks, and a weight's rows made for one product (past the kept budget); for a
         // LoRA'd product the tokens as BF16, the factors as BF16 and the shrink.
         Mem act, act_peaks, wscratch, wscratch_peaks, act_bf16, factors, shrink;
+        Mem rot;   // the rotated INT8 form's tokens after their rotation, F32 [T, K] (tsg_rot_rows)
         id<MTLCommandBuffer> last = nil;
         std::atomic<bool> failed{false};
         // Counters (TSGgml_WideInt8Status).
@@ -304,6 +308,19 @@ namespace
         [enc setBytes:&a length:sizeof(a) atIndex:5];
         const NSUInteger groups = static_cast<NSUInteger>((N / kBN) * ((M + kBM - 1) / kBM));
         [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    // The rotated INT8 form's tokens: x rows (or the SwiGLU of [gate | value] rows) rotated in blocks of `group` into rot.
+    void encode_rot_rows(State& s, id<MTLComputeCommandEncoder> enc, const ggml_metal_buffer_id& x, const ggml_metal_buffer_id& rot,
+                         std::int64_t K, std::int64_t ld, std::int64_t T, int group, bool swiglu)
+    {
+        RotArgs a{ K, ld, T, group, swiglu ? 1 : 0 };
+        [enc setComputePipelineState:pipeline(s, "tsg_rot_rows")];
+        bind(enc, x, 0);
+        bind(enc, rot, 1);
+        [enc setBytes:&a length:sizeof(a) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(K / group), static_cast<NSUInteger>(T), 1)
+            threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(group / 4), 1, 1)];
     }
 
     ggml_metal_buffer_id plain(id<MTLBuffer> b)
@@ -672,6 +689,266 @@ bool metal_wide_int8_lora_run(ggml_backend* backend, ggml_tensor* node, int mask
     }
 }
 
+bool metal_int8_rot_available(ggml_backend* backend)
+{
+    ggml_metal_device_t dev = metal_device(backend);
+    if (dev == nullptr) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    @autoreleasepool
+    {
+        return library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev), nullptr);
+    }
+}
+
+bool metal_int8_rot_shape(std::int64_t K, std::int64_t N, std::int64_t T) { return kernel_shape(K, N, T); }
+
+namespace
+{
+    // Commits a command buffer of the route's as metal_wide_int8_run does. Under s.mu.
+    void commit(State& s, id<MTLCommandBuffer> cb, bool wait)
+    {
+        State* sp = &s;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError) sp->failed.store(true, std::memory_order_release);
+        }];
+        [cb commit];
+        s.last = cb;
+        if (wait)
+        {
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError)
+                throw std::runtime_error(std::string("int8 rows: a command buffer failed: ")
+                                         + (cb.error ? cb.error.localizedDescription.UTF8String : "?"));
+        }
+    }
+
+    ggml_metal_buffer_id shifted(ggml_metal_buffer_id r, std::size_t bytes)
+    {
+        r.offs += bytes;
+        return r;
+    }
+}
+
+bool metal_int8_rot_tokens(ggml_backend* backend, ggml_tensor* node, int group, bool swiglu, bool wait)
+{
+    try
+    {
+        ggml_metal_device_t dev = metal_device(backend);
+        if (dev == nullptr) throw std::runtime_error("int8 rows: not a Metal backend");
+        const ggml_tensor* x = node->src[0];
+        if (x == nullptr || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0)
+            throw std::runtime_error("int8 rows: the tokens are not F32 rows");
+        const std::int64_t K = swiglu ? x->ne[0] / 2 : x->ne[0], T = x->ne[1];
+        const std::int64_t ld = static_cast<std::int64_t>(x->nb[1] / sizeof(float));
+        if ((group != 1 && group < 4) || K % group != 0 || ggml_nelements(node) < int8_rot_tokens_bytes(K, T) || (group == 1 && swiglu))
+            throw std::runtime_error("int8 rows: a tokens node of the wrong size or rotation");
+        State& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        @autoreleasepool
+        {
+            id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+            if (!library_ready(s, device, nullptr)) throw std::runtime_error("int8 rows: the int8 kernels are not available");
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
+            const ggml_metal_buffer_id x_id = tensor_id(x), codes = tensor_id(node);
+            const ggml_metal_buffer_id peaks = shifted(codes, static_cast<std::size_t>(int8_rot_tokens_peaks_at(K, T)));
+            if (group > 1) grow(backend, s.rot, static_cast<std::size_t>(T * K) * sizeof(float), "rotated token");
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (group > 1)
+            {
+                const ggml_metal_buffer_id rot = region(s.rot);
+                encode_rot_rows(s, enc, x_id, rot, K, ld, T, group, swiglu);
+                encode_token_rows(s, enc, rot, K, K, T, codes, peaks);
+            }
+            else
+                encode_token_rows(s, enc, x_id, K, ld, T, codes, peaks);   // unrotated published rows: the tokens as they are
+            [enc endEncoding];
+            commit(s, cb, wait);
+        }
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        set_last_error(e.what());
+        std::fprintf(stderr, "[diffusion-products] int8 on ggml_metal: %s\n", e.what());
+        return false;
+    }
+}
+
+bool metal_int8_rot_gemm(ggml_backend* backend, ggml_tensor* node, const Int8Rot* weight, bool wait)
+{
+    try
+    {
+        ggml_metal_device_t dev = metal_device(backend);
+        if (dev == nullptr) throw std::runtime_error("int8 rows: not a Metal backend");
+        const ggml_tensor* tokens = node->src[0];
+        if (weight == nullptr || tokens == nullptr || weight->buffer == nullptr) throw std::runtime_error("int8 rows: a product without its rows");
+        const std::int64_t K = weight->K, N = weight->N, M = node->ne[1];
+        const std::int64_t ld_y = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
+        if (!kernel_shape(K, N, M) || node->ne[0] != N) throw std::runtime_error("int8 rows: a product that is not whole tiles");
+        State& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        @autoreleasepool
+        {
+            id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+            if (!library_ready(s, device, nullptr)) throw std::runtime_error("int8 rows: the int8 kernels are not available");
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
+            const ggml_metal_buffer_id act = tensor_id(tokens);
+            const ggml_metal_buffer_id tpeaks = shifted(act, static_cast<std::size_t>(int8_rot_tokens_peaks_at(K, M)));
+            const std::size_t peaks_at = static_cast<std::size_t>(static_cast<const char*>(weight->peaks) - static_cast<const char*>(weight->codes));
+            const ggml_metal_buffer_id wcodes = region(weight->buffer, 0, peaks_at);
+            const ggml_metal_buffer_id wpeaks = region(weight->buffer, peaks_at, static_cast<std::size_t>(N) * sizeof(float));
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_gemm(s, enc, false, act, wcodes, tensor_id(node), wpeaks, tpeaks, M, N, K, ld_y);
+            [enc endEncoding];
+            commit(s, cb, wait);
+            s.products.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        set_last_error(e.what());
+        std::fprintf(stderr, "[diffusion-products] int8 on ggml_metal: %s\n", e.what());
+        return false;
+    }
+}
+
+bool metal_int8_rot_lora_takes(const ggml_tensor* x, std::int64_t K, std::int64_t N, std::int64_t slot_rows, int mask,
+                               const std::int64_t* ranks, int nparts)
+{
+    if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != K || x->ne[2] != 1 || x->ne[3] != 1) return false;
+    if (nparts <= 0 || nparts > 3 || mask <= 0 || mask >= 8 || slot_rows <= 0 || slot_rows % kBN != 0) return false;
+    int n = 0;
+    for (int slot = 0; slot < 3; slot++)
+    {
+        if ((mask & (1 << slot)) == 0) continue;
+        if (n >= nparts || ranks[n] <= 0 || ranks[n] % kBN != 0 || (slot + 1) * slot_rows > N) return false;
+        n++;
+    }
+    return n == nparts && kernel_shape(K, N, x->ne[1]);
+}
+
+bool metal_int8_rot_gemm_lora(ggml_backend* backend, ggml_tensor* node, const Int8Rot* weight, int mask, std::int64_t slot_rows,
+                              bool wait)
+{
+    try
+    {
+        ggml_metal_device_t dev = metal_device(backend);
+        if (dev == nullptr) throw std::runtime_error("int8 rows: not a Metal backend");
+        const ggml_tensor* tokens = node->src[0];
+        const ggml_tensor* x = node->src[1];
+        if (weight == nullptr || tokens == nullptr || x == nullptr) throw std::runtime_error("int8 rows: a LoRA'd product without its operands");
+        const std::int64_t K = weight->K, N = weight->N, M = node->ne[1];
+        const std::int64_t ld_y = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
+        const ggml_tensor* downs[3] = {};
+        const ggml_tensor* ups[3] = {};
+        std::int64_t ranks[3] = {};
+        int slots[3] = {}, nparts = 0;
+        for (int slot = 0; slot < 3; slot++)
+        {
+            if ((mask & (1 << slot)) == 0) continue;
+            if (nparts == 3 || node->src[2 + 2 * nparts] == nullptr) throw std::runtime_error("int8 rows: a LoRA node without its factors");
+            downs[nparts] = node->src[2 + 2 * nparts];
+            ups[nparts] = node->src[3 + 2 * nparts];
+            ranks[nparts] = downs[nparts]->ne[1];
+            slots[nparts++] = slot;
+        }
+        if (!metal_int8_rot_lora_takes(x, K, N, slot_rows, mask, ranks, nparts))
+            throw std::runtime_error("int8 rows: a LoRA'd product that is not whole tiles");
+        auto up256 = [](std::size_t b) { return (b + 255) & ~std::size_t(255); };
+        std::size_t dAt[3], uAt[3], sAt[3], fBytes = 0, sBytes = 0;
+        LoraArgs la{};
+        la.nparts = nparts;
+        for (int i = 0; i < nparts; i++)
+        {
+            const std::int64_t rank = ranks[i];
+            dAt[i] = fBytes; fBytes = up256(fBytes + static_cast<std::size_t>(rank * K) * 2);
+            uAt[i] = fBytes; fBytes = up256(fBytes + static_cast<std::size_t>(slot_rows * rank) * 2);
+            sAt[i] = sBytes; sBytes = up256(sBytes + static_cast<std::size_t>(M * rank) * 2);
+            la.row0[i] = static_cast<std::int32_t>(slots[i] * slot_rows);
+            la.rows[i] = static_cast<std::int32_t>(slot_rows);
+            la.rank[i] = static_cast<std::int32_t>(rank);
+            la.s_off[i] = static_cast<std::int64_t>(sAt[i] / 2);
+            la.u_off[i] = static_cast<std::int64_t>(uAt[i] / 2);
+        }
+        State& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        @autoreleasepool
+        {
+            id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+            if (!library_ready(s, device, nullptr)) throw std::runtime_error("int8 rows: the int8 kernels are not available");
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
+            grow(backend, s.act_bf16, static_cast<std::size_t>(M * K) * 2, "token BF16");
+            grow(backend, s.factors, fBytes, "LoRA factor");
+            grow(backend, s.shrink, sBytes, "LoRA shrink");
+            const ggml_metal_buffer_id act = tensor_id(tokens);
+            const ggml_metal_buffer_id tpeaks = shifted(act, static_cast<std::size_t>(int8_rot_tokens_peaks_at(K, M)));
+            const std::size_t peaks_at = static_cast<std::size_t>(static_cast<const char*>(weight->peaks) - static_cast<const char*>(weight->codes));
+            const ggml_metal_buffer_id wcodes = region(weight->buffer, 0, peaks_at);
+            const ggml_metal_buffer_id wpeaks = region(weight->buffer, peaks_at, static_cast<std::size_t>(N) * sizeof(float));
+            const ggml_metal_buffer_id xb = region(s.act_bf16);
+
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            auto cast = [&](const ggml_metal_buffer_id& src, const ggml_metal_buffer_id& dst, std::int64_t n, bool f32) {
+                CastArgs c{ n, f32 ? 1 : 0 };
+                [enc setComputePipelineState:pipeline(s, "tsg_bf16_cast")];
+                bind(enc, src, 0);
+                bind(enc, dst, 1);
+                [enc setBytes:&c length:sizeof(c) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n + 255) / 256), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            };
+            cast(tensor_id(x), xb, M * K, true);   // the unrotated activations, as the shrink reads them
+            for (int i = 0; i < nparts; i++)
+            {
+                const std::int64_t rank = ranks[i];
+                const ggml_metal_buffer_id dbf = region(s.factors.buffer, dAt[i], static_cast<std::size_t>(rank * K) * 2);
+                const ggml_metal_buffer_id ubf = region(s.factors.buffer, uAt[i], static_cast<std::size_t>(slot_rows * rank) * 2);
+                const ggml_metal_buffer_id sbf = region(s.shrink.buffer, sAt[i], static_cast<std::size_t>(M * rank) * 2);
+                cast(tensor_id(downs[i]), dbf, ggml_nelements(downs[i]), downs[i]->type == GGML_TYPE_F32);
+                cast(tensor_id(ups[i]), ubf, ggml_nelements(ups[i]), ups[i]->type == GGML_TYPE_F32);
+                ShrinkArgs sh{ static_cast<std::int32_t>(M), static_cast<std::int32_t>(rank), static_cast<std::int32_t>(K),
+                               static_cast<std::int32_t>(rank) };
+                [enc setComputePipelineState:pipeline(s, "tsg_lora_shrink")];
+                bind(enc, xb, 0);
+                bind(enc, dbf, 1);
+                bind(enc, sbf, 2);
+                [enc setBytes:&sh length:sizeof(sh) atIndex:3];
+                const NSUInteger groups = static_cast<NSUInteger>((rank / kBN) * ((M + kBM - 1) / kBM));
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            GemmArgs ga{ static_cast<std::int32_t>(M), static_cast<std::int32_t>(N), static_cast<std::int32_t>(K),
+                         static_cast<std::int32_t>(ld_y), kBand };
+            [enc setComputePipelineState:pipeline(s, "tsg_w8a8_lora")];
+            bind(enc, act, 0);
+            bind(enc, wcodes, 1);
+            bind(enc, tensor_id(node), 2);
+            bind(enc, wpeaks, 3);
+            bind(enc, tpeaks, 4);
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            bind(enc, region(s.shrink), 6);
+            bind(enc, region(s.factors), 7);
+            [enc setBytes:&la length:sizeof(la) atIndex:8];
+            const NSUInteger groups = static_cast<NSUInteger>((N / kBN) * ((M + kBM - 1) / kBM));
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            commit(s, cb, wait);
+            s.products.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        set_last_error(e.what());
+        std::fprintf(stderr, "[diffusion-products] int8 on ggml_metal: %s\n", e.what());
+        return false;
+    }
+}
+
 bool metal_wide_int8_finish()
 {
     State& s = state();
@@ -736,6 +1013,7 @@ void metal_wide_int8_release()
     s.act_bf16.free();
     s.factors.free();
     s.shrink.free();
+    s.rot.free();
     s.said_scratch = false;
 }
 } // namespace tsg
@@ -836,6 +1114,78 @@ TSG_EXPORT int TSGgml_WideInt8Probe(int type, std::int64_t K, std::int64_t N, st
                                          + (cb.error ? cb.error.localizedDescription.UTF8String : "?"));
             if (wcodes != nullptr) std::memcpy(wcodes, bwc.contents, static_cast<std::size_t>(N * K));
             if (wpeak != nullptr) std::memcpy(wpeak, bwp.contents, static_cast<std::size_t>(N) * sizeof(float));
+            if (xcodes != nullptr) std::memcpy(xcodes, bxc.contents, static_cast<std::size_t>(T * K));
+            if (xpeak != nullptr) std::memcpy(xpeak, bxp.contents, static_cast<std::size_t>(T) * sizeof(float));
+            if (sums != nullptr) std::memcpy(sums, bs.contents, static_cast<std::size_t>(T * N) * sizeof(std::int32_t));
+            if (out != nullptr) std::memcpy(out, bo.contents, static_cast<std::size_t>(T * N) * sizeof(float));
+        }
+        tsg::clear_last_error();
+        return 1;
+    }
+    catch (const std::exception& e)
+    {
+        tsg::set_last_error(e.what());
+        return 0;
+    }
+}
+
+// Tests: the rotated INT8 form's steps on host data, on the process's Metal backend's device: weight `w` (ggml `type`,
+// [K, N], its bytes) to rotated int8 rows on the host (tsg::int8_rot_convert_host, as the form makes them for ggml_metal),
+// tokens x (F32 [T, K], or [T, 2K] rows of [gate | value] with swiglu) to rotated int8 rows by the kernels (xcodes [T, K],
+// xpeak [T]), and their product as int32 sums (sums [T, N]) and as the form's F32 result (out [T, N]). Any output may be
+// null. 1 on success, 0 with the last error.
+TSG_EXPORT int TSGgml_MetalInt8RotProbe(int type, std::int64_t K, std::int64_t N, std::int64_t T, int group, const void* w,
+                                        std::int64_t wbytes, const float* x, int swiglu, std::int8_t* wcodes, float* wpeak,
+                                        std::int8_t* xcodes, float* xpeak, std::int32_t* sums, float* out)
+{
+    try
+    {
+        if (tsg::g_backend_type != tsg::BACKEND_TYPE_METAL || g_backend == nullptr)
+            throw std::runtime_error("int8 rows probe: the process's backend is not ggml_metal");
+        ggml_metal_device_t dev = metal_device(g_backend);
+        if (!tsg::int8_rot_takes(type, K, N) || wbytes < static_cast<std::int64_t>(ggml_row_size(static_cast<ggml_type>(type), K) * N))
+            throw std::runtime_error("int8 rows probe: not a weight the form takes");
+        if (!kernel_shape(K, N, T) || group < 1 || K % group != 0)
+            throw std::runtime_error("int8 rows probe: the shape is not whole tiles (K % 128, N % 64, T >= 64)");
+        std::vector<std::int8_t> hostCodes(static_cast<std::size_t>(N * K));
+        std::vector<float> hostPeaks(static_cast<std::size_t>(N));
+        tsg::Int8RotSource source;
+        source.type = type;
+        source.data = w;
+        if (!tsg::int8_rot_convert_host(source, K, N, group, hostCodes.data(), hostPeaks.data()))
+            throw std::runtime_error("int8 rows probe: the weight could not be converted");
+        const std::int64_t xk = swiglu ? 2 * K : K;
+        State& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        @autoreleasepool
+        {
+            id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+            std::string why;
+            if (!library_ready(s, device, &why)) throw std::runtime_error("int8 rows probe: " + why);
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
+            const MTLResourceOptions shared = MTLResourceStorageModeShared;
+            id<MTLBuffer> bx = [device newBufferWithBytes:x length:static_cast<std::size_t>(T * xk) * sizeof(float) options:shared];
+            id<MTLBuffer> br = [device newBufferWithLength:static_cast<std::size_t>(T * K) * sizeof(float) options:shared];
+            id<MTLBuffer> bwc = [device newBufferWithBytes:hostCodes.data() length:hostCodes.size() options:shared];
+            id<MTLBuffer> bwp = [device newBufferWithBytes:hostPeaks.data() length:hostPeaks.size() * sizeof(float) options:shared];
+            id<MTLBuffer> bxc = [device newBufferWithLength:static_cast<std::size_t>(T * K) options:shared];
+            id<MTLBuffer> bxp = [device newBufferWithLength:static_cast<std::size_t>(T) * sizeof(float) options:shared];
+            id<MTLBuffer> bs = [device newBufferWithLength:static_cast<std::size_t>(T * N) * sizeof(float) options:shared];
+            id<MTLBuffer> bo = [device newBufferWithLength:static_cast<std::size_t>(T * N) * sizeof(float) options:shared];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (group >= 4) encode_rot_rows(s, enc, plain(bx), plain(br), K, xk, T, group, swiglu != 0);
+            encode_token_rows(s, enc, group >= 4 ? plain(br) : plain(bx), K, K, T, plain(bxc), plain(bxp));
+            encode_gemm(s, enc, true, plain(bxc), plain(bwc), plain(bs), plain(bwp), plain(bxp), T, N, K, N);
+            encode_gemm(s, enc, false, plain(bxc), plain(bwc), plain(bo), plain(bwp), plain(bxp), T, N, K, N);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError)
+                throw std::runtime_error(std::string("int8 rows probe: the command buffer failed: ")
+                                         + (cb.error ? cb.error.localizedDescription.UTF8String : "?"));
+            if (wcodes != nullptr) std::memcpy(wcodes, hostCodes.data(), hostCodes.size());
+            if (wpeak != nullptr) std::memcpy(wpeak, hostPeaks.data(), hostPeaks.size() * sizeof(float));
             if (xcodes != nullptr) std::memcpy(xcodes, bxc.contents, static_cast<std::size_t>(T * K));
             if (xpeak != nullptr) std::memcpy(xpeak, bxp.contents, static_cast<std::size_t>(T) * sizeof(float));
             if (sums != nullptr) std::memcpy(sums, bs.contents, static_cast<std::size_t>(T * N) * sizeof(std::int32_t));

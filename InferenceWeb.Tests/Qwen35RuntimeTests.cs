@@ -2481,21 +2481,29 @@ public sealed class Qwen35RuntimeTests : IDisposable
 
     /// <summary>A batched verify whose graph finds no device memory for its compute buffer is retried once after the
     /// cached graphs are freed, and declined (the step decodes plainly) when it fails again: the requests get the plain
-    /// greedy streams either way, where the failure used to fail them.</summary>
+    /// greedy streams either way, where the failure used to fail them. A lone request whose verify was declined decodes
+    /// plainly to its end (on a full card every further try cost half a second), and the next request verifies again.</summary>
     [Theory]
     [InlineData(1)]   // the retry runs the verify
-    [InlineData(3)]   // a verify declined (both attempts fail), the next one retried
+    [InlineData(3)]   // a verify declined (both attempts fail), the next request's retried
     public async Task VerifyOutOfDeviceMemoryDeclinesInsteadOfFailing(int failures)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         string path = Fixture("dense");
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.NGram, MaxDraftTokens = 3, MinDraftProb = 0 };
+        var left = new List<Func<int>>();
+        var verified = new HashSet<string>();
         await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() =>
         {
             var model = Create(path);
             model.InjectedVerifyAllocationFailures = failures;
+            left.Add(() => model.InjectedVerifyAllocationFailures);
             return model;
-        }, options, $"qwen35 dense, {failures} verify allocation failures");
+        }, options, $"qwen35 dense, {failures} verify allocation failures", verifyObserver: verify => verified.UnionWith(verify.Ids),
+            inTurn: failures > 1);
+        Assert.Equal(0, left[1]());   // (the plain run's model comes first)
+        string[] expected = failures > 1 ? ["req1", "req2"] : ["req0", "req1", "req2"];
+        Assert.Equal(expected, verified.Order());
     }
 
     [GgmlFact(BackendType.GgmlCuda)]
@@ -2592,11 +2600,12 @@ public sealed class Qwen35RuntimeTests : IDisposable
         var mixed = new float[2][];
         var mixedReference = new float[2][];
         Assert.True(unified.TryForwardUnified(["a", "b"], [a, b], [512, 0], mixed));
-        Assert.True(expected.TryForwardUnified(["a", "b"], [a[..256], b], [512, 0], mixedReference));
-        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [768], reference));
-        Assert.Equal(reference[0], mixed[0]);
+        // The step's chunks end together: a's first round runs alone, its last beside b's only one.
+        Assert.True(expected.TryForwardUnified(["a"], [a[..256]], [512], reference));
+        Assert.True(expected.TryForwardUnified(["a", "b"], [a[256..], b], [768, 0], mixedReference));
+        Assert.Equal(mixedReference[0], mixed[0]);
         Assert.Equal(mixedReference[1], mixed[1]);
-        Assert.Equal(new[] { "a:256,b:512", "a:256" }, attempts);
+        Assert.Equal(new[] { "a:256", "a:256,b:512" }, attempts);
         attempts.Clear();
 
         if (retain)
@@ -3531,6 +3540,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCuda, false)]
     public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
+    /// <summary>ggml_metal serves the regions with TensorSharp's kernels (tsg_metal_gdn.mm), which follow ggml-metal's
+    /// ssm_conv and gated_delta_net: every row equals each sequence's own ops' bit for bit.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal, true)]
+    [InlineData(BackendType.GgmlMetal, false)]
+    public void BatchedDecodeRegionsMatchPerSequenceOnMetal(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
+
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData(BackendType.GgmlCpu, true)]
     [InlineData(BackendType.GgmlCpu, false)]
@@ -3570,7 +3586,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
             long before = ggml?.DeltaNetDecodeRegionsServed ?? 0;
             long packedBefore = ggml?.PackedDeltaNetDecodeRegionsServed ?? 0;
             model.BatchedDecodeRegionsDisabledForTests = !batched;
-            model.BatchedDecodeRegionsForcedForTests = batched && backend != BackendType.GgmlCuda;
+            model.BatchedDecodeRegionsForcedForTests = batched && backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal);
             model.PackedDecodeRegionsDisabledForTests = !packDecode;
             var unified = (IUnifiedBatchModel)model;
             var ids = Enumerable.Range(0, sequences).Select(i => $"s{i}").ToArray();
@@ -3609,6 +3625,8 @@ public sealed class Qwen35RuntimeTests : IDisposable
         for (int r = 0; r < control.Count; r++) worst = Math.Max(worst, RelL2(together[r], control[r]));
         _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served} ({packedServed} packed), control {servedControl}");
         Assert.True(worst <= 1e-5, $"{backend}: batched decode against {(comparePackedKernels ? "ordinary batched decode" : "each sequence's own")}: relL2 {worst:E2}");
+        if (backend == BackendType.GgmlMetal)
+            for (int r = 0; r < control.Count; r++) Assert.Equal(control[r], together[r]);   // bit for bit
         Assert.Equal(0, packedControl);
         if (comparePackedKernels)
         {
@@ -3617,7 +3635,8 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }
         else Assert.Equal(0, servedControl);
         // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
-        if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
+        if (backend is BackendType.GgmlCuda or BackendType.GgmlMetal)
+            Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
         else Assert.Equal(0, served);
     }
 

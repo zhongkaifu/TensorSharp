@@ -69,7 +69,7 @@ namespace TensorSharp.Models.MiniMaxH3
     /// once a prompt, runs whole on rank 0's device, and its rows are every rank's input.
     /// </para>
     /// </summary>
-    public sealed class MiniMaxH3Denoiser : IDenoiser
+    public sealed class MiniMaxH3Denoiser : IDenoiser, IWideFormDenoiser
     {
         /// <summary>The name of the audio stream in <see cref="DenoiseStepInputs.Streams"/> and <see cref="StepOutput.Streams"/>.</summary>
         public const string AudioStream = "audio";
@@ -434,15 +434,53 @@ namespace TensorSharp.Models.MiniMaxH3
                 }
                 return largest;
             }
-            if (_stages == null) return _w.Bytes;
+            if (_stages == null)
+            {
+                long all = 0;
+                foreach (MiniMaxH3DitWeight w in _w.All) all += DeviceBytes(_executor, w);
+                return all;
+            }
             long most = 0;
             for (int s = 0; s < _stages.Count; s++)
             {
                 long bytes = 0;
-                foreach (MiniMaxH3DitWeight w in _w.WeightsOf(_stages.Span(s))) bytes += w.Bytes;
+                foreach (MiniMaxH3DitWeight w in _w.WeightsOf(_stages.Span(s))) bytes += DeviceBytes(_stages.Executor(s), w);
                 most = Math.Max(most, bytes);
             }
             return most;
+        }
+
+        private HashSet<MiniMaxH3DitWeight> _blockProjections;
+
+        /// <summary>The blocks' projections: they read the clip's rows in every step, so the executor may hold them in the form
+        /// its wide products read (<see cref="IGraphExecutor.PreloadWide"/>: rotated INT8 rows with --diffusion-products int8).
+        /// The refiner's, the patch, condition, AdaLN and final projections read a few rows, as stored.</summary>
+        private HashSet<MiniMaxH3DitWeight> BlockProjections()
+        {
+            if (_blockProjections != null) return _blockProjections;
+            var set = new HashSet<MiniMaxH3DitWeight>(ReferenceEqualityComparer.Instance);
+            foreach (MiniMaxH3DitBlock block in _w.Blocks)
+                foreach (MiniMaxH3DitLinear l in new[] { block.Qkv, block.Out, block.Fc1, block.Fc2 })
+                    if (l?.Weight != null) set.Add(l.Weight);
+            return _blockProjections = set;
+        }
+
+        /// <summary>The device bytes of <paramref name="w"/> on <paramref name="x"/>: a block projection's in the form the
+        /// executor holds it in, any other weight's as stored.</summary>
+        private long DeviceBytes(IGraphExecutor x, MiniMaxH3DitWeight w) =>
+            !_asStored && BlockProjections().Contains(w) ? x.WideWeightBytes(w, null) : w.Bytes;
+
+        private bool _asStored;
+
+        /// <inheritdoc/>
+        public bool HoldAsStored()
+        {
+            if (_asStored) return false;
+            long form = WeightBytes;
+            _asStored = true;
+            if (WeightBytes == form) return false;   // nothing was, or would be, held in the form
+            ReleaseDevice();
+            return true;
         }
 
         /// <summary>The weight leaves rank <paramref name="rank"/>'s programs bind: its shards of the trunk's projections, the
@@ -542,15 +580,23 @@ namespace TensorSharp.Models.MiniMaxH3
             int copied = 0;
             if (_executor.Capabilities.BindsHostPointers)
             {
-                if (_stages == null) copied = _executor.Preload(new List<IGraphWeight>(_w.All), "minimax-h3/denoiser");
+                HashSet<MiniMaxH3DitWeight> blocks = BlockProjections();
+                int Both(IGraphExecutor x, IEnumerable<MiniMaxH3DitWeight> weights, string tag)
+                {
+                    var wide = new List<IGraphWeight>();
+                    var narrow = new List<IGraphWeight>();
+                    foreach (MiniMaxH3DitWeight w in weights) (!_asStored && blocks.Contains(w) ? wide : narrow).Add(w);
+                    return x.PreloadWide(wide, tag, null) + x.Preload(narrow, tag);
+                }
+                if (_stages == null) copied = Both(_executor, _w.All, "minimax-h3/denoiser");
                 else
                     for (int st = 0; st < _stages.Count; st++)
                     {
                         // Each stage's weights onto its own device (the token refiner's with the first stage's).
                         IGraphExecutor x = _stages.Executor(st);
-                        var weights = new List<IGraphWeight>(_w.WeightsOf(_stages.Span(st)));
-                        int stage = st;
-                        copied += _stages.OnDevice(st, () => x.Preload(weights, $"minimax-h3/denoiser stage {stage}"));
+                        List<MiniMaxH3DitWeight> weights = _w.WeightsOf(_stages.Span(st));
+                        string tag = $"minimax-h3/denoiser stage {st}";
+                        copied += _stages.OnDevice(st, () => Both(x, weights, tag));
                     }
             }
             _preloaded = true;

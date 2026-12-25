@@ -354,81 +354,62 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>
-        /// Render the NVIDIA Nemotron 3 Nano Omni chat template.
-        /// Matches the GGUF jinja template that ships with the model:
-        ///   - <|im_start|>{role}\n{content}<|im_end|>\n turn framing
-        ///   - For user/system: prepend "<image>\n" per image, "<video>\n" per video,
-        ///     "<so_embedding>\n" per audio when those modalities are present.
-        ///   - When tools is empty and there's no system message, no preamble.
+        /// The ChatML prompt of Nemotron 3 (Nano, Nano Omni, 3.5 Lightning), as the template in the file writes it:
+        ///   - A system turn always comes first, an empty one when the request has none; the tools stand in it.
+        ///   - An image is "&lt;image&gt;\n" (several are "&lt;image 1&gt;&lt;image&gt; &lt;image 2&gt;&lt;image&gt;\n"), an audio clip "&lt;so_embedding&gt;\n".
+        ///   - An assistant turn before the last question keeps its answer and loses its reasoning, a later one keeps both.
         ///   - Generation prompt: "&lt;|im_start|&gt;assistant\n&lt;think&gt;\n" when thinking is on,
         ///     otherwise "&lt;|im_start|&gt;assistant\n&lt;think&gt;&lt;/think&gt;".
+        /// <paramref name="template"/> is the file's own: it decides where the published ones differ
+        /// (<see cref="NemotronTemplateRules"/>). Without it the prompt is 3.5 Lightning's.
         /// </summary>
         public static string RenderNemotron(List<ChatMessage> messages, bool addGenerationPrompt = true,
-            List<ToolFunction>? tools = null, bool enableThinking = false)
+            List<ToolFunction>? tools = null, bool enableThinking = false, string? template = null)
         {
             var sb = new StringBuilder();
-
-            bool hasSystem = messages != null && messages.Count > 0 && messages[0].Role == "system";
+            NemotronTemplateRules rules = NemotronTemplateRules.Of(template);
+            messages ??= new List<ChatMessage>();
+            string? system = messages.Count > 0 && messages[0].Role == "system" ? messages[0].Content ?? "" : null;
+            int startIdx = system != null ? 1 : 0;
             bool hasTools = tools != null && tools.Count > 0;
-            int startIdx = 0;
 
-            if (hasSystem)
+            if (system != null || hasTools || rules.AlwaysSystemTurn)
             {
                 sb.Append("<|im_start|>system\n");
-                sb.Append(SanitizeNemotronContent(messages![0].Content ?? ""));
-                startIdx = 1;
-            }
-            else if (hasTools)
-            {
-                sb.Append("<|im_start|>system\n");
-            }
-
-            if (hasTools)
-            {
-                if (hasSystem) sb.Append("\n\n");
-                sb.Append(BuildNemotronToolsPreamble(tools!));
-            }
-
-            if (hasSystem || hasTools)
-                sb.Append("<|im_end|>\n");
-
-            if (messages != null)
-            {
-                for (int mi = startIdx; mi < messages.Count; mi++)
+                sb.Append(rules.CleansTexts ? DropNemotronThinkingSwitches(system ?? "") : system);
+                if (hasTools)
                 {
-                    var msg = messages[mi];
-                    if (msg.Role == "tool")
-                    {
-                        // Wrap consecutive tool messages in a single user block as the template does.
-                        bool prevIsTool = mi > startIdx && messages[mi - 1].Role == "tool";
-                        if (!prevIsTool)
-                            sb.Append("<|im_start|>user\n");
-                        sb.Append("<tool_response>\n").Append(msg.Content).Append("\n</tool_response>\n");
+                    if (!string.IsNullOrEmpty(system)) sb.Append("\n\n");
+                    AppendNemotronToolsPreamble(sb, tools!);
+                }
+                sb.Append("<|im_end|>\n");
+            }
 
-                        bool nextIsTool = mi + 1 < messages.Count && messages[mi + 1].Role == "tool";
-                        if (!nextIsTool)
-                            sb.Append("<|im_end|>\n");
-                    }
-                    else if (msg.Role == "assistant")
-                    {
-                        sb.Append("<|im_start|>assistant\n");
-                        string content = msg.Content ?? string.Empty;
-                        if (!content.Contains("<think>") && !content.Contains("</think>"))
-                            content = "<think></think>" + content;
-                        sb.Append(content.Trim());
-                        if (msg.ToolCalls != null && msg.ToolCalls.Count > 0)
-                        {
-                            foreach (var tc in msg.ToolCalls)
-                                AppendNemotronToolCall(sb, tc);
-                        }
+            int lastUser = messages.FindLastIndex(message => message.Role == "user");
+            for (int mi = startIdx; mi < messages.Count; mi++)
+            {
+                var msg = messages[mi];
+                if (msg.Role == "tool")
+                {
+                    // Wrap consecutive tool messages in a single user block as the template does.
+                    bool prevIsTool = mi > startIdx && messages[mi - 1].Role == "tool";
+                    if (!prevIsTool)
+                        sb.Append("<|im_start|>user\n");
+                    sb.Append("<tool_response>\n").Append(msg.Content).Append("\n</tool_response>\n");
+
+                    bool nextIsTool = mi + 1 < messages.Count && messages[mi + 1].Role == "tool";
+                    if (!nextIsTool)
                         sb.Append("<|im_end|>\n");
-                    }
-                    else // "user" or "system" appearing later
-                    {
-                        sb.Append("<|im_start|>").Append(msg.Role).Append('\n');
-                        AppendNemotronUserContent(sb, msg);
-                        sb.Append("<|im_end|>\n");
-                    }
+                }
+                else if (msg.Role == "assistant")
+                {
+                    AppendNemotronAssistantTurn(sb, msg, keepsReasoning: mi >= lastUser, rules);
+                }
+                else // "user" or "system" appearing later
+                {
+                    sb.Append("<|im_start|>").Append(msg.Role).Append('\n');
+                    AppendNemotronUserContent(sb, msg, rules);
+                    sb.Append("<|im_end|>\n");
                 }
             }
 
@@ -441,6 +422,24 @@ namespace TensorSharp.Runtime
             }
 
             return sb.ToString();
+        }
+
+        /// <summary>Where the published Nemotron 3 templates differ, read from the text of the file's own.</summary>
+        /// <param name="AlwaysSystemTurn">A request without a system message still gets the turn, with an empty text.</param>
+        /// <param name="CleansTexts">Omni: "/think" and "/no_think" in a text are switches, not text; they are taken out and the text is trimmed.</param>
+        /// <param name="ReasoningEndsOnOwnLine">Omni: the reasoning of a turn ends with "\n&lt;/think&gt;\n", not "&lt;/think&gt;".</param>
+        private readonly record struct NemotronTemplateRules(bool AlwaysSystemTurn, bool CleansTexts, bool ReasoningEndsOnOwnLine)
+        {
+            public static NemotronTemplateRules Of(string? template)
+            {
+                if (template == null)
+                    return new NemotronTemplateRules(AlwaysSystemTurn: true, CleansTexts: false, ReasoningEndsOnOwnLine: false);
+                string text = template.Replace('\'', '"'); // Jinja takes either quote
+                return new NemotronTemplateRules(
+                    AlwaysSystemTurn: text.Contains("set system_message = \"\"", StringComparison.Ordinal),
+                    CleansTexts: text.Contains(".replace(\"/no_think\", \"\")", StringComparison.Ordinal),
+                    ReasoningEndsOnOwnLine: text.Contains("~ \"\\n</think>\\n\" ~", StringComparison.Ordinal));
+            }
         }
 
         private const string NemotronHSystemMarker = "<SPECIAL_10>System";
@@ -610,7 +609,7 @@ namespace TensorSharp.Runtime
         internal static string NemotronHGenerationPromptOpening(bool thinkingOn)
             => thinkingOn ? "<think>\n" : "<think></think>";
 
-        private static void AppendNemotronUserContent(StringBuilder sb, ChatMessage msg)
+        private static void AppendNemotronUserContent(StringBuilder sb, ChatMessage msg, NemotronTemplateRules rules)
         {
             int imgCount = msg.ImagePaths?.Count ?? 0;
             int audioCount = msg.AudioPaths?.Count ?? 0;
@@ -621,68 +620,185 @@ namespace TensorSharp.Runtime
 
             // Both single images and video frames map onto the per-image format. Video
             // frames are passed in as imgCount frame paths from the caller.
+            var media = new StringBuilder();
             if (imgCount == 1)
             {
-                sb.Append("<image>\n");
+                media.Append("<image>\n");
             }
             else if (imgCount > 1)
             {
                 for (int i = 0; i < imgCount; i++)
-                    sb.Append("<image ").Append(i + 1).Append("><image>");
-                sb.Append('\n');
+                    media.Append(i > 0 ? " " : "").Append("<image ").Append(i + 1).Append("><image>");
+                media.Append('\n');
             }
 
-            for (int i = 0; i < audioCount; i++) sb.Append("<so_embedding>\n");
+            for (int i = 0; i < audioCount; i++) media.Append("<so_embedding>\n");
 
-            sb.Append(SanitizeNemotronContent(textContent.TrimStart('\n')));
+            string content = media.Length > 0 ? media.Append(textContent.TrimStart('\n')).ToString() : textContent;
+            sb.Append(rules.CleansTexts ? DropNemotronThinkingSwitches(content).Trim() : content);
         }
 
-        private static string SanitizeNemotronContent(string content)
+        /// <summary>Takes the /think and /no_think switches out of a text as Omni's template does; &lt;/think&gt; stays.</summary>
+        private static string DropNemotronThinkingSwitches(string content)
         {
-            // Mirror the jinja sanitization: strip /think and /no_think directives but
-            // keep proper <think>/</think> XML tags intact.
             return content
                 .Replace("</think>", "<_end_think>")
                 .Replace("/think", "")
                 .Replace("/no_think", "")
-                .Replace("<_end_think>", "</think>")
-                .Trim();
+                .Replace("<_end_think>", "</think>");
         }
 
-        private static string BuildNemotronToolsPreamble(List<ToolFunction> tools)
+        private static void AppendNemotronAssistantTurn(StringBuilder sb, ChatMessage msg, bool keepsReasoning, NemotronTemplateRules rules)
         {
-            var sb = new StringBuilder();
+            const string open = "<think>", close = "</think>";
+            string content = msg.Content ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(msg.Thinking))
+                content = open + "\n" + msg.Thinking + (rules.ReasoningEndsOnOwnLine ? "\n" + close + "\n" : close) + content;
+            else if (!content.Contains(open) && !content.Contains(close))
+                content = open + close + content;
+
+            bool hasCalls = msg.ToolCalls != null && msg.ToolCalls.Count > 0;
+            int answerStart = content.LastIndexOf(close, StringComparison.Ordinal);
+            if (!keepsReasoning && hasCalls)
+            {
+                // Unlike every other turn, this one keeps the blanks around its answer unless the texts are cleaned.
+                string answer = answerStart >= 0 ? content.Substring(answerStart + close.Length)
+                    : content.Substring(0, content.IndexOf(open, StringComparison.Ordinal));
+                content = open + close + (rules.CleansTexts ? answer.Trim() : answer);
+            }
+            else
+            {
+                if (!keepsReasoning && answerStart >= 0 && content.Contains(open))
+                    content = open + close + content.Substring(answerStart + close.Length);
+                content = content.Trim();
+            }
+
+            sb.Append("<|im_start|>assistant\n").Append(content);
+            if (hasCalls)
+            {
+                sb.Append('\n');
+                foreach (var tc in msg.ToolCalls!)
+                    AppendNemotronToolCall(sb, tc);
+            }
+            sb.Append("<|im_end|>\n");
+        }
+
+        private static void AppendNemotronToolsPreamble(StringBuilder sb, List<ToolFunction> tools)
+        {
             sb.Append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
             foreach (var tool in tools)
-            {
-                sb.Append("\n<function>\n<name>").Append(tool.Name).Append("</name>");
-                if (!string.IsNullOrEmpty(tool.Description))
-                    sb.Append("\n<description>").Append(tool.Description.Trim()).Append("</description>");
-                sb.Append("\n<parameters>");
-                if (tool.Parameters != null)
-                {
-                    foreach (var kv in tool.Parameters)
-                    {
-                        sb.Append("\n<parameter>");
-                        sb.Append("\n<name>").Append(kv.Key).Append("</name>");
-                        if (!string.IsNullOrEmpty(kv.Value.Type))
-                            sb.Append("\n<type>").Append(kv.Value.Type).Append("</type>");
-                        if (!string.IsNullOrEmpty(kv.Value.Description))
-                            sb.Append("\n<description>").Append(kv.Value.Description.Trim()).Append("</description>");
-                        if (kv.Value.Enum != null && kv.Value.Enum.Count > 0)
-                            sb.Append("\n<enum>").Append(JsonSerializer.Serialize(kv.Value.Enum)).Append("</enum>");
-                        sb.Append("\n</parameter>");
-                    }
-                }
-                if (tool.Required != null && tool.Required.Count > 0)
-                    sb.Append("\n<required>").Append(JsonSerializer.Serialize(tool.Required)).Append("</required>");
-                sb.Append("\n</parameters>\n</function>");
-            }
+                AppendNemotronTool(sb, tool);
             sb.Append("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
             sb.Append("<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n");
             sb.Append("<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n");
             sb.Append("<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
-            return sb.ToString();
+        }
+
+        /// <summary>One declared tool. The template names the usual schema keys and writes every other one of a parameter
+        /// (<c>items</c>, <c>properties</c>, <c>default</c>, ...) and of the parameters' own schema as an element of its name.</summary>
+        private static void AppendNemotronTool(StringBuilder sb, ToolFunction tool)
+        {
+            sb.Append("\n<function>\n<name>").Append(tool.Name).Append("</name>");
+            if (!string.IsNullOrEmpty(tool.Description))
+                sb.Append("\n<description>").Append(tool.Description.Trim()).Append("</description>");
+            sb.Append("\n<parameters>");
+            using JsonDocument document = JsonDocument.Parse(tool.ParametersSchemaJson ?? FlatParametersSchema(tool));
+            JsonElement schema = document.RootElement;
+            if (schema.ValueKind == JsonValueKind.Object)
+            {
+                if (schema.TryGetProperty("properties", out JsonElement properties) && properties.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty property in properties.EnumerateObject())
+                    {
+                        sb.Append("\n<parameter>\n<name>").Append(property.Name).Append("</name>");
+                        if (property.Value.ValueKind == JsonValueKind.Object)
+                        {
+                            if (property.Value.TryGetProperty("type", out JsonElement type))
+                                sb.Append("\n<type>").Append(PythonText(type)).Append("</type>");
+                            if (property.Value.TryGetProperty("description", out JsonElement description))
+                                sb.Append("\n<description>").Append(PythonText(description).Trim()).Append("</description>");
+                            if (property.Value.TryGetProperty("enum", out JsonElement values))
+                            {
+                                sb.Append("\n<enum>");
+                                AppendPythonJson(sb, values);
+                                sb.Append("</enum>");
+                            }
+                            AppendNemotronOtherKeys(sb, property.Value, "name", "type", "description", "enum");
+                        }
+                        sb.Append("\n</parameter>");
+                    }
+                }
+                AppendNemotronOtherKeys(sb, schema, "type", "properties", "required");
+                if (schema.TryGetProperty("required", out JsonElement required))
+                {
+                    sb.Append("\n<required>");
+                    AppendPythonJson(sb, required);
+                    sb.Append("</required>");
+                }
+            }
+            sb.Append("\n</parameters>\n</function>");
+        }
+
+        private static void AppendNemotronOtherKeys(StringBuilder sb, JsonElement schema, params string[] written)
+        {
+            foreach (JsonProperty property in schema.EnumerateObject())
+            {
+                if (Array.IndexOf(written, property.Name) >= 0) continue;
+                sb.Append("\n<").Append(property.Name).Append('>');
+                AppendNemotronValue(sb, property.Value);
+                sb.Append("</").Append(property.Name).Append('>');
+            }
+        }
+
+        /// <summary>The parameters of a tool declared without a JSON Schema (TensorSharp's own tools), as one.</summary>
+        private static string FlatParametersSchema(ToolFunction tool)
+        {
+            var schema = new Dictionary<string, object>
+            {
+                ["type"] = "object",
+                ["properties"] = (tool.Parameters ?? new Dictionary<string, ToolParameter>()).ToDictionary(kv => kv.Key, kv =>
+                {
+                    var parameter = new Dictionary<string, object>();
+                    if (!string.IsNullOrEmpty(kv.Value.Type)) parameter["type"] = kv.Value.Type;
+                    if (!string.IsNullOrEmpty(kv.Value.Description)) parameter["description"] = kv.Value.Description;
+                    if (kv.Value.Enum is { Count: > 0 }) parameter["enum"] = kv.Value.Enum;
+                    return parameter;
+                }),
+            };
+            if (tool.Required is { Count: > 0 }) schema["required"] = tool.Required;
+            return JsonSerializer.Serialize(schema);
+        }
+
+        /// <summary>A value as the template writes it: <c>tojson</c> for an object or an array, Python's <c>str()</c> for the rest.</summary>
+        private static void AppendNemotronValue(StringBuilder sb, JsonElement value)
+        {
+            if (value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                AppendPythonJson(sb, value);
+            else
+                sb.Append(PythonText(value));
+        }
+
+        /// <summary>Python's <c>str()</c> of a parsed JSON value, as Jinja's <c>string</c> filter and <c>~</c> print it.</summary>
+        private static string PythonText(JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString() ?? "",
+            JsonValueKind.True => "True",
+            JsonValueKind.False => "False",
+            JsonValueKind.Number => PythonNumber(value, json: false),
+            // A union type: ["number", "null"] is ['number', 'null'].
+            JsonValueKind.Array => "[" + string.Join(", ", value.EnumerateArray().Select(PythonRepr)) + "]",
+            JsonValueKind.Object => "{" + string.Join(", ", value.EnumerateObject().Select(p => PythonQuote(p.Name) + ": " + PythonRepr(p.Value))) + "}",
+            _ => "None",
+        };
+
+        private static string PythonRepr(JsonElement value)
+            => value.ValueKind == JsonValueKind.String ? PythonQuote(value.GetString() ?? "") : PythonText(value);
+
+        private static string PythonQuote(string text)
+        {
+            char quote = text.Contains('\'') && !text.Contains('"') ? '"' : '\'';
+            string escaped = text.Replace("\\", "\\\\").Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t");
+            return quote + (quote == '\'' ? escaped.Replace("'", "\\'") : escaped) + quote;
         }
 
         private static void AppendNemotronToolCall(StringBuilder sb, ToolCall tc)
@@ -693,8 +809,8 @@ namespace TensorSharp.Runtime
                 foreach (var kv in tc.Arguments)
                 {
                     sb.Append("<parameter=").Append(kv.Key).Append(">\n");
-                    string val = kv.Value is string s ? s : JsonSerializer.Serialize(kv.Value);
-                    sb.Append(val).Append("\n</parameter>\n");
+                    AppendNemotronValue(sb, kv.Value is JsonElement json ? json : JsonSerializer.SerializeToElement(kv.Value));
+                    sb.Append("\n</parameter>\n");
                 }
             }
             sb.Append("</function>\n</tool_call>\n");
@@ -903,9 +1019,6 @@ namespace TensorSharp.Runtime
                 return null;
             }
         }
-
-        private static Dictionary<string, object> BuildToolParamsDict(ToolFunction tool)
-            => (Dictionary<string, object>)((Dictionary<string, object>)BuildToolDeclaration(tool)["function"])["parameters"];
 
         /// <summary>
         /// The OpenAI-shaped declaration of one tool, as the Jinja context hands it to a

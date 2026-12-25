@@ -19,6 +19,11 @@ namespace TensorSharp.Graph
         /// (strided views, no copies), as decode rows' is; otherwise a chunk takes each block as its own product, so each is
         /// contiguous.</summary>
         public bool PackedProductBlocks { get; init; }
+        /// <summary>A prompt chunk's attention copies none of its packed projection's blocks: its query/key prep runs as its ops
+        /// over the blocks (the executor has no kernel for <see cref="GraphFusion.AttentionPrep"/>, whose ops begin with copies of
+        /// q, k and v), and the sigmoid of a gated output reads the gate's block where it lies (ggml-metal's unary ops take
+        /// row-contiguous strided rows; ggml-cuda's and ggml-vulkan's do not).</summary>
+        public bool PromptBlocksInPlace { get; init; }
         /// <summary>An op may write its result in place inside a state leaf (<see cref="GraphNodeKind.Alias"/>).</summary>
         public bool InPlaceStateAlias { get; init; }
         /// <summary>A sliding-window attention over a capacity window or a ring (<see cref="GraphOp.FlashAttnExt"/> ip[3]: its band)
@@ -101,6 +106,9 @@ namespace TensorSharp.Graph
         /// row; an executor lowers it to whatever gives exactly those ids (GGML: each row's top candidates on the device,
         /// the lowest id of the largest taken on the host, a row whose candidates all tie read in full).</summary>
         public bool GreedyIdOutputs { get; init; }
+        /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) costs no more in a program that pauses for experts on the host.
+        /// False where it then sorts whole rows of logits (ggml_metal: TensorSharp's top-k runs in graphs without pauses).</summary>
+        public bool GreedyIdsBesideHostExperts { get; init; }
         /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
         public bool DeviceDraftTopK { get; init; }
         /// <summary>The executor has kernels of its own for the products of <see cref="GraphProgram.TokenInt8Activations"/> on this
@@ -123,6 +131,15 @@ namespace TensorSharp.Graph
         /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
         /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
+        /// <summary>The batched decode attention and K/V stores (<see cref="IGraphExecutor.TakesBatchedDenseDecodeAttention"/>,
+        /// <see cref="IGraphExecutor.TakesBatchedDecodeKvStores"/>) also take sliding windows, rings past their first lap, and
+        /// the caches KV-shared layers attend: any window of cells under its mask.</summary>
+        public bool BatchedDecodeSlidingWindows { get; init; }
+        /// <summary>Serves <see cref="GraphFusion.SequenceRowWrites"/> and <see cref="GraphFusion.SequenceRowReads"/> regions (each
+        /// sequence's rows into and out of a cache of its own) as one dispatch each, so what a family computes from them runs once
+        /// over every sequence's rows. A family emits them only where this holds: as ops they cost more than its per-sequence
+        /// form.</summary>
+        public bool SequenceCacheRows { get; init; }
         /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
@@ -206,6 +223,18 @@ namespace TensorSharp.Graph
         /// denoiser's weights before its first step). Returns how many were copied now; 0 where the executor binds weights as
         /// its programs reach them (it keeps no device copies, or reads host memory in place).</summary>
         int Preload(IReadOnlyList<IGraphWeight> weights, string tag) => 0;
+
+        /// <summary><see cref="Preload"/> for the projections of a wide-token program (<see cref="GraphProgram.WideTokenProducts"/>;
+        /// <paramref name="profile"/> its family's tuning, or null for the backend's defaults): the executor may make them
+        /// resident in the form its wide products read instead of as stored. With <c>--diffusion-products int8</c> the GGML
+        /// executor makes each weight's rotated INT8 rows here, once, and keeps them in the stored weight's place.</summary>
+        int PreloadWide(IReadOnlyList<IGraphWeight> weights, string tag, GraphWideTokenProfile? profile) => Preload(weights, tag);
+
+        /// <summary>The device bytes <paramref name="weight"/> takes when it is made resident as a wide-token program's
+        /// projection (<see cref="PreloadWide"/>): its stored bytes, or those of the form the executor holds it in (the GGML
+        /// executor's rotated INT8 rows with <c>--diffusion-products int8</c>: a byte a value and a peak a row). What a
+        /// residency plan counts for it.</summary>
+        long WideWeightBytes(IGraphWeight weight, GraphWideTokenProfile? profile) => weight.Bytes;
 
         /// <summary>Run <paramref name="weight"/>'s product over zero rows once for each count in <paramref name="rows"/>, the
         /// results discarded, so whatever a product of that many rows loads at its first launch (a library's kernels the driver

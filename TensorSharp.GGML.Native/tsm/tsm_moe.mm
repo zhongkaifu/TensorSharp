@@ -1707,12 +1707,6 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
 
         bool ragged_type(int t) { return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ1_M; }
 
-        void conveyor_check(const id<MTLCommandBuffer> cb)
-        {
-            if (cb != nil && cb.status == MTLCommandBufferStatusError)
-                throw std::runtime_error(std::string("tsm conveyor: ") +
-                    (cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed"));
-        }
     }
 
     int conveyor_group(int gate_type, int up_type, int down_type)
@@ -1931,61 +1925,11 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         if (last != nil) [last waitUntilCompleted];
     }
 
-    void* copy_async(ggml_backend* backend, const ggml_tensor* const* srcs, const ggml_tensor* const* dsts, int n)
-    {
-        try
-        {
-            ggml_metal_device_t dev = metal_device(backend);
-            if (dev == nullptr) throw std::runtime_error("tsm copy: not a Metal backend");
-            if (n <= 0 || srcs == nullptr || dsts == nullptr) throw std::runtime_error("tsm copy: nothing to copy");
-            std::vector<ggml_metal_buffer_id> from, to;
-            std::vector<std::size_t> bytes;
-            auto metal_buffer = [](const ggml_tensor* t) {
-                ggml_backend_buffer_t b = t->view_src ? t->view_src->buffer : t->buffer;
-                const char* name = b ? ggml_backend_buft_name(ggml_backend_buffer_get_type(b)) : nullptr;
-                return name != nullptr && std::strncmp(name, "MTL", 3) == 0;
-            };
-            for (int i = 0; i < n; ++i)
-            {
-                if (!metal_buffer(srcs[i]) || !metal_buffer(dsts[i])) throw std::runtime_error("tsm copy: not a Metal buffer");
-                const std::size_t b = ggml_nbytes(srcs[i]);
-                if (b != ggml_nbytes(dsts[i])) throw std::runtime_error("tsm copy: sizes differ");
-                from.push_back(tensor_id(srcs[i]));
-                to.push_back(tensor_id(dsts[i]));
-                bytes.push_back(b);
-            }
-            @autoreleasepool
-            {
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
-                for (int i = 0; i < n; ++i)
-                    [enc copyFromBuffer:(__bridge id<MTLBuffer>)from[i].metal sourceOffset:from[i].offs
-                               toBuffer:(__bridge id<MTLBuffer>)to[i].metal destinationOffset:to[i].offs size:bytes[i]];
-                [enc endEncoding];
-                [cb commit];
-                return (__bridge_retained void*)cb;
-            }
-        }
-        catch (const std::exception& e)
-        {
-            tsg::set_last_error(e.what());
-            return nullptr;
-        }
-    }
-
     void wait_handle(void* handle)
     {
         if (handle == nullptr) return;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)handle;
         [cb waitUntilCompleted];
-    }
-
-    bool handle_done(void* handle)
-    {
-        if (handle == nullptr) return true;
-        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)handle;
-        return cb.status >= MTLCommandBufferStatusCompleted;
     }
 
     double handle_gpu_ms(void* handle)
@@ -2011,6 +1955,10 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         struct TsmDqArgs { std::uint32_t n_in, n_out, row_bytes, perm, dst_row0, pad0, pad1, pad2; };
         static_assert(sizeof(TsmDqArgs) == 32, "TsmDqArgs must match tsm_hc_read.metal");
         struct TsmGemmArgs { std::int32_t M, N, K, pad; };
+        // The rows of a read that share its scratch, small enough to stay in the GPU's cache from pass to pass. A read of 4,096 rows
+        // (Qwen4: 4 streams of 2,048, rank 256, Q8_0; M5 Pro) took 2.98 ms in one piece and 2.59, 2.36, 2.69 and 3.59 ms in blocks of
+        // 2,048, 1,024, 512 and 256 rows, with the same bits.
+        constexpr std::size_t kHcReadRows = 1024;
         std::atomic<long long> g_hc_read_count{0};
 
         const char* dq_kernel(int type)
@@ -2099,16 +2047,13 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
                 ensure_library(s, device);
                 if (!mm_library(s, device)) throw std::runtime_error("tsm hc read: the tensor-API library is not available");
-                const std::size_t t = static_cast<std::size_t>(T), w = static_cast<std::size_t>(wide);
-                const std::size_t nr = static_cast<std::size_t>(lr + hc);
-                s.hr_xnh = grow(s, s.hr_xnh, s.hr_xnh_bytes, t * w * 2);
-                s.hr_v = grow(s, s.hr_v, s.hr_v_bytes, t * nr * 4);
-                s.hr_lo = grow(s, s.hr_lo, s.hr_lo_bytes, t * static_cast<std::size_t>(lr) * 2);
+                const std::size_t w = static_cast<std::size_t>(wide), nr = static_cast<std::size_t>(lr + hc);
+                const std::size_t block = std::min(static_cast<std::size_t>(T), kHcReadRows);
+                s.hr_xnh = grow(s, s.hr_xnh, s.hr_xnh_bytes, block * w * 2);
+                s.hr_v = grow(s, s.hr_v, s.hr_v_bytes, block * nr * 4);
+                s.hr_lo = grow(s, s.hr_lo, s.hr_lo_bytes, block * static_cast<std::size_t>(lr) * 2);
                 s.hr_wd = grow(s, s.hr_wd, s.hr_wd_bytes, nr * w * 2);
                 s.hr_wu = grow(s, s.hr_wu, s.hr_wu_bytes, w * static_cast<std::size_t>(lr) * 2);
-                const TsmHrArgs ha{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(hc),
-                    static_cast<std::uint32_t>(lr), io.eps, 0, 0, 0};
-
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];   // serial: each pass sees the last
                 // the weights in fp16: [down rows | injection rows] and the up rows with the streams interleaved
@@ -2116,32 +2061,38 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 encode_dq(s, enc, io.w_inject, s.hr_wd, static_cast<std::uint32_t>(lr), 0);
                 encode_dq(s, enc, io.w_up, s.hr_wu, 0, static_cast<std::uint32_t>(hc));
 
-                [enc setComputePipelineState:pipeline_mm(s, "tsm_hr_norm")];
-                bind(enc, res, 0, 0); bind(enc, gamma, 0, 1);
-                [enc setBuffer:s.hr_xnh offset:0 atIndex:2];
-                [enc setBytes:&ha length:sizeof(ha) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc), t, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                for (std::size_t first = 0; first < static_cast<std::size_t>(T); first += block)
+                {
+                    const std::size_t t = std::min(block, static_cast<std::size_t>(T) - first);
+                    const TsmHrArgs ha{static_cast<std::uint32_t>(t), static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(hc),
+                        static_cast<std::uint32_t>(lr), io.eps, 0, 0, 0};
+                    [enc setComputePipelineState:pipeline_mm(s, "tsm_hr_norm")];
+                    bind(enc, res, first * w * sizeof(float), 0); bind(enc, gamma, 0, 1);
+                    [enc setBuffer:s.hr_xnh offset:0 atIndex:2];
+                    [enc setBytes:&ha length:sizeof(ha) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc), t, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                const TsmGemmArgs gd{static_cast<std::int32_t>(T), static_cast<std::int32_t>(nr), static_cast<std::int32_t>(wide), 0};
-                [enc setComputePipelineState:pipeline_mm(s, "tsm_gemm_f16_64_64_4")];
-                [enc setBuffer:s.hr_xnh offset:0 atIndex:0]; [enc setBuffer:s.hr_wd offset:0 atIndex:1];
-                [enc setBuffer:s.hr_v offset:0 atIndex:2];
-                [enc setBytes:&gd length:sizeof(gd) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((nr + 63) / 64, (t + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    const TsmGemmArgs gd{static_cast<std::int32_t>(t), static_cast<std::int32_t>(nr), static_cast<std::int32_t>(wide), 0};
+                    [enc setComputePipelineState:pipeline_mm(s, "tsm_gemm_f16_64_64_4")];
+                    [enc setBuffer:s.hr_xnh offset:0 atIndex:0]; [enc setBuffer:s.hr_wd offset:0 atIndex:1];
+                    [enc setBuffer:s.hr_v offset:0 atIndex:2];
+                    [enc setBytes:&gd length:sizeof(gd) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((nr + 63) / 64, (t + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pipeline_mm(s, "tsm_hr_epi_down")];
-                [enc setBuffer:s.hr_v offset:0 atIndex:0]; [enc setBuffer:s.hr_lo offset:0 atIndex:1];
-                bind(enc, inject, 0, 2);
-                [enc setBytes:&ha length:sizeof(ha) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(t * nr, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setComputePipelineState:pipeline_mm(s, "tsm_hr_epi_down")];
+                    [enc setBuffer:s.hr_v offset:0 atIndex:0]; [enc setBuffer:s.hr_lo offset:0 atIndex:1];
+                    bind(enc, inject, first * static_cast<std::size_t>(hc) * sizeof(float), 2);
+                    [enc setBytes:&ha length:sizeof(ha) atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(t * nr, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                const TsmGemmArgs gu{static_cast<std::int32_t>(T), static_cast<std::int32_t>(wide), static_cast<std::int32_t>(lr), 0};
-                [enc setComputePipelineState:pipeline_mm(s, "tsm_gemm_hc_up_64_64_4")];
-                [enc setBuffer:s.hr_lo offset:0 atIndex:0]; [enc setBuffer:s.hr_wu offset:0 atIndex:1];
-                [enc setBuffer:s.hr_xnh offset:0 atIndex:2]; bind(enc, mixed, 0, 3);
-                [enc setBytes:&gu length:sizeof(gu) atIndex:4];
-                [enc setBytes:&ha length:sizeof(ha) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(w / 64, (t + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    const TsmGemmArgs gu{static_cast<std::int32_t>(t), static_cast<std::int32_t>(wide), static_cast<std::int32_t>(lr), 0};
+                    [enc setComputePipelineState:pipeline_mm(s, "tsm_gemm_hc_up_64_64_4")];
+                    [enc setBuffer:s.hr_lo offset:0 atIndex:0]; [enc setBuffer:s.hr_wu offset:0 atIndex:1];
+                    [enc setBuffer:s.hr_xnh offset:0 atIndex:2]; bind(enc, mixed, first * static_cast<std::size_t>(n) * sizeof(float), 3);
+                    [enc setBytes:&gu length:sizeof(gu) atIndex:4];
+                    [enc setBytes:&ha length:sizeof(ha) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(w / 64, (t + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
                 [enc endEncoding];
                 [cb commit];
                 s.last = cb;

@@ -904,6 +904,8 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 
 DeepSeek V4.1、MiniMax-M3、LFM3 与使用 Qwen4 模板的模型在解码时用语法强制执行这两种选择。Qwen4 和 Qwen 3.8 Flash Next 共用架构标识，但 Flash Next 和上例的 Qwen 3.5 都只校验选择，模型仍可直接回复文本。[语法约束说明](../docs/structured_output_grammar.md#required-and-named-tool-calls)介绍了思考和并行调用的处理。
 
+使用默认选择时，Qwen4 与 LFM3 在开始调用之前可以自由输出；一旦写出 `<tool_call>`，就会[由语法约束到调用结束](../docs/structured_output_grammar.md#calls-the-model-opens-itself)：只能是已声明的函数，必需参数齐全，取值符合声明的类型，结束标签完整。
+
 模型发出工具调用时，响应使用 OpenAI 风格字段：
 
 ```json
@@ -927,6 +929,15 @@ DeepSeek V4.1、MiniMax-M3、LFM3 与使用 Qwen4 模板的模型在解码时用
 ```
 
 将 assistant 的 `tool_calls` 与一条 `{"role": "tool", "tool_call_id": "...", "content": "..."}` 消息追加到 messages，即可继续工具循环。
+
+`"stream": true` 时，模型一写出调用名，调用就会打开：一个 `tool_calls` 增量，含 `index`、`id`、`type` 与
+`function.name`，`arguments` 为空。调用完整后，同一 `index` 的第二个增量一次性给出完整的 `arguments` 字符串，
+已按工具的 schema 定型（参数不逐段流出）。在调用名之后被截断（`max_tokens`）或无法解析的调用保留空的 `arguments`
+（不是 JSON），也不会使 `finish_reason` 成为 `tool_calls`（被 token 预算截断的调用以 `length` 结束流）：只有参数能解析时
+才执行调用。这样的调用可以原样放回后续请求的历史中：空的 `arguments` 按无参数读取。
+非流式回复的 `message.tool_calls` 中则完全不列出这样的调用。
+DeepSeek V4.1（DSML）、MiniMax M3 与 Inkling 2 的调用要等整个调用块或消息完整后才能读取，因此仍像以前一样，每个调用
+以一个同时含名称与参数的增量送达。
 
 ### 自带工具的智能体客户端（pi、Codex、opencode）
 
@@ -1092,6 +1103,12 @@ curl -X POST http://localhost:5000/v1/responses \
 `arguments` 必须是 JSON 对象（按返回时的文本形式）；`output` 为字符串或 `input_text` 片段数组。其他非消息条目
 （`item_reference`、内置工具调用）会被跳过，并在服务端日志中记录警告。`text.format` 不能与 `reasoning` 或
 `tools` 同时使用（HTTP 400）。
+
+流式响应在模型写出调用名时立即添加 `function_call` 条目（`response.output_item.added`，`status: "in_progress"`，
+带 `name` 与 `call_id`，`arguments` 为空）。调用完整后，它收到一个含完整参数的
+`response.function_call_arguments.delta`、`response.function_call_arguments.done` 和 `response.output_item.done`
+（`status: "completed"`）。在调用名之后被截断的调用以 `status: "incomplete"`、`arguments` 为空的条目结束，
+所在响应为 `incomplete`。
 
 消息项同样接受媒体内容片段：`{"type": "input_image", "image_url": "data:image/...;base64,..."}`、
 `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`。支持 Chat Completions
@@ -1475,7 +1492,9 @@ curl -N http://localhost:5000/v1/messages \
 事件依次为 `message_start`、`content_block_start`、若干 `content_block_delta`（`text_delta`）、`content_block_stop`、
 带 `stop_reason` 与 `usage` 的 `message_delta`，最后是 `message_stop`（完整示例见[英文版](API_EXAMPLES.md#streaming)）。
 推理以 `thinking` 块流出（`thinking_delta` 事件，在 `content_block_stop` 之前有一个 `signature_delta`）；每个工具调用是
-一个 `tool_use` 块，其 `input` 以一个 `input_json_delta` 送达。`ping` 事件让空闲的流保持连接。`message_start` 在第一段
+一个 `tool_use` 块：模型一写出调用名，块就开始（`content_block_start` 带工具的 `name` 与 `id`），调用完整后
+其完整 `input` 以一个 `input_json_delta` 送达。在调用名之后被截断的调用是一个没有 input 的块，消息的 `stop_reason`
+此时为 `max_tokens` 而不是 `tool_use`。`ping` 事件让空闲的流保持连接。`message_start` 在第一段
 输出就绪时才发送，因此超出上下文的提示仍返回 HTTP 400；此后发生的失败以 `event: error`
 （`{"type": "error", "error": {"type": "api_error", ...}}`）结束流。
 
@@ -2364,7 +2383,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 | `chat_template_kwargs` | object | null | 支持 `enable_thinking`（布尔值）和 `reasoning_effort`。若 `think` 和 `enable_thinking` 不一致则返回 HTTP 400。推理强度依次读取顶层 `reasoning_effort`、`reasoning.effort`、`chat_template_kwargs.reasoning_effort`。 |
 | `reasoning_effort`  | string | null | `low`、`medium`、`high`、`xhigh`，另接受 `minimal`（按 `low`）、`none` 和 `off`。未提供显式思考开关时，后两者关闭可选思考。其他值返回 HTTP 400。各档位效果由模型决定。 |
 | `tool_choice`       | string/object | `auto` | Chat Completions 接受 `auto`、`none`（不提供任何工具）、`required` 或指定函数。强制执行能力见[工具调用](#chat-completions--工具调用)。 |
-| `parallel_tool_calls` | bool | null | 使用工具语法时，`false` 限制每次回复最多调用一个工具。非布尔值返回 HTTP 400。 |
+| `parallel_tool_calls` | bool | null | 使用工具语法时（Qwen4 与 LFM3 在 `auto` 下也使用），`false` 限制每次回复最多调用一个工具。非布尔值返回 HTTP 400。 |
 
 `top_k`、`min_p`、`repeat_penalty` / `repetition_penalty`、`repeat_last_n` 与 `ignore_eos` 不属于 OpenAI
 规范；服务端按 llama.cpp 与 vLLM 的做法从顶层读取它们，因此 OpenAI 形态的客户端可以通过

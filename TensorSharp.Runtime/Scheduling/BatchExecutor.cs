@@ -87,11 +87,6 @@ namespace TensorSharp.Runtime.Scheduling
         internal static bool ScopeAllows(string? owner, string? requester)
             => owner == null || requester == null || string.Equals(owner, requester, StringComparison.Ordinal);
 
-        /// <summary>A scope for logs: the first eight characters of the already-hashed
-        /// scope, never a session id.</summary>
-        internal static string DescribeScope(string? scope)
-            => scope == null ? "unscoped" : scope.Length <= 8 ? scope : scope.Substring(0, 8);
-
         /// <summary>The media check of every reuse path: <paramref name="lcp"/> matching
         /// tokens of <paramref name="seq"/> against a cache whose media is
         /// <paramref name="cachedSpans"/>, clamped to the first media span that differs,
@@ -99,9 +94,9 @@ namespace TensorSharp.Runtime.Scheduling
         private int ClampReuseToMedia(int lcp, SequenceState seq, IReadOnlyList<PromptMediaSpan> cachedSpans)
         {
             int clamped = PromptMediaSpans.ClampReusablePrefix(
-                lcp, seq.MediaSpans, cachedSpans, _model.SupportsReuseAcrossMediaSpan);
+                lcp, seq.MediaSpans, cachedSpans, _model.SupportsReuseAcrossMediaSpan, _model.MediaStepPolicy);
             if (!_model.SupportsReuseAcrossMediaSpan && !_mediaSpanReuseClampWarned
-                && clamped < PromptMediaSpans.ClampReusablePrefix(lcp, seq.MediaSpans, cachedSpans))
+                && clamped < PromptMediaSpans.ClampReusablePrefix(lcp, seq.MediaSpans, cachedSpans, groups: _model.MediaStepPolicy))
             {
                 // A model limit, not a content difference: say so once, because every
                 // turn after an image now re-prefills from that image.
@@ -219,6 +214,13 @@ namespace TensorSharp.Runtime.Scheduling
             // the sequence's next output token (re-sampling from LastLogits
             // would bias toward the drafts); -1 when no draw is pending.
             public int PendingNextToken = -1;
+            // Set while the request takes its steps on the plain decode path because its drafter is parked
+            // (SpeculativeExecution.ParkedOnPlainDecode): those steps' forward time, handed to the governor as its plain
+            // baseline when the context catches up.
+            public bool OnPlainPark;
+            public long ParkedPlainTicks;
+            // The request's prompt lookup (the unified step's proposals beside its drafter, under the yield policy).
+            public ContextLookup? Lookup;
             public NGramSpeculator? SuffixLookup;
             public int IndexedSuffixTokens;
             public int NextSuffixProbe;
@@ -1183,7 +1185,7 @@ namespace TensorSharp.Runtime.Scheduling
             _speculationDeclineWarned = false;
             _soloDraftCapWarned = false;
             _specPrefixReuseDeclineWarned = false;
-            _sharedGovernor = null;   // a new policy is measured afresh
+            _sharedGovernor = _timedGovernor = null;   // a new policy is measured afresh
             _sharedGovernorProfile = null;
             _batchedSpecGovernors.Clear();
         }
@@ -1322,9 +1324,6 @@ namespace TensorSharp.Runtime.Scheduling
                 bool speculate = dn >= 2 || (dn == 1
                     && !_pendingRetainedFusedTruncations.ContainsKey(decodeWork[0].Sequence.RequestId));
                 bool speculated = speculate && TryRunBatchedSpeculativeSubset(decodeWork, results, ref handledBatched);
-                // No batched verify: on a trunk that prefers it, one sequence takes a solo speculative turn instead.
-                if (!speculated && dn >= 2 && dn == n && TrySpeculativeTurn(fused, decodeWork, results))
-                    return results;
                 if (!speculated && dn >= 2)
                 {
                     var reqIds = new string[dn];
@@ -1362,7 +1361,8 @@ namespace TensorSharp.Runtime.Scheduling
                             btokens[i] = peeked != null ? peeked[i] : PeekPendingOrSample(seq);
                             bpositions[i] = seq.NumComputedTokens;
                             reqIds[i] = seq.RequestId;
-                            if (allGreedy && !seq.GetOrCreateSampler().IsPlainGreedyArgmax)
+                            if (allGreedy && !(seq.GetOrCreateSampler() is { IsPlainGreedyArgmax: true } sampler
+                                    && sampler.GreedyTokens(new ReadOnlySpan<int>(in btokens[i])) == 1))
                                 allGreedy = false;
                         }
                         phaseAt = RecordStepPhase(s_phaseSample, phaseAt, dn);
@@ -2154,11 +2154,13 @@ namespace TensorSharp.Runtime.Scheduling
 
         private List<SequenceStepResult> ExecuteStepUnifiedCore(IUnifiedBatchModel model, SchedulerOutput output)
         {
+            int deferrals = MemoryDeferrals;
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
             int kvReserveMax = StepOptions.KvGenerationReserveMax;
-            // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages).
+            // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages), and what the last one was told.
             List<SequenceState>? growthBlocked = null;
+            Exception? growthShortage = null;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
             int verifySlack = _model is IBatchedSpeculativeTarget verifier
                 && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
@@ -2223,24 +2225,29 @@ namespace TensorSharp.Runtime.Scheduling
                     // slot and rows kept, and asks again next step (ResolveGrowthShortages, once every request is prepared).
                     LogSlotUnavailable(seq.RequestId, ex);
                     (growthBlocked ??= new List<SequenceState>()).Add(seq);
+                    growthShortage = ex;
                 }
                 catch (SequenceSlotUnavailableException ex) when (HasRunNothingOfItsOwn(seq))
                 {
                     // The device holds no slot for a NEW request beside the running ones, or no room to grow the slot it
                     // adopted at admission (a cached prefix, its conversation's finished slot) to its reservation: nothing of
-                    // it ran, so it waits for one of them to finish instead of failing. Its adopted slot goes back when it is
-                    // re-queued (DeferForSequenceSlot preempts it), and it adopts the cached prefix again when re-admitted.
+                    // it ran, so it waits for one of them to finish instead of failing. What it adopted goes back to the prefix
+                    // cache now and its slot when it is re-queued (DeferForSequenceSlot preempts it), and it adopts the cached
+                    // prefix again when re-admitted.
                     LogSlotUnavailable(seq.RequestId, ex);
+                    HandBackAdoptedState(seq);
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                 }
                 catch (Exception ex)
                 {
+                    // Refused before any of it ran: its conversation stays kept, for a turn that fits.
+                    if (ex is SequenceRoomExhaustedException && HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);
                     FailUnified(seq, ex, results);
                 }
             }
 
             if (growthBlocked != null)
-                ResolveGrowthShortages(growthBlocked, prepared, results);
+                ResolveGrowthShortages(growthBlocked, growthShortage!, prepared, results);
 
             HashSet<string>? handled = null;
             List<ScheduledSequenceWork>? speculating = UnifiedSpeculativeDecodes(prepared);
@@ -2266,11 +2273,15 @@ namespace TensorSharp.Runtime.Scheduling
                             plain.Add(work.Sequence.RequestId);
                     ForwardUnifiedWork(model, prepared, plain, results);
                 }
+                if (MemoryDeferrals > deferrals) GiveASlotBackWhereNothingRan(results);
                 return results;
             }
             if (speculating != null)
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
             ForwardUnifiedApart(model, prepared, handled, results);
+            if (speculating != null)
+                NoteParkedPlainSteps(results);
+            if (MemoryDeferrals > deferrals) GiveASlotBackWhereNothingRan(results);
             return results;
         }
 
@@ -2434,9 +2445,18 @@ namespace TensorSharp.Runtime.Scheduling
                             // A driven request's prompt ends here and its first slot is made from the final hidden row.
                             float[]? hidden = seq.StepDriver is { NextNeedsHidden: true } && start + chunk.Length == seq.PromptTokens.Count
                                 ? HiddenBuffer(seq) : null;
-                            float[] logits = hidden != null
-                                ? model.ForwardUnifiedMediaRows(seq.RequestId, chunk, start, hidden)
-                                : model.ForwardUnifiedMedia(seq.RequestId, chunk, start);
+                            float[] logits;
+                            try
+                            {
+                                logits = hidden != null
+                                    ? model.ForwardUnifiedMediaRows(seq.RequestId, chunk, start, hidden)
+                                    : model.ForwardUnifiedMedia(seq.RequestId, chunk, start);
+                            }
+                            catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null)
+                            {
+                                CompleteMediaWithoutMemory(seq, chunk, ex, results);
+                                continue;
+                            }
                             if (seq.StepDriver != null) seq.LastHidden = hidden;
                             CompleteUnified(seq, chunk.Length, -1, logits, Stopwatch.GetTimestamp() - started, results);
                             continue;
@@ -2516,8 +2536,8 @@ namespace TensorSharp.Runtime.Scheduling
             var lastLogits = new float[batch.Count][];
             // Where the step found no device memory even in pieces: the rows of each request that ran (null: every row ran).
             int[]? ran = null;
-            // Requests whose prompt has not produced a token yet, preempted to give their slots back when nothing of a step of
-            // every running request ran (Magnitude's relief order: never the earliest admitted).
+            // Requests preempted to give their slots back when nothing of a step of every running request ran: those whose prompt
+            // has not produced a token yet (Magnitude's relief order: never the earliest admitted), else the youngest reply.
             HashSet<int>? yielding = null;
             DeviceMemoryExhaustedException? shortage = null;
             bool Forward(Func<bool> forward)
@@ -2528,7 +2548,7 @@ namespace TensorSharp.Runtime.Scheduling
                 {
                     shortage = ex;
                     ran = new int[ids.Length];
-                    for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), 0, tokens[i].Length);
+                    for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), -1, tokens[i].Length);
                     NoteMemoryDeferral(ids, ran, tokens, ex);
                     return true;
                 }
@@ -2539,9 +2559,18 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 if (ran == null || ran[i] >= tokens[i].Length) return false;
                 var seq = batch[i].Work.Sequence;
+                if (ran[i] < 0)
+                {
+                    // Its state is ahead of its rows (DeviceMemoryExhaustedException.RowsRun): taken again, they gave other tokens.
+                    FailUnified(seq, shortage!, results);
+                    return true;
+                }
                 if (yielding?.Contains(i) == true)
                 {
-                    // Its slot goes back; it is admitted again (and prefills again) once a running request finishes.
+                    // Its slot goes back; it is admitted again (and prefills again) once a running request finishes. A token it
+                    // drew for this step was not streamed and stays its next one (SequenceState.ResetForPreemption).
+                    if (batch[i].Sampled >= 0) seq.OutputTokenAwaitsForward = true;
+                    if (HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);   // the conversation it continues stays kept, for then
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                     return true;
                 }
@@ -2679,14 +2708,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// Whether a unified step that found no device memory even in pieces (<see cref="DeviceMemoryExhaustedException"/>)
         /// completes what ran and takes the rest again later instead of failing its requests: some of its rows ran, or requests
         /// outside it run (their progress, and their ends, free memory). A step of every running request of which nothing ran
-        /// would only find the same device again, so it fails as before.
+        /// would only find the same device again: requests give their slots back for the others (<paramref name="yielding"/>),
+        /// and only a request alone on the device fails. (Where those outside it ran nothing either:
+        /// <see cref="GiveASlotBackWhereNothingRan"/>.)
         /// </summary>
         private bool DefersForDeviceMemory(IReadOnlyDictionary<string, int> rowsRun, string[] ids, List<SequenceState> sequences,
             out HashSet<int>? yielding)
         {
             yielding = null;
             foreach (string id in ids)
-                if (rowsRun.GetValueOrDefault(id) > 0) return true;
+                if (rowsRun.GetValueOrDefault(id) != 0) return true;   // (-1: it ends, and gives its memory back)
             if (_scheduler.RunningCount > ids.Length) return true;
             // Nothing ran and every running request is here: the ones still in their prompt (no token streamed, so their
             // recompute is their prompt again), the latest admitted first, give their slots back; the earliest admitted stays.
@@ -2698,23 +2729,91 @@ namespace TensorSharp.Runtime.Scheduling
                 if (i != earliest && sequences[i].OutputTokens.Count == 0 && !sequences[i].OutputTokenAwaitsForward
                     && sequences[i].NumComputedTokens < sequences[i].PromptTokens.Count && !sequences[i].EarlyFirstTokenPublished)
                     (yielding ??= new HashSet<int>()).Add(i);
+            if (yielding == null && sequences.Count > 1 && sequences.TrueForAll(seq => seq.StepDriver == null))
+            {
+                // Replies alone: the youngest (lowest priority, then newest: the scheduler's own victim order) waits for one of
+                // the others to finish and computes its prompt and output again, nothing streamed twice. All of them had failed,
+                // each reply cut off where it was.
+                static long Rank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
+                int youngest = 0;
+                for (int i = 1; i < sequences.Count; i++)
+                    if (Rank(sequences[i]) > Rank(sequences[youngest])) youngest = i;
+                yielding = new HashSet<int> { youngest };
+                _logger.LogWarning("No device memory for a step of any of the {Count} running replies: {EngineRequestId}, the youngest, " +
+                    "gives its slot back after {OutputTokens} output tokens and computes them again once another finishes.",
+                    sequences.Count, sequences[youngest].RequestId, sequences[youngest].OutputTokens.Count);
+            }
             return yielding != null;
+        }
+
+        /// <summary>
+        /// After a step a forward of which found no device memory: where none of its requests ran a row, ended or gave its slot back,
+        /// the youngest gives its own back (<see cref="ContinuousBatchScheduler.DeferForSequenceSlot"/>). Each forward left its
+        /// requests waiting for the others to progress (<see cref="DefersForDeviceMemory"/>), and those wait too: a prompt's rows and
+        /// the replies' tokens in forwards of their own, say, or a reply whose slot has no room to grow
+        /// (<see cref="ResolveGrowthShortages"/>). The same step would come again for ever. So every such step leaves one request
+        /// fewer, until one runs or is alone and refused.
+        /// </summary>
+        private void GiveASlotBackWhereNothingRan(List<SequenceStepResult> results)
+        {
+            int youngest = -1;
+            for (int i = 0; i < results.Count; i++)
+            {
+                if (!results[i].IsNoOp || results[i].SlotUnavailable) return;
+                SequenceState seq = results[i].Sequence;
+                // (What a driver chose cannot be computed again from the tokens. Such a request waits here only for room to grow: a
+                // forward that carries one ends it for want of memory. So the request a forward left waiting is always another one.)
+                if (seq.ReplyCannotBeRecomputed) continue;
+                if (youngest < 0 || ContinuousBatchScheduler.VictimRank(seq) > ContinuousBatchScheduler.VictimRank(results[youngest].Sequence)) youngest = i;
+            }
+            if (youngest < 0) return;
+            SequenceState yields = results[youngest].Sequence;
+            _logger.LogWarning("No device memory for any of the {Count} requests of a step: {EngineRequestId}, the youngest, gives its slot " +
+                "back after {OutputTokens} output tokens and is computed again once another finishes.", results.Count, yields.RequestId, yields.OutputTokens.Count);
+            // (The conversation it continues stays kept, for its re-admission.)
+            if (HasRunNothingOfItsOwn(yields)) HandBackAdoptedState(yields);
+            results[youngest] = new SequenceStepResult { Sequence = yields, SlotUnavailable = true };
+        }
+
+        /// <summary>
+        /// A prompt chunk with media that found no device memory (<see cref="DeviceMemoryExhaustedException"/>): what ran of it
+        /// completes. Where nothing did, the request gives its slot back beside running ones and is admitted again once one of them
+        /// has finished - nothing of it was streamed, so its recompute is its prompt again (and one that computes its reply again after
+        /// it does that once more) - and fails with the numbers alone.
+        /// (It does not wait in place as a text batch's rows do: chunks with media run one request at a time, so two of them
+        /// would wait for each other's memory.)
+        /// </summary>
+        private void CompleteMediaWithoutMemory(SequenceState seq, int[] chunk, DeviceMemoryExhaustedException ex, List<SequenceStepResult> results)
+        {
+            int ran = Math.Clamp(ex.RowsRun!.GetValueOrDefault(seq.RequestId), 0, chunk.Length);
+            bool waits = ran == 0 && _scheduler.RunningCount > 1
+                && (seq.RecomputedOutputTokens > 0 || (seq.OutputTokens.Count == 0 && !seq.EarlyFirstTokenPublished));
+            if (ran > 0 || waits) NoteMemoryDeferral(new[] { seq.RequestId }, new[] { ran }, new[] { chunk }, ex);
+            if (ran > 0)
+            {
+                CompleteUnified(seq, ran, -1, null, 0, results);
+                return;
+            }
+            // (The conversation it continues stays kept, for its re-admission or for a turn that fits.)
+            if (HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);
+            if (waits) results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
+            else FailUnified(seq, ex, results);
         }
 
         private void NoteMemoryDeferral(string[] ids, int[] ran, int[][] tokens, Exception ex)
         {
             int waiting = 0;
             for (int i = 0; i < ids.Length; i++)
-                if (ran[i] < tokens[i].Length) waiting++;
+                if (ran[i] >= 0 && ran[i] < tokens[i].Length) waiting++;
             MemoryDeferrals += waiting;
-            if (Interlocked.Increment(ref _memoryDeferralsReported) <= 4)
+            if (waiting > 0 && Interlocked.Increment(ref _memoryDeferralsReported) <= 4)
                 _logger.LogWarning("No device memory for part of a step ({Waiting} of {Count} request(s) did not run all their rows: {Reason}); " +
                     "they run at a later step, as the other requests progress and finish.", waiting, ids.Length, ex.Message);
         }
 
         private int _memoryDeferralsReported;
 
-        /// <summary>Requests whose rows a unified step left for a later step for lack of device memory (tests).</summary>
+        /// <summary>Requests whose rows a unified step left for a later step for lack of device memory, since the start.</summary>
         internal int MemoryDeferrals { get; private set; }
 
         private static bool CanPickFirstTokenOnDevice(SequenceState sequence, int start, int rows)
@@ -2939,6 +3038,20 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>The prepared decode tokens of requests that can speculate on this step, or null: the model
         /// verifies several requests' windows in one forward and speculation is on and pays on it.</summary>
+        /// <summary>The plain decode steps of requests whose drafter is parked (<see cref="SpecSeqContext.OnPlainPark"/>): their
+        /// forward time is the governor's plain baseline, handed over when the context next catches up.</summary>
+        internal void NoteParkedPlainSteps(List<SequenceStepResult> results)
+        {
+            foreach (var result in results)
+            {
+                if (result.Sequence == null || result.IsPrefill || result.Error != null
+                    || !_fusedSpecCtx.TryGetValue(result.Sequence.RequestId, out var ctx) || !ctx.OnPlainPark)
+                    continue;
+                ctx.ParkedPlainTicks += result.ForwardElapsedTicks;
+                ctx.OnPlainPark = false;
+            }
+        }
+
         private List<ScheduledSequenceWork>? UnifiedSpeculativeDecodes(List<ScheduledSequenceWork> prepared)
         {
             if (!SpeculationEnabledThisStep || _model is not IBatchedSpeculativeTarget
@@ -2987,7 +3100,25 @@ namespace TensorSharp.Runtime.Scheduling
         /// server's cached shared prompt failed instead (HTTP 500), five concurrent Qwen4-35B-A3B requests on a full A5000 at once.
         /// </summary>
         internal static bool HasRunNothingOfItsOwn(SequenceState seq)
-            => (seq.OutputTokens.Count == 0 || seq.RecomputedOutputTokens > 0) && seq.NumComputedTokens <= seq.PrefixCacheReusedTokens;
+            => (seq.OutputTokens.Count == 0 || seq.RecomputedOutputTokens > 0 || seq.OutputTokenAwaitsForward)
+                && seq.NumComputedTokens <= seq.PrefixCacheReusedTokens;
+
+        /// <summary>
+        /// The state donated to <paramref name="seq"/> at admission, which it has run nothing on, goes back to the prefix cache: a
+        /// request re-queued for want of device room finds it there again. (A clone's source is there still, and only the clone goes
+        /// with the slot.) A conversation has one state of its own, which went with the slot: its next turn, made to wait, then
+        /// computed the whole history again.
+        /// </summary>
+        private void HandBackAdoptedState(SequenceState seq)
+        {
+            if (RadixCache == null || !seq.HoldsDonatedState || seq.NumComputedTokens <= 0) return;
+            seq.HoldsDonatedState = false;
+            try { RadixCache.RetainFinished(seq, primary: false); }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "The state {EngineRequestId} adopted could not go back to the prefix cache; it prefills again.", seq.RequestId);
+            }
+        }
 
         private void FailUnified(SequenceState seq, Exception ex, List<SequenceStepResult> results)
         {
@@ -3196,13 +3327,22 @@ namespace TensorSharp.Runtime.Scheduling
         // execution never has its selected policy changed by the next request.
         private SpeculationCostGovernor? _sharedGovernor;
         private SpeculationGovernorFactory.Profile? _sharedGovernorProfile;
-        private SpeculationCostGovernor SharedGovernorFor(ISpeculativeTarget target, ISpeculator speculator, SequenceState sequence)
+        private SpeculationCostGovernor SharedGovernorFor(ISpeculativeTarget target, ISpeculator speculator, SequenceState sequence,
+            bool timed = false)
         {
             var profile = SpeculationGovernorFactory.Describe(target, speculator,
                 CanUseFixedGovernorGreedyProfile(sequence, FirstTokenLogitsDump.IsArmed || _cbDebug),
                 Speculation.GovernorDisabledForTests ? "0" : SpeculationCostGovernor.AdaptiveEnvironmentSnapshot);
+            // The single-sequence path times its steps, and the unified step prices its own from the target's cost table
+            // (SpeculationYieldPolicy). Where there is a table the two keep a governor each: no timed sample then reaches a
+            // verdict on a table-priced step, whose choices must not follow the clock.
+            if (timed && target.SpecCostTable != null)
+                return SpeculationGovernorFactory.Share(ref _timedGovernor, ref _timedGovernorProfile, profile);
             return SpeculationGovernorFactory.Share(ref _sharedGovernor, ref _sharedGovernorProfile, profile);
         }
+
+        private SpeculationCostGovernor? _timedGovernor;
+        private SpeculationGovernorFactory.Profile? _timedGovernorProfile;
 
         /// <summary>Whether a request can profit from drafting at all: it needs at
         /// least two tokens to decode, or every proposal would be wasted.</summary>
@@ -3253,7 +3393,9 @@ namespace TensorSharp.Runtime.Scheduling
             // state - release it here rather than leaving it to the GC.
             _specCtx?.Exec?.Dispose();
 
-            var exec = new SpeculativeExecution(spec, speculator, trunk, SharedGovernorFor(spec, speculator, seq)) { Timestamp = Timestamp };
+            // (The single-sequence path keeps the speculator's own window and gate: the measured-cost policy sizes the
+            // unified step's windows, TryGetFusedSpecContext.)
+            var exec = new SpeculativeExecution(spec, speculator, trunk, SharedGovernorFor(spec, speculator, seq, timed: true)) { Timestamp = Timestamp };
             _logger.LogInformation(
                 "Speculative decoding armed for {EngineRequestId} (algorithm={Algorithm}, maxDraft={MaxDraft}, "
                 + "pMin={PMin}, trunk={Trunk}, adaptive={Adaptive}, adaptiveSource={AdaptiveSource})",
@@ -3463,7 +3605,8 @@ namespace TensorSharp.Runtime.Scheduling
                     if ((uint)forced >= (uint)_model.Config.VocabSize)
                         throw new InvalidOperationException("Thinking end token is outside the model vocabulary.");
                     return forced;
-                } : null);
+                } : null,
+                greedyDrafts: penaltySampler.GreedyTokens);
             swDecode.Stop();
             accepted = acceptedTokens;
             elapsedTicks = swDecode.ElapsedTicks;
@@ -3547,7 +3690,8 @@ namespace TensorSharp.Runtime.Scheduling
         private int UsableDraftContext(KeptDraftContext kept, SequenceState seq, int known, int reused, int window)
         {
             int prefix = DraftContextRegistry.CommonPrefix(kept, seq.TokenAt, known);
-            prefix = PromptMediaSpans.ClampReusablePrefix(prefix, seq.MediaSpans, kept.Media, _model.SupportsReuseAcrossMediaSpan);
+            prefix = PromptMediaSpans.ClampReusablePrefix(prefix, seq.MediaSpans, kept.Media, _model.SupportsReuseAcrossMediaSpan,
+                _model.MediaStepPolicy);
             if (!ScopeAllows(kept.Scope, seq.CacheScope))
                 prefix = Math.Min(prefix, seq.SharedPrefixTokens);
             prefix = Math.Min(prefix, reused);
@@ -3603,87 +3747,9 @@ namespace TensorSharp.Runtime.Scheduling
             System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
         }
 
-        // Speculative turns (TrySpeculativeTurn): TS_SPEC_TURNS=0 never, =1 always (where the trunk can), unset where
-        // the trunk prefers them (ISpeculativeTarget.SpecTurnsPreferred).
-        private static readonly string? s_specTurns = Environment.GetEnvironmentVariable("TS_SPEC_TURNS");
-        /// <summary>Speculative steps one sequence keeps the turn for before the next takes it (if still decoding).
-        /// A turn's first step pays for switching holders (100-250 ms on Flash Next: the arena hands the holder back,
-        /// the drafter catches up), so turning every step served 6-13 tokens/s against 25-35 batched; 64 steps
-        /// (~180 tokens) amortize it.</summary>
-        internal const int SpeculativeTurnSteps = 64;
-        private readonly Dictionary<string, long> _turnLastServed = new(StringComparer.Ordinal);
-        private string? _turnHolder;
-        private int _turnSteps;
-        private long _turnClock;
-        private long _speculativeTurns;
-
-        /// <summary>Solo speculative steps served as turns to concurrent decoders.</summary>
-        internal long SpeculativeTurns => _speculativeTurns;
-
-        /// <summary>
-        /// Concurrent decoders on a trunk with no batched verify that prefers turns (<see cref="ISpeculativeTarget.SpecTurnsPreferred"/>):
-        /// the turn's sequence takes one solo speculative step on its own holder while the others wait, and keeps the
-        /// turn for <see cref="SpeculativeTurnSteps"/> steps; then the sequence served longest ago takes it. Each drafts
-        /// over its own drafter state (<see cref="IPerRequestDraftState"/>), and its context catches up over the tokens
-        /// it took in batched steps. What a sequence emits does not change, only when (in bursts). Returns false -
-        /// nothing forwarded, the holder checked in by the batched step - when turns are off or this sequence cannot
-        /// speculate now.
-        /// </summary>
-        private bool TrySpeculativeTurn(IBatchedPagedModel fused, List<ScheduledSequenceWork> decodeWork,
-            List<SequenceStepResult> results)
-        {
-            if (s_specTurns == "0" || !SpeculationEnabledThisStep)
-                return false;
-            if (_model is not ISpeculativeTarget spec || !spec.SpeculationProfitable || !spec.SpecTrunkFollowsBoundCache
-                || _model is not IPerRequestDraftState)
-                return false;
-            if (s_specTurns != "1" && !spec.SpecTurnsPreferred)
-                return false;
-            bool Eligible(SequenceState candidate) => CanSpeculate(candidate)
-                && !_pendingRetainedFusedTruncations.ContainsKey(candidate.RequestId)
-                && !_fusedSpecDeclined.Contains(candidate.RequestId)
-                && fused.HasFusedSequenceCache(candidate.RequestId);
-            ScheduledSequenceWork? chosen = null;
-            if (_turnHolder != null && _turnSteps < SpeculativeTurnSteps)
-                foreach (var work in decodeWork)
-                    if (string.Equals(work.Sequence.RequestId, _turnHolder, StringComparison.Ordinal) && Eligible(work.Sequence))
-                    { chosen = work; break; }
-            if (chosen == null)
-            {
-                long oldest = long.MaxValue;
-                foreach (var work in decodeWork)
-                {
-                    if (!Eligible(work.Sequence)) continue;
-                    long last = _turnLastServed.TryGetValue(work.Sequence.RequestId, out long t) ? t : 0;
-                    if (last < oldest) { oldest = last; chosen = work; }
-                }
-                if (chosen == null) { _turnHolder = null; return false; }
-                _turnHolder = chosen.Sequence.RequestId;
-                _turnSteps = 0;
-            }
-            var seq = chosen.Sequence;
-            int prevComputed = seq.NumComputedTokens;
-            if (!BindFusedHolder(fused, seq, results))
-                return true;   // its result (a rewind that re-prefills) is the step's; the others wait one step
-            if (!TrySpeculativeFusedDecode(seq, prevComputed, out SequenceStepResult? specResult))
-            {
-                _turnHolder = null;
-                return false;
-            }
-            results.Add(specResult);
-            _turnLastServed[seq.RequestId] = ++_turnClock;
-            ++_turnSteps;
-            ++_speculativeTurns;
-            if (_cbDebug)
-                Console.Error.WriteLine($"[cb] spec turn {seq.RequestId} step {_turnSteps}: {specResult.TokensForwarded} tokens");
-            return true;
-        }
-
         private void DisposeFusedSpecContext(string requestId)
         {
             if (string.IsNullOrEmpty(requestId)) return;
-            _turnLastServed.Remove(requestId);
-            if (string.Equals(_turnHolder, requestId, StringComparison.Ordinal)) _turnHolder = null;
             if (_fusedSpecCtx.Remove(requestId, out var ctx))
                 ctx.Exec?.Dispose();
             _fusedSpecDeclined.Remove(requestId);
@@ -3895,6 +3961,19 @@ namespace TensorSharp.Runtime.Scheduling
                     return false;
                 ctxs[i] = ctx;
             }
+            // A lone request whose drafter the governor has parked, and whose drafter picks up after a gap, decodes on the
+            // plain step: what `--no-spec` runs, and what the governor's baseline is then measured on. As a one-row verify
+            // its parked steps were dearer than plain decoding wherever the two are different graphs (Gemma 4 E4B on an
+            // RTX PRO 4000: 16.7 ms a parked step against 10.2 ms a plain one), so parking did not give plain speed back.
+            // (Decided below, once the step knows whether a lookup proposal serves it instead.)
+            // The measured-cost policy of the step's sequences (null: their speculators' own windows and gates).
+            SpeculationYieldPolicy? policy = ctxs[0].Exec.Yield;
+            for (int i = 1; i < n && policy != null; i++)
+                if (!ReferenceEquals(ctxs[i].Exec.Yield, policy)) policy = null;
+            // Under the policy every sequence may take a prompt-lookup chain in place of a drafter pass (ContextLookup):
+            // up to the widest window the trunk verifies, whatever the drafter's block.
+            bool lookups = policy != null && s_specLookup && !Speculation.LookupDisabledForTests;
+            int fullWindow = window;
             // Drafts are proposed for the widest window; the verify then takes four rows
             // when every sequence's confidence-gated draft fits them, the whole window
             // otherwise. A row still costs its column of every projection and FFN, but
@@ -3905,11 +3984,11 @@ namespace TensorSharp.Runtime.Scheduling
             int laneBudget = 0;
             foreach (var ctx in ctxs)
                 laneBudget = Math.Max(laneBudget, ctx.Exec.MaxDraftTokens);
-            int suffixWidth = n == 1 ? batched.BatchedSpecSuffixDraftTokens : 0;
+            int suffixWidth = n == 1 && policy == null ? batched.BatchedSpecSuffixDraftTokens : 0;
             if (suffixWidth > 0 && ((sampledVerify && !batched.BatchedSpecSuffixDraftsSampled) || ctxs[0].Seq.MediaSpans.Count > 0 || !batched.BatchedSpecExactWindow
                 || !batched.BatchedSpecVerifyKeepsDrafter || !ctxs[0].Exec.SupportsBatchDraft))
                 suffixWidth = 0;
-            window = Math.Min(window, 1 + Math.Max(laneBudget, suffixWidth));
+            window = Math.Min(window, 1 + Math.Max(laneBudget, lookups ? fullWindow - 1 : suffixWidth));
             // Every sequence's window, padding included, must fit its cache without growth.
             for (int i = 0; i < n; i++)
                 window = Math.Min(window, batched.FusedCacheFreeRows(decodeWork[i].Sequence.RequestId));
@@ -3920,6 +3999,10 @@ namespace TensorSharp.Runtime.Scheduling
             var anchors = new int[n];
             var drafts = new List<int>[n];
             var kMaxes = new int[n];
+            // Each sequence's proposal source this step, a lookup's class of match length, and whether its anchor ends it.
+            var sources = new DraftSource[n];
+            var matchClasses = new int[n];
+            var blocked = new bool[n];
             bool stopRepetition = _scheduler.Config.StopRepetition;
             // Per sequence: an end-of-sequence token ends only a request that does not
             // ignore them. An ignore_eos lane's EOS anchor is verified like any token
@@ -3969,6 +4052,21 @@ namespace TensorSharp.Runtime.Scheduling
                 anchors = new int[n];
                 drafts = new List<int>[n];
                 kMaxes = new int[n];
+                sources = new DraftSource[n];
+                matchClasses = new int[n];
+                blocked = new bool[n];
+            }
+            // An anchor that brings its request's grammar in (a tool call opens): the row after it is drawn under the grammar,
+            // from its logits, as every row of the call is.
+            for (int i = 0; i < n && !sampledVerify; i++)
+            {
+                if (decodeWork[i].Sequence.GetOrCreateSampler().GreedyTokens(new ReadOnlySpan<int>(in peeked[i])) == 1)
+                    continue;
+                if (!batched.SupportsBatchedSpecLogits || canonical)
+                    return false;
+                sampledVerify = true;
+                if (!batched.BatchedSpecSuffixDraftsSampled)
+                    suffixWidth = 0;
             }
             long started = Timestamp();
             // A step serving one sequence is its solo decode step, which the cost governor judges (SpeculativeExecution.
@@ -3977,7 +4075,9 @@ namespace TensorSharp.Runtime.Scheduling
             BatchedSpecGovernor? batchGovernor = null;
             // The original lane count chose the window. A step dropping ending lanes keeps that cap and
             // should not inform the governor for the smaller, normally wider group.
-            if (!solo && ending == null && batched.BatchedSpecCostGovernor && batched.BatchedSpecExactWindow
+            // Under the measured-cost policy every model's steps of several sequences are judged (the table holds what
+            // their plain step costs); without it, those of a model that asks for it.
+            if (!solo && ending == null && (batched.BatchedSpecCostGovernor || policy != null) && batched.BatchedSpecExactWindow
                 && !Speculation.GovernorDisabledForTests && SpeculationCostGovernor.AdaptiveEnvironmentSnapshot != "0")
             {
                 var key = (n, sampledVerify);
@@ -3985,6 +4085,16 @@ namespace TensorSharp.Runtime.Scheduling
                     _batchedSpecGovernors.Add(key, batchGovernor = new BatchedSpecGovernor(n));
                 if (!decodeWork.Exists(work => Array.IndexOf(batchGovernor.Requests, work.Sequence.RequestId) >= 0))
                     batchGovernor.Cost.NewSequence();
+            }
+            // A parked step of sequences whose drafters all pick up after a gap is their plain decode step; else the
+            // one-row verify that keeps the drafters in step. The table holds either price for this many sequences, so
+            // their governor takes no baseline steps and judges on the table's time: its verdicts follow the requests.
+            bool plainPark = policy != null && batchGovernor != null && Array.TrueForAll(ctxs, ctx => ctx.Exec.CanParkOnPlainStep);
+            if (policy != null && batchGovernor != null)
+            {
+                batchGovernor.Cost.Yield.Costs ??= policy.Costs;
+                batchGovernor.Cost.KnownPlainTicksPerToken =
+                    (double)(plainPark ? policy.ModeledPlainStepTicks(n) : policy.ModeledStepTicks(n, 1, 0, 0)) / n;
             }
             bool batchAllows = batchGovernor?.Cost.AllowsSpeculation() ?? true;
             for (int i = 0; i < n; i++)
@@ -3996,6 +4106,7 @@ namespace TensorSharp.Runtime.Scheduling
                 positions[i] = prev;
                 anchors[i] = peeked[i];
                 if (batchGovernor != null) ctx.Exec.ResetBatchStepDrafted();
+                ctx.Exec.ResetStepDraftTokens();
                 bool governorAllows = solo ? ctx.Exec.BeginSoloBatchStep() : batchAllows;
                 // Same window caps as the solo step: the token budget after the anchor,
                 // the blocks the scheduler reserved, no window from a stop token, and
@@ -4003,19 +4114,28 @@ namespace TensorSharp.Runtime.Scheduling
                 int kMax = Math.Min(window - 1, Math.Min(
                     seq.MaxNewTokens - seq.OutputTokens.Count - 1,
                     seq.BlockTable.FreeSlotsInCurrentBlocks - 1));
-                if (IsStop(seq, anchors[i]) || !governorAllows)
-                    kMax = 0;
-                if (kMax > 0 && stopRepetition && (seq.SamplingConfig?.StopRepetition ?? true))
+                blocked[i] = IsStop(seq, anchors[i]);
+                if (!blocked[i] && kMax > 0 && stopRepetition && (seq.SamplingConfig?.StopRepetition ?? true))
                 {
                     seq.OutputTokens.Add(anchors[i]);
-                    bool looping = RepetitionGuard.IsLooping(seq.OutputTokens, seq.OutputTokens.Count, out _, out _);
+                    blocked[i] = RepetitionGuard.IsLooping(seq.OutputTokens, seq.OutputTokens.Count, out _, out _);
                     seq.OutputTokens.RemoveAt(seq.OutputTokens.Count - 1);
-                    if (looping)
-                        kMax = 0;
                 }
+                // The window's cap for any proposal; the drafter's own is none where the governor declines the step.
+                if (blocked[i])
+                    kMax = 0;
                 drafts[i] = new List<int>(window);
-                kMaxes[i] = kMax;
+                kMaxes[i] = governorAllows ? kMax : 0;
+                blocked[i] |= kMax <= 0;
             }
+
+            // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class.
+            int windowCap = window;
+            bool exactWindow = batched.BatchedSpecExactWindow;
+            int WindowFor(int rows)
+                => exactWindow
+                    ? rows <= 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(rows, windowCap, positions), Math.Min(rows, windowCap), windowCap)
+                    : windowCap > NarrowBatchedWindow && rows <= NarrowBatchedWindow ? NarrowBatchedWindow : windowCap;
 
             bool suffix = false;
             if (suffixWidth >= laneBudget && ctxs[0].BlockAccepted * 4 < suffixWidth * 3 && kMaxes[0] >= suffixWidth
@@ -4025,7 +4145,69 @@ namespace TensorSharp.Runtime.Scheduling
                 suffix = TryProposeSuffix(ctxs[0], anchors[0], positions[0], suffixWidth, drafts[0]);
                 ctxs[0].Exec.NoteBatchSuffixProbe(suffix, Timestamp() - probe);
             }
-            if (!suffix)
+            // Prompt lookup: where the tokens a sequence ends with occurred before in its own context, what followed them is
+            // its proposal, without a drafter pass, when it is expected to be worth more than one (a parked drafter's
+            // sequences take it whenever it pays for its rows).
+            bool anyLookup = false;
+            if (lookups)
+                for (int i = 0; i < n; i++)
+                {
+                    var seq = decodeWork[i].Sequence;
+                    var ctx = ctxs[i];
+                    if (blocked[i] || seq.MediaSpans.Count > 0 || ctx.Exec.Speculator is NGramSpeculator)
+                        continue;
+                    int cap = Math.Min(Math.Min(windowCap - 1, spec.MaxContextLength - positions[i] - 2), Math.Min(
+                        seq.MaxNewTokens - seq.OutputTokens.Count - 1, seq.BlockTable.FreeSlotsInCurrentBlocks - 1));
+                    if (cap < 1)
+                        continue;
+                    long probe = Timestamp();
+                    ContextLookup lookup = ctx.Lookup ??= new ContextLookup();
+                    lookup.Sync(positions[i], seq.TokenAt);
+                    int match = lookup.Propose(anchors[i], cap, drafts[i]);
+                    if (match == 0)
+                        continue;
+                    int cls = ContextLookup.MatchClass(match);
+                    if (!ctx.Exec.LookupBeatsDrafter(n, drafts[i].Count, cls, kMaxes[i] > 0, WindowFor))
+                    {
+                        // (A match not taken ages what is known of its class, as a proposal not verified does.)
+                        policy!.RecordUnverified(DraftSource.Lookup, cls);
+                        drafts[i].Clear();
+                        continue;
+                    }
+                    sources[i] = DraftSource.Lookup;
+                    matchClasses[i] = cls;
+                    anyLookup = true;
+                    ctx.Exec.NoteLookupProposal(Timestamp() - probe);
+                }
+            // A lone request whose drafter the governor has parked, and whose drafter picks up after a gap, decodes on the
+            // plain step: what `--no-spec` runs, and what the governor's baseline is then measured on. As a one-row verify
+            // its parked steps were dearer than plain decoding wherever the two are different graphs (Gemma 4 E4B on an
+            // RTX PRO 4000: 16.7 ms a parked step against 10.2 ms a plain one), so parking did not give plain speed back.
+            // (Nothing was consumed: the anchor's draw is published for the plain step to forward.)
+            if (n == 1 && !anyLookup && !suffix && ctxs[0].Exec.ParkedOnPlainDecode)
+            {
+                ctxs[0].OnPlainPark = true;
+                return false;
+            }
+            // Several requests their governor has parked decode on the plain step together likewise (no lookup proposal
+            // serves any of them this step): the step is the governor's parked one, at the table's price.
+            bool batchParkedOnPlain = plainPark && !batchAllows && batchGovernor!.Cost.IsParked;
+            void ParkBatchOnPlainStep()
+            {
+                batchGovernor!.Requests = requestIds;
+                batchGovernor.Cost.Record(false, n, policy!.ModeledPlainStepTicks(n));
+                foreach (var ctx in ctxs)
+                {
+                    ctx.OnPlainPark = true;
+                    ctx.Exec.NoteBatchParkedStep();
+                }
+            }
+            if (batchParkedOnPlain && !anyLookup)
+            {
+                ParkBatchOnPlainStep();
+                return false;
+            }
+            if (!suffix && !anyLookup)
                 window = Math.Min(window, 1 + laneBudget);
 
             // Draft every sequence's block in one pass when the drafter can; otherwise
@@ -4042,9 +4224,11 @@ namespace TensorSharp.Runtime.Scheduling
                 var caps = new List<int>(n);
                 for (int i = 0; i < n; i++)
                 {
+                    if (sources[i] == DraftSource.Lookup)
+                        continue;
                     // Preparing may take the carry the drafter holds (the first draft after a followed prompt).
                     batched.BindDraftState(requestIds[i]);
-                    if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap))
+                    if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap, n))
                     {
                         lanes.Add(i);
                         carries.Add(carry);
@@ -4061,7 +4245,9 @@ namespace TensorSharp.Runtime.Scheduling
                     {
                         int need = 1;
                         bool toWindow = batched.BatchDraftNarrowsToWindow;
-                        for (int j = 0; j < caps.Count; j++) need = Math.Max(need, toWindow ? ctxs[lanes[j]].Exec.MaxDraftTokens : caps[j]);
+                        // (Under the yield policy a sequence's cap is the width it planned for its drafter.)
+                        for (int j = 0; j < caps.Count; j++)
+                            need = Math.Max(need, toWindow && ctxs[lanes[j]].Exec.Yield == null ? ctxs[lanes[j]].Exec.MaxDraftTokens : caps[j]);
                         width = Math.Min(blockWidth, need);
                     }
                     var laneIds = new string[m];
@@ -4088,27 +4274,104 @@ namespace TensorSharp.Runtime.Scheduling
             }
             else if (n >= 2 && batched.SupportsBatchedDraftChain)
             {
-                chained = TryBatchedDraftChain(batched, ctxs, requestIds, anchors, positions, kMaxes, drafts, Timestamp);
+                int[] chainCaps = kMaxes;
+                if (anyLookup)
+                {
+                    chainCaps = (int[])kMaxes.Clone();
+                    for (int i = 0; i < n; i++)
+                        if (sources[i] == DraftSource.Lookup) chainCaps[i] = 0;
+                }
+                chained = TryBatchedDraftChain(batched, ctxs, requestIds, anchors, positions, chainCaps, drafts, Timestamp);
             }
             if (!suffix && !draftedTogether)
             {
                 for (int i = 0; i < n; i++)
                 {
-                    if (chained != null && chained[i])
+                    if ((chained != null && chained[i]) || sources[i] == DraftSource.Lookup)
                         continue;
                     batched.BindDraftState(requestIds[i]);
-                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i]);
+                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor);
+                }
+            }
+            // Under the yield policy the proposals came back ungated with their confidences: the step verifies the window
+            // whose expected accepted drafts, over its sequences, most exceed what that window's rows cost here
+            // (SpeculationYieldPolicy.ChooseWindow), and each sequence keeps the proposals that fit it. A window no
+            // proposal pays for is the anchors alone.
+            if (suffix)
+                sources[0] = DraftSource.Lookup;
+            if (policy != null)
+            {
+                int most = 0;
+                for (int i = 0; i < n; i++)
+                    most = Math.Max(most, drafts[i].Count);
+                if (most > 0)
+                {
+                    var expected = new double[n][];
+                    for (int i = 0; i < n; i++)
+                    {
+                        expected[i] = new double[drafts[i].Count + 1];
+                        ctxs[i].Exec.ExpectedAccepted(drafts[i].Count, sources[i], expected[i], matchClasses[i]);
+                    }
+                    Span<int> candidates = most <= 64 ? stackalloc int[most] : new int[most];
+                    int count = 0;
+                    for (int k = 1; k <= most; k++)
+                    {
+                        int w = WindowFor(1 + k);
+                        if (count == 0 || candidates[count - 1] != w) candidates[count++] = w;
+                    }
+                    int chosen = policy.ChooseWindow(n, candidates[..count], w =>
+                    {
+                        double sum = 0;
+                        for (int i = 0; i < n; i++)
+                            sum += expected[i][Math.Min(w - 1, expected[i].Length - 1)];
+                        return sum;
+                    });
+                    if (chosen <= 1)
+                    {
+                        // Nothing pays by what is known of these proposals. Where their first row would pay by what is
+                        // not known (an estimate from few or old observations), it is tried: an estimate that sank
+                        // under a row's cost is otherwise kept for good by never being verified again.
+                        double optimistic = 0;
+                        for (int i = 0; i < n; i++)
+                            if (drafts[i].Count > 0)
+                                optimistic += ctxs[i].Exec.OptimisticFirst(sources[i], matchClasses[i]);
+                        int one = WindowFor(2);
+                        if (policy.Pays(n, one, optimistic))
+                            chosen = one;
+                        else
+                            for (int i = 0; i < n; i++)
+                                if (drafts[i].Count > 0)
+                                    policy.RecordUnverified(sources[i], matchClasses[i]);
+                    }
+                    for (int i = 0; i < n; i++)
+                        ctxs[i].Exec.TrimDrafts(drafts[i], chosen - 1);
                 }
             }
             // A sequence whose drafter paid for a block its gate kept none of verifies the block's first proposal where a two-row
             // verify costs about the one-row step it would run anyway (BatchedSpecVerifiesSunkProposal).
-            if (!suffix && batched.BatchedSpecVerifiesSunkProposal)
+            if (!suffix && policy == null && batched.BatchedSpecVerifiesSunkProposal)
                 for (int i = 0; i < n; i++)
                     if (drafts[i].Count == 0 && kMaxes[i] > 0)
                         ctxs[i].Exec.AppendLookahead(drafts[i], 1);
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
+            // Parked requests whose lookup proposals were not worth a row (the policy kept none of them) decode on the
+            // plain step as the ones without a proposal do: verified as anchors alone, every such step was the one-row
+            // verify between plain steps, the dearer step of the two wherever they are different graphs.
+            if (longest == 0 && anyLookup && !suffix && policy != null)
+            {
+                if (n == 1 && ctxs[0].Exec.ParkedOnPlainDecode)
+                {
+                    ctxs[0].OnPlainPark = true;
+                    return false;
+                }
+                if (batchParkedOnPlain)
+                {
+                    ParkBatchOnPlainStep();
+                    return false;
+                }
+            }
             // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below.
             int reservedRows = n == 1 && ending == null && longest > 0 && ctxs[0].Exec.SupportsBatchChain
                 ? Math.Min(window, Math.Min(ctxs[0].Seq.MaxNewTokens - ctxs[0].Seq.OutputTokens.Count,
@@ -4127,11 +4390,18 @@ namespace TensorSharp.Runtime.Scheduling
             // proposals in the rows it pays for anyway, within each sequence's own cap (Magnitude's lookahead tail).
             if (window > 1 + longest && !suffix)
                 for (int i = 0; i < n; i++)
-                    if (drafts[i].Count > 0)
+                    if (drafts[i].Count > 0 && sources[i] == DraftSource.Speculator)
                         ctxs[i].Exec.AppendLookahead(drafts[i], Math.Min(window - 1, kMaxes[i]));
             var tokens = new int[n * window];
             for (int i = 0; i < n; i++)
             {
+                // Rows picked on the device are drawn without a grammar: the window ends before a draft that would bring the
+                // request's in. Accepted, that token is the next step's anchor, whose rows come back as logits.
+                if (!sampledVerify && drafts[i].Count > 0 && decodeWork[i].Sequence.SamplingConfig?.Grammar != null)
+                {
+                    int free = decodeWork[i].Sequence.GetOrCreateSampler().GreedyTokens([anchors[i], .. drafts[i]]) - 1;
+                    if (free < drafts[i].Count) ctxs[i].Exec.TrimDrafts(drafts[i], free);
+                }
                 // Pad short windows with the last real token; padded rows are never accepted.
                 int last = anchors[i];
                 for (int t = 0; t < window; t++)
@@ -4186,6 +4456,8 @@ namespace TensorSharp.Runtime.Scheduling
             var kept = new int[n];
             var accepted = new List<int>[n];
             var nexts = new int[n];
+            // Whether a stop ended a sequence's acceptance before a mismatch did (the yield policy's acceptance counts).
+            var cutShort = new bool[n];
             // The canonical path verifies only rows already accepted by the ordinary target. It uses the
             // same one-row geometry regardless of the number of proposals or concurrent requests.
             CanonicalVerifyRow? canonicalRow = null;
@@ -4251,6 +4523,7 @@ namespace TensorSharp.Runtime.Scheduling
                 }
                 kept[i] = m + 1;
                 accepted[i] = acc;
+                cutShort[i] = stopped && m < drafts[i].Count;
                 // The row after the kept ones: its draw is the next token (drawn above unless a stop ended the run).
                 nexts[i] = stopped ? Draw(m) : draw;
             }
@@ -4305,10 +4578,10 @@ namespace TensorSharp.Runtime.Scheduling
                 int m = kept[i] - 1;
                 batched.BindDraftState(seq.RequestId);
                 ctx.Exec.CommitBatch(anchors[i], positions[i], drafts[i], m,
-                    rowFeatures, (long)i * window * feat, verifyTicks / n, commitTicks / n);
+                    rowFeatures, (long)i * window * feat, verifyTicks / n, commitTicks / n, sources[i], cutShort[i], matchClasses[i], n, window);
                 // The solo step's sample: its draft, verify, draws, commit and the drafter's catch-up.
                 if (solo)
-                    ctx.Exec.EndSoloBatchStep(kept[i], Timestamp() - started);
+                    ctx.Exec.EndSoloBatchStep(kept[i], Timestamp() - started, window, verifyTicks + commitTicks);
                 int next = nexts[i];
                 seq.LastLogits = null;
                 seq.AdvanceComputedTokens(kept[i]);
@@ -4335,10 +4608,20 @@ namespace TensorSharp.Runtime.Scheduling
             long flushShare = (Timestamp() - tFlush) / n;
             for (int i = 0; i < n; i++)
                 ctxs[i].Exec.AddBatchCatchUp(flushShare, drafts[i].Count > 0);
+            // The rate the policy prices a window's time at, and the step as the governor of several sequences judges it:
+            // in the cost table's time (no clock decides a window).
+            int askedDrafts = 0, draftLanes = 0;
+            for (int i = 0; i < n; i++)
+            {
+                askedDrafts = Math.Max(askedDrafts, ctxs[i].Exec.StepDraftTokens);
+                if (ctxs[i].Exec.StepDraftTokens > 0) draftLanes++;
+            }
+            policy?.RecordStep(n, kept.Sum(), window, askedDrafts, draftLanes, copied: anyLookup || suffix);
             if (batchGovernor != null)
             {
                 batchGovernor.Requests = requestIds;
-                batchGovernor.Cost.Record(Array.Exists(ctxs, ctx => ctx.Exec.BatchStepDrafted), kept.Sum(), Timestamp() - started);
+                batchGovernor.Cost.Record(Array.Exists(ctxs, ctx => ctx.Exec.BatchStepDrafted), kept.Sum(),
+                    policy != null ? policy.ModeledStepTicks(n, window, askedDrafts, draftLanes) : Timestamp() - started);
             }
             if (ending != null)
                 foreach (var (seq, ctx, anchor) in ending)
@@ -4353,6 +4636,7 @@ namespace TensorSharp.Runtime.Scheduling
                     $"verify={Ms(verifyTicks):F1} commit={Ms(commitTicks):F1} drafter={Ms(done - committed):F1} ms" +
                     (canonical ? " canonical-row=1" : "") +
                     (suffix ? " suffix=1" : "") +
+                    (anyLookup ? $" lookup={string.Join(",", Array.ConvertAll(sources, src => src == DraftSource.Lookup ? 1 : 0))}" : "") +
                     (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
             return true;
@@ -4381,7 +4665,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // Preparing reads (and may take) the drafter's held carry and replays a stash that cannot fold.
                 batched.BindDraftState(requestIds[i]);
                 if (!ctxs[i].Exec.TryPrepareBatchChain(anchors[i], positions[i], kMaxes[i],
-                        out int[]? laneTokens, out float[]? laneRows, out int start, out int cap))
+                        out int[]? laneTokens, out float[]? laneRows, out int start, out int cap, n))
                     continue;
                 lanes.Add(i);
                 tokens.Add(laneTokens);
@@ -4400,7 +4684,7 @@ namespace TensorSharp.Runtime.Scheduling
             for (int j = 0; j < m; j++)
             {
                 laneIds[j] = requestIds[lanes[j]];
-                gates[j] = ctxs[lanes[j]].Exec.MinDraftProb;
+                gates[j] = ctxs[lanes[j]].Exec.DraftGate;
                 ids[j] = new int[caps[j]];
                 probs[j] = new float[caps[j]];
             }
@@ -4438,6 +4722,9 @@ namespace TensorSharp.Runtime.Scheduling
                 FullBlocksCaptured = 0,
             });
         }
+
+        /// <summary>TS_SPEC_LOOKUP=0: no prompt-lookup proposals beside the drafters (measuring, bisecting).</summary>
+        private static readonly bool s_specLookup = Environment.GetEnvironmentVariable("TS_SPEC_LOOKUP") != "0";
 
         private static readonly bool s_batchedSpecLog =
             Environment.GetEnvironmentVariable("TS_BATCHED_SPEC_LOG") == "1";
@@ -4500,7 +4787,9 @@ namespace TensorSharp.Runtime.Scheduling
                 var gap = new int[prevComputed - ctx.NextPosition];
                 for (int i = 0; i < gap.Length; i++)
                     gap[i] = seq.TokenAt(ctx.NextPosition + i);
-                ctx.Exec.CatchUp(gap, ctx.NextPosition);
+                ctx.Exec.CatchUp(gap, ctx.NextPosition, ctx.ParkedPlainTicks);
+                ctx.ParkedPlainTicks = 0;
+                ctx.OnPlainPark = false;
                 ctx.NextPosition = prevComputed;
                 ctx.PendingNextToken = -1;   // the plain path drew and consumed it
             }
@@ -4524,7 +4813,7 @@ namespace TensorSharp.Runtime.Scheduling
                 _fusedSpecDeclined.Add(seq.RequestId);
                 return false;
             }
-            var exec = new SpeculativeExecution(spec, speculator, trunk: null, SharedGovernorFor(spec, speculator, seq))
+            var exec = new SpeculativeExecution(spec, speculator, trunk: null, SharedGovernorFor(spec, speculator, seq), Speculation)
                 { Timestamp = Timestamp };
             if (!exec.CanSeedCommitted)
             {
@@ -4636,8 +4925,8 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>
         /// Where shared-prefix checkpoints outlive the process, or null for nowhere.
-        /// Set by the host; read on the engine thread at admission (restore) and at
-        /// the prefix boundary (save). See <see cref="IPrefixCheckpointStore"/>.
+        /// Set by the host; read on the engine thread at admission (restore) and
+        /// while no request runs (save). See <see cref="IPrefixCheckpointStore"/>.
         /// </summary>
         public IPrefixCheckpointStore? PrefixCheckpointStore
         {
@@ -4851,6 +5140,12 @@ namespace TensorSharp.Runtime.Scheduling
                 }
                 // Else: model can't snapshot; the previous owner's state is
                 // lost. (This path forces re-prefill on the next admission.)
+
+                // A continuation of the live cache ends here: the owner comes back from its
+                // blocks (or recomputes), at the position its next step was planned for. Still
+                // claiming the live cache, it was sent back to position 0, where its next
+                // decode step forwarded the token it had drawn as the prompt's first.
+                _currentOwner.UsesLiveCacheContinuation = false;
             }
 
             // Swap in the new owner. Resetting the model cache discards whatever
@@ -5036,45 +5331,49 @@ namespace TensorSharp.Runtime.Scheduling
         /// step had no memory for does, <see cref="DefersForDeviceMemory"/>), and asks again next step, when a finished request
         /// or a released conversation may have given room back.
         /// <para>
-        /// Where two or more wait and nothing else of the step runs, for <see cref="GrowthStallStepsBeforePreemption"/> steps in
+        /// Where others run beside them but nothing of the step does, for <see cref="GrowthStallStepsBeforePreemption"/> steps in
         /// a row (one step lets the prefix cache give back what the shortage asked of it), no request will finish to give room
-        /// back: the youngest of them (lowest priority, then newest: the scheduler's own victim order) is preempted. Its slot
+        /// back: they wait here too, or for blocks of the KV pool, which leaves them out of the step. The youngest of all (lowest
+        /// priority, then newest: the scheduler's own victim order) is preempted. Its slot
         /// goes back, it re-queues at the front of the waiting queue (<see cref="SequenceStepResult.SlotUnavailable"/>:
         /// <see cref="ContinuousBatchScheduler.DeferForSequenceSlot"/>), and when re-admitted it computes its prompt and the
         /// tokens it had generated again (<see cref="SequenceState.PrefillTarget"/>) and goes on from there, nothing streamed
-        /// twice. The older ones grow into the room it gave back. A lone waiting request is not preempted: what holds the
-        /// room is not waiting, so it will move.
+        /// twice. The older ones grow into the room it gave back. A request whose reply cannot be computed again
+        /// (<see cref="SequenceState.ReplyCannotBeRecomputed"/>, speech) is not preempted; where all are such, the youngest ends.
         /// </para>
         /// </summary>
-        private void ResolveGrowthShortages(List<SequenceState> blocked, List<ScheduledSequenceWork> prepared, List<SequenceStepResult> results)
+        private void ResolveGrowthShortages(List<SequenceState> blocked, Exception shortage, List<ScheduledSequenceWork> prepared, List<SequenceStepResult> results)
         {
             SequenceState? victim = null;
-            if (prepared.Count > 0 || blocked.Count < 2)
+            if (prepared.Count > 0 || results.Count > 0 || _scheduler.RunningCount < 2)
                 _growthStallSteps = 0;
             else if (++_growthStallSteps >= GrowthStallStepsBeforePreemption)
             {
                 _growthStallSteps = 0;
-                static long Rank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
-                victim = blocked[0];
-                foreach (SequenceState seq in blocked)
-                    if (Rank(seq) > Rank(victim)) victim = seq;
+                victim = _scheduler.GetRunningSequencesSnapshot().OrderBy(seq => seq.ReplyCannotBeRecomputed)
+                    .ThenByDescending(ContinuousBatchScheduler.VictimRank).First();
             }
             foreach (SequenceState seq in blocked)
             {
-                if (ReferenceEquals(seq, victim))
-                {
-                    SlotGrowthPreemptionsForTests++;
-                    _logger.LogWarning(
-                        "Device memory is short for every running request's growing slot ({Waiting} waiting, none able to run): " +
-                        "preempting {EngineRequestId}, the youngest, after {OutputTokens} output tokens; it re-queues and " +
-                        "recomputes its prompt and output when room frees up.", blocked.Count, seq.RequestId, seq.OutputTokens.Count);
-                    results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
-                }
-                else
-                {
-                    SlotGrowthWaitsForTests++;
-                    results.Add(SequenceStepResult.NoOp(seq));
-                }
+                if (ReferenceEquals(seq, victim)) continue;
+                SlotGrowthWaitsForTests++;
+                results.Add(SequenceStepResult.NoOp(seq));
+            }
+            if (victim is { ReplyCannotBeRecomputed: true })
+            {
+                FailUnified(victim, new DeviceMemoryExhaustedException(
+                    $"{victim.RequestId} ends after {victim.OutputTokens.Count} output tokens: none of the {_scheduler.RunningCount} running " +
+                    "requests has room to go on, and none of their replies (speech) can be computed again later, so the youngest ends for the " +
+                    $"others. {shortage.Message} Run fewer at once, or give them an output limit (max_tokens).", shortage), results);
+            }
+            else if (victim != null)
+            {
+                SlotGrowthPreemptionsForTests++;
+                _logger.LogWarning(
+                    "Device memory is short for every running request's growing slot ({Waiting} waiting, none able to run): " +
+                    "preempting {EngineRequestId}, the youngest, after {OutputTokens} output tokens; it re-queues and " +
+                    "recomputes its prompt and output when room frees up.", blocked.Count, victim.RequestId, victim.OutputTokens.Count);
+                results.Add(new SequenceStepResult { Sequence = victim, SlotUnavailable = true });
             }
         }
 
@@ -5526,7 +5825,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // position table for exactly its prompt tokens, so a forward that ran on
                 // into generated tokens would carry a position table shorter than itself.
                 if (start < promptTokens)
-                    n = Math.Min(n, promptTokens - start);
+                    n = ReplayPromptTokens(seq, start, Math.Min(n, promptTokens - start));
                 var tokens = new int[n];
                 for (int i = 0; i < n; i++)
                     tokens[i] = seq.TokenAt(start + i);
@@ -5550,6 +5849,18 @@ namespace TensorSharp.Runtime.Scheduling
                 start += n;
             }
             seq.LastLogits = pendingLogits ?? (lastLogits != null ? (float[])lastLogits.Clone() : null);
+        }
+
+        /// <summary>The prompt tokens a replay forward of <paramref name="seq"/> takes from <paramref name="start"/>, of
+        /// the <paramref name="want"/> its chunk allows: as the scheduler's steps, it ends inside no group of media rows the
+        /// model reads together (<see cref="MediaStepPlanner.StepTokens"/>; a group's first rows computed without its last
+        /// stay wrong in the cache). The prompt's end bounds it: every group lies inside the prompt.</summary>
+        private int ReplayPromptTokens(SequenceState seq, int start, int want)
+        {
+            if (seq.MediaSpans.Count == 0) return want;
+            int tokens = MediaStepPlanner.StepTokens(seq.MediaSpans, _model.MediaStepPolicy, start, want,
+                seq.PromptTokens.Count - start, out _);
+            return tokens > 0 ? tokens : want;
         }
 
         /// <summary>For each newly-full block, extract its content into the

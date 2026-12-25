@@ -56,7 +56,7 @@ namespace InferenceWeb.Tests
         /// Skip reason for a test about a file nvcc writes into the test output's cuda_kernels
         /// folder (a kernel module's PTX or fatbin), or null when this build wrote it. A build
         /// without nvcc copies the committed PTX baseline there instead, and writes no fatbin and
-        /// no module that has no baseline (tensorsharp_q35_kernels), which would leave such a
+        /// no module that has no baseline (tensorsharp_fp4_kernels), which would leave such a
         /// test nothing to check.
         /// </summary>
         public static string NvccOutputSkip(string fileName)
@@ -649,26 +649,6 @@ namespace InferenceWeb.Tests
     }
 
     /// <summary>
-    /// One row of theory data that needs real GGUF weights: skips visibly, naming the variable, when
-    /// <c>envVar</c> is unset or holds no matching GGUF (<see cref="TestGates.ModelSkip"/>), while the
-    /// theory's other rows run. For a theory that runs both a fixture it builds itself and one the
-    /// environment supplies.
-    /// </summary>
-    [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
-    public sealed class ModelInlineDataAttribute : DataAttribute
-    {
-        private readonly object[] _data;
-
-        public ModelInlineDataAttribute(string envVar, string ggufContains, params object[] data)
-        {
-            _data = data;
-            Skip = TestGates.ModelSkip(envVar, ggufContains);
-        }
-
-        public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };
-    }
-
-    /// <summary>
     /// One row of theory data that spreads a <c>backend</c> model over <c>devices</c> devices: skips visibly unless the
     /// pinned backend addresses that many (<see cref="TestGates.GgmlDevicesSkip"/>), while the theory's rows that need
     /// fewer run. The row form of <see cref="GgmlTheoryAttribute.Devices"/>, for a theory whose rows place the model
@@ -683,26 +663,6 @@ namespace InferenceWeb.Tests
         {
             _data = data;
             Skip = TestGates.GgmlDevicesSkip(backend, devices);
-        }
-
-        public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };
-    }
-
-    /// <summary>
-    /// One row of theory data that launches a kernel module's sm_80+ tensor-core kernels: skips visibly
-    /// where the loaded <c>module</c> has no body for them (<see cref="TestGates.TensorCoreKernelsSkip"/>),
-    /// while the theory's other rows run. The row form of <see cref="CudaFactAttribute.TensorCoreModule"/>,
-    /// for a theory whose other rows take routes every module carries.
-    /// </summary>
-    [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
-    public sealed class TensorCoreInlineDataAttribute : DataAttribute
-    {
-        private readonly object[] _data;
-
-        public TensorCoreInlineDataAttribute(string module, params object[] data)
-        {
-            _data = data;
-            Skip = TestGates.TensorCoreKernelsSkip(module);
         }
 
         public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };

@@ -436,11 +436,11 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_elementwise.cpp
     ggml_ops_gemma4_audio.cpp
     ggml_ops_norm_attn.cpp
-    ggml_ops_training.cpp
     ggml_ops_fused.cpp
     ggml_ops_graph_builder.cpp
     ggml_ops_cpu_graph.cpp
     tsg_int4_groups.cpp
+    tsg_int8_rot.cpp
     ggml_ops_cpu_products.cpp
     ggml_ops_muse_spark.cpp
     ggml_ops_minimax_m3_vision.cpp
@@ -450,7 +450,6 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_wan.cpp
     ggml_ops_minimax_h3.cpp
     ggml_ops_dit_offload.cpp
-    ggml_ops_gated_delta_net.cpp
     ggml_ops_qwen35_gdn_tp.cpp
     ggml_ops_moe.cpp
     ggml_ops_host_moe_decode.cpp
@@ -460,8 +459,8 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_host_table.cpp
     ggml_ops_moe_expert_io.cpp
     ggml_ops_direct_read.cpp
+    ggml_ops_unwritten_pages.cpp
     ggml_ops_weight_files.cpp
-    ggml_ops_buffer_reuse.cpp
     ggml_ops_embeddings.cpp
     ggml_ops_glm_dsa.cpp
     ggml_ops_muse_spark_exec.cpp
@@ -561,6 +560,26 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
+    # A step's routed experts of block-quantized stacks (tsg_metal_kq.mm): shader-core kernels with ggml-metal's arithmetic, a
+    # library of its own with the plain prelude.
+    set(TSG_KQ_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_kq.metal")
+    set(TSG_KQ_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_kq_source.inc")
+    add_custom_command(OUTPUT "${TSG_KQ_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_KQ_INC} -DVAR=kTsgKqSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_KQ_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_KQ_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal block-quant expert kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_kq.mm "${TSG_KQ_INC}")
+    # A prompt step's routed experts on the tensor API (tsg_metal_prompt_experts.mm): compiled once a weight format on first use.
+    set(TSG_PROMPT_EXPERTS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_experts.metal")
+    set(TSG_PROMPT_EXPERTS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_experts_source.inc")
+    add_custom_command(OUTPUT "${TSG_PROMPT_EXPERTS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_EXPERTS_INC} -DVAR=kTsgPromptExpertsSource -DMPP=1
+                "-DFILES=${TSG_PROMPT_EXPERTS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_EXPERTS_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_experts.mm "${TSG_PROMPT_EXPERTS_INC}")
+    set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC}")
     # Grouped-query attention on the tensor API (tsg_metal_gqa_attn.mm): a library of its own too.
     set(TSG_GQA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gqa_attn.metal")
     set(TSG_GQA_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gqa_attn_source.inc")
@@ -575,6 +594,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm)
     set_source_files_properties(tsg_metal_stream.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
+    set_source_files_properties(tsg_metal_kq.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_KQ_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
     # own, compiled on first use in safe math.
     set(TSG_DITSEG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_dit_segments.metal")
@@ -597,6 +617,33 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal graph-op kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_graph_ops.mm "${TSG_GRAPHOPS_INC}")
     set_source_files_properties(tsg_metal_graph_ops.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GRAPHOPS_INC}")
+    # A gated delta-net layer's decode step over several sequences (tsg_metal_gdn.mm): ggml-metal's convolution and scan
+    # arithmetic over each sequence's own window and state, compiled with ggml-metal's options.
+    set(TSG_GDN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_decode.metal")
+    set(TSG_GDN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gdn_decode_source.inc")
+    add_custom_command(OUTPUT "${TSG_GDN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GDN_INC} -DVAR=kTsgGdnDecodeSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_GDN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_GDN_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal batched delta-net decode kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn.mm "${TSG_GDN_INC}")
+    set_source_files_properties(tsg_metal_gdn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_INC}")
+    # A decode step's attention over several sequences (tsg_metal_decode_attn.mm): ggml-metal's own few-query kernel, its
+    # source embedded as it is and called for each sequence from TensorSharp's kernels.
+    set(TSG_GGML_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src/ggml-metal")
+    set(TSG_DATTN_FILES "${TSG_GGML_METAL_DIR}/ggml-metal-impl.h" "${TSG_GGML_METAL_DIR}/kernels/common.h"
+        "${TSG_GGML_METAL_DIR}/kernels/dequantize.h" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_ggml_kernels_as_functions.metal"
+        "${TSG_GGML_METAL_DIR}/kernels/fa_vec_common.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_decode_attn.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_decode_kv.metal")
+    set(TSG_DATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_decode_attn_source.inc")
+    string(REPLACE ";" "\\;" TSG_DATTN_FILES_ARG "${TSG_DATTN_FILES}")
+    add_custom_command(OUTPUT "${TSG_DATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_DATTN_INC} -DVAR=kTsgDecodeAttnSource -DGGML_COMMON=${TSM_GGML_COMMON} -DSKIP_LOCAL_INCLUDES=1
+                "-DFILES=${TSG_DATTN_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_DATTN_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal batched decode attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_decode_attn.mm "${TSG_DATTN_INC}")
+    set_source_files_properties(tsg_metal_decode_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DATTN_INC}")
 endif()
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_mask.cu)
@@ -606,7 +653,7 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_attention_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_q8_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_tp_probe.cu)
-    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_host_pin.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_host_pin.cu tsg_cuda_contexts.cu tsg_cuda_slice_copies.cu tsg_cuda_kernels_ahead.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_minimax_msa.cu)
     # Inkling 2's fused stages (tsg_cuda_inkling_fused.cu), launched by the fused-op backend.
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_inkling_fused.cu tsg_cuda_graph_keys.cu)
@@ -636,6 +683,9 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q6_greedy_screen.cu)
     # MiniMax-H3's wide Q4_K projections on cuBLAS BF16 (tsg_cuda_q4k_gemm.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4k_gemm.cu)
+    # --diffusion-products int8: rotated INT8 weights made on the device, the tokens' rotation and rounding, the int8
+    # tensor-core product (tsg_cuda_int8_rot.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_int8_rot.cu)
     # MiniMax-H3's fused DiT stages: attention prep, modulation, gated residual (tsg_cuda_h3_fused.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_h3_fused.cu)
     # Wan / Qwen-Image VAE convolutions on cuDNN (see tsg_cuda_cudnn_conv.cu).
@@ -779,7 +829,36 @@ endif()
 
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     target_compile_definitions(GgmlOps PRIVATE TSG_GGML_USE_CUDA=1)
+    # The launch policy goes by the compiler that makes the kernels: nvcc's own version, whatever toolkit the headers and
+    # libraries come from. A compiler that is not nvcc counts as version 0.0, which is on no list; so does a library without
+    # sm_120 machine code, because the driver then compiles the kernels from PTX on such a GPU.
+    set(_tsg_cuda_compiler_major 0)
+    set(_tsg_cuda_compiler_minor 0)
+    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+        "${CMAKE_CUDA_ARCHITECTURES}" MATCHES "(^|;)(120a?(-real)?|native|all|all-major)(;|$)")
+        if (CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.([0-9]+)")
+            set(_tsg_cuda_compiler_major ${CMAKE_MATCH_1})
+            set(_tsg_cuda_compiler_minor ${CMAKE_MATCH_2})
+        endif()
+    endif()
+    set_source_files_properties(ggml_ops_cuda_launch_policy.cpp PROPERTIES COMPILE_DEFINITIONS
+        "TSG_CUDA_COMPILER_MAJOR=${_tsg_cuda_compiler_major};TSG_CUDA_COMPILER_MINOR=${_tsg_cuda_compiler_minor}")
     target_link_libraries(GgmlOps PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
+    # Which kernels a start uses (tsg_cuda_kernels_ahead.cu): the toolkit's launch stubs get a kernel's handle through
+    # __cudaGetKernel before its first launch, wrapped here at link time as cuMemSetAccess is above. Older toolkits' stubs
+    # do not, and MSVC's linker does not wrap: the list is then empty.
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(TSG_CUDA_STUBS "")
+        foreach (dir IN LISTS CUDAToolkit_INCLUDE_DIRS)
+            if (EXISTS "${dir}/crt/host_runtime.h" AND NOT TSG_CUDA_STUBS)
+                file(STRINGS "${dir}/crt/host_runtime.h" TSG_CUDA_STUBS REGEX "__cudaGetKernel\\(&__handle")
+            endif()
+        endforeach()
+        if (TSG_CUDA_STUBS)
+            set_source_files_properties(tsg_cuda_kernels_ahead.cu PROPERTIES COMPILE_DEFINITIONS TSG_CUDA_KERNELS_AHEAD=1)
+            target_link_options(GgmlOps PRIVATE "$<HOST_LINK:LINKER:--wrap=__cudaGetKernel>")
+        endif()
+    endif()
     if (WIN32)
         # TSGgml_DeviceMemoryInfo asks DXGI for the adapter's own memory.
         target_link_libraries(GgmlOps PRIVATE dxgi)
@@ -1399,11 +1478,9 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     add_executable(GgmlOpsResidentDeviceCopyTest tests/resident_device_copy_test.cpp)
     add_executable(GgmlOpsCudaLaunchPolicyTest tests/cuda_launch_policy_test.cpp ggml_ops_cuda_launch_policy.cpp)
     target_include_directories(GgmlOpsCudaLaunchPolicyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    foreach(TSG_PDL_CASE IN ITEMS unset 0 1 unaffected)
+    foreach(TSG_PDL_CASE IN ITEMS compilers keep unset 0 1)
         add_test(NAME cuda-launch-policy-${TSG_PDL_CASE} COMMAND GgmlOpsCudaLaunchPolicyTest ${TSG_PDL_CASE})
     endforeach()
-    add_executable(GgmlOpsCudaLaunchPolicyDeviceTest tests/cuda_launch_policy_device_test.cpp)
-    target_link_libraries(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE GgmlOps)
     add_executable(GgmlOpsDeviceCopyRangesTest tests/device_copy_ranges_test.cpp)
     target_link_libraries(GgmlOpsDeviceCopyRangesTest PRIVATE GgmlOps)
     foreach(TSG_DEVCOPY_BACKEND IN ITEMS cpu cuda metal)
@@ -1439,9 +1516,14 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(dspine-draft-${TSG_DSPINE_BACKEND} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RUN_SERIAL TRUE)
     endforeach()
     if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        foreach(TSG_PDL_VALUE IN ITEMS 0 1)
-            add_test(NAME cuda-launch-policy-device-${TSG_PDL_VALUE} COMMAND GgmlOpsCudaLaunchPolicyDeviceTest pdl${TSG_PDL_VALUE})
-            set_tests_properties(cuda-launch-policy-device-${TSG_PDL_VALUE} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 RUN_SERIAL TRUE)
+        add_executable(GgmlOpsCudaLaunchPolicyDeviceTest tests/cuda_launch_policy_device_test.cpp)
+        target_include_directories(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE
+            TSG_CUDA_COMPILER_MAJOR=${_tsg_cuda_compiler_major} TSG_CUDA_COMPILER_MINOR=${_tsg_cuda_compiler_minor})
+        target_link_libraries(GgmlOpsCudaLaunchPolicyDeviceTest PRIVATE GgmlOps CUDA::cuda_driver)
+        foreach(TSG_PDL_CASE IN ITEMS default pdl0 pdl1)
+            add_test(NAME cuda-launch-policy-device-${TSG_PDL_CASE} COMMAND GgmlOpsCudaLaunchPolicyDeviceTest ${TSG_PDL_CASE})
+            set_tests_properties(cuda-launch-policy-device-${TSG_PDL_CASE} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 RUN_SERIAL TRUE)
         endforeach()
         add_test(NAME dflash-sidecar-scales-cuda COMMAND GgmlOpsDFlashScaleTest cuda)
         set_tests_properties(dflash-sidecar-scales-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
@@ -1566,7 +1648,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
                 add_test(NAME qwen-image21-vae-${fixture}-cudnn-cuda
                     COMMAND GgmlOpsQwenImage21VaeShortcutTest cuda --${fixture}-cudnn-runtime)
                 set_tests_properties(qwen-image21-vae-${fixture}-cudnn-cuda PROPERTIES
-                    ENVIRONMENT "TS_CUDNN_DIR=$<TARGET_FILE_DIR:${fixture_target}>;TS_VAE_CUDNN_CONV=1;TS_WAN_VAE_CUDNN_CONV=1"
+                    ENVIRONMENT "TS_CUDNN_DIR=$<TARGET_FILE_DIR:${fixture_target}>;TS_VAE_CUDNN_CONV=1"
                     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
             endforeach()
         endif()

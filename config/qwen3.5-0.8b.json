@@ -9,7 +9,7 @@
     "root": "${modelRoot}/Qwen3.5-0.8B-GGUF"
   },
   "backend": "ggml_cpu",
-  "max-tokens": 512,
+  "max-tokens": 4096,
   "temperature": 0,
   "top-k": 1,
   "top-p": 1,

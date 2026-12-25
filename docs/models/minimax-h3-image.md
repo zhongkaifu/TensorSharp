@@ -950,6 +950,39 @@ stay 256 pixels overlapping by at least 64.
 steps to the every-step refiner's, and `VaeEncoderQueuedConvolutionsAreTheSynchronousOnesBitForBitOnGgmlMetal` the
 queued encoder to the synchronous one.
 
+### int8 products as rotated INT8 rows
+
+Since 2026-12 `--diffusion-products int8` holds the DiT's block projections in another form instead of rounding the
+stored rows: each weight `W [N, K]` is rotated by a block Hadamard matrix (256 inputs a block) and rounded to int8 a row,
+once, when the denoiser is made resident; each token is rotated and rounded the same way as it is multiplied. This is the
+ConvRot form of ComfyUI's `*_int8_convrot` files and of stable-diffusion.cpp's `--linear-type i8`
+([design](../design/diffusion-runtime.md#315-rotated-int8-products---diffusion-products-int8-as-built)). The rotation
+spreads a row's few large values over its block, so the 7 bits are spent on values that are near normal: the product
+of a rotated pair is 38.7-41.1 dB from the exact one where the unrotated pair is 21.3-24.5 dB (`CudaInt8RotTests`).
+The same file formats load directly: `minimax_h3_image_pruned_int8_convrot.safetensors` and
+`minimax_h3_image_pruned_w4a8.safetensors` are accepted as `--model` on `ggml_cuda`, `ggml_metal` and `ggml_cpu`.
+An INT8 ConvRot file's rows are read where the file maps them. A W4A8 (or W6A8) file's bit planes are decoded to a byte
+a weight in host memory when the file is opened and stay there for the model's lifetime: 21 GB for this DiT, so the
+host needs that much RAM beside the file's page cache (a 22.4 GiB container was killed by its memory limit once).
+
+Measured on an A40 (46 GB), `minimax_h3_image_pruned-Q4_K_M.gguf`, 2048x2048, six steps, seed 42, one process a request,
+one warm-up and three measured requests an arm with the arms rotated (`eng/media-eval`, 2026-12-23):
+
+| Products | Step, median [min-max] | First step | Denoise | Against the default picture |
+|---|---:|---:|---:|---:|
+| default (`bf16`) | 2.190 s [2.180-2.200] | 4.75 s | 15.74 s | - |
+| `int8` before (rows rounded as stored) | 1.300 s [1.290-1.300] | 3.91 s | 10.45 s | 15.0 dB, SSIM 0.684 |
+| `int8`, rotated rows | 1.250 s [1.250-1.250] | 4.02 s | 10.27 s | 20.9 dB, SSIM 0.820 |
+| stable-diffusion.cpp `--linear-type dit=i8`, same GGUF | 1.540 s [1.540-1.550] | 4.54 s | 12.28 s | 23.7 dB, SSIM 0.865 (its own default) |
+
+The 200 projections become 18.0 GiB of rows in 2.3 s at load (a byte a weight: 1.8 times a 4-bit file's rows; the
+stored rows are not kept on the device). Where the rows and a step's memory do not fit the device, the denoiser keeps
+its weights as stored and the option runs as it did before (one line on stderr says so); it does not refuse the
+request. On an RTX PRO 4000 Blackwell (24 GB) a 1024x1024 picture ran at 0.69 s a step by default, 0.42 s with the
+option before and 0.31 s with the rows (one request an arm). Against the picture of the BF16 safetensors every Q4_K_M arm
+is about 14 dB (default 14.1, before 14.0, rows 14.2): on this six-step model the K-quant itself moves the picture more
+than either int8 arithmetic does. The sections below were measured with the arithmetic before the rows.
+
 ### int8 products on the M5 Pro
 
 `--diffusion-products int8` on `ggml_metal` (an M5-class GPU, whose GPU cores carry neural accelerators that the Metal 4

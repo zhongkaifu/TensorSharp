@@ -201,9 +201,6 @@ namespace TensorSharp.Models
         protected virtual void ShardRecurrentLayer(int layer)
             => throw new NotSupportedException($"{Config.Architecture} declares recurrent layers but cannot shard them.");
 
-        /// <summary>Whether the stack has recurrent layers (known after InitializeDecoder).</summary>
-        protected bool HasRecurrentLayers => _anyRecurrent;
-
         // ---------------------------------------------------------------- state ownership
 
         private void DetectRecurrentLayers()
@@ -420,32 +417,37 @@ namespace TensorSharp.Models
         /// as an attention-only stack's.</summary>
         private bool VerifyKeepsStateWindows => _anyRecurrent && !StatesRewindByPosition;
 
-        /// <summary>Whether a stack with per-sequence states rewinds from <paramref name="cached"/> to <paramref name="target"/>.</summary>
-        private bool StatesKeepTruncation(int cached, int target)
-            => target == cached || target == 0 || (target > 0 && target < cached && LayerStatesKeepTruncation(cached, target));
+        /// <summary>Whether a stack with per-sequence states rewinds from <paramref name="cached"/> to <paramref name="target"/>, its
+        /// rows written up to <paramref name="reached"/> (<see cref="Slot.Reached"/>).</summary>
+        private bool StatesKeepTruncation(int cached, int target, int reached)
+            => target == cached || target == 0 || (target > 0 && target < cached && LayerStatesKeepTruncation(Math.Max(cached, reached), target));
 
         public override bool CanTruncateKVCache(int cachedTokenCount, int targetTokenCount)
-            => (targetTokenCount == cachedTokenCount || !ReplaySkipBlocks(_replaySkipped, targetTokenCount)) && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount);
+            => (targetTokenCount == cachedTokenCount || !ReplaySkipBlocks(_replaySkipped, targetTokenCount))
+               && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount, cachedTokenCount == _cacheSeqLen ? ActiveReached : cachedTokenCount);
 
         /// <summary><see cref="CanTruncateKVCache"/> of a slot the active fields do not hold (a retained conversation, the primary
         /// a bound request set aside): its own skipped spans.</summary>
         private bool CanTruncateSlot(Slot slot, int cachedTokenCount, int targetTokenCount)
             => (targetTokenCount == cachedTokenCount || !ReplaySkipBlocks(slot.ReplaySkipped, targetTokenCount))
-               && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount);
+               && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount, slot.Reached);
 
-        private bool CanTruncateKVCacheOf(int cachedTokenCount, int targetTokenCount)
-            => _anyRecurrent
-                ? StatesKeepTruncation(cachedTokenCount, targetTokenCount)
+        private bool CanTruncateKVCacheOf(int cachedTokenCount, int targetTokenCount, int reached)
+        {
+            bool rings = targetTokenCount == cachedTokenCount || RingsKeepTruncation(Math.Max(cachedTokenCount, reached), targetTokenCount);
+            return _anyRecurrent
+                ? StatesKeepTruncation(cachedTokenCount, targetTokenCount, reached)
                   && (targetTokenCount == cachedTokenCount || targetTokenCount == 0
-                      || (base.CanTruncateKVCache(cachedTokenCount, targetTokenCount) && RingsKeepTruncation(cachedTokenCount, targetTokenCount)))
-                : base.CanTruncateKVCache(cachedTokenCount, targetTokenCount) && RingsKeepTruncation(cachedTokenCount, targetTokenCount);
+                      || (base.CanTruncateKVCache(cachedTokenCount, targetTokenCount) && rings))
+                : base.CanTruncateKVCache(cachedTokenCount, targetTokenCount) && rings;
+        }
 
         protected override bool TryTruncateKVCacheCore(int tokenCount)
         {
-            if (_anyRecurrent && !StatesKeepTruncation(_cacheSeqLen, tokenCount))
+            if (_anyRecurrent && !StatesKeepTruncation(_cacheSeqLen, tokenCount, ActiveReached))
                 return false;
             // A sliding-window ring that overwrote the positions the next row's window reads cannot rewind there.
-            if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))
+            if (tokenCount != _cacheSeqLen && !RingsKeepTruncation(ActiveReached, tokenCount))
                 return false;
             // A row replay's skipped positions the next row's window would read: the caller prefills again.
             if (tokenCount != _cacheSeqLen && ReplaySkipBlocks(_replaySkipped, tokenCount))

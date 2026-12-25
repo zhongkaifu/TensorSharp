@@ -161,6 +161,15 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The graph is one rank's of a ranked run (<see cref="GgmlGraphExecutor.CompileForRank"/>), which executes
+        /// ggml's own nodes between the ranks' sums: its regions are lowered to those, never to a DiT offload node. Before
+        /// the first node.</summary>
+        public void MarkRanked()
+        {
+            if (GgmlNative.TSGgml_GraphRanked(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph Ranked failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>The program's products of group-256 INT4 weights take int8 activations a token
         /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>), where the backend has kernels for them. Before the
         /// first node.</summary>
@@ -456,10 +465,11 @@ namespace TensorSharp.GGML
 
         private static bool s_noCensus;
 
-        /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes, those that run a
-        /// kernel, the leaves every run uploads besides its inputs and their bytes, the state leaves it downloads and their bytes,
-        /// and the device bytes it keeps for its intermediates between runs (0 from a native library that does not report them).
-        /// Null before the graph is built (on its first run) or with a native library that has no census.</summary>
+        /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes (those it had for the
+        /// allocator alone included), those that run a kernel, the leaves every run uploads besides its inputs and their bytes, the
+        /// state leaves it downloads and their bytes, and the device bytes it keeps for its intermediates between runs (0 from a
+        /// native library that does not report them). Null before the graph is built (on its first run) or with a native library
+        /// that has no census.</summary>
         public unsafe long[] Census()
         {
             if (_handle == IntPtr.Zero || !IsBuilt || s_noCensus) return null;
@@ -648,6 +658,10 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRanked(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphTokenInt8Activations(IntPtr graph, int on);
 
         [LibraryImport(DllName)]
@@ -658,9 +672,54 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_PackedInt4Copies(long* bytes);
 
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_MetalBlockQuantProducts();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_SetMetalGroupedExperts(int mode);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GetMetalGroupedExperts();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalPromptExperts();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_MetalPromptExpertsEnable(int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_MetalPromptExpertLayers();
+
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphPreloadWeights(GgmlPreloadWeight* items, int count, string tag, int* uploaded);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphPreloadWideWeights(GgmlPreloadWeight* items, int count, string tag, int flags,
+            int* uploaded, int* rotated);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_Int8RotAvailable();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_Int8RotFormBytes(IntPtr data, int type, long k, long n, int flags);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_Int8RotRegisterCodes(IntPtr codes, IntPtr scales, int group, long k, long n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial void TSGgml_Int8RotUnregisterCodes(IntPtr codes);
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

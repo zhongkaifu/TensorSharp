@@ -49,7 +49,7 @@ namespace TensorSharp.Models
         /// products a layer instead of one). NVFP4 and BF16, which ggml-cpu does not repack, keep the fused weight as their
         /// only copy (apart, NVFP4 decoded 2% slower and BF16 prompts ran 6-11% slower).</summary>
         protected override bool KeepsGateUpApart(int gateType, int upType)
-            => (_backend == BackendType.GgmlCuda && gateType == upType && gateType is 8 /* Q8_0 */ or 12 /* Q4_K */)
+            => GluJoinsProductsOnGgmlCuda(gateType, upType)
                || (_backend == BackendType.GgmlCpu && gateType == upType && CpuRepacks(gateType));
 
         /// <summary>The types ggml-cpu repacks (ggml_ops_cpu_graph.cpp repackable_type), when this build and machine repack.</summary>

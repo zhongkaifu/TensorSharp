@@ -21,8 +21,6 @@ namespace TensorSharp.MLX
         private static MlxNative.CompiledClosure swiGluClosure;
         private static MlxNative.CompiledClosure geGluClosure;
         private static MlxNative.CompiledClosure sigmoidMulClosure;
-        private static MlxNative.CompiledClosure addScaledClosure;
-        private static MlxNative.CompiledClosure rmsNormScaledClosure;
         private static readonly object initLock = new();
 
         private static MlxNative.CompiledClosure EnsureCompiled(ref MlxNative.CompiledClosure slot, MlxNative.TraceFunc trace)
@@ -188,67 +186,5 @@ namespace TensorSharp.MLX
             return MlxNative.ApplyClosure2(c, x, gate);
         }
 
-        // RmsNormScaled = fast_rms_norm(x, weight, eps) * scalar. Fuses the
-        // norm + scalar multiply that the Qwen3.5 GDN path does for Q and K
-        // (`q * (1/dim)`, `k * (1/sqrt(dim))`) into a single Metal kernel.
-        // Saves 2 kernel launches per GDN layer × 30 GDN layers/forward.
-        public static MlxNative.MlxArray RmsNormScaled(
-            MlxNative.MlxArray x,
-            MlxNative.MlxArray weight,
-            MlxNative.MlxArray scalar,
-            float eps)
-        {
-            var c = EnsureCompiled(ref rmsNormScaledClosure, inputs =>
-            {
-                MlxNative.MlxArray xi = inputs[0];
-                MlxNative.MlxArray wi = inputs[1];
-                MlxNative.MlxArray si = inputs[2];
-                // Use a closure-time-captured eps. Since eps is constant for
-                // the Qwen35 GDN call site (1e-6f) and traces once shapelessly,
-                // hard-coding it here is fine — the compiled graph specializes
-                // to this eps value.
-                MlxNative.MlxArray normed = MlxNative.FastRmsNorm(xi, wi, 1e-6f);
-                try
-                {
-                    MlxNative.MlxArray result = MlxNative.Binary(MlxNative.MlxBinaryOp.Mul, normed, si);
-                    return new[] { result };
-                }
-                finally
-                {
-                    MlxNative.FreeArray(normed);
-                }
-            });
-            // Note: eps is captured by the closure trace; if a different eps
-            // is ever needed, add it as a 4th input or compile a separate slot.
-            _ = eps; // suppress unused param warning; documented above
-            return MlxNative.ApplyClosure(c, new[] { x, weight, scalar })[0];
-        }
-
-        // AddScaled = output + scalar * src. Fuses mulv + addt into a single
-        // Metal kernel. Used by the MoE decode accumulator where we run this
-        // 8 times per layer × 60 MoE layers — going from 2 kernels to 1 saves
-        // ~480 kernel launches per decode token.
-        // The scalar is passed as a 0-D MLX array input so the same compiled
-        // closure works regardless of its value (no per-call recompile).
-        public static MlxNative.MlxArray AddScaled(MlxNative.MlxArray output, MlxNative.MlxArray src, MlxNative.MlxArray scalar)
-        {
-            var c = EnsureCompiled(ref addScaledClosure, inputs =>
-            {
-                MlxNative.MlxArray o = inputs[0];
-                MlxNative.MlxArray s = inputs[1];
-                MlxNative.MlxArray k = inputs[2];
-                MlxNative.MlxArray scaled = MlxNative.Binary(MlxNative.MlxBinaryOp.Mul, s, k);
-                try
-                {
-                    MlxNative.MlxArray result = MlxNative.Binary(MlxNative.MlxBinaryOp.Add, o, scaled);
-                    return new[] { result };
-                }
-                finally
-                {
-                    MlxNative.FreeArray(scaled);
-                }
-            });
-            return MlxNative.ApplyClosure(c, new[] { output, src, scalar })[0];
-        }
     }
 }

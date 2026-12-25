@@ -44,7 +44,7 @@ using TensorSharp.Runtime;
 namespace TensorSharp.Models.QwenImage21
 {
     /// <summary>The Qwen-Image-2.1 transformer as an <see cref="IDenoiser"/>.</summary>
-    public sealed partial class QwenImage21Denoiser : IDenoiser
+    public sealed partial class QwenImage21Denoiser : IDenoiser, IWideFormDenoiser
     {
         /// <summary>Which graph a prediction ran.</summary>
         internal enum Mode
@@ -290,15 +290,53 @@ namespace TensorSharp.Models.QwenImage21
 
         private long StageWeightBytes()
         {
-            if (_stages == null) return _w.Bytes;
+            if (_stages == null)
+            {
+                long all = 0;
+                foreach (QwenImage21Weight w in _w.All) all += DeviceBytes(_executor, w);
+                return all;
+            }
             long most = 0;
             for (int st = 0; st < _stages.Count; st++)
             {
                 long bytes = 0;
-                foreach (QwenImage21Weight w in _w.WeightsOf(_stages.Span(st))) bytes += w.Bytes;
+                IGraphExecutor x = _stages.Executor(st);
+                foreach (QwenImage21Weight w in _w.WeightsOf(_stages.Span(st))) bytes += DeviceBytes(x, w);
                 most = Math.Max(most, bytes);
             }
             return most;
+        }
+
+        private HashSet<QwenImage21Weight> _blockProjections;
+
+        /// <summary>The blocks' projections: they read an image's rows in every step, so the executor may hold them in the form
+        /// its wide products read (<see cref="IGraphExecutor.PreloadWide"/>: rotated INT8 rows with --diffusion-products int8).
+        /// The input, text, time and output projections read a few rows, as stored.</summary>
+        private HashSet<QwenImage21Weight> BlockProjections()
+        {
+            if (_blockProjections != null) return _blockProjections;
+            var set = new HashSet<QwenImage21Weight>(ReferenceEqualityComparer.Instance);
+            foreach (QwenImage21Block block in _w.Blocks)
+                foreach (QwenImage21Weight w in QwenImage21Weights.Of(block)) if (!w.Vector) set.Add(w);
+            return _blockProjections = set;
+        }
+
+        /// <summary>The device bytes of <paramref name="w"/> on <paramref name="x"/>: a block projection's in the form the
+        /// executor holds it in, any other weight's as stored.</summary>
+        private long DeviceBytes(IGraphExecutor x, QwenImage21Weight w) =>
+            !_asStored && _ranks == 1 && BlockProjections().Contains(w) ? x.WideWeightBytes(w, QwenImage21Tuning.WideTokenProfile) : w.Bytes;
+
+        private bool _asStored;
+
+        /// <inheritdoc/>
+        public bool HoldAsStored()
+        {
+            if (_asStored) return false;
+            long form = WeightBytes;
+            _asStored = true;
+            if (WeightBytes == form) return false;   // nothing was, or would be, held in the form
+            ReleaseDevice();
+            return true;
         }
 
         /// <summary>The device bytes of the LoRA factors the next steps bind (the family's current set), for residency.</summary>
@@ -355,21 +393,23 @@ namespace TensorSharp.Models.QwenImage21
             // A tensor-parallel group's ranks bind their own shards as their graphs reach them.
             if (_executor.Capabilities.BindsHostPointers && _ranks == 1)
             {
-                if (_stages == null)
+                HashSet<QwenImage21Weight> blocks = BlockProjections();
+                int Both(IGraphExecutor x, IEnumerable<QwenImage21Weight> weights, string tag)
                 {
-                    var projections = new List<IGraphWeight>();
-                    foreach (QwenImage21Weight w in _w.All) if (!w.Vector) projections.Add(w);
-                    copied = _executor.Preload(projections, "qwen-image-2.1/denoiser");
+                    var wide = new List<IGraphWeight>();
+                    var narrow = new List<IGraphWeight>();
+                    foreach (QwenImage21Weight w in weights) if (!w.Vector) (!_asStored && blocks.Contains(w) ? wide : narrow).Add(w);
+                    return x.PreloadWide(wide, tag, QwenImage21Tuning.WideTokenProfile) + x.Preload(narrow, tag);
                 }
+                if (_stages == null) copied = Both(_executor, _w.All, "qwen-image-2.1/denoiser");
                 else
                     for (int st = 0; st < _stages.Count; st++)
                     {
                         // Each stage's projections onto its own device.
                         IGraphExecutor x = _stages.Executor(st);
-                        var projections = new List<IGraphWeight>();
-                        foreach (QwenImage21Weight w in _w.WeightsOf(_stages.Span(st))) if (!w.Vector) projections.Add(w);
+                        List<QwenImage21Weight> weights = _w.WeightsOf(_stages.Span(st));
                         string tag = $"qwen-image-2.1/denoiser stage {st}";
-                        copied += _stages.OnDevice(st, () => x.Preload(projections, tag));
+                        copied += _stages.OnDevice(st, () => Both(x, weights, tag));
                     }
             }
             _preloaded = true;

@@ -11,8 +11,7 @@ public sealed class GgmlCudaStructuralCausalMaskTests
     [Fact]
     public unsafe void StructuralMaskCapabilitiesMatchTheirBackendConfiguration()
     {
-        bool enabled = Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1";
-        Assert.Equal(enabled, GgmlGraphExecutor.For(GgmlBackendType.Cuda).Capabilities.StructuralCausalMasks);
+        Assert.True(GgmlGraphExecutor.For(GgmlBackendType.Cuda).Capabilities.StructuralCausalMasks);
         Assert.False(GgmlGraphExecutor.For(GgmlBackendType.Cpu).Capabilities.StructuralCausalMasks);
         bool metalEnabled = OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0";
         bool metalCapability = GgmlGraphExecutor.For(GgmlBackendType.Metal).Capabilities.StructuralCausalMasks;

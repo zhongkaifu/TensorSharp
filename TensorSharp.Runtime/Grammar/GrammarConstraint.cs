@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -513,7 +514,8 @@ namespace TensorSharp.Runtime.Grammar
     /// </summary>
     public sealed class GrammarConstraint
     {
-        private readonly GrammarMaskCache _cache;
+        // Null only while an on-demand grammar (OnDemand) waits for its markers.
+        private GrammarMaskCache? _cache;
         private GrammarState _state;
         private PartialUtf8 _partial;
         private readonly List<byte> _tokenBytes = new(64);
@@ -528,6 +530,11 @@ namespace TensorSharp.Runtime.Grammar
         private bool _skipLeadingWhitespace;
         private bool _inLeadingWhitespace;
 
+        // --- a grammar the reply may never need (see OnDemand) ---
+        private readonly Task<GrammarMaskCache?>? _onDemand;
+        private static readonly GrammarState NothingYet = new(new[] { Array.Empty<int>() });
+        private static readonly GrammarState NoContinuation = new(Array.Empty<int[]>());
+
         public GrammarConstraint(Grammar grammar, ITokenizer tokenizer)
             : this(new GrammarMaskCache(grammar, GrammarTokenVocabulary.ForTokenizer(tokenizer)), tokenizer)
         {
@@ -541,15 +548,39 @@ namespace TensorSharp.Runtime.Grammar
             _partial = PartialUtf8.Empty;
         }
 
+        private GrammarConstraint(GrammarMaskCache? cache, ITokenizer tokenizer, Task<GrammarMaskCache?>? onDemand, GrammarState state)
+        {
+            _cache = cache;
+            _tokenizer = tokenizer;
+            _onDemand = onDemand;
+            _state = state;
+        }
+
+        /// <summary>
+        /// A constraint for a grammar the reply brings in itself, by writing <paramref name="triggerTexts"/> in order (a
+        /// tool call the model may or may not open). Until then the request draws exactly as one without a grammar
+        /// (<see cref="IsIdle"/>): no mask, the device's greedy pick, recorded steps and drafts. A grammar that applies to
+        /// every reply, dormant or not, uses <see cref="ActivateAfterTriggers"/>.
+        /// </summary>
+        /// <param name="grammar">The grammar's shared cache, made beside the prompt so that the first token does not wait
+        /// for it. Null (or a failure): the reply stays unconstrained.</param>
+        public static GrammarConstraint OnDemand(Task<GrammarMaskCache?> grammar, ITokenizer tokenizer, params string[] triggerTexts)
+        {
+            if (grammar == null) throw new ArgumentNullException(nameof(grammar));
+            if (tokenizer == null) throw new ArgumentNullException(nameof(tokenizer));
+            var constraint = new GrammarConstraint(null, tokenizer, grammar, NothingYet);
+            constraint.ActivateAfterTriggers(triggerTexts);
+            return constraint;
+        }
+
         /// <summary>
         /// Copy the current parser and delayed-trigger position for an independent
         /// request. Interned grammar states and synchronized mask caches are shared;
         /// mutable UTF-8, trigger-tail and token scratch state are request-owned.
         /// The source must not be mutated concurrently while taking the copy.
         /// </summary>
-        public GrammarConstraint Fork() => new GrammarConstraint(_cache, _tokenizer)
+        public GrammarConstraint Fork() => new GrammarConstraint(_cache, _tokenizer, _onDemand, _state)
         {
-            _state = _state,
             _partial = _partial,
             _trigger = _trigger,
             _triggerStage = _triggerStage,
@@ -625,11 +656,53 @@ namespace TensorSharp.Runtime.Grammar
         /// </summary>
         public bool IsDead => _state.IsDead;
 
+        /// <summary>
+        /// The grammar has no part in the next draw: nothing it could continue is left (<see cref="IsDead"/>), or it is one
+        /// the reply has not brought in (<see cref="OnDemand"/>). A sampler then draws as if there were none.
+        /// </summary>
+        public bool IsIdle => _state.IsDead || (!_active && _onDemand != null);
+
+        /// <summary>Whether a sampled draw is made first and the mask built only if the grammar refuses the drawn token, as
+        /// llama.cpp samples. The draws of a reply that needs no correction are then those of the reply without a
+        /// grammar.</summary>
+        public bool ChecksDraws => _onDemand != null;
+
+        /// <summary>
+        /// How many of <paramref name="tokens"/>, accepted in order, leave the constraint idle (<see cref="IsIdle"/>): the
+        /// token that brings the grammar in is not counted, nor any after it. A step that picks tokens without the grammar
+        /// may forward no more than those. Nothing is accepted.
+        /// </summary>
+        public int CountIdle(ReadOnlySpan<int> tokens)
+        {
+            if (!IsIdle) return 0;
+            if (_state.IsDead || _trigger == null) return tokens.Length;
+            int stage = _triggerStage, matched = _triggerMatched;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (_tokenizer.IsEos(tokens[i])) continue;
+                _tokenBytes.Clear();
+                try { _tokenizer.AppendTokenBytes(tokens[i], _tokenBytes); }
+                catch { continue; }   // as Accept: nothing the grammar sees
+                for (int b = 0; b < _tokenBytes.Count; b++)
+                    if (_trigger.Advance(ref stage, ref matched, _tokenBytes[b])) return i;
+            }
+            return tokens.Length;
+        }
+
         /// <summary>Current mask; bit <c>i</c> set means token <c>i</c> is legal.</summary>
-        public ulong[] CurrentMask() => !_active
-            ? _cache.GetDelayedMask(_state, _partial, _trigger!, _triggerStage, _triggerMatched, _tokenizer, _skipLeadingWhitespace)
-            : _inLeadingWhitespace ? _cache.GetLeadingWhitespaceMask(_state)
-            : _cache.GetMask(_state, _partial);
+        public ulong[] CurrentMask()
+        {
+            if (_cache == null)
+            {
+                var all = new ulong[(_tokenizer.VocabSize + 63) >> 6];
+                Array.Fill(all, ulong.MaxValue);
+                return all;
+            }
+            return !_active
+                ? _cache.GetDelayedMask(_state, _partial, _trigger!, _triggerStage, _triggerMatched, _tokenizer, _skipLeadingWhitespace)
+                : _inLeadingWhitespace ? _cache.GetLeadingWhitespaceMask(_state)
+                : _cache.GetMask(_state, _partial);
+        }
 
         /// <summary>
         /// Whether <see cref="ApplyMask"/> over a row of <paramref name="logitsLength"/> logits, with
@@ -648,8 +721,9 @@ namespace TensorSharp.Runtime.Grammar
         /// </remarks>
         public bool KeepsLogit(int tokenId, int logitsLength, bool allowEos)
         {
-            int vocab = Math.Min(logitsLength, _cache.Vocabulary.VocabSize);
             if (tokenId < 0 || tokenId >= logitsLength) return false;
+            if (_cache == null) return true;
+            int vocab = Math.Min(logitsLength, _cache.Vocabulary.VocabSize);
             if (tokenId >= vocab) return true;
             if (allowEos && Array.IndexOf(_tokenizer.EosTokenIds, tokenId) >= 0) return true;
             ulong[]? mask = _active && !_inLeadingWhitespace ? _cache.TryGetCachedMask(_state, _partial) : CurrentMask();
@@ -697,12 +771,13 @@ namespace TensorSharp.Runtime.Grammar
         {
             if (!_active)
             {
-                if (_trigger!.Advance(ref _triggerStage, ref _triggerMatched, value))
+                if (_trigger == null) return false;   // brought in, and there is no grammar (TakeOver)
+                if (_trigger.Advance(ref _triggerStage, ref _triggerMatched, value))
                 {
-                    _active = true;
                     _trigger = null;
                     _triggerMatched = 0;
                     _inLeadingWhitespace = _skipLeadingWhitespace;
+                    _active = TakeOver();
                 }
                 return true;
             }
@@ -716,8 +791,19 @@ namespace TensorSharp.Runtime.Grammar
                 _state = new GrammarState(Array.Empty<int[]>());
                 return false;
             }
-            if (complete) _state = _cache.Advance(_state, cp);
+            if (complete) _state = _cache!.Advance(_state, cp);
             return !_state.IsDead;
+        }
+
+        /// <summary>The markers are complete: put the grammar in force. False when an on-demand grammar could not be made;
+        /// the rest of the reply is then free. It was started beside the prompt, so waiting for it here is the exception.</summary>
+        private bool TakeOver()
+        {
+            if (_cache != null) return true;
+            try { _cache = _onDemand!.GetAwaiter().GetResult(); }
+            catch (Exception) { _cache = null; }
+            _state = _cache?.InitialState ?? NoContinuation;
+            return _cache != null;
         }
 
         // Latched once a token's bytes could not be decoded in Accept(): the
@@ -764,16 +850,16 @@ namespace TensorSharp.Runtime.Grammar
         /// while the walk finishes.</summary>
         private void Prefetch()
         {
-            if (!_active || _inLeadingWhitespace || _state.IsDead) return;
+            if (!_active || _inLeadingWhitespace || _state.IsDead || _cache is not { } cache) return;
             GrammarState state = _state;
             PartialUtf8 partial = _partial;
-            if (_cache.TryGetCachedMask(state, partial) != null) return;
+            if (cache.TryGetCachedMask(state, partial) != null) return;
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static s =>
             {
                 // A failure is the draw's to report: CurrentMask computes the same mask again on its own thread.
                 try { s.Cache.GetMask(s.State, s.Partial); }
                 catch { }
-            }, (Cache: _cache, State: state, Partial: partial), preferLocal: false);
+            }, (Cache: cache, State: state, Partial: partial), preferLocal: false);
         }
 
         /// <summary>
@@ -787,6 +873,7 @@ namespace TensorSharp.Runtime.Grammar
         public void ApplyMask(float[] logits, bool allowEos)
         {
             if (logits == null) throw new ArgumentNullException(nameof(logits));
+            if (_cache == null) return;   // on demand, and not asked for yet
             ulong[] mask = CurrentMask();
             int vocab = Math.Min(logits.Length, _cache.Vocabulary.VocabSize);
 

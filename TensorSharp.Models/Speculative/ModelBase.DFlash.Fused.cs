@@ -460,20 +460,6 @@ namespace TensorSharp.Models
         /// (<see cref="CanUseFusedDFlash"/>) and every matrix is in a format it binds.</summary>
         private protected bool HasFusedDFlash => GetDFlashArrays() != null;
 
-        /// <summary>Drops the persistent DFlash graphs (ring reallocation or KV reset).</summary>
-        private void ResetFusedDFlashCaches()
-        {
-            if (_dflashArrays != null)
-                GgmlBasicOps.DFlashResetCaches();
-            if (_dspineState != null)
-                GgmlBasicOps.DSpineResetCaches();
-            _dflashRingFilled = 0;
-            _dflashRingValidFrom = 0;
-            _dflashRingHigh = 0;
-            _dflashRingCarryEnd = -1;
-            _dflashRingHeldTo = -1;
-        }
-
         /// <summary>
         /// Record a ring write of <paramref name="n"/> rows from <paramref name="startPos"/>.
         /// The frontier is an ASSIGNMENT (see DFlashInjectKv). The valid run restarts at

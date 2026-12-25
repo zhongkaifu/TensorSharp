@@ -1,0 +1,60 @@
+{
+ "machine": "nvidia",
+ "description": "Linux with an NVIDIA GPU: say which card, how much memory, and the CPU and memory limits of a container",
+ "models": "~/models",
+ "python": "python3",
+ "wrap": [],
+ "sample_seconds": 2,
+ "guard": {},
+ "source_arm": "ts-cuda",
+ "arms": {
+  "ts-cuda": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "ggml_cuda"
+  },
+  "ts-cuda-int8": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "ggml_cuda",
+   "args": [
+    "--diffusion-products",
+    "int8"
+   ],
+   "about": "TensorSharp's opt-in int8 products for the DiT's wide projections (lossy; off by default)"
+  },
+  "ts-cuda-direct": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "cuda"
+  },
+  "sdcpp-cuda": {
+   "kind": "sdcpp",
+   "root": "~/engines/stable-diffusion.cpp",
+   "bin": "build/bin",
+   "build": "cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_CUDA=ON (bundled ggml)",
+   "args_h3-image": [
+    "--vae-tiling"
+   ]
+  },
+  "sdcpp-cuda-i8": {
+   "kind": "sdcpp",
+   "root": "~/engines/stable-diffusion.cpp",
+   "bin": "build/bin",
+   "build": "as sdcpp-cuda",
+   "args": [
+    "--linear-type",
+    "dit=i8"
+   ],
+   "args_h3-image": [
+    "--vae-tiling"
+   ],
+   "about": "stable-diffusion.cpp's runtime requantization of the DiT's GGUF rows to INT8 (H256 rotation; lossy)"
+  },
+  "ts-vulkan": {
+   "kind": "tensorsharp",
+   "root": "~/TensorSharp",
+   "backend": "ggml_vulkan"
+  }
+ }
+}

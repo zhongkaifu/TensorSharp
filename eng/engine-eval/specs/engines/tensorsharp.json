@@ -1,0 +1,88 @@
+{
+  // TensorSharp.Server.Host from a built tree. Variables: ts_root (the tree), backend, ctx, port.
+  // The model spec's engine block supplies the model: either ["--config", "config/<preset>.json"] or
+  // ["--model", "{model_file}", "--mmproj", "{mmproj_file}"].
+  "engine": "tensorsharp",
+  "launch": {
+    "cwd": "{ts_root}",
+    "cmd": ["dotnet", "TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll",
+            "--backend", "{backend}", "--host", "127.0.0.1", "--port", "{port}",
+            // A plain API server, like the engines it is compared with: no Web UI prompt prefilled at startup, no
+            // sub-agent or skill tools; the request's sampling wins over a preset's (presets pin temperature/top-k,
+            // and the default precedence would ignore the harness's temperature 0).
+            "--no-webui", "--no-multi-agent", "--no-skills", "--sampling-precedence", "request",
+            "--max-context", "{ctx}"],
+    "mkdirs": ["{run_dir}/home", "{run_dir}/ts-state/studio", "{run_dir}/ts-state/uploads",
+               "{run_dir}/ts-state/prefix-cache", "{run_dir}/ts-state/logs"],
+    // Removed when the launch has stopped: the prompt checkpoints the server wrote for itself (about 300 MB for a
+    // 16K-token prompt of Gemma 4 E4B, several of them after a run with long prompts). No later launch reads them.
+    "cleanup": ["{run_dir}/ts-state/prefix-cache/{launch}"],
+    "env": {
+      // An empty HOME: the server restores the user's saved MCP servers from ~/.tensorsharp and would add their tool
+      // definitions (about 28K tokens on one machine) to every request.
+      "HOME": "{run_dir}/home",
+      // State the server otherwise writes beside its binary (the measured tree stays untouched, and nothing persists
+      // from one launch to the next: prefix-cache checkpoints are restored by a later launch).
+      "TS_STUDIO_DIRECTORY": "{run_dir}/ts-state/studio",
+      "TENSORSHARP_UPLOAD_DIR": "{run_dir}/ts-state/uploads",
+      "TENSORSHARP_PREFIX_CACHE_DIR": "{run_dir}/ts-state/prefix-cache/{launch}",
+      "TENSORSHARP_LOG_DIR": "{run_dir}/ts-state/logs",
+      "TENSORSHARP_GGML_NO_UPDATE": "1",
+      // Only with a KV pool sized in tokens (kv_tokens: the parallel suite's launch, or a spec variable). Continuous
+      // batching is on by default; what a launch for N concurrent requests needs is the scheduler's limit of
+      // in-flight sequences (default 16) and its block pool (default 256 blocks of 256 tokens = 65,536 tokens, raised
+      // to one model context): {kv_blocks} = kv_tokens / kv_block_tokens. --max-context stays the limit of one request.
+      "TS_SCHED_MAX_RUNNING_SEQS": {"if": "kv_tokens", "value": "{parallel}"},
+      "TS_SCHED_NUM_BLOCKS": {"if": "kv_tokens", "value": "{kv_blocks}"}
+    }
+  },
+  // Tokens per block of the scheduler's pool (TS_SCHED_BLOCK_SIZE: 256, or 16 for a page-only family; set it in the
+  // model spec's vars for such a family).
+  "vars": {"kv_block_tokens": 256},
+  // The flags and variables that size concurrent serving; their effective values go into every row (`serving`).
+  "serving": {"args": ["--max-context", "--no-continuous-batching"], "env": ["TS_SCHED_MAX_RUNNING_SEQS", "TS_SCHED_NUM_BLOCKS"]},
+  // No tokenizer endpoint: parallel/integrity checks the usage of a stream for presence and consistency only.
+  // A --config preset DOWNLOADS the files it does not find, and the host has no switch that forbids it. So before a
+  // launch the harness reads every preset on the command line, exports TENSORSHARP_MODELS as the first absolute
+  // models_root of the machine file under which all of the preset's files exist, and refuses to start ("weights not
+  // local") when there is none. A download line in the log during startup stops the launch as well.
+  "preflight": {"kind": "tensorsharp-preset", "preset_arg": "--config", "models_env": "TENSORSHARP_MODELS"},
+  "abort_patterns": [": downloading from \\S+", "(?i)^\\[download\\]"],
+  "ready": {"path": "/v1/models", "timeout_s": 3600},
+  "stop": {"grace_s": 60},
+  "version": {
+    "commit": {"cmd": ["git", "-C", "{ts_root}", "rev-parse", "--short=9", "HEAD"], "fallback_var": "ts_version"},
+    "dirty": {"cmd": ["sh", "-c", "git -C '{ts_root}' status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' '"]},
+    "ggml": {"cmd": ["git", "-C", "{ts_root}/ExternalProjects/ggml", "rev-parse", "--short=12", "HEAD"]}
+  },
+  "version_order": ["commit"],
+  "request": {
+    // repeat_penalty: the server's default is 1.1; 1.0 is what the other engines default to.
+    "base": {"repeat_penalty": 1.0, "timings_per_token": true},
+    "no_think": {"think": false},
+    "think": {"think": true}
+    // no "no_cache": the server has no per-request switch; every uncached cell sends a unique first line instead.
+  },
+  "capabilities": {"tools": true, "vision": true, "audio": true, "video": true, "json_schema": true, "logprobs": false},
+  // nll_parity.py: eng/TeacherForcedNll (llama-perplexity's protocol through ModelBase). Its sources are copied out of
+  // the measured tree and built against it with the tree's own assemblies (BuildProjectReferences=false), so the tree
+  // is neither rebuilt nor written to.
+  "perplexity": {
+    "prepare": [
+      {"copy": ["{ts_root}/eng/TeacherForcedNll", "{work_dir}/TeacherForcedNll"]},
+      {"cmd": ["dotnet", "build", "{work_dir}/TeacherForcedNll/TeacherForcedNll.csproj", "-c", "Release", "-o", "{tool_dir}",
+               "-p:TsTree={ts_root}", "-p:BuildProjectReferences=false", "-nodeReuse:false", "-v", "quiet"]}
+    ],
+    "cmd": ["dotnet", "{tool_dir}/TeacherForcedNll.dll", "{model_file}", "{backend}", "{out_dir}", "{text_file}",
+            "--ctx", "{ppl_ctx}", "--chunks", "{ppl_chunks}"],
+    "parse": "teacher-forced-nll"
+  },
+  "log_lines": ["^Backend:", "^Native:", "^Model:", "Quantized:", "Context length", "Context window", "Placement:",
+                // how the model serves concurrent requests (the engine's capability report after the first request)
+                "unified execution contract", "batched paged attention", "fused concurrent decode", "retained fused-cache",
+                "Load phases", "Loaded model ", "Speculative decoding", "Sliding-window caches",
+                "(?i)expert", "(?i)\\bvram\\b|device memory|free memory|host memory|KV (cache|pool|block)", "(?i)offload",
+                "(?i)draft", "(?i)vision tower|audio encoder|projector_type", "(?i)refus", "^warn", "(?i)warning"],
+  "log_warnings": ["preempting", "waits for capacity", "has no GPU implementation", "(?i)falling back", "(?i)fallback to cpu",
+                   "(?i)out of memory", "^fail", "^crit"]
+}

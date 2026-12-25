@@ -34,6 +34,87 @@ public class SpeculationCostGovernorTests
         return g;
     }
 
+    /// <summary>
+    /// Plain steps taken between speculative ones cost 16 ms where plain decoding, run steadily, costs 10 (the last step of
+    /// a calibration run is steady). A drafter at 13 ms a token loses to plain decoding by 30%; against the interleaved
+    /// steps' average it read as a win.
+    /// </summary>
+    [Fact]
+    public void WithAKnownPlainPrice_ARoundTakesNoBaselineSteps()
+    {
+        // (A cost table's plain step: the owner tells the governor what plain decoding costs.)
+        var g = new SpeculationCostGovernor { Enabled = true };
+        g.Yield.Costs = new SpeculationCostTable();
+        g.KnownPlainTicksPerToken = Ticks(10);
+        g.Reset();
+        // Winning speculation, 3 tokens per 15 ms step: sixty steps, and the governor never asks for a plain one.
+        for (int i = 0; i < 60; i++)
+        {
+            Assert.True(g.AllowsSpeculation(), $"step {i} is a speculative one");
+            g.Record(speculated: true, tokensEmitted: 3, elapsedTicks: Ticks(15));
+        }
+        Assert.True(g.Wins >= 1);
+        Assert.Equal(0, g.Losses);
+        Assert.Equal(10.0, g.PlainMsPerToken, 6);
+
+        // Losing speculation, 2 tokens per 26 ms step against 10 ms a token: parked after its probe, no baseline step taken.
+        var losing = new SpeculationCostGovernor { Enabled = true };
+        losing.Yield.Costs = new SpeculationCostTable();
+        losing.KnownPlainTicksPerToken = Ticks(10);
+        losing.Reset();
+        int steps = 0;
+        while (losing.AllowsSpeculation() && steps < 40)
+        {
+            losing.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(26));
+            steps++;
+        }
+        Assert.True(losing.IsParked, "13 ms a token against 10 is a loss");
+        Assert.InRange(steps, 4, 16);
+        Assert.Equal(1, losing.Losses);
+
+        // Without a table the same governor samples its baseline as before.
+        var timed = new SpeculationCostGovernor { Enabled = true, KnownPlainTicksPerToken = Ticks(10) };
+        timed.Reset();
+        int plainAsked = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            bool speculate = timed.AllowsSpeculation();
+            if (!speculate) plainAsked++;
+            timed.Record(speculate, speculate ? 3 : 1, Ticks(speculate ? 15 : 10));
+        }
+        Assert.True(plainAsked >= 3, $"{plainAsked} baseline steps");
+    }
+
+    [Fact]
+    public void PlainIsPricedAtSteadyDecoding_NotAtStepsTakenBetweenSpeculativeOnes()
+    {
+        // (On table time: without a cost table the governor judges as it always did, by the round's averages.)
+        var g = new SpeculationCostGovernor { Enabled = true };
+        g.Yield.Costs = new SpeculationCostTable();
+        g.Reset();
+        for (int i = 0; i < 9; i++)
+        {
+            Assert.True(g.AllowsSpeculation(), $"probe step {i}");
+            g.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(26));
+        }
+        foreach (int ms in new[] { 16, 16, 16, 10 })
+        {
+            Assert.False(g.AllowsSpeculation());
+            g.Record(speculated: false, tokensEmitted: 1, elapsedTicks: Ticks(ms));
+        }
+        Assert.True(g.IsParked, "13 ms a token against plain decoding's 10 is a loss");
+        Assert.InRange(g.PlainMsPerToken, 10.0, 10.6);
+        Assert.Equal(1, g.Losses);
+
+        // The same samples on the clock (no cost table): the round's average plain step, 14 ms, and a win as before.
+        var timed = new SpeculationCostGovernor { Enabled = true };
+        timed.Reset();
+        for (int i = 0; i < 9; i++) timed.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(26));
+        foreach (int ms in new[] { 16, 16, 16, 10 }) timed.Record(speculated: false, tokensEmitted: 1, elapsedTicks: Ticks(ms));
+        Assert.False(timed.IsParked);
+        Assert.Equal(1, timed.Wins);
+    }
+
     [Fact]
     public void AWinKeepsHoldingWhileItsStepsStayCheap()
     {

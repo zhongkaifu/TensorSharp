@@ -38,9 +38,20 @@ public readonly record struct MaterializeRequest(
 /// <summary>Where a model reports the payloads it still evicts itself (DEC-23).</summary>
 public interface IPrefixPayloadSink
 {
-    /// <summary>Worker thread only. MUST NOT mutate the tree; the coordinator appends to its
-    /// deferred queue and applies the invalidation before its next tree read.</summary>
+    /// <summary>Whether <paramref name="payloadKey"/> is a state the next request of <paramref name="cacheScope"/>
+    /// (<see cref="SequenceState.CacheScope"/>) may continue: the newest its conversation left, or one on the way to it. Between
+    /// steps, under the model's compute lock.</summary>
+    bool IsStateOf(string payloadKey, string cacheScope) => false;
+
+    /// <summary>On the worker thread, or between its steps under the model's compute lock (a request's media making
+    /// room). MUST NOT mutate the tree; the coordinator appends to its deferred queue and applies the
+    /// invalidation before its next tree read.</summary>
     void OnPayloadInvalidated(string payloadKey, InvalidationReason reason);
+
+    /// <summary>Whether a checkpoint other requests started from has no file yet: they are written while no request runs, and gone
+    /// before that, its prefix is computed again. A model that must release payloads itself takes the others first. False by
+    /// default.</summary>
+    bool AwaitsFile(string payloadKey) => false;
 }
 
 /// <summary>
@@ -175,21 +186,11 @@ public interface IPrefixCacheModel
     bool TryExport(string payloadKey, System.IO.Stream destination);
 
     /// <summary>
-    /// Worker: prepare an export of <paramref name="payloadKey"/> whose bytes are written
-    /// later on another thread, by <paramref name="write"/>. The caller then reports the
-    /// running write through <see cref="NoteBackgroundExport"/>, and the model keeps the
-    /// payload's bytes alive and unchanged until it completes. False when the model can
-    /// only export inline (<see cref="TryExport"/>).
+    /// Worker: <see cref="TryExport"/> a piece at a time, for an engine with nothing to run: each step writes one, so a
+    /// request that arrives meanwhile waits for one at most. A step gives false, and is the last, when the payload is gone
+    /// (released between two steps) or cannot be exported. Null when the model exports a payload whole.
     /// </summary>
-    bool TryPrepareBackgroundExport(string payloadKey, out Action<System.IO.Stream>? write)
-    {
-        write = null;
-        return false;
-    }
-
-    /// <summary>Worker: the background write prepared for <paramref name="payloadKey"/> runs as
-    /// <paramref name="task"/>.</summary>
-    void NoteBackgroundExport(string payloadKey, System.Threading.Tasks.Task task) { }
+    IEnumerator<bool>? ExportInPieces(string payloadKey, System.IO.Stream destination) => null;
 
     /// <summary>Create <paramref name="payloadKey"/> from an export of the same model; false and
     /// nothing created when the bytes do not describe <paramref name="tokens"/> tokens of this model.</summary>
@@ -224,6 +225,11 @@ public interface IPrefixCacheModel
     /// payloads share memory with everything else (a Mac: the model's weights, the GPU's buffers, other
     /// programs) needs this to evict before it swaps. 0 by default.</summary>
     long QueryHostMemoryDeficitBytes() => 0;
+
+    /// <summary>Whether the model makes a capture's room itself, releasing payloads where that reaches it (each reported,
+    /// <see cref="IPrefixPayloadSink.OnPayloadInvalidated"/>): a capture it then declines is not tried again after the cache gives
+    /// up its oldest payload, which would only lose that one too. False by default.</summary>
+    bool MakesRoomForCaptures => false;
 
     /// <summary>Before evicting a prefix under memory pressure, give back unused compute scratch if the model
     /// can reclaim it between steps. True when memory may have changed and the deficit should be measured again.

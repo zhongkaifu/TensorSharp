@@ -113,20 +113,15 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     internal void EnsureRequest(SequenceState sequence)
     {
         if (_requests.ContainsKey(sequence)) return;
-        var spans = new MediaSpanRecord[sequence.MediaSpans.Count];
+        // (Where media rows read the media after them, a span is named with it: its rows are shared with no other prompt's.)
+        IReadOnlyList<PromptMediaSpan> media = MediaStepPlanner.CacheSpans(sequence.MediaSpans, _tree.Caps.MediaSteps);
+        var spans = new MediaSpanRecord[media.Count];
         for (int i = 0; i < spans.Length; i++)
         {
-            var span = sequence.MediaSpans[i];
+            var span = media[i];
             spans[i] = MediaSpanRecord.FromContentId(span.Start, span.End, span.ContentId);
         }
-        ScopeId scope;
-        if (sequence.CacheScope is null)
-            scope = ScopeId.NewFresh();
-        else
-        {
-            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(sequence.CacheScope));
-            scope = ScopeId.FromHex(Convert.ToHexString(digest.AsSpan(0, 16)));
-        }
+        ScopeId scope = sequence.CacheScope is null ? ScopeId.NewFresh() : ScopeOf(sequence.CacheScope);
         int scopeIx = _tree.InternScope(scope, sequence.CacheScope is null ? ScopeKind.Unscoped : ScopeKind.Session);
         var key = RadixKeyBuilder.BuildPrompt(sequence.PromptTokens, spans, _tree.KeyPool);
         _requests.Add(sequence, new RequestKey(key, scopeIx, spans));
@@ -490,6 +485,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                     // recreate the immediate allocate/copy cycle this avoids.
                     if (!donate && reservation > 0) sequence.PrefillReservationTaken = true;
                     if (donate) _tree.DetachEndState(node, ReleaseReason.Rollback, enqueue: false);
+                    else if (_unsaved.Find(checkpoint => checkpoint.Key == payload.Key) is { } unsaved) unsaved.Reused = true;
+                    sequence.HoldsDonatedState = donate;
                     if (length < payload.Footprint.Tokens) pendingTruncation(sequence, length);
                 }
                 foreach (KvBlock block in shared)
@@ -739,7 +736,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // to a file or kept past its request whole, so it keeps its own.
             bool shareRows = !publicBoundary && !explicitBoundary;
             bool captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
-            if (!captured && ReleaseOldestScopedPayload())
+            if (!captured && !_cacheModel.MakesRoomForCaptures && ReleaseOldestScopedPayload())
                 captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
             if (!captured) return;
             published = Publish(node, key, footprint, length, PayloadOrigin.CaptureCopy, promptLogits);
@@ -1020,10 +1017,27 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     }
 
     public void OnPayloadInvalidated(string payloadKey, InvalidationReason reason) => _invalidated.Enqueue(payloadKey);
+    public bool AwaitsFile(string payloadKey)
+        => _saving?.Checkpoint.Key == payloadKey || _unsaved.Exists(checkpoint => checkpoint.Reused && checkpoint.Key == payloadKey);
     public bool CanMaterialize(string payloadKey, int payloadTokens, int targetTokens)
         => _cacheModel.CanMaterialize(payloadKey, payloadTokens, targetTokens);
     public bool CanRewindPrimary(int payloadTokens, int targetTokens)
         => _cacheModel.CanRewindPrimary(payloadTokens, targetTokens);
+
+    public bool IsStateOf(string payloadKey, string cacheScope)
+    {
+        if (!_tree.TryGetNodeByKey(payloadKey, out RadixNode node) || !_tree.Scopes.TryGetIndex(ScopeOf(cacheScope), out int scope)
+            || node.ScopeIx != scope)
+            return false;
+        // (A scope that trusts its clients with each other's prefixes holds many conversations: its newest is the one kept.)
+        for (RadixNode? n = _tree.Scopes[scope].NewestLeaf; n is not null && n.ScopeIx == scope; n = n.Parent)
+            if (ReferenceEquals(n, node)) return true;
+        return false;
+    }
+
+    /// <summary>The tree's id of a request's cache scope: its digest, never the session id or client key it names.</summary>
+    private static ScopeId ScopeOf(string cacheScope)
+        => ScopeId.FromHex(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheScope)).AsSpan(0, 16)));
 
     internal void Drain()
     {
@@ -1224,88 +1238,152 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         return false;
     }
 
+    /// <summary>
+    /// The public checkpoint's file is to be written, once no request runs (<see cref="SaveNextPiece"/>). Written here, a
+    /// prompt's own first token and every request behind it waited until the checkpoint was read back and serialized: 0.2-0.3 s
+    /// for 16K tokens of Gemma 4 E4B on an A40 (300 MB), an eighth of the time to the first tokens of eight such prompts.
+    /// </summary>
     private void SaveCheckpoint(SequenceState sequence, string key, int length, PayloadFootprint footprint)
     {
-        var store = CheckpointStore;
         // The store key is the prefix's text tokens, which say nothing of an image's
         // pixels: a prefix that holds a media span is never saved, one that ends before
         // the first span is exactly the text prefix it is keyed by.
-        if (store is null || !_tree.Caps.Persistable || HasMediaBefore(sequence, length)) return;
+        if (CheckpointStore is null || !_tree.Caps.Persistable || HasMediaBefore(sequence, length)) return;
+        // The serialized size is about the payload's K/V plus its state; leave room
+        // for the format's headers. An estimate that falls short writes inline.
+        long estimate = Math.Max(footprint.Bytes.HostKv, footprint.Bytes.DeviceKv)
+            + footprint.Bytes.StateSnapshot + (16L << 20);
+        _unsaved.RemoveAll(checkpoint => !_tree.TryGetNodeByKey(checkpoint.Key, out _));
+        _unsaved.Add(new UnsavedCheckpoint(key, PrefixTokens(sequence, length), estimate));
+    }
+
+    private sealed record UnsavedCheckpoint(string Key, int[] Tokens, long EstimatedBytes)
+    {
+        /// <summary>Another request started from it.</summary>
+        public bool Reused { get; set; }
+    }
+
+    // Public checkpoints whose files are not written yet, oldest first (only ones the tree holds: a server that is never idle
+    // keeps as many as its public checkpoints), and the one being serialized.
+    private readonly List<UnsavedCheckpoint> _unsaved = new();
+    private (UnsavedCheckpoint Checkpoint, IEnumerator<bool> Pieces, System.IO.MemoryStream Payload)? _saving;
+
+    /// <summary>A checkpoint evicted before its turn gets no file, unless another request started from it: that one is written
+    /// before the model lets it go.</summary>
+    private void SaveReused(ReadOnlySpan<string> evicted)
+    {
+        foreach (string key in evicted)
+        {
+            int at = _unsaved.FindIndex(checkpoint => checkpoint.Reused && checkpoint.Key == key);
+            if (at < 0) continue;
+            UnsavedCheckpoint checkpoint = _unsaved[at];
+            _unsaved.RemoveAt(at);
+            var interrupted = _saving;
+            _saving = null;
+            try { StartSave(checkpoint); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Saving radix prefix checkpoint failed."); }
+            while (_saving is not null) SaveNextPiece();
+            _saving = interrupted;
+        }
+    }
+
+    /// <summary>
+    /// Worker, with no request to run: the next piece of the public checkpoints' files, false when there is none.
+    /// </summary>
+    internal bool SaveNextPiece()
+    {
         try
         {
-            int[] tokens = PrefixTokens(sequence, length);
-            string fingerprint = _tree.Caps.NamespaceFingerprint;
-            // Best: the model writes its bytes off the worker after anything it must still
-            // download lands, and holds the payload until the file is written.
-            if (AsyncCheckpointSaves && _cacheModel.TryPrepareBackgroundExport(key, out Action<System.IO.Stream>? write) && write != null)
+            if (_saving is null)
             {
-                _storeMisses.Remove(PrefixStoreHash(tokens));
-                var task = _pendingSave.ContinueWith(_ =>
-                {
-                    try
-                    {
-                        if (!store.Save(fingerprint, tokens, write))
-                            _logger.LogWarning("Saving radix prefix checkpoint failed.");
-                    }
-                    catch (Exception ex) { _logger.LogWarning(ex, "Saving radix prefix checkpoint failed."); }
-                }, System.Threading.CancellationToken.None, System.Threading.Tasks.TaskContinuationOptions.None,
-                    System.Threading.Tasks.TaskScheduler.Default);
-                _pendingSave = task;
-                _cacheModel.NoteBackgroundExport(key, task);
-                return;
+                if (_unsaved.Count == 0) return false;
+                UnsavedCheckpoint next = _unsaved[0];
+                _unsaved.RemoveAt(0);
+                if (CheckpointStore is not null && _tree.TryGetNodeByKey(next.Key, out _)) StartSave(next);
+                return true;
             }
-            // The serialized size is about the payload's K/V plus its state; leave room
-            // for the format's headers. An estimate that falls short writes inline.
-            long estimate = Math.Max(footprint.Bytes.HostKv, footprint.Bytes.DeviceKv)
-                + footprint.Bytes.StateSnapshot + (16L << 20);
-            if (!AsyncCheckpointSaves || estimate > Array.MaxLength)
+            var (checkpoint, pieces, payload) = _saving.Value;
+            bool written = true;
+            try
             {
-                if (store.Save(fingerprint, tokens, stream =>
-                {
-                    if (!_cacheModel.TryExport(key, stream)) throw new InvalidOperationException("The model declined prefix export.");
-                })) _storeMisses.Remove(PrefixStoreHash(tokens));
-                return;
+                if (pieces.MoveNext() && (written = pieces.Current)) return true;
             }
-            // The payload is serialized here, where the model's state is consistent, and
-            // the file is written and flushed off the worker. Writing it inline held the
-            // worker for the whole write and fsync of a Qwen3.8-27B shared-prefix
-            // checkpoint (821 MB) - once per distinct system prompt, so four concurrent
-            // agents with their own prompts stalled every request for about two seconds.
-            // Uninitialized and fixed-size: a growing MemoryStream re-copied the
-            // payload on every doubling and a zeroed buffer cleared it once more.
-            byte[] buffer = GC.AllocateUninitializedArray<byte>((int)estimate);
-            var payload = new System.IO.MemoryStream(buffer, 0, buffer.Length, writable: true, publiclyVisible: true);
-            bool exported;
-            try { exported = _cacheModel.TryExport(key, payload); }
-            catch (NotSupportedException) { exported = false; }   // the estimate fell short
-            if (!exported)
+            catch (NotSupportedException)
             {
-                payload.Dispose();
-                if (store.Save(fingerprint, tokens, stream =>
-                {
-                    if (!_cacheModel.TryExport(key, stream)) throw new InvalidOperationException("The model declined prefix export.");
-                })) _storeMisses.Remove(PrefixStoreHash(tokens));
-                return;
+                // The estimate fell short.
+                EndSave();
+                SaveInline(checkpoint);
+                return true;
             }
-            long written = payload.Position;
-            payload.Position = 0;
-            payload.SetLength(written);
-            _storeMisses.Remove(PrefixStoreHash(tokens));
-            _pendingSave = _pendingSave.ContinueWith(_ =>
-            {
-                using (payload)
-                {
-                    try
-                    {
-                        if (!store.Save(fingerprint, tokens, stream => payload.CopyTo(stream)))
-                            _logger.LogWarning("Saving radix prefix checkpoint failed.");
-                    }
-                    catch (Exception ex) { _logger.LogWarning(ex, "Saving radix prefix checkpoint failed."); }
-                }
-            }, System.Threading.CancellationToken.None, System.Threading.Tasks.TaskContinuationOptions.None,
-                System.Threading.Tasks.TaskScheduler.Default);
+            EndSave();
+            if (written) WriteInBackground(checkpoint, payload);
+            else if (_tree.TryGetNodeByKey(checkpoint.Key, out _))
+                _logger.LogWarning("Saving radix prefix checkpoint failed: the model declined its export.");
         }
-        catch (Exception ex) { _logger.LogWarning(ex, "Saving radix prefix checkpoint failed."); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Saving radix prefix checkpoint failed.");
+            EndSave();
+        }
+        return true;
+
+        void EndSave()
+        {
+            _saving?.Pieces.Dispose();
+            _saving = null;
+        }
+    }
+
+    private void StartSave(UnsavedCheckpoint checkpoint)
+    {
+        if (!AsyncCheckpointSaves || checkpoint.EstimatedBytes > Array.MaxLength)
+        {
+            SaveInline(checkpoint);
+            return;
+        }
+        // The payload is serialized on the worker, where the model's state is consistent, and
+        // the file is written and flushed off it. Writing it inline held the
+        // worker for the whole write and fsync of a Qwen3.8-27B shared-prefix
+        // checkpoint (821 MB) - once per distinct system prompt, so four concurrent
+        // agents with their own prompts stalled every request for about two seconds.
+        // Uninitialized and fixed-size: a growing MemoryStream re-copied the
+        // payload on every doubling and a zeroed buffer cleared it once more.
+        byte[] buffer = GC.AllocateUninitializedArray<byte>((int)checkpoint.EstimatedBytes);
+        var payload = new System.IO.MemoryStream(buffer, 0, buffer.Length, writable: true, publiclyVisible: true);
+        _saving = (checkpoint, _cacheModel.ExportInPieces(checkpoint.Key, payload) ?? Whole(), payload);
+
+        IEnumerator<bool> Whole() { yield return _cacheModel.TryExport(checkpoint.Key, payload); }
+    }
+
+    private void SaveInline(UnsavedCheckpoint checkpoint)
+    {
+        if (CheckpointStore?.Save(_tree.Caps.NamespaceFingerprint, checkpoint.Tokens, stream =>
+            {
+                if (!_cacheModel.TryExport(checkpoint.Key, stream)) throw new InvalidOperationException("The model declined prefix export.");
+            }) == true)
+            _storeMisses.Remove(PrefixStoreHash(checkpoint.Tokens));
+    }
+
+    private void WriteInBackground(UnsavedCheckpoint checkpoint, System.IO.MemoryStream payload)
+    {
+        if (CheckpointStore is not { } store) return;
+        string fingerprint = _tree.Caps.NamespaceFingerprint;
+        payload.SetLength(payload.Position);
+        payload.Position = 0;
+        _storeMisses.Remove(PrefixStoreHash(checkpoint.Tokens));
+        _pendingSave = _pendingSave.ContinueWith(_ =>
+        {
+            using (payload)
+            {
+                try
+                {
+                    if (!store.Save(fingerprint, checkpoint.Tokens, stream => payload.CopyTo(stream)))
+                        _logger.LogWarning("Saving radix prefix checkpoint failed.");
+                }
+                catch (Exception ex) { _logger.LogWarning(ex, "Saving radix prefix checkpoint failed."); }
+            }
+        }, System.Threading.CancellationToken.None, System.Threading.Tasks.TaskContinuationOptions.None,
+            System.Threading.Tasks.TaskScheduler.Default);
     }
 
     // Background checkpoint file writes, in submission order. Only on hosts with
@@ -1315,9 +1393,10 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         Environment.GetEnvironmentVariable("TS_PREFIX_ASYNC_SAVE") != "0"
         && GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= (32L << 30);
 
-    /// <summary>Wait for checkpoint files still being written.</summary>
+    /// <summary>Write the checkpoint files not written yet, and wait for them.</summary>
     internal void FlushPendingSaves()
     {
+        while (SaveNextPiece()) { }
         try { _pendingSave.Wait(); }
         catch (Exception ex) { _logger.LogWarning(ex, "A background prefix checkpoint write failed."); }
     }

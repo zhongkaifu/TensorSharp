@@ -38,9 +38,6 @@ public partial class MiniMaxM3Model : IBatchedPagedModel, ISoloPrefillBudgetMode
     /// <summary>True when the native whole-model executor drives this instance.</summary>
     internal bool UsesNativeExecutor => _native != IntPtr.Zero;
 
-    /// <summary>Backends the native executor runs on: ggml_cuda serves, ggml_cpu is a correctness path.</summary>
-    internal static bool NativeRequested(BackendType backend) => backend is BackendType.GgmlCuda or BackendType.GgmlCpu;
-
     private static string NativeBackendName(BackendType backend) => backend switch
     {
         BackendType.GgmlCuda => "CUDA",

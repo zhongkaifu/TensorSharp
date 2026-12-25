@@ -107,6 +107,15 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 TelemetryArchitecture = string.IsNullOrEmpty(architecture) ? "unknown" : architecture,
             };
+            // Media rows that read rows after them bound where a prompt may be cut (IModelArchitecture.MediaStepPolicy); read
+            // at every plan, as the model declares it then.
+            _scheduler.SetMediaStepPolicy(() => model.MediaStepPolicy);
+            if (model.MediaStepPolicy is { CutsAnywhere: false } mediaSteps)
+                _logger.LogInformation(
+                    "Prompts with media: no prefill step ends inside a group of media rows this model reads together " +
+                    "({Policy}); a step that reaches such a group takes it whole, past the prefill chunk beside decode steps, " +
+                    "so a request answers the same alone and beside others",
+                    mediaSteps);
             int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
             int alonePrefill = (model as IUnifiedBatchModel)?.PromptStepsAloneChunk ?? 0;
             if (canonicalPrefill > 0)
@@ -252,10 +261,14 @@ namespace TensorSharp.Runtime.Scheduling
             set => _executor.PrefixCheckpointStore = value;
         }
 
-        /// <summary>Wait for the checkpoint writes to <see cref="PrefixCheckpointStore"/> still in
-        /// flight: on hosts with memory to spare they run in the background, after the request that
-        /// produced them has completed.</summary>
-        public void FlushPrefixCheckpointSaves() => _executor.RadixCache?.FlushPendingSaves();
+        /// <summary>Write the checkpoints <see cref="PrefixCheckpointStore"/> does not hold yet, and wait for the
+        /// writes: they otherwise run while no request does (<see cref="RunIdleWork"/>), on hosts with memory to
+        /// spare in the background.</summary>
+        public void FlushPrefixCheckpointSaves()
+        {
+            lock (_model.GpuComputeLock)
+                _executor.RadixCache?.FlushPendingSaves();
+        }
 
         /// <summary>
         /// How many times the step loop was actually held by a closed
@@ -269,6 +282,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>The engine's step executor (tests).</summary>
         internal BatchExecutor ExecutorForTests => _executor;
+
+        /// <summary>Tests: the engine's scheduler (its step plan's seams).</summary>
+        internal ContinuousBatchScheduler SchedulerForTests => _scheduler;
 
         // Requests being prepared for submission (BeginPreparation), and the signal each one's end raises.
         private int _preparing;
@@ -363,13 +379,15 @@ namespace TensorSharp.Runtime.Scheduling
         private long _idleSlicesRun;
 
         /// <summary>
-        /// Nothing to run: the model's idle work (<see cref="IUnifiedBatchModel.RunIdleSlice"/>), a slice at a time while no
+        /// Nothing to run: the model's idle work (<see cref="IUnifiedBatchModel.RunIdleSlice"/>), then the files of the prefix
+        /// checkpoints taken since (<see cref="PrefixCache.PrefixCacheCoordinator.SaveNextPiece"/>), a slice at a time while no
         /// command has arrived, so a request that arrives meanwhile waits for one slice at most. Not while the host has closed
         /// the compute gate.
         /// </summary>
         private void RunIdleWork()
         {
-            if (_model is not IUnifiedBatchModel { SupportsUnifiedBatching: true } unified) return;
+            var unified = _model as IUnifiedBatchModel;
+            if (unified is { SupportsUnifiedBatching: false }) unified = null;
             while (!_shutdownCts.IsCancellationRequested && !_commands.Reader.TryPeek(out _)
                    && Volatile.Read(ref _computeGate) is not { IsOpen: false })
             {
@@ -379,7 +397,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // Slice after slice re-takes the lock: a request preparing its media goes first.
                 YieldToGpuLockWaiters();
                 lock (_model.GpuComputeLock)
-                    more = unified.RunIdleSlice();
+                    more = unified?.RunIdleSlice() == true || _executor.RadixCache?.SaveNextPiece() == true;
                 Interlocked.Increment(ref _idleSlicesRun);
                 if (!more) return;
             }
@@ -917,6 +935,10 @@ namespace TensorSharp.Runtime.Scheduling
         {
             var stalled = _scheduler.GetRunningSequencesSnapshot();
             if (stalled.Count == 0) return;
+            // Several stall only where none can be preempted for the others (SequenceState.ReplyCannotBeRecomputed): the youngest
+            // ends, and the others go on with its blocks.
+            stalled.Sort((a, b) => ContinuousBatchScheduler.VictimRank(b).CompareTo(ContinuousBatchScheduler.VictimRank(a)));
+            stalled.RemoveRange(1, stalled.Count - 1);
 
             var ex = new InvalidOperationException(
                 "KV cache capacity exceeded: no running sequence can make progress " +
@@ -1631,14 +1653,15 @@ namespace TensorSharp.Runtime.Scheduling
             using (span)
             {
                 _logger.LogInformation(
-                    "Speculative decoding stats for {EngineRequestId}: drafted={Drafted} accepted={Accepted} acceptance={Acceptance:P0} verifySteps={VerifySteps} plainSteps={PlainSteps} rollbacks={Rollbacks} | phaseMs draft={DraftMs:F0} verify={VerifyMs:F0} commit={CommitMs:F0} snapshot={SnapshotMs:F0} rollback={RollbackMs:F0} catchUp={CatchUpMs:F0} plain={PlainMs:F0} | perVerifyMs draft={DraftPerVerify:F1} verify={VerifyPerVerify:F1} commit={CommitPerVerify:F1} catchUp={CatchUpPerVerify:F1} | governor plain={GovPlain:F1}ms/tok spec={GovSpec:F1}ms/tok wins={GovWins} losses={GovLosses} parked={GovParked} | speculator name={Speculator} window={DraftWindow}",
+                    "Speculative decoding stats for {EngineRequestId}: drafted={Drafted} accepted={Accepted} acceptance={Acceptance:P0} verifySteps={VerifySteps} plainSteps={PlainSteps} rollbacks={Rollbacks} | phaseMs draft={DraftMs:F0} verify={VerifyMs:F0} commit={CommitMs:F0} snapshot={SnapshotMs:F0} rollback={RollbackMs:F0} catchUp={CatchUpMs:F0} plain={PlainMs:F0} | perVerifyMs draft={DraftPerVerify:F1} verify={VerifyPerVerify:F1} commit={CommitPerVerify:F1} catchUp={CatchUpPerVerify:F1} | governor plain={GovPlain:F1}ms/tok spec={GovSpec:F1}ms/tok wins={GovWins} losses={GovLosses} parked={GovParked} | speculator name={Speculator} window={DraftWindow} sizing={Sizing} lookupSteps={LookupSteps} lookupAccepted={LookupAccepted}",
                     seq.RequestId, st.TokensDrafted, st.TokensAccepted, st.AcceptanceRate,
                     st.VerifySteps, st.PlainSteps, st.RollbackSteps,
                     st.DraftMs, st.VerifyMs, st.CommitMs, st.SnapshotMs, st.RollbackMs, st.CatchUpMs, st.PlainMs,
                     st.PerVerifyStep(st.DraftMs), st.PerVerifyStep(st.VerifyMs), st.PerVerifyStep(st.CommitMs),
                     st.PerVerifyStep(st.CatchUpMs),
                     st.PlainMsPerToken, st.SpecMsPerToken, st.GovernorWins, st.GovernorLosses, st.GovernorParkedSteps,
-                    st.Speculator ?? "unknown", st.DraftWindow);
+                    st.Speculator ?? "unknown", st.DraftWindow, st.SizedFromCostTable ? "cost-table" : "window-gate",
+                    st.LookupSteps, st.LookupAccepted);
             }
         }
 

@@ -128,10 +128,6 @@ namespace TensorSharp.Cuda
             TIQ2_XXS = 16, TIQ2_XS = 17, TIQ3_XXS = 18, TIQ1_S = 19, TIQ4_NL = 20, TIQ3_S = 21, TIQ2_S = 22,
             TIQ4_XS = 23, TMXFP4 = 39, TQ2_0 = 42;
 
-        /// <summary>Every expert layout the kernels decode, as a refusal lists them.</summary>
-        public const string SupportedExpertTypes =
-            "Q8_0, Q6_K, Q5_K, Q5_1, Q4_K, Q3_K, Q2_K, Q2_0, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, MXFP4";
-
         /// <summary>The layouts whose decoders came with the module's low-bit IQ marker
         /// (<see cref="Dsv4Kernels.DecodesLowBitIqExperts"/>): IQ1_S and IQ2_S on every route, IQ2_XXS
         /// on the grouped ones. A module without it reads those rows as Q8_0. IQ2_XXS's warp-per-row
@@ -214,89 +210,6 @@ namespace TensorSharp.Cuda
                 return ExpertRoute.Staged;
             return ExpertRoute.Warp;
         }
-
-        /// <summary>
-        /// Refuses a layer whose routed experts the kernels cannot run, from the loader's descriptors:
-        /// an engine calls it for every layer before it creates a device context or places a byte,
-        /// so the refusal reaches the host as the one <see cref="NotSupportedException"/> naming the
-        /// tensor, and not from inside the per-device upload, where several devices refusing at once
-        /// left the host an AggregateException it could not report.
-        /// </summary>
-        public static void RequireExpertWeights(string tag, int layer,
-            in CudaWeightDesc gate, in CudaWeightDesc up, in CudaWeightDesc down)
-        {
-            RequireExpertWeight(tag, layer, "gate", gate);
-            RequireExpertWeight(tag, layer, "up", up);
-            RequireExpertWeight(tag, layer, "down", down);
-            if (gate.GgmlType != up.GgmlType)
-            {
-                throw new NotSupportedException(
-                    $"[{tag}] {ExpertName(layer, "gate", gate)} is {GgmlTypeName(gate.GgmlType)} but " +
-                    $"{ExpertName(layer, "up", up)} is {GgmlTypeName(up.GgmlType)}; the direct-CUDA expert kernels " +
-                    "run gate and up in one launch of one layout. Run this model with --backend ggml_cuda.");
-            }
-        }
-
-        private static void RequireExpertWeight(string tag, int layer, string role, in CudaWeightDesc w)
-        {
-            if (!SupportsExpertType(w.GgmlType))
-            {
-                throw new NotSupportedException(
-                    $"[{tag}] {ExpertName(layer, role, w)} is {GgmlTypeName(w.GgmlType)} (ggml type {w.GgmlType}), " +
-                    $"which the direct-CUDA expert kernels do not decode (they take {SupportedExpertTypes}). " +
-                    "Run this model with --backend ggml_cuda.");
-            }
-        }
-
-        /// <summary>
-        /// Refuses experts whose decoder the loaded kernel module predates (built from older source, such
-        /// as a committed PTX baseline not yet regenerated), whose expert kernels would read the rows as
-        /// Q8_0 and answer with wrong output and no error: Q5_1 unless <paramref name="decodesQ5_1"/>
-        /// (<see cref="Dsv4Kernels.DecodesQ5_1Experts"/>), IQ1_S and IQ2_S unless
-        /// <paramref name="decodesLowBitIq"/> (<see cref="Dsv4Kernels.DecodesLowBitIqExperts"/>; the
-        /// default refuses them). IQ2_XXS passes either way: <see cref="GroupedSupportsType"/> keeps it
-        /// on such a module's warp-per-row kernels. Every device loads the same module file.
-        /// </summary>
-        public static void RequireExpertDecoders(string tag, bool decodesQ5_1, int layer,
-            in CudaWeightDesc gate, in CudaWeightDesc up, in CudaWeightDesc down, bool decodesLowBitIq = false,
-            bool decodesLegacy = false)
-        {
-            if (decodesQ5_1 && decodesLowBitIq && decodesLegacy)
-                return;
-            foreach ((CudaWeightDesc w, string role) in new[] { (gate, "gate"), (up, "up"), (down, "down") })
-            {
-                bool decoded = w.GgmlType switch
-                {
-                    TQ5_1 => decodesQ5_1,
-                    TIQ1_S or TIQ2_S => decodesLowBitIq,
-                    TQ2_0 => decodesLegacy,
-                    _ => true,
-                };
-                if (!decoded)
-                {
-                    string type = GgmlTypeName(w.GgmlType);
-                    throw new NotSupportedException(
-                        $"[{tag}] {ExpertName(layer, role, w)} is {type}, and the loaded tensorsharp_dsv4_kernels module " +
-                        $"was built from kernel source older than its {type} expert decoder (a committed PTX baseline not " +
-                        "yet regenerated). Rebuild TensorSharp.Backends.Cuda with a CUDA 13 nvcc on PATH, or run this model with " +
-                        "--backend ggml_cuda.");
-                }
-            }
-        }
-
-        private static string ExpertName(int layer, string role, in CudaWeightDesc w)
-            => string.IsNullOrEmpty(w.Name) ? $"blk.{layer}.ffn_{role}_exps.weight" : w.Name;
-
-        /// <summary>ggml's name for a tensor type id, for messages.</summary>
-        internal static string GgmlTypeName(int type) => type switch
-        {
-            0 => "F32", 1 => "F16", 2 => "Q4_0", 3 => "Q4_1", 6 => "Q5_0", 7 => "Q5_1", 8 => "Q8_0", 9 => "Q8_1",
-            10 => "Q2_K", 11 => "Q3_K", 12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", 15 => "Q8_K",
-            16 => "IQ2_XXS", 17 => "IQ2_XS", 18 => "IQ3_XXS", 19 => "IQ1_S", 20 => "IQ4_NL", 21 => "IQ3_S",
-            22 => "IQ2_S", 23 => "IQ4_XS", 24 => "I8", 25 => "I16", 26 => "I32", 27 => "I64", 28 => "F64",
-            29 => "IQ1_M", 30 => "BF16", 34 => "TQ1_0", 35 => "TQ2_0", 39 => "MXFP4", 40 => "NVFP4", 42 => "Q2_0",
-            _ => $"type {type}",
-        };
 
         /// <summary>
         /// ffnOut[t] = sum_j selW[t, j] * expert_{sel[t, j]}(cur[t]) + shDown[t]. Up to

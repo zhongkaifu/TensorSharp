@@ -368,61 +368,6 @@ public sealed class CudaMoeQ5_1ExpertTests
 
     // ---------------------------------------------------------------- refusals
 
-    /// <summary>The refusal names the tensor, its layout and every layout the kernels take; that list
-    /// is exactly the set some route decodes; and Q5_1 is in it.</summary>
-    [Fact]
-    public void AnExpertLayoutNoRouteDecodes_IsRefusedByTensorName()
-    {
-        CudaWeightDesc Desc(int type, string name) => new CudaWeightDesc { GgmlType = type, Name = name };
-        var gate = Desc((int)GgmlTensorType.Q4_K, "blk.3.ffn_gate_exps.weight");
-        var up = Desc((int)GgmlTensorType.Q4_K, "blk.3.ffn_up_exps.weight");
-        CudaMoe.RequireExpertWeights("q4e-cuda", 3, gate, up, Desc(Q5_1, "blk.3.ffn_down_exps.weight"));
-
-        var ex = Assert.Throws<NotSupportedException>(() =>
-            CudaMoe.RequireExpertWeights("q4e-cuda", 3, gate, up, Desc((int)GgmlTensorType.Q4_0, "blk.3.ffn_down_exps.weight")));
-        Assert.StartsWith("[q4e-cuda] blk.3.ffn_down_exps.weight is Q4_0 (ggml type 2)", ex.Message);
-        Assert.Contains(CudaMoe.SupportedExpertTypes, ex.Message);
-        Assert.Contains("--backend ggml_cuda", ex.Message);
-        Assert.True(ModelLoadRefusal.TryDescribe(ex, out _));
-
-        // A descriptor without a name still says which tensor.
-        ex = Assert.Throws<NotSupportedException>(() =>
-            CudaMoe.RequireExpertWeights("glm-cuda", 7, Desc((int)GgmlTensorType.Q5_0, null), up, up));
-        Assert.StartsWith("[glm-cuda] blk.7.ffn_gate_exps.weight is Q5_0", ex.Message);
-
-        ex = Assert.Throws<NotSupportedException>(() =>
-            CudaMoe.RequireExpertWeights("q4e-cuda", 3, gate, Desc((int)GgmlTensorType.Q5_K, "blk.3.ffn_up_exps.weight"), gate));
-        Assert.Contains("blk.3.ffn_gate_exps.weight is Q4_K but blk.3.ffn_up_exps.weight is Q5_K", ex.Message);
-
-        var listed = CudaMoe.SupportedExpertTypes.Split(", ").ToHashSet();
-        var decoded = Enumerable.Range(0, 64).Where(CudaMoe.SupportsExpertType).Select(CudaMoe.GgmlTypeName).ToHashSet();
-        Assert.Equal(listed.OrderBy(s => s), decoded.OrderBy(s => s));
-        Assert.Contains("Q5_1", listed);
-        Assert.True(CudaMoe.GroupedSupportsType(Q5_1));
-    }
-
-    /// <summary>A kernel module built from source older than the Q5_1 decoder (the committed PTX
-    /// baseline before its refresh, which a machine without nvcc loads) would read Q5_1 rows as Q8_0:
-    /// such a module refuses Q5_1 experts, by tensor name, and takes every other layout as before.</summary>
-    [Fact]
-    public void Q5_1Experts_AreRefusedOnAModuleThatPredatesTheirDecoder()
-    {
-        CudaWeightDesc Desc(int type, string name) => new CudaWeightDesc { GgmlType = type, Name = name };
-        var gate = Desc((int)GgmlTensorType.Q4_K, "blk.5.ffn_gate_exps.weight");
-        var up = Desc((int)GgmlTensorType.Q4_K, "blk.5.ffn_up_exps.weight");
-        var q51Down = Desc(Q5_1, "blk.5.ffn_down_exps.weight");
-        var q80Down = Desc((int)GgmlTensorType.Q8_0, "blk.5.ffn_down_exps.weight");
-
-        CudaMoe.RequireExpertDecoders("q4e-cuda", decodesQ5_1: true, 5, gate, up, q51Down);
-        CudaMoe.RequireExpertDecoders("q4e-cuda", decodesQ5_1: false, 5, gate, up, q80Down);
-        var ex = Assert.Throws<NotSupportedException>(() =>
-            CudaMoe.RequireExpertDecoders("q4e-cuda", decodesQ5_1: false, 5, gate, up, q51Down));
-        Assert.StartsWith("[q4e-cuda] blk.5.ffn_down_exps.weight is Q5_1, and the loaded tensorsharp_dsv4_kernels module", ex.Message);
-        Assert.Contains("nvcc", ex.Message);
-        Assert.Contains("--backend ggml_cuda", ex.Message);
-        Assert.True(ModelLoadRefusal.TryDescribe(ex, out _));
-    }
-
     /// <summary>The module this build loads carries the Q5_1 decoder's marker, so the engines take
     /// Q5_1 experts on it (a stale module would fail every kernel test above as well).</summary>
     [CudaFact]

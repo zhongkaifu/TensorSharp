@@ -51,7 +51,7 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 
 ### 结构化输出
 
-生成 prompt 停在 `<|start|>assistant`，因此正常回复以模型自己写的路由头开始（推理为 ` to=self<|message|>`，答案为 ` to=user<|message|>` 或 `<|message|>`）。使用 `response_format` 时 JSON 语法从第一个 token 起生效，模型会直接写出对象而没有任何头部。`MuseGlimmerOutputParser` 把不可能是头部开头的回复（JSON 的 `{`、`[`、`"` 或数字）视为答案内容，并在流结束时返回未加框架的文本而不是丢弃。此前解析器一直等待被语法排除的 `<|message|>`：流式响应返回 `content: null`，`json_schema` 在生成正确对象后返回 HTTP 422（2026-09-16 验证活动，B6）。非流式路径现在也对解析后的 content 而不是原始输出做校验。`response_format` 也可以与 `"think": true` 同时使用。模型先在 ` to=self<|message|>` 消息中推理，再以 `<|start|>assistant to=user<|message|>` 开始答案，因此协议把 `to=user<|message|>` 声明为 `ThinkingGrammarActivationTrigger`，语法在那里启用。此前该组合返回 HTTP 400（首次复测中每个 `--thinking` json 用例都是如此）。用 `validate_inference.py --thinking` 实测（json / json_schema / json_unicode，c1 与 c4，重复三次，Q4_K_XL，单张 RTX PRO 6000）：38/45，模型写出的 41 个答案头全部是 `to=user<|message|>`。7 个失败都停在 `max_tokens` 256：推理会先复述 prompt 再作答，而 Muse-Glimmer 没有声明可以提前关闭推理的思考预算结束 token。
+模板的生成 prompt 停在 `<|start|>assistant`，回复在这里写出自己的路由头（推理为 ` to=self<|message|>`，答案为 ` to=user<|message|>` 或 `<|message|>`）。关闭思考且没有工具时，TensorSharp 把 prompt 一直补到答案开头，因此第一个 token 就是答案文本，`response_format` 的 JSON 语法从它起生效（`response_format` 不能与工具同时使用）。如果 prompt 停在空的标记处，受语法约束的模型会直接写出对象而没有任何头部。`MuseGlimmerOutputParser` 把不可能是头部开头的回复（JSON 的 `{`、`[`、`"` 或数字）视为答案内容，并在流结束时返回未加框架的文本而不是丢弃。此前解析器一直等待被语法排除的 `<|message|>`：流式响应返回 `content: null`，`json_schema` 在生成正确对象后返回 HTTP 422（2026-09-16 验证活动，B6）。非流式路径现在也对解析后的 content 而不是原始输出做校验。`response_format` 也可以与 `"think": true` 同时使用。模型先在 ` to=self<|message|>` 消息中推理，再以 `<|start|>assistant to=user<|message|>` 开始答案，因此协议把 `to=user<|message|>` 声明为 `ThinkingGrammarActivationTrigger`，语法在那里启用。此前该组合返回 HTTP 400（首次复测中每个 `--thinking` json 用例都是如此）。用 `validate_inference.py --thinking` 实测（json / json_schema / json_unicode，c1 与 c4，重复三次，Q4_K_XL，单张 RTX PRO 6000）：38/45，模型写出的 41 个答案头全部是 `to=user<|message|>`。7 个失败都停在 `max_tokens` 256：推理会先复述 prompt 再作答，而 Muse-Glimmer 没有声明可以提前关闭推理的思考预算结束 token。
 
 ## Muse-Glimmer 1.5
 
@@ -63,6 +63,7 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 |---|---|---|
 | 权重 | 以 256 为组的 INT4，量化感知训练得到，以 Q4_K 无损存储 | GPU 有相应单元时，打包后用 TensorSharp 自有的 INT8 x INT4 乘法（见下文）；其他情况用各后端的 Q4_K |
 | 推理强度 | `low`、`medium`、`high`、`xhigh`（reasoning strength 8 / 32 / 256 / 512；模板默认 `xhigh`） | `reasoning_effort`，以及 CLI 与 Web UI 的强度选项 |
+| 关闭思考 | 模板没有开关，`low` 是最低档 | 推理强度为 8；没有工具时，prompt 还会先写出一条空的推理消息并将其关闭，再打开答案。如果像 1.0 的 prompt 那样直接打开答案，贪心解码的回答常常把同一句话重复到结尾（6 篇文章中有 5 篇，llama.cpp 为 4 到 5 篇，部分对话轮次也会）；现在都不再出现。代价是，只交给模型一段文本的 prompt 可能原样得到这段文本：14 个这类 prompt 中有 2 个，llama.cpp 中也是同样的 2 个。直接打开答案时没有出现过，开启思考并使用 `low` 时也没有。有工具时 prompt 保持开放：模型先简短推理，再回答或调用工具 |
 | 通道 | `to=self`（推理）、`to=commentary`（工作过程中的说明）、`to=user` | commentary 作为正文返回 |
 | 工具 | 每条消息一个 ATEM 调用，并行调用为连续多条消息 | 按发布格式处理 |
 | 媒体 | 图像与视频：一段视频是带时间的帧对，每对帧是视觉塔的一个时间块 | `image_url` 与 `video_url`；带时间戳的帧算一段视频，不带的算静态图 |
@@ -524,147 +525,6 @@ DFlash prefill 塌了 4.4 倍；这个提示停在文档中间，因此续写比
 `HW Power Brake Slowdown: Active`（2280-2347 MHz，功耗 180-270 W、上限 450 W，温度 28-42 C），
 这是主机层面的功率制动，对两个引擎一视同仁；大约每二十次运行会有一次在 prefill 和 decode
 上同时慢约 40%，且没有任何频率或温度上的痕迹，因此在那台机器上对单次重复的差值要保持怀疑。
-
-### 2026-08-14 这一轮改了什么
-
-下面每一项优化在保留之前都验证过数值中性（同一二进制上，各 A/B 环境变量下的贪心续写
-逐字节一致）。
-
-1. **持久化 decode 图现在覆盖 Metal 与 CPU**（`ggml_ops_muse_glimmer.cpp`，以前只有
-   CUDA/Vulkan）。Metal 没有 CUDA 图那样的机制 —— 每次提交都要重新编码节点 —— 但重放
-   路径仍然去掉了逐 token 的图元数据重建（约 2,000 个节点）、约 790 次张量重新绑定、
-   gallocr 的生命周期重新规划、104 次小 norm 重新上传，以及 O(context) 的整类掩码重新
-   生成（重放改为每 token 只把该掩码延长 2 字节）。Metal 上 2K 上下文的同二进制归因：
-   decode 19.5 -> 21.3 tok/s（+9%）。
-2. **Metal 图会经过后端的 `graph_optimize` 重排**（能识别别名、扩大编码器并发集合的
-   重排），但**只在持久化构建上**：`ggml_backend_sched` 会为 llama.cpp 自动做这件事，
-   直接调用 `graph_compute` 则不会。对每次临时构建都做重排实测是净亏损（重排的开销超过
-   一次提交能省下的时间），因此 prefill 分块跳过它。
-3. **图内 embedding 现在是 Metal 与 CPU 上的默认行为。** 在统一内存上，量化的
-   `token_embd` 从 GGUF mmap 零拷贝绑定，因此独显上的那种取舍（再钉住一个约 1.1 GB 的
-   张量）并不存在。这去掉了每个 decode token 的一次主机逐行反量化、一次张量分配与一次
-   RMSNorm 调度，以及每个 2048 行 prefill 分块 54 MB 的隐状态上传。
-4. **掩码填充改为区间填充并并行化。** `fill_mg_mask` / `fill_mg_ring_mask` 每行写三次
-   块填充，而不是逐元素循环，超过 2M 个元素时最多分给 8 个线程。在没有设备端填充内核的
-   后端（Metal、CPU）上，64K 上下文下一个 2048 行的分块就是 256 MB 的掩码；过去这是每个
-   分块几十毫秒的单线程工作。
-5. **共享的 ggml CPU 后端有了真正的多线程。** 裸的 `ggml_backend_cpu_init()` 使用
-   `GGML_DEFAULT_N_THREADS`（4），并且**每次 graph_compute 都新建一个一次性线程池** ——
-   逐算子路径每个 decode token 要付出约 940 次线程池的创建/回收，而且只用 18 个核中的
-   4 个。后端现在固定一个按全部物理核（`hw.physicalcpu`）设定大小的持久
-   `ggml_threadpool`（llama.cpp 默认只用 P 核，这对该负载的 decode 来说少拿了 2 倍）。
-   `TS_GGML_CPU_THREADS` 可以覆盖。
-6. **融合整模型内核现在也在 GgmlCpu 上运行**（它曾是仓库里唯一排除 CPU 的融合内核；
-   GPT-OSS 与 Gemma 4 早已包含）。每 token 一张图，取代约 940 次同步的逐算子提交。历史上
-   "1024 行融合图在预热时让 CPU 后端崩溃"的问题没有复现 —— 2048 行预热与整套 parity 测试
-   都能通过。
-7. **GgmlCpu 保留统一尺寸的 KV 缓存（不用 SWA 环）。** 环要整体读取（槽位不按位置
-   顺序），而 ggml-cpu 的 flash-attention 会计算每一个 KV 列，无论是否被掩掉 —— 因此
-   52 层中的 39 层在任何深度都要付出完整 4352 行环的注意力开销，而统一缓存的滑动区间
-   只有在上下文真的那么长时才需要 `pad256(window + chunk)`。GPU 后端保留环：它们固定的
-   图形状正是持久化图（以及 CUDA 捕获）得以成立的前提，而且它们的 flash 内核会跳过完全
-   被掩掉的块。
-8. **MLX prefill 的每个分块都留在设备上。** 快速 SDPA 路径过去只接受第一个 prefill
-   分块；第 2 个及以后的分块会退到一条链：把整个 KV 缓存下载到主机、在 F32 中把 GQA
-   展开 16 倍，并为主机侧掩码往返一个 `[32, seqLen, kvLen]` 的打分张量 —— 每层、每个
-   分块都如此。`MlxFusedOps.TryPrefillAttentionBanded` 现在**在设备上**构建因果（+SWA）
-   带状掩码（两个 arange + 比较 + where，作为数组掩码传给
-   `mlx_fast_scaled_dot_product_attention`），而且滑动窗口层把缓存读取收窄到
-   `[qStart − window + 1, total)`，长 prefill 就不会去给窗口外的 key 打分。第一个分块仍用
-   普通的 `"causal"` 字符串掩码，完全不需要掩码数组。
-9. **修复了两个潜伏的 Metal 竞态**（正确性问题，通过审查发现，两者都早已存在）：Metal
-   的 `graph_compute` 是异步的，而共享缓冲区上的 `tensor_get` 是一次裸 memcpy，因此
-   (a) DFlash 的捕获行与 (b) 草稿模型的 argmax id 都可能在执行中途被读取。(a) 会污染
-   草稿模型的编码器特征；(b) 会悄悄验证过期的草稿 —— 输出仍然正确，但接受率崩塌。两条
-   路径现在都在读取之前同步。
-
-### 2026-09-29 的修复改了什么
-
-`ggml_metal` 上的服务端对话，一旦提示加输出超过 2048 token 就陷入无休止的单 token 循环
-（`（（（（`、`respond respond`、一列空代码块），而基数前缀复用可能把一个只剩一半内容的缓存
-交给模型。共三个缺陷，都用 `eng/validation/MuseGlimmerKvGrowProbe` 确定性复现（以预先分配到
-8192 的缓存为基准，teacher-forced 比较 logits）：
-
-1. **内核按全注意力层的容量来寻址环。** 它只在环小于全注意力层缓存时才把滑动窗口层当作环。
-   Metal 上后者起步只有 2048 行，于是 4352 行的环缓冲被当成 `[2048]` 行的平坦缓存写入：
-   KV 头 1 落在头 0 的行里，每次扩容都会移动，截断和 KV 快照也找不到它；绑定大小不一致还让
-   这些层每次设备到主机的同步都悄悄变成空操作，捕获的前缀块里 39 个滑动窗口层全是零。
-   1536 token 的快照恢复或回退会改变随后 300 个贪心 token 中的 37 个。
-2. **扩容复制了过期的主机镜像。** `EnsureCacheCapacity` 在主机上复制全注意力层的行，却没有先
-   取回融合内核写在设备上的行，也从不释放旧的设备副本。在位置 2049，与预分配缓存的 argmax
-   一致率降到 32%（余弦 0.71）：就是那个循环。
-3. **逐序列执行器上换回的长序列会让自己那一步失败。** 有并发请求时（多智能体的父请求和它的
-   子请求），执行器在序列之间轮换模型。超过 4352 token 池化复用上限后被换回的序列会被重置、
-   释放块，而这一步仍然前向它计划好的分块：`AdvanceTokens(256) wants 1 blocks but only 0 are
-   allocated`。现在超过上限的所有者在有工作时保留模型，换入时池无法恢复的部分就地重算。
-
-修复后，在 2048 和 4096 两次扩容、4352 环回卷、分块与拆分 prefill、1536/2560 token 的恢复与
-回退中，贪心与 teacher-forced 结果都与预分配缓存逐位一致。Metal 吞吐不变（深度 256 到 6144，
-修复前后 tg128 都是 20.6-21.0 tok/s，pp 352-370 tok/s）。回归测试：`MuseGlimmerKvGrowTests`
-（在任意 GPU 通道上运行融合内核和环的合成 Muse-Glimmer）、`MuseGlimmerKvSnapshotTests`
-（默认容量下的真实权重）、`PerSequenceSwapPastReuseCapTests` 和
-`PrefixCache/PerSequenceWindowSwapReproTests`。
-
-### 仍在约束设计的工程笔记
-
-* **为什么要融合：** 逐算子前向每个 token 提交约 600–940 个 GGML 算子，每个都有主机
-  可见的开销；本仓库中每个达到 llama.cpp 级 decode 的模型，都是每次前向只跑**一张**
-  整模型图（`TSGgml_MuseGlimmerModelForward` —— 全部 52 层、最终 norm、LM head、logit
-  缩放与软上限）。
-* **持久、可捕获的图。** decode 图只构建一次且张量地址稳定（用裸 `ggml_init` +
-  `ggml_backend_alloc_ctx_tensors`，而不是会按生命周期打包、移动地址的 gallocr）。拓扑
-  在步与步之间保持逐字节一致：KV 用 `ggml_set_rows` 写入（写入行号是一个 I64 *输入*），
-  读取的是按 256 行对齐填充的窗口，配一个 F16 掩码输入 —— 于是每 256 个 token 才重建
-  一次，而不是每个 token 都重建。在 CUDA 上重放还会被图捕获。图池的键是
-  `(model, KV holder, n_tokens)`，因此 1 行 decode 与 k 行验证的形状永远不会互相挤出。
-* **每类注意力一张掩码，而不是每层一张。** 掩码只取决于 `(window, n_tokens, start_pos)`；
-  所有滑动窗口层共享一个张量，所有全注意力层共享另一个（52 个掩码 -> 2 个）。llama.cpp
-  一直如此（`build_attn_inp_kv_iswa`）。在 CUDA 上 prefill 掩码由设备内核填充；Metal/CPU
-  在主机上填充（已并行化，见上文）。
-* **prefill 是分块的**，分块大小为 `TS_MUSE_GLIMMER_PREFILL_CHUNK`（默认 2048），正如
-  llama.cpp 在 `n_ubatch` 处切分；一张 16K 行的图需要几十 GB 的激活。多模态提示同样
-  分块：`ForwardChunked` 会把待注入的视觉区间重新切分到每个分块上。prefill 走共享的复用 gallocr（按生命周期打包中间结果）；
-  decode 不走（稳定地址更重要）。
-* **SWA 环**（GPU 后端）：52 层中有 39 层永远不会回看超过 2048，因此它们用一个
-  `pad(n_swa + chunk + 1, 256)` = 4352 行、按 `position % rows` 索引的环，而不是完整
-  上下文的缓存 —— 64K 时是统一缓存的 29%。那个 `+1` 是承重的（不加它时，一个 4651 token
-  的提示在第一个 decode 步就与 llama.cpp 分叉）。环的布局只由分配决定，与全注意力层当前
-  的容量无关：后者起步较小（Metal 上 2048 行）并按需增长，而环从第一个 token 起就是 4352 行。
-  怎么**读**环是按后端的性能选择，两种读法都是精确的：CUDA 和 Vulkan 读整个环（形状固定，
-  利于持久图和 CUDA 捕获；由掩码承载存活性），Metal 在环回卷之前读与平坦缓存相同的滑动区间、
-  回卷之后读整个环（它的 vec flash-attention 内核不会跳过全掩码块）。两种选择都与缓存容量
-  无关，所以增长过的缓存与一开始就足够大的缓存逐位一致。只有在融合内核可用时环才会启用；
-  如果环已启用而融合前向拒绝执行，逐算子路径会抛异常，而不是悄悄返回错误的 logits。
-  `TS_MUSE_GLIMMER_SWA_RING=0` 恢复统一尺寸。
-* **已回卷的环上，回退深度受余量限制。** 截断缓存只移动写入位置；被回卷覆盖的行
-  不会回来，而下一个 query 仍要回看新位置之前完整的一个窗口。因此自缓存上次清空以来序列长度
-  一旦超过环的大小，只有满足 `furthest - target <= rows - n_swa - 1` 时才接受回退，其中 `furthest`
-  是序列曾达到的最大长度（而不是当前长度：之前的回退可能已把它降回环大小以下）。默认分块下为
-  2303 个 token，覆盖引擎 16 token 的 live-cache 回退。更深的回退会被拒绝——
-  `CanTruncateKVCache`/`TryTruncateKVCache` 返回否，本轮改为重新 prefill，
-  `TruncateKVCache` 抛异常。尚未回卷的环、统一尺寸的缓存以及回退到 0 仍可回退到任意深度
-  （相关测试已随旧模型在 S9 中删除）。
-* **跨请求的前缀复用**以分页家族的方式走 Radix 前缀缓存（默认模式）：缓存的 KV 块加上
-  常驻的主缓存（`MuseGlimmerModel.PrefixCache.cs`）。常驻缓存的回退最多 16 个 token，
-  并且还必须在上一条所说的环余量之内；带图像的提示不会复用其第一张图像起点之后的任何内容。
-* **只有在 ggml 自己的 flash-attention VEC 内核会被选中时，CUDA 才物化填充后的 KV
-  窗口** —— 该内核会误读被截断前缀的 K/V 视图（共享同一个 KV 头的 16 个 query 头全都
-  返回同一个错误向量）。`kv_window_needs_cuda_flash_attn_copy` 镜像了
-  `ggml_cuda_get_best_fattn_kernel`：当 `gqa_ratio >= 2` 时，在 Turing/Ampere 上直接跳过
-  拷贝，在 Ada+ 上窗口 ≥ 8192 行时跳过（MMA 内核尊重 stride）。若无条件拷贝，每个 decode
-  步要多 26 个 `ggml_cont` 节点，128K 时每 token 高达 3.3 GB 的流量。`TS_KV_FATTN_COPY`
-  （`0`/`force`）可以固定任一行为；每次升级 `ExternalProjects/ggml` 时都要重新核对这个镜像
-  的启发式。Metal 不需要拷贝 —— 它的 flash 内核完全通过 stride 寻址 K/V。
-* **GPU 后端上 KV 缓存在分配时清零**：融合内核读的是*填充后*的窗口，多出来的行用 `-inf`
-  掩掉，而 `-inf + NaN` 仍是 NaN，所以那些行必须是有限值。
-* **SwiGLU 是单个 `GGML_OP_GLU` 节点**（`swapped=false` 对*前*一半施加 SiLU —— 以内核
-  为准，`ggml.h` 的注释不可信，两半弄反时 parity 测试会大声失败）。K/V 写入路径直接在
-  `0,2,1,3` permute 上用 `ggml_set_rows`（真正的前提是 `ggml_is_contiguous_rows`；被它
-  取代的 `ggml_cont` 拷贝纯属开销）。
-* **通过调小 prefill 分块来缩小 SWA 环会让一切更糟**（CUDA 上 64K 实测：分块
-  2048/1024/512 -> prefill 476/443/422，decode 16.1/15.7/15.1 tok/s）。在 IQ2_XXS 上
-  decode 不受 KV 带宽限制 —— matvec 是 ALU 瓶颈 —— 所以更小的环没有收益，而更小的分块会
-  损失 GEMM 效率。
 
 ## 6. 张量并行
 

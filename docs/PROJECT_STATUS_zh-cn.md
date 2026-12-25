@@ -4,6 +4,9 @@
 
 ## `main` 相对 v2026.12.09 的变化
 
+- **`ggml_cuda` 上的混合专家模型解码**在单请求时快 9-16%。在 RTX PRO 4000 Blackwell（24 GB；散文与代码提示，输出 384 个 token，不用草稿模型）上，[Gemma 4 26B-A4B](models/gemma4_zh-cn.md) 从 161 提高到 177 token/s，[Qwen4-35B-A3B](models/qwen4_zh-cn.md) UD-IQ4_XS 从 118 提高到 137，[Nemotron 3.5 Lightning](models/nemotron_zh-cn.md) 从 149 提高到 162。同样的模型在 A40 上快 6-10%。专家路由、专家加权求和与循环状态现在由 ggml 的融合内核完成；这些内核在最后几位上的舍入不同，因此较长的贪心回答可能与旧版本不同（Lightning 最常见，见其指南 4.4 节）。在 Blackwell 上，部分提升来自让一个内核在前一个内核收尾时就开始，这也是 ggml 的默认行为；不启用这一行为时，三个模型的速度为 172、132 和 158 token/s。只有所用 CUDA 编译器[经过相应检查](../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)的构建才会这样做，目前为 13.0、13.2 与用于构建发行包的 13.4。
+- **[工具调用参数](../FEATURES_zh-cn.md#工具调用--函数调用)** 在每个模型家族的解析器中都按工具声明的 schema 定型。Qwen4 写出的 `<parameter=recursive>` `True` 现在以 `true` 到达客户端，而不是字符串 `"True"`；字符串参数中的数字仍是字符串。
+- **[流式工具调用](../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)** 在模型写出调用名时立即打开（Chat Completions 的 `tool_calls` 增量、Responses 的 `function_call` 条目、Messages 的 `tool_use` 块）；调用结束时完整的、已定型的参数一次性送达。工具调用轮次的第一个增量不再等待整个调用生成完毕。在调用名之后被截断的调用保留空参数，回复不会以工具调用结束。在所有路由上，无论是否流式，被截断或无法解析的调用都不再带着部分参数返回（GLM、Harmony、Muse 与 Inkling 2 曾如此），宿主自己的工具循环也不再执行它。
 - **[Muse-Glimmer 1.5 30B](models/muse-glimmer_zh-cn.md)** 接受文本、图像和带时间信息的视频帧。[INT4 预设](../config/muse-glimmer-1.5-30b.json)包含投影器与 DFlash 2 草稿模型，TensorAgent 的 32 GB 档条目可分别选装这两个文件。测试条件见 [M5 Pro 与 RTX A5000 对比报告](perf/muse-glimmer-1.5-comparison_zh-cn.md)。
 - **[DeepSeek V4.1 Flash 1214](models/deepseek41_zh-cn.md#运行-1214-预设)** 替换了 TensorAgent 中旧的 DeepSeek 条目。七分片 UD-Q2_K_XL 预设已有[四张 A40 上的 CUDA 验证](https://github.com/zhongkaifu/TensorSharp/pull/494)和[单张 A40 上使用主机专家的 Vulkan 文本测试](https://github.com/zhongkaifu/TensorSharp/pull/497)。旧版 1017 基准使用了不同权重。[GLM-5.3-Flash](models/glm_zh-cn.md) 各后端现已统一使用共享解码运行时，包括多节点 `ggml_cuda`。
 - **[CLI 与服务端默认设置](../USAGE_zh-cn.md)** 在 macOS 上选择 `ggml_metal`，Windows 和 Linux 上若构建与设备均支持 CUDA 则优先选择 `ggml_cuda`，否则使用 `ggml_cpu`。普通文本生成可用 `--max-tokens` 限制输出长度，未设上限时可持续到模型停止或上下文用满。`--max-context` 指定上下文硬上限，优先于 `MAX_CONTEXT`。
@@ -117,6 +120,40 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 以下变化跨越多个发布标签。上文的 LTX 2.5、EmbeddingGemma 2、Muse Spark、从任意分片加载分片 GGUF、原生技能发现和最新 MiniMax-H3 改动晚于 `v2026.10.11`；知识集合与生成中引导已包含于该标签。下面保留早期工作的兼容性说明和性能实测记录。
 
+- **Gemma 4 E2B 与 E4B 按发布方的掩码读取图像（2026-12-23）。** 它们的图像行和视频帧行现在是因果注意，与参考实现对
+  `use_bidirectional_attention: null` 的检查点的处理一致；此前它们在所有层上都能读到 prompt 中其他所有多模态行。在 42 个
+  由程序评分的图片、帧序列、音频和视频问题（每个 3 个变体）上，Gemma 4 E4B Q8_0 答对 126 个中的 117 个（此前 109 个），
+  同样文件上的 llama.cpp b13665 为 118 个（M5 Pro，`ggml_metal`），且每个静态图像问题的回答都与 llama.cpp 相同；首 token
+  时间与每张图像占用的 258 个 token 不变。升级后 E2B 与 E4B 的图像回答会发生变化，早期构建为它们写下的前缀缓存不会被复用。
+  12B、26B-A4B 与 31B 保持原有掩码：参考实现的掩码也为它们测量过（120 个回答中，12B 为 116 对 113，26B-A4B 为 112 对
+  118），见 [Gemma 4“图像行如何注意”](models/gemma4_zh-cn.md#图像行如何注意)。纯文本请求不受影响。
+- **Gemma 4 12B、26B-A4B 与 31B 在繁忙的服务器上对图片和视频问题给出相同的回答（2026-12-24）。** 它们的图像行会读取位于
+  其后的多模态行，而与其他请求的 decode 步并行的 prefill 步（256 个 token）可能在这些行之间结束，于是回答取决于负载：
+  26B-A4B 单独服务时答对 120 个问题中的 118 个，另一个客户端的文本同时在解码时只答对 113 个。现在，对任何声明了这类行的
+  模型，一步都不会在模型一起读取的行之间结束。26B-A4B 单独服务与在该负载下的 120 个回答完全相同，另一个客户端的文本解码
+  速度不变（21.5 对 21.8 token/s，最长间隔 410 对 406 ms；M5 Pro，`ggml_metal`）。前缀缓存不再延续读取过其他 prompt
+  图片的图像行。早期构建为这三个检查点写下的前缀缓存不会被复用。纯文本 prompt，以及图像行为因果注意的模型，分步方式不变。
+  见[带多模态输入的 prompt](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#带多模态输入的-prompt分步不落在模型一起读取的行之间)。
+- **已删除旧引擎的遗留代码（2026-12-23）。** 只有已删除的各模型专用引擎才会调用的代码已移除：逐算子的原生 kernel 及其导出
+  （逐层融合 kernel、分块 gated delta-net、训练与梯度算子、单帧 MiniMax-H3 VAE 编码器）、逐算子的张量并行辅助函数、旧 Qwen 3.5 与
+  Gemma 4 模型的 MLX 逐算子入口、直连 CUDA 引擎的分片加载器，以及 V4.1 模型中仅属于 DeepSeek V4 的成员。默认路径没有任何变化。
+  下列环境变量随其选择的路径一并移除，现在设置会让服务端或 CLI 在启动时报错并给出建议（`RemovedEnvironmentVariables`）：
+  `TS_SPEC_TURNS`、`TS_MLX_GDN_ROWS_FUSED`、`TS_HOST_MOE_VERIFY`、`TS_SWA_DECODE_FLAT`、`TS_PREFILL_LEARNED_STEP_CAP`、
+  `TS_INKLING_SPLIT_ROWS`、`TS_INKLING_CAPTURE_ALL`、`TS_MPS_CONV_STAGED`，以及十七个重复拼写（报错信息会给出保留的名字）：
+  `TS_GGML_CUDA_BATCHED_DECODE_ATTN`、`TS_GGML_CUDA_BATCHED_KV_STORES`、`TS_Q4E_CUDA_HC_READ` / `_HC_PIPELINE` /
+  `_HC_ASYNC_TILES` / `_FAST_SLOT_RESET` / `_LAZY_REC_STATE` / `_GREEDY_PREFILL`、八个 prefill 功能的 `TS_Q4E_CUDA_` 拼写
+  （`GDN_PREFILL`、`GDN_PREFILL_NORM`、`PREFILL_CAUSAL_CONV`、`PREFILL_CONV_L2_NORM`、`GDN_PACKED_PREFILL`、
+  `GDN_PACKED_RAGGED_PREFILL`、`SPARSE_PREFILL`、`PREFILL_JOIN`：请使用 `TS_GGML_CUDA_<功能>`）和 `TS_WAN_VAE_CUDNN_CONV`
+  （请使用 `TS_VAE_CUDNN_CONV`）。`TENSOR_PARALLELISM_PLAN.md` 与各模型卡片中关于已移除引擎的章节已删除；放置方式的设计记录见
+  [unified-execution](design/unified-execution.md)。
+- **长 prompt 处理更快，`ggml_cuda` 上的 Gemma 4 提升最大（2026-12-24）。** 在一张 A40 上，Gemma 4 E4B Q8_0 处理 8K token 的 prompt
+  为 10,424 tok/s（此前 7,982），32K 为 9,923（此前 7,203），128K 为 5,965（此前 4,367）；同一文件上的 llama.cpp b13665 分别为
+  9,410、8,799 与 5,431。Qwen4-35B-A3B 处理 64K 为 3,326 tok/s（此前 3,144）。在所有后端上，prompt 最后一步之前的各步只为写入缓存
+  而运行；`ggml_cuda` 在设备上生成这些步的因果掩码；Gemma 4 的各步在 `ggml_cuda` 与 `ggml_vulkan` 上相互重叠
+  （[Gemma 4 第 8 节](models/gemma4_zh-cn.md#8-prefill-与-decode)）。BPE 分词器处理 32K token 由 135 ms 降到 30 ms，token id 不变。
+  共享前缀检查点的文件改为在没有请求运行时写出，产生检查点的请求不再等待写文件。此前用于启用设备端掩码的
+  `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS` 已移除，现在设置会让服务端或 CLI 在启动时报错并给出建议。同时修复：在通过同一份缓存轮换
+  K/V 来服务多个请求的模型上，延续该缓存的对话被换出后，从第二个 token 起回答错误。
 - **GLM-5.3 Flash 运行在共享解码运行时上（2026-12-15；自 2026-12-17 起覆盖所有通道，旧引擎同日删除）。** `glm5next` 描述符现在构建
   `Glm5NextRuntimeModel`，在每个后端（`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、`ggml_vulkan`、`cuda`，以及新增的
   `mlx`）上使用共享运行时的服务契约：KDA 走共享的 gated delta rule，NoPE MLA 以 K = V 的 latent 行缓存，池化 indexer 与

@@ -979,6 +979,11 @@ uses a different template. Flash Next and the Qwen 3.5 example above validate th
 choice and can still return plain text. See [tool-call constraints](../docs/structured_output_grammar.md#required-and-named-tool-calls)
 for thinking and parallel calls.
 
+With the default choice, Qwen4 and LFM3 write what they like until they open a
+call, and are then [held to it](../docs/structured_output_grammar.md#calls-the-model-opens-itself):
+a declared function, its required parameters, values of their types, and the
+close tags.
+
 When the model emits a tool call the response uses OpenAI-style fields:
 
 ```json
@@ -1002,6 +1007,16 @@ When the model emits a tool call the response uses OpenAI-style fields:
 ```
 
 Append the assistant `tool_calls` plus a follow-up `{"role": "tool", "tool_call_id": "...", "content": "..."}` message to continue the loop.
+
+With `"stream": true` a call opens as soon as the model has written its name: one `tool_calls` delta with
+`index`, `id`, `type` and `function.name` and empty `arguments`. When the call is complete, a second delta for the
+same `index` carries the whole `arguments` string at once, typed by the tool's schema (arguments are not streamed
+piece by piece). A call cut off after its name (`max_tokens`) or left unreadable keeps empty `arguments`, which is not
+JSON, and does not make the `finish_reason` `tool_calls` (a call cut off by the budget ends the stream with
+`length`): run a call only when its arguments parse. Such a call may be sent back in the history as it was received:
+empty `arguments` are read as no arguments. A reply that is not streamed does not list such a call in
+`message.tool_calls` at all. DeepSeek V4.1 (DSML), MiniMax M3 and Inkling 2 calls are read only when
+their whole block or message is complete, so each is one delta with name and arguments, as before.
 
 ### Agent clients that run their own tools (pi, Codex, opencode)
 
@@ -1226,6 +1241,12 @@ then one `function_call_output` per call:
 of `input_text` parts. Other item types without a message (`item_reference`, built-in tool calls) are
 skipped with a warning in the server log. `text.format` cannot be combined with `reasoning` or
 `tools` (HTTP 400).
+
+A stream adds a `function_call` item (`response.output_item.added`, `status: "in_progress"`, its `name` and
+`call_id`, empty `arguments`) as soon as the model has written the call's name. When the call is complete it gets
+one `response.function_call_arguments.delta` with the whole arguments, `response.function_call_arguments.done` and
+`response.output_item.done` (`status: "completed"`). A call cut off after its name ends as an item with
+`status: "incomplete"` and empty `arguments`, in a response that is `incomplete`.
 
 Message items take media content parts as well: `{"type": "input_image", "image_url":
 "data:image/...;base64,..."}`, `{"type": "input_audio", "input_audio": {"data": "<base64>",
@@ -1678,8 +1699,10 @@ data: {"type":"message_stop"}
 ```
 
 Reasoning streams as a `thinking` block (`thinking_delta` events, then a `signature_delta` before its
-`content_block_stop`); each tool call is a `tool_use` block whose `input` arrives as one
-`input_json_delta`. `ping` events keep an idle stream open. `message_start` is sent when the first output
+`content_block_stop`); each tool call is a `tool_use` block that starts (`content_block_start` with the
+tool's `name` and `id`) as soon as the model has written the name, and whose whole `input` arrives as one
+`input_json_delta` when the call is complete. A call cut off after its name is a block with no input, and the
+message's `stop_reason` is then `max_tokens`, not `tool_use`. `ping` events keep an idle stream open. `message_start` is sent when the first output
 is ready, so a prompt that does not fit the context is still an HTTP 400; a failure after that ends the
 stream with `event: error` (`{"type": "error", "error": {"type": "api_error", ...}}`).
 
@@ -2743,7 +2766,7 @@ to let clients override those sampling parameters. A server output limit set wit
 | `chat_template_kwargs` | object | null | Supports `enable_thinking` (boolean) and `reasoning_effort`. Conflicting `think` and `enable_thinking` values return HTTP 400. Top-level `reasoning_effort` takes precedence over `reasoning.effort`, which takes precedence over `chat_template_kwargs.reasoning_effort`. |
 | `reasoning_effort`  | string | null | `low`, `medium`, `high`, `xhigh`, plus `minimal` (low), `none` and `off`. Without an explicit thinking switch, the last two disable optional thinking. Other values return HTTP 400. The model determines how each level is applied. |
 | `tool_choice`       | string/object | `auto` | Chat Completions accepts `auto`, `none` (no tools offered), `required` or a named function. See [tool calling](#chat-completions-with-tool-calling) for enforcement by model. |
-| `parallel_tool_calls` | bool | null | When a tool grammar is active, `false` limits the reply to one call. Non-boolean values return HTTP 400. |
+| `parallel_tool_calls` | bool | null | When a tool grammar is active (on Qwen4 and LFM3 also with `auto`), `false` limits the reply to one call. Non-boolean values return HTTP 400. |
 
 `top_k`, `min_p`, `repeat_penalty` / `repetition_penalty`, `repeat_last_n` and `ignore_eos` are
 not part of the OpenAI specification; they are read from the top level the way

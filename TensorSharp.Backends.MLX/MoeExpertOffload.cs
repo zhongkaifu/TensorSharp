@@ -101,14 +101,6 @@ namespace TensorSharp.MLX
             }
         }
 
-        public static void Clear()
-        {
-            lock (_sync)
-            {
-                _offloadableKeys.Clear();
-            }
-        }
-
         /// <summary>
         /// Hint to the OS that the given file-backed mmap region is no longer
         /// needed. Used by the MLX offload path to actively release expert

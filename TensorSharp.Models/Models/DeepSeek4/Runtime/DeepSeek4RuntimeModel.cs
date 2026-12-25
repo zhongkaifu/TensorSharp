@@ -35,10 +35,10 @@ namespace TensorSharp.Models
     /// V4 left the project (D16): V4.1 (<see cref="DeepSeek41RuntimeModel"/>) is the one family built on this class, through
     /// <see cref="DeepSeek41Architecture.CreateRuntimeModel"/> (the descriptor's factory since stage S10).
     /// </summary>
-    internal partial class DeepSeek4RuntimeModel : StandardDecoderModel
+    internal abstract partial class DeepSeek4RuntimeModel : StandardDecoderModel
     {
         /// <summary>The family's name in messages.</summary>
-        private protected virtual string Family => "DeepSeek V4 (shared decoder runtime)";
+        private protected abstract string Family { get; }
 
         private protected readonly int _hc;
         private protected readonly int _sinkhornIters;
@@ -175,7 +175,6 @@ namespace TensorSharp.Models
             $"{_indexerHeads}|{_indexerDim}|{_indexerTopK}|{_hashLayers}|{_expertWeightsScale:R}");
 
         private const int CsaRatio = 4;
-        private const int HcaRatio = 128;
 
         // ---------------------------------------------------------------- the runtime's hooks
 
@@ -214,15 +213,6 @@ namespace TensorSharp.Models
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
             => !info.Name.EndsWith(".ffn_gate_tid2eid.weight", StringComparison.Ordinal) && base.ShouldLoadWeight(info);
 
-        /// <summary>V4's float projections (the hyper-connection mixes and the router, F32) exact on ggml_cuda: there a product of
-        /// 1-3 rows runs as F32 mat-vecs and one of 4 or more on TF32 tiles, so a request's arithmetic followed the number of
-        /// requests sharing its step (the synthetic V4 batched 4 or 8 a step moved 2e-2 from the request alone, 2 a step none),
-        /// and V4's outputs are step functions of these products (cache rounding, the indexer's and the router's top-k). Metal
-        /// and Vulkan keep the products the legacy ran (V4's legacy kept F32 projections exact only for V4.1, so its frozen
-        /// Metal outputs are those of the matrix kernels; whether to make them exact there too is a gate decision). V4.1 takes
-        /// every float projection exact on every GGML GPU backend (<see cref="DeepSeek41RuntimeModel"/>).</summary>
-        protected override bool ExactFloatRowProducts(string weight) => _backend == BackendType.GgmlCuda;
-
         /// <summary>
         /// F32 where the arithmetic is F32 (the legacy engines'): the hyper-connection mixers, the router, the compressors'
         /// position embeddings, every vector. The grouped output LoRA (<c>attn_output_a</c>, stored [group, rank, groups]) keeps
@@ -259,13 +249,7 @@ namespace TensorSharp.Models
                 }
                 if (l < _hashLayers) _tokenExperts[l] = ReadTokenExperts(l);
             }
-            if (HasHeadMixer) _headScale = HostFloats("output_hc_scale.weight", 1);
         }
-
-        /// <summary>V4 mixes the streams for the head with its own gate (<c>output_hc_*</c>); V4.1 has none.</summary>
-        private protected virtual bool HasHeadMixer => true;
-
-        private float[] _headScale;
 
         private protected float[] HostFloats(string name, int atLeast)
         {
@@ -364,13 +348,6 @@ namespace TensorSharp.Models
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
         protected override int EmitStreamInput(GraphStep step, int embedded) => _sinkhorn.Replicate(step, embedded);
 
-        protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
-        {
-            int pre = HcGates(step, layer, stream, site, out context);
-            int collapsed = _sinkhorn.Collapse(step, stream, pre);   // [n, rows]
-            return step.RmsNorm(collapsed, LayerName(layer, $"{(site == BlockSite.Mixer ? "attn" : "ffn")}_norm.weight"));
-        }
-
         /// <summary>
         /// A block's gates from the streams entering it (<see cref="SinkhornHyperConnections.Gates"/> over the site's
         /// <c>hc_{attn|ffn}_*</c> weights): returns its pre gate [hc, rows] and keeps its post gate and Sinkhorn stream mix for
@@ -394,11 +371,6 @@ namespace TensorSharp.Models
                 throw new InvalidOperationException($"{Family} layer {layer}: no hyper-connection gates for the block's output.");
             return _sinkhorn.Write(step, stream, output, gates.Post, gates.Comb);
         }
-
-        /// <summary>The head's mixer: pre = sigmoid(output_hc_fn · rms(streams) · s + b) + eps, the streams collapsed by it, then
-        /// the output norm.</summary>
-        protected override int EmitStreamOutput(GraphStep step, int stream)
-            => step.RmsNorm(HeadCollapse(step, stream, "output_hc_fn.weight", "output_hc_base.weight", _headScale), "output_norm.weight");
 
         // ---------------------------------------------------------------- MoE
 

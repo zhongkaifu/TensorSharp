@@ -61,8 +61,8 @@ namespace TensorSharp.Runtime
             _rng = config?.Seed >= 0 ? new Random(config.Seed) : new Random();
             _vectorizeArgmax = vectorizeArgmax;
             // A sampled draw reads every mask: build each one while the forward runs (GrammarConstraint.PrefetchMasks).
-            // A greedy draw usually needs none (Draw).
-            if (_config.Grammar != null && _config.Temperature > 0f)
+            // A greedy draw usually needs none (Draw), nor does one that is made first and checked.
+            if (_config.Grammar is { ChecksDraws: false } && _config.Temperature > 0f)
                 _config.Grammar.PrefetchMasks = true;
         }
 
@@ -70,6 +70,11 @@ namespace TensorSharp.Runtime
         /// (<see cref="Grammar.GrammarConstraint.KeepsLogit"/>), without building the mask; and those that masked the row.</summary>
         internal int GrammarGreedyKept { get; private set; }
         internal int GrammarGreedyMasked { get; private set; }
+
+        /// <summary>Sampled draws under a grammar that checks them (<see cref="Grammar.GrammarConstraint.ChecksDraws"/>): those
+        /// it kept, and those it refused, drawn again from the masked row.</summary>
+        internal int GrammarSampledKept { get; private set; }
+        internal int GrammarSampledMasked { get; private set; }
 
         /// <summary>
         /// Sample a token from the logits array, applying all configured transformations.
@@ -80,7 +85,9 @@ namespace TensorSharp.Runtime
         /// <summary>True when, for any step that already has at least one
         /// generated token, <see cref="Sample"/> reduces to a plain first-max
         /// argmax over the raw logits after checking TryGetForcedThinkingToken:
-        /// greedy temperature, no grammar, no penalties. The engine checks that
+        /// greedy temperature, no penalties, and no grammar with a part in the next
+        /// draw (one the reply brings in itself has none until then, so the answer
+        /// can change from one token to the next: see <see cref="GreedyTokens"/>). The engine checks that
         /// forced-token override before consuming a device-side argmax, so
         /// ordinary greedy decoding need not materialize host logits.</summary>
         internal bool IsPlainGreedyArgmax =>
@@ -89,8 +96,16 @@ namespace TensorSharp.Runtime
         /// <summary><see cref="IsPlainGreedyArgmax"/> but for <see cref="SuppressedTokens"/>: a first-max argmax over the
         /// raw logits with the suppressed tokens' set to -inf (a device pick that suppresses the same tokens may serve).</summary>
         internal bool IsGreedyArgmaxOverSuppressed =>
-            _config.Temperature <= 0f && _config.Grammar == null && !HasPenalties()
+            _config.Temperature <= 0f && _config.Grammar is null or { ChecksDraws: true, IsIdle: true } && !HasPenalties()
             && _config.ThinkingBudget?.SuppressUnopenedEnd != true;
+
+        /// <summary>
+        /// How many of <paramref name="tokens"/>, the next of the reply in order, a step may forward that picks each row's
+        /// token on the device: a token that brings the request's grammar in needs its row's logits
+        /// (<see cref="Grammar.GrammarConstraint.CountIdle"/>), so neither it nor what follows is counted. All of them
+        /// without such a grammar.
+        /// </summary>
+        internal int GreedyTokens(ReadOnlySpan<int> tokens) => _config.Grammar?.CountIdle(tokens) ?? tokens.Length;
 
         /// <summary>Tokens never drawn: their logits are set to -inf before every other stage (a model's
         /// <c>IReplyTokenPolicy</c>: media placeholders, speech switches). Null or empty for none. A sampler with some is not
@@ -109,12 +124,11 @@ namespace TensorSharp.Runtime
         /// token, as <see cref="Sample"/> writes its array), so the caller hands over a row nothing reads afterwards. The
         /// same draw as <see cref="Sample"/> over a copy of the row: a batched verify's rows each went through a
         /// vocab-sized copy (248,320 floats of Qwen3.8) before their draw. A grammar's mask takes an array, so a sampler with
-        /// a live grammar draws from a copy.
+        /// a grammar in force draws from a copy.
         /// </summary>
         internal int SampleRow(Span<float> logits, IList<int>? generatedTokenIds)
         {
-            var grammar = _config.Grammar;
-            if (grammar != null && !grammar.IsDead)
+            if (_config.Grammar is { IsIdle: false })
             {
                 float[] row = _rowBuffer != null && _rowBuffer.Length == logits.Length ? _rowBuffer : (_rowBuffer = new float[logits.Length]);
                 logits.CopyTo(row);
@@ -158,7 +172,7 @@ namespace TensorSharp.Runtime
             bool firstTokenAllowed = allow != null && allow.Count > 0
                 && (generatedTokenIds == null || generatedTokenIds.Count == 0);
             var grammar = _config.Grammar;
-            if (grammar != null && !grammar.IsDead)
+            if (grammar is { IsIdle: false })
             {
                 float[] masked = array ?? throw new InvalidOperationException("A grammar masks an array of logits.");
                 bool allowEos = grammar.IsComplete;
@@ -176,6 +190,18 @@ namespace TensorSharp.Runtime
                         return pick;
                     }
                     GrammarGreedyMasked++;
+                }
+                // A grammar the reply brought in itself (a tool call): the draw is made as without it and checked, and
+                // only a refused token costs a mask and a second draw (llama.cpp's common_sampler_sample).
+                else if (grammar.ChecksDraws && _config.Temperature > 0f && !firstTokenAllowed)
+                {
+                    int drawn = DrawFromChain(logits, generatedTokenIds);
+                    if (grammar.KeepsLogit(drawn, masked.Length, allowEos))
+                    {
+                        GrammarSampledKept++;
+                        return drawn;
+                    }
+                    GrammarSampledMasked++;
                 }
                 grammar.ApplyMask(masked, allowEos);
             }
@@ -207,6 +233,13 @@ namespace TensorSharp.Runtime
             if (_config.Temperature <= 0f)
                 return GreedyPick(logits, generatedTokenIds);
 
+            return DrawFromChain(logits, generatedTokenIds);
+        }
+
+        /// <summary>A sampled draw (temperature above 0) over <paramref name="logits"/>, which stay as they are.</summary>
+        private int DrawFromChain(Span<float> logits, IList<int>? generatedTokenIds)
+        {
+            int vocabSize = logits.Length;
             // Non-greedy: work on a copy to avoid mutating the caller's buffer.
             float[] scores = _scoreBuffer != null && _scoreBuffer.Length == vocabSize
                 ? _scoreBuffer

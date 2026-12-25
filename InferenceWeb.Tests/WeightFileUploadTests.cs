@@ -21,8 +21,9 @@ namespace InferenceWeb.Tests;
 /// The load's file uploads (GgmlWeightFiles on the discrete GGML devices, CudaQuantizedOps.PreloadQuantizedWeightsFromFiles on
 /// direct CUDA) write a weight's device copy from its range of the model file, by contiguous per-thread 64 MiB jobs, never
 /// from the mapping: the device must hold the FILE's bytes (the host buffer here holds others), every job of a weight that
-/// spans several, under the key a graph binds; a weight already resident is not written again; and a failed read leaves no
-/// device copy behind (nothing unwritten is ever published).
+/// spans several, under the key a graph binds; a weight no file holds as it is goes in the same batch from its host bytes; a
+/// weight already resident is not written again; and a failed read leaves no device copy behind (nothing unwritten is ever
+/// published).
 /// </summary>
 public sealed class WeightFileUploadTests : IDisposable
 {
@@ -119,6 +120,58 @@ public sealed class WeightFileUploadTests : IDisposable
             keyHandle.Free();
             Marshal.FreeHGlobal(hostBig);
             Marshal.FreeHGlobal(hostSmall);
+        }
+    }
+
+    [CudaFact(GgmlBackend = BackendType.GgmlCuda)]
+    public void GgmlCudaDevicesTakeHostHeldWeightsWithTheFilesOnes() => HostHeldWeightsWithTheFilesOnes(GgmlBackendType.Cuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void GgmlVulkanDevicesTakeHostHeldWeightsWithTheFilesOnes() => HostHeldWeightsWithTheFilesOnes(GgmlBackendType.Vulkan);
+
+    /// <summary>
+    /// One batch of a weight no file holds (a fused projection's host copy: 72 MiB, so two jobs of several staging slices, with a
+    /// tail that is no whole slice), a file's weight and a small host-held one: each device copy holds its own source's bytes.
+    /// The host buffers are overwritten after the upload, so what is read back over them can only be the device's.
+    /// </summary>
+    private void HostHeldWeightsWithTheFilesOnes(GgmlBackendType device)
+    {
+        byte[] held = Floats((18L << 20) + 12345, 11), file = Floats((3L << 20) + 77, 12), small = Floats(500, 13);
+        long[] at = WriteFile(Header, file);
+        byte[][] expected = { held, file, small };
+        var host = new IntPtr[3];
+        GgmlGraphExecutor executor = GgmlGraphExecutor.For(device);
+        try
+        {
+            for (int i = 0; i < host.Length; i++)
+            {
+                host[i] = Marshal.AllocHGlobal(expected[i].Length);
+                Marshal.Copy(i == 1 ? Floats(file.Length / 4, 14) : expected[i], 0, host[i], expected[i].Length);
+            }
+            var weights = new List<GgmlWeightFile>
+            {
+                new(host[0], host[0], held.Length, F32, held.Length / 4, 1, 1, 0, -1, 0),
+                new(host[1], host[1], file.Length, F32, file.Length / 4, 1, 1, 0, 0, at[0]),
+                new(host[2], host[2], small.Length, F32, small.Length / 4, 1, 1, 0, -1, 0),
+            };
+            GgmlWeightFilesResult result = GgmlWeightFiles.Upload(weights, new[] { _path }, 4, 0, "weight-files-test");
+            Assert.Equal(new[] { true, true, true }, result.Resident);
+            Assert.Equal(3, result.Uploaded);
+            Assert.Equal((long)held.Length + file.Length + small.Length, result.Bytes);
+            for (int i = 0; i < host.Length; i++)
+            {
+                Marshal.Copy(Floats(expected[i].Length / 4, 20 + i), 0, host[i], expected[i].Length);
+                Assert.True(expected[i].AsSpan().SequenceEqual(DownloadGgml(host[i], expected[i].Length)), $"weight {i}'s device copy holds other bytes");
+            }
+        }
+        finally
+        {
+            foreach (IntPtr buffer in host)
+                if (buffer != IntPtr.Zero)
+                {
+                    executor.Invalidate(buffer);
+                    Marshal.FreeHGlobal(buffer);
+                }
         }
     }
 

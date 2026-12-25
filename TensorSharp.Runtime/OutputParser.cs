@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -223,6 +224,23 @@ namespace TensorSharp.Runtime
         [System.Text.Json.Serialization.JsonIgnore]
         public string? ParseError { get; set; }
 
+        /// <summary>
+        /// Set on a call that ended with the reply: the syntax that closes it was never written.
+        /// It is whole when the model ended the reply itself (a Harmony or Muse ATEM call has no
+        /// other end, and GLM may leave its closing tag out) and unfinished when the reply was
+        /// cut off, whatever could be read of it: <see cref="ParsedOutput.DropCutOffCalls"/>.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool EndedWithReply { get; set; }
+
+        /// <summary>A call that could not be read: its name, and why, for the model to write it again.</summary>
+        internal static ToolCall Unreadable(string name, int index, string problem, string format) => new()
+        {
+            Name = name,
+            Index = index,
+            ParseError = $"The call to {name} could not be read, so it was not run: {problem} Write the whole call again, {format}",
+        };
+
         public override string ToString()
         {
             string args = Arguments != null ? JsonSerializer.Serialize(Arguments) : "{}";
@@ -240,14 +258,34 @@ namespace TensorSharp.Runtime
         public List<ToolCall>? ToolCalls { get; set; }
 
         /// <summary>
-        /// Calls the model wrote out in full (the call's closing tag arrived) that could not be
-        /// read: a parameter whose value ran past its closing tag, JSON that does not parse.
+        /// Calls the model finished (the call's closing tag arrived, or the model ended the reply
+        /// with it) that could not be read: a parameter whose value ran past its closing tag or
+        /// has none, JSON that does not parse.
         /// Each carries its tool name when it was readable and <see cref="ToolCall.ParseError"/>.
         /// They used to vanish with the text around them, so a turn that ended on one came back
         /// empty. Kept apart from <see cref="ToolCalls"/> so that a client running its own tool
         /// loop never receives a call it cannot run; the host's own loop answers them.
         /// </summary>
         public List<ToolCall>? UnreadableToolCalls { get; set; }
+
+        /// <summary>
+        /// For the last result of a reply that was cut off (its token budget ran out): drops the
+        /// calls the model was still writing (<see cref="ToolCall.EndedWithReply"/>), so that half
+        /// a command is run neither by a client nor by the host's own tools. A call that was
+        /// closed before the end stays.
+        /// </summary>
+        public ParsedOutput DropCutOffCalls()
+        {
+            ToolCalls = Closed(ToolCalls);
+            UnreadableToolCalls = Closed(UnreadableToolCalls);
+            return this;
+
+            static List<ToolCall>? Closed(List<ToolCall>? calls)
+            {
+                calls?.RemoveAll(call => call.EndedWithReply);
+                return calls is { Count: > 0 } ? calls : null;
+            }
+        }
 
         /// <summary>
         /// Tool-call body text the model wrote since the last <c>Add</c>, while the call
@@ -261,6 +299,18 @@ namespace TensorSharp.Runtime
         /// <summary>The name of the tool call in progress, once enough of it has been
         /// written to tell. Null outside a call and before the name is complete.</summary>
         public string? ToolCallName { get; set; }
+
+        /// <summary>
+        /// The name of the call the model is writing, set on every result from the moment the
+        /// call's own syntax has fixed it until the call ends: if the call completes, it is
+        /// the next entry of <see cref="ToolCalls"/> and carries exactly this name. A stream
+        /// that shows a call's name before its arguments (the API routes) opens the call on
+        /// it. <see cref="ToolCallName"/> is a progress hint and may be a guess; this is set
+        /// only where name and call cannot come apart and everything written before the call
+        /// has been returned. A parser that cannot promise that leaves it null, and its calls
+        /// surface whole, as before. The call may still never complete (cut off, unreadable).
+        /// </summary>
+        public string? ToolCallStarted { get; set; }
 
         /// <summary>
         /// Answer text that EARLIER results returned as <see cref="Content"/> and that
@@ -331,6 +381,9 @@ namespace TensorSharp.Runtime
         private bool _stripLeadingThinkTag;
         private int _callIndex;
         private readonly Dictionary<string, ToolFunction> _tools = new(StringComparer.Ordinal);
+        // Types every call's arguments by the request's declared schemas, whichever body
+        // shape the model wrote (ToolArgumentTyping).
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         // Stray reasoning after a prompt that closed the block (see
         // ChatProtocol.ThinkingOffReplyMayReason). Zero, the default, leaves the start state
@@ -355,6 +408,9 @@ namespace TensorSharp.Runtime
         // line breaks a call trims. The window and the Markdown rule read this, so a close
         // is decided by the reply and not by how its pieces happened to be cut.
         private readonly StringBuilder _undecidedRaw = new();
+        // The answer's text so far, a line break in place of each call, for the Markdown rule of
+        // FindInvokeBlock. Kept only for a request that declares tools.
+        private readonly StringBuilder _answer = new();
 
         public ChatMlOutputParser()
             : this(0)
@@ -424,6 +480,7 @@ namespace TensorSharp.Runtime
             if (tools != null)
                 foreach (ToolFunction tool in tools)
                     _tools[tool.Name] = tool;
+            _argumentTyper.Reset(tools);
             if (enableThinking)
             {
                 _state = State.CollectingThinking;
@@ -437,6 +494,7 @@ namespace TensorSharp.Runtime
             _started = false;
             _undecided.Clear();
             _undecidedRaw.Clear();
+            _answer.Clear();
         }
 
         /// <summary>
@@ -487,6 +545,13 @@ namespace TensorSharp.Runtime
             // The undecided text a retracting consumer was shown by EARLIER results; what
             // this call adds to it is still in contentSb, not yet on anyone's screen.
             int undecidedShown = _retractable ? _undecided.Length : 0;
+            int noted = 0;   // of contentSb, in _answer
+            void NoteAnswer(string next = "")
+            {
+                if (_tools.Count == 0) return;
+                _answer.Append(contentSb, noted, contentSb.Length - noted).Append(next);
+                noted = contentSb.Length;
+            }
 
             bool keepParsing = true;
             while (keepParsing)
@@ -600,7 +665,26 @@ namespace TensorSharp.Runtime
 
                         int strayClose = FindStrayClose(buf);
                         int callIdx = FindToolCallOpen(buf, done, out string callOpen, out string callClose, out int callPending);
-                        if (callIdx >= 0 && (strayClose < 0 || callIdx < strayClose))
+                        if (FindInvokeBlock(buf, First(strayClose, callIdx, callPending), done) is { } heldBlock)
+                        {
+                            // As the calls below: complete, it shows that the reply is the answer.
+                            int emit = TextBeforeOpenTag(buf, heldBlock.Start);
+                            if (emit > 0) AddUndecided(buf.Substring(0, emit), contentSb);
+                            _undecidedRaw.Append(buf, 0, emit);
+                            if (heldBlock.End >= 0)
+                            {
+                                DecideUndecidedAsAnswer(contentSb);
+                                TakeCalls(heldBlock, toolCalls);
+                                NoteAnswer("\n");
+                                _buffer.Clear().Append(buf.AsSpan(heldBlock.End).TrimStart());
+                                keepParsing = _buffer.Length > 0;
+                            }
+                            else
+                            {
+                                _buffer.Remove(0, emit);
+                            }
+                        }
+                        else if (callIdx >= 0 && (strayClose < 0 || callIdx < strayClose))
                         {
                             // As in CollectingContent, but the text before the call stays
                             // undecided until the call proves complete.
@@ -637,6 +721,7 @@ namespace TensorSharp.Runtime
                             string reasoning = (_undecided.ToString() + buf.Substring(0, strayClose)).Trim();
                             _undecided.Clear();
                             _undecidedRaw.Clear();
+                            _answer.Clear();
                             if (reasoning.Length > 0) thinkingSb.Append(reasoning);
                             string after = buf.Substring(strayClose + 8).TrimStart();
                             _buffer.Clear();
@@ -654,7 +739,7 @@ namespace TensorSharp.Runtime
                         {
                             // Only a possible partial tag stays buffered, so no piece rescans
                             // more than a few characters.
-                            int emit = buf.Length - HoldBackForPartialTag(buf, OpenTagsAnd("</think>"));
+                            int emit = buf.Length - HoldBackForPartialTag(buf, AnswerTagsAnd("</think>"));
                             if (emit > 0)
                             {
                                 AddUndecided(buf.Substring(0, emit), contentSb);
@@ -685,7 +770,38 @@ namespace TensorSharp.Runtime
 
                     case State.CollectingContent:
                         int tcIdx = FindToolCallOpen(buf, done, out string tcOpen, out string tcClose, out int tcUndecided);
-                        if (tcIdx >= 0)
+                        NoteAnswer();
+                        if (FindInvokeBlock(buf, First(tcIdx, tcUndecided), done) is { } block)
+                        {
+                            int emit = TextBeforeOpenTag(buf, block.Start);
+                            if (emit > 0) contentSb.Append(buf, 0, emit);
+                            int body = block.Start + InvokeBlockOpen.Length;
+                            if (block.End >= 0)
+                            {
+                                toolCallTextSb.Append(buf, body + _toolReportedChars, block.BodyEnd - body - _toolReportedChars);
+                                _toolReportedChars = 0;
+                                TakeCalls(block, toolCalls);
+                                NoteAnswer("\n");
+                                _buffer.Clear().Append(buf.AsSpan(block.End).TrimStart());
+                                keepParsing = _buffer.Length > 0;
+                            }
+                            else
+                            {
+                                if (block.Calls.Count > 0)
+                                {
+                                    // It names a declared tool: its body is progress, as in CollectingTool.
+                                    int reportable = buf.Length - HoldBackForPartialTag(buf, InvokeBlockClose) - body;
+                                    if (reportable > _toolReportedChars)
+                                    {
+                                        toolCallTextSb.Append(buf, body + _toolReportedChars, reportable - _toolReportedChars);
+                                        _toolReportedChars = reportable;
+                                    }
+                                    result.ToolCallName ??= block.Calls[^1].Name;
+                                }
+                                _buffer.Remove(0, emit);
+                            }
+                        }
+                        else if (tcIdx >= 0)
                         {
                             string before = buf.Substring(0, tcIdx).TrimEnd();
                             string after = buf.Substring(tcIdx + tcOpen.Length).TrimStart();
@@ -711,7 +827,7 @@ namespace TensorSharp.Runtime
                         }
                         else
                         {
-                            int hold = HoldBackForPartialTag(buf, OpenTagsAnd());
+                            int hold = HoldBackForPartialTag(buf, AnswerTagsAnd());
                             if (hold > 0)
                             {
                                 string emit = buf.Substring(0, buf.Length - hold);
@@ -776,6 +892,7 @@ namespace TensorSharp.Runtime
                                         ParseError = reason,
                                     });
                                 }
+                                NoteAnswer("\n");
                                 _state = State.CollectingContent;
                             }
                             keepParsing = after.Length > 0;
@@ -788,11 +905,16 @@ namespace TensorSharp.Runtime
                             // A close the end search did not recognise (a body it lexed
                             // differently) still ends the body that ends with it.
                             string body = buf.TrimEnd();
-                            if (body.EndsWith(_activeClose, StringComparison.Ordinal))
+                            bool closed = body.EndsWith(_activeClose, StringComparison.Ordinal);
+                            if (closed)
                                 body = body.Substring(0, body.Length - _activeClose.Length);
                             if (_toolOrigin == State.Undecided)
                                 DecideUndecidedAsAnswer(contentSb);
-                            toolCalls.AddRange(ParseToolCalls(body));
+                            foreach (ToolCall call in ParseToolCalls(body))
+                            {
+                                call.EndedWithReply = !closed;
+                                toolCalls.Add(call);
+                            }
                             _buffer.Clear();
                             _state = State.CollectingContent;
                         }
@@ -809,6 +931,10 @@ namespace TensorSharp.Runtime
                                 _toolReportedChars = reportable;
                             }
                             result.ToolCallName ??= ToolCallNameFrom(buf);
+                            // Not for a call inside a reply that is still undecided: the text
+                            // before it is held, and may yet prove to be reasoning.
+                            if (_toolOrigin != State.Undecided)
+                                result.ToolCallStarted ??= StartedCallName(buf);
                         }
                         break;
                 }
@@ -817,6 +943,7 @@ namespace TensorSharp.Runtime
             // Nothing can decide it after the end of the reply: it was the answer.
             if (done && _undecided.Length > 0)
                 DecideUndecidedAsAnswer(contentSb);
+            NoteAnswer();
 
             result.Content = contentSb.ToString();
             result.Thinking = thinkingSb.ToString();
@@ -1141,6 +1268,10 @@ namespace TensorSharp.Runtime
             return tags;
         }
 
+        /// <summary>The tags that end a stretch of the answer: with tools declared, an invoke block's too.</summary>
+        private string[] AnswerTagsAnd(params string[] more)
+            => OpenTagsAnd(_tools.Count > 0 ? [.. more, InvokeBlockOpen] : more);
+
         /// <summary>
         /// The earliest tool-call open tag in <paramref name="buf"/> that starts a call.
         /// With <see cref="OpenTagNeedsCallBody"/>, a tag followed by anything but a call
@@ -1185,6 +1316,136 @@ namespace TensorSharp.Runtime
                 close = bestTag.Close;
                 return best;
             }
+        }
+
+        private const string InvokeBlockOpen = "<function_calls>";
+        private const string InvokeBlockClose = "</function_calls>";
+
+        /// <summary>One or more calls written as an invoke block (<see cref="FindInvokeBlock"/>).</summary>
+        private sealed class InvokeBlock
+        {
+            /// <summary>Where its open tag starts.</summary>
+            public int Start;
+            /// <summary>Where its close tag starts, and where the text after it does; -1 while it is incomplete.</summary>
+            public int BodyEnd = -1, End = -1;
+            /// <summary>Its calls so far, each from the moment its name is complete.</summary>
+            public readonly List<(string Name, List<(string Key, string Value)> Arguments)> Calls = new();
+        }
+
+        /// <summary>
+        /// The first invoke block in <paramref name="buf"/> that starts before <paramref name="before"/> (-1: anywhere):
+        /// <code>
+        /// &lt;function_calls&gt;
+        /// &lt;invoke name="NAME"&gt;
+        /// &lt;parameter name="KEY"&gt;VALUE&lt;/parameter&gt;
+        /// &lt;/invoke&gt;
+        /// &lt;/function_calls&gt;
+        /// </code>
+        /// No template of these families asks for it, but Qwen4-35B-A3B now and then writes a call so in place of
+        /// <c>&lt;tool_call&gt;</c> (recorded on CUDA: 8 of 600 replies that should call a tool here, 9 of 721 from
+        /// llama.cpp), and the client got the markup as the answer. It is a call only where nothing else can be meant: it
+        /// is complete, every name in it is a tool the request declares, and it is not inside a Markdown code block or
+        /// code span (reasoning is never searched). Anything else stays the text it is. A block that may still become one
+        /// is returned incomplete, for the caller to hold, until the reply is <paramref name="done"/>.
+        /// </summary>
+        private InvokeBlock? FindInvokeBlock(string buf, int before, bool done)
+        {
+            if (_tools.Count == 0) return null;
+            int from = 0;
+            while (true)
+            {
+                int start = buf.IndexOf(InvokeBlockOpen, from, StringComparison.Ordinal);
+                if (start < 0 || (before >= 0 && start > before)) return null;
+                from = start + InvokeBlockOpen.Length;
+                var block = new InvokeBlock { Start = start };
+                if ((ReadInvokeBlock(buf, from, block) ?? !done)
+                    && !EndsInsideMarkdownCode((_state == State.Undecided ? _undecidedRaw : _answer) + buf.Substring(0, start)))
+                    return block;
+                _toolReportedChars = 0;   // of a block that was held and is text
+            }
+        }
+
+        /// <summary>Read the block whose open tag ends at <paramref name="pos"/>: true when it is complete, false when it
+        /// cannot become one, null when <paramref name="text"/> ends before that is known.</summary>
+        private bool? ReadInvokeBlock(string text, int pos, InvokeBlock block)
+        {
+            while (true)
+            {
+                bool? opens = Takes("<invoke name=\"");
+                if (opens == false && block.Calls.Count > 0)
+                {
+                    bool? closes = Takes(InvokeBlockClose);
+                    if (closes == true) (block.BodyEnd, block.End) = (pos - InvokeBlockClose.Length, pos);
+                    return closes;
+                }
+                if (opens != true) return opens;
+
+                int nameEnd = text.IndexOf('"', pos);
+                string name = nameEnd < 0 ? text.Substring(pos) : text.Substring(pos, nameEnd - pos);
+                if (nameEnd < 0)
+                    return _tools.Keys.Any(tool => tool.StartsWith(name, StringComparison.Ordinal)) ? null : false;
+                if (!_tools.ContainsKey(name)) return false;
+                pos = nameEnd;
+                opens = Takes("\">", space: false);
+                if (opens != true) return opens;
+                var arguments = new List<(string Key, string Value)>();
+                block.Calls.Add((name, arguments));
+
+                while (true)
+                {
+                    opens = Takes("<parameter name=\"");
+                    if (opens == false)
+                    {
+                        bool? closes = Takes("</invoke>");
+                        if (closes != true) return closes;
+                        break;
+                    }
+                    if (opens == null) return null;
+                    int keyEnd = text.IndexOf('"', pos);
+                    string key = keyEnd < 0 ? text.Substring(pos) : text.Substring(pos, keyEnd - pos);
+                    if (key.AsSpan().IndexOfAny("<>\n") >= 0 || keyEnd == pos) return false;
+                    if (keyEnd < 0) return null;
+                    pos = keyEnd;
+                    opens = Takes("\">", space: false);
+                    if (opens != true) return opens;
+                    const string valueClose = "</parameter>";
+                    int valueEnd = text.IndexOf(valueClose, pos, StringComparison.Ordinal);
+                    if (valueEnd < 0) return null;
+                    arguments.Add((key, text.Substring(pos, valueEnd - pos)));
+                    pos = valueEnd + valueClose.Length;
+                }
+            }
+
+            // Moves past the literal, and the whitespace before it, if the text goes on with them; null when it ends within.
+            bool? Takes(string literal, bool space = true)
+            {
+                int at = pos;
+                while (space && at < text.Length && char.IsWhiteSpace(text[at])) at++;
+                int length = Math.Min(literal.Length, text.Length - at);
+                if (string.CompareOrdinal(text, at, literal, 0, length) != 0) return false;
+                if (length < literal.Length) return null;
+                pos = at + length;
+                return true;
+            }
+        }
+
+        private void TakeCalls(InvokeBlock block, List<ToolCall> toolCalls)
+        {
+            foreach (var (name, arguments) in block.Calls)
+            {
+                var args = new Dictionary<string, object?>();
+                foreach (var (key, value) in arguments) args[key] = TypeXmlValue(name, key, value);
+                toolCalls.Add(new ToolCall { Name = name, Arguments = args, Index = _callIndex++ });
+            }
+        }
+
+        /// <summary>The first of the positions found (a negative one was not), or -1.</summary>
+        private static int First(params ReadOnlySpan<int> positions)
+        {
+            int first = -1;
+            foreach (int position in positions)
+                if (position >= 0 && (first < 0 || position < first)) first = position;
+            return first;
         }
 
         private const string XmlCallOpen = "<function=";
@@ -1233,6 +1494,32 @@ namespace TensorSharp.Runtime
                 }
             }
 
+            m = PythonicToolNameRe.Match(body);
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        /// <summary>
+        /// <see cref="ParsedOutput.ToolCallStarted"/>: the name the completed call will carry,
+        /// read where <see cref="ParseToolCalls"/> will read it. The XML form names the call in
+        /// <c>&lt;function=NAME&gt;</c> at the start of the body; the JSON form when
+        /// <c>"name"</c> is the object's first member (<see cref="ToolCallFromJson"/> takes the
+        /// first); a Python call list in its first call. Any other body has no name until it
+        /// is complete.
+        /// </summary>
+        private static string? StartedCallName(string body)
+        {
+            ReadOnlySpan<char> text = body.AsSpan().TrimStart();
+            if (text.StartsWith(XmlCallOpen, StringComparison.Ordinal))
+            {
+                int close = text.IndexOf('>');
+                if (close < 0) return null;
+                ReadOnlySpan<char> name = text.Slice(XmlCallOpen.Length, close - XmlCallOpen.Length).Trim();
+                return name.Length > 0 ? name.ToString() : null;
+            }
+            Match m = JsonToolNameRe.Match(body);
+            if (m.Success)
+                // An escape would make the written text differ from the name it spells.
+                return m.Groups[1].Value.Contains('\\') ? null : m.Groups[1].Value;
             m = PythonicToolNameRe.Match(body);
             return m.Success ? m.Groups[1].Value : null;
         }
@@ -1289,7 +1576,10 @@ namespace TensorSharp.Runtime
                 {
                     var calls = new List<ToolCall>(pythonic.Count);
                     foreach (var (name, arguments) in pythonic)
+                    {
+                        _argumentTyper.TypeArguments(name, arguments);
                         calls.Add(new ToolCall { Name = name, Arguments = arguments, Index = _callIndex++ });
+                    }
                     return calls;
                 }
                 return Array.Empty<ToolCall>();
@@ -1298,12 +1588,17 @@ namespace TensorSharp.Runtime
 
         private ToolCall? ToolCallFromJson(JsonElement element)
         {
-            if (element.ValueKind != JsonValueKind.Object
-                || !element.TryGetProperty("name", out var nameEl)
-                || nameEl.ValueKind != JsonValueKind.String)
+            if (element.ValueKind != JsonValueKind.Object) return null;
+            // The first "name" member, should the model repeat the key: the one a stream has
+            // already shown (StartedCallName).
+            JsonElement nameEl = default;
+            foreach (var member in element.EnumerateObject())
             {
-                return null;
+                if (!member.NameEquals("name")) continue;
+                nameEl = member.Value;
+                break;
             }
+            if (nameEl.ValueKind != JsonValueKind.String) return null;
             string? name = nameEl.GetString();
             if (string.IsNullOrEmpty(name)) return null;
 
@@ -1313,7 +1608,7 @@ namespace TensorSharp.Runtime
                 if (argsEl.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var prop in argsEl.EnumerateObject())
-                        args[prop.Name] = JsonElementToObject(prop.Value);
+                        args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
                 }
                 else if (argsEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(argsEl.GetString()))
                 {
@@ -1321,20 +1616,20 @@ namespace TensorSharp.Runtime
                     // the Nemotron family's own tool instructions show ("tool_args1"). A
                     // string that is not an object is no call: running the tool with its
                     // arguments silently dropped is worse than not running it.
-                    if (!TryParseArgumentsObject(argsEl.GetString()!, args)) return null;
+                    if (!TryParseArgumentsObject(name, argsEl.GetString()!, args)) return null;
                 }
             }
             return new ToolCall { Name = name, Arguments = args, Index = _callIndex++ };
         }
 
-        private static bool TryParseArgumentsObject(string json, Dictionary<string, object?> args)
+        private bool TryParseArgumentsObject(string name, string json, Dictionary<string, object?> args)
         {
             try
             {
                 using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
                 foreach (var prop in doc.RootElement.EnumerateObject())
-                    args[prop.Name] = JsonElementToObject(prop.Value);
+                    args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
                 return true;
             }
             catch (JsonException)
@@ -1345,9 +1640,12 @@ namespace TensorSharp.Runtime
 
         /// <summary>
         /// Parse the `&lt;function=NAME&gt;&lt;parameter=KEY&gt;VALUE&lt;/parameter&gt;&lt;/function&gt;`
-        /// tool-call body. Declared string parameters preserve their exact text after
-        /// removing the single framing newline on each side. Other values retain the
-        /// JSON scalar/object/array handling used by schema-less callers.
+        /// tool-call body. A value has no type syntax here (the template writes a boolean as
+        /// <c>True</c> and a string bare), so each one is typed by the tool's declared schema
+        /// (<see cref="ToolArgumentTyping"/>): a parameter that allows a string keeps its exact
+        /// text after removing the single framing newline on each side, and <c>True</c> is a
+        /// boolean where the tool declares one. Only a parameter no schema describes is read by
+        /// what its text looks like (<see cref="ParseScalarOrText"/>).
         /// </summary>
         private ToolCall? ParseXmlToolCall(string raw)
         {
@@ -1358,7 +1656,6 @@ namespace TensorSharp.Runtime
 
             string name = raw.Substring(fnOpen.Length, nameEnd - fnOpen.Length).Trim();
             if (name.Length == 0) return null;
-            _tools.TryGetValue(name, out ToolFunction? tool);
 
             var args = new Dictionary<string, object?>();
             const string paramOpen = "<parameter=";
@@ -1379,14 +1676,19 @@ namespace TensorSharp.Runtime
                 // EOS/token limits must not turn a half-written shell command or edit
                 // into a structured call that the agent loop can execute.
                 if (valEnd < 0) return null;
-                string value = raw.Substring(keyEnd + 1, valEnd - keyEnd - 1);
-                bool isString = tool != null && tool.Parameters.TryGetValue(key, out ToolParameter? parameter)
-                    && parameter.Type == "string";
-                args[key] = isString ? RemoveXmlFramingNewlines(value) : ParseScalarOrText(value.Trim());
+                args[key] = TypeXmlValue(name, key, raw.Substring(keyEnd + 1, valEnd - keyEnd - 1));
 
                 pos = valEnd + paramClose.Length;
             }
         }
+
+        private object? TypeXmlValue(string name, string key, string value)
+            => _argumentTyper.TypeText(name, key, value, out object? typed) switch
+            {
+                ToolTextTyping.Value => typed,
+                ToolTextTyping.Text => RemoveXmlFramingNewlines(value),
+                _ => ParseScalarOrText(value.Trim()),
+            };
 
         private static string RemoveXmlFramingNewlines(string value)
         {
@@ -1401,6 +1703,8 @@ namespace TensorSharp.Runtime
             return value.Substring(start, end - start);
         }
 
+        /// <summary>The reading of a value no schema describes: JSON when the text looks like
+        /// JSON (a number, an object, a list, <c>true</c> / <c>false</c> / <c>null</c>), else the text.</summary>
         private static object? ParseScalarOrText(string value)
         {
             if (value.Length == 0) return value;
@@ -1562,6 +1866,9 @@ namespace TensorSharp.Runtime
         // collapsed into one call on the wire.
         private int _callIndex;
 
+        // The request's declared tools: a bare value has no type of its own (ToolArgumentTyping).
+        private readonly ToolArgumentTyper _argumentTyper = new();
+
         public bool HasThinkingSupport => true;
         public bool HasToolSupport => true;
         public bool AlwaysRequired => true;
@@ -1584,6 +1891,7 @@ namespace TensorSharp.Runtime
             _state = State.CollectingContent;
             _toolReportedChars = 0;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
         }
 
         public ParsedOutput Add(string text, bool done)
@@ -1762,7 +2070,7 @@ namespace TensorSharp.Runtime
                             if (buf.Length > _toolReportedChars)
                                 toolCallTextSb.Append(buf, _toolReportedChars, buf.Length - _toolReportedChars);
                             _toolReportedChars = 0;
-                            AcceptGemma4ToolCall(buf, toolCalls, contentSb);
+                            AcceptGemma4ToolCall(buf, toolCalls, contentSb, endOfReply: true);
                             _buffer.Clear();
                             _state = State.CollectingContent;
                         }
@@ -1780,6 +2088,8 @@ namespace TensorSharp.Runtime
                                 _toolReportedChars = reportable;
                             }
                             result.ToolCallName ??= ToolCallNameFrom(buf);
+                            // call:NAME{ is where ParseGemma4ToolCall reads the name too.
+                            result.ToolCallStarted ??= ToolCallNameFrom(buf);
                         }
                         break;
                 }
@@ -1800,12 +2110,13 @@ namespace TensorSharp.Runtime
         /// tool call: the client saw nothing at all and could not tell a refusal from a
         /// parse failure. The raw text at least shows what the model wrote.
         /// </summary>
-        private void AcceptGemma4ToolCall(string raw, List<ToolCall> toolCalls, StringBuilder contentSb)
+        private void AcceptGemma4ToolCall(string raw, List<ToolCall> toolCalls, StringBuilder contentSb, bool endOfReply = false)
         {
-            var tc = ParseGemma4ToolCall(raw);
+            var tc = ParseGemma4ToolCall(raw, _argumentTyper);
             if (tc != null)
             {
                 tc.Index = _callIndex++;
+                tc.EndedWithReply = endOfReply;
                 toolCalls.Add(tc);
             }
             else
@@ -1837,7 +2148,15 @@ namespace TensorSharp.Runtime
         // logger, so Console.Error is the channel.
         private static readonly HashSet<string> GemmaParseFailReported = new(StringComparer.Ordinal);
 
-        private static ToolCall? ParseGemma4ToolCall(string content)
+        /// <summary>
+        /// <c>call:NAME{key:value,...}</c> as a call. Gemma writes a string between
+        /// <c>&lt;|"|&gt;</c> marks, and regularly bare; a bare value reads as JSON when it is a
+        /// JSON number, <c>true</c>, <c>false</c> or <c>null</c> and as a string otherwise
+        /// (<see cref="Gemma4ArgsToJson"/>). That reading is then typed by the tool's declared
+        /// schema: <c>{zip:02139}</c> and <c>{id:12345}</c> are strings where the tool declares
+        /// a string, <c>{deep:True}</c> a boolean where it declares one.
+        /// </summary>
+        private static ToolCall? ParseGemma4ToolCall(string content, ToolArgumentTyper? typer = null)
         {
             content = content.Trim();
             if (!content.StartsWith("call:")) return null;
@@ -1855,7 +2174,9 @@ namespace TensorSharp.Runtime
                 using var doc = JsonDocument.Parse(json);
                 var args = new Dictionary<string, object?>();
                 foreach (var prop in doc.RootElement.EnumerateObject())
-                    args[prop.Name] = ChatMlOutputParser.JsonElementToObject(prop.Value);
+                    args[prop.Name] = typer != null
+                        ? typer.TypeJson(name, prop.Name, prop.Value)
+                        : ChatMlOutputParser.JsonElementToObject(prop.Value);
                 return new ToolCall { Name = name, Arguments = args };
             }
             catch (Exception ex)
@@ -2035,6 +2356,7 @@ namespace TensorSharp.Runtime
         private string? _currentChannel;
         private string? _currentRecipient;
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         private const string MsgStartTag = "<|start|>";
         private const string MsgEndTag = "<|end|>";
@@ -2064,6 +2386,7 @@ namespace TensorSharp.Runtime
             _currentChannel = null;
             _currentRecipient = null;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
 
             // The prompt's generation marker is "<|start|>assistant", so the
             // model's first emitted token is "<|channel|>". Prime the buffer so
@@ -2095,7 +2418,7 @@ namespace TensorSharp.Runtime
                     // turn — from being dropped on the floor.
                     if (done && _state == HState.ParsingContent)
                     {
-                        FinalizeMessage(toolCalls);
+                        FinalizeMessage(result, toolCalls, endOfReply: true);
                         _state = HState.LookingForStart;
                     }
                     break;
@@ -2168,7 +2491,7 @@ namespace TensorSharp.Runtime
                             _buffer.Append(after);
 
                             EmitContent(content, contentSb, thinkingSb, toolTextSb);
-                            FinalizeMessage(toolCalls);
+                            FinalizeMessage(result, toolCalls);
                             _state = HState.LookingForStart;
                             keepParsing = after.Length > 0;
                         }
@@ -2191,7 +2514,7 @@ namespace TensorSharp.Runtime
                         else
                         {
                             if (buf.Length > 0) EmitContent(buf, contentSb, thinkingSb, toolTextSb);
-                            FinalizeMessage(toolCalls);
+                            FinalizeMessage(result, toolCalls, endOfReply: true);
                             _buffer.Clear();
                             _state = HState.LookingForStart;
                         }
@@ -2203,7 +2526,12 @@ namespace TensorSharp.Runtime
             result.Thinking = thinkingSb.ToString();
             result.ToolCallText = toolTextSb.ToString();
             if (IsToolCall())
+            {
+                // The header names the call, and BuildToolCall reads the name from it too.
                 result.ToolCallName = _currentRecipient!.Substring(FunctionPrefix.Length);
+                if (result.ToolCallName.Length > 0)
+                    result.ToolCallStarted = result.ToolCallName;
+            }
             if (toolCalls.Count > 0)
                 result.ToolCalls = toolCalls;
             return result;
@@ -2260,13 +2588,15 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>Finalize the current message: emit a tool call if it targeted functions.*.</summary>
-        private void FinalizeMessage(List<ToolCall> toolCalls)
+        private void FinalizeMessage(ParsedOutput result, List<ToolCall> toolCalls, bool endOfReply = false)
         {
-            if (IsToolCall())
+            if (IsToolCall() && BuildToolCall() is { } call)
             {
-                var tc = BuildToolCall();
-                if (tc != null)
-                    toolCalls.Add(tc);
+                call.EndedWithReply = endOfReply;
+                if (call.ParseError == null)
+                    toolCalls.Add(call);
+                else
+                    (result.UnreadableToolCalls ??= new List<ToolCall>()).Add(call);
             }
             _toolArgs.Clear();
             _currentRecipient = null;
@@ -2284,20 +2614,28 @@ namespace TensorSharp.Runtime
             string raw = _toolArgs.ToString().Trim();
             if (raw.Length > 0)
             {
+                // Arguments that cannot be read are not "no arguments": the call would run
+                // without what the model wrote for it.
+                string? problem = null;
                 try
                 {
                     using var doc = JsonDocument.Parse(raw);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
+                        // JSON carries its own types; the declared schema settles the ones
+                        // the model got wrong ("5" for an integer, 5 for a string).
                         foreach (var prop in doc.RootElement.EnumerateObject())
-                            args[prop.Name] = ChatMlOutputParser.JsonElementToObject(prop.Value);
+                            args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
                     }
+                    else
+                        problem = "its arguments are not a JSON object.";
                 }
-                catch
+                catch (JsonException error)
                 {
-                    // Malformed JSON: surface the call with no parsed arguments
-                    // rather than dropping it entirely.
+                    problem = $"its arguments are not valid JSON ({error.Message}).";
                 }
+                if (problem != null)
+                    return ToolCall.Unreadable(name, _callIndex++, problem, "with all of its arguments in one JSON object.");
             }
             return new ToolCall { Name = name, Arguments = args, Index = _callIndex++ };
         }
@@ -2387,6 +2725,7 @@ namespace TensorSharp.Runtime
         private readonly StringBuilder _buffer = new();
         private bool _thinkingEnabled;
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
 
         public bool HasThinkingSupport => true;
         public bool HasToolSupport => true;
@@ -2397,6 +2736,7 @@ namespace TensorSharp.Runtime
             _buffer.Clear();
             _thinkingEnabled = enableThinking;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
             // The generation prompt already emitted `<think>` (thinking) or
             // `</think>` (not), so the model's own output starts inside the
             // reasoning block or straight in content.
@@ -2548,7 +2888,7 @@ namespace TensorSharp.Runtime
                 if (name.Length > 0 && headerEnd >= 0 && headerEnd < end &&
                     string.IsNullOrWhiteSpace(body.Substring(nameEnd + 1, headerEnd - nameEnd - 1)) &&
                     DeepSeek41OutputParser.TryParseParameters(
-                        body.Substring(headerEnd + 1, end - headerEnd - 1), out var arguments))
+                        body.Substring(headerEnd + 1, end - headerEnd - 1), out var arguments, _argumentTyper, name))
                     toolCalls.Add(new ToolCall { Name = name, Arguments = arguments, Index = _callIndex++ });
                 pos = end + InvokeClose.Length;
             }
@@ -2594,7 +2934,9 @@ namespace TensorSharp.Runtime
         private enum MState { LookingForStart, ParsingHeader, ParsingContent }
 
         private readonly bool _hasCommentaryChannel;
-        private IReadOnlyList<ToolFunction>? _tools;
+        private readonly ToolArgumentTyper _argumentTyper = new();
+        // ParsedOutput.ToolCallStarted of the call message being read.
+        private string? _startedCall;
 
         public MuseGlimmerOutputParser() : this(hasCommentaryChannel: false) { }
 
@@ -2627,7 +2969,8 @@ namespace TensorSharp.Runtime
 
         public void Init(bool enableThinking, List<ToolFunction>? tools)
         {
-            _tools = tools;
+            _argumentTyper.Reset(tools);
+            _startedCall = null;
             _buffer.Clear();
             _toolArgs.Clear();
             _state = MState.ParsingHeader;
@@ -2643,12 +2986,14 @@ namespace TensorSharp.Runtime
         {
             // The thinking-off, tool-free prompt can finish the answer header before
             // sampling. Its first generated letter is then content, not a partial
-            // routing header to buffer until the next control tag or stream end.
-            if (string.Equals(suffix, " to=user<|message|>", StringComparison.Ordinal))
-            {
-                _currentRecipient = "user";
-                _state = MState.ParsingContent;
-            }
+            // routing header to buffer until the next control tag or stream end. The
+            // header is the last one: a closed reasoning message may precede it, or
+            // more of the prompt when a caller passes its whole tail.
+            if (suffix == null || !suffix.EndsWith(HeaderEndTag, StringComparison.Ordinal))
+                return;
+            int start = suffix.LastIndexOf(MsgStartTag, StringComparison.Ordinal);
+            ParseHeader(suffix[(start < 0 ? 0 : start + MsgStartTag.Length)..^HeaderEndTag.Length]);
+            _state = MState.ParsingContent;
         }
 
         public ParsedOutput Add(string text, bool done)
@@ -2669,7 +3014,7 @@ namespace TensorSharp.Runtime
                 {
                     if (done && _state == MState.ParsingContent)
                     {
-                        FinalizeMessage(toolCalls);
+                        FinalizeMessage(result, toolCalls, endOfReply: true);
                         _state = MState.LookingForStart;
                     }
                     break;
@@ -2766,7 +3111,7 @@ namespace TensorSharp.Runtime
                             string after = buf.Substring(endIdx + tagLen);
                             _buffer.Clear();
                             _buffer.Append(after);
-                            FinalizeMessage(toolCalls);
+                            FinalizeMessage(result, toolCalls);
                             _state = MState.LookingForStart;
                             keepParsing = after.Length > 0;
                         }
@@ -2790,7 +3135,7 @@ namespace TensorSharp.Runtime
                         {
                             EmitContent(buf, contentSb, thinkingSb, toolTextSb);
                             _buffer.Clear();
-                            FinalizeMessage(toolCalls);
+                            FinalizeMessage(result, toolCalls, endOfReply: true);
                             _state = MState.LookingForStart;
                         }
                         break;
@@ -2801,7 +3146,14 @@ namespace TensorSharp.Runtime
             result.Thinking = thinkingSb.ToString();
             result.ToolCallText = toolTextSb.ToString();
             if (IsToolCall())
+            {
                 result.ToolCallName = _currentRecipient;
+                // The call is named by its invoke element when it has one (BuildAtemToolCall),
+                // which a call opens with: until that is written the name is not final.
+                if (_startedCall == null && _toolArgs.Length <= MaxInvokeNameSearch)
+                    _startedCall = AtemInvokeName(_toolArgs.ToString());
+                result.ToolCallStarted = _startedCall;
+            }
             if (toolCalls.Count > 0)
                 result.ToolCalls = toolCalls;
             return result;
@@ -2870,15 +3222,35 @@ namespace TensorSharp.Runtime
             else contentSb.Append(content);
         }
 
-        private void FinalizeMessage(List<ToolCall> toolCalls)
+        private void FinalizeMessage(ParsedOutput result, List<ToolCall> toolCalls, bool endOfReply = false)
         {
-            if (IsToolCall())
+            if (IsToolCall()
+                && BuildAtemToolCall(_currentRecipient!, _toolArgs.ToString(), _callIndex, _argumentTyper) is { } call)
             {
-                var tc = BuildAtemToolCall(_currentRecipient!, _toolArgs.ToString(), _callIndex, _tools);
-                if (tc != null) { toolCalls.Add(tc); _callIndex++; }
+                _callIndex++;
+                call.EndedWithReply = endOfReply;
+                if (call.ParseError == null)
+                    toolCalls.Add(call);
+                else
+                    (result.UnreadableToolCalls ??= new List<ToolCall>()).Add(call);
             }
             _toolArgs.Clear();
             _currentRecipient = null;
+            _startedCall = null;
+        }
+
+        // The invoke element opens the call's body; a body this long without one has none.
+        private const int MaxInvokeNameSearch = 512;
+
+        /// <summary>The name in the body's first <c>&lt;atem:invoke name="..."&gt;</c>, once it is complete.</summary>
+        private static string? AtemInvokeName(string body)
+        {
+            const string invokeOpen = "<atem:invoke name=\"";
+            int inv = body.IndexOf(invokeOpen, StringComparison.Ordinal);
+            if (inv < 0) return null;
+            int nameStart = inv + invokeOpen.Length;
+            int nameEnd = body.IndexOf('"', nameStart);
+            return nameEnd > nameStart ? body.Substring(nameStart, nameEnd - nameStart) : null;
         }
 
         /// <summary>
@@ -2888,32 +3260,20 @@ namespace TensorSharp.Runtime
         ///   <atem:parameter name="k">v</atem:parameter>
         /// </atem:invoke></atem:function_calls>
         /// ]]>
-        /// Declared string parameters are kept verbatim, as the template renders
-        /// them. Other values are JSON-decoded when possible, with a text fallback
-        /// for incomplete or untyped calls.
+        /// ATEM has no quote delimiter for strings, so each value is typed by the tool's
+        /// declared schema (<see cref="ToolArgumentTyping"/>): for a string schema
+        /// <c>null</c>, <c>123</c> or even <c>"Paris"</c> are literal text, kept verbatim as
+        /// the template renders them (llama.cpp's schema-directed Muse parameter parser), and
+        /// <c>True</c> is a boolean where the tool declares one. A parameter no schema
+        /// describes is JSON-decoded when its text looks like JSON, else kept as text.
+        /// A body with a parameter that is never closed is an unreadable call
+        /// (<see cref="ToolCall.ParseError"/>), not a call without that parameter.
         /// </summary>
         internal static ToolCall? BuildAtemToolCall(string recipient, string body, int index,
-            IReadOnlyList<ToolFunction>? tools = null)
+            ToolArgumentTyper? typer = null)
         {
-            string name = recipient;
-            const string invokeOpen = "<atem:invoke name=\"";
-            int inv = body.IndexOf(invokeOpen, StringComparison.Ordinal);
-            if (inv >= 0)
-            {
-                int nameStart = inv + invokeOpen.Length;
-                int nameEnd = body.IndexOf('"', nameStart);
-                if (nameEnd > nameStart) name = body.Substring(nameStart, nameEnd - nameStart);
-            }
+            string name = AtemInvokeName(body) ?? recipient;
             if (string.IsNullOrEmpty(name)) return null;
-
-            ToolFunction? definition = null;
-            if (tools != null)
-                foreach (var tool in tools)
-                    if (string.Equals(tool.Name, name, StringComparison.Ordinal))
-                    {
-                        definition = tool;
-                        break;
-                    }
 
             var args = new Dictionary<string, object?>();
             const string paramOpen = "<atem:parameter name=\"";
@@ -2925,23 +3285,30 @@ namespace TensorSharp.Runtime
                 if (p < 0) break;
                 int keyStart = p + paramOpen.Length;
                 int keyEnd = body.IndexOf('"', keyStart);
-                if (keyEnd < 0) break;
-                int valStart = body.IndexOf('>', keyEnd);
-                if (valStart < 0) break;
+                int valStart = keyEnd < 0 ? -1 : body.IndexOf('>', keyEnd);
+                if (valStart < 0)
+                    return Unreadable("an <atem:parameter> tag is never closed.");
                 valStart++;
-                int valEnd = body.IndexOf(paramClose, valStart, StringComparison.Ordinal);
-                if (valEnd < 0) break;
                 string key = body.Substring(keyStart, keyEnd - keyStart);
+                int valEnd = body.IndexOf(paramClose, valStart, StringComparison.Ordinal);
+                if (valEnd < 0)
+                    return Unreadable($"the {key} argument has no </atem:parameter>.");
                 string raw = body.Substring(valStart, valEnd - valStart);
-                // ATEM has no quote delimiter for strings. For a string schema,
-                // null, 123, or even "Paris" are literal text, not JSON values.
-                // Match llama.cpp's schema-directed Muse parameter parser.
-                bool isString = definition?.Parameters?.TryGetValue(key, out var parameter) == true
-                    && string.Equals(parameter.Type, "string", StringComparison.Ordinal);
-                args[key] = isString ? raw : ParseAtemValue(raw);
+                object? typed = null;
+                ToolTextTyping typing = typer == null
+                    ? ToolTextTyping.Untyped : typer.TypeText(name, key, raw, out typed);
+                args[key] = typing switch
+                {
+                    ToolTextTyping.Value => typed,
+                    ToolTextTyping.Text => raw,
+                    _ => ParseAtemValue(raw),
+                };
                 pos = valEnd + paramClose.Length;
             }
             return new ToolCall { Name = name, Arguments = args, Index = index };
+
+            ToolCall Unreadable(string problem) => ToolCall.Unreadable(name, index, problem,
+                "each argument as <atem:parameter name=\"KEY\">VALUE</atem:parameter> with its complete value before </atem:invoke>.");
         }
 
         private static object? ParseAtemValue(string raw)
@@ -3036,6 +3403,7 @@ namespace TensorSharp.Runtime
         private readonly StringBuilder _buffer = new();
         private bool _thinkingEnabled;
         private int _callIndex;
+        private readonly ToolArgumentTyper _argumentTyper = new();
         private readonly bool _promptAlwaysOpensThinking;
         private bool _sawThinkClose;
         // The unrequested block has shown prose, so it is reasoning: stream it.
@@ -3060,6 +3428,7 @@ namespace TensorSharp.Runtime
             _buffer.Clear();
             _thinkingEnabled = enableThinking;
             _callIndex = 0;
+            _argumentTyper.Reset(tools);
             _sawThinkClose = false;
             _unrequestedBlockIsReasoning = false;
             _state = enableThinking || _promptAlwaysOpensThinking ? State.Thinking : State.Content;
@@ -3222,7 +3591,7 @@ namespace TensorSharp.Runtime
                         int endIdx = buf.IndexOf(CallClose, StringComparison.Ordinal);
                         if (endIdx >= 0)
                         {
-                            ParseGlmToolCall(buf.Substring(0, endIdx), toolCalls);
+                            ParseGlmToolCall(buf.Substring(0, endIdx), result, toolCalls);
                             string after = buf.Substring(endIdx + CallClose.Length);
                             _buffer.Clear();
                             _buffer.Append(after);
@@ -3231,12 +3600,21 @@ namespace TensorSharp.Runtime
                         }
                         else if (done)
                         {
-                            // Generation stopped inside the block (token budget, or
-                            // EOS right after the last argument): surface whatever
-                            // completed rather than dropping the call.
-                            ParseGlmToolCall(buf, toolCalls);
+                            // Generation stopped inside the block: after EOS right behind
+                            // the last argument the call is whole without its closing tag;
+                            // a value that was never closed makes it unreadable.
+                            ParseGlmToolCall(buf, result, toolCalls, endOfReply: true);
                             _buffer.Clear();
                             _state = State.Content;
+                        }
+                        else
+                        {
+                            // The name ends where the first argument begins, which is also
+                            // where ParseGlmToolCall reads it.
+                            int startedNameEnd = buf.IndexOf("<arg_key>", StringComparison.Ordinal);
+                            string startedName = startedNameEnd > 0 ? buf.Substring(0, startedNameEnd).Trim() : string.Empty;
+                            if (startedName.Length > 0)
+                                result.ToolCallStarted = startedName;
                         }
                         break;
                     }
@@ -3251,9 +3629,11 @@ namespace TensorSharp.Runtime
 
         /// <summary>
         /// Body of one &lt;tool_call&gt; block: the function name, then alternating
-        /// &lt;arg_key&gt;/&lt;arg_value&gt; pairs.
+        /// &lt;arg_key&gt;/&lt;arg_value&gt; pairs. The call's closing tag also ends a value
+        /// that lacks its own; at the end of the reply (<paramref name="endOfReply"/>) nothing
+        /// does, and half a value is no argument.
         /// </summary>
-        private void ParseGlmToolCall(string body, List<ToolCall> toolCalls)
+        private void ParseGlmToolCall(string body, ParsedOutput result, List<ToolCall> toolCalls, bool endOfReply = false)
         {
             const string keyOpen = "<arg_key>";
             const string keyClose = "</arg_key>";
@@ -3266,30 +3646,50 @@ namespace TensorSharp.Runtime
                 return;
 
             var args = new Dictionary<string, object?>();
+            string? problem = null;
             int pos = firstKey < 0 ? body.Length : firstKey;
             while (pos < body.Length)
             {
                 int ks = body.IndexOf(keyOpen, pos, StringComparison.Ordinal);
                 if (ks < 0) break;
                 int ke = body.IndexOf(keyClose, ks + keyOpen.Length, StringComparison.Ordinal);
-                if (ke < 0) break;
+                if (ke < 0) { problem = "an argument's name has no </arg_key>."; break; }
                 string key = body.Substring(ks + keyOpen.Length, ke - ks - keyOpen.Length).Trim();
 
                 int vs = body.IndexOf(valOpen, ke + keyClose.Length, StringComparison.Ordinal);
-                if (vs < 0) break;
+                if (vs < 0) { problem = $"the {key} argument has no <arg_value>."; break; }
                 int ve = body.IndexOf(valClose, vs + valOpen.Length, StringComparison.Ordinal);
+                if (ve < 0 && endOfReply) { problem = $"the {key} argument has no </arg_value>."; break; }
                 string raw = ve < 0
                     ? body.Substring(vs + valOpen.Length)
                     : body.Substring(vs + valOpen.Length, ve - vs - valOpen.Length);
 
+                // The template writes a string bare and everything else as JSON, so the
+                // text alone cannot tell "2026" from 2026: the tool's declared schema does
+                // (ToolArgumentTyping). A declared string is the exact text between the tags,
+                // leading indentation included; a parameter no schema describes is read by
+                // what its text looks like.
                 if (key.Length > 0)
-                    args[key] = ParseJsonValue(raw.Trim());
+                    args[key] = _argumentTyper.TypeText(name, key, raw, out object? typed) switch
+                    {
+                        ToolTextTyping.Value => typed,
+                        ToolTextTyping.Text => raw,
+                        _ => ParseJsonValue(raw.Trim()),
+                    };
 
                 if (ve < 0) break;
                 pos = ve + valClose.Length;
             }
 
-            toolCalls.Add(new ToolCall { Name = name, Arguments = args, Index = _callIndex++ });
+            if (problem == null)
+            {
+                toolCalls.Add(new ToolCall { Name = name, Arguments = args, Index = _callIndex++, EndedWithReply = endOfReply });
+                return;
+            }
+            ToolCall unreadable = ToolCall.Unreadable(name, _callIndex++, problem,
+                "each argument as <arg_key>KEY</arg_key><arg_value>VALUE</arg_value> with its complete value before </tool_call>.");
+            unreadable.EndedWithReply = endOfReply;
+            (result.UnreadableToolCalls ??= new List<ToolCall>()).Add(unreadable);
         }
 
         /// <summary>

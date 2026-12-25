@@ -30,11 +30,13 @@ public sealed class NemotronHFollowUpReuseTests
     [Theory]
     [InlineData(false, "<think></think>")]
     [InlineData(true, "<think>\n")]
-    public void TheGenerationSuffix_DependsOnTheTemplate(bool thinking, string suffix)
+    public void TheGenerationSuffix_IsTheSameForBothTemplates(bool thinking, string suffix)
     {
         Assert.Equal(suffix, KVCachePromptRenderer.GetAssistantGenerationSuffix("nemotron_h", thinking, ReasoningTemplate));
-        Assert.Equal(string.Empty, KVCachePromptRenderer.GetAssistantGenerationSuffix("nemotron_h", thinking, ChatMlTemplate));
-        Assert.Equal(string.Empty, KVCachePromptRenderer.GetAssistantGenerationSuffix("nemotron_h", thinking));
+        // With an empty one a ChatML turn generated with thinking on went back without its "<think>\n":
+        // NemotronChatTemplateParityTests renders both published ChatML templates' follow-ups.
+        Assert.Equal(suffix, KVCachePromptRenderer.GetAssistantGenerationSuffix("nemotron_h", thinking, ChatMlTemplate));
+        Assert.Equal(suffix, KVCachePromptRenderer.GetAssistantGenerationSuffix("nemotron_h", thinking));
     }
 
     [Theory]

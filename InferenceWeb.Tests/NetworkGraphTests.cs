@@ -886,6 +886,53 @@ public sealed class NetworkGraphTests
     }
 
     [Fact]
+    public void ManagedFailedProgramIsNotReplayed() => FailedProgramIsNotReplayed(Lane.Managed);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void GgmlCudaFailedProgramIsNotReplayed() => FailedProgramIsNotReplayed(Lane.GgmlCuda);
+
+    [CudaFact]
+    public void DirectCudaFailedProgramIsNotReplayed() => FailedProgramIsNotReplayed(Lane.Cuda);
+
+    /// <summary>A program whose run failed leaves the cache (natively a graph the device had no memory for is half built, and was
+    /// built into again), the other shapes' stay; a run that found no memory gives back what the network keeps for other
+    /// shapes and is made once more.</summary>
+    private static void FailedProgramIsNotReplayed(Lane lane)
+    {
+        using var c = new LaneContext(lane);
+        var rng = new Random(22);
+        MakeProductWeight(c.Weights, "w", GraphFormat.F16, 64, 32, rng);
+        float[] w = c.Weights.ReadF32("w");
+        void RunRows(int rows)
+        {
+            float[] x = Rand(rng, 64 * rows);
+            AssertClose(MatMulRef(w, 64, 32, x, rows), c.Run(b => b.Linear(b.Input(x, 64, rows), "w")), 6e-3, $"{lane} rows {rows}");
+        }
+        void FailOnce(string error) => c.Graph.RunFailureForTests = () =>
+        {
+            c.Graph.RunFailureForTests = null;
+            return error;
+        };
+        bool replays = c.Graph.Executor.Capabilities.Replays;
+        RunRows(5);
+        RunRows(9);
+        Assert.Equal(replays ? 2 : 0, c.Graph.CachedPlans);
+
+        FailOnce("the device is gone");
+        Assert.Contains("the device is gone", Assert.Throws<InvalidOperationException>(() => RunRows(5)).Message);
+        Assert.Equal(replays ? 1 : 0, c.Graph.CachedPlans);
+        int builds = c.Graph.Builds;
+        RunRows(5);
+        Assert.Equal(builds + 1, c.Graph.Builds);
+
+        FailOnce("failed to allocate the graph's compute memory");
+        if (replays) RunRows(9);
+        else Assert.Throws<InvalidOperationException>(() => RunRows(9));
+        Assert.Equal(replays ? 1 : 0, c.Graph.CachedPlans);
+        RunRows(9);
+    }
+
+    [Fact]
     public void ProgramWithoutOutputIsRefused()
     {
         using var c = new LaneContext(Lane.Managed);

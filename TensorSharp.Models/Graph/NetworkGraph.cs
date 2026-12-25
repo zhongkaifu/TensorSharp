@@ -167,7 +167,7 @@ namespace TensorSharp.Models.Graph
         /// <summary>
         /// Emit the call with <paramref name="emit"/> and run it; returns the outputs' F32 values in the order
         /// <see cref="NetworkBuilder.Output"/> declared them. The arrays of a cached program are rewritten by its next run: copy
-        /// what must outlive the next call of this network.
+        /// what must outlive the next call of this network (or <see cref="Carry"/> it over calls that may come in between).
         /// </summary>
         public float[][] Run(Action<NetworkBuilder> emit) => RunCore(emit, keepTensors: false, out _);
 
@@ -197,69 +197,148 @@ namespace TensorSharp.Models.Graph
         private float[][] RunCore(Action<NetworkBuilder> emit, bool keepTensors, out Tensor[] kept)
         {
             ArgumentNullException.ThrowIfNull(emit);
-            kept = null;
             lock (_sync)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                bool cache = Executor.Capabilities.Replays && MaxCachedPlans > 0;
-                NetworkBuilder step = null;
-                IGraphPlan plan = null;
-                bool owned = false;
+                bool holdsPrograms = _plans.Count > 0, noMemory = false;
+                kept = null;
+                string error = null;
                 try
                 {
-                    if (cache && _plans.Count > 0)
-                    {
-                        // A signature pass: nothing recorded but the hash and this call's inputs.
-                        step = new NetworkBuilder(this, record: false);
-                        emit(step);
-                        if (_plans.TryGetValue(step.Signature, out plan))
-                        {
-                            _lru.Remove(step.Signature);
-                            _lru.AddFirst(step.Signature);
-                            Replays++;
-                        }
-                        else
-                        {
-                            step.Dispose();
-                            step = null;
-                        }
-                    }
-                    if (plan == null)
-                    {
-                        step = new NetworkBuilder(this, record: true);
-                        emit(step);
-                        if (step.OutputCount == 0) throw new InvalidOperationException($"{Name}: the emitted program declares no output");
-                        GraphProgram program = step.ToProgram(replayable: cache, reorder: cache && Reorder);
-                        plan = Executor.Compile(program);
-                        Builds++;
-                        if (cache)
-                        {
-                            _plans[step.Signature] = plan;
-                            _lru.AddFirst(step.Signature);
-                            Trim();
-                        }
-                        else
-                        {
-                            owned = true;
-                        }
-                    }
-                    LastNodeCount = step.NodeCount;
-                    var keep = keepTensors ? plan as IGraphTensorOutputs : null;
-                    if (plan is IGraphTensorOutputs outputs) outputs.KeepTensors = keep != null;
-                    if (!step.Run(plan))
-                        throw new InvalidOperationException($"{Name}: the graph run failed on {Executor.GetType().Name}: {plan.LastError}");
-                    Runs++;
-                    if (keep != null)
-                    {
-                        kept = new Tensor[plan.Outputs.Length];
-                        for (int i = 0; i < kept.Length; i++) kept[i] = keep.TakeOutput(i);
-                    }
-                    return plan.Outputs;
+                    if (TryRun(emit, keepTensors, out float[][] outputs, out kept, out error)) return outputs;
+                    noMemory = holdsPrograms && DeviceMemoryFailure.Is(error);
                 }
-                finally
+                catch (Exception ex) when (holdsPrograms && DeviceMemoryFailure.Is(ex))
                 {
-                    step?.Dispose();
-                    if (owned) plan?.Dispose();
+                    noMemory = true;
+                }
+                // The compute memory this network's own programs keep for other input shapes is the first to go.
+                if (noMemory)
+                {
+                    ClearCache();
+                    if (TryRun(emit, keepTensors, out float[][] outputs, out kept, out error)) return outputs;
+                }
+                throw new InvalidOperationException($"{Name}: the graph run failed on {Executor.GetType().Name}: {error}");
+            }
+        }
+
+        /// <summary>Tests: a run's failure in the executor's words, or null (the run goes to the executor).</summary>
+        internal Func<string> RunFailureForTests { get; set; }
+
+        /// <summary>Values of this network's last run that their caller still reads after others may have called it: the program's
+        /// own array, or the copy a run made before it rewrote that array.</summary>
+        internal sealed class CarriedOutput
+        {
+            internal float[] Values;
+        }
+
+        private readonly List<CarriedOutput> _carried = new();
+
+        /// <summary>Times a run copied carried values aside: only where it was about to rewrite them.</summary>
+        internal int CarriedCopies { get; private set; }
+
+        /// <summary>Keep <paramref name="output"/>'s values over the calls that may come until <see cref="Take"/>.</summary>
+        internal CarriedOutput Carry(float[] output)
+        {
+            ArgumentNullException.ThrowIfNull(output);
+            var carried = new CarriedOutput { Values = output };
+            lock (_sync) _carried.Add(carried);
+            return carried;
+        }
+
+        /// <summary>The values <see cref="Carry"/> kept, for the caller's next call.</summary>
+        internal float[] Take(CarriedOutput carried)
+        {
+            lock (_sync) _carried.Remove(carried);
+            return carried.Values;
+        }
+
+        /// <summary>One run; false with the executor's error where it failed. A program whose run failed is not kept: a graph the
+        /// backend had no memory for is half built, and would be built into again.</summary>
+        private bool TryRun(Action<NetworkBuilder> emit, bool keepTensors, out float[][] outputs, out Tensor[] kept, out string error)
+        {
+            outputs = null;
+            kept = null;
+            error = null;
+            bool cache = Executor.Capabilities.Replays && MaxCachedPlans > 0;
+            NetworkBuilder step = null;
+            IGraphPlan plan = null;
+            bool owned = false, ran = false;
+            (ulong, ulong) signature = default;
+            try
+            {
+                if (cache && _plans.Count > 0)
+                {
+                    // A signature pass: nothing recorded but the hash and this call's inputs.
+                    step = new NetworkBuilder(this, record: false);
+                    emit(step);
+                    if (_plans.TryGetValue(step.Signature, out plan))
+                    {
+                        _lru.Remove(step.Signature);
+                        _lru.AddFirst(step.Signature);
+                        Replays++;
+                    }
+                    else
+                    {
+                        step.Dispose();
+                        step = null;
+                    }
+                }
+                if (plan == null)
+                {
+                    step = new NetworkBuilder(this, record: true);
+                    emit(step);
+                    if (step.OutputCount == 0) throw new InvalidOperationException($"{Name}: the emitted program declares no output");
+                    GraphProgram program = step.ToProgram(replayable: cache, reorder: cache && Reorder);
+                    plan = Executor.Compile(program);
+                    Builds++;
+                    if (cache)
+                    {
+                        _plans[step.Signature] = plan;
+                        _lru.AddFirst(step.Signature);
+                        Trim();
+                    }
+                    else
+                    {
+                        owned = true;
+                    }
+                }
+                signature = step.Signature;
+                LastNodeCount = step.NodeCount;
+                var keep = keepTensors ? plan as IGraphTensorOutputs : null;
+                if (plan is IGraphTensorOutputs tensors) tensors.KeepTensors = keep != null;
+                // A tower's weights are placed by its first run: media preparation makes their room before the first of them goes.
+                MediaRoomRequest.Encoding?.Places(step.UnplacedWeightBytes());
+                foreach (CarriedOutput carried in _carried)
+                {
+                    if (plan.Outputs == null || Array.IndexOf(plan.Outputs, carried.Values) < 0) continue;
+                    carried.Values = (float[])carried.Values.Clone();
+                    CarriedCopies++;
+                }
+                error = RunFailureForTests?.Invoke();
+                if (error != null || !step.Run(plan))
+                {
+                    error ??= plan.LastError;
+                    return false;
+                }
+                ran = true;
+                Runs++;
+                if (keep != null)
+                {
+                    kept = new Tensor[plan.Outputs.Length];
+                    for (int i = 0; i < kept.Length; i++) kept[i] = keep.TakeOutput(i);
+                }
+                outputs = plan.Outputs;
+                return true;
+            }
+            finally
+            {
+                step?.Dispose();
+                if (owned) plan?.Dispose();
+                else if (plan != null && !ran && _plans.Remove(signature))
+                {
+                    _lru.Remove(signature);
+                    plan.Dispose();
                 }
             }
         }

@@ -45,6 +45,8 @@ public sealed class MuseGlimmerRuntimeKvTests(ITestOutputHelper output)
             {
                 using var model = (StandardDecoderModel)MuseGlimmerArchitecture.CreateRuntimeModel(path, backend);
                 prompt ??= BuildPrompt(model, promptLength);
+                // (The primary may start at a fresh slot's cells, whatever the window: PrimaryCacheAllocationLength.)
+                if (model.ActiveCacheCapacityForTests < initial) model.PrepareForPrefill(initial);
                 var (step, capacity) = start(model, prompt);
                 int first = capacity();
                 var digests = new List<(string, int)>(steps);

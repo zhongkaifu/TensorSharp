@@ -32,8 +32,38 @@ namespace TensorSharp.Models.QwenImage21
                 layerSplitBackends: new[] { BackendType.GgmlCuda }),
             SupportsDistributedTensorParallel = false,
             DetectFromTensors = LooksLikeVersion21,
+            // A quantized ComfyUI release (Comfy-Org/Qwen-Image-2.1 qwen_image_2.1[_turbo]_int8_convrot.safetensors): the
+            // transformer in its original names with its block projections as rotated INT8 rows, read from the header.
+            DetectSafetensors = LooksLikeQuantizedVersion21,
             LoraPluginType = LoraCliFlags.QwenImagePluginType,
         };
+
+        /// <summary>A safetensors file that is the Qwen-Image-2.1 transformer (shapes outermost first there) with quantized
+        /// ComfyUI modules. A float safetensors release is not claimed: the GGUFs are the float and K-quant checkpoints.</summary>
+        private static bool LooksLikeQuantizedVersion21(SafetensorsFile file)
+        {
+            if (file == null || !ComfyQuantizedSafetensors.IsQuantized(file)) return false;
+            string prefix = file.Tensors.ContainsKey("img_in.weight") ? "" : "model.diffusion_model.";
+            bool Has(string name, params long[] shape)
+            {
+                if (!file.Tensors.TryGetValue(prefix + name, out SafetensorTensorInfo tensor) || tensor.Shape.Length != shape.Length)
+                    return false;
+                for (int i = 0; i < shape.Length; i++)
+                    if (tensor.Shape[i] != shape[i]) return false;
+                return true;
+            }
+            return Has("img_in.weight", 4096, 64)
+                && Has("txt_in.text_norm.weight", 4096)
+                && Has("txt_in.in_layer.weight", 4096, 4096)
+                && Has("modulation.1.weight", 16384, 4096)
+                && Has("proj_out.weight", 64, 4096)
+                && Has("transformer_blocks.0.attn.to_q.weight", 4096, 4096)
+                && Has("transformer_blocks.0.attn.norm_q.weight", 128)
+                && Has("transformer_blocks.0.img_mlp.out.weight", 4096, 12288)
+                && (Has("transformer_blocks.0.img_mlp.gate_up.weight", 24576, 4096)
+                    || (Has("transformer_blocks.0.img_mlp.gate_layer.weight", 12288, 4096)
+                        && Has("transformer_blocks.0.img_mlp.proj.weight", 12288, 4096)));
+        }
 
         /// <summary>
         /// Community Qwen-Image-2.1 GGUFs can contain no metadata at all. Identify their single-stream transformer from its input,

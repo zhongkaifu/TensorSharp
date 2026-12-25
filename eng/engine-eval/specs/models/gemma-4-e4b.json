@@ -1,0 +1,38 @@
+{
+  // Gemma 4 E4B, Q8_0 (config/gemma-4-e4b.json). The VMs hold the preset's files; the Mac holds the stock Q8_0 with its
+  // BF16 projector and no MTP drafter, so its TensorSharp block names the files instead of the preset.
+  "model": "gemma-4-e4b",
+  "family": "gemma4",
+  "ctx": 131072,
+  "capabilities": {"tools": true, "vision": true, "audio": true, "video": true, "thinking": true},
+  "files": {
+    "model_file": "gemma-4-E4B-it-uncensored-Q8_0.gguf",
+    "mmproj_file": "gemma-4-E4B-mmproj-F16.gguf",
+    "draft_file": "gemma-4-E4B-it-assistant.Q8_0.gguf"
+  },
+  "sha256": {
+    "model_file": "96c455818ff64884f0e2ae3bc5517675896c4eae60676cc9135b9bb865eaf15c",
+    "mmproj_file": "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51",
+    "draft_file": "80291890b359435865beccdbbf1d7932933966f51e4f0fb3abf28f18303eac35"
+  },
+  "engines": {
+    "tensorsharp": {
+      "args": ["--config", "config/gemma-4-e4b.json"],
+      "variants": {"plain": ["--no-spec"], "spec": []}
+    },
+    "llamacpp": {
+      "args": ["-m", "{model_file}", "--mmproj", "{mmproj_file}"],
+      "variants": {"plain": [], "spec": ["--spec-type", "draft-mtp", "--spec-draft-model", "{draft_file}"]}
+    }
+  },
+  "machines": {
+    "mac": {
+      "files": {"model_file": "gemma4/gemma-4-E4B-it-Q8_0.gguf", "mmproj_file": "gemma4/e4b-mmproj-BF16.gguf", "draft_file": ""},
+      "sha256": {"model_file": "", "mmproj_file": "", "draft_file": ""},
+      "engines": {
+        "tensorsharp": {"args": ["--model", "{model_file}", "--mmproj", "{mmproj_file}"], "variants": {"plain": [], "spec": null}},
+        "llamacpp": {"variants": {"spec": null}}
+      }
+    }
+  }
+}

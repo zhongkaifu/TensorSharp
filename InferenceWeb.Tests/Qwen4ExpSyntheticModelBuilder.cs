@@ -61,15 +61,19 @@ internal static class Qwen4ExpSyntheticModelBuilder
     /// <paramref name="expertDownGain"/> scales the routed down projection's update (a quarter by default,
     /// as every block's output projection). <paramref name="expertFf"/> widens the experts (a multiple of
     /// 256 lets the down projection take a 256-value block format).
-    /// <paramref name="recurrentGateType"/> can match the QKV and Z projection type to exercise their single packed product.</summary>
+    /// <paramref name="recurrentGateType"/> can match the QKV and Z projection type to exercise their single packed product.
+    /// <paramref name="nextN"/> appends <see cref="WriteMtp"/>'s block to the trunk's own file, as Qwen4 35B-A3B ships its head.</summary>
     public static string Write(string path, int indexerTopK = 16, int contextLength = 4096, bool q2kxlExperts = false,
         GgmlType pleConvType = GgmlType.F32, GgmlType ssmConvType = GgmlType.F32,
         GgmlType? matrixNormType = null, bool qsa = true, int expertCount = Experts, int expertUsedCount = ExpertsUsed,
         int hiddenSize = Hidden, bool q4kxlExperts = false, bool tiedOutput = false, GgmlType? expertDownType = null,
         float expertDownGain = 0.25f, GgmlType? expertGateUpType = null, int expertFf = ExpertFf, GgmlType routerType = GgmlType.F32,
         GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32, int indexerHeads = IndexerHeads,
-        bool packedHcInputs = false, GgmlType embeddingType = GgmlType.Q8_0, int pleVocabScale = 1, bool q8HcInject = false)
+        bool packedHcInputs = false, GgmlType embeddingType = GgmlType.Q8_0, int pleVocabScale = 1, bool q8HcInject = false,
+        bool nextN = false)
     {
+        if (nextN && (hiddenSize != Hidden || !qsa))
+            throw new System.ArgumentException("The NextN block is written at the default width, with the indexer's keys.", nameof(nextN));
         if (expertCount < 1 || expertUsedCount < 1 || expertUsedCount > expertCount)
             throw new System.ArgumentOutOfRangeException(nameof(expertUsedCount), "Expert counts must be positive, and selected experts cannot exceed total experts.");
         if (hiddenSize < 256 || hiddenSize % 256 != 0)
@@ -227,8 +231,13 @@ internal static class Qwen4ExpSyntheticModelBuilder
             t.Add(Proj(p + "ffn_down_shexp.weight", SharedFf, hiddenSize, gain: OutGain));
         }
 
-        var kv = Metadata(Layers, indexerTopK, contextLength, qsa, expertCount, expertUsedCount, hiddenSize, expertFf,
+        var kv = Metadata(Layers + (nextN ? 1 : 0), indexerTopK, contextLength, qsa, expertCount, expertUsedCount, hiddenSize, expertFf,
             pleHeadDim, pleConvKernel, ssmConvKernel, indexerHeads, pleVocab);
+        if (nextN)
+        {
+            t.AddRange(MtpTensors());
+            kv.Add(new U32 { Key = "qwen4exp.nextn_predict_layers", V = 1 });
+        }
         SyntheticGguf.Write(path, kv, t);
         return path;
     }
@@ -298,6 +307,18 @@ internal static class Qwen4ExpSyntheticModelBuilder
     /// </summary>
     public static string WriteMtp(string path, int indexerTopK = 16, int contextLength = 4096)
     {
+        int pleHeadDim = Hidden / ((PleNgram - 1) * PleHeadsPerNgram);
+        var kv = Metadata(Layers + 1, indexerTopK, contextLength, qsa: true, Experts, ExpertsUsed, Hidden, ExpertFf,
+            pleHeadDim, ConvKernel, ConvKernel);
+        kv.Add(new Bool { Key = "qwen4exp.nextn_shared_target_tensors", V = true });
+        kv.Add(new U32 { Key = "qwen4exp.nextn_predict_layers", V = 1 });
+        SyntheticGguf.Write(path, kv, MtpTensors());
+        return path;
+    }
+
+    /// <summary>The NextN block's tensors (blk.{<see cref="Layers"/>}), of a separate head or of the trunk's own.</summary>
+    private static List<Tensor> MtpTensors()
+    {
         const int hiddenSize = Hidden, hcDim = Hc * Hidden;
         string p = $"blk.{Layers}.";
         var t = new List<Tensor>();
@@ -342,14 +363,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
         t.Add(Proj(p + "ffn_gate_shexp.weight", hiddenSize, SharedFf));
         t.Add(Proj(p + "ffn_up_shexp.weight", hiddenSize, SharedFf));
         t.Add(Proj(p + "ffn_down_shexp.weight", SharedFf, hiddenSize, gain: OutGain));
-
-        int pleHeadDim = hiddenSize / ((PleNgram - 1) * PleHeadsPerNgram);
-        var kv = Metadata(Layers + 1, indexerTopK, contextLength, qsa: true, Experts, ExpertsUsed, hiddenSize, ExpertFf,
-            pleHeadDim, ConvKernel, ConvKernel);
-        kv.Add(new Bool { Key = "qwen4exp.nextn_shared_target_tensors", V = true });
-        kv.Add(new U32 { Key = "qwen4exp.nextn_predict_layers", V = 1 });
-        SyntheticGguf.Write(path, kv, t);
-        return path;
+        return t;
     }
 
     /// <summary>A one-layer DFlash drafter for the checkpoint <see cref="Write"/> writes: it reads the stream entering

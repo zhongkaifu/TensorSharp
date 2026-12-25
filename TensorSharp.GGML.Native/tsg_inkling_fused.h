@@ -104,10 +104,12 @@ int64_t tsg_inkling_attention_workspace_floats(int64_t rows, int64_t heads, int6
 // Whether the attention kernels take these shapes (head widths, heads per KV head).
 bool tsg_inkling_attention_supported(int d, int dv, int heads, int kv_heads);
 
-// A replayable graph's whole run as one CUDA graph (unless TS_INKLING_CAPTURE=0): `warmup` runs go to the fused-op
+// A replayable graph's whole run captured (unless TS_INKLING_CAPTURE=0): `warmup` runs go to the fused-op
 // backend as they are, the next is captured on cuda_backend's stream and every later one replays it; ggml-cuda's own
 // capture is off for the runs inside the capture scope. The fused-op backend otherwise submits a decode step as many
-// ggml-cuda runs split at the fused nodes, which the host takes longer to issue than the device to run. A capture that
+// ggml-cuda runs split at the fused nodes, which the host takes longer to issue than the device to run. The capture is one or
+// more CUDA graphs launched in order (capture_parts), so the device starts the first while the host launches the rest. A run
+// that few fused nodes split is left to ggml-cuda's own captures (splits_into_chunks). A capture that
 // fails leaves the graph running as it is. The state is the graph's (made by _new, freed by _free).
 void * tsg_inkling_capture_new();
 void tsg_inkling_capture_free(void * capture);

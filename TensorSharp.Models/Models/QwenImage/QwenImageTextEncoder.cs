@@ -639,7 +639,11 @@ namespace TensorSharp.Models.QwenImage
         {
             result = null;
             if (!IsGgmlBackend || _fusedFailed) return false;
-            if (_fusedLayers == null && !BuildFusedLayers()) { _fusedFailed = true; return false; }
+            if (_fusedLayers == null)
+            {
+                if (!BuildFusedLayers()) { _fusedFailed = true; return false; }
+                PreloadFusedWeights();
+            }
 
             int seq = tokens.Length, H = Config.HiddenSize, hd = _headDim, half = hd / 2;
 
@@ -752,6 +756,44 @@ namespace TensorSharp.Models.QwenImage
             {
                 Console.WriteLine($"  [te-fused] layer table build failed ({ex.Message}); using the per-op path.");
                 return false;
+            }
+        }
+
+        /// <summary>A trunk projection as the GGML executor's bulk uploader takes it: its GGUF bytes, keyed by their address.</summary>
+        private sealed class TrunkWeight : TensorSharp.Graph.IGraphWeight
+        {
+            private readonly QImgAttnW _w;
+            public TrunkWeight(QImgAttnW w) => _w = w;
+            public int Format => _w.Type;
+            public long Ne0 => _w.Ne0;
+            public long Ne1 => _w.Ne1;
+            public long Ne2 => 1;
+            public IntPtr Data => _w.W;
+            public IntPtr CacheKey => _w.W;
+            public long Bytes => _w.Bytes;
+        }
+
+        /// <summary>
+        /// The trunk's 5 GB of projections made resident through the GGML executor's bulk uploader (parallel reads of the
+        /// file, ggml_h3_upload.h) before the first encode, into the device copies the trunk's graph binds by the same host
+        /// bytes: its graph then uploads nothing. Without it every projection went up by itself, one pageable copy after
+        /// another, from the one thread that builds the graph. A backend that reads host memory in place copies nothing;
+        /// a preload that fails leaves the uploads to the graph, as before.
+        /// </summary>
+        private void PreloadFusedWeights()
+        {
+            var weights = new System.Collections.Generic.List<TensorSharp.Graph.IGraphWeight>();
+            foreach (QwenTeLayerW layer in _fusedLayers)
+                foreach (QImgAttnW w in new[] { layer.Q, layer.K, layer.V, layer.O, layer.Gate, layer.Up, layer.Down })
+                    if (w.W != IntPtr.Zero && w.Bytes >= 4096) weights.Add(new TrunkWeight(w));
+            try
+            {
+                if (TensorSharp.Graph.GraphExecutors.For(_allocator) is GgmlGraphExecutor executor)
+                    executor.Preload(weights, "qwen-image-2.1/text-encoder");
+            }
+            catch (InvalidOperationException error)
+            {
+                Console.WriteLine($"  [te-fused] weight preload skipped ({error.Message}); the trunk uploads its weights itself.");
             }
         }
 

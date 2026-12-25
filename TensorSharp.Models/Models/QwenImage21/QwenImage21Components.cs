@@ -106,7 +106,16 @@ namespace TensorSharp.Models.QwenImage21
             _release = release;
         }
 
-        private QwenImage21Vae Vae => _vae ??= new QwenImage21Vae(_source(), _backend);
+        private readonly object _gate = new();
+
+        private QwenImage21Vae Vae
+        {
+            get
+            {
+                // The pipeline's thread or its worker preparing the decoder (PrepareDecode), whichever comes first.
+                lock (_gate) return _vae ??= new QwenImage21Vae(_source(), _backend);
+            }
+        }
 
         public bool ReleaseAfterPhase => true;
 
@@ -155,6 +164,15 @@ namespace TensorSharp.Models.QwenImage21
             return Vae.Decode(new VaeLatent(channels, h, w, pooled));
         }
 
+        /// <summary>The whole-VAE graph's decoder weights (259 M values of the BF16 release, widened to F32) read while the
+        /// denoiser runs: the decode then starts at its upload. The VAE itself (its file, the backend check) is made here,
+        /// on the caller's thread; the work reads the file and fills host buffers, nothing else.</summary>
+        public Action PrepareDecode()
+        {
+            QwenImage21Vae vae = Vae;
+            return () => vae.Prepare(decoder: true);
+        }
+
         public void ReleaseWorkspace() { }
 
         /// <summary>The fused decoder graph's device copies and the GGML scratch go; the F32 weights stay on the host.</summary>
@@ -165,8 +183,11 @@ namespace TensorSharp.Models.QwenImage21
 
         public void Dispose()
         {
-            _vae?.Dispose();
-            _vae = null;
+            lock (_gate)
+            {
+                _vae?.Dispose();
+                _vae = null;
+            }
         }
     }
 }

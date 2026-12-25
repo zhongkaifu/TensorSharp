@@ -31,13 +31,19 @@
 #include "ggml_ops_precision_policy.h"
 #include "ggml_ops_dit_offload.h"
 #include "tsg_int4_groups.h"
+#include "tsg_int8_rot.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_kq.h"
+#include "tsg_metal_prompt_experts.h"
 #include "tsg_metal_stream.h"
 #include "tsg_metal_gqa_attn.h"
 #include "tsg_metal_dit_segments.h"
 #include "tsg_metal_graph_ops.h"
+#include "tsg_metal_gdn.h"
+#include "tsg_metal_decode_attn.h"
+#include "tsg_gdn_batch.h"
 #endif
 #include "ggml_h3_attention.h"
 #include "ggml_h3_upload.h"
@@ -49,6 +55,7 @@
 #include "tsg_rowinv.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_cuda_int4_groups.h"
+#include "tsg_cuda_int8_rot.h"
 #include "tsg_cuda_graph_keys.h"
 #include "tsg_inkling_fused.h"
 #include "tsg_gdn_batch.h"
@@ -78,6 +85,7 @@ void tsg_cuda_byte_lookup(ggml_tensor* dst, ggml_backend_t backend);
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -299,6 +307,9 @@ namespace
         // Lowered on every backend (try_lower_dit_attention): MiniMax-H3's own attention nodes (h3_attend), in place of the
         // region's ops; inside a served TableRopeQkNorm it is part of that region.
         FUSED_DIT_ATTENTION = 22,     // GraphFusion.DitAttention
+        // Lowered where it is measured to pay (try_lower_pair_rotary): one node of the DiT offload's on ggml_metal and, in a
+        // WideTokenProducts program, on ggml_cuda, in place of the region's ops over rows of one value.
+        FUSED_PAIR_ROTARY = 42,       // GraphFusion.PairRotary
         // Inkling 2's attention, served on ggml_cuda inside the graph (try_serve_inkling): a GGML_OP_CUSTOM node the
         // TensorSharp fused-op backend launches on the ggml-cuda stream (tsg_inkling_fused.h). Its region's ops are a
         // placeholder (the family emits it only where GraphCapabilities.RelativeBiasAttention says it is served), so a
@@ -338,6 +349,8 @@ namespace
         FUSED_DFLASH_SELECTOR_TOP16 = 66,           // GraphFusion.DFlashSelectorTop16
         FUSED_HC_THIN_Q6_UP = 68,                  // GraphFusion.HcThinQ6Up
         FUSED_SHARED_GDN_DECODE_PROJECTIONS = 69,  // GraphFusion.SharedGdnDecodeProjections
+        FUSED_SEQUENCE_ROW_WRITES = 74,             // GraphFusion.SequenceRowWrites
+        FUSED_SEQUENCE_ROW_READS = 75,              // GraphFusion.SequenceRowReads
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
@@ -459,6 +472,8 @@ namespace
         std::int64_t widest_product_rows = 0;  // the widest weight-leaf or expert product's rows as built (row_invariant_decode)
         bool drafting = false;   // a drafter's step (IGraphExecutor.Drafting): its rows need not be row-invariant (TSGgml_GraphDrafting)
         bool row_steps = false;  // a decoder's decode step or verify window (GraphProgram.RowSteps, TSGgml_GraphRowSteps)
+        bool ranked = false;     // one rank's graph of a ranked run (TSGgml_GraphRanked), which executes no DiT offload nodes
+        bool ranked_checked = false;   // a ranked run has looked at the built graph and executes every node of it
         std::deque<tsg_rowinv_attention::rows> rowinv_attentions;   // row-invariant attentions' nodes (OP_FLASH_ATTN_EXT)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
@@ -477,6 +492,7 @@ namespace
         std::vector<BufferHandle> ephemeral;
         // The backend optimizer's scheduler scratch that did not fit ctx (ggml_ops_graph_optimize.h): as long as the graph.
         tsg_graph_optimize_storage optimizer_storage;
+        int allocation_nodes = 0;   // nodes the graph had for the allocator alone, taken out once it was allocated
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
         std::vector<Alias> aliases;
         // Host-expert pauses (OP_MOE_HOST, tsg::HostMoeSegment) and the node each segment ends after.
@@ -524,6 +540,11 @@ namespace
         std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_tokens;
         std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
+        // The rotated INT8 form of --diffusion-products int8 (tsg_int8_rot.h, int8rot_product): the weights' rotated rows
+        // this graph's products read (kept alive while it lives), and the codes node of each token tensor they read, by
+        // (tensor, 1 for its SwiGLU, rotation block).
+        std::vector<std::shared_ptr<const tsg::Int8Rot>> int8rot_weights;
+        std::map<std::tuple<const ggml_tensor*, int, int>, ggml_tensor*> int8rot_tokens;
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
         int fast_convs = 0;
@@ -533,6 +554,14 @@ namespace
         // (owned_node, run_owned_offload).
         std::deque<tsg_dsv4_fused_desc> owned_descs;
         int owned_nodes = 0;
+#if defined(TSG_GGML_USE_METAL)
+        // The batched delta-net decode nodes' sequences (try_serve_gdn_decode_metal): the owned nodes' objects.
+        std::deque<tsg_metal_gdn_batch> metal_gdn_batches;
+        // The batched decode attentions' and K/V stores' sequences (try_serve_decode_attention_metal).
+        std::deque<tsg_decode_attn_batch> metal_attn_batches;
+        std::deque<tsg_decode_kv_batch> metal_kv_batches;
+        std::deque<tsg_decode_row_batch> metal_row_batches;
+#endif
 #if defined(TSG_GGML_USE_CUDA)
         // Inkling 2's fused nodes (try_serve_inkling) and their descriptors (the nodes' userdata, so their addresses must
         // not move): a graph holding any runs on the TensorSharp fused-op backend that wraps ggml-cuda.
@@ -692,6 +721,23 @@ namespace
         return nullptr;
     }
 
+    /// src copied into dst (GraphOp.Cpy). On ggml-cuda a state's new contents go in through a flat view of it, one row of all its
+    /// values: the form ggml-cuda's recurrent kernels look for to take the store in themselves (the gated delta net's and the
+    /// Mamba-2 scan's state, the causal convolution's history: fusion.cu's cache fusions and ggml_cuda_try_fuse_ssm_conv_state).
+    /// A store they do not take costs less too: a history's last columns are packed by one kernel, where equal shapes take a
+    /// 2D copy of one element group a channel (98 KiB in 5.1 against 1.5 us, RTX PRO 4000 Blackwell).
+    ggml_tensor* copy_into(TsgGraph* g, ggml_tensor* src, ggml_tensor* dst)
+    {
+        const ggml_tensor* root = dst->view_src != nullptr ? dst->view_src : dst;
+        const Leaf* leaf = g_backend_type == BACKEND_TYPE_CUDA && dst->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32
+                && (dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 || dst->op != GGML_OP_VIEW) && ggml_is_contiguous(dst)
+            ? leaf_of(g, root) : nullptr;
+        if (leaf == nullptr || leaf->role != LEAF_STATE) return ggml_cpy(g->ctx, src, dst);
+        ggml_tensor* stored = ggml_cpy(g->ctx, src, ggml_view_1d(g->ctx, dst, ggml_nelements(dst), 0));
+        // What reads the node reads dst's shape; an effect (the usual case) is the copy itself (TSGgml_GraphEffect).
+        return ggml_reshape(g->ctx, stored, dst);
+    }
+
     /// Row-invariant steps on ggml-cuda (TSGgml_SetRowInvariantDecode; TS_GGML_ROW_INVARIANT_DECODE=1 through GgmlContext):
     /// a step of 2 to kRowInvariantRows rows - a speculative verify window, a batched decode step of several sequences -
     /// computes every row as the one-row decode step at that row's position computes it, bit for bit, so greedy speculative
@@ -790,6 +836,7 @@ namespace
     constexpr int kExactRowsProduct = 11;
     ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
     ggml_tensor* int4_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+    ggml_tensor* int8rot_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
 
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
@@ -822,11 +869,54 @@ namespace
         }
     }
 
+    // Whether this graph's run executes the DiT offload's nodes (tsg::h3_fused_node and the rotated INT8 kinds: GGML_OP_CUSTOM
+    // nodes that only tsg::dit_offload_compute knows) and applies the offload's wide routes. A graph run alone does
+    // (TSGgml_GraphRun). A ranked run (TSGgml_GraphRunRanked) hands each rank's graph to ggml's own backend, or to the fused-op
+    // backend, and ggml-cuda ends the process on the first such node ("op not supported ... (CUSTOM)"). So everything that
+    // makes one, or that leaves a product to those routes, asks here first: a rank's graph keeps ggml's own operations.
+    bool takes_dit_nodes(const TsgGraph* g) { return !g->ranked; }
+
+    // A wide program's product of a block-quantized weight over the SwiGLU of [gate | value] rows (an MLP's down projection
+    // reading its up projection through ggml_swiglu), where the run takes the product on cuBLAS BF16: one fused node whose
+    // GEMM reads the SwiGLU as it narrows its input to BF16 (tsg_cuda_quant_gemm with x_swiglu, narrow_swiglu_bf16). The GLU
+    // node and its F32 [width, rows] result then leave the graph when this product was their only reader. The values are
+    // those of GLU then the product bit for bit: ggml-cuda's SwiGLU arithmetic in F32 (x / (1 + expf(-x)) * up, the same
+    // fast-math build), rounded to BF16 once, as the product's own narrowing rounds the GLU's result. Null where the pattern
+    // or the route does not apply (int8 products keep their own SwiGLU form, the SwigluFfn region's).
+    ggml_tensor* wide_swiglu_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+#if defined(TSG_GGML_USE_CUDA)
+        if (!g->wide_token_products || !takes_dit_nodes(g) || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
+        if (x == nullptr || x->op != GGML_OP_GLU || x->src[0] == nullptr || x->src[1] != nullptr) return nullptr;
+        std::int32_t glu[2] = { 0, 0 };   // ggml_glu_impl: the op, then whether the halves are swapped
+        std::memcpy(glu, x->op_params, sizeof(glu));
+        if (glu[0] != static_cast<std::int32_t>(GGML_GLU_OP_SWIGLU) || glu[1] != 0) return nullptr;
+        ggml_tensor* gv = x->src[0];
+        if (!tsg::h3_wide_swiglu_takes(w, gv, g->wide_routes.min_rows > 0 ? &g->wide_routes : nullptr)) return nullptr;
+        tsg::H3FusedParams narrow{};
+        narrow.kind = tsg::H3_FUSED_F16_GEMM;
+        narrow.f0 = 1.0f;   // the GEMM reads SwiGLU(gv) as it narrows its input
+        return tsg::h3_fused_node(g->ctx, w->ne[1], gv->ne[1], { w, gv, nullptr }, narrow);
+#else
+        (void) g; (void) w; (void) x;
+        return nullptr;
+#endif
+    }
+
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
         if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
         if (g->token_int8_activations && prec == 0 && srcPrec == 0)
             if (ggml_tensor* r = int4_product(g, w, x)) return r;
+        // --diffusion-products int8: a wide program's product from the weight's rotated INT8 rows (tsg_int8_rot.h). A
+        // weight that is published rotated rows (an I8 leaf) has no other product.
+        if ((g->wide_token_products && prec == 0 && srcPrec == 0) || w->type == GGML_TYPE_I8)
+        {
+            if (ggml_tensor* r = int8rot_product(g, w, x)) return r;
+            if (w->type == GGML_TYPE_I8)
+                throw std::runtime_error("graph builder: an INT8 weight's product runs only as rotated INT8 rows (a registered "
+                                         "ConvRot weight [K, N] of whole 64-value tiles over F32 rows, on ggml_cuda or the CPU backend)");
+        }
 #if defined(TSG_GGML_USE_CUDA)
         // F16 operands with F32 accumulation (acc GGML_PREC_F32, src GGML_PREC_F16) of an F16 weight on ggml_cuda:
         // TensorSharp's tensor-core linear (tsg_linear_f16: one cuBLASLt GEMM, F16 operands, F32 accumulation), which the
@@ -876,6 +966,8 @@ namespace
             if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
                 g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
         }
+        if (prec == 0)
+            if (ggml_tensor* r = wide_swiglu_product(g, w, x)) return r;
         // Row-invariant steps (row_invariant): each row of a float matrix's product a one-column product on the broadcast
         // axis, a quantized matrix's rows in one pass with ggml-cuda's one-column arithmetic (tsg_rowinv.h), else in
         // products of its one-layout width (mat_vec_columns).
@@ -1003,6 +1095,8 @@ namespace
         return as->ne[0] >= 64 && as->ne[2] <= 1024 && ids->ne[1] >= 32;
     }
 
+    ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids);
+
     /// The product of experts (ggml_mul_mat_id: as [ne0, ne1, experts], b [ne0, 1 or routes, rows], ids [routes, rows]).
     /// On ggml-metal, where its matrix-matrix path has no kernel for the number of routes a row picks, every (route, row)
     /// runs as a row of its own with one route: ids [1, routes x rows], each its own input row (a per-route input as it
@@ -1015,6 +1109,8 @@ namespace
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
         g->widest_product_rows = std::max(g->widest_product_rows, rows * ids->ne[2] * ids->ne[3]);
+        // A step of few rows on ggml_metal: TensorSharp's kernels where they are faster (kq_experts).
+        if (ggml_tensor* r = kq_experts(g, as, b, ids)) return r;
         // A row-invariant step's tokens (row_invariant): one product of a single token whose routes are every (route, row) of
         // the step, each with its own input row (a shared input repeated for its routes), ids [routes x rows, 1] and the
         // result [ne1, routes x rows, 1] read as [ne1, routes, rows]. ggml-cuda runs a token's routes as the one-token
@@ -1328,6 +1424,7 @@ namespace
     ggml_tensor* try_tensor_core_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale);
     ggml_tensor* fold_linear_add(TsgGraph* g, ggml_tensor* a, ggml_tensor* b);
     ggml_tensor* fold_linear_gelu(TsgGraph* g, ggml_tensor* a);
+    ggml_tensor* fold_gated_residual(TsgGraph* g, ggml_tensor* a, ggml_tensor* b);
 #endif
 
     // ggml_lightning_indexer as plain ggml ops, for a backend with no kernel for the shape (ggml-cuda runs 128-wide keys
@@ -1553,6 +1650,91 @@ namespace
     // against 17.44 behind 20K).
     constexpr std::int64_t kGqaAttentionTokens = 4, kGqaAttentionCells = 1024;
 
+    // ---- a prompt step's routed experts on ggml_metal (tsg_metal_prompt_experts.h)
+
+#if defined(TSG_GGML_USE_METAL)
+    // The rows from which a step's routed experts run on TensorSharp's tiles: where ggml-metal, too, leaves its row-by-row kernels
+    // for matrix products of half rows (ggml_metal_op_mul_mat_id_use_mm: 32 rows, 64 inputs). On an M5 Pro, with 8 of 256 experts a
+    // row, the tiles take K-quants 1.1 to 1.3 times as fast from there on, and Q4_0 as fast up to some hundred rows and faster past them.
+    constexpr std::int64_t kPromptExpertsRows = 32, kPromptExpertsInputs = 64;
+
+    // A resident stack of experts (or the same rows of each of them) those kernels read.
+    bool prompt_experts_stack(TsgGraph* g, const ggml_tensor* w, bool down)
+    {
+        const ggml_tensor* base = w;
+        while (base->view_src != nullptr) base = base->view_src;
+        const Leaf* leaf = leaf_of(g, base);
+        return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && w->ne[3] == 1 && tsg::metal_prompt_experts_reads(w, down);
+    }
+#endif
+
+    // GraphFusion.MoeWeightedReduce over a prompt step's gated experts: down(activation(gate x) * (up x)) of every route times its
+    // weight, a row's routes summed in their order, as one node (TSG_GRAPH_PROMPT_EXPERTS) in place of three products of experts, the
+    // activation, the weights' product and the chain of sums. False, and the region's own ops, where the step is short, the
+    // stacks are of other formats, something else stands between the products, or the device has no tensor API.
+    bool try_lower_prompt_experts(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || g_backend_type != BACKEND_TYPE_METAL) return false;
+#if defined(TSG_GGML_USE_METAL)
+        // Not in a graph whose run takes no nodes of TensorSharp's own (run selection: a rank's, a DiT's, platform convolutions).
+        if (g->ranked || g->wide_token_products || g->dit_regions > 0 || g->fast_convs > 0) return false;
+        ggml_tensor *down = node_at(g, s[0]), *weights = node_at(g, s[1]);
+        ggml_tensor *stack = down->src[0], *act = down->src[1], *ids = down->src[2];
+        if (down->op != GGML_OP_MUL_MAT_ID || act->op != GGML_OP_GLU || act->type != GGML_TYPE_F32 || ids->ne[1] < kPromptExpertsRows
+            || !tsg::metal_prompt_experts_available(graph_backend(g)))
+            return false;
+        const auto plain = [&](const ggml_tensor* t) {   // a product of these routes at ggml's own precisions
+            return t->op == GGML_OP_MUL_MAT_ID && t->src[2] == ids && ggml_get_op_params_i32(t, 1) == GGML_HINT_NONE
+                && ggml_prec_get_acc(t) == GGML_PREC_UNDEFINED && ggml_prec_get_src(t, 1) == GGML_PREC_UNDEFINED;
+        };
+
+        // The activation, its operands past the clamps of a clamped SwiGLU (the gate to (-inf, limit], up to [-limit, limit]).
+        const ggml_glu_op glu = ggml_get_glu_op(act);
+        const bool swapped = ggml_get_op_params_i32(act, 1) != 0;
+        if ((glu != GGML_GLU_OP_SWIGLU && glu != GGML_GLU_OP_GEGLU) || swapped) return false;
+        const int activation = glu == GGML_GLU_OP_GEGLU ? 1 : 0;
+        ggml_tensor *gated = act->src[0], *upped = act->src[1];     // upped null: [gate | up] rows of one product
+        float limit = 0.0f;
+        if (activation == 0 && upped != nullptr && gated->op == GGML_OP_CLAMP && upped->op == GGML_OP_CLAMP)
+        {
+            limit = ggml_get_op_params_f32(gated, 1);
+            if (ggml_get_op_params_f32(gated, 0) != -INFINITY || !(limit > 0.0f) || ggml_get_op_params_f32(upped, 0) != -limit
+                || ggml_get_op_params_f32(upped, 1) != limit)
+                return false;
+            gated = gated->src[0];
+            upped = upped->src[0];
+        }
+        if (!plain(down) || !plain(gated) || (upped != nullptr && (!plain(upped) || upped->src[1] != gated->src[1]))) return false;
+
+        ggml_tensor *gate = gated->src[0], *up = upped != nullptr ? upped->src[0] : nullptr, *x = gated->src[1];
+        const std::int64_t rows = ids->ne[1], routes = ids->ne[0], experts = stack->ne[2], inner = stack->ne[0], hidden = stack->ne[1];
+        if (up == nullptr)
+        {
+            if (gate->ne[1] != 2 * inner) return false;
+            up = ggml_view_3d(g->ctx, gate, gate->ne[0], inner, experts, gate->nb[1], gate->nb[2], static_cast<std::size_t>(inner) * gate->nb[1]);
+            gate = ggml_view_3d(g->ctx, gate, gate->ne[0], inner, experts, gate->nb[1], gate->nb[2], 0);
+        }
+        if (gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[0] != hidden || gate->ne[1] != inner || gate->ne[2] != experts
+            || gate->nb[2] != up->nb[2] || hidden % 64 != 0 || inner < kPromptExpertsInputs || experts > 1024 || rows * routes > INT32_MAX
+            || !prompt_experts_stack(g, gate, false) || !prompt_experts_stack(g, up, false) || !prompt_experts_stack(g, stack, true))
+            return false;
+        if (x->type != GGML_TYPE_F32 || x->ne[0] != hidden || x->ne[1] != 1 || x->ne[2] != rows || x->ne[3] != 1 || ids->type != GGML_TYPE_I32
+            || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(std::int32_t) || weights->type != GGML_TYPE_F32
+            || ggml_nelements(weights) != routes * rows)
+            return false;
+        if (!ggml_is_contiguous(x)) x = ggml_cont(g->ctx, x);
+        if (!ggml_is_contiguous(weights)) weights = ggml_cont(g->ctx, weights);
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_EXPERTS, hidden, rows + tsg::metal_prompt_experts_rows(hidden, inner, rows, routes, experts),
+                                       1, 1, { x, ids, weights, gate, up, stack }, activation, "a prompt step's routed experts");
+        g->owned_descs.back().f0 = limit;
+        results = { ggml_view_2d(g->ctx, node, hidden, rows, node->nb[1], 0) };
+        return true;
+#else
+        (void) g; (void) s; (void) results;
+        return false;
+#endif
+    }
+
     // A product of GraphProgram.TokenInt8Activations: of a whole weight leaf that is an INT4 matrix in groups of 256 (Q4_K blocks
     // of one scale and one offset), read as its packed device copy, on a backend with kernels for it. Null: the backend's own
     // product.
@@ -1611,6 +1793,47 @@ namespace
         leaf->packed = true;
         g->widest_product_rows = std::max(g->widest_product_rows, rows);
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+    }
+
+    // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q5_K or Q6_K stack,
+    // F32 inputs [K, 1 or routes, rows], ids [routes, rows], 1 to 16 rows: a decode step, a verify window, a batched step, a
+    // short prompt tail) as TensorSharp's kernel, whose values are ggml-metal's bit for bit (tsg_metal_kq.h). Not in a
+    // diffusion program's graphs, whose offload runs no nodes of TensorSharp's own. Null: the backend's own product.
+    ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids)
+    {
+#if defined(TSG_GGML_USE_METAL)
+        const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
+        if (g_backend_type != BACKEND_TYPE_METAL || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0
+            || !tsg::metal_kq_takes_experts(as->type, as->ne[0], as->ne[1], static_cast<std::int64_t>(as->nb[1]), routes, rows))
+            return nullptr;
+        const ggml_tensor* base = as;
+        while (base->view_src != nullptr) base = base->view_src;
+        Leaf* leaf = leaf_of(g, base);
+        const char* why = as->ne[3] != 1 ? "the stack is not [K, N, experts]"
+            : b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float) ? "the inputs are not F32 rows"
+            : b->ne[0] != as->ne[0] || (b->ne[1] != 1 && b->ne[1] != routes) || b->ne[2] != rows || b->ne[3] != 1 ? "the inputs are not [K, 1 or routes, rows]"
+            : ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(std::int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1 ? "the ids are not I32 [routes, rows]"
+            : tsg::bonsai_any_transform() ? "a weight transform is registered"
+            : leaf == nullptr || leaf->role != LEAF_WEIGHT ? "the stack is not a bound weight"
+            : leaf->host_only ? "the stack stays on the host"
+            : !tsg::metal_kq_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g)) ? "the kernels do not run on this GPU"
+            : nullptr;
+        if (why != nullptr)
+        {
+            // Said once under TS_METAL_MOE_GROUPED_STATS=1: a model whose experts were expected on the kernel and are not.
+            static std::atomic<bool> said{false};
+            static const bool stats = [] { const char* e = std::getenv("TS_METAL_MOE_GROUPED_STATS"); return e != nullptr && e[0] == '1'; }();
+            if (stats && !said.exchange(true))
+                std::fprintf(stderr, "[block-quant experts] not taken: %s (%s experts [%lld, %lld, %lld], %lld routes, %lld rows)\n", why,
+                             ggml_type_name(as->type), static_cast<long long>(as->ne[0]), static_cast<long long>(as->ne[1]),
+                             static_cast<long long>(as->ne[2]), static_cast<long long>(routes), static_cast<long long>(rows));
+            return nullptr;
+        }
+        return owned_node(g, TSG_GRAPH_KQ_EXPERTS, as->ne[1], routes, rows, 1, { as, b, ids }, 0, "a block-quant experts product");
+#else
+        (void) g; (void) as; (void) b; (void) ids;
+        return nullptr;
+#endif
     }
 
 #if defined(TSG_GGML_USE_CUDA)
@@ -1682,8 +1905,13 @@ namespace
     bool is_owned_node(const ggml_tensor* t)
     {
         const int kind = owned_kind(t);
+#if defined(TSG_GGML_USE_METAL)
+        // try_serve_gdn_decode_metal, try_serve_decode_attention_metal, try_serve_sequence_rows_metal
+        if (kind == TSG_GDN_DECODE_CONVS || kind == TSG_GDN_DECODE_SCANS
+            || (kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS)) return true;
+#endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
-            || kind == TSG_GRAPH_GQA_ATTENTION;
+            || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS;
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -1871,20 +2099,60 @@ namespace
     bool owned_node_wanted(const ggml_tensor* node, void*) { return is_owned_node(node); }
 
 #if defined(TSG_GGML_USE_METAL)
-    bool owned_node_metal_run(ggml_tensor* node, void* backend)
+    void owned_node_metal_flush(void*)
     {
-        if (owned_kind(node) == TSG_GRAPH_INT4_PRODUCT)
-            return tsg::metal_w4a8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_w4a8_flush();
+        tsg::metal_kq_flush();
+        tsg::metal_decode_attn_flush();
+    }
+    bool owned_node_metal_kernel(ggml_tensor* node, void* backend)
+    {
+        if (owned_kind(node) >= TSG_METAL_DECODE_ATTENTION && owned_kind(node) <= TSG_METAL_DECODE_ROW_READS)
+        {
+            tsg::metal_w4a8_flush();
+            tsg::metal_kq_flush();
+            return tsg::metal_decode_attn_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        }
+        tsg::metal_decode_attn_flush();
+        if (owned_kind(node) == TSG_GRAPH_INT4_PRODUCT)
+        {
+            tsg::metal_kq_flush();
+            return tsg::metal_w4a8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        }
+        tsg::metal_w4a8_flush();
+        if (owned_kind(node) == TSG_GRAPH_KQ_EXPERTS)
+            return tsg::metal_kq_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        tsg::metal_kq_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GDN_DECODE_CONVS || owned_kind(node) == TSG_GDN_DECODE_SCANS)
+            return tsg::metal_gdn_decode_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_PROMPT_EXPERTS)
+            return tsg::metal_prompt_experts_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
     }
-    void owned_node_metal_flush(void*) { tsg::metal_w4a8_flush(); }
+    bool owned_node_metal_run(ggml_tensor* node, void* backend)
+    {
+        if (tsg::metal_stream_stats() != 2) return owned_node_metal_kernel(node, backend);
+        // The diagnostic's level 2: every kernel in a command buffer of its own, named by its kind and operands.
+        owned_node_metal_flush(nullptr);
+        const ggml_tensor* a = node->src[0];
+        char text[160];
+        std::snprintf(text, sizeof(text), "own kind %d %s [%lld, %lld] -> [%lld, %lld, %lld]", owned_kind(node),
+                      a != nullptr ? ggml_type_name(a->type) : "-", a != nullptr ? static_cast<long long>(a->ne[0]) : 0LL,
+                      a != nullptr ? static_cast<long long>(a->ne[1]) : 0LL, static_cast<long long>(node->ne[0]),
+                      static_cast<long long>(node->ne[1]), static_cast<long long>(node->ne[2]));
+        tsg::metal_stream_label(text);
+        const bool ran = owned_node_metal_kernel(node, backend);
+        owned_node_metal_flush(nullptr);
+        return ran;
+    }
     bool owned_node_metal_finish(void*)
     {
-        const bool products = tsg::metal_w4a8_finish(), attention = tsg::metal_gqa_attention_finish(), nodes = tsg::metal_graph_ops_finish();
-        return products && attention && nodes;
+        const bool products = tsg::metal_w4a8_finish(), tiles = tsg::metal_kq_finish(), attention = tsg::metal_gqa_attention_finish(),
+                   nodes = tsg::metal_graph_ops_finish(), scans = tsg::metal_gdn_decode_finish(), decode = tsg::metal_decode_attn_finish(),
+                   experts = tsg::metal_prompt_experts_finish();
+        return products && tiles && attention && nodes && scans && decode && experts;
     }
     ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
     {
@@ -1923,23 +2191,30 @@ namespace
         return offload;
     }
 
-    // A graph holding owned nodes on ggml_metal or ggml_vulkan (owned_offload), complete when this returns.
-    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag)
+    // A graph holding owned nodes on ggml_metal or ggml_vulkan (owned_offload), complete when this returns. With
+    // `queued` (ggml_metal's stream): submitted when this returns with *queued set, and complete, with its answer, after
+    // tsg::metal_stream_wait; what the caller queues on the backend before that (the result reads) runs behind the
+    // graph, so the host waits for the device once a graph instead of twice.
+    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool* queued = nullptr)
     {
         tsg::NodeOffload offload = owned_offload(backend);
+        if (queued != nullptr) *queued = false;
 #if defined(TSG_GGML_USE_METAL)
         // The graph's stretches and kernels share command buffers; the profiler times each by itself.
-        const bool streamed = g_backend_type == BACKEND_TYPE_METAL && !graph_node_profile_enabled() && tsg::metal_stream_begin(backend);
+        const bool streamed = g_backend_type == BACKEND_TYPE_METAL && !graph_node_profile_enabled()
+            && tsg::metal_stream_begin(backend, graph, tag);
         if (streamed) offload.stretch = metal_stream_stretch;
 #endif
         ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
 #if defined(TSG_GGML_USE_METAL)
-        if (streamed) tsg::metal_w4a8_flush();   // a failed graph's open encoder
-        if (streamed && !tsg::metal_stream_end() && status == GGML_STATUS_SUCCESS)
+        if (streamed) owned_node_metal_flush(nullptr);   // a failed graph's open encoder
+        const bool later = queued != nullptr && status == GGML_STATUS_SUCCESS;
+        if (streamed && !tsg::metal_stream_end(/*wait =*/ !later) && status == GGML_STATUS_SUCCESS)
         {
             set_last_error("graph builder: a command buffer of the graph failed on the device.");
             status = GGML_STATUS_FAILED;
         }
+        if (streamed && later) *queued = true;
 #endif
         // The last node's kernel may still run behind ggml's own work: wait for it before the outputs are read.
         if (offload.finish != nullptr && !offload.finish(offload.ctx) && status == GGML_STATUS_SUCCESS)
@@ -1954,8 +2229,29 @@ namespace
     // by s: the q8_1 overflow guard a quantized product on ggml's kernels needs, MiniMax-H3's h3_mm): the product of x
     // itself, which is what the guarded one computes there exactly (BF16 keeps F32's exponent range, so the scales only
     // move exponents) without the two full-tensor passes. Null where the pattern or the route does not apply.
+    ggml_tensor* int8rot_tokens(TsgGraph* g, ggml_tensor* x, bool swiglu, int group);
+    bool dit_rows(const ggml_tensor* t);
+
     ggml_tensor* unguarded_wide_product(TsgGraph* g, ggml_tensor* product, float s)
     {
+        // The rotated INT8 form (int8rot_product) rounds each token against its own peak, so a power-of-two guard moves the
+        // peak and the result by exact powers of two: the product of x itself is the guarded one's bits.
+        if (product != nullptr && product->op == GGML_OP_CUSTOM && s > 0.0f && std::isfinite(s)
+            && tsg::h3_fused_params(product).kind == tsg::H3_FUSED_I8ROT_GEMM)
+        {
+            int exponent = 0;
+            ggml_tensor* tokens = product->src[0];
+            ggml_tensor* xs = tokens != nullptr ? tokens->src[0] : nullptr;
+            if (std::frexp(s, &exponent) != 0.5f || xs == nullptr || xs->op != GGML_OP_SCALE || xs->src[0] == nullptr
+                || tsg::h3_fused_params(tokens).f0 != 0.0f)
+                return nullptr;
+            float params[2] = { 0.0f, 0.0f };   // ggml_scale: scale, bias
+            std::memcpy(params, xs->op_params, sizeof(params));
+            ggml_tensor* x = xs->src[0];
+            if (params[1] != 0.0f || params[0] * s != 1.0f || !dit_rows(x) || x->ne[0] != xs->ne[0] || x->ne[1] != xs->ne[1]) return nullptr;
+            const auto* weight = static_cast<const tsg::Int8Rot*>(tsg::h3_fused_params(product).segments);
+            return tsg::h3_int8rot_gemm_node(g->ctx, int8rot_tokens(g, x, false, weight->group), weight, x->ne[1]);
+        }
 #if defined(TSG_GGML_USE_METAL)
         // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h): each token is rounded against its own peak, so a
         // power-of-two guard moves the peak and the result by exact powers of two and the product is the same without it.
@@ -1977,7 +2273,7 @@ namespace
         }
 #endif
 #if defined(TSG_GGML_USE_CUDA)
-        if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
+        if (!g->wide_token_products || !takes_dit_nodes(g) || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
         if (product == nullptr || product->op != GGML_OP_MUL_MAT || !(s > 0.0f) || !std::isfinite(s)) return nullptr;
         int exponent = 0;
         if (std::frexp(s, &exponent) != 0.5f) return nullptr;   // a power of two
@@ -1988,7 +2284,11 @@ namespace
         std::memcpy(params, xs->op_params, sizeof(params));
         if (params[1] != 0.0f || params[0] * s != 1.0f) return nullptr;
         ggml_tensor* x = xs->src[0];
-        if (!tsg::h3_q4k_gemm_takes(w, x) || !ggml_is_contiguous(w) || x->nb[0] != sizeof(float)) return nullptr;
+        // The routes the run will apply to this product (TSGgml_GraphRun hands dit_offload_compute the same ones).
+        if (!tsg::h3_wide_quant_takes(w, x, g->wide_routes.min_rows > 0 ? &g->wide_routes : nullptr) || !ggml_is_contiguous(w)
+            || x->nb[0] != sizeof(float))
+            return nullptr;
+        if (ggml_tensor* fused = wide_swiglu_product(g, w, x)) return fused;
         return tsg_mul_mat(g->ctx, w, x);
 #else
         (void) g; (void) product; (void) s;
@@ -2069,6 +2369,13 @@ namespace
             h.mask = mask;
             picked = ggml_add(g->ctx, x, ggml_reshape_2d(g->ctx, mask, h.vocab, 1));
         }
+#if defined(TSG_GGML_USE_METAL)
+        // ggml-metal's top-k sorts the whole row: a vocabulary of 248,320 a row and step.
+        if (g_backend_type == BACKEND_TYPE_METAL && tsg::metal_top_k_takes(h.vocab, h.k) && g->host_moe.empty()
+            && g->dit_regions == 0 && g->fast_convs == 0 && tsg::metal_graph_ops_available(graph_backend(g)))
+            h.ids = owned_node(g, TSG_GRAPH_TOP_K, h.k, h.rows, 1, 1, { picked }, h.k, "a greedy head's candidates", GGML_TYPE_I32);
+        else
+#endif
         h.ids = ggml_top_k(g->ctx, picked, h.k);
         h.values = ggml_get_rows(g->ctx, ggml_reshape_3d(g->ctx, picked, 1, h.vocab, h.rows), h.ids);
         h.sums = ggml_sum_rows(g->ctx, x);
@@ -2258,6 +2565,7 @@ namespace
             need(2);
 #if defined(TSG_GGML_USE_CUDA)
             if (ggml_tensor* folded = fold_linear_add(g, src(0), src(1))) return folded;
+            if (ggml_tensor* gated = fold_gated_residual(g, src(0), src(1))) return gated;
             // A row-invariant step's routed experts' weighted sum (row_invariant): its first ADD reads the first route's view
             // of the weighted product through an identity permute (a view, no kernel, no memory), which ggml-cuda's matcher
             // does not take (it wants the MUL, the routes' views and the ADDs in a row), so every such step sums the routes
@@ -2397,7 +2705,7 @@ namespace
         case OP_TRANSPOSE: need(1); return ggml_transpose(ctx, src(0));
         case OP_CONT: need(1); return ggml_cont(ctx, src(0));
         case OP_CAST: need(1); return ggml_cast(ctx, src(0), static_cast<ggml_type>(ipar(0, GGML_TYPE_F32)));
-        case OP_CPY: need(2); return ggml_cpy(ctx, src(0), src(1));
+        case OP_CPY: need(2); return copy_into(g, src(0), src(1));
         case OP_SET_ROWS: need(3); return ggml_set_rows(ctx, src(0), src(1), src(2));
         case OP_ROPE_EXT:
         {
@@ -3166,6 +3474,138 @@ namespace
         return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n;
     }
 
+    // The rows from which a wide program's products take its wide routes (its family's, or MiniMax-H3's).
+    std::int64_t wide_min_rows(const TsgGraph* g)
+    {
+        if (g->wide_routes.min_rows > 0) return g->wide_routes.min_rows;
+#if defined(TSG_GGML_USE_CUDA)
+        return tsg::h3_cublas_min_rows();
+#else
+        return 1024;
+#endif
+    }
+
+    // Whether a weight [K, N] of ggml `type` whose host bytes are `rows` is held in the rotated INT8 form (tsg_int8_rot.h)
+    // on `backend`, and from what: published rotated rows (an I8 weight registered with tsg::int8_rot_register_codes) always;
+    // with `wide` >= 0 (a wide program's projection; the routes' flag word, bit 2: float weights stay ggml's) and
+    // --diffusion-products int8 a quantized weight, or a BF16 one where the family's routes send float weights to the wide
+    // route. The backend's kernels must take the shape.
+    bool int8rot_weight(ggml_backend_t backend, const void* rows, int type, std::int64_t K, std::int64_t N, int wide,
+                        tsg::Int8RotSource& source, bool& published)
+    {
+        published = type == GGML_TYPE_I8 && rows != nullptr && tsg::int8_rot_registered(rows, K, N, source);
+        if (!published)
+        {
+            if (wide < 0 || type < 0 || type >= GGML_TYPE_COUNT || !tsg::int8_rot_chosen(backend)) return false;
+            const ggml_type t = static_cast<ggml_type>(type);
+            if (!(ggml_is_quantized(t) || (t == GGML_TYPE_BF16 && (wide & 4) == 0))) return false;
+            source.type = type;
+            source.data = rows;
+        }
+        return tsg::int8_rot_takes(source.type, K, N) && tsg::int8_rot_shape(backend, K, N, 0);
+    }
+
+    // What int8rot_product reads: the weight's leaf and the bytes of its rows there, and the tensor whose rows are the
+    // tokens (x, or fc1's [gate | value] under x's SwiGLU).
+    struct Int8RotOperands
+    {
+        Leaf* leaf = nullptr;
+        std::size_t offset = 0;
+        ggml_tensor* tokens = nullptr;
+        bool swiglu = false;
+        tsg::Int8RotSource source;   // the rows' source: the stored weight, or published codes
+    };
+
+    // Whether a product w · x of a wide program runs in the rotated INT8 form (tsg_int8_rot.h) and what it reads:
+    // --diffusion-products int8 on a backend with the form's kernels; w a weight leaf, or whole rows of one, of a quantized
+    // type (a BF16 weight too where the family's routes send float weights to the wide route) and of whole tiles; x F32
+    // rows, or a SwiGLU of [gate | value] rows (the tokens' pass then reads it through the SwiGLU, and the GLU node and its
+    // F32 result leave the graph), of the route's width or more.
+    //
+    // A weight leaf of type I8 whose bytes are registered as published rotated rows (tsg::int8_rot_register_codes: a
+    // ComfyUI int8_convrot / W4A8 / W6A8 checkpoint's projection) is the form already: its products take it in any program
+    // and at any width, whatever the option says.
+    bool int8rot_operands(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, Int8RotOperands& o)
+    {
+        if (w == nullptr || x == nullptr) return false;
+        ggml_backend_t backend = graph_backend(g);
+        if (w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) return false;
+        const std::int64_t K = w->ne[0], N = w->ne[1];
+        o.leaf = leaf_of(g, w->view_src != nullptr ? w->view_src : w);
+        if (o.leaf == nullptr || o.leaf->role != LEAF_WEIGHT || o.leaf->data == nullptr || o.leaf->host_only) return false;
+        o.offset = w->view_src != nullptr ? w->view_offs : 0;
+        const std::size_t row = ggml_row_size(w->type, K);
+        if (o.offset % row != 0 || o.offset + row * static_cast<std::size_t>(N) > o.leaf->bytes) return false;
+        const void* rows = static_cast<const char*>(o.leaf->data) + o.offset;
+        // A rank's products run as stored there, and published rows have no product at all.
+        if (!takes_dit_nodes(g)) return false;
+        bool published = false;
+        const int wide = g->wide_token_products ? (g->wide_routes.float_weights_on_ggml ? 4 : 0) : -1;
+        if (!int8rot_weight(backend, rows, static_cast<int>(w->type), K, N, wide, o.source, published)) return false;
+        if (!tsg::int8_rot_shape(backend, K, N, x->ne[1])) return false;
+        o.tokens = x;
+        o.swiglu = false;
+        if (x->op == GGML_OP_GLU && ggml_get_glu_op(x) == GGML_GLU_OP_SWIGLU && x->src[1] == nullptr && x->src[0] != nullptr
+            && ggml_get_op_params_i32(x, 1) == 0 && x->src[0]->ne[0] == 2 * x->ne[0])
+        {
+            o.tokens = x->src[0];
+            o.swiglu = true;
+        }
+#if defined(TSG_GGML_USE_METAL)
+        // ggml_metal reads the SwiGLU in its rotation kernel: unrotated published rows' tokens are x itself there.
+        if (o.swiglu && published && o.source.group < 4 && g_backend_type == BACKEND_TYPE_METAL)
+        {
+            o.tokens = x;
+            o.swiglu = false;
+        }
+#endif
+        if (!dit_rows(o.tokens) || o.tokens->ne[0] != (o.swiglu ? 2 * K : K) || o.tokens->ne[1] != x->ne[1]) return false;
+        if (x->ne[2] != 1 || x->ne[3] != 1 || x->ne[1] > INT32_MAX) return false;
+        // A weight is in the form because it was made resident in it (TSGgml_GraphPreloadWideWeights: a block's projection,
+        // whose stored bytes are then not on the device; its products are the form's at any sequence length), never because
+        // a graph happens to multiply by it: a model that holds its weights as stored (no room for the rows beside a step's
+        // memory) keeps them so. Published rows have no other form and are made when first multiplied.
+        return published || tsg::int8_rot_held(backend, rows, K, N) != nullptr;
+    }
+
+    ggml_tensor* int8rot_tokens(TsgGraph* g, ggml_tensor* x, bool swiglu, int group)
+    {
+        ggml_tensor*& tokens = g->int8rot_tokens[std::make_tuple(static_cast<const ggml_tensor*>(x), swiglu ? 1 : 0, group)];
+        if (tokens == nullptr) tokens = tsg::h3_int8rot_tokens_node(g->ctx, x, group, swiglu);
+        return tokens;
+    }
+
+    // A wide program's product w · x in the rotated INT8 form (tsg_int8_rot.h; int8rot_operands says when): the weight's
+    // rotated rows, made once (here, or when the model's weights were preloaded) and kept on the device in the stored
+    // weight's place, times the tokens' codes, which every product of the same tokens shares (q, k and v). Null: the
+    // product as the backend runs the stored weight (also where the device had no room for the rows).
+    // The rotated rows of the weight int8rot_operands accepted, held by the graph; the leaf is then bound only for a reader of
+    // its stored bytes. Null where the device had no room for them.
+    const tsg::Int8Rot* int8rot_rows(TsgGraph* g, ggml_tensor* w, Int8RotOperands& o)
+    {
+        std::shared_ptr<const tsg::Int8Rot> weight;
+        {
+            ScopedRank scope(g->rank);   // a layer split's stages are recorded from one thread
+            weight = tsg::int8_rot_of(graph_backend(g), o.source.data, o.source, w->ne[0], w->ne[1]);
+        }
+        if (weight == nullptr) return nullptr;
+        g->int8rot_weights.push_back(weight);
+        o.leaf->packed = true;
+        return weight.get();
+    }
+
+    ggml_tensor* int8rot_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+        Int8RotOperands o;
+        if (!int8rot_operands(g, w, x, o)) return nullptr;
+        const tsg::Int8Rot* weight = int8rot_rows(g, w, o);
+        if (weight == nullptr) return nullptr;
+        ggml_tensor* out = tsg::h3_int8rot_gemm_node(g->ctx, int8rot_tokens(g, o.tokens, o.swiglu, weight->group), weight, x->ne[1]);
+        g->dit_regions++;
+        g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
+        return out;
+    }
+
     // The host rows of a served region's segment table: the leaf (an input, or a weight with host bytes) holding I32 [3, n]
     // with n within what the kernels take (max_segments). Null where the table cannot be read on the host.
     HostSegments* host_segment_table(TsgGraph* g, ggml_tensor* table, std::int64_t rows, std::int64_t columns, std::int64_t max_offset,
@@ -3196,7 +3636,71 @@ namespace
         return g->host_segments.back().get();
     }
 
+    [[maybe_unused]] bool f32_contiguous(const ggml_tensor* t) { return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); }
+
+    // A custom node may read more independent slot leaves than ggml's src array can hold. Make each such leaf visible
+    // to graph allocation and the per-run input uploader, and keep its bound memory until the end of the run.
+    [[maybe_unused]] void keep_indirect_graph_leaf(TsgGraph* g, ggml_tensor* leaf)
+    {
+        ggml_set_output(leaf);
+        g->effects.push_back(leaf);
+        g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
+    }
+
 #if defined(TSG_GGML_USE_CUDA)
+    // A wide program's gated residual written as plain ops, base + update * gate with gate one F32 vector for every row (a
+    // shared AdaLN's tanh gate: Qwen-Image-2.1's blocks; MiniMax-H3's final layer's n + n * scale): on ggml_cuda one
+    // H3_FUSED_SEG_RESIDUAL node over a one-segment table, the node GraphDitRegions' GatedResidual lowers to
+    // (try_lower_dit_segments). The MUL writes [hidden, rows] and the ADD reads it back with the base: two passes over the
+    // rows where the node reads base and update and writes the sum once. Its kernel rounds the multiply and the add each on
+    // its own, in the ops' order, so the values are the ops' bit for bit. The MUL node itself leaves the graph when the ADD
+    // was its only reader. Null (the ADD is built) where the operands are not such rows, in a rank's graph, where the fused
+    // stages are off (TS_H3_FUSED) or TS_DIT_SEGMENT_NODES=0.
+    ggml_tensor* fold_gated_residual(TsgGraph* g, ggml_tensor* a, ggml_tensor* b)
+    {
+        if (!g->wide_token_products || !takes_dit_nodes(g) || g_backend_type != BACKEND_TYPE_CUDA || !tsg::h3_fused_enabled())
+            return nullptr;
+        static const bool off = [] {
+            const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
+            return e != nullptr && e[0] == '0';
+        }();
+        if (off) return nullptr;
+        for (int side = 0; side < 2; side++)
+        {
+            ggml_tensor* base = side == 0 ? a : b;
+            ggml_tensor* mul = side == 0 ? b : a;
+            if (mul == nullptr || base == nullptr || mul->op != GGML_OP_MUL || mul->src[0] == nullptr || mul->src[1] == nullptr) continue;
+            ggml_tensor* update = mul->src[0];
+            ggml_tensor* gate = mul->src[1];
+            if (!dit_rows(base) || !dit_rows(update) || !dit_rows(mul) || !dit_rows(gate)) continue;
+            const std::int64_t hidden = base->ne[0], rows = base->ne[1];
+            if (update->ne[0] != hidden || update->ne[1] != rows || mul->ne[0] != hidden || mul->ne[1] != rows) continue;
+            if (gate->ne[0] != hidden || gate->ne[1] != 1 || rows < 2 || hidden > INT32_MAX || rows > INT32_MAX) continue;
+            // One segment, every row, the gate's one column: host rows the graph owns (no table input refills them).
+            HostSegments* segs = nullptr;
+            for (const auto& known : g->host_segments)
+                if (known->leaf == nullptr && known->rows == rows && known->columns == 1 && known->max_offset == 0)
+                    segs = known.get();
+            if (segs == nullptr)
+            {
+                auto h = std::make_unique<HostSegments>();
+                h->rows = rows;
+                h->columns = 1;
+                h->segs = { 0, static_cast<std::int32_t>(rows), 0, 0 };
+                h->filled = true;
+                g->host_segments.push_back(std::move(h));
+                segs = g->host_segments.back().get();
+            }
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_SEG_RESIDUAL;
+            p.a = 0;
+            p.segments = segs->segs.data();
+            p.nseg = 1;
+            return tsg::h3_fused_node(g->ctx, hidden, rows, { base, gate, update }, p);
+        }
+        return nullptr;
+    }
+
     // GraphFusion's diffusion-transformer kinds served inside the graph on ggml_cuda, in a program marked WideTokenProducts:
     // the region becomes the DiT offload's GGML_OP_CUSTOM node(s) (tsg::h3_fused_node, the nodes MiniMax-H3's native DiT
     // builds), made from the region's inputs now, in the graph allocator's memory; its ops are numbered and not built, and
@@ -3220,14 +3724,6 @@ namespace
         return state.inkling_fused_backend;
     }
 
-    // TS_INKLING_CAPTURE_ALL=1 (experiment): every replayable graph of an Inkling model's step (its drafter's too) as one CUDA
-    // graph through the fused-op backend.
-    bool inkling_capture_all()
-    {
-        static const bool on = std::getenv("TS_INKLING_CAPTURE_ALL") != nullptr && std::getenv("TS_INKLING_CAPTURE_ALL")[0] == '1';
-        return on;
-    }
-
     // Which Inkling kinds are served (TS_INKLING_FUSED: unset or "1" all of them, "0" none, else a list of clip, conv, mix,
     // control, route, situ and sum): a switch for measuring and bisecting the fused kernels against the region's ops.
     unsigned inkling_fused_mask()
@@ -3247,8 +3743,6 @@ namespace
         }();
         return mask;
     }
-
-    bool f32_contiguous(const ggml_tensor* t) { return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); }
 
     ggml_tensor* inkling_node(TsgGraph* g, int kind, ggml_type type, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
                               std::initializer_list<ggml_tensor*> args, int i0, int i1, int i2, int i3, float f0, float f1)
@@ -3785,7 +4279,6 @@ namespace
     {
         static const bool enabled = [] {
             const char* opt = std::getenv("TS_GGML_CUDA_HC_READ");
-            if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_READ");
             return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         return enabled;
@@ -3800,7 +4293,6 @@ namespace
             return false;
         static const bool enabled = [] {
             const char* opt = std::getenv("TS_GGML_CUDA_HC_PIPELINE");
-            if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_PIPELINE");
             return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled) return false;
@@ -4603,25 +5095,14 @@ namespace
         return true;
     }
 
-    // A custom node may read more independent slot leaves than ggml's src array can hold. Make each such leaf visible
-    // to graph allocation and the per-run input uploader, and keep its bound memory until the end of the run.
-    void keep_indirect_graph_leaf(TsgGraph* g, ggml_tensor* leaf)
-    {
-        ggml_set_output(leaf);
-        g->effects.push_back(leaf);
-        g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
-    }
-
     bool try_serve_batched_dense_decode_attention(TsgGraph* g, int kind, const int* s, int ns, const float* fp, int nfp,
         std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_BATCHED_DENSE_DECODE_ATTENTION || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
             return false;
         static const bool enabled = [] {
-            const char* current = std::getenv("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION");
-            const char* legacy = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_ATTN");
-            return (current != nullptr && std::strcmp(current, "1") == 0)
-                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
+            const char* opt = std::getenv("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled || ns < 7 || (ns - 1) % 3 != 0 || nfp != 1 || !std::isfinite(fp[0]) || inkling_backend() == nullptr)
             return false;
@@ -4750,10 +5231,8 @@ namespace
         if (kind != FUSED_BATCHED_DECODE_KV_STORES || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
             return false;
         static const bool enabled = [] {
-            const char* current = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES");
-            const char* legacy = std::getenv("TS_GGML_CUDA_BATCHED_KV_STORES");
-            return (current != nullptr && std::strcmp(current, "1") == 0)
-                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
+            const char* opt = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled || ns < 8 || (ns - 2) % 3 != 0 || inkling_backend() == nullptr) return false;
         const int n = (ns - 2) / 3;
@@ -4868,7 +5347,7 @@ namespace
     bool try_serve_in_graph(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
                             std::vector<ggml_tensor*>& results)
     {
-        if (g_backend_type != BACKEND_TYPE_CUDA || !tsg::h3_fused_enabled()) return false;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !takes_dit_nodes(g) || !tsg::h3_fused_enabled()) return false;
         // The ViT decoder's kinds are MiniMax-H3's alone, so they need no program attribute to keep other programs as they
         // were; the DiT's need WideTokenProducts.
         const bool vit = kind == FUSED_VIT_ATTENTION || kind == FUSED_SCALED_RESIDUAL;
@@ -4986,6 +5465,31 @@ namespace
             int slots = 0;
             for (int b = 0; b < 3; b++) slots += (mask >> b) & 1;
             if (parts > 3 || mask < 0 || mask >= 8 || slots != parts) return false;
+            // The rotated INT8 form (int8rot_product): the base product from the weight's rotated rows, with the update unmerged
+            // in the same kernel (tsg::cuda_int8_rot_gemm_lora) where its ranks and slots are whole tiles; otherwise the
+            // region's ops run, the base product on the form and the update beside it.
+            if (Int8RotOperands rot; parts > 0 && int8rot_operands(g, w, x, rot))
+            {
+                const ggml_type ft = in[2]->type;
+                std::int64_t ranks[3] = { 0, 0, 0 };
+                bool whole = ft == GGML_TYPE_F16 || ft == GGML_TYPE_F32;
+                for (int i = 0; i < parts && whole; i++)
+                {
+                    const ggml_tensor *down = in[static_cast<std::size_t>(2 + 2 * i)], *up = in[static_cast<std::size_t>(3 + 2 * i)];
+                    whole = down->type == ft && up->type == ft && ggml_is_contiguous(down) && ggml_is_contiguous(up)
+                        && down->ne[0] == w->ne[0] && up->ne[0] == down->ne[1] && up->ne[1] == slotRows;
+                    ranks[i] = down->ne[1];
+                }
+                if (!whole || !tsg::cuda_int8_rot_lora_takes(w->ne[1], slotRows, static_cast<int>(mask), ranks, parts)) return false;
+                const tsg::Int8Rot* weight = int8rot_rows(g, w, rot);
+                if (weight == nullptr) return false;
+                std::vector<ggml_tensor*> lora{ rot.tokens };
+                for (int i = 2; i < ns; i++) lora.push_back(in[static_cast<std::size_t>(i)]);
+                results = { tsg::h3_int8rot_lora_node(ctx, int8rot_tokens(g, rot.tokens, rot.swiglu, weight->group), weight, x->ne[1],
+                                                       lora, static_cast<int>(mask), slotRows, rot.swiglu) };
+                g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
+                return true;
+            }
             if (parts == 0 || !tsg::h3_lora_kcat_takes(w, x) || !ggml_is_contiguous(w) || x->nb[0] != sizeof(float) ||
                 w->ne[2] != 1 || w->ne[3] != 1)
                 return false;
@@ -5051,6 +5555,18 @@ namespace
             auto blocked = [](const ggml_tensor* t) {
                 return (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K) && t->ne[0] % 256 == 0;
             };
+            // The rotated INT8 form (tsg_int8_rot.h): fc1 from the tokens' codes, fc2 from the codes of SwiGLU(fc1's
+            // [gate | value]), which the tokens' pass computes as it rounds (the GLU node leaves the graph).
+            if (ggml_tensor* gv = int8rot_product(g, gu, x))
+            {
+                if (b1 != nullptr) gv = ggml_add(ctx, gv, b1);
+                ggml_tensor* activated = ggml_swiglu(ctx, gv);
+                mm = int8rot_product(g, down, activated);
+                if (mm == nullptr) mm = tsg_mul_mat(ctx, down, activated);
+                if (b2 != nullptr) mm = ggml_add(ctx, mm, b2);
+                results = { mm };
+                return true;
+            }
             if (blocked(gu) && blocked(down))
             {
                 if (!tsg::h3_int8_swiglu_ffn_takes(gu, down, x)) return false;
@@ -5202,6 +5718,204 @@ namespace
     }
 #endif
 
+#if defined(TSG_GGML_USE_METAL)
+    // A gated delta-net layer's decode step over several sequences on ggml_metal (GraphFusion.DeltaNetDecodeConvs and
+    // DeltaNetDecodeScans): one TensorSharp-owned node a stage (tsg_metal_gdn.h), each sequence's window and state read and
+    // updated in place through the node's object, as ggml_cuda's batched nodes do (try_serve_gdn_decode). The kernels follow
+    // ggml-metal's ssm_conv and gated_delta_net, so the results are the per-sequence ops' bit for bit. The packed regions
+    // (activated convolutions, scans with their norms and gates) are declined: the regions they enclose are served instead.
+    // TS_GDN_DECODE_BATCH=0 runs the regions' per-sequence ops.
+    bool try_serve_gdn_decode_metal(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_DELTA_NET_DECODE_CONVS && kind != FUSED_DELTA_NET_DECODE_SCANS) return false;
+        static const bool on = [] { const char* e = std::getenv("TS_GDN_DECODE_BATCH"); return e == nullptr || std::strcmp(e, "0") != 0; }();
+        if (!on || g_backend_type != BACKEND_TYPE_METAL || !tsg::metal_gdn_decode_available(graph_backend(g))) return false;
+        std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
+        for (int i = 0; i < ns; i++)
+            if ((in[static_cast<std::size_t>(i)] = node_at(g, s[i])) == nullptr) return false;
+        auto rows = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
+        // The node reads and writes the windows and states through its object, not as sources: each must be a state leaf
+        // with bytes of its own (bound to its device copy, or to its host bytes, when the graph is built), or such a leaf's
+        // contiguous cells (a recurrent state in its slot's backing buffer).
+        tsg_metal_gdn_batch b;
+        auto own_state = [g, &b](const ggml_tensor* t, int i) {
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
+            ggml_tensor* base = t->view_src != nullptr ? t->view_src : const_cast<ggml_tensor*>(t);
+            const Leaf* leaf = leaf_of(g, base);
+            if (leaf == nullptr || leaf->role != LEAF_STATE || leaf->data == nullptr || leaf->host_only || leaf->bytes < 4096) return false;
+            b.leaf[i] = base;
+            b.offset[i] = t->view_src != nullptr ? t->view_offs : 0;
+            return true;
+        };
+        if (kind == FUSED_DELTA_NET_DECODE_CONVS)
+        {
+            // x [channels, n] (rows at any stride), kernel [taps, channels], then the windows [taps - 1, channels].
+            if (ns < 4 || ns - 2 > TSG_GDN_BATCH_MAX) return false;
+            ggml_tensor *x = in[0], *kern = in[1];
+            const std::int64_t channels = x->ne[0], taps = kern->ne[0], n = ns - 2;
+            if (!rows(x) || x->ne[1] != n || x->ne[2] != 1 || x->ne[3] != 1 || kern->type != GGML_TYPE_F32 || !ggml_is_contiguous(kern)
+                || kern->ne[1] != channels || taps < 2 || taps > 8 || channels > INT32_MAX)
+                return false;
+            b.n = static_cast<int>(n);
+            for (int q = 0; q < b.n; q++)
+            {
+                ggml_tensor* w = in[static_cast<std::size_t>(2 + q)];
+                if (!own_state(w, q) || w->ne[0] != taps - 1 || ggml_nelements(w) != (taps - 1) * channels) return false;
+            }
+            g->metal_gdn_batches.push_back(b);
+            ggml_tensor* node = owned_node(g, TSG_GDN_DECODE_CONVS, channels, n, 1, 1, { x, kern }, 0, "a batched delta-net convolution");
+            g->owned_descs.back().object = &g->metal_gdn_batches.back();
+            results = { node };
+            return true;
+        }
+        // q, k [dk, kHeads, 1, n], v [dv, vHeads, 1, n], g, beta [1, vHeads, 1, n], then the states [dk, dv, vHeads].
+        if (ns < 7 || ns - 5 > TSG_GDN_BATCH_MAX) return false;
+        ggml_tensor *q = in[0], *k = in[1], *v = in[2], *gate = in[3], *beta = in[4];
+        const std::int64_t dk = q->ne[0], kHeads = q->ne[1], dv = v->ne[0], vHeads = v->ne[1], n = ns - 5;
+        for (ggml_tensor* t : { q, k, v, gate, beta })
+            if (!rows(t) || t->ne[2] != 1 || t->ne[3] != n) return false;
+        if (!ggml_are_same_shape(q, k) || !tsg::metal_gdn_decode_takes(4, dk, dv) || kHeads < 1 || vHeads % kHeads != 0
+            || vHeads > INT32_MAX)
+            return false;
+        if (gate->ne[0] != 1 || gate->ne[1] != vHeads || !ggml_are_same_shape(gate, beta)) return false;
+        b.n = static_cast<int>(n);
+        for (int i = 0; i < b.n; i++)
+        {
+            ggml_tensor* st = in[static_cast<std::size_t>(5 + i)];
+            if (!own_state(st, i) || ggml_nelements(st) != dk * dv * vHeads) return false;
+        }
+        g->metal_gdn_batches.push_back(b);
+        ggml_tensor* node = owned_node(g, TSG_GDN_DECODE_SCANS, dv, vHeads, n, 1, { q, k, v, gate, beta }, 0, "a batched delta-net scan");
+        g->owned_descs.back().object = &g->metal_gdn_batches.back();
+        results = { node };
+        return true;
+    }
+
+    // A sequence's own cache a node reads or writes through its object: a contiguous F16 state leaf with bytes of its own.
+    bool own_cache_leaf(TsgGraph* g, const ggml_tensor* t)
+    {
+        if (t == nullptr || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t) || t->ne[3] != 1) return false;
+        const Leaf* leaf = leaf_of(g, t);
+        return leaf != nullptr && leaf->role == LEAF_STATE && leaf->data != nullptr && !leaf->host_only;
+    }
+
+    // A decode step's attention over several sequences, or the store of their K/V rows (GraphFusion.BatchedDenseDecodeAttention,
+    // BatchedDecodeKvStores), on ggml_metal: one node each (tsg_metal_decode_attn.h) whose object names every sequence's own
+    // cache window, mask and cell, where the regions' ops are a flash attention and two set_rows a sequence. A sequence's values
+    // are those ops' bit for bit. A region the kernels do not take runs its ops.
+    bool try_serve_decode_attention_metal(TsgGraph* g, int kind, const int* s, int ns, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_BATCHED_DENSE_DECODE_ATTENTION && kind != FUSED_BATCHED_DECODE_KV_STORES) return false;
+        if (g_backend_type != BACKEND_TYPE_METAL || !g->replayable || !tsg::metal_decode_attn_available(graph_backend(g))) return false;
+        auto input = [g](const ggml_tensor* t, ggml_type type, std::int64_t elements) {
+            if (t == nullptr || t->type != type || !ggml_is_contiguous(t) || ggml_nelements(t) != elements) return false;
+            const Leaf* leaf = leaf_of(g, t);
+            return leaf != nullptr && leaf->role == LEAF_INPUT && !leaf->host_only;
+        };
+        if (kind == FUSED_BATCHED_DECODE_KV_STORES)
+        {
+            // k [dk, kvHeads, n], v [dv, kvHeads, n], then each sequence's K cache, V cache and cell.
+            const int n = (ns - 2) / 3;
+            if (n < 2 || n > TSG_GDN_BATCH_MAX || ns != 2 + 3 * n) return false;
+            ggml_tensor *k = node_at(g, s[0]), *v = node_at(g, s[1]);
+            for (const ggml_tensor* t : { k, v })
+                if (!f32_contiguous(t) || t->ne[1] != k->ne[1] || t->ne[2] != n || t->ne[3] != 1) return false;
+            tsg_decode_kv_batch b;
+            b.n = n;
+            for (int i = 0; i < n; i++)
+            {
+                tsg_decode_kv_lane& l = b.lane[i];
+                l = { node_at(g, s[2 + 3 * i]), node_at(g, s[3 + 3 * i]), node_at(g, s[4 + 3 * i]) };
+                if (!own_cache_leaf(g, l.k) || !own_cache_leaf(g, l.v) || !input(l.cell, GGML_TYPE_I64, 1) || l.k->ne[0] != k->ne[0]
+                    || l.v->ne[0] != v->ne[0] || l.k->ne[2] != k->ne[1] || l.v->ne[2] != k->ne[1] || l.k->ne[1] != l.v->ne[1])
+                    return false;
+            }
+            for (int i = 0; i < n; i++)
+                for (ggml_tensor* leaf : { b.lane[i].k, b.lane[i].v, b.lane[i].cell }) keep_indirect_graph_leaf(g, leaf);
+            g->metal_kv_batches.push_back(b);
+            ggml_tensor* node = owned_node(g, TSG_METAL_DECODE_KV_STORE, 1, 1, 1, 1, { k, v }, 0, "a batched K/V store");
+            g->owned_descs.back().object = &g->metal_kv_batches.back();
+            results = { node };
+            return true;
+        }
+        // q [d, heads, n], then each sequence's K window, V window and mask.
+        const int n = (ns - 1) / 3;
+        if (n < 2 || n > TSG_GDN_BATCH_MAX || ns != 1 + 3 * n || nfp != 1 || !std::isfinite(fp[0])) return false;
+        ggml_tensor* q = node_at(g, s[0]);
+        if (!f32_contiguous(q) || q->ne[2] != n || q->ne[3] != 1) return false;
+        // A window is a view of whole cells of the sequence's own cache.
+        auto window = [g](const ggml_tensor* w, ggml_tensor*& cache, std::int64_t& first) {
+            if (w == nullptr || w->op != GGML_OP_VIEW || w->view_src == nullptr || !own_cache_leaf(g, w->view_src)) return false;
+            cache = w->view_src;
+            if (w->ne[0] != cache->ne[0] || w->ne[2] != cache->ne[2] || w->ne[3] != 1 || w->nb[1] != cache->nb[1] || w->nb[2] != cache->nb[2]
+                || w->view_offs % cache->nb[1] != 0)
+                return false;
+            first = static_cast<std::int64_t>(w->view_offs / cache->nb[1]);
+            return first + w->ne[1] <= cache->ne[1];
+        };
+        tsg_decode_attn_batch b;
+        b.n = n;
+        for (int i = 0; i < n; i++)
+        {
+            tsg_decode_attn_lane& l = b.lane[i];
+            const ggml_tensor *k = node_at(g, s[1 + 3 * i]), *v = node_at(g, s[2 + 3 * i]);
+            std::int64_t first = 0;
+            if (!window(k, l.k, l.first) || !window(v, l.v, first) || first != l.first || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2]
+                || k->ne[1] % 32 != 0 || k->ne[2] != b.lane[0].k->ne[2] || v->ne[0] != b.lane[0].v->ne[0]
+                || k->ne[0] != q->ne[0] || !tsg::metal_decode_attn_takes(q->ne[0], v->ne[0], q->ne[1], k->ne[2]))
+                return false;
+            l.keys = k->ne[1];
+            l.mask = node_at(g, s[3 + 3 * i]);
+            if (!input(l.mask, GGML_TYPE_F16, l.keys)) return false;
+        }
+        for (int i = 0; i < n; i++)
+            for (ggml_tensor* leaf : { b.lane[i].k, b.lane[i].v, b.lane[i].mask }) keep_indirect_graph_leaf(g, leaf);
+        g->metal_attn_batches.push_back(b);
+        ggml_tensor* node = owned_node(g, TSG_METAL_DECODE_ATTENTION, b.lane[0].v->ne[0] * q->ne[1], n, 1, 1, { q }, 0, "a batched decode attention");
+        g->owned_descs.back().object = &g->metal_attn_batches.back();
+        g->owned_descs.back().f0 = fp[0];
+        results = { node };
+        return true;
+    }
+
+    // Several sequences' rows into or out of caches of their own (GraphFusion.SequenceRowWrites, SequenceRowReads) on ggml_metal:
+    // one node (tsg_metal_decode_attn.h) that copies as ggml-metal's set_rows and get_rows do.
+    bool try_serve_sequence_rows_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_SEQUENCE_ROW_WRITES && kind != FUSED_SEQUENCE_ROW_READS) return false;
+        if (g_backend_type != BACKEND_TYPE_METAL || !g->replayable || nip != 1 || !tsg::metal_decode_attn_available(graph_backend(g))) return false;
+        const bool write = kind == FUSED_SEQUENCE_ROW_WRITES;
+        const int first = write ? 1 : 0, n = (ns - first) / 2;
+        if (n < 1 || n > TSG_GDN_BATCH_MAX || ns != first + 2 * n || ip[0] < 0) return false;
+        ggml_tensor* rows = write ? node_at(g, s[0]) : nullptr;
+        if (write && (!f32_contiguous(rows) || rows->ne[1] != n || rows->ne[2] != 1 || rows->ne[3] != 1)) return false;
+        tsg_decode_row_batch b;
+        b.n = n;
+        for (int i = 0; i < n; i++)
+        {
+            ggml_tensor *cache = node_at(g, s[first + 2 * i]), *cells = node_at(g, s[first + 2 * i + 1]);
+            const Leaf* leaf = cells != nullptr ? leaf_of(g, cells) : nullptr;
+            if (!own_cache_leaf(g, cache) || cache->ne[2] != 1 || leaf == nullptr || leaf->role != LEAF_INPUT || leaf->host_only
+                || !ggml_is_contiguous(cells) || cells->type != (write ? GGML_TYPE_I64 : GGML_TYPE_I32) || (write && ggml_nelements(cells) != 1))
+                return false;
+            b.lane[i].cache = cache;
+            b.lane[i].cells = cells;
+            if (cache->ne[0] != b.lane[0].cache->ne[0] || ggml_nelements(cells) != ggml_nelements(b.lane[0].cells)) return false;
+        }
+        const std::int64_t cache_width = b.lane[0].cache->ne[0], width = write ? rows->ne[0] : ip[0];
+        if (width < 1 || (write ? ip[0] : 0) + width > cache_width || cache_width >= (std::int64_t(1) << 31)) return false;
+        for (int i = 0; i < n; i++)
+            for (ggml_tensor* leaf : { b.lane[i].cache, b.lane[i].cells }) keep_indirect_graph_leaf(g, leaf);
+        g->metal_row_batches.push_back(b);
+        ggml_tensor* node = write
+            ? owned_node(g, TSG_METAL_DECODE_ROW_WRITES, 1, 1, 1, 1, { rows }, static_cast<int>(ip[0]), "several sequences' rows into their caches")
+            : owned_node(g, TSG_METAL_DECODE_ROW_READS, width, ggml_nelements(b.lane[0].cells) * n, 1, 1, {}, 0, "rows of several sequences' caches");
+        g->owned_descs.back().object = &g->metal_row_batches.back();
+        results = { node };
+        return true;
+    }
+#endif
+
     // GraphFusion.DitAttention lowered on any backend (no tensor parallelism) as MiniMax-H3's native DiT graphs build it:
     // tsg::h3_attend, with the keys padded to 64 and the queries chunked on ggml-metal's tensor API (the per-graph mask
     // shared) and ggml's flash kernel or the explicit softmax elsewhere, exactly the nodes the region's ops build there.
@@ -5289,9 +6003,12 @@ namespace
         const std::int64_t T = ggml_nelements(b) / n;
         if (T <= 0 || ggml_nelements(b) != n * T || ggml_nelements(res) != n * hc * T || inject->ne[0] != hc || ggml_nrows(inject) != T)
             return false;
+        // The weights in the write's own shape already (a view of the read's projection): no node between the last scale and the
+        // write, which ggml-cuda runs with the three operations before it as one kernel (hc_post_gate_ops).
+        const bool shaped = inject->ne[0] == hc && inject->ne[1] == T && inject->ne[2] == 1 && inject->ne[3] == 1;
         ggml_tensor* w = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, inject, 1.0f / static_cast<float>(hc))), 2.0f);
         ggml_tensor* out = ggml_dsv4_hc_post(ctx, ggml_reshape_2d(ctx, b, n, T), ggml_reshape_3d(ctx, res, n, hc, T),
-                                             ggml_reshape_2d(ctx, w, hc, T), nullptr);
+                                             shaped ? w : ggml_reshape_2d(ctx, w, hc, T), nullptr);
         if (!ggml_backend_supports_op(graph_backend(g), out)) return false;
         results = { ggml_reshape_2d(ctx, out, n * hc, T) };
         return true;
@@ -5315,7 +6032,38 @@ namespace
             const char* e = std::getenv("TS_METAL_INT8_LORA");
             return e != nullptr && std::strcmp(e, "beside") == 0;
         }();
-        if (tsg::metal_wide_int8_enabled(graph_backend(g)) && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
+        // The rotated INT8 form (int8rot_product): the base product from the weight's rotated rows, with the update unmerged
+        // in the same kernel (tsg::metal_int8_rot_gemm_lora) where its ranks and slots are whole tiles and x is plain rows;
+        // otherwise the region's ops run, the base product on the form and the update beside it.
+        if (Int8RotOperands rot; int8rot_operands(g, w, x, rot))
+        {
+            const int parts = (ns - 2) / 2;
+            const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : w->ne[1];
+            if (keepBeside || rot.swiglu || parts < 1 || parts > 3 || mask <= 0 || mask >= 8) return false;
+            std::int64_t ranks[3] = { 0, 0, 0 };
+            const ggml_type ft = node_at(g, s[2])->type;
+            bool whole = ft == GGML_TYPE_F16 || ft == GGML_TYPE_F32;
+            for (int i = 0; i < parts && whole; i++)
+            {
+                const ggml_tensor *down = node_at(g, s[2 + 2 * i]), *up = node_at(g, s[3 + 2 * i]);
+                whole = down->type == ft && up->type == ft && ggml_is_contiguous(down) && ggml_is_contiguous(up)
+                    && down->ne[0] == w->ne[0] && up->ne[0] == down->ne[1] && up->ne[1] == slotRows;
+                ranks[i] = down->ne[1];
+            }
+            if (!whole || !tsg::metal_int8_rot_lora_takes(x, w->ne[0], w->ne[1], slotRows, static_cast<int>(mask), ranks, parts))
+                return false;
+            const tsg::Int8Rot* weight = int8rot_rows(g, w, rot);
+            if (weight == nullptr) return false;
+            std::vector<ggml_tensor*> lora{ x };
+            for (int i = 2; i < ns; i++) lora.push_back(node_at(g, s[i]));
+            results = { tsg::h3_int8rot_lora_node(g->ctx, int8rot_tokens(g, x, false, weight->group), weight, x->ne[1], lora,
+                                                   static_cast<int>(mask), slotRows, false) };
+            g->dit_regions++;
+            g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
+            return true;
+        }
+        if (takes_dit_nodes(g) && tsg::metal_wide_int8_enabled(graph_backend(g))
+            && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
         {
             if (keepBeside) return false;
             const int nparts = (ns - 2) / 2;
@@ -5411,12 +6159,13 @@ namespace
     // and delta its ADDs) exactly as the ops build them, and one node does each row's segment arithmetic in the ops' order,
     // each multiply and each add rounded on its own: (n + n * scale) + shift, base + update * gate. The values are the
     // ops' bit for bit. False (the ops are built) for the layer-norm form, a table the host cannot read or of more than
-    // kH3SegmentNodeMax segments, operands that are not F32 rows, a graph off those backends, or TS_DIT_SEGMENT_NODES=0.
+    // kH3SegmentNodeMax segments, operands that are not F32 rows, a rank's graph, a graph off those backends, or
+    // TS_DIT_SEGMENT_NODES=0.
     bool try_lower_dit_segments(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
                                 std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_ADALN_MODULATE && kind != FUSED_GATED_RESIDUAL) return false;
-        if (!g->wide_token_products) return false;
+        if (!g->wide_token_products || !takes_dit_nodes(g)) return false;
         static const bool off = [] {
             const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
             return e != nullptr && e[0] == '0';
@@ -5485,6 +6234,79 @@ namespace
             results = { tsg::h3_fused_node(ctx, hidden, rows, { base, mods, update }, p) };
         }
         g->dit_regions++;
+        return true;
+    }
+
+    // GraphFusion.PairRotary (a rotary embedding of interleaved pairs from tables, its results half-split: Qwen-Image-2.1's
+    // q and k), lowered on every backend. The region's ops read the pairs through stride-2 views [1, D/2, heads, rows] whose
+    // rows hold ONE value: four MULs, a SUB and an ADD over them and a CONCAT. ggml-metal's binary kernels dispatch a
+    // threadgroup a row, so each of those nodes cost about 8 ms on an M5 Pro for a 1024x1024 picture's 8.5 million values
+    // (2.9 s of a 7.8 s Qwen-Image-2.1-Turbo step, q and k of 32 blocks); ggml-cpu pays its per-row setup for every value.
+    //   node   one H3_FUSED_PAIR_ROTARY node of the DiT offload, a thread a pair: on ggml_metal (tsg_metal_dit_segments.h)
+    //          and, in a program whose run already takes the offload (WideTokenProducts), on ggml_cuda
+    //          (tsg_cuda_h3_fused.cu), where it is one launch for the ops' seven.
+    //   rows   rows of D/2 values on ggml's own kernels: one copy splits the pairs (the transpose of x viewed [2, pairs],
+    //          which ggml's copy kernels read at any stride), each table multiplies both halves in one MUL, and the SUB,
+    //          the ADD and the CONCAT are the ops'. Six kernels for the ops' seven: what a ggml_metal graph that cannot
+    //          hold the node takes (a rank's graph of a ranked run, a graph with TensorSharp's own graph ops).
+    // Either way each of the four products and the two sums is rounded on its own, in the ops' operand order: the ops'
+    // values bit for bit. False (the ops are built) for operands that are not F32 x [D, heads, rows] and tables [D/2, rows],
+    // all contiguous, and on a backend that runs the ops as fast.
+    bool try_lower_pair_rotary(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_PAIR_ROTARY || ns != 3) return false;
+        ggml_tensor *x = node_at(g, s[0]), *cos_t = node_at(g, s[1]), *sin_t = node_at(g, s[2]);
+        const std::int64_t d = x->ne[0], heads = x->ne[1], rows = x->ne[2], half = d / 2;
+        if (x->type != GGML_TYPE_F32 || x->ne[3] != 1 || d < 2 || d % 2 != 0 || !ggml_is_contiguous(x)) return false;
+        for (const ggml_tensor* t : { cos_t, sin_t })
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != half || t->ne[1] != rows || t->ne[2] != 1 || t->ne[3] != 1)
+                return false;
+        ggml_context* ctx = g->ctx;
+#if defined(TSG_GGML_USE_METAL)
+        // A node of the DiT offload's, so the run takes dit_offload_compute: not in a rank's graph (a ranked run executes
+        // ggml's nodes alone) nor beside TensorSharp's own graph ops (owned_node), which that run does not execute.
+        if (g_backend_type == BACKEND_TYPE_METAL && takes_dit_nodes(g) && g->owned_nodes == 0 && !g->token_int8_activations
+            && heads <= INT32_MAX && tsg::metal_dit_segments_available(graph_backend(g)))
+        {
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_PAIR_ROTARY;
+            p.a = static_cast<std::int32_t>(heads);
+            results = { ggml_reshape_3d(ctx, tsg::h3_fused_node(ctx, d * heads, rows, { x, cos_t, sin_t }, p), d, heads, rows) };
+            g->dit_regions++;
+            return true;
+        }
+#endif
+#if defined(TSG_GGML_USE_CUDA)
+        // The same node on ggml_cuda (tsg_cuda_h3_fused.cu) in a program whose run already takes the DiT offload
+        // (WideTokenProducts): one launch for the ops' seven.
+        if (g_backend_type == BACKEND_TYPE_CUDA && g->wide_token_products && takes_dit_nodes(g) && heads <= INT32_MAX
+            && tsg::h3_fused_enabled())
+        {
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_PAIR_ROTARY;
+            p.a = static_cast<std::int32_t>(heads);
+            results = { ggml_reshape_3d(ctx, tsg::h3_fused_node(ctx, d * heads, rows, { x, cos_t, sin_t }, p), d, heads, rows) };
+            g->dit_regions++;
+            return true;
+        }
+#endif
+        // The rows only where ggml's kernels run them faster than the ops' rows of one value: on ggml_metal (5.9 against 48 ms
+        // a rotation of [128, 32, 4135] on an M5 Pro), for a graph that takes no node. ggml-cpu runs both alike (19 ms: the
+        // copy that splits the pairs costs what the wider rows save) and ggml-cuda the ops a little faster (1.27 against
+        // 1.42 ms on an RTX PRO 4000 Blackwell: its elementwise kernels do not mind the row width), so they keep the ops,
+        // as does ggml_vulkan, where the rows are not measured.
+        if (g_backend_type != BACKEND_TYPE_METAL) return false;
+        const std::int64_t pairs = half * heads * rows;
+        // [pairs, 2]: every pair's first value, then every pair's second.
+        ggml_tensor* split = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, x, 2, pairs))), half, heads, rows, 2);
+        ggml_tensor* by_cos = ggml_mul(ctx, split, ggml_reshape_4d(ctx, cos_t, half, 1, rows, 1));   // [e cos | o cos]
+        ggml_tensor* by_sin = ggml_mul(ctx, split, ggml_reshape_4d(ctx, sin_t, half, 1, rows, 1));   // [e sin | o sin]
+        const auto part = [&](ggml_tensor* t, int i) {
+            return ggml_view_3d(ctx, t, half, heads, rows, t->nb[1], t->nb[2], static_cast<std::size_t>(i) * static_cast<std::size_t>(pairs) * sizeof(float));
+        };
+        ggml_tensor* even = ggml_sub(ctx, part(by_cos, 0), part(by_sin, 1));
+        ggml_tensor* odd = ggml_add(ctx, part(by_cos, 1), part(by_sin, 0));
+        results = { ggml_concat(ctx, even, odd, 0) };
         return true;
     }
 
@@ -5731,7 +6553,7 @@ namespace
             // The graph nodes in this segment run before its seam. An operand read by the seam itself must
             // stay separate from what the same seam writes.
             for (const ggml_tensor* input : hm.device_inputs) use(input, seg + 1);
-            for (const ggml_tensor* input : { hm.moe_in, hm.sel_ids, hm.weights, hm.verify_gpu, hm.up_scales, hm.pred_next })
+            for (const ggml_tensor* input : { hm.moe_in, hm.sel_ids, hm.weights, hm.up_scales, hm.pred_next })
                 use(input, seg + 1);
         }
         for (const Output& o : g->outputs) use(o.tensor, seams);
@@ -5977,6 +6799,10 @@ namespace
         for (const auto& batch : g->gdn_batches)
             for (int s = 0; s < batch.n; s++) reach(batch.leaf[s]);
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        for (const auto& batch : g->metal_gdn_batches)
+            for (int s = 0; s < batch.n; s++) reach(batch.leaf[s]);
+#endif
         for (ggml_tensor* t : g->effects) reach(t);
         for (const Output& o : g->outputs) reach(o.tensor);
         for (const GreedyHead& h : g->greedy) { reach(h.values); reach(h.sums); }
@@ -6012,7 +6838,7 @@ namespace
             }
             const auto& [keep_logits, hold_ids] = g->host_moe_holds[k];
             for (const ggml_tensor* t : { hm.moe_in, hm.weights, hm.up_scales, keep_logits, hm.sel_ids, hold_ids,
-                                          hm.pred_next, hm.verify_gpu })
+                                          hm.pred_next })
                 reach(t);
             for (const ggml_tensor* view : hm.hot_scale_views) reach(view);
         }
@@ -6069,6 +6895,95 @@ namespace
         }
     }
 
+#if defined(TSG_GGML_USE_METAL)
+    // Calls visit(tensor, written) for every tensor one of the nodes of several sequences reaches through its object
+    // (tsg_metal_gdn.h, tsg_metal_decode_attn.h) instead of a source; false for any other node.
+    template <typename Visit>
+    bool visit_sequence_memory(const ggml_tensor* node, const Visit& visit)
+    {
+        const int kind = owned_kind(node);
+        const void* object = kind != 0 ? static_cast<const tsg_dsv4_fused_desc*>(
+            reinterpret_cast<const ggml_custom_op_params*>(node->op_params)->userdata)->object : nullptr;
+        if (kind == TSG_GDN_DECODE_CONVS || kind == TSG_GDN_DECODE_SCANS)
+        {
+            const auto& b = *static_cast<const tsg_metal_gdn_batch*>(object);
+            for (int i = 0; i < b.n; i++) visit(b.leaf[i], true);
+        }
+        else if (kind == TSG_METAL_DECODE_ATTENTION)
+        {
+            const auto& b = *static_cast<const tsg_decode_attn_batch*>(object);
+            for (int i = 0; i < b.n; i++)
+                for (const ggml_tensor* t : { b.lane[i].k, b.lane[i].v, b.lane[i].mask }) visit(t, false);
+        }
+        else if (kind == TSG_METAL_DECODE_KV_STORE)
+        {
+            const auto& b = *static_cast<const tsg_decode_kv_batch*>(object);
+            for (int i = 0; i < b.n; i++)
+            {
+                visit(b.lane[i].k, true);
+                visit(b.lane[i].v, true);
+                visit(b.lane[i].cell, false);
+            }
+        }
+        else if (kind == TSG_METAL_DECODE_ROW_WRITES || kind == TSG_METAL_DECODE_ROW_READS)
+        {
+            const auto& b = *static_cast<const tsg_decode_row_batch*>(object);
+            for (int i = 0; i < b.n; i++)
+            {
+                visit(b.lane[i].cache, kind == TSG_METAL_DECODE_ROW_WRITES);
+                visit(b.lane[i].cells, false);
+            }
+        }
+        else return false;
+        return true;
+    }
+
+    // While one lives, a node that reads or writes what an earlier node of several sequences writes, or writes what it reads,
+    // names that node as a source. ggml's optimizer sees what a node touches by its sources and result alone, and moves a node
+    // ahead of those it shares nothing with: a product over a cache went ahead of the store of the step's own row there.
+    class SequenceNodeOrder
+    {
+    public:
+        explicit SequenceNodeOrder(TsgGraph* g)
+        {
+            if (g->metal_gdn_batches.empty() && g->metal_attn_batches.empty() && g->metal_kv_batches.empty() && g->metal_row_batches.empty()) return;
+            struct Last { ggml_tensor* node; int at; };
+            std::unordered_map<const ggml_tensor*, Last> writers, readers;   // of a tensor's memory, among the nodes so far
+            auto memory = [](const ggml_tensor* t) { return t->view_src != nullptr ? t->view_src : t; };
+            for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
+            {
+                ggml_tensor* node = ggml_graph_node(g->graph, i);
+                if (visit_sequence_memory(node, [&](const ggml_tensor* t, bool written) { (written ? writers : readers)[memory(t)] = { node, i }; }))
+                    continue;
+                // The optimizer moves no custom node, and a view touches no memory.
+                if (node->op == GGML_OP_CUSTOM || ggml_op_is_empty(node->op) || node->src[kSlot] != nullptr) continue;
+                Last last{ nullptr, -1 };
+                auto behind = [&](const std::unordered_map<const ggml_tensor*, Last>& nodes, const ggml_tensor* t) {
+                    const auto it = nodes.find(memory(t));
+                    if (it != nodes.end() && it->second.at > last.at) last = it->second;
+                };
+                for (const ggml_tensor* src : node->src)
+                    if (src != nullptr) behind(writers, src);
+                behind(writers, node);
+                behind(readers, node);
+                if (last.node == nullptr) continue;
+                node->src[kSlot] = last.node;   // the last of them suffices: they keep their own order
+                ordered_.push_back(node);
+            }
+        }
+        ~SequenceNodeOrder()
+        {
+            for (ggml_tensor* node : ordered_) node->src[kSlot] = nullptr;
+        }
+        SequenceNodeOrder(const SequenceNodeOrder&) = delete;
+        SequenceNodeOrder& operator=(const SequenceNodeOrder&) = delete;
+
+    private:
+        static constexpr int kSlot = GGML_MAX_SRC - 1;
+        std::vector<ggml_tensor*> ordered_;
+    };
+#endif
+
     bool build(TsgGraph* g)
     {
         drop_unread_host_moe(g);
@@ -6091,6 +7006,11 @@ namespace
         // leaves live even when no ordinary graph operand needs them. The graph allocator then
         // places small histories and histories whose persistent device allocation was declined.
         for (const auto& batch : g->gdn_batches)
+            for (int s = 0; s < batch.n; s++) ggml_build_forward_expand(g->graph, batch.leaf[s]);
+#endif
+#if defined(TSG_GGML_USE_METAL)
+        // The same for ggml_metal's batched delta-net nodes (try_serve_gdn_decode_metal).
+        for (const auto& batch : g->metal_gdn_batches)
             for (int s = 0; s < batch.n; s++) ggml_build_forward_expand(g->graph, batch.leaf[s]);
 #endif
         // Effects and host-expert pauses in program order: a pause's boundary tensors come before any node that
@@ -6182,13 +7102,21 @@ namespace
         if (!g->int4_weights.empty() && g->host_moe.empty()) gather_products_of_one_input(g->graph);
         // Before allocation: reordering after lifetime planning would invalidate the alias plan (and a
         // reorder would move nodes across a pause).
-        if (g->reorder && g->host_moe.empty()) optimize_graph_for_metal(g->ctx, g->graph);
+        if (g->reorder && g->host_moe.empty())
+        {
+#if defined(TSG_GGML_USE_METAL)
+            const SequenceNodeOrder order(g);
+#endif
+            optimize_graph_for_metal(g->ctx, g->graph);
+        }
         // ggml-cuda's fusions (the routed experts' weighted sum, its top-k MoE and GLU products) on a family's request
         // (GraphProgram.BackendFusions): the backend's optimizer hook asks for the allocation dependencies that keep a fused
         // kernel's inputs apart from its output; without them a prompt step's allocator reused the route weights' memory for
-        // the sum and the fusion declined (its memory-range check). It reorders nothing unless GGML_CUDA_GRAPH_OPT=1. Since
-        // ggml 1.3 it also asks for scheduler scratch: a fused RMS_NORM -> MUL writes its rows as q8_1 there for the
-        // decode-size quantized products that read them, which then skip their own quantization.
+        // the sum and the fusion declined (its memory-range check). It moves the nodes of a recurrent layer's fused steps
+        // together, and more only with GGML_CUDA_GRAPH_OPT=1. Since ggml 1.3 it also asks for scheduler scratch: a fused
+        // RMS_NORM -> MUL writes its rows as q8_1 there for the decode-size quantized products that read them, which then
+        // skip their own quantization. The nodes that carry these requests leave the graph once it is allocated
+        // (tsg_drop_allocation_nodes).
         else if (g->backend_fusions && g_backend_type == BACKEND_TYPE_CUDA && g->host_moe.empty()
                  && graph_backend(g) != nullptr)
             tsg_optimize_graph_with_alloc_dependencies(graph_backend(g), g->ctx, g->graph, &g->optimizer_storage);
@@ -6252,7 +7180,12 @@ namespace
                     {
                         // An overlapped step still running may read the device copy this rewrites (TSGgml_GraphOverlapSteps).
                         host_read_barrier();
-                        ggml_backend_tensor_set(leaf.tensor, resolve_upload_source(leaf.data), 0, leaf.bytes);
+                        const void* source = resolve_upload_source(leaf.data);
+                        // A state nothing has written yet, a new slot's cache: its zeros are made on the device.
+                        if (leaf.role == LEAF_STATE && leaf.bytes >= 64 * 1024 && never_written(source, leaf.bytes))
+                            ggml_backend_tensor_memset(leaf.tensor, 0, 0, leaf.bytes);
+                        else
+                            ggml_backend_tensor_set(leaf.tensor, source, 0, leaf.bytes);
                     }
                     fresh_weights |= needs_upload && leaf.bytes >= 4096;
                     leaf.uploaded = false;
@@ -6331,6 +7264,7 @@ namespace
         // its own, so no other graph can reuse its intermediates between runs.
         if (!g->replayable && alloc_graph_reuse_gallocr(g->graph))
         {
+            g->allocation_nodes = tsg_drop_allocation_nodes(g->graph, g->optimizer_storage);
             refuse_self_reading_fusions();
             g->built = true;
             return true;
@@ -6342,6 +7276,7 @@ namespace
             return false;
         }
         if (vram_log_enabled()) vram_log("graph-arena(replayable)", static_cast<std::int64_t>(ggml_gallocr_get_buffer_size(g->galloc, 0)));
+        g->allocation_nodes = tsg_drop_allocation_nodes(g->graph, g->optimizer_storage);
         refuse_self_reading_fusions();
         // A graph that replays keeps every node and binding for its lifetime: a stable non-zero id
         // lets ggml-cuda reuse its captured CUDA graph without re-comparing every node per run (it
@@ -6767,7 +7702,11 @@ TSG_EXPORT int TSGgml_GraphEffect(void* handle, int node)
     {
         if (g == nullptr || g->built) throw std::runtime_error("graph builder: no graph, or graph already built");
         if (g->serving >= 0) return 1;   // the region's state writes are the device operation's
-        g->effects.push_back(node_at(g, node));
+        ggml_tensor* effect = node_at(g, node);
+        // A store through a flat view (copy_into) enters the graph without the reshape nothing reads: ggml-cuda takes the
+        // store into the kernel before it only where no other node reads the copy.
+        if (effect->op == GGML_OP_RESHAPE && effect->src[0] != nullptr && effect->src[0]->op == GGML_OP_CPY) effect = effect->src[0];
+        g->effects.push_back(effect);
         g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
         return 1;
     }
@@ -6795,7 +7734,7 @@ TSG_EXPORT int TSGgml_GraphWideTokenProducts(void* handle, int on)
 
 // The wide routes of a WideTokenProducts program (GgmlWideTokenRoutes, its profile's), set with it before its first node: products
 // take cuBLAS BF16 from `min_rows` rows; `flags` bit 0: Q6_K weights too, bit 1: cuDNN takes strided queries, bit 2: BF16
-// weights keep ggml's products. Without it a program takes MiniMax-H3's routes.
+// weights keep ggml's products, bit 3: Q5_K weights too. Without it a program takes MiniMax-H3's routes.
 TSG_EXPORT int TSGgml_GraphWideTokenRoutes(void* handle, std::int64_t min_rows, int flags)
 {
     auto* g = static_cast<TsgGraph*>(handle);
@@ -6809,6 +7748,7 @@ TSG_EXPORT int TSGgml_GraphWideTokenRoutes(void* handle, std::int64_t min_rows, 
     g->wide_routes.q6k = (flags & 1) != 0;
     g->wide_routes.strided_attention = (flags & 2) != 0;
     g->wide_routes.float_weights_on_ggml = (flags & 4) != 0;
+    g->wide_routes.q5k = (flags & 8) != 0;
     return 1;
 }
 
@@ -6865,6 +7805,21 @@ TSG_EXPORT int TSGgml_GraphRowSteps(void* handle, int on)
     return 1;
 }
 
+/// One rank's graph of a ranked run (TSGgml_GraphRunRanked, GgmlGraphExecutor.CompileForRank): that run executes ggml's own
+/// nodes between the ranks' sums, so a region is lowered to those and never to a DiT offload node. Set before the graph's
+/// first node.
+TSG_EXPORT int TSGgml_GraphRanked(void* handle, int on)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    if (g == nullptr || g->built || !g->nodes.empty())
+    {
+        set_last_error("graph builder: Ranked is set on a graph before its first node.");
+        return 0;
+    }
+    g->ranked = on != 0;
+    return 1;
+}
+
 /// A drafter's step (IGraphExecutor.Drafting): its proposals are verified, so its steps of several rows keep ggml's own
 /// kernels where row-invariant steps (TSGgml_SetRowInvariantDecode) would compute each row as a one-row step.
 TSG_EXPORT int TSGgml_GraphDrafting(void* handle, int on)
@@ -6900,12 +7855,86 @@ TSG_EXPORT int TSGgml_TokenInt8Products()
     return g_backend != nullptr && tsg::int4_groups_available(g_backend) ? 1 : 0;
 }
 
+/// Which products of routed experts TensorSharp's kernels take on ggml_metal (tsg_metal_kq.h): 0 none, 1 the shapes they were
+/// measured faster on, 2 every shape they compute, -1 the default. For tests and measurements; graphs built before a change
+/// keep their nodes.
+TSG_EXPORT void TSGgml_SetMetalGroupedExperts(int mode)
+{
+#if defined(TSG_GGML_USE_METAL)
+    tsg::metal_kq_set_mode(mode);
+#else
+    (void) mode;
+#endif
+}
+
+TSG_EXPORT int TSGgml_GetMetalGroupedExperts()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_kq_mode();
+#else
+    return 0;
+#endif
+}
+
+/// Whether the initialized backend runs prompt steps' routed experts on TensorSharp's kernels (tsg_metal_prompt_experts.h).
+TSG_EXPORT int TSGgml_MetalPromptExperts()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return g_backend != nullptr && tsg::metal_prompt_experts_available(g_backend) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+/// Diagnostics: the routed-expert products TensorSharp's block-quant kernels encoded on ggml_metal since the process started
+/// (tsg_metal_kq.h); 0 on every other backend.
+TSG_EXPORT std::int64_t TSGgml_MetalBlockQuantProducts()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_kq_products();
+#else
+    return 0;
+#endif
+}
+
+/// Test hook: graphs built from now on keep ggml-metal's products of routed experts (0) or take TensorSharp's kernels (1, the default).
+TSG_EXPORT void TSGgml_MetalPromptExpertsEnable(int on)
+{
+#if defined(TSG_GGML_USE_METAL)
+    tsg::metal_prompt_experts_enable(on);
+#else
+    (void) on;
+#endif
+}
+
+/// Diagnostics: the expert layers those kernels have computed in this process.
+TSG_EXPORT std::int64_t TSGgml_MetalPromptExpertLayers()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_prompt_experts_count();
+#else
+    return 0;
+#endif
+}
+
 /// Diagnostics: the packed copies of INT4 weights the process holds; their device bytes in `bytes` (nullable).
 TSG_EXPORT int TSGgml_PackedInt4Copies(std::int64_t* bytes)
 {
     std::int64_t held = 0;
     const int copies = tsg::int4_groups_census(held);
     if (bytes != nullptr) *bytes = held;
+    return copies;
+}
+
+/// Diagnostics: the rotated INT8 copies of weights the process holds (tsg_int8_rot.h); their device bytes in `bytes` and the
+/// seconds making them took in `seconds` (both nullable).
+TSG_EXPORT int TSGgml_Int8RotCopies(std::int64_t* bytes, double* seconds)
+{
+    std::int64_t held = 0;
+    double took = 0.0;
+    const int copies = tsg::int8_rot_census(held, took);
+    if (bytes != nullptr) *bytes = held;
+    if (seconds != nullptr) *seconds = took;
     return copies;
 }
 
@@ -6946,14 +7975,67 @@ static_assert(sizeof(TSGgmlPreloadWeight) == 56, "TSGgmlPreloadWeight must match
 // a WEIGHT leaf of the same host bytes binds (try_bind_cached_tensor), so the first graph that reads them uploads nothing.
 // A weight the device cache does not take (a zero-copy host wrap) is left to the graph's binding. `uploaded` (nullable)
 // receives how many were copied now. 1 on success, 0 with the error set.
-TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int count, const char* tag, int* uploaded)
+//
+// `wide` (-1: none): the weights are a wide program's projections (GraphProgram.WideTokenProducts), `wide` its routes' flag
+// word (bit 2: float weights stay ggml's). Where --diffusion-products int8 runs their products in the rotated INT8 form
+// (tsg_int8_rot.h) the rotated rows are made now, once, and the stored bytes are not kept on the device (a weight a narrower
+// product still reads as stored is bound by that graph); `rotated` (nullable) receives how many were. Published rotated rows
+// (an I8 weight registered with tsg::int8_rot_register_codes) go to the device as the form whatever `wide` says.
+static int preload_weights(const TSGgmlPreloadWeight* items, int count, const char* tag, int* uploaded, int wide, int* rotated)
 {
     try
     {
         if (uploaded != nullptr) *uploaded = 0;
+        if (rotated != nullptr) *rotated = 0;
         if (count < 0 || (count > 0 && items == nullptr)) throw std::runtime_error("graph builder: bad weight preload list");
         if (!ensure_backend()) return 0;
         if (count == 0) { clear_last_error(); return 1; }
+        // The weights the rotated INT8 form takes: its copies are made here, together (their stored bytes go through the
+        // batched uploader into transient device memory and are converted there), and nothing of theirs is uploaded below.
+        std::vector<char> formed(static_cast<std::size_t>(count), 0);
+        {
+            std::vector<tsg::Int8RotBatchItem> batch;
+            std::vector<int> index;
+            for (int i = 0; i < count; i++)
+            {
+                const TSGgmlPreloadWeight& w = items[i];
+                if (w.data == nullptr || w.nd != 2 || w.type < 0 || w.type >= GGML_TYPE_COUNT) continue;
+                tsg::Int8RotBatchItem item;
+                bool published = false;
+                if (!int8rot_weight(g_backend, w.data, w.type, w.ne[0], w.ne[1], wide, item.source, published)) continue;
+                item.key = w.data;
+                item.K = w.ne[0];
+                item.N = w.ne[1];
+                batch.push_back(item);
+                index.push_back(i);
+            }
+            if (!batch.empty())
+            {
+                struct Span { ggml_tensor* t; const void* data; std::size_t bytes; };
+                const auto upload = [](void* context, ggml_tensor* const* tensors, const void* const* data, const std::size_t* bytes,
+                                       std::size_t n) {
+                    std::vector<Span> spans;
+                    spans.reserve(n);
+                    for (std::size_t i = 0; i < n; i++) spans.push_back({ tensors[i], data[i], bytes[i] });
+                    tsg::h3_upload_weights(static_cast<const char*>(context), spans);
+                };
+                std::int64_t bytes0 = 0, bytes1 = 0;
+                double seconds0 = 0.0, seconds1 = 0.0;
+                const int held0 = tsg::int8_rot_census(bytes0, seconds0);
+                std::vector<char> made(batch.size(), 0);
+                host_read_barrier();
+                tsg::int8_rot_make_batch(g_backend, batch.data(), batch.size(), upload,
+                                         const_cast<char*>(tag != nullptr ? tag : "graph builder/preload"), made.data());
+                int n = 0;
+                for (std::size_t i = 0; i < batch.size(); i++)
+                    if (made[i]) { formed[static_cast<std::size_t>(index[i])] = 1; n++; }
+                if (rotated != nullptr) *rotated = n;
+                const int held1 = tsg::int8_rot_census(bytes1, seconds1);
+                if (held1 > held0)
+                    std::fprintf(stderr, "[diffusion-products] int8: %d projections held as rotated INT8 rows (%.2f GiB), made in %.2f s\n",
+                                 held1 - held0, static_cast<double>(bytes1 - bytes0) / (1024.0 * 1024.0 * 1024.0), seconds1 - seconds0);
+            }
+        }
         ggml_init_params params{};
         params.mem_size = ggml_tensor_overhead() * static_cast<std::size_t>(count) + 1024;
         params.no_alloc = true;
@@ -6967,6 +8049,7 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
         for (int i = 0; i < count; i++)
         {
             const TSGgmlPreloadWeight& w = items[i];
+            if (formed[static_cast<std::size_t>(i)]) continue;
             if (w.data == nullptr || w.nd < 1 || w.nd > 4 || w.type < 0 || w.type >= GGML_TYPE_COUNT)
                 throw std::runtime_error("graph builder: preload weight " + std::to_string(i) + " is not a weight");
             ggml_tensor* t = ggml_new_tensor(ctx.value, static_cast<ggml_type>(w.type), w.nd, w.ne);
@@ -7008,6 +8091,57 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
         set_last_error(ex.what());
         return 0;
     }
+}
+
+TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int count, const char* tag, int* uploaded)
+{
+    return preload_weights(items, count, tag, uploaded, -1, nullptr);
+}
+
+// TSGgml_GraphPreloadWeights for a wide program's projections (see preload_weights): `flags` is the program's routes' flag
+// word (TSGgml_GraphWideTokenRoutes; 0: MiniMax-H3's routes).
+TSG_EXPORT int TSGgml_GraphPreloadWideWeights(const TSGgmlPreloadWeight* items, int count, const char* tag, int flags, int* uploaded,
+                                              int* rotated)
+{
+    return preload_weights(items, count, tag, uploaded, flags < 0 ? 0 : flags, rotated);
+}
+
+/// The device bytes a wide program's projection [k, n] of ggml `type` (host bytes `data`; `flags` its routes' flag word)
+/// takes in the rotated INT8 form on the initialized backend, or 0 where it is held as stored: what a residency plan counts
+/// for it instead of its stored bytes.
+TSG_EXPORT std::int64_t TSGgml_Int8RotFormBytes(const void* data, int type, std::int64_t k, std::int64_t n, int flags)
+{
+    if (g_backend == nullptr || k <= 0 || n <= 0) return 0;
+    tsg::Int8RotSource source;
+    bool published = false;
+    if (!int8rot_weight(g_backend, data, type, k, n, flags < 0 ? 0 : flags, source, published)) return 0;
+    return (k * n + 63) / 64 * 64 + n * 4;
+}
+
+/// Whether the initialized backend has the rotated INT8 form's kernels (tsg_int8_rot.h): ggml_cuda on sm_80 or newer,
+/// ggml_metal where the Metal 4 tensor API runs, the CPU backend's reference.
+TSG_EXPORT int TSGgml_Int8RotAvailable()
+{
+    return g_backend != nullptr && tsg::int8_rot_available(g_backend) ? 1 : 0;
+}
+
+/// Published rotated INT8 rows (tsg::int8_rot_register_codes): `codes` [N, K] int8, the host bytes an I8 weight leaf binds,
+/// with a scale a row and the rotation's block. 1, or 0 for bad arguments.
+TSG_EXPORT int TSGgml_Int8RotRegisterCodes(const void* codes, const float* scales, int group, std::int64_t k, std::int64_t n)
+{
+    if (codes == nullptr || scales == nullptr || k <= 0 || n <= 0 || (group != 1 && group != 4 && group != 16 && group != 64 && group != 256)
+        || k % group != 0)
+    {
+        set_last_error("int8 rows: bad registration (codes, scales, a block of 1, 4, 16, 64 or 256 that divides K)");
+        return 0;
+    }
+    tsg::int8_rot_register_codes(codes, scales, group, k, n);
+    return 1;
+}
+
+TSG_EXPORT void TSGgml_Int8RotUnregisterCodes(const void* codes)
+{
+    tsg::int8_rot_unregister_codes(codes);
 }
 
 // Run the graph: build and bind it on the first run, then upload this run's inputs (and the
@@ -7385,6 +8519,26 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         // scheduler does): a synchronous compute followed by a download is a second command-buffer
         // round trip per step. The run is complete when this returns.
         ggml_status status = GGML_STATUS_SUCCESS;
+        // ggml_metal's stream ends without a wait (run_owned_offload): the one wait below covers the graph and its result
+        // reads, and the stream then answers for its command buffers. Any other way out waits for them first.
+        struct StreamQueued
+        {
+            bool on = false;
+            bool answer()
+            {
+                if (!on) return true;
+                on = false;
+#if defined(TSG_GGML_USE_METAL)
+                if (!tsg::metal_stream_wait())
+                {
+                    set_last_error("graph builder: a command buffer of the graph failed on the device.");
+                    return false;
+                }
+#endif
+                return true;
+            }
+            ~StreamQueued() { answer(); }
+        } stream_queued;
 #if defined(TSG_GGML_USE_CUDA)
         static const bool capture_whole = []() { const char* e = std::getenv("TS_INKLING_CAPTURE"); return e == nullptr || std::strcmp(e, "0") != 0; }();
         const bool prefer_whole_decode = g->prefer_whole_cuda_replay && capture_whole && g->replayable
@@ -7448,10 +8602,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
 #if defined(TSG_GGML_USE_CUDA)
-        // TS_INKLING_CAPTURE_ALL=1 (experiment): every replayable graph of an Inkling model's step (its drafter's too) as one
-        // CUDA graph through the same path. The switch is read first: a graph without fused nodes makes no fused-op backend.
         else if (g->inkling_nodes > 0 || (g->owned_nodes > 0 && g_backend_type == BACKEND_TYPE_CUDA)
-                 || ((prefer_whole_decode || inkling_capture_all()) && g->replayable
+                 || (prefer_whole_decode && g->replayable
                      && g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr))
         {
             // Inkling 2's fused nodes: the fused-op backend runs the graph's ordinary nodes on ggml-cuda as graph views and
@@ -7492,7 +8644,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         else if (g->owned_nodes > 0 && (g_backend_type == BACKEND_TYPE_METAL || g_backend_type == BACKEND_TYPE_VULKAN))
         {
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
-            status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill");
+            status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill",
+                                       &stream_queued.on);
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
@@ -7545,11 +8698,13 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             && g_overlap_steps.load(std::memory_order_acquire) > 0)
         {
             // Nothing for the host to read: the run returns with its work queued (TSGgml_GraphOverlapSteps).
+            if (!stream_queued.answer()) return 0;
             mark_pending_gpu_work();
             clear_last_error();
             return 1;
         }
         sync_backend(graph_backend(g));
+        if (!stream_queued.answer()) return 0;
         if (g->result_stage != nullptr)
         {
             result_offset = 0;
@@ -7568,6 +8723,21 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         set_last_error(ex.what());
         return 0;
     }
+}
+
+// A node of a built graph that a ranked run cannot execute, or null: one of the DiT offload's, or on a device any GGML_OP_CUSTOM
+// node of a graph that does not go to the fused-op backend (`fused`). takes_dit_nodes keeps the emitters from making one in a
+// rank's graph; this is the runner's own look, since ggml-cuda ends the process on such a node, and with it every other request.
+static const ggml_tensor* node_no_rank_executes(const TsgGraph* g, bool fused)
+{
+    const int n = ggml_graph_n_nodes(g->graph);
+    for (int i = 0; i < n; i++)
+    {
+        const ggml_tensor* node = ggml_graph_node(g->graph, i);
+        if (node->op != GGML_OP_CUSTOM) continue;
+        if (tsg::h3_fused_params(node).kind != tsg::H3_FUSED_NONE || (!fused && g_backend_type != BACKEND_TYPE_CPU)) return node;
+    }
+    return nullptr;
 }
 
 // One tensor-parallel step: graph r (built on rank r, of `nranks` ranks of the active tensor-parallel context) runs
@@ -7640,6 +8810,24 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
                 set_last_error("graph builder: a one-shot graph cannot run twice.");
                 return 0;
             }
+            // A graph with fused nodes too, as TSGgml_GraphRun runs it: the batched delta-net decode of two or more sequences
+            // (try_serve_gdn_decode) puts them in a tensor-parallel rank's graph and in a layer split's stage graphs, and
+            // ggml-cuda alone aborts on the first one ("op not supported ... (CUSTOM)"). Only a CUDA build has fused nodes (and
+            // TsgGraph::inkling_nodes), so every other build checks the owned nodes, as before.
+            int fused_nodes = g->owned_nodes;
+#if defined(TSG_GGML_USE_CUDA)
+            fused_nodes += g->inkling_nodes;
+#endif
+            if (!g->ranked_checked)
+            {
+                if (const ggml_tensor* node = node_no_rank_executes(g, fused_nodes > 0))
+                {
+                    set_last_error(std::string("graph builder: a ranked run has no code for the node '") + node->name + "' in its graph "
+                                   "(one of TensorSharp's own that only a run of that graph alone executes).");
+                    return 0;
+                }
+                g->ranked_checked = true;
+            }
             if (g->runs < kCudaCheckedRuns && !cuda_run_has_room()) return 0;
             g->runs++;
             // As TSGgml_GraphRun: work this graph left queued (its last run, a hand-off copy out of it) lands before its uploads.
@@ -7658,14 +8846,6 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             upload_run_inputs(g, inputs[r], input_data[r], input_bytes[r], ninputs[r]);
             tsg::TpRankPlan& plan = plans[static_cast<std::size_t>(r)];
             plan.backend = graph_backend(g);
-            // A graph with fused nodes too, as TSGgml_GraphRun runs it: the batched delta-net decode of two or more sequences
-            // (try_serve_gdn_decode) puts them in a tensor-parallel rank's graph and in a layer split's stage graphs, and
-            // ggml-cuda alone aborts on the first one ("op not supported ... (CUSTOM)"). Only a CUDA build has fused nodes (and
-            // TsgGraph::inkling_nodes), so every other build checks the owned nodes, as before.
-            int fused_nodes = g->owned_nodes;
-#if defined(TSG_GGML_USE_CUDA)
-            fused_nodes += g->inkling_nodes;
-#endif
             if (fused_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU)
             {
 #if defined(TSG_GGML_USE_CUDA)
@@ -7849,7 +9029,7 @@ TSG_EXPORT int TSGgml_Q6GreedyScreenPack(const void* raw, std::int64_t raw_bytes
 
 // A fused region of GraphFusion `kind` over `srcs` begins: 1 when a device operation computes it (its ops, effects and
 // aliases up to the matching TSGgml_GraphFusedEnd are then numbered but not built), 2 when the backend lowers it to graph
-// nodes of its own (GraphFusion.DitAttention: the ops are numbered but not built either), 0 when its ops are built. A
+// nodes of its own (GraphFusion.DitAttention, PairRotary: the ops are numbered but not built either), 0 when its ops are built. A
 // region nested in a served one is part of it.
 TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, int nsrc,
                                       const std::int64_t* ip, int nip, const float* fp, int nfp)
@@ -7863,6 +9043,24 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             g->open_regions.push_back(-1);
             return 0;
         }
+#if defined(TSG_GGML_USE_METAL)
+        {
+            std::vector<ggml_tensor*> in_graph;
+            if (try_serve_gdn_decode_metal(g, kind, srcs, nsrc, in_graph)
+                || try_serve_decode_attention_metal(g, kind, srcs, nsrc, fp, nfp, in_graph)
+                || try_serve_sequence_rows_metal(g, kind, srcs, nsrc, ip, nip, in_graph))
+            {
+                DeviceRegion r;
+                r.kind = kind;
+                r.in_graph = true;
+                r.results = std::move(in_graph);
+                g->regions.push_back(std::move(r));
+                g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
+                g->serving = g->open_regions.back();
+                return 1;
+            }
+        }
+#endif
 #if defined(TSG_GGML_USE_CUDA)
         std::vector<ggml_tensor*> in_graph;
         std::string inkling_why;
@@ -7921,7 +9119,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
 #endif
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
-            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
+            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered)
+            || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered))
         {
             DeviceRegion r;
             r.kind = kind;
@@ -8031,7 +9230,7 @@ TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
         downloads++;
         download_bytes += static_cast<std::int64_t>(leaf.bytes);
     }
-    out[0] = nodes;
+    out[0] = nodes + g->allocation_nodes;
     out[1] = kernels;
     out[2] = uploads;
     out[3] = upload_bytes;

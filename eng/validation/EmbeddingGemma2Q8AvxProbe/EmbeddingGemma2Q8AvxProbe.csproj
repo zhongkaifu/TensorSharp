@@ -10,5 +10,6 @@
     <Compile Include="../../../TensorSharp.Models/Embeddings/ManagedEmbeddingQ8AvxMatrix.cs" Link="ManagedEmbeddingQ8AvxMatrix.cs" />
     <Compile Include="../../../TensorSharp.Models/Embeddings/ManagedEmbeddingQ8Avx512Matrix.cs" Link="ManagedEmbeddingQ8Avx512Matrix.cs" />
     <Compile Include="../../../TensorSharp.Models/CpuWorkerPool.cs" Link="CpuWorkerPool.cs" />
+    <Compile Include="../../../TensorSharp.Models/CpuWorkers.cs" Link="CpuWorkers.cs" />
   </ItemGroup>
 </Project>

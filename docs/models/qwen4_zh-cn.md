@@ -94,7 +94,7 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   批量写入 F16 索引器缓存并聚合最近完整块。此路径适用于维度 128、聚合比率 4 的索引器。
 - `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` 为每步 2 至 16 路、维度 256 的 F16 K/V 按索引批量写入缓存。
   这一路径可以独立于注意力内核使用。
-- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
+- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
   `TS_Q4E_CUDA_PLE_REFILL=1` 在回放时直接填充已有的 Safetensors PLE 输入缓冲区。
 - `TS_GGML_CUDA_HC_PIPELINE=1` 在 `TS_GGML_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
   读取的归一化合并。`TS_GGML_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。
@@ -115,8 +115,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   `TS_GGML_CUDA_GDN_PREFILL=1` 批量执行 2 至 16 路的 FP32 GDN 扫描，每路最多 63 个提示 token。
   `TS_GGML_CUDA_GDN_PREFILL_NORM=1` 可进一步对整批分数一次归一化。
 - `TS_GGML_CUDA_SPARSE_PREFILL=1` 让执行器在符合条件的单卡 F16 KV 预填充中直接读取选中的单元。
-  此路径复用原图的 QSA 选取结果及因果尾块。`TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` 在设备上生成
-  执行图仍会读取的因果掩码，并跳过无人读取的掩码。
+  此路径复用原图的 QSA 选取结果及因果尾块。（`ggml_cuda` 上的 prompt 步总是在设备上生成执行图仍会读取的
+  因果掩码，并跳过无人读取的掩码。）
 - `TS_GGML_CUDA_QSA_PREFILL_TOP_K=1` 在符合条件的稀疏预填充中融合精确 TopK512 选块与可见
   K/V 单元展开。触发条件为至少 256 个查询行、4,096 个分数列，且 FP32 分数矩阵达到 64 MiB。
   临界分数相同时优先保留列号较小的候选。
@@ -181,7 +181,7 @@ Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/u
 在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
 公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。
 
-MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在设备上生成掩码。
+GGML CUDA、MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在设备上生成掩码。
 `TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` 或 `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` 可恢复主机
 生成方式。公共权重加载器将只在主机查表的权重排除在 MLX 提前加载和 mmap 页锁定之外；这项内存
 策略本身不代表 MLX 已支持生产 Qwen4。
@@ -276,7 +276,7 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --max-tokens 512
+  --config config/qwen4-35b-a3b.json
 ```
 
 NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需启用 CUDA。
@@ -346,6 +346,20 @@ RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，同时启用共享专�
 使用 4K 输入、128 个输出 token 时，加入路由专家和批量 Q6_K 内核后，双路解码每路从 88.9 提升到 93.4 tok/s，
 四路活跃时的单步解码中位耗时从 15.5 降到 14.9 毫秒。
 
+以上数字来自 2026-12-24 之前的构建。此后预设本身的解码已经更快，单独叠加普通解码设置反而会让单个请求略慢；
+与下文的 C1 设置一起使用时仍有提升。以下为 2026-12-24 在 RTX PRO 4000 Blackwell 上使用 UD-IQ4_XS 的实测：
+短提示，贪心输出 384 个 token，三次运行取中位数，各行输出文本相同。
+
+| 解码，tok/s | 散文 | 代码 |
+|---|---|---|
+| 预设 | 134.5 | 134.2 |
+| 预设 + 普通解码设置 | 132.1 | 132.5 |
+| 预设 + 普通解码设置 + C1 设置 | 140.4 | 142.8 |
+
+该构建使用 CUDA 13.2：ggml 的内核可以在前一个内核收尾时就开始，而这两组设置自带的内核不会。
+更长的提示、多个并发请求，以及[关闭这种启动方式](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)的构建
+都没有重新测量。各选项单独使用时是否仍有收益，留待后续测量。
+
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
   --config config/qwen4-35b-a3b-cuda.json \
@@ -372,7 +386,7 @@ TS_SCHED_MAX_RUNNING_SEQS=1 dotnet run --project TensorSharp.Server.Host -c Rele
 调优构建的 151.96 和 153.61 提升到 154.13 和 155.09 tok/s。同条件下 Strata 0.2.28
 为 152.39 和 150.80 tok/s。TensorSharp 两档首 token 延迟中位数均为 2.04 秒，Strata
 为 2.89 秒。TensorSharp 的 14 组配对输出逐字节一致，包括两条自然结束的留出题，答对数
-保持 14/14。两版 TensorSharp 的采样显存峰值均为 21,460 MiB。
+保持 14/14。两版 TensorSharp 的采样显存峰值均为 21,460 MiB。这些测量早于 2026-12-24 更快的预设，之后没有重测。
 
 CUDA DFlash2 还可以单独启用以下执行优化。
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` 在首次验证分配循环状态时预留首选短窗口容量，
@@ -478,11 +492,36 @@ Flash Next 的测量不能代表 Qwen4 性能。实现细节见[预览版卡片]
 Flash Next 的模板。Qwen4 使用紧凑的 `<think>` / `<think></think>` 生成后缀，
 把工具结果渲染为 `role: "tool"` 回合，并按模板约定保留此前的 assistant 思考。
 
+模板用 Python 的 `str` 写出标量参数，所以模型会把布尔参数写成
+`<parameter=recursive>` `True`。参数按工具声明的 schema 定型：这次调用到达客户端时是
+`"recursive": true`，字符串参数则把 `2026`、`true` 这样的文本保留为字符串
+（[规则](../../FEATURES_zh-cn.md#工具调用--函数调用)）。
+
 在 `/v1/chat/completions` 上，`tool_choice` 设为 `"required"` 或指定函数时，
 [XML 工具语法](../../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs)限制模型只能调用请求声明的函数。
 关闭思考时从首个 token 开始约束，开启时从 `</think>` 后开始。
 `parallel_tool_calls: false` 将调用限制为一次。强制调用工具不能与 `response_format` 同用。
 此约束根据 Qwen4 模板启用，共用架构标识的 Flash Next 不受影响。
+
+默认的 `auto` 下，所有路由都会把模型自行开始的调用
+[约束到结束标签](../structured_output_grammar.md#calls-the-model-opens-itself)。
+此前 Qwen4 有时会在调用中途结束回合。若回复始终没有写出 `<tool_call>`，则不受约束：
+语法不会启动，llama.cpp 的语法同样不会启动。
+
+Qwen4 有时会用模板没有要求的形式写出调用：
+
+```xml
+<function_calls>
+<invoke name="lookup_order">
+<parameter name="order_id">ORD-162639</parameter>
+</invoke>
+</function_calls>
+```
+
+只要这个块完整，并且其中每个函数都由请求声明，解析器就把它读作这次调用，参数值同样按
+schema 定型。流式输出时，调用在块结束后一次性送达，不会先给出调用名。块位于思考内容、
+Markdown 代码块或行内代码中时仍是文本；缺少某一部分的块，以及以函数名为标签的内容
+（`<lookup_order>`），也是文本。
 
 API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`medium`
 渲染为 `high`，`xhigh` 保持独立等级。若没有显式思考开关覆盖，`off` 或 `none`
@@ -528,6 +567,23 @@ Metal 和智能体预设已配置外部 DFlash2 草稿模型，可用时自动�
 DFlash2 的贪婪文本对照中，M5 Pro 的两组均通过 79/80 项，RTX PRO 4000 Blackwell
 的两组均通过 80/80 项，各设备的逐项评分与普通解码一致。M5 Pro 上的代码续写从
 39.2 提升到 61.5 tok/s，提速随提示变化。
+
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算提示步的路由专家，
+并直接读取打包的注意力投影而不复制其中的各个块，超连接流则按能留在 GPU 缓存中的行块读取
+（[设计文档](../design/unified-execution.md)）。48 GB M5 Pro 上 `UD-Q4_K_XL` 的提示处理速度
+（单请求、F16 缓存、不使用草稿模型，每行两个提示、共 4 次请求的中位数，最后一行为 2 次）：
+
+| 提示 token 数 | 之前（tok/s） | 之后（tok/s） | 提升 |
+| ---: | ---: | ---: | ---: |
+| 500 | 1,329 | 1,465 | 1.10x |
+| 2,139 | 1,796 | 2,012 | 1.12x |
+| 8,288 | 1,668 | 1,944 | 1.17x |
+| 31,944 | 1,555 | 1,775 | 1.14x |
+
+解码速度（58 tok/s）和内存占用没有变化。提示步也更忠实于文件中的权重：ggml-metal 的矩阵 kernel 解码其 Q4_K 专家时
+误差为 0.30%（均方根），TensorSharp 的 kernel 为 0.02%。因此贪心回复可能与早期版本不同：在两段 4,096 token 的文本上，
+5.2% 的位置最优 token 不同（不用提示步、而是逐 token 读取同样的文本时，与之前的版本有 9.0% 的位置不同，与现在的版本有 8.5%）。
+平均负对数似然在误差范围内不变：之前 2.2531，之后 2.2520，逐 token 读取 2.2572。
 
 此前在 2026 年 12 月 4 日使用普通解码或内嵌 MTP 进行了完整模型检查：
 

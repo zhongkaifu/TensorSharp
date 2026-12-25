@@ -7,6 +7,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
@@ -101,21 +102,101 @@ internal static class SpeculativeRuntimeChecks
     /// context's logits recomputed by one prompt forward over the tokens both streams agree on: on ggml's GPU kernels a
     /// verify window's rows, plain decoding's batched rows and a prompt's rows each take other products, which round apart
     /// in the last bits, and a synthetic checkpoint's near-tied logits then pick either token.</param>
+    /// <param name="governed">The cost governor stays on (a trunk with a cost table: its verdicts and the windows follow
+    /// the table and the requests, not the machine's timing).</param>
+    /// <param name="inTurn">One run of all prompts through one engine, each submitted when the reply before it has ended.</param>
     public static async Task AssertEngineSpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation,
-        string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null)
+        string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null, bool governed = false,
+        Action<BatchedVerifyRecord> verifyObserver = null, List<SequenceState> served = null, bool inTurn = false)
     {
         prompts ??= EnginePrompts;
-        foreach (int concurrent in new[] { 1, prompts.Length })
+        foreach (int concurrent in inTurn ? [prompts.Length] : new[] { 1, prompts.Length })
         {
             int[][] chosen = prompts.Take(concurrent).ToArray();
-            int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null);
+            int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null, inTurn: inTurn);
             int verified = 0;
-            int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps);
+            int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps, served, governed: governed,
+                verifyObserver: verifyObserver, inTurn: inTurn);
             for (int r = 0; r < chosen.Length; r++)
                 AssertPartsOnlyAtANearTie(create, chosen[r], plain[r], drafted[r], maxNew, nearTie,
                     $"{label} x{concurrent}: request {r}", log);
             Assert.True(verified > 0, $"{label} x{concurrent}: no batched verify ran");
         }
+    }
+
+    /// <summary>
+    /// A grammar the reply brings in itself (<see cref="GrammarConstraint.OnDemand"/>: a tool call opens) through the engine's
+    /// unified step, alone and with other requests: each greedy stream is the one without a grammar up to the token that
+    /// completes the marker, at every place of a verify window, and follows the grammar from the next token on. The drafted
+    /// streams are those of the same requests decoding plainly under the same grammar.
+    /// </summary>
+    /// <param name="nearTie">As <see cref="AssertEngineSpeculationMatchesPlain"/>'s. The grammar turns half the draws into the
+    /// choice among a synthetic checkpoint's lesser tokens, many of them near ties, and the rows of a verify that returns
+    /// logits round apart from plain decoding's on the managed CPU too (an ordinary grammar's streams part the same way).</param>
+    public static async Task AssertGrammarTheReplyBringsInIsFollowed(Func<ModelBase> create, SpeculationOptions speculation,
+        string label, int maxNew = 20, double nearTie = 1e-2)
+    {
+        int vocab;
+        using (ModelBase probe = create()) vocab = probe.Config.VocabSize;
+        var tokens = new IdTokenizer(vocab);
+        // From the marker on, tokens with an even id alone.
+        var cache = new GrammarMaskCache(Grammar.Parse("root ::= (\"(\" [0-9]* [02468] \")\")*"), GrammarTokenVocabulary.ForTokenizer(tokens));
+        int[][] free = await ServeAsync(create, EnginePrompts, null, maxNew, verifySteps: null);
+        int changed = 0, verified = 0;
+        for (int at = 0; at < 8; at++)
+        {
+            // The marker is the reply's own first tokens: it is complete with token `at`, whatever tokens repeat.
+            Func<SamplingConfig> Sampling()
+            {
+                int request = 0;
+                return () =>
+                {
+                    SamplingConfig config = SamplingConfig.Greedy;
+                    config.Grammar = GrammarConstraint.OnDemand(Task.FromResult<GrammarMaskCache>(cache), tokens,
+                        free[request++].Take(at + 1).Select(id => tokens.Vocab[id]).ToArray());
+                    return config;
+                };
+            }
+            void Follows(int r, int[] stream, string how)
+            {
+                string shown = $"{label} {how}, marker complete at {at}: request {r} gave [{string.Join(",", stream)}], without a grammar [{string.Join(",", free[r])}]";
+                Assert.True(stream.Take(at + 1).SequenceEqual(free[r].Take(at + 1)), shown);
+                Assert.True(stream.Skip(at + 1).All(id => id % 2 == 0), shown);
+            }
+            int[][] plain = await ServeAsync(create, EnginePrompts, null, maxNew, verifySteps: null, sampling: Sampling());
+            for (int r = 0; r < plain.Length; r++)
+            {
+                Follows(r, plain[r], "plain");
+                if (!plain[r].SequenceEqual(free[r])) changed++;
+            }
+            foreach (int concurrent in new[] { 1, EnginePrompts.Length })
+            {
+                int[][] drafted = await ServeAsync(create, EnginePrompts.Take(concurrent).ToArray(), speculation, maxNew,
+                    steps => verified += steps, sampling: Sampling());
+                for (int r = 0; r < concurrent; r++)
+                {
+                    Follows(r, drafted[r], $"x{concurrent}");
+                    AssertPartsOnlyAtANearTie(create, EnginePrompts[r], plain[r], drafted[r], maxNew, nearTie,
+                        $"{label} x{concurrent}, marker complete at {at}: request {r}");
+                }
+            }
+        }
+        Assert.True(changed > 0, $"{label}: the grammar refused no token");
+        Assert.True(verified > 0, $"{label}: no batched verify ran");
+    }
+
+    /// <summary>Token <c>id</c> is the text <c>(id)</c>.</summary>
+    internal sealed class IdTokenizer(int vocab) : ITokenizer
+    {
+        public string[] Vocab { get; } = Enumerable.Range(0, vocab).Select(id => $"({id})").ToArray();
+        public int VocabSize => Vocab.Length;
+        public int BosTokenId => -1;
+        public int[] EosTokenIds => Array.Empty<int>();
+        public bool IsEos(int tokenId) => false;
+        public int LookupToken(string token) => Array.IndexOf(Vocab, token);
+        public List<int> Encode(string text, bool addSpecial = true) => throw new NotSupportedException();
+        public string Decode(List<int> ids) => string.Concat(ids.Select(id => Vocab[id]));
+        public void AppendTokenBytes(int tokenId, List<byte> bytes) => bytes.AddRange(System.Text.Encoding.ASCII.GetBytes(Vocab[tokenId]));
     }
 
     /// <summary>
@@ -734,7 +815,7 @@ internal static class SpeculativeRuntimeChecks
     private static async Task<int[][]> ServeAsync(Func<ModelBase> create, int[][] prompts, SpeculationOptions speculation,
         int maxNew, Action<int> verifySteps, List<SequenceState> served = null, Action<StandardDecoderModel> inspect = null,
         Func<SamplingConfig> sampling = null, List<InferenceCompletion> completions = null,
-        Action<BatchedVerifyRecord> verifyObserver = null)
+        Action<BatchedVerifyRecord> verifyObserver = null, bool governed = false, bool inTurn = false)
     {
         using ModelBase model = create();
         var cfg = new SchedulerConfig
@@ -746,7 +827,8 @@ internal static class SpeculativeRuntimeChecks
             BlockSize = 16,
             EnablePrefixCaching = false,
             // The streams and drafts these checks compare must not hang on the cost governor's timing of the machine's steps.
-            Speculation = speculation is null ? new SpeculationOptions { Enabled = false } : speculation with { GovernorDisabledForTests = true },
+            Speculation = speculation is null ? new SpeculationOptions { Enabled = false }
+                : governed ? speculation : speculation with { GovernorDisabledForTests = true },
         };
         using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
         engine.SpecVerifyObserverForTests = verifyObserver;
@@ -759,17 +841,28 @@ internal static class SpeculativeRuntimeChecks
         var sequences = prompts.Select((p, i) => new SequenceState($"req{i}", p, maxNew, cfg.BlockSize,
             sampling?.Invoke() ?? SamplingConfig.Greedy)).ToList();
         served?.AddRange(sequences);
-        var handles = sequences.Select(s => engine.SubmitRequest(s)).ToList();
-        gate.Open();
-        var finished = new InferenceCompletion[handles.Count];
-        int[][] outputs = await Task.WhenAll(handles.Select(async (h, i) =>
+        var finished = new InferenceCompletion[sequences.Count];
+        async Task<int[]> Reply(InferenceRequestHandle h, int i)
         {
             var tokens = new List<int>();
             await foreach (int t in h.Tokens.ReadAllAsync())
                 tokens.Add(t);
             finished[i] = await h.Completion;
             return tokens.ToArray();
-        })).WaitAsync(TimeSpan.FromMinutes(3));
+        }
+        var outputs = new int[sequences.Count][];
+        if (inTurn)
+        {
+            gate.Open();
+            for (int i = 0; i < outputs.Length; i++)
+                outputs[i] = await Reply(engine.SubmitRequest(sequences[i]), i).WaitAsync(TimeSpan.FromMinutes(3));
+        }
+        else
+        {
+            var handles = sequences.Select(s => engine.SubmitRequest(s)).ToList();
+            gate.Open();
+            outputs = await Task.WhenAll(handles.Select(Reply)).WaitAsync(TimeSpan.FromMinutes(3));
+        }
         completions?.AddRange(finished);
         verifySteps?.Invoke(((StandardDecoderModel)model).BatchedSpecVerifySteps);
         inspect?.Invoke((StandardDecoderModel)model);

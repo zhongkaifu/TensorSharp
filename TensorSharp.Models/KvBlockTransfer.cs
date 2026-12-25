@@ -92,6 +92,13 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>The tensors whose rows [0, <paramref name="tokenCount"/>) make up <see cref="Extract"/>'s block, in its
+        /// order; null where it refuses them.</summary>
+        public static List<Tensor> BlockTensors(Tensor[] kCache, Tensor[] vCache, int tokenCount)
+            => ValidateArgs(kCache, vCache, tokenCount) && ValidateRows(kCache, vCache, 0, tokenCount)
+                ? new List<Tensor>(EnumerateUniqueStorageTensors(kCache, vCache))
+                : null;
+
         public static bool Inject(
             IAllocator allocator,
             Tensor[] kCache,

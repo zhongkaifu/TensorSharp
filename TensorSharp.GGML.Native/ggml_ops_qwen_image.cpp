@@ -147,6 +147,25 @@ static ggml_tensor* vae_conv_2d_full_precision(ggml_context* ctx, ggml_tensor* k
     return conv;
 }
 
+// A convolution's input inside the whole-VAE graph on ggml_vulkan, which multiplies F32 matrices through F16
+// cooperative-matrix operands (accumulating in F32): this VAE feeds convolutions activations far above 65504, which become
+// infinities there. The per-convolution path (vae_run_conv2d) reads the input's peak on the host and scales by a power of
+// two; inside one graph the bound is the input's own L2 norm, computed on the device: x / s with
+// s = max(1, |x|_2 / 16384) holds no value above 16384 (no element exceeds the norm), the convolution is linear, and its
+// result is multiplied back by s (`scale`, one value). The squares are summed in three levels (rows, then columns, then
+// channels) so that no single F32 sum runs over more than a row, a column or the channels: one flat sum of 150 M squares
+// stops growing at 2^24 terms and would understate the norm.
+static ggml_tensor* vae_half_safe_input(ggml_context* ctx, ggml_tensor* x, ggml_tensor*& scale)
+{
+    ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(ctx, x);
+    const std::int64_t W = xc->ne[0], H = xc->ne[1], C = xc->ne[2] * xc->ne[3];
+    ggml_tensor* rows = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, ggml_sqr(ctx, xc), W, H * C));   // [1, H C]
+    ggml_tensor* columns = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, rows, H, C));               // [1, C]
+    ggml_tensor* sum = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, columns, C, 1));                // [1, 1]
+    scale = ggml_clamp(ctx, ggml_scale(ctx, ggml_sqrt(ctx, sum), 1.0f / 16384.0f), 1.0f, std::numeric_limits<float>::infinity());
+    return ggml_div(ctx, xc, scale);
+}
+
 // Nodes in `ctx` so far: a graph over them needs no more.
 static std::size_t vae_context_tensors(ggml_context* ctx)
 {
@@ -454,7 +473,10 @@ TSG_EXPORT int TSGgml_QwenVaeRun(const TSGgmlQwenVaeDesc* d)
                     // input-channel groups; the gallocr reuses that scratch across the graph,
                     // so the peak is ONE group's im2col, not the sum. Not ggml_conv_2d_direct:
                     // ggml-metal's and ggml-cuda's CONV_2D stage F16 (vae_conv_2d_f32).
+                    ggml_tensor* half_safe = nullptr;
+                    if (g_backend_type == BACKEND_TYPE_VULKAN) x = vae_half_safe_input(ctx, x, half_safe);
                     ggml_tensor* y = vae_conv_2d_full_precision(ctx, ker, x, op.sw, op.sh, p0, p1, use_fast_conv);
+                    if (half_safe != nullptr) y = ggml_mul(ctx, y, half_safe);
                     if (op.b >= 0)
                     {
                         ggml_tensor* bt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, op.oc);

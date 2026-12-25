@@ -13,7 +13,7 @@ namespace InferenceWeb.Tests;
 /// parse back with the family's parser. Found by eng/lfm3/e2e: a named tool_choice was answered
 /// with a call to another function (llama.cpp does the same for this template).
 /// </summary>
-public class QwenXmlToolGrammarTests
+public partial class QwenXmlToolGrammarTests
 {
     private static string Call(string name, string parameters) =>
         $"<tool_call>\n<function={name}>\n{parameters}</function>\n</tool_call>";

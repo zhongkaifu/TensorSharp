@@ -112,20 +112,21 @@ namespace TensorSharp.Models
         /// <summary>Whether this node embeds the forward's rows (one process, or the node that runs the first stage).</summary>
         private bool EmbedsOnThisNode => !ReceivesNodeStage || !RunsNodeGraphs;
 
-        /// <summary>[insert position, rows]: a media span the driver queued, on every node (<see cref="MirrorNodeMedia"/>).</summary>
+        /// <summary>[insert position, rows, vision (1) or not (0)]: a media span the driver queued, on every node
+        /// (<see cref="MirrorNodeMedia"/>).</summary>
         private const int NodeControlMedia = TpControlModelFirst + 50;
 
         /// <summary>
         /// The driver's media span on every node of a multi-node pipeline as graphs: each node's forward then carries the same
-        /// media rows (its prompt chunks, its row replay calls and the family's per-row choices: V4.1's visual router bias and
-        /// Engram mask read the rows' places), and the node that embeds gets the rows themselves (after the control, on the same
-        /// connection). Nothing on one process or a worker.
+        /// media rows (its prompt chunks, its masks (<see cref="MediaRowAttention"/>), its row replay calls and the family's
+        /// per-row choices: V4.1's visual router bias and Engram mask read the rows' places), and the node that embeds gets the
+        /// rows themselves (after the control, on the same connection). Nothing on one process or a worker.
         /// </summary>
-        private void MirrorNodeMedia(Tensor embeddings, int insertPosition)
+        private void MirrorNodeMedia(Tensor embeddings, int insertPosition, bool vision)
         {
             if (!IsDistributedDriver || !IsMultiNodePipeline || !RunsNodeGraphs) return;
             int rows = (int)embeddings.Sizes[0];
-            BroadcastModelControl(NodeControlMedia, new[] { insertPosition, rows });
+            BroadcastModelControl(NodeControlMedia, new[] { insertPosition, rows, vision ? 1 : 0 });
             int first = LayerPlacement.NodeOfStage(0);
             if (first != LayerPlacement.NodeId)
             {
@@ -134,9 +135,9 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A worker's side of <see cref="MirrorNodeMedia"/>: the span's rows where this node embeds, else its place and
-        /// length alone (a [rows, 1] stand-in the forward drops).</summary>
-        private void TakeNodeMedia(int insertPosition, int rows)
+        /// <summary>A worker's side of <see cref="MirrorNodeMedia"/>: the span's rows where this node embeds, else its place,
+        /// length and kind alone (a [rows, 1] stand-in the forward drops).</summary>
+        private void TakeNodeMedia(int insertPosition, int rows, bool vision)
         {
             if (insertPosition < 0 || rows < 1) throw new InvalidOperationException($"A media span of {rows} rows at {insertPosition}.");
             Tensor media;
@@ -149,7 +150,7 @@ namespace TensorSharp.Models
                 HostWritten(media);
             }
             else media = new Tensor(_allocator, DType.Float32, rows, 1);
-            _pendingMedia.Add((media, insertPosition));
+            _pendingMedia.Add((media, insertPosition, vision));
         }
 
         /// <summary>A step's input rows on a node that does not embed: a placeholder of <paramref name="tokens"/>' rows, which
@@ -159,7 +160,7 @@ namespace TensorSharp.Models
         {
             if (EmbedsOnThisNode) return EmbedStep(tokens);
             StepTokens = tokens;
-            _mediaRows = null;
+            _visionRows = null;
             _injectedRows = null;
             return new Tensor(_allocator, DType.Float32, tokens.Length, 1);
         }

@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling.Diffusion;
@@ -166,6 +167,16 @@ namespace TensorSharp.Models.SharedDiffusion
         {
             IReferencePolicy policy = _family.References;
             ResidencyPlan plan = PlanResidency(job);
+            // --diffusion-products int8: rotated INT8 rows take more than a 4-bit file's. Where a phase does not fit with
+            // them, the denoiser holds its weights as stored (the option then runs as it did before the rows) and the
+            // request is planned again: the option never refuses what the stored weights can run.
+            if (plan.Refused && Denoiser is IWideFormDenoiser wide && wide.HoldAsStored())
+            {
+                Console.Error.WriteLine($"[diffusion-products] int8: {_family.DisplayName}'s rotated INT8 rows and this request's " +
+                    $"memory need about {plan.MinimumPeak / 1e9:0.0} GB of the {(plan.Capacity ?? 0) / 1e9:0.0} GB of device memory free for them; the " +
+                    "denoiser's weights stay as stored.");
+                plan = PlanResidency(job);
+            }
             if (plan.Refused)
                 throw new RequestRefusedException(Refusal(job, plan));
             INoiseSource noise = _family.Noise(job.NoiseRequest ?? request);
@@ -276,6 +287,9 @@ namespace TensorSharp.Models.SharedDiffusion
             // ---- Denoise.
             clock.Restart();
             EnterPhase(request, DiffusionPhase.Denoise, DiffusionComponent.Denoiser, plan);
+            // Where the device holds every component, the decoder's weights are read on the host while the denoiser computes
+            // on the device (IVaeCodec.PrepareDecode: no device call), so the decode does not start with that read.
+            Task decoderReady = PrepareDecodeBeside(plan);
             IDenoiser denoiser = Denoiser;
             IDiffusionSampler sampler = job.Recipe.CreateSampler();
             sampler.Reset();
@@ -299,11 +313,28 @@ namespace TensorSharp.Models.SharedDiffusion
             // ---- Decode.
             clock.Restart();
             EnterPhase(request, DiffusionPhase.Decode, DiffusionComponent.Vae, plan);
+            decoderReady.Wait(CancellationToken.None);
             RgbImage image = Vae.Decode(_family.FromRows(x, job.Target), ct);
             LeavePhase(DiffusionComponent.Vae, job.Demand(DiffusionPhase.Decode));
             double decodeSeconds = clock.Elapsed.TotalSeconds;
             return Finish(request, job, total, image, positive, references, plan, conditionSeconds, vision, encodeSeconds, denoiseSeconds,
                 stepSeconds, decodeSeconds, clock, memoUse);
+        }
+
+        /// <summary>Starts <see cref="IVaeCodec.PrepareDecode"/> on a worker where <paramref name="plan"/> keeps every
+        /// component resident (a plan that releases components between phases has no memory to spare for the decoder's
+        /// weights during the denoise). The task never faults: a preparation that fails leaves the read, and its error, to
+        /// the decode.</summary>
+        private Task PrepareDecodeBeside(ResidencyPlan plan)
+        {
+            if (!plan.KeepsAll) return Task.CompletedTask;
+            Action work = Vae.PrepareDecode();   // the codec is made, and prepares what needs this thread, here
+            if (work == null) return Task.CompletedTask;
+            return Task.Run(() =>
+            {
+                try { work(); }
+                catch (Exception) { }
+            });
         }
 
         private void Denoise(DiffusionRequest request, Prepared job, IDenoiser denoiser, IDiffusionSampler sampler, float[] x, float[] eps,

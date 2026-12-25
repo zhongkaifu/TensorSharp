@@ -80,6 +80,93 @@ public class RadixHolderEngineTests
         Assert.Equal(16, (await Run(restarted, after)).PrefixCacheReusedTokens);
     }
 
+    /// <summary>
+    /// A public checkpoint's file is written once no request runs, so neither the prompt it was taken in nor the requests
+    /// beside it wait for its serialization; the idle engine then writes it unasked.
+    /// </summary>
+    [Fact]
+    public async Task PublicCheckpointFiles_AreWrittenOnceNoRequestRuns()
+    {
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = new ComputeGate() };
+        engine.PrefixCheckpointStore = store;
+        int steps = 0, exportedBeside = 0;
+        engine.ScheduledForTests = _ => { steps++; exportedBeside += model.Exports; };
+
+        engine.ComputeGate!.Close();
+        InferenceRequestHandle[] handles = Enumerable.Range(0, 3)
+            .Select(i => engine.SubmitRequest(Request($"r{i}", Tokens(40, 10 * i + 1), $"s{i}", shared: 16))).ToArray();
+        engine.ComputeGate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(steps > 3, $"{steps} steps");
+        Assert.Equal(0, exportedBeside);
+
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (store.Count < 3 && waited.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(5);
+        Assert.Equal(3, store.Count);
+        Assert.Equal(3, model.Exports);
+    }
+
+    /// <summary>A checkpoint the prefix cache evicts before an idle engine came to it gets no file, unless another request started
+    /// from it: of seven prefixes, six of them arriving while the first one's requests run, the four newest are kept, and written;
+    /// where a second request started from the first prefix, that one's file is written before it goes.</summary>
+    [Theory]
+    [InlineData(false, 4)]
+    [InlineData(true, 5)]
+    public async Task PublicCheckpointFiles_AreNotWrittenForEvictedCheckpointsNobodyReused(bool reused, int files)
+    {
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = new ComputeGate() };
+        engine.PrefixCheckpointStore = store;
+        engine.ComputeGate!.Close();
+        var first = new List<SequenceState> { Request("r0", Tokens(40, 1), "s0", shared: 16) };
+        if (reused) first.Add(Request("r0b", Tokens(16, 1).Concat(Tokens(24, 201)).ToList(), "s0b", shared: 16));
+        var others = new TaskCompletionSource<InferenceRequestHandle[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.ScheduledForTests = output =>
+        {
+            if (others.Task.IsCompleted || output.ScheduledWork.All(work => work.Sequence != first[^1])) return;
+            others.SetResult(Enumerable.Range(1, 6)
+                .Select(i => engine.SubmitRequest(Request($"r{i}", Tokens(40, 10 * i + 1), $"s{i}", shared: 16))).ToArray());
+        };
+        InferenceRequestHandle[] handles = first.Select(request => engine.SubmitRequest(request)).ToArray();
+        engine.ComputeGate.Open();
+        foreach (InferenceRequestHandle handle in handles.Concat(await others.Task.WaitAsync(TimeSpan.FromSeconds(10))))
+            await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        engine.FlushPrefixCheckpointSaves();
+        if (reused) Assert.Equal(16, first[1].PrefixCacheReusedTokens);
+        Assert.Equal(files, store.Count);
+        Assert.Equal(files, model.Exports);
+    }
+
+    /// <summary>A model that has to release payloads itself hears which checkpoints other requests started from have no file yet
+    /// (<see cref="IPrefixPayloadSink.AwaitsFile"/>): that one while requests run, until its file is written; one that no other
+    /// request started from, never.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACheckpointWithoutItsFile_IsNamedToTheModelWhileRequestsRun(bool reused)
+    {
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = new ComputeGate() };
+        engine.PrefixCheckpointStore = store;
+        int WithoutFile() => model.RetainedPayloadKeys.Count(key => model.Sink!.AwaitsFile(key));
+        int most = 0;
+        engine.ScheduledForTests = _ => most = Math.Max(most, WithoutFile());
+        engine.ComputeGate!.Close();
+        List<int> second = Tokens(16, reused ? 1 : 61).Concat(Tokens(24, 201)).ToList();
+        InferenceRequestHandle[] handles = new[] { Request("r0", Tokens(40, 1), "s0", shared: 16), Request("r1", second, "s1", shared: 16) }
+            .Select(request => engine.SubmitRequest(request)).ToArray();
+        engine.ComputeGate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(reused ? 1 : 0, most);
+        engine.FlushPrefixCheckpointSaves();
+        Assert.Equal(reused ? 1 : 2, store.Count);
+        Assert.Equal(0, WithoutFile());
+    }
+
     [Fact]
     public void PublicCheckpointBoundaries_AreImmutableHintsWithinThePublicPrefix()
     {
@@ -1055,6 +1142,7 @@ public class RadixHolderEngineTests
     private sealed class MultipleCheckpointStore : IPrefixCheckpointStore
     {
         private readonly Dictionary<string, byte[]> _payloads = new();
+        internal int Count { get { lock (_payloads) return _payloads.Count; } }
         internal readonly List<int> SavedLengths = new();
         internal readonly List<int> OpenedLengths = new();
         public bool TryOpen(string modelFingerprint, ReadOnlySpan<int> prefixTokens, out Stream payload)
@@ -1072,7 +1160,7 @@ public class RadixHolderEngineTests
         {
             using var stream = new MemoryStream();
             writePayload(stream);
-            _payloads[modelFingerprint + ":" + string.Join(',', prefixTokens.ToArray())] = stream.ToArray();
+            lock (_payloads) _payloads[modelFingerprint + ":" + string.Join(',', prefixTokens.ToArray())] = stream.ToArray();
             SavedLengths.Add(prefixTokens.Length);
             return true;
         }

@@ -117,6 +117,49 @@ namespace TensorSharp.Runtime.Speculative
         private int[][]? _narrowTokens;
         private float[][]? _narrowConf;
 
+        /// <summary>The whole block: what one pass makes.</summary>
+        public int ScoredDraftCapacity => BlockSize;
+
+        /// <summary>Whether the head drafts a block as wide as it is asked for (<see cref="IDraftHead.DraftBlockFitsWindow"/>),
+        /// so that the width asked for changes what the pass costs.</summary>
+        public bool DraftsToWindow => _head.DraftBlockFitsWindow;
+
+        /// <summary>
+        /// The block before the gate, each proposal with its confidence. A head whose block fits the verify window
+        /// (<see cref="IDraftHead.DraftBlockFitsWindow"/>) drafts <see cref="DraftContext.MaxTokens"/> wide, the width the
+        /// caller planned for this step; any other drafts its whole block and hands over the first of it.
+        /// </summary>
+        public int ProposeScored(in DraftContext ctx, List<int> draftOut, List<float> confidenceOut)
+        {
+            int[] tokens = _blockTokens;
+            float[] conf = _blockConf;
+            int w = _head.DraftBlockFitsWindow ? ctx.MaxTokens : 0;
+            if (w > 0 && w < _blockTokens.Length)
+            {
+                _narrowTokens ??= new int[_blockTokens.Length][];
+                _narrowConf ??= new float[_blockTokens.Length][];
+                tokens = _narrowTokens[w] ??= new int[w];
+                conf = _narrowConf[w] ??= new float[w];
+            }
+            int n = Math.Min(_head.DraftBlock(ctx.LastToken, ctx.CarryHidden, ctx.Position, tokens, conf), tokens.Length);
+            return TakeScored(tokens, conf, n, ctx.MaxTokens, draftOut, confidenceOut);
+        }
+
+        /// <summary>One drafted block's first <paramref name="maxTokens"/> proposals and their confidences, ungated: shared
+        /// by <see cref="ProposeScored"/> and blocks drafted for several sequences at once.</summary>
+        public int TakeScored(int[] blockTokens, float[] blockConf, int n, int maxTokens, List<int> draftOut, List<float> confidenceOut)
+        {
+            _lastBlock = blockTokens;
+            _lastBlockCount = Math.Min(n, blockTokens.Length);
+            int limit = Math.Min(_lastBlockCount, maxTokens);
+            for (int i = 0; i < limit; i++)
+            {
+                draftOut.Add(blockTokens[i]);
+                confidenceOut.Add(blockConf[i]);
+            }
+            return limit;
+        }
+
         /// <summary>The cumulative-confidence gate over one drafted block: keeps the
         /// longest prefix (at most <paramref name="maxTokens"/>) whose product of
         /// confidences stays at or above <see cref="MinDraftProb"/>. Shared by

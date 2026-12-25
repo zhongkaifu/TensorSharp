@@ -69,6 +69,9 @@ namespace TensorSharp.Models
             // encoder may yield the GPU lock between two images, and another request's
             // insert must not evict (and dispose) the first image's tensor meanwhile.
             public List<CachedEmbedding> Pinned { get; } = new();
+
+            // The device room this request's encoders ask for.
+            public MediaRoomRequest Room { get; init; }
         }
 
         // The embedding cache is keyed by media CONTENT (MediaContentId), so an API
@@ -219,7 +222,9 @@ namespace TensorSharp.Models
             if (string.IsNullOrWhiteSpace(mmProjPath))
                 return;
 
-            (_model as IVisionCapableModel)?.LoadVisionEncoder(mmProjPath);
+            if (_model is IVisionCapableModel sees)
+                using (TensorSharp.Runtime.StartupTimeline.Begin("vision tower"))
+                    sees.LoadVisionEncoder(mmProjPath);
 
             // A HuggingFace `.safetensors` vision shard is a vision tower and nothing
             // else: only an mmproj GGUF ever carries an audio tower beside the image
@@ -228,9 +233,13 @@ namespace TensorSharp.Models
             // for a family that merely also KNOWS how to read audio (Gemma 4).
             if (!IsSafetensorsProjector(mmProjPath))
             {
-                (_model as IAudioEncoderLoader)?.LoadAudioEncoder(mmProjPath);
+                if (_model is IAudioEncoderLoader hears)
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("audio encoder"))
+                        hears.LoadAudioEncoder(mmProjPath);
                 // A speaking LLM's speech decoder lives in its mmproj too (LFM3-Omni's a.gen.*).
-                (_model as TensorSharp.Models.Audio.ISpeechOutputLoader)?.LoadSpeechOutput(mmProjPath);
+                if (_model is TensorSharp.Models.Audio.ISpeechOutputLoader speaks)
+                    using (TensorSharp.Runtime.StartupTimeline.Begin("speech decoder"))
+                        speaks.LoadSpeechOutput(mmProjPath);
             }
         }
 
@@ -242,6 +251,10 @@ namespace TensorSharp.Models
                && path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
 
         public List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string requestId = null)
+            => ProcessPromptTokens(history, inputTokens, requestId, cacheScope: null, CancellationToken.None);
+
+        public List<int> ProcessPromptTokens(List<ChatMessage> history, List<int> inputTokens, string requestId, string cacheScope,
+            CancellationToken cancellationToken)
         {
             // An encode is a use of the model the engine does not see: registered so an
             // unload waits for it (or stops it at its next yield) instead of freeing the
@@ -250,7 +263,8 @@ namespace TensorSharp.Models
                 throw new ModelUnloadedException();
             try
             {
-                return ProcessPromptTokensCore(history, inputTokens, requestId);
+                using var room = new MediaRoomRequest(requestId, cacheScope, cancellationToken);
+                return ProcessPromptTokensCore(history, inputTokens, requestId, room);
             }
             finally
             {
@@ -258,12 +272,42 @@ namespace TensorSharp.Models
             }
         }
 
-        private List<int> ProcessPromptTokensCore(List<ChatMessage> history, List<int> inputTokens, string requestId)
+        /// <summary>
+        /// The family's expansion, its encoders' runs included. An encoder the device has no memory for gets room from the model
+        /// (<see cref="ModelBase.MakeRoomForMedia"/>: idle state given back, then a running request's end waited for) and the
+        /// expansion runs again: what it encoded before comes from the media caches. It ends with the media encoded or with the
+        /// model's refusal, which the hosts answer with. One place for every family's pictures, clips and recordings.
+        /// </summary>
+        private List<int> Expand(IMultimodalPromptExpander expander, PreparationContext current, List<ChatMessage> history, List<int> inputTokens)
+        {
+            while (true)
+            {
+                try
+                {
+                    return current.Room.Encode(_model, () => expander.ExpandMultimodalPrompt(this, history, inputTokens));
+                }
+                catch (Exception ex) when (DeviceMemoryFailure.Is(ex))
+                {
+                    current.Room.Failed(ex);
+                }
+                _model.MakeRoomForMedia(current.Room);
+                current.Vision.Clear();
+                current.Audio.Clear();
+            }
+        }
+
+        /// <summary>Before an encoder runs on media no cache holds.</summary>
+        private void EnsureRoomForEncoder()
+        {
+            if (_preparation.Value?.Room is { } room) _model.EnsureRoomForEncoder(room);
+        }
+
+        private List<int> ProcessPromptTokensCore(List<ChatMessage> history, List<int> inputTokens, string requestId, MediaRoomRequest room)
         {
             string key = NormalizeRequestId(requestId);
             var previous = _preparation.Value;
             var current = new PreparationContext(key,
-                GetOrCreateBucket(_visionByRequest, key), GetOrCreateBucket(_audioByRequest, key));
+                GetOrCreateBucket(_visionByRequest, key), GetOrCreateBucket(_audioByRequest, key)) { Room = room };
             _preparation.Value = current;
             try
             {
@@ -272,7 +316,7 @@ namespace TensorSharp.Models
                 if (history == null || history.Count == 0 || inputTokens == null || inputTokens.Count == 0)
                     return inputTokens;
                 if (_model is IMultimodalPromptExpander expander)
-                    return expander.ExpandMultimodalPrompt(this, history, inputTokens);
+                    return Expand(expander, current, history, inputTokens);
 
                 // A model that declares it can SEE but names no expander leaves its
                 // image placeholders in the prompt as ordinary text and never queues a
@@ -288,6 +332,32 @@ namespace TensorSharp.Models
                         "Implement ExpandMultimodalPrompt for this architecture.");
                 }
                 return inputTokens;
+            }
+            finally
+            {
+                foreach (CachedEmbedding pinned in current.Pinned)
+                    pinned.PreparationPins--;
+                current.Pinned.Clear();
+                _preparation.Value = previous;
+            }
+        }
+
+        /// <summary>Tests: <paramref name="prepare"/> registers <paramref name="requestId"/>'s spans as a family's expander
+        /// would (<see cref="IMultimodalPromptContext.StoreEmbedding"/>, AddVisionSpan, AddAudioSpan), in the request's
+        /// preparation scope and without a tower: the engine then slices and queues them as it does a real prompt's.</summary>
+        internal void PrepareForTests(string requestId, Action<IMultimodalPromptContext> prepare)
+        {
+            ArgumentNullException.ThrowIfNull(prepare);
+            string key = NormalizeRequestId(requestId);
+            var previous = _preparation.Value;
+            var current = new PreparationContext(key,
+                GetOrCreateBucket(_visionByRequest, key), GetOrCreateBucket(_audioByRequest, key));
+            _preparation.Value = current;
+            try
+            {
+                current.Vision.Clear();
+                current.Audio.Clear();
+                prepare(this);
             }
             finally
             {
@@ -424,9 +494,10 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>Slice the request's MRoPE position table for the prompt range
-        /// [promptStartToken, promptStartToken + tokenCount). Returns null if the
-        /// request has no MRoPE positions (text-only request).</summary>
+        /// <summary>The MRoPE positions of the request's rows [promptStartToken, promptStartToken + tokenCount), one
+        /// for each of them: the prompt's from its table, and past the prompt's end, where a request that gave its
+        /// slot back computes the tokens of its reply again, those decode gave them (index +
+        /// <see cref="PositionDelta"/>). Returns null if the request has no MRoPE positions (text-only request).</summary>
         internal int[] TryGetMRoPEPositionsForSlice(string requestId, int promptStartToken, int tokenCount)
         {
             if (tokenCount <= 0) return null;
@@ -438,12 +509,16 @@ namespace TensorSharp.Models
                     return null;
             }
             int total = full.Length / 3;
-            if (promptStartToken >= total) return null;
-            int end = Math.Min(promptStartToken + tokenCount, total);
-            int len = end - promptStartToken;
-            if (len <= 0) return null;
-            int[] slice = new int[len * 3];
-            Buffer.BlockCopy(full, promptStartToken * 3 * sizeof(int), slice, 0, len * 3 * sizeof(int));
+            if (total == 0) return null;
+            int len = Math.Clamp(total - promptStartToken, 0, tokenCount);
+            int[] slice = new int[checked(tokenCount * 3)];
+            if (len > 0) Buffer.BlockCopy(full, promptStartToken * 3 * sizeof(int), slice, 0, len * 3 * sizeof(int));
+            if (len < tokenCount)
+            {
+                int delta = PositionDelta(full);
+                for (int row = len; row < tokenCount; row++)
+                    slice.AsSpan(3 * row, 3).Fill(checked(promptStartToken + row + delta));
+            }
             return slice;
         }
 
@@ -461,16 +536,20 @@ namespace TensorSharp.Models
                 if (!_mropePositionsByRequest.TryGetValue(key, out full) || full == null)
                     return false;
             }
-            int rows = full.Length / 3;
-            if (rows <= 0)
+            if (full.Length < 3)
                 return false;
+            delta = PositionDelta(full);
+            return true;
+        }
+
+        private static int PositionDelta(int[] full)
+        {
             // The next scalar position is one past the largest axis of the last row (HF's
             // llm_positions.max() + 1 - len(input_ids)): arithmetic of the table itself,
             // whichever model's expansion built it.
-            int last = 3 * (rows - 1);
+            int rows = full.Length / 3, last = 3 * (rows - 1);
             int max = Math.Max(full[last], Math.Max(full[last + 1], full[last + 2]));
-            delta = checked(max + 1 - rows);
-            return true;
+            return checked(max + 1 - rows);
         }
 
         public bool HasPendingEmbeddings(string requestId)
@@ -610,6 +689,7 @@ namespace TensorSharp.Models
             if (misses.Count == 0)
                 return new List<CachedEmbedding>(result);
 
+            EnsureRoomForEncoder();
             IReadOnlyList<EncodedMedia> encoded = encodeMissing(misses.ConvertAll(m => m.Index));
             if (encoded == null || encoded.Count != misses.Count)
                 throw new InvalidOperationException(
@@ -660,6 +740,7 @@ namespace TensorSharp.Models
 
             if (cached != null)
                 RemoveCachedEmbedding(cache, key, cached);
+            EnsureRoomForEncoder();
             CachedEmbedding fresh = factory(fullPath);
             if (contentHash != null && TryTakeRacedEntry(cache, key, fresh, out CachedEmbedding raced))
                 return raced;

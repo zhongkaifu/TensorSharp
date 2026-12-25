@@ -118,8 +118,6 @@ namespace TensorSharp.Models.QwenImage21
                 b.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 2, ne0, ne1, 1, 1, nb1, ne1 * nb1, ne1 * nb1, offset });
             int View3(int x, long ne0, long ne1, long ne2, long nb1, long nb2, long offset) =>
                 b.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 3, ne0, ne1, ne2, 1, nb1, nb2, ne2 * nb2, offset });
-            int View4(int x, long ne0, long ne1, long ne2, long ne3, long nb1, long nb2, long nb3, long offset) =>
-                b.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 4, ne0, ne1, ne2, ne3, nb1, nb2, nb3, offset });
             int Reshape(int x, params long[] ne) => b.Op(GraphOp.Reshape, stackalloc[] { x }, ne);
             int Unary(GraphOp op, int x) => b.Op(op, stackalloc[] { x });
             int ScaleBias(int x, float scale, float bias) => b.Op(GraphOp.ScaleBias, stackalloc[] { x }, default, stackalloc[] { scale, bias });
@@ -187,13 +185,29 @@ namespace TensorSharp.Models.QwenImage21
             QwenImage21Lora Global(string module) => lora?.Global(module, r0) ?? default;
 
             // ---- modulation: rows below the prefix take row 1 (t = 0), the rest row 0; a scale is 1 + m, a gate tanh(m).
-            int Modulate(int x, int m, long rows, bool gate)
+            // On ggml_cuda the four pairs of rows the blocks multiply by (the same for every block: the shared AdaLN) are
+            // made once, where the modulation is (ModulationRows, below), and a step that computes the whole sequence as one
+            // run of rows (no prefix: a cached step) multiplies the norm's own result, not a view of all of it. A block's NORM
+            // is then followed by its MUL by a vector with nothing between them, which ggml-cuda runs as one kernel (the two
+            // multiplies in the ops' order: the same bits past 2,048 columns, see ModulationRows), and a gate's MUL feeds its ADD
+            // directly (one segment node there, the graph builder's fold_gated_residual). The other backends keep the retired
+            // graph's nodes as they were.
+            bool sharedRows = _style == Style.Cuda;
+            var modulation = new int[4];
+            var targetMods = new int[4];
+            var precedingMods = new int[4];
+            int Modulate(int x, int which, long rows)
             {
-                int target = View2(m, dim, 1, dim * 4, 0);
-                int preceding = View2(m, dim, 1, dim * 4, dim * 4);
-                target = gate ? Unary(GraphOp.Tanh, target) : ScaleBias(target, 1f, 1f);
-                preceding = gate ? Unary(GraphOp.Tanh, preceding) : ScaleBias(preceding, 1f, 1f);
-                int result = b.Op(GraphOp.Mul, Slice(x, dim, prefix, rows - prefix), target);
+                int target = targetMods[which], preceding = precedingMods[which];
+                if (!sharedRows)
+                {
+                    bool gate = (which & 1) == 1;
+                    target = View2(modulation[which], dim, 1, dim * 4, 0);
+                    preceding = View2(modulation[which], dim, 1, dim * 4, dim * 4);
+                    target = gate ? Unary(GraphOp.Tanh, target) : ScaleBias(target, 1f, 1f);
+                    preceding = gate ? Unary(GraphOp.Tanh, preceding) : ScaleBias(preceding, 1f, 1f);
+                }
+                int result = b.Op(GraphOp.Mul, sharedRows && prefix == 0 ? x : Slice(x, dim, prefix, rows - prefix), target);
                 if (prefix > 0) result = Concat(b.Op(GraphOp.Mul, Slice(x, dim, 0, prefix), preceding), result, 1);
                 return result;
             }
@@ -202,23 +216,9 @@ namespace TensorSharp.Models.QwenImage21
             // half-split permutation of q and k leaves their products unchanged).
             int cos = -1, sin = -1;
             bool managed = _style == Style.Managed;
-            // A PairRotary region: its ops are the retired graph's (a GGML backend builds them as they are); the managed
-            // executor computes the region in one pass.
-            int Rope(int x)
-            {
-                b.BeginFused(GraphFusion.PairRotary, stackalloc[] { x, cos, sin });
-                int x4 = Reshape(x, 2, half, heads, seq);
-                long nb1 = 8, nb2 = hd * 4L, nb3 = (long)hd * heads * 4;
-                int even = View4(x4, 1, half, heads, seq, nb1, nb2, nb3, 0);
-                int odd = View4(x4, 1, half, heads, seq, nb1, nb2, nb3, 4);
-                int c = Reshape(cos, 1, half, 1, seq);
-                int sn = Reshape(sin, 1, half, 1, seq);
-                int ep = Reshape(b.Op(GraphOp.Sub, b.Op(GraphOp.Mul, even, c), b.Op(GraphOp.Mul, odd, sn)), half, heads, seq);
-                int op = Reshape(b.Op(GraphOp.Add, b.Op(GraphOp.Mul, odd, c), b.Op(GraphOp.Mul, even, sn)), half, heads, seq);
-                int rotated = Concat(ep, op, 0);
-                b.EndFused(stackalloc[] { rotated });
-                return rotated;
-            }
+            // A PairRotary region: its ops are the retired graph's. The managed executor computes the region in one pass; the
+            // GGML executor lowers it to one node of its own on ggml_metal and to rows of half a head elsewhere, the same bits.
+            int Rope(int x) => GraphDitRegions.PairRotary(b, x, cos, sin, hd, heads, seq);
 
             // ---- inputs: a later stage's are the stream and modulation the first handed on (and the time embedding, for the head)
             int images = -1, text = -1, time = -1, joint = -1, mod = -1;
@@ -252,9 +252,26 @@ namespace TensorSharp.Models.QwenImage21
                     Global("time_text_embed.timestep_embedder.linear_2")));
                 mod = Linear(w.Modulation, time, 2, Global("modulation.1"));
             }
-            var modulation = new int[4];
+            // ModulationRows: scales (1 + m) for the two norms, gates (tanh m) for the two residuals. A cached step's enter the
+            // graph here, ahead of the blocks (Effect). Reached first through a block's MUL, their nodes stood between that MUL
+            // and its NORM, and ggml-cuda ran the graph's first block with its plain NORM, whose threads add up to 2,048 columns
+            // in another order than the fused kernel's (another last bit): the first block of a later stage, on its own device,
+            // rounded apart from the same block inside one device's graph.
             for (int i = 0; i < 4; i++)
+            {
                 modulation[i] = Unary(GraphOp.Cont, View2(mod, dim, 2, 4L * dim * 4, (long)i * dim * 4));
+                if (!sharedRows) continue;
+                bool gate = (i & 1) == 1;
+                int target = View2(modulation[i], dim, 1, dim * 4, 0);
+                targetMods[i] = gate ? Unary(GraphOp.Tanh, target) : ScaleBias(target, 1f, 1f);
+                if (prefix == 0)
+                {
+                    b.Effect(targetMods[i]);
+                    continue;
+                }
+                int preceding = View2(modulation[i], dim, 1, dim * 4, dim * 4);
+                precedingMods[i] = gate ? Unary(GraphOp.Tanh, preceding) : ScaleBias(preceding, 1f, 1f);
+            }
             // ---- the packed stream (a later stage's is the one handed on)
             if (span.IsFirst) images = Linear(w.ImageIn, images, s.ImageRows, Global("img_in"));
             if (span.IsFirst && cached)
@@ -289,7 +306,7 @@ namespace TensorSharp.Models.QwenImage21
                 }
                 QwenImage21BlockLora l = lora != null ? lora.Block(i, r0) : default;
                 bool hasLora = lora != null;
-                int h = Modulate(Norm(joint), modulation[0], seq, gate: false);
+                int h = Modulate(Norm(joint), 0, seq);
                 int[] qkv = hasLora ? Shrink(new[] { l.Q, l.K, l.V }, h, seq) : new[] { -1, -1, -1 };
                 int q = Reshape(Linear(blk.Q, h, seq, l.Q, qkv[0]), hd, heads, seq);
                 int k = Reshape(Linear(blk.K, h, seq, l.K, qkv[1]), hd, heads, seq);
@@ -336,8 +353,8 @@ namespace TensorSharp.Models.QwenImage21
                 h = Linear(blk.Out, attention, seq, l.Out);
                 // A row-parallel rank's partial (its LoRA term included: the ranks' up * (down_r x_r) sum to the update).
                 if (_ranks > 1) h = b.Op(GraphOp.AllReduce, h);
-                joint = b.Op(GraphOp.Add, joint, Modulate(h, modulation[1], seq, gate: true));
-                h = Modulate(Norm(joint), modulation[2], seq, gate: false);
+                joint = b.Op(GraphOp.Add, joint, Modulate(h, 1, seq));
+                h = Modulate(Norm(joint), 2, seq);
                 int Mlp(int x, long rows)
                 {
                     int activated;
@@ -378,7 +395,7 @@ namespace TensorSharp.Models.QwenImage21
                 }
                 else h = Mlp(h, seq);
                 if (_ranks > 1) h = b.Op(GraphOp.AllReduce, h);
-                joint = b.Op(GraphOp.Add, joint, Modulate(h, modulation[3], seq, gate: true));
+                joint = b.Op(GraphOp.Add, joint, Modulate(h, 3, seq));
             }
 
             // A stage that does not close the step hands the stream on, the first also the modulation and time embedding.

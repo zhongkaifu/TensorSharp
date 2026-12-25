@@ -604,50 +604,6 @@ public sealed class CudaMoeLowBitIqExpertTests
     }
 
     /// <summary>
-    /// A kernel module built from source older than these decoders (a committed PTX baseline not yet
-    /// regenerated, which a machine without nvcc loads) reads IQ1_S and IQ2_S rows as Q8_0: it refuses them,
-    /// by tensor name, as does a caller that does not pass the marker at all. IQ2_XXS passes either way, and
-    /// Q5_1 still answers to its own marker. The current kernel source lists all of them.
-    /// </summary>
-    [Fact]
-    public void LowBitIqExperts_AreRefusedOnAModuleThatPredatesTheirDecoders()
-    {
-        var gate = Desc(IQ1_S, "blk.3.ffn_gate_exps.weight");
-        var up = Desc(IQ1_S, "blk.3.ffn_up_exps.weight");
-        var down = Desc(IQ2_S, "blk.3.ffn_down_exps.weight");
-        CudaMoe.RequireExpertWeights("dsv4-cuda", 3, gate, up, down);
-        CudaMoe.RequireExpertDecoders("dsv4-cuda", true, 3, gate, up, down, decodesLowBitIq: true);
-
-        var ex = Assert.Throws<NotSupportedException>(() =>
-            CudaMoe.RequireExpertDecoders("dsv4-cuda", true, 3, gate, up, down, decodesLowBitIq: false));
-        Assert.StartsWith("[dsv4-cuda] blk.3.ffn_gate_exps.weight is IQ1_S, and the loaded tensorsharp_dsv4_kernels module", ex.Message);
-        Assert.Contains("older than its IQ1_S expert decoder", ex.Message);
-        Assert.Contains("nvcc", ex.Message);
-        Assert.Contains("--backend ggml_cuda", ex.Message);
-        Assert.True(ModelLoadRefusal.TryDescribe(ex, out _));
-
-        // A caller that passes only the Q5_1 marker refuses them the same way; a nameless descriptor
-        // still says which tensor.
-        var q4k = Desc((int)GgmlTensorType.Q4_K, null);
-        ex = Assert.Throws<NotSupportedException>(() =>
-            CudaMoe.RequireExpertDecoders("glm-cuda", true, 7, q4k, q4k, Desc(IQ2_S, null)));
-        Assert.StartsWith("[glm-cuda] blk.7.ffn_down_exps.weight is IQ2_S, and", ex.Message);
-
-        // IQ2_XXS predates the marker on the warp-per-row kernels; Q5_1 keys on its own.
-        var iq2xxs = Desc(IQ2_XXS, "blk.4.ffn_gate_exps.weight");
-        CudaMoe.RequireExpertDecoders("dsv4-cuda", true, 4, iq2xxs, iq2xxs, Desc(IQ3_XXS, null), decodesLowBitIq: false);
-        ex = Assert.Throws<NotSupportedException>(() => CudaMoe.RequireExpertDecoders("q4e-cuda", false, 4, iq2xxs, iq2xxs,
-            Desc((int)GgmlTensorType.Q5_1, "blk.4.ffn_down_exps.weight"), decodesLowBitIq: true));
-        Assert.StartsWith("[q4e-cuda] blk.4.ffn_down_exps.weight is Q5_1, and", ex.Message);
-
-        foreach (int type in new[] { IQ1_S, IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS })
-            Assert.True(CudaMoe.SupportsExpertType(type), CudaMoe.GgmlTypeName(type));
-        Assert.False(CudaMoe.SupportsExpertType((int)GgmlTensorType.IQ1_M));
-        Assert.Contains("IQ1_S", CudaMoe.SupportedExpertTypes.Split(", "));
-        Assert.Contains("IQ2_S", CudaMoe.SupportedExpertTypes.Split(", "));
-    }
-
-    /// <summary>
     /// The marker gates exactly the three layouts on the grouped kernels: without it IQ2_XXS (which the
     /// warp-per-row kernels decode on any module) never reaches a staged or tensor-core kernel, where an old
     /// module would read it as Q8_0 - in either projection, whatever the other layout - and the other
@@ -683,8 +639,6 @@ public sealed class CudaMoeLowBitIqExpertTests
     }
 
     // ---------------------------------------------------------------- helpers
-
-    private static CudaWeightDesc Desc(int type, string name) => new CudaWeightDesc { GgmlType = type, Name = name };
 
     private static float[,] Activations(int rows, int inDim, float freq, int phase)
     {

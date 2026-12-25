@@ -219,7 +219,9 @@ namespace TensorSharp.Models
         /// parallel reads on threads of their own (<see cref="GgufFile.TryCopyMapped"/>), or, where the table is in no view of
         /// <paramref name="gguf"/> (or a read fails), copied from the mapping in parallel 64 MB pieces. Through the mapping a
         /// table under random-access advice (the PLE table's, given at load) faults 4 KB a page: Flash Next's 28.8 GB table
-        /// had not been copied 15 s into a cold run on an A40 VM, and its pool threads left the steps' row reads to queue.</summary>
+        /// had not been copied 15 s into a cold run on an A40 VM, and its pool threads left the steps' row reads to queue.
+        /// It runs beside the rest of the load and the first requests, so its readers keep to a quarter of the cores together
+        /// (<see cref="GgufFile.BackgroundCopyCores"/>): many while storage delivers, a few while they copy from memory.</summary>
         internal static unsafe void CopyTableToProcessMemory(QuantizedWeight table, System.Threading.CancellationToken cancel,
             GgufFile gguf = null)
         {
@@ -228,7 +230,8 @@ namespace TensorSharp.Models
             try
             {
                 bool read;
-                try { read = gguf != null && gguf.TryCopyMapped(source, bytes, copy, GgufFile.DefaultWarmThreads(), cancel); }
+                try { read = gguf != null && gguf.TryCopyMapped(source, bytes, copy, GgufFile.DefaultWarmThreads(), cancel,
+                    GgufFile.BackgroundCopyCores()); }
                 catch (IOException) { read = false; }
                 if (!read)
                 {
@@ -1306,16 +1309,25 @@ namespace TensorSharp.Models
             return bytes;
         }
 
-        /// <summary>The attention caches as allocated now.</summary>
+        /// <summary>The attention caches a sequence takes at the cells the load planned (<see cref="_plannedCacheCells"/>: an explicit
+        /// window whole), or as allocated where they are larger. The primary itself may start smaller
+        /// (<see cref="PrimaryCacheAllocationLength"/>); the experts still leave a request's slot this room.</summary>
         private long CacheBytes()
         {
             long bytes = 0;
             if (_cacheK == null) return 0;
-            for (int l = 0; l < _cacheK.Length; l++)
-                for (int r = 0; _cacheK[l] != null && r < _cacheK[l].Length; r++)
-                    bytes += _cacheK[l][r].Storage.ByteLength + (_cacheV[l]?[r]?.Storage.ByteLength ?? 0);   // an extra key cache has no V
+            int cells = Math.Max(_cacheCapacity, _plannedCacheCells);
+            for (int e = 0; e < _cacheK.Length; e++)
+                for (int r = 0; _cacheK[e] != null && r < _cacheK[e].Length; r++)
+                    bytes += Bytes(_cacheK[e][r], e) + Bytes(_cacheV[e]?[r], e);   // an extra key cache has no V
             return bytes;
+
+            long Bytes(Tensor t, int e) => t == null ? 0
+                : cells <= _cacheCapacity ? t.Storage.ByteLength : t.Storage.ByteLength / Math.Max(1, t.Sizes[1]) * CacheCells(e, cells);
         }
+
+        /// <summary>Tests: <see cref="CacheBytes"/>.</summary>
+        internal long PlannedCacheBytesForTests => CacheBytes();
 
         private void ReportExpertPlacement(string how, string detail)
         {

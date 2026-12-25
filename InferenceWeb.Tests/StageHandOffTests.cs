@@ -18,7 +18,7 @@ using Xunit.Abstractions;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// A layer split's stage boundary on the devices (StandardDecoderModel.HandOffStage: a stage's rows, and Gemma 4's per-layer
+/// A layer split's stage boundary on the devices (StandardDecoderModel.HandOffStageAll: a stage's rows, and Gemma 4's per-layer
 /// carry beside them, kept on the stage's device and copied to the next stage's, IGraphStageHandoff) against the same
 /// placement passing them through the host as before: the same logits bit for bit, for a prompt one chunk after another and
 /// pipelined, the slot route, and decode steps after them (recorded and replayed on direct CUDA). The census says which path

@@ -279,28 +279,6 @@ namespace TensorSharp.Models.Kokoro
             return y;
         }
 
-        /// <summary>F.interpolate(mode="linear", align_corners=False) with an explicit scale_factor,
-        /// along time of x [c, t]: the source index is (dst + 0.5) / factor - 0.5, clamped at 0.</summary>
-        public static float[] InterpolateLinear(float[] x, int c, int t, double factor, int tOut)
-        {
-            var y = new float[(long)c * tOut];
-            double scale = 1.0 / factor;
-            Parallel.For(0, c, ch =>
-            {
-                for (int i = 0; i < tOut; i++)
-                {
-                    double src = scale * (i + 0.5) - 0.5;
-                    if (src < 0) src = 0;
-                    int i0 = (int)src;
-                    if (i0 > t - 1) i0 = t - 1;
-                    int i1 = i0 < t - 1 ? i0 + 1 : i0;
-                    double l1 = src - i0, l0 = 1 - l1;
-                    y[(long)ch * tOut + i] = (float)(l0 * x[(long)ch * t + i0] + l1 * x[(long)ch * t + i1]);
-                }
-            });
-            return y;
-        }
-
         /// <summary>torch.hann_window(n, periodic=True).</summary>
         public static float[] Hann(int n)
         {

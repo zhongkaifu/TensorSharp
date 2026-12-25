@@ -57,10 +57,6 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_GetTensorParallelDegree();
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_TensorParallelHasDeviceAllReduce();
 
         [LibraryImport(DllName)]
@@ -82,19 +78,6 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_TensorParallelFusedAvailable(int rankCount);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_TensorParallelFusedAvailableDistributed(int rankCount);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_TensorParallelExecutePlans(IntPtr[] plans, int rankCount);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_TensorParallelExecutePlansDistributed(
-            IntPtr[] plans, int rankCount, IntPtr crossNodeCallback, IntPtr crossNodeUser);
 
         // The native active rank is thread-local, so mirror it here and skip the
         // interop call when it has not changed: the per-op dispatch hook runs on
@@ -235,11 +218,6 @@ namespace TensorSharp.GGML
         public static void TensorParallelSetGlobalGeometry(int globalDegree, int rankOffset)
             => TSGgml_TensorParallelSetGlobalGeometry(globalDegree, rankOffset);
 
-        public static int TensorParallelDegree()
-        {
-            return Math.Max(1, TSGgml_GetTensorParallelDegree());
-        }
-
         /// <summary>True when a backend collective is available, including a pinned-host
         /// pipeline. The native startup diagnostics identify the actual transport.</summary>
         public static bool TensorParallelHasDeviceAllReduce()
@@ -354,59 +332,5 @@ namespace TensorSharp.GGML
             return TSGgml_TensorParallelFusedAvailable(rankCount) != 0;
         }
 
-        /// <summary>Fused availability for a DISTRIBUTED run: one local rank per
-        /// node is valid there, because the reduction spans nodes.</summary>
-        public static bool TensorParallelFusedAvailableDistributed(int rankCount)
-        {
-            return TSGgml_TensorParallelFusedAvailableDistributed(rankCount) != 0;
-        }
-
-        /// <summary>
-        /// Element-wise sum of <paramref name="data"/> across every NODE of a
-        /// distributed run, left in place on all of them. Invoked from native
-        /// code at each of the fused graph's AllReduce boundaries.
-        /// </summary>
-        public delegate bool CrossNodeAllReduce(IntPtr user, IntPtr data, int count);
-
-        /// <summary>
-        /// The same segmented fused schedule as
-        /// <see cref="TensorParallelExecutePlans"/>, but each boundary's partial
-        /// is additionally reduced across the cluster through
-        /// <paramref name="crossNode"/>. A multi-node run keeps the fused
-        /// per-rank graphs this way instead of degrading to the per-op chain -
-        /// the graph is identical, only the reduction is wider.
-        /// </summary>
-        public static void TensorParallelExecutePlansDistributed(IntPtr[] plans, CrossNodeAllReduce crossNode)
-        {
-            if (plans == null || plans.Length == 0)
-                throw new ArgumentException("At least one plan is required.", nameof(plans));
-            ArgumentNullException.ThrowIfNull(crossNode);
-            IntPtr fn = Marshal.GetFunctionPointerForDelegate(crossNode);
-            try
-            {
-                if (TSGgml_TensorParallelExecutePlansDistributed(plans, plans.Length, fn, IntPtr.Zero) == 0)
-                    throw new InvalidOperationException(
-                        GetLastErrorMessage("GGML distributed tensor-parallel plan execution failed."));
-            }
-            finally
-            {
-                GC.KeepAlive(crossNode);
-            }
-        }
-
-        /// <summary>
-        /// Run one fused per-rank graph plan per rank: segment k is submitted on
-        /// every GPU asynchronously, its row-parallel partials are AllReduced in
-        /// VRAM, then segment k+1 follows. This is the schedule llama.cpp's meta
-        /// backend uses for <c>--split-mode tensor</c>, and it is what keeps the
-        /// activations off the PCIe bus.
-        /// </summary>
-        public static void TensorParallelExecutePlans(IntPtr[] plans)
-        {
-            if (plans == null || plans.Length == 0)
-                throw new ArgumentException("At least one plan is required.", nameof(plans));
-            if (TSGgml_TensorParallelExecutePlans(plans, plans.Length) == 0)
-                throw new InvalidOperationException(GetLastErrorMessage("GGML tensor-parallel plan execution failed."));
-        }
     }
 }

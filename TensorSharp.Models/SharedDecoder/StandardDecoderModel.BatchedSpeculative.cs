@@ -6,6 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 
 using TensorSharp.Runtime.Speculative;
 
@@ -31,13 +33,74 @@ namespace TensorSharp.Models
         {
             if (sequences < 1 || !SupportsUnifiedBatching || SpeculationRefusal != null || GraphUnsupportedReason() != null)
                 return 0;
-            if (sequences == 1 || !RowsReadTheirOwnExperts) return SmallChunkRows;
-            int budgetShare = ExpertVerifyRowsOverride > 0
-                ? ExpertVerifyRowsOverride / sequences
-                : Math.Max(ExpertVerifyRowBudget / sequences, ExpertVerifyMinimumSequenceRows);
-            int perSequence = Math.Min(budgetShare, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
+            int withRoom = VerifyRowsWithRoom(sequences) / sequences;
+            int perSequence = SmallChunkRows;
+            if (sequences > 1 && RowsReadTheirOwnExperts)
+            {
+                int budgetShare = ExpertVerifyRowsOverride > 0
+                    ? ExpertVerifyRowsOverride / sequences
+                    : Math.Max(ExpertVerifyRowBudget / sequences, ExpertVerifyMinimumSequenceRows);
+                perSequence = Math.Min(budgetShare, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
+            }
+            perSequence = Math.Min(perSequence, withRoom);
             return perSequence < 2 ? 0 : perSequence;
         }
+
+        /// <summary>The rows, every sequence's together, that verifies keep to while a request of <see cref="_verifyRoomRequests"/>
+        /// runs: half of those a verify last found no device memory for.</summary>
+        private int _verifyRowsWithRoom;
+        private List<string> _verifyRoomRequests;
+
+        /// <summary>Verifies without room in a row, and the requests that still have to leave before as many sequences together try
+        /// a whole window again: those of the refused verify, twice as many after the next refusal, and so on. A verify that finds
+        /// nothing costs its requests half a second (its buffers and a gigabyte of compute, twice, and the step graphs it
+        /// drops), and on a full card every eight new requests met it again.</summary>
+        private int _verifyRefusals, _verifyRefusedSequences, _verifyRoomWait;
+
+        private int VerifyRowsWithRoom(int sequences)
+        {
+            if (_verifyRoomRequests == null) return int.MaxValue;
+            if (_verifyRoomRequests.Exists(id => _slots?.ContainsKey(id) == true)) return _verifyRowsWithRoom;
+            if (_verifyRoomWait > 0) return sequences < _verifyRoomRequests.Count ? int.MaxValue : _verifyRowsWithRoom;
+            _verifyRoomRequests = null;
+            return int.MaxValue;
+        }
+
+        /// <summary>
+        /// A verify of <paramref name="window"/> rows a request found no device memory, nor did it once idle state was given back:
+        /// its requests decode plainly, and verifies keep to half its rows until those requests have ended. On a hybrid stack each
+        /// row of a window takes a whole recurrent state twice, in the step's compute and in the buffers its commit reads
+        /// (Qwen4-35B-A3B: 60 MiB each; eight requests' 3-row windows 1.4 GB and 1.9 GB). Those buffers go too: kept, they left the
+        /// plain step that follows no room for its compute, and every request it carried failed, wave after wave (96 chats, eight
+        /// at a time on a 24 GB card: none answered).
+        /// </summary>
+        private void NoteVerifyWithoutRoom(IReadOnlyList<string> requestIds, int window)
+        {
+            _verifyRowsWithRoom = Math.Min(VerifyRowsWithRoom(requestIds.Count), requestIds.Count * window / 2);
+            _verifyRoomRequests = [.. requestIds];
+            _verifyRefusedSequences = requestIds.Count;
+            _verifyRoomWait = requestIds.Count << Math.Min(_verifyRefusals++, 5);
+            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"[{Config.Architecture}] no device memory for a verify of {requestIds.Count} x {window} rows: its requests decode plainly, and until they have ended verifies keep to {_verifyRowsWithRoom} rows in all."));
+            ReleaseSettledWindowBuffers();
+        }
+
+        /// <summary>Gives back the verify buffers of the running requests, none of which awaits its commit (a plain step or a declined
+        /// verify calls this; a commit reads them): a request's next verify allocates its own again. Not those of
+        /// <paramref name="verifying"/>, the slots of a verify that runs again from a later stage: the stages before it wrote their
+        /// rows' states there already, for its commit. The bytes freed.</summary>
+        private long ReleaseSettledWindowBuffers(Slot[] verifying = null)
+        {
+            if (_verifyRows > 1) return 0;   // the bound request's window is pending, and its slot object does not say so
+            long freed = 0;
+            foreach (Slot slot in RunningSlots())
+                if (slot.VerifyRows <= 1 && !Holds(verifying, slot)) freed += ReleaseWindowBuffers(slot);
+            return freed;
+        }
+
+        /// <summary>The verify buffers the running requests hold (tests).</summary>
+        internal long RunningWindowBufferBytesForTests => RunningSlots().Sum(slot => slot.Recurrent == null ? 0
+            : slot.Recurrent.Where(layer => layer != null).SelectMany(layer => layer).Sum(state => state?.SpecBufferBytes ?? 0));
 
         /// <summary>
         /// Rows a batched verify of several sequences keeps to where each row reads its own experts
@@ -223,12 +286,13 @@ namespace TensorSharp.Models
             try
             {
                 if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, capacity)) return false;
+                if (_verifyRoomRequests == null && requestIds.Count >= _verifyRefusedSequences) _verifyRefusals = 0;
                 ReplenishSpareSlot();
                 return true;
             }
             // (Not on nodes: one node's retry would run steps its peers do not.)
             catch (Exception ex) when ((ex is VerifySnapshotReservationException
-                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex))) && !SlotApiAcrossNodes)
+                || (ex is InvalidOperationException && MayRunAgain(ex, requestIds))) && !SlotApiAcrossNodes)
             {
                 FreeGraphMemory();
                 // The failed plan ran no rows. Release the advisory buffers before retrying the same width.
@@ -239,7 +303,12 @@ namespace TensorSharp.Models
                     retryCapacity = window;
                 }
                 try { return TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, retryCapacity); }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again)) { held = null; return false; }
+                catch (InvalidOperationException again) when (MayRunAgain(again, requestIds))
+                {
+                    NoteVerifyWithoutRoom(requestIds, window);
+                    held = null;
+                    return false;
+                }
             }
         }
 

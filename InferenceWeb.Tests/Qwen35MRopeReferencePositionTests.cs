@@ -182,6 +182,42 @@ public class Qwen35MRopeReferencePositionTests
         Assert.Equal(s.FollowUpDelta, model.ActiveRopeDelta);
     }
 
+    /// <summary>
+    /// A request that gave its slot back computes its prompt and the tokens of its reply again, in steps that end anywhere: one may
+    /// reach past the prompt's end, or begin behind it, in a slot that ran none of the rows before it too (they came from the
+    /// prefix cache). The injector gives each step a position for every row, a reply's token where decode put it. (Cut at the
+    /// prompt's end, the table was shorter than the step, and the model rotated all its rows, the picture's too, as text.)
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ScenarioNames))]
+    public void ARecomputedReply_RotatesAsItWasDecoded(string name)
+    {
+        Scenario s = Get(name);
+        var (_, table) = Layout(s.PromptTokens, s.Spans);
+        int prompt = table.Length / 3, total = prompt + s.DecodePositions.Length;
+        int[] expected = s.Positions.Concat(s.DecodePositions.SelectMany(p => new[] { p, p, p })).ToArray();
+        foreach (int first in new[] { 0, prompt / 3, prompt / 2, prompt - 1, prompt, prompt + 1 })
+        {
+            var model = NewModel();
+            var injector = new ModelMultimodalInjector(model);
+            InjectorSetPositions(injector, "req", table);
+            foreach ((int start, int end) in new[] { (0, first), (first, total) })
+            {
+                if (start == end) continue;
+                Assert.True(injector.QueuePromptEmbeddingsForSlice(start, end - start, "req"));
+                Assert.Equal(expected.AsSpan(3 * start, 3 * (end - start)).ToArray(), Begin(model, start, end - start, out _));
+            }
+            Assert.Equal(s.Delta, model.ActiveRopeDelta);
+
+            var other = NewModel();
+            var behind = new ModelMultimodalInjector(other);
+            InjectorSetPositions(behind, "req", table);
+            behind.QueuePromptEmbeddingsForSlice(first, total - first, "req");
+            Assert.Equal(expected.AsSpan(3 * first).ToArray(), Begin(other, first, total - first, out _));
+            Assert.Equal(s.Delta, other.ActiveRopeDelta);
+        }
+    }
+
     [Fact]
     public void NewHistory_ResetsTheDelta_AndAHolderSnapshotCarriesIt()
     {

@@ -255,6 +255,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         public ISequenceStepDriver? StepDriver { get; init; }
 
+        /// <summary>Whether what the request has said cannot be computed again from its tokens: its <see cref="StepDriver"/> chose the
+        /// slots, whose rows are not kept. Such a request does not give its slot or its blocks back for others to run.</summary>
+        internal bool ReplyCannotBeRecomputed => StepDriver != null && OutputTokens.Count > 0;
+
         /// <summary>The final hidden row (after the final norm) of the most recent forward's last row, when the request's
         /// <see cref="StepDriver"/> asked for it; null otherwise.</summary>
         public float[]? LastHidden { get; internal set; }
@@ -425,6 +429,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// which for a request continuing an adopted cache is not at token zero.</summary>
         internal bool PrefillReservationTaken { get; set; }
 
+        /// <summary>The slot this request adopted at admission is its conversation's kept state itself, donated by the prefix
+        /// cache, not a copy of it (until the executor hands it back, BatchExecutor.HandBackAdoptedState, or preempts it).</summary>
+        internal bool HoldsDonatedState { get; set; }
+
         /// <summary>Cumulative NextN/MTP speculative-decoding counters for this
         /// request, attached by the executor when speculation arms. Null when
         /// the sequence never ran speculatively. Diagnostic only; the engine
@@ -527,17 +535,19 @@ namespace TensorSharp.Runtime.Scheduling
         /// and the output it had generated (<see cref="PrefillTarget"/>).</summary>
         internal void ResetForPreemption()
         {
-            // Every token it generated is known (streamed or not): re-admission computes them with the prompt, and the next
-            // draw comes from the last one's logits, as it would have without the preemption.
-            RecomputedOutputTokens = OutputTokens.Count;
+            // Every token it streamed is known: re-admission computes them with the prompt, and the next draw comes from the last
+            // one's logits, as it would have without the preemption. One drawn for a step that ran nothing was not streamed
+            // (OutputTokenAwaitsForward): it stays drawn, and the first decode step after them forwards and streams it. Computed
+            // again with the others, it was missing from the reply.
+            RecomputedOutputTokens = OutputTokens.Count - (OutputTokenAwaitsForward ? 1 : 0);
             NumComputedTokens = 0;
             LastLogits = null;
             PendingDeviceToken = null;
-            OutputTokenAwaitsForward = false;
             // A preempted sequence re-prefills on re-admission; any prior live-cache
             // continuation claim is stale (its blocks were freed and the model's live
             // cache has since moved on), so drop it and let admission re-decide.
             UsesLiveCacheContinuation = false;
+            HoldsDonatedState = false;
             // And it reserves its K/V again on its first chunk back: the cache it ran in
             // may have been released with it.
             PrefillReservationTaken = false;

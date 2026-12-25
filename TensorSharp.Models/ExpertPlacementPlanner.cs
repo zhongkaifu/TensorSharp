@@ -94,15 +94,6 @@ namespace TensorSharp.Models
         /// <summary>One request's DFlash KV ring (Flash Next DFlash2: 2080 rows x 5 layers, 81 MB F32), rounded up.</summary>
         internal const long DFlashRingAllowanceBytes = 128L << 20;
 
-        /// <summary>VRAM the expert plan keeps for the sequences beside the first: each a holder of
-        /// <paramref name="holderBytes"/> plus <paramref name="extraBytes"/> of recurrent state and arena share.</summary>
-        internal static long ConcurrentSequenceReserveBytes(int lanes, long holderBytes, long extraBytes)
-        {
-            if (lanes < 1 || holderBytes < 0 || extraBytes < 0)
-                throw new ArgumentOutOfRangeException(nameof(lanes));
-            return checked((lanes - 1) * (holderBytes + extraBytes));
-        }
-
         internal static long ResolveCudaExpertCacheBudget(string value)
             => long.TryParse(value, System.Globalization.NumberStyles.None,
                 System.Globalization.CultureInfo.InvariantCulture, out long mb)

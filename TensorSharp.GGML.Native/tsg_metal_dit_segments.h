@@ -7,6 +7,9 @@
 // segments, with the ops' arithmetic bit for bit. The work is encoded on ggml-metal's own command queue between the graph's
 // stretches (tsg::graph_compute_offload with NodeOffload::queued), into the node's own buffer, as the int8 products are
 // (tsg_metal_w8a8.h): ggml's allocator, hazard tracking and queue order everything. ggml is not changed.
+//
+// And GraphFusion.PairRotary the same way: the graph's H3_FUSED_PAIR_ROTARY nodes (try_lower_pair_rotary), one thread a
+// pair in place of the ops' stride-2 views, MULs, SUB, ADD and CONCAT over rows of one value, bit for bit.
 #pragma once
 
 #include <cstdint>
@@ -19,8 +22,8 @@ namespace tsg
 // The kernels compile on this backend (a Metal backend; said once when they do not).
 bool metal_dit_segments_available(ggml_backend* backend);
 
-// Encodes a SEG_MODULATE or SEG_RESIDUAL node on the backend's queue (behind what is already submitted) and commits it; with
-// `wait`, waits for it. False (with the last error) when it could not be encoded; nothing is committed then.
+// Encodes a SEG_MODULATE, SEG_RESIDUAL or PAIR_ROTARY node on the backend's queue (behind what is already submitted) and
+// commits it; with `wait`, waits for it. False (with the last error) when it could not be encoded; nothing is committed then.
 bool metal_dit_segments_run(ggml_backend* backend, ggml_tensor* node, bool wait);
 
 // Waits for the last command buffer; false when one of them failed on the device since the last call.

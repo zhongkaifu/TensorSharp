@@ -126,7 +126,7 @@ BlockPool + PagedKvStorage   (managed host memory)
 4. The engine worker asks `ContinuousBatchScheduler` for the next step.
 5. The scheduler admits waiting sequences while token and sequence budgets allow. Before allocating new blocks, it asks the Radix prefix cache for the prompt's longest reusable prefix (pages, a retained conversation state or a shared-prefix checkpoint) and adopts it.
    A waiting request is admitted only when the free pool can hold its whole prompt on top of the prompt blocks the running requests still have to allocate; otherwise it stays queued until one finishes (a lone request is always admitted).
-6. If the pool is under pressure (decode growth is not reserved), the scheduler can preempt a running sequence that ranks below the one needing blocks (lower priority, or submitted later), commit its full blocks, free the remainder, and requeue it. A sequence never preempts an older one: it waits a step instead, so a full pool drains oldest-first rather than livelocking long prefills against each other.
+6. If the pool is under pressure (decode growth is not reserved), the scheduler can preempt a running sequence that ranks below the one needing blocks (lower priority, or submitted later), commit its full blocks, free the remainder, and requeue it. A sequence never preempts an older one: it waits a step instead, so a full pool drains oldest-first rather than livelocking long prefills against each other. A reply being spoken is the exception: what its driver chose (the audio codes) is not kept as tokens, so it cannot be computed again. It is never preempted and may preempt any other sequence; where only such replies are left and none can go on, the newest ends with an error and the others continue.
 7. `BatchExecutor` executes the scheduled step. It asks `ExecutionPlanner` for the step's `ExecutionPlan` and runs the first candidate path that accepts the step (see [Execution Planning](#execution-planning-capability-model)).
 8. The engine emits sampled tokens to the request handle, checks EOS / max-tokens / abort state and the repetition guard, and releases blocks for completed sequences.
 
@@ -307,6 +307,47 @@ model's N=1 fused path (since removed) before the other seven arrived. The first
 that step (42.94 against 42.86), and the argmax flips came later, at margins of
 0.011-0.11. That is the near-tie class, and `compare.py` reports it without failing.
 
+### Prompts with media: steps end outside the rows a model reads together
+
+One thing may never depend on the batch: which media rows a row was computed with. Most families attend media rows
+causally, as text, and a prompt can be cut into forwards anywhere. A model whose media rows read rows AFTER them is
+different: a forward that ends between such rows leaves the earlier ones computed without the later ones, and their K/V
+rows stay in the cache. The scheduler used to end a prefill step wherever its cap fell (256 tokens beside a decode step),
+so the same request answered differently on a busy server: Gemma 4 26B-A4B answered 118 of 120 image and video questions
+alone and 113 while another client's text stream was decoding.
+
+A model now declares the groups (`IModelArchitecture.MediaStepPolicy`), and everything that cuts a prompt follows them
+through one planner (`MediaStepPlanner`):
+
+| Policy | Group | Declared by |
+|---|---|---|
+| `Any` (default) | none: media rows are causal | every family but the two below |
+| `WholeSpans` | one media span (an image's rows read their image's later rows) | DiffusionGemma, and the reference's "vision" masks of Gemma 4 |
+| `JointWindows(rows)` | the media rows inside one window of a fixed grid over the prompt's positions | Gemma 4 12B, 26B-A4B and 31B (`rows` is the ring step, 512) |
+
+- **Prefill steps.** A step that would end inside a group runs on through it when at most 64 of its tokens (and an eighth
+  of the group) lie before the group; otherwise it ends where the group starts and the next step takes the group. This
+  is the last word on a step's size, after the cap beside decode steps, an even share, a checkpoint boundary or the
+  canonical chunk, for a lone request and for one among others. A step that starts at a group takes it whole, past
+  `TS_SCHED_PREFILL_CHUNK` and `TS_SCHED_MIXED_PREFILL_TOKENS`.
+- **When a group does not fit.** A group larger than what a step has left behind other prompt work waits for the next
+  step, where it goes first (logged once per request). One larger than `TS_SCHED_MAX_BATCHED_TOKENS` runs all the same, as
+  the only prompt work of its step, and the log says so once: the budget chooses a step's size, and a model declares only
+  groups it runs in one forward. A group is never cut, and no request is refused for one.
+- **Replays and reuse.** The executor's replay of a lost tail cuts the same way. A reused prefix never ends inside a
+  group of the request: it is cut back to the group's start, because the cached rows of the group were computed without
+  the request's rows after the cut. Nor does it hold rows that read media the request does not have: under
+  `JointWindows` the prefix cache names a span window by window, each part together with the media after it there
+  (`MediaStepPlanner.CacheSpans`), so a prompt that drops, replaces or adds a later picture in a window computes that
+  window's earlier pictures again.
+- **Inside the model.** A forward longer than a ring step runs in pieces: a piece ends before an image it would split
+  (`WholeSpans`; an image of more rows than a piece carries is refused), or on the grid's lines (`JointWindows`), which
+  are absolute positions, so the pieces do not move with where the forward started.
+
+Text-only prompts, and prompts of a model with causal media rows, keep the plan they had. The cost is the decoding
+requests' wait for a step that is now as long as the group: see
+[Gemma 4, "How image rows attend"](models/gemma4.md#how-image-rows-attend) for the measurement.
+
 ### Per-Sequence Fallback
 
 The fallback path still runs inside `InferenceEngine`; it is no longer the
@@ -353,7 +394,7 @@ Three algorithms share the `SpeculativeExecution` core; the design is in
 
 | Algorithm | Drafter |
 |---|---|
-| `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3, and GLM-5.3-Flash on the shared decoder runtime); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. |
+| `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3, and GLM-5.3-Flash on the shared decoder runtime); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. The server and the CLI load an embedded block only for a run that drafts with it (`--spec` with `auto` or `draft-head`); any other run leaves its weights in the file and keeps none of its rows in the requests' slots. |
 | `block` | A block drafter on `--draft-model`: DFlash / DFlash2 for Muse-Glimmer and the Qwen 3.5 family. DeepSeek V4.1's DSpark: a `deepseek41-dspark` drafter or the 1017 `dflash` export, on every backend. |
 | `ngram` | No weights: suffix matching over the sequence's own tokens. |
 
@@ -383,6 +424,15 @@ prefix cache on; a Qwen 3.5-family NextN head restarts its private cache after a
 reused prefix (see
 [Arming after a reused KV prefix](speculative_decoding.md#arming-after-a-reused-kv-prefix)).
 
+### Speculation cost tables and the first start
+
+How much a speculative step drafts and verifies is chosen from a measured cost table (`SpeculationCostTable`,
+[Windows and drafts from measured cost](speculative_decoding.md#windows-and-drafts-from-measured-cost)). The first
+start of a model with its drafter on a device measures it (2.9 s for Gemma 4 E4B, 3.3 s for Gemma 4 26B-A4B and 8.2 s
+for Qwen4-35B-A3B on an A40) and later starts read it from `TENSORSHARP_SPEC_COSTS_DIR` or
+`~/.cache/tensorsharp/spec-costs/`. In a container with a fresh home every start measures, unless that directory is on a
+mount: [What measuring them costs a start](speculative_decoding.md#what-measuring-them-costs-a-start).
+
 ## Model Status
 
 `--no-continuous-batching` (`TS_SCHED_DISABLE_BATCHED=1`) forces every model onto
@@ -390,7 +440,7 @@ the per-sequence path.
 
 | Model family | Batched / paged status | Sub-toggles |
 |---|---|---|
-| Mistral 3 | Default `ForwardBatch` path. Uses paged K/V, YaRN-aware positions, native paged attention, and vision embedding injection after prompt preparation. Validated on Ministral-3-14B; long-context native paged attention is about 21% faster than the per-sequence GGML path. | `TS_PAGED_ATTN_KERNEL` selects `native`, `tensor`, or `managed`. |
+| Mistral 3 | Default `ForwardBatch` path. Uses paged K/V, YaRN-aware positions, native paged attention, and vision embedding injection after prompt preparation. Validated on Ministral-3-14B; long-context native paged attention is about 21% faster than the per-sequence GGML path. | none |
 | Gemma 4 | The shared decoder runtime's batched steps (`Gemma4RuntimeModel`): every checkpoint (E2B/E4B with per-layer embeddings and KV-shared layers, 12B/31B, the 26B-A4B MoE), media prompts, block-quantized caches and speculation (the `gemma4-assistant` head via `--draft-model`, n-gram, DFlash). | `--no-continuous-batching` and the runtime's own switches. |
 | Qwen 3.5 / 3.6 / 3.8 family | The shared decoder runtime (`Qwen35RuntimeModel`). Every request has its own slot: attention K/V plus the GatedDeltaNet recurrent states. The running requests' decode and verify steps run as one graph (the paged batched forward on GGML, per-slot programs elsewhere). Finished conversations and shared-prefix checkpoints are retained by the radix prefix cache, exact prefix only, because the recurrence cannot rewind. Speculation uses the embedded NextN/MTP block, DFlash / DFlash2 drafters or n-gram. Every backend, dense NVFP4 checkpoints on `--backend cuda` included, runs this runtime. | `TS_RETAINED_FUSED_CACHE_MAX=0` turns retention off; `--spec` enables speculation. |
 | GPT OSS | The shared decoder runtime (`GptOssRuntimeModel`). Every request has its own slot of device-resident K/V; each even layer's 128-token sliding window lives in a 768-cell ring. The running requests' prompt chunks and decode rows run as one graph on every backend, also under `--tp` and `--layer-split`. Finished conversations and checkpoints are retained through the runtime's holder adapter (captures, clones, donated holders, export/import); K/V block snapshots are not offered, because a ring is not position-addressed. Speculation uses n-gram drafts or the gpt-oss-20b DFlash drafter (`--draft-model`). On one A40 the server's aggregate decode for 8 concurrent requests on `ggml_cuda` is 230.4 tok/s, against 151.0 tok/s on the removed legacy model ([card](models/gptoss.md#11-validation-of-the-migration)). | `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED` as for every runtime family. |
@@ -529,6 +579,48 @@ so long conversations leave no multi-gigabyte spares, and a finished request's s
 pooled only while the device keeps as much again free beside its headroom and a prompt
 step. A request's tokens do not depend on the capacity its slot gets.
 
+On `--backend ggml_cuda` and `ggml_vulkan` a slot's device copies are mirrors of host
+tensors, and a slot is held at its request's reservation. A request's slot - new, cloned
+from a cached prefix, or grown - takes back what no running request uses before it is
+allocated, again the cheapest loss first and only as much as it lacks: the kept graph
+arenas, the pooled slots' copies, graphs nothing running replays, then the finished
+conversations the prefix cache keeps, the least recently used first. A conversation's rows
+go to the host where the process has room for them within its memory limit (the memory
+cgroup's, with the larger of 2 GiB and 1/16 of it left free), and its next turn uploads
+them again; without that room the oldest conversations are released and prefill their next
+turns again. The state the incoming request continues is never released for it. One stderr
+line says how many conversations moved or went, and for what. A prompt's checkpoint makes
+its room the same way, only where what the finished conversations hold covers it, and is
+not made otherwise. Beside running requests a slot that still does not fit waits for one of
+them to finish; alone, a request whose slot the device has no memory for is refused with
+the bytes it needs and the bytes free before any of its prompt runs (HTTP 507 on the
+server), and the next request runs normally.
+
+A step whose graph finds no memory takes back the same things, and with them the verify
+buffers that running requests keep from one window to the next, and runs again. A
+speculative verify that still finds none is declined: its requests decode plainly from the
+state before the window, and until they have ended verifies keep to half that window's rows,
+all requests together. Every further refusal in a row doubles the requests that have to end
+before as many together try the whole window again.
+Where a step runs no row of any of its requests for want of memory, in whatever forwards it
+runs them (prompts apart from replies, for one), the youngest gives its slot back, waits for
+another to finish and computes its prompt and output again: nothing is streamed twice, and the
+conversation it continues stays kept. So no step repeats without progress; only a request alone
+on the device ends with the error. (A reply being spoken is passed over, as under pool pressure.)
+
+A request's pictures and recordings ask for room the same way, whatever the family's
+encoder: where the device has less free than a slot's headroom before they are encoded, and
+again when the encoder finds no memory for its graph. The cached states of the conversation
+the request continues are never released for it. An encoder's weights go to the device with
+the first media it encodes; their room is asked for before any of them goes, and beside
+running requests they leave a slot's headroom free. Where running requests hold the memory the
+media wait for one of them to finish, and a slot admitted meanwhile leaves that room free;
+media whose encoder finds no memory with no other request running are refused with the same
+HTTP 507. The prompt step that runs the encoded rows does the same when it finds no memory for
+its graph; on several devices it is refused at once. (Direct CUDA gives back its idle slots as its allocator does. MLX, the managed
+`cpu` backend, a model served across several nodes, and MiniMax-M3 and Muse Spark, which
+run outside the shared decoder runtime, give nothing back and refuse at once.)
+
 ### Prompt reuse across requests: conversation scopes and media identity
 
 Every cross-request reuse - the live primary cache, retained end states, the
@@ -643,9 +735,9 @@ request reused nothing, the first specific reason a source declined.
 | Variable | Default | Effect |
 |---|---|---|
 | `TS_SCHED_DISABLE_BATCHED` | `0` | `1` forces the per-sequence KV-swap fallback even when a model implements `IBatchedPagedModel`. |
-| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | Per-step token budget. |
+| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | Per-step token budget. A group of media rows the model reads together (see [prompts with media](#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together)) is one step even where it is larger. |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | Maximum in-flight sequences. |
-| `TS_SCHED_PREFILL_CHUNK` | `256` | Per-request prefill cap while a decode is active. Prefill-only steps divide the full token budget fairly. Server flag: `--prefill-chunk-size N`. |
+| `TS_SCHED_PREFILL_CHUNK` | `256` | Per-request prefill cap while a decode is active. Prefill-only steps divide the full token budget fairly. A step never ends inside a group of media rows the model reads together: it takes the group whole, past this cap. Server flag: `--prefill-chunk-size N`. |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | Per-step prefill cap for a solo (uncontended) request — feeds the prompt through the fused whole-graph prefill path in big chunks. Bounded by `TS_SCHED_MAX_BATCHED_TOKENS`. A model with its own lone-prompt steps (`ISoloPrefillBudgetModel`) — Muse Spark with pipelined prefill, and the shared decoder runtime over local `--layer-split` stages on `ggml_cuda`, `ggml_vulkan` and `cuda` (until a prompt is followed by a drafter): 8192 tokens, a remainder of at most 2048 joined to the step before it — sizes them unless this variable is set, and its steps may exceed `TS_SCHED_MAX_BATCHED_TOKENS`; a set value applies as described here and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. The engine log names which rule is in force. |
 | `TS_SCHED_NUM_BLOCKS` | `256` | Physical blocks in the engine pool. |
 | `TS_SCHED_BLOCK_SIZE` | `16` for a page-only family (Hunyuan Dense, Mistral 3), `256` otherwise | Tokens per block. A family whose only cross-request reuse is whole pages reuses at this granularity: at 256, a turn shorter than a block reused nothing. |
@@ -657,7 +749,7 @@ request reused nothing, the first specific reason a source declined.
 | `TS_RETAINED_FUSED_CACHE_MAX` | the running-request limit, at least `4` | How many finished conversations' end states stay retained for their next turn, on models that advertise retained holders: Gemma 4 K/V, Qwen 3.5/3.6/3.8 attention K/V plus GDN recurrent state, Qwen 3.8 Flash Next's per-sequence holder, DeepSeek V4.1's runtime slot, and GLM-5.2 / GLM-5.3's (`glm-dsa`) donated native slot. Each pins the model's complete per-request continuation state. Unset, it follows `TS_SCHED_MAX_RUNNING_SEQS`, so every request that runs in parallel keeps its own; `0` turns retention off. |
 | `TS_PREFIX_CHECKPOINTS_MAX` | `4` | How many checkpoints of the model's complete state at the end of the shared prompt prefix (the boundaries the chat layer marks on the request) the Radix tree keeps; each new chat starts from a clone of one. Applies on models that can copy their state (Gemma 4 on the GGML backends; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next on the shared decoder runtime wherever their slots' recurrent state can be copied, not a multi-node pipeline). A prompt publishes one per declared boundary (the end of the system instructions and the end of the shared prefix), so 4 covers a host that warms both thinking modes; `0` turns checkpoints off. |
 | `TS_MM_EMBEDDING_CACHE_MB` | 1/64 of host memory, 512-4096 MB | Byte budget of the vision/audio embedding cache, which is keyed by media content (SHA-256); least-recently-used entries no prepared prompt references are evicted past it. |
-| `TS_KV_INITIAL_TOKENS` | `0` | Tokens of K/V a cache is given when created, before any request declares a budget; `0` keeps the engine policy (the whole window when `MAX_CONTEXT` is explicit). On `--backend cuda` the shared decoder runtime serves every request in a slot of its own, so with `0` its primary cache starts at a fresh slot (1,024 cells) whatever `MAX_CONTEXT` says, and `MAX_CONTEXT` only bounds the window. The cache still grows on demand. |
+| `TS_KV_INITIAL_TOKENS` | `0` | Tokens of K/V a cache is given when created, before any request declares a budget; `0` keeps the engine policy (the whole window when `MAX_CONTEXT` is explicit). On `--backend cuda`, `ggml_cuda` and `ggml_vulkan` the shared decoder runtime serves every request in a slot of its own, so with `0` its primary cache starts at a fresh slot (1,024 cells on `cuda`, 512 on the others) whatever `MAX_CONTEXT` says, and `MAX_CONTEXT` only bounds the window. The cache still grows on demand. |
 | `TS_KV_GENERATION_RESERVE_MAX` | `0` | Cap on the generation share of a request's up-front K/V reservation (prompt + max_new_tokens); `0` = uncapped. Past the cap the cache grows on demand. A request without an output limit (none from it or `--max-tokens`) reserves its prompt and 4,096 tokens of generation (or this cap, if smaller) whatever this says, and grows the share as it generates (doubling, by at most 32,768 at a time); where the device has no room for that share it grows only as far as its steps need; with no room for that either it waits with its slot kept, and when every running request waits the youngest is preempted and, re-admitted, recomputes its prompt and output. Only a request whose prompt and output need more than the device holds alone fails, with the numbers. |
 | `TS_KV_HOLDER_POOL_MAX` | `64` | How many released per-request holders a model may park for reuse; each costs its whole K/V allocation while parked. |
 | `TS_SPEC` | `0` | `1` enables speculative decoding for solo sequences (`--spec`). |
@@ -672,8 +764,10 @@ A host can make a shared-prefix checkpoint outlive the process by attaching an
 `IPrefixCheckpointStore` to the engine (`InferenceEngine.PrefixCheckpointStore`, or
 `InferenceEngineHost.PrefixCheckpointStore` in TensorSharp.Chat). The executor then
 reads a saved checkpoint at admission for a prompt whose shared prefix no in-memory
-checkpoint covers, and writes one the moment it takes a checkpoint; the model family
-owns the byte format (`IBatchedPagedModel.TryExportRetainedCache` /
+checkpoint covers, and writes each new checkpoint once no request runs, a cache at a
+time, so a request that arrives meanwhile waits a few milliseconds at most (one the
+prefix cache evicts before that gets a file only if another request started from it).
+The model family owns the byte format (`IBatchedPagedModel.TryExportRetainedCache` /
 `TryImportRetainedCache`, implemented by Qwen 3.5/3.6 and Gemma 4) and validates it
 on the way in. `PrefixCheckpointFileStore` (`TensorSharp.Runtime.Scheduling`) is the
 file-backed store, keeping at most two files per model; it is what makes the first

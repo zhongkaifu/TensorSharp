@@ -175,6 +175,118 @@ __global__ void dequant_q6k_bf16_ld(const uint8_t* __restrict__ w, __nv_bfloat16
     y[96] = __float2bfloat16_rn(d * sc[is + 6] * q4);
 }
 
+// ggml's block_q5_K (ggml-common.h): 256 weights in 176 bytes: Q4_K's two F16 super-block scales and twelve bytes of
+// 6-bit (scale, min) pairs, then the quants' fifth bits (32 bytes) and their low nibbles (128).
+struct BlockQ5K
+{
+    __half d;
+    __half dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+static_assert(sizeof(BlockQ5K) == 176, "block_q5_K layout");
+
+// The two weights of quant byte b (0..127) of block blk, in F32 (ggml's dequantize_row_q5_K): byte b = 32 j + l holds
+// weight l of 64-chunk j in its low nibble and weight 32 + l in its high nibble, and bits 2 j and 2 j + 1 of qh[l] are
+// their fifth bits. `lo` belongs at element `at` of the row-major weight and `hi` at `at + 32`.
+__device__ __forceinline__ void q5k_pair(const BlockQ5K* __restrict__ w, long long blk, int b, long long& at, float& lo,
+                                         float& hi)
+{
+    const int j = b >> 5;
+    const int l = b & 31;
+    const BlockQ5K& x = w[blk];
+    const float d = __half2float(x.d);
+    const float dmin = __half2float(x.dmin);
+    const uint8_t* q = x.scales;
+    auto scale_min = [&](int s, uint8_t& sc, uint8_t& m) {
+        if (s < 4) { sc = q[s] & 63; m = q[s + 4] & 63; }
+        else { sc = (q[s + 4] & 0xF) | ((q[s - 4] >> 6) << 4); m = (q[s + 4] >> 4) | ((q[s] >> 6) << 4); }
+    };
+    uint8_t sc0, m0, sc1, m1;
+    scale_min(2 * j, sc0, m0);
+    scale_min(2 * j + 1, sc1, m1);
+    const uint8_t v = x.qs[b];
+    const int h = x.qh[l] >> (2 * j);
+    const float d1 = d * sc0, mm1 = dmin * m0;
+    const float d2 = d * sc1, mm2 = dmin * m1;
+    lo = d1 * ((v & 0xF) + ((h & 1) << 4)) - mm1;
+    hi = d2 * ((v >> 4) + ((h & 2) << 3)) - mm2;
+    at = blk * 256 + j * 64 + l;
+}
+
+// One thread per quant byte; each weight is rounded to BF16 once.
+__global__ void dequant_q5k_bf16(const BlockQ5K* __restrict__ w, __nv_bfloat16* __restrict__ out, long long blocks)
+{
+    const long long blk = blockIdx.x;
+    if (blk >= blocks) return;
+    long long at;
+    float lo, hi;
+    q5k_pair(w, blk, threadIdx.x, at, lo, hi);
+    out[at] = __float2bfloat16_rn(lo);
+    out[at + 32] = __float2bfloat16_rn(hi);
+}
+
+// ---- the F32 reference products (TS_H3_CUDA_F32_PRODUCTS, tsg_cuda_quant_gemm_f32): the same weights, not rounded ----
+
+__global__ void dequant_q4k_f32(const BlockQ4K* __restrict__ w, float* __restrict__ out, long long blocks)
+{
+    const long long blk = blockIdx.x;
+    if (blk >= blocks) return;
+    long long at;
+    float lo, hi;
+    q4k_pair(w, nullptr, blk, threadIdx.x, at, lo, hi);
+    out[at] = lo;
+    out[at + 32] = hi;
+}
+
+__global__ void dequant_q5k_f32(const BlockQ5K* __restrict__ w, float* __restrict__ out, long long blocks)
+{
+    const long long blk = blockIdx.x;
+    if (blk >= blocks) return;
+    long long at;
+    float lo, hi;
+    q5k_pair(w, blk, threadIdx.x, at, lo, hi);
+    out[at] = lo;
+    out[at + 32] = hi;
+}
+
+// dequant_q6k_bf16's values, not rounded.
+__global__ void dequant_q6k_f32(const uint8_t* __restrict__ w, float* __restrict__ out, long long blocks)
+{
+    const long long blk = blockIdx.x;
+    if (blk >= blocks) return;
+    const uint8_t* __restrict__ b = w + blk * kQ6KBytes;
+    const int half = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const uint8_t* ql = b + 64 * half;
+    const uint8_t* qh = b + kQ6KHigh + 32 * half;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(b + kQ6KScales) + 8 * half;
+    const float d = __half2float(__ushort_as_half((unsigned short) (b[kQ6KD] | (b[kQ6KD + 1] << 8))));
+    const int is = l >> 4;
+    const int h = qh[l];
+    const int q1 = (int) ((ql[l] & 0xF) | ((h & 3) << 4)) - 32;
+    const int q2 = (int) ((ql[l + 32] & 0xF) | (((h >> 2) & 3) << 4)) - 32;
+    const int q3 = (int) ((ql[l] >> 4) | (((h >> 4) & 3) << 4)) - 32;
+    const int q4 = (int) ((ql[l + 32] >> 4) | (((h >> 6) & 3) << 4)) - 32;
+    float* __restrict__ y = out + blk * 256 + 128 * half + l;
+    y[0] = d * sc[is] * q1;
+    y[32] = d * sc[is + 2] * q2;
+    y[64] = d * sc[is + 4] * q3;
+    y[96] = d * sc[is + 6] * q4;
+}
+
+// ggml's block_q8_0 (ggml-common.h): 32 weights in 34 bytes, an F16 scale and 32 int8 quants. One thread per weight.
+__global__ void dequant_q8_0_f32(const uint8_t* __restrict__ w, float* __restrict__ out, long long blocks)
+{
+    const long long blk = (long long) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (blk >= blocks) return;
+    const uint8_t* __restrict__ b = w + blk * 34;
+    const float d = __half2float(__ushort_as_half((unsigned short) (b[0] | (b[1] << 8))));
+    const int l = threadIdx.x & 31;
+    out[blk * 32 + l] = d * (float) static_cast<int8_t>(b[2 + l]);
+}
+
 __global__ void narrow_rows_bf16(const float* __restrict__ x, long long row_stride, __nv_bfloat16* __restrict__ out,
                                  long long cols, long long rows)
 {
@@ -694,7 +806,9 @@ struct GemmState
     bool probed = false, usable = false;
     void* w = nullptr; std::size_t wBytes = 0;
     void* x = nullptr; std::size_t xBytes = 0;
-    void* d = nullptr; std::size_t dBytes = 0;     // F32 LoRA delta
+    void* d = nullptr; std::size_t dBytes = 0;     // F32 LoRA delta; the F32 reference products' weight
+    cublasHandle_t pedantic = nullptr;             // TS_H3_CUDA_F32_PRODUCTS: F32 operands as they are (no TF32)
+    bool pedanticProbed = false;
 #if defined(TSG_CUDA_FP8_GEMM)
     cublasLtHandle_t lt = nullptr;
     bool ltProbed = false;
@@ -765,6 +879,23 @@ bool ensure_handle(GemmState& s)
     // The legacy default stream; the caller orders it against ggml's stream.
     if (cublasSetStream(s.handle, nullptr) != CUBLAS_STATUS_SUCCESS) return s.usable = false;
     return s.usable = true;
+}
+
+// The handle the F32 reference products multiply on: cuBLAS's pedantic mode, which neither rounds F32 operands to TF32 nor
+// reorders the sums for speed.
+bool ensure_pedantic(GemmState& s)
+{
+    if (s.pedanticProbed) return s.pedantic != nullptr;
+    s.pedanticProbed = true;
+    if (cublasCreate(&s.pedantic) != CUBLAS_STATUS_SUCCESS) { s.pedantic = nullptr; return false; }
+    if (cublasSetStream(s.pedantic, nullptr) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetMathMode(s.pedantic, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
+    {
+        cublasDestroy(s.pedantic);
+        s.pedantic = nullptr;
+        return false;
+    }
+    return true;
 }
 
 int grid_for(long long n)
@@ -2074,17 +2205,102 @@ bool tsg_cuda_q6k_gemm_bf16(const void* w_q6k, int64_t K, int64_t N, const float
     return tsg_cuda_q6k_swiglu_gemm(w_q6k, K, N, x, x_row_stride, 0, T, dst, dst_ld, flags);
 }
 
-// dst[n, t] = sum_k W[n, k] * act(x)[t, k] for a contiguous Q4_K (12) or Q6_K (14) W: act is x or, with x_swiglu,
-// SwiGLU of x's [gate | value] rows (2K floats each). The int8 route with --diffusion-products int8 (flags 2: the
-// weight's rows may be kept), else cuBLAS BF16 as tsg_cuda_q4k_gemm_bf16. Synchronizes the default stream.
+// tsg_cuda_q4k_gemm_bf16 for a contiguous Q5_K W (the tensors a Q4_K_M or Q5_K file keeps at five bits): dequantized
+// to BF16 per call (ggml's dequantize_row_q5_K arithmetic in F32, rounded once), the activations or, with x_swiglu, the
+// SwiGLU of fc1's [gate | value] rows narrowed to BF16, one cuBLAS GEMM with F32 accumulation. It has no int8 form: the
+// offload offers a Q5_K product only for this route. Synchronizes the default stream.
+bool tsg_cuda_q5k_gemm_bf16(const void* w_q5k, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                            int x_swiglu, int64_t T, float* dst, int64_t dst_ld)
+{
+    if (K % 256 != 0 || K <= 0 || N <= 0 || T <= 0) return false;
+    GemmState& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!ensure_handle(s)) return false;
+    const std::size_t wNeed = (std::size_t) N * K * sizeof(__nv_bfloat16);
+    const std::size_t xNeed = (std::size_t) T * K * sizeof(__nv_bfloat16);
+    if (ensure(s.w, s.wBytes, wNeed) == nullptr || ensure(s.x, s.xBytes, xNeed) == nullptr) return false;
+#if defined(TSG_CUDA_FP8_GEMM)
+    if (!int8_settle(s, x)) return false;
+#endif
+    tsg_stage::Clock clock;
+    auto lap = [&](const char* what) {
+        if (!tsg_stage::enabled()) return;
+        char stage[64];
+        std::snprintf(stage, sizeof(stage), "gemm q5k %lldx%lld%s %s", (long long) K, (long long) N,
+                      x_swiglu ? " swiglu" : "", what);
+        clock.lap(stage);
+    };
+    auto* wb = static_cast<__nv_bfloat16*>(s.w);
+    auto* xb = static_cast<__nv_bfloat16*>(s.x);
+    const long long blocks = (long long) N * (K / 256);
+    dequant_q5k_bf16<<<(unsigned int) blocks, 128>>>(static_cast<const BlockQ5K*>(w_q5k), wb, blocks);
+    lap("dequant");
+    if (x_swiglu)
+        narrow_swiglu_bf16<<<grid_for((long long) T * K), 256>>>(x, x_row_stride, xb, K, T);
+    else
+        narrow_rows_bf16<<<grid_for((long long) T * K), 256>>>(x, x_row_stride, xb, K, T);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    lap("narrow");
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(s.handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                           (int) N, (int) T, (int) K, &alpha,
+                                           wb, CUDA_R_16BF, (int) K,
+                                           xb, CUDA_R_16BF, (int) K, &beta,
+                                           dst, CUDA_R_32F, (int) dst_ld,
+                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) return false;
+    const bool ok = cudaStreamSynchronize(nullptr) == cudaSuccess;
+    lap("multiply");
+    return ok;
+}
+
+// dst[n, t] = sum_k W[n, k] * act(x)[t, k] for a contiguous Q4_K (12), Q5_K (13) or Q6_K (14) W: act is x or, with
+// x_swiglu, SwiGLU of x's [gate | value] rows (2K floats each). Q4_K and Q6_K take the int8 route with
+// --diffusion-products int8 (flags 2: the weight's rows may be kept), else cuBLAS BF16 as tsg_cuda_q4k_gemm_bf16; Q5_K
+// has the BF16 route alone. Synchronizes the default stream.
 bool tsg_cuda_quant_gemm(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
                          int x_swiglu, int64_t T, float* dst, int64_t dst_ld, int flags)
 {
     if (wtype == 12)
         return tsg_cuda_q4k_lora_gemm_bf16(w, K, N, x, x_row_stride, T, dst, dst_ld, 0, nullptr, nullptr, nullptr, nullptr,
                                            nullptr, 0, x_swiglu, flags & 2);
+    if (wtype == 13) return tsg_cuda_q5k_gemm_bf16(w, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld);
     if (wtype == 14) return tsg_cuda_q6k_swiglu_gemm(w, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, flags);
     return false;
+}
+
+// TS_H3_CUDA_F32_PRODUCTS for a block-quantized weight: dst[n, t] = sum_k W[n, k] * x[t, k] with W's values as ggml
+// dequantizes them (F32, not rounded to BF16 or int8), the activations as they are, and one cublasSgemm on a pedantic
+// handle (F32 operands, no TF32). It is the reference the BF16, int8 and MMQ products of a real checkpoint are measured
+// against, not a route anything takes by default: twice the BF16 route's weight scratch and a fraction of its speed.
+// Q4_K (12), Q5_K (13), Q6_K (14) with K a multiple of 256, Q8_0 (8) with K a multiple of 32. Synchronizes the default
+// stream.
+bool tsg_cuda_quant_gemm_f32(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                             int64_t T, float* dst, int64_t dst_ld)
+{
+    if (K <= 0 || N <= 0 || T <= 0) return false;
+    const bool k256 = wtype == 12 || wtype == 13 || wtype == 14;
+    if (!(k256 && K % 256 == 0) && !(wtype == 8 && K % 32 == 0)) return false;
+    GemmState& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!ensure_pedantic(s)) return false;
+    if (ensure(s.d, s.dBytes, (std::size_t) N * K * sizeof(float)) == nullptr) return false;
+#if defined(TSG_CUDA_FP8_GEMM)
+    if (!int8_settle(s, x)) return false;
+#endif
+    auto* wf = static_cast<float*>(s.d);
+    const long long blocks = (long long) N * (K / (k256 ? 256 : 32));
+    if (wtype == 12) dequant_q4k_f32<<<(unsigned int) blocks, 128>>>(static_cast<const BlockQ4K*>(w), wf, blocks);
+    else if (wtype == 13) dequant_q5k_f32<<<(unsigned int) blocks, 128>>>(static_cast<const BlockQ5K*>(w), wf, blocks);
+    else if (wtype == 14) dequant_q6k_f32<<<(unsigned int) blocks, 64>>>(static_cast<const uint8_t*>(w), wf, blocks);
+    else dequant_q8_0_f32<<<(unsigned int) ((blocks + 7) / 8), 256>>>(static_cast<const uint8_t*>(w), wf, blocks);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    const float alpha = 1.0f, beta = 0.0f;
+    // Column-major: dst (N x T, ld dst_ld) = W' (K x N, ld K)^T * x' (K x T, ld x_row_stride).
+    if (cublasSgemm(s.pedantic, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, wf, (int) K, x,
+                    (int) x_row_stride, &beta, dst, (int) dst_ld) != CUBLAS_STATUS_SUCCESS)
+        return false;
+    return cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
 bool tsg_cuda_q6k_swiglu_gemm(const void* w_q6k, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
@@ -2293,6 +2509,9 @@ void tsg_cuda_q4k_gemm_release(void)
         s.handle = nullptr;
         s.probed = false;
         s.usable = false;
+        if (s.pedantic != nullptr) cublasDestroy(s.pedantic);
+        s.pedantic = nullptr;
+        s.pedanticProbed = false;
     });
 }
 
@@ -2303,6 +2522,34 @@ void tsg_cuda_q4k_gemm_release(void)
 #else
 #define TSG_CUDA_EXPORT __attribute__((visibility("default")))
 #endif
+
+// Tests (InferenceWeb.Tests GraphWideQuantRouteTests, through GgmlCudaWideProducts): a block-quantized weight's wide
+// product on host data on the current CUDA device: weight `w` (`type` 12 Q4_K, 13 Q5_K, 14 Q6_K, or 8 Q8_0 for the F32
+// form; K x N, its ggml bytes) times x (F32 [T, K]); out receives the F32 [T, N] product. `f32` 1 is the F32 reference
+// product (tsg_cuda_quant_gemm_f32: TS_H3_CUDA_F32_PRODUCTS' form), 0 the route the process's products take
+// (tsg_cuda_quant_gemm: cuBLAS BF16, or int8 under TSGgml_CudaInt8Override). 1 on success, 0 when it declined or failed.
+TSG_CUDA_EXPORT int TSGgml_CudaQuantGemmProbe(int type, int64_t K, int64_t N, int64_t T, const void* w, int64_t wbytes,
+                                              const float* x, int f32, float* out)
+{
+    if (K <= 0 || N <= 0 || T <= 0 || wbytes <= 0 || w == nullptr || x == nullptr || out == nullptr) return 0;
+    void* dw = nullptr;
+    void* dx = nullptr;
+    void* dy = nullptr;
+    const std::size_t xBytes = (std::size_t) (T * K) * sizeof(float), yBytes = (std::size_t) (T * N) * sizeof(float);
+    bool ok = cudaMalloc(&dw, (std::size_t) wbytes) == cudaSuccess && cudaMalloc(&dx, xBytes) == cudaSuccess &&
+              cudaMalloc(&dy, yBytes) == cudaSuccess &&
+              cudaMemcpy(dw, w, (std::size_t) wbytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dx, x, xBytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    ok = ok && (f32 != 0
+        ? tsg_cuda_quant_gemm_f32(type, dw, K, N, static_cast<const float*>(dx), K, T, static_cast<float*>(dy), N)
+        : tsg_cuda_quant_gemm(type, dw, K, N, static_cast<const float*>(dx), K, 0, T, static_cast<float*>(dy), N, 0));
+    ok = ok && cudaMemcpy(out, dy, yBytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    for (void* p : { dw, dx, dy })
+        if (p != nullptr) cudaFree(p);
+    tsg_cuda_q4k_gemm_release();
+    return ok ? 1 : 0;
+}
 
 // Tests: -1 reads TS_DIFFUSION_PRODUCTS (the default), 0 turns the DiT's int8 route off, 1 on (as int8). Returns the
 // previous value. The graph builder decides a LoRA product's node when it builds, so a test sets this first.

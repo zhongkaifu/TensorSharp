@@ -72,6 +72,30 @@ namespace TensorSharp.Runtime
             }
         }
 
+        /// <summary>
+        /// One Python (or JSON) literal that is the whole of <paramref name="text"/>: the value
+        /// of an argument a model wrote in Python spelling (<c>['a', 'b']</c>,
+        /// <c>{'deep': True}</c>) where the call format itself is not Python.
+        /// </summary>
+        public static bool TryParseLiteral(string text, out object? value)
+        {
+            value = null;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            var reader = new Reader(text);
+            try
+            {
+                object? read = ReadValue(ref reader, depth: 1);
+                reader.SkipSpace();
+                if (!reader.AtEnd) return false;
+                value = read;
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
         private static (string, Dictionary<string, object?>) ReadCall(ref Reader reader, IReadOnlyDictionary<string, ToolFunction> tools)
         {
             string name = reader.ReadName();

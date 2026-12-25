@@ -152,6 +152,8 @@ namespace TensorSharp.Server.RequestParsers
                     cfg.StopSequences = new List<string> { singleStop };
                 }
             }
+            if (body.TryGetProperty("parallel_tool_calls", out var parallel) && parallel.ValueKind == JsonValueKind.False)
+                cfg.ParallelToolCalls = false;
             return ApplyPinned(cfg, defaults);
         }
 
@@ -188,6 +190,10 @@ namespace TensorSharp.Server.RequestParsers
                     if (s.ValueKind == JsonValueKind.String && s.GetString() is string stopVal)
                         cfg.StopSequences.Add(stopVal);
             }
+            if (body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty("tool_choice", out var choice) && choice.ValueKind == JsonValueKind.Object
+                && choice.TryGetProperty("disable_parallel_tool_use", out var single) && single.ValueKind == JsonValueKind.True)
+                cfg.ParallelToolCalls = false;
             return ApplyPinned(cfg, defaults);
         }
 

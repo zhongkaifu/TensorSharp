@@ -42,6 +42,7 @@ namespace TensorSharp.Models.QwenImage21
         private SafetensorsModel _vaeSafetensors;
         private IFloatTensorStore _vaeWeights;
         private QwenImage21Denoiser _denoiser;
+        private MiniMaxH3.MiniMaxH3WeightFile _ditFile;   // a safetensors release of the transformer (null for a GGUF)
         private QwenImage21VaeCodec _vae;
         private AdapterSet _adapters = AdapterSet.Empty;
         private volatile bool _disposed;
@@ -53,13 +54,17 @@ namespace TensorSharp.Models.QwenImage21
         /// (the model's snapshot, <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
         public QwenImage21DiffusionModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1, DiffusionLoadOptions options = null)
-            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree,
+                   openGguf: !MiniMaxH3.MiniMaxH3WeightFile.IsSafetensors(ggufPath))
         {
             DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
             try
             {
                 _ditPath = ggufPath;
-                bool version21 = _gguf.Tensors.Keys.Any(n => n == "txt_in.text_norm.weight" ||
+                // A quantized ComfyUI release (qwen_image_2.1_int8_convrot.safetensors): its own tensor table (QwenImage21Weights).
+                if (_gguf == null) _ditFile = new MiniMaxH3.MiniMaxH3WeightFile(ggufPath);
+                IEnumerable<string> names = _gguf != null ? _gguf.Tensors.Keys : _ditFile.Tensors.Keys;
+                bool version21 = names.Any(n => n == "txt_in.text_norm.weight" ||
                     n.EndsWith(".txt_in.text_norm.weight", StringComparison.Ordinal));
                 if (!version21)
                     throw new ModelLoadRefusedException(
@@ -77,6 +82,10 @@ namespace TensorSharp.Models.QwenImage21
                         "Qwen-Image-2.1 tensor parallelism shards over the GPUs of one machine; a multi-node --tp group is not supported.");
                 if (IsTensorParallel && DitTensorParallelRefusal(TpDegree) is string tpRefusal)
                     throw new ModelLoadRefusedException(tpRefusal);
+                if (IsTensorParallel && _ditFile != null && _ditFile.RotatedInt8.Count > 0)
+                    throw new ModelLoadRefusedException(
+                        $"'{Path.GetFileName(ggufPath)}' is an INT8 release: its rotated INT8 rows multiply on one GPU, or over --layer-split " +
+                        "stages; --tp shards a GGUF's weights. Remove --tp or load a Qwen-Image-2.1 GGUF.");
                 // The serving contract's gate refuses the rest before a load; a model made directly is held to the same.
                 if (LayerSplitGroup != null)
                     throw new ModelLoadRefusedException(
@@ -186,7 +195,9 @@ namespace TensorSharp.Models.QwenImage21
         /// <see cref="DiffusionLoad.DenoiserDevices"/> as whole-block stages.</summary>
         private QwenImage21Denoiser CreateDenoiser(DiffusionLoad load)
         {
-            var weights = new QwenImage21Weights(_gguf, ownsFile: false, Path.GetFileName(DitPath));
+            QwenImage21Weights weights = _ditFile != null
+                ? new QwenImage21Weights(_ditFile, ownsFile: false, Backend)
+                : new QwenImage21Weights(_gguf, ownsFile: false, Path.GetFileName(DitPath));
             return new QwenImage21Denoiser(weights, Backend, null, null, DitTensorParallelGroup, load?.DenoiserDevices)
             {
                 ReleaseAfterPhase = true,
@@ -306,6 +317,10 @@ namespace TensorSharp.Models.QwenImage21
             SamplingRecipe recipe = null;
             if (resolved.Count > 0)
             {
+                if (_gguf == null)
+                    throw new ModelLoadRefusedException(
+                        $"LoRA plug-ins need a Qwen-Image-2.1 GGUF: '{Path.GetFileName(DitPath)}' is a safetensors release, whose " +
+                        "projections the LoRA loader does not read.");
                 var timer = System.Diagnostics.Stopwatch.StartNew();
                 string prefix = _gguf.Tensors.ContainsKey("img_in.weight") ? "" : "model.diffusion_model.";
                 // A step-distillation plug-in brings its own schedule; Turbo has one already.
@@ -555,6 +570,7 @@ namespace TensorSharp.Models.QwenImage21
                 _vaeSafetensors?.Dispose();
                 _vaeGguf?.Dispose();
                 _teGguf?.Dispose();
+                _ditFile?.Dispose();
                 base.Dispose();
             }
         }

@@ -22,9 +22,9 @@ public partial class GgufFile
     internal long PrefaultReadBytes { get; private set; }
     internal long PrefaultResidentBytes { get; private set; }
 
-    /// <summary>Warm tensor data with bounded parallel reads. On Linux, resident
-    /// pages are checked without copying them; repeated loads avoid rereading the
-    /// whole checkpoint. Sparse host lookup tables may be excluded by the model.</summary>
+    /// <summary>Warm tensor data with bounded parallel reads. On Linux and macOS, resident
+    /// pages are checked without copying them (<see cref="KnowsResidency"/>); repeated loads avoid
+    /// rereading the whole checkpoint. Sparse host lookup tables may be excluded by the model.</summary>
     public void PrefaultFileCache() => PrefaultFileCache(null);
 
     public void PrefaultFileCache(Func<GgufTensorInfo, bool>? includeTensor)
@@ -79,15 +79,9 @@ public partial class GgufFile
         {
             foreach (var plan in plans)
             {
-                bool checkResident = OperatingSystem.IsLinux() &&
-                    Environment.GetEnvironmentVariable("TS_GGUF_PREFAULT_RESIDENT") != "0";
-                if (checkResident)
-                {
-                    try { plan.File.EnsureMappedView(); }
-                    catch { checkResident = false; }
-                }
+                bool checkResident = plan.File.KnowsResidency(map: true);
                 long length = plan.Ranges.Sum(r => r.Length);
-                int workers = (int)Math.Min(threads, Math.Max(1, (length + (8 << 20) - 1) / (8 << 20)));
+                int workers = (int)Math.Min(threads, Math.Max(1, (length + WarmChunkBytes - 1) / WarmChunkBytes));
                 long regionBytes = (length + workers - 1) / workers;
                 SafeFileHandle[] handles = plan.File.ReadHandles();
                 {
@@ -98,7 +92,7 @@ public partial class GgufFile
                         byte[]? buffer = null;
                         // One handle per worker preserves network filesystem readahead.
                         SafeFileHandle handle = handles[region];
-                        byte[] residency = checkResident ? new byte[((8 << 20) / Environment.SystemPageSize) + 2] : Array.Empty<byte>();
+                        byte[] residency = checkResident ? ResidencyBuffer() : Array.Empty<byte>();
                         try
                         {
                             foreach (var range in plan.Ranges)
@@ -107,13 +101,13 @@ public partial class GgufFile
                                 long limit = Math.Min(end - position, range.Length);
                                 for (long offset = begin; offset < limit;)
                                 {
-                                    int count = (int)Math.Min(8 << 20, limit - offset);
+                                    int count = (int)Math.Min(WarmChunkBytes, limit - offset);
                                     long fileOffset = range.Offset + offset;
                                     if (checkResident && plan.File.IsRangeResident(fileOffset, count, residency))
                                         localResident += count;
                                     else
                                     {
-                                        buffer ??= ArrayPool<byte>.Shared.Rent(8 << 20);
+                                        buffer ??= ArrayPool<byte>.Shared.Rent(WarmChunkBytes);
                                         int done = 0;
                                         while (done < count)
                                         {
@@ -204,6 +198,41 @@ public partial class GgufFile
         return merged;
     }
 
+    /// <summary>Bytes a warm-up reads, or checks for residency, at a time.</summary>
+    private const int WarmChunkBytes = 8 << 20;
+
+    /// <summary>A buffer for <see cref="IsRangeResident"/> of up to <see cref="WarmChunkBytes"/>.</summary>
+    private static byte[] ResidencyBuffer() => new byte[WarmChunkBytes / Environment.SystemPageSize + 2];
+
+    /// <summary>
+    /// Whether a warm-up may ask which of this file's pages are in memory already (mincore) and skip them. Reading them again
+    /// only copies them: 20 GiB of routed experts out of a warm page cache took the cores the rest of a load needed for over a
+    /// second (Qwen4-35B-A3B on an A40 VM with 7.65 cores). Linux answers "resident" for EVERY page of a file the process may
+    /// not write (since 5.2, so that readers of a shared file cannot watch its page cache): of a cold file mounted read-only or
+    /// owned by another user it said that all of it was in memory, and the warm-up was skipped. Such a file is read.
+    /// TS_GGUF_PREFAULT_RESIDENT=0 reads everything.
+    /// </summary>
+    /// <param name="map">Map the file if it is not mapped yet; otherwise an unmapped file is not asked about.</param>
+    private unsafe bool KnowsResidency(bool map = false)
+    {
+        if (!(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+            || Environment.GetEnvironmentVariable("TS_GGUF_PREFAULT_RESIDENT") == "0")
+            return false;
+        try
+        {
+            if (OperatingSystem.IsLinux() && access(_path, WriteAccess) != 0) return false;
+            if (map) EnsureMappedView();
+        }
+        catch (Exception) { return false; }
+        return _mappedBase != null;
+    }
+
+    private const int WriteAccess = 2; // W_OK
+
+    [LibraryImport("libc", EntryPoint = "access", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int access(string path, int mode);
+
+    /// <summary>Whether every page of a range of this file (mapped, <see cref="KnowsResidency"/>) is in memory.</summary>
     private unsafe bool IsRangeResident(long offset, int length, byte[] residency)
     {
         long pageSize = Environment.SystemPageSize;

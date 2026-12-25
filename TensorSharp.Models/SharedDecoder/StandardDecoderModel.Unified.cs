@@ -77,14 +77,8 @@ namespace TensorSharp.Models
             // A family whose prompt steps grow with the attention window caps them (FamilyPromptStepTokens).
             // Limits learned from failed steps are enforced against each request when its rows are forwarded.
             int family = remaining > 0 ? FamilyPromptStepTokens(start, remaining) : 0;
-            if (!_useLearnedPromptStepCaps)
-            {
-                if (start == 0) _legacyMemoryPromptStepCap = 0;
-                if (_legacyMemoryPromptStepCap > 0)
-                    family = family > 0 ? Math.Min(family, _legacyMemoryPromptStepCap) : _legacyMemoryPromptStepCap;
-            }
             if (family > 0) own = Math.Min(remaining, own > 0 ? Math.Min(own, family) : family);
-            return PipelinedSoloStep(remaining, own);
+            return PipelinedSoloStep(start, remaining, own);
         }
 
         /// <summary>
@@ -124,7 +118,7 @@ namespace TensorSharp.Models
         /// asked: declined for the layer alone, its 5,131-token prompt over two ggml_cuda stages took 6.68 s in 4,096-row
         /// steps against 6.43 s in one.
         /// </summary>
-        private int PipelinedSoloStep(int remaining, int own)
+        private int PipelinedSoloStep(int start, int remaining, int own)
         {
             _pipelinedSoloFallbackRows = 0;
             // A multi-node pipeline keeps the scheduler's steps (each pipelined over the nodes' stages): the fallback below is the
@@ -140,8 +134,9 @@ namespace TensorSharp.Models
             if (rest > 0 && rest <= PipelinedSoloStepTokens / 4) step = remaining;
             // On direct CUDA a chunk narrower than its own step (a family's measured rule, PipelinedPromptChunkRows, or
             // TS_PIPELINED_CHUNK) pipelines a prompt that step would have taken whole; otherwise the chunks are the step.
-            int whole = _backend == BackendType.Cuda && PipelinedChunkRows(step - 1) is > 0 and int chunk && chunk < own ? chunk : own;
-            if (step <= whole || !PipelinesPrompt(step - 1)) return own;
+            int end = start + step - 1;
+            int whole = _backend == BackendType.Cuda && PipelinedChunkRows(step - 1, end) is > 0 and int chunk && chunk < own ? chunk : own;
+            if (step <= whole || !PipelinesPrompt(step - 1, end)) return own;
             // The step it would have had: its own, else the scheduler's (the refill's chunk where no engine said).
             _pipelinedSoloFallbackRows = own > 0 ? own : _schedulerSoloStepTokens > 0 ? _schedulerSoloStepTokens : PromptChunkTokens;
             return step;
@@ -294,12 +289,14 @@ namespace TensorSharp.Models
                 {
                     EnsureDeviceRoomForSlot(requestId, Math.Max(reserve, FreshSlotTokens));
                     slot = ReclaimRetainedSlot(reserve) ?? NewSlot(reserve);
+                    if (slot.DeviceCopiesRefused && slot.Capacity >= reserve) PlaceRefusedCopies(requestId, slot);   // (a smaller one grows below)
                 }
                 _slots[requestId] = slot;
                 if (fitted) (_fittedReservations ??= new(StringComparer.Ordinal))[requestId] = reserve;
             }
             if (!fitted)
             {
+                if (firstStep && reserve <= slot.Capacity) EnsureRoomForUpload(requestId, slot);
                 if (reserve > slot.Capacity && !TryMoveToPooledSlot(requestId, ref slot, reserve))
                 {
                     // An adopted slot growing to its reservation before the request's first step, or a running request's slot
@@ -307,7 +304,11 @@ namespace TensorSharp.Models
                     // BatchExecutor.StepReservation): beside other requests' slots its growth must fit, or the request waits
                     // (or, running, takes a younger request's room: BatchExecutor.ResolveGrowthShortages) instead of failing.
                     EnsureRoomForGrowth(requestId, slot, reserve, firstStep);
-                    try { EnsureSlotCapacity(slot, reserve, reservation: true); }
+                    try
+                    {
+                        EnsureSlotCapacity(slot, reserve, reservation: true);
+                        if (slot.DeviceCopiesRefused && slot.Length == 0) PlaceRefusedCopies(requestId, slot);
+                    }
                     catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && OtherRequestsHoldSlots(requestId))
                     {
                         // Its growth found no device memory even after the graph memory was freed (EnsureSlotCapacity): the
@@ -321,9 +322,11 @@ namespace TensorSharp.Models
                     catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
                     {
                         // Alone on the device, its growth found no memory: no other request can give it room.
-                        throw new SlotGrowthExhaustedException(
-                            $"{Config.Architecture}: no device memory to grow {requestId}'s slot from {slot.Capacity:N0} to " +
-                            $"{reserve:N0} cells with no other request holding a slot: {ex.Message}", ex);
+                        long needed = GrownCacheBytes(slot, AlignedSlotCapacity(reserve)), free = DeviceRoomReading()?.Free ?? -1;
+                        throw new SlotGrowthExhaustedException(string.Create(CultureInfo.InvariantCulture,
+                            $"{Config.Architecture}: no device memory to grow {requestId}'s slot from {slot.Capacity:N0} to {reserve:N0} cells " +
+                            $"({Mib(needed):N0} MiB beside what it holds, {Mib(free):N0} MiB free) with no other request holding a slot: {ex.Message}"),
+                            needed, free, ex);
                     }
                 }
                 (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
@@ -375,20 +378,28 @@ namespace TensorSharp.Models
         /// limit): where device memory admits slots (<see cref="AdmitsSlotsByDeviceMemory"/>)
         /// and other requests hold slots, the grown caches must fit beside them as a new slot's must
         /// (<see cref="EnsureDeviceRoomForSlot"/>), or the request waits (<see cref="SequenceSlotUnavailableException"/>, which
-        /// the scheduler re-queues). A lone request grows as before. Unchecked, the growth was made on a full device: five
+        /// the scheduler re-queues). A lone request's growth has its room made from idle state (<see cref="MakeRoomForLoneGrowth"/>)
+        /// and is tried whatever the device reads. Unchecked, the growth was made on a full device: five
         /// concurrent Qwen4-35B-A3B thinking requests on a 24 GB A5000 with every expert resident each cloned the server's
         /// 3,357-token shared prompt and grew it to 20K cells, the copies found no memory ("slot copy failed: graph builder:
         /// failed to allocate the graph's compute memory"), and all five failed with HTTP 500.
         /// </summary>
         private void EnsureRoomForGrowth(string requestId, Slot slot, int reserve, bool adopted)
         {
-            if (!AdmitsSlotsByDeviceMemory || DeviceRoomManaged || !OtherRequestsHoldSlots(requestId)) return;
+            if (!AdmitsSlotsByDeviceMemory || DeviceRoomManaged) return;
             int capacity = (int)Math.Min(_maxContextLength, (reserve + (long)ReservationStepTokens - 1) / ReservationStepTokens * ReservationStepTokens);
+            if (!OtherRequestsHoldSlots(requestId))
+            {
+                MakeRoomForLoneGrowth(requestId, slot, capacity);
+                return;
+            }
             // The grown caches while the adopted ones still stand (their rows are copied over, then they go); the states stay.
-            long deficit = _mesh.IsSingleDevice
-                ? (_slotStateBytes < 0 ? 0 : DeviceDeficit(_slotBytesPerToken * capacity + SlotMarginBytes + SpeculatingSlotExtraBytes()))
-                : SlotDeficit(capacity);
             string what = adopted ? "adopted slot" : "slot";
+            string source = null;
+            _clonedFrom?.TryGetValue(requestId, out source);
+            long need = !_mesh.IsSingleDevice || _slotStateBytes < 0 ? 0 : GrowthBytes(slot, capacity) + SpeculatingSlotExtraBytes();
+            long deficit = MakeIdleRoom(() => _mesh.IsSingleDevice ? DeviceShortage(need) : SlotShortage(capacity), alone: false,
+                $"{requestId}'s {what}'s growth", source);
             LogGgmlDeviceHoldings($"{requestId}'s {what} growth to {capacity:N0} cells ({deficit >> 20} MiB short)");
             if (deficit <= 0) return;
             if (adopted) AdoptedGrowthWaits++;
@@ -414,7 +425,8 @@ namespace TensorSharp.Models
         {
             if (slot.Length <= 0 || _slotPool == null || PooledSlotMoveDisabledForTests) return false;
             int capacity = (int)Math.Min(_maxContextLength, (reserve + (long)ReservationStepTokens - 1) / ReservationStepTokens * ReservationStepTokens);
-            if (!_slotPool.Exists(p => p.Capacity >= capacity)) return false;
+            // (One whose device copies a shortage dropped would need a new slot's room again.)
+            if (!_slotPool.Exists(p => p.Capacity >= capacity && !p.DeviceCopiesDropped)) return false;
             Slot moved = CopySlot(slot, capacity, runSlotFirst: true);
             RepointDependents(slot.K, moved);   // the copy holds every row the slot's checkpoints share
             DropReplaysOf(slot.K, slot.Recurrent);
@@ -451,10 +463,9 @@ namespace TensorSharp.Models
         /// wherever slot steps do (graphs on every executor, and the per-op layers).</summary>
         public bool SupportsUnifiedRowIO => SupportsUnifiedBatching && !SlotApiAcrossNodes;
 
-        /// <summary>Keep the ordinary forward for pipelined prompt chunks and for families whose graphs prune
-        /// rows based on the head's outputs.</summary>
-        public bool SupportsUnifiedPrefillWithoutLogits => SupportsUnifiedRowIO && _mesh.IsSingleDevice
-            && !PrunesKvSharedRows && !PrunesLastLayerRows;
+        /// <summary>A prompt's chunks before its last run without the head on one device (pipelined chunks keep the ordinary
+        /// forward), nor the layers and the feed-forward only the head would read (<see cref="UnreadStreamFrom"/>).</summary>
+        public bool SupportsUnifiedPrefillWithoutLogits => SupportsUnifiedRowIO && _mesh.IsSingleDevice;
 
         public bool TryForwardUnifiedRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts,
             float[][] inputRows, bool[] wantLogits, float[][] lastRowLogits, float[][] lastHidden)
@@ -508,11 +519,12 @@ namespace TensorSharp.Models
             && GraphExecutor?.Capabilities.GreedyPromptIds == true;
 
         /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>).</summary>
-        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true || (GreedyIdHeadsForTests && GraphExecutor != null);
+        private bool GraphGreedyIds => (GreedyIdHeadsForTests && GraphExecutor != null)
+            || (GraphExecutor?.Capabilities is { GreedyIdOutputs: true } c && (c.GreedyIdsBesideHostExperts || !AnyExpertLayerOffloaded()));
 
-        /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU and
-        /// Metal backends run ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the
-        /// mask), so the greedy steps' heads run where the suites run.</summary>
+        /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU
+        /// backend runs ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the mask),
+        /// so the greedy steps' heads run where the suites run.</summary>
         internal bool GreedyIdHeadsForTests { get; set; }
 
         public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens)
@@ -686,6 +698,16 @@ namespace TensorSharp.Models
                 float[] logits = SlotApiAcrossNodes ? ForwardPromptOnThisNode(tokens) : ForwardPrompt(tokens);
                 return (float[])logits?.Clone();
             }
+            catch (Exception ex)
+            {
+                // What the chunk staged beyond the rows that ran is not another forward's.
+                DropPendingMedia();
+                _pendingPositionTable = null;
+                if (ex is not InvalidOperationException || !IsGraphAllocationFailure(ex) || SlotApiAcrossNodes) throw;
+                // As a step over slots reports it. (A mesh's stages may have run some layers of the rows: they are not taken again.)
+                throw StepWithoutMemory(ex, tokens.Length, !_mesh.IsSingleDevice ? null
+                    : new Dictionary<string, int>(StringComparer.Ordinal) { [requestId] = _cacheSeqLen - start });
+            }
             finally
             {
                 RestorePrimaryCache();
@@ -813,6 +835,7 @@ namespace TensorSharp.Models
             oldest.DraftFollowed = -1;
             oldest.RopeDelta = 0;
             oldest.VerifyRows = 0;
+            oldest.StatesAhead = false;
             oldest.ReplaySkipped = null;
             RetainedSlotsReclaimed++;
             return oldest;

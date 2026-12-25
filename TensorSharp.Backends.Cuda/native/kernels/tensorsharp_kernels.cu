@@ -8481,48 +8481,6 @@ extern "C" __global__ void ts_wan_im2col_f32(
     col[idx] = vv;
 }
 
-// Channel RMS norm over a [C, HW] frame: at each spatial position p, normalize
-// x[:, p] by rms over channels, then scale by gamma[c]. In place.
-extern "C" __global__ void ts_wan_chan_rms_f32(
-    float* __restrict__ x,
-    const float* __restrict__ gamma,
-    int C,
-    long long HW,
-    float eps)
-{
-    TS_PDL_ENTRY();
-    long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= HW)
-        return;
-    float ss = 0.0f;
-    for (int c = 0; c < C; c++)
-    {
-        float vv = x[(size_t)c * HW + p];
-        ss += vv * vv;
-    }
-    float inv = rsqrtf(ss / C + eps);
-    for (int c = 0; c < C; c++)
-        x[(size_t)c * HW + p] = x[(size_t)c * HW + p] * inv * gamma[c];
-}
-
-// Nearest x2 spatial upsample: src [C, H, W] -> dst [C, 2H, 2W].
-extern "C" __global__ void ts_wan_upsample2x_f32(
-    const float* __restrict__ src,
-    float* __restrict__ dst,
-    int C, int H, int W)
-{
-    TS_PDL_ENTRY();
-    const long long total = (long long)C * 2 * H * 2 * W;
-    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total)
-        return;
-    const int W2 = 2 * W;
-    const int ox = (int)(idx % W2);
-    const int oy = (int)((idx / W2) % (2 * H));
-    const int c = (int)(idx / ((long long)W2 * 2 * H));
-    dst[idx] = src[((size_t)c * H + (oy >> 1)) * W + (ox >> 1)];
-}
-
 // Fused expert activation + quantization, inspired by Strata's grouped expert
 // path. Each warp owns one complete 32-value block; trailing warps return as a
 // unit so the full shuffle mask remains valid. Input widths are multiples of 32.

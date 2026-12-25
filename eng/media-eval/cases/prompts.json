@@ -1,0 +1,148 @@
+{
+ "about": "The shared text-to-image prompt set of eng/media-eval (English and Chinese). `ocr` lists the strings the picture must show; `clip_text` is the English description the CLIP score uses (the prompt itself when absent). An `ocr` entry may be a list of accepted spellings (simplified and traditional forms of one string).",
+ "t2i": [
+  {
+   "id": "en-neon",
+   "tags": [
+    "text",
+    "en"
+   ],
+   "prompt": "A neon sign that reads \"OPEN LATE\" glowing in the window of a small diner on a rainy night, reflections on the wet glass, photograph.",
+   "ocr": [
+    "OPEN LATE"
+   ]
+  },
+  {
+   "id": "en-storefront",
+   "tags": [
+    "text",
+    "en"
+   ],
+   "prompt": "A cozy corner bookstore at dusk with warmly lit windows. A hand-painted wooden sign above the door reads \"TENSOR BOOKS\" and a small chalkboard on the sidewalk says \"Fresh Coffee\". Wet cobblestones, detailed photograph.",
+   "ocr": [
+    "TENSOR BOOKS",
+    "Fresh Coffee"
+   ]
+  },
+  {
+   "id": "zh-teahouse",
+   "tags": [
+    "text",
+    "zh"
+   ],
+   "prompt": "一家古色古香的茶馆门口，木质牌匾上用毛笔写着“清风茶社”四个大字，门边挂着两盏红灯笼，清晨薄雾，写实摄影。",
+   "clip_text": "The entrance of a traditional Chinese tea house with a wooden plaque of brush calligraphy and two red lanterns, morning mist, photograph.",
+   "ocr": [
+    [
+     "清风茶社",
+     "清風茶社"
+    ]
+   ]
+  },
+  {
+   "id": "zh-poster",
+   "tags": [
+    "text",
+    "zh",
+    "en"
+   ],
+   "prompt": "一张简洁的新年海报，红色背景，正中是金色大字“新年快乐”，下方有一行小字“Happy New Year 2027”，四周有祥云和灯笼图案，平面设计。",
+   "clip_text": "A simple Chinese New Year poster with a red background, large golden Chinese characters in the center, a line of small English text below, clouds and lanterns, graphic design.",
+   "ocr": [
+    [
+     "新年快乐",
+     "新年快樂"
+    ],
+    "Happy New Year 2027"
+   ]
+  },
+  {
+   "id": "portrait",
+   "tags": [
+    "portrait"
+   ],
+   "prompt": "A close-up portrait photograph of an elderly fisherman with a weathered face and a grey beard, wearing a yellow raincoat, overcast harbor light, shallow depth of field, 85mm lens."
+  },
+  {
+   "id": "hands",
+   "tags": [
+    "hands"
+   ],
+   "prompt": "A close-up photograph of two hands shaping wet clay on a spinning potter's wheel, all ten fingers clearly visible, fine detail of skin and clay, soft window light."
+  },
+  {
+   "id": "crowd",
+   "tags": [
+    "crowd"
+   ],
+   "prompt": "A crowded night market street seen from above, dozens of people walking between food stalls, steam rising from the woks, paper lanterns and colorful signs, lively atmosphere, detailed photograph."
+  },
+  {
+   "id": "product",
+   "tags": [
+    "product"
+   ],
+   "prompt": "A product photograph of a red ceramic teapot standing in the center of a wooden table, soft daylight from the left, plain light grey background, sharp focus."
+  },
+  {
+   "id": "chart",
+   "tags": [
+    "text",
+    "en",
+    "layout"
+   ],
+   "prompt": "A clean infographic poster on a white background titled \"Quarterly Revenue\", with a bar chart of four blue bars labeled \"Q1\", \"Q2\", \"Q3\" and \"Q4\" that grow taller from left to right, and a small legend box in the top right corner. Flat vector style.",
+   "ocr": [
+    "Quarterly Revenue",
+    "Q1",
+    "Q2",
+    "Q3",
+    "Q4"
+   ]
+  },
+  {
+   "id": "small-text",
+   "tags": [
+    "text",
+    "en",
+    "small-text"
+   ],
+   "prompt": "A close-up photograph of a white medicine bottle on a pharmacy shelf. The label reads \"VITAMIN C\" in large letters, below it \"1000 mg\", and in small print \"Take one tablet daily with food\".",
+   "ocr": [
+    "VITAMIN C",
+    "1000 mg",
+    "Take one tablet daily with food"
+   ]
+  },
+  {
+   "id": "long-prompt",
+   "tags": [
+    "long"
+   ],
+   "prompt": "A wide interior photograph of a sunlit artist's studio in an old brick loft. In the center stands a wooden easel holding an unfinished oil painting of a sailboat on a stormy sea. To the left of the easel, a tall arched window lets in warm afternoon light that falls across a paint-splattered wooden floor. Under the window sits a green velvet armchair with a sleeping grey cat curled on its seat. To the right of the easel is a long workbench covered with glass jars of brushes, squeezed tubes of paint, a brass desk lamp and a stack of sketchbooks. On the brick wall behind the bench hang three small framed charcoal drawings in a row and a round clock showing ten past four. A blue bicycle leans against the far wall next to a potted fig tree, and a red patterned rug lies in front of the easel. Dust motes float in the light, soft shadows, natural colors, high detail, 35mm lens.",
+   "clip_text": "An artist's studio in a brick loft: an easel with a painting of a sailboat, an arched window, a green armchair with a sleeping grey cat, a workbench with brushes, a blue bicycle, a fig tree and a red rug."
+  },
+  {
+   "id": "landscape",
+   "tags": [
+    "landscape"
+   ],
+   "prompt": "A wide landscape photograph of a turquoise alpine lake at sunrise, a small red wooden rowing boat near the shore, snow-capped mountains reflected in the still water, pine forest, thin mist."
+  },
+  {
+   "id": "illustration",
+   "tags": [
+    "illustration"
+   ],
+   "prompt": "A watercolor illustration of a red fox sitting in deep snow in a winter birch forest, soft washes of color, visible paper texture."
+  },
+  {
+   "id": "zh-scene",
+   "tags": [
+    "zh"
+   ],
+   "prompt": "一只橘猫趴在木窗台上晒太阳，窗外是江南水乡的白墙黑瓦和小桥流水，阳光透过木窗棂洒在猫身上，温暖宁静的午后，写实摄影。",
+   "clip_text": "An orange cat lying on a wooden windowsill in the sun; outside, a Chinese water town with white walls, black roof tiles, a small stone bridge and a canal; photograph."
+  }
+ ]
+}

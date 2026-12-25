@@ -18,22 +18,6 @@ namespace TensorSharp.Cuda
             => CudaKernelOps.TryEmbeddingAttention(result, query, key, value,
                 batch, queryHeads, kvHeads, headDim, seqLen, windowRadius, scale, sequenceBounds);
 
-        /// <summary>Compute the byte count for a sub-weight that is a concatenated
-        /// portion (by ne1 column count) of a larger quantized weight.</summary>
-        public static long QuantizedWeightSliceBytes(long totalBytes, long totalNe1, long subNe1)
-        {
-            return totalBytes * subNe1 / totalNe1;
-        }
-        /// <summary>
-        /// Load the CUDA driver library (cuda.dll) so that <see cref="CtxGetCurrent"/>
-        /// and <see cref="CtxSetCurrent"/> can be used (they DllImport from cuda.dll).
-        /// Safe to call multiple times. Must be called before <see cref="CtxGetCurrent"/>
-        /// when the CUDA driver may not already be loaded (e.g. GgmlCuda backend mode).
-        /// </summary>
-        public static void EnsureCudaDriverLoaded()
-        {
-            Interop.CudaLibraryResolver.Register();
-        }
 
         /// <summary>
         /// Bidirectional (unmasked) multi-head attention over flat
@@ -68,79 +52,6 @@ namespace TensorSharp.Cuda
             return CudaKernelOps.TryNeoxRopeFlat(data, cosTable, sinTable, numHeads, seq, headDim, ropeHalf);
         }
 
-        /// <summary>Sync the NULL (default) CUDA stream — ensures all pending
-        /// kernels launched on it have completed.</summary>
-        public static void SyncNullStream()
-        {
-            Interop.CudaDriverApi.cuStreamSynchronize(IntPtr.Zero);
-        }
-
-        /// <summary>
-        /// Save the current CUDA context for the calling thread.
-        /// Returns <see cref="IntPtr.Zero"/> if no context is current.
-        /// Call <see cref="CtxSetCurrent"/> to restore it later.
-        /// </summary>
-        public static System.IntPtr CtxGetCurrent()
-        {
-            Interop.CudaDriverApi.cuCtxGetCurrent(out System.IntPtr ctx);
-            return ctx;
-        }
-
-        /// <summary>
-        /// Restore a previously saved CUDA context on the calling thread.
-        /// Pass <see cref="IntPtr.Zero"/> to set no context.
-        /// </summary>
-        public static void CtxSetCurrent(System.IntPtr ctx)
-        {
-            Interop.CudaDriverApi.cuCtxSetCurrent(ctx);
-        }
-        // Go/no-go PoC for the CUDA-graph rearchitecture: measure how much of a
-        // launch-heavy op sequence is per-op CPU/WDDM launch overhead (which a captured
-        // graph replays in ONE launch) vs GPU compute. `issueOneLaunch` must issue
-        // exactly one capturable launch on `onStream`'s stream (no host sync / alloc).
-        // Returns wall ms for `iters` per-op launches vs one graph replay of the same.
-        public static (double peropMs, double graphMs, bool captured) MeasureGraphReplay(
-            Tensor onStream, int iters, System.Action issueOneLaunch)
-        {
-            var storage = onStream.Storage as CudaStorage;
-            if (storage == null) return (0, 0, false);
-            System.IntPtr stream = storage.AllocatorImpl.Stream.Handle;
-            storage.AllocatorImpl.Context.MakeCurrent();
-
-            for (int i = 0; i < iters; i++) issueOneLaunch();   // warm up
-            Interop.CudaDriverApi.cuStreamSynchronize(stream);
-
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            for (int i = 0; i < iters; i++) issueOneLaunch();
-            Interop.CudaDriverApi.cuStreamSynchronize(stream);
-            sw.Stop();
-            double peropMs = sw.Elapsed.TotalMilliseconds;
-
-            if (Interop.CudaDriverApi.cuStreamBeginCapture(stream,
-                    Interop.CudaDriverApi.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) != 0)
-                return (peropMs, 0, false);
-            for (int i = 0; i < iters; i++) issueOneLaunch();
-            if (Interop.CudaDriverApi.cuStreamEndCapture(stream, out System.IntPtr graph) != 0)
-                return (peropMs, 0, false);
-            if (Interop.CudaDriverApi.cuGraphInstantiateWithFlags(out System.IntPtr exec, graph, 0) != 0)
-            {
-                Interop.CudaDriverApi.cuGraphDestroy(graph);
-                return (peropMs, 0, false);
-            }
-
-            Interop.CudaDriverApi.cuGraphLaunch(exec, stream);   // warm up replay
-            Interop.CudaDriverApi.cuStreamSynchronize(stream);
-
-            var sw2 = System.Diagnostics.Stopwatch.StartNew();
-            Interop.CudaDriverApi.cuGraphLaunch(exec, stream);
-            Interop.CudaDriverApi.cuStreamSynchronize(stream);
-            sw2.Stop();
-            double graphMs = sw2.Elapsed.TotalMilliseconds;
-
-            Interop.CudaDriverApi.cuGraphExecDestroy(exec);
-            Interop.CudaDriverApi.cuGraphDestroy(graph);
-            return (peropMs, graphMs, true);
-        }
 
         public static bool TryGqaPrefillAttention(
             Tensor result,
@@ -176,14 +87,6 @@ namespace TensorSharp.Cuda
         public static bool TrySliceColumns(Tensor result, Tensor src, int colOffset, int width)
         {
             return CudaKernelOps.TrySliceColumns(result, src, colOffset, width);
-        }
-
-        /// <summary>Device buffer address of a CUDA tensor's storage (0 for other
-        /// backends). Used as an identity component in CUDA-graph cache keys: a
-        /// reallocated KV cache yields a new pointer, so stale graphs never hit.</summary>
-        public static System.IntPtr GetDevicePointer(Tensor tensor)
-        {
-            return tensor?.Storage is CudaStorage storage ? storage.DeviceBuffer : System.IntPtr.Zero;
         }
 
         /// <summary>Force a host-dirty CUDA tensor's contents onto the device NOW.

@@ -31,10 +31,31 @@ namespace TensorSharp.Models
     public partial class QuantizedWeight : IDisposable, TensorSharp.Graph.IGraphWeight
     {
         private IntPtr _data;
+        private IntPtr _cacheKey;
         private GCHandle _cacheKeyHandle;
 
-        public IntPtr Data => _data;
-        public IntPtr CacheKey { get; private set; }
+        /// <summary>The weight's bytes in host memory (zero once they are released). A fused weight that has not read them from
+        /// its file yet (<see cref="TryConcatDeferred"/>) does now.</summary>
+        public IntPtr Data
+        {
+            get
+            {
+                if (IsUnfilled) Fill();
+                return _data;
+            }
+        }
+
+        /// <summary>The key of the weight's device copies: a key of its own once <see cref="EnsureDeviceCacheKey"/> made one, the
+        /// address of its bytes before that (which whoever takes the key may read: an unfilled weight is filled).</summary>
+        public IntPtr CacheKey
+        {
+            get
+            {
+                if (!_ownsCacheKeyHandle && IsUnfilled) Fill();
+                return _cacheKey;
+            }
+            private set => _cacheKey = value;
+        }
         public int GgmlType { get; }
         public long Ne0 { get; }
         public long Ne1 { get; }
@@ -57,8 +78,6 @@ namespace TensorSharp.Models
         // (what the per-op products pass), not on the host pointer.
         IntPtr TensorSharp.Graph.IGraphWeight.CacheKey => EnsureDeviceCacheKey();
         public bool HasExternalHostView => _data != IntPtr.Zero && !_ownsBuffer && _ownerToken != null;
-        internal bool IsExternalHostViewOwnedBy(object owner)
-            => HasExternalHostView && ReferenceEquals(_ownerToken, owner);
 
         /// <summary>
         /// True when the active device could not hold this weight in a single
@@ -259,6 +278,40 @@ namespace TensorSharp.Models
             return new QuantizedWeight(fusedPtr, totalBytes, first.GgmlType, first.Ne0, totalNe1);
         }
 
+        /// <summary>
+        /// Make <paramref name="copies"/> (source, bytes, destination) out of a GGUF's mapping: by positional reads of
+        /// <paramref name="file"/> (its page cache, whatever the mapping's page advice says) where every source lies in one of
+        /// its mappings, else by plain copies; in pieces of 4 MB that up to 8 workers take in turn (one for every 16 MB, at most
+        /// the processors the process may use). Returns the bytes copied. <paramref name="workers"/> 0: that default.
+        /// </summary>
+        private static unsafe long CopyOut(GgufFile file, IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> copies, int workers)
+        {
+            ArgumentNullException.ThrowIfNull(copies);
+            long total = 0;
+            foreach (var (_, bytes, _) in copies) total += bytes;
+            if (total == 0)
+                return 0;
+            if (workers <= 0)
+                workers = (int)Math.Clamp(total / (16L << 20), 1, Math.Min(Environment.ProcessorCount, 8));
+            if (file != null && file.TryCopyMappedRanges(copies, workers))
+                return total;
+            const long Chunk = 4L << 20;
+            var pieces = new List<(IntPtr Source, IntPtr Destination, long Bytes)>();
+            foreach (var (source, bytes, destination) in copies)
+                for (long at = 0; at < bytes; at += Chunk)
+                    pieces.Add((source + (nint)at, destination + (nint)at, Math.Min(Chunk, bytes - at)));
+            int next = -1;
+            GgufFile.RunReaders(Math.Min(workers, pieces.Count), _ =>
+            {
+                for (int i; (i = Interlocked.Increment(ref next)) < pieces.Count;)
+                {
+                    var (source, destination, bytes) = pieces[i];
+                    Buffer.MemoryCopy((void*)source, (void*)destination, bytes, bytes);
+                }
+            });
+            return total;
+        }
+
         public IntPtr EnsureDeviceCacheKey()
         {
             if (_ownsCacheKeyHandle)
@@ -294,7 +347,7 @@ namespace TensorSharp.Models
                 _cacheKeyHandle.Free();
                 _ownsCacheKeyHandle = false;
             }
-            CacheKey = _data;
+            CacheKey = Data;
         }
 
         /// <summary>
@@ -316,6 +369,7 @@ namespace TensorSharp.Models
             if (_data == IntPtr.Zero)
                 return;
 
+            ForgetSources();
             IntPtr currentData = _data;
             try { UnregisterBonsaiCacheKey(currentData); }
             finally

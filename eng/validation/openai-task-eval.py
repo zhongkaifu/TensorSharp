@@ -238,8 +238,11 @@ def main():
             reply = ask(args, model, prompt, kind)
             message, choice = reply["choices"][0]["message"], reply["choices"][0]
             text = message.get("content") or ""
-            ok, why = check(text, message)
             usage, finish = reply.get("usage", {}), choice.get("finish_reason")
+            try:
+                ok, why = check(text, message)
+            except Exception as e:  # an answer its check cannot read (empty, JSON of another shape) is a wrong one, not the end of the run
+                ok, why = False, f"{type(e).__name__}: {e}"
         except urllib.error.HTTPError as e:
             ok, why, text, usage, finish = False, f"HTTP {e.code} {e.read()[:200]!r}", "", {}, "error"
         except (ValueError, KeyError) as e:

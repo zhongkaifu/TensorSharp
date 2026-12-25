@@ -58,6 +58,12 @@ public class Mistral3VisionProjectorLayoutTests : IDisposable
     /// <summary>Same deterministic weights under either naming layout: each tensor's
     /// values are seeded by its Ollama name, so the two files differ only in names.</summary>
     private string WriteProjector(Layout layout, string fileName, Func<string, bool> omit = null, string activationKey = null)
+        => Write(layout, Path.Combine(_dir, fileName), omit, activationKey);
+
+    /// <summary>A small projector at <paramref name="path"/> for another test, in llama.cpp's layout.</summary>
+    internal static void WriteProjector(string path) => Write(Layout.LlamaCpp, path, omit: null, activationKey: null);
+
+    private static string Write(Layout layout, string path, Func<string, bool> omit, string activationKey)
     {
         var tensors = new List<(string Name, ulong[] Dims, float[] Data)>();
         void Add(string ollama, string llama, float scale, float offset, params int[] dims)
@@ -106,7 +112,6 @@ public class Mistral3VisionProjectorLayoutTests : IDisposable
         activationKey ??= layout == Layout.LlamaCpp ? "clip.use_gelu" : null;
         if (activationKey != null)
             kv.Add((activationKey, Bool(true)));
-        string path = Path.Combine(_dir, fileName);
         using var fs = File.Create(path);
         WriteGguf(fs, kv, tensors);
         return path;

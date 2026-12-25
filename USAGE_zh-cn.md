@@ -373,7 +373,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 | `--max-context <N>` | 要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 `MAX_CONTEXT` 的命令行写法（相当于 llama.cpp 的 `--ctx-size`），同时给出时以本参数为准。设了它就是**硬上限**：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载；提示词长到没有空间留给回复时报配置错误。默认：自报长度只作**上界**，权重加载后限制到设备装得下的大小（见下文 `MAX_CONTEXT`）。取值不是正整数 token 数时报配置错误。 |
 | `--kv-cache-dtype <type>` | KV 缓存精度：`f32`、`f16`、`q8_0` 或 `q4_0`（默认：自动——由后端 / 模型决定；环境变量 `KV_CACHE_DTYPE`）。量化 / 半精度 KV 缓存以微小数值漂移换取内存节省；`q4_0`（约 0.56 字节/元素，约为 f32 的 1/7）是最激进的档位，面向 KV 缓存占主导内存的超长（128K–256K）上下文。块量化缓存（`q8_0`/`q4_0`）在 GGML 后端走其 flash 路径，包含 Qwen4 的 QSA 层（随附的 [Qwen4 配置](config/README.md)使用 `f16`）；在 `--backend cuda` 上，共享解码运行时上的每个模型族（Qwen 3.5/3.6/3.8、Mistral 3、Hunyuan Dense）的 `q8_0` 由 CUDA 执行器自己的 flash 内核运行（decode、验证窗口与 prompt 分块读取的字节约为 `f16` 的一半；这些内核不接的路径会警告一次并走通用注意力；LFM3 的滑动窗口层的 band 与环形缓存路径在那里只接 F16 缓存，因此它的 `q8_0` 不走整图前向），而 `q4_0` 会让模型在那里不走整图前向（Qwen3.8 Flash Next 只能以整图运行，因此用 `q4_0`，或在带 QSA 层时用 `q8_0`，它的第一步就会失败：请为它保持 `f16`）；DeepSeek V4.1 会在加载时拒绝它们（它的缓存在每个后端上都是 F16），显式的 `f32` 按 F16 运行并打印提示。 |
 | `--prompt-attention <path>` | `--backend cuda`（CUDA 执行器）上 prompt 分块注意力的算术。默认：能运行处为 `int8`，其他情况为 `f16`。`int8` 的 Q K^T 用 INT8 张量核心、P V 用 E4M3 张量核心，适用于 256 宽的注意力头、F16 缓存与至少 1,024 个键的窗口，需 `sm_120a` / `sm_121a` 构建；其他情况（其他 GPU、`q8_0` 缓存、其他头宽）默认静默改用 `f16`，只有显式的 `--prompt-attention int8` 会警告一次。`f16` 运行 16 位分段累加的 prompt 内核，与 issue #383 之前的默认逐位一致：需要保持之前的数值时选它。`f32acc` 让张量核心的每个乘积都以 F32 累加（在工作站与数据中心 GPU 上比 `f16` 快，在 GeForce 卡上更慢，首次使用时会报告）。`int8` 与 `f32acc` 未通过 issue #376 在少数长代码窗口上的长上下文质量门槛（散文与检索不受影响）；`int8` 由维护者决定设为默认。decode 行、验证窗口与草稿始终使用 16 位内核。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
-| `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API，每行权重与每个 token 舍入为 8 位：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
+| `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影以旋转 INT8 乘积运行，即 ComfyUI `*_int8_convrot` 文件与 stable-diffusion.cpp `--linear-type i8` 的 ConvRot 形式：每个权重先经分块 Hadamard 矩阵旋转（每块 256 个输入），再按行舍入为 8 位，只在模型加载时做一次，并取代原存储权重驻留在设备上；每个 token 在相乘时以同样方式旋转并舍入，在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
 | `--nvfp4-prompt-activations <a>` | NVFP4 模型的权重矩阵乘如何量化 prompt 行的激活（行数多于 8 位 matvec 所接；decode 行默认使用 8 位激活）：`fp4`（默认，与 llama.cpp 相同：激活舍入为 NVFP4，矩阵乘在块缩放 FP4 Tensor Core 上以 W4A4 运行）或 `q8`（W4A8：激活按每 32 个值舍入为 8 位，与默认 decode 精度相同）。只在具备 FP4 Tensor Core 的 GPU（CC 12.x：`sm_120` / `sm_121`）上生效。在 `--backend ggml_cuda` 上，它作用于共享解码运行时上的模型族（包括 LFM3、Qwen 3.5-3.8 与 Mistral 3）：其每个 NVFP4 矩阵乘向 ggml-cuda 请求 q8 路径，每个 MXFP4 矩阵乘（gpt-oss）亦然（否则 ggml-cuda 在那里同样以 MXFP4 激活按 W4A4 运行）；若设置了 ggml 自己的 `GGML_CUDA_MMQ_PREC`，它仍会对整个进程覆盖这一选择。在 `--backend cuda` 上，它作用于每个模型族：prompt 行走 TensorSharp 的 int8 Tensor Core W4A8 GEMM。其他情况（其他 GPU、其他后端、`ggml_cuda` 上的其他模型族）下，`q8` 会在加载时打印一行说明它不起作用：那里的 prompt 行已使用 8 位激活，或使用 ggml 的默认。在 RTX PRO 4500 Blackwell 上实测（wikitext-2 test，32 段 1024 token）：`q8` 把 LFM3-1.7B NVFP4 的困惑度从 21.7 降到 20.7，把 Qwen3.8-27B NVFP4 的从 6.56 降到 6.44，与 llama.cpp 自己的 q8 路径一致；代价是 `--backend cuda` 上 512 token 的 prompt 分别慢 24% 与 63%（每秒 23.4k 与 2.2k token），[Qwen4 批量解码选项](docs/models/qwen4_zh-cn.md#hugging-face-safetensors)也读取此设置。每个模型在加载时读取该选择。没有环境变量。 |
 | `--tp <N>` | 张量并行度，仅切分层内权重；默认 `1`。需要架构与 GPU 后端支持。与 `--layer-split P` 一起使用时，在声明支持的架构上选择混合放置（P 个整层阶段，每个阶段 N 张 GPU，仅限单进程）；不支持的请求在启动时失败。环境变量：`TENSORSHARP_TP_DEGREE`。 |
 | `--layer-split <N>` | 按层切分使用的本地 GPU 数；完整层放在不同设备。支持的架构可配合 `--tp-node-id`、`--tp-peers` 跨节点运行；与大于 1 的 `--tp T` 一起使用时选择混合放置（仅限单进程）。详见[多节点推理](docs/multi-node-inference.md)。环境变量：`TENSORSHARP_LAYER_SPLIT_DEGREE`。 |
@@ -828,7 +828,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--kv-cache-dtype <type>` | 托管模型的 KV 缓存精度：`f32`、`f16`、`q8_0` 或 `q4_0`（量化缓存以微小数值漂移换取内存节省；各档位的取舍见上文 CLI 参数表）。默认：自动 —— 由后端 / 模型决定。环境变量：`KV_CACHE_DTYPE`。 |
 | `--context-compaction <summarize\|drop>` | 对话超出模型上下文窗口时的处理方式。`summarize`（默认）像 OpenAI Codex 的压缩那样，让模型为最早的一部分对话写一份交接摘要，prompt 用它代替这些消息：最新的请求及其最新一轮工具调用保持原文，被摘要覆盖的部分会在摘要旁保留最新的若干条用户请求（有预算上限）；摘要按对话内容缓存，同一对话的下一个请求会复用它及其 KV 前缀，而不是重写一遍。摘要后的 prompt 再次超出窗口时，旧摘要会被并入新的摘要。`drop` 直接删除最早的轮次和工具轮次，不留任何记录（即此选项之前的行为）。摘要写不出来时（模型出错、回答为空）会打印警告并回退到 `drop`；指令与最新请求已占满窗口、摘要放不下时（放进去也会立刻被删掉）则不写摘要。保持附件文档原文的请求不会被摘要。环境变量：`TS_CONTEXT_COMPACTION`。 |
 | `--prompt-attention <path>` | `--backend cuda` 上 prompt 分块注意力的算术：`int8`（能运行处的默认；其他情况为 `f16`）、`f16`（之前默认的内核，逐位一致）或 `f32acc`（各自运行什么、在哪里可用，见上文 CLI 参数表）。`int8` 会改变 issue #376 质量门槛中少数长代码窗口的结果；`--prompt-attention f16` 保持之前的数值。decode、验证与草稿行保持 16 位内核。未知取值在启动时被拒绝。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
-| `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API，每行权重与每个 token 舍入为 8 位：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
+| `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影以旋转 INT8 乘积运行，即 ComfyUI `*_int8_convrot` 文件与 stable-diffusion.cpp `--linear-type i8` 的 ConvRot 形式：每个权重先经分块 Hadamard 矩阵旋转（每块 256 个输入），再按行舍入为 8 位，只在模型加载时做一次，并取代原存储权重驻留在设备上；每个 token 在相乘时以同样方式旋转并舍入，在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
 | `--nvfp4-prompt-activations <a>` | NVFP4 模型 prompt 行权重矩阵乘的激活量化方式：`fp4`（默认，与 llama.cpp 相同：在 FP4 Tensor Core 上以 W4A4 运行）或 `q8`（W4A8：8 位激活，与默认 decode 精度相同）。在 CC 12.x GPU 上配合 `--backend cuda`（每个模型族）与 `--backend ggml_cuda`（共享解码运行时上的模型族，也覆盖其 MXFP4 矩阵乘）生效；其他情况下 `q8` 会在加载时打印一行说明它不起作用。各路径见上文 CLI 参数表。配置键 `nvfp4-prompt-activations`；没有环境变量。 |
 | `--continuous-batching` / `--no-continuous-batching` | 启用（默认）或关闭迭代级分页批处理。启用时服务会在批内动态加入 / 抢占序列，并在实现了 `IBatchedPagedModel` 的模型上将多个序列打包到一次前向中执行。`--no-continuous-batching` 会让具备按序列路径的模型（按序列执行器上的 GLM 5.x（`glm-dsa`）、MiniMax-M3、Muse Spark）回退到按序列 KV 交换；共享解码运行时上的模型始终让每个请求在自己的 slot 上于同一批量步骤中运行，并忽略该选项。原先的第二种拼写 `--paged-batching` / `--no-paged-batching` 已移除，两个宿主都会在启动时拒绝（作为配置键也一样）。 |
 | `--no-webui` | 不提供内置 Web UI；`GET /` 改为返回纯文本存活探测。所有 HTTP API 端点（含 `/uploads`）照常可用。环境变量：`TS_NO_WEBUI` |
@@ -890,7 +890,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 |---|---|
 | `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：**自动**，见[自动选择后端](#自动选择后端)） |
 | `MAX_TOKENS` | 未传 `--max-tokens` 时的最大生成长度：请求未携带上限时用它填充，请求要求更多时按它截断（默认：无上限：未携带上限的请求一直生成到结束或上下文窗口写满，也不设思考预算） |
-| `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度（CLI 和服务端的 `--max-context N` 也设置它，同时给出时以参数为准）。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
+| `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度（CLI 和服务端的 `--max-context N` 也设置它，同时给出时以参数为准）。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大）。在 `--backend ggml_cuda` 与 `ggml_vulkan` 上同样如此，主缓存从 512 个单元起步：窗口只是上限，只有放不进显存的 MoE 在规划专家放置时才为它预留空间 |
 | `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` | `--backend cuda`：容量检查与分配器可使用的显存（MB）。未设置时读取独占显存：NVML（存在时才加载）约束 cuMemGetInfo——在 Windows（WDDM）上后者的总量包含共享系统内存，空闲量只计本进程；在 Windows 上，会超出独占显存的分配会先交还缓存块和已结束的会话，而不是溢出到共享内存。在 Linux 上，除非设置了该值，这一保护不启用。缺少 NVML 或 GPU 与其他进程共用时，可设为略低于独占显存。详见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md)。 |
 | `VIDEO_SAMPLE_FPS` | 输入视频作为多模态提示词时每秒抽取的帧数；基于时间的抽帧（默认：`1`）。它与视频生成的输出参数 `--fps` 无关 |
 | `VIDEO_MAX_FRAMES` | 输入视频作为多模态提示词时抽取帧数的可选上限（超出时均匀降采样）；未设置或为 `0` 表示不限制（默认：不限制）。它与视频生成的输出参数 `--video-frames` 无关 |
@@ -950,7 +950,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | `TS_RETAINED_FUSED_CACHE_MAX` | 保留多少个已结束会话的终态，使前缀完全一致的续写不必重新 prefill；仅对声明支持的模型有效（Gemma 4 的 K/V；Qwen 3.5/3.6 的注意力 K/V 加 GatedDeltaNet 递归状态）。每个都钉住一份完整的按请求续写状态（默认：运行中请求上限，至少 `4`；`0` 关闭保留）。 |
 | `TS_MM_EMBEDDING_CACHE_MB` | 图像/音频嵌入缓存的字节预算（默认为主机内存的 1/64，限定在 512-4096 MB）。条目以媒体内容（SHA-256）为键，因此 API 客户端每轮重发同一张图片只编码一次；超出预算后淘汰没有被进行中提示引用的最近最少使用条目。 |
 | `TS_PREFIX_CHECKPOINTS_MAX` | 在所有会话共享的那段提示词末尾——系统提示词、工具、技能——保留多少个模型状态 checkpoint（默认 `4`）；每个**新**会话从其中一个的副本开始，因此只需重新 prefill 自己的那条消息。适用于 GGML 后端上的 Gemma 4，以及共享解码运行时上的 Qwen 3.5 / 3.6 / 3.8-27B 系列与 Qwen 3.8 Flash Next（只要其 slot 的递归状态可复制；多节点流水线除外）。一个提示在每个边界（系统指令、完整共享前缀）各发布一个；每个都持有该前缀的一份 K/V，Qwen 上还包括递归状态。`0` 关闭 checkpoint。 |
-| `TS_KV_INITIAL_TOKENS` | 缓存创建时（加载时的主缓存，以及每个按请求的 holder）在任何请求声明预算之前先分配多少 token 的 K/V。`0`（默认）沿用引擎策略：显式设置 `MAX_CONTEXT` 时取整个窗口，否则取后端默认值；在 `--backend cuda` 上，共享解码运行时的主缓存两种情况下都从一个新 slot 的大小（1,024 个单元）起步，因为每个请求都在自己的 slot 里运行。缓存仍会按需增长，因此内存受限的设备应把它设小——每个保留的 holder 都要按这个大小付费，主机副本与设备镜像各一份。 |
+| `TS_KV_INITIAL_TOKENS` | 缓存创建时（加载时的主缓存，以及每个按请求的 holder）在任何请求声明预算之前先分配多少 token 的 K/V。`0`（默认）沿用引擎策略：显式设置 `MAX_CONTEXT` 时取整个窗口，否则取后端默认值；在 `--backend cuda`、`ggml_cuda` 与 `ggml_vulkan` 上，共享解码运行时的主缓存两种情况下都从一个新 slot 的大小（`cuda` 上 1,024 个单元，另两个后端 512 个）起步，因为每个请求都在自己的 slot 里运行。缓存仍会按需增长，因此内存受限的设备应把它设小——每个保留的 holder 都要按这个大小付费，主机副本与设备镜像各一份。 |
 | `TS_KV_GENERATION_RESERVE_MAX` | 限制单个请求预先保留的 K/V 中属于生成的那部分（提示词 + `max_new_tokens`）。不设它时，回复长度上限达到或超过上下文窗口，就会让每个请求预留整个窗口。超过上限后缓存按需增长。`0`（默认）表示不限制。没有输出上限的请求（请求与 `--max-tokens` 都未设置）无论此值如何，都只预留提示词加 4,096 个生成 token（若此值更小则用此值），并随生成逐步扩大（每次翻倍，至多增加 32,768）；设备放不下这份扩容时，它只扩到本步所需；连这也放不下时，它保留槽位等待；所有运行中的请求都在等待时，最年轻的请求被抢占，重新接纳后重新计算其提示词与已生成的输出。只有提示词加输出在设备上单独运行也放不下的请求才会失败，并给出具体数字。 |
 | `TS_KV_HOLDER_POOL_MAX` | 释放后的按请求 holder 最多可停放多少个以备复用，而不是直接释放（默认 `64`）。每个停放中的 holder 都占着它完整的 K/V 分配。 |
 | `TS_MLX_MLOCK_GGUF` | 默认 `1`，通过 `mlock(2)` 把 GGUF mmap 区域钉在物理内存，避免前向之间被换出。设为 `0` 关闭（适用于进程 `memlock` rlimit 太低、或希望让 OS 自行管理分页的情况）。仅 MLX 后端。 |
@@ -961,7 +961,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 
 **MTP / 投机解码调优变量**
 
-这些变量控制可选的投机解码路径（见 [投机解码](FEATURES_zh-cn.md#投机解码)与[设计文档](docs/speculative_decoding.md)）。`TS_SPEC_*` 为通用开关（也可由 `--spec*` CLI 参数设置）；glm-dsa 的**原生**加载器在加载时从 C++ 里读 `TS_SPEC_DRAFT`。旧的 `TS_MTP_*` 名字已被移除：设置其中任何一个都会在启动时报错，并给出对应的 `TS_SPEC_*` 名字。`TS_GMTP_PROFILE=1` 打印 Gemma 4 草稿 / 验证的耗时分解。
+这些变量控制可选的投机解码路径（见 [投机解码](FEATURES_zh-cn.md#投机解码)与[设计文档](docs/speculative_decoding.md)）。`TS_SPEC_*` 为通用开关（也可由 `--spec*` CLI 参数设置）；glm-dsa 的**原生**加载器在加载时从 C++ 里读 `TS_SPEC_DRAFT`。旧的 `TS_MTP_*` 名字已被移除：设置其中任何一个都会在启动时报错，并给出对应的 `TS_SPEC_*` 名字。
 
 | 变量 | 说明 |
 |---|---|
@@ -1652,8 +1652,8 @@ token）——注意卸载配置离这张卡的 16 GB 有多远，以及 GPT-OSS
 
   在 Gemma 4 上，贪心输出在大多数提示下与不带卸载的同一次 `--tp N` 运行逐字节一致，
   其余提示下也能一致数百个字符，之后走向一个等价的结尾；Qwen3.5 同样能跟随常驻运行
-  到一个改写点。两者都是确定性的——差异来自主机专家矩阵乘的激活量化，也就是
-  `TS_HOST_MOE_VERIFY=1` 在单 GPU 上报告的那约 1–5% 的相对差异。纯 C# 的 `cuda`
+  到一个改写点。两者都是确定性的——差异来自主机专家矩阵乘的激活量化，在单 GPU 上
+  约为 1–5% 的相对差异。纯 C# 的 `cuda`
   后端没有主机 MoE 接缝，因此在那里使用 `--tp N --cpu-moe` 会打印
   `[moe-offload] WARNING` 并让专家保持常驻。
 * **GLM-5.2 / GLM-5.3（`glm-dsa`）的卸载专家直接从映射里取。** 原生 glm-dsa 执行器把留在主机上的路由专家
@@ -1700,8 +1700,7 @@ token）——注意卸载配置离这张卡的 16 GB 有多远，以及 GPT-OSS
   面对 SSD 背后的映射，在 M5 Pro 上只有 0.7 GB/s，先并发缺页读入后达到 2.3 GB/s。
   从页锁定区间拷贝时会在相邻专家栈留下的注册边界处切分（一次 `cudaMemcpyAsync` 不能
   跨越两个注册区间），卸载模型时也会注销它锁定的区间。
-* `TS_HOST_MOE_VERIFY=1` 会在主机链路旁同时构建 GPU 上的专家链路，并报告二者的逐层
-  偏差——用于在同样能塞进显存的模型上验证接缝的诊断手段。`TS_HOST_MOE_DEBUG=1` 打印
+* `TS_HOST_MOE_DEBUG=1` 打印
   分段计划（节点切点）与每个接缝的激活范数。`TS_HOST_MOE_TIMING=1` 报告卸载侧的墙钟
   时间，拆分为每次调用的准备开销与主机矩阵乘——这能告诉你一次慢运行到底慢在专家 GEMM
   还是它周围的脚手架上；`=3` 把每次 decode 拆成加速器分段、主机专家与上传三部分，
@@ -1880,8 +1879,7 @@ GPU 上——而融合的按 rank 执行（Stage 1c）让它同时成为延迟�
 Decode——TP 本该受益的访存瓶颈部分——在 Gemma 4 E4B 上达到单卡的 1.39×，在
 Qwen 3.5-9B 上为 1.06×；两个 Gemma 4 模型的输出与单卡逐字节一致。Prefill 受计算
 约束且要承担集合通信开销，因此在单卡装得下的模型上持平或略低于单卡。
-Qwen 3.5-35B 在 16 GB 卡上根本装不下，只能靠 TP 运行。完整测量数据与尚待融合的
-部分见 `TENSOR_PARALLELISM_PLAN.md`（Stage 1b 与 1c）。
+Qwen 3.5-35B 在 16 GB 卡上根本装不下，只能靠 TP 运行。
 
 TP 能带来多少，取决于互连带宽以及一层里究竟有多少能拆。在 GLM-5.2 上（3x
 RTX PRO 6000，PCIe，无 NVLink）它什么也带不来：`--tp 3` 实测 pp2048 505.6 /
@@ -2359,7 +2357,7 @@ KV 缓存类型（例如 DeepSeek V4.1 上的 `KV_CACHE_DTYPE=q8_0`）、模型�
 内存不足导致的中止——都不算拒绝，会保留堆栈信息。唯一的例外：GLM 的原生整模型加载器
 放弃的每一次加载都按拒绝报告，包括在设备上分配权重或缓存失败，原因即它的 `[glm]` 那一行。
 
-**请求被拒绝**（退出码 `2`，仅 CLI）：已加载的模型在运行任何部分之前拒绝的请求，原因中给出各项大小——即使释放其他所有组件，图像请求最耗显存的阶段所需仍超过设备的空闲显存（例如 20 GB 显卡上 Q5_K_M DiT 的 MiniMax-H3-Image 4096x4096，或该卡上任意尺寸的 Q8_0）。运行中的服务端对同样的拒绝返回 `507` 与 `{ "error": "<原因>" }`，模型保持加载，继续处理下一个请求。运行过程中仍耗尽显存的请求不算拒绝：后端报告的分配失败会使该请求失败（CLI 上打印堆栈，服务端返回 `500`），而在 ggml-cuda 内核内部失败的分配会结束进程（`134`）。
+**请求被拒绝**（退出码 `2`，仅 CLI）：已加载的模型在运行任何部分之前拒绝的请求，原因中给出各项大小——即使释放其他所有组件，图像请求最耗显存的阶段所需仍超过设备的空闲显存（例如 20 GB 显卡上 Q5_K_M DiT 的 MiniMax-H3-Image 4096x4096，或该卡上任意尺寸的 Q8_0）。文本请求也是如此：即使归还所有已结束会话占用的显存、也没有其他请求在运行，设备仍放不下它的 K/V slot 或它的某一步时，请求被拒绝，原因中给出它需要的字节数与空闲的字节数（`gemma4: chat-1 needs a slot of 126,720 cells, 2,775 MiB of device memory, and the device has 512 MiB free of 23,987, ...`）；缩短提示或调小 `max_tokens` 即可放下。运行中的服务端对同样的拒绝返回 `507`，原因按该路由的错误格式给出（`{ "error": "<原因>" }`；`/v1` 上为 `{ "error": { "message", "type" } }`），流式回复已经开始时则作为该流的错误帧，模型保持加载，继续处理下一个请求。有其他请求在运行时，显存不足的请求会等待它们结束而不是被拒绝。在 ggml-cuda 内核内部失败的分配仍会结束进程（`134`）。
 
 以 `2` 退出之前，服务端会先释放被拒绝的加载留下的资源（模型服务与 ggml 后端），并且不会打开端口。
 拒绝的堆栈本来就是噪音，所以只在 Debug 级别记录：`TENSORSHARP_LOG_LEVEL=Debug`（两个宿主都适用）

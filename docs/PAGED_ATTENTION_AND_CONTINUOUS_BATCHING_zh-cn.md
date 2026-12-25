@@ -113,7 +113,7 @@ BlockPool + PagedKvStorage   (托管主机内存)
 4. 引擎 worker 向 `ContinuousBatchScheduler` 请求下一步工作。
 5. 调度器在 token 与序列预算允许时接纳等待序列。分配新块前，它会向 Radix 前缀缓存查询该 prompt 最长的可复用前缀（页面、保留的会话状态或共享前缀检查点）并采纳它。
    只有当空闲块在扣除运行中请求尚需分配的 prompt 块之后，仍能容纳等待请求的整段 prompt 时，才会接纳它；否则它留在队列中，直到有请求结束（单独一个请求总会被接纳）。
-6. 块池压力较大时（decode 增长不预留），调度器可以抢占排名低于需要块的那个序列的运行序列（优先级更低，或同优先级但提交更晚），提交其完整块、释放剩余块，并重新排入等待队列。序列绝不抢占比它更早的序列：它会等待一步，因此块池满时按从旧到新的顺序排空，而不是让长 prefill 彼此抢占形成活锁。
+6. 块池压力较大时（decode 增长不预留），调度器可以抢占排名低于需要块的那个序列的运行序列（优先级更低，或同优先级但提交更晚），提交其完整块、释放剩余块，并重新排入等待队列。序列绝不抢占比它更早的序列：它会等待一步，因此块池满时按从旧到新的顺序排空，而不是让长 prefill 彼此抢占形成活锁。正在生成语音的回复例外：其驱动器所选的音频码不作为 token 保留，无法重新计算，因此它从不被抢占，并且可以抢占任何其他序列；若只剩这样的回复且都无法继续，则最晚到达的一个以错误结束，其余的继续运行。
 7. `BatchExecutor` 执行本步工作。它向 `ExecutionPlanner` 请求本步的 `ExecutionPlan`，并运行第一个接受该步的候选路径（见 [执行规划](#执行规划capability-model)）。
 8. 引擎把采样 token 发给 request handle，检查 EOS / max-tokens / abort 状态和重复保护，并释放已完成序列的块。
 
@@ -264,6 +264,41 @@ logits。不加 gate 时，三轮中仍有一轮改变了 8 请求轮次的输�
 随后的 argmax 翻转发生在 0.011-0.11 的 margin 上。这属于近似平局一类，`compare.py`
 只报告而不判失败。
 
+### 带多模态输入的 prompt：分步不落在模型一起读取的行之间
+
+有一件事绝不能随批次变化：一个多模态行是与哪些多模态行一起计算的。大多数家族的多模态行与文本一样是因果注意，
+prompt 可以在任意位置切成多次前向。多模态行还会读取位于自己**之后**的行的模型则不同：一次前向如果在这些行之间结束，
+靠前的行就是在没有靠后行的情况下算出来的，而它们的 K/V 行会一直留在缓存里。调度器过去在上限落到的位置结束一步
+prefill（与 decode 步并行时为 256 个 token），于是同一个请求在繁忙的服务器上会给出不同的回答：Gemma 4 26B-A4B 单独
+服务时在 120 个图像与视频问题上答对 118 个，另一个客户端的文本流同时在解码时只答对 113 个。
+
+现在由模型声明这些分组（`IModelArchitecture.MediaStepPolicy`），所有切分 prompt 的地方都通过同一个规划器
+（`MediaStepPlanner`）遵守它们：
+
+| 策略 | 分组 | 由谁声明 |
+|---|---|---|
+| `Any`（默认） | 无：多模态行是因果的 | 除下面两类之外的所有家族 |
+| `WholeSpans` | 一个多模态 span（一张图像的行会读到同一图像中靠后的行） | DiffusionGemma，以及 Gemma 4 的参考 "vision" 掩码 |
+| `JointWindows(rows)` | 覆盖 prompt 位置的固定网格中，同一个窗口内的多模态行 | Gemma 4 12B、26B-A4B 与 31B（`rows` 为环形缓存的步长 512） |
+
+- **Prefill 步。** 一步如果会在分组内部结束：当它在分组之前的 token 不超过 64 个（且不超过分组的八分之一）时，
+  这一步延伸到分组末尾；否则在分组起点结束，由下一步处理整个分组。这是决定步长的最后一道规则，排在与 decode 并行
+  时的上限、平均份额、检查点边界和规范分块之后，单独的请求与并行的请求都一样。从分组起点开始的一步会取下整个分组，
+  可以超过 `TS_SCHED_PREFILL_CHUNK` 和 `TS_SCHED_MIXED_PREFILL_TOKENS`。
+- **分组放不下时。** 如果一步在其他 prompt 工作之后剩余的空间放不下分组，分组等到下一步并排在最前（每个请求只记录
+  一次日志）。大于 `TS_SCHED_MAX_BATCHED_TOKENS` 的分组照样执行，作为该步唯一的 prompt 工作，并在日志中说明一次：预算
+  只决定一步取多少 token，而模型只声明它能在一次前向中算完的分组。分组绝不会被切开，也不会有请求因此被拒绝。
+- **重放与复用。** 执行器重放丢失的尾部时按同样的方式切分。被复用的前缀不会结束在请求的某个分组内部：它会退回到
+  分组起点，因为该分组的缓存行是在没有请求中切点之后各行的情况下计算的。被复用的前缀也不会包含读取过请求中不存在的
+  多模态内容的行：在 `JointWindows` 下，前缀缓存按窗口为 span 命名，每一部分都与同一窗口中位于它之后的多模态内容一起
+  命名（`MediaStepPlanner.CacheSpans`），因此如果一个 prompt 在某个窗口中去掉、替换或增加了靠后的图片，该窗口中靠前的
+  图片会重新计算。
+- **模型内部。** 长于环形缓存一步的前向会分成多段执行：一段在会被切开的图像之前结束（`WholeSpans`；行数超过一段
+  容量的图像会被拒绝），或者在网格线上结束（`JointWindows`）。网格线是绝对位置，因此分段不随前向的起点移动。
+
+纯文本 prompt，以及多模态行为因果注意的模型的 prompt，保持原有的分步方式。代价是正在解码的请求要等待一个与分组
+一样长的步：测量结果见 [Gemma 4“图像行如何注意”](models/gemma4_zh-cn.md#图像行如何注意)。
+
 ### 按序列回退路径
 
 回退路径仍运行在 `InferenceEngine` 内部；它不再是服务端外层并发原语。它会把
@@ -298,7 +333,7 @@ logits。不加 gate 时，三轮中仍有一轮改变了 8 请求轮次的输�
 
 | 算法 | 草稿器 |
 |---|---|
-| `draft-head` | 逐 token 草稿头。主干 GGUF 中内嵌的 NextN / MTP（`{arch}.nextn_predict_layers`：Qwen 3.6、Qwen 3.8 27B、GLM 5.2、GLM-5.3，以及共享解码运行时上的 GLM-5.3-Flash）；通过 `--draft-model` 加载的 Gemma 4 独立 EAGLE 风格 `gemma4-assistant` GGUF，其草稿层读取**目标**最后一个 local / global 层的 KV（自身无 K/V）；通过 `--draft-model` 加载的 Qwen 3.8 Flash Next 共享 MTP 头 GGUF，它保留自己的 K/V，因此只对从位置 0 开始 prefill 的请求投机。 |
+| `draft-head` | 逐 token 草稿头。主干 GGUF 中内嵌的 NextN / MTP（`{arch}.nextn_predict_layers`：Qwen 3.6、Qwen 3.8 27B、GLM 5.2、GLM-5.3，以及共享解码运行时上的 GLM-5.3-Flash）；通过 `--draft-model` 加载的 Gemma 4 独立 EAGLE 风格 `gemma4-assistant` GGUF，其草稿层读取**目标**最后一个 local / global 层的 KV（自身无 K/V）；通过 `--draft-model` 加载的 Qwen 3.8 Flash Next 共享 MTP 头 GGUF，它保留自己的 K/V，因此只对从位置 0 开始 prefill 的请求投机。服务端和 CLI 只在本次运行用内嵌模块起草时（`--spec`，算法为 `auto` 或 `draft-head`）加载它；其他运行把它的权重留在文件里，请求的 slot 也不保留它的行。 |
 | `block` | 通过 `--draft-model` 加载的块级草稿器：用于 Muse-Glimmer 与 Qwen 3.5 家族的 DFlash / DFlash2。DeepSeek V4.1 的 DSpark：`deepseek41-dspark` 草稿器或 1017 的 `dflash` 导出，在每个后端上。 |
 | `ngram` | 无需权重：在序列自身的 token 上做后缀匹配。 |
 
@@ -316,13 +351,48 @@ Hunyuan Dense 没有实现投机主干，对任何算法（包括 n-gram）都�
 前缀缓存；Qwen 3.5 家族的 NextN 头会在复用前缀之后重启自己的私有缓存（见
 [Arming after a reused KV prefix](speculative_decoding.md#arming-after-a-reused-kv-prefix)，英文）。
 
+### 投机成本表与首次启动
+
+投机步起草多少、验证多少行，由一张实测的成本表决定（`SpeculationCostTable`，见
+[Windows and drafts from measured cost](speculative_decoding.md#windows-and-drafts-from-measured-cost)，英文）：各行数的验证步、
+草稿过程、普通解码步，以及 2、4、8、16 条序列同时运行的步各需多少时间。模型与其草稿器在某个设备上首次启动时测量一次并写入磁盘，
+之后的启动直接读取。`config/` 中的预设在一张 A40 上（`ggml_cuda`，模型文件已在页缓存中；从启动到 `/health` 首次应答；四次启动的中位数，
+Qwen4-35B-A3B 需要测量时为五次，26B-A4B 读取成本表时为一次）：
+
+| 模型 | 测量 | 就绪（需要测量） | 就绪（读取成本表） |
+|---|---|---|---|
+| Gemma 4 E4B Q8_0 | 2.9 秒 | 5.8 秒 | 2.7 秒 |
+| Gemma 4 26B-A4B UD-Q4_K_XL | 3.3 秒 | 7.1 秒 | 3.7 秒 |
+| Qwen4-35B-A3B UD-Q4_K_XL，DFlash2 | 8.2 秒 | 13.0 秒 | 4.8 秒 |
+
+某个构建的第一次启动还要多 1.2 到 2.7 秒（每个模型两到三次启动）：它还要编译启动所用的方法，并为之后的启动记录下来。
+
+每张表是一个约 2 KB 的 JSON 文件 `<model>-<hash>.json`，位于 `TENSORSHARP_SPEC_COSTS_DIR` 或 `~/.cache/tensorsharp/spec-costs/`
+（遵循 `XDG_CACHE_HOME`）。它的键包含模型文件、架构、草稿器、后端、处理器与进程可用的线程数、`CUDA_VISIBLE_DEVICES`、模型所用每个 GPU 的名称、
+调度器同时运行的最大序列数（`TS_SCHED_MAX_RUNNING_SEQS`）以及构建；其中任何一项不同（例如更新 TensorSharp 之后），启动时都会重新测量
+并另存一个文件。加载日志会写明是哪种情况：`Speculation costs: measured in N ms, written to PATH` 或 `Speculation costs: read PATH`。
+删除该文件即可重新测量。
+
+**在容器中**，主目录每次启动都是新的，因此每次启动都会测量。请把成本表的目录放在服务器用户可写的挂载上：新建的命名卷属于 root，而
+`TensorSharp.Server.Host/Dockers` 的镜像以 uid 1000 运行。启动所用方法与 CUDA 内核的记录也可以放到同一个挂载上
+（`TENSORSHARP_JIT_PROFILE_DIR`；默认在服务器二进制旁，也就是容器自己的可写层里）：
+
+```bash
+docker run ... -v /srv/tensorsharp-cache:/cache \
+  -e TENSORSHARP_SPEC_COSTS_DIR=/cache/spec-costs -e TENSORSHARP_JIT_PROFILE_DIR=/cache/jit-profiles ...
+```
+
+同一镜像在同类机器上的下一个容器会直接读取它们：键中不含主机名，而每个容器都会得到新的主机名。以上由代码得出，尚未在容器中实际验证。
+目录不可写时，只是每次启动各自测量（加载日志中为 `not written: this launch only`）。`TS_SPEC_ADAPTIVE=0` 跳过测量，同时也放弃了它的用途：
+按实测成本选择的窗口与草稿长度，以及成本调节器。
+
 ## 模型状态
 
 `--no-continuous-batching`（`TS_SCHED_DISABLE_BATCHED=1`）会让所有模型都走按序列路径。
 
 | 模型家族 | 批处理 / 分页状态 | 子开关 |
 |---|---|---|
-| Mistral 3 | 默认 `ForwardBatch` 路径。使用分页 K/V、YaRN 感知位置、原生分页注意力，并在 prompt 准备后注入视觉 embedding。已在 Ministral-3-14B 上验证；长上下文原生分页注意力比旧按序列 GGML 路径快约 21%。 | `TS_PAGED_ATTN_KERNEL` 选择 `native`、`tensor` 或 `managed`。 |
+| Mistral 3 | 默认 `ForwardBatch` 路径。使用分页 K/V、YaRN 感知位置、原生分页注意力，并在 prompt 准备后注入视觉 embedding。已在 Ministral-3-14B 上验证；长上下文原生分页注意力比旧按序列 GGML 路径快约 21%。 | 无 |
 | Gemma 4 | 共享解码器运行时的批处理步骤（`Gemma4RuntimeModel`）：覆盖所有检查点（带 per-layer embedding 与 KV 共享层的 E2B/E4B、12B/31B、26B-A4B MoE）、多模态提示、块量化缓存与投机解码（通过 `--draft-model` 加载 `gemma4-assistant` 草稿头、n-gram、DFlash）。 | `--no-continuous-batching` 以及运行时自身的开关。 |
 | Qwen 3.5 / 3.6 / 3.8 family | 共享解码器运行时（`Qwen35RuntimeModel`）。每个请求有自己的 slot：attention K/V 加上 GatedDeltaNet 递归状态。运行中请求的 decode 与 verify 步作为一张图执行（GGML 上为分页批量前向，其他后端为按 slot 的程序）。已结束的会话与共享前缀检查点由 radix 前缀缓存保留，仅限精确前缀，因为递归无法回退。投机使用内嵌的 NextN/MTP 块、DFlash / DFlash2 草稿器或 n-gram。所有后端（包括 `--backend cuda` 上的稠密 NVFP4 检查点）都运行这一运行时。 | `TS_RETAINED_FUSED_CACHE_MAX=0` 关闭保留；`--spec` 开启投机。 |
 | GPT OSS | 共享解码运行时（`GptOssRuntimeModel`）。每个请求有自己的 slot，K/V 常驻设备；每个偶数层的 128 token 滑动窗口保存在 768 单元的环中。运行中请求的 prompt 分块与 decode 行在所有后端上作为一张图执行，`--tp` 与 `--layer-split` 下同样如此。已结束的会话与检查点通过运行时的 holder 适配器保留（捕获、克隆、交接 holder、导出 / 导入）；不提供 K/V 块快照，因为环不按位置寻址。投机使用 n-gram 草稿或 gpt-oss-20b DFlash 草稿器（`--draft-model`）。在一张 A40 上，服务端在 `ggml_cuda` 上 8 个并发请求的合计 decode 为 230.4 tok/s，已删除的旧模型为 151.0 tok/s（[模型卡](models/gptoss_zh-cn.md)）。 | 与其他运行时家族相同：`--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED`。 |
@@ -411,6 +481,27 @@ slot 需要更多空间时一次扩容一个缓存张量，所以扩容只需要
 通常放得进它的 slot 已有的容量档。备用 slot 不会大于请求用过的最大的短 slot（结束时以副本保留的 slot，K/V 不超过
 512 MiB），所以长会话不会留下数 GB 的备用 slot；已结束请求的 slot 只有在设备除预留余量和一个提示步骤之外还能再空出同样
 大小时才放回池中。请求生成的 token 与它的 slot 得到的容量无关。
+
+在 `--backend ggml_cuda` 与 `ggml_vulkan` 上，slot 的设备副本是主机张量的镜像，slot 按请求的预留量创建。请求的 slot（新建、从缓存前缀
+克隆或扩容）在分配之前先收回运行中请求用不到的显存，同样是代价最小的先放弃，并且只收回所缺的部分：保留的图计算缓冲区、池中 slot 的副本、
+没有运行中请求会重放的计算图，然后是前缀缓存保留的已结束会话，最久未使用的先处理。只要进程在其内存上限（内存 cgroup 的上限，并留出
+2 GiB 与上限的 1/16 中较大者）内放得下，会话的行就移到主机，下一轮再上传回来；放不下时，最旧的会话被释放，它们的下一轮重新做 prefill。
+新请求所延续的状态绝不会为它自己而释放。stderr 会用一行说明移动或释放了几个会话、为了什么。提示末尾的检查点以同样方式腾出空间，但只在
+已结束会话占用的显存足以补上所缺时才这样做，否则不建立该检查点。有其他请求在运行时，仍放不下的 slot 等待其中
+一个结束；只有它自己时，设备放不下其 slot 的请求在提示运行之前就被拒绝，并给出它需要的字节数与空闲的字节数（服务端返回 HTTP 507），
+下一个请求照常运行。
+
+计算图分配不到显存的步收回同样的内容，以及运行中请求在两个验证窗口之间保留的验证缓冲区，然后重新运行。仍分配不到显存的投机验证会被
+放弃：它的请求从窗口之前的状态起普通解码，并且在这些请求结束之前，所有请求的验证合计不超过该窗口一半的行数。此后每连续再被放弃一次，
+同样多的请求一起再次尝试完整窗口之前须先结束的请求数就加倍。如果一步因分配不到显存而没有运行任何请求的任何一行（无论这一步分成几次
+前向，例如提示与回复分开运行），最晚到达的请求交还它的 slot，等另一个请求结束后重新计算它的提示与输出：不会重复发送已发送的 token，它所
+延续的会话仍然保留。因此不会反复执行毫无进展的步；只有设备上仅剩一个请求时才以该错误结束。（正在生成语音的回复会被跳过，与块池压力下相同。）
+
+请求中的图片与录音以同样方式腾出空间，与模型家族的编码器无关：编码之前设备空闲显存少于一个 slot 的余量时，以及编码器的计算图分配不到显存时。
+请求所延续的会话的缓存状态绝不会为它而释放。编码器的权重随它编码的第一个媒体上传到设备，上传之前先腾出它们所需的空间；有其他请求运行时，上传后仍留出一个 slot 的余量。
+显存被运行中的请求占用时，媒体编码等待其中一个结束，期间新接纳的 slot 会留出这部分空间；没有
+其他请求运行时编码器仍分配不到显存，请求同样以 HTTP 507 被拒绝。运行已编码行的提示词步分配不到计算图显存时处理方式相同；多设备模型则直接拒绝。（直接 CUDA 后端像其分配器那样收回空闲 slot。MLX、托管的 `cpu` 后端、跨多个节点服务的
+模型，以及不在共享解码运行时上的 MiniMax-M3 与 Muse Spark，不收回显存，直接拒绝。）
 
 ### 跨请求的提示复用：会话作用域与媒体身份
 
@@ -502,9 +593,9 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `TS_SCHED_DISABLE_BATCHED` | `0` | 设为 `1` 后，即使模型实现了 `IBatchedPagedModel` 也强制按序列 KV-swap 回退。 |
-| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | 每步 token 预算。 |
+| `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | 每步 token 预算。模型一起读取的多模态行分组（见[带多模态输入的 prompt](#带多模态输入的-prompt分步不落在模型一起读取的行之间)）即使大于该值也在一步内完成。 |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | 最大同时执行序列数。 |
-| `TS_SCHED_PREFILL_CHUNK` | `256` | 存在活跃 decode 时每请求的 prefill 上限；仅 prefill 的步骤会公平分配完整 token 预算。服务端参数：`--prefill-chunk-size N`。 |
+| `TS_SCHED_PREFILL_CHUNK` | `256` | 存在活跃 decode 时每请求的 prefill 上限；仅 prefill 的步骤会公平分配完整 token 预算。一步不会在模型一起读取的多模态行分组内部结束：它会取下整个分组，可以超过该上限。服务端参数：`--prefill-chunk-size N`。 |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | solo（无争用）请求的每步 prefill 上限——以大分块把 prompt 送入融合整图 prefill 路径。受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束。有自己单请求步长的模型（`ISoloPrefillBudgetModel`）——启用流水化 prefill 的 Muse Spark，以及在 `ggml_cuda`、`ggml_vulkan` 和 `cuda` 上以本机 `--layer-split` 分段运行的共享解码运行时（直到有 prompt 被草稿器跟随为止）：8192 token，不超过 2048 的余量并入前一步——在未设置该变量时自行决定步长，且步长可超过 `TS_SCHED_MAX_BATCHED_TOKENS`；设置了该变量则按此处所述生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。引擎日志会说明当前生效的是哪条规则。 |
 | `TS_SCHED_NUM_BLOCKS` | `256` | 引擎块池物理块数。 |
 | `TS_SCHED_BLOCK_SIZE` | 只靠页面复用的家族（Hunyuan Dense、Mistral 3）为 `16`，其余为 `256` | 每块 token 数。只靠整页做跨请求复用的家族按这个粒度复用：块大小为 256 时，短于一块的一轮什么都复用不了。 |
@@ -516,7 +607,7 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 | `TS_RETAINED_FUSED_CACHE_MAX` | 运行中请求上限，至少 `4` | 对声明支持保留 holder 的模型，为下一轮保留多少个已结束会话的终态：Gemma 4 K/V、Qwen 3.5/3.6/3.8 的 attention K/V 与 GDN 递归状态、Qwen 3.8 Flash Next 的按序列 holder、DeepSeek V4.1 的运行时 slot，以及 GLM-5.2 / GLM-5.3（`glm-dsa`）交出的原生 slot。每个都会占用模型完整的 per-request 续接状态。未设置时跟随 `TS_SCHED_MAX_RUNNING_SEQS`，使每个并行运行的请求都保有自己的终态；`0` 关闭保留。 |
 | `TS_PREFIX_CHECKPOINTS_MAX` | `4` | Radix 树在共享提示前缀结束处（由 chat 层在请求上标记的边界）保留多少个模型完整状态的检查点；每个新会话从其中一个的副本开始。适用于能复制自身状态的模型（GGML 后端上的 Gemma 4；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，只要其 slot 的递归状态可复制，多节点流水线除外）。一个提示在每个声明的边界（系统指令末尾与整个共享前缀末尾）各发布一个检查点，因此 4 可覆盖同时预热两种思考模式的主机；`0` 关闭检查点。 |
 | `TS_MM_EMBEDDING_CACHE_MB` | 主机内存的 1/64，512-4096 MB | 视觉/音频嵌入缓存的字节预算，缓存以媒体内容（SHA-256）为键；超出后淘汰没有被已准备提示引用的最近最少使用条目。 |
-| `TS_KV_INITIAL_TOKENS` | `0` | 缓存创建时、任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口）。在 `--backend cuda` 上，共享解码运行时让每个请求都在自己的 slot 里运行，因此取 `0` 时它的主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（1,024 个单元）起步，`MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。 |
+| `TS_KV_INITIAL_TOKENS` | `0` | 缓存创建时、任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口）。在 `--backend cuda`、`ggml_cuda` 与 `ggml_vulkan` 上，共享解码运行时让每个请求都在自己的 slot 里运行，因此取 `0` 时它的主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（`cuda` 上 1,024 个单元，另两个后端 512 个）起步，`MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。 |
 | `TS_KV_GENERATION_RESERVE_MAX` | `0` | 请求预先保留的 K/V（prompt + max_new_tokens）中生成部分的上限；`0` = 不限制。超过上限后缓存按需增长。没有输出上限的请求（请求与 `--max-tokens` 都未设置）无论此值如何，都只预留提示词加 4,096 个生成 token（若此值更小则用此值），并随生成逐步扩大（每次翻倍，至多增加 32,768）；设备放不下这份扩容时，它只扩到本步所需；连这也放不下时，它保留槽位等待；所有运行中的请求都在等待时，最年轻的请求被抢占，重新接纳后重新计算其提示词与已生成的输出。只有提示词加输出在设备上单独运行也放不下的请求才会失败，并给出具体数字。 |
 | `TS_KV_HOLDER_POOL_MAX` | `64` | 模型最多可停放多少个已释放的 per-request holder 以待复用；停放期间每个都占用其完整 K/V 分配。 |
 | `TS_SPEC` | `0` | `1` 为单序列启用投机解码（`--spec`）。 |
@@ -530,7 +621,8 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 宿主可以给引擎挂上一个 `IPrefixCheckpointStore`（`InferenceEngine.PrefixCheckpointStore`，
 或 TensorSharp.Chat 中的 `InferenceEngineHost.PrefixCheckpointStore`），让共享前缀检查点
 在进程之外保留：执行器在接纳一个共享前缀尚无内存中检查点的请求时读取已保存的检查点，并在
-取得检查点的那一刻写入一份；字节格式由模型家族自己负责（`IBatchedPagedModel.TryExportRetainedCache`
+没有请求运行时写出新取得的检查点（逐个缓存地写，期间到达的请求最多等待几毫秒；在此之前就被
+前缀缓存淘汰的检查点，只有被其他请求使用过才会写文件）；字节格式由模型家族自己负责（`IBatchedPagedModel.TryExportRetainedCache`
 / `TryImportRetainedCache`，Qwen 3.5/3.6 与 Gemma 4 已实现）并在读入时校验。`PrefixCheckpointFileStore`
 （`TensorSharp.Runtime.Scheduling`）是基于文件的实现，每个模型最多保留两个文件，它让启动后的第一条消息和第二条
 一样快。服务端为启动模型挂上它，文件放在二进制旁的 `prefix-cache/<模型文件名>-<哈希>/` 下（可用

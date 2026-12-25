@@ -530,7 +530,8 @@ CPU kernels) were deleted once their outputs were frozen.
 Runtime pieces added for it, all family-neutral: `SamplingRecipe` dynamic-shift and node-set schedules with token-dependent
 sigmas (`SigmasFor(steps, tokens)`), per-request noise (`IDiffusionFamily.Noise(request)`), `IDenoiser.FinishRequest`,
 canvas-aware reference policies, `IResidentComponent.ReleaseAfterPhase`, `SharedDiffusion/PhiloxNoise` (also LTX-2.5's and
-MiniMax-H3's draws), `GraphFusion.PairRotary` (served by the managed executor), `GraphOp.Gelu` and `GraphOp.Pad` on the
+MiniMax-H3's draws), `GraphFusion.PairRotary` (`GraphDitRegions.PairRotary`: served by the managed executor in one pass
+and lowered by the GGML executor, see [The pair rotary on the GGML executor](#the-pair-rotary-on-the-ggml-executor)), `GraphOp.Gelu` and `GraphOp.Pad` on the
 tensor executors, a recycling CPU allocator for the managed executor's step buffers, and per-program wide-token tuning: the
 CUDA offload's choices that were the native graph's (Q4_K and Q6_K products on cuBLAS from 256 rows, strided-Q cuDNN
 attention, BF16 products on float weights) are neither a family check in native code nor part of the IR. A program names
@@ -558,6 +559,32 @@ numerics: the commit before the deletion (f981cb6) keeps the live A/B tests and 
 The legacy path's tuning switches went with it (`TS_QWEN21_FLASH`, `_PAD_MASK`, `_CUDNN_ATTENTION`, `_CUBLAS_MATMUL`,
 `_CUBLAS_MIN_ROWS`, `_GRAPH_REUSE`, `_GRAPH_TRACE`, `_PREFIX_CACHE`, `_PREFIX_CACHE_TYPE`, `_PREFIX_CACHE_MAX_MIB`, the seven
 `_CPU_*` and `_MEMORY`); `RemovedCliFlags` refuses each at startup with what to do instead.
+
+#### The pair rotary on the GGML executor
+
+`GraphFusion.PairRotary` rotates q and k pair by pair from tables and writes each head's even results, then its odd ones
+(`GraphDitRegions.PairRotary`; Qwen-Image-2.1's 64 rotations a step, and Wan's on the GGML backends). Its reference ops are
+the retired native graph's: stride-2 views `[1, D/2, heads, rows]` of the interleaved pairs, four MULs, a SUB, an ADD and a
+CONCAT. Each row of those views holds one value. ggml-metal's binary kernels dispatch a threadgroup a row, so a node cost
+about 8 ms on an M5 Pro for the 8.5 million values of a 1024x1024 picture: 48 ms a rotation and 3.1 s of a 7.8 s
+Qwen-Image-2.1-Turbo step. The graph builder lowers the region instead (`try_lower_pair_rotary` in
+`ggml_ops_graph_builder.cpp`), and every form rounds each of the four products and the two sums on its own, in the ops'
+operand order, so the result is the ops' bit for bit:
+
+| Backend | Form | One rotation of `[128, 32, 4135]` |
+|---|---|---|
+| `ggml_metal` | one node of the DiT offload (`H3_FUSED_PAIR_ROTARY`: `tsg_dit_pair_rotary_f32` in `tsm/kernels/tsg_dit_segments.metal`, a thread a pair, queued between the graph's stretches as the segment nodes are) | 0.51 ms (the ops 47.95 ms) on an M5 Pro |
+| `ggml_metal`, a graph that cannot hold the node: a rank's graph of a ranked run (`TSGgml_GraphRanked`) or one with TensorSharp's own graph ops | rows of half a head on ggml's kernels: one CONT of the transposed `[2, pairs]` view splits the pairs, each table multiplies both halves in one MUL, then the ops' SUB, ADD and CONCAT | 5.90 ms |
+| `ggml_cuda`, a `WideTokenProducts` program (its run already takes the DiT offload) | the same node on a kernel in `tsg_cuda_h3_fused.cu` | 0.25 ms (the ops 1.27 ms) on an RTX PRO 4000 Blackwell |
+| `ggml_cuda` otherwise, `ggml_cpu`, `ggml_vulkan` | the ops | ggml-cpu runs the ops and the rows alike (18 against 19 ms) and ggml-cuda the ops a little faster (1.26 against 1.42 ms, quiet tickets on the RTX PRO 4000 Blackwell); the rows are not measured on Vulkan |
+
+With the node, the cached step of the real Turbo Q5_K_S transformer at 1024x1024 on the M5 Pro went from 7.83 s to 4.83 s
+(`eng/validation/QwenImage21DenoiserAB`, two rounds of three cached steps each, velocities bit-identical to main's on all
+four steps); the rows form alone gave 5.17 s. `GraphPairRotaryLoweringTests` holds every form to the ops' bits and to a
+single-precision oracle, and reads the plan's census so that a backend that fell back to the ops fails. What the node does
+not take is the RMS norm and its weight in front of the rotation and the F16 cast of K behind it, which
+stable-diffusion.cpp's Metal kernel fuses with it: a fused norm would round differently from ggml's own, and in main's
+node profile of the step those passes are small (RMS_NORM 41 ms, all of the step's copies and casts 160 ms).
 
 ### 3.11 MiniMax-H3 video on the runtime (as built)
 
@@ -741,7 +768,7 @@ GGML backends, and `WanDirectT5` / `WanDirectVae` on `cuda` and `cpu`.
 | Pipeline | `DiffusionVideoPipeline` with the phases Condition, EncodeReferences (the first frame, image-to-video only), Denoise and Decode. Every component releases its device memory after its phase (`ReleaseAfterPhase`), as the retired pipeline released each network before the next one ran. The progress lines, the ETA and the heartbeat (`TS_WAN_HEARTBEAT_S`) print as before |
 | Family | `WanFamily` (`IVideoDiffusionFamily`) holds the retired pipeline's request resolution: size and frame snapping, each variant's recipe, a distilled checkpoint's or LoRA's step count with guidance off, and the cfg-cache stride. It also holds the schedules (`WanSchedule.UniPC` / `Euler`, the retired schedulers' sigmas and timesteps) and `WanNoise` (the retired seeded Box-Muller stream). TI2V image-to-video replaces the first latent frame before every step and runs its tokens at t = 0. A14B gets its 36-channel condition (mask plus the VAE-encoded clip) and picks the expert by `t < boundary` |
 | Samplers | `UniPCFlowSampler` (new: the retired UniPC multistep, order 2, `bh2`, lower order on the final step) and `EulerFlowSampler` |
-| Denoiser | `WanDenoiser` runs the conditional and unconditional passes per step, the CFG combine in the retired arithmetic, and the cfg-cache stride's cached direction. For A14B it holds both experts and releases the first at the switch. `WanTransformer` emits the DiT as one replayable `GraphProgram` per geometry. On the GGML executor the program is the retired native graph node for node, with no regions (`EmitGgml`): F16 K/V flash attention where ggml supports the shape (materialized attention otherwise), FFN token chunks of 256 MB, and TI2V's two modulation segments as views. On the tensor executors (`EmitDirect`) the program has wide-token regions, which the retired direct DiT's kernels serve: `LayerNormModulate` (the layer-norm form of `AdaLnModulate`: a plain layer norm, then each segment's `n + n * scale + shift` from the table), `RowNorm` (the q/k RMS norms and norm3's affine), `PairRotaryAttention` (new: Wan's pair-interleaved RoPE, then F32 attention with the retired routing; on CUDA the fused kernel, or chunked GEMMs with half operands past 100 GFLOP), `GatedResidual` and `LoraLinear`. Products go through `DirectProducts`, resident and quantized on CUDA (`CudaGraphExecutor.ResidentDirectProducts`). On the tensor executors a geometry's later predictions rerun the trace that ran its first one, writing only the new values (as LTX's denoiser does). That trace binds the tokens and conditioning as device tensors the transformer owns, uploaded from the caller's arrays each prediction, and the rotary tables once a request. The session's host copy of every F32 input, about 13 MB a pass at 2,730 tokens, had held the device idle between passes |
+| Denoiser | `WanDenoiser` runs the conditional and unconditional passes per step, the CFG combine in the retired arithmetic, and the cfg-cache stride's cached direction. For A14B it holds both experts and releases the first at the switch. `WanTransformer` emits the DiT as one replayable `GraphProgram` per geometry. On the GGML executor the program is the retired native graph node for node (`EmitGgml`), its pair rotary a `PairRotary` region over each pair's angle, which the executor lowers to the same bits: F16 K/V flash attention where ggml supports the shape (materialized attention otherwise), FFN token chunks of 256 MB, and TI2V's two modulation segments as views. On the tensor executors (`EmitDirect`) the program has wide-token regions, which the retired direct DiT's kernels serve: `LayerNormModulate` (the layer-norm form of `AdaLnModulate`: a plain layer norm, then each segment's `n + n * scale + shift` from the table), `RowNorm` (the q/k RMS norms and norm3's affine), `PairRotaryAttention` (new: Wan's pair-interleaved RoPE, then F32 attention with the retired routing; on CUDA the fused kernel, or chunked GEMMs with half operands past 100 GFLOP), `GatedResidual` and `LoraLinear`. Products go through `DirectProducts`, resident and quantized on CUDA (`CudaGraphExecutor.ResidentDirectProducts`). On the tensor executors a geometry's later predictions rerun the trace that ran its first one, writing only the new values (as LTX's denoiser does). That trace binds the tokens and conditioning as device tensors the transformer owns, uploaded from the caller's arrays each prediction, and the rotary tables once a request. The session's host copy of every F32 input, about 13 MB a pass at 2,730 tokens, had held the device idle between passes |
 | LoRA | new: `WanLoraSet` as an `AdapterSet`, applied unmerged as `y = W x + b + up(down x)` with strength x alpha / rank folded into `up`. It reads the ComfyUI, PEFT, kohya and diffusers key spellings, and adds `.diff_b` and vector `.diff` terms exactly into the F32 vectors. An A14B plug-in adapts one expert when its config or name says which. The step count comes from the config or the name. Factors are F16 on the GGML GPU backends and F32 elsewhere, bound once per expert and factor format, and released when the set is replaced. The `wan-lora` plug-in type ships with three configs (TI2V-5B Turbo, A14B Lightning high and low) |
 | Components | `WanConditioner` (UMT5-XXL) and `WanVideoCodec` (the VAE's first-frame encode and banded decode) |
 | Placement | one device (`ServingContract.SharedDiffusionRuntime` over `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda` and `ggml_vulkan`); layer split, tensor parallelism and the hybrid are declared gaps |
@@ -822,6 +849,46 @@ ggml):
 Not validated on Metal, Vulkan or MLX hardware (Wan does not run on MLX), nor with A14B T2V or Wan 2.1 14B checkpoints.
 
 ---
+
+### 3.15 Rotated INT8 products (`--diffusion-products int8`, as built)
+
+`--diffusion-products int8` is a *weight form* of the GGML graph executor, not a per-call rounding of the stored rows.
+It is the ConvRot form of ComfyUI's `*_int8_convrot` releases and of stable-diffusion.cpp's `--linear-type i8`,
+written for TensorSharp's own kernels (`TensorSharp.GGML.Native/tsg_int8_rot.h` states the arithmetic):
+
+* **The form.** A projection `W [N, K]` is held as `round(127 · (W R) / peak_n)` in int8 with one F32 peak a row, where
+  `R` is block diagonal and every block is the Kronecker power of the regular Hadamard matrix
+  `H4 = [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]] / 2` (256 inputs a block; 64 where 256 does not divide `K`; a
+  width 64 does not divide stays as stored). `R` is symmetric and orthogonal, so `(W R)(R x) = W x`: the tokens are
+  rotated the same way, rounded to int8 against their own peak, and the product is the int32 sum scaled by the two
+  peaks. The rotation spreads a row's outliers over its block, so the 7 bits are spent on values that are near normal
+  instead of on a few peaks.
+* **Made once, at load.** `IGraphExecutor.PreloadWide` (GGML: `TSGgml_GraphPreloadWideWeights`) is what a denoiser calls
+  for its blocks' projections when it is made resident: the executor converts each one from the pinned GGUF rows on the
+  device (one kernel, `rotq_rows` in `tsg_cuda_int8_rot.cu`, dequantizes Q4_K / Q5_K / Q6_K / Q8_0 / BF16 / F16 / F32
+  exactly as ggml does, rotates in shared memory with radix-4 butterflies and writes the codes; other types are converted
+  on the host through ggml's own `to_float`) and keeps the result in a store keyed by the weight's host bytes
+  (`tsg::int8_rot_of`). The stored K-quant bytes are **not** uploaded for a weight every reader of which is an int8
+  product, so the form replaces the stored copy on the device instead of sitting beside it
+  (`IGraphExecutor.WideWeightBytes` tells the residency plan the form's bytes: one a value, four a row).
+* **In the graph.** The builder lowers a wide program's `MulMat` over such a weight to two DiT-offload nodes
+  (`ggml_ops_dit_offload.cpp`): `H3_FUSED_I8ROT_TOKENS` rotates and rounds the tokens once per distinct input (q, k and
+  v of a block share it; fc2's tokens are read through fc1's SwiGLU by the same pass) and `H3_FUSED_I8ROT_GEMM` is the
+  int8 tensor-core product with the scales in its epilogue. The `SwigluFfn` and `LoraLinear` regions and the
+  power-of-two guard pattern lower the same way; a LoRA update stays unmerged and is added in F32 by the product's own
+  kernel. A weight whose rows were made at load multiplies as the form at any sequence length (the stored bytes are not
+  on the device); a tensor-parallel rank's graph does not use the form (its products run as stored).
+* **Executors.** ggml_cuda on sm_80 and newer (`tsg_cuda_int8_rot.cu` + `tsg_cuda_int8_mma.cuh`), ggml_metal on GPUs
+  with the Metal 4 tensor API (`tsg_rot_rows` in `tsm/kernels/tsg_w8a8.metal`, `tsg_metal_w8a8.mm`), and a host reference
+  (`tsg_int8_rot.cpp`) that is the CPU backend's kernel for published rows and the unit tests' oracle. Every other
+  executor runs the products as stored; the default (`bf16`) is unchanged and byte-identical.
+* **Published files.** `TensorSharp.Runtime/ComfyQuantizedSafetensors.cs` reads the quantized modules of a ComfyUI
+  checkpoint: `int8_tensorwise` (INT8 ConvRot: the I8 rows are used where the file maps them) and the grouped
+  `asym_w4a8_int8`, `w3a8_int8`, `w5a8_int8`, `w6a8_int8` layouts (bit planes, E4M3 group scales, a row scale, an optional
+  codebook), which decode to int8 rows once. The family's weight file exposes each as an I8 tensor and registers its rows
+  (`GgmlInt8Rot.RegisterCodes`): an I8 weight leaf whose bytes are registered multiplies as the form in any program,
+  with or without the option. MiniMax-H3-Image, MiniMax-H3 and Qwen-Image-2.1 load such a file as the denoiser; LoRA
+  plug-ins and `--tp` need a GGUF.
 
 ## 4. Editing: upstream semantics
 

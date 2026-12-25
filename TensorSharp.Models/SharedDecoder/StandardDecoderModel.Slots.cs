@@ -33,9 +33,26 @@ namespace TensorSharp.Models
             public Tensor[][] K;   // [layer][rank]; null rows for layers another node owns or recurrent layers
             public Tensor[][] V;
             public int Capacity;
-            public int Length;
+            public int Length
+            {
+                get => _length;
+                set
+                {
+                    _length = value;
+                    Reached = value == 0 ? 0 : Math.Max(Reached, value);
+                }
+            }
+            private int _length;
+            /// <summary>The end of the furthest row written since the slot was last empty, kept or not: past <see cref="Length"/> where
+            /// a rewind, refused draft rows or a step that ended without memory left it. A sliding window's ring holds the rows before
+            /// this, not before the length, so a rewind asks for this one (<see cref="RingsKeepTruncation"/>).</summary>
+            public int Reached;
             public int Touched = int.MaxValue;     // positions its writes reached since its last zero (see _cacheTouched)
             public RecurrentState[][] Recurrent;   // [layer][rank]; hybrid stacks only
+            /// <summary>A step over several stages ended for want of device memory on a later one, after earlier ones had moved the
+            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/> or written its rings' rows from before it over: no
+            /// step may run on it again (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
+            public bool StatesAhead;
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
             public int DraftStart;                 // the draft layers attend to rows from here on
@@ -45,7 +62,8 @@ namespace TensorSharp.Models
             public bool Spare;                     // made ahead of a request (no recordings bind it yet), see ReplenishSpareSlot
             public Tensor DraftCarry;              // the trunk's last followed row's stream (the next followed row's input)
             public long RetainedAt;                // when it entered the retained set (the oldest goes first under pressure)
-            public bool DeviceCopiesDropped;       // DropIdleSlotDeviceCopies dropped its device copies: its next graph uploads them again
+            public bool DeviceCopiesDropped;       // DropSlotDeviceCopies dropped its device copies: its next graph uploads them again
+            public bool DeviceCopiesRefused;       // the device had no memory for a new slot's copies (PlaceRefusedCopies)
             /// <summary>A block drafter's KV ring as a slot (StandardDecoderModel.BlockDraft.cs): no request owns it, it holds no
             /// recurrent state, and its steps' inputs are functions of their positions alone, so a step kept over it may run at
             /// any position (<see cref="GraphStep.TryRebase"/>).</summary>
@@ -363,6 +381,7 @@ namespace TensorSharp.Models
             V = _cacheV,
             Capacity = _cacheCapacity,
             Length = _cacheSeqLen,
+            Reached = Math.Max(_cacheReached, _cacheSeqLen),
             Touched = _cacheTouched,
             Recurrent = _recurrentPrimary,
             DeviceDirty = _cacheDeviceDirty,
@@ -381,6 +400,7 @@ namespace TensorSharp.Models
             _cacheV = slot.V;
             _cacheCapacity = slot.Capacity;
             _cacheSeqLen = slot.Length;
+            _cacheReached = slot.Reached;
             _cacheTouched = slot.Touched;
             _recurrentPrimary = slot.Recurrent;
             _cacheDeviceDirty = slot.DeviceDirty;
@@ -513,7 +533,7 @@ namespace TensorSharp.Models
         {
             var slot = new Slot { Capacity = capacity, Recurrent = _anyRecurrent ? NewRecurrentStates() : null };
             (slot.K, slot.V) = AllocateCaches(capacity);
-            PrimeDeviceCopies(slot, overwritten: false);
+            slot.DeviceCopiesRefused = !PrimeDeviceCopies(slot, overwritten: false);
             if (_slotStateBytes < 0) MeasureSlotBytes(slot);
             return slot;
         }
@@ -527,7 +547,7 @@ namespace TensorSharp.Models
         // split's stage or a tensor-parallel rank holds its layers' or heads' part; one device holds all of it.
         private (int Stage, int Rank, long PerToken, long States)[] _slotShares;
 
-        /// <summary>Whether idle slots' device copies are mirrors of host tensors that <see cref="DropIdleSlotDeviceCopies"/> can
+        /// <summary>Whether idle slots' device copies are mirrors of host tensors that <see cref="DropSlotDeviceCopies"/> can
         /// drop: one device, a local layer split's stages or per-rank tensor-parallel graphs' ranks (the native sync and
         /// invalidation visit every device's cache, so each stage's or rank's copies go wherever they live), on an executor
         /// that binds host bytes into separate device copies.</summary>
@@ -643,68 +663,13 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>What the device lacks for <paramref name="needBytes"/> beside its headroom and the bytes reserved on it,
-        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
-        /// cache keeps past each stage's minimum (0 when it fits or is not measured).</summary>
-        private long DeviceDeficit(long needBytes)
-        {
-            if (needBytes <= 0 || DeviceRoomReading() is not { } memory) return 0;
-            // Beside the slot, a narrowest prompt step's compute: admitted where only the slot fit, a request found no room for its
-            // prompt and failed (DeepSeek V4.1 at four requests on an A40).
-            needBytes += NarrowestGgmlPromptStepBytes();
-            long reserved = GgmlReservedBytes;
-            long Short((long Free, long Total) m) => Math.Max(0, needBytes + SlotHeadroom(m.Total) + reserved - m.Free);
-            long deficit = Short(memory);
-            if (deficit > 0 && GgmlBasicOps.ReleaseKeptArenas() > 0 && DeviceRoomReading() is { } after)
-                deficit = Short(after);
-            if (deficit > 0 && DropIdleSlotDeviceCopies() > 0 && DeviceRoomReading() is { } dropped)
-                deficit = Short(dropped);
-            if (deficit > 0 && ReleaseDrafterGraphs() > 0 && DeviceRoomReading() is { } released)
-                deficit = Short(released);
-            return deficit;
-        }
-
         /// <summary>
         /// What the device shortest of room lacks for one more slot of <paramref name="capacity"/> cells beside its headroom
-        /// (0 when every device fits it or none is measured yet). One device: <see cref="DeviceDeficit"/>. A mesh: every device
-        /// that holds part of a slot (<see cref="_slotShares"/>: a stage's layers, a rank's heads) against its own free memory,
-        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
-        /// cache keeps past each stage's minimum (<see cref="ReleaseDrafterGraphs"/>). Before, a tensor-parallel or layer-split model gave every concurrent
-        /// request a slot, and a GPU that filled aborted the process inside ggml.
+        /// (<see cref="SlotShortage"/>), once idle state has given back what it lacks (<see cref="GiveBackIdleDeviceMemory"/>, no
+        /// conversation released: a caller for a request decides that, and the prefix cache evicts by its own order).
         /// </summary>
         private long SlotDeficit(int capacity)
-        {
-            if (_mesh.IsSingleDevice) return DeviceDeficit(SlotDeviceBytes(capacity) + SpeculatingSlotExtraBytes());
-            if (_slotShares == null || _slotShares.Length == 0) return 0;
-            long Worst()
-            {
-                long worst = 0;
-                _slotDeficitDetail = null;
-                foreach (var (stage, rank, perToken, states) in _slotShares)
-                {
-                    if (MeshDeviceMemory(stage, rank) is not { } m) continue;
-                    long need = perToken * capacity + states + SlotMarginBytes;
-                    long shortBy = need + SlotHeadroom(m.Total) - m.Free;
-                    if (shortBy > worst)
-                    {
-                        worst = shortBy;
-                        _slotDeficitDetail = string.Create(CultureInfo.InvariantCulture,
-                            $"device {_mesh.GlobalDevice(stage, rank)} (stage {stage}): {m.Free / 1048576.0:F0} MB free of {m.Total / 1048576.0:F0}, " +
-                            $"its share of the slot {need / 1048576.0:F0} MB ({perToken * capacity / 1048576.0:F0} cache, {states / 1048576.0:F0} states, " +
-                            $"{SlotMarginBytes / 1048576.0:F0} margin) and the headroom {SlotHeadroom(m.Total) / 1048576.0:F0} MB");
-                    }
-                }
-                return worst;
-            }
-            long deficit = Worst();
-            if (deficit > 0 && IsGgmlBackend && GgmlBasicOps.ReleaseKeptArenas() > 0)
-                deficit = Worst();
-            if (deficit > 0 && DropIdleSlotDeviceCopies() > 0)
-                deficit = Worst();
-            if (deficit > 0 && ReleaseDrafterGraphs() > 0)
-                deficit = Worst();
-            return deficit;
-        }
+            => GiveBackIdleDeviceMemory(() => SlotShortage(capacity), ConversationLoss.DeviceCopies, "a request's slot");
 
         /// <summary>The free and total bytes of the mesh's device (<paramref name="stage"/>, <paramref name="rank"/>), or null where
         /// it has none of its own (host memory, simulated devices); tests stand in for it (<see cref="SlotDeviceMemoryForTests"/>).</summary>
@@ -722,75 +687,46 @@ namespace TensorSharp.Models
                 ? (rankFree, rankTotal) : null;
         }
 
-        /// <summary>
-        /// Drops the device copies of the slots no request runs on (finished requests kept for a continuation, pooled ones)
-        /// where the executor keeps separate device copies: their host tensors hold every row and state (synced first), and
-        /// a slot's next graph uploads what it binds (<see cref="DropsIdleSlotMirrors"/>). Kept, they filled the device: fifteen finished Qwen3.8-27B DFlash2
-        /// requests held 6.6 GB of a 24 GB GPU, and four new ones found no memory for their first step. Returns the slots
-        /// dropped.
-        /// </summary>
-        private int DropIdleSlotDeviceCopies()
-        {
-            if (!DropsIdleSlotMirrors) return 0;
-            int dropped = 0;
-            foreach (Slot slot in IdleSlots())
-            {
-                if (slot?.K == null) continue;
-                // An idle slot's verify buffers are allocated again by its next verify; dropped with its copies they had
-                // stayed (two pooled Flash Next MTP slots held 891 MB of them on a full A40).
-                ReleaseWindowBuffers(slot);
-                SyncToHost(slot);
-                foreach (Tensor t in AllCacheTensors(slot.K)) InvalidateTensorDeviceCache(t);
-                foreach (Tensor t in AllCacheTensors(slot.V)) InvalidateTensorDeviceCache(t);
-                if (slot.Recurrent != null)
-                    foreach (RecurrentState[] layer in slot.Recurrent)
-                        if (layer != null)
-                            foreach (RecurrentState state in layer)
-                                if (state != null)
-                                    foreach (Tensor t in state.HostTensors) InvalidateTensorDeviceCache(t);
-                slot.DeviceCopiesDropped = true;
-                dropped++;
-            }
-            if (dropped > 0) ClearGraphCache();
-            return dropped;
-
-            IEnumerable<Slot> IdleSlots()
-            {
-                if (_retainedSlots != null) foreach (Slot s in _retainedSlots.Values) yield return s;
-                if (_slotPool != null) foreach (Slot s in _slotPool) yield return s;
-            }
-        }
-
         /// <summary>The prefix cache evicts finished requests' slots before a new request needs their room: what the device
         /// lacks for one more fresh slot (<see cref="ModelBase.QueryHostMemoryDeficitBytes"/>).</summary>
         /// <remarks>On a device this model manages (<see cref="DeviceRoomManaged"/>, one direct-CUDA device), what the device
         /// lacks of its headroom alone: at admission the incoming request may adopt the very payload a slot's room would evict
         /// (a conversation's next turn takes its finished slot), so a slot's or a prompt step's room is made when it is
-        /// allocated (<see cref="EnsureDeviceRoom"/>), which knows what to keep.</remarks>
+        /// allocated (<see cref="EnsureDeviceRoom"/>), which knows what to keep. The same where idle slots' device copies are
+        /// mirrors of host tensors (<see cref="DropsIdleSlotMirrors"/>: ggml_cuda, ggml_vulkan), whose room every new, cloned or
+        /// adopted slot makes for itself (<see cref="MakeIdleRoom"/>): there the prefix cache is asked for nothing. Asked, it
+        /// gave up conversations a full device gained nothing by (their rows were on the host already), the incoming request's own
+        /// among them.</remarks>
         protected override long DeviceMemoryDeficitBytes()
         {
-            if (AdmitsSlotsByDeviceMemory) return SlotDeficit(FreshSlotTokens);
+            if (AdmitsSlotsByDeviceMemory) return DropsIdleSlotMirrors ? 0 : SlotDeficit(FreshSlotTokens);
             if (!DeviceRoomManaged) return 0;
             var (free, total) = DeviceMemory();
             return total <= 0 ? 0 : Math.Max(0, DeviceHeadroom(total) - free);
         }
 
-        /// <summary><see cref="DeviceMemoryDeficitBytes"/> alone (tests).</summary>
-        internal long DeviceSlotDeficitBytes => DeviceMemoryDeficitBytes();
+        /// <summary>What the device lacks for one more fresh slot, or of its headroom where this model manages it (tests).</summary>
+        internal long DeviceSlotDeficitBytes => AdmitsSlotsByDeviceMemory ? SlotDeficit(FreshSlotTokens) : DeviceMemoryDeficitBytes();
 
         /// <summary>A new request's slot of <paramref name="capacity"/> tokens must fit on the device while other requests
-        /// hold theirs; otherwise it waits for one of them to finish (<see cref="SequenceSlotUnavailableException"/>, which
-        /// the scheduler re-queues). A lone request always gets its slot.</summary>
+        /// hold theirs, after idle state gave back what it lacks (<see cref="MakeIdleRoom"/>); otherwise it waits for one of them to
+        /// finish (<see cref="SequenceSlotUnavailableException"/>, which the scheduler re-queues). A lone request's room is made the
+        /// same way (<see cref="MakeRoomForLoneSlot"/>), and its slot is tried whatever the device reads.</summary>
         private void EnsureDeviceRoomForSlot(string requestId, int capacity)
         {
-            // A pooled slot whose device copies stand costs the device nothing; one whose copies were dropped uploads them again
-            // on its next graph, so it is admitted as a new slot is. Taken unchecked, such slots filled the device: Qwen4-35B-A3B
+            if (!AdmitsSlotsByDeviceMemory || _slots == null) return;
+            if (_slots.Count == 0)
+            {
+                MakeRoomForLoneSlot(requestId, capacity);
+                return;
+            }
+            // A pooled slot whose device copies stand costs the device nothing; one whose copies were dropped has them made again
+            // when it is taken, so it is admitted as a new slot is. Taken unchecked, such slots filled the device: Qwen4-35B-A3B
             // on a 24 GB A5000, eight new requests after a 16K-token prompt took eight pooled slots, their uploads found no
             // memory, and the first step failed and retried (1.7 s to the first token); a later wave aborted in ggml-cuda.
-            if (!AdmitsSlotsByDeviceMemory || _slots == null || _slots.Count == 0
-                || _slotPool?.Exists(p => !p.DeviceCopiesDropped) == true) return;
+            if (_slotPool?.Exists(p => !p.DeviceCopiesDropped) == true) return;
             long need = SlotDeviceBytes(capacity);
-            long deficit = SlotDeficit(capacity);
+            long deficit = MakeIdleRoom(() => SlotShortage(capacity), alone: false, $"{requestId}'s slot");
             LogGgmlDeviceHoldings($"{requestId}'s slot ({need >> 20} MiB, {deficit >> 20} MiB short)");
             if (deficit > 0)
                 throw new SequenceSlotUnavailableException(
@@ -820,9 +756,6 @@ namespace TensorSharp.Models
             return most;
         }
 
-        /// <summary>The device a mesh's last <see cref="SlotDeficit"/> found shortest of room, with its numbers (null: none short).</summary>
-        private string _slotDeficitDetail;
-
         /// <summary>
         /// A fresh slot's graph-bound caches and states get their device copies zero-filled on the device, where the executor
         /// keeps separate device copies (ggml_cuda, ggml_vulkan): the first graph binding them then uploads nothing. Their host
@@ -834,12 +767,18 @@ namespace TensorSharp.Models
         /// primed nothing: on two ggml_cuda GPUs every request's clone of a 3.4K-token prefix uploaded its whole capacity
         /// (Qwen3.5-9B, about 160 MB) before its first token, ~50 ms more than on one GPU.
         /// </summary>
-        private void PrimeDeviceCopies(Slot slot, bool overwritten, bool includeDraft = true)
+        /// <returns>False where one device had no memory for some of the copies (the others may stand): its first graph would
+        /// ask for them again (<see cref="PlaceRefusedCopies"/>). True otherwise, also where none are made here.</returns>
+        private bool PrimeDeviceCopies(Slot slot, bool overwritten, bool includeDraft = true)
         {
-            bool ranked = RankedSlotCopies, staged = _mesh.Stages > 1;
-            if (!IsGgmlBackend || LayerSplitGroup != null || (_mesh.TensorParallel != 1 && !ranked)
-                || GraphExecutor is not { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } })
-                return;
+            bool ranked = RankedSlotCopies, staged = _mesh.Stages > 1, primed = true;
+            if (!IsGgmlBackend || LayerSplitGroup != null || (_mesh.TensorParallel != 1 && !ranked) || !KeepsSlotMirrors)
+                return true;
+            if (InjectedSlotCopyRefusals > 0)
+            {
+                InjectedSlotCopyRefusals--;
+                return false;
+            }
             // Each by the bytes a graph binds it with (ggml's size of the leaf): a cache whole, a state's F32 view by its
             // own elements (the state view of a backing is not the whole storage). The caches and the states each share
             // one device allocation (GgmlBasicOps.ZeroDeviceCopies): a slot's ~80 tensors were as many allocations, 0.7 ms
@@ -869,6 +808,7 @@ namespace TensorSharp.Models
             {
                 if (switches) GgmlBasicOps.SetActiveRank(previous);
             }
+            return primed || !_mesh.IsSingleDevice;   // (the per-key fill serves one device only)
 
             IEnumerable<Tensor> StageRankTensors(Tensor[][] caches, int stage, int rank)
             {
@@ -890,17 +830,21 @@ namespace TensorSharp.Models
                 if (keys.Count > 0 && !GgmlBasicOps.ZeroDeviceCopies(
                         System.Runtime.InteropServices.CollectionsMarshal.AsSpan(keys),
                         System.Runtime.InteropServices.CollectionsMarshal.AsSpan(bytes)))
-                    for (int i = 0; i < keys.Count; i++) GgmlBasicOps.ZeroDeviceCopy(keys[i], bytes[i]);
+                    for (int i = 0; i < keys.Count; i++) primed &= GgmlBasicOps.ZeroDeviceCopy(keys[i], bytes[i]);
                 keys.Clear();
                 bytes.Clear();
             }
         }
 
+        /// <summary>Tests: how many of the next slots' device copies the device refuses (<see cref="PrimeDeviceCopies"/>).</summary>
+        internal int InjectedSlotCopyRefusals { get; set; }
+
         /// <summary>The pooled slot that best holds <paramref name="tokens"/> (the smallest that does, else the largest;
         /// <paramref name="mustFit"/>: null unless one does), emptied but its states as they were; null when the
-        /// pool has none. Among the slots that hold the tokens, a request's own (<paramref name="spare"/> false) takes a slot
-        /// a request ran on - its recordings are parked and adopted where they are - before a spare one; a copy that
-        /// overwrites every byte (true) takes a spare first.</summary>
+        /// pool has none. Among the slots that hold the tokens, one whose device copies stand comes before one whose copies were
+        /// dropped; then a request's own (<paramref name="spare"/> false) takes a slot a request ran on - its recordings are
+        /// parked and adopted where they are - before a spare one; a copy that overwrites every byte (true) takes a spare
+        /// first.</summary>
         private Slot TakePooledSlot(int tokens, bool mustFit, bool spare = false)
         {
             if (_slotPool == null || _slotPool.Count == 0) return null;
@@ -910,6 +854,11 @@ namespace TensorSharp.Models
                 Slot b = _slotPool[pick], c = _slotPool[i];
                 int best = b.Capacity, cap = c.Capacity;
                 bool fits = cap >= tokens, bestFits = best >= tokens;
+                if (fits && bestFits && b.DeviceCopiesDropped != c.DeviceCopiesDropped)
+                {
+                    if (!c.DeviceCopiesDropped) pick = i;
+                    continue;
+                }
                 if (fits && bestFits && b.Spare != c.Spare)
                 {
                     if (c.Spare == spare) pick = i;
@@ -920,13 +869,18 @@ namespace TensorSharp.Models
             Slot pooled = _slotPool[pick];
             if (mustFit && pooled.Capacity < tokens) return null;
             _slotPool.RemoveAt(pick);
-            pooled.DeviceCopiesDropped = false;   // its next graph uploads what it binds
+            // Copies a shortage dropped are zero-filled on the device again, as a fresh slot's are: its host rows are dead, and its
+            // next graph uploaded its whole capacity of them. (A slot too small for the tokens grows: its new caches get theirs then.)
+            if (pooled.DeviceCopiesDropped && pooled.Capacity >= tokens)
+                pooled.DeviceCopiesRefused = !PrimeDeviceCopies(pooled, overwritten: false);
+            pooled.DeviceCopiesDropped = false;
             pooled.Spare = false;
             pooled.Length = 0;
             pooled.DraftStart = 0;
             pooled.DraftFollowed = -1;
             pooled.RopeDelta = 0;
             pooled.VerifyRows = 0;
+            pooled.StatesAhead = false;
             pooled.ReplaySkipped = null;
             return pooled;
         }
@@ -1079,9 +1033,17 @@ namespace TensorSharp.Models
             {
                 // The copy's graph found no device memory (nothing changed: the grown caches were disposed). The cached graphs
                 // and kept arenas are what a step can do without: freed, the growth is tried once more, and a second failure is
-                // the caller's (a request that has run nothing waits, EnsureSequenceSlotHere).
+                // the caller's (a request that has run nothing waits, EnsureSequenceSlotHere). Alone, the request has no one to
+                // wait for: where the device holds the grown caches but not beside the ones their rows are copied from, the rows
+                // go through the host (below), as they do where a slot has no copies on the device.
                 FreeGraphMemory();
-                grown = TryGrowSlotOnDevice(slot, capacity);
+                try { grown = TryGrowSlotOnDevice(slot, capacity); }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && DropsIdleSlotMirrors
+                                                              && _slots is not { Count: > 1 } && HostRoomMadeFor(slot))
+                {
+                    SlotGrowthsThroughHost++;
+                    grown = false;
+                }
             }
             if (grown) return;
             // On a device this model manages the grown caches' room is made first, or the growth fails with what holds the
@@ -1112,7 +1074,7 @@ namespace TensorSharp.Models
                 // mirrors, so binding the first graph does not upload the entire reservation from the host.
                 // A draft head can bind its own zeroed host caches if a later graph needs them.
                 if (slot.Length == 0)
-                    PrimeDeviceCopies(new Slot { K = k, V = v, Capacity = capacity }, overwritten: false, includeDraft: false);
+                    slot.DeviceCopiesRefused = !PrimeDeviceCopies(new Slot { K = k, V = v, Capacity = capacity }, overwritten: false, includeDraft: false);
             }
             finally
             {
@@ -1218,6 +1180,10 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>A lone request's slots whose rows went through the host to grow, the device having no room for both sets of
+        /// caches (tests check the route).</summary>
+        internal int SlotGrowthsThroughHost { get; private set; }
+
         /// <summary>Slots grown a tensor at a time (<see cref="GrowSlotRolling"/>; tests check the route).</summary>
         internal int RollingGrowths { get; private set; }
 
@@ -1295,9 +1261,11 @@ namespace TensorSharp.Models
                 }
             }
             _slots.Remove(requestId);
+            NoteSlotLeft();
             _fittedReservations?.Remove(requestId);
             _slotsPrepared?.Remove(requestId);
             _memoryPromptStepCaps?.Remove(requestId);
+            _clonedFrom?.Remove(requestId);
             RecycleSlot(slot);
             LogDeviceHoldings($"{requestId} released");
         }
@@ -1329,9 +1297,11 @@ namespace TensorSharp.Models
             }
             _retainedSlots.Add(key, Retained(slot));
             _slots.Remove(requestId);
+            NoteSlotLeft();
             _fittedReservations?.Remove(requestId);
             _slotsPrepared?.Remove(requestId);
             _memoryPromptStepCaps?.Remove(requestId);
+            _clonedFrom?.Remove(requestId);
             return true;
         }
 
@@ -1348,6 +1318,7 @@ namespace TensorSharp.Models
             if (_slots.ContainsKey(newRequestId) || string.Equals(_activeKey, newRequestId, StringComparison.Ordinal)) return false;
             _slots.Add(newRequestId, slot);
             _retainedSlots.Remove(retainedKey);
+            slot.DeviceCopiesDropped = false;   // the request's next graph uploads what a shortage moved to the host
             return true;
         }
 
@@ -1408,6 +1379,7 @@ namespace TensorSharp.Models
             DisposeSlot(_spareBuild);
             _spareBuild = null;
             _slots = _retainedSlots = null;
+            _clonedFrom = null;
             _fittedReservations = null;
             _slotsPrepared = null;
             _memoryPromptStepCaps = null;
@@ -1454,8 +1426,10 @@ namespace TensorSharp.Models
         /// <see cref="IUnifiedBatchModel.TryForwardUnified"/>); entries are set to null when no graph captured them.</param>
         /// <remarks>
         /// A step whose graph finds no device memory for its compute buffer (nothing ran) is retried once after the cached
-        /// graphs and kept arenas are freed, then run as two halves of its requests, each the same way. Failed, it failed
-        /// every request it carried: four Qwen3.8-27B DFlash2 prompts on a 24 GB GPU, where Qwen35Model serves them.
+        /// graphs, the running requests' verify buffers and idle state are freed (<see cref="FreeGraphMemory"/>), then run as two
+        /// halves of its requests, each the same way, a lone wide prompt chunk in narrower steps, and a lone step of a few rows once
+        /// more. Failed, it failed every request it carried: four Qwen3.8-27B DFlash2 prompts on a 24 GB GPU, where Qwen35Model
+        /// serves them.
         /// </remarks>
         private bool TryForwardSlots(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features = null, SlotRowIO rowIO = null)
@@ -1478,10 +1452,22 @@ namespace TensorSharp.Models
             // tiers had asserted in host_moe_split_hot_routes on the step after one that found no memory.)
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
-                throw new DeviceMemoryExhaustedException(ex.Message, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
-                    RowsRunSince(requestIds, lengths));
+                throw StepWithoutMemory(ex, chunks.Sum(c => c?.Length ?? 0), RowsRunSince(requestIds, lengths));
             }
             finally { EndSlotReplayCalls(calls); }
+        }
+
+        /// <summary>The failure of a step of <paramref name="rows"/> rows that found no memory for a graph, of which
+        /// <paramref name="rowsRun"/> ran, with the bytes it asked for and the bytes free - once: a part's failure passes here again.</summary>
+        private DeviceMemoryExhaustedException StepWithoutMemory(Exception ex, int rows, IReadOnlyDictionary<string, int> rowsRun)
+        {
+            if (ex is DeviceMemoryExhaustedException { FreeBytes: >= 0 } part)
+                return new DeviceMemoryExhaustedException(part.Message, part.InnerException ?? part, rowsRun, part.NeededBytes, part.FreeBytes);
+            long needed = DeviceMemoryFailure.LargestAllocationAsked(ex.Message), free = IsGgmlBackend && DeviceRoomReading() is { } room ? room.Free : -1;
+            string numbers = free < 0 ? "" : string.Create(CultureInfo.InvariantCulture,
+                $" (a step of {rows:N0} rows asked for {(needed > 0 ? $"{Mib(needed):N0} MiB" : "its compute memory")}, {Mib(free):N0} MiB free)");
+            return new DeviceMemoryExhaustedException(ex.Message + numbers, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
+                rowsRun, needed, free);
         }
 
         /// <summary>Each request's slot length (-1: no slot).</summary>
@@ -1493,15 +1479,43 @@ namespace TensorSharp.Models
             return lengths;
         }
 
-        /// <summary>The rows each request's slot gained since <paramref name="lengths"/> were read.</summary>
+        /// <summary>The rows each request's slot gained since <paramref name="lengths"/> were read, -1 where its states are ahead of
+        /// them (<see cref="Slot.StatesAhead"/>: <see cref="DeviceMemoryExhaustedException.RowsRun"/>).</summary>
         private Dictionary<string, int> RowsRunSince(IReadOnlyList<string> requestIds, int[] lengths)
         {
             var rows = new Dictionary<string, int>(StringComparer.Ordinal);
             int[] now = SlotLengths(requestIds);
             for (int s = 0; s < requestIds.Count; s++)
-                if (lengths[s] >= 0 && now[s] > lengths[s]) rows[requestIds[s]] = now[s] - lengths[s];
+                if (StatesAhead(requestIds[s])) rows[requestIds[s]] = -1;
+                else if (lengths[s] >= 0 && now[s] > lengths[s]) rows[requestIds[s]] = now[s] - lengths[s];
             return rows;
         }
+
+        private bool StatesAhead(string requestId) => TryGetSlot(requestId, out Slot slot) && slot.StatesAhead;
+
+        /// <summary>The recurrent states of these slots have moved past their lengths, and the step ended there. False where they keep
+        /// none, or only what each position wrote in its own place (<see cref="StatesRewindByPosition"/>): the step, whose rows the
+        /// rings hold beside the ones they read, may run again from its start.</summary>
+        private bool MarkStatesAhead(IEnumerable<Slot> slots)
+        {
+            if (!_anyRecurrent || StatesRewindByPosition) return false;
+            bool any = false;
+            foreach (Slot slot in slots) any |= slot.StatesAhead |= slot.Recurrent != null;
+            return any;
+        }
+
+        /// <summary>Whether the rows of a sequence that ran, [<paramref name="start"/>, <paramref name="end"/>), may run again: not on
+        /// recurrent states that took them in, nor where a ring (a sliding window's K/V, a state addressed by position) holds them in
+        /// the places of the positions before <paramref name="start"/> that they read.</summary>
+        private bool MayRunRowsAgain(int start, int end)
+            => end == start || ((!_anyRecurrent || StatesRewindByPosition)
+                && (start == 0 || (RingsKeepTruncation(end, start) && (!_anyRecurrent || LayerStatesKeepTruncation(end, start)))));
+
+        /// <summary>Whether a step of these requests that found no device memory for a graph may run again from its start: not where an
+        /// earlier stage has moved their recurrent states on already (<see cref="Slot.StatesAhead"/>) - run again on those, the step
+        /// gave other logits without a message.</summary>
+        private bool MayRunAgain(Exception ex, IReadOnlyList<string> requestIds)
+            => IsGraphAllocationFailure(ex) && !requestIds.Any(StatesAhead);
 
         private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features, SlotRowIO rowIO)
@@ -1535,17 +1549,18 @@ namespace TensorSharp.Models
                 return ran;
             }
             // (Not on nodes: one node's retry would run steps its peers do not.)
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
+            catch (InvalidOperationException ex) when (!SlotApiAcrossNodes && MayRunAgain(ex, requestIds))
             {
                 LearnPromptRowBytesFromFailure(ex.Message, chunks);
+                ReleaseSettledWindowBuffers();
                 FreeGraphMemory();
                 // What the failed step asked for now sizes it: it runs in rounds the device's room holds.
                 if (PromptRoundRows(chunks) is int fitted and > 0)
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, fitted);
                 try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count > 1)
+                catch (InvalidOperationException again) when (requestIds.Count > 1 && MayRunAgain(again, requestIds))
                 {
-                    FreeGraphMemory();
+                    FreeGraphMemory(last: true);
                     int half = requestIds.Count / 2;
                     // The halves pass the same checks the whole did, so each runs or throws: none declines. A first half that
                     // finds no memory ran nothing; the second still runs, so the step makes what progress it can (the caller
@@ -1560,20 +1575,26 @@ namespace TensorSharp.Models
                     }
                     return first && ForwardPart(half, requestIds.Count - half);
                 }
-                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
+                catch (InvalidOperationException again) when (requestIds.Count == 1 && MayRunAgain(again, requestIds)
                                                               && CanonicalGreedyPrefillChunk == 0
                                                               && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
                 {
                     // A lone prompt chunk whose compute buffer does not fit beside its slot (nothing of it ran: a graph's
                     // build allocates before it runs) halves its width. A half that still does not fit can split again.
                     // The request keeps the resulting bound even with an explicit scheduler step size.
-                    FreeGraphMemory();
+                    FreeGraphMemory(last: true);
                     int rows = chunks[0].Length / 2 / MinMemoryPromptStepRows * MinMemoryPromptStepRows;
-                    if (_useLearnedPromptStepCaps)
-                        (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
-                    else
-                        _legacyMemoryPromptStepCap = rows;
+                    (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
+                }
+                catch (InvalidOperationException again) when (requestIds.Count == 1 && MayRunAgain(again, requestIds))
+                {
+                    // A lone step with nothing to halve, a reply's next token most often: conversations the host cannot take go for
+                    // it, as many as what it asked for lacks. Tried only with those that can move, it failed its request beside
+                    // them on a host without room.
+                    long needed = Math.Max(0, DeviceMemoryFailure.LargestAllocationAsked(again.Message)) + 2 * PromptRunFloorBytes;
+                    FreeGraphMemory(last: true, shortBy: () => DeviceRoomReading() is { } m ? needed - m.Free : long.MaxValue);
+                    return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO);
                 }
             }
 
@@ -1604,8 +1625,10 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// A batched step whose chunks hold more rows of a sequence than its sliding-window rings hold beside their window, as
-        /// rounds of at most <see cref="MaxSequenceStepRows"/> rows a sequence (StandardDecoderModel.SlidingRings.cs): round k
-        /// carries piece k of every chunk that has one, and each sequence's logits come from the round of its last piece.
+        /// rounds of at most <see cref="MaxSequenceStepRows"/> rows a sequence (StandardDecoderModel.SlidingRings.cs). The chunks
+        /// end together: the last round carries every chunk's last piece (the decode rows of a mixed step among them) and gives
+        /// every sequence's logits; the rounds before it run no head, nor the layers only the head would read
+        /// (<see cref="UnreadStreamFrom"/>), and overlap on the device where the family's do.
         /// Declines (nothing run) where the first round does. With <paramref name="stepRows"/>, rounds of that many rows: a lone
         /// prompt step the model chose for its pipeline that did not pipeline.
         /// </summary>
@@ -1640,9 +1663,11 @@ namespace TensorSharp.Models
                     else FollowPlainPrompt(requestIds[s], followedEnds[s]);
                 }
             }
-            // Plain prompts' rounds overlap on the device (IGraphExecutor.OverlapSteps): a round that ends no request's chunk runs
-            // no head and hands the host nothing, so its run returns with its work queued while the next round is embedded,
-            // traced and built. The slots hold their whole chunks first, so no round grows them.
+            // Nothing reads the logits of a round before the last (a round that captures features keeps its request).
+            bool headless = !wantsFeatures && CaptureLayersForTests == null && SupportsUnifiedPrefillWithoutLogits && !UnreadStreamPruningDisabledForTests;
+            // Plain prompts' rounds overlap on the device (IGraphExecutor.OverlapSteps): a round before the last hands the host
+            // nothing, so its run returns with its work queued while the next round is embedded, traced and built. The slots
+            // hold their whole chunks first, so no round grows them.
             IDisposable overlap = null;
             if (OverlapPromptSteps && rounds > 1 && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs
                 && followedEnds == null && !wantsFeatures && _slots != null
@@ -1665,9 +1690,10 @@ namespace TensorSharp.Models
                     var hidden = new List<float[]>();
                     for (int s = 0; s < n; s++)
                     {
-                        if (round >= pieces[s]) continue;
-                        int width = widths[s], at = round * width, length = chunks[s].Length;
-                        bool last = round + 1 == pieces[s];
+                        int piece = round - (rounds - pieces[s]);
+                        if (piece < 0 || pieces[s] == 0) continue;
+                        int width = widths[s], at = piece * width, length = chunks[s].Length;
+                        bool last = round + 1 == rounds;
                         ids.Add(requestIds[s]);
                         parts.Add(chunks[s].AsSpan(at, Math.Min(width, length - at)).ToArray());
                         partStarts.Add(starts[s] + at);
@@ -1675,14 +1701,14 @@ namespace TensorSharp.Models
                         inputRows.Add(last ? rowIO?.InputRows?[s] : null);
                         hidden.Add(last ? rowIO?.Hidden?[s] : null);
                     }
-                    bool anyLast = false;
-                    foreach (int o in owners) anyLast |= round + 1 == pieces[o];
+                    bool lastRound = round + 1 == rounds;
+                    bool wantsLogits = lastRound || (overlap == null && !headless);
                     var roundRowIO = rowIO == null
-                        ? overlap != null && !anyLast ? new SlotRowIO { Logits = false } : null
+                        ? wantsLogits ? null : new SlotRowIO { Logits = false }
                         : new SlotRowIO
                         {
                             InputRows = rowIO.InputRows == null ? null : inputRows.ToArray(),
-                            Logits = rowIO.Logits && (overlap == null || anyLast),
+                            Logits = rowIO.Logits && wantsLogits,
                             Hidden = rowIO.Hidden == null ? null : hidden.ToArray(),
                         };
                     var logits = new float[ids.Count][];
@@ -1706,15 +1732,15 @@ namespace TensorSharp.Models
                             float[] all = features[owners[i]], part = roundFeatures[i];
                             if (all == null || part == null) continue;
                             int length = chunks[owners[i]].Length, held = (int)Math.Min(length, all.LongLength / featureWidth);
-                            int at = round * widths[owners[i]], firstHeld = length - held;
+                            int at = (round - (rounds - pieces[owners[i]])) * widths[owners[i]], firstHeld = length - held;
                             for (int r = 0; r < parts[i].Length; r++)
                             {
                                 int row = at + r - firstHeld;
                                 if (row >= 0) Array.Copy(part, (long)r * featureWidth, all, (long)row * featureWidth, featureWidth);
                             }
                         }
-                    for (int i = 0; i < owners.Count; i++)
-                        if (round + 1 == pieces[owners[i]]) outLogits[owners[i]] = logits[i];
+                    if (lastRound)
+                        for (int i = 0; i < owners.Count; i++) outLogits[owners[i]] = logits[i];
                 }
             }
             finally
@@ -1837,13 +1863,20 @@ namespace TensorSharp.Models
         /// </summary>
         private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
         {
+            if (CanonicalGreedyPrefillChunk > 0 || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
+                return int.MaxValue;
+            return PromptRowsWithinRoom(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })));
+        }
+
+        /// <summary>The same for a prompt step of <paramref name="rows"/> rows over <paramref name="sequences"/> sequences, or for a
+        /// pipelined chunk of as many (each stage's device holds the chunk's compute).</summary>
+        private int PromptRowsWithinRoom(int rows, int sequences)
+        {
             bool stand = GraphCacheDeviceMemoryForTests != null;
             // (Also where experts run at host seams: DeepSeek V4.1's tiers had asserted in host_moe_split_hot_routes once their
             // steps were narrowed - a narrower round's replay cut left a layer's tier part out of the step's graph, and the seam
             // wrote it; the seam now computes such a layer untiered.)
-            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
-                || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
-                return int.MaxValue;
+            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand)) return int.MaxValue;
             // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
             // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
@@ -1858,8 +1891,7 @@ namespace TensorSharp.Models
             else return int.MaxValue;
             // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
             for (int i = 0; i < rooms.Length; i++) rooms[i] -= GgmlReservedBytes;
-            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), rooms))
-                return int.MaxValue;
+            if (FitsAPromptStepThatRan(rows, sequences, rooms)) return int.MaxValue;
             for (int i = 0; i < rooms.Length; i++) rooms[i] -= PromptRunFloorBytes;
             long fits = PromptRowsThatFit(rooms, _promptBytesPerRowByDevice, _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
@@ -1935,9 +1967,6 @@ namespace TensorSharp.Models
             return Math.Min(perSequence, _maxSequenceStepRows);
         }
 
-        private static readonly System.Text.RegularExpressions.Regex AllocationMiB =
-            new(@"allocating ([0-9]+(?:\.[0-9]+)?) MiB", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-
         /// <summary>
         /// A prompt step that found no device memory: the largest allocation its message names (the graph's arena, as ggml-cuda
         /// logged it) over its rows teaches the bytes a prompt row takes, as a step that ran would have. DeepSeek V4.1's first
@@ -1945,16 +1974,20 @@ namespace TensorSharp.Models
         /// </summary>
         private void LearnPromptRowBytesFromFailure(string message, IReadOnlyList<int[]> chunks)
         {
-            if (!MeasuresPromptRows(chunks, out int rows) || rows < MinMemoryPromptStepRows || message == null) return;
-            double most = 0;
-            foreach (System.Text.RegularExpressions.Match m in AllocationMiB.Matches(message))
-                if (double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double mib)) most = Math.Max(most, mib);
-            long perRow = (long)(most * 1048576.0) / rows;
+            if (MeasuresPromptRows(chunks, out int rows)) LearnPromptRowBytesFromFailure(message, rows);
+        }
+
+        /// <summary>The same for a step of <paramref name="rows"/> prompt rows (a pipelined prompt's chunk on one stage).</summary>
+        private void LearnPromptRowBytesFromFailure(string message, int rows)
+        {
+            if (!BoundsReplayGraphsByDeviceRoom || rows < MinMemoryPromptStepRows || message == null) return;
+            long most = DeviceMemoryFailure.LargestAllocationAsked(message);
+            long perRow = most / rows;
             if (perRow <= _promptBytesPerRow) return;
             _promptBytesPerRow = perRow;
             _promptBytesPerRowByDevice = null;
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"[{Config.Architecture}] a prompt row takes about {perRow / 1024.0:F0} KiB of compute (a {rows}-row step asked {most:F0} MiB and found no room)."));
+                $"[{Config.Architecture}] a prompt row takes about {perRow / 1024.0:F0} KiB of compute (a {rows}-row step asked {most >> 20} MiB and found no room)."));
         }
 
         /// <summary>The room a narrowest prompt step wants beyond the shared arena a step regrows in place (0 where nothing was learned).</summary>
@@ -1966,24 +1999,25 @@ namespace TensorSharp.Models
             return Math.Max(0, MinMemoryPromptStepRows * _promptBytesPerRow - arenas);
         }
 
-        private readonly bool _useLearnedPromptStepCaps = Environment.GetEnvironmentVariable("TS_PREFILL_LEARNED_STEP_CAP") != "0";
-        private int _legacyMemoryPromptStepCap;
-
         /// <summary>Learned prompt step bounds for live requests. A retained prefix carries no bound to its next owner.</summary>
         private Dictionary<string, int> _memoryPromptStepCaps;
 
         private int MemoryPromptStepRows(string requestId)
             => requestId != null && _memoryPromptStepCaps?.TryGetValue(requestId, out int rows) == true ? rows : int.MaxValue;
 
-        /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and the idle slots'
-        /// device copies.</summary>
-        private protected void FreeGraphMemory()
+        /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and everything idle slots
+        /// hold there (<see cref="GiveBackIdleDeviceMemory"/>, all of it or as much as <paramref name="shortBy"/> asks;
+        /// <paramref name="keepKey"/>, the kept state being copied, gives up its copies last). With <paramref name="last"/>, a step
+        /// that found no room even so, conversations the host cannot take go too. (The running requests' verify buffers stay, a
+        /// commit that found no memory frees what it can and reads them: <see cref="ReleaseSettledWindowBuffers"/>.)</summary>
+        private protected void FreeGraphMemory(string keepKey = null, bool last = false, Func<long> shortBy = null)
         {
             LogGgmlDeviceHoldings("graph memory short");
             ClearGraphCache();
             ReleaseStepRowBuffers();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
-            DropIdleSlotDeviceCopies();
+            if (DropsIdleSlotMirrors)
+                GiveBackIdleDeviceMemory(shortBy ?? (() => long.MaxValue), last ? ConversationLoss.Conversations : ConversationLoss.DeviceCopies, "a step's graph", keepKey);
             // Not where experts run at host seams: their streamed segments keep tensors in the shared arenas past a step's graph,
             // and freed under them DeepSeek V4.1's tiers asserted in host_moe_split_hot_routes (a tensor with no buffer).
             if (_backend == BackendType.GgmlCuda && (HasDFlash || !AnyExpertLayerOffloaded()))
@@ -2006,6 +2040,11 @@ namespace TensorSharp.Models
         /// <summary>A graph's build found no device memory for its compute buffer (ggml_ops_graph_builder.cpp).</summary>
         private protected static bool IsGraphAllocationFailure(Exception ex)
             => ex.Message.Contains("failed to allocate the graph's compute memory", StringComparison.Ordinal);
+
+        /// <summary>Whether a graph that failed may have run some of its layers: one that found no memory ran none, but for a layer whose
+        /// experts are on the host, which asks for its part when its turn comes (ggml_ops_moe.cpp names the layer).</summary>
+        private protected static bool MayHaveRunInPart(Exception ex)
+            => !IsGraphAllocationFailure(ex) || ex.Message.Contains("(layer ", StringComparison.Ordinal);
 
         /// <summary>Forwards over several requests that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedForwardAllocationFailures { get; set; }

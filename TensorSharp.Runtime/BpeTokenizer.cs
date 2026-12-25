@@ -12,8 +12,10 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 
 namespace TensorSharp.Runtime
 {
@@ -67,7 +69,7 @@ namespace TensorSharp.Runtime
 
         private readonly string[] _vocab;
         private readonly Dictionary<string, int> _vocabLookup;
-        private readonly Dictionary<string, int> _mergeLookup;
+        private readonly Task<BpeMerger> _merger;
         private readonly List<string> _specialTokens;
         private readonly Regex[] _pretokenizerPasses;
         private readonly int _bosTokenId;
@@ -113,13 +115,11 @@ namespace TensorSharp.Runtime
             _spmStyleBpe = string.Equals(
                 preTokenizerType, "gemma4", StringComparison.OrdinalIgnoreCase);
 
-            _vocabLookup = new Dictionary<string, int>(vocab.Length);
+            _vocabLookup = new Dictionary<string, int>(vocab.Length, StringComparer.Ordinal);
             for (int i = 0; i < vocab.Length; i++)
                 _vocabLookup[vocab[i]] = i;
 
-            _mergeLookup = new Dictionary<string, int>(merges.Length);
-            for (int i = 0; i < merges.Length; i++)
-                _mergeLookup.TryAdd(merges[i], i);
+            _merger = BpeMerger.Start(_vocabLookup, vocab.Length, merges);
 
             const int TOKEN_TYPE_CONTROL = 3;
             const int TOKEN_TYPE_USER_DEFINED = 4;
@@ -286,7 +286,7 @@ namespace TensorSharp.Runtime
                         continue;
                     }
 
-                    List<int> piece;
+                    int first = ids.Count;
                     if (_spmStyleBpe)
                     {
                         string spmNormalized = split.Replace(" ", "\u2581", StringComparison.Ordinal);
@@ -294,26 +294,21 @@ namespace TensorSharp.Runtime
                         // llama.cpp preserves a complete newline run when the
                         // vocabulary contains it.  Otherwise normal BPE merging
                         // starts from Unicode code points.
-                        if (spmNormalized.All(c => c == '\n') &&
+                        if (!spmNormalized.AsSpan().ContainsAnyExcept('\n') &&
                             _vocabLookup.TryGetValue(spmNormalized, out int newlineId))
-                        {
-                            piece = new List<int> { newlineId };
-                        }
+                            ids.Add(newlineId);
                         else
-                        {
-                            piece = BpeMerge(spmNormalized,
-                                rawUnicodeCodePoints: true, byteFallback: true);
-                        }
+                            _merger.GetAwaiter().GetResult().Encode(spmNormalized, codePoints: true, ids, ByteFallback);
                     }
                     else
                     {
                         string normalized = NormalizeSplit(split);
-                        piece = _vocabLookup.TryGetValue(normalized, out int directId)
-                            ? new List<int> { directId }
-                            : BpeMerge(normalized);
+                        if (_vocabLookup.TryGetValue(normalized, out int directId))
+                            ids.Add(directId);
+                        else
+                            _merger.GetAwaiter().GetResult().Encode(normalized, codePoints: false, ids, unknown: null);
                     }
-                    ids.AddRange(piece);
-                    CachePiece(split, piece);
+                    CachePiece(split, CollectionsMarshal.AsSpan(ids)[first..]);
                 }
             }
 
@@ -328,11 +323,11 @@ namespace TensorSharp.Runtime
             return ids;
         }
 
-        private void CachePiece(string text, List<int> ids)
+        private void CachePiece(string text, ReadOnlySpan<int> ids)
         {
             // Do not retain long one-off payloads, including base64 and image text.
             if (text.Length > MaxCachedPieceLength) return;
-            int bytes = text.Length * sizeof(char) + ids.Count * sizeof(int);
+            int bytes = text.Length * sizeof(char) + ids.Length * sizeof(int);
             if (bytes > MaxPieceCacheBytes) return;
             lock (_pieceCacheGate)
             {
@@ -472,129 +467,14 @@ namespace TensorSharp.Runtime
             return sb.ToString();
         }
 
-        private List<int> BpeMerge(
-            string normalized,
-            bool rawUnicodeCodePoints = false,
-            bool byteFallback = false)
+        private void ByteFallback(string text, List<int> ids)
         {
-            var runes = rawUnicodeCodePoints
-                ? normalized.EnumerateRunes().Select(r => r.ToString()).ToList()
-                : normalized.ToCharArray().Select(c => c.ToString()).ToList();
-            if (runes.Count == 0) return new List<int>();
-            if (runes.Count == 1)
-            {
-                if (_vocabLookup.TryGetValue(runes[0], out int id))
-                    return new List<int> { id };
-                return byteFallback ? ByteFallback(runes[0]) : new List<int>();
-            }
-
-            var mergeNodes = new List<MergeNode>();
-            for (int i = 0; i < runes.Count; i++)
-            {
-                mergeNodes.Add(new MergeNode
-                {
-                    Runes = runes[i],
-                    Prev = i - 1,
-                    Next = i + 1,
-                    Active = true
-                });
-            }
-
-            var pq = new SortedSet<(int rank, int a, int b)>();
-            for (int i = 0; i < runes.Count - 1; i++)
-            {
-                int rank = GetMergeRank(mergeNodes[i].Runes, mergeNodes[i + 1].Runes);
-                if (rank >= 0)
-                    pq.Add((rank, i, i + 1));
-            }
-
-            while (pq.Count > 0)
-            {
-                var best = pq.Min;
-                pq.Remove(best);
-
-                int a = best.a, b = best.b;
-                if (!mergeNodes[a].Active || !mergeNodes[b].Active)
-                    continue;
-
-                // A neighboring merge can change the text stored in an active
-                // node while an older candidate for this node pair remains in
-                // the queue. Only apply a candidate if the nodes are still
-                // adjacent and their current pair still has the queued rank.
-                // Otherwise the stale rank can incorrectly jump ahead of a
-                // newly-created, higher-priority merge.
-                if (mergeNodes[a].Next != b || mergeNodes[b].Prev != a ||
-                    GetMergeRank(mergeNodes[a].Runes, mergeNodes[b].Runes) != best.rank)
-                    continue;
-
-                string merged = mergeNodes[a].Runes + mergeNodes[b].Runes;
-                if (!_vocabLookup.ContainsKey(merged))
-                    continue;
-
-                mergeNodes[a] = new MergeNode
-                {
-                    Runes = merged,
-                    Prev = mergeNodes[a].Prev,
-                    Next = mergeNodes[b].Next,
-                    Active = true
-                };
-
-                mergeNodes[b] = new MergeNode { Active = false };
-
-                if (mergeNodes[a].Next < mergeNodes.Count)
-                {
-                    var nextNode = mergeNodes[mergeNodes[a].Next];
-                    nextNode.Prev = a;
-                    mergeNodes[mergeNodes[a].Next] = nextNode;
-                }
-
-                int prevIdx = mergeNodes[a].Prev;
-                if (prevIdx >= 0 && mergeNodes[prevIdx].Active)
-                {
-                    int rank = GetMergeRank(mergeNodes[prevIdx].Runes, mergeNodes[a].Runes);
-                    if (rank >= 0)
-                        pq.Add((rank, prevIdx, a));
-                }
-
-                int nextIdx = mergeNodes[a].Next;
-                if (nextIdx < mergeNodes.Count && mergeNodes[nextIdx].Active)
-                {
-                    int rank = GetMergeRank(mergeNodes[a].Runes, mergeNodes[nextIdx].Runes);
-                    if (rank >= 0)
-                        pq.Add((rank, a, nextIdx));
-                }
-            }
-
-            var result = new List<int>();
-            foreach (var node in mergeNodes)
-            {
-                if (!node.Active)
-                    continue;
-
-                if (_vocabLookup.TryGetValue(node.Runes, out int id))
-                    result.Add(id);
-                else if (byteFallback)
-                    result.AddRange(ByteFallback(node.Runes));
-            }
-            return result;
-        }
-
-        private List<int> ByteFallback(string text)
-        {
-            var result = new List<int>();
             foreach (byte b in Encoding.UTF8.GetBytes(text))
             {
                 string byteToken = $"<0x{b:X2}>";
                 if (_vocabLookup.TryGetValue(byteToken, out int id))
-                    result.Add(id);
+                    ids.Add(id);
             }
-            return result;
-        }
-
-        private int GetMergeRank(string left, string right)
-        {
-            string key = left + " " + right;
-            return _mergeLookup.TryGetValue(key, out int rank) ? rank : -1;
         }
 
         public void AppendTokenBytes(int tokenId, List<byte> buffer)
@@ -650,13 +530,6 @@ namespace TensorSharp.Runtime
         public int LookupToken(string tokenStr)
         {
             return _vocabLookup.TryGetValue(tokenStr, out int id) ? id : -1;
-        }
-
-        private struct MergeNode
-        {
-            public string Runes;
-            public int Prev, Next;
-            public bool Active;
         }
     }
 }

@@ -1096,9 +1096,15 @@ NVIDIA RTX 4000 Ada, 20 GB, driver 580, `ggml_cuda`:
 - **VAE decoding.** The whole-VAE graph now runs on Metal as well as CUDA.
   It decodes 1024×1024 in 5.0 s on the M5 Pro, where the per-convolution path took
   13.0 s and sd.cpp takes 7.1 s. At 2048×2048 it takes 24.9 s instead of 85.3 s, with
-  a 45 GB peak memory footprint instead of 64 GB. It never runs on Vulkan, where
-  F16 cooperative-matrix operands overflow in the decoder; Vulkan and `ggml_cpu`
-  decode per convolution on the device.
+  a 45 GB peak memory footprint instead of 64 GB. Since 2026-12 it runs on Vulkan
+  too: NVIDIA Vulkan's F16 cooperative-matrix operands overflow on the decoder's
+  activations, so there each convolution of the graph divides its input by a
+  bound computed on the device and multiplies the result back. On an A40 a
+  1024×1024 decode on `ggml_vulkan` went from 37.8 s to 3.3 s (the same picture
+  at 72.65 dB PSNR, largest difference one level). `ggml_cpu` decodes per
+  convolution. On `ggml_cuda` the decoder's weights are now read during the
+  denoise: the decode stage of a fresh process went from 2.9-3.8 s to 1.55-1.8 s
+  ([details](../perf/qwen-image21-cuda.md#vae-execution)).
 - **Why the CUDA images differ more.** On the CUDA machine, sd.cpp keeps the
   transformer on the GPU and runs out of memory for a whole-image decode, then
   retries with 256×256 tiles (11.5–13.2 s). Its wall times include that retry.
@@ -1435,6 +1441,36 @@ this runs as int8 W8A8 on tensor cores. The part of vLLM-Omni's FP8 work that
 applied here was 8-bit prefix storage, which was removed with the retired native
 graph (see [Prefix KV cache](#prefix-kv-cache)).
 
+#### int8 products as rotated INT8 rows
+
+Since 2026-12 `--diffusion-products int8` holds the transformer's block projections as rotated INT8 rows: each weight
+is rotated by a block Hadamard matrix (256 inputs a block) and rounded to int8 a row, once, when the denoiser is made
+resident, and each token is rotated and rounded the same way as it is multiplied (the ConvRot form of ComfyUI's
+`*_int8_convrot` files and of stable-diffusion.cpp's `--linear-type i8`;
+[design](../design/diffusion-runtime.md#315-rotated-int8-products---diffusion-products-int8-as-built)). Every K-quant
+block projection takes the form (Q4_K, Q5_K, Q6_K, Q8_0: before, a Q5_K_S file's Q5_K and Q8_0 products stayed on
+ggml's kernels), the stored rows are not kept on the device, and q, k and v of a block share one rotated copy of
+their tokens. `qwen_image_2.1_int8_convrot.safetensors` and `qwen_image_2.1_turbo_int8_convrot.safetensors` are accepted
+as `--model` (with the Qwen3-VL-8B GGUF and the 2.1 VAE as companions; no LoRA plug-ins and no `--tp` with them).
+
+Measured on an A40, `qwen-image-2.1-turbo-Q5_K_S.gguf`, 1024x1024, eight steps, seed 42, one process a request, one
+warm-up and three measured requests an arm with the arms rotated (`eng/media-eval`, 2026-12-23):
+
+| Engine and products | Step, median [min-max] | First step | Denoise | Against its default picture | Against its F16 picture |
+|---|---:|---:|---:|---:|---:|
+| TensorSharp, default (`bf16`) | 0.960 s [0.960-0.970] | 2.11 s | 9.06 s | - | 24.7 dB, SSIM 0.908 |
+| TensorSharp, `int8` before (rows rounded as stored) | 0.780 s [0.780-0.780] | 2.08 s | 7.86 s | 24.0 dB, 0.933 | 21.0 dB, 0.860 |
+| TensorSharp, `int8`, rotated rows | 0.640 s [0.630-0.640] | 1.88 s | 6.58 s | 33.8 dB, 0.986 | 25.4 dB, 0.910 |
+| TensorSharp, ComfyUI's INT8 ConvRot file | 0.630 s [0.630-0.640] | 2.17 s | 6.84 s | - | 26.8 dB, 0.963 |
+| stable-diffusion.cpp `--linear-type dit=i8`, same GGUF | 0.488 s [0.488-0.490] | 1.57 s | 5.04 s | 32.9 dB, 0.988 | 24.6 dB, 0.906 |
+| ComfyUI 0.49, its INT8 ConvRot file | 0.413 s [0.406-0.413] | 2.88 s | 5.85 s | - | 36.9 dB, 0.990 (its BF16 DiT) |
+
+The 192 projections become 6.5 GiB of rows in about a second at load. The pictures are one seed of an eight-step
+sampler, where a small change of arithmetic moves details: the same rows read 32.9 to 38.6 dB against the default
+picture across two cards and two builds. With the same INT8 file TensorSharp's step is 0.63 s and ComfyUI's 0.41 s: the
+int8 products are about 0.27 s of TensorSharp's step, and the rest (attention, the rotary multiplications, norms and
+residual arithmetic as separate graph nodes) is what separates the two.
+
 ## Implementation and validation
 
 Qwen-Image-2.1 and Qwen-Image-2.1-Turbo are a family of the shared diffusion
@@ -1458,6 +1494,11 @@ The family's code is in `TensorSharp.Models/Models/QwenImage21/`:
   (`GgmlWideTokenLowering`, native `TSGgml_GraphWideTokenRoutes`): on `ggml_cuda` the
   retired graph's routing, Q4_K and Q6_K products of 256 rows or more on cuBLAS,
   unmasked attention on cuDNN.
+  The rotary embedding of q and k is a `GraphFusion.PairRotary` region
+  (`GraphDitRegions.PairRotary`). The managed executor computes it in one pass. The
+  GGML executor lowers it to one kernel of its own on `ggml_metal` and, inside the
+  CUDA offload, on `ggml_cuda`, with the ops' rounding, so the result is the ops'
+  bit for bit ([design notes](../design/diffusion-runtime.md#the-pair-rotary-on-the-ggml-executor)).
 - `QwenImage21Canvas` resolves the geometry: explicit sizes, the default size from
   `TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT`, the automatic area (2048×2048, or
   1024×1024 on `cpu`), keep-source-size and reference sizing. `QwenImage21Noise`

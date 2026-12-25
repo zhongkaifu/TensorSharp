@@ -384,56 +384,6 @@ namespace
     // ---- depth mix: one block a row
     constexpr int kMaxStates = 8, kMaxQueries = 4;
 
-    __global__ void inkling_mix(const char* __restrict__ states, long long nb1, long long nb2, int n,
-                                const float* __restrict__ query, int queries, float* __restrict__ out, int h, float eps,
-                                float scale)
-    {
-        __shared__ float scratch[32 * (kMaxStates + kMaxStates * kMaxQueries)];
-        __shared__ float rs[kMaxStates];
-        __shared__ float probs[kMaxQueries * kMaxStates];
-        const char* base = states + (long long)blockIdx.x * nb2;
-        // One pass: each state's sum of squares and its raw dot with each query (the normed state's dot is rs times it).
-        float acc[kMaxStates + kMaxStates * kMaxQueries];
-        for (int i = 0; i < n + n * queries; i++) acc[i] = 0.0f;
-        for (int e = threadIdx.x; e < h; e += blockDim.x)
-            for (int s = 0; s < n; s++)
-            {
-                const float v = *(const float*)(base + s * nb1 + (long long)e * 4);
-                acc[s] += v * v;
-                for (int q = 0; q < queries; q++) acc[n + q * n + s] += query[(long long)q * h + e] * v;
-            }
-        block_sums(acc, n + n * queries, scratch);
-        if (threadIdx.x < n) rs[threadIdx.x] = 1.0f / sqrtf(acc[threadIdx.x] / h + eps);
-        __syncthreads();
-        for (int i = 0; i < n * queries; i++) acc[i] = acc[n + i] * rs[i % n];
-        if (threadIdx.x < queries)
-        {
-            const int q = threadIdx.x;
-            float m = -INFINITY;
-            for (int s = 0; s < n; s++) m = fmaxf(m, acc[q * n + s] * scale);
-            float sum = 0.0f;
-            for (int s = 0; s < n; s++)
-            {
-                const float p = expf(acc[q * n + s] * scale - m);
-                probs[q * n + s] = p;
-                sum += p;
-            }
-            for (int s = 0; s < n; s++) probs[q * n + s] = probs[q * n + s] / sum;
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < h; e += blockDim.x)
-        {
-            float v[kMaxStates];
-            for (int s = 0; s < n; s++) v[s] = __fmul_rn(*(const float*)(base + s * nb1 + (long long)e * 4), rs[s]);
-            for (int q = 0; q < queries; q++)
-            {
-                float o = 0.0f;
-                for (int s = 0; s < n; s++) o += v[s] * probs[q * n + s];
-                out[((long long)blockIdx.x * queries + q) * h + e] = o;
-            }
-        }
-    }
-
     // ---- depth mix over several blocks a row: the partial sums (each state's squares and raw dots with the queries) of a
     // chunk of the hidden size, then every block finishes the norms and the softmax from all partials and writes its chunk.
     constexpr int kMixChunk = 256;
@@ -2094,235 +2044,6 @@ namespace
     }
 
 
-    // ---- a verify window (2 .. R rows) split over the keys: one block a KV head's G query heads over kSplitKeys keys for
-    // every row, a thread a key (its K row read once for all rows and heads), each row-head's softmax over the split, then
-    // the values in row groups of two (a warp a run of keys, a lane 4 adjacent elements: a V row read whole). The partials
-    // are the per-row kernel's, so inkling_attention_combine finishes them.
-    constexpr int kSplitRowsMax = 8;
-
-    template <typename KV, int G>
-    __global__ void __launch_bounds__(kSplitThreads) inkling_attention_split_rows(AttnArgs a, float* __restrict__ part, int splits)
-    {
-        constexpr int D = kSplitWidth, DV = kSplitWidth, R = kSplitRowsMax, P = R * G, WARPS = kSplitThreads / 32;
-        __shared__ float qs[P * D];                 // the rows' queries, later the warps' value sums
-        __shared__ float sc[P][kSplitKeys];
-        __shared__ float red[P][WARPS];
-        __shared__ float mx[P], sm[P];
-        const int g = blockIdx.x, split = blockIdx.y, rows = a.rows;
-        const int k0 = split * kSplitKeys, k1 = min(a.keys, k0 + kSplitKeys);
-        const long long last = row_position(a, rows - 1);
-        long long p[R];
-#pragma unroll
-        for (int r = 0; r < R; r++) p[r] = r < rows ? row_position(a, r) : -1;
-        auto out_of = [&](int r) { return part + (((long long)r * a.kv_heads + g) * splits + split) * G * (2 + DV); };
-        if (a.ring == 0)
-        {
-            // A linear window's split no row sees a key of: empty partials.
-            const long long lo = (long long)a.first_key + k0, hi = (long long)a.first_key + k1 - 1;
-            bool any = false;
-            for (int r = 0; r < rows; r++) any |= !(k0 >= k1 || hi < lowest_seen(a, p[r]) || lo > p[r]);
-            if (!any)
-            {
-                for (int r = 0; r < rows; r++)
-                    for (int o = threadIdx.x; o < G * (2 + DV); o += blockDim.x) out_of(r)[o] = o % (2 + DV) == 0 ? -INFINITY : 0.0f;
-                return;
-            }
-        }
-        for (int idx = threadIdx.x; idx < P * D; idx += blockDim.x)
-        {
-            const int pr = idx / D, e = idx - pr * D, r = pr / G, hh = pr - r * G;
-            qs[idx] = r < rows ? ((const float*)(a.q + (long long)r * a.q_nb1 + (long long)(g * G + hh) * a.q_nb2))[e] : 0.0f;
-        }
-        __syncthreads();
-        for (int j = k0 + threadIdx.x; j < k0 + kSplitKeys; j += blockDim.x)
-        {
-            const int jj = j - k0;
-            const long long kp = j < k1 ? key_position(a, j, last) : -1;
-            bool seen[R];
-            bool any = false;
-#pragma unroll
-            for (int r = 0; r < R; r++)
-            {
-                seen[r] = r < rows && kp >= 0 && sees(a, p[r], kp);
-                any |= seen[r];
-            }
-            if (!any)
-            {
-                for (int pr = 0; pr < P; pr++) sc[pr][jj] = -INFINITY;
-                continue;
-            }
-            const KV* krow = (const KV*)(a.k + (long long)j * a.k_nb1 + (long long)g * a.k_nb2);
-            float dot[P];
-#pragma unroll
-            for (int pr = 0; pr < P; pr++) dot[pr] = 0.0f;
-            constexpr int per = 16 / sizeof(KV);
-            for (int e0 = 0; e0 < D; e0 += per)
-            {
-                float kv[per];
-                if (a.kv_aligned)
-                {
-                    const uint4 raw = *reinterpret_cast<const uint4*>(krow + e0);
-                    if constexpr (sizeof(KV) == 2)
-                    {
-                        const half2* h2 = reinterpret_cast<const half2*>(&raw);
-#pragma unroll
-                        for (int u = 0; u < per / 2; u++) { const float2 f = __half22float2(h2[u]); kv[2 * u] = f.x; kv[2 * u + 1] = f.y; }
-                    }
-                    else
-                    {
-                        const float* f = reinterpret_cast<const float*>(&raw);
-#pragma unroll
-                        for (int u = 0; u < per; u++) kv[u] = f[u];
-                    }
-                }
-                else
-                {
-#pragma unroll
-                    for (int u = 0; u < per; u++) kv[u] = kv_load<KV>(krow + e0 + u);
-                }
-#pragma unroll
-                for (int u = 0; u < per; u++)
-#pragma unroll
-                    for (int pr = 0; pr < P; pr++) dot[pr] += qs[pr * D + e0 + u] * kv[u];
-            }
-#pragma unroll
-            for (int r = 0; r < R; r++)
-            {
-                const long long dist = p[r] - kp;
-                const int bi = dist < a.extent ? (int)dist : a.extent;
-#pragma unroll
-                for (int hh = 0; hh < G; hh++)
-                    sc[r * G + hh][jj] = seen[r]
-                        ? dot[r * G + hh] * a.scale + bias_row(a, r, g * G + hh)[bi] - a.sink[(long long)r * a.heads + g * G + hh]
-                        : -INFINITY;
-            }
-        }
-        __syncthreads();
-        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-        for (int pr = 0; pr < P; pr++)
-        {
-            float v = -INFINITY;
-            for (int jj = threadIdx.x; jj < kSplitKeys; jj += blockDim.x) v = fmaxf(v, sc[pr][jj]);
-            v = warp_max(v);
-            if (lane == 0) red[pr][warp] = v;
-        }
-        __syncthreads();
-        if (threadIdx.x < P)
-        {
-            float v = -INFINITY;
-            for (int w = 0; w < WARPS; w++) v = fmaxf(v, red[threadIdx.x][w]);
-            mx[threadIdx.x] = v;
-        }
-        __syncthreads();
-        for (int pr = 0; pr < P; pr++)
-        {
-            float v = 0.0f;
-            for (int jj = threadIdx.x; jj < kSplitKeys; jj += blockDim.x)
-            {
-                const float e = sc[pr][jj] == -INFINITY ? 0.0f : expf(sc[pr][jj] - mx[pr]);
-                sc[pr][jj] = e;
-                v += e;
-            }
-            v = warp_sum(v);
-            if (lane == 0) red[pr][warp] = v;
-        }
-        __syncthreads();
-        if (threadIdx.x < P)
-        {
-            float v = 0.0f;
-            for (int w = 0; w < WARPS; w++) v += red[threadIdx.x][w];
-            sm[threadIdx.x] = v;
-        }
-        __syncthreads();
-        // The values, two rows at a time: each warp a run of keys, each lane 4 elements of the V row for both rows' heads.
-        constexpr int per = DV / 32;
-        const int run = (kSplitKeys + WARPS - 1) / WARPS;
-        float* sums = qs;   // [P][DV], the warps' partial sums (the queries are no longer read)
-        for (int idx = threadIdx.x; idx < P * DV; idx += blockDim.x) sums[idx] = 0.0f;
-        __syncthreads();
-        for (int r0 = 0; r0 < rows; r0 += 2)
-        {
-            float vacc[2][G][per];
-#pragma unroll
-            for (int rr = 0; rr < 2; rr++)
-#pragma unroll
-                for (int hh = 0; hh < G; hh++)
-#pragma unroll
-                    for (int u = 0; u < per; u++) vacc[rr][hh][u] = 0.0f;
-            const int jlo = warp * run, jhi = min(kSplitKeys, jlo + run);
-            for (int jj = jlo; jj < jhi; jj++)
-            {
-                const int j = k0 + jj;
-                if (j >= k1) break;
-                bool any = false;
-#pragma unroll
-                for (int rr = 0; rr < 2; rr++)
-#pragma unroll
-                    for (int hh = 0; hh < G; hh++) any |= (r0 + rr < rows) && sc[(r0 + rr) * G + hh][jj] != 0.0f;
-                if (!any) continue;
-                const KV* vrow = (const KV*)(a.v + (long long)j * a.v_nb1 + (long long)g * a.v_nb2) + lane * per;
-                float vv[per];
-#pragma unroll
-                for (int u = 0; u < per; u++) vv[u] = kv_load<KV>(vrow + u);
-#pragma unroll
-                for (int rr = 0; rr < 2; rr++)
-                {
-                    if (r0 + rr >= rows) break;
-#pragma unroll
-                    for (int hh = 0; hh < G; hh++)
-                    {
-                        const float w = sc[(r0 + rr) * G + hh][jj];
-#pragma unroll
-                        for (int u = 0; u < per; u++) vacc[rr][hh][u] += w * vv[u];
-                    }
-                }
-            }
-            // The warps' sums in warp order (deterministic).
-            for (int w = 0; w < WARPS; w++)
-            {
-                if (warp == w)
-#pragma unroll
-                    for (int rr = 0; rr < 2; rr++)
-                    {
-                        if (r0 + rr >= rows) break;
-#pragma unroll
-                        for (int hh = 0; hh < G; hh++)
-#pragma unroll
-                            for (int u = 0; u < per; u++) sums[((r0 + rr) * G + hh) * DV + lane * per + u] += vacc[rr][hh][u];
-                    }
-                __syncthreads();
-            }
-        }
-        __syncthreads();
-        for (int r = 0; r < rows; r++)
-        {
-            float* out = out_of(r);
-            for (int o = threadIdx.x; o < G * (2 + DV); o += blockDim.x)
-            {
-                const int hh = o / (2 + DV), e = o - hh * (2 + DV), pr = r * G + hh;
-                out[o] = e == 0 ? mx[pr] : e == 1 ? sm[pr] : sums[pr * DV + e - 2];
-            }
-        }
-    }
-
-    template <typename KV>
-    bool launch_split_rows(const AttnArgs& a, float* part, int splits, cudaStream_t stream)
-    {
-        // Opt-in (TS_INKLING_SPLIT_ROWS=1): measured slower than the per-row kernel, whose blocks share a split's keys in L2.
-        static const bool off = []() { const char* e = std::getenv("TS_INKLING_SPLIT_ROWS"); return e == nullptr || e[0] != '1'; }();
-        // Only where the window has splits enough to fill the GPU (a ring of 1536 keys is 6 splits: the per-row kernel's
-        // blocks run faster there) and its reads matter.
-        if (off || a.rows < 2 || a.rows > kSplitRowsMax || splits < 32) return false;
-        const dim3 grid((unsigned int)a.kv_heads, (unsigned int)splits);
-        switch (a.heads / a.kv_heads)
-        {
-            case 1: inkling_attention_split_rows<KV, 1><<<grid, kSplitThreads, 0, stream>>>(a, part, splits); return true;
-            case 2: inkling_attention_split_rows<KV, 2><<<grid, kSplitThreads, 0, stream>>>(a, part, splits); return true;
-            case 3: inkling_attention_split_rows<KV, 3><<<grid, kSplitThreads, 0, stream>>>(a, part, splits); return true;
-            default: return false;
-        }
-    }
-
     template <typename KV>
     void launch_split(const AttnArgs& a, float* part, int splits, dim3 grid, cudaStream_t stream)
     {
@@ -2643,8 +2364,8 @@ void tsg_inkling_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
                 if (ran == 0) ran = launch_verify_mma(a, k, part, stream);
                 if (ran == 0)
                 {
-                    if (k->type == GGML_TYPE_F16) { if (!launch_split_rows<half>(a, part, splits, stream)) launch_split<half>(a, part, splits, sgrid, stream); }
-                    else if (!launch_split_rows<float>(a, part, splits, stream)) launch_split<float>(a, part, splits, sgrid, stream);
+                    if (k->type == GGML_TYPE_F16) launch_split<half>(a, part, splits, sgrid, stream);
+                    else launch_split<float>(a, part, splits, sgrid, stream);
                     ran = splits;
                 }
                 if (profile) cudaEventRecord(e1, stream);
@@ -2774,7 +2495,7 @@ namespace
 
     struct InklingCapture
     {
-        cudaGraphExec_t exec = nullptr;
+        std::vector<cudaGraphExec_t> execs;   // the run in order, a CUDA graph a part (capture_parts)
         int runs = 0;
         bool failed = false;
         // TS_INKLING_EVENT_PROFILE: an event record node before each graph node and after the last, and each node's key.
@@ -2850,6 +2571,51 @@ namespace
     }
 }
 
+namespace
+{
+    int capture_chunk_size()
+    {
+        static const int size = []() { const char * e = std::getenv("GGML_CUDA_GRAPH_CHUNK_SIZE"); return e != nullptr ? std::atoi(e) : 512; }();
+        return size;
+    }
+
+    // Whether ggml-cuda's own captures serve the run better than one of the whole: its fused nodes split it into no more runs than
+    // ggml-cuda cuts it into anyway (a decode step whose only fused node is the greedy head at its end). ggml-cuda cuts between
+    // any two of its kernels; the parts below only where a fused node is.
+    bool splits_into_chunks(const ggml_cgraph * graph)
+    {
+        const std::int64_t fused = std::count_if(graph->nodes, graph->nodes + graph->n_nodes, [](const ggml_tensor * n) { return n->op == GGML_OP_CUSTOM; });
+        return fused > 0 && capture_chunk_size() > 0 && fused * capture_chunk_size() <= graph->n_nodes;
+    }
+
+    // Where the captures of one run end: [0, end0), [end0, end1), ... The host takes about 0.08 us a kernel to launch a CUDA
+    // graph and the device starts none of it before the call is done, so a decode step captured whole waited 0.2 ms for its
+    // first kernel (Qwen4-35B-A3B, 2,357 kernels, RTX PRO 4000 Blackwell). In parts the device runs one while the host launches
+    // the next, as ggml-cuda does with its own graphs, of the same size (GGML_CUDA_GRAPH_CHUNK_SIZE nodes; 0: one graph). A part
+    // starts at a fused node, where the fused-op backend hands ggml-cuda a new run of nodes anyway and no fusion of ggml-cuda's
+    // is cut.
+    std::vector<int> capture_parts(const ggml_cgraph * graph)
+    {
+        const int size = capture_chunk_size();
+        std::vector<int> ends;
+        int start = 0;
+        for (int i = 1; i < graph->n_nodes; i++)
+            if (size > 0 && i - start >= size && graph->nodes[i]->op == GGML_OP_CUSTOM)
+            {
+                ends.push_back(i);
+                start = i;
+            }
+        ends.push_back(graph->n_nodes);
+        return ends;
+    }
+
+    void destroy_captures(InklingCapture & c)
+    {
+        for (cudaGraphExec_t exec : c.execs) cudaGraphExecDestroy(exec);
+        c.execs.clear();
+    }
+}
+
 bool tsg_inkling_event_profile_enabled()
 {
     static const bool on = []() { const char * e = std::getenv("TS_INKLING_EVENT_PROFILE"); return e != nullptr && e[0] != '0'; }();
@@ -2862,7 +2628,7 @@ void tsg_inkling_capture_free(void * capture)
 {
     auto * c = static_cast<InklingCapture *>(capture);
     if (c == nullptr) return;
-    if (c->exec != nullptr) cudaGraphExecDestroy(c->exec);
+    destroy_captures(*c);
     for (auto e : c->events) cudaEventDestroy(e);
     delete c;
 }
@@ -2874,7 +2640,8 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
     const bool profile = tsg_inkling_event_profile_enabled();
     // A graph ggml-cuda would run with a stream synchronize in it (an expert product on its host-sorted fallback) is never
     // captured: the synchronize fails the capture inside ggml-cuda, which aborts the process rather than returning.
-    if (c != nullptr && c->runs == 0 && c->exec == nullptr && !c->failed && !tsg_cuda_graph_capturable(cuda_backend, graph))
+    if (c != nullptr && c->runs == 0 && c->execs.empty() && !c->failed
+        && (!tsg_cuda_graph_capturable(cuda_backend, graph) || (!profile && splits_into_chunks(graph))))
         c->failed = true;
     if (c == nullptr || c->failed || c->runs < warmup)
     {
@@ -2884,8 +2651,10 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
     auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
     CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
-    if (c->exec == nullptr)
+    static const bool log = std::getenv("TS_INKLING_CAPTURE_LOG") != nullptr;
+    if (c->execs.empty())
     {
+        const std::vector<int> ends = profile ? std::vector<int>{ graph->n_nodes } : capture_parts(graph);
         // The runs ggml-cuda is handed start at the graph's first node and after each fused node: none captures itself, so
         // the capture below records their kernels (ggml-cuda would otherwise begin a capture on the capturing stream).
         // Profiled, every node is a run of its own.
@@ -2894,7 +2663,7 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
         for (int i = 0; i < graph->n_nodes; i++)
         {
             const bool fused = graph->nodes[i]->op == GGML_OP_CUSTOM;
-            if (profile || (!fused && after_fused)) keys.push_back(graph->nodes[i]);
+            if (profile || (!fused && (after_fused || std::binary_search(ends.begin(), ends.end(), i)))) keys.push_back(graph->nodes[i]);
             after_fused = fused;
         }
         TsgCudaGraphCaptureScope nested_capture(cuda_backend, keys);
@@ -2905,54 +2674,72 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
             c->keys.clear();
             for (int i = 0; i < graph->n_nodes; i++) c->keys.push_back(event_key(graph->nodes[i]));
         }
-        cudaGraph_t g = nullptr;
-        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+        // Each part is captured and launched before the next is captured. A profiled run is one graph (its events are read
+        // back together).
+        size_t recorded = 0;
+        for (size_t part = 0; part < ends.size(); part++)
         {
-            (void)cudaGetLastError();
-            c->failed = true;
-            nested_capture.restore();
-            return ggml_backend_graph_compute_async(fused_backend, graph);
-        }
-        ggml_status st = GGML_STATUS_SUCCESS;
-        if (profile)
-        {
-            for (int i = 0; i < graph->n_nodes && st == GGML_STATUS_SUCCESS; i++)
+            const int begin = part == 0 ? 0 : ends[part - 1], end = ends[part];
+            ggml_cgraph rows = ggml_graph_view(graph, begin, end);
+            ggml_cgraph * run = ends.size() == 1 ? graph : &rows;
+            cudaGraph_t g = nullptr;
+            ggml_status st = GGML_STATUS_SUCCESS;
+            cudaError_t e = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+            if (e == cudaSuccess)
             {
-                cudaEventRecordWithFlags(c->events[i], stream, cudaEventRecordExternal);
-                ggml_cgraph view = ggml_graph_view(graph, i, i + 1);
-                st = ggml_backend_graph_compute_async(fused_backend, &view);
+                if (profile)
+                {
+                    for (int i = 0; i < graph->n_nodes && st == GGML_STATUS_SUCCESS; i++)
+                    {
+                        cudaEventRecordWithFlags(c->events[i], stream, cudaEventRecordExternal);
+                        ggml_cgraph view = ggml_graph_view(graph, i, i + 1);
+                        st = ggml_backend_graph_compute_async(fused_backend, &view);
+                    }
+                    cudaEventRecordWithFlags(c->events[graph->n_nodes], stream, cudaEventRecordExternal);
+                }
+                else
+                    st = ggml_backend_graph_compute_async(fused_backend, run);
+                e = cudaStreamEndCapture(stream, &g);
             }
-            cudaEventRecordWithFlags(c->events[graph->n_nodes], stream, cudaEventRecordExternal);
+            cudaGraphExec_t exec = nullptr;
+            if (st == GGML_STATUS_SUCCESS && e == cudaSuccess && g != nullptr) e = cudaGraphInstantiate(&exec, g, 0);
+            if (st != GGML_STATUS_SUCCESS || e != cudaSuccess || exec == nullptr)
+            {
+                // Nothing of this part ran while capturing: run it and what follows as they are, and the whole graph so from
+                // now on (the parts launched already may still run: their graphs go once they have).
+                (void)cudaGetLastError();
+                if (g != nullptr) cudaGraphDestroy(g);
+                nested_capture.restore();
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                destroy_captures(*c);
+                c->failed = true;
+                c->keys.clear();
+                std::fprintf(stderr, "[inkling] whole-run CUDA graph capture failed (%s); running the graph as it is\n", cudaGetErrorString(e));
+                if (part == 0) return ggml_backend_graph_compute_async(fused_backend, graph);
+                ggml_cgraph rest = ggml_graph_view(graph, begin, graph->n_nodes);
+                return ggml_backend_graph_compute_async(fused_backend, &rest);
+            }
+            if (log)
+            {
+                size_t nodes = 0;
+                cudaGraphGetNodes(g, nullptr, &nodes);
+                recorded += nodes;
+            }
+            cudaGraphDestroy(g);
+            c->execs.push_back(exec);
+            CUDA_CHECK(cudaGraphLaunch(exec, stream));
         }
-        else
-            st = ggml_backend_graph_compute_async(fused_backend, graph);
-        const cudaError_t e = cudaStreamEndCapture(stream, &g);
         nested_capture.restore();
-        if (st != GGML_STATUS_SUCCESS || e != cudaSuccess || g == nullptr
-            || cudaGraphInstantiate(&c->exec, g, 0) != cudaSuccess)
-        {
-            // Nothing ran while capturing: run the graph as it is, and do so from now on.
-            (void)cudaGetLastError();
-            if (g != nullptr) cudaGraphDestroy(g);
-            c->exec = nullptr;
-            c->failed = true;
-            c->keys.clear();
-            std::fprintf(stderr, "[inkling] whole-run CUDA graph capture failed (%s); running the graph as it is\n", cudaGetErrorString(e));
-            return ggml_backend_graph_compute_async(fused_backend, graph);
-        }
-        static const bool log = std::getenv("TS_INKLING_CAPTURE_LOG") != nullptr;
         if (log)
-        {
-            size_t nodes = 0;
-            cudaGraphGetNodes(g, nullptr, &nodes);
-            std::fprintf(stderr, "[inkling] captured a run of %d graph nodes as %zu CUDA graph nodes\n", graph->n_nodes, nodes);
-        }
-        cudaGraphDestroy(g);
+            std::fprintf(stderr, "[inkling] captured a run of %d graph nodes as %zu CUDA graph nodes in %zu graph(s)\n", graph->n_nodes,
+                         recorded, c->execs.size());
     }
-    static const bool log_replays = std::getenv("TS_INKLING_CAPTURE_LOG") != nullptr;
-    static long long replays = 0;
-    if (log_replays && ++replays % 64 == 0) std::fprintf(stderr, "[inkling] %lld replays\n", replays);
-    CUDA_CHECK(cudaGraphLaunch(c->exec, stream));
+    else
+    {
+        static long long replays = 0;
+        if (log && ++replays % 64 == 0) std::fprintf(stderr, "[inkling] %lld replays\n", replays);
+        for (cudaGraphExec_t exec : c->execs) CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    }
     if (profile && !c->keys.empty())
     {
         CUDA_CHECK(cudaStreamSynchronize(stream));

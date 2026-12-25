@@ -505,7 +505,9 @@ request can skip a draft pass. The executor looks for an earlier occurrence
 of the last 16 tokens in the same request and can propose the tokens that
 followed it. The target still verifies each token with the request's sampler.
 This helps when returning a file with a small edit. It also works with greedy
-decoding. Set `TS_MUSE_GLIMMER_SUFFIX_DRAFT=0` to disable this optimization.
+decoding. Set `TS_MUSE_GLIMMER_SUFFIX_DRAFT=0` to disable this optimization. Under the measured-cost policy
+(the default wherever a cost table exists, see [Windows and drafts from measured cost](#windows-and-drafts-from-measured-cost))
+prompt lookup does this for every family, backend and number of requests, from a match of three tokens up.
 For the separate weight-free mode, use `--spec --spec-type ngram` without a
 drafter. See the [measurements and eligibility conditions](models/muse-glimmer.md#suffix-proposals-for-text-the-reply-repeats).
 
@@ -1056,6 +1058,19 @@ acceptance. `Gemma4SwaVerifyRestoreTests` pins the rule;
 drives a real 12B trunk through a fully accepted verify past the window (26.5
 logits off before the fix, 0.30 after, on Metal).
 
+On the shared decoder runtime a sliding layer's ring has room for a step beyond
+its window (Gemma 4 E4B: 1,024 cells for 512), so a verify evicts nothing that a
+kept row reads and nothing is put back. How far a conversation may go back then
+depends on the furthest row its slot was ever written, kept or not, and not on
+its length: rejected rows, the rows an earlier rewind cut off and those of a
+prompt that failed half way all lie in the cells of older ones. The slot carries
+that mark through copies, checkpoints and checkpoint files (`Slot.Reached`). A
+rewind past it is refused, and the prompt resumes from a checkpoint or runs from
+its start. Until 2026-12-24 the length alone was asked, and two rewinds in a row
+(an answer drawn again, then an earlier message edited) could answer from rows
+that were gone, without a message. `RingRewindTests` pins the rule for Gemma 4,
+GPT OSS and Muse-Glimmer.
+
 ## How many rows to verify
 
 ggml's small-batch matmul kernels — ggml-metal's `mul_mv_ext`, ggml-cuda's
@@ -1138,6 +1153,150 @@ tail — 14% (E4B) to 19% (E2B) slower than the ordinary decode while drafting
 nothing. A speculator that needs no hidden state (n-gram) now takes the model's
 own `Forward` for its plain steps on trunks that declare the two paths leave
 identical state behind (`ISpeculativeTarget.SpecPlainStepUsesForward`; Gemma 4).
+
+## Windows and drafts from measured cost
+
+The window and the gate above were constants per family and backend, tuned where they were measured (a hybrid stack:
+3, 5 on `ggml_metal`, 7 on `ggml_cuda`; Qwen4's DFlash2: 4 drafts behind 0.35; Gemma 4's head: 3 on `ggml_metal`, 8
+elsewhere behind 0.15). Where a constant does not fit the device it loses. Gemma 4 26B-A4B with its draft head on an
+RTX PRO 4000 chained eight head passes a step: 131 tok/s on prose against 160 plain, warm.
+
+Under the cost governor the unified step now sizes both from a **cost table** and from the request's own counters
+(`SpeculationYieldPolicy`):
+
+- **The cost table** (`SpeculationCostTable`) holds what a verify step takes by its rows, what a draft pass takes by
+  the tokens it is asked for, and what a plain decode step takes. It is measured once, when a model is first loaded
+  with its drafter on a device (`StandardDecoderModel.SpecCosts.cs`, part of the load warm-up: a throwaway pooled slot,
+  a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows, five passes each of which the first
+  two build and record the plan, the drafter's passes through the speculator itself, each width until two passes past
+  those two agree within 2%, six at most), and written to
+  `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`
+  ([What measuring them costs a start](#what-measuring-them-costs-a-start)). Its key holds the model files, the
+  architecture, the drafter, the backend, the processor and the threads the process may use, `CUDA_VISIBLE_DEVICES`, the
+  name of each GPU the model runs on (a host with different cards keeps a table for each), the most sequences the
+  scheduler runs at once and the build. Later launches read it (the load line
+  `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
+  again. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
+  with DFlash2 on an M5 Pro (`ggml_metal`): plain step 17.0 ms; verify 17.1 / 22.8 / 25.6 / 28.6 / 30.8 / 33.4 / 36.2 /
+  39.1 ms for 1 to 8 rows, 46.1 for 9, 54.3 for 12, 65.4 for 16; a draft pass 3.8 to 4.7 ms for 1 to 7 tokens.
+- **Steps of several sequences** are measured too, because a step of four requests is not a step of one request
+  with four times the rows: each sequence reads its own cache, a routed layer reads each row's own experts, and the
+  plain step of several is another graph than their one-row verify. For 2, 4, 8 and 16 sequences (up to
+  `TS_SCHED_MAX_RUNNING_SEQS`; throwaway slots beside the first, released afterwards) the calibration times their
+  plain decode step, their verify at 1, 2, 4, 8 and 16 rows a sequence up to 64 rows in all (four passes, the first
+  two build and record), and one draft pass for all of them where the drafter makes one (a block drafter's batched
+  pass, the per-token heads' chained pass). A count between two measured ones is read on their line, one past the
+  largest on the slope of the two largest, a window past the widest measured on the slope of its two widest; a
+  table without these (a context too short to hold the passes) prices `n` sequences of `w` rows as `n x w` rows
+  of one sequence and their drafts as a pass each.
+- **Acceptance** is counted, not timed: the rate at which a proposal is accepted given the ones before it, by the
+  drafter's own confidence (ten bins that start from the confidence itself, corrected per position) or by position
+  where it reports none. The counts decay (a half-life of 14 windows) and a new request keeps half of them. They
+  also age over steps whose proposals went unverified, and a step that would verify nothing weighs one row against
+  the first proposal's estimate plus one standard deviation of what is known of it: an estimate that sank under a
+  row's cost is tried again once its evidence is old, instead of being kept for good by never being verified.
+- **The window** is the one whose expected accepted drafts most exceed the tokens its extra time is worth:
+  `sum of P(first j drafts all accepted), j < w` minus `rate x (cost(w) - cost(1))`, where the rate is the tokens per
+  unit of table time the requests have been decoding at, never under plain decoding's. A lone request's steps that
+  verified a copy (prompt lookup, below) do not count towards that rate: a copy makes its tokens several times as fast
+  as the drafter, but only while it lasts, and a row saves a token that the drafter would otherwise make. Counted in,
+  they priced every row of the drafter out for a few dozen steps after a copy had ended. Several requests' steps count
+  whole. No window pays: the anchor alone.
+- **Few widths.** A width is a graph of its own, which `ggml_cuda` builds on its first step in a 256-key bucket of the
+  KV cache and records on its second; the table prices the steps after that. The windows offered there are therefore 2,
+  4, 8 and 16 rows. Qwen4 keeps the exact width, except for a lone request with DFlash2, which takes 2, 3, 5, 8 or 16
+  rows: its windows used to come in ten widths, and on an A40 the steps that built and recorded them were 14% of the
+  verify time.
+- **Several requests** share the window chosen from the sum of their expectations, priced at the table's time
+  for a step of that many sequences. A routed-expert model still splits its fixed budget of verify rows between its
+  sequences (8 rows in all by default, which leaves three or more requests one proposal each or none). Offering them
+  the trunk's own window (16 rows a sequence) with the table's cost as the bound was measured and not adopted: the
+  table prices a steady step at a 24-token context, and windows that widen and change from step to step cost more
+  than it says (`ggml_cuda` ran a verify 4 to 6 ms dearer after a step of another shape), so Qwen4-35B-A3B with its
+  MTP head on an A40 decoded 174 / 222 tok/s in all at 4 / 8 requests against the budget's 198 / 277.
+- **The draft width** (a per-token head's chain, a block drafted as wide as its window) is the count whose expected
+  yield pays for its passes and rows, planned again every four steps and after a window that kept all or none of its
+  drafts. A block made in one pass is asked for whole, so DFlash2 proposes its seven.
+- **Prompt lookup** (`ContextLookup`) proposes, beside the drafter, the tokens that followed the longest earlier
+  occurrence (3 to 64 tokens) of the tokens the request ends with: up to the trunk's widest window, for every request
+  of a step, sampled or greedy, without a drafter pass. It replaces the pass when it is expected to be worth more than
+  one has been lately, and serves a request whose drafter is parked. Its acceptance is learned per class of match
+  length. `TS_SPEC_LOOKUP=0` turns it off.
+- **The governor** judges each step at the table's time for its window and its draft pass, and prices plain decoding
+  at the table's plain step. A lone request's rounds therefore take no baseline steps (the three or four plain steps
+  a round ran to measure plain decoding): the table already holds the price, and each of them gave up the tokens a
+  speculative step makes in its time. A lone request whose drafter is parked, and whose drafter picks up after a gap (a
+  per-token head without state of its own), decodes on the plain step itself. Steps of several requests have a
+  governor per count of sequences, on every model under the table (without one, only where the model asks for it):
+  it reads the table's plain step of that many sequences, so it takes no baseline steps either, judges each step at
+  the table's time for its window and the draft passes that ran, and parks the drafters of a count where drafting
+  loses. Parked requests whose drafters all pick up after a gap decode on their plain step together.
+
+**Nothing here reads the clock.** The policy decides which rows a verify computes, and on a backend whose multi-row
+kernels round apart from its one-row ones another window can end in another token at a near-tie (see
+[What greedy parity delivers](#what-greedy-parity-delivers)). A choice that followed live timings wrote different
+text on two launches of one request. With the table on disk and counters of the requests served, the same sequence of
+requests takes the same windows and writes the same text at every launch. Two builds never share a table (the key
+holds the build), so the arms of an A/B each measure their own: point each arm's launches at one directory of its own
+with `TENSORSHARP_SPEC_COSTS_DIR`, or a launcher that redirects `HOME` measures at every launch.
+
+A request's stats line says which of the two sized it (`sizing=cost-table` or `sizing=window-gate`) and how much of
+it prompt lookup carried (`lookupSteps`, `lookupAccepted`: the verify steps whose proposal was a lookup's and the
+tokens accepted from them).
+
+What keeps the constants: an explicit `--spec-pmin` (that gate, exactly, and the speculator's window),
+`TS_SPEC_ADAPTIVE=0`, a timing-free profile, a load without warm-up or a placement the calibration does not run on
+(several devices, an executor that does not replay plans), and the single-sequence path. An explicit `--spec-draft`
+stays the cap inside which the policy chooses.
+
+Qwen4-35B-A3B with DFlash2 on `ggml_cuda`, one request at a time, greedy, 384 tokens a reply (tokens per second; three
+starts, three replies a text in each). Before: at most 4 drafts behind 0.35, judged by the clock, no prompt lookup.
+
+| Text | A40, UD-Q4_K_XL | RTX PRO 4000 Blackwell, UD-IQ4_XS |
+|---|---|---|
+| Code | 158 before, 151 now | 194 before, 209 now |
+| Prose | 113 before, 114 now | 144 before, 152 now |
+| Chinese | 108 before, 110 now | 130 before, 132 now |
+| Editing a file | 225 before, 393 now | 304 before, 546 now |
+
+Another window can end in another token at a near-tie, so the two builds write different replies, and one text decodes up
+to 15% faster than the next: with three texts a row, a difference of a few percent is no difference.
+
+### What measuring them costs a start
+
+The first start of a model with its drafter on a device waits for the measurement; the later ones read the file. The
+presets of `config/` on an A40 (`ggml_cuda`, files in the page cache; from the launch to the first `/health` that
+answers; medians of four starts, five for Qwen4-35B-A3B measuring, one for 26B-A4B reading its table):
+
+| Model | The measurement | Ready, measuring | Ready, reading the table |
+|---|---|---|---|
+| Gemma 4 E4B Q8_0 | 2.9 s | 5.8 s | 2.7 s |
+| Gemma 4 26B-A4B UD-Q4_K_XL | 3.3 s | 7.1 s | 3.7 s |
+| Qwen4-35B-A3B UD-Q4_K_XL, DFlash2 | 8.2 s | 13.0 s | 4.8 s |
+
+The very first start of a build took another 1.2 to 2.7 s (two or three starts a model): it also compiles, and records
+for the starts after it, the methods that a start runs.
+
+A table is one JSON file of about 2 KB, `<model>-<hash>.json` (`XDG_CACHE_HOME` is honoured for the default directory).
+A start whose key differs measures again and keeps a file of its own: after an update of TensorSharp, with another
+drafter, GPU, processor or `TS_SCHED_MAX_RUNNING_SEQS`. The load line says which it was: `Speculation costs: measured in
+N ms, written to PATH` or `Speculation costs: read PATH`.
+
+**In a container** the home directory is new at every start, so every start measures. Keep the tables in a directory on
+a mount that the server's user can write: a new named volume belongs to root, and the images of
+`TensorSharp.Server.Host/Dockers` run as uid 1000. The record of the methods and CUDA kernels a start uses can go to the
+same mount (`TENSORSHARP_JIT_PROFILE_DIR`; beside the server binary otherwise, so in the container's own layer):
+
+```bash
+docker run ... -v /srv/tensorsharp-cache:/cache \
+  -e TENSORSHARP_SPEC_COSTS_DIR=/cache/spec-costs -e TENSORSHARP_JIT_PROFILE_DIR=/cache/jit-profiles ...
+```
+
+The next container of the same image on the same kind of machine reads them: the key does not hold the host name, which
+is new for each container. This follows from the code; it was not tried in a container. A directory that cannot be
+written only means that each start measures for itself (`not written: this launch only` in the load line).
+`TS_SPEC_ADAPTIVE=0` starts without the measurement, and gives up what it is for: the measured windows and drafts, and
+the governor.
 
 ## Stops inside a verify window
 
@@ -1791,26 +1950,6 @@ A third idea - letting the lone decoder keep speculating beside a newcomer's
 prefill chunk - was measured and rejected (the newcomer's first token slipped
 by 600 ms on E4B), as was speculating on a solo step while another request is
 still prefilling; the gate is "alone in the engine".
-
-### Taking turns (Flash Next on Metal)
-
-> **History.** The trunk below is the removed `Qwen4ExpModel`. No model in the tree prefers turns now
-> (`TS_SPEC_TURNS=1` still forces them on a trunk without a batched verify), and the shared runtime
-> verifies concurrent requests together.
-
-A trunk whose decode step is bound by the experts it reads, rather than by its dense weights, can serve
-concurrent requests faster one at a time than batched. Qwen 3.8 Flash Next on a 48 GB M5 Pro streams its
-expert misses: four requests decoding one token each in the arena step made 30-34 tokens/s in all, while
-one request speculating alone made 40-44 (Strata serves requests strictly one at a time, at 52-55). Such a
-trunk reports `ISpeculativeTarget.SpecTurnsPreferred`, and when every scheduled sequence is decoding and
-there is no batched verify, `BatchExecutor.TrySpeculativeTurn` gives one sequence solo speculative steps on
-its own holder for up to 64 steps while the others wait, then hands the turn to the sequence served
-longest ago. Each request drafts over its own drafter state (`IPerRequestDraftState`: a DFlash ring per
-request, 81 MB on Flash Next's DFlash2), and its context catches up over tokens it took in batched steps.
-A turn's first step pays for the switch (the arena hands the holder back, the drafter catches up:
-100-250 ms), which is why a turn lasts 64 steps: turning every step was measured at 6-13 tokens/s against
-25-35 batched. Strata's 4-at-once rounds went from 30-34 to 37-43 tokens/s in all; the engine benchmark's
-two- and four-request scenarios (shorter greedy answers) stayed at 32-34. `TS_SPEC_TURNS=0/1` overrides.
 
 ## Where n-gram pays
 

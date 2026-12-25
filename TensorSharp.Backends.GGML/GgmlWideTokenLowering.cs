@@ -22,11 +22,12 @@ namespace TensorSharp.GGML
     /// <param name="Q6K">Q6_K weights take it as well as Q4_K.</param>
     /// <param name="StridedAttention">cuDNN's attention also takes queries that are a strided view (a permutation of [D, H, S]).</param>
     /// <param name="FloatWeightsOnGgml">BF16 weights keep ggml's own products.</param>
-    public sealed record GgmlWideTokenRoutes(long MinRows, bool Q6K, bool StridedAttention, bool FloatWeightsOnGgml)
+    /// <param name="Q5K">Q5_K weights take it too (the tensors a Q5_K_S or Q4_K_M file keeps at five bits).</param>
+    public sealed record GgmlWideTokenRoutes(long MinRows, bool Q6K, bool StridedAttention, bool FloatWeightsOnGgml, bool Q5K = false)
     {
         /// <summary>The flag word <c>TSGgml_GraphWideTokenRoutes</c> reads: bit 0 Q6_K, bit 1 strided queries on cuDNN, bit 2
-        /// BF16 weights on ggml's products.</summary>
-        public int Flags => (Q6K ? 1 : 0) | (StridedAttention ? 2 : 0) | (FloatWeightsOnGgml ? 4 : 0);
+        /// BF16 weights on ggml's products, bit 3 Q5_K.</summary>
+        public int Flags => (Q6K ? 1 : 0) | (StridedAttention ? 2 : 0) | (FloatWeightsOnGgml ? 4 : 0) | (Q5K ? 8 : 0);
     }
 
     /// <summary>

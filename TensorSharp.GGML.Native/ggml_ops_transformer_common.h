@@ -37,34 +37,6 @@ extern "C" int tsg_cuda_max_compute_capability(void);
 // ============================================================================
 namespace tsg
 {
-    // KV-cache element size in bytes for the given GGML tensor type.
-    // F32 = 4, F16 = 2. For block-quantized types (Q8_0) the *element size* is
-    // fractional (1.0625 bytes for Q8_0) so callers that need a per-element byte
-    // count should NOT use this helper - they should use ggml's per-row stride
-    // (`tensor->nb[1]`) directly, which already accounts for block padding.
-    // We still expose this helper for the linear types because some byte-offset
-    // arithmetic happens before the cache tensor is materialised.
-    inline std::size_t kv_cache_elem_size(int kv_cache_type)
-    {
-        switch (static_cast<ggml_type>(kv_cache_type))
-        {
-            case GGML_TYPE_F32:  return 4;
-            case GGML_TYPE_F16:  return 2;
-            // Block-quantized: callers should use nb[1] / row_size instead.
-            // Returning 0 here makes any accidental `head_dim * elem_size` use
-            // visibly wrong rather than silently miscounting.
-            case GGML_TYPE_Q8_0: return 0;
-            case GGML_TYPE_Q4_0: return 0;
-            default:             return 4;
-        }
-    }
-
-    inline bool kv_cache_is_block_quantized(int kv_cache_type)
-    {
-        const ggml_type t = static_cast<ggml_type>(kv_cache_type);
-        return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0;
-    }
-
     // Bytes occupied by a [kv_heads, cache_size, head_dim] cache tensor of the
     // given GGML type. Uses ggml_row_size so block-quantized layouts (Q8_0) are
     // accounted for correctly: a Q8_0 row of 256 elements occupies 8 blocks * 34
@@ -78,31 +50,6 @@ namespace tsg
     }
 
     inline constexpr int kFlashAttnKvStride = 256;
-
-    inline bool flash_attn_requires_masked_padding(int head_dim)
-    {
-        // The custom CUDA kernels added for 512/576-dim attention only support
-        // the grouped-query path, which expects a non-null mask and a KV length
-        // aligned to FATTN_KQ_STRIDE.
-        return head_dim == 512 || head_dim == 576;
-    }
-
-    inline int flash_attn_kv_length(int valid_len, int cache_size, int head_dim)
-    {
-        if (!flash_attn_requires_masked_padding(head_dim))
-            return valid_len;
-
-        const int padded = ((valid_len + kFlashAttnKvStride - 1) / kFlashAttnKvStride) * kFlashAttnKvStride;
-        return std::min(cache_size, std::max(valid_len, padded));
-    }
-
-    inline void fill_flash_attn_mask(std::vector<ggml_fp16_t>& mask, int padded_len, int valid_len)
-    {
-        mask.assign(static_cast<std::size_t>(padded_len), ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity()));
-        const int unclamped_valid = std::max(valid_len, 0);
-        const int clamped_valid = std::min(unclamped_valid, padded_len);
-        std::fill_n(mask.begin(), clamped_valid, static_cast<ggml_fp16_t>(0));
-    }
 
     // Upload one captured-decode INPUT tensor without a per-copy stream sync.
     // On CUDA the copy is queued on the backend stream (ordered ahead of the graph
@@ -122,22 +69,6 @@ namespace tsg
             ggml_backend_tensor_set(tensor, data, 0, bytes);
     }
 
-    // Same, for a partial refresh: `offset` bytes into the tensor. Used where the
-    // caller knows only a suffix of an input changed since the last replay (the
-    // causal decode mask grows by one entry per token), so the H2D drops from the
-    // whole buffer to the delta. The tensor's address is fixed by the persistent
-    // graph, so the untouched bytes are exactly what the previous replay wrote.
-    inline void decode_input_set_range_async(ggml_tensor* tensor, const void* data,
-                                             std::size_t offset, std::size_t bytes)
-    {
-        if (tensor == nullptr || data == nullptr || bytes == 0)
-            return;
-        if (g_backend_type == BACKEND_TYPE_CUDA)
-            ggml_backend_tensor_set_async(g_backend, tensor, data, offset, bytes);
-        else
-            ggml_backend_tensor_set(tensor, data, offset, bytes);
-    }
-
     // Descending-score, compact indices for routed FFNs that gather and normalize their
     // weights before accumulating experts in routing-slot order. ggml_top_k
     // permits unordered indices; CUDA's single-row CUB implementation can return
@@ -150,70 +81,6 @@ namespace tsg
         ggml_context* ctx, ggml_tensor* scores, int n_used)
     {
         return ggml_cont(ctx, ggml_argsort_top_k(ctx, scores, n_used));
-    }
-
-    // ------------------------------------------------------------------
-    // Softmax-gated top-k MoE routing, in the shape ggml-cuda can fuse
-    // ------------------------------------------------------------------
-    // ggml-cuda collapses a MoE router's whole gating chain into ONE kernel
-    // (`ggml_cuda_op_topk_moe`), but `ggml_cuda_topk_moe_fusion` recognises it
-    // by literal node sequence:
-    //
-    //   SOFT_MAX -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS
-    //            [-> RESHAPE -> SUM_ROWS -> CLAMP -> DIV -> RESHAPE]   (norm)
-    //
-    // which is exactly what llama.cpp's `build_moe_ffn` emits. Two things kept
-    // TensorSharp off it:
-    //
-    //  * `ggml_top_k` is its own op (GGML_OP_TOP_K), not `argsort + view`, so
-    //    the pattern never matched. It also permits unordered indices and hands
-    //    back a COMPACT [k, tokens] tensor, whereas the fused kernel recovers
-    //    n_expert from the ids' row stride
-    //    (`ids->nb[1] / ids->nb[0]`), which only holds for the argsort view.
-    //  * the reshape of `probs` has to be emitted between the softmax and the
-    //    argsort, which is a consequence of build order, not of the maths.
-    //
-    // Emitting the chain through this helper and expanding `weights` into the
-    // graph as a unit (see the callers) gives the DFS the required order.
-    //
-    // Fusion additionally requires that nothing outside the chain consumes its
-    // intermediates: only the ids and the final weights may have external
-    // readers. A model that gathers a per-expert scale off `probs_3d` (Gemma 4's
-    // `down_exps_scale`) therefore stays unfused, and correctly so.
-    struct MoeTopKRouting
-    {
-        ggml_tensor* ids = nullptr;        // I32 [n_used, n_tokens] — argsort view
-        ggml_tensor* weights_3d = nullptr; // F32 [1, n_used, n_tokens]
-        ggml_tensor* weights_2d = nullptr; // F32 [n_used, n_tokens]
-        ggml_tensor* probs_3d = nullptr;   // F32 [1, n_expert, n_tokens]
-    };
-
-    inline MoeTopKRouting build_topk_moe_routing(
-        ggml_context* ctx,
-        ggml_tensor* logits,        // [n_expert, n_tokens]
-        int n_expert,
-        int n_expert_used,
-        std::int64_t n_tokens,
-        bool norm_topk)
-    {
-        MoeTopKRouting r;
-        ggml_tensor* probs = ggml_soft_max(ctx, logits);                     // SOFT_MAX
-        r.probs_3d = ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens);     // RESHAPE
-        r.ids = ggml_argsort_top_k(ctx, probs, n_expert_used);               // ARGSORT + VIEW
-        ggml_tensor* w = ggml_get_rows(ctx, r.probs_3d, r.ids);              // GET_ROWS -> [1, n_used, T]
-
-        ggml_tensor* w_2d = ggml_reshape_2d(ctx, w, n_expert_used, n_tokens);
-        if (norm_topk)
-        {
-            ggml_tensor* w_sum = ggml_sum_rows(ctx, w_2d);                   // SUM_ROWS
-            // The clamp is part of the pattern, and is what keeps the division
-            // finite when every selected probability underflows.
-            w_sum = ggml_clamp(ctx, w_sum, 6.103515625e-5f, INFINITY);       // CLAMP
-            w_2d = ggml_div(ctx, w_2d, w_sum);                               // DIV
-        }
-        r.weights_2d = w_2d;
-        r.weights_3d = ggml_reshape_3d(ctx, w_2d, 1, n_expert_used, n_tokens);
-        return r;
     }
 
     // Does a [head_dim, length, kv_heads] window that starts at row `start_idx`
@@ -249,8 +116,8 @@ namespace tsg
     //
     //  * head dims the vec kernel has no instance for - it needs
     //    Q->ne[0] <= 256, a multiple of 64, and not 192 (same predicate). This is
-    //    what keeps the 512/576-dim MLA attention, whose KV length
-    //    flash_attn_kv_length() ALWAYS pads to the stride, off the copy.
+    //    what keeps the 512/576-dim MLA attention, whose KV length is ALWAYS
+    //    padded to the stride, off the copy.
     //
     //  * `fattn_query_rows != 1` - every vec selection for an UNQUANTIZED K/V in
     //    ggml_cuda_get_best_fattn_kernel requires Q->ne[1] == 1, except Volta's
@@ -367,42 +234,6 @@ namespace tsg
     // reads this window DIRECTLY, 0 if no flash-attention op does (the window
     // feeds a cpy/concat/soft_max chain instead). Defaults to 1 - the shape every
     // single-token decode graph has, and the only one ggml-cuda's vec kernel (the
-    // Start row for a SINGLE-QUERY (decode) read of a sliding-window layer's
-    // circular KV cache.
-    //
-    // Once the window is saturated -- total_seq_len >= cache_size, i.e. the cache
-    // holds exactly the sliding window and nothing else -- the rotated window and
-    // the raw buffer contain the SAME SET of keys, and softmax is permutation-
-    // invariant over keys, so reading the buffer flat from slot 0 is exact. (RoPE
-    // is applied before the write, so a key carries its own position; and with one
-    // query at the newest position every cached slot is in-window, so no ordering
-    // is needed for masking either. This is only true for a single query -- a
-    // multi-token chunk still needs the causal order.)
-    //
-    // Reading flat is worth caring about because the rotated read is expensive:
-    // it straddles the buffer seam, so view_kv_cache_window below has to split it
-    // and rejoin the halves with ggml_concat, whose GPU kernels are F32-only --
-    // which means both F16 halves are converted first, and flash attention then
-    // reads an F32 window instead of the F16 cache. On gemma-4-E4B (35 sliding-
-    // window layers, window 512) that was 4 copies + 2 concats per layer per token
-    // and a 9% decode cliff the moment a prompt passed 512 tokens: 46.3 tok/s at
-    // depth 1 against 42.0 from depth 512 on. Reading flat holds 46.2 at every
-    // depth, with byte-identical output.
-    //
-    // TS_SWA_DECODE_FLAT=0 restores the rotated read for A/B comparison.
-    inline int swa_decode_window_start(bool is_local, int total_seq_len, int attend_len, int cache_size)
-    {
-        if (!is_local || cache_size <= 0)
-            return 0;
-        static const bool s_flat = []{
-            const char* e = std::getenv("TS_SWA_DECODE_FLAT");
-            return !(e != nullptr && e[0] == '0');
-        }();
-        if (s_flat && attend_len >= cache_size)
-            return 0;               // saturated: the whole buffer IS the window
-        return ((total_seq_len - attend_len) % cache_size + cache_size) % cache_size;
-    }
-
     // one that misreads truncated views; see kv_window_needs_cuda_flash_attn_copy)
     // can be selected for with an F16/F32 cache.
     inline ggml_tensor* view_kv_cache_window(

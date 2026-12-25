@@ -28,6 +28,14 @@ namespace TensorSharp.Models
         /// as llama.cpp's graph does from n_layer_kv_from_start.</summary>
         protected override bool PrunesKvSharedRows => true;
 
+        /// <summary>A plain prompt's 512-row steps overlap on the device: the caches stay on it between steps, and the per-layer
+        /// token rows are gathered in the step's graph (or from the host's table), so nothing between them reads the device
+        /// back.</summary>
+        protected override bool OverlapsPromptSteps => true;
+
+        /// <summary>The GeGLU of a dense feed-forward joins its two products in ggml-cuda's kernel (<see cref="ModelBase.GluJoinsProductsOnGgmlCuda"/>).</summary>
+        protected override bool KeepsGateUpApart(int gateType, int upType) => GluJoinsProductsOnGgmlCuda(gateType, upType);
+
         /// <summary>The per-layer token table is only ever gathered (a step's tokens' rows, never a product): MLX keeps it as its
         /// file's blocks, gathered exactly on the host, instead of a repacked device copy (2.3 GB on E2B, 2.8 GB on E4B), as
         /// llama.cpp keeps it in host memory.</summary>
@@ -53,7 +61,7 @@ namespace TensorSharp.Models
             int rows = step.Rows;
             float scale = MathF.Sqrt(Config.HiddenSize);
             int h;
-            if (step.MediaRows is { } media)
+            if (step.InjectedRows is { } media)
             {
                 var column = new float[rows];
                 for (int i = 0; i < rows; i++) column[i] = media[i] ? 1f : scale;
@@ -231,6 +239,10 @@ namespace TensorSharp.Models
         /// <summary>Gemma 4 scales its experts' output itself (ffn_down_exps.scale).</summary>
         protected override bool SharedMoeEmission => false;
 
+        /// <summary>ggml-cuda's fusions get their allocation dependencies (the routing kernel, the experts' weighted sum), and its
+        /// norms write the 8-bit rows the products behind them read.</summary>
+        protected override bool GgmlCudaBackendFusions => true;
+
         protected override int EmitFeedForward(GraphStep step, int layer, int x) => EmitFeedForward(step, layer, x, -1);
 
         private int EmitGegluFfn(GraphStep step, int layer, int x)
@@ -285,15 +297,12 @@ namespace TensorSharp.Models
             int forced = EmitForcedRoutes(step, layer, k, experts);                                                 // tests
             int selected = forced >= 0 ? forced : step.Op(GraphOp.TopK, stackalloc[] { probs }, stackalloc long[] { k });   // [K, rows]
             EmitDeviceRoutes(step, layer, selected, probs, k, experts);                                             // tests
-            int picked = step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, experts, rows), selected), k, rows);
-            int weights = step.Op(GraphOp.Div, picked, step.Op(GraphOp.SumRows, picked));
-            weights = step.Reshape(weights, 1, k, rows);
+            int weights = EmitRouteWeights(step, probs, selected, experts, k, normalize: true, scale: 1f);          // [1, K, rows]
+            PlaceRoutesBeforeExperts(step, weights);
             if (scaled)
             {
                 int table = step.Reshape(step.Weight(expertScale), 1, scales.ElementCount());                    // [1, E]
-                // The top-k is a view of its sort: copied before it is flattened.
-                int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);
-                int each = step.Op(GraphOp.GetRows, table, ids);                                                  // [1, K rows]
+                int each = step.Op(GraphOp.GetRows, table, FlatRoutes(step, selected, k));                        // [1, K rows]
                 weights = step.Op(GraphOp.Mul, weights, step.Reshape(each, 1, k, rows));
             }
 
@@ -318,15 +327,7 @@ namespace TensorSharp.Models
             }
             int down = UnnormalizedExpertsProduct(step, downName, act, selected, out int scale);                   // [n, K, rows]
             if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);
-            down = step.Op(GraphOp.Mul, down, weights);
-            long rowBytes = hidden * F;
-            int output = -1;
-            for (int j = 0; j < k; j++)
-            {
-                int slice = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
-                output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
-            }
-            output = step.Op(GraphOp.Cont, output);
+            int output = EmitExpertSum(step, down, weights, scales: -1, hidden, k);
             if (region) step.EndFused(stackalloc[] { output });
             return output;
         }

@@ -196,6 +196,8 @@ and then the [C1 settings](local/qwen4-35b-a3b-cuda-plain-c1.json) over the
 [Qwen4 GGUF CUDA preset](qwen4-35b-a3b-cuda.json). The last layer enables the
 fused shared-expert gate, stable QSA selection and exact Q6_K output screening.
 Screening uses about 217 MiB of additional GPU weight memory.
+Use both layers: on an RTX PRO 4000 Blackwell (2026-12-24, short prompts) the preset
+decodes at 134 tok/s, the ordinary settings alone at 132, and both at 140-143.
 See the [launch command and measured cases](../docs/models/qwen4.md#single-stream-gguf-cuda-decode).
 
 ### Qwen4 ModelOpt NVFP4 on Blackwell

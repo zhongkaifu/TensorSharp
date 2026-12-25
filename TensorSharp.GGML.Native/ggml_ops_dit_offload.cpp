@@ -11,6 +11,10 @@
 #include "ggml_ops_dit_offload.h"
 #include "ggml_ops_internal.h"
 #include "ggml_ops_matmul_precision.h"
+#include "tsg_int8_rot.h"
+#if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_int8_rot.h"
+#endif
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_dit_segments.h"
@@ -57,11 +61,6 @@ extern "C" bool tsg_cudnn_sdpa_f32_strided(const float* q, int64_t q_stride_s, i
 
 // stridedQ also admits a Q that is a strided view (a permutation of [D, H, Sq]).
 bool sdpa_wants(const ggml_tensor* node, bool stridedQ);
-
-bool h3_sdpa_wants(const ggml_tensor* node, void*)
-{
-    return sdpa_wants(node, false);
-}
 
 bool sdpa_wants(const ggml_tensor* node, bool stridedQ)
 {
@@ -125,14 +124,12 @@ bool h3_sdpa_run_node(ggml_tensor* node)
 #if defined(TSG_GGML_USE_CUDA)
 extern "C" bool tsg_cuda_bf16_gemm(const void* w_bf16, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
                                    int x_swiglu, int64_t T, float* dst, int64_t dst_ld);
-extern "C" bool tsg_cuda_q4k_gemm_bf16(const void* w_q4k, int64_t K, int64_t N, const float* x,
-                                       int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld, int flags);
-extern "C" bool tsg_cuda_q6k_gemm_bf16(const void* w_q6k, int64_t K, int64_t N, const float* x,
-                                       int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld, int flags);
 extern "C" bool tsg_cuda_q4k_gemm_supported(void);
 extern "C" bool tsg_cuda_int8_dit_products(void);
 extern "C" bool tsg_cuda_quant_gemm(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
                                     int x_swiglu, int64_t T, float* dst, int64_t dst_ld, int flags);
+extern "C" bool tsg_cuda_quant_gemm_f32(int wtype, const void* w, int64_t K, int64_t N, const float* x,
+                                        int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld);
 
 bool h3_cublas_matmul_enabled()
 {
@@ -156,16 +153,36 @@ int64_t h3_cublas_min_rows()
 
 namespace
 {
-// A Q4_K (or, with q6k, a Q6_K) weight's wide product on cuBLAS BF16, from min_rows rows (0: h3_cublas_min_rows()).
-bool h3_q4k_matmul_wants(const ggml_tensor* node, std::int64_t min_rows = 0, bool q6k = false)
+// The block-quantized weight types whose wide products leave ggml's MMQ under `routes`: Q4_K always; Q5_K and Q6_K where
+// the routes take them, on cuBLAS BF16 (tsg_cuda_quant_gemm). With --diffusion-products int8 a Q6_K weight goes with the
+// Q4_K ones onto the int8 route whatever the routes say, and a Q5_K weight, which has no int8 form, keeps ggml's product
+// as before.
+bool wide_quant_type(ggml_type type, const DitWideRoutes& routes)
+{
+    switch (type)
+    {
+    case GGML_TYPE_Q4_K: return true;
+    case GGML_TYPE_Q5_K: return routes.q5k && !tsg_cuda_int8_dit_products();
+    case GGML_TYPE_Q6_K: return routes.q6k || tsg_cuda_int8_dit_products();
+    default: return false;
+    }
+}
+
+std::int64_t wide_min_rows(const DitWideRoutes& routes)
+{
+    return routes.min_rows > 0 ? routes.min_rows : h3_cublas_min_rows();
+}
+
+// A block-quantized weight's wide product on the routes' cuBLAS BF16 (or int8) GEMM.
+bool h3_q4k_matmul_wants(const ggml_tensor* node, const DitWideRoutes& routes)
 {
     if (node->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor* w = node->src[0];
     const ggml_tensor* x = node->src[1];
-    if (w == nullptr || x == nullptr || (w->type != GGML_TYPE_Q4_K && !(q6k && w->type == GGML_TYPE_Q6_K))) return false;
+    if (w == nullptr || x == nullptr || !wide_quant_type(w->type, routes)) return false;
     if (x->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) return false;
     if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1) return false;
-    if (w->ne[0] % 256 != 0 || x->ne[0] != w->ne[0] || x->ne[1] < (min_rows > 0 ? min_rows : h3_cublas_min_rows())) return false;
+    if (w->ne[0] % 256 != 0 || x->ne[0] != w->ne[0] || x->ne[1] < wide_min_rows(routes)) return false;
     if (!ggml_is_contiguous(w) || !ggml_is_contiguous(node)) return false;
     if (x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0) return false;
     return true;
@@ -184,9 +201,30 @@ bool h3_q4k_matmul_wants(const ggml_tensor* node, std::int64_t min_rows = 0, boo
 // is the same without it.
 bool h3_q4k_gemm_takes(const ggml_tensor* w, const ggml_tensor* x)
 {
-    const bool type = w->type == GGML_TYPE_Q4_K || (w->type == GGML_TYPE_Q6_K && tsg_cuda_int8_dit_products());
-    return h3_cublas_matmul_enabled() && type && w->ne[0] % 256 == 0 &&
-           x->type == GGML_TYPE_F32 && x->ne[1] >= h3_cublas_min_rows() && x->ne[2] == 1 && x->ne[3] == 1;
+    return h3_wide_quant_takes(w, x, nullptr);
+}
+
+bool h3_wide_quant_takes(const ggml_tensor* w, const ggml_tensor* x, const DitWideRoutes* routes)
+{
+    static const DitWideRoutes defaults;
+    const DitWideRoutes& r = routes != nullptr ? *routes : defaults;
+    return h3_cublas_matmul_enabled() && wide_quant_type(w->type, r) && w->ne[0] % 256 == 0 &&
+           x->type == GGML_TYPE_F32 && x->ne[1] >= wide_min_rows(r) && x->ne[2] == 1 && x->ne[3] == 1;
+}
+
+bool h3_wide_swiglu_takes(const ggml_tensor* down, const ggml_tensor* gv, const DitWideRoutes* routes)
+{
+    static const DitWideRoutes defaults;
+    const DitWideRoutes& r = routes != nullptr ? *routes : defaults;
+    if (!h3_fused_enabled() || !h3_cublas_matmul_enabled() || h3_f32_products_enabled() || tsg_cuda_int8_dit_products())
+        return false;
+    if (!wide_quant_type(down->type, r) || down->ne[0] % 256 != 0 || !ggml_is_contiguous(down) || down->ne[2] != 1 ||
+        down->ne[3] != 1)
+        return false;
+    if (gv->type != GGML_TYPE_F32 || gv->ne[0] != 2 * down->ne[0] || gv->ne[1] < wide_min_rows(r) || gv->ne[2] != 1 ||
+        gv->ne[3] != 1)
+        return false;
+    return gv->nb[0] == sizeof(float) && gv->nb[1] % sizeof(float) == 0;
 }
 
 extern "C" bool tsg_cuda_lora_gemm_supported(void);
@@ -240,12 +278,11 @@ bool h3_q4k_matmul_run(ggml_tensor* node)
 {
     const ggml_tensor* w = node->src[0];
     const ggml_tensor* x = node->src[1];
-    const auto gemm = w->type == GGML_TYPE_Q6_K ? tsg_cuda_q6k_gemm_bf16 : tsg_cuda_q4k_gemm_bf16;
     // 2: the int8 route may keep the weight's rows; a graph's weights stay bound until the pipeline releases the
     // scratch, and a fresh device copy of one forgets them (tsg_cuda_q4k_gemm_forget_weights).
-    return gemm(w->data, w->ne[0], w->ne[1], static_cast<const float*>(x->data),
-                static_cast<int64_t>(x->nb[1] / sizeof(float)), x->ne[1],
-                static_cast<float*>(node->data), node->ne[0], 2);
+    return tsg_cuda_quant_gemm(static_cast<int>(w->type), w->data, w->ne[0], w->ne[1], static_cast<const float*>(x->data),
+                               static_cast<int64_t>(x->nb[1] / sizeof(float)), 0, x->ne[1],
+                               static_cast<float*>(node->data), node->ne[0], 2);
 }
 } // namespace
 #endif
@@ -269,13 +306,13 @@ H3FusedParams h3_fused_params(const ggml_tensor* node)
     return p;
 }
 
-bool h3_has_segment_nodes(ggml_cgraph* graph)
+bool h3_has_metal_nodes(ggml_cgraph* graph)
 {
     const int n = ggml_graph_n_nodes(graph);
     for (int i = 0; i < n; i++)
     {
         const ggml_tensor* node = ggml_graph_node(graph, i);
-        if (node->op == GGML_OP_CUSTOM && h3_segment_kind(h3_fused_params(node).kind)) return true;
+        if (node->op == GGML_OP_CUSTOM && h3_metal_kind(h3_fused_params(node).kind)) return true;
     }
     return false;
 }
@@ -290,16 +327,107 @@ ggml_tensor* h3_fused_node(ggml_context* ctx, std::int64_t ne0, std::int64_t ne1
     std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
     // The node profiler splits GGML_OP_CUSTOM by name: the stage and, for a GEMM, its width.
     static const char* const names[] = { "", "attention", "modulate", "residual", "gemm", "f16gemm", "scaled-residual", "lora-gemm",
-                                         "seg-modulate", "seg-residual" };
+                                         "seg-modulate", "seg-residual", "pair-rotary" };
     if (p.kind == H3_FUSED_LORA_GEMM || p.kind == H3_FUSED_F16_GEMM || p.kind == H3_FUSED_LORA_KCAT)
         ggml_format_name(node, "%s %lldx%lld%s",
-                         p.kind == H3_FUSED_F16_GEMM && srcs[0]->type == GGML_TYPE_BF16 ? "bf16gemm" : names[p.kind],
+                         p.kind == H3_FUSED_F16_GEMM && srcs[0]->type == GGML_TYPE_BF16 ? "bf16gemm"
+                             : p.kind == H3_FUSED_F16_GEMM && ggml_is_quantized(srcs[0]->type) ? "quantgemm" : names[p.kind],
                          static_cast<long long>(srcs[0]->ne[0]),
                          static_cast<long long>(srcs[0]->ne[1]), p.f0 != 0.0f ? " swiglu" : "");
     else
         ggml_set_name(node, names[p.kind]);
     return node;
 }
+
+ggml_tensor* h3_int8rot_tokens_node(ggml_context* ctx, ggml_tensor* x, int group, bool swiglu)
+{
+    const std::int64_t K = swiglu ? x->ne[0] / 2 : x->ne[0], T = x->ne[1];
+    ggml_tensor* args[GGML_MAX_SRC] = { x };
+    ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_I8, int8_rot_tokens_bytes(K, T), 1, 1, 1, args, 1, h3_fused_unreachable, 1, nullptr);
+    H3FusedParams p{};
+    p.kind = H3_FUSED_I8ROT_TOKENS;
+    p.a = static_cast<std::int32_t>(K);
+    p.b = group;
+    p.f0 = swiglu ? 1.0f : 0.0f;
+    std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
+    ggml_format_name(node, "i8rot-tokens %lld%s", static_cast<long long>(K), swiglu ? " swiglu" : "");
+    return node;
+}
+
+ggml_tensor* h3_int8rot_gemm_node(ggml_context* ctx, ggml_tensor* tokens, const Int8Rot* weight, std::int64_t T)
+{
+    ggml_tensor* args[GGML_MAX_SRC] = { tokens };
+    ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_F32, weight->N, T, 1, 1, args, 1, h3_fused_unreachable, 1, nullptr);
+    H3FusedParams p{};
+    p.kind = H3_FUSED_I8ROT_GEMM;
+    p.segments = weight;
+    std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
+    ggml_format_name(node, "i8rot %lldx%lld", static_cast<long long>(weight->K), static_cast<long long>(weight->N));
+    return node;
+}
+
+ggml_tensor* h3_int8rot_lora_node(ggml_context* ctx, ggml_tensor* tokens, const Int8Rot* weight, std::int64_t T,
+                                  const std::vector<ggml_tensor*>& lora, int mask, std::int64_t slot_rows, bool swiglu)
+{
+    ggml_tensor* args[GGML_MAX_SRC] = { tokens };
+    int n = 1;
+    for (ggml_tensor* t : lora) args[n++] = t;
+    ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_F32, weight->N, T, 1, 1, args, n, h3_fused_unreachable, 1, nullptr);
+    H3FusedParams p{};
+    p.kind = H3_FUSED_I8ROT_GEMM;
+    p.a = mask;
+    p.b = static_cast<std::int32_t>(slot_rows);
+    p.f0 = swiglu ? 1.0f : 0.0f;
+    p.segments = weight;
+    std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
+    ggml_format_name(node, "i8rot-lora %lldx%lld", static_cast<long long>(weight->K), static_cast<long long>(weight->N));
+    return node;
+}
+
+namespace
+{
+// A rotated INT8 node on the backend the graph runs on (its sources and result are that backend's memory). ggml_metal
+// encodes it on its queue (a queued offload: `wait` where each node is waited for, the node profile).
+bool h3_int8rot_run(ggml_tensor* node, ggml_backend_t backend, bool wait)
+{
+    const H3FusedParams p = h3_fused_params(node);
+    const bool tokens = p.kind == H3_FUSED_I8ROT_TOKENS;
+#if defined(TSG_GGML_USE_CUDA)
+    if (g_backend_type == BACKEND_TYPE_CUDA)
+    {
+        if (tokens) return cuda_int8_rot_tokens(backend, node, p.b, p.f0 != 0.0f);
+        // A second source is a LoRA'd projection's x: the update runs unmerged in the product's kernel.
+        return node->src[1] != nullptr
+            ? cuda_int8_rot_gemm_lora(backend, node, static_cast<const Int8Rot*>(p.segments), p.a, p.b, p.f0 != 0.0f)
+            : cuda_int8_rot_gemm(backend, node, static_cast<const Int8Rot*>(p.segments));
+    }
+#endif
+#if defined(TSG_GGML_USE_METAL)
+    if (g_backend_type == BACKEND_TYPE_METAL)
+    {
+        if (tokens) return metal_int8_rot_tokens(backend, node, p.b, p.f0 != 0.0f, wait);
+        return node->src[1] != nullptr
+            ? metal_int8_rot_gemm_lora(backend, node, static_cast<const Int8Rot*>(p.segments), p.a, p.b, wait)
+            : metal_int8_rot_gemm(backend, node, static_cast<const Int8Rot*>(p.segments), wait);
+    }
+#endif
+    (void) backend; (void) wait;
+    if (g_backend_type == BACKEND_TYPE_CPU)
+        return tokens ? int8_rot_tokens_cpu(node, p.b, p.f0 != 0.0f) : int8_rot_gemm_cpu(node, static_cast<const Int8Rot*>(p.segments));
+    return false;
+}
+
+bool h3_has_int8rot_nodes(ggml_cgraph* graph)
+{
+    const int n = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < n; i++)
+    {
+        const ggml_tensor* node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_CUSTOM && h3_int8rot_kind(h3_fused_params(node).kind)) return true;
+    }
+    return false;
+}
+} // namespace
 
 bool h3_fused_enabled()
 {
@@ -331,6 +459,8 @@ extern "C" bool tsg_h3_seg_modulate(const float* n, int64_t n_rs, const float* m
 extern "C" bool tsg_h3_seg_residual(const float* base, int64_t b_rs, const float* u, int64_t u_rs, const float* mods,
                                     int64_t m_rs, int gateIdx, const int32_t* segs, int nseg, int hidden, int64_t rows,
                                     float* out, int64_t o_rs);
+extern "C" bool tsg_h3_pair_rotary(const float* x, int64_t x_hs, int64_t x_rs, const float* cosT, const float* sinT, int64_t t_rs,
+                                   int64_t pairs, int64_t heads, int64_t rows, float* out, int64_t o_hs, int64_t o_rs);
 extern "C" bool tsg_h3_scaled_residual(const float* base, int64_t b_rs, const float* mm, int64_t mm_rs, const float* bias,
                                        const float* scale, int hidden, int64_t rows, float* out,
                                        const uint32_t* mmRow, const uint32_t* mmTok);
@@ -534,9 +664,10 @@ bool h3_fused_run(ggml_tensor* node, const std::unordered_set<const ggml_tensor*
             return node->src[2] == nullptr &&
                    tsg_cuda_bf16_gemm(w->data, w->ne[0], w->ne[1], f(x), h3_rows(x), p.f0 != 0.0f ? 1 : 0, x->ne[1],
                                       static_cast<float*>(node->data), node->ne[0]);
-        // A Q4_K or Q6_K weight is a Q4_K_M DiT's fc2 reading fc1's [gate | value] under --diffusion-products int8
-        // (h3_int8_swiglu_ffn_takes); 2: its int8 rows may be kept.
-        if (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K)
+        // A Q4_K, Q5_K or Q6_K weight is a quantized DiT's fc2 reading fc1's [gate | value]: on cuBLAS BF16
+        // (h3_wide_swiglu_takes) or, under --diffusion-products int8, on the int8 route (h3_int8_swiglu_ffn_takes); 2:
+        // its int8 rows may be kept.
+        if (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K)
             return node->src[2] == nullptr &&
                    tsg_cuda_quant_gemm(static_cast<int>(w->type), w->data, w->ne[0], w->ne[1], f(x), h3_rows(x),
                                        p.f0 != 0.0f ? 1 : 0, x->ne[1], static_cast<float*>(node->data), node->ne[0], 2);
@@ -600,6 +731,24 @@ bool h3_fused_run(ggml_tensor* node, const std::unordered_set<const ggml_tensor*
         }
         break;
     }
+    case H3_FUSED_PAIR_ROTARY:
+    {
+        // x [D, heads, rows] (F32 rows of D values at any head and row strides), cos and sin [D/2, rows] -> [D * heads, rows].
+        const ggml_tensor* x = node->src[0];
+        const ggml_tensor* cosT = node->src[1];
+        const ggml_tensor* sinT = node->src[2];
+        if (x == nullptr || cosT == nullptr || sinT == nullptr) return false;
+        const std::int64_t d = x->ne[0], heads = p.a, rows = x->ne[2], fl = sizeof(float);
+        const auto f32_rows = [fl](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 && t->nb[0] == static_cast<std::size_t>(fl); };
+        if (heads < 1 || d < 2 || d % 2 != 0 || x->ne[1] != heads || x->ne[3] != 1 || !f32_rows(x) || !f32_rows(cosT) || !f32_rows(sinT)
+            || x->nb[1] % fl != 0 || x->nb[2] % fl != 0 || cosT->ne[0] != d / 2 || sinT->ne[0] != d / 2 || cosT->ne[1] != rows
+            || sinT->ne[1] != rows || cosT->nb[1] != sinT->nb[1] || cosT->nb[1] % fl != 0 || node->type != GGML_TYPE_F32
+            || !ggml_is_contiguous(node) || node->ne[0] != d * heads || node->ne[1] != rows)
+            return false;
+        ok = tsg_h3_pair_rotary(f(x), static_cast<std::int64_t>(x->nb[1] / fl), static_cast<std::int64_t>(x->nb[2] / fl), f(cosT),
+                                f(sinT), h3_rows(cosT), d / 2, heads, rows, static_cast<float*>(node->data), d, d * heads);
+        break;
+    }
     default:
         return false;
     }
@@ -622,8 +771,9 @@ struct H3Offload
     std::unordered_set<const ggml_tensor*> deferrable;     // h3_deferrable of the graph
     DitWideRoutes routes;              // the program family's wide routes (min_rows 0: MiniMax-H3's)
     bool metal_int8 = false;           // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h)
-    bool metal_segments = false;       // the graph's SEG nodes on ggml_metal (tsg_metal_dit_segments.h)
+    bool metal_segments = false;       // the graph's SEG and pair-rotary nodes on ggml_metal (tsg_metal_dit_segments.h)
     bool metal_wait = false;           // each of those products and nodes waited for (the node profile times them)
+    bool int8rot = false;              // the graph holds rotated INT8 nodes (tsg_int8_rot.h) and nothing else to offload
 };
 
 // ---------------------------------------------------------------------------
@@ -635,9 +785,12 @@ struct H3Offload
 // is a bound float tensor (an F32/F16/BF16 weight or a LoRA plug-in's down or up
 // factor, or a row view of one) runs instead on TensorSharp's F32 GEMM over a
 // private CUBLAS_PEDANTIC_MATH handle (ggml_ops_matmul_precision.cu, the seam the
-// Gemma 4 audio graphs use). Quantized weights keep their kernels, and the
-// attention's own products keep ggml's. Off by default: ggml_cuda keeps its
-// TF32/BF16 speed, and the switch's cost on a real checkpoint is not measured.
+// Gemma 4 audio graphs use). A block-quantized weight (Q4_K, Q5_K, Q6_K, Q8_0)
+// is dequantized to F32 per call and multiplied in F32 on a pedantic handle of
+// its own (h3_f32_quant_product_wants), so every weight product of the forward
+// has an F32 form: the reference a real checkpoint's cuBLAS BF16, int8 and MMQ
+// products are measured against. The attention's own products keep ggml's. Off
+// by default: ggml_cuda keeps its TF32/BF16 speed.
 //
 // On the all-F32 LoRA parity fixture (MiniMaxH3LoraParityTests) the native step
 // against the direct CPU path, without a plug-in, went from rel 6.08e-4 to 8.07e-6;
@@ -683,6 +836,32 @@ bool h3_f32_product_wants(const ggml_tensor* node)
     return false;
 }
 
+// TS_H3_CUDA_F32_PRODUCTS for a block-quantized weight (Q4_K, Q5_K, Q6_K, Q8_0), whatever its rows: the weight as ggml
+// dequantizes it, multiplied in F32 on a pedantic handle (tsg_cuda_quant_gemm_f32). With it every weight product of a
+// wide graph has an F32 form, which is what the cuBLAS BF16, int8 and MMQ routes of a real checkpoint are measured against
+// (eng/validation/QwenImage21DenoiserAB and MiniMaxH3ImageAB compare a run's steps with another's).
+bool h3_f32_quant_product_wants(const ggml_tensor* node)
+{
+    if (node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr || node->src[1] == nullptr) return false;
+    const ggml_tensor* w = node->src[0];
+    const ggml_tensor* x = node->src[1];
+    const bool k256 = w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K;
+    if (!(k256 && w->ne[0] % 256 == 0) && !(w->type == GGML_TYPE_Q8_0 && w->ne[0] % 32 == 0)) return false;
+    if (x->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) return false;
+    if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || x->ne[0] != w->ne[0]) return false;
+    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(node)) return false;
+    return x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0;
+}
+
+bool h3_f32_quant_product_run(ggml_tensor* node)
+{
+    const ggml_tensor* w = node->src[0];
+    const ggml_tensor* x = node->src[1];
+    return tsg_cuda_quant_gemm_f32(static_cast<int>(w->type), w->data, w->ne[0], w->ne[1], static_cast<const float*>(x->data),
+                                   static_cast<int64_t>(x->nb[1] / sizeof(float)), x->ne[1],
+                                   static_cast<float*>(node->data), node->ne[0]);
+}
+
 bool h3_f32_product_run(ggml_tensor* node, ggml_backend_t backend)
 {
     // One private pedantic handle per backend, on that backend's stream.
@@ -712,17 +891,20 @@ bool h3_f32_product_run(ggml_tensor* node, ggml_backend_t backend)
 bool h3_offload_wants(const ggml_tensor* node, void* ctx)
 {
     const auto* o = static_cast<const H3Offload*>(ctx);
+    // The rotated INT8 form's nodes run nowhere else (whatever the fused stages' switch says).
+    if (node->op == GGML_OP_CUSTOM && h3_int8rot_kind(h3_fused_params(node).kind)) return true;
 #if defined(TSG_GGML_USE_METAL)
     if (o->metal_int8 && tsg::metal_wide_int8_wants(node, o->routes.min_rows)) return true;
     // A LoRA'd product the graph built for the int8 route (try_lower_lora_linear): only the route runs it.
     if (o->metal_int8 && h3_fused_params(node).kind == H3_FUSED_LORA_KCAT) return true;
-    if (o->metal_segments && h3_segment_kind(h3_fused_params(node).kind)) return true;
+    if (o->metal_segments && h3_metal_kind(h3_fused_params(node).kind)) return true;
 #endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
     if (o->attention && sdpa_wants(node, o->routes.strided_attention)) return true;
 #endif
 #if defined(TSG_GGML_USE_CUDA)
-    if (o->matmul && h3_q4k_matmul_wants(node, o->routes.min_rows, o->routes.q6k || tsg_cuda_int8_dit_products())) return true;
+    if (o->f32 && h3_f32_quant_product_wants(node)) return true;
+    if (o->matmul && h3_q4k_matmul_wants(node, o->routes)) return true;
     if (o->matmul && !o->f32 && !o->routes.float_weights_on_ggml && h3_bf16_matmul_wants(node)) return true;
     if (o->fused && h3_fused_params(node).kind != H3_FUSED_NONE) return true;
     if (o->f32 && h3_f32_product_wants(node)) return true;
@@ -733,6 +915,8 @@ bool h3_offload_wants(const ggml_tensor* node, void* ctx)
 
 bool h3_offload_run(ggml_tensor* node, void* ctx)
 {
+    if (node->op == GGML_OP_CUSTOM && h3_int8rot_kind(h3_fused_params(node).kind))
+        return h3_int8rot_run(node, static_cast<const H3Offload*>(ctx)->backend, static_cast<const H3Offload*>(ctx)->metal_wait);
 #if defined(TSG_GGML_USE_METAL)
     {
         const auto* o = static_cast<const H3Offload*>(ctx);
@@ -742,7 +926,7 @@ bool h3_offload_run(ggml_tensor* node, void* ctx)
             const H3FusedParams p = h3_fused_params(node);
             if (p.kind == H3_FUSED_LORA_KCAT) return tsg::metal_wide_int8_lora_run(o->backend, node, p.a, p.b, o->metal_wait);
         }
-        if (o->metal_segments && node->op == GGML_OP_CUSTOM && h3_segment_kind(h3_fused_params(node).kind))
+        if (o->metal_segments && node->op == GGML_OP_CUSTOM && h3_metal_kind(h3_fused_params(node).kind))
             return tsg::metal_dit_segments_run(o->backend, node, o->metal_wait);
     }
 #endif
@@ -757,7 +941,12 @@ bool h3_offload_run(ggml_tensor* node, void* ctx)
         if (o->matmul && !o->f32 && !o->routes.float_weights_on_ggml && h3_bf16_matmul_wants(node)) return h3_bf16_matmul_run(node);
         return h3_f32_product_run(node, o->backend);
     }
-    if (node->op == GGML_OP_MUL_MAT) return h3_q4k_matmul_run(node);
+    if (node->op == GGML_OP_MUL_MAT)
+    {
+        const auto* o = static_cast<const H3Offload*>(ctx);
+        if (o->f32 && h3_f32_quant_product_wants(node)) return h3_f32_quant_product_run(node);
+        return h3_q4k_matmul_run(node);
+    }
     if (node->op == GGML_OP_CUSTOM) return h3_fused_run(node, &static_cast<const H3Offload*>(ctx)->deferrable);
 #endif
     (void) node;
@@ -783,6 +972,7 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
 {
     H3Offload which;
     if (routes != nullptr) which.routes = *routes;
+    which.backend = backend;
     which.attention = h3_cudnn_attention_enabled();
 #if defined(TSG_GGML_USE_CUDA)
     which.matmul = h3_cublas_matmul_enabled() && wide_token_products;
@@ -801,19 +991,29 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
     // --diffusion-products int8 on ggml_metal: the wide products on the int8 tensor-API GEMM, queued on ggml-metal's own
     // queue between the graph's stretches (no host wait between them).
     which.metal_int8 = wide_token_products && tsg::metal_wide_int8_enabled(backend);
-    // The SEG nodes exist only where the graph builder lowered regions to them (it checked the kernels compile here).
-    which.metal_segments = h3_has_segment_nodes(graph);
+    // The SEG and pair-rotary nodes exist only where the graph builder lowered regions to them (it checked the kernels
+    // compile here).
+    which.metal_segments = h3_has_metal_nodes(graph);
     which.backend = backend;
     which.metal_wait = graph_node_profile_enabled();
 #endif
     ggml_status status;
-    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments)
+#if defined(TSG_GGML_USE_METAL)
+    // ggml_metal queues the rotated INT8 nodes as it queues the route's products: the graph says whether it holds any.
+    which.int8rot = g_backend_type == BACKEND_TYPE_METAL && h3_has_int8rot_nodes(graph);
+    const bool metal_rows = which.int8rot;
+#else
+    const bool metal_rows = false;
+#endif
+    if (!(which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments || which.int8rot))
+        which.int8rot = h3_has_int8rot_nodes(graph);
+    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments || which.int8rot)
     {
         NodeOffload offload;
         offload.wants = h3_offload_wants;
         offload.run = h3_offload_run;
         offload.ctx = &which;
-        offload.queued = which.metal_int8 || which.metal_segments;
+        offload.queued = which.metal_int8 || which.metal_segments || metal_rows;
         status = graph_compute_offload(backend, graph, tag, offload);
 #if defined(TSG_GGML_USE_METAL)
         if (which.metal_segments && !tsg::metal_dit_segments_finish() && status == GGML_STATUS_SUCCESS)
@@ -822,7 +1022,7 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
             g_backend_compute_failed.store(true, std::memory_order_release);
             status = GGML_STATUS_FAILED;
         }
-        if (which.metal_int8)
+        if (which.metal_int8 || metal_rows)
         {
             // The last product may still run (the stretch after it is queued behind it): wait for it, and fail a run one of
             // whose products failed on the device.
@@ -851,24 +1051,4 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
     return status;
 }
 
-// Declared in ggml_ops_internal.h (C++ linkage) for other models' graphs.
-    bool cudnn_sdpa_node_wants(const ggml_tensor* node)
-    {
-#if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
-        return g_backend_type == BACKEND_TYPE_CUDA && sdpa_wants(node, true) && tsg_cudnn_sdpa_available();
-#else
-        (void) node;
-        return false;
-#endif
-    }
-
-    bool cudnn_sdpa_node_run(ggml_tensor* node)
-    {
-#if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
-        return h3_sdpa_run_node(node);
-#else
-        (void) node;
-        return false;
-#endif
-    }
 } // namespace tsg

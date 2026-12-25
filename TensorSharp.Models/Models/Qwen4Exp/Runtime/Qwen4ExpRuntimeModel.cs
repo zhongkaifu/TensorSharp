@@ -85,12 +85,12 @@ namespace TensorSharp.Models
         private readonly Dictionary<int, float[]> _pleTapRows = new();   // read at load, before residency (PrepareLoadedWeights)
 
         public Qwen4ExpRuntimeModel(string ggufPath, BackendType backend, string draftModelPath = null, int layerSplitDegree = 1,
-            int tpDegree = 1, ITensorParallelGroup tpGroup = null)
-            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null) { }
+            int tpDegree = 1, ITensorParallelGroup tpGroup = null, SpeculationOptions speculation = null)
+            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null, speculation) { }
 
         internal Qwen4ExpRuntimeModel(string modelPath, BackendType backend, string draftModelPath, int layerSplitDegree,
-            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint)
-            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint)
+            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint, SpeculationOptions speculation = null)
+            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint, speculation)
         {
             if (_gguf.Metadata.ContainsKey(Qwen4HuggingFaceCheckpoint.PleScaleKey))
                 _huggingFacePleTable = new Qwen4HuggingFacePleTable(_gguf);
@@ -396,13 +396,26 @@ namespace TensorSharp.Models
 
         public override int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
         {
+            if (!CudaCausalDFlashVerify || positions.Length != 1 || _useVerifyWindowTiers == "0")
+                return requiredRows;
             // Long-context CUDA DFlash2 can amortize the cold builds of widths 2 and 4 over the width 3 and 5 plans.
-            if (requiredRows is 2 or 4 && CudaCausalDFlashVerify && positions.Length == 1
-                && (_useVerifyWindowTiers == "1" && positions[0] >= Ple.QsaBudget
-                    || _useVerifyWindowTiers == null && UsesLongVerifyPlans(positions.Length, positions[0], Ple.QsaBudget)))
+            if (requiredRows is 2 or 4
+                && (_useVerifyWindowTiers == "1" ? positions[0] >= Ple.QsaBudget
+                    : UsesLongVerifyPlans(positions.Length, positions[0], Ple.QsaBudget)))
                 return Math.Min(reservedRows, requiredRows + 1);
-            return requiredRows;
+            return Math.Max(requiredRows, Math.Min(reservedRows, VerifyWindowClass(requiredRows)));
         }
+
+        /// <summary>
+        /// The verify windows of a lone request with DFlash2 on ggml_cuda: 2, 3, 5, 8 and 16 rows. Every width is a graph of
+        /// its own, built on its first step in a 256-key bucket of the cache and recorded on its second
+        /// (StandardDecoderModel.VerifyRowClasses, the power-of-two classes of the other families). Windows sized from the
+        /// request's own acceptance took ten widths, and those steps cost 14% of the verify time of prose, code, Chinese and
+        /// copying on an A40 (4.1 of 28.6 s over 1,853 steps). Below 5 rows a row more is 8 to 12% of a step there and most
+        /// blocks end, so these steps are finer than powers of two.
+        /// </summary>
+        internal static int VerifyWindowClass(int rows)
+            => rows <= 3 ? rows : rows <= 5 ? 5 : rows <= 8 ? 8 : Math.Max(rows, 16);
 
         public override bool BatchedSpecCostGovernor => HasDFlash && DFlashSettings.MixerInputTaps
             && _backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
@@ -665,8 +678,9 @@ namespace TensorSharp.Models
                 step.BeginFused(GraphFusion.HcNorm, stackalloc[] { x, step.Weight(weight) },
                     stackalloc long[] { p.Hidden, p.Hc }, stackalloc[] { Config.Eps });
             int perStream = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Reshape(step.Cont(x), p.Hidden, p.Hc, rows) }, default, stackalloc[] { Config.Eps });
+            // The gammas as a leaf of that shape: a reshape node between the norm and its multiply kept ggml-cuda from fusing them.
             int normed = IsGgmlBackend
-                ? step.Reshape(step.Op(GraphOp.Mul, perStream, step.Reshape(step.Weight(weight), p.Hidden, p.Hc)), p.StreamFloats, rows)
+                ? step.Reshape(step.Op(GraphOp.Mul, perStream, step.WeightAs(weight, p.Hidden, p.Hc)), p.StreamFloats, rows)
                 : step.Op(GraphOp.Mul, step.Reshape(perStream, p.StreamFloats, rows), step.Weight(weight));
             if (prepared) step.EndFused(stackalloc[] { normed });
             return normed;
@@ -1301,7 +1315,7 @@ namespace TensorSharp.Models
             private bool _stale;
             // The history before the last hashed step: a step's emission may run twice (a replayable step's
             // signature pass, then its recording), and both must hash with the history as of its start.
-            private int _undoCount, _undoNext, _lastStart = -1, _lastCount = -1;
+            private int _undoCount, _undoNext, _lastStart = -1;
             // The rotary position (T, H, W) of the last PositionRing cells, by cell modulo the ring: QSA rotates a block's
             // pooled key at its first cell's position, which an earlier step may have written (media cells and the text
             // after them do not sit at their cell index). Entry: [cell, t, h, w], cell -1 where none.
@@ -1477,10 +1491,14 @@ namespace TensorSharp.Models
             /// <summary>Hash rows [first, first + count) of <paramref name="tokens"/> (positions from
             /// <paramref name="start"/>) into <paramref name="ids"/> (heads fastest), then advance the history:
             /// Qwen4ExpModel.ComputePleRows's rule, with this sequence's history.</summary>
+            /// <remarks>Rows hashed at <paramref name="start"/> again, however many: the ones before never ran (a step traced twice, or
+            /// one whose graph found no device memory and which runs again narrower), so they follow the history from before them.
+            /// Asked for the same count as well, a verify declined for lack of memory left its window's tokens in the history, and the
+            /// plain step in its place hashed its row, and part of the next one, as if nothing came before.</remarks>
             public void HashRows(int[] tokens, int first, int count, int start, int[] ids)
             {
                 ReadTokens();
-                if (start == _lastStart && count == _lastCount)
+                if (start == _lastStart)
                 {
                     _count = _undoCount;
                     _next = _undoNext;
@@ -1493,7 +1511,6 @@ namespace TensorSharp.Models
                     Array.Copy(_tokens, _undoTokens, _tokens.Length);
                 }
                 _lastStart = start;
-                _lastCount = count;
                 Hash(tokens, first, count, start, ids);
                 _verifyTokens = tokens.AsSpan(first, count).ToArray();
                 Advance(tokens, first, count, start);
@@ -1550,6 +1567,7 @@ namespace TensorSharp.Models
 
             private void ClearRing()
             {
+                Array.Clear(_ring);   // (the last request's positions too, though no cell finds them behind a -1)
                 for (int i = 0; i < PositionRing; i++) _ring[4 * i] = -1;
             }
 

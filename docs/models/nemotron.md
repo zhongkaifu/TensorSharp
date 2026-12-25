@@ -337,6 +337,12 @@ The dense FFN uses a single `ffn_up` matmul followed by ReLU²
   graph marks it a concurrent branch an executor may run beside the router.
 - **Experts**: `ggml_mul_mat_id` over the stacked `ffn_up_exps` / `ffn_down_exps` (one product per projection for all
   selected experts of all rows), with the NVFP4 per-expert scales described above.
+- **Rounding on `ggml_cuda`.** Since 2026-12-24 the routing and the experts' weighted sum run in ggml's fused kernels,
+  the ones llama.cpp runs. Next to ggml's separate kernels they pick the same experts, except where two biased scores
+  are exactly equal, and their weights and sums differ in the last bits only. Lightning amplifies such differences.
+  Over 2,048 tokens of raw text (MXFP4_MOE, RTX PRO 4000 Blackwell) the most likely token differs at 1.8 % of the
+  positions between the builds before and after (perplexity 9.897 and 9.875). llama.cpp with and without its fusions
+  differs from itself at 2.9 % (9.952 and 9.889). A long greedy answer therefore often differs from an earlier build's.
 
 ### 4.5 Vision encoder (`NemotronVisionEncoder`)
 
@@ -988,16 +994,45 @@ scales against folded twins, and LoRA.
     as reasoning, and the transcript records the `<think>\n` the cache holds.
     Before, the whole reasoning was the answer, and the next turn re-rendered
     the history one block short of the cache.
-  - **Nemotron 3 Nano / Omni** (and every other `nemotron_h*` template) use
-    ChatML (`<|im_start|>` / `<|im_end|>`). Multimodal placeholders include
-    `<image>` (later expanded into `<img>` + N + `</img>`) and
-    `<so_embedding>` (audio). `RenderNemotron` declares tools in the system
-    turn as a `<tools>` block of `<function>` entries and asks for calls as
+  - **Nemotron 3 Nano / Omni and 3.5 Lightning** (and every other
+    `nemotron_h*` template) use ChatML (`<|im_start|>` / `<|im_end|>`).
+    `RenderNemotron` writes what the file's own template writes.
+    `NemotronChatTemplateParityTests` compares it with Jinja2's text of the
+    Omni and 3.5 Lightning templates over requests of every kind
+    (`eng/validation/generate_nemotron_protocol_fixtures.py`). Where the two
+    differ, the template in the file decides: whether a request without a
+    system message gets an empty system turn, whether `/think` and `/no_think`
+    in a text are switches that are taken out of it (Omni), and how the
+    reasoning of a turn ends.
+  - The ChatML system turn always comes first. A request without a system
+    message gets an empty one, `<|im_start|>system\n<|im_end|>\n`. It used to
+    get none, and 3.5 Lightning then answered a word problem with a bare,
+    mostly wrong number instead of a calculation: 39 of 99 text tasks were
+    right (thinking off, greedy), 63 with the turn and 68 in llama.cpp.
+  - Tools stand in the system turn as a `<tools>` block of `<function>`
+    entries. Every key of a parameter's JSON Schema is written, not only
+    `type`, `description` and `enum`: `items`, `properties`, `default` and the
+    like each become an element of that name. Without them 3.5 Lightning
+    guessed the names inside an array or an object: none of six calls to tools
+    with nested parameters used the declared ones, now all six do. Calls are
+    asked for as
     `<tool_call><function=NAME><parameter=key>value</parameter></function></tool_call>`;
     past calls are rendered back in that form, and consecutive tool results
     go back in one user turn, each wrapped in `<tool_response>`. These models
     write one `<tool_call>` per parallel call, so their turns do not end at
     the first call.
+  - An assistant turn before the last user message is rendered as
+    `<think></think>` and its answer. A turn whose tokens this host generated
+    goes back as those tokens instead, reasoning included, behind the opening
+    its prompt had ended with (`<think>\n` or `<think></think>`), so a
+    follow-up extends the cache in both modes. With thinking on the opening
+    used to be missing. The recurrent state cannot go back, so each follow-up
+    computed the conversation again after the system prompt: the last turn of a
+    four-turn chat reused none of the 2,623 tokens kept for it, now it reuses
+    all of them.
+  - Multimodal placeholders include `<image>` (later expanded into `<img>` + N
+    + `</img>`; several are numbered, `<image 1><image> <image 2><image>`) and
+    `<so_embedding>` (audio).
 
 ## 13. Optimization opportunities
 

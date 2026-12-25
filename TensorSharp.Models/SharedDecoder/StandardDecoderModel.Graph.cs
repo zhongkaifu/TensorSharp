@@ -623,6 +623,9 @@ namespace TensorSharp.Models
             /// <summary>Return each sequence's last row after the final norm [hidden, sequences] (a step driver's input:
             /// speech output); with <see cref="LastRowLogits"/> false the step runs no head.</summary>
             public bool LastRowHidden { get; init; }
+            /// <summary>Whether anything reads the stream that leaves the stack: the head, a draft layer, the host. A prompt's
+            /// steps before its last run for the caches they write.</summary>
+            public bool ReadsStream => LastRowLogits || AllRowLogits || LastRowHidden || CaptureFinal || FollowDraft != DraftFollow.None;
             /// <summary>Keep the recurrent state after every row (a verify the accept count rewinds).</summary>
             public bool RecurrentSnapshots { get; init; }
             public int InitialVerifySnapshotCapacity { get; init; }
@@ -691,6 +694,23 @@ namespace TensorSharp.Models
 
         /// <summary>Tests: when set, every attention op a traced step emits adds its ip here (GraphStep.FlashAttention).</summary>
         internal List<long[]> AttentionIpForTests { get; set; }
+
+        /// <summary>Tests: every attention a traced step emits adds the mask its rows read, before the family narrows it
+        /// (<see cref="EmitAttentionMask"/>): see <see cref="AttentionMaskTrace"/>.</summary>
+        internal List<AttentionMaskTrace> AttentionMasksForTests { get; set; }
+
+        /// <summary>Tests: <see cref="GraphStep.OpenMediaRows"/>.</summary>
+        internal static void OpenMediaRowsForTests(ushort[] mask, int width, int start, int count, bool[] rows, MediaAttention attention,
+            bool fullAttention, Func<int, int> column)
+            => GraphStep.OpenMediaRows(mask, width, start, count, rows, attention, fullAttention, column);
+
+        /// <summary>One sequence's attention mask in <paramref name="Layer"/> (<see cref="AttentionMasksForTests"/>): rows at
+        /// positions <paramref name="RowStart"/> on over <paramref name="Keys"/> key columns (column j: position
+        /// <paramref name="FirstPosition"/> + j, or a ring's cell j where <paramref name="Ring"/> is not 0), and the F16 values
+        /// [Keys, Rows] row by row (0: the row reads the key); null for a causal mask an executor takes as its pattern
+        /// (<see cref="GraphCapabilities.StructuralCausalMasks"/>: row q reads the keys up to its own position).</summary>
+        internal readonly record struct AttentionMaskTrace(int Layer, int Sequence, int FirstPosition, int Ring, int RowStart, int Rows,
+            int Keys, ushort[] Values);
 
         /// <summary>Set while a prompt entry point that forwards through <see cref="RunSequence"/> or
         /// <see cref="SpecForward"/> runs (<see cref="ForwardRefillCore"/>, <see cref="SpecForwardPrompt"/>): its chunks are
@@ -789,6 +809,10 @@ namespace TensorSharp.Models
         /// <summary>Tests: true for a kept step's shape fails its recording's next launch as a launch the device has no memory
         /// for does (nothing launched; the step runs as usual and its recording is not tried again).</summary>
         internal Func<string, bool> RecordedLaunchFailsForTests { get; set; }
+
+        /// <summary>Graph steps (each sequence's rows, whether the step keeps a recurrent state per row) that fail as the allocation of
+        /// their compute would: traced, their host-side inputs made, nothing run (tests). A tensor-parallel group's step asks once.</summary>
+        internal Func<int[], bool, bool> GraphAllocationFailureForTests { get; set; }
 
         /// <summary>The last decode step, kept to run again one position on.</summary>
         private sealed class DecodeReplay
@@ -1942,11 +1966,16 @@ namespace TensorSharp.Models
             CachedGraph graph;
             StepOutputs outputs;
             bool owned;
+            // A kept step is moved on by writing its inputs anew, once its last run was read back; a prompt's few rows whose
+            // results nobody reads may still be running (direct CUDA replayed them over the rows of the replay before).
+            bool advances = request.PositionTable == null && (request.ReadsStream || request.CaptureLayers.Length > 0);
+            long stepStart = StepPhaseLog ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            _stepTraceTicks = _stepBuildTicks = _stepRunTicks = 0;
             try
             {
                 graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
                     step => EmitStep(step, hidden, request), out outputs, out owned, shape: request.Shape,
-                    advanceHidden: request.PositionTable == null ? hidden : null, followDFlash: request.FollowDFlash,
+                    advanceHidden: advances ? hidden : null, followDFlash: request.FollowDFlash,
                     batchedTokenDecode: request.BatchedTokenDecode);
             }
             catch (InvalidOperationException ex) when (request.PackedEmbedding != null && IsGraphAllocationFailure(ex))
@@ -1990,9 +2019,25 @@ namespace TensorSharp.Models
                 LastHidden = outputs.LastHiddenAt > 0 ? graph.Outputs[outputs.LastHiddenAt - 1] : null,
                 RowLogits = outputs.RowLogitsAt > 0 ? graph.Outputs[outputs.RowLogitsAt - 1] : null,
             };
+            long disposeStart = StepPhaseLog ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (owned) graph.Dispose();
+            if (StepPhaseLog)
+            {
+                long end = System.Diagnostics.Stopwatch.GetTimestamp();
+                static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Console.Error.WriteLine($"[graph] rows={rows} seqs={counts.Length} replayable={replayable} kept={!owned} " +
+                    $"trace={Ms(_stepTraceTicks):F1} build={Ms(_stepBuildTicks):F1} run={Ms(_stepRunTicks):F1} " +
+                    $"dispose={Ms(end - disposeStart):F1} total={Ms(end - stepStart):F1} ms");
+            }
             return true;
         }
+
+        /// <summary>TS_SCHED_STEP_LOG=1 (the scheduler's step log) also prints where each graph step's time went: its trace,
+        /// its build, its run and the release of a graph that is not kept; and for a pipelined prompt the sums over its
+        /// wavefronts, with the stages' hand-offs.</summary>
+        private static readonly bool StepPhaseLog =
+            string.Equals(Environment.GetEnvironmentVariable("TS_SCHED_STEP_LOG"), "1", StringComparison.Ordinal);
+        private long _stepTraceTicks, _stepBuildTicks, _stepRunTicks;
 
         /// <summary>
         /// A step over whole-layer stages on this process's devices: each stage's layers are one graph
@@ -2014,8 +2059,7 @@ namespace TensorSharp.Models
             object extraLayout = null;
             // A row replay over the stages (RowReplay): the stage holding the replay layer cuts the rows, the later ones run the
             // kept rows only (a hybrid placement's stages too: each stage's ranks cut alike).
-            (int[] Starts, int[] Keep)? replay = PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
-                || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
+            (int[] Starts, int[] Keep)? replay = PlanStagedRowReplay(slots, counts, starts, request, CarriesMedia(rows, slots.Length) || _blockRowsStep);
             try
             {
                 // A node of a multi-node pipeline that does not embed: its first stage takes the previous node's hand-off
@@ -2078,6 +2122,13 @@ namespace TensorSharp.Models
                         {
                             TryRunRankedGraphStep(input, carry, slots, first, counts, starts, request, new RankedSpan(s, from, to, last),
                                 out ranked);
+                        }
+                        // Every rank's graph is built before any of them runs, so nothing of this stage ran (and a first stage's
+                        // step may be repeated); the stages before it did: as below, the step cannot go back to its first.
+                        catch (InvalidOperationException ex) when (s > 0 && IsGraphAllocationFailure(ex))
+                        {
+                            if (!request.RecurrentSnapshots && MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
+                            throw;
                         }
                         finally
                         {
@@ -2142,15 +2193,44 @@ namespace TensorSharp.Models
                     bool owned;
                     try
                     {
-                        graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                            step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra, stageExtraDevice, stageExtraLayout),
-                            out StepOutputs stageOutputs, out bool stageOwned,
-                            shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
-                            advanceHidden: request.PositionTable == null ? stageInput : null,
-                            advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null,
-                            followDFlash: request.FollowDFlash, beforeRun: s == 0 ? receive : null);
-                        outputs = stageOutputs;
-                        owned = stageOwned;
+                        for (int attempt = 0; ; attempt++)
+                        {
+                            try
+                            {
+                                graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
+                                    step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra, stageExtraDevice, stageExtraLayout),
+                                    out StepOutputs stageOutputs, out bool stageOwned,
+                                    shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
+                                    advanceHidden: request.PositionTable == null ? stageInput : null,
+                                    advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null,
+                                    followDFlash: request.FollowDFlash, beforeRun: s == 0 ? receive : null);
+                                outputs = stageOutputs;
+                                owned = stageOwned;
+                                break;
+                            }
+                            // Nothing of this stage ran (its graph is allocated before it computes), but the stages before it did, and
+                            // their recurrent states moved on: the step tried again from its first stage, as its callers do, advanced
+                            // them twice. So this stage alone runs again, with the memory a step can do without freed. (Not over nodes,
+                            // nor with experts on the host, whose staging allocates in the middle of a graph.) Still short of memory,
+                            // the step ends here for good where there are such states. (Not a verify that keeps its rows' states: its
+                            // stages left the live ones alone, so its caller repeats or declines it.)
+                            catch (InvalidOperationException ex) when (s > 0 && IsGraphAllocationFailure(ex))
+                            {
+                                if (attempt == 2 || IsMultiNodePipeline || AnyExpertLayerOffloaded())
+                                {
+                                    if (!request.RecurrentSnapshots && MarkStatesAhead(slots)) throw StepWithoutMemory(ex, rows, null);
+                                    throw;
+                                }
+                                for (int done = 0; spent != null && done < s; done++)
+                                {
+                                    spent[done]?.Dispose();
+                                    spent[done] = null;
+                                }
+                                ReleaseSettledWindowBuffers(request.RecurrentSnapshots ? slots : null);
+                                FreeGraphMemory(last: attempt > 0);
+                                EnterStage(s);
+                            }
+                        }
                     }
                     finally
                     {
@@ -2314,7 +2394,7 @@ namespace TensorSharp.Models
         internal int NodeStagesBuiltBeforeHandOffForTests { get; private set; }
 
         /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
-        /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
+        /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStageAll"/>).</summary>
         private (Tensor Rows, Tensor Carry, Tensor Extra, object Layout)[] _handed;
 
         /// <summary>Hand-off output <paramref name="at"/> of <paramref name="handOff"/> ([rows, carry, family extra], -1 or past
@@ -2359,18 +2439,10 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Stage <paramref name="stage"/>'s kept rows [<paramref name="rows"/>, <see cref="StreamWidth"/>] and carry on the next
-        /// stage's device (the caller owns them), copied there without the host reading them; (null, null) where the stage's
-        /// run kept none (its rows were read back: the caller passes them through the host).
+        /// stage's device (the caller owns them), copied there without the host reading them, with the family's stage extra
+        /// kept beside the rows (<see cref="StageExtraOnDevice"/>) and the layout object its emitting step gave it; default
+        /// where the stage's run kept none (its rows were read back: the caller passes them through the host).
         /// </summary>
-        private (Tensor Rows, Tensor Carry) HandOffStage(int stage, int rows)
-        {
-            (Tensor moved, Tensor movedCarry, Tensor movedExtra, _) = HandOffStageAll(stage, rows);
-            movedExtra?.Dispose();
-            return (moved, movedCarry);
-        }
-
-        /// <summary><see cref="HandOffStage"/> with the family's stage extra kept beside the rows (<see cref="StageExtraOnDevice"/>):
-        /// on the next stage's device too, with the layout object its emitting step gave it.</summary>
         private (Tensor Rows, Tensor Carry, Tensor Extra, object Layout) HandOffStageAll(int stage, int rows)
         {
             if (_handed == null || stage >= _handed.Length || _handed[stage].Rows == null) return default;
@@ -2522,11 +2594,18 @@ namespace TensorSharp.Models
             PrepareWrites(slots, starts);
             // A drafter's steps (IGraphExecutor.Drafting): its proposals are verified, so its products may take kernels whose
             // last bits vary (the direct engines ran their drafters' Q4_K products on the int8 tensor cores).
-            using (GraphExecutor.EnterRun(new GraphRunContext(
-                       Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)
-                   { BatchedTokenDecode = batchedTokenDecode }))
-                return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
-                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
+            bool drafting = shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), ran = true;
+            try
+            {
+                using (GraphExecutor.EnterRun(new GraphRunContext(Drafting: drafting, StepSequences: counts.Length) { BatchedTokenDecode = batchedTokenDecode }))
+                    return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
+                        deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
+            }
+            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            finally
+            {
+                if (ran && !drafting) NoteRowsWritten(slots, starts, counts);   // (a draft layer's rows lie in linear caches of its own)
+            }
         }
 
         /// <param name="beforeRun">Called once before anything of the step runs (after its trace and build where those come
@@ -2553,7 +2632,9 @@ namespace TensorSharp.Models
             bool advance = replayable && advancing != null && !deviceOutputs && DecodeStepsAdvance
                 && !DecodeAdvanceDisabled && (StepAdapter == null || AppliesTextLoraInGraphs) && GraphExecutor.Capabilities.Replays
                 && counts.Length > 0 && counts[0] >= 1
-                && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots);
+                && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots)
+                // (Not the forward that carries media rows: a kept step's masks and stream input are another forward's.)
+                && !CarriesMedia(rows, slots.Length);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
             if (StepAdapter != null) replayShape += StepLoraKey;
             if (advance)
@@ -2576,8 +2657,8 @@ namespace TensorSharp.Models
                     string floored = attentionFloors == null ? $"{attentionFloor > 0}" : string.Concat(Array.ConvertAll(attentionFloors, f => f > 0 ? '1' : '0'));
                     kind = $"{rows}|{slots.Length}|{snapshots}|{floored}|{emit.Method.MetadataToken}|{string.Join(",", counts)}|{shape}|{EmissionVariant(counts, starts)}" +
                         RingWrapVariant(counts, starts) + RowReplayVariant(slots, counts, starts) + (FloatProductsForTests ? "|f32" : "") +
-                        // A family that tells a forward's media rows from its token rows (StreamInputReadsMediaRows) emits them apart.
-                        (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "");
+                        // The forward that carries media rows emits them apart (its stream input, its masks' open cells).
+                        (CarriesMedia(rows, slots.Length) ? "|media" : "");
                     // A decode step that could advance runs as the recorded program instead, so it is kept for the next
                     // step to advance (a streamed step keeps nothing: decode would re-emit every node of every step).
                     if (_streamedKinds.Contains(kind) && !advance)
@@ -2624,10 +2705,25 @@ namespace TensorSharp.Models
                 }
                 if (graph == null)
                 {
+                    bool timed = StepPhaseLog || _inWarmup;
+                    long traceStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record: true)
                         { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
                     outputs = emit(step);
+                    long buildStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     graph = step.Build(replayable, reorder: replayable && GraphConcurrencyReorder);
+                    if (timed)
+                    {
+                        long built = System.Diagnostics.Stopwatch.GetTimestamp();
+                        _stepTraceTicks += buildStart - traceStart;
+                        _stepBuildTicks += built - buildStart;
+                        // The warm-up's steps, in the start-up timeline: what their first trace, build and run cost.
+                        if (_inWarmup)
+                        {
+                            TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: traced", traceStart + (built - buildStart));
+                            TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: built", buildStart);
+                        }
+                    }
                     GraphBuilds++;
                     if (replayable)
                     {
@@ -2644,6 +2740,8 @@ namespace TensorSharp.Models
                 }
 
                 Ready();
+                if (GraphAllocationFailureForTests?.Invoke(counts, snapshots) == true)
+                    throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
                 // A decode step whose plan an earlier request recorded over this slot replays that recording.
                 if (advance && !owned && step.Advanceable && (_parkedRecordings.Count > 0 || _decodeReplays.ContainsKey(replayShape ?? ""))
                     && TryRunParked(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash))
@@ -2666,8 +2764,11 @@ namespace TensorSharp.Models
                     foreach (Slot slot in slots) slot.DeviceDirty = true;
                     return graph;
                 }
+                long runStart = StepPhaseLog || _inWarmup ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 if (!step.Run(graph.Plan))
                     throw new InvalidOperationException($"{Config.Architecture} graph step failed: {graph.Plan.LastError}");
+                if (StepPhaseLog) _stepRunTicks += System.Diagnostics.Stopwatch.GetTimestamp() - runStart;
+                if (_inWarmup) TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: run", runStart);
                 GraphRuns++;
                 if (kind != null && _streamedKinds.Add(kind))
                 {
@@ -2956,11 +3057,14 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Which rows a step's layers run (<see cref="PlanRowPruning"/>): every row (the default), the KV-shared tail over each
-        /// sequence's last row (<see cref="PrunesKvSharedRows"/>, from <see cref="KvSharedTailStart"/> on), or the last layer's
-        /// feed-forward over those rows (<see cref="PrunesLastLayerRows"/>). It is one decision a step: every rank of a
-        /// tensor-parallel step applies it alike, so the ranks' partials, and the collectives that sum them, keep one shape.
+        /// sequence's last row (<see cref="PrunesKvSharedRows"/>, from <see cref="KvSharedTailStart"/> on), the last layer's
+        /// feed-forward over those rows (<see cref="PrunesLastLayerRows"/>), or none of the work past the last cache a step
+        /// writes, where nothing reads its stream (<see cref="StreamUnread"/>: the walk ends before layer <see cref="End"/>, and
+        /// the layer before it runs no feed-forward, whose output only the stream takes; <see cref="UnreadStreamFrom"/>). It is one
+        /// decision a step: every rank of a tensor-parallel step applies it alike, so the ranks' partials, and the collectives
+        /// that sum them, keep one shape.
         /// </summary>
-        private readonly record struct RowPruning(bool KvSharedTail, bool LastFeedForward)
+        private readonly record struct RowPruning(bool KvSharedTail, bool LastFeedForward, bool StreamUnread = false, int End = 0)
         {
             /// <summary>The stream leaving the stack holds each sequence's last row only, in sequence order (the head's
             /// lastRowsOnly).</summary>
@@ -2970,10 +3074,16 @@ namespace TensorSharp.Models
         /// <summary>The rows this step's layers run (<see cref="RowPruning"/>): the KV-shared tail over each sequence's last row
         /// where <see cref="PrunesKvSharedTail"/> allows it, else the last layer's feed-forward where
         /// <see cref="PrunesLastLayer"/> does and the head reads that cut (<paramref name="headReadsCutStream"/>: false for a
-        /// head that picks the sequences' last rows from the step's rows itself); only a step that runs the head prunes.
-        /// Counts the steps each prunes (tests).</summary>
+        /// head that picks the sequences' last rows from the step's rows itself); only a step that runs the head prunes so, and
+        /// one whose stream nothing reads runs none of that work (<see cref="UnreadStreamFrom"/>). Counts the steps each prunes
+        /// (tests).</summary>
         private RowPruning PlanRowPruning(GraphStep step, GraphRequest request, int from, int to, bool head, bool headReadsCutStream = true)
         {
+            if (head && UnreadStreamFrom(request, from, to) is int unread and >= 0)
+            {
+                UnreadStreamSteps++;
+                return new RowPruning(false, false, StreamUnread: true, End: unread);
+            }
             bool tail = head && PrunesKvSharedTail(step, request, from, to);
             bool feedForward = !tail && head && headReadsCutStream && PrunesLastLayer(step, request, from, to);
             if (feedForward) LastLayerPrunedSteps++;
@@ -3026,6 +3136,8 @@ namespace TensorSharp.Models
             GraphStep lead = steps[0];
             int ranks = steps.Length, hiddenSize = Config.HiddenSize, width = StreamWidth;
             int tail = walk.Pruning.KvSharedTail ? KvSharedTailStart : -1;
+            bool unread = walk.Pruning.StreamUnread;
+            int end = unread ? walk.Pruning.End : walk.To;
             bool taps = walk.TapsForTests;
             bool mixerInputCaptures = DFlashSettings is { MixerInputTaps: true };
             if (request.CaptureLayers.Length > 0)
@@ -3034,7 +3146,7 @@ namespace TensorSharp.Models
                 Array.Fill(outputs.Captures, -1);
             }
             Span<int> block = stackalloc int[ranks], context = stackalloc int[ranks];
-            for (int layer = walk.From; layer < walk.To; layer++)
+            for (int layer = walk.From; layer < end; layer++)
             {
                 if (layer == tail)
                     for (int r = 0; r < ranks; r++)
@@ -3109,7 +3221,7 @@ namespace TensorSharp.Models
                         h[r] = EmitLastRows(steps[r], h[r], width);
                         steps[r].FeedForwardRows = steps[r].Sequences;
                     }
-                if (_hasFfn[layer])
+                if (_hasFfn[layer] && !(unread && layer == end - 1 && LeavesOutLastFeedForward(layer)))
                 {
                     // The gathered expert layout (GathersExperts): every rank's activation shares, their sum over the ranks, then
                     // every rank's output rows (the block's sum below gathers them), each phase emitted for every rank before the
@@ -3169,6 +3281,39 @@ namespace TensorSharp.Models
                 && request.FollowDraft == DraftFollow.None && request.FollowDFlash == null
                 && !Array.Exists(request.CaptureLayers, c => c >= tail);
         }
+
+        /// <summary>
+        /// The layer from which on a step over layers [<paramref name="from"/>, <paramref name="to"/>) that ends in the head runs
+        /// for nothing, as nothing reads its stream; -1 where something does. A step that asks for no logits and no hidden rows
+        /// (a prompt's 512-row ring steps and scheduler chunks before its last) runs for the caches it writes, and what a family
+        /// prunes to the rows the head reads (<see cref="PrunesKvSharedRows"/>: the KV-shared tail, which writes none;
+        /// <see cref="PrunesLastLayerRows"/>: the last feed-forward) it leaves out whole there, as llama.cpp's graphs run it over
+        /// zero output rows. Gemma 4 E4B's 18-layer tail and its head had run over the last row of every 512-row step, and the
+        /// 262,144 logits were read back and dropped: 7 of a step's 68 ms at 10K context on an A40.
+        /// <para>Exact: the caches a step writes do not depend on it. Not with a draft layer's follow (it reads the stream), with a
+        /// drafter's targets or a capture past that point, or under the tests' taps.</para>
+        /// </summary>
+        private int UnreadStreamFrom(GraphRequest request, int from, int to)
+        {
+            if (request.ReadsStream || to != Config.NumLayers || to <= from || _productTaps != null || UnreadStreamPruningDisabledForTests)
+                return -1;
+            int tail = PrunesKvSharedRows ? KvSharedTailStart : -1, unread = tail > from ? tail : to;
+            if (unread == to && !LeavesOutLastFeedForward(to - 1)) return -1;
+            if (request.FollowDFlash != null && Array.Exists(DFlashSettings.TargetLayerIds, t => t >= unread)) return -1;
+            return Array.Exists(request.CaptureLayers, c => c >= unread) ? -1 : unread;
+        }
+
+        /// <summary>Whether a step whose stream nothing reads leaves <paramref name="layer"/>'s feed-forward out as the last of its
+        /// walk: in a family that prunes the rows the head does not read, so whose feed-forward writes no state (Inkling 2's ends
+        /// in a convolution that does), a dense one or experts it prunes there too (<see cref="PrunesExpertLastLayer"/>).</summary>
+        private bool LeavesOutLastFeedForward(int layer)
+            => (PrunesLastLayerRows || PrunesKvSharedRows) && (!_moeLayer[layer] || PrunesExpertLastLayer);
+
+        /// <summary>Tests: a step whose stream nothing reads emits every layer all the same.</summary>
+        internal bool UnreadStreamPruningDisabledForTests { get; set; }
+
+        /// <summary>Steps traced without the work past the last cache they write, as nothing read their stream (tests).</summary>
+        internal int UnreadStreamSteps { get; private set; }
 
         /// <summary>Tests: every step runs the KV-shared tail over every row (<see cref="PrunesKvSharedRows"/> off).</summary>
         internal bool KvSharedTailPruningDisabledForTests { get; set; }
@@ -3612,9 +3757,20 @@ namespace TensorSharp.Models
         {
             if (!_rankRunners.TryGetValue(span.Stage, out RankRunner runner))
                 _rankRunners[span.Stage] = runner = new RankRunner(this, span.Stage);
-            if (runner.Compiles || CompiledRankedStepsForTests || RankedStepAdvances(runner, counts, request))
-                return TryRunRankedCompiledStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
-            return TryRunRankedStreamedStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
+            if (GraphAllocationFailureForTests?.Invoke(counts, request.RecurrentSnapshots) == true)
+                throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            bool ran = true;
+            try
+            {
+                if (runner.Compiles || CompiledRankedStepsForTests || RankedStepAdvances(runner, counts, request))
+                    return TryRunRankedCompiledStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
+                return TryRunRankedStreamedStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
+            }
+            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            finally
+            {
+                if (ran) NoteRowsWritten(slots, starts, counts);
+            }
         }
 
         /// <summary>Tests: the tensor executors run every ranked step as compiled plans in lockstep (the managed executor's
@@ -3645,7 +3801,7 @@ namespace TensorSharp.Models
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
                           $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
-                          RowReplayVariant(slots, counts, starts) + (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
+                          RowReplayVariant(slots, counts, starts) + (CarriesMedia(rows, slots.Length) ? "|media" : "") +
                           // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
                           $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
@@ -4037,7 +4193,7 @@ namespace TensorSharp.Models
             foreach (int c in counts) replayable &= c <= SmallChunkRows;
             // A decode step one position on from the last runs as it advanced, without a trace (TryAdvanceDecode's rule).
             bool advance = replayable && DecodeStepsAdvance && !DecodeAdvanceDisabled && StepAdapter == null && request.PositionTable == null
-                && !request.RecurrentSnapshots && Array.TrueForAll(counts, c => c == 1);
+                && !request.RecurrentSnapshots && Array.TrueForAll(counts, c => c == 1) && !CarriesMedia(rows, slots.Length);
             if (!advance && Array.TrueForAll(counts, c => c == 1))
                 RefuseAdvance(!replayable ? "the plans do not replay" : !DecodeStepsAdvance ? "the family's steps do not advance"
                     : request.PositionTable != null ? "a position table" : request.RecurrentSnapshots ? "recurrent snapshots" : "advancing is off");
@@ -4489,13 +4645,26 @@ namespace TensorSharp.Models
         /// sequences' attentions then stay out of a region of several sequences' (GraphFusion.SequenceAttentions).</summary>
         protected virtual bool WindowAttentionHasRegion => false;
 
-        /// <summary>Whether every sequence in the layer uses plain dense attention. Families with custom attention
-        /// or window regions can declare when the plain flash attention path applies.</summary>
+        /// <summary>Whether every sequence in the layer uses plain dense attention: the backend's flash attention over its cache
+        /// window under its mask, which a region of several sequences' (GraphFusion.BatchedDenseDecodeAttention) runs without
+        /// asking <see cref="EmitAttentionCore"/>. A family with an attention core or window regions of its own declares here
+        /// when the plain path applies.</summary>
         protected virtual bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => !WindowAttentionHasRegion;
 
         /// <summary>Tests: several sequences' verify windows run as their ops one sequence at a time, not as one region
         /// (<see cref="GraphFusion.SequenceAttentions"/>).</summary>
         internal bool SequenceAttentionRegionsDisabledForTests { get; set; }
+
+        /// <summary>Tests: a decode step of several sequences writes and attends each sequence's cache with ops of its own, not in
+        /// the regions of all of them (<see cref="GraphFusion.BatchedDecodeKvStores"/>, <see cref="GraphFusion.BatchedDenseDecodeAttention"/>).</summary>
+        internal bool BatchedDecodeAttentionDisabledForTests { get; set; }
+
+        /// <summary>Tests: a prompt chunk's attention copies its packed projection's blocks where it would read them in place
+        /// (<see cref="GraphCapabilities.PromptBlocksInPlace"/>).</summary>
+        internal bool PromptBlockCopiesForTests { get; set; }
+
+        /// <summary>The attention layers traced so far whose prompt chunk copied none of its projection's blocks (tests check it).</summary>
+        internal long PromptLayersInPlaceForTests { get; private set; }
 
         /// <summary>A one-sequence step's attention prep operands in a layer: its rows' q [d, heads, rows] and k [d, kvHeads, rows]
         /// as projected (views of the products, before the copies and <see cref="EmitQueryKey"/>'s ops), v [dv, kvHeads, rows], the
@@ -4576,7 +4745,11 @@ namespace TensorSharp.Models
             // One sequence's rows written by index: a family may take their query/key prep and cache writes as one region, which
             // the rotated queries close once the rows are written (the caches' leaves and the write rows exist before it opens).
             // (A sliding-window ring past its first lap writes its rows at their cells, which the prep region does not take.)
-            bool prep = step.Sequences == 1 && Indexed(step.Counts[0]) && !RingWrapped(layer, step.Starts[0], step.Counts[0])
+            // A prompt chunk of an executor that has no kernel for the region, and whose ops read the packed product's blocks where
+            // they lie, takes the ops alone: the region's begin with copies of q, k and v.
+            bool inPlaceBlocks = caps.PromptBlocksInPlace && rows > SmallChunkRows && !PromptBlockCopiesForTests;
+            if (inPlaceBlocks) PromptLayersInPlaceForTests++;
+            bool prep = step.Sequences == 1 && !inPlaceBlocks && Indexed(step.Counts[0]) && !RingWrapped(layer, step.Starts[0], step.Counts[0])
                 && TakesAttentionPrep(step, layer);
             if (prep)
             {
@@ -4669,16 +4842,19 @@ namespace TensorSharp.Models
             var parts = n > 1 && !LegacyBatchedJoinForTests ? new List<int>(n) : null;
             // Both regions use one indexable row per slot. Prep regions already wrote these rows, and wrapped
             // rings have their own write indices. KV stores are independent of the layer's attention algorithm.
+            // (Sliding windows, rings past their first lap and caches other layers attend: where the executor takes them too.)
+            bool anyWindow = caps.BatchedDecodeSlidingWindows;
             bool oneRowPerSlot = step.IsDecode && n > 1 && rows == n && step.Degree == 1 && !step.RecurrentSnapshots
-                && step.PositionTable < 0 && Indexed(1) && !prep && !preps && !keepForSharers && !valueIsKey;
+                && step.PositionTable < 0 && Indexed(1) && !prep && !preps && (!keepForSharers || anyWindow) && !valueIsKey;
+            oneRowPerSlot &= !BatchedDecodeAttentionDisabledForTests;
             bool batchStores = oneRowPerSlot && executor.TakesBatchedDecodeKvStores(n, d, dv, kvHeads, kvType);
-            bool batchDense = oneRowPerSlot && parts != null && band == 0 && sinks < 0
+            bool batchDense = oneRowPerSlot && parts != null && (band == 0 || anyWindow) && sinks < 0
                 && executor.TakesBatchedDenseDecodeAttention(n, d, dv, heads, kvHeads, kvType) && HasPlainDenseDecodeAttention(step, layer);
             if ((batchDense || batchStores) && AnyExpertLayerOffloaded())
                 batchDense = batchStores = false;
             for (int s = 0; (batchDense || batchStores) && s < n; s++)
             {
-                if (step.Counts[s] != 1 || step.First[s] != s || RingWrapped(layer, step.Starts[s], 1))
+                if (step.Counts[s] != 1 || step.First[s] != s || (RingWrapped(layer, step.Starts[s], 1) && !anyWindow))
                     batchDense = batchStores = false;
                 if (batchStores)
                 {
@@ -4701,7 +4877,7 @@ namespace TensorSharp.Models
                     int cells = CacheCells(layer, slot.Capacity);
                     stores[2 + 3 * s] = step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
                     stores[3 + 3 * s] = step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
-                    stores[4 + 3 * s] = step.WriteRows(step.Starts[s], 1, s);
+                    stores[4 + 3 * s] = step.RingWriteRows(step.Starts[s], 1, s, RingWrapped(layer, step.Starts[s], 1) ? RingOf(layer) : 0);
                 }
                 step.BeginFused(GraphFusion.BatchedDecodeKvStores, stores);
                 int lastStore = -1;
@@ -4766,15 +4942,24 @@ namespace TensorSharp.Models
                     // Rows reaching a ring past its first lap: written at their cells, and attending the whole ring under the mask
                     // of the positions its cells hold (one graph for every position on: decode steps advance in place).
                     int rowsAt = step.RingWriteRows(start, count, s, ring);
-                    step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
-                    if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                    if (!batchStores)
+                    {
+                        step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
+                        if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                    }
                     int gqa = AttendsStridedWindows ? -1 : heads / kvHeads;
                     int kWin = step.EmitKvWindow(ck, d, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
                     int vWin = valueIsKey ? kWin : step.EmitKvWindow(cv, dv, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
                     int mask = step.RingBandMask(ring, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, ring, new AttentionKeys(-1, ring, start, count),
                         DeviceBand(step, band, d, kvType)));
+                    step.TraceAttentionMask(layer, s, mask, ring, new AttentionKeys(-1, ring, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, ring);
+                    if (batchDense)
+                    {
+                        (denseWindows[1 + 3 * s], denseWindows[2 + 3 * s], denseWindows[3 + 3 * s]) = (kWin, vWin, m);
+                        continue;
+                    }
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kWin, vWin, m, ring, new AttentionKeys(-1, ring, start, count), scale);
                     if (fa < 0)
                         fa = step.FlashAttention(qPerm, kWin, vWin, m, scale,
@@ -4804,6 +4989,7 @@ namespace TensorSharp.Models
                     int mask = step.BandCausalMask(first, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
                         new AttentionKeys(first, 0, start, count), 0));
+                    step.TraceAttentionMask(layer, s, mask, start + count - first, new AttentionKeys(first, 0, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, start + count - first);
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kAttn, vAttn, m, start + count - first, new AttentionKeys(first, 0, start, count), scale);
                     if (fa < 0) fa = step.FlashAttention(qPerm, kAttn, vAttn, m, scale, promptChunk: promptChunk, sinks: sinks);
@@ -4860,6 +5046,7 @@ namespace TensorSharp.Models
                     AttentionRowViews rowViews = RowViewsOf(count, capacity, stepRows, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, keys, new AttentionKeys(first, 0, start, count),
                         capacity ? DeviceBand(step, band, d, kvType) : 0, rowViews));
+                    step.TraceAttentionMask(layer, s, mask, keys, new AttentionKeys(first, 0, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, keys);
                     if (batchDense)
                     {
@@ -4910,6 +5097,7 @@ namespace TensorSharp.Models
                     int mask = band > 0 ? step.BandCausalMask(first, start, count, s, band) : step.CausalMask(start, count, s);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
                         new AttentionKeys(first, 0, start, count), 0));
+                    step.TraceAttentionMask(layer, s, mask, start + count - first, new AttentionKeys(first, 0, start, count));
                     int m = EmitAttentionMask(step, layer, x, s, mask, start + count - first);
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kAttn, vAttn, m, start + count - first, new AttentionKeys(first, 0, start, count), scale);
                     if (fa < 0) fa = step.FlashAttention(qPerm, kAttn, vAttn, m, scale, promptChunk: promptChunk, sinks: sinks);
@@ -4918,18 +5106,7 @@ namespace TensorSharp.Models
                 if (parts != null) parts.Add(part);
                 else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
             }
-            if (batchDense)
-            {
-                step.BeginFused(GraphFusion.BatchedDenseDecodeAttention, denseWindows, default, stackalloc[] { scale });
-                for (int s = 0; s < n; s++)
-                {
-                    int qs = step.View3(q, d, 1, heads, d * f, d * f, s * qDim * f);
-                    int fa = step.FlashAttention(qs, denseWindows[1 + 3 * s], denseWindows[2 + 3 * s], denseWindows[3 + 3 * s], scale);
-                    parts.Add(step.Reshape(fa, heads * dv, 1));
-                }
-                attn = JoinSequenceRows(step, parts);
-                step.EndFused(stackalloc[] { attn });
-            }
+            if (batchDense) attn = EmitBatchedDecodeAttention(step, denseWindows, d, dv, heads, scale);
             else
             {
                 if (together) step.EndFused(parts.ToArray());
@@ -4940,13 +5117,35 @@ namespace TensorSharp.Models
             {
                 // One region a backend may run as one kernel reading the gate where the projection put it.
                 step.BeginFused(GraphFusion.SigmoidGate, stackalloc[] { attn, gate });
-                int g = step.Reshape(step.Cont(gate), (int)qDim, rows);
-                attn = step.Op(GraphOp.Mul, attn, step.Op(GraphOp.Sigmoid, g));
+                int g = inPlaceBlocks
+                    ? step.Reshape(step.Op(GraphOp.Sigmoid, gate), (int)qDim, rows)
+                    : step.Op(GraphOp.Sigmoid, step.Reshape(step.Cont(gate), (int)qDim, rows));
+                attn = step.Op(GraphOp.Mul, attn, g);
                 step.EndFused(stackalloc[] { attn });
             }
             attn = EmitAttentionOutput(step, layer, x, attn);
             // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
             return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
+        }
+
+        /// <summary>Every sequence's one query row over its own cache window (<see cref="GraphFusion.BatchedDenseDecodeAttention"/>):
+        /// <paramref name="operands"/> are the queries [d, heads, sequences], then each sequence's K and V windows and its mask.
+        /// Returns [heads * dv, sequences].</summary>
+        private int EmitBatchedDecodeAttention(GraphStep step, int[] operands, int d, int dv, int heads, float scale)
+        {
+            const long f = sizeof(float);
+            int n = step.Sequences;
+            step.BeginFused(GraphFusion.BatchedDenseDecodeAttention, operands, default, stackalloc[] { scale });
+            var parts = new List<int>(n);
+            for (int s = 0; s < n; s++)
+            {
+                int qs = step.View3(operands[0], d, 1, heads, d * f, d * f, (long)s * heads * d * f);
+                int fa = step.FlashAttention(qs, operands[1 + 3 * s], operands[2 + 3 * s], operands[3 + 3 * s], scale);
+                parts.Add(step.Reshape(fa, heads * dv, 1));
+            }
+            int attn = JoinSequenceRows(step, parts);
+            step.EndFused(stackalloc[] { attn });
+            return attn;
         }
 
         /// <summary>The per-head attention sinks' leaf of <paramref name="layer"/> (<see cref="AttentionSinksWeight"/>; a rank's own
@@ -5040,6 +5239,15 @@ namespace TensorSharp.Models
             int sinks = Sinks(step, layer);
             int n = step.Sequences, attn = -1;
             var parts = n > 1 && !LegacyBatchedJoinForTests ? new List<int>(n) : null;
+            // Several sequences' decode rows over their sources' windows in one region, as in EmitAttention.
+            bool batch = !BatchedDecodeAttentionDisabledForTests && parts != null && sinks < 0 && step.IsDecode && rows == n
+                && step.Degree == 1 && !step.RecurrentSnapshots
+                && step.PositionTable < 0 && !step.RowsPruned && GraphExecutor.Capabilities.BatchedDecodeSlidingWindows
+                && GraphExecutor.TakesBatchedDenseDecodeAttention(n, d, dv, heads, StepKvHeads(step, src), KvCacheGraphType)
+                && HasPlainDenseDecodeAttention(step, layer) && !AnyExpertLayerOffloaded();
+            for (int s = 0; batch && s < n; s++) batch = step.Counts[s] == 1 && step.First[s] == s && step.SharedKv(src, s) is { DeviceBand: 0 };
+            var operands = batch ? new int[1 + 3 * n] : null;
+            if (batch) operands[0] = q;
             for (int s = 0; s < n; s++)
             {
                 int count = step.Counts[s];
@@ -5051,7 +5259,13 @@ namespace TensorSharp.Models
                 int qPerm = step.Permute(qs, 0, 2, 1, 3);
                 // A pruned step's row (PrunesKvSharedRows) reads the last row of the mask its source made for every row.
                 int sourceMask = step.RowsPruned ? step.LastMaskRow(kv.Mask, kv.Keys, step.UnprunedCounts[s], s) : kv.Mask;
+                if (!step.RowsPruned) step.TraceAttentionMask(layer, s, sourceMask, kv.Keys, kv.Layout);
                 int m = EmitAttentionMask(step, layer, x, s, sourceMask, kv.Keys);
+                if (batch)
+                {
+                    (operands[1 + 3 * s], operands[2 + 3 * s], operands[3 + 3 * s]) = (kv.K, kv.V, m);
+                    continue;
+                }
                 int fa = EmitAttentionCore(step, layer, x, s, qPerm, kv.K, kv.V, m, kv.Keys, kv.Layout, scale);
                 if (fa < 0)
                     fa = step.FlashAttention(qPerm, kv.K, kv.V, m, scale, AttentionKvMax(step, layer, s), promptChunk, kv.DeviceBand, sinks,
@@ -5060,7 +5274,8 @@ namespace TensorSharp.Models
                 if (parts != null) parts.Add(part);
                 else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
             }
-            if (parts != null) attn = JoinSequenceRows(step, parts);
+            if (batch) attn = EmitBatchedDecodeAttention(step, operands, d, dv, heads, scale);
+            else if (parts != null) attn = JoinSequenceRows(step, parts);
             attn = EmitAttentionOutput(step, layer, x, attn);
             // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
             return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
@@ -5130,7 +5345,8 @@ namespace TensorSharp.Models
         /// mask is classified from its host values, and a recorded step then cannot replay the band's moving floor).</summary>
         private int DeviceBand(GraphStep step, int band, int headDim, int kvType)
             => band > 0 && GraphExecutor.Capabilities.BandMasksOnDevice && Array.TrueForAll(step.Counts, c => c <= MaxAdvancedWindowRows)
-               && GraphExecutor.AttendsCapacityWindows(headDim, kvType) ? band : 0;
+               // (Not a step whose vision rows open cells of the band's masks: a band alone does not say them.)
+               && step.VisionRows == null && GraphExecutor.AttendsCapacityWindows(headDim, kvType) ? band : 0;
 
         /// <summary>The first cache cell a sliding-window layer's rows continuing at <paramref name="start"/> read: the bucket of
         /// <paramref name="stepRows"/> cells below the first row's window (positions (start - window, start]), so every position
@@ -5368,21 +5584,84 @@ namespace TensorSharp.Models
                 int ranked = router.SelectionBias != null ? step.Op(GraphOp.Add, probs, EmitSelectionBias(step, layer, router)) : probs;
                 selected = step.Op(GraphOp.TopK, stackalloc[] { ranked }, stackalloc long[] { k });     // [K, rows]
             }
-            weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, ExpertCountOf(layer), rows), selected); // [1, K, rows]
             // A drafter stage's one expert a row keeps its weight (the legacy DSpark's rule).
-            if (NormalizeExpertWeights && (k > 1 || layer < Config.NumLayers))
+            weights = EmitRouteWeights(step, probs, selected, ExpertCountOf(layer), k,
+                NormalizeExpertWeights && (k > 1 || layer < Config.NumLayers), router.WeightScale);
+        }
+
+        /// <summary>
+        /// The weights [1, K, rows] of the routes <paramref name="selected"/> [K, rows]: their scores in <paramref name="probs"/>
+        /// [E, rows], over their sum (at least 2^-14) when <paramref name="normalize"/>, times <paramref name="scale"/>. This is
+        /// llama.cpp's build_moe_ffn chain node for node, with its closing scale: with the scores and the top K in front of it
+        /// ggml-metal and ggml-cuda run it as one kernel (topk_moe), where <see cref="PlaceRoutesBeforeExperts"/> keeps it whole.
+        /// Neither the clamp nor a scale of 1 changes a value of a softmax router (K of its weights sum far above the clamp); the
+        /// scale also keeps the chain's last node the one a host-expert pause pins.
+        /// </summary>
+        private protected static int EmitRouteWeights(GraphStep step, int probs, int selected, int experts, int k, bool normalize, float scale)
+        {
+            int rows = step.Rows;
+            int weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, experts, rows), selected);        // [1, K, rows]
+            if (normalize)
             {
-                // llama.cpp's build_moe_ffn chain with its closing scale, which ggml-metal runs as one kernel with the
-                // softmax and top-k. Neither the clamp nor the scale changes a value (K of the softmax weights sum far
-                // above the clamp); the scale also keeps the chain's last node the one a host-expert pause pins.
                 int picked = step.Reshape(weights, k, rows);
                 int sum = step.Op(GraphOp.Clamp, stackalloc[] { step.Op(GraphOp.SumRows, picked) }, default,
                     stackalloc[] { 6.103515625e-5f, float.PositiveInfinity });                              // [1, rows]
-                weights = step.Op(GraphOp.Scale, stackalloc[] { step.Reshape(step.Op(GraphOp.Div, picked, sum), 1, k, rows) }, default,
-                    stackalloc[] { router.WeightScale });
+                return step.Op(GraphOp.Scale, stackalloc[] { step.Reshape(step.Op(GraphOp.Div, picked, sum), 1, k, rows) }, default,
+                    stackalloc[] { scale });
             }
-            else if (router.WeightScale != 1f)
-                weights = step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { router.WeightScale });
+            return scale != 1f ? step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { scale }) : weights;
+        }
+
+        /// <summary>The routes <paramref name="selected"/> [K, rows] as one row of ids [K rows], to gather from a per-expert table.
+        /// The top-K is a view of its sort: several rows are copied out of it first, one row (a decode token) is contiguous.</summary>
+        private protected static int FlatRoutes(GraphStep step, int selected, int k)
+            => step.Reshape(step.Rows == 1 ? selected : step.Op(GraphOp.Cont, selected), (long)k * step.Rows);
+
+        /// <summary>
+        /// On the GGML backends, the routing chain that ends in <paramref name="weights"/> enters the ggml graph here, before the
+        /// experts that read its routes: a graph expanded from its outputs places the experts' products between the top-K and the
+        /// weights' gather (it visits a product before the weights that scale it), which breaks the chain ggml-metal and ggml-cuda
+        /// fuse into one routing kernel (softmax or sigmoid, bias, top-K, gather, normalize, scale: ggml's topk_moe). llama.cpp's
+        /// build_moe_ffn expands its weights the same way. Effects reach the graph in program order; the node is read anyway.
+        /// </summary>
+        private protected void PlaceRoutesBeforeExperts(GraphStep step, int weights)
+        {
+            if (IsGgmlBackend && !RoutingFusionOrderDisabledForTests) step.Effect(weights);
+        }
+
+        /// <summary>
+        /// The routed experts' outputs <paramref name="down"/> [width, K, rows] summed by their weights [1, K, rows] (each output by
+        /// its outer scale <paramref name="scales"/> [1, K, rows] first, where the layer has them; -1: none), in the routes' order:
+        /// [width, rows]. One region an executor may run as one kernel (<see cref="GraphFusion.MoeWeightedReduce"/>,
+        /// <paramref name="fusedProjection"/> its parameter); on ggml_cuda and ggml_metal the nodes enter the graph in the order
+        /// ggml fuses (the product, the routes' views, the additions: ggml-cuda's moe_weighted_reduction).
+        /// </summary>
+        private protected int EmitExpertSum(GraphStep step, int down, int weights, int scales, long width, int k, int fusedProjection = 0)
+        {
+            int rows = step.Rows;
+            step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
+                ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
+                fusedProjection != 0 ? stackalloc long[] { fusedProjection } : default);
+            if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
+            down = step.Op(GraphOp.Mul, down, weights);
+            long rowBytes = width * 4L;
+            // Expand the views before the adds so ggml can fuse the weighted expert sum.
+            // CUDA can also fuse the add chain when the weighted reduction doesn't match.
+            bool orderReduction = (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && k is >= 2 and <= 8;
+            Span<int> slices = k <= 8 ? stackalloc int[k] : new int[k];
+            for (int j = 0; j < k; j++)
+            {
+                slices[j] = step.View2(down, width, rows, rowBytes * k, j * rowBytes);
+                if (orderReduction) step.Effect(slices[j]);
+            }
+            int output = slices[0];
+            for (int j = 1; j < k; j++)
+                output = step.Op(GraphOp.Add, output, slices[j]);
+            if (orderReduction) step.Effect(output);
+            // One route's output is a view of the product, several routes' sum a tensor of its own.
+            if (k == 1) output = step.Cont(output);
+            step.EndFused(stackalloc[] { output });
+            return output;
         }
 
         /// <summary>
@@ -5474,12 +5753,7 @@ namespace TensorSharp.Models
             }
             EmitRouter(step, layer, x, logits, router, out int selected, out int weights);
             if (selectRegion) step.EndFused(stackalloc[] { selected, weights });
-            // On the GGML backends the routing weights enter the ggml graph here, before the experts that read the routes:
-            // a graph expanded from its outputs places the experts' products between the top-K and the weights' gather
-            // (it visits a product before the weights that scale it), which breaks the chain ggml-metal and ggml-cuda fuse
-            // into one routing kernel (softmax, top-K, gather, normalize, scale: ggml's topk_moe). llama.cpp's build_moe_ffn
-            // expands its weights the same way. Effects reach the graph in program order; the node is read anyway.
-            if (IsGgmlBackend && !RoutingFusionOrderDisabledForTests) step.Effect(weights);
+            PlaceRoutesBeforeExperts(step, weights);
 
             int output;
             if (hosted)
@@ -5559,27 +5833,7 @@ namespace TensorSharp.Models
                     || !Mesh.IsSingleDevice || step.Rank >= 0 || LayerSplitGroup != null || LayerPlacement != null
                     || AnyExpertLayerOffloaded()))
                     fusedProjection = 0;
-                step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
-                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
-                    fusedProjection != 0 ? stackalloc long[] { fusedProjection } : default);
-                if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
-                down = step.Op(GraphOp.Mul, down, weights);
-                long rowBytes = hidden * 4L;
-                // Expand the views before the adds so ggml can fuse the weighted expert sum.
-                // CUDA can also fuse the add chain when the weighted reduction doesn't match.
-                bool orderReduction = (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && k is >= 2 and <= 8;
-                Span<int> slices = k <= 8 ? stackalloc int[k] : new int[k];
-                for (int j = 0; j < k; j++)
-                {
-                    slices[j] = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
-                    if (orderReduction) step.Effect(slices[j]);
-                }
-                output = slices[0];
-                for (int j = 1; j < k; j++)
-                    output = step.Op(GraphOp.Add, output, slices[j]);
-                if (orderReduction) step.Effect(output);
-                output = step.Cont(output);
-                step.EndFused(stackalloc[] { output });
+                output = EmitExpertSum(step, down, weights, scales, hidden, k, fusedProjection);
                 if (region) step.EndFused(stackalloc[] { output });
             }
 
@@ -5669,7 +5923,7 @@ namespace TensorSharp.Models
         private int GatheredExpertMatrices(GraphStep step, string name, int selected, int k)
         {
             int rows = step.Rows;
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
+            int ids = FlatRoutes(step, selected, k);                                                       // I32 [K rows]
             var (ne0, ne1, experts) = ExactExpertShape(step, name);
             int table = step.Reshape(step.Experts(name), ne0 * ne1, experts);
             return step.Reshape(step.Op(GraphOp.GetRows, table, ids), ne0, ne1, k, rows);
@@ -5713,7 +5967,7 @@ namespace TensorSharp.Models
                     step.Reshape(logits, 1, _numExperts, rows));                                                 // [1, E, rows]
                 return step.Op(GraphOp.GetRows, table, selected);                                              // [1, K, rows]
             }
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                            // the top-K views its sort
+            int ids = FlatRoutes(step, selected, k);
             return step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(step.Weight(name), 1, _numExperts), ids), 1, k, rows);
         }
 
@@ -5911,8 +6165,9 @@ namespace TensorSharp.Models
                 Counts = counts;
                 Starts = starts;
                 IsDecode = decode;
-                MediaRows = model.MediaRowsOfStep(rows, slots.Length);
+                VisionRows = model.VisionRowsOfStep(rows, slots.Length);
                 InjectedRows = model.InjectedRowsOfStep(rows, slots.Length);
+                CarriesMedia = VisionRows != null || InjectedRows != null;
                 BlockRows = model._blockRowsStep;
             }
 
@@ -5920,18 +6175,25 @@ namespace TensorSharp.Models
             /// <see cref="RunBlockRows"/>), and a sliding-window layer's rows all read the window of the sequence's first row.</summary>
             internal bool BlockRows { get; }
 
-            /// <summary>The step's media rows that attend each other in both directions (MediaAttendsBidirectionally), one
+            /// <summary>The step's rows whose masks <see cref="MediaRowAttention"/> opens (vision rows, or every media row), one
             /// sequence's, or null (also once the rows are pruned, <see cref="PruneToLastRows"/>).</summary>
-            internal bool[] MediaRows { get; private set; }
+            internal bool[] VisionRows { get; private set; }
+
+            /// <summary>The step is the forward that carries media rows (<see cref="VisionRows"/> or <see cref="InjectedRows"/>
+            /// when it was made): what it emits follows them, so it is never run again at other positions
+            /// (<see cref="Advanceable"/>).</summary>
+            internal bool CarriesMedia { get; }
 
             /// <summary>The step's media rows for the family's stream input (StreamInputReadsMediaRows), one sequence's, or
             /// null.</summary>
             internal bool[] InjectedRows { get; private set; }
 
             /// <summary>Open, in a mask of sequence <paramref name="sequence"/>'s rows [<paramref name="width"/>, count], the cells
-            /// between two media rows of this step (<see cref="MediaRows"/>); <paramref name="column"/> maps a key position to its
-            /// column (-1: not in the mask).</summary>
-            /// <param name="fullAttention">The mask is a full-attention layer's (<see cref="MediaOpensFullAttentionLayers"/>).</param>
+            /// the step's media rows read past the causal pattern (<see cref="VisionRows"/>, <see cref="MediaAttention"/>), or a
+            /// block step's (<see cref="BlockRows"/>); <paramref name="column"/> maps a key position to its column (-1: not in
+            /// the mask).</summary>
+            /// <param name="fullAttention">The mask is a full-attention layer's; else a sliding-window layer's, whose band is
+            /// already in it.</param>
             private void OpenMediaCells(ushort[] mask, int width, int start, int count, int sequence, Func<int, int> column, bool fullAttention)
             {
                 if (BlockRows)
@@ -5945,31 +6207,63 @@ namespace TensorSharp.Models
                     }
                     return;
                 }
-                if (MediaRows == null || sequence > 0 || (fullAttention && !_m.MediaOpensFullAttentionLayers)) return;
-                bool apart = _m.MediaSpansAttendApart;
-                for (int q = 0; q < count; q++)
+                if (VisionRows == null || sequence > 0) return;
+                OpenMediaRows(mask, width, start, count, VisionRows, _m.MediaAttentionInEffect, fullAttention, column);
+            }
+
+            /// <summary>
+            /// Open, in a mask [<paramref name="width"/>, <paramref name="count"/>] of rows at positions <paramref name="start"/> on
+            /// that already holds its layer's causal pattern (a sliding-window layer's with its band), the cells
+            /// <paramref name="attention"/> adds for the marked rows <paramref name="rows"/>.
+            /// <see cref="MediaAttention.SlidingLayers"/>: on a sliding layer, for each block (a run of consecutive marked rows),
+            /// the later rows of the query's block: AND(sliding_window, OR(causal, blockwise)) leaves the keys before the query
+            /// to the band, and a later key is inside every window. <see cref="MediaAttention.EveryLayerJointly"/>: every marked
+            /// row for every marked row, on both layer kinds.
+            /// </summary>
+            internal static void OpenMediaRows(ushort[] mask, int width, int start, int count, bool[] rows,
+                MediaAttention attention, bool fullAttention, Func<int, int> column)
+            {
+                if (attention == MediaAttention.EveryLayerJointly)
                 {
-                    if (!MediaRows[q]) continue;
                     for (int k = 0; k < count; k++)
                     {
-                        if (!MediaRows[k] || (apart && !SameMediaRun(q, k))) continue;
+                        if (!rows[k]) continue;
                         int c = column(start + k);
-                        if (c >= 0 && c < width) mask[q * width + c] = 0;
+                        if (c < 0 || c >= width) continue;
+                        for (int q = 0; q < count; q++)
+                            if (rows[q]) mask[q * width + c] = 0;
                     }
+                    return;
+                }
+                if (attention != MediaAttention.SlidingLayers || fullAttention) return;
+                for (int from = 0; from < count; from++)
+                {
+                    if (!rows[from]) continue;
+                    int to = from + 1;
+                    while (to < count && rows[to]) to++;
+                    // The block's rows [from, to): each later key's column, for the rows before it.
+                    for (int k = from + 1; k < to; k++)
+                    {
+                        int c = column(start + k);
+                        if (c < 0 || c >= width) continue;
+                        for (int q = from; q < k; q++) mask[q * width + c] = 0;
+                    }
+                    from = to;
                 }
             }
 
-            /// <summary>Whether media rows <paramref name="a"/> and <paramref name="b"/> of this step stand in one run of media rows
-            /// (<see cref="MediaSpansAttendApart"/>: one image's soft tokens).</summary>
-            private bool SameMediaRun(int a, int b)
-            {
-                for (int i = Math.Min(a, b); i <= Math.Max(a, b); i++)
-                    if (!MediaRows[i]) return false;
-                return true;
-            }
+            /// <summary>Whether a full-attention layer's mask of this step opens cells past the causal pattern (block rows, or
+            /// media rows that read each other on every layer): such a mask has host values, never an executor's causal pattern.</summary>
+            private bool OpensFullAttentionCells => BlockRows || (VisionRows != null && _m.MediaAttentionInEffect == MediaAttention.EveryLayerJointly);
 
-            /// <summary>Whether a mask of this step opens cells past the causal pattern (media rows or block rows).</summary>
-            private bool OpensCells => MediaRows != null || BlockRows;
+            /// <summary>Tests: the mask sequence <paramref name="sequence"/> reads in <paramref name="layer"/>
+            /// (<see cref="AttentionMasksForTests"/>).</summary>
+            internal void TraceAttentionMask(int layer, int sequence, int mask, int keys, AttentionKeys layout)
+            {
+                if (_m.AttentionMasksForTests is not { } traces) return;
+                ushort[] values = _maskValues != null && _maskValues.TryGetValue(mask, out ushort[] kept) ? kept : null;
+                traces.Add(new AttentionMaskTrace(layer, sequence, layout.FirstPosition, layout.Ring, layout.RowStart, layout.Rows, keys, values));
+            }
 
             internal Slot[] Slots { get; }
 
@@ -6063,7 +6357,7 @@ namespace TensorSharp.Models
                 First = first;
                 Counts = counts;
                 Starts = starts;
-                MediaRows = null;
+                VisionRows = null;
                 InjectedRows = null;
                 SetPositions(positions);
                 RowsPruned = true;
@@ -6444,7 +6738,7 @@ namespace TensorSharp.Models
             }
 
             internal bool UsesStructuralCausalMask(int count)
-                => count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells;
+                => count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensFullAttentionCells;
 
             /// <summary>An F16 causal mask [window, count] of sequence <paramref name="sequence"/>: row q sees cache rows 0 ..
             /// start + q. A prompt chunk's (more rows than a verify window: never replayed, advanced or recorded) goes to an
@@ -6789,7 +7083,7 @@ namespace TensorSharp.Models
             private readonly List<InputMeta> _inputMeta = new();
 
             /// <summary>Every input follows positions in a known way, so the step can be run again one position on.</summary>
-            internal bool Advanceable => !_inputMeta.Exists(m => m.Kind == InputKind.Opaque);
+            internal bool Advanceable => !CarriesMedia && !_inputMeta.Exists(m => m.Kind == InputKind.Opaque);
 
             /// <summary>The executor fuses regions at any row count (<see cref="GraphCapabilities.RegionsAtAnyWidth"/>): a family
             /// marks its prompt-width regions for decode rows too.</summary>

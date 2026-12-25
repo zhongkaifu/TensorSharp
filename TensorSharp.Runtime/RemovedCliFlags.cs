@@ -570,6 +570,9 @@ namespace TensorSharp.Runtime
             ("TS_SCHED_PIPELINE_DECODE",
                 "no model keeps two decode groups in flight any more (the layer-split engine that did was removed); every "
                 + "decode step runs its sequences as one batch, and the switch was removed with the pipelined path."),
+            ("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS",
+                "prompt steps on ggml_cuda always take their causal masks as patterns the device fills, with the bits the host had "
+                + "filled and uploaded; the switch was removed."),
             ("TS_SCHED_MIXED_STEP",
                 "no model carries a prompt chunk inside its batched verify any more (the direct-CUDA Qwen engine that did was "
                 + "removed); TS_SCHED_MIXED_PREFILL_TOKENS still bounds a step's prompt tokens beside its decodes."),
@@ -857,7 +860,52 @@ namespace TensorSharp.Runtime
             ("TS_GLM_TP_GRAPH_OPTIMIZE",
                 "it tuned GLM-5.3 Flash's segmented tensor-parallel graphs in the native GLM executor, which were removed; "
                 + "GLM-5.3 Flash's --tp runs on the shared decoder runtime, and glm-dsa's --tp never used those graphs."),
+            // The 2026-12 legacy cleanup: switches whose readers had lost their last caller, second spellings, and
+            // opt-ins back to a path the default replaced.
+            ("TS_SPEC_TURNS",
+                "speculative turns served the removed Qwen4ExpModel's trunk; concurrent requests on the shared decoder "
+                + "runtime verify their drafts together in one batched step."),
+            ("TS_MLX_GDN_ROWS_FUSED",
+                "it selected a kernel of the removed Qwen35Model's MLX GatedDeltaNet; the MLX graph executor always keeps a "
+                + "verify window's per-row recurrent states with one kernel a layer."),
+            ("TS_HOST_MOE_VERIFY",
+                "the on-GPU reference chain it built went with the legacy models' native graphs (nothing had read the "
+                + "variable since); TS_HOST_MOE_DEBUG prints each seam's activation norms."),
+            ("TS_SWA_DECODE_FLAT",
+                "it switched the saturated sliding-window read of the legacy Gemma 4 native graph, removed with that model; "
+                + "the shared decoder runtime's rings are read flat once saturated."),
+            ("TS_PREFILL_LEARNED_STEP_CAP",
+                "a prompt step that does not fit always halves for its own request alone; the model-wide cap it "
+                + "switched back to was removed."),
+            ("TS_INKLING_SPLIT_ROWS",
+                "the split-rows verify kernel it turned on (measured slower than the per-row kernel) was removed."),
+            ("TS_INKLING_CAPTURE_ALL",
+                "the experiment it turned on (every replayable Inkling graph captured through the fused-op backend) was removed."),
+            ("TS_MPS_CONV_STAGED",
+                "MPSGraph convolutions always read their operands where ggml-metal holds them, and stage host copies only "
+                + "for what that declines; the switch back to staging every one was removed."),
+            // Second spellings: one name per switch.
+            ("TS_GGML_CUDA_BATCHED_DECODE_ATTN", SecondSpellingOf("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION")),
+            ("TS_GGML_CUDA_BATCHED_KV_STORES", SecondSpellingOf("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES")),
+            ("TS_Q4E_CUDA_GDN_PREFILL", SecondSpellingOf("TS_GGML_CUDA_GDN_PREFILL")),
+            ("TS_Q4E_CUDA_GDN_PREFILL_NORM", SecondSpellingOf("TS_GGML_CUDA_GDN_PREFILL_NORM")),
+            ("TS_Q4E_CUDA_PREFILL_CAUSAL_CONV", SecondSpellingOf("TS_GGML_CUDA_PREFILL_CAUSAL_CONV")),
+            ("TS_Q4E_CUDA_PREFILL_CONV_L2_NORM", SecondSpellingOf("TS_GGML_CUDA_PREFILL_CONV_L2_NORM")),
+            ("TS_Q4E_CUDA_GDN_PACKED_PREFILL", SecondSpellingOf("TS_GGML_CUDA_GDN_PACKED_PREFILL")),
+            ("TS_Q4E_CUDA_GDN_PACKED_RAGGED_PREFILL", SecondSpellingOf("TS_GGML_CUDA_GDN_PACKED_RAGGED_PREFILL")),
+            ("TS_Q4E_CUDA_SPARSE_PREFILL", SecondSpellingOf("TS_GGML_CUDA_SPARSE_PREFILL")),
+            ("TS_Q4E_CUDA_PREFILL_JOIN", SecondSpellingOf("TS_GGML_CUDA_PREFILL_JOIN")),
+            ("TS_Q4E_CUDA_HC_READ", SecondSpellingOf("TS_GGML_CUDA_HC_READ")),
+            ("TS_Q4E_CUDA_HC_PIPELINE", SecondSpellingOf("TS_GGML_CUDA_HC_PIPELINE")),
+            ("TS_Q4E_CUDA_HC_ASYNC_TILES", SecondSpellingOf("TS_GGML_CUDA_HC_ASYNC_TILES")),
+            ("TS_Q4E_CUDA_FAST_SLOT_RESET", SecondSpellingOf("TS_GGML_CUDA_FAST_SLOT_RESET")),
+            ("TS_Q4E_CUDA_LAZY_REC_STATE", SecondSpellingOf("TS_GGML_CUDA_LAZY_REC_STATE")),
+            ("TS_Q4E_CUDA_GREEDY_PREFILL", SecondSpellingOf("TS_UNIFIED_GREEDY_PREFILL")),
+            ("TS_WAN_VAE_CUDNN_CONV", SecondSpellingOf("TS_VAE_CUDNN_CONV")),
         };
+
+        private static string SecondSpellingOf(string survivor)
+            => $"it was a second spelling of {survivor}, which is the name to set.";
 
         private const string DirectCudaUploaderRemoved =
             "the direct-CUDA engines' weight uploader (CudaWeightArena) that read it was removed with the last of them, GLM-5.3 "

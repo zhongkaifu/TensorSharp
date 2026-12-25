@@ -34,12 +34,6 @@ namespace TensorSharp.Models
         /// <summary>Record one decode-graph reset (see <see cref="DecodeGraphResets"/>).</summary>
         protected void CountDecodeGraphReset() => Interlocked.Increment(ref _decodeGraphResets);
 
-        /// <summary>Whether a cache that has been active keeps device copies of its K/V besides the host
-        /// bytes (a GGML GPU backend; Metal's double charge). Reads only the backend field, so a holder
-        /// snapshot stays safe on a partially constructed model.</summary>
-        protected bool KeepsDeviceKvMirrors =>
-            _backend is BackendType.GgmlMetal or BackendType.GgmlCuda or BackendType.GgmlVulkan;
-
         /// <summary>
         /// <see cref="IPrefixCacheModel.QuerySpareBytes"/> for a model on this backend:
         /// the device classes report the measured device budget's spare (the same query
@@ -214,6 +208,7 @@ namespace TensorSharp.Models
                 PagesNeedStateAtEnd = pagesNeedStateAtEnd,
                 PageWindowTokens = MaxReusablePrefixTokens == int.MaxValue ? 0 : MaxReusablePrefixTokens,
                 ReuseAcrossMediaSpan = reuseAcrossMediaSpan && SupportsReuseAcrossMediaSpan,
+                MediaSteps = MediaStepPolicy,
             };
         }
 

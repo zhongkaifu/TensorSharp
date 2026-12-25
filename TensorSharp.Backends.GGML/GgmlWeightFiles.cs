@@ -31,7 +31,8 @@ namespace TensorSharp.GGML
     /// <paramref name="FileOffset"/>: contiguous (<paramref name="SourceRow"/> 0), or rows of <paramref name="RowBytes"/> each
     /// <paramref name="SourceRow"/> bytes apart in the file (a column slice of a row-major weight). The pieces of one
     /// <paramref name="Group"/> are served by one read of the file range they span (every tensor-parallel rank's slice of one
-    /// expert: its bytes read once and cut for each rank); a group spans at most 256 MiB of one file.</summary>
+    /// expert: its bytes read once and cut for each rank); a group of several pieces spans at most 256 MiB of one file, one of a
+    /// single contiguous piece (a part of a fused weight) may be any length.</summary>
     public readonly record struct GgmlWeightFilePiece(int Item, int Path, long FileOffset, long TensorOffset, long Length,
         long SourceRow, long RowBytes, long Group);
 
@@ -55,6 +56,20 @@ namespace TensorSharp.GGML
         {
             long bytes = 0;
             return (GgmlNative.TSGgml_PackedInt4Copies(&bytes), bytes);
+        }
+
+        /// <summary>Diagnostics: the few-row products of block-quantized weights that TensorSharp's own kernels encoded on
+        /// ggml_metal since the process started (tsg_metal_kq.h); 0 on every other backend.</summary>
+        public static long MetalBlockQuantProducts() => GgmlNative.TSGgml_MetalBlockQuantProducts();
+
+        /// <summary>Which products of routed experts TensorSharp's kernels take on ggml_metal (tsg_metal_kq.h): 0 none, 1 the shapes
+        /// they were measured faster on, 2 every shape they compute, -1 the default (1 on a Mac with an M5-class GPU, else 0;
+        /// TS_METAL_MOE_GROUPED=0 | 1 sets it). For tests and measurements; a graph compiled before a change keeps the nodes it
+        /// was built with.</summary>
+        public static int MetalGroupedExperts
+        {
+            get => GgmlNative.TSGgml_GetMetalGroupedExperts();
+            set => GgmlNative.TSGgml_SetMetalGroupedExperts(value);
         }
 
         /// <summary>Upload <paramref name="weights"/> with up to <paramref name="readers"/> reader threads;

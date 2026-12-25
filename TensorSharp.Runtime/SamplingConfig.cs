@@ -161,6 +161,13 @@ namespace TensorSharp.Runtime
         public string? ReasoningEffort { get; set; }
 
         /// <summary>
+        /// Whether a reply may hold more than one tool call: OpenAI's <c>parallel_tool_calls</c>, Anthropic's
+        /// <c>disable_parallel_tool_use</c>. A request fact as <see cref="ReasoningEffort"/> is; the grammar that takes
+        /// over a call the model opens reads it (<see cref="Runtime.Grammar.QwenXmlToolGrammar.OnDemand"/>).
+        /// </summary>
+        public bool ParallelToolCalls { get; set; } = true;
+
+        /// <summary>
         /// Returns true if this config is effectively greedy decoding.
         /// </summary>
         public bool IsGreedy => Temperature <= 0f && TopK <= 0 && TopP >= 1.0f && MinP <= 0f;
@@ -280,6 +287,7 @@ namespace TensorSharp.Runtime
                 ThinkingBudget = ThinkingBudget,
                 MessageThinkingBudget = MessageThinkingBudget,
                 ReasoningEffort = ReasoningEffort,
+                ParallelToolCalls = ParallelToolCalls,
             };
         }
     }

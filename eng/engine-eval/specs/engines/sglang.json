@@ -1,0 +1,32 @@
+{
+  // UNTESTED TEMPLATE (not run by the harness author): SGLang's OpenAI server. Variables: sglang_venv, sglang_home, ctx,
+  // parallel, port. The model spec's engine block gives ["--model-path", "{weights_dir}", ...lane flags].
+  // SGLang reads safetensors, never the GGUF.
+  "engine": "sglang",
+  "launch": {
+    "cmd": ["{sglang_venv}/bin/python", "-m", "sglang.launch_server", "--host", "127.0.0.1", "--port", "{port}",
+            "--context-length", "{ctx}", "--max-running-requests", "{parallel}"],
+    "mkdirs": ["{sglang_home}"],
+    "env": {"HOME": "{sglang_home}", "PATH": "{sglang_venv}/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
+            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+  },
+  // /health runs a generation; /v1/models answers once the warm-up request has finished.
+  "ready": {"path": "/v1/models", "timeout_s": 3600},
+  // SGLang kills its own process tree on SIGTERM: exit code -9 is its normal exit.
+  "stop": {"grace_s": 60},
+  "version": {"version": {"cmd": ["{sglang_venv}/bin/python", "-c", "import sglang; print(sglang.__version__)"]}},
+  "request": {
+    "base": {},
+    "no_think": {"chat_template_kwargs": {"enable_thinking": false}},
+    "think": {"chat_template_kwargs": {"enable_thinking": true}}
+    // the radix cache is the server flag --disable-radix-cache: uncached cells send a unique first line.
+  },
+  "capabilities": {"tools": true, "vision": true, "audio": false, "video": false, "json_schema": true, "logprobs": true},
+  // Concurrent serving: --max-running-requests is the batch limit, --context-length the limit of one request; the KV
+  // pool is the GPU memory left after the weights (its log line gives max_total_num_tokens; pass --max-total-tokens in
+  // the model spec's args to size it). Their effective values go into every row.
+  "serving": {"args": ["--context-length", "--max-running-requests", "--max-total-tokens", "--mem-fraction-static"]},
+  "log_lines": ["(?i)context_len|max_total_num_tokens|max_running_requests", "(?i)mem(ory)? usage|avail mem", "(?i)KV cache",
+                "(?i)speculative|accept len", "(?i)quantiz", "(?i)load weight", "(?i)WARNING"],
+  "log_warnings": ["(?i)out of memory", "(?i)Traceback"]
+}

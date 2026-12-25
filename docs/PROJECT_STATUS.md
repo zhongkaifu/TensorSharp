@@ -4,6 +4,9 @@
 
 ## Changes on `main` since v2026.12.09
 
+- **Mixture-of-experts decoding with `ggml_cuda`** is 9-16% faster for a single request. On an RTX PRO 4000 Blackwell (24 GB; prose and code prompts, 384 output tokens, no drafter) [Gemma 4 26B-A4B](models/gemma4.md) went from 161 to 177 tokens/s, [Qwen4-35B-A3B](models/qwen4.md) UD-IQ4_XS from 118 to 137 and [Nemotron 3.5 Lightning](models/nemotron.md) from 149 to 162. An A40 gained 6-10% on the same models. Routing, expert sums and recurrent states now run in ggml's fused kernels, which round differently in the last bits, so a long greedy answer can differ from an earlier build's (most often with Lightning: section 4.4 of its guide). On Blackwell part of the gain comes from letting a kernel start while the one before it finishes, as ggml does by default; without it the three models ran at 172, 132 and 158 tokens/s. A build does that only if its CUDA compiler was [checked for it](../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl): 13.0, 13.2 and 13.4, which builds the release packages, were.
+- **[Tool-call arguments](../FEATURES.md#tool-calling--function-calling)** are typed by the tool's declared schema in every family's parser. Qwen4's `<parameter=recursive>` `True` now reaches the client as `true` instead of the string `"True"`, and a string parameter keeps digits as a string.
+- **[Streamed tool calls](../TensorSharp.Server.Host/API_EXAMPLES.md#chat-completions-with-tool-calling)** open with the call's name as soon as the model has written it (Chat Completions `tool_calls` delta, Responses `function_call` item, Messages `tool_use` block); the complete typed arguments follow as one piece when the call closes. A tool-calling turn's first delta no longer waits for the whole call. A call cut off after its name keeps empty arguments and does not end the reply as a tool call. On every route, streamed or not, a call that was cut off or cannot be read is no longer returned with partial arguments (GLM, Harmony, Muse and Inkling 2 did), and the host's own tool loop no longer runs one.
 - **[Muse-Glimmer 1.5 30B](models/muse-glimmer.md)** accepts text, images and timed video frames. The [INT4 preset](../config/muse-glimmer-1.5-30b.json) includes the projector and DFlash 2 drafter. TensorAgent offers them separately in its 32 GB entry. See the [M5 Pro and RTX A5000 comparison](perf/muse-glimmer-1.5-comparison.md) for run conditions.
 - **[DeepSeek V4.1 Flash 1214](models/deepseek41.md#run-the-1214-preset)** replaces the older DeepSeek entries in TensorAgent. The seven-shard UD-Q2_K_XL preset has [four-A40 CUDA coverage](https://github.com/zhongkaifu/TensorSharp/pull/494) and [single-A40 Vulkan text tests with host experts](https://github.com/zhongkaifu/TensorSharp/pull/497). The older 1017 benchmarks use different weights. [GLM-5.3-Flash](models/glm.md) now uses the shared decoder runtime across backends, including multi-node `ggml_cuda`.
 - **[CLI and server defaults](../USAGE.md)** select `ggml_metal` on macOS and prefer `ggml_cuda` on Windows and Linux when both the build and device support it, falling back to `ggml_cpu`. For ordinary text generation, set `--max-tokens` to cap output. Otherwise the model can continue until it stops or fills the window. `--max-context` sets a hard window limit and overrides `MAX_CONTEXT`.
@@ -137,6 +140,49 @@ CUDA results are committed. See the [Bonsai2 card](models/bonsai2.md).
 
 The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse Spark, loading split GGUFs from any shard, native skill discovery and the latest MiniMax-H3 work are newer than `v2026.10.11`, as described above. Knowledge collections and active-turn steering are included in that tag; the entries below retain compatibility and measured-performance history from earlier work.
 
+- **Gemma 4 E2B and E4B read images under the publisher's masks (2026-12-23).** Their image and video-frame rows now
+  attend causally, as the reference implementation does for checkpoints whose config has
+  `use_bidirectional_attention: null`; they used to read every other media row of the prompt on every layer. On 42
+  program-scored picture, frame-sequence, audio and video questions in 3 variants each, Gemma 4 E4B Q8_0 answers 117 of
+  126 where it answered 109, against llama.cpp b13665's 118 on the same files (M5 Pro, `ggml_metal`), and every
+  still-image answer is llama.cpp's; time to first token and the 258 tokens an image takes are unchanged. Image answers
+  on E2B and E4B change after upgrading, and a prefix cache written by an earlier build is not reused for them. The
+  12B, 26B-A4B and 31B keep their masks: the reference's were measured for them too (12B 116 against 113, 26B-A4B 112
+  against 118 of 120), see [Gemma 4, "How image rows attend"](models/gemma4.md#how-image-rows-attend). Text-only
+  requests are unaffected.
+- **Gemma 4 12B, 26B-A4B and 31B answer picture and video questions the same on a busy server (2026-12-24).** Their
+  picture rows read media rows after them, and a prefill step beside other requests' decode steps (256 tokens) could end
+  between such rows, so an answer depended on the load: the 26B-A4B answered 118 of 120 questions alone and 113 while
+  another client's text was decoding. A step now ends outside the rows a model reads together, whatever model declares
+  such rows. The 26B-A4B gives the same 120 answers alone and under that load, and the other client's text decodes as it
+  did (21.5 against 21.8 tokens/s, longest gap 410 against 406 ms; M5 Pro, `ggml_metal`). The prefix cache no longer
+  continues a picture's rows that read another prompt's picture. A prefix cache written by an earlier build is not
+  reused for these three checkpoints. Text prompts, and models whose picture rows are causal, keep their steps. See
+  [prompts with media](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together).
+- **Leftovers of the removed engines deleted (2026-12-23).** Code that only the deleted per-model engines called is gone:
+  per-op native kernels and their exports (the fused per-layer kernels, the chunked gated delta-net, the training and
+  gradient ops, the single-frame MiniMax-H3 VAE encoder), the per-op tensor-parallel helpers, the MLX per-op entry points
+  of the legacy Qwen 3.5 and Gemma 4 models, the direct-CUDA engines' shard loader and DeepSeek V4's members of the V4.1
+  model. No default path changed. These environment variables were removed with what they selected and now stop the
+  server or CLI at startup with advice (`RemovedEnvironmentVariables`): `TS_SPEC_TURNS`, `TS_MLX_GDN_ROWS_FUSED`,
+  `TS_HOST_MOE_VERIFY`, `TS_SWA_DECODE_FLAT`, `TS_PREFILL_LEARNED_STEP_CAP`, `TS_INKLING_SPLIT_ROWS`,
+  `TS_INKLING_CAPTURE_ALL`, `TS_MPS_CONV_STAGED`, and seventeen second spellings whose surviving name the message gives:
+  `TS_GGML_CUDA_BATCHED_DECODE_ATTN`, `TS_GGML_CUDA_BATCHED_KV_STORES`, `TS_Q4E_CUDA_HC_READ` / `_HC_PIPELINE` /
+  `_HC_ASYNC_TILES` / `_FAST_SLOT_RESET` / `_LAZY_REC_STATE` / `_GREEDY_PREFILL`, the `TS_Q4E_CUDA_` forms of eight
+  prefill features (`GDN_PREFILL`, `GDN_PREFILL_NORM`, `PREFILL_CAUSAL_CONV`, `PREFILL_CONV_L2_NORM`,
+  `GDN_PACKED_PREFILL`, `GDN_PACKED_RAGGED_PREFILL`, `SPARSE_PREFILL`, `PREFILL_JOIN`: use `TS_GGML_CUDA_<feature>`) and
+  `TS_WAN_VAE_CUDNN_CONV` (use `TS_VAE_CUDNN_CONV`). `TENSOR_PARALLELISM_PLAN.md` and the model cards' sections about the
+  removed engines were deleted; [unified-execution](design/unified-execution.md) is the design record of placement.
+- **Long prompts run faster, most of all Gemma 4's on `ggml_cuda` (2026-12-24).** On one A40, Gemma 4 E4B Q8_0 reads an 8K
+  prompt at 10,424 tokens/s instead of 7,982, a 32K one at 9,923 instead of 7,203 and a 128K one at 5,965 instead of 4,367
+  (llama.cpp b13665 on the same file: 9,410, 8,799 and 5,431), and Qwen4-35B-A3B a 64K one at 3,326 instead of 3,144. On
+  every backend, a prompt's steps before its last compute only what their caches need; `ggml_cuda` makes their causal masks
+  on the device; Gemma 4's steps overlap on `ggml_cuda` and `ggml_vulkan` ([Gemma 4, § 8](models/gemma4.md#8-prefill-and-decode)).
+  The BPE tokenizer takes 30 ms instead of 135 for 32K tokens, with the same ids. The files of shared-prefix checkpoints are
+  written while no request runs, so the request that takes a checkpoint no longer waits for its file.
+  `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS`, which asked for the device-made masks, was removed and now stops the server or CLI
+  at startup with advice. Fixed with it: on models that serve several requests by swapping their K/V through one cache, a
+  conversation that continued that cache and was then swapped out answered wrongly from its second token on.
 - **GLM-5.3 Flash runs on the shared decoder runtime (2026-12-15; every lane since 2026-12-17, its previous engine deleted the same day).** The `glm5next`
   descriptor now builds `Glm5NextRuntimeModel` with the shared runtime's serving contract on every backend (`cpu`,
   `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan`, `cuda`, and `mlx`, a new lane): KDA on the shared gated delta
