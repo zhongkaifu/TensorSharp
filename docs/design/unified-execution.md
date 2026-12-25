@@ -1037,7 +1037,9 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   `BatchedQsaKeys` keeps their index in one node. A verify of 16 requests' 4-row windows of Qwen4-35B-A3B takes 81 ms with the node
   and 89 ms with the ops, one of 16 requests' single rows 46.5 and 49.9 ms (M5 Pro). Over long windows the node is level with
   ggml-metal's flash attention: Qwen3.5-9B decodes 32.7-32.9 tok/s against 32.4-32.5 behind 1.7K tokens, and 25.7-26.7 against
-  25.9-26.6 behind 34.7K.
+  25.9-26.6 behind 34.7K. Since a row ends at its own cell, one window covers every sequence of the step and grows by 256 cells. With
+  a bucket of 64 cells for each sequence, 16 requests verifying four rows left one of theirs at four steps in ten, and each such step
+  was traced and built anew, about 20 ms: the steps now take 76 ms on average, 85-90 before.
   A block drafter's layers run on the same kernels over their rings (`RingStepAttention`): caches of floats, and for each row a span,
   the first cell that it sees and how many from there on, round the ring's end. `DFlashBlockWindow` fills a block's mask and its spans
   by one rule. `RingKeys` stores the keys and values that a verify step projects for the drafter, every sequence's at once. Drafting

@@ -858,6 +858,53 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     private static Qwen35RuntimeModel Open(string path, string family)
         => family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
 
+    /// <summary>Requests that verify their windows together run as the one kept graph until the longest of them leaves the cells it covers,
+    /// 256 more at a time: not anew whenever one of them leaves a narrower window of its own.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dense")]
+    [InlineData("qwen4exp")]
+    public void RequestsRunOnInOneWindow(string family)
+    {
+        if (!KernelsRun()) return;
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Write(family, topK: 512);
+        var kernels = Run(region: true);
+        var ops = Run(region: false);
+        output.WriteLine($"{family}: graphs built at the steps {string.Join(", ", kernels.Built)}; from its ops at {string.Join(", ", ops.Built)}");
+        // The longest has 192 cells: its rows first reach past 256 in the 17th step.
+        Assert.Equal([0, 16], kernels.Built);
+        double distance = kernels.Rows.Zip(ops.Rows, Distance).Max();
+        Assert.True(distance <= 3e-3, $"{distance:E2}");
+
+        (List<int> Built, List<float[]> Rows) Run(bool region)
+        {
+            using var model = Open(path, family);
+            model.StepAttentionRegionDisabledForTests = !region;
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            string[] ids = ["a", "b", "c"];
+            int[] length = [21, 192, 58], kept = [3, 4, 1];
+            for (int r = 0; r < ids.Length; r++)
+            {
+                Assert.Equal(0, unified.EnsureSequenceSlot(ids[r], 512));
+                Assert.True(unified.TryForwardUnified([ids[r]], [Enumerable.Range(0, length[r]).Select(i => 40 + (i * (r + 3)) % 90).ToArray()], [0], new float[1][]));
+            }
+            List<int> built = [];
+            List<float[]> rows = [];
+            for (int step = 0; step < 24; step++)
+            {
+                var logits = new float[ids.Length * 4 * model.Config.VocabSize];
+                int before = model.GraphBuilds;
+                Assert.True(batched.TryBatchedSpecVerifyLogits(ids, (int[])length.Clone(), 4, Enumerable.Range(0, ids.Length * 4).Select(i => 60 + (step * 5 + i * 7) % 80).ToArray(), logits, null));
+                if (model.GraphBuilds > before) built.Add(step);
+                batched.CommitBatchedSpecVerify(ids, (int[])length.Clone(), kept);
+                for (int r = 0; r < ids.Length; r++) length[r] += kept[r];
+                rows.Add(logits);
+            }
+            return (built, rows);
+        }
+    }
+
     private static (List<float[]> Alone, List<float[]> Together, long Attentions, long Keys) RunSteps(string path, string family, bool region)
     {
         long attentions = Executor.RegionsServed(GraphFusion.StepAttention), keys = Executor.RegionsServed(GraphFusion.BatchedQsaKeys);
