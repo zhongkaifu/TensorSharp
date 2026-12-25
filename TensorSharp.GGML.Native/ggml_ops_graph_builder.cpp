@@ -1979,10 +1979,84 @@ namespace
         return (most >= 0.0625f && most <= 32768.0f) || most < 1e-30f ? 1.0f : std::ldexp(1.0f, std::ilogb(most) - 14);
     }
 
+    // The dense product of many rows (TSG_GRAPH_DENSE_ROWS over half rows) whose F32 rows t is, in whatever shape. Null: something else's.
+    ggml_tensor* rows_product_of(const ggml_tensor* t)
+    {
+        ggml_tensor* p = t->view_src != nullptr ? t->view_src : const_cast<ggml_tensor*>(t);
+        return owned_kind(p) == TSG_GRAPH_DENSE_ROWS && p->type == GGML_TYPE_F32 && p->src[1]->type == GGML_TYPE_F16 && t->type == GGML_TYPE_F32 && t->view_offs == 0
+            && ggml_is_contiguous(t) && t->ne[0] == p->ne[0] && ggml_nelements(t) == ggml_nelements(p) ? p : nullptr;
+    }
+
+    // That product with `more` (tsg::MetalStepRows) after it, which reads `with`; `halves`: as the half rows of the next product. The
+    // node it takes the place of is computed only where something else reads it.
+    ggml_tensor* rows_product_then(TsgGraph* g, ggml_tensor* p, int more, ggml_tensor* with, bool halves)
+    {
+        const int then = owned_desc(p)->i1 | more;
+        const std::int64_t N = p->ne[0], rows = p->ne[1];
+        std::vector<ggml_tensor*> from;
+        for (int i = 0; i < GGML_MAX_SRC && p->src[i] != nullptr; i++) from.push_back(p->src[i]);
+        if (with != nullptr) from.push_back(with);
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_DENSE_ROWS, N, halves ? tsg::metal_step_half_rows(N, rows) : rows, 1, 1, from, 0, "a dense product and what follows it",
+                                       halves ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        g->owned_descs.back().i1 = then;
+        g->owned_descs.back().i2 = halves ? static_cast<int>(rows) : 0;
+        return node;
+    }
+
+    // a + b, one the rows of such a product: its bias, then a residual, added before the kernel writes the rows. A pass over them each
+    // otherwise: with the GELU and the norms below, 43 of the 149 ms that Qwen4's picture tower took for 2,304 patches on an M5 Pro.
+    ggml_tensor* fold_rows_add(TsgGraph* g, ggml_tensor* a, ggml_tensor* b)
+    {
+        if (g_backend_type != BACKEND_TYPE_METAL) return nullptr;
+        for (int side = 0; side < 2; side++)
+        {
+            ggml_tensor *rows = side == 0 ? a : b, *other = side == 0 ? b : a, *p = rows_product_of(rows);
+            if (p == nullptr || p->ne[0] % 4 != 0 || other->type != GGML_TYPE_F32 || !ggml_is_contiguous(other)) continue;
+            const int then = owned_desc(p)->i1;
+            if ((then & ~tsg::METAL_STEP_ROWS_BIAS) != 0) continue;
+            const bool bias = side == 0 && then == 0 && other->ne[0] == p->ne[0] && ggml_nelements(other) == p->ne[0];
+            if (!bias && !ggml_are_same_shape(rows, other)) continue;
+            ggml_tensor* out = rows_product_then(g, p, bias ? tsg::METAL_STEP_ROWS_BIAS : tsg::METAL_STEP_ROWS_RESIDUAL, other, false);
+            return ggml_are_same_shape(out, rows) ? out : ggml_reshape_4d(g->ctx, out, rows->ne[0], rows->ne[1], rows->ne[2], rows->ne[3]);
+        }
+        return nullptr;
+    }
+
+    // ggml's tanh GELU of such a product's rows; a product of these rows then takes them as the halves this one writes (half_rows_beside).
+    ggml_tensor* fold_rows_gelu(TsgGraph* g, ggml_tensor* a)
+    {
+        ggml_tensor* p = g_backend_type == BACKEND_TYPE_METAL ? rows_product_of(a) : nullptr;
+        if (p == nullptr || p->ne[0] % 4 != 0 || (owned_desc(p)->i1 & tsg::METAL_STEP_ROWS_GELU) != 0) return nullptr;
+        ggml_tensor* out = rows_product_then(g, p, tsg::METAL_STEP_ROWS_GELU, nullptr, false);
+        return ggml_are_same_shape(out, a) ? out : ggml_reshape_4d(g->ctx, out, a->ne[0], a->ne[1], a->ne[2], a->ne[3]);
+    }
+
+    // The half rows of x = norm(y) gamma [+ beta] from y, a layer norm or an RMS norm: one pass in place of the norm's and of the rounding.
+    ggml_tensor* normed_half_rows(TsgGraph* g, ggml_tensor* x)
+    {
+        const std::int64_t K = x->ne[0], rows = ggml_nelements(x) / K;
+        const auto row_of = [&](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == K && ggml_nelements(t) == K; };
+        ggml_tensor *scaled = x, *beta = nullptr;
+        if (x->op == GGML_OP_ADD && row_of(x->src[1])) { scaled = x->src[0]; beta = x->src[1]; }
+        if (scaled->op != GGML_OP_MUL || !row_of(scaled->src[1])) return nullptr;
+        ggml_tensor* normed = scaled->src[0];
+        if (normed->op != GGML_OP_NORM && normed->op != GGML_OP_RMS_NORM) return nullptr;
+        ggml_tensor* y = normed->src[0];
+        if (y->type != GGML_TYPE_F32 || !ggml_is_contiguous(y) || !ggml_are_same_shape(y, x)) return nullptr;
+        ggml_tensor* flat = y->ne[2] == 1 && y->ne[3] == 1 ? y : ggml_reshape_2d(g->ctx, y, K, rows);
+        ggml_tensor* halves = owned_node(g, TSG_GRAPH_HALF_ROWS, K, tsg::metal_step_half_rows(K, rows), 1, 1, { flat, scaled->src[1], beta }, normed->op == GGML_OP_NORM ? 1 : 2,
+                                         "the normed rows of dense products", GGML_TYPE_F16);
+        std::memcpy(&g->owned_descs.back().f0, normed->op_params, sizeof(float));
+        return halves;
+    }
+
     // The F32 rows x as half rows (TSG_GRAPH_HALF_ROWS) that the node of x writes beside them, or in their place where nothing reads
-    // the floats: the mix of a hyper-connection read of many rows, the outputs of a prompt's delta-net layer. Null: another node's rows.
+    // the floats: the mix of a hyper-connection read of many rows, the outputs of a prompt's delta-net layer, a product and its GELU.
+    // Null: another node's rows.
     ggml_tensor* half_rows_beside(TsgGraph* g, const ggml_tensor* x)
     {
+        if (ggml_tensor* p = rows_product_of(x); p != nullptr)
+            return (owned_desc(p)->i1 & tsg::METAL_STEP_ROWS_GELU) != 0 && p->ne[0] % 16 == 0 ? rows_product_then(g, p, 0, nullptr, true) : nullptr;
         ggml_tensor* made = x->view_src;
         if (made == nullptr || x->view_offs != 0 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != made->ne[0]) return nullptr;
         const std::int64_t rows = ggml_nelements(x) / x->ne[0];
@@ -2042,6 +2116,7 @@ namespace
         {
             ggml_tensor*& halves = g->half_rows[x];
             if (halves == nullptr) halves = half_rows_beside(g, x);
+            if (halves == nullptr) halves = normed_half_rows(g, x);
             if (halves == nullptr)
                 halves = owned_node(g, TSG_GRAPH_HALF_ROWS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { matrix_rows() }, 0, "the rows of dense products", GGML_TYPE_F16);
             in = halves;
@@ -2914,6 +2989,9 @@ namespace
             if (row_invariant(g) && expert_weighted_sum_head(src(0), src(1)))
                 return ggml_add(ctx, ggml_permute(ctx, src(0), 0, 1, 2, 3), src(1));
 #endif
+#if defined(TSG_GGML_USE_METAL)
+            if (ggml_tensor* folded = fold_rows_add(g, src(0), src(1))) return folded;
+#endif
             return ggml_add(ctx, src(0), src(1));
         case OP_SUB: need(2); return ggml_sub(ctx, src(0), src(1));
         case OP_MUL:
@@ -2955,6 +3033,10 @@ namespace
             // The tensor-core linear's GELU epilogue writes F16 rows: not for an exact request.
             if (!exact)
                 if (ggml_tensor* folded = fold_linear_gelu(g, src(0))) return folded;
+#endif
+#if defined(TSG_GGML_USE_METAL)
+            if (!exact)
+                if (ggml_tensor* folded = fold_rows_gelu(g, src(0))) return folded;
 #endif
             return ggml_gelu(ctx, src(0));
         }
@@ -6808,7 +6890,9 @@ namespace
         {
             const auto as_halves = [&](ggml_tensor* t) {
                 ggml_tensor* p = t->view_src != nullptr ? t->view_src : t;
-                if (owned_kind(p) != TSG_GRAPH_DENSE_ROWS || p->type != GGML_TYPE_F32 || p->src[1]->type != GGML_TYPE_F16 || t->view_offs != 0 || ggml_nelements(t) != ggml_nelements(p)) return t;
+                if (owned_kind(p) != TSG_GRAPH_DENSE_ROWS || p->type != GGML_TYPE_F32 || p->src[1]->type != GGML_TYPE_F16 || owned_desc(p)->i1 != 0 || t->view_offs != 0
+                    || ggml_nelements(t) != ggml_nelements(p))
+                    return t;
                 return owned_node(g, TSG_GRAPH_DENSE_ROWS, p->ne[0], p->ne[1], 1, 1, { p->src[0], p->src[1] }, 0, "a dense product", GGML_TYPE_F16);
             };
             ggml_tensor* scan = owned_node(g, TSG_GRAPH_GDN_BLOCKS, V, tsg::metal_step_gdn_rows(blocks), 1, 1, { as_halves(node_at(g, s[0])), node_at(g, s[2]), node_at(g, s[3]),

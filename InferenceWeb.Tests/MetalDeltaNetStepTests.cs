@@ -40,13 +40,6 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         Directory.Delete(_dir, recursive: true);
     }
 
-    private sealed class Parts : IDisposable
-    {
-        private readonly int _before = GgmlMetalStepKernels.Parts;
-        public Parts(int mask) => GgmlMetalStepKernels.Parts = mask;
-        public void Dispose() => GgmlMetalStepKernels.Parts = _before;
-    }
-
     private bool KernelsRun()
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
@@ -513,7 +506,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         float[][] rows = layer.Rows(first + second + 2, 19);
         var y = new List<float[]>();
         long before = GgmlBasicOps.TsmGdnPromptCount(), nodesBefore = GgmlMetalStepKernels.Nodes;
-        using (new Parts(blocks ? EveryPart : EveryPart & ~GgmlMetalStepKernels.DeltaNets))
+        using (new MetalStepParts(blocks ? EveryPart : EveryPart & ~GgmlMetalStepKernels.DeltaNets))
             Assert.Equal(2, Served(GraphFusion.DeltaNetPrompt, () =>
             {
                 y.AddRange(Prompt(layer, weights, sequence, rows[..first], products));
@@ -713,7 +706,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         Assert.False(Commit(layer, [(ran, 17, 2)]));
         Assert.False(Commit(new Layer(16, 32, true), [(ran, 4, 2)]));
         Assert.False(Commit(new Layer(4, 8, true, taps: 3), [(ran, 4, 2)]));
-        using (new Parts(EveryPart & ~GgmlMetalStepKernels.DeltaNets)) Assert.False(Commit(layer, [(ran, 4, 2)]));
+        using (new MetalStepParts(EveryPart & ~GgmlMetalStepKernels.DeltaNets)) Assert.False(Commit(layer, [(ran, 4, 2)]));
         Assert.Equal(before, Executor.DeltaNetCommits);
         (float[] window, float[] state) = ran.Read();
         SameBits(ran.InitialState, state, "the state");
@@ -857,7 +850,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
             Assert.Equal(0, Taken(new Layer(4, 8, true, headWidth: 64), 4, window));
             Assert.Equal(0, Taken(new Layer(4, 8, true, taps: 3), 4, window));
             Assert.Equal(0, Taken(new Layer(1, 5, true), 4, window));
-            using (new Parts(EveryPart & ~GgmlMetalStepKernels.DeltaNets))
+            using (new MetalStepParts(EveryPart & ~GgmlMetalStepKernels.DeltaNets))
                 Assert.Equal(0, Taken(new Layer(4, 8, true), 4, window));
         }
         Assert.Equal(0, Taken(new Layer(1, 1, true), 65, window: false));
@@ -933,7 +926,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     private static (List<float[]> Logits, int Wide, long Layers, List<(long Regions, long Commits)> Regions) RunRequests(string path, string family,
         bool regions, int parts = EveryPart)
     {
-        using var _ = new Parts(parts);
+        using var _ = new MetalStepParts(parts);
         using Qwen35RuntimeModel model = family == "qwen4exp" ? new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal) : new Qwen35RuntimeModel(path, BackendType.GgmlMetal, 1, null, 1);
         model.DeltaNetStepRegionsDisabledForTests = !regions;
         model.CommitRegionDisabledForTests = !regions;
@@ -988,7 +981,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     private static (List<float[]> Logits, long Steps, long Commits, int Room) RunWindows(string path, string family, bool inPlace, bool regions,
         int parts = EveryPart, bool queued = true, bool advance = true, bool? rowsFirst = null)
     {
-        using var _ = new Parts(parts);
+        using var _ = new MetalStepParts(parts);
         Qwen35RuntimeModel.WindowStatesInPlaceOffForTests = !inPlace;
         Qwen35RuntimeModel created;
         try

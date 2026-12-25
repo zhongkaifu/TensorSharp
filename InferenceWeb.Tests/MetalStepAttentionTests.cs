@@ -44,13 +44,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Directory.Delete(_dir, recursive: true);
     }
 
-    private sealed class Parts : IDisposable
-    {
-        private readonly int _before = GgmlMetalStepKernels.Parts;
-        public Parts(int mask) => GgmlMetalStepKernels.Parts = mask;
-        public void Dispose() => GgmlMetalStepKernels.Parts = _before;
-    }
-
     private bool KernelsRun()
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
@@ -1024,7 +1017,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(layer, [one, one], [1, 1], 64, "one sequence twice");
         Declined(narrow, [other], [1], 64, "heads of 64");
         Declined(odd, [one], [1], 64, "a rotary over 124 columns");
-        using (new Parts(OtherParts)) Declined(layer, [one], [1], 64, "the part switched off");
+        using (new MetalStepParts(OtherParts)) Declined(layer, [one], [1], 64, "the part switched off");
         using var plain = new Layer(4, 2, 128, false, 128);
         using var narrowPlain = new Layer(4, 2, 64, false, 64);
         using var ring = new Sequence(plain, 64, 1, ring: true);
@@ -1035,7 +1028,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(plain, [ring, longer], [1, 1], 64, "rings of two lengths");
         Declined(plain, [ring, one], [1, 1], 64, "a ring beside a cache of halves");
         Declined(narrowPlain, [narrowRing], [1], 64, "a ring of heads of 64");
-        using (new Parts(OtherParts)) Declined(plain, [ring], [1], 64, "a ring, the part switched off");
+        using (new MetalStepParts(OtherParts)) Declined(plain, [ring], [1], 64, "a ring, the part switched off");
         Assert.Equal(1, Served(GraphFusion.StepAttention, () =>
         {
             using var step = new Step(layer, [one], [1], 64, packed: true);
@@ -1057,7 +1050,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Selects(1, Selection.Block, served: true, "a selection");
         Selects(17, Selection.Block, served: false, "17 rows that select");
         Selects(1, 8, served: false, "blocks of 8 cells");
-        using (new Parts(OtherParts)) Selects(1, Selection.Block, served: false, "a selection, the part switched off");
+        using (new MetalStepParts(OtherParts)) Selects(1, Selection.Block, served: false, "a selection, the part switched off");
     }
 
     /// <summary>A model's decode rows and verify windows, of one request and of several with as many rows of their own, answer as its ops

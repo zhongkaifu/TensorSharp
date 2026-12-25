@@ -32,8 +32,11 @@ namespace InferenceWeb.Tests;
 /// </list>
 /// The legacy's vision ran on its GGML lanes only (its managed and direct-CUDA executors could not load a companion), so the
 /// runtime's managed, MLX and direct-CUDA lanes are new: held to the legacy ggml_cpu lane's frozen exact cases within the
-/// recorded cross-backend spread (S2 allowance 4's rule).
+/// recorded cross-backend spread (S2 allowance 4's rule). So is ggml_metal's with TensorSharp's own kernels, which round a prompt's
+/// products another way than ggml-metal's (<see cref="MetalStepKernelTests"/> holds them to the exact ones); the lane was frozen with
+/// ggml-metal's and is held to it with those.
 /// </summary>
+[Collection(MetalStepKernelTests.Serial)]
 public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv41-vision-" + Guid.NewGuid().ToString("N"));
@@ -128,7 +131,11 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
 
     [GgmlTheory(BackendType.GgmlMetal)]
     [MemberData(nameof(GgmlMetalCases))]
-    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlMetal, caseName, yoco);
+    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName, bool yoco)
+    {
+        using (new MetalStepParts(0)) Verify(BackendType.GgmlMetal, caseName, yoco);
+        Verify(BackendType.GgmlMetal, caseName, yoco, otherKernels: true);
+    }
 
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(GgmlCudaCases))]
@@ -156,7 +163,8 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
 
     // ---------------------------------------------------------------- the gates
 
-    private void Verify(BackendType backend, string caseName, bool yoco)
+    /// <param name="otherKernels">The backend runs its products on other kernels than the frozen lane did.</param>
+    private void Verify(BackendType backend, string caseName, bool yoco, bool otherKernels = false)
     {
         DeepSeekGoldens.CaseSpec spec = DeepSeekGoldens.Cases.Single(c => c.Name == caseName);
         string frozenName = yoco ? caseName + DeepSeekGoldens.YocoSuffix : caseName;
@@ -171,7 +179,7 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
         Assert.Equal(frozen.Outputs.Length, result.Outputs.Count);
         string where = IsNewLane(backend) ? $"{DeepSeekGoldens.BackendOf(DeepSeekGoldens.LaneKey(backend))} vs {lane}" : lane;
         if (caseName.Contains("/tower-", StringComparison.Ordinal)) VerifyTower(frozenName, frozen, result, spec.Companion.Value, where);
-        else VerifyAnswers(backend, frozenName, frozen, result, greedy, where);
+        else VerifyAnswers(backend, frozenName, frozen, result, greedy, otherKernels ? where + ", TensorSharp's kernels" : where, otherKernels);
     }
 
     /// <summary>Tower rows: an F32 tower to float rounding (cosine), a BF16 one within 1.25 x the legacy lanes' own summed 1 - cosine.</summary>
@@ -237,7 +245,7 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
     /// deepseek-unified.md section 8: "CI compares linux-x64 against the arm64 frozen lanes within the provisional bound"). The
     /// managed lane on the x64 job (AVX2) gives a median of 2.9e-2 on <c>v41v/image</c> and <c>image-companion</c> (the M5
     /// Pro's managed lane 2.1e-2), 0 of 9 outputs bit-equal on either, while its towers pass their own gates.</para></summary>
-    private void VerifyAnswers(BackendType backend, string name, DeepSeekGoldens.Case frozen, DeepSeekGoldens.Result result, bool greedy, string where)
+    private void VerifyAnswers(BackendType backend, string name, DeepSeekGoldens.Case frozen, DeepSeekGoldens.Result result, bool greedy, string where, bool otherKernels)
     {
         string lane = LaneOf(backend);
         double spread = DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(lane, "v41");
@@ -249,7 +257,8 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
         double median = distances.Select(d => d.RelL2).OrderBy(x => x).ElementAt(distances.Count / 2), worstL2 = distances.Max(d => d.RelL2);
         int bitEqual = Enumerable.Range(0, result.Outputs.Count).Count(i => frozen.Outputs[i].Sha256 == MuseGlimmerGoldens.Sha(result.Outputs[i]));
         double[] sensitivity = DeepSeek4RuntimeGoldensTests.CrossLaneSensitivity(name, distances.Count);
-        double baseSpread = !IsNewLane(backend) ? spread
+        double baseSpread = otherKernels ? CrossBackendMedian
+            : !IsNewLane(backend) ? spread
             : DeepSeekGoldens.FrozenOnThisHost(BackendType.GgmlCpu) ? CrossBackendMedian
             : Math.Max(CrossBackendMedian, DeepSeekFrozenGoldensTests.CrossDeviceBound);
         string designMedian = median <= baseSpread ? "PASS" : "FAIL";

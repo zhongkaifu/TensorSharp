@@ -108,8 +108,9 @@ enum tsg_dsv4_fused_kind : int32_t
     // clamped at f0 when positive, 1 GeGLU.
     TSG_GRAPH_PROMPT_EXPERTS    = 39,
     // A dense product on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node) -> F32 [N, T]: of a few rows, a
-    // Q8_0 matrix src[0] [K, N] times F32 rows src[1] [K, T] (strided rows); of more, a Q8_0, F32, F16 or BF16 matrix times the T rows
-    // of a TSG_GRAPH_HALF_ROWS node src[1].
+    // Q8_0 matrix src[0] [K, N] times F32 rows src[1] [K, T] (strided rows); of more, a Q8_0, Q6_K, F32, F16 or BF16 matrix times the T
+    // rows of a TSG_GRAPH_HALF_ROWS node src[1], then i1's (tsg::MetalStepRows) bias and residual, the next sources, and GELU; with
+    // i2 > 0 as the TSG_GRAPH_HALF_ROWS node of those T = i2 rows.
     TSG_GRAPH_DENSE_ROWS        = 40,
     // The expert layer of a step of few rows on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node): F32 rows
     // src[0] [H, T] (strided rows), src[1] the router: its F32 matrix [H, E] (i2 & 1) or the rows' logits [E, T]; the stacks gate and up
@@ -140,7 +141,8 @@ enum tsg_dsv4_fused_kind : int32_t
     // every position's ids, then the probabilities of its choices.
     TSG_GRAPH_DRAFT_WALK        = 45,
     // F32 rows src[0] [K, T] (strided rows) as halves, for the products of more than a few rows (TSG_GRAPH_DENSE_ROWS) -> F16
-    // [K, metal_step_half_rows]: the rows in whole tiles of 32, then the F32 scale [T] a row's products are multiplied by.
+    // [K, metal_step_half_rows]: the rows in whole tiles of 32, then the F32 scale [T] a row's products are multiplied by. i0 1 or 2: the
+    // rows after a layer norm or an RMS norm of eps f0, times src[1] [K] and, given src[2] [K], plus it.
     TSG_GRAPH_HALF_ROWS         = 46,
     // The gated delta-net mixer over the i2 rows T of a prompt, with i0 key heads and i1 value heads of 128 (tsg_metal_step.h; no other
     // backend builds the nodes): the projections' rows src[0] [channels, T] as F32 or F16, alphas src[1] and betas src[2] [i1, T], the

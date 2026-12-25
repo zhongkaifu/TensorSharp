@@ -27,13 +27,6 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     /// <summary>The kernels are a switch of the process: nothing else compiles a graph while a test has set it.</summary>
     public const string Serial = "Metal step kernels (process switch)";
 
-    private sealed class Parts : IDisposable
-    {
-        private readonly int _before = GgmlMetalStepKernels.Parts;
-        public Parts(int mask) => GgmlMetalStepKernels.Parts = mask;
-        public void Dispose() => GgmlMetalStepKernels.Parts = _before;
-    }
-
     private const int MaxRows = 16, Q8 = 8;
 
     /// <summary>A Q8_0 matrix [columns, rows] of random codes, among them -128 and 127, its scales over two decades.</summary>
@@ -152,11 +145,11 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         byte[] matrix = Matrix(columns, matrixRows, 3);
         float[][] pool = Rows(columns, 41);
         List<float[]> steps = null;
-        using (new Parts(GgmlMetalStepKernels.Dense))
+        using (new MetalStepParts(GgmlMetalStepKernels.Dense))
             Assert.Equal(Windows.Length, Taken(() => steps = Run(matrix, columns, matrixRows, pool, columns + 32, Windows)));
         float[][] rows = SameBits($"[{columns}, {matrixRows}]", Windows, steps, matrixRows);
         List<float[]> ggml;
-        using (new Parts(0)) ggml = Run(matrix, columns, matrixRows, pool, columns, Enumerable.Range(0, MaxRows).Select(r => new[] { r }).ToArray());
+        using (new MetalStepParts(0)) ggml = Run(matrix, columns, matrixRows, pool, columns, Enumerable.Range(0, MaxRows).Select(r => new[] { r }).ToArray());
         for (int t = 0; t < MaxRows; t++)
         {
             double worst = 0, ggmls = 0;
@@ -208,7 +201,8 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
 
     /// <summary>A prompt's rows go into their products as halves, each row with a power of two of its own (one node for all products of
     /// the same rows): a value is off the exact one by the rounding of its operands, whatever the format, the rows of the step and the
-    /// size of the row's values. A row's values hardly depend on the rows beside it.</summary>
+    /// size of the row's values. A row's values hardly depend on the rows beside it, but where a matrix of F32 values that are no halves
+    /// or bfloats is rounded in one way for a few rows and in another for many.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(Q8, 2048, 512, 100)]
     [InlineData(Q8, 512, 2048, 17)]
@@ -218,6 +212,13 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(GraphFormat.F32, 1024, 1, 40)]
     [InlineData(GraphFormat.F16, 1152, 200, 50)]
     [InlineData(GraphFormat.BF16, 2048, 130, 45)]
+    [InlineData(GraphFormat.F16, 4304, 70, 40)]      // floats end in half a run of 32 inputs
+    [InlineData(GraphFormat.F32, 1040, 33, 17)]
+    [InlineData(GraphFormat.BF16, 176, 64, 90)]
+    [InlineData(GraphFormat.F16, 144, 2050, 200)]
+    [InlineData(GraphFormat.F16, 128, 128, 2100)]    // 64 tiles of 64 x 64 and more, read where the matrix lies
+    [InlineData(GraphFormat.BF16, 256, 132, 1400)]
+    [InlineData(GraphFormat.F32, 4304, 1156, 200)]
     [InlineData(Q6K, 2048, 9000, 9)]
     [InlineData(Q6K, 2048, 512, 64)]
     [InlineData(Q6K, 1024, 98, 33)]
@@ -232,7 +233,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         int least = Math.Min(rows, 17);
         float[][] Products(int count) => Step([(format, [columns, matrixRows], first), (format, [columns, 2], second)], [([columns, count], x[..(columns * count)])],
             (g, w, i) => [(g.Op(GraphOp.MulMat, w[0], i[0]), (long)matrixRows * count), (g.Op(GraphOp.MulMat, w[1], i[0]), 2L * count)]);
-        using (new Parts(GgmlMetalStepKernels.Dense))
+        using (new MetalStepParts(GgmlMetalStepKernels.Dense))
         {
             Assert.Equal(3, Taken(() => y = Products(rows)));   // the rows' halves and the two products
             few = Products(least);
@@ -256,8 +257,143 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             string line = $"format {format} [{columns}, {height}], {rows} rows: {Math.Sqrt(sum / height / rows):E2} of the terms' root sum of squares off the exact product, at worst {worst:E2}; "
                 + $"{apart:E2} from the same row in a step of {least}";
             output.WriteLine(line);
-            Assert.True(Math.Sqrt(sum / height / rows) < 6e-4 && worst < 4e-3 && apart < 2e-5, line);
+            Assert.True(Math.Sqrt(sum / height / rows) < 6e-4 && worst < 4e-3 && apart < (format == GraphFormat.F32 ? 4e-3 : 2e-5), line);
         }
+    }
+
+    /// <summary>What a graph does to a product's rows right after it.</summary>
+    public enum After { Bias, Residual, BiasAndResidual, Gelu, BiasAndGelu }
+
+    private static double Gelu(double v) => v / (1 + Math.Exp(-2 * Math.Sqrt(2 / Math.PI) * (v + 0.044715 * v * v * v)));
+
+    /// <summary>A bias, a residual and a GELU of many rows are part of the node of the product before them, which writes what the ops would:
+    /// in tiles of its own and, of float matrices that make tiles enough, from the matrix where it lies.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(Q8, 512, 260, 40, After.BiasAndResidual)]
+    [InlineData(Q8, 256, 64, 17, After.Gelu)]
+    [InlineData(Q6K, 256, 100, 33, After.Residual)]
+    [InlineData(GraphFormat.F16, 1152, 36, 33, After.BiasAndGelu)]
+    [InlineData(GraphFormat.F32, 1040, 32, 50, After.Bias)]
+    [InlineData(GraphFormat.F16, 144, 4304, 70, After.BiasAndGelu)]          // from here on 64 tiles of 64 x 64 and more
+    [InlineData(GraphFormat.BF16, 176, 516, 600, After.BiasAndResidual)]
+    [InlineData(GraphFormat.F32, 128, 1028, 400, After.Gelu)]
+    [InlineData(GraphFormat.F16, 128, 64, 4100, After.Residual)]
+    public void AProductTakesWhatFollowsItAlong(int format, int columns, int matrixRows, int rows, After after)
+    {
+        if (!KernelsRun()) return;
+        byte[] matrix = Weights(format, columns, matrixRows, 0.02, 5);
+        float[][] pool = Rows(columns, 43);
+        float[] x = Enumerable.Range(0, rows).SelectMany(t => pool[t % MaxRows]).ToArray();
+        float[] bias = Normal(new Random(6), matrixRows), residual = Normal(new Random(7), matrixRows * rows, 3);
+        bool biased = after is After.Bias or After.BiasAndResidual or After.BiasAndGelu, added = after is After.Residual or After.BiasAndResidual, gelu = after is After.Gelu or After.BiasAndGelu;
+        float[] y = null;
+        using (new MetalStepParts(GgmlMetalStepKernels.Dense))
+            Assert.Equal(2, Taken(() => y = Step([(format, [columns, matrixRows], matrix), (GraphFormat.F32, [matrixRows], bias)], [([columns, rows], x), ([matrixRows, rows], residual)], (g, w, i) =>
+            {
+                int p = g.Op(GraphOp.MulMat, w[0], i[0]);
+                if (biased) p = g.Op(GraphOp.Add, p, w[1]);
+                if (added) p = after == After.Residual ? g.Op(GraphOp.Add, i[1], p) : g.Op(GraphOp.Add, p, i[1]);
+                return [(gelu ? g.Op(GraphOp.Gelu, [p]) : p, (long)matrixRows * rows)];
+            })[0]));
+        double worst = 0;
+        for (int n = 0; n < matrixRows; n++)
+        {
+            double[] w = WeightRow(format, matrix, columns, n);
+            var products = new (double Value, double Size)[MaxRows];
+            for (int r = 0; r < Math.Min(rows, MaxRows); r++)
+            {
+                for (int k = 0; k < columns; k++) { double term = w[k] * pool[r][k]; products[r].Value += term; products[r].Size += term * term; }
+                products[r].Size = Math.Sqrt(products[r].Size);
+            }
+            for (int t = 0; t < rows; t++)
+            {
+                (double value, double size) = products[t % MaxRows];
+                double b = biased ? bias[n] : 0, r = added ? residual[t * matrixRows + n] : 0, exact = value + b + r;
+                double off = Math.Abs(y[t * matrixRows + n] - (gelu ? Gelu(exact) : exact)) / (4e-3 * size + 1e-6 * (Math.Abs(value) + Math.Abs(b) + Math.Abs(r)) + 1e-30);
+                worst = Math.Max(worst, double.IsNaN(off) ? double.PositiveInfinity : off);
+            }
+        }
+        output.WriteLine($"format {format} [{columns}, {matrixRows}], {rows} rows, {after}: at worst {worst:F3} of what the halves allow");
+        Assert.True(worst < 1, $"{worst}");
+    }
+
+    /// <summary>The FFN of a picture tower and the projections behind an RMS norm: the norm's rows become the first product's halves, a
+    /// product's GELU'd rows the next one's, three nodes in all.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(GraphFormat.F16, 144, 4304, 70, false, true)]
+    [InlineData(GraphFormat.BF16, 1152, 176, 20, false, false)]
+    [InlineData(GraphFormat.F32, 128, 1024, 400, true, false)]
+    [InlineData(Q8, 512, 1024, 33, true, false)]
+    public void ANormAndAnFfnAreThreeNodes(int format, int columns, int inner, int rows, bool rms, bool beta)
+    {
+        if (!KernelsRun()) return;
+        const float eps = 1e-6f;
+        byte[] up = Weights(format, columns, inner, 0.02, 8), down = Weights(format, inner, columns, 0.02, 9);
+        float[] gamma = Normal(new Random(10), columns), shift = Normal(new Random(11), columns, 0.3), first = Normal(new Random(12), inner, 0.2), second = Normal(new Random(13), columns, 0.2);
+        float[][] pool = Rows(columns, 45);
+        float[] x = Enumerable.Range(0, rows).SelectMany(t => pool[t % MaxRows]).ToArray(), y = null;
+        using (new MetalStepParts(GgmlMetalStepKernels.Dense))
+            Assert.Equal(3, Taken(() => y = Step([(format, [columns, inner], up), (format, [inner, columns], down), (GraphFormat.F32, [columns], gamma), (GraphFormat.F32, [columns], shift),
+                (GraphFormat.F32, [inner], first), (GraphFormat.F32, [columns], second)], [([columns, rows], x)], (g, w, i) =>
+            {
+                int n = g.Op(GraphOp.Mul, g.Op(rms ? GraphOp.RmsNorm : GraphOp.Norm, [i[0]], [], [eps]), w[2]);
+                if (beta) n = g.Op(GraphOp.Add, n, w[3]);
+                int h = g.Op(GraphOp.Gelu, [g.Op(GraphOp.Add, g.Op(GraphOp.MulMat, w[0], n), w[4])]);
+                return [(g.Op(GraphOp.Add, i[0], g.Op(GraphOp.Add, g.Op(GraphOp.MulMat, w[1], h), w[5])), (long)columns * rows)];
+            })[0]));
+        double[][] ups = Enumerable.Range(0, inner).Select(n => WeightRow(format, up, columns, n)).ToArray(), downs = Enumerable.Range(0, columns).Select(n => WeightRow(format, down, inner, n)).ToArray();
+        double worst = 0;
+        for (int t = 0; t < rows; t++)
+        {
+            double[] row = Array.ConvertAll(pool[t % MaxRows], v => (double)v);
+            double mean = rms ? 0 : row.Average(), factor = 1 / Math.Sqrt(row.Sum(v => (v - mean) * (v - mean)) / columns + eps);
+            double[] n = row.Select((v, k) => (v - mean) * factor * gamma[k] + (beta ? shift[k] : 0)).ToArray();
+            double[] h = ups.Select((w, k) => Gelu(w.Zip(n, (a, b) => a * b).Sum() + first[k])).ToArray();
+            double off = 0, all = 0;
+            for (int k = 0; k < columns; k++)
+            {
+                double ffn = downs[k].Zip(h, (a, b) => a * b).Sum() + second[k], error = y[t * columns + k] - (row[k] + ffn);
+                double rounding = 1e-6 * Math.Abs(row[k]);
+                error = Math.Max(0, Math.Abs(error) - rounding);
+                (off, all) = (off + error * error, all + ffn * ffn);
+            }
+            double relative = Math.Sqrt(off / all);
+            worst = Math.Max(worst, double.IsNaN(relative) ? double.PositiveInfinity : relative);
+        }
+        output.WriteLine($"format {format} [{columns}, {inner}], {rows} rows: a row's FFN at worst {worst:E2} off the exact one");
+        Assert.True(worst < 2e-3, $"{worst}");
+    }
+
+    /// <summary>What a product's node does not take along, and that a product read by itself too is there for its reader.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void WhatElseFollowsAProductStaysAnOpOfItsOwn()
+    {
+        if (!KernelsRun()) return;
+        const int columns = 256, height = 64, rows = 40;
+        byte[] matrix = Weights(GraphFormat.F16, columns, height + 2, 0.02, 14);
+        float[] x = Normal(new Random(15), columns * rows), bias = Normal(new Random(16), height + 2), column = Normal(new Random(17), rows);
+        float[][] Run(int mask, int nodes, int wide, Func<GraphProgramBuilder, int, int, int, int[]> emit)
+        {
+            using var parts = new MetalStepParts(mask);
+            float[][] y = null;
+            Assert.Equal(nodes, Taken(() => y = Step([(GraphFormat.F16, [columns, wide], matrix[..(2 * columns * wide)]), (GraphFormat.F32, [wide], bias[..wide])], [([columns, rows], x), ([1, rows], column)],
+                (g, w, i) => emit(g, g.Op(GraphOp.MulMat, w[0], i[0]), w[1], i[1]).Select(o => (o, (long)wide * rows)).ToArray())));
+            return y;
+        }
+        void Same(int nodes, int wide, Func<GraphProgramBuilder, int, int, int, int[]> emit)
+        {
+            float[][] ours = Run(GgmlMetalStepKernels.Dense, nodes, wide, emit), ggml = Run(0, 0, wide, emit);
+            for (int o = 0; o < ours.Length; o++) Assert.InRange(Distance(ours[o], Array.ConvertAll(ggml[o], v => (double)v)), 0, 1e-3);
+        }
+        Same(3, height, (g, p, b, c) => [p, g.Op(GraphOp.Add, p, b)]);                                            // the product, and the product with its bias
+        Same(3, height, (g, p, b, c) => { int s = g.Op(GraphOp.Add, p, b); return [s, g.Op(GraphOp.Gelu, [s])]; });
+        Same(2, height, (g, p, b, c) => [g.Op(GraphOp.GeluErf, [p])]);
+        Same(2, height, (g, p, b, c) => [g.Op(GraphOp.Gelu, [p], [1])]);                                          // the tanh form asked to be exact
+        Same(2, height, (g, p, b, c) => [g.Op(GraphOp.Add, p, c)]);                                               // a value a row
+        Same(2, height, (g, p, b, c) => [g.Op(GraphOp.Add, g.Op(GraphOp.Gelu, [p]), b)]);
+        Same(2, height, (g, p, b, c) => [g.Op(GraphOp.Gelu, [g.Op(GraphOp.Gelu, [p])])]);
+        Same(3, height, (g, p, b, c) => [g.Op(GraphOp.Add, p, g.Op(GraphOp.Add, p, b))]);                         // the sum of a product and of itself with its bias
+        Same(2, height + 2, (g, p, b, c) => [g.Op(GraphOp.Add, p, b)]);                                           // columns that are no fours
     }
 
     /// <summary>What the kernels leave to ggml: a row alone, matrices whose rows they cannot write four at a time in a step of few rows,
@@ -269,7 +405,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         byte[] matrix = Matrix(256, 64, 9);
         float[][] pool = Rows(256, 33);
         int[] Window(int rows) => Enumerable.Range(0, rows).Select(r => r % MaxRows).ToArray();
-        using (new Parts(GgmlMetalStepKernels.Dense))
+        using (new MetalStepParts(GgmlMetalStepKernels.Dense))
         {
             Assert.Equal(1, Taken(() => Run(matrix, 256, 64, pool, 256, Window(16))));
             Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(1))));
@@ -283,7 +419,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             Assert.Equal(0, Taken(() => Step([(GraphFormat.F32, [1000, 2], new float[2000])], [([1000, 40], new float[40000])],
                 (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 80L)])));   // no whole tiles of columns
         }
-        using (new Parts(0))
+        using (new MetalStepParts(0))
         {
             Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(4))));
             Assert.Equal(0, Taken(() => Run(matrix, 256, 64, pool, 256, Window(17))));
@@ -515,7 +651,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             .Select(e => (float)Enumerable.Range(0, hidden).Sum(k => (double)layer.Router[e * hidden + k] * row[k])).ToArray();
         float[][] logits = product ? null : pool.Select(Logits).ToArray();
         var steps = new List<float[]>();
-        using (new Parts(GgmlMetalStepKernels.Experts))
+        using (new MetalStepParts(GgmlMetalStepKernels.Experts))
             Assert.Equal(Windows.Length, Taken(() =>
             {
                 foreach (int[] window in Windows) steps.Add(layer.Run(Pick(pool, window), product ? null : Pick(logits, window)));
@@ -523,7 +659,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         string what = $"[{hidden}, {inner}] x {experts}, {routes} routes, types {gateType} and {downType}, shared {shared}";
         float[][] rows = SameBits(what, Windows, steps, hidden);
         float[] ggml;
-        using (new Parts(0)) ggml = layer.Run(Pick(pool, Windows[^1]), product ? null : Pick(logits, Windows[^1]));
+        using (new MetalStepParts(0)) ggml = layer.Run(Pick(pool, Windows[^1]), product ? null : Pick(logits, Windows[^1]));
         for (int t = 0; t < MaxRows; t++)
         {
             double[] exact = layer.Exact(pool[t]);
@@ -540,7 +676,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         if (!KernelsRun()) return;
         ExpertLayer layer = new ExpertLayer(256, 256, 64, 3, Q4K, Q6K, 0, true, true).Fill(29, twins: true);   // three routes: one twin of the second pair
         float[][] pool = layer.Pool(6);
-        using (new Parts(GgmlMetalStepKernels.Experts))
+        using (new MetalStepParts(GgmlMetalStepKernels.Experts))
         {
             float[] y = layer.Run(Pick(pool, Windows[^1]));
             for (int t = 0; t < MaxRows; t++) Assert.InRange(Distance(y.AsSpan(t * 256, 256).ToArray(), layer.Exact(pool[t])), 0, 5e-6);
@@ -554,7 +690,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         if (!KernelsRun()) return;
         ExpertLayer layer = new ExpertLayer(512, 256, 40, 4, Q4K, Q6K, 256, true, true).Fill(31);
         float[][] pool = layer.Pool(8);
-        using (new Parts(GgmlMetalStepKernels.Experts))
+        using (new MetalStepParts(GgmlMetalStepKernels.Experts))
         {
             float[] clean = layer.Run(Pick(pool, [0, 1, 3, 6]));
             Array.Fill(pool[2], float.NaN);
@@ -576,7 +712,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             float[] x = Normal(new Random(2), layer.Hidden * rows);
             return Taken(() => layer.Run(x));
         }
-        using (new Parts(GgmlMetalStepKernels.Experts))
+        using (new MetalStepParts(GgmlMetalStepKernels.Experts))
         {
             Assert.Equal(0, Nodes(new ExpertLayer(256, 256, 12, 2, Q4K, Q6K, 0, true, true), 1));
             Assert.Equal(1, Nodes(new ExpertLayer(256, 256, 12, 2, Q4K, Q6K, 0, true, true), 2));
@@ -584,7 +720,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             Assert.Equal(0, Nodes(new ExpertLayer(256, 256, 12, 9, Q4K, Q6K, 0, true, true), 15));
             Assert.Equal(0, Nodes(new ExpertLayer(256, 256, 12, 2, Q4K, Q6K, 0, true, true), 17));
         }
-        using (new Parts(GgmlMetalStepKernels.Dense | GgmlMetalStepKernels.HyperConnections))
+        using (new MetalStepParts(GgmlMetalStepKernels.Dense | GgmlMetalStepKernels.HyperConnections))
             Assert.Equal(0, Nodes(new ExpertLayer(256, 256, 12, 2, Q4K, Q6K, 0, true, true), 4));
     }
 
@@ -616,13 +752,13 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         foreach (bool write in new[] { true, false })
         {
             var steps = new List<float[][]>();
-            using (new Parts(GgmlMetalStepKernels.HyperConnections))
+            using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
                 Assert.Equal(windows.Length * (write ? 2 : 1), Taken(() => { foreach (int[] window in windows) steps.Add(Run(window, write)); }));
             string what = $"{hc} streams of {n}, rank {rank}, {(write ? "a write and its read" : "a read alone")}";
             float[][] mixed = SameBits(what + ", mean", windows, steps.Select(s => s[0]).ToList(), n), injected = SameBits(what + ", weights", windows, steps.Select(s => s[1]).ToList(), hc),
                 written = write ? SameBits(what + ", streams", windows, steps.Select(s => s[2]).ToList(), width) : streams;
             float[][] ggml;
-            using (new Parts(0)) ggml = Run(windows[^1], write);
+            using (new MetalStepParts(0)) ggml = Run(windows[^1], write);
             for (int t = 0; t < MaxRows; t++)
             {
                 double[] s = streams[t].Select(v => (double)v).ToArray(), xn = new double[width], mean = new double[n];
@@ -727,7 +863,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         for (int i = 0; i < width; i++) (streams[4 * width + i], streams[5 * width + i], streams[7 * width + i]) = (streams[4 * width + i] * 1e-3f, streams[5 * width + i] * 500, 0);
         Array.Clear(block, 7 * n, n);
         float[][] y = null;
-        using (new Parts(GgmlMetalStepKernels.HyperConnections))
+        using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
             Assert.Equal(write ? 2 : 1, Taken(() => y = HyperConnections(n, hc, rank, eps, gamma, down, inject, up, streams, write ? block : null, write ? weight : null)));
         foreach (int t in Enumerable.Range(0, rows).Where(t => rows < 100 || t < 9 || t is 500 or >= 1020 and < 1028 || t == rows - 1))
         {
@@ -791,7 +927,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             }
             return [.. results];
         });
-        using var parts = new Parts(GgmlMetalStepKernels.HyperConnections | GgmlMetalStepKernels.Dense);
+        using var parts = new MetalStepParts(GgmlMetalStepKernels.HyperConnections | GgmlMetalStepKernels.Dense);
         float[][] joined = null, apart = null;
         long experts = GgmlMetalPromptExperts.Layers;
         // A write, two reads and a product behind each, and a product of some of the rows with their halves; apart, all products' rows
@@ -825,7 +961,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
                 return [(y, (long)n * hc * rows)];
             }));
         }
-        using (new Parts(GgmlMetalStepKernels.HyperConnections))
+        using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
         {
             Assert.Equal(1, Nodes(16, 256, 4));
             Assert.Equal(1, Nodes(17, 256, 4));
@@ -833,7 +969,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             Assert.Equal(0, Nodes(17, 256, 2));
             Assert.Equal(0, Nodes(4, 240, 4));
         }
-        using (new Parts(0))
+        using (new MetalStepParts(0))
         {
             Assert.Equal(0, Nodes(4, 256, 4));
             Assert.Equal(0, Nodes(17, 256, 4));
@@ -843,3 +979,12 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
 
 [CollectionDefinition(MetalStepKernelTests.Serial, DisableParallelization = true)]
 public sealed class MetalStepKernelCollection;
+
+/// <summary>The parts of <see cref="GgmlMetalStepKernels"/> that run while it lives; 0: ggml-metal's kernels alone, which outputs frozen
+/// before there were others are held to.</summary>
+internal sealed class MetalStepParts : IDisposable
+{
+    private readonly int _before = GgmlMetalStepKernels.Parts;
+    public MetalStepParts(int mask) => GgmlMetalStepKernels.Parts = mask;
+    public void Dispose() => GgmlMetalStepKernels.Parts = _before;
+}

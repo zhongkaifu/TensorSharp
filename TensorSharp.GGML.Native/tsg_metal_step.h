@@ -54,10 +54,17 @@ bool metal_step_runs(ggml_backend* backend);   // the same whatever the mask
 bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
 
 // The same for more rows than those, a prompt's or many requests' (tsg_step_rows.metal; a Q6_K matrix, an output head's as a rule, from
-// 9 rows on): the product then takes its rows as halves, a TSG_GRAPH_HALF_ROWS node [K, metal_step_half_rows] of the F32 rows
+// 9 rows on; K a multiple of 32, of a float matrix of 16): the product then takes its rows as halves, a TSG_GRAPH_HALF_ROWS node [K, metal_step_half_rows] of the F32 rows
 // [K, rows] that every product of the same rows shares.
 bool metal_step_takes_rows(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
 std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows);
+// What such a product of N % 4 == 0 columns adds or applies before it writes its rows (TSG_GRAPH_DENSE_ROWS, i1), in this order.
+enum MetalStepRows
+{
+    METAL_STEP_ROWS_BIAS = 1,        // an F32 vector [N]
+    METAL_STEP_ROWS_RESIDUAL = 2,    // F32 rows [N, T]
+    METAL_STEP_ROWS_GELU = 4,        // ggml's tanh GELU
+};
 
 // A prompt's gated delta-net mixer in blocks of 16 rows (tsg_gdn_blocks.metal): heads of 128, a convolution of 4 taps, a sigmoid gate.
 struct MetalStepGdn { std::int64_t key_heads = 0, value_heads = 0, rows = 0; };
