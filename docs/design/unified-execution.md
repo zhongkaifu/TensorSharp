@@ -670,7 +670,9 @@ Greedy text is byte-identical to the per-op path on all three; Qwen3.5-0.8B perp
 (ops, parameters, extents, bound host pointers); per-run inputs (activations, positions, masks,
 KV write indices) are outside it. A decode step writes K/V by index (`set_rows`) and attends to
 a window padded to 64 rows on Metal (256 elsewhere) under a mask, so every token of a bucket has
-the same signature: it traces in hash-only mode and replays the cached graph. Copies are emitted
+the same signature: it traces in hash-only mode and replays the cached graph. A cached graph lives as
+long as the buffers of the states it binds: a request's window buffers growing, or a conversation's
+caches given back, drop the graphs over those buffers and no others. Copies are emitted
 only for strided inputs, and where the backend reads row-contiguous strided views (Metal, CUDA,
 as the fused Qwen graphs already rely on) the Gated DeltaNet's Q/K/V feed the norms and the
 recurrence directly. Qwen3.5-0.8B, `ggml_metal`, after replay: 9,076 / 196.7 tok/s against

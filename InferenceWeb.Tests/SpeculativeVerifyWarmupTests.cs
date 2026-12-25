@@ -27,6 +27,8 @@ public sealed class SpeculativeVerifyWarmupTests : IDisposable
         Assert.Equal(4327, reserve);
     }
 
+    /// <summary>The warmed plans serve the first request whatever a request before it verified on buffers of its own, allocated then
+    /// or (<paramref name="regrow"/>) made anew for a wider window: only the plans over the freed ones go.</summary>
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
@@ -34,7 +36,7 @@ public sealed class SpeculativeVerifyWarmupTests : IDisposable
     [InlineData(true, true, false)]
     [InlineData(false, false, true)]
     [InlineData(true, false, true)]
-    public void IndependentVerifyAllocationPreservesWarmedPlansUntilScratchGrows(bool blockDraft, bool deviceGreedyIds, bool regrow)
+    public void AnotherRequestsVerifyBuffersLeaveTheWarmedPlans(bool blockDraft, bool deviceGreedyIds, bool regrow)
     {
         using var scope = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
         string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), indexerTopK: 8);
@@ -105,6 +107,6 @@ public sealed class SpeculativeVerifyWarmupTests : IDisposable
         var warmed = Run(warm: true);
         Assert.Equal(baseline.Output, warmed.Output);
         Assert.Equal(blockDraft ? proposals : 0, warmed.Follows);
-        Assert.Equal(regrow ? 0 : proposals, warmed.Reuses);
+        Assert.Equal(proposals, warmed.Reuses);
     }
 }

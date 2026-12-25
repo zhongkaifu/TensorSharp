@@ -178,7 +178,7 @@ namespace TensorSharp.Models
         private protected override void OnDFlashRingDisposing(Tensor[] ringK)
         {
             if (_dflashRingSlots == null || !_dflashRingSlots.Remove(ringK, out Slot slot)) return;
-            if (GraphsKeyedByIdentity) ForgetDFlashFollowGraphsOf(ringK);
+            ForgetDFlashFollowGraphsOf(ringK);
             ForgetGraphsOf(slot);
         }
 

@@ -555,6 +555,8 @@ namespace TensorSharp.Models
             public float[][] Outputs => Plan.Outputs;
             /// <summary>The whole-layer stage whose device the graph runs on (0 on one device).</summary>
             public int Stage { get; set; }
+            /// <summary>The storages of the state leaves the plan binds (<see cref="DropGraphsBinding"/>).</summary>
+            public Storage[] States { get; init; } = Array.Empty<Storage>();
             /// <summary>The device bytes the graph keeps for its intermediates between runs (0 where its plan does not say, and
             /// before its first run).</summary>
             public long ComputeBytes => (Plan as IGraphPlanCensus)?.Census?.ComputeBytes ?? 0;
@@ -832,8 +834,6 @@ namespace TensorSharp.Models
             public int[] Floors;
             public string Shape;
             public long Epoch;
-            /// <summary><see cref="RecurrentState.BindingChanges"/> when the step was kept.</summary>
-            public long Bindings;
             /// <summary>The binding versions of the states the step binds when it was kept (<see cref="BindingStamp"/>).</summary>
             public long Stamp;
             /// <summary>The step recorded on the device (an executor that records decode steps; one sequence).</summary>
@@ -893,8 +893,7 @@ namespace TensorSharp.Models
                 Step = step, Graph = graph, Signature = step.Signature, Structure = step.StructuralSignature, Outputs = outputs, Slots = (Slot[])slots.Clone(),
                 K = new Tensor[n][][], V = new Tensor[n][][], Recurrent = new RecurrentState[n][][], Capacity = new int[n], RopeDelta = new int[n],
                 Starts = (int[])starts.Clone(), Floor = floor, Floors = (int[])step.AttentionFloors?.Clone(), Shape = shape, Epoch = _graphEpoch,
-                Bindings = System.Threading.Interlocked.Read(ref RecurrentState.BindingChanges), LoraStamps = StepLoraStamps(),
-                FollowDFlash = followDFlash,
+                LoraStamps = StepLoraStamps(), FollowDFlash = followDFlash,
             };
             for (int s = 0; s < n; s++)
             {
@@ -915,19 +914,10 @@ namespace TensorSharp.Models
             return r;
         }
 
-        /// <summary>
-        /// Whether the buffers a kept step binds changed since it was kept (<paramref name="bindings"/> and
-        /// <paramref name="stamp"/> as it was kept, <paramref name="recurrent"/> its slots' states). Where recorded steps bind a
-        /// slot's buffers (<see cref="SlotBoundPolicies"/>) only the states it binds count (<see cref="BindingStamp"/>): a step
-        /// binds its own slots' states, compared by reference before it advances, and the freed verify buffer of CUDA error 700
-        /// changed the version of the state that held it. Elsewhere any state's change counts
-        /// (<see cref="RecurrentState.BindingChanges"/>), as before.
-        /// </summary>
-        private bool BindingsChanged(long bindings, long stamp, RecurrentState[][][] recurrent)
-            => SlotBoundPolicies ? stamp != BindingStamp(recurrent) : bindings != System.Threading.Interlocked.Read(ref RecurrentState.BindingChanges);
-
         /// <summary>The binding versions of every state of <paramref name="recurrent"/> (a step's slots' states, [slot][layer][rank]),
-        /// summed: versions only grow, so the sum changes exactly when one of them does.</summary>
+        /// summed: versions only grow, so the sum changes exactly when one of them does. A kept step whose stamp changed goes: it
+        /// binds the buffers of its own slots' states, compared by reference before it advances (a freed verify buffer of the
+        /// pooled slot the next request took had been written by a recorded window, CUDA error 700).</summary>
         private static long BindingStamp(RecurrentState[][][] recurrent)
         {
             long stamp = 0;
@@ -1170,20 +1160,49 @@ namespace TensorSharp.Models
         private bool GraphsKeyedByIdentity => GraphExecutor != null && !GraphExecutor.Capabilities.BindsHostPointers;
 
         /// <summary>
-        /// <paramref name="slot"/>'s caches and states are about to be freed. Plans keyed by identity never bind them again, so
-        /// only the steps kept over them and the recordings that hold them go (a finished conversation's slot reclaimed from the
-        /// prefix cache had dropped every plan and recording of the conversations still running); elsewhere every graph goes.
+        /// <paramref name="slot"/>'s caches and states are about to be freed (or lose their device copies): the steps kept over
+        /// them, the recordings that hold them and, where a plan binds buffers, the plans over them go. Those of the
+        /// conversations still running stay, whose every plan and recording a finished conversation's slot had dropped.
         /// </summary>
-        private void ForgetGraphsOf(Slot slot)
+        private void ForgetGraphsOf(Slot slot) => ForgetGraphsOf(slot.K, slot.Recurrent, BoundStorages(new[] { slot }));
+
+        private void ForgetGraphsOf(Tensor[][] k, RecurrentState[][] recurrent, object[] bound)
         {
-            if (!GraphsKeyedByIdentity)
-            {
-                ClearGraphCache();
-                return;
-            }
-            DropReplaysOf(slot.K, slot.Recurrent, park: false);
-            DisposeParkedBinding(BoundStorages(new[] { slot }));
+            DropReplaysOf(k, recurrent, park: false);
+            DisposeParkedBinding(bound);
+            if (!GraphsKeyedByIdentity) DropGraphsBinding(new HashSet<object>(bound, ReferenceEqualityComparer.Instance));
             ForgetProgramsKeyedOtherwise();
+        }
+
+        /// <summary>
+        /// The cached graphs that bind one of <paramref name="storages"/> go, or with none given those that bind a storage freed
+        /// already. An executor that binds host addresses keeps a plan's compute memory and the device copies' buffers it was
+        /// built with, so a plan over a freed cache or state is of no more use (its signature holds the freed storage's identity,
+        /// <see cref="GraphProgramBuilder.Leaf"/>, which no later state has). Every plan of every request had gone instead, at
+        /// each slot freed and each verify buffer moved: four Qwen4-35B-A3B agents on an M5 Pro lost them 61 times in 42 turns,
+        /// and half their steps were traced and built, 3-10 ms each.
+        /// </summary>
+        private void DropGraphsBinding(HashSet<object> storages = null)
+        {
+            bool Binds(CachedGraph graph)
+                => Array.Exists(graph.States, storages != null ? s => storages.Contains(s) : s => s.IsReleased);
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.First; node != null;)
+            {
+                LinkedListNode<(ulong, ulong)> next = node.Next;
+                if (Binds(_graphCache[node.Value])) EvictGraph(node);
+                node = next;
+            }
+            for (LinkedListNode<(ulong, ulong)> node = _rankGraphLru.First; node != null;)
+            {
+                LinkedListNode<(ulong, ulong)> next = node.Next;
+                if (Array.Exists(_rankGraphCache[node.Value], Binds))
+                {
+                    _rankGraphLru.Remove(node);
+                    _rankGraphCache.Remove(node.Value, out CachedGraph[] plans);
+                    foreach (CachedGraph plan in plans) plan.Dispose();
+                }
+                node = next;
+            }
         }
 
         /// <summary>
@@ -1592,11 +1611,9 @@ namespace TensorSharp.Models
             if (r == null || r.Epoch != _graphEpoch || r.Floor != floor || !SameFloors(r.Floors, floors) || r.Shape != shape
                 || r.Slots.Length != slots.Length)
                 return false;
-            // A block drafter's ring holds no recurrent state: another request's state buffers changing (a new request's first
-            // verify window grows its own) leaves the steps kept over the ring, and their recordings, as they are (where states
-            // carry their own binding versions the ring's stamp is 0 anyway; elsewhere the global counter would drop them).
+            // (A block drafter's ring holds no recurrent state.)
             bool ring = Array.TrueForAll(slots, slot => slot.DraftRing);
-            if (!ring && BindingsChanged(r.Bindings, r.Stamp, r.Recurrent))
+            if (!ring && r.Stamp != BindingStamp(r.Recurrent))
             {
                 DropDecodeReplay(r, park: false);
                 return false;
@@ -3907,7 +3924,7 @@ namespace TensorSharp.Models
             public int[] Capacity, RopeDelta, Starts;
             public string Shape;
             public long Epoch;
-            public long Bindings, Stamp;
+            public long Stamp;
 
             /// <summary>The step recorded over every rank (direct CUDA), its kept outputs a rank, and how its recording went
             /// (<see cref="TryRunRankedRecorded"/>).</summary>
@@ -3940,7 +3957,6 @@ namespace TensorSharp.Models
                 Steps = (GraphStep[])steps.Clone(), Plans = plans, Signature = RankedSignature(steps), Outputs = outputs,
                 Slots = (Slot[])slots.Clone(), K = new Tensor[n][][], V = new Tensor[n][][], Recurrent = new RecurrentState[n][][], Capacity = new int[n],
                 RopeDelta = new int[n], Starts = (int[])starts.Clone(), Shape = shape, Epoch = _graphEpoch,
-                Bindings = System.Threading.Interlocked.Read(ref RecurrentState.BindingChanges),
             };
             for (int s = 0; s < n; s++)
             {
@@ -3978,7 +3994,7 @@ namespace TensorSharp.Models
             if (!_rankedReplays.TryGetValue(stage, out RankedReplay r)) return RefuseAdvance("no kept step");
             if (r.Epoch != _graphEpoch || r.Shape != shape || r.Slots.Length != slots.Length)
                 return RefuseAdvance(r.Epoch != _graphEpoch ? "graphs were dropped" : r.Shape != shape ? "another shape" : "other sequences");
-            if (BindingsChanged(r.Bindings, r.Stamp, r.Recurrent)) return RefuseAdvance("a recurrent state was rebound");
+            if (r.Stamp != BindingStamp(r.Recurrent)) return RefuseAdvance("a recurrent state was rebound");
             // What the kept plans bind: the same caches and states (each step may hand them in another slot object, as the
             // primary cache's is made a step), the same capacity and rotary offset, every sequence one position on. A check of
             // the slot objects themselves had refused every direct-CUDA tensor-parallel decode step: each one re-traced.
@@ -7463,7 +7479,7 @@ namespace TensorSharp.Models
                 if (!_record) throw new InvalidOperationException("a hash-only trace cannot be built");
                 GraphProgram program = _b.ToProgram(replayable, reorder);
                 Program = program;
-                return new CachedGraph { Plan = _m.GraphExecutor.Compile(program), ReadNodes = BandMaskReads() };
+                return new CachedGraph { Plan = _m.GraphExecutor.Compile(program), ReadNodes = BandMaskReads(), States = StateStorages() };
             }
 
             /// <summary>Compile this rank's recorded program for rank <paramref name="rank"/> of its stage (<see cref="RankRunner"/>).</summary>
@@ -7472,8 +7488,10 @@ namespace TensorSharp.Models
                 if (!_record) throw new InvalidOperationException("a hash-only trace cannot be built");
                 GraphProgram program = _b.ToProgram(replayable, false);
                 Program = program;
-                return new CachedGraph { Plan = runner.Compile(program, rank), ReadNodes = BandMaskReads() };
+                return new CachedGraph { Plan = runner.Compile(program, rank), ReadNodes = BandMaskReads(), States = StateStorages() };
             }
+
+            private Storage[] StateStorages() => _stateOrder.ConvertAll(t => t.Storage).ToArray();
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>
             /// <remarks>A stage's step that hands its rows to the next stage on the devices (<see cref="HandOffOutputs"/>) keeps

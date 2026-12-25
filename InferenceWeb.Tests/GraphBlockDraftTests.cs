@@ -276,12 +276,9 @@ public sealed class GraphBlockDraftTests : IDisposable
             { DecodeAdvanceDisabled = true, GraphBlockDraftOnMetalForTests = true };
         string label = $"{backend} {variant}";
         int recorded = 0, built = 0, moved = 0;
-        // The first request runs past position 40; the second starts again at 9, after another state's buffers changed.
+        // The first request runs past position 40; the second starts again at 9.
         List<string> mismatches = DraftBitwise(kept, traced, new[] { 21, 9 },
-            beforeRequest: request =>
-            {
-                if (request == 1) Interlocked.Increment(ref StandardDecoderModel.RecurrentState.BindingChanges);
-            },
+            beforeRequest: null,
             afterPrompt: request =>
             {
                 // (The prompt's rows reach the ring in one program of their width; the server's prompt step writes them itself.)

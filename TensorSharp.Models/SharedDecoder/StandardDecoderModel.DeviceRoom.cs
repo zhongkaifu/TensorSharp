@@ -1028,17 +1028,7 @@ namespace TensorSharp.Models
         {
             if (_deferredForgets is not { Count: > 0 } due) return;
             _deferredForgets = null;
-            if (!GraphsKeyedByIdentity)
-            {
-                ClearGraphCache();
-                return;
-            }
-            foreach (var (k, recurrent, bound) in due)
-            {
-                DropReplaysOf(k, recurrent, park: false);
-                DisposeParkedBinding(bound);
-            }
-            ForgetProgramsKeyedOtherwise();
+            foreach (var (k, recurrent, bound) in due) ForgetGraphsOf(k, recurrent, bound);
         }
     }
 

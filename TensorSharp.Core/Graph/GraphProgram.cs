@@ -964,6 +964,8 @@ namespace TensorSharp.Graph
             {
                 _signatureOnly = role is GraphLeafRole.State or GraphLeafRole.OverwrittenState;
                 Mix(data.ToInt64());
+                // The address of a state freed since may be another's: its plan is not this one's.
+                if (_signatureOnly && handle is Tensor state) Mix(GraphIdentity.Of(state.Storage, state.StorageOffset).ToInt64());
                 _signatureOnly = false;
                 Mix(bytes);
             }

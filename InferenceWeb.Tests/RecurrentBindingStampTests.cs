@@ -5,15 +5,15 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// Issue #376: where recorded steps bind slots (the CUDA executor), a step kept to advance is checked against the binding
-// versions of the recurrent states it binds, not against one counter of every state's changes: a new conversation's first
-// verify window (its states' verify buffers allocated) no longer drops the kept steps of the requests already running, which
-// on CUDA disposed their recordings and recorded them again. A change of a running request's own states still drops its
-// steps. The managed CPU executor runs the rule through the model's seam (SlotBoundPoliciesForTests), and keeps the global
-// rule without it, as every other executor does; the CUDA test runs it on the device.
+// Issue #376: a step kept to advance is checked against the binding versions of the recurrent states it binds, not against
+// one counter of every state's changes: a new conversation's first verify window (its states' verify buffers allocated) no
+// longer drops the kept steps of the requests already running, which on CUDA disposed their recordings and recorded them
+// again. A change of a running request's own states still drops its steps. On the GGML executors, whose plans bind host
+// addresses, the plans over a buffer that is freed go and the others stay: each had taken every request's with it.
 using InferenceWeb.Tests.PrefixCache.Fakes;
 using TensorSharp;
 using TensorSharp.Cpu;
+using TensorSharp.Graph;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 
@@ -30,13 +30,11 @@ public sealed class RecurrentBindingStampTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
-    private Qwen35RuntimeModel Create(BackendType backend = BackendType.Cpu, bool slotBound = true)
+    private Qwen35RuntimeModel Create(BackendType backend = BackendType.Cpu)
     {
         using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(backend == BackendType.Cpu ? KvCacheDtype.F32 : KvCacheDtype.F16);
         string path = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "q35-dense.gguf"));
-        var model = new Qwen35RuntimeModel(path, backend, 1, null, 1);
-        if (backend == BackendType.Cpu) model.SlotBoundPoliciesForTests = slotBound;
-        return model;
+        return new Qwen35RuntimeModel(path, backend, 1, null, 1);
     }
 
     private static int ArgMax(ReadOnlySpan<float> row)
@@ -89,15 +87,15 @@ public sealed class RecurrentBindingStampTests : IDisposable
         }
     }
 
-    /// <summary>A two-row verify window of request <paramref name="s"/>, keeping its first row.</summary>
-    private static void Window(Qwen35RuntimeModel model, Running running, int s)
+    /// <summary>A verify window of request <paramref name="s"/>, keeping its first row.</summary>
+    private static void Window(Qwen35RuntimeModel model, Running running, int s, int rows = 2)
     {
         var batched = (IBatchedSpeculativeTarget)model;
         int vocab = model.Config.VocabSize;
-        var logits = new float[2 * vocab];
+        var logits = new float[rows * vocab];
         string[] id = { running.Ids[s] };
         int[] at = { running.Lengths[s] };
-        Assert.True(batched.TryBatchedSpecVerifyLogits(id, at, 2, new[] { running.Next[s], running.Next[s] }, logits, null));
+        Assert.True(batched.TryBatchedSpecVerifyLogits(id, at, rows, Enumerable.Repeat(running.Next[s], rows).ToArray(), logits, null));
         batched.CommitBatchedSpecVerify(id, at, new[] { 1 });
         running.Next[s] = ArgMax(logits.AsSpan(0, vocab));
         running.Lengths[s]++;
@@ -105,18 +103,114 @@ public sealed class RecurrentBindingStampTests : IDisposable
 
     /// <summary>
     /// Running requests decode as their kept step advanced (one request, and two together); a new request's first verify
-    /// window allocates its states' verify buffers. Where recorded steps bind slots, the running requests' next step still
-    /// advances; elsewhere (the global rule every other executor keeps) it is traced again. A verify window of a running
-    /// request's own states then drops that request's kept step under either rule.
+    /// window allocates its states' verify buffers, and the running requests' next step still advances. A verify window of a
+    /// running request's own states then drops that request's kept step.
     /// </summary>
     [Theory]
-    [InlineData(1, true)]
-    [InlineData(2, true)]
-    [InlineData(1, false)]
-    public void ANewRequestsBufferChangeKeepsTheRunningRequestsKeptSteps(int runningCount, bool slotBound)
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ANewRequestsBufferChangeKeepsTheRunningRequestsKeptSteps(int runningCount)
     {
-        using Qwen35RuntimeModel model = Create(slotBound: slotBound);
-        AssertBufferChangeKeepsRunningSteps(model, runningCount, expectAdvance: slotBound, recordings: false);
+        using Qwen35RuntimeModel model = Create();
+        AssertBufferChangeKeepsRunningSteps(model, runningCount, recordings: false);
+    }
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ANewRequestsBufferChangeKeepsTheRunningRequestsKeptStepsOnGgmlCpu(int runningCount)
+    {
+        using Qwen35RuntimeModel model = Create(BackendType.GgmlCpu);
+        AssertBufferChangeKeepsRunningSteps(model, runningCount, recordings: false);
+    }
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ANewRequestsBufferChangeKeepsTheRunningRequestsKeptStepsOnMetal(int runningCount)
+    {
+        using Qwen35RuntimeModel model = Create(BackendType.GgmlMetal);
+        AssertBufferChangeKeepsRunningSteps(model, runningCount, recordings: false);
+    }
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void PlansGoWithTheBuffersTheyBindOnGgmlCpu() => PlansGoWithTheBuffersTheyBind(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void PlansGoWithTheBuffersTheyBindOnMetal() => PlansGoWithTheBuffersTheyBind(BackendType.GgmlMetal);
+
+    /// <summary>
+    /// Two requests decode together beside others that come and go: each one's windows grow (their buffers move twice), its slot
+    /// is kept for its conversation's next turn (its windows' buffers freed) and then freed for room, and the next one takes the
+    /// memory. The running pair builds no graph meanwhile and draws what it draws alone; the plans over a freed slot are gone.
+    /// </summary>
+    private void PlansGoWithTheBuffersTheyBind(BackendType backend)
+    {
+        List<int> alone, beside;
+        using (Qwen35RuntimeModel model = Create(backend)) alone = Run(model, others: false);
+        using (Qwen35RuntimeModel model = Create(backend)) beside = Run(model, others: true);
+        Assert.Equal(alone, beside);
+
+        static List<int> Run(Qwen35RuntimeModel model, bool others)
+        {
+            var drawn = new List<int>();
+            var running = new Running("run0", "run1");
+            void Step()
+            {
+                int builds = model.GraphBuilds, advances = model.DecodeAdvances;
+                Decode(model, running);
+                Assert.Equal((builds, advances + 1), (model.GraphBuilds, model.DecodeAdvances));
+                drawn.AddRange(running.Next);
+            }
+            Prompt(model, running);
+            Decode(model, running);
+            Step();
+            foreach (string id in new[] { "guest0", "guest1", "guest2" })
+            {
+                int cached = model.CachedGraphCountForTests;
+                if (others)
+                {
+                    var guest = new Running(id);
+                    Prompt(model, guest);
+                    Step();
+                    foreach (int rows in new[] { 2, 5, 12, 5 })
+                    {
+                        Window(model, guest, 0, rows);
+                        Step();
+                    }
+                    Assert.True(model.CachedGraphCountForTests > cached, "the guest's steps left no plan");
+                    Assert.True(model.RetainSequenceCacheAs(id, "kept-" + id));
+                    Step();
+                    model.DiscardRetainedCaches(new[] { "kept-" + id }, TensorSharp.Runtime.Scheduling.PrefixCache.ReleaseReason.Pressure);
+                    Step();
+                    Assert.Equal(cached, model.CachedGraphCountForTests);
+                }
+                else
+                    for (int i = 0; i < 7; i++) Step();
+            }
+            return drawn;
+        }
+    }
+
+    /// <summary>A state freed and another at its address: the plan of the first is not the second's, though its structure is.</summary>
+    [Fact]
+    public void AStateAtAFreedStatesAddressHasAnotherSignature()
+    {
+        var allocator = new CpuAllocator(BlasEnum.DotNet);
+        using var first = new Tensor(allocator, DType.Float32, 4, 4);
+        using var second = new Tensor(allocator, DType.Float32, 4, 4);
+        ((ulong, ulong) Signature, (ulong, ulong) Structure) Trace(Tensor state, GraphLeafRole role)
+        {
+            var g = new GraphProgramBuilder(record: false);
+            g.Leaf(role, GraphFormat.F32, stackalloc long[] { 4, 4 }, new IntPtr(4096), 64, state);
+            return (g.Signature, g.StructuralSignature);
+        }
+        foreach (GraphLeafRole role in new[] { GraphLeafRole.State, GraphLeafRole.OverwrittenState })
+        {
+            Assert.Equal(Trace(first, role), Trace(first, role));
+            Assert.NotEqual(Trace(first, role).Signature, Trace(second, role).Signature);
+            Assert.Equal(Trace(first, role).Structure, Trace(second, role).Structure);
+        }
     }
 
     /// <summary>The same on direct CUDA, whose kept steps are recorded: the running requests' recordings replay after the new
@@ -127,10 +221,10 @@ public sealed class RecurrentBindingStampTests : IDisposable
     public void ANewRequestsBufferChangeKeepsTheRunningRequestsRecordingsOnDirectCuda(int runningCount)
     {
         using Qwen35RuntimeModel model = Create(BackendType.Cuda);
-        AssertBufferChangeKeepsRunningSteps(model, runningCount, expectAdvance: true, recordings: true);
+        AssertBufferChangeKeepsRunningSteps(model, runningCount, recordings: true);
     }
 
-    private static void AssertBufferChangeKeepsRunningSteps(Qwen35RuntimeModel model, int runningCount, bool expectAdvance, bool recordings)
+    private static void AssertBufferChangeKeepsRunningSteps(Qwen35RuntimeModel model, int runningCount, bool recordings)
     {
         var running = new Running(Enumerable.Range(0, runningCount).Select(i => $"run{i}").ToArray());
         Prompt(model, running);
@@ -149,15 +243,8 @@ public sealed class RecurrentBindingStampTests : IDisposable
         advances = model.DecodeAdvances;
         int recorded = model.DecodeRecordings;
         Decode(model, running);
-        if (expectAdvance)
-        {
-            Assert.True(advances + 1 == model.DecodeAdvances, "the running requests' kept step was dropped by another request's buffer change");
-            if (recordings) Assert.Equal(recorded, model.DecodeRecordings);
-        }
-        else
-        {
-            Assert.Equal(advances, model.DecodeAdvances);
-        }
+        Assert.True(advances + 1 == model.DecodeAdvances, "the running requests' kept step was dropped by another request's buffer change");
+        if (recordings) Assert.Equal(recorded, model.DecodeRecordings);
 
         // A running request's own first window: its states' buffers move, and the running requests' kept step goes.
         Decode(model, running);
