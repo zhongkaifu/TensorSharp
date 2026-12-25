@@ -23,6 +23,7 @@ namespace
 {
     constexpr const char* kWho = "step kernels";
     constexpr std::int64_t kDenseRows = 16;      // the rows of a step that the dense kernels take
+    constexpr std::int64_t kQ6Rows = 8;          // the rows of a Q6_K product that stay ggml-metal's
     constexpr std::int64_t kTileColumns = 16;    // the weight rows of a threadgroup
     constexpr std::int64_t kMoeRows = 16, kMoePairs = 128, kMoeExperts = 1024, kMoeRoutes = 32;   // tsg_step_select's bounds
     constexpr std::int64_t kExpertColumns = 32;  // the weight rows of a threadgroup of an expert product
@@ -196,21 +197,25 @@ namespace
     std::int64_t tiles(std::int64_t n) { return (n + kRowTile - 1) / kRowTile; }
     std::size_t halves(std::int64_t n) { return static_cast<std::size_t>(n) * 2; }
 
-    // A weight type of tsg_step_rows.metal's kernels and the bytes of K of its weights; null and 0 for any other.
+    // A weight type of tsg_step_rows.metal's kernels and the bytes of K of its weights; null and 0 for any other. Q6_K for dense
+    // products alone.
     const char* rows_type(int type)
     {
-        return type == GGML_TYPE_Q8_0 ? "q8" : type == GGML_TYPE_F32 ? "f32" : type == GGML_TYPE_F16 ? "f16" : type == GGML_TYPE_BF16 ? "bf16" : nullptr;
+        return type == GGML_TYPE_Q8_0 ? "q8" : type == GGML_TYPE_F32 ? "f32" : type == GGML_TYPE_F16 ? "f16" : type == GGML_TYPE_BF16 ? "bf16" : type == GGML_TYPE_Q6_K ? "q6" : nullptr;
     }
     std::int64_t rows_type_bytes(int type, std::int64_t K)
     {
-        return K % 32 != 0 ? 0 : type == GGML_TYPE_Q8_0 ? K / 32 * 34 : type == GGML_TYPE_F32 ? K * 4 : type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 ? K * 2 : 0;
+        return K % 32 != 0 ? 0 : type == GGML_TYPE_Q8_0 ? K / 32 * 34 : type == GGML_TYPE_F32 ? K * 4 : type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 ? K * 2
+            : type == GGML_TYPE_Q6_K && K % 256 == 0 ? K / 256 * 210 : 0;
     }
 
-    // The simdgroups that share a threadgroup's K inputs: as few as keep the GPU full (measured on an M5 Pro, eng/metal-step-bench).
-    int rows_simdgroups(std::int64_t K, std::int64_t N, std::int64_t T)
+    // The simdgroups that share a threadgroup's K inputs, a Q6_K matrix's in whole blocks: as few as keep the GPU full (measured on an M5
+    // Pro, eng/metal-step-bench).
+    int rows_simdgroups(int type, std::int64_t K, std::int64_t N, std::int64_t T)
     {
-        const std::int64_t groups = tiles(N) * tiles(T), s = groups > 1536 ? 1 : groups > 640 ? 2 : groups > 48 ? 4 : 8;
-        return static_cast<int>(std::max<std::int64_t>(1, std::min(s, K / 32)));
+        const std::int64_t groups = tiles(N) * tiles(T);
+        const std::int64_t s = type == GGML_TYPE_Q6_K ? groups > 256 ? (T <= kRowTile ? 2 : 1) : groups > 48 ? 2 : 4 : groups > 1536 ? 1 : groups > 640 ? 2 : groups > 48 ? 4 : 8;
+        return static_cast<int>(std::max<std::int64_t>(1, std::min(s, K / (type == GGML_TYPE_Q6_K ? 256 : 32))));
     }
 
     // TSG_GRAPH_HALF_ROWS: [K, T] halves in whole tiles of rows, then each row's scale.
@@ -245,7 +250,7 @@ namespace
             || !tsg::metal_step_takes_rows(w->type, K, N, static_cast<std::int64_t>(w->nb[1]), T) || x->ne[0] != K || x->ne[1] != tsg::metal_step_half_rows(K, T))
             throw std::runtime_error("a dense product of another shape");
         const RowsArgs a{ static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(w->nb[1]), static_cast<std::uint32_t>(N) };
-        const int groups = rows_simdgroups(K, N, T);
+        const int groups = rows_simdgroups(w->type, K, N, T);
         const ggml_metal_buffer_id h = bytes_of(x, kWho), weights = bytes_of(w, kWho), y = bytes_of(node, kWho);
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(h, ggml_nbytes(x)), range_of(weights, static_cast<std::size_t>(N) * w->nb[1]) }, { range_of(y, ggml_nbytes(node)) });
         [enc setComputePipelineState:pipeline(s, std::string("tsg_rows_dense_") + rows_type(w->type) + (half_sums ? "_halves" : ""), groups, N % kRowTile != 0)];
@@ -255,6 +260,7 @@ namespace
         bind(enc, y, 3);
         bind(enc, at(h, halves(K * tiles(T) * kRowTile)), 4);
         [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 4096 atIndex:0];
+        if (w->type == GGML_TYPE_Q6_K) [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 2048 atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(tiles(T)), static_cast<NSUInteger>(tiles(N)), 1) threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(32 * groups), 1, 1)];
     }
 
@@ -666,7 +672,7 @@ namespace
             {
                 const std::int64_t N = w->ne[1];
                 const Matrix m{ static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(w->nb[1]) };
-                const int groups = rows_simdgroups(width, N, T);
+                const int groups = rows_simdgroups(w->type, width, N, T);
                 const ggml_metal_buffer_id matrix = bytes_of(w, kWho);
                 id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { half_streams, range_of(matrix, ggml_nbytes(w)) }, { w == down ? half_low : range_of(weights, floats(h.hc * T)) });
                 [enc setComputePipelineState:pipeline(s, std::string(w == down ? "tsg_rows_hc_down_" : "tsg_rows_hc_inject_") + rows_type(w->type), groups, N % kRowTile != 0)];
@@ -778,8 +784,9 @@ bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64
 
 bool metal_step_takes_rows(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows)
 {
+    // A Q6_K matrix from where ggml-metal's products become its prompt's, which round the rows further and read the matrix's blocks slower.
     const std::int64_t bytes = rows_type_bytes(type, K);
-    return rows > kDenseRows && bytes > 0 && row_bytes == bytes && K >= 128 && N >= 1 && rows * std::max(K, N) < (std::int64_t(1) << 31);
+    return rows > (type == GGML_TYPE_Q6_K ? kQ6Rows : kDenseRows) && bytes > 0 && row_bytes == bytes && K >= 128 && N >= 1 && rows * std::max(K, N) < (std::int64_t(1) << 31);
 }
 
 std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows)
@@ -840,7 +847,8 @@ bool metal_step_takes_hc(const MetalStepHc& h)
 
 bool metal_step_takes_hc_weights(const MetalStepHc& h, int type, std::int64_t K, std::int64_t row_bytes)
 {
-    return h.rows <= kDenseRows ? type == GGML_TYPE_Q8_0 && row_bytes == K / 32 * 34 : rows_type_bytes(type, K) != 0 && row_bytes == rows_type_bytes(type, K);
+    return h.rows <= kDenseRows ? type == GGML_TYPE_Q8_0 && row_bytes == K / 32 * 34
+                                : type != GGML_TYPE_Q6_K && rows_type_bytes(type, K) != 0 && row_bytes == rows_type_bytes(type, K);
 }
 
 std::int64_t metal_step_hc_read_rows(const MetalStepHc& h)

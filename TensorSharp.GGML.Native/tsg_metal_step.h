@@ -49,8 +49,9 @@ bool metal_step_runs(ggml_backend* backend);   // the same whatever the mask
 // shape alone, fixed when the graph is built.
 bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
 
-// The same for more rows than those, a prompt's (tsg_step_rows.metal): the product then takes its rows as halves, a
-// TSG_GRAPH_HALF_ROWS node [K, metal_step_half_rows] of the F32 rows [K, rows] that every product of the same rows shares.
+// The same for more rows than those, a prompt's or many requests' (tsg_step_rows.metal; a Q6_K matrix, an output head's as a rule, from
+// 9 rows on): the product then takes its rows as halves, a TSG_GRAPH_HALF_ROWS node [K, metal_step_half_rows] of the F32 rows
+// [K, rows] that every product of the same rows shares.
 bool metal_step_takes_rows(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
 std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows);
 

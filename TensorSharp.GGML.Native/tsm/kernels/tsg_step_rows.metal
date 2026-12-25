@@ -84,6 +84,8 @@ struct TsgRowsBF16
     }
 };
 
+struct TsgRowsQ6 { };   // in blocks of 256 inputs: tsg_rows_q6_sums
+
 // Sums of 32 rows of halves by `live` <= 32 weight rows over every TSG_STEP_S-th run of 32 inputs from `run` on. Quad q of a lane's sums is
 // four columns of one row, from (column, row) = tsg_rows_at(q) on.
 typedef float4 TsgRowsSums[8];
@@ -126,6 +128,73 @@ static inline void tsg_rows_sums(thread TsgRowsSums& sum, device half* rows, uin
     for (ushort q = 0; q < 8; ++q) sum[q] = float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
 }
 
+// The same by Q6_K rows, over every TSG_STEP_S-th block of 256 inputs from `block` on: {low 4 bits [128], high 2 bits [64], int8 scales [16],
+// half d}. In each half of a block the inputs i and 64 + i share a byte of the low bits and i, 32 + i, 64 + i and 96 + i one of the high
+// bits, so a lane holds its words over the runs that share them. A code in the low bits of a half is the code times 2^-24, exactly.
+// The walk over the runs stays a rolled loop (tsg_prompt_experts.metal). scales: 256 float2s a simdgroup.
+struct TsgRowsQ6Words { uint w[8]; };
+static inline TsgRowsQ6Words tsg_rows_q6_words(thread device const uchar* (&column)[4], uint at)
+{
+    TsgRowsQ6Words r;
+#pragma unroll
+    for (ushort q = 0; q < 8; ++q) r.w[q] = as_type<uint>(ushort2(*(device const packed_ushort2*)(column[q & 3] + at + 16 * (q >> 2))));
+    return r;
+}
+static inline void tsg_rows_q6_sums(thread TsgRowsSums& sum, device half* rows, uint K, device const uchar* w0, uint row_bytes, uint live, uint block,
+                                    threadgroup float2* scales, ushort lane)
+{
+    constexpr uint Bytes = 210;
+    matmul2d<kTsgRowsProduct, execution_simdgroup> op;
+    const array<int, 2> strides{ 1, int(K) };
+    auto w = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto first = tensor(rows, extents<int, 32, 32>(), strides);
+    auto v = op.template get_destination_cooperative_tensor<decltype(first), decltype(w), float>();
+#pragma unroll
+    for (ushort i = 0; i < 32; ++i) v[i] = 0.0f;
+    const ushort2 at = tsg_step_lane(lane);
+    device const uchar* column[4];
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) column[j] = w0 + ulong(TSG_STEP_RAGGED ? min(uint(at.y + 8 * j), live - 1) : uint(at.y + 8 * j)) * row_bytes + at.x;
+    device const uchar* own = w0 + ulong(TSG_STEP_RAGGED ? min(uint(lane), live - 1) : uint(lane)) * row_bytes;
+    TsgRowsQ6Words even = { }, odd = { }, high = { };
+    for (uint run = block * 8; run < K / 32; ++run)
+    {
+        const ushort j = run & 7;
+        const uint b = (run >> 3) * Bytes;
+        if (j == 0)
+        {
+            simdgroup_barrier(mem_flags::mem_threadgroup);   // the last block's runs have read what this overwrites
+            const ushort4 s0 = ushort4(*(device const packed_ushort4*)(own + b + 192)), s1 = ushort4(*(device const packed_ushort4*)(own + b + 200));
+            const float d = float(*(device const half*)(own + b + 208)) * 0x1p24f;
+#pragma unroll
+            for (ushort i = 0; i < 8; ++i) scales[32 * i + lane] = float2(as_type<char2>(i < 4 ? s0[i & 3] : s1[i & 3])) * d;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if ((j & 3) == 0)
+        {
+            even = tsg_rows_q6_words(column, b + 16 * j);
+            odd = tsg_rows_q6_words(column, b + 16 * j + 32);
+            high = tsg_rows_q6_words(column, b + 128 + 8 * j);
+        }
+#pragma unroll
+        for (ushort q = 0; q < 8; ++q)
+        {
+            const float2 k = scales[32 * j + at.y + 8 * (q & 3)];
+            const float s = q >> 2 ? k.y : k.x;
+            const uint code = (((j & 1 ? odd.w[q] : even.w[q]) >> (2 * (j & 2))) & 0x0F0F0F0Fu) | (((high.w[q] >> (2 * (j & 3))) & 0x03030303u) << 4);
+            const half2 c0 = as_type<half2>(code & 0x00FF00FFu), c1 = as_type<half2>((code >> 8) & 0x00FF00FFu);
+            const half4 x = half4(fma(float4(c0.x, c1.x, c0.y, c1.y), float4(s), float4(s * (-32.0f * 0x1p-24f))));
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) w[ushort(4 * q + i)] = x[i];
+        }
+        auto part = tensor(rows + run * 32, extents<int, 32, 32>(), strides);
+        op.run(part, w, v);
+        if (j == 7) run += 8 * (TSG_STEP_S - 1);
+    }
+#pragma unroll
+    for (ushort q = 0; q < 8; ++q) sum[q] = float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
+}
+
 // The sum over the threadgroup's simdgroups of quad q, which a simdgroup has where q % TSG_STEP_S is its number. parts: S * 256 float4s.
 static inline void tsg_rows_share(thread const TsgRowsSums& sum, threadgroup float4* parts, ushort sg, ushort lane)
 {
@@ -150,11 +219,15 @@ static inline void tsg_rows_put(device half* to, float4 v) { *(device packed_hal
 template <typename W, typename Y>
 kernel void tsg_rows_dense(constant TsgRowsArgs& a [[buffer(0)]], device half* h [[buffer(1)]], device const uchar* w [[buffer(2)]],
                            device Y* y [[buffer(3)]], device const float* scale [[buffer(4)]], threadgroup float4* parts [[threadgroup(0)]],
-                           uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+                           threadgroup float2* scales [[threadgroup(1)]], uint2 tg [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
     const uint r0 = tg.x * 32, c0 = tg.y * 32, live = min(a.N - c0, 32u);
+    device half* rows = h + ulong(r0) * a.K;
+    device const uchar* w0 = w + ulong(c0) * a.row_bytes;
     TsgRowsSums sum;
-    tsg_rows_sums<W>(sum, h + ulong(r0) * a.K, a.K, w + ulong(c0) * a.row_bytes, a.row_bytes, live, sg, lane);
+    if constexpr (is_same_v<W, TsgRowsQ6>) tsg_rows_q6_sums(sum, rows, a.K, w0, a.row_bytes, live, sg, scales + sg * 256, lane);
+    else tsg_rows_sums<W>(sum, rows, a.K, w0, a.row_bytes, live, sg, lane);
     tsg_rows_share(sum, parts, sg, lane);
 #pragma unroll
     for (ushort q = 0; q < 8; ++q)
@@ -175,6 +248,7 @@ TSG_ROWS_DENSE("q8", TsgRowsQ8)
 TSG_ROWS_DENSE("f32", TsgRowsF32)
 TSG_ROWS_DENSE("f16", TsgRowsF16)
 TSG_ROWS_DENSE("bf16", TsgRowsBF16)
+TSG_ROWS_DENSE("q6", TsgRowsQ6)
 
 // Hyper-connections of more than 16 rows (TSG_GRAPH_STEP_HC_READ; tsg_step_hc.metal has the formula and the few rows' kernels):
 // the normed streams once as halves, which the down product and the mix both read, and silu(down x / hc) as halves for the up

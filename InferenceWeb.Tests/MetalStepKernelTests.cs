@@ -175,6 +175,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     private static byte[] Weights(int format, int columns, int rows, double scale, int seed)
     {
         if (format == Q8) return Matrix(columns, rows, seed);
+        if (format == Q6K) return KQuant(format, columns, rows, new Random(seed));
         float[] values = Normal(new Random(seed), columns * rows, scale);
         return format == GraphFormat.F32 ? MemoryMarshal.AsBytes<float>(values).ToArray()
             : format == GraphFormat.BF16 ? MemoryMarshal.AsBytes<ushort>(Array.ConvertAll(values, v => (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16))).ToArray()
@@ -185,6 +186,12 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     private static double[] WeightRow(int format, byte[] matrix, int columns, int row)
     {
         var values = new double[columns];
+        if (format == Q6K)
+        {
+            var row32 = new float[columns];
+            NativeDequant.DequantizeToFloat32(format, matrix, row * (int)NativeDequant.RowSize(format, columns), row32, 0, columns);
+            return Array.ConvertAll(row32, v => (double)v);
+        }
         for (int k = 0; k < columns; k++)
         {
             int at = row * columns + k, block = (row * (columns / 32) + k / 32) * 34;
@@ -211,6 +218,10 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(GraphFormat.F32, 1024, 1, 40)]
     [InlineData(GraphFormat.F16, 1152, 200, 50)]
     [InlineData(GraphFormat.BF16, 2048, 130, 45)]
+    [InlineData(Q6K, 2048, 9000, 9)]
+    [InlineData(Q6K, 2048, 512, 64)]
+    [InlineData(Q6K, 1024, 98, 33)]
+    [InlineData(Q6K, 256, 2048, 300)]
     public void APromptsDenseProductIsAsExactAsItsHalves(int format, int columns, int matrixRows, int rows)
     {
         if (!KernelsRun()) return;
@@ -218,12 +229,13 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         float[][] pool = Rows(columns, 41);
         float[] x = Enumerable.Range(0, rows).SelectMany(t => pool[t % MaxRows]).ToArray();
         float[][] y = null, few = null;
+        int least = Math.Min(rows, 17);
         float[][] Products(int count) => Step([(format, [columns, matrixRows], first), (format, [columns, 2], second)], [([columns, count], x[..(columns * count)])],
             (g, w, i) => [(g.Op(GraphOp.MulMat, w[0], i[0]), (long)matrixRows * count), (g.Op(GraphOp.MulMat, w[1], i[0]), 2L * count)]);
         using (new Parts(GgmlMetalStepKernels.Dense))
         {
             Assert.Equal(3, Taken(() => y = Products(rows)));   // the rows' halves and the two products
-            few = Products(17);
+            few = Products(least);
         }
         foreach ((byte[] matrix, int height, float[] values, float[] others) in new[] { (first, matrixRows, y[0], few[0]), (second, 2, y[1], few[1]) })
         {
@@ -238,11 +250,11 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
                     for (int k = 0; k < columns; k++) { double term = w[k] * row[k]; exact += term; size += term * term; }
                     double off = Math.Abs(values[t * height + n] - exact) / Math.Max(Math.Sqrt(size), 1e-300);
                     (worst, sum) = (Math.Max(worst, double.IsNaN(off) ? double.PositiveInfinity : off), sum + off * off);
-                    if (t < 17) apart = Math.Max(apart, Math.Abs((double)values[t * height + n] - others[t * height + n]) / Math.Max(Math.Sqrt(size), 1e-300));
+                    if (t < least) apart = Math.Max(apart, Math.Abs((double)values[t * height + n] - others[t * height + n]) / Math.Max(Math.Sqrt(size), 1e-300));
                 }
             }
             string line = $"format {format} [{columns}, {height}], {rows} rows: {Math.Sqrt(sum / height / rows):E2} of the terms' root sum of squares off the exact product, at worst {worst:E2}; "
-                + $"{apart:E2} from the same row in a step of 17";
+                + $"{apart:E2} from the same row in a step of {least}";
             output.WriteLine(line);
             Assert.True(Math.Sqrt(sum / height / rows) < 6e-4 && worst < 4e-3 && apart < 2e-5, line);
         }
@@ -264,6 +276,10 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             Assert.Equal(0, Taken(() => Run(matrix, 256, 62, pool, 256, Window(4))));
             Assert.Equal(2, Taken(() => Run(matrix, 256, 62, pool, 256, Window(17))));
             Assert.Equal(0, Taken(() => Run(matrix, 64, 128, Rows(64, 33), 64, Window(17))));
+            byte[] sixBits = KQuant(Q6K, 256, 64, new Random(9));
+            foreach ((int rows, int nodes) in new[] { (1, 0), (8, 0), (9, 2) })
+                Assert.Equal(nodes, Taken(() => Step([(Q6K, [256, 64], sixBits)], [([256, rows], Pick(pool, Window(rows)))],
+                    (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 64L * rows)])));
             Assert.Equal(0, Taken(() => Step([(GraphFormat.F32, [1000, 2], new float[2000])], [([1000, 40], new float[40000])],
                 (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 80L)])));   // no whole tiles of columns
         }
