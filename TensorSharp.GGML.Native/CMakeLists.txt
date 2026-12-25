@@ -580,6 +580,18 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_experts.mm "${TSG_PROMPT_EXPERTS_INC}")
     set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC}")
+    # The products of a decode or verify step on the tensor API (tsg_metal_step.mm): a library of its own too.
+    set(TSG_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_tile.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_dense.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal")
+    set(TSG_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_source.inc")
+    string(REPLACE ";" "\\;" TSG_STEP_FILES_ARG "${TSG_STEP_FILES}")
+    add_custom_command(OUTPUT "${TSG_STEP_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_STEP_INC} -DVAR=kTsgStepSource -DMPP=1
+                "-DFILES=${TSG_STEP_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_STEP_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal step kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_step.mm "${TSG_STEP_INC}")
+    set_source_files_properties(tsg_metal_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_STEP_INC}")
     # Grouped-query attention on the tensor API (tsg_metal_gqa_attn.mm): a library of its own too.
     set(TSG_GQA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gqa_attn.metal")
     set(TSG_GQA_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gqa_attn_source.inc")
@@ -591,8 +603,8 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gqa_attn.mm "${TSG_GQA_INC}")
     set_source_files_properties(tsg_metal_gqa_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GQA_INC}")
     # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
-    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm)
-    set_source_files_properties(tsg_metal_stream.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm tsg_metal_encoder.mm)
+    set_source_files_properties(tsg_metal_stream.mm tsg_metal_encoder.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
     set_source_files_properties(tsg_metal_kq.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_KQ_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its

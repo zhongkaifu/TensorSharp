@@ -3,7 +3,7 @@
 //
 // See tsg_metal_kq.h; the kernels are tsm/kernels/tsg_kq.metal.
 #include "tsg_metal_kq.h"
-#include "tsg_metal_common.h"
+#include "tsg_metal_encoder.h"
 #include "tsg_metal_stream.h"
 #include "ggml_ops_internal.h"
 #include <algorithm>
@@ -37,8 +37,8 @@ namespace
     };
     static_assert(sizeof(Args) == 56 && sizeof(Plan) == 16, "tsg_kq.metal's blocks");
 
-    // The bytes of a buffer that a dispatch reads or writes.
-    struct Range { void* buffer; std::size_t begin, end; };
+    using tsg::metal::Range;
+    using tsg::metal::range_of;
 
     struct State
     {
@@ -51,14 +51,6 @@ namespace
         id<MTLBuffer> plan = nil;
         const ggml_tensor* planned = nullptr;
         long planned_graph = 0;
-        // The open encoder of consecutive products, in the graph's stream (tsg_metal_stream.h) or a command buffer of its own
-        // (open), the products it holds, and what they read and write since its last barrier: a dispatch that touches none of
-        // it the other way runs beside them (a layer's gate and up products read the same rows and write their own).
-        id<MTLCommandBuffer> open = nil, last = nil;
-        id<MTLComputeCommandEncoder> encoder = nil;
-        int encoded = 0;
-        std::vector<Range> reads, writes;
-        std::atomic<bool> failed{false};
         std::atomic<std::int64_t> products{0};
     };
     State& state() { static State s; return s; }
@@ -112,59 +104,6 @@ namespace
         return p;
     }
 
-    Range range_of(const ggml_metal_buffer_id& id, std::size_t bytes) { return { id.metal, id.offs, id.offs + bytes }; }
-
-    // Under s.mu.
-    void submit(State& s)
-    {
-        if (s.encoder == nil) return;
-        [s.encoder endEncoding];
-        s.encoder = nil;
-        if (s.open == nil)
-        {
-            tsg::metal_stream_encoded(s.encoded);
-            return;
-        }
-        State* sp = &s;
-        [s.open addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status == MTLCommandBufferStatusError)
-            {
-                std::fprintf(stderr, "[%s] a command buffer failed: %s\n", kWho, done.error ? done.error.localizedDescription.UTF8String : "?");
-                sp->failed.store(true, std::memory_order_release);
-            }
-        }];
-        [s.open commit];
-        s.last = s.open;
-        s.open = nil;
-    }
-
-    // Under s.mu: the encoder for a dispatch that reads and writes these ranges, behind the ones it depends on.
-    id<MTLComputeCommandEncoder> encoder(State& s, ggml_metal_device_t dev, std::initializer_list<Range> reads, const Range& write)
-    {
-        auto overlaps = [](const std::vector<Range>& ranges, const Range& r) {
-            return std::any_of(ranges.begin(), ranges.end(), [&](const Range& o) { return o.buffer == r.buffer && o.begin < r.end && r.begin < o.end; });
-        };
-        if (s.encoder == nil)
-        {
-            id<MTLCommandBuffer> shared = (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
-            if (shared == nil) s.open = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
-            s.encoder = [(shared != nil ? shared : s.open) computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            s.encoded = 0;
-            s.reads.clear();
-            s.writes.clear();
-        }
-        else if (overlaps(s.writes, write) || overlaps(s.reads, write)
-                 || std::any_of(reads.begin(), reads.end(), [&](const Range& r) { return overlaps(s.writes, r); }))
-        {
-            [s.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            s.reads.clear();
-            s.writes.clear();
-        }
-        s.reads.insert(s.reads.end(), reads.begin(), reads.end());
-        s.writes.push_back(write);
-        return s.encoder;
-    }
-
     // The kernel of a stack's type and columns, the weight rows a simdgroup computes; null where there is none.
     struct Kernel { const char* name; int rows; };
     Kernel kernel_of(int type, std::int64_t K)
@@ -186,13 +125,11 @@ namespace
     }
 
     // Under s.mu, after the product was encoded.
-    void note_sharing(State& s, const ggml_metal_buffer_id& ids, const Args& a)
+    void note_sharing(const ggml_metal_buffer_id& ids, const Args& a)
     {
         static std::map<int, std::array<long long, 3>> by_rows;   // rows -> products, pairs, distinct experts
         static long long seen = 0;
-        submit(s);
-        if (tsg::metal_stream_active()) tsg::metal_stream_submit(/*wait =*/ true);
-        else if (s.last != nil) [s.last waitUntilCompleted];
+        tsg::metal::node_encoder().wait();
         id<MTLBuffer> buffer = (__bridge id<MTLBuffer>) ids.metal;
         if (buffer.contents == nullptr) return;
         const auto* v = reinterpret_cast<const std::int32_t*>(static_cast<const char*>(buffer.contents) + ids.offs);
@@ -271,9 +208,10 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                           static_cast<std::int32_t>(w->ne[2]), static_cast<std::uint64_t>(w->nb[2]) };
             const NSUInteger pairs = static_cast<NSUInteger>(M * routes);
             const long graph = metal_stream_graph();
+            metal::NodeEncoder& encoder = metal::node_encoder();   // a layer's gate and up products run beside each other
             if (M > 1 && (graph == 0 || s.planned != ids || s.planned_graph != graph))
             {
-                id<MTLComputeCommandEncoder> enc = encoder(s, dev, { ids_range }, plan_range);
+                id<MTLComputeCommandEncoder> enc = encoder.next(dev, { ids_range }, { plan_range });
                 [enc setComputePipelineState:pipeline(s, "tsg_kq_plan")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 metal::bind(enc, ids_id, 1);
@@ -282,7 +220,7 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 s.planned = ids;
                 s.planned_graph = graph;
             }
-            id<MTLComputeCommandEncoder> enc = encoder(s, dev, { x_range, ids_range, plan_range, range_of(w_id, ggml_nbytes(w)) }, y_range);
+            id<MTLComputeCommandEncoder> enc = encoder.next(dev, { x_range, ids_range, plan_range, range_of(w_id, ggml_nbytes(w)) }, { y_range });
             [enc setComputePipelineState:pipeline(s, kernel.name)];
             metal::bind(enc, x_id, 0);
             metal::bind(enc, w_id, 1);
@@ -293,17 +231,12 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             const std::int64_t tile = kernel.rows * kSimdgroups;
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N + tile - 1) / tile), pairs, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * kSimdgroups, 1, 1)];
-            s.encoded++;
-            if (sharing_stats()) note_sharing(s, ids_id, a);
+            encoder.encoded();
+            if (sharing_stats()) note_sharing(ids_id, a);
             s.products.fetch_add(1, std::memory_order_relaxed);
-            if (wait)
-            {
-                submit(s);
-                if (metal_stream_active()) metal_stream_submit(/*wait =*/ true);
-                else if (s.last != nil) [s.last waitUntilCompleted];
-            }
+            if (wait) encoder.wait();
         }
-        return !(wait && s.failed.load(std::memory_order_acquire));
+        return !(wait && metal::node_encoder().failed());
     }
     catch (const std::exception& e)
     {
@@ -311,27 +244,6 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         std::fprintf(stderr, "[%s] %s\n", kWho, e.what());
         return false;
     }
-}
-
-void metal_kq_flush()
-{
-    State& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    @autoreleasepool { submit(s); }
-}
-
-bool metal_kq_finish()
-{
-    State& s = state();
-    id<MTLCommandBuffer> last = nil;
-    {
-        std::lock_guard<std::mutex> lock(s.mu);
-        @autoreleasepool { submit(s); }
-        last = s.last;
-        s.last = nil;
-    }
-    if (last != nil) [last waitUntilCompleted];
-    return !s.failed.exchange(false, std::memory_order_acq_rel);
 }
 
 std::int64_t metal_kq_products() { return state().products.load(std::memory_order_relaxed); }

@@ -1,0 +1,71 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+//
+// The products of a decode or verify step on ggml_metal's tensor API: a few F32 rows (a token of each request, a window of
+// drafted tokens) times quantized weights, read as the model file holds them. ggml-metal computes a step of 2 to 8 rows on the
+// shader cores and pays for every row; these kernels (tsm/kernels/tsg_step_*.metal) multiply on the GPU's neural accelerators
+// with both operands in registers, where up to 16 rows cost the one pass over the weights that a single row needs. The values
+// are the F32 products to about 1e-7, and a row's bits depend neither on how many rows the step has nor on the others. A row
+// alone stays with ggml's matrix-vector kernels, but for the hyper-connections, which are fewer passes here.
+//
+// ggml is not changed: a product is a node of TensorSharp's own, encoded between the stretches of ggml's nodes
+// (tsg::NodeOffload) in the graph's shared command buffers (tsg_metal_stream.h).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+struct ggml_tensor;
+struct ggml_backend;
+
+namespace tsg
+{
+// What the route takes, a bit each. All of it by default where metal_step_available answers true; TS_METAL_STEP_KERNELS=0 turns
+// it off, another number takes the parts of that mask (measurements). A graph built before a change keeps its nodes.
+enum MetalStepPart : int
+{
+    METAL_STEP_DENSE = 1,   // products with dense Q8_0 matrices (TSG_GRAPH_DENSE_ROWS)
+    METAL_STEP_MOE = 2,     // whole expert layers (TSG_GRAPH_STEP_MOE)
+    METAL_STEP_HC = 4,      // hyper-connections (TSG_GRAPH_STEP_HC_READ, TSG_GRAPH_STEP_HC_WRITE)
+    METAL_STEP_ALL = 7,
+};
+void metal_step_set_parts(int mask);   // -1: the default
+int metal_step_parts();
+
+// The part runs on this backend: a Metal GPU of the M5's generation (or a Metal 4 device with TS_METAL_TENSOR_ENABLE=1, ggml's own
+// rule) that compiles the kernels and keeps a product's operands where they expect them. Said once on stderr when it does not.
+bool metal_step_available(ggml_backend* backend, MetalStepPart part);
+bool metal_step_runs(ggml_backend* backend);   // the same whatever the mask
+
+// Whether the dense kernels take `rows` rows times a matrix [K, N] of this ggml type with `row_bytes` a row: a rule over the
+// shape alone, fixed when the graph is built.
+bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows);
+
+// The expert layer of a step: `rows` rows of `hidden` floats, `routes` of `experts` experts each.
+struct MetalStepMoe
+{
+    std::int64_t hidden = 0, inner = 0, experts = 0, rows = 0, routes = 0;
+    int gate_type = 0, down_type = 0;                     // ggml types: of the gate and up stacks, of the down stack
+    std::int64_t gate_row_bytes = 0, gate_expert_bytes = 0, down_row_bytes = 0, down_expert_bytes = 0;
+    std::int64_t shared_inner = 0;                        // the shared expert's width; 0: none
+};
+constexpr int METAL_STEP_MOE_ROUTER = 1, METAL_STEP_MOE_NORMALIZE = 2, METAL_STEP_MOE_SHARED = 4;   // TSG_GRAPH_STEP_MOE's i2
+// Whether the kernels take it, a rule over the shape alone; and the rows its node has behind the output's, for what lies between
+// the passes.
+bool metal_step_takes_moe(const MetalStepMoe& m);
+std::int64_t metal_step_moe_rows(const MetalStepMoe& m);
+
+// A hyper-connection of a step: `rows` rows of `hc` streams of `hidden` floats, a gate of `rank`.
+struct MetalStepHc { std::int64_t hidden = 0, hc = 0, rank = 0, rows = 0; };
+bool metal_step_takes_hc(const MetalStepHc& h);
+std::int64_t metal_step_hc_read_rows(const MetalStepHc& h);    // the rows of `hidden` floats a read's node has behind the mix
+std::size_t metal_step_hc_weights_at(const MetalStepHc& h);    // where in it the write's weights begin, in bytes
+std::int64_t metal_step_hc_write_rows(const MetalStepHc& h);   // the rows of hc * hidden floats a write's node has behind the streams
+
+// Encodes one of the route's nodes behind what is already encoded, in the encoder TensorSharp's nodes share
+// (tsg_metal_encoder.h). With `wait`, submits and waits. False (with the last error) when it could not be encoded.
+bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait);
+
+// Diagnostics: the nodes encoded since the process started.
+std::int64_t metal_step_nodes();
+} // namespace tsg

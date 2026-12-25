@@ -35,14 +35,9 @@ bool metal_kq_available(ggml_backend* backend);
 bool metal_kq_takes_experts(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t routes, std::int64_t rows);
 
 // Encodes a TSG_GRAPH_KQ_EXPERTS node (src[0] the experts [K, N, E], src[1] F32 inputs [K, 1 or routes, M], src[2] I32 ids
-// [routes, M]) behind what is already encoded; consecutive products share an encoder, which metal_kq_flush ends (before
-// ggml's next stretch), in the graph's stream when one is open (tsg_metal_stream.h), else in a command buffer of its own,
-// submitted then. With `wait`, submits and waits. False (with the last error) when it could not be encoded.
+// [routes, M]) behind what is already encoded, in the encoder that TensorSharp's nodes share (tsg_metal_encoder.h). With
+// `wait`, submits and waits. False (with the last error) when it could not be encoded.
 bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait);
-void metal_kq_flush();
-
-// Waits for the route's last command buffer; false when one of them failed on the device since the last call.
-bool metal_kq_finish();
 
 // Diagnostics: the products encoded since the process started.
 std::int64_t metal_kq_products();

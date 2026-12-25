@@ -504,8 +504,10 @@ namespace TensorSharp.Models
                 up = LayerName(layer, $"hc_{part}_up.weight"), inject = LayerName(layer, $"hc_{part}_inject.weight");
             string packed = _useCudaPackedHcDecode || _useCudaPackedHcVerify ? LayerName(layer, $"hc_{part}_down_inject.weight") : null;
             if (packed != null && !_quantWeights.ContainsKey(packed)) packed = null;
-            // Backends can serve the whole hyper-connection read where the weights carry no per-tensor scale.
-            bool region = packed == null && (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
+            // Backends can serve the whole hyper-connection read where the weights carry no per-tensor scale (ggml_metal a decode
+            // row's too: GgmlMetalStepKernels).
+            bool region = packed == null && (step.Rows > 1 || step.RegionsAtAnyWidth || _backend == BackendType.GgmlMetal)
+                && Unscaled(down) && Unscaled(up) && Unscaled(inject);
             if (region)
             {
                 bool decodeRows = GraphExecutor?.TakesDecodeHyperConnectionRead(step.Rows, Ple.Hidden, Ple.Hc, Ple.HcLowRank) == true

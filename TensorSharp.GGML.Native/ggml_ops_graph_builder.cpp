@@ -36,6 +36,7 @@
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
 #include "tsg_metal_kq.h"
+#include "tsg_metal_step.h"
 #include "tsg_metal_prompt_experts.h"
 #include "tsg_metal_stream.h"
 #include "tsg_metal_gqa_attn.h"
@@ -287,6 +288,8 @@ namespace
     enum FusedKind
     {
         FUSED_GATED_RMS_NORM = 2,     // GraphFusion.GatedRmsNorm
+        // Lowered on ggml_metal for a step of few rows (try_lower_step_experts), with the shared expert its SharedExpertGate adds.
+        FUSED_ROUTED_EXPERTS = 4,     // GraphFusion.RoutedExperts
         FUSED_DELTA_NET_PROMPT = 5,   // GraphFusion.DeltaNetPrompt
         FUSED_HC_READ = 6,            // GraphFusion.HcRead
         FUSED_HC_SCATTER = 7,         // GraphFusion.HcScatter
@@ -1055,6 +1058,9 @@ namespace
         return r;
     }
 
+    ggml_tensor* dense_rows(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+    int owned_kind(const ggml_tensor* t);
+
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
     {
         if (tsg::bonsai_any_transform())
@@ -1065,6 +1071,7 @@ namespace
                 && tsg::bonsai_weight_has_transform(leaf->data))
                 return tsg::bonsai_mul_mat_memo(g->ctx, w, x, leaf->data, g->bonsai);
         }
+        if (ggml_tensor* r = dense_rows(g, w, x)) return r;
         // ggml-cpu: weights it has no fast kernel for here (BF16 on ARM64; BF16 and NVFP4 prompt products on Apple).
         if (g_backend_type == BACKEND_TYPE_CPU)
         {
@@ -1735,6 +1742,154 @@ namespace
 #endif
     }
 
+    // The expert layer of a step of few rows on ggml_metal as one node (TSG_GRAPH_STEP_MOE, tsg_metal_step.h). GraphFusion.RoutedExperts
+    // becomes the routed part of it (the router's own product too, where its matrix is an F32 leaf); GraphFusion.SharedExpertGate
+    // behind it, over the same rows, a second node with the shared expert in it, and the first then has no reader and stays out
+    // of the graph. False, and the region's own ops: a router of another rule, another activation, stacks or rows the kernels do
+    // not take, a shared expert that is not two dense products and their SwiGLU, or a device without the kernels.
+    bool try_lower_step_experts(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        if ((kind != FUSED_ROUTED_EXPERTS && kind != FUSED_SHARED_EXPERT_GATE) || g_backend_type != BACKEND_TYPE_METAL) return false;
+#if defined(TSG_GGML_USE_METAL)
+        // Not in a graph whose run takes no nodes of TensorSharp's own (run selection: a rank's, a DiT's, platform convolutions).
+        if (g->ranked || g->wide_token_products || g->dit_regions > 0 || g->fast_convs > 0 || tsg::bonsai_any_transform()) return false;
+        const auto resident = [&](const ggml_tensor* w) {
+            const ggml_tensor* base = w;
+            while (base->view_src != nullptr) base = base->view_src;
+            const Leaf* leaf = leaf_of(g, base);
+            return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only;
+        };
+        const auto rows_of = [](const ggml_tensor* x) {   // F32 rows, `nb[1]` apart
+            return x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0 && x->ne[2] == 1 && x->ne[3] == 1;
+        };
+        // The matrix of a dense product of the rows x at ggml's own precisions; null for anything else.
+        const auto matrix_of = [&](const ggml_tensor* t, const ggml_tensor* x, ggml_type type) -> ggml_tensor* {
+            const bool own = owned_kind(t) == TSG_GRAPH_DENSE_ROWS;
+            if (!own && (t->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(t, 1) != GGML_HINT_NONE || ggml_prec_get_acc(t) != GGML_PREC_UNDEFINED
+                         || ggml_prec_get_src(t, 1) != GGML_PREC_UNDEFINED))
+                return nullptr;
+            ggml_tensor* w = t->src[0];
+            return t->src[1] == x && w->type == type && w->ne[0] == x->ne[0] && w->ne[2] == 1 && w->ne[3] == 1
+                && w->nb[1] == ggml_row_size(type, w->ne[0]) && resident(w) ? w : nullptr;
+        };
+        const auto shape_of = [](const ggml_tensor* gate, const ggml_tensor* down, std::int64_t rows, std::int64_t routes) {
+            tsg::MetalStepMoe m;
+            m.hidden = gate->ne[0]; m.inner = gate->ne[1]; m.experts = gate->ne[2]; m.rows = rows; m.routes = routes;
+            m.gate_type = gate->type; m.down_type = down->type;
+            m.gate_row_bytes = static_cast<std::int64_t>(gate->nb[1]); m.gate_expert_bytes = static_cast<std::int64_t>(gate->nb[2]);
+            m.down_row_bytes = static_cast<std::int64_t>(down->nb[1]); m.down_expert_bytes = static_cast<std::int64_t>(down->nb[2]);
+            return m;
+        };
+        const auto node_of = [&](const tsg::MetalStepMoe& m, std::initializer_list<ggml_tensor*> args, int flags, float least, float scale) {
+            ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_MOE, m.hidden, m.rows + tsg::metal_step_moe_rows(m), 1, 1, args, static_cast<int>(m.rows), "a step's experts");
+            tsg_dsv4_fused_desc& d = g->owned_descs.back();
+            d.i1 = static_cast<int>(m.routes);
+            d.i2 = flags;
+            d.f0 = least;
+            d.f1 = scale;
+            results = { ggml_view_2d(g->ctx, node, m.hidden, m.rows, node->nb[1], 0) };
+            return true;
+        };
+
+        if (kind == FUSED_ROUTED_EXPERTS)
+        {
+            if (ns != 5 || nip != 2 || nfp != 0) return false;   // a softmax router's most probable experts under a plain SwiGLU
+            ggml_tensor *x = node_at(g, s[0]), *logits = node_at(g, s[1]), *gate = node_at(g, s[2]), *up = node_at(g, s[3]), *down = node_at(g, s[4]);
+            if (!rows_of(x) || !rows_of(logits) || x->ne[0] != gate->ne[0] || logits->ne[0] != gate->ne[2] || logits->ne[1] != x->ne[1]
+                || gate->type != up->type || !ggml_are_same_shape(gate, up) || !ggml_are_same_stride(gate, up) || gate->ne[3] != 1 || down->ne[3] != 1
+                || down->ne[0] != gate->ne[1] || down->ne[1] != gate->ne[0] || down->ne[2] != gate->ne[2])
+                return false;
+            const tsg::MetalStepMoe m = shape_of(gate, down, x->ne[1], ip[0]);
+            if (!tsg::metal_step_takes_moe(m) || !resident(gate) || !resident(up) || !resident(down)
+                || !tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_MOE) || !tsg::metal_graph_ops_available(graph_backend(g)))
+                return false;
+            ggml_tensor* router = matrix_of(logits, x, GGML_TYPE_F32);
+            return node_of(m, { x, router != nullptr ? router : logits, gate, up, down },
+                           (router != nullptr ? tsg::METAL_STEP_MOE_ROUTER : 0) | (ip[1] != 0 ? tsg::METAL_STEP_MOE_NORMALIZE : 0), 6.103515625e-5f, 1.0f);
+        }
+
+        // moe + shared * sigmoid(x . w)
+        if (ns != 4) return false;
+        ggml_tensor *output = node_at(g, s[0]), *shared = node_at(g, s[1]), *x = node_at(g, s[2]), *w = node_at(g, s[3]);
+        ggml_tensor* experts = output->view_src;
+        if (experts == nullptr || owned_kind(experts) != TSG_GRAPH_STEP_MOE || output->view_offs != 0 || experts->src[0] != x) return false;
+        const auto* d = static_cast<const tsg_dsv4_fused_desc*>(reinterpret_cast<const ggml_custom_op_params*>(experts->op_params)->userdata);
+        ggml_tensor* act = shared->src[1];
+        if ((d->i2 & tsg::METAL_STEP_MOE_SHARED) != 0 || act == nullptr || act->op != GGML_OP_GLU || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU
+            || ggml_get_op_params_i32(act, 1) != 0 || act->src[1] == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] != x->ne[0] || ggml_nrows(w) != 1 || !resident(w))
+            return false;
+        ggml_tensor *down = matrix_of(shared, act, GGML_TYPE_Q8_0), *gate = matrix_of(act->src[0], x, GGML_TYPE_Q8_0), *up = matrix_of(act->src[1], x, GGML_TYPE_Q8_0);
+        if (down == nullptr || gate == nullptr || up == nullptr || !ggml_are_same_shape(gate, up) || down->ne[0] != gate->ne[1] || down->ne[1] != x->ne[0]) return false;
+        tsg::MetalStepMoe m = shape_of(experts->src[2], experts->src[4], d->i0, d->i1);
+        m.shared_inner = gate->ne[1];
+        if (!tsg::metal_step_takes_moe(m)) return false;
+        const int flags = d->i2 | tsg::METAL_STEP_MOE_SHARED;
+        const float least = d->f0, scale = d->f1;
+        return node_of(m, { x, experts->src[1], experts->src[2], experts->src[3], experts->src[4], gate, up, down, w }, flags, least, scale);
+#else
+        (void) g; (void) s; (void) ns; (void) ip; (void) nip; (void) nfp; (void) results;
+        return false;
+#endif
+    }
+
+    // GraphFusion.HcRead and HcScatter in a step of few rows on ggml_metal as one node each (TSG_GRAPH_STEP_HC_READ, _WRITE,
+    // tsg_metal_step.h); a read behind a write takes the streams' squares the write left. False, and the region's own ops: other
+    // weights than Q8_0, other shapes, or a device without the kernels.
+    bool try_lower_step_hc(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        if ((kind != FUSED_HC_READ && kind != FUSED_HC_SCATTER) || g_backend_type != BACKEND_TYPE_METAL || nip < 2) return false;
+#if defined(TSG_GGML_USE_METAL)
+        if (g->ranked || g->wide_token_products || g->dit_regions > 0 || g->fast_convs > 0 || tsg::bonsai_any_transform()) return false;
+        const auto floats = [](const ggml_tensor* t, std::int64_t n) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n; };
+        tsg::MetalStepHc h;
+        h.hidden = ip[0];
+        h.hc = ip[1];
+        h.rank = kind == FUSED_HC_READ && nip >= 3 ? ip[2] : 32;
+        ggml_tensor* streams = node_at(g, s[0]);
+        if (h.hidden <= 0 || h.hc <= 0) return false;
+        const std::int64_t width = h.hidden * h.hc;
+        h.rows = ggml_nelements(streams) / width;
+        if (!tsg::metal_step_takes_hc(h) || !floats(streams, width * h.rows)) return false;
+        const auto available = [&] { return tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_HC) && tsg::metal_graph_ops_available(graph_backend(g)); };
+        if (kind == FUSED_HC_SCATTER)
+        {
+            if (ns < 3) return false;
+            ggml_tensor *block = node_at(g, s[1]), *weights = node_at(g, s[2]);
+            if (!floats(block, h.hidden * h.rows) || !floats(weights, h.hc * h.rows) || !available()) return false;
+            ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_WRITE, width, h.rows + tsg::metal_step_hc_write_rows(h), 1, 1, { streams, block, weights },
+                                           static_cast<int>(h.hidden), "a step's hyper-connection write");
+            g->owned_descs.back().i1 = static_cast<int>(h.hc);
+            results = { ggml_view_2d(g->ctx, node, width, h.rows, node->nb[1], 0) };
+            return true;
+        }
+        if (ns != 5 || nip < 3 || nfp < 1) return false;
+        ggml_tensor *gamma = node_at(g, s[1]), *down = node_at(g, s[2]), *inject = node_at(g, s[3]), *up = node_at(g, s[4]);
+        const auto matrix = [&](const ggml_tensor* w, std::int64_t k, std::int64_t n) {
+            const ggml_tensor* base = w;
+            while (base->view_src != nullptr) base = base->view_src;
+            const Leaf* leaf = leaf_of(g, base);
+            return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && w->type == GGML_TYPE_Q8_0 && w->ne[0] == k && w->ne[1] == n && ggml_is_contiguous(w);
+        };
+        if (!floats(gamma, width) || !matrix(down, width, h.rank) || !matrix(inject, width, h.hc) || !matrix(up, h.rank, width) || !available()) return false;
+        const ggml_tensor* written = streams->view_src;
+        const bool squares = written != nullptr && owned_kind(written) == TSG_GRAPH_STEP_HC_WRITE && streams->view_offs == 0 && written->ne[0] == width
+            && written->ne[1] == h.rows + tsg::metal_step_hc_write_rows(h);
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_READ, h.hidden, h.rows + tsg::metal_step_hc_read_rows(h), 1, 1, { streams, gamma, down, inject, up },
+                                       static_cast<int>(h.hidden), "a step's hyper-connection read");
+        tsg_dsv4_fused_desc& d = g->owned_descs.back();
+        d.i1 = static_cast<int>(h.hc);
+        d.i2 = static_cast<int>(h.rank);
+        d.i3 = squares ? 1 : 0;
+        d.f0 = fp[0];
+        results = { ggml_view_2d(g->ctx, node, h.hidden, h.rows, node->nb[1], 0),
+                    ggml_view_2d(g->ctx, node, h.hc, h.rows, static_cast<std::size_t>(h.hc) * sizeof(float), tsg::metal_step_hc_weights_at(h)) };
+        return true;
+#else
+        (void) g; (void) s; (void) ns; (void) ip; (void) fp; (void) nfp; (void) results;
+        return false;
+#endif
+    }
+
     // A product of GraphProgram.TokenInt8Activations: of a whole weight leaf that is an INT4 matrix in groups of 256 (Q4_K blocks
     // of one scale and one offset), read as its packed device copy, on a backend with kernels for it. Null: the backend's own
     // product.
@@ -1795,6 +1950,33 @@ namespace
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
     }
 
+    // A product of a few F32 rows [K, ...] and a bound Q8_0 matrix [K, N] on ggml_metal, as TensorSharp's kernel (tsg_metal_step.h):
+    // a decode step, a verify window, a batched step, a prompt's last rows. Not in a diffusion program's graphs or a rank's,
+    // whose runs take no nodes of TensorSharp's own. Null: the backend's own product.
+    ggml_tensor* dense_rows(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+#if defined(TSG_GGML_USE_METAL)
+        const std::int64_t rows = x->ne[1] * x->ne[2] * x->ne[3];
+        if (g_backend_type != BACKEND_TYPE_METAL || g->ranked || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0
+            || w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != w->ne[0]
+            || !tsg::metal_step_takes_dense(w->type, w->ne[0], w->ne[1], static_cast<std::int64_t>(w->nb[1]), rows))
+            return nullptr;
+        const ggml_tensor* base = w;
+        while (base->view_src != nullptr) base = base->view_src;
+        const Leaf* leaf = leaf_of(g, base);
+        if (leaf == nullptr || leaf->role != LEAF_WEIGHT || leaf->host_only || tsg::bonsai_any_transform()
+            || !tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_DENSE) || !tsg::metal_graph_ops_available(graph_backend(g)))
+            return nullptr;
+        const bool flat = x->ne[2] == 1 && x->ne[3] == 1;
+        ggml_tensor* in = flat ? x : ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], rows);
+        ggml_tensor* out = owned_node(g, TSG_GRAPH_DENSE_ROWS, w->ne[1], rows, 1, 1, { w, in }, 0, "a product of a few rows");
+        return flat ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+#else
+        (void) g; (void) w; (void) x;
+        return nullptr;
+#endif
+    }
+
     // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q5_K or Q6_K stack,
     // F32 inputs [K, 1 or routes, rows], ids [routes, rows], 1 to 16 rows: a decode step, a verify window, a batched step, a
     // short prompt tail) as TensorSharp's kernel, whose values are ggml-metal's bit for bit (tsg_metal_kq.h). Not in a
@@ -1837,8 +2019,6 @@ namespace
     }
 
 #if defined(TSG_GGML_USE_CUDA)
-    int owned_kind(const ggml_tensor* t);
-
     // silu(gate) * up of two INT4 products of one shape and one token tensor as one node that writes the activated rows alone
     // (ggml-cuda fuses its own products and their GLU the same way), or null. The two products leave the graph unless
     // something else reads them.
@@ -1911,7 +2091,8 @@ namespace
             || (kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS)) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
-            || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS;
+            || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
+            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_STEP_HC_WRITE);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2102,7 +2283,7 @@ namespace
     void owned_node_metal_flush(void*)
     {
         tsg::metal_w4a8_flush();
-        tsg::metal_kq_flush();
+        tsg::metal_nodes_flush();
         tsg::metal_decode_attn_flush();
     }
     bool owned_node_metal_kernel(ggml_tensor* node, void* backend)
@@ -2110,19 +2291,21 @@ namespace
         if (owned_kind(node) >= TSG_METAL_DECODE_ATTENTION && owned_kind(node) <= TSG_METAL_DECODE_ROW_READS)
         {
             tsg::metal_w4a8_flush();
-            tsg::metal_kq_flush();
+            tsg::metal_nodes_flush();
             return tsg::metal_decode_attn_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         }
         tsg::metal_decode_attn_flush();
         if (owned_kind(node) == TSG_GRAPH_INT4_PRODUCT)
         {
-            tsg::metal_kq_flush();
+            tsg::metal_nodes_flush();
             return tsg::metal_w4a8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         }
         tsg::metal_w4a8_flush();
         if (owned_kind(node) == TSG_GRAPH_KQ_EXPERTS)
             return tsg::metal_kq_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        tsg::metal_kq_flush();
+        if (owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE)
+            return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        tsg::metal_nodes_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GDN_DECODE_CONVS || owned_kind(node) == TSG_GDN_DECODE_SCANS)
@@ -2133,7 +2316,7 @@ namespace
     }
     bool owned_node_metal_run(ggml_tensor* node, void* backend)
     {
-        if (tsg::metal_stream_stats() != 2) return owned_node_metal_kernel(node, backend);
+        if (tsg::metal_stream_stats() < 2) return owned_node_metal_kernel(node, backend);
         // The diagnostic's level 2: every kernel in a command buffer of its own, named by its kind and operands.
         owned_node_metal_flush(nullptr);
         const ggml_tensor* a = node->src[0];
@@ -2149,10 +2332,10 @@ namespace
     }
     bool owned_node_metal_finish(void*)
     {
-        const bool products = tsg::metal_w4a8_finish(), tiles = tsg::metal_kq_finish(), attention = tsg::metal_gqa_attention_finish(),
+        const bool products = tsg::metal_w4a8_finish(), own = tsg::metal_nodes_finish(), attention = tsg::metal_gqa_attention_finish(),
                    nodes = tsg::metal_graph_ops_finish(), scans = tsg::metal_gdn_decode_finish(), decode = tsg::metal_decode_attn_finish(),
                    experts = tsg::metal_prompt_experts_finish();
-        return products && tiles && attention && nodes && scans && decode && experts;
+        return products && own && attention && nodes && scans && decode && experts;
     }
     ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
     {
@@ -7876,6 +8059,46 @@ TSG_EXPORT int TSGgml_GetMetalGroupedExperts()
 #endif
 }
 
+/// Which parts of a decode or verify step TensorSharp's tensor-API kernels take on ggml_metal (tsg_metal_step.h, MetalStepPart): a
+/// mask, 0 none, -1 the default. For tests and measurements; graphs built before a change keep their nodes.
+TSG_EXPORT void TSGgml_SetMetalStepKernels(int mask)
+{
+#if defined(TSG_GGML_USE_METAL)
+    tsg::metal_step_set_parts(mask);
+#else
+    (void) mask;
+#endif
+}
+
+TSG_EXPORT int TSGgml_GetMetalStepKernels()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_step_parts();
+#else
+    return 0;
+#endif
+}
+
+/// Whether those kernels run on the initialized backend's GPU, whatever the mask.
+TSG_EXPORT int TSGgml_MetalStepKernelsRun()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return g_backend != nullptr && tsg::metal_step_runs(g_backend) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+/// Diagnostics: the nodes those kernels encoded since the process started; 0 on every other backend.
+TSG_EXPORT std::int64_t TSGgml_MetalStepNodes()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_step_nodes();
+#else
+    return 0;
+#endif
+}
+
 /// Whether the initialized backend runs prompt steps' routed experts on TensorSharp's kernels (tsg_metal_prompt_experts.h).
 TSG_EXPORT int TSGgml_MetalPromptExperts()
 {
@@ -9120,7 +9343,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
             || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered)
-            || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered))
+            || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered) || try_lower_step_experts(g, kind, srcs, nsrc, ip, nip, nfp, lowered)
+            || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
         {
             DeviceRegion r;
             r.kind = kind;

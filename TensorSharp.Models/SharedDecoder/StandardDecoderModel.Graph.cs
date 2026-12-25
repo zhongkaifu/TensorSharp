@@ -5732,7 +5732,9 @@ namespace TensorSharp.Models
             // F16 operands each route's row enters it through HalfSafeRows (UnnormalizedExpertsProduct), as ops.
             bool guardedDown = !hosted && SwigluMayPassHalf(limit) && step.Rows > 1 && GraphExecutor.Capabilities.HalfOperandProducts
                 && !ExactFloatExperts(step, p);
-            bool region = !hosted && !scaled && !guardedDown;
+            // A profiling load reads the routes back, which a region served as one kernel does not give.
+            bool recorded = !hosted && _recordingDeviceRoutes && GraphExecutor.Capabilities.HostExperts && !_rankGraphs;
+            bool region = !hosted && !scaled && !guardedDown && !recorded;
             if (region)
             {
                 var inputs = new List<int>(7)
@@ -5802,7 +5804,7 @@ namespace TensorSharp.Models
             {
                 // A profiling load counts a resident layer's routes too (host seams count the offloaded ones): the ids are
                 // read back after the run (an output costs ggml-metal its softmax / top-k fusion, on this load only).
-                if (_recordingDeviceRoutes && GraphExecutor.Capabilities.HostExperts && !_rankGraphs)
+                if (recorded)
                     step.RecordRoutes(step.Output(step.Op(GraphOp.Cont, selected), (long)k * rows), layer);   // the top-K is a view of the sort
                 int down, scales = -1;
                 bool exact = ExactFloatExperts(step, p);

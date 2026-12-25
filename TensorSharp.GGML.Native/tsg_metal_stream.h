@@ -36,6 +36,12 @@ bool metal_stream_ggml(ggml_cgraph* graph, int from, int to);
 // `nodes` of the graph were encoded in the open command buffer by the caller, whose encoder has ended.
 void metal_stream_encoded(int nodes);
 
+// The encoder that consecutive nodes of TensorSharp's own share, in the open stream or in command buffers of its own
+// (tsg_metal_encoder.h). metal_nodes_flush ends it, before anyone else encodes; metal_nodes_finish also waits for what it
+// submitted outside a stream: false when a command buffer of it failed on the device since the last call.
+void metal_nodes_flush();
+bool metal_nodes_finish();
+
 // Submits what is encoded; waits for it, too, with `wait` (the stream stays open).
 void metal_stream_submit(bool wait);
 

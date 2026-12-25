@@ -107,6 +107,25 @@ enum tsg_dsv4_fused_kind : int32_t
     // first T rows: the sum over a row's routes, in their order, of weight * down(activation(gate) * up). i0 the activation: 0 SwiGLU,
     // clamped at f0 when positive, 1 GeGLU.
     TSG_GRAPH_PROMPT_EXPERTS    = 39,
+    // A dense product of a few rows on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node): a Q8_0 matrix
+    // src[0] [K, N] times F32 rows src[1] [K, T] (strided rows) -> F32 [N, T].
+    TSG_GRAPH_DENSE_ROWS        = 40,
+    // The expert layer of a step of few rows on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node): F32 rows
+    // src[0] [H, T] (strided rows), src[1] the router: its F32 matrix [H, E] (i2 & 1) or the rows' logits [E, T]; the stacks gate and up
+    // src[2], src[3] [H, F, E] of one K-quant and down src[4] [F, H, E]; with i2 & 4 a dense Q8_0 shared expert gate, up, down
+    // src[5..7] and its gate's F32 row src[8] [H] -> F32 [H, T + scratch], the layer's output in its first T rows: over a row's i1 most
+    // probable experts, in falling order, the sum of weight * down(silu(gate x) * (up x)), plus sigmoid(src[8] x) * the shared expert.
+    // i0 T; a weight is the expert's softmax probability, over the picks' sum (at least f0) where i2 & 2, times f1.
+    TSG_GRAPH_STEP_MOE          = 41,
+    // A hyper-connection's read and write in a step of few rows on ggml_metal's tensor API (tsg_metal_step.h; no other backend
+    // builds them), i0 the streams' width n, i1 their number hc. The read: F32 streams src[0] [hc n, T], gammas src[1] [hc n],
+    // Q8_0 down src[2] [hc n, i2], inject src[3] [hc n, hc] and up src[4] [i2, hc n], f0 the norm's eps; i3 1: src[0] is a write's
+    // output, whose node has the streams' squares behind it -> F32 [n, T + scratch], the streams' gated mean in its first T
+    // rows, the write's weights [hc, T] at metal_step_hc_weights_at.
+    TSG_GRAPH_STEP_HC_READ      = 42,
+    // The write: F32 streams src[0] [hc n, T], the block's output src[1] [n, T] and weights src[2] [hc, T] -> F32 [hc n, T + 1 or more],
+    // the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows, then every stream's sum of squares [hc, T].
+    TSG_GRAPH_STEP_HC_WRITE     = 43,
 };
 
 #define TSG_TOP_K_MAX 2048
