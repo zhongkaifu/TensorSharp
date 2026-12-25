@@ -37,7 +37,9 @@ namespace InferenceWeb.Tests;
 /// legacy's (the shared executor takes integer Q8 dots for the prompt's expert groups where the legacy took float dots,
 /// DequantGroupMin);</item>
 /// <item>MLX (no legacy lane; its F32 products run at TF32 on M5): held to the managed lane's frozen values, F32 within twice
-/// the widest F32 distance between two frozen legacy lanes (2.1e-2), Q8_0 with the recorded cross-backend median 2.7e-2.</item>
+/// the widest F32 distance between two frozen legacy lanes (2.1e-2), Q8_0 with the recorded cross-backend median 2.7e-2;</item>
+/// <item>ggml_metal with TensorSharp's own kernels, which round a prompt's products another way than ggml-metal's: Q8_0 with that
+/// cross-backend median too. The lane was frozen with ggml-metal's kernels and has the gates of the others with those.</item>
 /// </list>
 /// </summary>
 internal static class DeepSeek4RuntimeGoldensTests
@@ -75,8 +77,10 @@ internal static class DeepSeek4RuntimeGoldensTests
     /// <paramref name="run"/> on <paramref name="backend"/>, against the frozen case <paramref name="frozenName"/> of the
     /// backend's lane (V4.1's YOCO variant <c>name@yoco</c> beside the exact <c>name</c>).
     /// </summary>
+    /// <param name="otherKernels">The backend runs its products on other kernels than the frozen lane did.</param>
     internal static void VerifyCase(ITestOutputHelper output, BackendType backend, string caseName, string frozenName, RuntimeRun run,
-        Func<DeepSeekGoldens.Case, Func<ModelBase, DeepSeekGoldens.Result>> scriptOf = null, string lane = null, double f32Floor = 0)
+        Func<DeepSeekGoldens.Case, Func<ModelBase, DeepSeekGoldens.Result>> scriptOf = null, string lane = null, double f32Floor = 0,
+        bool otherKernels = false)
     {
         DeepSeekGoldens.CaseSpec spec = Spec(caseName);
         lane ??= FrozenLaneOf(backend);
@@ -104,7 +108,7 @@ internal static class DeepSeek4RuntimeGoldensTests
         double worstL2 = distances.Max(d => d.L2), worstMax = distances.Max(d => d.Max);
         double median = distances.Select(d => d.L2).OrderBy(x => x).ElementAt(distances.Count / 2);
         int bitEqual = Enumerable.Range(0, result.Outputs.Count).Count(i => frozen.Outputs[i].Sha256 == MuseGlimmerGoldens.Sha(result.Outputs[i]));
-        string where = backend == BackendType.Mlx ? $"mlx vs {lane}" : lane;
+        string where = backend == BackendType.Mlx ? $"mlx vs {lane}" : otherKernels ? $"{lane}, TensorSharp's kernels" : lane;
         string line = $"{caseName} on {where}: {result.Outputs.Count} outputs, median relL2 {median:E3}, worst relL2 {worstL2:E3}, " +
             $"worst largest-difference {worstMax:E3}, {bitEqual} bit-equal; legacy chunking spread {spread:E3}; per output relL2 " +
             string.Join(" ", distances.Select(d => d.L2.ToString("E1", System.Globalization.CultureInfo.InvariantCulture)));
@@ -138,9 +142,9 @@ internal static class DeepSeek4RuntimeGoldensTests
             return;
         }
 
-        // The Q8_0 spread a lane's gates scale with: its legacy chunking spread (MLX: the recorded cross-backend median); on the
+        // The Q8_0 spread a lane's gates scale with: its legacy chunking spread (MLX, other kernels: the recorded cross-backend median); on the
         // managed lane, whose legacy chunking spread is 0 by construction (its products are row-independent), the floor 1e-3.
-        double baseSpread = backend == BackendType.Mlx ? 2.7e-2 : backend == BackendType.Cpu ? Math.Max(spread, 1e-3) : spread;
+        double baseSpread = backend == BackendType.Mlx || otherKernels ? 2.7e-2 : backend == BackendType.Cpu ? Math.Max(spread, 1e-3) : spread;
         // MLX (no legacy lane, TF32 products on M5) on V4.1, and the direct-CUDA lane, whose legacy engine's V4.1 products are
         // row-independent (its chunking spread is 0, as the managed lane's): no tighter than the legacy implementations' own median
         // distance at these outputs (where every frozen lane read the same tokens).

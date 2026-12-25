@@ -590,7 +590,8 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
         int[] lanes = [0, 1, 3];
         (List<float[]>[] Rows, long Bytes) Measure(bool strided)
         {
-            using var model = new Qwen4ExpRuntimeModel(path, backend) { StridedVerifyIndexKeysDisabledForTests = !strided };
+            // TensorSharp's step attention on ggml_metal selects inside its kernel, so it has no indices either way.
+            using var model = new Qwen4ExpRuntimeModel(path, backend) { StridedVerifyIndexKeysDisabledForTests = !strided, StepAttentionRegionDisabledForTests = true };
             var rows = Run(model, lanes);
             Assert.Equal(Kept.Length, model.BatchedSpecVerifySteps);
             return (rows, model.Census.InputBytes);
