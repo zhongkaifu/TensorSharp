@@ -802,7 +802,7 @@ namespace TensorSharp.Graph
     /// </summary>
     public sealed class GraphProgramBuilder : IGraphOpEmitter
     {
-        private readonly List<GraphNode>? _entries;
+        private List<GraphNode>? _entries;
         private readonly List<long> _outputs = new();
         private ulong _h1 = 14695981039346656037UL, _h2 = 0x9E3779B97F4A7C15UL;
         private ulong _s1 = 14695981039346656037UL, _s2 = 0x9E3779B97F4A7C15UL;
@@ -1071,6 +1071,9 @@ namespace TensorSharp.Graph
         }
 
         private bool _floatProducts;
+
+        /// <summary>Keep the signature and the counts alone of what was recorded: a plan of an equal program was found.</summary>
+        public void DropEntries() => _entries = null;
 
         public GraphProgram ToProgram(bool replayable, bool reorder)
         {

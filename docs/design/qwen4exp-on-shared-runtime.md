@@ -32,8 +32,8 @@ What the port needed in the runtime: `EmitLayerPrologue` (a layer's addition to 
 per-op layers do not implement), `FamilySpeculationRefusal`, a state factory (`CreateDeviceGdnState`; the PLE
 layer's state adds the conv history and the n-gram history, the latter as floats in a tensor so copies and
 prefix checkpoints carry it), `attention.recurrent_layers`, and `Sqr`/`Sqrt`/`Clamp` in the tensor executors.
-One trap: a replayable step is emitted twice when its signature misses the cache (the signature pass, then the
-recording), so hashing a step must use the history as of its start (the state keeps one level of undo).
+One trap: a step can be emitted more than once (a retry, or a ranked step whose signature misses the cache: the signature
+pass, then the recording), so hashing a step must use the history as of its start (the state keeps one level of undo).
 
 **Host experts (§2.5, first half).** `GraphOp.MoeHostExperts` runs a layer's routed experts from host memory at a
 pause in the program (GGML: the native `HostMoeSegment` seam, with a registered accelerator tier running the

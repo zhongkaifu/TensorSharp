@@ -570,7 +570,7 @@ namespace TensorSharp.Models
             public long ComputeBytes => (Plan as IGraphPlanCensus)?.Census?.ComputeBytes ?? 0;
 
             /// <summary>The sliding-window masks (their nodes) the built program reads; null where its step registered none. A
-            /// step that finds this graph by its signature (a hash-only trace: no program of its own, the same node numbers)
+            /// step that finds this graph by its signature (it keeps no program of its own; the same node numbers)
             /// asks it which of its masks are read (<see cref="GraphStep.SlidingFloorInWindow"/>).</summary>
             public HashSet<int> ReadNodes { get; init; }
 
@@ -2603,9 +2603,9 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// Trace <paramref name="emit"/> and run it: a replayable step first traces in hash-only
-        /// mode and replays the cached graph with the same signature (only this step's inputs are
-        /// recorded); otherwise the trace is recorded and built (and cached when replayable).
+        /// Trace <paramref name="emit"/> once and run it: a replayable step runs the cached graph of the trace's
+        /// signature, if there is one (only this step's inputs are the trace's then); otherwise the trace's program is
+        /// built (and cached when replayable).
         /// Returns the graph whose outputs hold the results (the caller disposes it when
         /// <paramref name="owned"/>), or null when the lowering met a case it does not express
         /// (nothing was run).
@@ -2674,9 +2674,8 @@ namespace TensorSharp.Models
             }
             try
             {
-                // An executor whose plans do not replay records every step once (no signature pass); a
-                // step of a kind that already ran as a recorded program streams (its ops run as they are
-                // emitted, overlapping the device): it cannot be rejected half way through.
+                // On an executor whose plans do not replay, a step of a kind that already ran as a recorded program
+                // streams (its ops run as they are emitted, overlapping the device): it cannot be rejected half way through.
                 replayable &= GraphExecutor.Capabilities.Replays;
                 string kind = null;
                 if (GraphExecutor is IStreamingGraphExecutor streaming)
@@ -2714,34 +2713,30 @@ namespace TensorSharp.Models
                         return graph;
                     }
                 }
-                if (replayable && _graphCache.Count > 0)
+                // One trace serves both: its signature finds a kept plan, and its program is built where none is kept.
+                bool timed = StepPhaseLog || _inWarmup;
+                long traceStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record: true)
+                    { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
+                outputs = emit(step);
+                if (replayable)
                 {
-                    step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record: false)
-                        { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
-                    outputs = emit(step);
                     if (_graphCache.TryGetValue(step.Signature, out graph))
                     {
                         _graphLru.Remove(step.Signature);
                         _graphLru.AddFirst(step.Signature);
                         graph.RequestEnded = false;
-                        step.AdoptReads(graph);
                         GraphReplays++;
                     }
-                    else if ((graph = TakeMovedGraph(step)) != null)
-                        step.AdoptReads(graph);
-                    else
+                    else graph = TakeMovedGraph(step);
+                    if (graph != null)
                     {
-                        step.Dispose();
-                        step = null;
+                        step.AdoptReads(graph);
+                        if (StepPhaseLog) _stepTraceTicks += System.Diagnostics.Stopwatch.GetTimestamp() - traceStart;
                     }
                 }
                 if (graph == null)
                 {
-                    bool timed = StepPhaseLog || _inWarmup;
-                    long traceStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record: true)
-                        { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
-                    outputs = emit(step);
                     long buildStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     graph = step.Build(replayable, reorder: replayable && GraphConcurrencyReorder);
                     if (timed)
@@ -6986,7 +6981,7 @@ namespace TensorSharp.Models
             }
 
             /// <summary>Whether the built program reads node <paramref name="node"/> (an op's or a region's operand, or what an
-            /// effect, output or alias names): this step's own program, or the program of the graph a hash-only trace found by
+            /// effect, output or alias names): this step's own program, or the program of the graph its trace found by
             /// its signature (<see cref="AdoptReads"/>); true while neither is known.</summary>
             private bool ProgramReads(int node) => (_adoptedReads ?? BuiltReads()) is not { } read || read.Contains(node);
 
@@ -7023,9 +7018,13 @@ namespace TensorSharp.Models
                 return read;
             }
 
-            /// <summary>A hash-only trace that found <paramref name="graph"/> by its signature takes the masks its program read
-            /// (the same node numbers: the signature covers every node and operand).</summary>
-            internal void AdoptReads(CachedGraph graph) => _adoptedReads = graph?.ReadNodes;
+            /// <summary>A trace that found <paramref name="graph"/> by its signature takes the masks its program read
+            /// (the same node numbers: the signature covers every node and operand), and keeps no program of its own.</summary>
+            internal void AdoptReads(CachedGraph graph)
+            {
+                _adoptedReads = graph?.ReadNodes;
+                _b.DropEntries();
+            }
 
             private GraphProgram _readNodesOf;
             private HashSet<int> _readNodes, _adoptedReads;

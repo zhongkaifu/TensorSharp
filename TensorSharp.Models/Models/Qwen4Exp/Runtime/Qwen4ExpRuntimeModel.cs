@@ -1262,7 +1262,7 @@ namespace TensorSharp.Models
             PleSpec p = Ple;
             var ids = new int[(long)step.Rows * p.Heads];
             HashPleRows(step, layer, ids);
-            // A replayable step that misses the graph cache is emitted twice (its signature, then its recording).
+            // A step of several ranks is emitted once a rank, and again where it finds no plan (its signature, then its recording).
             if (_pleLast is { } last && last.Rows.Format == format && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
             PleRows embedded = TakePrefetchedPleRows(step, ids, format)
                 ?? ReadPleInput(ids, format, ref _plePackedRows, !step.IsDecode && !step.RecurrentSnapshots && step.Rows > step.Sequences, destination);
@@ -1406,8 +1406,8 @@ namespace TensorSharp.Models
             private readonly int[] _tokens, _undoTokens;
             private int _count, _next;
             private bool _stale;
-            // The history before the last hashed step: a step's emission may run twice (a replayable step's
-            // signature pass, then its recording), and both must hash with the history as of its start.
+            // The history before the last hashed step: a step's emission may run more than once (a retry, or a ranked step's
+            // signature pass and its recording), and each must hash with the history as of its start.
             private int _undoCount, _undoNext, _lastStart = -1;
             // The rotary position (T, H, W) of the last PositionRing cells, by cell modulo the ring: QSA rotates a block's
             // pooled key at its first cell's position, which an earlier step may have written (media cells and the text
