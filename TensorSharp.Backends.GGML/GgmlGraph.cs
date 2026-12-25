@@ -477,20 +477,18 @@ namespace TensorSharp.GGML
 
         /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes (those it had for the
         /// allocator alone included), those that run a kernel, the leaves every run uploads besides its inputs and their bytes, the
-        /// state leaves it downloads and their bytes, and the device bytes it keeps for its intermediates between runs (0 from a
-        /// native library that does not report them). Null before the graph is built (on its first run) or with a native library
-        /// that has no census.</summary>
+        /// state leaves it downloads and their bytes, the device bytes it keeps for its intermediates between runs, and the nodes
+        /// whose results start off a cache line (both 0 from a native library that does not report them). Null before the graph is
+        /// built (on its first run) or with a native library that has no census.</summary>
         public unsafe long[] Census()
         {
             if (_handle == IntPtr.Zero || !IsBuilt || s_noCensus) return null;
-            long* values = stackalloc long[7];
-            values[6] = 0;
+            long* values = stackalloc long[8];
+            values[6] = values[7] = 0;
             try
             {
-                int written = GgmlNative.TSGgml_GraphCensus(_handle, values, 7);
-                return written >= 6
-                    ? new[] { values[0], values[1], values[2], values[3], values[4], values[5], written >= 7 ? values[6] : 0 }
-                    : null;
+                int written = GgmlNative.TSGgml_GraphCensus(_handle, values, 8);
+                return written >= 6 ? new System.ReadOnlySpan<long>(values, 8).ToArray() : null;
             }
             catch (EntryPointNotFoundException)
             {

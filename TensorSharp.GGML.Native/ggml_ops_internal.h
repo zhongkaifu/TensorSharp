@@ -2307,6 +2307,11 @@ namespace tsg
 
     bool is_pointer_aligned(const void* ptr, std::size_t alignment);
     std::size_t get_host_ptr_alignment(ggml_backend_t backend, ggml_backend_dev_t dev);
+    // An allocator for graphs that `backend` computes. On ggml_metal every tensor it places starts at a cache line (128 bytes).
+    // ggml-metal's buffers place them at 32, so a small tensor whose size depends on a step's rows moved all that follow it off
+    // the lines, and a matrix product that writes there takes up to 1.4 times as long (M5 Pro, [2048 -> 8192]: 3.9 against 2.7 ms
+    // for 2,489 rows, by nothing but the address).
+    ggml_gallocr_t new_graph_allocator(ggml_backend_t backend);
     bool prefers_device_local_cache(ggml_backend_dev_t dev);
     bool can_use_host_ptr_buffer(ggml_backend_t backend, ggml_backend_dev_t dev, const void* ptr, std::size_t size);
     bool host_ptr_buffer_capable(ggml_backend_t backend, ggml_backend_dev_t dev, const void* ptr, std::size_t size);

@@ -7622,7 +7622,7 @@ namespace
             g->built = true;
             return true;
         }
-        g->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(graph_backend(g)));
+        g->galloc = new_graph_allocator(graph_backend(g));
         if (g->galloc == nullptr || !ggml_gallocr_alloc_graph(g->galloc, g->graph))
         {
             set_last_error("graph builder: failed to allocate the graph's compute memory.");
@@ -9699,14 +9699,15 @@ TSG_EXPORT std::int64_t TSGgml_GreedyFullRows()
 // out[3] the leaves in compute memory every run uploads besides its inputs (upload_run_inputs) and their bytes, out[4] and
 // out[5] the state leaves every run downloads after it and their bytes; with room for a seventh, out[6] the device bytes the
 // graph keeps for its intermediates between runs (a replayable graph's own compute allocator; 0 for a one-shot graph, which
-// borrows the shared one), which the decoder's graph cache bounds by. Reads the graph only. Returns the values written: 6 or
-// 7, or 0 before the graph is built (on its first run).
+// borrows the shared one), which the decoder's graph cache bounds by; with room for an eighth, out[7] the results of its nodes
+// that start off a 128-byte cache line (none on ggml_metal: new_graph_allocator). Reads the graph only. Returns the values
+// written: 6 to 8, or 0 before the graph is built (on its first run).
 TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
 {
     auto* g = static_cast<TsgGraph*>(handle);
     if (g == nullptr || out == nullptr || n < 6 || !g->built || g->graph == nullptr) return 0;
     const int nodes = ggml_graph_n_nodes(g->graph);
-    std::int64_t kernels = 0;
+    std::int64_t kernels = 0, off_lines = 0;
     for (int i = 0; i < nodes; i++)
     {
         const ggml_tensor* t = ggml_graph_node(g->graph, i);
@@ -9714,6 +9715,7 @@ TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
             || t->op == GGML_OP_TRANSPOSE || ggml_is_empty(t))
             continue;
         kernels++;
+        if (t->view_src == nullptr && reinterpret_cast<std::uintptr_t>(t->data) % 128 != 0) off_lines++;
     }
     std::int64_t uploads = 0, upload_bytes = 0, downloads = 0, download_bytes = 0;
     for (const Leaf& leaf : g->leaves)
@@ -9733,7 +9735,9 @@ TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
     out[5] = download_bytes;
     if (n < 7) return 6;
     out[6] = g->galloc != nullptr ? static_cast<std::int64_t>(ggml_gallocr_get_buffer_size(g->galloc, 0)) : 0;
-    return 7;
+    if (n < 8) return 7;
+    out[7] = off_lines;
+    return 8;
 }
 
 // Make `node`'s result live in `base`'s buffer at `offset` bytes (an in-place state update).

@@ -1087,6 +1087,41 @@ namespace tsg
         return 16384;
     }
 
+#if defined(TSG_GGML_USE_METAL)
+    namespace
+    {
+        constexpr std::size_t kCacheLine = 128;
+
+        // ggml-metal's buffer type (the context) with another alignment: its buffers are ggml-metal's own.
+        ggml_backend_buffer_type_t metal_type(ggml_backend_buffer_type_t t) { return static_cast<ggml_backend_buffer_type_t>(t->context); }
+        ggml_backend_buffer_type_t whole_lines(ggml_backend_buffer_type_t metal)
+        {
+            static ggml_backend_buffer_type lines = [metal] {
+                ggml_backend_buffer_type t = {};
+                t.iface.get_name = [](ggml_backend_buffer_type_t t) { return ggml_backend_buft_name(metal_type(t)); };
+                t.iface.alloc_buffer = [](ggml_backend_buffer_type_t t, std::size_t size) { return ggml_backend_buft_alloc_buffer(metal_type(t), size); };
+                t.iface.get_alignment = [](ggml_backend_buffer_type_t) { return kCacheLine; };
+                t.iface.get_max_size = [](ggml_backend_buffer_type_t t) { return ggml_backend_buft_get_max_size(metal_type(t)); };
+                t.iface.get_alloc_size = [](ggml_backend_buffer_type_t t, const ggml_tensor* tensor) { return ggml_backend_buft_get_alloc_size(metal_type(t), tensor); };
+                t.iface.is_host = [](ggml_backend_buffer_type_t t) { return ggml_backend_buft_is_host(metal_type(t)); };
+                t.device = metal->device;
+                t.context = metal;
+                return t;
+            }();
+            return &lines;
+        }
+    }
+#endif
+
+    ggml_gallocr_t new_graph_allocator(ggml_backend_t backend)
+    {
+        ggml_backend_buffer_type_t type = ggml_backend_get_default_buffer_type(backend);
+#if defined(TSG_GGML_USE_METAL)
+        if (g_backend_type == BACKEND_TYPE_METAL && !ggml_backend_is_cpu(backend)) type = whole_lines(type);
+#endif
+        return ggml_gallocr_new(type);
+    }
+
     DeviceStaticProps get_device_static_props(ggml_backend_dev_t dev)
     {
         static std::mutex s_mutex;
@@ -1841,7 +1876,7 @@ namespace tsg
         }
         auto& slot = g_moe_stream_gallocr_slots[::tsg::g_active_rank];
         std::lock_guard<std::mutex> lock(slot.mutex);
-        ggml_gallocr_t measure = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+        ggml_gallocr_t measure = new_graph_allocator(g_backend);
         if (measure == nullptr) return false;
         // A fresh measuring allocator is essential: reserve_n_size frees the
         // allocator's old buffer, and must not touch the reusable live buffer.
@@ -1884,7 +1919,7 @@ namespace tsg
         }
         if (slot.gallocr == nullptr)
         {
-            slot.gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+            slot.gallocr = new_graph_allocator(g_backend);
             if (slot.gallocr == nullptr)
                 return false;
         }

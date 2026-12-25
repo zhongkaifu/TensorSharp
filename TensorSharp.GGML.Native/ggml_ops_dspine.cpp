@@ -251,7 +251,7 @@ namespace
                 ggml_set_output(root);
             }
         }
-        galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+        galloc = new_graph_allocator(g_backend);
         if (galloc == nullptr || !ggml_gallocr_alloc_graph(galloc, graph))
         {
             if (galloc != nullptr) { ggml_gallocr_free(galloc); galloc = nullptr; }
