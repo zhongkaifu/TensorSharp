@@ -180,10 +180,16 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   Sending `"tool_choice": "none"` drops the tools, so a request that still
   carries its tool catalog can ask for JSON after a tool round. Requested
   skills are allowed and are written into the prompt instead of being offered
-  as tools. The prompt instruction and output validation still run alongside
-  the grammar, and a non-conforming result returns HTTP 422 on a non-streaming
-  or buffered response (`json_schema`); a streamed `json_object` is filtered to
-  the balanced object but not validated.
+  as tools. The prompt instruction still runs alongside the grammar.
+- **A whole reply is validated, a streamed one is not held for it.** A
+  non-streaming reply that does not conform returns HTTP 422. A streamed reply
+  is sent as it is generated, in the model's own spacing, because the grammar
+  has already shaped every piece; when `max_tokens` cuts it short, the stream
+  ends with finish reason `length`. A streamed `json_schema` reply is still
+  collected, validated and sent in one piece (or answered with HTTP 422) where
+  its grammar does not apply from the first token: with `"think": true`, when no
+  grammar could be built, with a block-diffusion model, and when the answer is
+  held for its knowledge sources. There its reasoning is not streamed either.
 - **`response_format` with `"think": true`** is accepted only on families whose
   protocol declares where the answer starts after reasoning. These include
   Gemma 4, Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Qwen4, LFM3, GPT-OSS,

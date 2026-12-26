@@ -728,21 +728,19 @@ public sealed partial class OpenAIChatAdapter
         SpokenCompletion? spoken = null,
         bool timingsPerToken = false)
     {
-        // Only the strict json_schema path must buffer the whole response so it
-        // can be schema-normalized before anything is sent to the client. Plain
-        // json_object streams incrementally like a normal completion (this is
-        // what OpenAI does too) so its time-to-first-token reflects prefill
-        // latency instead of the full decode.
-        bool bufferForStructured = responseFormat != null
-            && responseFormat.Kind == StructuredOutputKind.JsonSchema;
-
-        if (!bufferForStructured)
+        // Structured replies stream as they are generated, like any other (this is what
+        // OpenAI does too), so their first token arrives when the prompt is done. Only a
+        // json_schema reply that nothing shapes from its first token is collected and
+        // checked before anything is sent (StreamsSchemaReply), which is known once the
+        // constraint is made: until then no header is sent for it.
+        bool strict = responseFormat?.Kind == StructuredOutputKind.JsonSchema;
+        if (!strict)
             SseWriter.ApplyHeaders(ctx.Response);
 
         if (!HostedModelGuard.TryEnsureHostedModelLoaded(_svc, modelName,
                 _options.StartupModelPath, _options.StartupMmProjPath, _options.DefaultBackend, out string loadError))
         {
-            if (bufferForStructured)
+            if (strict)
             {
                 ctx.Response.StatusCode = 404;
                 await ctx.Response.WriteAsJsonAsync(new { error = new { message = loadError, type = "invalid_request_error" } }).ConfigureAwait(false);
@@ -759,6 +757,9 @@ public sealed partial class OpenAIChatAdapter
 
         samplingConfig = WithStructuredOutputConstraint(samplingConfig, responseFormat, openaiThink);
         samplingConfig = WithToolCallGrammar(samplingConfig, toolGrammar, openaiThink);
+        bool bufferForStructured = strict && !StreamsSchemaReply(samplingConfig, knowledge);
+        if (strict && !bufferForStructured)
+            SseWriter.ApplyHeaders(ctx.Response);
 
         // With the constraint in place and before it has seen a token: a reply it shapes
         // from token 0 needs no parser for stray reasoning, and the pipeline primes none.
@@ -793,12 +794,10 @@ public sealed partial class OpenAIChatAdapter
             parser.StreamWithoutHolding();
         }
 
-        // json_object streams incrementally: strip code fences / leading prose /
-        // stray tags and keep only the balanced JSON object, matching the clean
-        // shape the buffered non-streaming path emits. (json_schema still buffers
-        // and schema-normalizes via bufferForStructured.)
-        var jsonObjectFilter = (!bufferForStructured && responseFormat != null
-            && responseFormat.Kind == StructuredOutputKind.JsonObject)
+        // A structured reply that streams: strip code fences / leading prose / stray
+        // tags and keep only the balanced JSON object, matching the clean shape the
+        // buffered and non-streaming paths emit.
+        var jsonObjectFilter = responseFormat != null && !bufferForStructured
             ? new StreamingJsonObjectFilter() : null;
 
         // Pulled by hand: a spoken reply streams its speech while the next update is on its way (a tool's run).
@@ -990,6 +989,16 @@ public sealed partial class OpenAIChatAdapter
         SpeechReplyStore.Entry entry = await spoken.FinishAsync(logger).ConfigureAwait(false);
         return spoken.WholeAudio(entry);
     }
+
+    /// <summary>
+    /// Whether a <c>json_schema</c> reply can be sent as it is generated: its grammar applies from the first token, so every
+    /// piece already belongs to a document of the schema and the end has nothing to correct (<c>max_tokens</c> can still cut
+    /// it short, which the finish reason says). The others are collected, checked, normalized and sent at once: where the
+    /// grammar waits for the end of the reasoning, which a model may never write; where none could be built; from a
+    /// block-diffusion model, which does not sample token by token; and an answer that is held for its sources anyway.
+    /// </summary>
+    private bool StreamsSchemaReply(SamplingConfig? samplingConfig, KnowledgeProtocolRequest knowledge)
+        => samplingConfig?.Grammar?.IsActive == true && !knowledge.Enabled && !_svc.IsDiffusionModel;
 
     private async Task<bool> FlushStructuredCompletionAsync(
         HttpContext ctx,

@@ -16,10 +16,10 @@ namespace TensorSharp.Server.StreamingWriters;
 /// Incrementally extracts the first balanced JSON object from a model's
 /// streamed output, dropping anything before the opening <c>{</c> (markdown
 /// code fences, leading prose, stray special tags) and anything after the
-/// matching <c>}</c> (closing fences, trailing tags). This lets
-/// <c>response_format: { "type": "json_object" }</c> stream token-by-token —
-/// so time-to-first-token reflects prefill latency rather than the full
-/// decode — while still delivering clean JSON, the same shape the buffered
+/// matching <c>}</c> (closing fences, trailing tags). This lets a
+/// <c>response_format</c> reply stream token-by-token — so time-to-first-token
+/// reflects prefill latency rather than the full decode — while still
+/// delivering clean JSON, the same shape the buffered
 /// non-streaming path produces via <c>StructuredOutputValidator</c>.
 ///
 /// Brace counting is string- and escape-aware so braces inside string values

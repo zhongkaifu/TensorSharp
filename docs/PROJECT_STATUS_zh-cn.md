@@ -426,7 +426,7 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   - `TS_BATCHED_N1_FAST_PATH`（单个请求总在模型支持处走融合单序列 decode）、`TS_FUSED_LAYER_PREFILL` 与
     `TS_GEMMA4_FORCE_UNFUSED`（融合逐层 prefill 总在后端支持处运行）、`TS_PAGED_ATTN_KERNEL`（Mistral 3 与
     Hunyuan Dense 在 GGML 后端走原生分页注意力，其他后端走托管实现）以及 `TS_STRUCTURED_STREAM_BUFFER`
-    （`json_object` 流式输出，只有 `json_schema` 缓冲整个响应）；
+    （结构化回复流式输出，只有语法不从首个 token 起生效的 `json_schema` 回复才缓冲整个响应）；
   - `TS_RETAINED_FUSED_CACHE` 与 `TS_PREFIX_CHECKPOINTS`：它们是 `TS_RETAINED_FUSED_CACHE_MAX=0` 与
     `TS_PREFIX_CHECKPOINTS_MAX=0` 的第二种写法，后两者分别关闭结束状态保留与共享前缀检查点；
   - `TS_GEMMA4_BATCHED_CAPS`：Gemma 4 的批量 decode（现为共享解码运行时的批处理图步骤）始终覆盖

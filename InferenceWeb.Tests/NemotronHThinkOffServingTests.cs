@@ -275,6 +275,59 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         Assert.Equal(3, parsed.RootElement.GetProperty("count").GetInt32());
     }
 
+    private const string CountFormat = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"count\",\"strict\":true,"
+        + "\"schema\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"unit\":{\"type\":\"string\"}},"
+        + "\"required\":[\"count\",\"unit\"],\"additionalProperties\":false}}}";
+
+    /// <summary>
+    /// A json_schema reply its grammar shapes from the first token is sent as it is generated: many deltas, in the model's
+    /// own spelling. It was held until complete, so its first text took as long as the whole reply. One that
+    /// <c>max_tokens</c> cuts short ends its stream with the finish reason "length"; the whole reply to the same request
+    /// is refused, as it cannot be parsed.
+    /// </summary>
+    [Theory]
+    [InlineData(900)]
+    [InlineData(20)]
+    public async Task ASchemaReply_StreamsAsItIsGenerated(int maxTokens)
+    {
+        const string Json = "{\"count\": 7,\n \"unit\": \"pages\"}";
+        string sse = await OpenAIChat(Json + "\n", stream: true, loop: false, CountFormat, maxTokens: maxTokens);
+
+        List<string> deltas = SseData(sse).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0).ToList();
+        Assert.Equal(maxTokens < Json.Length ? Json[..maxTokens] : Json, string.Concat(deltas));
+        Assert.True(deltas.Count >= 10, $"{deltas.Count} content deltas: the reply was held");
+        Assert.Contains("\"finish_reason\":\"" + (maxTokens < Json.Length ? "length" : "stop") + "\"", sse);
+
+        string whole = await OpenAIChat(Json, stream: false, loop: false, CountFormat, maxTokens: maxTokens);
+        if (maxTokens < Json.Length)
+            Assert.Contains("invalid_response_error", whole);
+        else
+            Assert.Equal("{\"count\":7,\"unit\":\"pages\"}", At(JsonDocument.Parse(whole).RootElement, "choices", 0, "message", "content"));
+    }
+
+    /// <summary>
+    /// With thinking on the grammar waits for the end of the reasoning, which the reply may never write: until then nothing
+    /// holds the text to the schema, so it is collected and checked, and the client gets one valid document or an error,
+    /// never a stream of something else.
+    /// </summary>
+    [Theory]
+    [InlineData("I count.</think>{\"count\": 7, \"unit\": \"p\"}", 900, true)]
+    [InlineData("I count.</think>{\"count\": 7, \"unit\": \"p\"}", 30, false)]
+    [InlineData("I count, and it is {\"count\": \"seven\"}", 900, false)]
+    public async Task ASchemaReplyAfterReasoning_IsCheckedBeforeItIsSent(string script, int maxTokens, bool conforms)
+    {
+        string body = await OpenAIChat(script, stream: true, loop: false, "\"think\":true," + CountFormat, maxTokens: maxTokens);
+
+        if (!conforms)
+        {
+            Assert.Contains("invalid_response_error", body);
+            Assert.DoesNotContain("data: ", body);
+            return;
+        }
+        List<string> deltas = SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0).ToList();
+        Assert.Equal("{\"count\":7,\"unit\":\"p\"}", Assert.Single(deltas));
+    }
+
     [Fact]
     public void AReplyConstrainedFromItsFirstToken_IsNeverPrimedForStrayReasoning()
     {
@@ -623,9 +676,10 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         string format = kind == "json_object" ? "{\"type\":\"json_object\"}"
             : "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"count\",\"strict\":true,\"schema\":{\"type\":\"object\","
               + "\"properties\":{\"count\":{\"type\":\"integer\"}},\"required\":[\"count\"],\"additionalProperties\":false}}}";
-        (string text, _, string body) = await Muse("chat", stream, loop: false, "{\"count\":7}", "\"response_format\":" + format);
+        (string text, int pieces, string body) = await Muse("chat", stream, loop: false, "{\"count\":7}", "\"response_format\":" + format);
 
         Assert.Equal("{\"count\":7}", text);
+        Assert.True(stream ? pieces >= 5 : pieces == 1, $"{pieces} pieces");
         Assert.DoesNotContain("reasoning_content\":\"", body);
         Assert.Contains(MuseDirectAnswer + "{\"count\":7}", _muse!.Fed.ToString());
     }
