@@ -32,9 +32,15 @@ NUM = r"-?\d[\d,]*(?:\.\d+)?"
 
 
 def last_number(text):
+    """The number a reply ends with: the boxed one, a last line that is nothing else (what the tasks ask for), the one after the
+    last "answer", or the last of the text."""
     boxed = re.findall(r"\\boxed\{([^{}]*)\}", text)
     if boxed and re.search(NUM, boxed[-1]):
         text = boxed[-1]
+    lines = [line for line in text.splitlines() if line.strip()]
+    alone = lines and re.fullmatch(r"[\s*_$`\\()\[\]]*(" + NUM + r")[\s*_$`%.\\()\[\]]*", lines[-1])
+    if alone:
+        return float(alone.group(1).replace(",", ""))
     marked = re.findall(r"answer\s*(?:is|:)?\s*\**\s*[^\d\-]{0,12}(" + NUM + ")", text, re.I)
     found = marked or re.findall(NUM, text)
     return float(found[-1].replace(",", "")) if found else None

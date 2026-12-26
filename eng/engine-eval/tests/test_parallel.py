@@ -1,5 +1,6 @@
 """Tests of the parallel suite: the load generators and the error kinds against the stand-in engine (real HTTP), the
 scorers and every scenario against a scripted client, and run.py --suites parallel with summarize.py end to end."""
+import importlib.util
 import json
 import os
 import re
@@ -513,6 +514,18 @@ class ScenarioTests(unittest.TestCase):
             self.assertFalse(tool_job["check"](answer("About 37,000 yen."))[0])
             ctx.capabilities = {"json_schema"}
             self.assertNotIn("tools", [j["row"]["category"] for j in parallel.task_set(ctx).jobs])
+
+    def test_the_task_evaluation_reads_the_number_a_reply_ends_with(self):
+        script = driver.repo_file("eng/validation/openai-task-eval.py")
+        if script is None:
+            self.skipTest("the repository's task evaluation is not here")
+        spec = importlib.util.spec_from_file_location("task_eval", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for reply, want in ((r"So $$a + b = \boxed{17}$$", 17), ("## Final Answer\n\na = 5, b = 12, so a + b = 17\n\n**17**", 17),
+                            ("**Final answer:**\n6633 + 2842 - 945 = 8530\n\n8530", 8530), ("The answer is 1,250.\n\nThat is 5 a day.", 1250),
+                            ("5 + 7\n\n$12.50", 12.5), ("It takes 3 hours, or 180 minutes.", 180), ("None.", None)):
+            self.assertEqual(module.last_number(reply), want, reply)
 
 
 class LaunchTests(unittest.TestCase):
