@@ -13,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.ProtocolAdapters;
@@ -329,6 +330,27 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     }
 
     /// <summary>
+    /// A schema that no grammar can be made of (bounds that contradict each other here; definitions that chain thousands deep) is not
+    /// refused, and its reply is checked when it has ended. With thinking on that request failed (HTTP 500).
+    /// </summary>
+    [Theory]
+    [InlineData(false, "{\"x\": null}", true)]
+    [InlineData(true, "I count.</think>{\"x\": null}", true)]
+    [InlineData(true, "I count.</think>{\"x\": 7}", false)]
+    public async Task ASchemaWithoutAGrammar_IsCheckedWhenTheReplyHasEnded(bool think, string script, bool conforms)
+    {
+        const string Schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"minLength\":4,\"maxLength\":2}]}},"
+            + "\"required\":[\"x\"],\"additionalProperties\":false}";
+        Assert.Throws<GrammarParseException>(() => Grammar.FromJsonSchema(Schema));
+        string body = await OpenAIChat(script, stream: false, loop: false, (think ? "\"think\":true," : "")
+            + "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bounds\",\"strict\":true,\"schema\":" + Schema + "}}");
+        if (conforms)
+            Assert.Equal("{\"x\":null}", At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
+        else
+            Assert.Contains("invalid_response_error", body);
+    }
+
+    /// <summary>
     /// A stop string may end the reply inside the document, and its finish reason would say "stop" as for a whole one; and a schema whose
     /// root also allows null may get a reply that a stream of objects would send nothing of, as if all were well. Such a reply is
     /// collected and checked: the client gets one valid document, or an error, and no part of anything else.
@@ -393,7 +415,8 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         Assert.Contains(varied, stream ? OpenAIDeltas(body).Content : At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
 
         // Without a schema the same model's reply that never closes the block is cut there.
-        using JsonDocument cut = JsonDocument.Parse(await OpenAIChat("I count: " + varied + varied, stream: false, loop: false, maxTokens: MaxTokens, glm: true));
+        using JsonDocument cut = JsonDocument.Parse(await OpenAIChat("I count: " + varied + varied, stream: false, loop: false, maxTokens: MaxTokens,
+            glm: true, msPerToken: 1));
         Assert.Equal("length", At(cut.RootElement, "choices", 0, "finish_reason"));
         // (Some more tokens may have been drawn before the cut reaches the engine.)
         Assert.InRange(cut.RootElement.GetProperty("usage").GetProperty("completion_tokens").GetInt32(), Budget, MaxTokens - 1);
@@ -821,12 +844,12 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     // ---------------------------------------------------------------- surfaces
 
     private Task<string> OpenAIChat(string script, bool stream, bool loop, string extra = "", bool lfm3 = false,
-        int maxTokens = 900, bool glm = false)
+        int maxTokens = 900, bool glm = false, int msPerToken = 0)
     {
         string request = "{\"model\":\"probe.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"How many lines?\"}],"
             + "\"max_tokens\":" + maxTokens + ",\"stream\":" + (stream ? "true" : "false") + LoopField(loop)
             + (extra.Length == 0 ? "" : "," + extra) + "}";
-        return Invoke(Service(script, lfm3: lfm3, glm: glm), request, Options(skills: false),
+        return Invoke(Service(script, msPerToken, lfm3: lfm3, glm: glm), request, Options(skills: false),
             (svc, options, ctx) => new OpenAIChatAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(),
                 NullLoggerFactory.Instance).ChatCompletionsAsync(ctx));
     }

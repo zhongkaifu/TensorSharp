@@ -613,8 +613,8 @@ public sealed partial class OpenAIChatAdapter
     /// are simply not available to sample.
     /// <para>
     /// Falls back to the first-token constraint if a grammar cannot be built
-    /// (an exotic schema, say): a request that degrades to that is far better
-    /// than one that 500s.
+    /// (an exotic schema, say), or with thinking on to the check of the complete
+    /// reply: a request that degrades to that is far better than one that 500s.
     /// </para>
     /// </remarks>
     private SamplingConfig? WithStructuredOutputConstraint(
@@ -657,13 +657,12 @@ public sealed partial class OpenAIChatAdapter
         }
         catch (Exception ex)
         {
-            if (enableThinking && !string.IsNullOrEmpty(
-                ChatProtocolRegistry.For(_svc.Architecture)?.ThinkingGrammarActivationTrigger))
-                throw new InvalidOperationException("Cannot construct the delayed JSON grammar required for thinking output.", ex);
+            // A reply that reasons first has no first token to hold to the document. It is checked at its end, as every such reply is.
+            bool reasonsFirst = enableThinking && HasDelayedThinkingGrammar(_svc.Architecture);
             _loggerFactory.CreateLogger("TensorSharp.Server.OpenAI.StructuredOutput")
-                .LogWarning(ex,
-                    "Could not build a grammar for {Kind}; falling back to the " +
-                    "first-token constraint.", responseFormat.Kind);
+                .LogWarning(ex, "Could not build a grammar for {Kind}; falling back to {Fallback}.", responseFormat.Kind,
+                    reasonsFirst ? "the check of the complete reply" : "the first-token constraint");
+            if (reasonsFirst) return samplingConfig;
         }
 
         return WithJsonFirstTokenConstraint(samplingConfig, responseFormat);
