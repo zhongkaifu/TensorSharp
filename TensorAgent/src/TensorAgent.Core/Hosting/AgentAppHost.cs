@@ -3141,6 +3141,11 @@ public sealed class AgentAppHost : IDisposable
                             // model was loading was remembered with the algorithm chosen before the
                             // draft head was known, and must not outlive this decision.
                             ModelService.EngineHost.UpdateSpeculation(SpeculationOptions.FromEnvironment());
+                            // The drafter's windows, and prompt lookup beside it, are sized from what a step costs on this
+                            // machine: measured by the first load of a model with a build (some seconds), read by the
+                            // others. Not on a phone, where it would take GPU time and memory from the first message.
+                            if (draftAttached && Paths.DeviceClass == DeviceClass.Desktop)
+                                ModelService.EngineHost.PrepareSpeculation(directory: Paths.SpeculationCostsDirectory);
                             if (draftHead is not null && !draftAttached)
                                 HostLog.LogWarning("{Model}: the draft head {File} did not attach ({Reason}); speculating with {Algorithm} instead",
                                     model.Id, Path.GetFileName(draftHead), ModelService.DraftHeadActivationError ?? "no reason given", algorithm);
@@ -3751,6 +3756,10 @@ public sealed record AgentPaths(string DataRoot, string CacheRoot)
     /// inside a model's own directory, which the store's completeness check walks.</summary>
     public string PrefixCheckpointDirectoryFor(CatalogModel model)
         => Path.Combine(CacheRoot, "prefix-cache", model.Id);
+
+    /// <summary>What a speculative step costs with each model here (a cache: a table that is not there is measured again).</summary>
+    public string SpeculationCostsDirectory => Path.Combine(CacheRoot, "speculation-costs");
+
     public string InstalledSkillsDirectory => Path.Combine(DataRoot, "skills");
     /// <summary>The directory the catalog's file servers (filesystem, git) are given: the user's own
     /// files, so durable data rather than cache.</summary>

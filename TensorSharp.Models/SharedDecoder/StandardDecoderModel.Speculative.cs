@@ -511,7 +511,7 @@ namespace TensorSharp.Models
             using (TensorSharp.Runtime.StartupTimeline.Begin("pooled slots"))
                 WarmPooledSlot();
             using (TensorSharp.Runtime.StartupTimeline.Begin("speculation costs"))
-                LoadOrCalibrateSpeculationCosts();
+                PrepareSpeculation(SpeculationOptions.FromEnvironment());
             using (TensorSharp.Runtime.StartupTimeline.Begin("configured verifier profile"))
                 WarmConfiguredSpeculativeVerifier();
         }

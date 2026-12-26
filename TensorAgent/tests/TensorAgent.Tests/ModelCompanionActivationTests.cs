@@ -84,6 +84,37 @@ public sealed class ModelCompanionActivationTests : IDisposable
         Assert.Equal(2, loads.Count);
     }
 
+    /// <summary>On a desktop a loaded drafter's windows are sized from what a step costs on the machine, before the first request and with the
+    /// options its engine will run with. Nothing is measured without a drafter, nor on a phone.</summary>
+    [Theory]
+    [InlineData(DeviceClass.Desktop, true, 1)]
+    [InlineData(DeviceClass.Desktop, false, 0)]
+    [InlineData(DeviceClass.Phone, true, 0)]
+    public void ADraftersStepsArePricedOnceADesktopHasLoadedIt(DeviceClass device, bool draft, int times)
+    {
+        SpeculationPolicy.UseLaunchEnvironment(null, null);
+        CatalogModel original = ModelCatalog.Find("qwen3.5-9b-iq4xs")!;
+        CatalogFile weights = original.Weights with { Bytes = 32 };
+        CatalogFile companion = new(CatalogFileRole.Draft, "draft.gguf", "", 32, "", Optional: true);
+        CatalogModel model = original with { Files = new[] { weights, companion }, KvCacheDtype = "f16", DraftTuning = null };
+        FakeModel? loaded = null;
+        var service = new ModelService(NullLogger<ModelService>.Instance, (path, _, _, head) => loaded = new FakeModel(path, head is not null));
+        var paths = new AgentPaths(Path.Combine(_root, "data"), Path.Combine(_root, "cache")) { DeviceClass = device };
+        using var host = new AgentAppHost(paths, modelService: service, backends: new[] { new BackendOption("cpu", "CPU") });
+        Directory.CreateDirectory(host.Models.DirectoryFor(model));
+        WriteGguf(host.Models.PathFor(model, weights));
+        if (draft) WriteGguf(host.Models.PathFor(model, companion));
+
+        Assert.Equal("cpu", host.UseModel(model, warmAfterwards: false));
+        Assert.Equal(draft, host.CatalogDraftHeadAttached);
+        Assert.Equal(times, loaded!.Prepared.Count);
+        foreach ((SpeculationOptions options, string? directory) in loaded.Prepared)
+        {
+            Assert.Equal((true, SpeculatorRegistry.Auto), (options.Enabled, options.SpeculatorName));
+            Assert.Equal(paths.SpeculationCostsDirectory, directory);
+        }
+    }
+
     private static void WriteGguf(string path)
     {
         using var writer = new BinaryWriter(File.Create(path));
@@ -142,6 +173,8 @@ public sealed class ModelCompanionActivationTests : IDisposable
         }
 
         public DraftHeadKind DraftHeadKind { get; }
+        public List<(SpeculationOptions Options, string? Directory)> Prepared { get; } = new();
+        public override void PrepareSpeculation(SpeculationOptions options, string? directory = null) => Prepared.Add((options, directory));
         public string? ProjectorPath { get; private set; }
         public bool IsVisionEncoderLoaded => ProjectorPath is not null;
         public bool Disposed { get; private set; }

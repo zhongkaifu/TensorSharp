@@ -123,6 +123,34 @@ public sealed class InferenceEngineHostRebuildTests : IDisposable
         Assert.Null(host.PendingSpeculation);
     }
 
+    /// <summary>A model loaded without the server's warm-up sizes its speculation before its first request: with the environment's options
+    /// or the caller's, never under an engine, whose requests keep state on the model, and without failing the load.</summary>
+    [Fact]
+    public void ALoadedModelsSpeculationIsPreparedBeforeItsEngineAndNotAfter()
+    {
+        SnapshotFakeModel model = null;
+        using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) => model = new SnapshotFakeModel(path, "shape"));
+        using var host = new InferenceEngineHost(lifecycle, NullLogger.Instance) { SchedulerConfigOverride = SmallConfig() };
+        host.PrepareSpeculation();   // no model: nothing to prepare
+
+        lifecycle.LoadModel(WriteMinimalGguf("a.gguf"), null, "cpu");
+        host.PrepareSpeculation();
+        var options = new TensorSharp.Runtime.Speculative.SpeculationOptions { Enabled = true };
+        host.PrepareSpeculation(options, _dir);
+        Assert.Equal(2, model.Prepared.Count);
+        Assert.NotNull(model.Prepared[0].Options);
+        Assert.Null(model.Prepared[0].Directory);
+        Assert.Same(options, model.Prepared[1].Options);
+        Assert.Equal(_dir, model.Prepared[1].Directory);
+
+        model.PreparingFails = true;
+        host.PrepareSpeculation();
+        Assert.Equal(3, model.Prepared.Count);
+        Assert.NotNull(host.TryGetEngine());
+        host.PrepareSpeculation();
+        Assert.Equal(3, model.Prepared.Count);
+    }
+
     private static SchedulerConfig SmallConfig() => new()
     {
         MaxNumBatchedTokens = 64,
@@ -154,6 +182,8 @@ public sealed class InferenceEngineHostRebuildTests : IDisposable
         public bool Disposed;
         public string Fingerprint;
         public int PrefixCacheAttachments;
+        public readonly List<(TensorSharp.Runtime.Speculative.SpeculationOptions Options, string Directory)> Prepared = new();
+        public bool PreparingFails;
 
         public SnapshotFakeModel(string ggufPath, string fingerprint)
             : base(ggufPath, BackendType.Cpu)
@@ -169,6 +199,11 @@ public sealed class InferenceEngineHostRebuildTests : IDisposable
             => PageFamilyCapabilities(FamilyClass.P, TruncationKind.Any);
         public void AttachPrefixCache(IPrefixPayloadSink sink) => PrefixCacheAttachments++;
         public long QuerySpareBytes(ResourceClass resourceClass) => -1;
+        public override void PrepareSpeculation(TensorSharp.Runtime.Speculative.SpeculationOptions options, string directory = null)
+        {
+            Prepared.Add((options, directory));
+            if (PreparingFails) throw new InvalidOperationException("the device is gone");
+        }
 
         protected override float[] ForwardCore(int[] tokens) => new float[8];
 

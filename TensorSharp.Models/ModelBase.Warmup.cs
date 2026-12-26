@@ -20,6 +20,7 @@ using System.Threading.Tasks;
 using TensorSharp;
 using TensorSharp.Cpu;
 using TensorSharp.Models.Architecture;
+using TensorSharp.Runtime.Speculative;
 using TensorSharp.Cuda;
 using TensorSharp.GGML;
 using TensorSharp.MLX;
@@ -32,6 +33,15 @@ namespace TensorSharp.Models
     // host-backed-weight warnings that only make sense at that moment.
     public abstract partial class ModelBase
     {
+        /// <summary>
+        /// Before the first request of a model that speculates: what its drafts and verify windows cost here, from which every
+        /// request's are sized, read from <paramref name="directory"/> (null: <see cref="SpeculationCostTable.DefaultDirectory"/>)
+        /// or measured once and written there. <see cref="WarmUpKernels"/> does it with the environment's options; a host that
+        /// loads a model without that warm-up (a switch of models, the desktop app) does it here, with those its engine will run
+        /// with. No request may be running.
+        /// </summary>
+        public virtual void PrepareSpeculation(SpeculationOptions options, string directory = null) { }
+
         /// <summary>
         /// Run a tiny forward pass to force lazy kernel compilation (Metal pipelines,
         /// CUDA JIT, memory pool warm-up, etc.) so the first real inference request
