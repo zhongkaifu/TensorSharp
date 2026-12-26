@@ -634,10 +634,20 @@ On one device a MoE layer norms its dense and routed outputs and adds them, as l
 keep `[dense | routed]` for their single all-reduce (one device had concatenated them too, and copied both halves back out).
 26B-A4B `ggml_metal` pp512 2,088 -> 2,228 tok/s (llama.cpp 2,218), the greedy text unchanged.
 
-On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs the routed experts of 26B-A4B's prompt steps
-on TensorSharp's own kernels ([design](../design/unified-execution.md)). Requests to the server on the 48 GB M5 Pro with the QAT
-`UD-Q4_K_XL` file (its experts are Q4_0): prompts of 507 / 2,178 / 8,536 tokens 1,663 / 1,812 / 1,750 -> 1,752 / 1,956 / 1,894
-tok/s (medians of 2 before, 4 after), decode 81.7 -> 81.6 tok/s, the same memory and the same greedy texts (16 of 16).
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs much of 26B-A4B's steps on TensorSharp's own
+kernels ([design](../design/unified-execution.md)): a prompt's routed experts and, with the F16 cache, its attention, and the
+dense products with the norms around them. Requests to the server on the 48 GB M5 Pro with the QAT `UD-Q4_K_XL` file (its experts
+are Q4_0) and its MTP drafter, medians, December 26, 2026:
+
+| | `0e0c7deee` | This version |
+| --- | ---: | ---: |
+| Prompts of 0.5K / 2K / 8K tokens (tok/s) | 1,758 / 2,107 / 1,999 | 2,180 / 2,555 / 2,321 |
+| Prompts of 32K / 64K / 128K tokens (tok/s) | 1,462 / 1,048 / 590 | 1,606 / 1,132 / 626 |
+| Decode: code / prose / an edit (tok/s) | 149 / 104 / 259 | 151 / 112 / 276 |
+| 16 requests at once: median first token (s) / all together (tok/s) | 1.09 / 290 | 0.88 / 296 |
+| 31 agent tasks: solved / median time of one (s) | 30 / 4.09 | 31 / 4.13 |
+
+`0e0c7deee` had the kernel for a prompt's routed experts already (0.5K to 8K tokens 5 to 8% faster with it).
 
 On MLX the routed experts of one of MLX's own layouts (the QAT Q4_0 of 26B-A4B, Q4_K, Q8_0, ...) run from ONE device copy of
 each stack, which the loader makes in place of the members' copies: a decode row's top K and their weights stay on the device

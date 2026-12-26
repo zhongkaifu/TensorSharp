@@ -1051,7 +1051,7 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   barrier of its own, and on the shader cores a second row costs as much as the first. The native builder serves whole regions of such
   a step as nodes of TensorSharp's own (`TS_METAL_STEP_KERNELS` has a bit for each), whose products run on the neural accelerators of
   an M5-class GPU: a routed expert layer from its router to the weighted sum, a hyper-connection read and write, a dense Q8_0
-  product (`tsg_metal_step.h`), and a layer's attention (`StepAttention`, `tsg_metal_step_attn.h`). Two more need no tensor API:
+  product (`tsg_metal_step.h`; `eng/metal-step-bench` times it without a model), and a layer's attention (`StepAttention`, `tsg_metal_step_attn.h`). Two more need no tensor API:
   a delta-net layer (`DeltaNetStep`, `tsg_metal_gdn_step.h`: a window reads the state once and saves its scan inputs, from which the
   commit moves the state past the rows kept, for all sequences at once and without a graph) and a DFlash2 drafter's convolutions and
   walk. One node serves every sequence of the step: it finds their caches and states through a table of device addresses, so several

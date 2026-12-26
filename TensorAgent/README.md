@@ -1692,14 +1692,14 @@ the 48 GB tier, measured the same way on the same M5 Pro with the app's default 
 
 Those numbers predate the entry's DFlash2 drafter and the F16 cache it now keeps. With the drafter installed the app
 speculates with it instead of n-gram, and the engine chooses how many tokens to draft at every step. Both follow a
-measurement of 2026-12-25 on the same M5 Pro (the server with the app's settings, five greedy texts of 256 tokens, two
-rounds each, tok/s):
+measurement of 2026-12-26 on the same M5 Pro (the server with the app's settings; three greedy texts of each kind, up to 384
+tokens, two rounds, the median in tok/s):
 
-| Cache and draft limit | code | prose | Chinese | rewriting a given text | binary search tree |
-| --- | --- | --- | --- | --- | --- |
-| F16, the engine's own limit (the app now) | 136 / 125 | 92 / 90 | 85 / 91 | 377 / 379 | 219 / 224 |
-| Q8, the engine's own limit | 126 / 108 | 86 / 89 | 82 / 81 | 347 / 343 | 205 / 189 |
-| Q8, at most 4 drafts and a fixed gate (the desktop app before) | 125 / 109 | 96 / 88 | 86 / 82 | 181 / 180 | 170 / 168 |
+| Cache and draft limit | code | prose | Chinese | rewriting a given text |
+| --- | --- | --- | --- | --- |
+| F16, the engine's own limit (the app now) | 152 | 95 | 84 | 349 |
+| Q8, the engine's own limit | 136 | 90 | 81 | 326 |
+| Q8, at most 4 drafts and a fixed gate (the desktop app before) | 132 | 93 | 86 | 179 |
 
 An 8-bit cache would save 0.3 GB in a full 32K window.
 

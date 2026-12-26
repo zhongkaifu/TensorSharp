@@ -499,10 +499,19 @@ prompt 最后一步之前的各步（环形缓存的 512 行步与调度器的�
 
 单设备上，MoE 层对 dense 与路由两路输出分别做 norm 后相加，与 llama.cpp 计算图一致；张量并行的各 rank 仍保留 `[dense | routed]`，以便只做一次 all-reduce（此前单设备也先拼接，再把两半各复制出来）。26B-A4B `ggml_metal` 的 pp512 从 2,088 提高到 2,228 tok/s（llama.cpp 2,218），贪心输出不变。
 
-在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算 26B-A4B 提示步的路由专家
-（[设计文档](../design/unified-execution.md)）。在 48 GB M5 Pro 上向服务器发送请求，使用 QAT `UD-Q4_K_XL` 文件（专家为 Q4_0）：
-507 / 2,178 / 8,536 token 的提示从 1,663 / 1,812 / 1,750 提升到 1,752 / 1,956 / 1,894 tok/s（之前 2 次、之后 4 次的中位数），
-解码 81.7 -> 81.6 tok/s，内存占用不变，贪心文本 16 次全部相同。
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算 26B-A4B 每一步的大部分工作
+（[设计文档](../design/unified-execution.md)）：prompt 的路由专家、使用 F16 缓存时 prompt 的注意力，以及 dense 乘积和它们前后的 norm。
+在 48 GB M5 Pro 上向服务器发送请求，使用 QAT `UD-Q4_K_XL` 文件（专家为 Q4_0）及其 MTP 草稿器，取中位数，2026 年 12 月 26 日：
+
+| | `0e0c7deee` | 本版本 |
+| --- | ---: | ---: |
+| 0.5K / 2K / 8K token 的 prompt（tok/s） | 1,758 / 2,107 / 1,999 | 2,180 / 2,555 / 2,321 |
+| 32K / 64K / 128K token 的 prompt（tok/s） | 1,462 / 1,048 / 590 | 1,606 / 1,132 / 626 |
+| 解码：代码 / 散文 / 改写（tok/s） | 149 / 104 / 259 | 151 / 112 / 276 |
+| 16 个请求同时：首 token 中位数（秒） / 总速度（tok/s） | 1.09 / 290 | 0.88 / 296 |
+| 31 个智能体任务：完成数 / 每个任务用时的中位数（秒） | 30 / 4.09 | 31 / 4.13 |
+
+`0e0c7deee` 已经包含 prompt 路由专家的 kernel（它让 0.5K 到 8K token 的 prompt 快 5–8%）。
 
 在 MLX 上，属于 MLX 自有布局的路由专家（26B-A4B 的 QAT Q4_0、Q4_K、Q8_0 等）从每个 stack 的**一份**设备副本运行，由加载器代替各成员的副本创建：decode 行的 top K 及其权重留在设备上，专家以 gather 乘积运行（`MlxGraphExecutor.TryGegluRoutedExperts`，MLX 的 `gather_qmm`，激活为 F16，避免每次调用都把整个 stack 的 F16 scale 扩宽），prompt 的专家乘积则使用 stack 的切片。26B-A4B 的 decode 从 31.2 提高到 73.5 tok/s（`ggml_metal` 80.3），峰值 wired 内存不变（22 GB）。在 MLX 上 per-layer token 表保留为文件中的块，在主机上精确 gather（少用 2.3-2.8 GB MLX 内存）；主机块已释放的表从执行器的副本 gather（`MlxGraphExecutor.QuantizedRows`），此前第一步就会失败。
 

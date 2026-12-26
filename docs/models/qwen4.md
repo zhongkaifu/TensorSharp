@@ -749,6 +749,55 @@ The repository's [Qwen4 chat protocol tests](../../InferenceWeb.Tests/Qwen4ChatP
 compare the GGUF template with Hugging Face reference renders and check this
 deliberate default difference.
 
+### Speed on an M5-class Mac (`ggml_metal`)
+
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), with the F16
+cache and the experts in GPU memory, nearly all of a step runs on kernels of
+TensorSharp's own ([design](../design/unified-execution.md)). The shared
+runtime places them, so other models take the ones that fit them.
+
+- **Decode and verify steps of up to 16 rows.** An expert layer with its shared
+  expert, a hyper-connection read or write, a delta-net layer, a layer's
+  attention with its cell selection, and the drafter's attention, convolutions
+  and candidate walk are one node each. A node serves every request of the step. A
+  verify step of 8 rows takes 26 ms (35 before), one of 16 rows 34 ms (56), and one
+  of four requests with 8 rows each 49 ms (149).
+- **Between two steps.** The delta-net states move past the kept rows behind the
+  next draft, the drafter scores
+  [the part of the vocabulary the text is in](../speculative_decoding.md#the-part-of-the-vocabulary-a-block-is-drafted-from),
+  and a step's n-gram rows are read while its first layer runs.
+- **Prompt steps.** The routed experts run in tiles with the shared one beside
+  them, the delta-net recurrence in blocks of 16 rows, the hyper-connection
+  streams in blocks that stay in the GPU's cache, and the attention as described
+  [below](#a-prompts-attention-on-ggml_metal).
+- **Requests that start together** compute the text they share once.
+
+`TS_METAL_STEP_KERNELS` switches the parts
+([switches](../env_var_feature_matrix.md)). A `q8_0` or `q4_0` cache keeps
+ggml's attention kernels: decoding was 4–11% slower with `q8_0`.
+
+`UD-Q4_K_XL` on the 48 GB M5 Pro, medians, temperature 0, thinking off, December 26, 2026. Each engine ran
+alone. TensorSharp ran the [Metal preset](../../config/qwen4-35b-a3b.json) of each version, whose drafters
+differ ([below](#speculative-decoding-and-validation-limits)); Splash ran in its exact mode with the same
+GGUF file and incoai's drafter:
+
+|  | `0e0c7deee` | This version | Splash 1.9.1 |
+| --- | ---: | ---: | ---: |
+| Prompts of 0.5K / 2K / 8K tokens (tok/s) | 1,472 / 1,913 / 2,014 | 2,563 / 3,163 / 3,211 | 2,805 / 3,378 / 3,453 |
+| First token of a short prompt (ms) | 141 | 73 | 63 |
+| Decode: code / prose / Chinese (tok/s) | 96 / 67 / 61 | 150 / 95 / 85 | 180 / 111 / 100 |
+| Decode: an edit that repeats its input (tok/s) | 189 | 343 | 293 |
+| Decode behind an 8K document (tok/s) | 74 | 113 | 152 |
+| 4 / 8 / 16 requests at once, all together (tok/s) | 133 / 199 / 239 | 181 / 260 / 369 | 212 / 301 / 424 |
+| Four 16K prompts at once: median first token (s) | 37.6 | 13.7 | 12.5 |
+| 16 mixed requests at once: median time of one (s) | 20.2 | 4.90 | 5.03 |
+| 31 agent tasks: median time of one (s) | 7.64 | 3.26 | 3.04 |
+
+These kernels also follow the file's weights more closely: ggml-metal's matrix kernels decode its Q4_K experts
+0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore take another wording than those of earlier
+builds. Of 99 tasks (50 of them from GSM8K) 94 were solved, 95 by `0e0c7deee`
+and 94 by Splash, and the perplexity over 73,728 tokens of real text is 6.155 (6.166 before).
+
 ### A prompt's attention on `ggml_metal`
 
 On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), with the F16
@@ -852,27 +901,7 @@ model and one quantization; they are not a default change.
 
 With the DFlash2 companion, paired greedy text tests matched the plain-decoding
 grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
-4000 Blackwell (80 of 80). On the M5 Pro the code fixture increased from 39.2 to
-61.5 decoded tokens/s. The speedup varied with the prompt.
-
-On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs a prompt step's routed experts on
-TensorSharp's own kernels and reads the packed attention projection without copying its blocks, and the
-hyper-connection streams in blocks that stay in the GPU's cache ([design](../design/unified-execution.md)). Prompt
-speed of `UD-Q4_K_XL` on the 48 GB M5 Pro, one request at a time, F16 cache, no drafter, medians of 4 requests over two
-prompts a row (2 requests in the last):
-
-| Prompt tokens | Before (tok/s) | After (tok/s) | Gain |
-| ---: | ---: | ---: | ---: |
-| 500 | 1,329 | 1,465 | 1.10x |
-| 2,139 | 1,796 | 2,012 | 1.12x |
-| 8,288 | 1,668 | 1,944 | 1.17x |
-| 31,944 | 1,555 | 1,775 | 1.14x |
-
-Decode speed (58 tok/s) and memory did not change. The prompt step also follows the file's weights more closely: ggml-metal's
-matrix kernels decode its Q4_K experts 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore differ from those of
-earlier builds: over two 4,096-token windows of prose another token came out on top at 5.2% of the positions (reading the same
-windows one token at a time instead of in a prompt step differs from the build before at 9.0% and from this one at 8.5%). The
-mean negative log-likelihood stayed within its error: 2.2531 before, 2.2520 after, 2.2572 one token at a time.
+4000 Blackwell (80 of 80).
 
 Earlier full-model checks on December 4, 2026 used plain decoding or embedded MTP:
 

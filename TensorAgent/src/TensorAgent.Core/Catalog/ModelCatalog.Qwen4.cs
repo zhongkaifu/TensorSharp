@@ -67,7 +67,7 @@ public static partial class ModelCatalog
         KvBytesPerToken = 10 * 2 * 256 * 2 * 2,
         // f16 whatever the app's setting says. The runtime reads block-quantized K/V in every qwen4exp layer too, but
         // the Metal kernels for a decode step's sparse attention take f16 alone. MEASURED with the app's settings on an
-        // M5 Pro (2026-12-25, five texts, twice each): q8_0 decoded them 4 to 11% slower, to save 0.3 GB in a full
+        // M5 Pro (2026-12-26, twelve texts, twice each): q8_0 decoded them 3 to 11% slower, to save 0.3 GB in a full
         // 32K window beside 24.7 GB of weights.
         KvCacheDtype = "f16",
         KeepsKvCacheDtype = true,

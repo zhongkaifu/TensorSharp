@@ -9,9 +9,9 @@
   // table. The engine gathers that table's rows on the host from the file mapping and never binds it on the GPU, so a
   // 48 GB Mac holds the model. The engine is pointed at the first shard and opens the second beside it by name.
   //
-  // Plain decode measured on an M5 Pro (48 GB), 2026-12-04, eng/validation/qwen4 (greedy, thinking off, 256-token
-  // answers, two rounds): 54-56 tok/s after a 512-token prompt, 51-52 after 4K and 49 after 16K; TTFT 0.39 s, 2.4-2.5 s and
-  // 10.7-11.0 s. llama.cpp on the same Mac and files: decode 57-58 / 56-57 / 55 tok/s, TTFT 0.59-0.61 / 3.8 / 15.7-16.0 s.
+  // Measured on an M5 Pro (48 GB), 2026-12-26, greedy, thinking off, with the drafter below: prompts of 0.5K / 2K / 8K tokens
+  // 2,563 / 3,163 / 3,211 tok/s, first token of a short prompt 73 ms, decode 150 tok/s on code, 95 on prose, 85 on Chinese
+  // text and 343 where the reply repeats its input; 16 requests at once 369 tok/s together (docs/models/qwen4.md).
   // The projector answered 3 of 4 image questions correctly.
   // NVIDIA: config/qwen4-35b-a3b-cuda.json.
   "variables": {
