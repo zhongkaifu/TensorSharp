@@ -27,7 +27,13 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     private string? _primaryKey;
     private IPrefixCheckpointStore? _checkpointStore;
 
-    private sealed record RequestKey(KeyRope Key, int Scope, MediaSpanRecord[] Spans);
+    private sealed record RequestKey(KeyRope Key, int Scope, MediaSpanRecord[] Spans)
+    {
+        /// <summary>The last <see cref="EstimateReusablePrefix"/>, and the tree and the primary cache's state it was made for.</summary>
+        public int Estimate { get; init; }
+        public long EstimateVersion { get; init; }
+        public bool EstimatePrimary { get; init; }
+    }
 
     internal PrefixCacheCoordinator(IModelArchitecture model, BlockPool pool,
         ContinuousBatchScheduler scheduler, PrefixCacheCapabilities capabilities, ILogger logger,
@@ -406,15 +412,37 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// <summary>Whether a request can start from the checkpoint of a public prefix that another one is still computing.</summary>
     internal bool SharesPendingPrefixes => PublicCheckpointsEnabled && CheckpointsSupported && PredictRoute() == ExpectedRoute.PerSequenceFused;
 
-    private readonly MatchPlan _peek = new();
+    private readonly MatchPlan _estimatePlan = new();
 
-    /// <summary>How many leading tokens of <paramref name="sequence"/> the tree could serve now. Only a look: no file is read, no
-    /// memory relieved, and the plan admission acts on stays.</summary>
-    internal int PeekReusablePrefix(SequenceState sequence)
+    /// <summary>How many leading tokens of a waiting request's prompt the tree could serve now, on the route it would take. Only a
+    /// look, for the order prompts are taken in: no file is read, no memory relieved, and the plan admission acts on
+    /// (<see cref="ComputeReusablePrefix"/>) stays. <paramref name="primaryAvailable"/>: the model's primary cache is on offer.
+    /// Matched again only once the tree has changed.</summary>
+    internal int EstimateReusablePrefix(SequenceState sequence, bool primaryAvailable)
     {
         Drain();
-        _tree.Plan(BuildRequest(sequence, ExpectedRoute.PerSequenceFused), _peek);
-        return _peek.Length;
+        EnsureRequest(sequence);
+        RequestKey known = _requests[sequence];
+        if (known.EstimateVersion == _tree.Version && known.EstimatePrimary == primaryAvailable) return known.Estimate;
+        bool primary = PrimaryAvailable;
+        PrimaryAvailable = primaryAvailable;
+        int length;
+        try
+        {
+            ExpectedRoute route = PredictRoute();
+            _tree.Plan(BuildRequest(sequence, route), _estimatePlan);
+            // (The primary route reads no retained state, as in PlanReusablePrefix.)
+            length = !_estimatePlan.HasReuse || (route == ExpectedRoute.Primary && _estimatePlan.Mode
+                is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState or MaterializeMode.ConvertPrimaryThenClone)
+                ? 0 : _estimatePlan.Length;
+        }
+        finally
+        {
+            PrimaryAvailable = primary;
+            _estimatePlan.Reset();
+        }
+        _requests[sequence] = _requests[sequence] with { Estimate = length, EstimateVersion = _tree.Version, EstimatePrimary = primaryAvailable };
+        return length;
     }
 
     /// <summary>

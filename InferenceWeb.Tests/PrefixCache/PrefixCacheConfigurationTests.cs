@@ -35,6 +35,23 @@ public class PrefixCacheConfigurationTests
         Assert.Equal(32768, set.SoloPrefillChunkSize);
     }
 
+    /// <summary>A chunk the user chose is computed beside the running answers; without one the engine sizes the steps. The engine's
+    /// own copies of the configuration keep which it is.</summary>
+    [Theory]
+    [InlineData(null, 256, false)]
+    [InlineData("0", 256, false)]
+    [InlineData("256", 256, true)]
+    [InlineData("1024", 1024, true)]
+    public void ThePrefillChunkIsChosenOnlyWhenTheEnvironmentSetsIt(string? value, int tokens, bool chosen)
+    {
+        using var env = new EnvScope();
+        env.Set("TS_SCHED_PREFILL_CHUNK", value);
+        SchedulerConfig read = SchedulerConfig.FromEnvironment();
+        foreach (SchedulerConfig config in new[]
+                 { read, read.WithSpeculation(SpeculationOptions.Disabled), read.WithBlockSize(8), read.WithSoloPrefillChunkSize(4096) })
+            Assert.Equal((tokens, chosen), (config.MaxPrefillChunkSize, config.MaxPrefillChunkSizeChosen));
+    }
+
     /// <summary>The mixed-step prompt bound comes from the environment alone: unset or 0, none.</summary>
     [Fact]
     public void TheMixedStepPrefillBudgetComesFromTheEnvironment()

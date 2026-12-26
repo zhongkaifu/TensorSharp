@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
@@ -469,6 +470,11 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
                 using var model = CreateReference(perLayerEmbeddings, window, backend);
                 model.DecodeAdvanceDisabled = true;
                 Assert.Equal(stepRows, model.MaxSequenceStepRows);
+                // The scheduler lets prompts share such steps where that is faster: on a discrete GPU, and with routed experts on Metal.
+                bool shared = backend is BackendType.Cuda or BackendType.GgmlCuda
+                    || backend == BackendType.GgmlVulkan && !GgmlBasicOps.IsActiveDeviceIntegrated()
+                    || backend == BackendType.GgmlMetal && !perLayerEmbeddings;
+                Assert.Equal(shared ? stepRows : int.MaxValue, model.SequenceRoundRows);
                 string policy = perLayerEmbeddings ? "null" : "vision";
                 foreach (Reference c in s_reference.Value)
                 {

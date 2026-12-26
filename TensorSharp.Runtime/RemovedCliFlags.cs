@@ -573,6 +573,8 @@ namespace TensorSharp.Runtime
             ("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS",
                 "prompt steps on ggml_cuda always take their causal masks as patterns the device fills, with the bits the host had "
                 + "filled and uploaded; the switch was removed."),
+            ("TS_SCHED_PREFILL_FCFS", PromptOrderSwitchRemoved),
+            ("TS_SCHED_MIXED_PREFILL_FCFS", PromptOrderSwitchRemoved),
             ("TS_SCHED_MIXED_STEP",
                 "no model carries a prompt chunk inside its batched verify any more (the direct-CUDA Qwen engine that did was "
                 + "removed); TS_SCHED_MIXED_PREFILL_TOKENS still bounds a step's prompt tokens beside its decodes."),
@@ -1025,6 +1027,10 @@ namespace TensorSharp.Runtime
         private const string HostMoeExpertCacheRemoved =
             "the opt-in CUDA expert cache served only the removed Qwen4ExpModel's token span; host-served experts keep "
             + "their hot tier on the accelerator (TS_MOE_HOT_TIER_GB) and the routing profile.";
+
+        private const string PromptOrderSwitchRemoved =
+            "the scheduler has one order for the prompts in flight, beside running answers and without them: the one with the least "
+            + "left goes first, and one that others have passed over for long enough goes before them; the switch was removed.";
 
         private const string ExperimentRemoved =
             "the experimental path it selected (never the default) was removed.";

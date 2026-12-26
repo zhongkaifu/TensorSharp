@@ -125,6 +125,27 @@ public sealed class PerSequenceSwapPastReuseCapTests
         Assert.Equal(coldChild, child.OutputTokens.ToArray());
     }
 
+    /// <summary>A model that runs one request a step and cannot save its state (GLM-5.2 on the CPU) computes no token twice, with the
+    /// step sizes a server has by default: a step's prompts do not take the model from the answer that runs. Where prompts had
+    /// steps of their own beside an answer, the answer's whole state was computed again when its turn came.</summary>
+    [Fact]
+    public async Task AModelThatCannotSaveItsStateComputesNothingTwice()
+    {
+        var config = new SchedulerConfig { NumBlocks = 64, BlockSize = 256, EnablePrefixCaching = false, StopRepetition = false };
+        Assert.False(config.MaxPrefillChunkSizeChosen);
+        var model = new RingCapHistoryModel(int.MaxValue, snapshots: false);
+        using var engine = new InferenceEngine(model, config, NullLogger.Instance);
+        var answer = new SequenceState("answer", Tokens(300, seed: 11).ToList(), 200, 256, SamplingConfig.Greedy);
+        var late = new SequenceState("late", Tokens(5000, seed: 7).ToList(), 4, 256, SamplingConfig.Greedy);
+        var first = engine.SubmitRequest(answer);
+        await WaitForDecodesAsync(model, 0, 2);
+        var second = engine.SubmitRequest(late);
+        foreach (var handle in new[] { first, second })
+            Assert.Equal(SequenceStatus.FinishedLengthCapped, (await handle.Completion.WaitAsync(TimeSpan.FromSeconds(60))).Status);
+        Assert.InRange(answer.NumComputedTokens, 499, 500);
+        Assert.Equal(answer.NumComputedTokens + late.NumComputedTokens, model.ForwardedTokens);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private sealed class RecordingLogger : Microsoft.Extensions.Logging.ILogger
@@ -196,19 +217,22 @@ public sealed class PerSequenceSwapPastReuseCapTests
     {
         private readonly List<int> _rows = new();
         private readonly object _gate = new();
+        private readonly bool _snapshots;
         private int _decodeForwards;
+        private long _forwardedTokens;
 
-        public RingCapHistoryModel(int ringRows) => RingRows = ringRows;
+        public RingCapHistoryModel(int ringRows, bool snapshots = true) => (RingRows, _snapshots) = (ringRows, snapshots);
 
         public int RingRows { get; }
         public int DecodeForwards => Volatile.Read(ref _decodeForwards);
+        public long ForwardedTokens => Volatile.Read(ref _forwardedTokens);
 
         public ModelConfig Config { get; } = new() { VocabSize = VocabSize };
         public ITokenizer Tokenizer { get; } = new NumberTokenizer();
         public IMultimodalInjector MultimodalInjector => null;
         public IBackendExecutionPlan ExecutionPlan => null;
         public bool SupportsKVCacheTruncation => true;
-        public bool SupportsKVStateSnapshot => true;
+        public bool SupportsKVStateSnapshot => _snapshots;
         public int MaxReusablePrefixTokens => RingRows;
         public string KVStateFingerprint => $"ring-cap-history|rows={RingRows}";
 
@@ -221,6 +245,7 @@ public sealed class PerSequenceSwapPastReuseCapTests
                     Interlocked.Increment(ref _decodeForwards);
                     Thread.Sleep(1);   // keep the first request decoding while the second arrives
                 }
+                Interlocked.Add(ref _forwardedTokens, tokens.Length);
                 _rows.AddRange(tokens);
                 ulong h = 1469598103934665603UL;
                 for (int p = 0; p < _rows.Count; p++) h = Fold(h, p, _rows[p]);

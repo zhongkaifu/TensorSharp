@@ -126,6 +126,7 @@ BlockPool + PagedKvStorage   (managed host memory)
 4. The engine worker asks `ContinuousBatchScheduler` for the next step.
 5. The scheduler admits waiting sequences while token and sequence budgets allow. Before allocating new blocks, it asks the Radix prefix cache for the prompt's longest reusable prefix (pages, a retained conversation state or a shared-prefix checkpoint) and adopts it.
    A waiting request is admitted only when the free pool can hold its whole prompt on top of the prompt blocks the running requests still have to allocate; otherwise it stays queued until one finishes (a lone request is always admitted).
+   How a step's tokens are shared among prompts and answers is described [below](#which-prompt-a-step-computes).
 6. If the pool is under pressure (decode growth is not reserved), the scheduler can preempt a running sequence that ranks below the one needing blocks (lower priority, or submitted later), commit its full blocks, free the remainder, and requeue it. A sequence never preempts an older one: it waits a step instead, so a full pool drains oldest-first rather than livelocking long prefills against each other. A reply being spoken is the exception: what its driver chose (the audio codes) is not kept as tokens, so it cannot be computed again. It is never preempted and may preempt any other sequence; where only such replies are left and none can go on, the newest ends with an error and the others continue.
 7. `BatchExecutor` executes the scheduled step. It asks `ExecutionPlanner` for the step's `ExecutionPlan` and runs the first candidate path that accepts the step (see [Execution Planning](#execution-planning-capability-model)).
 8. The engine emits sampled tokens to the request handle, checks EOS / max-tokens / abort state and the repetition guard, and releases blocks for completed sequences.
@@ -150,6 +151,39 @@ off (`SamplingConfig.StopRepetition = false`).
 Prefix adoption is capped so at least one prompt token still runs through the
 model. That keeps logits fresh for sampling even when the entire visible prefix
 is already present in the prefix cache.
+
+### Which prompt a step computes
+
+**Prompts take a step's tokens in order.** The one with the fewest tokens left to compute goes first, the earlier arrival
+among equals, and what it does not need goes to the next one. (What the prefix cache serves is not left to compute, so a
+long conversation's next turn is a short prompt; `priority` goes before all of this.) Prompts that arrive together are so
+answered one after another, instead of all at the end as with an even share for each. A step that can end prompts while
+no answer is running carries those alone.
+
+A prompt that others pass over counts for what an even share of the steps would have left of it by now. No stream of short
+prompts therefore keeps a long one from being answered about when it would have been with even shares.
+
+**Prompts and running answers take turns.** A step carries prompts alone for about a third of a second, then the answers run
+alone for half that time. The engine derives the number of tokens from what its last prompt steps cost, a fixed part and one
+per token. Where the fixed part is most of it (experts streamed from host memory: seconds, whatever the tokens), a step
+takes as many tokens as cost that much again. A prompt of at most 256 tokens is computed beside the answers and waits for no
+turn. While an even share would have no answer running yet, the answers that began early go along with whole prompt steps,
+so none of the prompts pays for them.
+
+An answer has a third of the time this way, however many prompts are in flight. Several long prompts that arrive beside one
+end later than they would in steps that carry 256 tokens of each, and the answer goes on several times as fast.
+
+Setting `TS_SCHED_PREFILL_CHUNK` (`--prefill-chunk-size`) turns the turns off: every step beside answers runs all of them,
+with that many prompt tokens for each prompt in flight. Apart from answers that began early, as above, none then pauses for
+longer than such a step, and prompts take longer.
+
+A step that several requests share carries at most 512 prompt tokens on MLX, and on `cuda` what the GPU's free memory has
+room for. Where the model runs one request of a step alone (GLM-5.2 on the CPU), every step carries all answers and a part
+of every prompt, so that the request whose state the model holds keeps it.
+
+Some models read a prompt a few rows a round (Gemma 4's sliding windows: 512). Where rounds that several prompts share are
+faster than one prompt after another, the prompts of one priority take a round's rows each in turn: on a discrete GPU (3 to
+12 %), and on a Mac's GPU for a model with routed experts (Gemma 4 26B-A4B: 5 to 9 %).
 
 ## Batched Forward Contract
 
@@ -327,8 +361,8 @@ through one planner (`MediaStepPlanner`):
 
 - **Prefill steps.** A step that would end inside a group runs on through it when at most 64 of its tokens (and an eighth
   of the group) lie before the group; otherwise it ends where the group starts and the next step takes the group. This
-  is the last word on a step's size, after the cap beside decode steps, an even share, a checkpoint boundary or the
-  canonical chunk, for a lone request and for one among others. A step that starts at a group takes it whole, past
+  is the last word on a step's size, after its share of the step, a checkpoint boundary or the canonical chunk, for a
+  lone request and for one among others. A step that starts at a group takes it whole, past
   `TS_SCHED_PREFILL_CHUNK` and `TS_SCHED_MIXED_PREFILL_TOKENS`.
 - **When a group does not fit.** A group larger than what a step has left behind other prompt work waits for the next
   step, where it goes first (logged once per request). One larger than `TS_SCHED_MAX_BATCHED_TOKENS` runs all the same, as
@@ -494,7 +528,7 @@ tokens, 1,069 of them tools: the median first token of a task went from 0.62 to 
 
 Requests that arrive together need no earlier one. Before it shares out a step, the scheduler
 compares the public prefixes of the waiting requests with the prompts ahead of them
-(`ContinuousBatchScheduler.PlanSharedPrefixes`). Where two agree for 256 tokens or more past
+(`ContinuousBatchScheduler.HoldBackSharedPrefixes`). Where two agree for 256 tokens or more past
 the last checkpoint that they would share anyway and past what the cache holds of them, the
 first takes a checkpoint there. It computes what they share, that part or a whole public prefix,
 with the step's whole prompt budget while the others wait, and they start from its checkpoint.
@@ -766,7 +800,7 @@ request reused nothing, the first specific reason a source declined.
 | `TS_SCHED_DISABLE_BATCHED` | `0` | `1` forces the per-sequence KV-swap fallback even when a model implements `IBatchedPagedModel`. |
 | `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | Per-step token budget. A group of media rows the model reads together (see [prompts with media](#prompts-with-media-steps-end-outside-the-rows-a-model-reads-together)) is one step even where it is larger. |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | Maximum in-flight sequences. |
-| `TS_SCHED_PREFILL_CHUNK` | `256` | Per-request prefill cap while a decode is active. Prefill-only steps divide the full token budget fairly. A step never ends inside a group of media rows the model reads together: it takes the group whole, past this cap. Server flag: `--prefill-chunk-size N`. |
+| `TS_SCHED_PREFILL_CHUNK` | unset | Prompt tokens per request in a step that also runs answers. Unset, prompts and answers take turns, and prompts of at most 256 tokens go beside the answers ([which prompt a step computes](#which-prompt-a-step-computes)). A step without answers uses the full token budget either way. A step never ends inside a group of media rows the model reads together: it takes the group whole, past this cap. Server flag: `--prefill-chunk-size N`. |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | Per-step prefill cap for a solo (uncontended) request — feeds the prompt through the fused whole-graph prefill path in big chunks. Bounded by `TS_SCHED_MAX_BATCHED_TOKENS`. A model with its own lone-prompt steps (`ISoloPrefillBudgetModel`) — Muse Spark with pipelined prefill, and the shared decoder runtime over local `--layer-split` stages on `ggml_cuda`, `ggml_vulkan` and `cuda` (until a prompt is followed by a drafter): 8192 tokens, a remainder of at most 2048 joined to the step before it — sizes them unless this variable is set, and its steps may exceed `TS_SCHED_MAX_BATCHED_TOKENS`; a set value applies as described here and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. The engine log names which rule is in force. |
 | `TS_SCHED_NUM_BLOCKS` | `256` | Physical blocks in the engine pool. |
 | `TS_SCHED_BLOCK_SIZE` | `16` for a page-only family (Hunyuan Dense, Mistral 3), `256` otherwise | Tokens per block. A family whose only cross-request reuse is whole pages reuses at this granularity: at 256, a turn shorter than a block reused nothing. |

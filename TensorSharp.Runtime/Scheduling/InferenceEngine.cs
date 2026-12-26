@@ -116,6 +116,13 @@ namespace TensorSharp.Runtime.Scheduling
                     "({Policy}); a step that reaches such a group takes it whole, past the prefill chunk beside decode steps, " +
                     "so a request answers the same alone and beside others",
                     mediaSteps);
+            if (model is IUnifiedBatchModel rounds)
+            {
+                _scheduler.SetSequenceRoundRows(() => rounds.SequenceRoundRows);
+                _scheduler.SetSharedPromptStepRows(() => rounds.SharedPromptStepRows);
+            }
+            _scheduler.SetStepsAreShared(() => ExecutionPlanner.PlanAdmission(ExecutionCapabilities.ForAdmission(model), ExecutionOptions).Route
+                == AdmissionRoute.Slots);
             int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
             int alonePrefill = (model as IUnifiedBatchModel)?.PromptStepsAloneChunk ?? 0;
             if (canonicalPrefill > 0)
@@ -781,6 +788,7 @@ namespace TensorSharp.Runtime.Scheduling
                     try
                     {
                         results = _executor.ExecuteStep(output);
+                        if (_scheduler.AnswersWaitForTheDevice) (_model as IUnifiedBatchModel)?.FinishQueuedWork();
                     }
                     catch (Exception ex)
                     {
@@ -791,6 +799,7 @@ namespace TensorSharp.Runtime.Scheduling
                     long stepTicks = sw.ElapsedTicks;
                     Interlocked.Increment(ref _totalStepsRun);
                     Interlocked.Add(ref _totalForwardTicks, stepTicks);
+                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
                     RecordStepMetrics(output, stepTicks);
                     RecordInterTokenLatency(results, output);
 

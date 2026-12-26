@@ -16,9 +16,9 @@ namespace InferenceWeb.Tests.PrefixCache;
 
 public partial class RadixHolderEngineTests
 {
-    private static SchedulerConfig Configuration(bool enabled = true, int numBlocks = 256) => new()
+    private static SchedulerConfig Configuration(bool enabled = true, int numBlocks = 256, int batchedTokens = 64) => new()
     {
-        BlockSize = 8, NumBlocks = numBlocks, MaxNumBatchedTokens = 64,
+        BlockSize = 8, NumBlocks = numBlocks, MaxNumBatchedTokens = batchedTokens,
         MaxPrefillChunkSize = 16, SoloPrefillChunkSize = 64,
         EnablePrefixCaching = enabled, StopRepetition = false,
     };
@@ -59,6 +59,39 @@ public partial class RadixHolderEngineTests
         await Run(cold, baseline);
         Assert.Equal(baseline.OutputTokens, second.OutputTokens);
         Assert.All(model.RetainedPayloadKeys, key => Assert.StartsWith("pc:", key));
+    }
+
+    /// <summary>
+    /// The scheduler takes the prompt with the least left to compute first, and what the prefix cache holds of a waiting prompt is
+    /// not left: a conversation's next turn of 65 tokens, 3 of them new, goes before a 40-token prompt that arrived earlier and
+    /// shares nothing. The estimate the order reads is what admission then reuses, and making it changes nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WaitingPrompts_AreTakenByWhatTheCacheLeavesToCompute(bool recurrent)
+    {
+        var model = recurrent ? OracleFakes.R(8) : OracleFakes.S(8);
+        var gate = new ComputeGate();
+        using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = gate };
+        var first = Request("first", Tokens(60));
+        await Run(engine, first);
+        var turn = first.PromptTokens.Concat(first.OutputTokens).Take(first.NumComputedTokens).Concat(new[] { 101, 102, 103 }).ToList();
+
+        gate.Close();
+        int before = model.ForwardLengths.Count;
+        var other = Request("other", Tokens(40, 200), scope: "another");
+        var next = Request("next", turn);
+        InferenceRequestHandle[] handles = { engine.SubmitRequest(other), engine.SubmitRequest(next) };
+        Assert.Equal(first.NumComputedTokens, engine.RadixCache!.EstimateReusablePrefix(next, primaryAvailable: true));
+        Assert.Equal(first.NumComputedTokens, engine.RadixCache!.EstimateReusablePrefix(next, primaryAvailable: true));
+        Assert.Equal(0, engine.RadixCache!.EstimateReusablePrefix(other, primaryAvailable: true));
+        gate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(3, model.ForwardLengths[before]);
+        Assert.Equal(first.NumComputedTokens, next.PrefixCacheReusedTokens);
+        Assert.True(next.FirstScheduledAt <= other.FirstScheduledAt);
     }
 
     [Fact]
@@ -109,8 +142,8 @@ public partial class RadixHolderEngineTests
     }
 
     /// <summary>A checkpoint the prefix cache evicts before an idle engine came to it gets no file, unless another request started
-    /// from it: of seven prefixes, six of them arriving while the first one's requests run, the four newest are kept, and written;
-    /// where a second request started from the first prefix, that one's file is written before it goes.</summary>
+    /// from it: of seven prefixes that arrive together the four newest are kept, and written; where the first request's prefix is
+    /// also the second's, that one's file is written before it goes.</summary>
     [Theory]
     [InlineData(false, 4)]
     [InlineData(true, 5)]
@@ -121,21 +154,16 @@ public partial class RadixHolderEngineTests
         using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = new ComputeGate() };
         engine.PrefixCheckpointStore = store;
         engine.ComputeGate!.Close();
-        var first = new List<SequenceState> { Request("r0", Tokens(40, 1), "s0", shared: 16) };
-        if (reused) first.Add(Request("r0b", Tokens(16, 1).Concat(Tokens(24, 201)).ToList(), "s0b", shared: 16));
-        var others = new TaskCompletionSource<InferenceRequestHandle[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        engine.ScheduledForTests = output =>
-        {
-            if (others.Task.IsCompleted || output.ScheduledWork.All(work => work.Sequence != first[^1])) return;
-            others.SetResult(Enumerable.Range(1, 6)
-                .Select(i => engine.SubmitRequest(Request($"r{i}", Tokens(40, 10 * i + 1), $"s{i}", shared: 16))).ToArray());
-        };
-        InferenceRequestHandle[] handles = first.Select(request => engine.SubmitRequest(request)).ToArray();
+        List<int> first = Tokens(40, 1), sharing = Tokens(16, 1).Concat(Tokens(24, 201)).ToList();
+        var requests = new List<SequenceState> { Request("r0", first, "s0", shared: 16) };
+        if (reused) requests.Add(Request("r0b", sharing, "s0b", shared: 16));
+        // (Longer than the first two, so taken after them.)
+        requests.AddRange(Enumerable.Range(1, 6).Select(i => Request($"r{i}", Tokens(41, 10 * i + 1), $"s{i}", shared: 16)));
+        InferenceRequestHandle[] handles = requests.Select(request => engine.SubmitRequest(request)).ToArray();
         engine.ComputeGate.Open();
-        foreach (InferenceRequestHandle handle in handles.Concat(await others.Task.WaitAsync(TimeSpan.FromSeconds(10))))
-            await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         engine.FlushPrefixCheckpointSaves();
-        if (reused) Assert.Equal(16, first[1].PrefixCacheReusedTokens);
+        if (reused) Assert.Equal(16, requests[1].PrefixCacheReusedTokens);
         Assert.Equal(files, store.Count);
         Assert.Equal(files, model.Exports);
     }
@@ -510,7 +538,8 @@ public partial class RadixHolderEngineTests
     public void DeferredSibling_DoesNotBlockAnUnrelatedWaitingRequest()
     {
         using var model = OracleFakes.R(8);
-        var (scheduler, _) = PendingCheckpointScheduler(model);
+        // (A step with room for both prompts: one that finishes a prompt takes no part of another it cannot finish.)
+        var (scheduler, _) = PendingCheckpointScheduler(model, batchedTokens: 128);
         var first = Request("producer", Tokens(61), "a", shared: 37);
         var sibling = Request("sibling", Tokens(37).Concat(Tokens(24, 81)).ToList(), "b", shared: 37);
         var unrelated = Request("unrelated", Tokens(48, 101), "c", shared: 37);
@@ -519,9 +548,31 @@ public partial class RadixHolderEngineTests
         scheduler.Submit(unrelated);
 
         SchedulerOutput step = scheduler.Schedule();
-        Assert.Equal(new[] { "producer", "unrelated" }, step.ScheduledWork.Select(work => work.Sequence.RequestId));
+        // (The shorter prompt goes first.)
+        Assert.Equal(new[] { "unrelated", "producer" }, step.ScheduledWork.Select(work => work.Sequence.RequestId));
         Assert.Equal(SequenceStatus.Waiting, sibling.Status);
         Assert.Equal(1, scheduler.WaitingCount);
+    }
+
+    /// <summary>What the first prompt leaves of a step goes to the next one, but a sibling that waits for the prefix the first one
+    /// computes takes nothing, in the step that ends that prefix either.</summary>
+    [Fact]
+    public void DeferredSibling_LeavesTheWholeStepToItsProducer()
+    {
+        using var model = OracleFakes.R(8);
+        var (scheduler, _) = PendingCheckpointScheduler(model);
+        var producer = Request("producer", Tokens(160).Concat(Tokens(24, 81)).ToList(), "a", shared: 160);
+        var sibling = Request("sibling", Tokens(160).Concat(Tokens(24, 111)).ToList(), "b", shared: 160);
+        scheduler.Submit(producer);
+        scheduler.Submit(sibling);
+        foreach (int tokens in new[] { 64, 64, 32 })
+        {
+            ScheduledSequenceWork work = Assert.Single(scheduler.Schedule().ScheduledWork);
+            Assert.Same(producer, work.Sequence);
+            Assert.Equal(tokens, work.NumScheduledTokens);
+            producer.AdvanceComputedTokens(work.NumScheduledTokens);
+        }
+        Assert.Equal(SequenceStatus.Waiting, sibling.Status);
     }
 
     [Theory]
@@ -530,7 +581,7 @@ public partial class RadixHolderEngineTests
     public void FinishedProducer_DoesNotKeepItsSiblingWaiting(bool error)
     {
         using var model = OracleFakes.R(8);
-        var (scheduler, _) = PendingCheckpointScheduler(model);
+        var (scheduler, _) = PendingCheckpointScheduler(model, batchedTokens: 128);
         var first = Request("producer", Tokens(61), "a", shared: 37);
         var sibling = Request("sibling", Tokens(37).Concat(Tokens(24, 81)).ToList(), "b", shared: 37);
         scheduler.Submit(first);
@@ -551,7 +602,8 @@ public partial class RadixHolderEngineTests
     public void MissingEligiblePublicCheckpoint_DoesNotDeferSiblings(bool enabled, bool explicitNone)
     {
         using var model = OracleFakes.R(8);
-        var (scheduler, _) = PendingCheckpointScheduler(model, enabled);
+        // (A step with room for both prompts: one that finishes the first takes no part of a second it cannot finish.)
+        var (scheduler, _) = PendingCheckpointScheduler(model, enabled, batchedTokens: 128);
         var first = Request("producer", Tokens(61), "a", shared: explicitNone ? 37 : 0,
             breaks: explicitNone ? Array.Empty<int>() : null);
         var sibling = Request("sibling", Tokens(61), "b", shared: 37);
@@ -587,9 +639,9 @@ public partial class RadixHolderEngineTests
     }
 
     private static (ContinuousBatchScheduler Scheduler, PrefixCacheCoordinator? Cache) PendingCheckpointScheduler(
-        OracleModel model, bool enabled = true, SchedulerConfig? configuration = null)
+        OracleModel model, bool enabled = true, int batchedTokens = 64, SchedulerConfig? configuration = null)
     {
-        SchedulerConfig cfg = configuration ?? Configuration(enabled);
+        SchedulerConfig cfg = configuration ?? Configuration(enabled, batchedTokens: batchedTokens);
         var pool = new BlockPool(cfg.NumBlocks, cfg.BlockSize, 64);
         var scheduler = new ContinuousBatchScheduler(cfg, pool);
         var executor = new BatchExecutor(model, pool, scheduler);

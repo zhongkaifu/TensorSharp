@@ -66,6 +66,21 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         int PromptStepsAloneChunk => 0;
 
+        /// <summary>
+        /// The most rows of one request a round of a forward takes, for a model that splits a longer prompt chunk into rounds and
+        /// computes several prompts faster in rounds they share than one after the other: the scheduler hands a step's tokens out
+        /// by it. int.MaxValue (the default) elsewhere: one prompt after the other.
+        /// </summary>
+        int SequenceRoundRows => int.MaxValue;
+
+        /// <summary>
+        /// The most prompt rows a step takes while several requests are in flight, all of theirs together, for a model whose steps
+        /// are bounded by the memory they hold until they end. The scheduler reads it where it deals a step's prompt tokens,
+        /// beside answers or not. int.MaxValue (the default): the scheduler's own budget. (A lone request's prompt:
+        /// <see cref="ISoloPrefillBudgetModel"/>.)
+        /// </summary>
+        int SharedPromptStepRows => int.MaxValue;
+
         /// <summary>Whether <see cref="TryForwardUnifiedGreedy"/> picks the tokens on the device (else it is not offered).</summary>
         bool SupportsUnifiedGreedyIds => false;
 

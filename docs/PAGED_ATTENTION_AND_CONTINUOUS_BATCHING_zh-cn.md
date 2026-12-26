@@ -113,6 +113,7 @@ BlockPool + PagedKvStorage   (托管主机内存)
 4. 引擎 worker 向 `ContinuousBatchScheduler` 请求下一步工作。
 5. 调度器在 token 与序列预算允许时接纳等待序列。分配新块前，它会向 Radix 前缀缓存查询该 prompt 最长的可复用前缀（页面、保留的会话状态或共享前缀检查点）并采纳它。
    只有当空闲块在扣除运行中请求尚需分配的 prompt 块之后，仍能容纳等待请求的整段 prompt 时，才会接纳它；否则它留在队列中，直到有请求结束（单独一个请求总会被接纳）。
+   一步的 token 如何分给各个 prompt 和回复，见[下文](#一步计算哪些-prompt)。
 6. 块池压力较大时（decode 增长不预留），调度器可以抢占排名低于需要块的那个序列的运行序列（优先级更低，或同优先级但提交更晚），提交其完整块、释放剩余块，并重新排入等待队列。序列绝不抢占比它更早的序列：它会等待一步，因此块池满时按从旧到新的顺序排空，而不是让长 prefill 彼此抢占形成活锁。正在生成语音的回复例外：其驱动器所选的音频码不作为 token 保留，无法重新计算，因此它从不被抢占，并且可以抢占任何其他序列；若只剩这样的回复且都无法继续，则最晚到达的一个以错误结束，其余的继续运行。
 7. `BatchExecutor` 执行本步工作。它向 `ExecutionPlanner` 请求本步的 `ExecutionPlan`，并运行第一个接受该步的候选路径（见 [执行规划](#执行规划capability-model)）。
 8. 引擎把采样 token 发给 request handle，检查 EOS / max-tokens / abort 状态和重复保护，并释放已完成序列的块。
@@ -133,6 +134,36 @@ skills 循环会告诉模型重复了什么，并让它再试一次。`TS_SCHED_
 
 前缀采纳会保留至少一个 prompt token 重新送入模型。这样即使可见前缀已经全部
 命中前缀缓存，也能产生新的 logits 用于采样。
+
+### 一步计算哪些 prompt
+
+**各个 prompt 按顺序取用一步的 token。** 剩余待计算 token 最少的排在最前，相同时先到的在前，它用不完的部分留给下一个。
+（前缀缓存能提供的部分不算待计算，所以长对话的下一轮是一个短 prompt；`priority` 优先于以上规则。）因此同时到达的
+prompt 会一个接一个得到回答，而不是像平均分配那样全部等到最后。没有回复在运行时，如果一步能算完若干 prompt，这一步
+就只包含它们。
+
+被其他 prompt 超过的 prompt，按“如果每步都平均分配，它现在还剩多少”来排序。所以源源不断的短 prompt 不会让长 prompt
+比平均分配时明显更晚得到回答。
+
+**prompt 与正在运行的回复轮流执行。** 先用大约三分之一秒的一步只计算 prompt，然后回复单独运行这段时间的一半。引擎根据
+最近几次 prompt 步的耗时（一个固定部分加上每个 token 的部分）推算这一步的 token 数。如果固定部分占了大部分时间（专家
+权重从主机内存流式加载，无论多少 token 都要几秒），这一步的 token 数就取到其余部分与固定部分耗时相当为止。不超过
+256 个 token 的 prompt 与回复一起计算，不需要等待轮次。在平均分配还不会有任何回复开始之前，提前开始的回复跟随整步的
+prompt 一起运行，其他 prompt 不会因此变慢。
+
+这样无论有多少 prompt 在进行，回复都能得到三分之一的时间。在有回复运行时到达的多个长 prompt，会比“每步各计算 256 个
+token”更晚算完，而回复的速度是那时的几倍。
+
+设置 `TS_SCHED_PREFILL_CHUNK`（`--prefill-chunk-size`）会关闭轮流执行：与回复一起运行的每一步都包含所有回复，并按每个
+进行中的 prompt 这么多 token 来计算 prompt。除了上面说的提前开始的回复，回复的停顿不会超过这样一步的时间，但 prompt
+会更慢。
+
+多个请求共享的一步，在 MLX 上最多包含 512 个 prompt token，在 `cuda` 上以 GPU 的空闲显存能容纳的数量为限。如果模型每步
+只能单独运行一个请求（CPU 上的 GLM-5.2），每一步都包含所有回复和每个 prompt 的一部分，让模型当前保存着状态的那个请求
+能一直继续。
+
+有些模型的 prompt 每轮只计算较少的行（Gemma 4 的滑动窗口：512）。如果多个 prompt 共用同一轮比一个接一个更快，同一优先级的
+prompt 就轮流各取一轮的行数：独立显卡上如此（快 3–12%），Mac 的 GPU 上带路由专家的模型也如此（Gemma 4 26B-A4B：快 5–9%）。
 
 ## Batched Forward 契约
 
@@ -282,8 +313,8 @@ prefill（与 decode 步并行时为 256 个 token），于是同一个请求在
 | `JointWindows(rows)` | 覆盖 prompt 位置的固定网格中，同一个窗口内的多模态行 | Gemma 4 12B、26B-A4B 与 31B（`rows` 为环形缓存的步长 512） |
 
 - **Prefill 步。** 一步如果会在分组内部结束：当它在分组之前的 token 不超过 64 个（且不超过分组的八分之一）时，
-  这一步延伸到分组末尾；否则在分组起点结束，由下一步处理整个分组。这是决定步长的最后一道规则，排在与 decode 并行
-  时的上限、平均份额、检查点边界和规范分块之后，单独的请求与并行的请求都一样。从分组起点开始的一步会取下整个分组，
+  这一步延伸到分组末尾；否则在分组起点结束，由下一步处理整个分组。这是决定步长的最后一道规则，排在这一步分给它的
+  token 数、检查点边界和规范分块之后，单独的请求与并行的请求都一样。从分组起点开始的一步会取下整个分组，
   可以超过 `TS_SCHED_PREFILL_CHUNK` 和 `TS_SCHED_MIXED_PREFILL_TOKENS`。
 - **分组放不下时。** 如果一步在其他 prompt 工作之后剩余的空间放不下分组，分组等到下一步并排在最前（每个请求只记录
   一次日志）。大于 `TS_SCHED_MAX_BATCHED_TOKENS` 的分组照样执行，作为该步唯一的 prompt 工作，并在日志中说明一次：预算
@@ -432,7 +463,7 @@ docker run ... -v /srv/tensorsharp-cache:/cache \
 其中 1,069 个是工具），每个任务首 token 的中位数从 0.62 秒降到 0.32 秒。
 
 同时到达的请求不需要更早的请求来参照。调度器在分配一步之前，会把等待中请求的公共前缀与排在前面的提示逐一比较
-（`ContinuousBatchScheduler.PlanSharedPrefixes`）。如果在两者本来就会共享的最后一个检查点之后、且在缓存已有的部分之后，
+（`ContinuousBatchScheduler.HoldBackSharedPrefixes`）。如果在两者本来就会共享的最后一个检查点之后、且在缓存已有的部分之后，
 两者仍有 256 个或更多 token 相同，前一个请求就在那里做一个检查点。它用这一步的全部提示预算计算两者共有的部分
 （这一段，或整个公共前缀），其他请求等它做好，再从这个检查点开始。在同一台 Mac 上同时启动四个这样的智能体（每个约 1,255 个提示 token，其中 1,056 个相同），
 它们的提示处理时间从 1.31 秒降到 0.87 秒。
@@ -613,7 +644,7 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 | `TS_SCHED_DISABLE_BATCHED` | `0` | 设为 `1` 后，即使模型实现了 `IBatchedPagedModel` 也强制按序列 KV-swap 回退。 |
 | `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | 每步 token 预算。模型一起读取的多模态行分组（见[带多模态输入的 prompt](#带多模态输入的-prompt分步不落在模型一起读取的行之间)）即使大于该值也在一步内完成。 |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | 最大同时执行序列数。 |
-| `TS_SCHED_PREFILL_CHUNK` | `256` | 存在活跃 decode 时每请求的 prefill 上限；仅 prefill 的步骤会公平分配完整 token 预算。一步不会在模型一起读取的多模态行分组内部结束：它会取下整个分组，可以超过该上限。服务端参数：`--prefill-chunk-size N`。 |
+| `TS_SCHED_PREFILL_CHUNK` | 未设置 | 同时运行回复的一步中，每个请求的 prompt token 数。未设置时，prompt 与回复轮流执行，不超过 256 个 token 的 prompt 与回复一起计算（见[一步计算哪些 prompt](#一步计算哪些-prompt)）。没有回复的步骤始终使用完整 token 预算。一步不会在模型一起读取的多模态行分组内部结束：它会取下整个分组，可以超过该上限。服务端参数：`--prefill-chunk-size N`。 |
 | `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | solo（无争用）请求的每步 prefill 上限——以大分块把 prompt 送入融合整图 prefill 路径。受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束。有自己单请求步长的模型（`ISoloPrefillBudgetModel`）——启用流水化 prefill 的 Muse Spark，以及在 `ggml_cuda`、`ggml_vulkan` 和 `cuda` 上以本机 `--layer-split` 分段运行的共享解码运行时（直到有 prompt 被草稿器跟随为止）：8192 token，不超过 2048 的余量并入前一步——在未设置该变量时自行决定步长，且步长可超过 `TS_SCHED_MAX_BATCHED_TOKENS`；设置了该变量则按此处所述生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。引擎日志会说明当前生效的是哪条规则。 |
 | `TS_SCHED_NUM_BLOCKS` | `256` | 引擎块池物理块数。 |
 | `TS_SCHED_BLOCK_SIZE` | 只靠页面复用的家族（Hunyuan Dense、Mistral 3）为 `16`，其余为 `256` | 每块 token 数。只靠整页做跨请求复用的家族按这个粒度复用：块大小为 256 时，短于一块的一轮什么都复用不了。 |

@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.Runtime.Paged;
@@ -15,11 +16,12 @@ namespace TensorSharp.Runtime.Scheduling
 {
     /// <summary>
     /// vLLM-style iteration-level (a.k.a. continuous) batching scheduler.
-    /// Maintains a waiting queue (FCFS by submission order, priority break-tie)
-    /// and a running set. Each call to <see cref="Schedule"/> picks the work
-    /// for the next forward pass, allocating KV blocks from the pool, exploiting
-    /// prefix-cache hits, and preempting low-priority sequences when blocks are
-    /// exhausted.
+    /// Maintains a waiting queue (in submission order) and a running set. Each
+    /// call to <see cref="Schedule"/> picks the work for the next forward pass,
+    /// allocating KV blocks from the pool, exploiting prefix-cache hits, and
+    /// preempting low-priority sequences when blocks are exhausted. Prompts go
+    /// one before another, the one that needs least first (<see cref="OrderPrompts"/>),
+    /// and take turns with the running answers (<see cref="DealPromptTokens"/>).
     ///
     /// Not thread-safe; <see cref="InferenceEngine"/> calls it from the engine
     /// worker thread under its own lock.
@@ -49,10 +51,6 @@ namespace TensorSharp.Runtime.Scheduling
         // Running set: keyed by request id, ordered by sn for fairness.
         private readonly Dictionary<string, SequenceState> _running = new();
         private readonly List<SequenceState> _runningOrder = new();
-        // When a mixed decode/prefill step runs out of token budget part-way
-        // through the prefill set, resume at that sequence next iteration.
-        // Request ids survive additions/removals better than a numeric cursor.
-        private string? _nextPrefillRequestId;
         private readonly ILogger _logger;
 
         // The request adapter of the running set (SequenceState.Adapter). Admission keeps
@@ -124,6 +122,47 @@ namespace TensorSharp.Runtime.Scheduling
 
         private MediaStepPolicy MediaStepPolicyInEffect => _mediaStepPolicy?.Invoke() ?? MediaStepPolicy.Any;
 
+        // The most rows of one prompt the model computes in one round, read at every plan.
+        private Func<int>? _sequenceRoundRows;
+
+        /// <summary>Let the model say how many rows of one prompt a round of it takes (<see cref="IUnifiedBatchModel.SequenceRoundRows"/>)
+        /// where prompts are to share the rounds of a step (<see cref="InOrder"/>).</summary>
+        internal void SetSequenceRoundRows(Func<int>? rows) => _sequenceRoundRows = rows;
+
+        private int SequenceRoundRows => Math.Max(1, _sequenceRoundRows?.Invoke() ?? int.MaxValue);
+
+        // The most prompt rows the model takes in one step, all its requests' together; read where a step's prompts are dealt.
+        private Func<int>? _sharedPromptStepRows;
+
+        /// <summary>Let the model bound the prompt tokens of a step several requests are in flight for
+        /// (<see cref="IUnifiedBatchModel.SharedPromptStepRows"/>). A lone request's prompt has a step of its own
+        /// (<see cref="SetSoloPrefillPolicy"/>).</summary>
+        internal void SetSharedPromptStepRows(Func<int>? rows) => _sharedPromptStepRows = rows;
+
+        // That bound in the step being planned (0: not read yet).
+        private int _mostPromptTokens;
+
+        /// <summary>The most prompt tokens the step being planned carries: the step's budget, or the model's bound where that is less.
+        /// A chosen <see cref="SchedulerConfig.MaxPrefillChunkSize"/> applies whatever the model's bound.</summary>
+        private int MostPromptTokens
+        {
+            get
+            {
+                if (_mostPromptTokens > 0) return _mostPromptTokens;
+                int most = Math.Max(1, _sharedPromptStepRows?.Invoke() ?? int.MaxValue);
+                if (_cfg.MaxPrefillChunkSizeChosen) most = Math.Max(most, _cfg.MaxPrefillChunkSize);
+                return _mostPromptTokens = Math.Min(most, _cfg.MaxNumBatchedTokens);
+            }
+        }
+
+        // Whether every sequence of a step runs in it, read at every plan.
+        private Func<bool>? _stepsAreShared;
+
+        /// <summary>Let the engine say whether every sequence a step carries runs in it, in a state of its own
+        /// (<see cref="AdmissionRoute.Slots"/>). Elsewhere a step may run one of them alone, and which one hangs on what the step
+        /// carries (<see cref="InEqualParts"/>).</summary>
+        internal void SetStepsAreShared(Func<bool>? shared) => _stepsAreShared = shared;
+
         internal int CanonicalPrefillChunk { get; private set; }
 
         internal void SetCanonicalPrefillChunk(int tokens)
@@ -132,7 +171,6 @@ namespace TensorSharp.Runtime.Scheduling
             int mixedCap = _cfg.MixedStepPrefillBudget > 0 ? _cfg.MixedStepPrefillBudget : besideDecodes;
             CanonicalPrefillChunk = Math.Min(tokens, Math.Min(besideDecodes, mixedCap));
         }
-
 
         /// <summary>
         /// Cut a prefill chunk at the sequence's public checkpoint boundaries when the chunk
@@ -379,6 +417,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         public SchedulerOutput Schedule()
         {
+            AdvanceEvenShare();
+            _mostPromptTokens = 0;
             var output = new SchedulerOutput();
             int tokenBudget = _cfg.MaxNumBatchedTokens;
 
@@ -388,11 +428,10 @@ namespace TensorSharp.Runtime.Scheduling
             // slow per-op, GPU-syncs-every-op path for every chunk that crosses
             // the sliding-window boundary. Feed a lone prompt in one big chunk
             // (bounded by the batched-token budget) like the CLI does, keeping it
-            // on the fused single-graph prefill path. The moment a 2nd request
-            // appears this reverts to small chunks automatically. A model with its
+            // on the fused single-graph prefill path. A model with its
             // own solo step (SoloPrefillStep) may go past the batched-token budget;
             // a request that arrives meanwhile waits for that one step. A waiter the
-            // adapter-epoch gate (phase 3) holds back is no contender this step.
+            // adapter-epoch gate (TryAdmit) holds back is no contender this step.
             bool noContention = (_running.Count + CountEpochWaiting(limit: 2)) <= 1;
             int soloPrefillCap = Math.Min(
                 _cfg.SoloPrefillChunkSize, _cfg.MaxNumBatchedTokens);
@@ -419,249 +458,32 @@ namespace TensorSharp.Runtime.Scheduling
                 else
                     prefillSnapshot.Add(seq);
             }
-            bool hasActiveDecode = decodeSnapshot.Count > 0;
-            // Prompt tokens this step may still carry beside its decodes (see
-            // SchedulerConfig.MixedStepPrefillBudget); unbounded without a decode.
-            int mixedPrefillLeft = hasActiveDecode && _cfg.MixedStepPrefillBudget > 0
-                ? _cfg.MixedStepPrefillBudget : int.MaxValue;
-            SequenceState? firstPrefillServed = null;
-            int firstPrefillTokens = 0;
 
-            // -------------------------------------------------------------- 1. Decode first.
-            // A fixed running-order traversal can otherwise let enough prefills
-            // exhaust MaxNumBatchedTokens before a later decoder is visited.
-            // Decode work is tiny and unlocks true token-batched model paths.
-            // --------------------------------------------------------------
-            foreach (var seq in decodeSnapshot)
+            // -------------------------------------------------------------- What the step carries.
+            List<PromptWork> prompts = OrderPrompts(prefillSnapshot, noContention);
+            int[] dealt = DealPromptTokens(prompts, decodeSnapshot, noContention, out bool answersRun);
+
+            // Prompts alone, while the answers wait; not where none of them can go on now.
+            if (answersRun || !PlanPrompts(prompts, dealt, noContention, soloPrefillCap, output, ref tokenBudget))
             {
-                if (tokenBudget <= 0) break;
-                // A prior allocation attempt may have preempted a later entry
-                // from this snapshot to recover KV blocks.
-                if (!_running.ContainsKey(seq.RequestId)) continue;
-                TryScheduleRunningSequence(
-                    seq, want: 1, isPrefill: false, output, ref tokenBudget);
+                _answersWaited = false;
+                // Decode first. A fixed running-order traversal can otherwise let
+                // enough prefills exhaust MaxNumBatchedTokens before a later decoder
+                // is visited. Decode work is tiny and unlocks true token-batched
+                // model paths.
+                foreach (var seq in decodeSnapshot)
+                {
+                    if (tokenBudget <= 0) break;
+                    // A prior allocation attempt may have preempted a later entry
+                    // from this snapshot to recover KV blocks.
+                    if (!_running.ContainsKey(seq.RequestId)) continue;
+                    TryScheduleRunningSequence(
+                        seq, want: 1, isPrefill: false, output, ref tokenBudget);
+                }
+                PlanPrompts(prompts, dealt, noContention, soloPrefillCap, output, ref tokenBudget);
             }
-
-            // -------------------------------------------------------------- 2. Existing prefills.
-            // With no decoder active, hand out the whole remaining batch budget
-            // to the runnable/admittable prompts, evenly (or oldest first, see
-            // SchedulerConfig.PrefillOnlyFirstComeFirstServed). The old fixed
-            // per-request cap used only half of a 4096-token step for two prompts. In a mixed
-            // step retain the configured latency cap and rotate the first prefill
-            // whenever the budget is exhausted, avoiding permanent tail-request
-            // starvation (4/4/1, 4/4/1, ...).
-            // --------------------------------------------------------------
-            RotatePrefillsToResumePoint(prefillSnapshot);
-            int admissibleWaiting = CountEpochWaiting(
-                Math.Max(0, _cfg.MaxNumRunningSequences - _running.Count));
-            PlanSharedPrefixes(prefillSnapshot, admissibleWaiting);
-            int prefillCandidatesRemaining = prefillSnapshot.Count + admissibleWaiting - _awaitingPrefix.Count;
-
-            for (int i = 0; i < prefillSnapshot.Count; i++)
-            {
-                var seq = prefillSnapshot[i];
-                if (tokenBudget <= 0)
-                {
-                    _nextPrefillRequestId = seq.RequestId;
-                    break;
-                }
-                if (!_running.ContainsKey(seq.RequestId))
-                {
-                    prefillCandidatesRemaining = Math.Max(0, prefillCandidatesRemaining - 1);
-                    continue;
-                }
-
-                int promptUncomputed = Math.Max(
-                    0, seq.PrefillTarget - seq.NumComputedTokens);
-                int cap = GetPrefillCap(
-                    noContention, hasActiveDecode, tokenBudget,
-                    prefillCandidatesRemaining, soloPrefillCap);
-                if (noContention) SoloPrefillStep(seq, promptUncomputed, ref cap, ref tokenBudget);
-                int desired = Math.Min(promptUncomputed, cap);
-                int want = PrefillTokensForStep(seq, desired, promptUncomputed, ref tokenBudget, mixedPrefillLeft, output);
-                if (want <= 0)
-                {
-                    _nextPrefillRequestId = MixedPrefillResumePoint(seq, firstPrefillServed, firstPrefillTokens, mixedPrefillLeft);
-                    break;
-                }
-
-                bool scheduled = TryScheduleRunningSequence(
-                    seq, want, isPrefill: true, output, ref tokenBudget);
-                prefillCandidatesRemaining = Math.Max(0, prefillCandidatesRemaining - 1);
-                if (scheduled)
-                {
-                    mixedPrefillLeft -= want;
-                    if (firstPrefillServed == null)
-                    {
-                        firstPrefillServed = seq;
-                        firstPrefillTokens = want;
-                    }
-                }
-                if (!scheduled || want < desired)
-                    _nextPrefillRequestId = seq.RequestId;
-                else if (mixedPrefillLeft <= 0 && i + 1 < prefillSnapshot.Count)
-                    _nextPrefillRequestId = MixedPrefillResumePoint(prefillSnapshot[i + 1], firstPrefillServed, firstPrefillTokens, mixedPrefillLeft);
-                else if (tokenBudget == 0 && i + 1 < prefillSnapshot.Count)
-                    _nextPrefillRequestId = prefillSnapshot[i + 1].RequestId;
-                if (mixedPrefillLeft <= 0)
-                    break;
-            }
-
-            // -------------------------------------------------------------- 3. Admit waiting sequences.
-            // --------------------------------------------------------------
-            // Walk the queue in arrival order, each waiter once. A waiter held back for a
-            // producer below keeps its place, so arrival order - and the adapter-epoch turns
-            // that follow it - outlast the hold.
-            LinkedListNode<SequenceState>? cursor = _waiting.First;
-            while (cursor is { } node && tokenBudget > 0 && mixedPrefillLeft > 0
-                && _running.Count < Math.Min(_cfg.MaxNumRunningSequences, _sequenceSlotCap))
-            {
-                cursor = node.Next;
-                var seq = node.Value;
-
-                // A sequence preempted earlier in this same output must stay
-                // parked until the next iteration. Re-admitting it here would
-                // put its id in both ScheduledWork and PreemptedRequestIds: the
-                // engine would execute the new prefill and then release that
-                // now-running request's model-owned cache after the step.
-                if (output.PreemptedRequestIds.Contains(seq.RequestId))
-                    break;
-
-                // Adapter epochs: one step runs one adapter (or none), so a request whose
-                // adapter differs from the running set's waits until that set drains, and
-                // so does everything queued behind it. Strict first-come-first-served, so
-                // neither side can starve the other. Base-only traffic never gets here.
-                if (!ReferenceEquals(seq.Adapter, _epochAdapter))
-                {
-                    if (_running.Count > 0)
-                    {
-                        LogAdapterWait(seq);
-                        break;
-                    }
-                    _epochAdapter = seq.Adapter;
-                }
-
-                // Admit by capacity. A newcomer is admitted only when the free pool
-                // can hold its whole prompt on top of what the prompts already
-                // running still have to allocate. Admitting on the strength of its
-                // FIRST chunk alone let four 20k-token prompts start against a pool
-                // that holds three: they prefilled in parallel until the pool ran dry,
-                // then preempted each other's nearly finished prefills over and over
-                // (a request re-prefilled 15 times; waves took 700 s against 39 s
-                // solo). Waiting in the queue costs nothing; a preempted prefill costs
-                // all of its work. A lone request always fits (Submit checks it).
-                if (_running.Count > 0 && !HasPromptCapacityFor(seq))
-                {
-                    LogCapacityWait(seq);
-                    break;
-                }
-
-                // Try prefix cache lookup before allocating blocks (only for
-                // brand-new sequences; preempted ones already had their blocks
-                // freed and need a fresh re-prefill, no shortcut).
-                bool soleAdmission = false;
-                if (seq.BlockTable.NumBlocks == 0 && PrefixCachingActive)
-                {
-                    _radixCache!.PrimaryAvailable = _running.Count == 0 && output.ScheduledWork.Count == 0;
-                    int length = _prefixCacheLcp?.Invoke(seq) ?? 0;
-                    if (WaitForScheduledPublicCheckpoint(seq, output, length))
-                    {
-                        // The producer is already scheduled to advance this step.
-                        // Let its prefill publish the longer common prefix before
-                        // admitting a sibling that would compute the same tokens.
-                        // It stays where it is and the walk moves on, so unrelated
-                        // requests behind it can still run and a stalled producer
-                        // never blocks work. (Moving it to the tail put it behind
-                        // later arrivals: behind a later adapter request's whole
-                        // epoch, too.)
-                        if (!_awaitingPrefix.Contains(seq))
-                            prefillCandidatesRemaining = Math.Max(0, prefillCandidatesRemaining - 1);
-                        continue;
-                    }
-                    // It was to wait for a prefix, and nobody computes it this step after all.
-                    if (_awaitingPrefix.Remove(seq)) prefillCandidatesRemaining++;
-                    if (length > 0 && _prefixCacheAdopt?.Invoke(seq, length) == true)
-                        soleAdmission = _radixCache.RequiresSoleAdmission;
-                    else if (length > 0 && _running.Count > 0 && _radixCache.LastAdoptDeclinedByModel)
-                    {
-                        // The model has no memory for another clone of a cached prefix now; a full
-                        // re-prefill beside the running requests would need more. Wait for one to finish.
-                        LogCloneWait(seq, length);
-                        break;
-                    }
-                    string? why = seq.PrefixCacheReusedTokens == 0 ? _prefixCacheDeclineReason?.Invoke() : null;
-                    string? source = seq.PrefixCacheReusedTokens > 0 ? _radixCache.LastSource : null;
-                    RecordPrefixLookup(seq.PrefixCacheReusedTokens, seq.PromptTokens.Count, source, why);
-                    _logger.LogInformation(
-                        "Radix prompt reuse for {EngineRequestId}: {Reused}/{PromptTokens} tokens{Source}; {Prefill} token(s) to prefill{Why}.",
-                        seq.RequestId, seq.PrefixCacheReusedTokens, seq.PromptTokens.Count,
-                        source == null ? string.Empty : $" from {source}",
-                        seq.PromptTokens.Count - seq.PrefixCacheReusedTokens,
-                        why == null ? string.Empty : $" ({why})");
-                }
-
-                int promptUncomputed = Math.Max(0, seq.PrefillTarget - seq.NumComputedTokens);
-                // Resumed at the prompt's end from a checkpoint that kept the prompt's last logits:
-                // nothing is left to prefill, so its first step is the decode that draws the first
-                // token from those logits and forwards it.
-                bool decodesFirst = promptUncomputed == 0 && seq.ResumedAtPromptEnd;
-                if (promptUncomputed <= 0 && !decodesFirst)
-                {
-                    // The whole prompt was a prefix-cache hit. Force a 1-token
-                    // forward to produce fresh logits.
-                    promptUncomputed = 1;
-                }
-
-                int desired, want;
-                if (decodesFirst)
-                {
-                    desired = want = 1;
-                }
-                else
-                {
-                    int cap = GetPrefillCap(
-                        noContention, hasActiveDecode, tokenBudget,
-                        Math.Max(1, prefillCandidatesRemaining), soloPrefillCap);
-                    if (noContention) SoloPrefillStep(seq, promptUncomputed, ref cap, ref tokenBudget);
-                    desired = Math.Min(promptUncomputed, cap);
-                    want = PrefillTokensForStep(seq, desired, promptUncomputed, ref tokenBudget, mixedPrefillLeft, output);
-                }
-                if (want <= 0) break;
-
-                if (!TryEnsureBlocksForStep(seq, want))
-                {
-                    // Can't fit. Stop admitting; we'll retry next step.
-                    break;
-                }
-
-                // Promote to running.
-                _waiting.Remove(node);
-                _waitingIndex.Remove(seq.RequestId);
-                _running[seq.RequestId] = seq;
-                _runningOrder.Add(seq);
-                seq.Status = SequenceStatus.Running;
-                // The FIRST admission: a preempted sequence comes back through here, and
-                // overwriting the time put it after FirstTokenAt for a request preempted
-                // while decoding (a negative prefill phase in its trace). Every other
-                // reader only asks whether the sequence was ever scheduled.
-                seq.FirstScheduledAt ??= DateTime.UtcNow;
-
-                bool isPrefill = !decodesFirst && (want > 1 || promptUncomputed > 0);
-                output.ScheduledWork.Add(new ScheduledSequenceWork(seq, want, true, isPrefill));
-                tokenBudget -= want;
-                if (isPrefill)
-                    mixedPrefillLeft -= want;
-                prefillCandidatesRemaining = Math.Max(0, prefillCandidatesRemaining - 1);
-                if (want < desired)
-                    _nextPrefillRequestId = seq.RequestId;
-
-                // A prefix the radix cache serves from the model's primary (live) cache
-                // depends on that cache staying intact until this sequence runs. Don't
-                // admit any other sequence this step (it could take ownership first and
-                // reset the cache); the others wait one step.
-                if (soleAdmission)
-                    break;
-            }
+            foreach (ScheduledSequenceWork planned in output.ScheduledWork)
+                if (planned.IsPrefill) _lastPrompts.Add((planned.Sequence, planned.Sequence.NumComputedTokens));
 
             // Every running sequence carries the epoch's adapter, so this step's do too.
             // A drained running set ends the epoch (and its reference to the adapter).
@@ -682,11 +504,10 @@ namespace TensorSharp.Runtime.Scheduling
             return false;
         }
 
-        /// <summary>How many waiters, at most <paramref name="limit"/>, the adapter-epoch gate lets
-        /// phase 3 admit this step: the run at the head of the queue on the running set's adapter
+        /// <summary>How many waiters, at most <paramref name="limit"/>, the adapter-epoch gate (<see cref="TryAdmit"/>) lets
+        /// this step admit: the run at the head of the queue on the running set's adapter
         /// (or, with nothing running, on the head's). The rest wait for the epoch to drain, so
-        /// they must not shrink the prefill share of what runs. For base-only traffic this is
-        /// min(waiting, limit), the count used before epochs.</summary>
+        /// a request beside them is still alone.</summary>
         private int CountEpochWaiting(int limit)
         {
             if (limit <= 0 || _waiting.First is not { } head)
@@ -710,51 +531,185 @@ namespace TensorSharp.Runtime.Scheduling
                 seq.RequestId, seq.Adapter?.Id ?? "none", _running.Count, _epochAdapter?.Id ?? "none");
         }
 
-        /// <summary>The prefill a step whose mixed prompt budget ran out resumes with: the
-        /// one this step served, while its prompt lasts, when the oldest prompt keeps the
-        /// budget (MixedStepPrefillFirstComeFirstServed); otherwise the next in rotation.</summary>
-        private string MixedPrefillResumePoint(SequenceState next, SequenceState? served, int servedTokens, int mixedPrefillLeft)
+        /// <summary>
+        /// What an even share of the steps would have computed of one request's prompt by now. With such a share every prompt in
+        /// flight gets as many tokens of a step as the others, so prompts that arrive together are all answered at the end. Here
+        /// few prompts at a time take the same tokens, in the order the even share would finish them: with the same steps each
+        /// prompt then ends no later than it would there, most of them earlier ("fair sojourn protocol", Friedman and Henderson,
+        /// SIGMETRICS 2003).
+        /// </summary>
+        private sealed class EvenShare(SequenceState sequence)
         {
-            if (mixedPrefillLeft <= 0 && _cfg.MixedStepPrefillFirstComeFirstServed && served != null
-                && served.NumComputedTokens + servedTokens < served.PrefillTarget)
-                return served.RequestId;
-            return next.RequestId;
+            public SequenceState Sequence { get; } = sequence;
+
+            /// <summary>The prompt's tokens to compute: without what it reused, or would reuse, of the prefix cache.</summary>
+            public long Work { get; set; }
+
+            /// <summary>Those an even share would have computed.</summary>
+            public long Served { get; set; }
+
+            public long Left => Math.Max(0, Work - Served);
         }
 
-        // The waiters whose public prefix an earlier prompt computes this step: they take no share of the step's budget.
-        private readonly HashSet<SequenceState> _awaitingPrefix = new();
+        // The requests with a prompt in flight, and those whose prompt has ended here but not yet in an even share, in the order
+        // they came to have a place.
+        private readonly List<EvenShare> _evenShares = new();
+
+        // The prompt tokens left of the even share's present step, one without answers (0: it runs beside answers). An answer that
+        // begins in it, here with a shorter step, holds the prompts only from its end.
+        private long _evenStepLeft;
+
+        // The prompts the last step planned, and where each stood before it.
+        private readonly List<(SequenceState Sequence, int Start)> _lastPrompts = new();
+
+        /// <summary>The prompt tokens the last step computed. (Not those it planned: a model that runs one sequence a step leaves the
+        /// others' work undone.)</summary>
+        private int LastPromptTokens()
+        {
+            int computed = 0;
+            foreach ((SequenceState served, int start) in _lastPrompts)
+                computed += Math.Max(0, served.NumComputedTokens - start);
+            return computed;
+        }
+
+        /// <summary>Gives the prompt tokens the last step computed to the prompts in flight in equal parts, as an even share would
+        /// have.</summary>
+        private void AdvanceEvenShare()
+        {
+            long computed = LastPromptTokens();
+            _lastPrompts.Clear();
+            _evenStepLeft = Math.Max(0, _evenStepLeft - computed);
+            for (var sharing = new List<EvenShare>(); ; sharing.Clear())
+            {
+                foreach (EvenShare share in _evenShares)
+                    if (share.Left > 0 && sharing.Count < _cfg.MaxNumRunningSequences) sharing.Add(share);
+                // Its step ends with its last prompt.
+                if (sharing.Count == 0) _evenStepLeft = 0;
+                if (sharing.Count == 0 || computed <= 0) return;
+                long part = Math.Max(1, computed / sharing.Count);
+                foreach (EvenShare share in sharing)
+                {
+                    long tokens = Math.Min(Math.Min(part, share.Left), computed);
+                    share.Served += tokens;
+                    computed -= tokens;
+                }
+            }
+        }
+
+        /// <summary>A prompt a step may forward: a running request's, or a waiting one's (its place in the queue).</summary>
+        /// <param name="Tokens">What is left of it to compute.</param>
+        /// <param name="Counted">What it counts for in the order (<see cref="OrderPrompts"/>): the tokens left of it, or left of it
+        /// in an even share where that is ahead, because other prompts have passed it over.</param>
+        /// <param name="Priority">Its request's, or that of one that waits for it (<see cref="HoldBackSharedPrefixes"/>).</param>
+        private readonly record struct PromptWork(SequenceState Sequence, LinkedListNode<SequenceState>? Waiter, int Tokens, EvenShare Share,
+            long Counted, int Priority);
+
+        // The waiter that the pool, or the model, had no room for: until a request ends, neither it nor one that came after it is
+        // looked at again.
+        private SequenceState? _waitsForRoom;
+
+        /// <summary>
+        /// The prompts a step may forward, in the order they take its tokens: the running requests' and those of the waiting
+        /// requests there is room for (in arrival order, up to <see cref="SchedulerConfig.MaxNumRunningSequences"/> at once).
+        /// Of one priority, the prompt with the fewest tokens left goes first, the earlier arrival among equals: prompts that
+        /// arrive together are then answered one after another instead of all at the end, and a short prompt does not wait for
+        /// a long one. A prompt that others pass over counts for what an even share would have left of it by now
+        /// (<see cref="EvenShare"/>), so no stream of shorter prompts keeps it from ending about when it would have there.
+        /// </summary>
+        /// <param name="alone">There is no other request: nothing is compared.</param>
+        private List<PromptWork> OrderPrompts(List<SequenceState> running, bool alone)
+        {
+            _peeked.Clear();
+            var prompts = new List<PromptWork>(running.Count + 1);
+            foreach (var seq in running) Add(seq, null, 0);
+            int places = Math.Min(_cfg.MaxNumRunningSequences, _sequenceSlotCap) - _running.Count;
+            // One step runs one adapter (or none): only the waiters of the running set's, or with nothing running the first
+            // waiter's, up to the first of another (adapter epochs: see TryAdmit).
+            IRequestAdapter? epoch = _running.Count > 0 ? _epochAdapter : _waiting.First?.Value.Adapter;
+            long promised = 0;
+            for (LinkedListNode<SequenceState>? node = _waiting.First; node != null && places > 0; node = node.Next, places--)
+            {
+                SequenceState waiter = node.Value;
+                if (!ReferenceEquals(waiter.Adapter, epoch))
+                {
+                    if (_running.Count > 0) LogAdapterWait(waiter);
+                    break;
+                }
+                if (_running.Count > 0 && ReferenceEquals(waiter, _waitsForRoom)) break;
+                // The blocks of those before it are spoken for, though they take them only with their first tokens. A lone
+                // request always fits (Submit checks it).
+                promised += PromptBlocksNeeded(waiter);
+                if (_running.Count + prompts.Count > 0 && !HasPromptCapacityFor(promised, makeRoom: false))
+                {
+                    LogCapacityWait(waiter, _running.Count + prompts.Count);
+                    break;
+                }
+                // What a waiter would reuse of the prefix cache is not left to compute (a long conversation's next turn is short).
+                Add(waiter, node, alone || !PrefixCachingActive ? 0 : Peek(waiter));
+            }
+            prompts = InTurn(prompts);
+            if (HoldBackSharedPrefixes(prompts)) prompts = InTurn(prompts);
+            // With no prompt in flight an even share has none either.
+            if (prompts.Count == 0)
+            {
+                _evenShares.Clear();
+                _evenStepLeft = 0;
+            }
+            // What is not in flight now stays only if its prompt has ended here and not yet there.
+            else _evenShares.RemoveAll(share => !prompts.Exists(prompt => ReferenceEquals(prompt.Share, share))
+                && (share.Left == 0 || share.Sequence.NumComputedTokens < share.Sequence.PrefillTarget));
+            return prompts;
+
+            void Add(SequenceState seq, LinkedListNode<SequenceState>? waiter, int reusable)
+            {
+                EvenShare? share = _evenShares.Find(known => ReferenceEquals(known.Sequence, seq));
+                if (share == null) _evenShares.Add(share = new EvenShare(seq));
+                int tokens = Math.Max(1, seq.PrefillTarget - Math.Max(seq.NumComputedTokens, reusable));
+                share.Work = tokens + (long)Math.Max(0, seq.NumComputedTokens - seq.PrefixCacheReusedTokens);
+                prompts.Add(new PromptWork(seq, waiter, tokens, share, Math.Min(tokens, share.Left), seq.Priority));
+            }
+
+            // (Stable: equals stay as they came, the running ones first.)
+            static List<PromptWork> InTurn(List<PromptWork> prompts)
+                => prompts.OrderByDescending(prompt => prompt.Priority).ThenBy(prompt => prompt.Counted).ToList();
+        }
+
+        // What the prefix cache serves of the waiters a step looks at.
         private readonly Dictionary<SequenceState, int> _peeked = new();
+
+        private int Peek(SequenceState seq)
+            => _peeked.TryGetValue(seq, out int length) ? length
+                : _peeked[seq] = _radixCache!.EstimateReusablePrefix(seq, primaryAvailable: _running.Count == 0);
 
         /// <summary>
         /// Requests that arrive together often have a long public prefix in common (sub-agents behind one set of tools, a burst of
-        /// chats behind one system prompt), and one of them is to compute it. Before the step's budget is shared out: which of the
-        /// first <paramref name="admissible"/> waiters start from a prefix that a running prefill, or a waiter ahead of them, has
-        /// yet to compute. That one learns the boundary where it did not declare it, and they leave it the whole budget: four
-        /// requests had cut the step in four and computed the same thousand tokens twice, sixteen would have read a system prompt
-        /// 256 tokens at a time. Admission still holds each back by <see cref="WaitForScheduledPublicCheckpoint"/>, so one whose
-        /// producer does not run this step does not wait for it.
+        /// chats behind one system prompt), and one of them is to compute it: a running prompt that has yet to, or the first of
+        /// them in the order. The waiters among <paramref name="prompts"/> that start from what such a one computes are taken out
+        /// until it has, and it learns the boundary where it did not declare it. Without this, four requests cut the step in four
+        /// and computed the same thousand tokens twice, and sixteen would read a system prompt 256 tokens at a time. A running
+        /// prompt others wait for goes where the first of them would (then true: the order has changed).
         /// </summary>
-        private void PlanSharedPrefixes(List<SequenceState> prefills, int admissible)
+        private bool HoldBackSharedPrefixes(List<PromptWork> prompts)
         {
-            _awaitingPrefix.Clear();
-            _peeked.Clear();
-            if (admissible <= 0 || prefills.Count + admissible < 2 || !PrefixCachingActive || !_alignToSharedPrefix
-                || CanonicalPrefillChunk > 0 || _checkpointGapTokens > 0 || !_radixCache!.SharesPendingPrefixes)
-                return;
-            int Peek(SequenceState seq) => _peeked.TryGetValue(seq, out int length) ? length : _peeked[seq] = _radixCache.PeekReusablePrefix(seq);
+            if (prompts.Count < 2 || !PrefixCachingActive || !_alignToSharedPrefix || _checkpointGapTokens > 0)
+                return false;
+            bool related = CanonicalPrefillChunk <= 0 && _radixCache!.SharesPendingPrefixes, moved = false;
             int Start(SequenceState seq) => seq.BlockTable.NumBlocks > 0 ? seq.NumComputedTokens : Peek(seq);
 
-            var producers = new List<SequenceState>(prefills);
-            var node = _waiting.First;
-            for (int i = 0; i < admissible && node != null; i++, node = node.Next)
+            var producers = new List<SequenceState>();
+            foreach (PromptWork prompt in prompts)
+                if (prompt.Waiter == null) producers.Add(prompt.Sequence);
+            for (int i = 0; i < prompts.Count; i++)
             {
-                SequenceState seq = node.Value;
+                SequenceState seq = prompts[i].Sequence;
+                if (prompts[i].Waiter == null) continue;
                 SequenceState? producer = null;
                 int length = 0;
                 if (seq.SharedPrefixTokens > 0)
                     foreach (SequenceState candidate in producers)
                     {
-                        int pending = _radixCache.PendingSharedPrefix(seq, candidate, Start, Peek);
+                        int pending = related ? _radixCache!.PendingSharedPrefix(seq, candidate, Start, Peek)
+                            : _running.ContainsKey(candidate.RequestId) && _radixCache!.CanSharePendingPublicCheckpoint(seq, candidate, Peek(seq)) ? 1 : 0;
                         if (pending > length) (producer, length) = (candidate, pending);
                     }
                 if (producer == null)
@@ -762,12 +717,446 @@ namespace TensorSharp.Runtime.Scheduling
                     producers.Add(seq);
                     continue;
                 }
-                _awaitingPrefix.Add(seq);
-                if (producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens))
+                int ahead = prompts.FindIndex(prompt => ReferenceEquals(prompt.Sequence, producer));
+                if (ahead > i)
+                {
+                    prompts[ahead] = prompts[ahead] with
+                    {
+                        Counted = Math.Min(prompts[ahead].Counted, prompts[i].Counted), Priority = prompts[i].Priority,
+                    };
+                    moved = true;
+                }
+                prompts.RemoveAt(i--);
+                if (related && producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens))
                     _logger.LogInformation(
                         "{EngineRequestId} takes a checkpoint after the {Length} prompt tokens it has in common with {Waiting}, which waits for it.",
                         producer.RequestId, length, seq.RequestId);
             }
+            return moved;
+        }
+
+        // Prompts and running answers take turns: a step of prompts about this long, then the answers alone for a part of its time.
+        // Long enough that a step's fixed cost is small beside it (Qwen4-35B-A3B computes 1,024 rows in it on an M5 Pro, where a
+        // step costs what 125 more rows do), short enough that a reader hardly sees an answer stop.
+        internal const double PromptStepMilliseconds = 350, AnswersPart = 0.5;
+
+        /// <summary>What a step of prompts costs on this device: a fixed part and one a row, least squares over the latest steps. Steps of
+        /// about one size say nothing of the two parts, which then keep their proportion.
+        /// <para>A step is left out while another of no fewer rows took at most two thirds of its time: something else held it up (a
+        /// kernel's first use, pages read back). A server's first request, 17 tokens in 2.5 seconds, had passed for a fixed part no
+        /// step gets below, and the steps after it took 4,096 rows, 1.3 seconds each, where 350 ms were asked for.</para></summary>
+        private sealed class PromptStepCost
+        {
+            private const int Latest = 8;
+            private const double HeldUp = 1.5;
+            private readonly List<(double Rows, double Time)> _steps = new(Latest);
+
+            public double Fixed { get; private set; }
+
+            /// <summary>0 before the first step.</summary>
+            public double PerRow { get; private set; }
+
+            public void Note(double rows, double milliseconds)
+            {
+                if (_steps.Count == Latest) _steps.RemoveAt(0);
+                _steps.Add((rows, milliseconds));
+                double steps = 0, sumRows = 0, sumTime = 0, rowsRows = 0, rowsTime = 0;
+                foreach (var (r, t) in _steps)
+                {
+                    if (_steps.Exists(other => other.Rows >= r && t >= HeldUp * other.Time)) continue;
+                    steps++;
+                    sumRows += r;
+                    sumTime += t;
+                    rowsRows += r * r;
+                    rowsTime += r * t;
+                }
+                double meanRows = sumRows / steps, meanTime = sumTime / steps, spread = rowsRows / steps - meanRows * meanRows;
+                if (spread > 0.04 * meanRows * meanRows)
+                {
+                    PerRow = Math.Clamp((rowsTime / steps - meanRows * meanTime) / spread, 0.02 * meanTime / meanRows, meanTime / meanRows);
+                    Fixed = meanTime - PerRow * meanRows;
+                    return;
+                }
+                if (PerRow == 0) PerRow = 1;
+                double scale = meanTime / (Fixed + PerRow * meanRows);
+                Fixed *= scale;
+                PerRow *= scale;
+            }
+
+            /// <summary>The rows of a step of about <paramref name="milliseconds"/>. Where the fixed part is the most of that (experts
+            /// streamed from host memory: seconds, whatever the rows), as many as cost the same again: fewer would hold the
+            /// answers up about as long, for a fraction of the prompt.</summary>
+            public double RowsIn(double milliseconds) => Math.Max(milliseconds - Fixed, Fixed) / PerRow;
+        }
+
+        private readonly PromptStepCost _promptStepCost = new();
+        private int _promptStepTokens;
+
+        // The time the running answers have before the next step of prompts, and whether they waited for the step planned last.
+        private double _owedToAnswers;
+        private bool _answersWaited;
+
+        // The steps before the last one that nothing waited for (NoteStepTime), and a prompt that went on after them.
+        private int _openSteps;
+        private double _openRows, _openTime;
+        private SequenceState? _openPrompt;
+
+        private bool LastStepEndedAPrompt
+            => _lastPrompts.Exists(prompt => prompt.Sequence.NumComputedTokens >= prompt.Sequence.PrefillTarget);
+
+        /// <summary>The running answers wait for the step planned last, and nothing it computed was read, for no prompt ended in it: the
+        /// device may still be at work on it when it returns (direct CUDA's and MLX's kernels are queued). The answers' own time
+        /// begins when the device is done.</summary>
+        internal bool AnswersWaitForTheDevice => _answersWaited && !LastStepEndedAPrompt;
+
+        /// <summary>The step <paramref name="output"/> planned last has run, in <paramref name="milliseconds"/>. A step of prompts that
+        /// ended none, and that no answer waited for, says little alone: it may have returned with its work queued. Its rows and its
+        /// time are counted with those of the next step that was waited for, whosever prompt that ended, as steps of their
+        /// average.</summary>
+        internal void NoteStepTime(SchedulerOutput output, double milliseconds)
+        {
+            bool answersRan = output.ScheduledWork.Exists(work => !work.IsPrefill);
+            // (After an abort the device may have had any time to finish.)
+            if (answersRan || _openPrompt is { } open && !(_running.TryGetValue(open.RequestId, out var running) && ReferenceEquals(running, open)))
+                (_openSteps, _openRows, _openTime, _openPrompt) = (0, 0, 0, null);
+            if (answersRan)
+            {
+                _owedToAnswers = Math.Max(0, _owedToAnswers - milliseconds);
+                return;
+            }
+            int tokens = LastPromptTokens();
+            if (tokens == 0 || milliseconds <= 0) return;
+            if (_answersWaited) _owedToAnswers += AnswersPart * milliseconds;
+            _openSteps++;
+            _openRows += tokens;
+            _openTime += milliseconds;
+            if (!_answersWaited && !LastStepEndedAPrompt)
+            {
+                _openPrompt = _lastPrompts[^1].Sequence;
+                return;
+            }
+            _promptStepCost.Note(_openRows / _openSteps, _openTime / _openSteps);
+            (_openSteps, _openRows, _openTime, _openPrompt) = (0, 0, 0, null);
+        }
+
+        /// <summary>Whether prompts and running answers take turns. Prompts are computed beside the answers where the configuration says
+        /// how many tokens a step carries beside them, the model computes its prompts in canonical chunks, or no step has told what
+        /// one costs yet.</summary>
+        private bool PromptsTakeTurns
+            => !_cfg.MaxPrefillChunkSizeChosen && _cfg.MixedStepPrefillBudget <= 0 && CanonicalPrefillChunk <= 0 && _promptStepCost.PerRow > 0;
+
+        /// <summary>The tokens of a step of prompts that the running answers wait for.</summary>
+        private int PromptStepTokens()
+        {
+            double rows = _promptStepCost.RowsIn(PromptStepMilliseconds);
+            int most = MostPromptTokens;
+            // A size keeps its compiled graphs: another one only where it is well off.
+            if (_promptStepTokens == 0 || _promptStepTokens > most || rows < 0.75 * _promptStepTokens || rows > 1.25 * _promptStepTokens)
+                _promptStepTokens = (int)Math.Clamp(Math.Round(Math.Min(rows, most) / 256) * 256, Math.Min(_cfg.MaxPrefillChunkSize, most), most);
+            return _promptStepTokens;
+        }
+
+        /// <summary>
+        /// The tokens each of <paramref name="prompts"/> (<see cref="OrderPrompts"/>) takes of the next step, and whether the running
+        /// <paramref name="answers"/> take their next ones in it.
+        /// <list type="bullet">
+        /// <item>With no answer running, the whole step. If it can end prompts it carries those alone: a part of another one would
+        /// hold back their first tokens.</item>
+        /// <item>While an even share would have no answer to run yet, its whole step too, beside the answers that began here
+        /// before: only the tokens' owner changes, so nothing ends later than it would have there. Four 12K-token prompts with
+        /// answers of 128 tokens took 19.6 s on an A40 when the first to end held the others to small steps, and 14.4 s with an
+        /// even share.</item>
+        /// <item>Beside answers an even share would have, too, prompts and answers take turns (<see cref="PromptStepTokens"/>): a
+        /// step beside a decode costs what the decode costs or a prompt step's fixed part (Qwen4-35B-A3B on an A40: 131 ms for
+        /// 256 tokens, 918 for 4,096). A prompt of one chunk (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) goes beside the
+        /// answers instead of waiting for its turn. Where the sizes are chosen, every step carries a chunk for each prompt an
+        /// even share would still be computing.</item>
+        /// </list>
+        /// A model that may run one sequence of a step alone gets a part of every prompt in every step (<see cref="InEqualParts"/>).
+        /// </summary>
+        /// <param name="alone">There is no other request: its prompt's step is not shared (<see cref="PromptTokensForStep"/>).</param>
+        private int[] DealPromptTokens(List<PromptWork> prompts, List<SequenceState> answers, bool alone, out bool answersRun)
+        {
+            answersRun = true;
+            _answersWaited = false;
+            if (answers.Count == 0) _owedToAnswers = 0;
+            if (prompts.Count == 0) return [];
+            if (alone)
+            {
+                _evenStepLeft = 0;
+                return [prompts[0].Tokens];
+            }
+            if (_stepsAreShared?.Invoke() == false) return InEqualParts(prompts, answers.Count > 0);
+
+            long besideAnswers = 0;
+            foreach (EvenShare share in _evenShares) besideAnswers += Math.Min(_cfg.MaxPrefillChunkSize, share.Left);
+            besideAnswers = Math.Max(besideAnswers, Math.Min(_cfg.MaxPrefillChunkSize, prompts[0].Tokens));
+            // The even share's next step. An answer that began here before its prompt would have ended there holds nothing, unless
+            // its request outranks the prompts.
+            if (answers.Exists(answer => answer.Priority > prompts[0].Priority)) _evenStepLeft = 0;
+            else if (_evenStepLeft <= besideAnswers)
+                _evenStepLeft = answers.TrueForAll(answer => _evenShares.Exists(share => ReferenceEquals(share.Sequence, answer) && share.Left > 0))
+                    ? MostPromptTokens : 0;
+
+            if (CanonicalPrefillChunk > 0)
+                return InOrder(prompts, answers.Count > 0 && _cfg.MixedStepPrefillBudget > 0 ? _cfg.MixedStepPrefillBudget : _cfg.MaxNumBatchedTokens);
+            if (answers.Count == 0)
+                return ToTheirEnds(prompts, SequenceRoundRows) is { } ending && ending[0] > 0 ? ending : InOrder(prompts, MostPromptTokens);
+            if (!PromptsTakeTurns || _evenStepLeft > 0)
+            {
+                long tokens = Math.Min(Math.Max(_evenStepLeft, besideAnswers), MostPromptTokens);
+                return InOrder(prompts, _cfg.MixedStepPrefillBudget > 0 ? Math.Min(tokens, _cfg.MixedStepPrefillBudget) : tokens);
+            }
+            if (_owedToAnswers > 0) return ToTheirEnds(prompts, _cfg.MaxPrefillChunkSize);
+            answersRun = false;
+            _answersWaited = true;
+            return InOrder(prompts, PromptStepTokens());
+        }
+
+        /// <summary>A part of every prompt: beside answers a chunk (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) of each, else equal
+        /// parts of the whole step. Where a step runs one of its sequences alone (<see cref="AdmissionRoute.Primary"/>), it stays
+        /// with the one whose state the model holds only while that one has a part in the step. Left out, it gave the model up,
+        /// and a model that cannot save its state (GLM-5.2 on the CPU) computed the whole of it again when its turn came:
+        /// an answer beside an 8K-token prompt that arrived later, 94 s instead of 26.</summary>
+        private int[] InEqualParts(List<PromptWork> prompts, bool besideAnswers)
+        {
+            var dealt = new int[prompts.Count];
+            int left = besideAnswers && _cfg.MixedStepPrefillBudget > 0 ? Math.Min(_cfg.MixedStepPrefillBudget, MostPromptTokens) : MostPromptTokens;
+            for (int i = 0; i < dealt.Length && left > 0; i++)
+            {
+                int others = dealt.Length - i, part = besideAnswers ? _cfg.MaxPrefillChunkSize : (left + others - 1) / others;
+                left -= dealt[i] = Math.Min(Math.Min(prompts[i].Tokens, part), left);
+            }
+            return dealt;
+        }
+
+        /// <summary>The whole of each prompt that has at most <paramref name="most"/> tokens left, as far as the step holds them.</summary>
+        private int[] ToTheirEnds(List<PromptWork> prompts, int most)
+        {
+            var dealt = new int[prompts.Count];
+            if (!prompts.Exists(prompt => prompt.Tokens <= most)) return dealt;
+            for (int i = 0, left = MostPromptTokens; i < dealt.Length; i++)
+                if (prompts[i].Tokens <= Math.Min(most, left)) left -= dealt[i] = prompts[i].Tokens;
+            return dealt;
+        }
+
+        /// <summary><paramref name="tokens"/> tokens for the first of <paramref name="prompts"/>, as many as it has, the rest for the
+        /// next one. Where the model computes several prompts faster in rounds they share
+        /// (<see cref="IUnifiedBatchModel.SequenceRoundRows"/>), each takes a round's rows in its turn, of one priority. A model that
+        /// computes its prompts in canonical chunks (<see cref="SetCanonicalPrefillChunk"/>) forwards every chunk alone: one, and a
+        /// whole one, for each prompt.</summary>
+        private int[] InOrder(List<PromptWork> prompts, long tokens)
+        {
+            var dealt = new int[prompts.Count];
+            if (CanonicalPrefillChunk > 0)
+            {
+                for (int i = 0; i < dealt.Length; i++)
+                {
+                    int chunk = Math.Min(prompts[i].Tokens, CanonicalPrefillChunk);
+                    if (chunk > tokens && i > 0) break;
+                    tokens -= dealt[i] = chunk;
+                }
+                return dealt;
+            }
+            int round = SequenceRoundRows;
+            for (int first = 0, next; first < dealt.Length && tokens > 0; first = next)
+            {
+                for (next = first + 1; next < dealt.Length && prompts[next].Priority == prompts[first].Priority; next++) { }
+                for (bool more = true; more && tokens > 0;)
+                {
+                    more = false;
+                    for (int i = first; i < next && tokens > 0; i++)
+                    {
+                        int take = (int)Math.Min(Math.Min(prompts[i].Tokens - dealt[i], round), tokens);
+                        dealt[i] += take;
+                        tokens -= take;
+                        more |= take > 0;
+                    }
+                }
+            }
+            return dealt;
+        }
+
+        /// <summary>Plans the tokens dealt to <paramref name="prompts"/> (<see cref="DealPromptTokens"/>). Where none of those that got any
+        /// can take them now (the pool has no blocks for one, the model no room for another), the ones after them do: a whole step's if
+        /// no answer waits for it.</summary>
+        /// <returns>Whether the step carries any prompt's.</returns>
+        private bool PlanPrompts(List<PromptWork> prompts, int[] dealt, bool alone, int soloPrefillCap, SchedulerOutput output, ref int tokenBudget)
+        {
+            int planned = output.ScheduledWork.Count;
+            bool admitting = true;
+            for (long tokens = dealt.Sum(); ; dealt = InOrder(prompts, tokens))
+            {
+                int room = alone ? int.MaxValue : (int)tokens;
+                var rest = new List<PromptWork>();
+                for (int i = 0; i < prompts.Count; i++)
+                {
+                    PromptWork prompt = prompts[i];
+                    int atMost = alone ? int.MaxValue : Math.Min(dealt[i], room);
+                    if (atMost <= 0 || tokenBudget <= 0)
+                        rest.Add(prompt);
+                    else if (prompt.Waiter == null)
+                    {
+                        // (One may have been preempted for the blocks of one before it.)
+                        if (!_running.ContainsKey(prompt.Sequence.RequestId)) continue;
+                        int uncomputed = Math.Max(0, prompt.Sequence.PrefillTarget - prompt.Sequence.NumComputedTokens);
+                        int take = PromptTokensForStep(prompt.Sequence, uncomputed, alone, soloPrefillCap, atMost, room, ref tokenBudget, output);
+                        if (take > 0 && TryScheduleRunningSequence(prompt.Sequence, take, isPrefill: true, output, ref tokenBudget))
+                            room -= take;
+                    }
+                    else if (admitting)
+                    {
+                        Admission admission = TryAdmit(prompt.Waiter, output, alone, soloPrefillCap, atMost, ref tokenBudget, ref room);
+                        // The step carries this request alone (see TryAdmit).
+                        if (admission == Admission.Sole) return true;
+                        admitting = admission != Admission.Stop;
+                    }
+                }
+                if (output.ScheduledWork.Count > planned) return true;
+                if (!admitting) rest.RemoveAll(prompt => prompt.Waiter != null);
+                if (output.ScheduledWork.Count == 0 && (tokens == 0 || !_answersWaited)) tokens = MostPromptTokens;
+                if (tokens == 0 || tokenBudget <= 0 || rest.Count == 0) return false;
+                prompts = rest;
+            }
+        }
+
+        /// <summary>What became of a waiting request a step considered (<see cref="TryAdmit"/>).</summary>
+        private enum Admission
+        {
+            /// <summary>It runs: the step forwards its first tokens.</summary>
+            Admitted,
+            /// <summary>It alone waits, for a prefix a request of this step is computing.</summary>
+            Skipped,
+            /// <summary>It waits for room, and every other waiter with it.</summary>
+            Stop,
+            /// <summary>It runs, and nothing after it may join the step.</summary>
+            Sole,
+        }
+
+        /// <summary>
+        /// Admits the waiting request at <paramref name="node"/> with up to <paramref name="atMost"/> tokens of its prompt, or says why it
+        /// waits (<see cref="Admission"/>). A waiter held back keeps its place in the queue, so arrival order, and the
+        /// adapter-epoch turns that follow it, outlast the hold.
+        /// </summary>
+        private Admission TryAdmit(LinkedListNode<SequenceState> node, SchedulerOutput output, bool noContention, int soloPrefillCap,
+            int atMost, ref int tokenBudget, ref int room)
+        {
+            var seq = node.Value;
+
+            // A sequence preempted earlier in this same output must stay
+            // parked until the next iteration. Re-admitting it here would
+            // put its id in both ScheduledWork and PreemptedRequestIds: the
+            // engine would execute the new prefill and then release that
+            // now-running request's model-owned cache after the step. It stands
+            // first in the queue again, and nothing passes it.
+            if (output.PreemptedRequestIds.Count > 0)
+                return Admission.Stop;
+
+            // Adapter epochs: one step runs one adapter (or none), so a request whose
+            // adapter differs from the running set's waits until that set drains, and
+            // so does everything queued behind it (OrderPrompts stops at it). Strict
+            // first-come-first-served, so neither side can starve the other. Base-only
+            // traffic never gets here.
+            if (!ReferenceEquals(seq.Adapter, _epochAdapter))
+            {
+                if (_running.Count > 0)
+                {
+                    LogAdapterWait(seq);
+                    return Admission.Stop;
+                }
+                _epochAdapter = seq.Adapter;
+            }
+
+            // Admit by capacity. A newcomer is admitted only when the free pool
+            // can hold its whole prompt on top of what the prompts already
+            // running still have to allocate. Admitting on the strength of its
+            // FIRST chunk alone let four 20k-token prompts start against a pool
+            // that holds three: they prefilled in parallel until the pool ran dry,
+            // then preempted each other's nearly finished prefills over and over
+            // (a request re-prefilled 15 times; waves took 700 s against 39 s
+            // solo). Waiting in the queue costs nothing; a preempted prefill costs
+            // all of its work. A lone request always fits (Submit checks it).
+            if (_running.Count > 0 && (ReferenceEquals(seq, _waitsForRoom) || !HasPromptCapacityFor(PromptBlocksNeeded(seq), makeRoom: true)))
+            {
+                LogCapacityWait(seq, _running.Count);
+                _waitsForRoom = seq;
+                return Admission.Stop;
+            }
+
+            // Try prefix cache lookup before allocating blocks (only for
+            // brand-new sequences; preempted ones already had their blocks
+            // freed and need a fresh re-prefill, no shortcut).
+            bool soleAdmission = false;
+            if (seq.BlockTable.NumBlocks == 0 && PrefixCachingActive)
+            {
+                _radixCache!.PrimaryAvailable = _running.Count == 0 && output.ScheduledWork.Count == 0;
+                int length = _prefixCacheLcp?.Invoke(seq) ?? 0;
+                // The producer is already scheduled to advance this step. Let its
+                // prefill publish the longer common prefix before admitting a sibling
+                // that would compute the same tokens. The walk moves on, so unrelated
+                // requests behind it can still run and a stalled producer never blocks
+                // work. (Moving it to the queue's tail put it behind later arrivals:
+                // behind a later adapter request's whole epoch, too.)
+                if (WaitForScheduledPublicCheckpoint(seq, output, length))
+                    return Admission.Skipped;
+                if (length > 0 && _prefixCacheAdopt?.Invoke(seq, length) == true)
+                    soleAdmission = _radixCache.RequiresSoleAdmission;
+                else if (length > 0 && _running.Count > 0 && _radixCache.LastAdoptDeclinedByModel)
+                {
+                    // The model has no memory for another clone of a cached prefix now; a full
+                    // re-prefill beside the running requests would need more. Wait for one to finish.
+                    LogCloneWait(seq, length);
+                    _waitsForRoom = seq;
+                    return Admission.Stop;
+                }
+                string? why = seq.PrefixCacheReusedTokens == 0 ? _prefixCacheDeclineReason?.Invoke() : null;
+                string? source = seq.PrefixCacheReusedTokens > 0 ? _radixCache.LastSource : null;
+                RecordPrefixLookup(seq.PrefixCacheReusedTokens, seq.PromptTokens.Count, source, why);
+                _logger.LogInformation(
+                    "Radix prompt reuse for {EngineRequestId}: {Reused}/{PromptTokens} tokens{Source}; {Prefill} token(s) to prefill{Why}.",
+                    seq.RequestId, seq.PrefixCacheReusedTokens, seq.PromptTokens.Count,
+                    source == null ? string.Empty : $" from {source}",
+                    seq.PromptTokens.Count - seq.PrefixCacheReusedTokens,
+                    why == null ? string.Empty : $" ({why})");
+            }
+
+            int promptUncomputed = Math.Max(0, seq.PrefillTarget - seq.NumComputedTokens);
+            // Resumed at the prompt's end from a checkpoint that kept the prompt's last logits:
+            // nothing is left to prefill, so its first step is the decode that draws the first
+            // token from those logits and forwards it.
+            bool decodesFirst = promptUncomputed == 0 && seq.ResumedAtPromptEnd;
+            // The whole prompt was a prefix-cache hit. Force a 1-token
+            // forward to produce fresh logits.
+            if (promptUncomputed <= 0 && !decodesFirst) promptUncomputed = 1;
+            int want = decodesFirst ? 1
+                : PromptTokensForStep(seq, promptUncomputed, noContention, soloPrefillCap, atMost, room, ref tokenBudget, output);
+            if (want <= 0) return Admission.Stop;
+
+            // Can't fit. Stop admitting; we'll retry next step.
+            if (!TryEnsureBlocksForStep(seq, want)) return Admission.Stop;
+
+            // Promote to running.
+            _waiting.Remove(node);
+            _waitingIndex.Remove(seq.RequestId);
+            _running[seq.RequestId] = seq;
+            _runningOrder.Add(seq);
+            seq.Status = SequenceStatus.Running;
+            // The FIRST admission: a preempted sequence comes back through here, and
+            // overwriting the time put it after FirstTokenAt for a request preempted
+            // while decoding (a negative prefill phase in its trace). Every other
+            // reader only asks whether the sequence was ever scheduled.
+            seq.FirstScheduledAt ??= DateTime.UtcNow;
+
+            bool isPrefill = !decodesFirst;
+            output.ScheduledWork.Add(new ScheduledSequenceWork(seq, want, true, isPrefill));
+            tokenBudget -= want;
+            if (isPrefill) room -= want;
+
+            // A prefix the radix cache serves from the model's primary (live) cache
+            // depends on that cache staying intact until this sequence runs. Don't
+            // admit any other sequence this step (it could take ownership first and
+            // reset the cache); the others wait one step.
+            return soleAdmission ? Admission.Sole : Admission.Admitted;
         }
 
         private bool WaitForScheduledPublicCheckpoint(SequenceState sequence, SchedulerOutput output, int reusableLength)
@@ -826,66 +1215,50 @@ namespace TensorSharp.Runtime.Scheduling
             tokenBudget = Math.Max(tokenBudget, step);
         }
 
-        /// <summary>Choose a latency cap for mixed work, or an even share of the
-        /// full device token budget when all contenders are still prefilling.</summary>
-        private int GetPrefillCap(
-            bool noContention,
-            bool hasActiveDecode,
-            int tokenBudget,
-            int candidatesRemaining,
-            int soloPrefillCap)
+        /// <summary>The tokens <paramref name="seq"/>'s prompt, with <paramref name="uncomputed"/> left, takes of a step: about
+        /// <paramref name="atMost"/>, of the <paramref name="room"/> left of those the step has for prompts; 0 for none.</summary>
+        private int PromptTokensForStep(SequenceState seq, int uncomputed, bool alone, int soloPrefillCap, int atMost, int room,
+            ref int tokenBudget, SchedulerOutput output)
         {
-            if (CanonicalPrefillChunk > 0)
-                return CanonicalPrefillChunk;
-            if (noContention)
-                return soloPrefillCap;
-            if (hasActiveDecode)
-                return _cfg.MaxPrefillChunkSize;
-            if (_cfg.PrefillOnlyFirstComeFirstServed)
-                return Math.Max(1, tokenBudget);
-
-            candidatesRemaining = Math.Max(1, candidatesRemaining);
-            int evenShare = tokenBudget / candidatesRemaining;
-            if (tokenBudget % candidatesRemaining != 0)
-                evenShare++;
-            return Math.Max(1, evenShare);
-        }
-
-        private int PrefillTokensForStep(SequenceState seq, int desired, int promptUncomputed, ref int tokenBudget, int mixedPrefillLeft,
-            SchedulerOutput output)
-        {
-            int available = Math.Min(tokenBudget, mixedPrefillLeft);
+            int cap = CanonicalPrefillChunk > 0 ? CanonicalPrefillChunk : alone ? soloPrefillCap : int.MaxValue;
+            if (alone) SoloPrefillStep(seq, uncomputed, ref cap, ref tokenBudget);
+            int desired = Math.Min(uncomputed, cap), available = Math.Min(tokenBudget, atMost);
             int want;
             if (CanonicalPrefillChunk > 0)
-                want = desired <= available ? desired : 0;
+                // (A whole chunk, though the tokens dealt counted on more of the prefix cache than the request then got: measured
+                // against those, no step ever admitted it.)
+                want = desired <= tokenBudget ? desired : 0;
             else
             {
                 want = RunTinyRemainder(seq, Math.Min(desired, available), desired, tokenBudget);
-                want = AlignRecurrentPrefillBoundary(seq, want, promptUncomputed);
+                want = AlignRecurrentPrefillBoundary(seq, want, uncomputed);
                 want = AlignSharedPrefixBoundary(seq, want);
             }
-            return KeepMediaGroupsWhole(seq, want, ref tokenBudget, mixedPrefillLeft, output);
+            // The step's own size chooses where a prompt is cut, not whether a group of media rows fits; a chosen bound on what the
+            // answers wait for does.
+            bool bounded = _cfg.MixedStepPrefillBudget > 0 && output.ScheduledWork.Exists(work => !work.IsPrefill);
+            return KeepMediaGroupsWhole(seq, want, ref tokenBudget, bounded ? room : int.MaxValue, output);
         }
 
         /// <summary>
         /// The last word on a prefill step's size: a step of <paramref name="want"/> tokens that would end inside a group
         /// of media rows the model reads together (<see cref="SetMediaStepPolicy"/>) ends where the group starts, or runs
-        /// on through it (<see cref="MediaStepPlanner.StepTokens"/>), whatever sized it before: the cap beside decode
-        /// steps, an even share, a checkpoint boundary inside the group (no state is checkpointed there: the group's first
+        /// on through it (<see cref="MediaStepPlanner.StepTokens"/>), whatever sized it before: the size of a step beside
+        /// answers, its place in the order, a checkpoint boundary inside the group (no state is checkpointed there: the group's first
         /// rows depend on its last). A text-only prompt, and a model whose media rows are causal, keep
         /// <paramref name="want"/>.
         /// <para>A step that starts at a group takes it whole. One larger than what the step has left is given the room
         /// when the step carries no other prompt work yet: past the mixed-step bound, the rows the step's decodes took and,
         /// for a group no whole step's budget holds, <see cref="SchedulerConfig.MaxNumBatchedTokens"/> (the budget chooses a
-        /// step's size, and a model declares only groups it runs in one forward; said once). Otherwise it waits for the next
-        /// step, where it goes first. It is never cut.</para>
+        /// step's size, and a model declares only groups it runs in one forward; said once). Otherwise it waits for a step in
+        /// which it goes first. It is never cut.</para>
         /// </summary>
-        private int KeepMediaGroupsWhole(SequenceState seq, int want, ref int tokenBudget, int mixedPrefillLeft, SchedulerOutput output)
+        private int KeepMediaGroupsWhole(SequenceState seq, int want, ref int tokenBudget, int roomForPrompts, SchedulerOutput output)
         {
             if (want <= 0 || seq.MediaSpans.Count == 0) return want;
             MediaStepPolicy policy = MediaStepPolicyInEffect;
             if (policy.CutsAnywhere) return want;
-            int room = Math.Max(want, Math.Min(tokenBudget, mixedPrefillLeft));
+            int room = Math.Max(want, Math.Min(tokenBudget, roomForPrompts));
             int tokens = MediaStepPlanner.StepTokens(seq.MediaSpans, policy, seq.NumComputedTokens, want, room, out int needed);
             if (needed == 0) return tokens;
             if (!output.ScheduledWork.Exists(work => work.IsPrefill))
@@ -921,25 +1294,8 @@ namespace TensorSharp.Runtime.Scheduling
             _mediaGroupWaitLoggedFor = seq.RequestId;
             _logger.LogInformation(
                 "{EngineRequestId}: its next {Needed} prompt tokens are media rows the model reads together in one step; this " +
-                "step has room for {Room} beside the prompt work it already carries, so they wait for the next step (never cut).",
+                "step has room for {Room} beside the prompt work it already carries, so they wait for a later step (never cut).",
                 seq.RequestId, needed, room);
-        }
-
-        /// <summary>Move the prefill that received only a partial quantum last
-        /// iteration to the front, implementing a stable round-robin cursor.</summary>
-        private void RotatePrefillsToResumePoint(List<SequenceState> prefills)
-        {
-            if (prefills.Count <= 1 || string.IsNullOrEmpty(_nextPrefillRequestId))
-                return;
-            int start = prefills.FindIndex(
-                seq => string.Equals(
-                    seq.RequestId, _nextPrefillRequestId,
-                    StringComparison.Ordinal));
-            if (start <= 0) return;
-
-            var prefix = prefills.GetRange(0, start);
-            prefills.RemoveRange(0, start);
-            prefills.AddRange(prefix);
         }
 
         /// <summary>Called by the executor after the forward pass completes.
@@ -985,6 +1341,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (seq == null || seq.Status.IsFinished()) return false;
             // A finishing request frees a slot; let admission try again.
             _sequenceSlotCap = int.MaxValue;
+            _waitsForRoom = null;
 
             // Cache the final partial trailing block into the prefix cache
             // (if there are any full blocks) before freeing.
@@ -1014,6 +1371,13 @@ namespace TensorSharp.Runtime.Scheduling
 
             if (_running.Remove(seq.RequestId))
                 _runningOrder.Remove(seq);
+            // An idle scheduler keeps no request.
+            if (_running.Count == 0 && _waiting.Count == 0)
+            {
+                _evenShares.Clear();
+                _lastPrompts.Clear();
+                _peeked.Clear();
+            }
 
             return true;
         }
@@ -1099,12 +1463,14 @@ namespace TensorSharp.Runtime.Scheduling
             => tokens <= 0 ? 0 : (tokens + blockSize - 1) / blockSize;
 
         /// <summary>
-        /// Whether the free pool can hold <paramref name="candidate"/>'s whole prompt
-        /// after every running prompt has allocated the rest of its own. Decode growth
-        /// is not reserved: it arrives one token at a time and is served by preempting
-        /// the newest sequence, which re-prefills a prompt that was already admitted.
+        /// Whether the free pool can hold the <paramref name="needed"/> blocks of prompts not yet
+        /// admitted (<see cref="PromptBlocksNeeded"/>) after every running prompt has allocated the
+        /// rest of its own. Decode growth is not reserved: it arrives one token at a time and is
+        /// served by preempting the newest sequence, which re-prefills a prompt that was already admitted.
         /// </summary>
-        private bool HasPromptCapacityFor(SequenceState candidate)
+        /// <param name="makeRoom">Evict what the prefix cache holds for them (they are about to be taken); otherwise its
+        /// blocks only count as free.</param>
+        private bool HasPromptCapacityFor(long needed, bool makeRoom)
         {
             long outstanding = 0;
             foreach (var running in _runningOrder)
@@ -1112,17 +1478,24 @@ namespace TensorSharp.Runtime.Scheduling
                 int missing = BlocksFor(running.PrefillTarget, _cfg.BlockSize) - running.BlockTable.NumBlocks;
                 if (missing > 0) outstanding += missing;
             }
+            if (makeRoom) _radixCache?.EnsureFreePages((int)Math.Min(_pool.NumBlocks, needed + outstanding));
+            long free = _pool.NumFreeBlocks + (makeRoom ? 0 : _radixCache?.CachedPages ?? 0);
+            return free - outstanding >= needed;
+        }
+
+        /// <summary>The blocks <paramref name="candidate"/>'s prompt still has to allocate.</summary>
+        private int PromptBlocksNeeded(SequenceState candidate)
+        {
             int need = BlocksFor(candidate.PrefillTarget, _cfg.BlockSize) - candidate.BlockTable.NumBlocks;
             // Blocks of a cached prefix a running request already holds through its own clone of it
-            // are shared, not allocated (PrefixCacheCoordinator.SharedClones). Admission only runs
-            // this check beside running requests, so the primary cache is not on offer.
+            // are shared, not allocated (PrefixCacheCoordinator.SharedClones). What this counts is
+            // checked only beside other requests, so the primary cache is not on offer.
             if (_radixCache != null && need > 0)
             {
                 _radixCache.PrimaryAvailable = false;
                 need -= _radixCache.ShareablePrefixBlocks(candidate);
             }
-            _radixCache?.EnsureFreePages((int)Math.Min(_pool.NumBlocks, Math.Max(0, need + outstanding)));
-            return (long)_pool.NumFreeBlocks - outstanding >= need;
+            return Math.Max(0, need);
         }
 
         private string? _cloneWaitLoggedFor;
@@ -1140,16 +1513,17 @@ namespace TensorSharp.Runtime.Scheduling
 
         private string? _capacityWaitLoggedFor;
 
-        private void LogCapacityWait(SequenceState seq)
+        /// <param name="before">How many requests take the blocks: those that run, and waiters ahead of it.</param>
+        private void LogCapacityWait(SequenceState seq, int before)
         {
             if (string.Equals(_capacityWaitLoggedFor, seq.RequestId, StringComparison.Ordinal))
                 return;
             _capacityWaitLoggedFor = seq.RequestId;
             _logger.LogInformation(
                 "KV block pool: {EngineRequestId} ({PromptTokens} prompt tokens) waits for capacity; " +
-                "{Running} running request(s) still need their prompts' blocks ({Free}/{Total} blocks free). " +
+                "the {Before} request(s) before it take the blocks ({Free}/{Total} free now). " +
                 "It is admitted when one of them finishes. Raise TS_SCHED_NUM_BLOCKS to run more at once.",
-                seq.RequestId, seq.PromptTokens.Count, _running.Count, _pool.NumFreeBlocks, _pool.NumBlocks);
+                seq.RequestId, seq.PromptTokens.Count, before, _pool.NumFreeBlocks, _pool.NumBlocks);
         }
 
         /// <summary>Scheduling rank: higher priority first, then earlier submission.
@@ -1165,7 +1539,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// preempt the oldest turned a full pool into a livelock of long prefills
         /// preempting each other at 14-20k computed tokens.
         /// One whose reply cannot be computed again (<see cref="SequenceState.ReplyCannotBeRecomputed"/>,
-        /// speech) is never preempted and may preempt any other.</summary>
+        /// speech) is never preempted and may preempt any other. An answer that only waits for a step
+        /// of prompts is not preempted for one of these.</summary>
         private bool TryPreemptForBlocks(SequenceState needyForBlocks, int extraTokens, SchedulerOutput output)
         {
             SequenceState? victim = null;
@@ -1173,6 +1548,7 @@ namespace TensorSharp.Runtime.Scheduling
             foreach (var s in _runningOrder)
             {
                 if (ReferenceEquals(s, needyForBlocks) || s.ReplyCannotBeRecomputed) continue;
+                if (_answersWaited && s.NumComputedTokens >= s.PrefillTarget) continue;
                 // Work already emitted for this iteration must retain its block
                 // table until the executor consumes the plan. Preempting it here
                 // would leave a stale ScheduledWork entry pointing at a reset
@@ -1238,6 +1614,7 @@ namespace TensorSharp.Runtime.Scheduling
             var freed = victim.BlockTable.Clear();
             if (freed.Count > 0) _pool.Free(freed);
 
+            _waitsForRoom = null;
             _running.Remove(victim.RequestId);
             _runningOrder.Remove(victim);
             victim.Status = SequenceStatus.Preempted;

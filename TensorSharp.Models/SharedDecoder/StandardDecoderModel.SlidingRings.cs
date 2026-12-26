@@ -146,6 +146,16 @@ namespace TensorSharp.Models
         /// its rows. Forwards with more are split into steps of this many rows (int.MaxValue without ring caches).</summary>
         internal int MaxSequenceStepRows => _maxSequenceStepRows;
 
+        /// <inheritdoc />
+        /// <remarks>Rounds that several prompts share are the faster ones on a discrete GPU (Gemma 4 E4B, 16K and 32K prompts on two
+        /// NVIDIA cards: 3 to 12 per cent), and on an Apple GPU where experts are routed: each expert computes more rows of a wider
+        /// round at a time (Gemma 4 26B-A4B on an M5 Pro, four and eight prompts of 16K and 32K tokens at once: 5 to 9 per cent). A
+        /// dense model gains nothing from them there (E4B: 4,096 tok/s for one 16K prompt, 4,039 to 4,118 for four and eight at once):
+        /// its prompts, as those of every other backend, go one after the other, and the first ones answer sooner.</remarks>
+        public int SequenceRoundRows
+            => _backend is BackendType.Cuda or BackendType.GgmlCuda || DiscreteGgmlVulkan || _anyMoe && _backend == BackendType.GgmlMetal
+                ? _maxSequenceStepRows : int.MaxValue;
+
         /// <summary>The ring cells of a cache entry (0: linear).</summary>
         private int RingOf(int entry) => entry >= 0 && entry < _ringCells.Length ? _ringCells[entry] : 0;
 

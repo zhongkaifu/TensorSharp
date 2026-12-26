@@ -131,6 +131,57 @@ public sealed class EnginePreparationTests
         }
     }
 
+    /// <summary>What a step of prompts left queued has run before the answers that waited for it go on, though none of it was read:
+    /// their own time begins then. No other step is waited for.</summary>
+    [Fact]
+    public async Task AStepThatAnswersWaitForHasRunWhenTheyGoOn()
+    {
+        const int prompt = 20_000;
+        using var model = new UnifiedSlotModel { ForwardDelay = TimeSpan.FromMilliseconds(1), MaxContextLength = 1 << 16 };
+        using var engine = new InferenceEngine(model, new SchedulerConfig { NumBlocks = 8192, BlockSize = 8, EnablePrefixCaching = false, StopRepetition = false });
+        var answer = engine.SubmitRequest(Sequence("answer", output: 400));
+        Assert.True(await answer.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        var late = engine.SubmitRequest(Sequence("late", prompt, output: 1));
+        await Task.WhenAll(answer.Completion, late.Completion).WaitAsync(TimeSpan.FromSeconds(30));
+
+        var forwards = model.Forwards.ToArray();
+        int computed = 0, waitedFor = 0;
+        for (int i = 0; i + 1 < forwards.Length; i++)
+        {
+            bool alone = forwards[i].Who == "late";
+            if (alone) computed += forwards[i].Rows;
+            else if (forwards[i].Who.Contains("late")) computed += forwards[i].Rows - 1;
+            bool waited = alone && computed < prompt;   // (the answers' next token waits for one that ends a prompt anyway)
+            if (waited) waitedFor++;
+            Assert.True(forwards[i + 1].Queued != waited, $"forward {i} ({forwards[i].Who}, {forwards[i].Rows} rows; {computed} of the prompt)");
+        }
+        Assert.True(waitedFor >= 3, $"{waitedFor} steps of the prompt alone");
+    }
+
+    /// <summary>The model says how many prompt rows a step of several requests may carry, for each step anew (what a GPU has free
+    /// changes).</summary>
+    [Fact]
+    public async Task AStepOfSeveralRequestsCarriesWhatTheModelTakesThen()
+    {
+        const int before = 16;
+        UnifiedSlotModel model = null;
+        model = new UnifiedSlotModel
+        {
+            ForwardDelay = TimeSpan.FromMilliseconds(1), MaxContextLength = 1 << 16, PromptRows = () => model.Forwards.Count < before ? 1024 : 512,
+        };
+        using var _ = model;
+        using var engine = new InferenceEngine(model, new SchedulerConfig { NumBlocks = 8192, BlockSize = 8, EnablePrefixCaching = false, StopRepetition = false });
+        var answer = engine.SubmitRequest(Sequence("answer", output: 400));
+        Assert.True(await answer.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        var late = engine.SubmitRequest(Sequence("late", 16_000, output: 1));
+        await Task.WhenAll(answer.Completion, late.Completion).WaitAsync(TimeSpan.FromSeconds(30));
+
+        var alone = model.Forwards.Select((forward, i) => (forward.Who, forward.Rows, Most: i < before ? 1024 : 512))
+            .Where(forward => forward.Who == "late").ToArray();
+        Assert.Equal(new[] { 1024, 512 }, alone.Select(forward => forward.Most).Distinct());
+        Assert.All(alone.SkipLast(1), forward => Assert.Equal(forward.Most, forward.Rows));
+    }
+
     private static string Describe(SchedulerOutput output)
         => string.Join(" ", output.ScheduledWork.Select(work => work.Sequence.RequestId + (work.IsPrefill ? ":P" : ":D")));
 
@@ -195,6 +246,10 @@ public sealed class EnginePreparationTests
         public TimeSpan ForwardDelay { get; init; }
         /// <summary>The last step's work waits for a next one.</summary>
         public volatile bool Queued;
+        public Func<int> PromptRows { get; init; } = () => int.MaxValue;
+        public int SharedPromptStepRows => PromptRows();
+        /// <summary>Whose rows each forward computed, how many, and whether the work of the one before was still queued.</summary>
+        public ConcurrentQueue<(string Who, int Rows, bool Queued)> Forwards { get; } = new();
         public ModelConfig Config { get; } = new() { Architecture = "qwen35", VocabSize = 16 };
         public ITokenizer Tokenizer { get; } = new StubTokenizer();
         public IMultimodalInjector MultimodalInjector => null;
@@ -202,7 +257,7 @@ public sealed class EnginePreparationTests
         public bool SupportsKVCacheTruncation => false;
         public bool SupportsKVStateSnapshot => false;
         public bool SupportsCrossSequenceKvReuse => false;
-        public int MaxContextLength => 256;
+        public int MaxContextLength { get; init; } = 256;
         public bool SupportsUnifiedBatching => true;
         public float[] Forward(int[] tokens) => Logits();
         public bool HasSequenceState(string id) => _lengths.ContainsKey(id);
@@ -221,6 +276,7 @@ public sealed class EnginePreparationTests
         public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
             float[][] features = null)
         {
+            Forwards.Enqueue((string.Join(" ", requestIds), tokens.Sum(row => row.Length), Queued));
             for (int s = 0; s < requestIds.Count; s++)
             {
                 _lengths[requestIds[s]] = starts[s] + tokens[s].Length;

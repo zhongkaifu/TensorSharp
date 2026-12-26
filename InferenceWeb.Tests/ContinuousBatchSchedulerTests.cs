@@ -115,83 +115,643 @@ public class ContinuousBatchSchedulerTests
         Assert.All(seqs, s => Assert.Equal(SequenceStatus.Running, s.Status));
     }
 
-    [Fact]
-    public void Scheduler_PrefillOnlyContention_FirstComeFirstServedUsesWholeBudget()
+    /// <summary>The prompt-order tests' configuration: 32 tokens a step, a chosen 8 a prompt beside decodes.</summary>
+    private static SchedulerConfig PromptOrderConfig(int batched = 32, int mixedBudget = 0, int places = 4) => new()
     {
-        // With no decode in flight the oldest prompt takes the whole budget, so it
-        // finishes (and starts streaming) first instead of every prompt of a burst
-        // finishing together at the end; leftover budget flows to the next prompt.
-        var cfg = new SchedulerConfig
+        MaxNumBatchedTokens = batched,
+        MaxNumRunningSequences = places,
+        MaxPrefillChunkSize = 8,
+        SoloPrefillChunkSize = 32,
+        NumBlocks = 256,
+        BlockSize = BlockSize,
+        EnablePrefixCaching = false,
+        DecodeQuantumTokens = 1,
+        MixedStepPrefillBudget = mixedBudget,
+    };
+
+    /// <summary>What the executor does with a step: every prompt advances by its tokens, every decoder by the one it drew.</summary>
+    private static void Advance(SchedulerOutput step)
+    {
+        foreach (var work in step.ScheduledWork)
         {
-            MaxNumBatchedTokens = 32,
-            MaxNumRunningSequences = 4,
-            MaxPrefillChunkSize = 8,
-            SoloPrefillChunkSize = 32,
-            NumBlocks = 32,
-            BlockSize = BlockSize,
-            EnablePrefixCaching = false,
-            DecodeQuantumTokens = 1,
-            PrefillOnlyFirstComeFirstServed = true,
-        };
-        var pool = NewPool(cfg.NumBlocks);
-        var sched = new ContinuousBatchScheduler(cfg, pool, NullLogger.Instance);
-        var first = NewSequence("prefill-a", promptLen: 64, maxNew: 4);
-        var second = NewSequence("prefill-b", promptLen: 64, maxNew: 4);
-        var shortOne = NewSequence("prefill-c", promptLen: 12, maxNew: 4);
-        sched.Submit(first);
-        sched.Submit(second);
+            if (!work.IsPrefill) work.Sequence.AppendOutputToken(1);
+            work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+        }
+    }
 
-        var step = sched.Schedule();
-        Assert.Single(step.ScheduledWork);
-        Assert.Same(first, step.ScheduledWork[0].Sequence);
-        Assert.Equal(cfg.MaxNumBatchedTokens, step.ScheduledWork[0].NumScheduledTokens);
+    private static (string Id, int Tokens)[] PromptWorkOf(SchedulerOutput step)
+        => step.ScheduledWork.Where(w => w.IsPrefill).Select(w => (w.Sequence.RequestId, w.NumScheduledTokens)).ToArray();
 
-        // A prompt shorter than the budget leaves the rest to the next one.
-        var cfg2 = cfg;
-        var sched2 = new ContinuousBatchScheduler(cfg2, NewPool(cfg2.NumBlocks), NullLogger.Instance);
-        sched2.Submit(shortOne);
-        var tail = NewSequence("prefill-d", promptLen: 64, maxNew: 4);
-        sched2.Submit(tail);
-        var mixed = sched2.Schedule();
-        Assert.Equal(2, mixed.ScheduledWork.Count);
-        Assert.Equal(12, mixed.ScheduledWork[0].NumScheduledTokens);
-        Assert.Equal(cfg.MaxNumBatchedTokens, mixed.ScheduledWork.Sum(work => work.NumScheduledTokens));
+    /// <summary>The prompt work of the next steps, each computed as the executor would.</summary>
+    private static List<(string Id, int Tokens)[]> NextSteps(ContinuousBatchScheduler sched, int steps)
+        => Enumerable.Range(0, steps).Select(_ =>
+        {
+            var step = sched.Schedule();
+            var prompts = PromptWorkOf(step);
+            Advance(step);
+            return prompts;
+        }).ToList();
+
+    [Fact]
+    public void Scheduler_PromptsThatArriveTogetherEndOneAfterAnother()
+    {
+        // Long prompts that arrive together are the shape of parallel research/document requests. The steps are as long as an
+        // even share would make them, all 32 tokens while it had no answer to run, but the prompts take them one after another.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        foreach (string id in new[] { "a", "b", "c", "d" }) sched.Submit(NewSequence(id, promptLen: 64, maxNew: 64));
+        Assert.Equal(new[] { ("a", 32) }, NextSteps(sched, 1)[0]);
+        // The others hold no blocks before their turn.
+        Assert.Equal(3, sched.WaitingCount);
+        Assert.Equal(new[]
+        {
+            new[] { ("a", 32) },
+            // "a" decodes from here on. An even share would have no answer yet, so the steps are the prompts' but for its token.
+            new[] { ("b", 31) },
+            new[] { ("b", 31) },
+            new[] { ("b", 2), ("c", 29) },
+            new[] { ("c", 30) },
+            new[] { ("c", 5), ("d", 25) },
+            new[] { ("d", 29) },
+            new[] { ("d", 10) },
+        }, NextSteps(sched, 8));
     }
 
     [Fact]
-    public void Scheduler_PrefillOnlyContention_EvenSplitUsesWholeTokenBudgetFairly()
+    public void Scheduler_AStepEndsAsManyPromptsAsItCan()
     {
-        // Two long prompts are the shape produced by parallel research/document
-        // requests before either reaches its first tool call.  A fixed 8-token
-        // per-request cap schedules only 16 of the available 32 tokens and makes
-        // both prefills take twice as many model forwards.  With no decode in
-        // flight, enlarging both chunks evenly consumes the otherwise-idle budget.
+        // Short prompts that arrive together share one step, whatever a longer one before them in the queue still needs. That
+        // one gets the rest of the step an even share would have made of it next, beside the first answers, and from then on
+        // its 8 tokens a step.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("long", promptLen: 200, maxNew: 4));
+        foreach (string id in new[] { "a", "b", "c" }) sched.Submit(NewSequence(id, promptLen: 10, maxNew: 64));
+        Assert.Equal(new[] { new[] { ("a", 10), ("b", 10), ("c", 10) }, new[] { ("long", 29) }, new[] { ("long", 8) }, new[] { ("long", 8) } },
+            NextSteps(sched, 4));
+    }
+
+    [Fact]
+    public void Scheduler_ThePromptWithTheLeastLeftGoesFirst()
+    {
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("long", promptLen: 100, maxNew: 64));
+        sched.Submit(NewSequence("short", promptLen: 12, maxNew: 64));
+        sched.Submit(NewSequence("middle", promptLen: 30, maxNew: 64));
+        Assert.Equal(new[] { new[] { ("short", 12) }, new[] { ("middle", 30), ("long", 1) }, new[] { ("long", 16) } }, NextSteps(sched, 3));
+        // A prompt that arrives later and is shorter than what is left of the long one goes before it.
+        sched.Submit(NewSequence("later", promptLen: 9, maxNew: 64));
+        Assert.Equal(new[] { ("later", 9), ("long", 14) }, NextSteps(sched, 1)[0]);
+    }
+
+    [Fact]
+    public void Scheduler_StepsBesideARunningAnswerAreAsLongAsAnEvenShareMakesThem()
+    {
+        // A running answer waits for the whole step: three prompts beside it add 8 tokens each, whoever takes them, until an
+        // even share would have ended them all (6 steps). "a" and "b" end before that, and none later.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 4, maxNew: 64));
+        Advance(sched.Schedule());
+        foreach (string id in new[] { "a", "b", "c" }) sched.Submit(NewSequence(id, promptLen: 48, maxNew: 64));
+        Assert.Equal(new[]
+        {
+            new[] { ("a", 24) }, new[] { ("a", 24) }, new[] { ("b", 24) },
+            new[] { ("b", 24) }, new[] { ("c", 24) }, new[] { ("c", 24) }, Array.Empty<(string, int)>(),
+        }, NextSteps(sched, 7));
+    }
+
+    [Fact]
+    public void Scheduler_AnAnswerOfAHigherPriorityIsNotHeldByThePromptsItOutranks()
+    {
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(batched: 128), NewPool(256), NullLogger.Instance);
+        var urgent = NewSequence("urgent", promptLen: 100, maxNew: 64);
+        urgent.Priority = 1;
+        sched.Submit(NewSequence("waiting", promptLen: 60, maxNew: 4));
+        sched.Submit(urgent);
+        // As beside any running answer: 8 tokens for each of the two prompts an even share would still be computing.
+        Assert.Equal(new[] { new[] { ("urgent", 100) }, new[] { ("waiting", 16) } }, NextSteps(sched, 2));
+    }
+
+    [Fact]
+    public void Scheduler_ARequestThatWaitsForRoomMakesNoStepLonger()
+    {
+        // The pool holds one more prompt beside the running answer. The second one waits for room, and adds nothing to the
+        // steps the running answer waits for.
+        SchedulerConfig cfg = PromptOrderConfig();
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(9), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 4, maxNew: 8));
+        Advance(sched.Schedule());
+        foreach (string id in new[] { "a", "b" }) sched.Submit(NewSequence(id, promptLen: 6 * BlockSize, maxNew: 4));
+        Assert.Equal(new[] { new[] { ("a", 8) }, new[] { ("a", 8) } }, NextSteps(sched, 2));
+        Assert.Equal(1, sched.WaitingCount);
+    }
+
+    /// <summary>
+    /// The even share is the reference: every prompt in flight gets as many tokens of a step as the others, 8 each beside an
+    /// answer. Prompts of any lengths that arrive together are answered no later than there by more than a step (where the
+    /// last tokens of one fall just past an even share's step), most of them earlier. A step takes the time of its prompt
+    /// tokens and of 24 more.
+    /// </summary>
+    [Fact]
+    public void Scheduler_NoPromptEndsLaterThanInAnEvenShare()
+    {
+        var random = new Random(7);
+        SchedulerConfig cfg = PromptOrderConfig(batched: 256, places: 8);
+        int earlier = 0, prompts = 0;
+        for (int round = 0; round < 300; round++)
+        {
+            int[] lengths = Enumerable.Range(0, random.Next(2, 9)).Select(_ => (int)Math.Pow(10, 0.7 + 2.3 * random.NextDouble())).ToArray();
+            var sched = new ContinuousBatchScheduler(cfg, NewPool(4096), NullLogger.Instance);
+            var sequences = lengths.Select((length, i) => NewSequence($"p{i}", length, maxNew: 4096)).ToArray();
+            foreach (var sequence in sequences) sched.Submit(sequence);
+            int[] ends = new int[lengths.Length], even = EvenShareEnds(lengths, cfg);
+            for (int time = 0, steps = 0; ends.Contains(0);)
+            {
+                Assert.True(++steps < 1000, $"round {round}: no end");
+                var step = sched.Schedule();
+                Advance(step);
+                time += 24 + PromptWorkOf(step).Sum(work => work.Tokens);
+                for (int i = 0; i < ends.Length; i++)
+                    if (ends[i] == 0 && sequences[i].NumComputedTokens >= lengths[i]) ends[i] = time;
+            }
+            for (int i = 0; i < ends.Length; i++)
+                Assert.True(ends[i] <= even[i] + cfg.MaxNumBatchedTokens,
+                    $"round {round}, prompts of {string.Join(", ", lengths)}: prompt {i} ends at {ends[i]}, in an even share at {even[i]}");
+            earlier += ends.Zip(even).Count(end => end.First < end.Second);
+            prompts += ends.Length;
+        }
+        Assert.InRange(earlier, prompts / 2, prompts);
+    }
+
+    /// <summary>When an even share ends prompts of these <paramref name="lengths"/> that arrive together, their answers running
+    /// on.</summary>
+    private static int[] EvenShareEnds(int[] lengths, SchedulerConfig cfg)
+    {
+        int[] left = lengths.ToArray(), ends = new int[lengths.Length];
+        for (int time = 0; ends.Contains(0);)
+        {
+            int budget = ends.Any(end => end > 0) ? left.Sum(tokens => Math.Min(cfg.MaxPrefillChunkSize, tokens)) : cfg.MaxNumBatchedTokens;
+            budget = Math.Min(budget, left.Sum());
+            time += 24 + budget;
+            while (budget > 0)
+            {
+                int part = Math.Max(1, budget / left.Count(tokens => tokens > 0));
+                for (int i = 0; i < left.Length; i++)
+                {
+                    int tokens = Math.Min(Math.Min(part, left[i]), budget);
+                    left[i] -= tokens;
+                    budget -= tokens;
+                }
+            }
+            for (int i = 0; i < left.Length; i++)
+                if (left[i] == 0 && ends[i] == 0) ends[i] = time;
+        }
+        return ends;
+    }
+
+    [Fact]
+    public void Scheduler_PromptsAboutEquallyLongDoNotStopEachOther()
+    {
+        // Four prompts of one length, give or take a token. The shortest goes first, though it arrived last, and each keeps its
+        // place to its end, however many tokens it passes the others over by.
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        foreach (var (id, length) in new[] { ("first", 103), ("b", 101), ("c", 102), ("shortest", 100) })
+            sched.Submit(NewSequence(id, promptLen: length, maxNew: 64));
+        var steps = NextSteps(sched, 14);
+        Assert.All(steps.Take(3), step => Assert.Equal(new[] { ("shortest", 32) }, step));
+        // A step that ends a prompt with no answer running takes no part of one it cannot end, which would hold the token back.
+        Assert.Equal(new[] { ("shortest", 4) }, steps[3]);
+        Assert.Equal(new[] { "b", "b", "b", "b", "c", "c", "c", "c", "first", "first", "first", "first" },
+            steps.Skip(4).SelectMany(step => step.Select(work => work.Id)).Distinct().SelectMany(id => Enumerable.Repeat(id, 4)));
+    }
+
+    /// <summary>
+    /// A stream of short prompts passes a long one over no longer than it would have been in flight in an even share of the
+    /// steps between the four requests that have a place: then it goes first. Without a decode in flight and beside one alike.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Scheduler_ShorterArrivalsDelayALongPromptNoMoreThanAnEvenShareWould(bool besideADecode)
+    {
+        SchedulerConfig cfg = PromptOrderConfig(batched: 16);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(256), NullLogger.Instance);
+        if (besideADecode)
+        {
+            sched.Submit(NewSequence("decoder", promptLen: 2, maxNew: 500));
+            Advance(sched.Schedule());
+        }
+        var longPrompt = NewSequence("long", promptLen: 60, maxNew: 4);
+        sched.Submit(longPrompt);
+        int arrivals = 0, passed = 0, steps = 0;
+        while (longPrompt.NumComputedTokens < 60)
+        {
+            Assert.True(++steps < 200, $"the long prompt starves: {longPrompt.NumComputedTokens} of 60 tokens after {passed} of later prompts");
+            // Two more short prompts at every step: more than a step computes, so the short ones never run out.
+            for (int i = 0; i < 2; i++) sched.Submit(NewSequence($"short-{arrivals++}", promptLen: 10, maxNew: 1));
+            var step = sched.Schedule();
+            if (besideADecode) Assert.Contains(step.ScheduledWork, w => w.Sequence.RequestId == "decoder" && w.NumScheduledTokens == 1);
+            passed += step.ScheduledWork.Where(w => w.IsPrefill && w.Sequence != longPrompt).Sum(w => w.NumScheduledTokens);
+            Advance(step);
+            foreach (var work in step.ScheduledWork)
+                if (work.Sequence.RequestId.StartsWith("short-", StringComparison.Ordinal) && work.Sequence.NumComputedTokens >= 10)
+                    sched.NotifyStop(work.Sequence, SequenceStatus.FinishedStopped, "stop", step);
+        }
+        // Four in flight: 60 tokens for each of the others before an even share ends the long one, and then its own turn.
+        Assert.InRange(passed, 60, 3 * 60 + 60 + cfg.MaxNumBatchedTokens);
+    }
+
+    /// <summary>The configuration a server has with nothing chosen: prompts and answers take turns.</summary>
+    private static SchedulerConfig TurnsConfig(int blocks = 8192) => new()
+    {
+        SoloPrefillChunkSize = 4096, NumBlocks = blocks, BlockSize = BlockSize, EnablePrefixCaching = false, DecodeQuantumTokens = 1,
+    };
+
+    /// <summary>A step on a device whose prompt steps take <paramref name="fixedMs"/> and <paramref name="rowMs"/> a row and whose
+    /// answers' steps take <paramref name="answersMs"/>: computed, and its time noted as the engine does.</summary>
+    private static (SchedulerOutput Step, double Milliseconds) TimedStep(ContinuousBatchScheduler sched, double fixedMs, double rowMs, double answersMs)
+    {
+        var step = sched.Schedule();
+        int rows = step.ScheduledWork.Where(work => work.IsPrefill).Sum(work => work.NumScheduledTokens);
+        double ms = (rows > 0 ? fixedMs + rowMs * rows : 0) + (step.ScheduledWork.Exists(work => !work.IsPrefill) ? answersMs : 0);
+        Advance(step);
+        sched.NoteStepTime(step, ms);
+        return (step, ms);
+    }
+
+    /// <summary>
+    /// Beside a running answer a long prompt is computed in steps of its own, sized for a third of a second from what the steps
+    /// before cost, and after each the answer has half as long for itself: it gets a third of the time, and no pause of its is
+    /// longer than one such step.
+    /// </summary>
+    [Fact]
+    public void Scheduler_PromptsAndRunningAnswersTakeTurns()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        var prompt = NewSequence("long", promptLen: 12_000, maxNew: 4);
+        sched.Submit(prompt);
+        var units = new List<int>();
+        double prompts = 0, answers = 0;
+        while (prompt.NumComputedTokens < 12_000)
+        {
+            Assert.True(units.Count < 100 && answers < 60_000, "the prompt does not end");
+            var (step, ms) = TimedStep(sched, 38, 0.305, 20);
+            var work = Assert.Single(step.ScheduledWork);
+            if (work.IsPrefill)
+            {
+                units.Add(work.NumScheduledTokens);
+                prompts += ms;
+                Assert.InRange(ms, 0, 1.3 * ContinuousBatchScheduler.PromptStepMilliseconds);
+            }
+            else answers += ms;
+        }
+        // The first unit is sized from a 40-token step, which was mostly fixed cost; the next ones know the two apart.
+        Assert.Equal(256, units[0]);
+        Assert.All(units.Skip(1).SkipLast(1), rows => Assert.Equal(1024, rows));
+        Assert.InRange(answers / (answers + prompts), 0.28, 0.36);
+    }
+
+    /// <summary>Where a step's fixed cost is the most of its time (experts streamed from host memory), a short step would hold the
+    /// answer up as long as a full one and compute a fraction of it: the prompt gets full steps.</summary>
+    [Fact]
+    public void Scheduler_PromptStepsThatCostAsMuchWhateverTheirRowsAreFull()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 4000, 0.4, 100);
+        sched.Submit(NewSequence("long", promptLen: 16_000, maxNew: 4));
+        var units = new List<int>();
+        for (int steps = 0; units.Sum() < 16_000; steps++)
+        {
+            Assert.True(steps < 400, "the prompt does not end");
+            var (step, _) = TimedStep(sched, 4000, 0.4, 100);
+            units.AddRange(PromptWorkOf(step).Select(work => work.Tokens));
+        }
+        Assert.Equal(new[] { 256, 4096, 4096, 4096, 3456 }, units);
+    }
+
+    /// <summary>Each size of a step has compiled graphs of its own: a row that costs a fifth less leaves the size as it is, one that
+    /// costs less than half changes it.</summary>
+    [Fact]
+    public void Scheduler_PromptStepsKeepTheirSizeWhileTheyCostAboutTheSame()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(NewSequence("long", promptLen: 60_000, maxNew: 4));
+        Assert.Equal(new[] { 256, 1024, 1024, 1024 }, Units(4, 38, 0.305));
+        Assert.All(Units(12, 38, 0.25), rows => Assert.Equal(1024, rows));
+        Assert.InRange(Units(12, 38, 0.12)[^1], 2048, 2816);
+
+        int[] Units(int count, double fixedMs, double rowMs)
+        {
+            var units = new List<int>();
+            for (int steps = 0; units.Count < count; steps++)
+            {
+                Assert.True(steps < 1000, "the prompt gets no turn");
+                units.AddRange(PromptWorkOf(TimedStep(sched, fixedMs, rowMs, 20).Step).Select(work => work.Tokens));
+            }
+            return units.ToArray();
+        }
+    }
+
+    /// <summary>Prompts that arrive together have whole steps until the first of them would be answered in an even share, whatever has
+    /// been answered here by then. Had the first answer called for turns, the last of sixteen would have waited half as long again.</summary>
+    [Fact]
+    public void Scheduler_TheFirstAnswersOfABurstTakeNoTurnsWithItsOtherPrompts()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(16384), NewPool(16384), NullLogger.Instance);
+        var burst = Enumerable.Range(0, 16).Select(i => NewSequence($"p{i}", promptLen: 4000, maxNew: 4096)).ToArray();
+        foreach (var sequence in burst) sched.Submit(sequence);
+        int steps = 0;
+        for (; burst.Any(sequence => sequence.NumComputedTokens < 4000); steps++)
+        {
+            Assert.True(steps < 17, "an even share answers them all in its 16th step");
+            var step = TimedStep(sched, 78, 0.205, 60).Step;
+            // (The first step ends a prompt, and takes no part of another.)
+            if (steps > 0 && burst.Any(sequence => sequence.NumComputedTokens < 4000))
+                Assert.Equal(4096, step.ScheduledWork.Sum(work => work.NumScheduledTokens));
+        }
+    }
+
+    /// <summary>A model that may run one sequence of a step alone gets a part of all of them in each, answers and prompts: the one whose
+    /// state it holds is always among them.</summary>
+    [Fact]
+    public void Scheduler_AStepThatMayRunOneSequenceCarriesThemAll()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.SetStepsAreShared(() => false);
+        sched.Submit(NewSequence("a", promptLen: 6000, maxNew: 4096));
+        sched.Submit(NewSequence("b", promptLen: 3000, maxNew: 4096));
+        Assert.Equal(new[] { ("b", 2048), ("a", 2048) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(new[] { ("b", 952), ("a", 3144) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        foreach (int rows in new[] { 256, 256, 256, 40 })
+            Assert.Equal(new[] { ("b", 1), ("a", rows) },
+                TimedStep(sched, 38, 0.305, 20).Step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)));
+    }
+
+    /// <summary>What a step may carry beside answers bounds those parts too, all prompts' together.</summary>
+    [Fact]
+    public void Scheduler_AStepThatMayRunOneSequenceKeepsToTheMixedStepsBudget()
+    {
         var cfg = new SchedulerConfig
         {
-            MaxNumBatchedTokens = 32,
-            MaxNumRunningSequences = 4,
-            MaxPrefillChunkSize = 8,
-            SoloPrefillChunkSize = 32,
-            NumBlocks = 32,
-            BlockSize = BlockSize,
-            EnablePrefixCaching = false,
-            DecodeQuantumTokens = 1,
+            MixedStepPrefillBudget = 300, SoloPrefillChunkSize = 4096, NumBlocks = 8192, BlockSize = BlockSize, EnablePrefixCaching = false,
         };
-        var pool = NewPool(cfg.NumBlocks);
-        var sched = new ContinuousBatchScheduler(cfg, pool, NullLogger.Instance);
-        var first = NewSequence("prefill-a", promptLen: 64, maxNew: 4);
-        var second = NewSequence("prefill-b", promptLen: 64, maxNew: 4);
-        sched.Submit(first);
-        sched.Submit(second);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(8192), NullLogger.Instance);
+        sched.SetStepsAreShared(() => false);
+        sched.Submit(NewSequence("answer", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(NewSequence("a", promptLen: 3000, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 3000, maxNew: 4));
+        Assert.Equal(new[] { ("a", 256), ("b", 44) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+    }
 
-        var step = sched.Schedule();
+    /// <summary>
+    /// A step that ends no prompt may return with its work queued for the device, and the next one that ends one waits for both:
+    /// they are timed together, whosever prompts they are. What an aborted request left queued is not counted. (0.2 ms a row,
+    /// each step of the first prompt returning after 4 ms: 1,750 rows take the third of a second.)
+    /// </summary>
+    [Theory]
+    [InlineData("goes on")]
+    [InlineData("is passed over")]
+    [InlineData("is aborted")]
+    public void Scheduler_StepsThatReturnEarlyAreTimedWithTheOneThatWaits(string first)
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(16384), NewPool(16384), NullLogger.Instance);
+        sched.Submit(NewSequence("first", promptLen: first == "goes on" ? 10_000 : 30_000, maxNew: 4096));
+        Step(("first", 4096), 4);
+        if (first == "is passed over")
+        {
+            sched.Submit(NewSequence("short", promptLen: 1000, maxNew: 4096));
+            Step(("short", 1000), 0.2 * 5096 - 4);
+        }
+        else
+        {
+            Step(("first", 4096), 4);
+            if (first == "goes on") Step(("first", 1808), 0.2 * 10_000 - 8);
+            else
+            {
+                Assert.True(sched.Abort("first"));
+                sched.Submit(NewSequence("short", promptLen: 1000, maxNew: 4096));
+                Step(("short", 1000), 200);
+            }
+            sched.Submit(NewSequence("next", promptLen: 30_000, maxNew: 4));
+        }
+        SchedulerOutput step;
+        for (int steps = 0; (step = TimedStep(sched, 0, 0.2, 20).Step).ScheduledWork.Exists(work => !work.IsPrefill); steps++)
+            Assert.True(steps < 20, "the prompt gets no turn");
+        Assert.Equal(1792, Assert.Single(step.ScheduledWork).NumScheduledTokens);
 
-        Assert.Equal(2, step.ScheduledWork.Count);
+        void Step((string, int) work, double milliseconds)
+        {
+            var step = sched.Schedule();
+            Assert.Equal(new[] { work }, PromptWorkOf(step));
+            Advance(step);
+            sched.NoteStepTime(step, milliseconds);
+        }
+    }
+
+    /// <summary>A model may take fewer rows in a step of several requests than the step's budget holds (the memory left on a GPU): none
+    /// of their steps carries more, with an answer in flight or without, unless a chunk size was chosen. A lone prompt's step is
+    /// sized for itself. A step asks once (reading a GPU's free memory takes milliseconds).</summary>
+    [Theory]
+    [InlineData(false, 512)]
+    [InlineData(true, 1024)]
+    public void Scheduler_ASharedStepCarriesNoMoreRowsThanTheModelTakes(bool chosen, int most)
+    {
+        var cfg = !chosen ? TurnsConfig() : new SchedulerConfig
+        {
+            MaxPrefillChunkSize = most, SoloPrefillChunkSize = 4096, NumBlocks = 8192, BlockSize = BlockSize, EnablePrefixCaching = false,
+        };
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(8192), NullLogger.Instance);
+        int asked = 0;
+        sched.SetSharedPromptStepRows(() =>
+        {
+            asked++;
+            return 512;
+        });
+        sched.Submit(NewSequence("a", promptLen: 4096 + 1500, maxNew: 4096));
+        Assert.Equal(new[] { ("a", 4096) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        var late = NewSequence("b", promptLen: 6000, maxNew: 4);
+        sched.Submit(late);
+        Assert.Equal(new[] { ("a", most) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        int alone = 0, beside = 0;
+        for (int steps = 0; late.NumComputedTokens < 6000; steps++)
+        {
+            Assert.True(steps < 400, "the prompt does not end");
+            asked = 0;
+            var step = TimedStep(sched, 38, 0.305, 20).Step;
+            int rows = PromptWorkOf(step).Sum(work => work.Tokens);
+            Assert.InRange(rows, 0, most);
+            Assert.InRange(asked, 0, 1);
+            if (rows == most && step.ScheduledWork.Exists(work => !work.IsPrefill)) beside++;
+            else if (rows == most) alone++;
+        }
+        Assert.True(beside > 0);
+        Assert.Equal(!chosen, alone > 1);   // (turns, unless a chunk was chosen)
+    }
+
+    /// <summary>A server's first request waits for kernels to be compiled and pages to be read: its few tokens in seconds are no measure
+    /// of a step. Taken for a fixed part, they had made every step after it a whole one, four times as long as asked for.</summary>
+    [Fact]
+    public void Scheduler_ASlowFirstStepMakesTheOnesAfterItNoLonger()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 2500, 0.305, 20);
+        sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
+        var units = new List<int>();
+        for (int steps = 0; units.Sum() < 12_000; steps++)
+        {
+            Assert.True(steps < 400, "the prompt does not end");
+            units.AddRange(PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step).Select(work => work.Tokens));
+        }
+        Assert.Equal(new[] { 256, 768 }, units.Take(2));
+        Assert.All(units.Skip(2).SkipLast(1), rows => Assert.Equal(1024, rows));
+    }
+
+    /// <summary>Prompts that take turns with an answer keep a long one waiting no longer either, however many shorter ones arrive.</summary>
+    [Fact]
+    public void Scheduler_ShorterArrivalsDoNotStarveALongPromptThatTakesTurns()
+    {
+        var cfg = new SchedulerConfig
+        {
+            MaxNumRunningSequences = 4, SoloPrefillChunkSize = 4096, NumBlocks = 8192, BlockSize = BlockSize, EnablePrefixCaching = false,
+        };
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        var longPrompt = NewSequence("long", promptLen: 12_000, maxNew: 4);
+        sched.Submit(longPrompt);
+        int arrivals = 0, passed = 0, units = 0, steps = 0;
+        while (longPrompt.NumComputedTokens < 12_000)
+        {
+            Assert.True(++steps < 2000, $"the long prompt starves: {longPrompt.NumComputedTokens} of 12,000 tokens after {passed} of later prompts");
+            for (int i = 0; i < 2; i++) sched.Submit(NewSequence($"short-{arrivals++}", promptLen: 600, maxNew: 1));
+            var step = TimedStep(sched, 38, 0.305, 20).Step;
+            if (PromptWorkOf(step).Length > 0) units++;
+            passed += step.ScheduledWork.Where(work => work.IsPrefill && work.Sequence != longPrompt).Sum(work => work.NumScheduledTokens);
+            foreach (var work in step.ScheduledWork)
+                if (work.Sequence.RequestId.StartsWith("short-", StringComparison.Ordinal) && work.Sequence.NumComputedTokens >= 600)
+                    sched.NotifyStop(work.Sequence, SequenceStatus.FinishedStopped, "stop", step);
+        }
+        Assert.True(units < steps / 3, $"{units} of {steps} steps for prompts");
+        // Four in flight: 12,000 tokens for each of the others before an even share ends the long one, and then its own turn.
+        Assert.InRange(passed, 12_000, 3 * 12_000 + 12_000 + 1024);
+    }
+
+    /// <summary>A prompt of at most one chunk does not wait for the turn of the prompts: it goes beside the answers.</summary>
+    [Fact]
+    public void Scheduler_AShortPromptGoesBesideTheAnswers()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
+        Assert.Equal(new[] { ("long", 256) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        // The answers are owed 58 ms.
+        sched.Submit(NewSequence("chat", promptLen: 200, maxNew: 4096));
+        sched.Submit(NewSequence("page", promptLen: 300, maxNew: 4096));
+        var step = TimedStep(sched, 38, 0.305, 20).Step;
+        Assert.Equal(new[] { ("running", 1, false), ("chat", 200, true) },
+            step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens, work.IsPrefill)));
+        // Then the prompts' turn comes: the shorter one first.
+        for (int steps = 0; PromptWorkOf(step = TimedStep(sched, 38, 0.305, 20).Step).Length == 0; steps++) Assert.True(steps < 10, "no turn");
+        Assert.Equal(new[] { ("page", 300), ("long", 724) }, PromptWorkOf(step));
         Assert.All(step.ScheduledWork, work => Assert.True(work.IsPrefill));
-        Assert.Equal(cfg.MaxNumBatchedTokens,
-            step.ScheduledWork.Sum(work => work.NumScheduledTokens));
-        Assert.All(step.ScheduledWork,
-            work => Assert.Equal(cfg.MaxNumBatchedTokens / 2, work.NumScheduledTokens));
+    }
+
+    /// <summary>A model that runs one sequence a step leaves the others' work undone: a step's time is that of the tokens it
+    /// computed, and those are what the prompts have had.</summary>
+    [Fact]
+    public void Scheduler_PlannedPromptTokensThatWereNotComputedDoNotCount()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        SequenceState a = NewSequence("a", promptLen: 2000, maxNew: 4096), b = NewSequence("b", promptLen: 2000, maxNew: 4096);
+        sched.Submit(a);
+        sched.Submit(b);
+        var step = sched.Schedule();
+        Assert.Equal(new[] { ("a", 2000), ("b", 2000) }, PromptWorkOf(step));
+        a.AdvanceComputedTokens(2000);
+        sched.NoteStepTime(step, 38 + 0.305 * 2000);
+        // An even share would have half of each by now, and no answer yet: "b" has its whole step.
+        Assert.Equal(new[] { ("b", 2000) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        // A third of a second is 1,080 of these rows. (Twice as many, had the step computed both.)
+        sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
+        Assert.Equal(new[] { ("long", 1024) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+    }
+
+    /// <summary>A chosen chunk size keeps every step's answers in it, whatever the steps cost.</summary>
+    [Fact]
+    public void Scheduler_AChosenChunkIsComputedBesideTheAnswers()
+    {
+        var cfg = new SchedulerConfig
+        {
+            MaxPrefillChunkSize = 256, SoloPrefillChunkSize = 4096, NumBlocks = 8192, BlockSize = BlockSize, EnablePrefixCaching = false,
+        };
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(NewSequence("long", promptLen: 1024, maxNew: 4));
+        for (int i = 0; i < 4; i++)
+            Assert.Equal(new[] { ("running", 1), ("long", 256) },
+                TimedStep(sched, 38, 0.305, 20).Step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)));
+    }
+
+    /// <summary>
+    /// A step of prompts none of which can go on is never empty (an engine with running requests takes that for a stall and fails
+    /// them): the answers run, and they are not preempted for a step that only makes them wait.
+    /// </summary>
+    [Fact]
+    public void Scheduler_AStepOfPromptsWithoutRoomRunsTheAnswers()
+    {
+        // 80 blocks of 8: the answer has 5 of them and grows, and the prompt that outranks it needs 72.
+        var sched = new ContinuousBatchScheduler(TurnsConfig(80), NewPool(80), NullLogger.Instance);
+        var answer = NewSequence("answer", promptLen: 40, maxNew: 200);
+        sched.Submit(answer);
+        TimedStep(sched, 38, 0.305, 20);
+        var prompt = NewSequence("prompt", promptLen: 576, maxNew: 4);
+        prompt.Priority = 1;
+        sched.Submit(prompt);
+        // The answer runs for half the 4 s of the prompt's first 256 tokens, and grows into the 32 blocks of the next 256.
+        Assert.Equal(new[] { ("prompt", 256) }, PromptWorkOf(TimedStep(sched, 4000, 0.305, 20).Step));
+        while (!answer.ShouldStopForLength())
+        {
+            var step = TimedStep(sched, 4000, 0.305, 20).Step;
+            Assert.Empty(step.PreemptedRequestIds);
+            Assert.Equal(("answer", 1), step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)).Single());
+        }
+        Assert.Equal(256, prompt.NumComputedTokens);
+        sched.NotifyStop(answer, SequenceStatus.FinishedLengthCapped, "length", new SchedulerOutput());
+        Assert.Equal(new[] { ("prompt", 320) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>A model whose prompts take a few rows a round shares a step's rounds among prompts of one priority: several
+    /// prompts' rows of a round are computed together.</summary>
+    [Fact]
+    public void Scheduler_PromptsShareTheRoundsOfAModelThatSplitsThem()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.SetSequenceRoundRows(() => 512);
+        foreach (string id in new[] { "a", "b", "c", "d" }) sched.Submit(NewSequence(id, promptLen: 6000, maxNew: 4));
+        Assert.Equal(new[] { ("a", 1024), ("b", 1024), ("c", 1024), ("d", 1024) }, PromptWorkOf(sched.Schedule()));
+        // Those that end within a round go together, ahead of a longer one.
+        sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.SetSequenceRoundRows(() => 512);
+        foreach (var (id, length) in new[] { ("long", 6000), ("a", 400), ("b", 500) }) sched.Submit(NewSequence(id, promptLen: length, maxNew: 4));
+        Assert.Equal(new[] { ("a", 400), ("b", 500) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    [Fact]
+    public void Scheduler_AHigherPriorityPromptGoesFirst()
+    {
+        var sched = new ContinuousBatchScheduler(PromptOrderConfig(), NewPool(256), NullLogger.Instance);
+        sched.Submit(NewSequence("short", promptLen: 10, maxNew: 4));
+        var urgent = NewSequence("urgent", promptLen: 40, maxNew: 4);
+        urgent.Priority = 1;
+        sched.Submit(urgent);
+        Assert.Equal(new[] { ("urgent", 32) }, PromptWorkOf(sched.Schedule()));
     }
 
     [Fact]
@@ -269,7 +829,8 @@ public class ContinuousBatchSchedulerTests
         Assert.False(mixed.ScheduledWork[0].IsPrefill);
         Assert.Same(earlierLongPrefill, mixed.ScheduledWork[1].Sequence);
         Assert.True(mixed.ScheduledWork[1].IsPrefill);
-        Assert.Equal(cfg.MaxPrefillChunkSize, mixed.ScheduledWork[1].NumScheduledTokens);
+        // An even share would have given it the rest of the first step: this one carries that beside the answer.
+        Assert.Equal(cfg.MaxNumBatchedTokens - laterShortPrompt.PromptTokens.Count, mixed.ScheduledWork[1].NumScheduledTokens);
     }
 
     [Fact]
@@ -306,74 +867,33 @@ public class ContinuousBatchSchedulerTests
         }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Scheduler_MixedStepPrefillBudget_BoundsAllPromptsBesideDecodes(bool firstComeFirstServed)
+    [Fact]
+    public void Scheduler_MixedStepPrefillBudget_BoundsAllPromptsBesideDecodes()
     {
-        // Every decoding sequence waits for the whole step, so the mixed budget bounds the
-        // prompt tokens of ALL prefilling sequences together. First-come-first-served keeps it
-        // on the prompt it served; otherwise it rotates to the next prompt.
-        var cfg = new SchedulerConfig
-        {
-            MaxNumBatchedTokens = 32,
-            MaxNumRunningSequences = 4,
-            MaxPrefillChunkSize = 8,
-            SoloPrefillChunkSize = 32,
-            NumBlocks = 64,
-            BlockSize = BlockSize,
-            EnablePrefixCaching = false,
-            DecodeQuantumTokens = 1,
-            MixedStepPrefillBudget = 8,
-            MixedStepPrefillFirstComeFirstServed = firstComeFirstServed,
-        };
-        var sched = new ContinuousBatchScheduler(cfg, NewPool(cfg.NumBlocks), NullLogger.Instance);
+        // Every decoding sequence waits for the whole step, so the mixed budget bounds the prompt tokens of ALL prompts
+        // together, whoever takes them.
+        SchedulerConfig cfg = PromptOrderConfig(mixedBudget: 8);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(256), NullLogger.Instance);
         var decoder = NewSequence("decoding", promptLen: 4, maxNew: 32);
-        var first = NewSequence("prefill-a", promptLen: 64, maxNew: 4);
-        var second = NewSequence("prefill-b", promptLen: 64, maxNew: 4);
         sched.Submit(decoder);
-        sched.Submit(first);
-        sched.Submit(second);
+        Advance(sched.Schedule());
+        sched.Submit(NewSequence("a", promptLen: 12, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 64, maxNew: 4));
 
-        void Advance(SchedulerOutput step)
-        {
-            foreach (var work in step.ScheduledWork)
-            {
-                if (!work.IsPrefill)
-                    work.Sequence.AppendOutputToken(1);
-                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-            }
-        }
-
-        // Nothing decodes yet: the prompts share the whole budget as before.
-        var opening = sched.Schedule();
-        Assert.Equal(3, opening.ScheduledWork.Count);
-        Advance(opening);
-
-        var served = new List<string>();
-        for (int round = 0; round < 2; round++)
+        foreach (var prompts in new[] { new[] { ("a", 8) }, new[] { ("a", 4), ("b", 4) }, new[] { ("b", 8) } })
         {
             var step = sched.Schedule();
             Assert.Contains(step.ScheduledWork, work => ReferenceEquals(work.Sequence, decoder) && !work.IsPrefill);
-            var prompt = Assert.Single(step.ScheduledWork, work => work.IsPrefill);
-            Assert.Equal(cfg.MixedStepPrefillBudget, prompt.NumScheduledTokens);
-            served.Add(prompt.Sequence.RequestId);
+            Assert.Equal(prompts, PromptWorkOf(step));
             Advance(step);
         }
-        if (firstComeFirstServed)
-            Assert.Equal(served[0], served[1]);
-        else
-            Assert.NotEqual(served[0], served[1]);
     }
 
     [Fact]
-    public void Scheduler_ActiveDecodeSharesConstrainedPrefillBudgetAcrossSteps()
+    public void Scheduler_ActiveDecodeLeavesTheRestOfASmallBudgetToThePrompts()
     {
-        // After reserving one token for an active decode, this configuration has
-        // nine prefill tokens for three 4-token-cap prompts.  A fixed traversal
-        // gives the tail request 1 token forever (4/4/1 each step).  Rotating the
-        // constrained order, or equivalently splitting it fairly, gives every
-        // prompt nine tokens after three steps without delaying the decode.
+        // After reserving one token for an active decode, this configuration has nine prompt tokens for three prompts
+        // whose chunks beside a decode would take twelve: the step carries nine, whoever takes them.
         var cfg = new SchedulerConfig
         {
             MaxNumBatchedTokens = 10,
@@ -385,47 +905,25 @@ public class ContinuousBatchSchedulerTests
             EnablePrefixCaching = false,
             DecodeQuantumTokens = 1,
         };
-        var pool = NewPool(cfg.NumBlocks);
-        var sched = new ContinuousBatchScheduler(cfg, pool, NullLogger.Instance);
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(cfg.NumBlocks), NullLogger.Instance);
         var decoder = NewSequence("decoding", promptLen: 4, maxNew: 32);
         sched.Submit(decoder);
-        var initial = sched.Schedule();
-        decoder.AdvanceComputedTokens(Assert.Single(initial.ScheduledWork).NumScheduledTokens);
+        Advance(sched.Schedule());
+        var prompts = Enumerable.Range(0, 3).Select(i => NewSequence($"prompt-{i}", promptLen: 18, maxNew: 4)).ToArray();
+        foreach (var prompt in prompts) sched.Submit(prompt);
 
-        var prefills = Enumerable.Range(0, 3)
-            .Select(i => NewSequence($"prefill-{i}", promptLen: 64, maxNew: 4))
-            .ToArray();
-        foreach (var prefill in prefills)
-            sched.Submit(prefill);
-
-        var scheduledByPrompt = prefills.ToDictionary(seq => seq.RequestId, _ => 0);
-        for (int round = 0; round < prefills.Length; round++)
+        for (int round = 0; round < 6 && !prompts.All(p => p.NumComputedTokens >= 18); round++)
         {
             var step = sched.Schedule();
             Assert.Same(decoder, step.ScheduledWork[0].Sequence);
             Assert.False(step.ScheduledWork[0].IsPrefill);
             Assert.Equal(1, step.ScheduledWork[0].NumScheduledTokens);
-            Assert.Equal(
-                cfg.MaxNumBatchedTokens - 1,
-                step.ScheduledWork.Where(work => work.IsPrefill)
-                    .Sum(work => work.NumScheduledTokens));
-
-            foreach (var work in step.ScheduledWork)
-            {
-                if (ReferenceEquals(work.Sequence, decoder))
-                {
-                    decoder.AppendOutputToken(round + 1);
-                    decoder.AdvanceComputedTokens(work.NumScheduledTokens);
-                }
-                else
-                {
-                    scheduledByPrompt[work.Sequence.RequestId] += work.NumScheduledTokens;
-                    work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-                }
-            }
+            if (round < 2) Assert.Equal(new[] { ("prompt-0", 9) }, PromptWorkOf(step));
+            Assert.True(step.ScheduledWork.Sum(work => work.NumScheduledTokens) <= cfg.MaxNumBatchedTokens);
+            Advance(step);
         }
-
-        Assert.All(prefills, prefill => Assert.Equal(9, scheduledByPrompt[prefill.RequestId]));
+        Assert.True(prompts[0].NumComputedTokens >= 18);
+        Assert.True(prompts[1].NumComputedTokens > prompts[2].NumComputedTokens);
     }
 
     [Fact]

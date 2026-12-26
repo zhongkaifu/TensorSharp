@@ -342,8 +342,9 @@ namespace TensorSharp.Server.Host.Hosting
                     "Paged-attention continuous batching across concurrent requests. Default: on.",
                     "--no-continuous-batching"),
                 new OptionHelp("--prefill-chunk-size <N>",
-                    "Per-request prefill cap while a decode is active; smaller chunks give streaming requests more " +
-                    "frequent turns at the GPU. Prefill-only batches still fill the device token budget. Default: 256.",
+                    "Prompt tokens per request in a step that also runs answers. Not set (the default), prompts and running " +
+                    "answers take turns: about a third of a second of prompts, then half as long for the answers alone. Set " +
+                    "it where answers must not pause that long; prompts then take longer.",
                     "--prefill-chunk-size 256"),
             }),
             ("Speculative decoding (one name per option; the old --mtp-*/--spec-draft-model spellings error with a pointer here)", new[]

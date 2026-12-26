@@ -91,6 +91,26 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual int FamilyPromptStepTokens(int start, int remaining) => 0;
 
+        /// <inheritdoc />
+        /// <remarks>What bounds a lone prompt's step on MLX and direct CUDA (<see cref="PreferredSoloPrefillTokens"/>): the rows'
+        /// activations are held together, whoever's they are. On direct CUDA the rows the device has room for now, nothing given up
+        /// for them: a conversation the prefix cache keeps may be the one a waiting request continues, and running requests replay
+        /// the recorded steps a lone prompt drops. (A new slot leaves room for a lone prompt's whole step.) Over whole-layer stages a step
+        /// runs in chunks of that size, one a stage (<see cref="PipelinesPrompt"/>): bounded to one chunk it would leave the other
+        /// stages idle. ggml's backends run a step their device has no room for in rounds (<see cref="PromptRowsWithinRoom"/>).</remarks>
+        public int SharedPromptStepRows
+        {
+            get
+            {
+                if (_backend == BackendType.Mlx) return MlxPromptStepTokens;
+                if (_backend != BackendType.Cuda || _mesh is { Stages: > 1 } || _allocator is not TensorSharp.Cuda.CudaAllocator cuda
+                    || CudaPromptRows(cuda) is not (> 0 and int widest))
+                    return int.MaxValue;
+                long free = PromptFreeBytesForTests?.Invoke() ?? (DeviceRoomManaged ? DeviceMemory().Free : CudaFreeBytes(cuda));
+                return (int)Math.Clamp((free - CudaPromptReserveBytes) / CudaPromptRowBytes() / 256 * 256, 256, widest);
+            }
+        }
+
         /// <summary>A lone prompt's step where it pipelines over whole-layer stages (StandardDecoderModel.PipelinedPrompt.cs).</summary>
         internal const int PipelinedSoloStepTokens = 8192;
 
@@ -158,17 +178,7 @@ namespace TensorSharp.Models
         /// </summary>
         private int CudaPromptStepTokens(int remaining)
         {
-            if (_allocator is not TensorSharp.Cuda.CudaAllocator cuda || remaining <= 256) return 0;
-            // Sized once, from the memory the first lone prompt finds beside the weights: a budget read at every prompt
-            // followed what earlier requests' caches happened to hold, so the same prompt split differently from one
-            // request to the next (and a near-tied first token flipped with the split's rounding).
-            if (_cudaPromptRows == 0)
-            {
-                long free;
-                try { free = cuda.GetMemoryInfo().freeBytes + cuda.GetStats().CachedBytes; }
-                catch (Exception) { return 0; }
-                _cudaPromptRows = (int)Math.Clamp((free - CudaPromptReserveBytes) / CudaPromptRowBytes() / 256 * 256, 256, MaxCudaPromptStepRows);
-            }
+            if (_allocator is not TensorSharp.Cuda.CudaAllocator cuda || remaining <= 256 || CudaPromptRows(cuda) == 0) return 0;
             int rows = Math.Min(_cudaPromptRows, remaining);
             // What the first prompt found may be held since: recorded steps keep the pool blocks their kernels used, a
             // speculating request its verify buffers, retained slots their caches (an RTX PRO 6000 slice ran out of memory
@@ -195,6 +205,21 @@ namespace TensorSharp.Models
                     return (int)Math.Clamp((now - CudaPromptReserveBytes) / CudaPromptRowBytes() / 256 * 256, 256, _cudaPromptRows);
             }
             return remaining <= _cudaPromptRows ? 0 : _cudaPromptRows;
+        }
+
+        /// <summary>
+        /// The rows of direct CUDA's prompt steps, 0 where the device does not say. Sized once, from the memory the first prompt
+        /// finds beside the weights: a budget read at every prompt followed what earlier requests' caches happened to hold, so the
+        /// same prompt split differently from one request to the next (and a near-tied first token flipped with the split's
+        /// rounding).
+        /// </summary>
+        private int CudaPromptRows(TensorSharp.Cuda.CudaAllocator cuda)
+        {
+            if (_cudaPromptRows > 0) return _cudaPromptRows;
+            long free;
+            try { free = cuda.GetMemoryInfo().freeBytes + cuda.GetStats().CachedBytes; }
+            catch (Exception) { return 0; }
+            return _cudaPromptRows = (int)Math.Clamp((free - CudaPromptReserveBytes) / CudaPromptRowBytes() / 256 * 256, 256, MaxCudaPromptStepRows);
         }
 
         /// <summary>
@@ -1118,7 +1143,10 @@ namespace TensorSharp.Models
         // The device had no room for an idle spare: none is tried again until a slot is given back.
         private bool _idleSpareRefused;
 
-        public void FinishQueuedWork() => GraphExecutor?.FinishQueuedWork();
+        public void FinishQueuedWork()
+        {
+            foreach (var executor in _graphExecutors.Values) executor.FinishQueuedWork();   // (every device of a mesh)
+        }
 
         /// <summary>
         /// While the engine is idle, where recorded steps bind slots, the slot pool is filled to its cap with spare slots, a slice

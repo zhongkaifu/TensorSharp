@@ -15,9 +15,9 @@ public partial class RadixHolderEngineTests
 {
     private const int InCommon = 320, PublicPrefix = 400;
 
-    private static SchedulerConfig Wide(bool enabled = true, int solo = 1024) => new()
+    private static SchedulerConfig Wide(bool enabled = true, int solo = 1024, int step = 1024) => new()
     {
-        BlockSize = 8, NumBlocks = 4096, MaxNumRunningSequences = 16, MaxNumBatchedTokens = 1024,
+        BlockSize = 8, NumBlocks = 4096, MaxNumRunningSequences = 16, MaxNumBatchedTokens = step,
         MaxPrefillChunkSize = 64, SoloPrefillChunkSize = solo, EnablePrefixCaching = enabled, StopRepetition = false,
     };
 
@@ -27,11 +27,12 @@ public partial class RadixHolderEngineTests
         return Enumerable.Range(0, count).Select(_ => random.Next(1, 250)).ToList();
     }
 
-    /// <summary>A conversation whose public prefix leaves the others' after <paramref name="common"/> tokens, and 17 tokens after it.</summary>
+    /// <summary>A conversation whose public prefix leaves the others' after <paramref name="common"/> tokens, and
+    /// <paramref name="after"/> tokens after it.</summary>
     private static SequenceState Conversation(int kind, int common = InCommon, int shared = PublicPrefix, int related = 0,
-        IReadOnlyList<int>? breaks = null, string? id = null)
+        IReadOnlyList<int>? breaks = null, string? id = null, int after = 17)
     {
-        List<int> own = Text(100 + kind, shared + 17 - common);
+        List<int> own = Text(100 + kind, shared + after - common);
         own[0] = 1 + kind;   // they part exactly here
         return new SequenceState(id ?? "kind-" + kind, Text(1, common).Concat(own).ToList(), 3, 8, SamplingConfig.Greedy,
             cacheScope: "conversation-" + kind, sharedPrefixTokens: shared, cacheBreakpoints: breaks, relatedPrefixTokens: related);
@@ -97,7 +98,8 @@ public partial class RadixHolderEngineTests
         using var model = OracleFakes.R(8);
         var (scheduler, _) = PendingCheckpointScheduler(model, configuration: Wide());
         SequenceState first = Conversation(0, common, breaks: policyOf == null ? null : new[] { PublicPrefix });
-        SequenceState second = Conversation(1, common, shared, breaks: unread == null ? null : Array.Empty<int>());
+        // (As long as the first: a shorter one would go before it.)
+        SequenceState second = Conversation(1, common, shared, breaks: unread == null ? null : Array.Empty<int>(), after: PublicPrefix + 17 - shared);
         scheduler.Submit(first);
         scheduler.Submit(second);
         List<ScheduledSequenceWork> works = scheduler.Schedule().ScheduledWork;
@@ -125,6 +127,149 @@ public partial class RadixHolderEngineTests
         Assert.Equal((waits ? InCommon : PublicPrefix) - computed, works[0].NumScheduledTokens);
     }
 
+    /// <summary>A running prompt that others wait for goes where the first of them would, by what is left of that one and by its
+    /// priority.</summary>
+    [Theory]
+    [InlineData(0, 900)]
+    [InlineData(1, 100)]
+    public void APromptOthersWaitFor_GoesInTheirPlace(int priority, int other)
+    {
+        using var model = OracleFakes.R(8);
+        var (scheduler, _) = PendingCheckpointScheduler(model, configuration: Wide(solo: 256, step: 256));
+        SequenceState first = Conversation(0, after: 1000), waiter = Conversation(1);
+        waiter.Priority = priority;
+        scheduler.Submit(first);
+        Assert.Equal(256, Assert.Single(scheduler.Schedule().ScheduledWork).NumScheduledTokens);
+        first.AdvanceComputedTokens(256);
+        scheduler.Submit(Request("other", Text(9, other), "other"));
+        scheduler.Submit(waiter);
+        ScheduledSequenceWork work = Assert.Single(scheduler.Schedule().ScheduledWork);
+        Assert.Equal((first, InCommon - 256), (work.Sequence, work.NumScheduledTokens));
+    }
+
+    /// <summary>One whose cached prefix the model has no room to clone waits until a request ends, and those behind it with it:
+    /// computing that prefix again beside the others would take more room yet.</summary>
+    [Fact]
+    public async Task APrefixThereIsNoRoomToClone_IsWaitedFor()
+    {
+        OracleModel model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Wide());
+        await Run(engine, Conversation(5, PublicPrefix));
+        model.FailNext("clone");
+        var steps = new List<string[]>();
+        engine.ScheduledForTests = output => { lock (steps) steps.Add(output.ScheduledWork.Select(work => work.Sequence.RequestId).ToArray()); };
+        var gate = engine.ComputeGate = new ComputeGate();
+        gate.Close();
+        SequenceState waiter = Conversation(1, PublicPrefix);
+        InferenceRequestHandle[] handles = new[] { Request("answer", Text(9, 5), "answer"), waiter, Request("behind", Text(8, 300), "behind") }
+            .Select(request => engine.SubmitRequest(request)).ToArray();
+        gate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        lock (steps)
+        {
+            int alone = steps.TakeWhile(step => step.SequenceEqual(new[] { "answer" })).Count();
+            Assert.InRange(alone, 2, steps.Count - 1);
+            Assert.DoesNotContain(steps.Skip(alone), step => step.Contains("answer"));
+            Assert.Equal(new[] { waiter.RequestId, "behind" }, steps[alone]);
+        }
+        Assert.Equal(PublicPrefix, waiter.PrefixCacheReusedTokens);
+    }
+
+    /// <summary>
+    /// The prompt that goes first, for the little that is left of it behind its cached prefix, finds no room for a clone of that. The
+    /// step is the next prompt's: a whole one while no answer runs (an empty one would fail the request that runs), and no longer
+    /// than it would have been where the answers wait for it. The steps after that carry nothing for the one that waits for room.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 17, 0)]
+    [InlineData(true, 300, 300)]
+    [InlineData(true, 2000, 0)]
+    public async Task AStepWhoseFirstPromptFindsNoRoom_IsTheNextOnes(bool answering, int afterThePrefix, int less)
+    {
+        OracleModel model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, new SchedulerConfig
+        {
+            BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
+        });
+        await Run(engine, Conversation(5, PublicPrefix));
+        // (The engine has nothing to do, and leaves its scheduler alone.)
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        SequenceState running = Request("answer", Text(9, 40), "answer"), waiter = Conversation(1, PublicPrefix, after: afterThePrefix);
+        if (answering)
+        {
+            scheduler.Submit(running);
+            Step();
+        }
+        scheduler.Submit(Request("long", Text(8, 60_000), "long"));
+        // The first ones find out what a step costs.
+        int whole = PromptStep();
+        for (int steps = 0, last = 0; answering && whole != last; steps++)
+        {
+            Assert.True(steps < 14, "the steps keep changing");
+            (last, whole) = (whole, PromptStep());
+        }
+        if (answering) Assert.InRange(whole, 1024, 1280);
+        else Assert.Equal(4096, whole);
+        model.FailNext("clone");
+        scheduler.Submit(waiter);
+        Assert.Equal(whole - less, PromptStep());
+        Assert.Equal(whole, PromptStep());
+        Assert.Equal((1, 0), (scheduler.WaitingCount, waiter.PrefixCacheReusedTokens));
+
+        // The next step that computes a prompt: the long one's tokens, and nothing else beside them.
+        int PromptStep()
+        {
+            for (int steps = 0; steps < 100; steps++)
+            {
+                List<ScheduledSequenceWork> works = Step();
+                if (!works.Exists(work => work.IsPrefill)) continue;
+                ScheduledSequenceWork work = Assert.Single(works);
+                Assert.Equal("long", work.Sequence.RequestId);
+                return work.NumScheduledTokens;
+            }
+            throw new Xunit.Sdk.XunitException("no step computes a prompt");
+        }
+
+        // A step of 38 ms and 0.305 ms a row, or of 20 ms for the answer.
+        List<ScheduledSequenceWork> Step()
+        {
+            SchedulerOutput step = scheduler.Schedule();
+            Assert.NotEmpty(step.ScheduledWork);
+            int rows = 0;
+            foreach (ScheduledSequenceWork work in step.ScheduledWork)
+            {
+                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+                if (work.IsPrefill) rows += work.NumScheduledTokens;
+                if (work.Sequence.NumComputedTokens >= work.Sequence.PrefillTarget) work.Sequence.AppendOutputToken(1);
+            }
+            scheduler.NoteStepTime(step, rows == 0 ? 20 : 38 + 0.305 * rows);
+            return step.ScheduledWork;
+        }
+    }
+
+    /// <summary>A model that computes its prompts in canonical chunks gets whole ones. The tokens a step deals to a prompt count on the
+    /// cached prefix; where the request then gets none of it (the clone fails), the chunk is a whole one all the same. Measured
+    /// against the few it was dealt, it was never admitted, and nor was anything after it.</summary>
+    [Fact]
+    public async Task ACanonicalChunk_IsWhole_WhereTheCachedPrefixIsRefused()
+    {
+        OracleModel model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, new SchedulerConfig
+        {
+            BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
+        });
+        await Run(engine, Conversation(5, PublicPrefix));
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        scheduler.SetCanonicalPrefillChunk(256);
+        model.FailNext("clone");
+        SequenceState waiter = Conversation(1, PublicPrefix, after: 100);
+        scheduler.Submit(waiter);
+        scheduler.Submit(Request("other", Text(8, 600), "other"));
+        Assert.Equal(new[] { ("kind-1", 256), ("other", 256) },
+            scheduler.Schedule().ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)));
+        Assert.Equal(0, waiter.PrefixCacheReusedTokens);
+    }
+
     /// <summary>Submits them together and returns what the first step computes, once they are all answered.</summary>
     private static async Task<List<ScheduledSequenceWork>> FirstStep(InferenceEngine engine, params SequenceState[] requests)
     {
@@ -146,20 +291,23 @@ public partial class RadixHolderEngineTests
     [InlineData(300, true, 2)]
     public async Task WhatIsCached_IsNotWaitedFor(int further, bool ofTheSecondAlone, int atOnce)
     {
-        using var engine = new InferenceEngine(OracleFakes.R(8), Wide());
+        // (Steps with room for both prompts whole.)
+        using var engine = new InferenceEngine(OracleFakes.R(8), Wide(step: 2048));
         await Run(engine, ofTheSecondAlone
             ? Request("earlier", Text(1, PublicPrefix).Concat(Text(5, 17)).ToList(), "conversation-1", breaks: new[] { PublicPrefix })
             : Conversation(5, PublicPrefix));
         int common = PublicPrefix + further;
-        SequenceState first = Conversation(0, common, common + 80), second = Conversation(1, common, common + 80);
+        // (Where the second alone starts from the cache it is the longer one, or it would go first, and the first wait for it.)
+        SequenceState first = Conversation(0, common, common + 80), second = Conversation(1, common, common + 80, after: ofTheSecondAlone ? 517 : 17);
         Assert.Equal(atOnce, (await FirstStep(engine, first, second)).Count);
         Assert.Equal(ofTheSecondAlone ? 0 : PublicPrefix, first.PrefixCacheReusedTokens);
         Assert.Equal(atOnce == 2 ? PublicPrefix : common - common % SequenceState.RelatedPrefixStep, second.PrefixCacheReusedTokens);
     }
 
-    /// <summary>One that was to wait, and whose prefix came from a file meanwhile, takes a share of the step like the ones behind it.</summary>
+    /// <summary>A prompt whose prefix comes from a file ends in the first step, alone: the others have the rest of that step's tokens
+    /// in the next one, beside its answer. One that was to wait for the prefix starts from it, too.</summary>
     [Fact]
-    public async Task AWaiterServedAfterAll_TakesOneShareOfTheStep()
+    public async Task APrefixFromAFile_EndsItsPromptAtOnce()
     {
         var store = new MultipleCheckpointStore();
         using (var engine = new InferenceEngine(OracleFakes.R(8), Wide()) { PrefixCheckpointStore = store })
@@ -168,11 +316,24 @@ public partial class RadixHolderEngineTests
             engine.FlushPrefixCheckpointSaves();
         }
         using var restarted = new InferenceEngine(OracleFakes.R(8), Wide()) { PrefixCheckpointStore = store };
-        List<ScheduledSequenceWork> works = await FirstStep(restarted, Conversation(1, PublicPrefix),
-            Request("long", Text(1, PublicPrefix).Concat(Text(7, 2000)).ToList(), "long", shared: PublicPrefix), Request("other", Text(8, 2000), "other"));
-        Assert.Equal(new[] { "kind-1", "long", "other" }, works.Select(work => work.Sequence.RequestId));
-        Assert.Equal(17, works[0].NumScheduledTokens);
-        Assert.All(works.Skip(1), work => Assert.InRange(work.NumScheduledTokens, 480, 520));
+        var steps = new List<(string, int)[]>();
+        restarted.ScheduledForTests = output =>
+        {
+            lock (steps) steps.Add(output.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)).ToArray());
+        };
+        var gate = restarted.ComputeGate = new ComputeGate();
+        gate.Close();
+        SequenceState waiter = Request("long", Text(1, PublicPrefix).Concat(Text(7, 2000)).ToList(), "long", shared: PublicPrefix);
+        InferenceRequestHandle[] handles = new[] { Conversation(1, PublicPrefix), waiter, Request("other", Text(8, 2000), "other") }
+            .Select(request => restarted.SubmitRequest(request)).ToArray();
+        gate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        lock (steps)
+        {
+            Assert.Equal(new[] { ("kind-1", 17) }, steps[0]);
+            Assert.Equal(new[] { ("kind-1", 1), ("other", 1024 - 17) }, steps[1]);
+        }
+        Assert.Equal(PublicPrefix, waiter.PrefixCacheReusedTokens);
     }
 
     /// <summary>Four at once compute what they have in common once and answer as each does alone; four more of the kind find it in
@@ -219,7 +380,7 @@ public partial class RadixHolderEngineTests
     {
         var store = new MultipleCheckpointStore();
         var gate = new ComputeGate();
-        SequenceState second = Conversation(1, shared: shared);
+        SequenceState second = Conversation(1, shared: shared, after: PublicPrefix + 17 - shared);   // as long as the first
         using (var engine = new InferenceEngine(OracleFakes.R(8), Wide()) { PrefixCheckpointStore = store, ComputeGate = gate })
         {
             gate.Close();
@@ -234,18 +395,22 @@ public partial class RadixHolderEngineTests
         Assert.Equal(whole, store.SavedLengths.Contains(InCommon));
         Assert.Equal(whole, store.OpenedLengths.Contains(InCommon));
 
-        // The first conversation's prefix comes from its file after a restart, past what the others were to wait for: they do not.
+        // The conversations' prefixes come from their files after a restart, past what the next one was to wait for: it waits no
+        // longer than for the step that finds out.
         using var restarted = new InferenceEngine(OracleFakes.R(8), Wide()) { PrefixCheckpointStore = store, ComputeGate = gate };
-        int atFirst = 0;
-        restarted.ScheduledForTests = output => { if (atFirst == 0) atFirst = output.ScheduledWork.Count; };
+        var atOnce = new List<int>();
+        restarted.ScheduledForTests = output => { lock (atOnce) atOnce.Add(output.ScheduledWork.Count); };
         gate.Close();
-        SequenceState[] again = { Conversation(0, id: "again-0"), Conversation(1, shared: shared, id: "again-1"), Conversation(2, id: "again-2") };
+        SequenceState[] again =
+        {
+            Conversation(0, id: "again-0"), Conversation(1, shared: shared, id: "again-1", after: PublicPrefix + 17 - shared), Conversation(2, id: "again-2"),
+        };
         InferenceRequestHandle[] next = again.Select(request => restarted.SubmitRequest(request)).ToArray();
         gate.Open();
         foreach (InferenceRequestHandle handle in next) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(PublicPrefix, again[0].PrefixCacheReusedTokens);
         Assert.Equal(whole ? InCommon : PublicPrefix, again[1].PrefixCacheReusedTokens);
-        Assert.Equal(3, atFirst);
+        lock (atOnce) Assert.Equal(new[] { 1, 2, 3 }, atOnce.Take(3));
         Assert.Equal(second.OutputTokens, again[1].OutputTokens);
     }
 }
