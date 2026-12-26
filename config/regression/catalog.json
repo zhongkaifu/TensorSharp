@@ -374,6 +374,8 @@
         "lora-qwen-image-2.1-object-mover",
         "lora-qwen-image-2.1-object-remover",
         "lora-qwen-image-2.1-pruna-5step",
+        "lora-qwen-image-2.1-pruna-6step",
+        "lora-qwen-image-2.1-pruna-6step-upsampled",
         "lora-qwen-image-2.1-pruna-8step",
         "lora-qwen-image-2.1-viggle-turbo",
         "lora-qwen-image-2.1-voxel-style",
@@ -2704,6 +2706,64 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-pruna-5step.json",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
+        "docs/models/qwenimage21.md"
+      ],
+      "layout": "dense",
+      "requires_configs": [
+        "config/qwen-image-2.1.json"
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-qwen-image-2.1-pruna-6step",
+      "config": "config/lora/qwen-image-2.1-pruna-6step.json",
+      "kind": "plugin",
+      "family": "qwen_image",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/qwen-image-2.1-pruna-6step.json",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
+        "docs/models/qwenimage21.md"
+      ],
+      "layout": "dense",
+      "requires_configs": [
+        "config/qwen-image-2.1.json"
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-qwen-image-2.1-pruna-6step-upsampled",
+      "config": "config/lora/qwen-image-2.1-pruna-6step-upsampled.json",
+      "kind": "plugin",
+      "family": "qwen_image",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/qwen-image-2.1-pruna-6step-upsampled.json",
         "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],

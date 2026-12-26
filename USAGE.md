@@ -179,7 +179,7 @@ directory also holds presets for chat models (`gemma-4-*`, `qwen3.5-9b-*`,
 `qwen3.6-*`, `gpt-oss-20b`), agent hosting (`agent-*`), embedding services
 (`embedding-*`), DiffusionGemma and Jev (`diffusiongemma-*`,
 `jev-diffusiongemma-q4`) and video (`minimax-h3-*`, `wan-video-*`), and
-[`config/lora/`](config/lora/) holds fourteen Qwen-Image-2.1 LoRA plug-ins, two
+[`config/lora/`](config/lora/) holds sixteen Qwen-Image-2.1 LoRA plug-ins, two
 MiniMax-H3 Turbo plug-ins and three MiniMax-H3-Image plug-ins. See
 [`config/README.md`](config/README.md) for the full reference.
 
@@ -1198,7 +1198,7 @@ flag, and its error names `--lora`; `TS_QWEN_IMAGE_LORA` is refused at load with
 the same advice.
 
 On Qwen-Image-2.1-Turbo (`--qwen-image-variant turbo`), which is step-distilled
-already, a plug-in that carries a sampling recipe (the four step-distillation plug-ins
+already, a plug-in that carries a sampling recipe (the six step-distillation plug-ins
 below, or any config with `"sampling"`) is refused at load with the reason; plug-ins
 without a recipe load. TensorAgent offers Film Stills, Grainscape, Casual Phone Photo
 and Voxel Style on Turbo. These change the look and can redraw parts of the scene; see
@@ -1246,6 +1246,8 @@ license; several are under the Qwen Research License (non-commercial).
 | Plug-in | What it is | Steps / CFG | Strength |
 |---|---|---|---|
 | `qwen-image-2.1-viggle-turbo.json` | Viggle Turbo v0.2.1, a DMD2 / SenseFlow step-distillation LoRA (the r128 file) | 6 by default, 4–8 supported; raw sigma nodes through the checkpoint's dynamic shift; CFG 1 | 1.0 |
+| `qwen-image-2.1-pruna-6step.json` | Pruna 6-step v0.2, a step-distillation LoRA that keeps to the base model's own pictures; its card recommends it for edits | 6, raw sigma nodes through the checkpoint's dynamic shift; CFG 1 | 1.0 (alpha is folded into the file) |
+| `qwen-image-2.1-pruna-6step-upsampled.json` | Pruna 6-step v0.2 that also distills the prompt upsampler: richer scenes from short prompts, with details that were not asked for | 6, raw sigma nodes through the checkpoint's dynamic shift; CFG 1 | 1.0 (as above) |
 | `qwen-image-2.1-pruna-8step.json` | Pruna 8-step v0.1, a DMD step-distillation LoRA | 8, fixed sigmas, no shift; CFG 1 | 1.0 (the file's PEFT alpha 128 at rank 64 makes the applied scale 2) |
 | `qwen-image-2.1-pruna-5step.json` | Pruna 5-step v0.1, faster than the 8-step one with lower quality | 5, fixed sigmas, no shift; CFG 1 | 1.0 (applied scale 2, as above) |
 | `qwen-image-2.1-fun-acc-4step.json` | Alibaba PAI Fun-Acc, a parallel decoding distillation (PDD) bundle: rank-64 deltas, four per-step output heads that replace `proj_out`, and replaced Q/K and text norm gains. Forwards its `pdd_config.json` | 4, the bundle's fixed grid, bf16 timesteps; CFG 1 | 1.0 |

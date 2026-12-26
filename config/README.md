@@ -305,7 +305,7 @@ be reported separately from the ordinary text/image-to-video path.
 | [`auto-download.json`](auto-download.json) | Qwen3.5-9B (~8.9 GB) | Auto-download demo using a public GGUF |
 | [`qwen-image-2.1.json`](qwen-image-2.1.json) | Qwen-Image-2.1 Q4_K_M + dedicated VAE + Qwen3-VL-8B + projector | Text-to-image and editing; pinned, checksum-verified downloads |
 | [`qwen-image-2.1-turbo.json`](qwen-image-2.1-turbo.json) | Qwen-Image-2.1-Turbo Q5_K_S + the same VAE, Qwen3-VL-8B and projector | Text-to-image and editing in 8 steps; declares `"qwen-image-variant": "turbo"`; the companions keep their publishers' file names, so a base-model config pointed at the same folder and names downloads them once for both |
-| [`lora/qwen-image-2.1-*.json`](lora/) | Fourteen Qwen-Image-2.1 LoRA plug-ins (each downloads its weights; Fun-Acc also its `pdd_config.json`) | `--lora` plug-ins for Qwen-Image-2.1; Film Stills, Grainscape, Casual Phone Photo and Voxel Style also work with the official 8-step Turbo checkpoint; see [below](#qwen-image-21-lora-plug-ins-lora) |
+| [`lora/qwen-image-2.1-*.json`](lora/) | Sixteen Qwen-Image-2.1 LoRA plug-ins (each downloads its weights; Fun-Acc also its `pdd_config.json`) | `--lora` plug-ins for Qwen-Image-2.1; Film Stills, Grainscape, Casual Phone Photo and Voxel Style also work with the official 8-step Turbo checkpoint; see [below](#qwen-image-21-lora-plug-ins-lora) |
 | [`lora/minimax-h3-fl2v-turbo-*.json`](lora/) | Two MiniMax-H3 FL2VA LoRA plug-ins (each downloads its 1.38 GB of weights) | `--lora` step-distillation plug-ins for the FL2VA checkpoint: LightX2V Turbo, 8 or 4 steps on a locked recipe; see [below](#minimax-h3-turbo-plug-ins) |
 | [`lora/minimax-h3-image-*.json`](lora/) | Three MiniMax-H3-Image LoRA plug-ins: two pDMD 2-step speed adapters, one style adapter | `--lora` plug-ins for `minimax-h3-image.json`; see [below](#minimax-h3-image-lora-plug-ins) |
 | [`lora/wan-*.json`](lora/) | Three Wan LoRA plug-ins: the TI2V-5B Turbo distillation and the A14B Lightning pair (one per expert) | `--lora` step-distillation plug-ins for `wan-video-ti2v-5b.json` and the base Wan2.2-I2V-A14B experts (`wan-video-i2v-a14b.json` loads a distilled pair already); see [below](#wan-lora-plug-ins) |
@@ -510,7 +510,7 @@ interchangeable with the dedicated LTX text encoder, which embeds its tokenizer.
 ## LoRA plug-ins (`lora/`)
 
 The files in [`lora/`](lora/) are **not** host configs: they are LoRA plug-ins that
-you add to a run with `--lora`, on either host. The fourteen `qwen-image-2.1-*` files
+you add to a run with `--lora`, on either host. The sixteen `qwen-image-2.1-*` files
 are for Qwen-Image-2.1, the two `minimax-h3-fl2v-turbo-*` files are for the
 MiniMax-H3 FL2VA checkpoint ([below](#minimax-h3-turbo-plug-ins)), and the three
 `minimax-h3-image-*` files for MiniMax-H3-Image ([below](#minimax-h3-image-lora-plug-ins)), and the three
@@ -529,12 +529,14 @@ sampling recipe:
 TensorSharp.Cli --config config/qwen-image-2.1.json \
   --lora config/lora/qwen-image-2.1-viggle-turbo.json --prompt "…" --width 1024 --height 1024
 
-TensorSharp.Server.Host --config config/qwen-image-2.1.json --lora config/lora/qwen-image-2.1-pruna-8step.json
+TensorSharp.Server.Host --config config/qwen-image-2.1.json --lora config/lora/qwen-image-2.1-pruna-6step.json
 ```
 
 | File | Plug-in |
 |------|---------|
 | [`qwen-image-2.1-viggle-turbo.json`](lora/qwen-image-2.1-viggle-turbo.json) | Viggle Turbo step distillation: 6 steps by default (4–8 supported), CFG 1 |
+| [`qwen-image-2.1-pruna-6step.json`](lora/qwen-image-2.1-pruna-6step.json) | Pruna v0.2 step distillation: 6 steps on shifted sigmas, CFG 1; keeps to the base model's own pictures, the one for edits |
+| [`qwen-image-2.1-pruna-6step-upsampled.json`](lora/qwen-image-2.1-pruna-6step-upsampled.json) | The same with the prompt upsampler distilled in: richer scenes from short prompts, with details that were not asked for |
 | [`qwen-image-2.1-pruna-8step.json`](lora/qwen-image-2.1-pruna-8step.json) | Pruna DMD step distillation: 8 steps on fixed sigmas, CFG 1 |
 | [`qwen-image-2.1-pruna-5step.json`](lora/qwen-image-2.1-pruna-5step.json) | Pruna DMD step distillation: 5 steps on fixed sigmas, CFG 1; faster, lower quality than 8 |
 | [`qwen-image-2.1-fun-acc-4step.json`](lora/qwen-image-2.1-fun-acc-4step.json) | Alibaba PAI Fun-Acc PDD bundle: 4 steps with per-step output heads; forwards its `pdd_config.json` |

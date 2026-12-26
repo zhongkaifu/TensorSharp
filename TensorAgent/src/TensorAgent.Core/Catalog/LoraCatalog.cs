@@ -143,11 +143,11 @@ public sealed record CatalogLora
 }
 
 /// <summary>
-/// The LoRA plug-ins the app offers: the fourteen for Qwen-Image 2.1, the two MiniMax-H3 Turbo
+/// The LoRA plug-ins the app offers: the sixteen for Qwen-Image 2.1, the two MiniMax-H3 Turbo
 /// plug-ins, MiniMax-H3-Image's pDMD and the two Wan 2.2 speed plug-ins the engine ships configs for
 /// in <c>config/lora/</c>, at the same pinned files (<c>LoraCatalogTests</c> keeps the two equal). Sizes and hashes were read from the Hugging
 /// Face tree API at the pinned commits on 2026-10-01 (the two added Qwen adapters on 2026-10-10,
-/// the MiniMax-H3 ones on 2026-10-16) and checked against downloaded copies.
+/// the MiniMax-H3 ones on 2026-10-16, Pruna's 6-step ones on 2026-12-25) and checked against downloaded copies.
 ///
 /// <para>
 /// They are add-ons, not catalog entries: a plug-in is nothing without its base model, is a
@@ -182,6 +182,9 @@ public static class LoraCatalog
     /// <summary>The commit of <c>lightx2v/Minimax-h3-Turbo</c> the MiniMax-H3 plug-ins are pinned to.</summary>
     private const string MiniMaxH3TurboCommit = "a29e57d195f80ead07c89f89e55ecf2911e893c5";
 
+    /// <summary>The commit of <c>PrunaAI/P-Q-Image-2.1</c>, whose v0.2 files are the 6-step plug-ins.</summary>
+    private const string PrunaV02Commit = "b479282ea5ca0d17eb8b415bc09c1394dc29f6c5";
+
     /// <summary>The Qwen Research License of the base model and most plug-ins.</summary>
     private const string QwenResearch = "catalog.license.qwenResearch";
     private const string NoneStated = "catalog.license.noneStated";
@@ -207,6 +210,40 @@ public static class LoraCatalog
                     679_604_800, "bafb91d0047df3f9b8a5a850b0c967f051164314d8aad778dfa34d9c24ec345b"),
             },
             Purpose = "catalog.lora.viggleTurbo.purpose",
+            License = QwenResearch,
+        },
+        new CatalogLora
+        {
+            Id = "qwen-image-2.1-pruna-6step",
+            DisplayName = "Pruna 6-Step",
+            BaseModelId = QwenImage,
+            Kind = LoraKind.Speed,
+            Steps = 6,
+            RecipeConfig = "qwen-image-2.1-pruna-6step.json",
+            Files = new[]
+            {
+                new LoraFile("p_q_image_2.1_6_steps_v0.2.safetensors",
+                    Hf("PrunaAI/P-Q-Image-2.1", PrunaV02Commit, "p_q_image_2.1_6_steps_v0.2.safetensors"),
+                    688_027_008, "d10a0ab365df3829d460be9196f6a8a7d0e8f5498f5a3f25d924b8f9ee8c94bb"),
+            },
+            Purpose = "catalog.lora.pruna6Step.purpose",
+            License = QwenResearch,
+        },
+        new CatalogLora
+        {
+            Id = "qwen-image-2.1-pruna-6step-upsampled",
+            DisplayName = "Pruna 6-Step Upsampled",
+            BaseModelId = QwenImage,
+            Kind = LoraKind.Speed,
+            Steps = 6,
+            RecipeConfig = "qwen-image-2.1-pruna-6step-upsampled.json",
+            Files = new[]
+            {
+                new LoraFile("p_q_image_2.1_6_steps_upsampled_v0.2.safetensors",
+                    Hf("PrunaAI/P-Q-Image-2.1", PrunaV02Commit, "p_q_image_2.1_6_steps_upsampled_v0.2.safetensors"),
+                    688_027_008, "3c86e69c1242625923d1454ba01ea6cef900f80ee891c5fa245173ed4abac9c2"),
+            },
+            Purpose = "catalog.lora.pruna6StepUpsampled.purpose",
             License = QwenResearch,
         },
         new CatalogLora

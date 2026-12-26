@@ -1,0 +1,31 @@
+{
+  // Pruna 6-step "upsampled" v0.2: the 6-step adapter that also distills Qwen-Image-2.1's prompt
+  // upsampler, so that a short prompt gives a richer picture without rewriting it first. It takes
+  // more liberties with the prompt than qwen-image-2.1-pruna-6step.json, which the card
+  // recommends for edits.
+  //
+  //   TensorSharp.Cli --config config/qwen-image-2.1.json \
+  //       --lora config/lora/qwen-image-2.1-pruna-6step-upsampled.json --prompt "..." --width 1024 --height 1024
+  //
+  // Recipe: that of qwen-image-2.1-pruna-6step.json (raw nodes, dynamic shift, a terminal 0,
+  // CFG 1, strength 1, alpha folded into B). Trained at 1K only.
+  // License: Qwen Research License (non-commercial).
+  "type": "qwen-image-2.1-lora",
+  "variables": {
+    "root": "${TENSORSHARP_MODELS:-../../models}/qwen-image-2.1/loras"
+  },
+  "weights": {
+    "path": "${root}/p_q_image_2.1_6_steps_upsampled_v0.2.safetensors",
+    "urls": [
+      "https://huggingface.co/PrunaAI/P-Q-Image-2.1/resolve/b479282ea5ca0d17eb8b415bc09c1394dc29f6c5/p_q_image_2.1_6_steps_upsampled_v0.2.safetensors"
+    ],
+    "sha256": "3c86e69c1242625923d1454ba01ea6cef900f80ee891c5fa245173ed4abac9c2"
+  },
+  "scale": 1.0,
+  "sampling": {
+    "steps": 6,
+    "shift": "dynamic",
+    "cfg": 1.0,
+    "sigmas": [1.0, 0.925, 0.85, 0.625, 0.375, 0.125]
+  }
+}

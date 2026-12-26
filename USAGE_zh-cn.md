@@ -138,7 +138,7 @@ entry is skipped, so nothing is fetched for it.`。`--config` 可重复出现以
 因此在全新机器上也能直接运行。该目录还提供聊天模型（`gemma-4-*`、`qwen3.5-9b-*`、`qwen3.6-*`、
 `gpt-oss-20b`）、智能体托管（`agent-*`）、嵌入服务（`embedding-*`）、DiffusionGemma 与 Jev
 （`diffusiongemma-*`、`jev-diffusiongemma-q4`）以及视频（`minimax-h3-*`、`wan-video-*`）的预设，
-[`config/lora/`](config/lora/) 中则有十四个 Qwen-Image-2.1 LoRA 插件、两个 MiniMax-H3 Turbo 插件和三个 MiniMax-H3-Image 插件。完整说明见
+[`config/lora/`](config/lora/) 中则有十六个 Qwen-Image-2.1 LoRA 插件、两个 MiniMax-H3 Turbo 插件和三个 MiniMax-H3-Image 插件。完整说明见
 [`config/README.md`](config/README.md)。
 
 ## 控制台应用
@@ -1063,7 +1063,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/qwen-image-2.1.js
 会指明 `--lora`；`TS_QWEN_IMAGE_LORA` 在加载时被拒绝，并给出同样的建议。
 
 Qwen-Image-2.1-Turbo（`--qwen-image-variant turbo`）本身已经过步数蒸馏：带采样配方的插件
-（下表中的四个步数蒸馏插件，或任何带 `"sampling"` 的配置）在加载时被拒绝并说明原因；不带
+（下表中的六个步数蒸馏插件，或任何带 `"sampling"` 的配置）在加载时被拒绝并说明原因；不带
 配方的插件可以加载。TensorAgent 为 Turbo 提供 Film Stills、Grainscape、Casual Phone Photo
 与 Voxel Style，均保留 Turbo 的 8 步与 CFG 1；风格变化可能重画部分场景。新增两个适配器的
 已在 Unsloth Q5_K_S 上验证实际图像与 TensorAgent 的生成、插件及编辑路径；Q8 的插件图像质量与延迟尚未单独验证。见
@@ -1107,6 +1107,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/q
 | 插件 | 说明 | 步数 / CFG | 强度 |
 |---|---|---|---|
 | `qwen-image-2.1-viggle-turbo.json` | Viggle Turbo v0.2.1，DMD2 / SenseFlow 步数蒸馏 LoRA（r128 文件） | 默认 6 步，支持 4–8 步；原始 sigma 节点经过检查点的动态偏移；CFG 1 | 1.0 |
+| `qwen-image-2.1-pruna-6step.json` | Pruna 6-step v0.2，步数蒸馏 LoRA，贴近基础模型自身的画面；其模型卡推荐用于编辑 | 6 步，原始 sigma 节点经过检查点的动态偏移；CFG 1 | 1.0（alpha 已折入文件） |
+| `qwen-image-2.1-pruna-6step-upsampled.json` | 同时蒸馏了提示词增强器的 Pruna 6-step v0.2：简短提示词也能得到更丰富的画面，但会加入未要求的细节 | 6 步，原始 sigma 节点经过检查点的动态偏移；CFG 1 | 1.0（同上） |
 | `qwen-image-2.1-pruna-8step.json` | Pruna 8-step v0.1，DMD 步数蒸馏 LoRA | 8 步，固定 sigma，不偏移；CFG 1 | 1.0（文件中 PEFT alpha 128、rank 64，实际缩放为 2） |
 | `qwen-image-2.1-pruna-5step.json` | Pruna 5-step v0.1，比 8 步版本更快、质量更低 | 5 步，固定 sigma，不偏移；CFG 1 | 1.0（实际缩放为 2，同上） |
 | `qwen-image-2.1-fun-acc-4step.json` | 阿里巴巴 PAI Fun-Acc，并行解码蒸馏（PDD）包：rank-64 增量、四个替换 `proj_out` 的逐步输出头，以及替换的 Q/K 与文本归一化增益。转发其 `pdd_config.json` | 4 步，包内固定网格，bf16 时间步；CFG 1 | 1.0 |

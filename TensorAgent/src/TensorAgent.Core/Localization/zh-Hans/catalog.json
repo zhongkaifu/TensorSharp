@@ -36,6 +36,8 @@
   "catalog.terms.minimaxH3Image.summary": "要点（本摘要并非许可本身；你接受的是下方的全文）：\n• 地域：该许可仅在欧盟、英国、大韩民国和美国以外授予权利，不允许在这些地区以任何方式使用、复制、分发或展示该模型及其输出。\n• 收入与托管服务：如果你及你的关联方年化收入超过 100 万美元，或你以托管服务（API、网站或其他远程访问方式）向他人提供该模型，须事先获得 MiniMax 的书面授权。\n• 使用它的商业产品或服务须在用户界面上显示“MiniMax-H3-Image”。\n• 须遵守其可接受使用政策和法律。不得用该模型或其输出改进其他 AI 模型，公开发布的内容须明确标注为机器生成。禁止的用途包括军事用途、伤害未成年人的用途以及未经同意冒充他人等。\n• 向他人转交该模型时，须同时提供许可副本和 NOTICE 文件。\n• 适用香港法律；模型按“原样”提供，不作任何保证。",
   "catalog.lora.viggleTurbo.purpose": "用 6 步代替 40 步生成和编辑图片，质量接近完整模型。",
   "catalog.license.qwenResearch": "Qwen 研究许可（非商业用途）",
+  "catalog.lora.pruna6Step.purpose": "用 6 步代替 40 步生成和编辑图片，效果接近模型原本的结果，推荐用于编辑。",
+  "catalog.lora.pruna6StepUpsampled.purpose": "用 6 步代替 40 步生成图片，简短描述也能得到更丰富的画面，但可能加入未要求的细节。",
   "catalog.lora.pruna8Step.purpose": "用 8 步代替 40 步生成和编辑图片。",
   "catalog.lora.pruna5Step.purpose": "用 5 步生成和编辑图片：速度最快，但质量明显低于 8 步方案。",
   "catalog.lora.funAcc4Step.purpose": "用 4 步生成和编辑图片。小字号文字和部分编辑的效果弱于完整模型。",

@@ -63,7 +63,7 @@ companions and requested scenario may narrow these sets further.
 | DiffusionGemma / Jev | Q3/Q4 and Jev presets | Separate diffusion generation. No ordinary tools/audio/video_url path. Jev video uses sampled image frames; speech uses an external ASR service. |
 | BERT / Nomic-BERT | MiniLM, Snowflake, Nomic | `cpu`, `ggml_cpu`, `ggml_cuda`, `ggml_metal`; no direct CUDA, MLX or Vulkan. |
 | EmbeddingGemma2 | Text preset | Six routes, no Vulkan. Media embeddings require the optional matching projector; the text preset alone does not cover media. |
-| Qwen-Image-2.1 | Base/Turbo, 14 LoRA plugins | Managed CPU and four GGML routes only; direct CUDA/MLX refused. Requires dedicated VAE and Qwen3-VL encoder. Image editing needs projector and explicit fixture/mask. |
+| Qwen-Image-2.1 | Base/Turbo, 16 LoRA plugins | Managed CPU and four GGML routes only; direct CUDA/MLX refused. Requires dedicated VAE and Qwen3-VL encoder. Image editing needs projector and explicit fixture/mask. |
 | MiniMax-H3 | FL2VA + Ref2VA and two Turbo LoRA plugins | Six documented routes; Vulkan unqualified. Single device. Audio VAE needed for 32 kHz stereo output. |
 | LTX2.5 | Distilled native pipeline and optional Ingredients adapter | Experimental; six accepted names map to three owned executors: `ggml_cuda`→`cuda`, `ggml_metal`→`mlx`, `ggml_cpu`→`cpu`. These aliases do not qualify GGML kernels. Vulkan refused. Ingredients access is separately gated. |
 | Wan2.2 | TI2V base/Turbo, two-expert I2V A14B | Six routes, MLX refused; single device. Correct VAE and both A14B expert files required; no audio output. |

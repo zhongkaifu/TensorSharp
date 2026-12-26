@@ -8,7 +8,7 @@ in the app process for text and reasoning, multimodal questions, agentic code an
 document work, **Qwen-Image 2.1 image generation and editing**, and **MiniMax-H3
 and LTX 2.5 video generation with audio**. Choose a model for the task and use the same composer, saved chats
 and artifact links. Image edits support painted selections, protected pixels,
-original/result comparison and fourteen optional LoRA plug-ins; MiniMax-H3 clips take two
+original/result comparison and sixteen optional LoRA plug-ins; MiniMax-H3 clips take two
 optional Turbo plug-ins, and Wan 2.2's base TI2V 5B and I2V A14B checkpoints a 4-step speed
 plug-in each. The interface is available in [eight languages](#languages).
 
@@ -493,11 +493,11 @@ the editor asks for a full-resolution source.
 button above the message box opens its compatible adapters in one tap. The model details
 sheet keeps the same shortcut; both hide when the loaded model has no supported LoRAs.
 The existing side menu is unchanged. Search filters the list locally, and the composer
-shows the selected adapters. The catalog contains fourteen Qwen-Image LoRAs, two MiniMax-H3 Turbo plug-ins, MiniMax-H3-Image's pDMD 2-step (linoyts; pictures and edits in 2 steps at about 1 MP, the area a turn then asks for; the engine's other MiniMax-H3-Image configs, akhaliq's ComfyUI conversion and a style adapter, are for the CLI and server only, decision D7) and Wan 2.2's Turbo 4-Step and Lightning 4-Step. Each is pinned to a commit and a SHA-256 in `LoraCatalog` and downloaded on its
-own, 80-680 MB (1.38 GB for MiniMax-H3's, 332 MB for Wan's Turbo and 2.45 GB for its Lightning pair), into `Library/Caches/TensorAgent/loras/<id>/`. A switch turns one on, a
+shows the selected adapters. The catalog contains sixteen Qwen-Image LoRAs, two MiniMax-H3 Turbo plug-ins, MiniMax-H3-Image's pDMD 2-step (linoyts; pictures and edits in 2 steps at about 1 MP, the area a turn then asks for; the engine's other MiniMax-H3-Image configs, akhaliq's ComfyUI conversion and a style adapter, are for the CLI and server only, decision D7) and Wan 2.2's Turbo 4-Step and Lightning 4-Step. Each is pinned to a commit and a SHA-256 in `LoraCatalog` and downloaded on its
+own, 80-690 MB (1.38 GB for MiniMax-H3's, 332 MB for Wan's Turbo and 2.45 GB for its Lightning pair), into `Library/Caches/TensorAgent/loras/<id>/`. A switch turns one on, a
 slider sets the strength of a style or an edit (10-150%), and Remove deletes the files and
-turns it off. Speed plug-ins (Viggle Turbo, 6 steps; Pruna 8-Step; Pruna 5-Step; Fun-Acc
-4-Step) replace the model's 40 steps with their own schedule, so only one can be on and
+turns it off. Speed plug-ins (Viggle Turbo, 6 steps; Pruna 6-Step, and its Upsampled form for short
+descriptions; Pruna 8-Step; Pruna 5-Step; Fun-Acc 4-Step) replace the model's 40 steps with their own schedule, so only one can be on and
 turning on another turns it off. Styles (Film Stills, Grainscape, Casual Phone Photo, Quality Fix) apply to every
 picture. Edits (Detail Enhancer, Natural Exposure, Object Remover, Object Mover, Anime
 Consistency, Voxel Style) apply only when a photo is attached, and the sheet shows the phrase a request
@@ -543,9 +543,12 @@ included; 58.8 s with Viggle Turbo and Film Stills, and 60.4 s with Viggle Turbo
 and Grainscape. Applying a new set took 0.3 s for one or two plug-ins and 1.3 s for those
 three, and a set that does not change costs nothing. In the Debug build Pruna 8-Step took
 79.0 s, Pruna 5-Step 53.6 s and Fun-Acc 4-Step 44.7 s, and an edit of a 1253x836 photo (made
-at 1248x832) 406.2 s, 86.5 s with Viggle Turbo. A plug-in makes each step 5-6% dearer,
-whatever its rank: by the engine's own step timer, a step took 7.8 s without plug-ins, 8.2-8.3 s
-with any one of them, 8.3 s with two and 8.4 s with three. (A few-step schedule's whole
+at 1248x832) 406.2 s, 86.5 s with Viggle Turbo. (Those are an earlier runtime's
+times. In the CLI of 2026-12-26 such a picture takes 195 s at 40 steps, 35 s with Viggle Turbo
+or either Pruna 6-Step, and 45 s with Pruna 8-Step:
+[the plug-ins side by side](../docs/models/qwenimage21.md#lora-performance).) A plug-in makes
+each step 5-6% dearer, whatever its rank: by the engine's own step timer, a step took 7.8 s
+without plug-ins, 8.2-8.3 s with any one of them, 8.3 s with two and 8.4 s with three. (A few-step schedule's whole
 picture costs a little more a step than that, because most of its steps also decode a
 preview.) Before this was fixed, applying plug-ins took 19-31 s in the Release app and 0.6 s
 in the CLI: on Mono, TensorPrimitives' generic vector operators ran hundreds of times slower

@@ -388,7 +388,7 @@ Qwen-Image-2.1-Turbo: 1024x1024, 8 steps, its own fixed sigmas, cfg 1, seed 42, 
 
 ### Turbo 上的 LoRA 插件
 
-Turbo 本身已经过步数蒸馏。带采样配方的插件（Viggle Turbo、Pruna 8 步与 5 步、Fun-Acc 的 PDD
+Turbo 本身已经过步数蒸馏。带采样配方的插件（Viggle Turbo、Pruna 的 6 步、8 步与 5 步、Fun-Acc 的 PDD
 包，或任何带 `"sampling"` 的配置）会在读取张量之前被拒绝：`LoRA plug-in refused: LoRA '...'
 carries a sampling recipe (...): it is a step-distillation plug-in, and this transformer is
 Qwen-Image-2.1-Turbo (declared), which is step-distilled already and samples on its own 8-step
@@ -733,7 +733,7 @@ dotnet run --project TensorSharp.Cli -c Release --no-build -- \
   --width 1024 --height 1024 --diffusion-seed 42 --output turbo.png
 ```
 
-参数说明、插件配置格式以及十四个随附 Qwen-Image-2.1 插件的列表见
+参数说明、插件配置格式以及十六个随附 Qwen-Image-2.1 插件的列表见
 [USAGE_zh-cn.md](../../USAGE_zh-cn.md#qwen-image-21-lora-插件)。
 
 ### 采样配方
@@ -744,7 +744,10 @@ dotnet run --project TensorSharp.Cli -c Release --no-build -- \
 - **Viggle Turbo**（默认 6 步，支持 4–8 步，CFG 1）。原始节点（例如 6 步时为
   `[1, 0.9375, 0.875, 0.75, 0.5, 0.25]`）经过检查点随分辨率变化的指数偏移（锚点为
   256/0.5 与 8192/0.9），但不经过基础调度器的末端拉伸，最后接一个 0（`"shift": "dynamic"`）。
-- **Pruna 8 步与 5 步**（CFG 1）。原样使用模型卡给出的 sigma，不做偏移，最后接一个 0
+- **Pruna 6 步 v0.2**，共两个适配器（CFG 1）。原始节点 `[1, 0.925, 0.85, 0.625, 0.375, 0.125]`
+  经过与 Viggle Turbo 相同的偏移。普通版贴近基础模型 40 步的画面，其模型卡推荐用于编辑。`upsampled`
+  版同时蒸馏了模型的提示词增强器：简短提示词也能得到更丰富的画面，但会加入未要求的细节，包括小字。
+- **Pruna 8 步与 5 步 v0.1**（CFG 1）。原样使用模型卡给出的 sigma，不做偏移，最后接一个 0
   （`"shift": "none"`）。
 - **Fun-Acc 4 步**（CFG 1）。在任何分辨率下都原样使用 PDD 包在 `pdd_config.json` 中训练好的
   网格。时间步像参考实现的钩子那样经过 bf16 取整，第 *i* 步使用第 *i* 个输出头。
@@ -768,8 +771,8 @@ dotnet run --project TensorSharp.Cli -c Release --no-build -- \
   `use_rslora`）；都没有时 alpha 等于 rank。kohya 的 `ss_network_alpha` 是训练元数据，会被忽略，
   与 ComfyUI 和 diffusers 一致（去掉逐模块 `.alpha` 张量的转换工具已把 alpha 折入因子）。显式配置优先于
   文件自带的元数据；即使另外指定了只含配方的配置，PEFT 目录中的 `adapter_config.json`
-  仍会提供 alpha。Pruna 文件记录的是 rank 64 下 alpha 128，因此实际缩放为 2；假定
-  alpha = rank 的加载器只会应用一半的适配器。
+  仍会提供 alpha。Pruna v0.1 文件记录的是 rank 64 下 alpha 128，因此实际缩放为 2；假定
+  alpha = rank 的加载器只会应用一半的适配器。v0.2 文件已把它折入 `B` 因子。
 - **DoRA** 的 `dora_scale` 幅值，采用 ComfyUI 在输出轴上的语义：幅值除以检查点自身权重
   （从 GGUF 反量化）的行范数。
 - **VideoX-Fun PDD 包**：替换 `proj_out` 的逐步输出头、替换的归一化增益，以及低秩增量。
@@ -873,6 +876,26 @@ NVIDIA RTX 4000 Ada，20 GB，驱动 580，`ggml_cuda`：
 通过 `--lora`、`--lora-config` 以及 `--sigma-nodes`/`--sigma-shift` 指定配方调度。
 sd.cpp 忽略 `lora_adapter_metadata` 中的 alpha，因此给它的 Pruna 倍率为 2（`--sd-lora-multiplier 2`）。
 
+2026-12-26 用当前运行时对比各个少步数插件：同一台 Mac 与后端，`qwen_image_2.1_Q4_K_M.gguf`，
+1024×1024，CFG 1，种子 42，每张图一个全新进程。时间是引擎自己的合计（文本、去噪与解码；有多张图时
+取中位数），不含模型加载：
+
+| 插件 | 步数 | 每步秒数 | 文生图 | 单图编辑 | 双图编辑 |
+|---|---:|---:|---:|---:|---:|
+| 无（模型默认） | 40 | 4.8 | 195 s | 269 s | 未运行 |
+| Pruna 8 步 v0.1 | 8 | 5.2 | 45 s | 67 s | 92 s |
+| Pruna 6 步 v0.2 | 6 | 5.2 | 35 s | 54 s | 75 s |
+| Pruna 6 步 upsampled v0.2 | 6 | 5.2 | 35 s | 54 s | 74 s |
+| Viggle Turbo r128 | 6 | 5.3 | 35 s | 53 s | 75 s |
+
+四个插件都按要求完成了两项编辑：一项给茶壶换色并保持画面其余部分不变，另一项把第二张图里的茶壶放到
+第一张图的岩石上。噪声与 sigma 相同时，stable-diffusion.cpp 用 Pruna 6 步 v0.2 画出的图与 TensorSharp
+的图 PSNR 为 47.7 dB。文生图时，普通版 v0.2 画的柱状图是四者中最干净的：8 步版画出半透明的柱子，
+Viggle Turbo 画出柱顶错位的柱子；它们和 40 步的基础模型一样，坐标轴或图例上的小字都是编造的。种子 42
+时，普通版和 8 步版把四个汉字的店招中间两个字写反了，其余各组都写对（基础模型与 Viggle Turbo 按老店招的
+习惯从右往左写）；种子 7 时普通版也写对了。upsampled 版会自己添加小字。以上只是对 13 个提示词的一次
+查看，不是评分。编辑、图表以及写明要求的提示词请用普通版，只有几个词的提示词请用 upsampled 版。
+
 ### 服务端与 C# API
 
 服务端在启动时加载 `--lora` 插件组，并把它应用到每个生成与编辑请求；其 HTTP 请求不能选择
@@ -884,7 +907,7 @@ sd.cpp 忽略 `lora_adapter_metadata` 中的 alpha，因此给它的 Pruna 倍�
 `ImageEditStreamAsync` 或 `ImageEditAsync(body, loras, ct)`：插件组在与生成相同的锁内替换，
 所以排队等候的图片使用它请求时的插件组；插件组未变时没有开销（请传绝对路径，模型按此记录
 插件组）。TensorAgent 的 Mac 应用即如此：它的固定目录包含
-[USAGE_zh-cn.md 表中](../../USAGE_zh-cn.md#qwen-image-21-lora-插件)的十四个 Qwen-Image-2.1 插件（另有供 MiniMax-H3
+[USAGE_zh-cn.md 表中](../../USAGE_zh-cn.md#qwen-image-21-lora-插件)的十六个 Qwen-Image-2.1 插件（另有供 MiniMax-H3
 关键帧检查点使用的两个 Turbo 插件），只提供与当前模型兼容的选项，并把用户的选择
 应用到每张图片，包括它的编辑路由（见 [TensorAgent 的 README](../../TensorAgent/README.md)）。
 
@@ -898,7 +921,7 @@ sd.cpp 忽略 `lora_adapter_metadata` 中的 alpha，因此给它的 Pruna 倍�
   Qwen-Image-2.1-Turbo 不接受任何带配方的插件。
 - Qwen-Image-2.1-Fix 作者的工作流还使用了 APG、FreSca 以及 CFG 3 下的 `seeds_2` 采样器，
   TensorSharp 没有实现这些；DoRA 本身会被精确应用。
-- Pruna 适配器在 1K 下训练。Fun-Acc 在 2048×2048 下训练，其模型卡指出小而密的文字以及部分
+- Pruna 适配器在 1K 下训练，因此请给出约为该面积的尺寸；不给尺寸时，编辑也会以约 2048×2048 生成。Fun-Acc 在 2048×2048 下训练，其模型卡指出小而密的文字以及部分
   编辑效果弱于 40 步的教师模型。
 
 ## 加速与内存
