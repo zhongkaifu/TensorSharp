@@ -2310,6 +2310,9 @@ namespace tsg
     bool prefers_device_local_cache(ggml_backend_dev_t dev);
     bool can_use_host_ptr_buffer(ggml_backend_t backend, ggml_backend_dev_t dev, const void* ptr, std::size_t size);
     bool host_ptr_buffer_capable(ggml_backend_t backend, ggml_backend_dev_t dev, const void* ptr, std::size_t size);
+    // A cache or recurrent state of fewer bytes than this has no device copy that graphs read: they bind it in their compute
+    // memory, which every run fills from the host's bytes and writes back there (bind_leaf). Its newest bytes are the host's.
+    constexpr std::size_t kLeastStateDeviceCopyBytes = 4096;
     // Returns true when a cached backend buffer was actually freed. Callers that
     // must invalidate downstream state keyed on that buffer use the result to skip
     // the work when the pointer had no device copy to begin with.

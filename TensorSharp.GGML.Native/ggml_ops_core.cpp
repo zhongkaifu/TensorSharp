@@ -5380,6 +5380,8 @@ namespace
     {
         const auto whole_words = [](std::int64_t v) { return v % 4 == 0; };   // (a blit's offsets and lengths)
         const auto address = [](const void* p) { return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(p)); };
+        // What graphs read and write in the host's memory stays there, whatever becomes of the slot's other tensors.
+        const auto on_host = [](std::int64_t bytes) { return bytes < static_cast<std::int64_t>(kLeastStateDeviceCopyBytes); };
         for (int i = 0; i < count; ++i)
         {
             const TsgSlotTensorCopy& c = copies[i];
@@ -5425,7 +5427,8 @@ namespace
             };
             for (int i = 0; i < count; ++i)
                 if (!find(copies[i].from, copies[i].from_bytes, from[i]) || !find(copies[i].to, copies[i].to_bytes, to[i])
-                    || ((to_host || to[i].buffer == nullptr) && g_host_buffer_cache.count(copies[i].to) != 0))
+                    || ((to_host || on_host(copies[i].to_bytes) || to[i].buffer == nullptr) && g_host_buffer_cache.count(copies[i].to) != 0)
+                    || (on_host(copies[i].from_bytes) && from[i].buffer != nullptr))
                     return 0;
 
             // The new device copies, several to a buffer. A buffer is freed with the last of its tensors: those that are replaced
@@ -5435,7 +5438,7 @@ namespace
             std::map<std::int32_t, int> open;
             for (int i = 0; i < count && !to_host; ++i)
             {
-                if (to[i].buffer != nullptr) continue;
+                if (to[i].buffer != nullptr || on_host(copies[i].to_bytes)) continue;
                 const std::size_t size = slice(copies[i].to_bytes);
                 if (size > max_size) return 0;
                 auto it = open.find(copies[i].group);
@@ -5456,7 +5459,7 @@ namespace
         // device shares no cache line with what lies before them.
         static const std::int64_t page = sysconf(_SC_PAGESIZE);
         const auto by_host = [&](const TsgSlotTensorCopy& c) {
-            return c.heads * c.head_bytes <= host_bytes || (to_host && address(c.to) % page != 0);
+            return c.heads * c.head_bytes <= host_bytes || on_host(c.to_bytes) || (to_host && address(c.to) % page != 0);
         };
         const auto wrap = [&buffers](std::int64_t bytes, Side& side) {
             if (side.buffer != nullptr || side.at >= 0) return;
@@ -5544,7 +5547,8 @@ namespace
 // A slot's caches and recurrent states copied by the device in one go, on ggml_metal, where a tensor's device copy is host memory
 // too but not the tensor's own. Each source is read where its newest bytes are: its device copy, or the host's bytes of one that
 // has none (a checkpoint no request ran on), wrapped for the copy. The targets are written where they will be read: their
-// device copies, made here for the tensors that have none, or with `to_host` the tensors' own bytes (a slot kept for later).
+// device copies, made here for the tensors that have none, or with `to_host` the tensors' own bytes (a slot kept for later). One
+// too small for graphs to bind a device copy of it (kLeastStateDeviceCopyBytes) is read and written in its own bytes.
 // What a new device copy holds past the bytes copied is zeroed.
 //
 // Through the host the same rows were written twice, into the new tensor and again into its device copy when the first graph

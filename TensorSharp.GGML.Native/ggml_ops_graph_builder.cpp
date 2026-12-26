@@ -5521,7 +5521,8 @@ namespace
         auto own_state = [g](const ggml_tensor* t) {
             if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
             for (const Leaf& leaf : g->leaves)
-                if (leaf.tensor == t) return leaf.role == LEAF_STATE && leaf.data != nullptr && !leaf.host_only && leaf.bytes >= 4096;
+                if (leaf.tensor == t)
+                    return leaf.role == LEAF_STATE && leaf.data != nullptr && !leaf.host_only && leaf.bytes >= tsg::kLeastStateDeviceCopyBytes;
             return false;
         };
         tsg_gdn_batch b;
@@ -6242,7 +6243,9 @@ namespace
         if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != floats) return false;
         ggml_tensor* base = t->view_src != nullptr ? t->view_src : t;
         const Leaf* leaf = leaf_of(g, base);
-        if (leaf == nullptr || leaf->role != LEAF_STATE || leaf->data == nullptr || leaf->host_only || leaf->bytes < 4096) return false;
+        if (leaf == nullptr || leaf->role != LEAF_STATE || leaf->data == nullptr || leaf->host_only
+            || leaf->bytes < tsg::kLeastStateDeviceCopyBytes)
+            return false;
         cells = { base, t->view_src != nullptr ? t->view_offs : 0 };
         return true;
     }
@@ -7464,7 +7467,7 @@ namespace
         // Weights live as long as the model, so even a small one (a norm, a per-head gate
         // constant) keeps a device copy: in compute memory it would be uploaded every run, a
         // synchronous copy per tensor on CUDA (~180 per Qwen3.8-27B decode step).
-        if (leaf.bytes < 4096 && leaf.role != LEAF_WEIGHT) return false;
+        if (leaf.bytes < tsg::kLeastStateDeviceCopyBytes && leaf.role != LEAF_WEIGHT) return false;
         const auto usage = leaf.role == LEAF_STATE ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
         bool needs_upload = false;
         if (try_bind_cached_tensor(g_backend, dev, leaf.tensor, leaf.data, leaf.bytes, needs_upload, usage))

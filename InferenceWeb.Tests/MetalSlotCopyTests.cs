@@ -162,6 +162,55 @@ public sealed unsafe class MetalSlotCopyTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Graphs keep a cache or a state of fewer than 4,096 bytes in the host's memory (a convolution's last columns, a slot of a few
+    /// cells): they read it there and write it back there, whatever device copy it has. So a slot copy reads and writes one there too,
+    /// beside others of the same slot whose newest bytes are on the device, and makes no device copy of it: with one the copied state was
+    /// never read, and the clone went on from zeros. What has a device copy all the same is refused.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false, 0L)]
+    [InlineData(false, 256L << 10)]
+    [InlineData(true, 0L)]
+    [InlineData(true, 256L << 10)]
+    public void WhatGraphsKeepInTheHostsMemoryIsCopiedThere(bool toHost, long hostBytes)
+    {
+        // Whole states, a cache that grows past the size and one that shrinks below it, and large ones on either side.
+        Shape[] shapes =
+        {
+            new(1, 1536, 2048, 1300, 128), new(1, 1, 1, 1, 2304), new(4, 16, 64, 7, 32), new(4, 64, 16, 9, 32), new(1, 1, 1, 1, 4092), new(1, 1, 1, 1, 4096),
+            new(1, 1, 1, 1, 4), new(2, 512, 512, 512, 1024),
+        };
+        const int least = 4096;
+        Block[] from = shapes.Select(s => Tensor(s.FromBytes)).ToArray(), to = shapes.Select(s => Tensor(s.ToBytes)).ToArray();
+        foreach (Block source in from.Where(source => source.Bytes >= least)) source.MakeDeviceCopy(_random);
+        SlotTensorCopy[] copies = shapes.Select((s, i) => Copy(s, from[i], to[i], group: i % 2)).ToArray();
+
+        Assert.True(GgmlBasicOps.CopySlotTensors(copies, toHost, hostBytes));
+
+        for (int i = 0; i < shapes.Length; i++)
+        {
+            string label = $"tensor {i}";
+            from[i].Check(from[i].Host, from[i].Device, label + " source");
+            byte[] rows = from[i].Device ?? from[i].Host;
+            if (toHost || to[i].Bytes < least) to[i].Check(Copied(shapes[i], rows, to[i].Host), null, label);
+            else to[i].Check(to[i].Host, Copied(shapes[i], rows, new byte[to[i].Bytes]), label);
+        }
+
+        Block small = Tensor(2304), other = Tensor(2304), large = Tensor(1 << 20), copy = Tensor(1 << 20);
+        SlotTensorCopy beside = Copy(new Shape(1, 1, 1, 1, 1 << 20), large, copy), state = Copy(new Shape(1, 1, 1, 1, 2304), small, other);
+        long resident = GgmlBasicOps.DeviceCopyCacheResidentBytes();
+        foreach (Block with in new[] { small, other })
+        {
+            with.MakeDeviceCopy(_random);
+            Assert.False(GgmlBasicOps.CopySlotTensors(new[] { beside, state }, toHost, hostBytes));
+            GgmlBasicOps.InvalidateHostBuffer(with.Data);
+            with.Device = null;
+        }
+        Assert.Equal(resident, GgmlBasicOps.DeviceCopyCacheResidentBytes());
+        foreach (Block untouched in new[] { small, other, large, copy }) untouched.Check(untouched.Host, null, "refused");
+    }
+
     /// <summary>New device copies share buffers, a group's apart from another's: the caches of a slot that grows go, its states stay
     /// where they are, and so do the rows of a cache whose neighbour went.</summary>
     [GgmlFact(BackendType.GgmlMetal)]

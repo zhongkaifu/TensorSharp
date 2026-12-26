@@ -603,6 +603,17 @@ public sealed class Inkling2RuntimeTests : IDisposable
             $"inkling2 {backend}", deviceCopies: executor == "ggml");
     }
 
+    /// <summary>The same with conv windows of 2.3 KB a layer, which graphs keep in the host's memory (<see cref="MetalSlotCopyTests"/>), as
+    /// the caches of a short slot are. On ggml_metal, which copies slots tensor by tensor; the copy programs of the other
+    /// devices bind every tensor's device copy (<see cref="ScriptFixture"/>).</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void CheckpointsOfSmallStatesContinueExactly()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = new Inkling2SyntheticModelBuilder { Looped = true, Vocab = 125, VocabPadded = 128 }.Write(Path.Combine(_dir, "inkling2-small-states.gguf"));
+        CheckpointChecks.AssertCheckpointsContinueExactly(() => Create(path, BackendType.GgmlMetal), 1e-5, "inkling2 small states", deviceCopies: true);
+    }
+
     /// <summary>
     /// The model on <paramref name="backend"/> against the reference: a prompt chunk, then decode steps. On a GGML backend the
     /// reference runs along the routes the device picked (DeviceRoutesForTests), which must be its own top-k up to the ties
