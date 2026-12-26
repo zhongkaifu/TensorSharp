@@ -622,7 +622,7 @@ namespace TensorSharp.Runtime.Scheduling
                 soloFused = caps.SupportsPerSequenceFusedForward
                     && _model is IBatchedPagedModel fused
                     && fused.HasFusedSequenceCache(solo.RequestId);
-                soloSwap = _currentOwner != null && !ReferenceEquals(_currentOwner, solo);
+                soloSwap = !ReferenceEquals(_currentOwner, solo) && (_currentOwner != null || _scheduler.RunningCount > 1);
             }
 
             return new ExecutionStepFeatures
@@ -2162,6 +2162,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Whether none of a step's requests ran a row, ended or gave its slot back: each waits for the device's memory.</summary>
         internal static bool NothingRan(List<SequenceStepResult> results)
             => results.Count > 0 && results.TrueForAll(result => result.IsNoOp && !result.SlotUnavailable);
+
+        /// <summary>Whether a running answer of the step waits for the device's memory: its slot found no room to grow, or its row none to
+        /// run in.</summary>
+        internal static bool AnAnswerLacksRoom(List<SequenceStepResult> results)
+            => results.Exists(result => result.IsNoOp && !result.SlotUnavailable && result.Sequence.NumComputedTokens >= result.Sequence.PrefillTarget);
 
         /// <summary>The steps in a row, before this one, of which nothing ran (<see cref="NothingRan"/>). Prompts and running answers may
         /// take turns, and after such a step the others have the next one (<see cref="ContinuousBatchScheduler.NoteStepTime"/>), so after
@@ -5396,6 +5401,8 @@ namespace TensorSharp.Runtime.Scheduling
                     "Device memory is short for every running request's growing slot ({Waiting} waiting, none able to run): " +
                     "preempting {EngineRequestId}, the youngest, after {OutputTokens} output tokens; it re-queues and " +
                     "recomputes its prompt and output when room frees up.", blocked.Count, victim.RequestId, victim.OutputTokens.Count);
+                // (The conversation it continues stays kept, for its re-admission.)
+                if (HasRunNothingOfItsOwn(victim)) HandBackAdoptedState(victim);
                 results.Add(new SequenceStepResult { Sequence = victim, SlotUnavailable = true });
             }
         }
@@ -6036,7 +6043,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// the finish reason.</summary>
         public string? DriverStopReason { get; init; }
 
-        public bool IsNoOp => TokensForwarded == 0 && Error == null && DriverStopReason == null;
+        /// <summary>Nothing came of the request's part in the step, and it goes on waiting. (A reply may end on a token drawn a step before,
+        /// which is not forwarded any more: that is no waiting.)</summary>
+        public bool IsNoOp => TokensForwarded == 0 && SampledToken < 0 && Error == null && DriverStopReason == null;
 
         public static SequenceStepResult NoOp(SequenceState s) => new()
         {

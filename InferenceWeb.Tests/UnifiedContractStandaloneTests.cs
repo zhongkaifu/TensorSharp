@@ -783,7 +783,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     /// <summary>Running requests' growths that found no room (<see cref="RunningGrowthWaits"/>, <see cref="DeviceRoomTokens"/>).</summary>
     internal int RunningWaits;
 
-    /// <summary>Tokens of slots the device holds in all (null: unlimited): a slot made or grown past it waits beside other
+    /// <summary>Tokens of requests' slots the device holds in all (null: unlimited): a slot made or grown past it waits beside other
     /// requests' slots (<see cref="SequenceSlotUnavailableException"/>) and alone is refused
     /// (<see cref="SequenceRoomExhaustedException"/>).</summary>
     internal int? DeviceRoomTokens;
@@ -1007,6 +1007,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
             target = new OracleCache();
         }
         _slots[request.TargetRequestId] = target;
+        if (DeviceRoomTokens != null) _granted[request.TargetRequestId] = target.Length;   // (made at its request's admission)
         Materializations++;
         return true;
     }

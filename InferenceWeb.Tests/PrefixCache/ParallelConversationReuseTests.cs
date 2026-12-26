@@ -271,6 +271,37 @@ public sealed class ParallelConversationReuseTests : IDisposable
         Assert.InRange(left, 1, held / 2);
     }
 
+    /// <summary>What is held over a shortage of memory is given back while the engine idles, and that this fails costs no request: the
+    /// turns after it are answered. The engine's thread had ended with it, and with the thread every later request.</summary>
+    [Fact]
+    public async Task AFailureToGiveBackWhatIsHeld_LeavesTheEngineServing()
+    {
+        OracleModel? served = null;
+        bool failed = false;
+        await RunAsync("R", 4, (model, _) =>
+        {
+            served = model;
+            model.HostMemoryDeficitBytes = 1 << 20;
+            model.ToleratedDeficitBytes = 1 << 20;
+        }, (engine, turn) =>
+        {
+            PrefixCacheCoordinator cache = engine.RadixCache!;
+            cache.LiveConversationMs = 500;   // (from the end of the next turn on)
+            if (turn != Turns - 2) return;
+            Assert.True(cache.HoldsOverShortage);
+            using var asked = new ManualResetEventSlim();
+            served!.BeforeDeficitQuery = () =>
+            {
+                served.BeforeDeficitQuery = null;
+                failed = true;
+                asked.Set();
+                throw new InvalidOperationException("the machine's memory cannot be read (fixture)");
+            };
+            Assert.True(asked.Wait(TimeSpan.FromSeconds(20)), "nothing was given back while the engine idled");
+        });
+        Assert.True(failed);
+    }
+
     private static long CachedBytes(InferenceEngine engine)
     {
         ResourceVector c = engine.RadixCache!.Tree.Cached;

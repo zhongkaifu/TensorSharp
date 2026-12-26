@@ -1,8 +1,12 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
+using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.Cpu;
+using TensorSharp.GGML;
 using TensorSharp.Models;
+using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 
 namespace InferenceWeb.Tests;
 
@@ -80,6 +84,72 @@ public sealed class MuseSparkNativeExecutorTests : IDisposable
     }
 
     private MuseSparkModel Model(BackendType backend) => new(_fixture.Write(Path.Combine(_dir, Guid.NewGuid() + ".gguf")), backend);
+
+    /// <summary>
+    /// Three requests through the engine, each of which arrives while those before it write their replies. Prompts and replies
+    /// take turns, so each prompt has a step of its own; that step, too, runs on a slot of the request's own, and what the others
+    /// have computed stays in theirs. Where the device has room for two, the third waits until one of them has ended.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public Task CpuRequestsArrivingBesideOthersAreAnsweredAsAlone() => Arriving(BackendType.GgmlCpu, roomForTwo: false);
+
+    [CudaFact(GgmlBackend = BackendType.GgmlCuda)]
+    public Task CudaRequestArrivingWithoutRoomWaitsForASlot() => Arriving(BackendType.GgmlCuda, roomForTwo: true);
+
+    private async Task Arriving(BackendType backend, bool roomForTwo)
+    {
+        const int Reply = 100;
+        if (backend != BackendType.GgmlCpu) Environment.SetEnvironmentVariable("TS_MUSE_SPARK_KV_PAD", null);
+        Environment.SetEnvironmentVariable("MAX_CONTEXT", "512");
+        using var model = new MuseSparkModel(new MuseSparkSyntheticModelBuilder(contextLength: 512).Write(Path.Combine(_dir, Guid.NewGuid() + ".gguf")), backend);
+        SequenceState[] Requests() => Enumerable.Range(0, 3).Select(i =>
+        {
+            SamplingConfig untilTheLimit = SamplingConfig.Greedy;
+            untilTheLimit.IgnoreEos = true;
+            return new SequenceState("r" + i, Tokens(300 + 10 * i, 21 + i).ToList(), Reply, 8, untilTheLimit);
+        }).ToArray();
+        SchedulerConfig Configuration() => new()
+        {
+            BlockSize = 8, NumBlocks = 1024, MaxNumBatchedTokens = 512, SoloPrefillChunkSize = 512, MaxNumRunningSequences = 8,
+            EnablePrefixCaching = false, StopRepetition = false,
+        };
+        async Task<int[]> Rest(InferenceRequestHandle handle, List<int> tokens)
+        {
+            await foreach (int token in handle.Tokens.ReadAllAsync()) tokens.Add(token);
+            await handle.Completion;
+            return tokens.ToArray();
+        }
+
+        var alone = new List<int[]>();
+        foreach (SequenceState request in Requests())
+        {
+            using var engine = new InferenceEngine(model, Configuration(), NullLogger.Instance);
+            alone.Add(await Rest(engine.SubmitRequest(request), []));
+        }
+
+        SequenceState[] requests = Requests();
+        var replies = new List<Task<int[]>>();
+        try
+        {
+            using var engine = new InferenceEngine(model, Configuration(), NullLogger.Instance);
+            foreach (SequenceState request in requests)
+            {
+                if (roomForTwo && replies.Count == 2) GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", "100000000");
+                InferenceRequestHandle handle = engine.SubmitRequest(request);
+                var begun = new List<int> { await handle.Tokens.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60)) };
+                replies.Add(Rest(handle, begun));
+            }
+            int[][] together = await Task.WhenAll(replies).WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.All(together, reply => Assert.Equal(Reply, reply.Length));
+            for (int i = 0; i < together.Length; i++) Assert.Equal(alone[i][..8], together[i][..8]);
+        }
+        finally
+        {
+            GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", null);
+        }
+        Assert.Equal(new[] { 0, 0 }, requests[..2].Select(request => request.PreemptionCount));
+        Assert.Equal(roomForTwo, requests[2].PreemptionCount > 0);
+    }
 
     [GgmlFact(BackendType.GgmlCpu)]
     public void CpuPrefillDecodeAcrossRingWrapAndRewinds() => RingCheck(BackendType.GgmlCpu);

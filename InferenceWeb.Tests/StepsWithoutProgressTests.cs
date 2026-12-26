@@ -11,6 +11,7 @@
 // device whose forwards say that no request ran a row, through the scheduler and the engine.
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Paged;
 using TensorSharp.Runtime.Scheduling;
 
 namespace InferenceWeb.Tests;
@@ -154,6 +155,44 @@ public sealed class StepsWithoutProgressTests
         Assert.All(both, one => Assert.Equal((Reply, null), (one.Tokens.Length, one.Error)));
         Assert.True(model.RunningWaits > 2, $"the reply waited {model.RunningWaits} times to grow");
         Assert.Equal(new[] { 0, 0 }, new[] { reply.PreemptionCount, prompt.PreemptionCount });
+    }
+
+    /// <summary>What a request gives back while a reply waits to grow is the reply's: a request that had come later was admitted into that room,
+    /// and the reply waited for its end too, and for the next one's.</summary>
+    /// <param name="continues">The later request is a conversation's next turn: it holds room from its admission, which is planned before the
+    /// reply's slot grows.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReplyThatWaitsToGrowHasFreedRoomBeforeALaterRequest(bool continues)
+    {
+        // Each slot takes 2,048 tokens of the device's 4,096. The reply's is full after eight tokens, and twice the size has room only alone.
+        var model = new UnifiedOnlyOracle { ContextLength = 8192, DeviceRoomTokens = 4_096 };
+        using var engine = new InferenceEngine(model,
+            Configuration(ExecutionOptions.Default with { KvGenerationReserveMax = 1 }, prefixCache: continues, turns: true), NullLogger.Instance);
+        SequenceState turn = Request("turn", 40, seed: 3, scope: "conversation");
+        if (continues) Assert.Null((await Read(engine.SubmitRequest(turn)).WaitAsync(Limit)).Error);
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);
+        SequenceState reply = Request("reply", 2_040, seed: 1, openEnded: true, scope: "reply");
+        var late = new SequenceState("late", turn.PromptTokens.Concat(turn.OutputTokens).Concat(Enumerable.Range(0, 300).Select(i => 60 + i % 70)).ToList(),
+            Reply, 8, reply.SamplingConfig, cacheScope: "conversation");
+        var other = new SequenceState("other", Enumerable.Range(0, 300).Select(i => 20 + i % 60).ToList(), 60, 8, reply.SamplingConfig, cacheScope: "other");
+        var submitted = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool? replied = null;
+        model.BeforeForward = ids =>
+        {
+            if (reply.OutputTokens.Count == 2 && !submitted.Task.IsCompleted) submitted.SetResult(engine.SubmitRequest(late));
+            if (ids.Contains("late")) replied ??= reply.Status.IsFinished();
+        };
+        Task<(int[] Tokens, Exception? Error)> first = Read(engine.SubmitRequest(reply)), second = Read(engine.SubmitRequest(other));
+        (int[] Tokens, Exception? Error)[] all = await Task.WhenAll(first, second, Read(await submitted.Task.WaitAsync(Limit))).WaitAsync(Limit);
+
+        Assert.All(all, one => Assert.Null(one.Error));
+        Assert.Equal(new[] { Reply, 60, Reply }, all.Select(one => one.Tokens.Length));
+        Assert.True(engine.ExecutorForTests.SlotGrowthWaitsForTests > 0, "the reply never waited to grow");
+        Assert.True(replied, "the later request took the room the reply waited for");
+        Assert.Equal(new[] { 0, 0 }, new[] { reply.PreemptionCount, other.PreemptionCount });
+        Assert.Equal(continues, late.PrefixCacheReusedTokens >= 40);
     }
 
     /// <summary>A reply waits for room to grow its slot, beside a request whose own forward finds none: neither ran, and each waited for
@@ -326,6 +365,50 @@ public sealed class StepsWithoutProgressTests
         Assert.Equal(expected, stream);
     }
 
+    /// <summary>The same where it is a reply's slot that has to grow. The turn is the youngest and its own steps find no memory, so it gives
+    /// its room to the reply: the state it continues goes back to the prefix cache first. It went with the slot, and the turn computed its whole
+    /// conversation again.</summary>
+    [Fact]
+    public async Task ATurnWhoseRoomAReplyTakesKeepsItsConversation()
+    {
+        async Task<(int[][] Streams, int Reused, int Preemptions, int ForGrowth)> Together(bool narrow)
+        {
+            var model = new UnifiedOnlyOracle { ContextLength = 8192 };
+            using var engine = new InferenceEngine(model,
+                Configuration(ExecutionOptions.Default with { KvGenerationReserveMax = 1 }, prefixCache: true, turns: true), NullLogger.Instance);
+            SequenceState first = Request("first", 40, seed: 3, scope: "conversation");
+            Assert.Null((await Read(engine.SubmitRequest(first)).WaitAsync(Limit)).Error);
+            await engine.WhenStepSettledAsync().WaitAsync(Limit);
+
+            // The reply's slot is full after eight tokens. The turn has more to read than goes beside a reply: its steps are its own.
+            SequenceState reply = Request("reply", 2_040, seed: 1, openEnded: true, scope: "other");
+            var second = new SequenceState("second", first.PromptTokens.Concat(first.OutputTokens).Concat(Enumerable.Range(0, 300).Select(i => 60 + i % 70)).ToList(),
+                Reply, 8, first.SamplingConfig, cacheScope: "conversation");
+            if (narrow) model.RunningGrowthWaits = id => id == "reply" && model.LiveSlots.Count > 1;
+            var late = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+            model.BeforeForward = ids =>
+            {
+                // (With this step the slot is full. The turn's own then finds no memory, and the reply's next one no room.)
+                if (reply.OutputTokens.Count == 8 && !late.Task.IsCompleted) late.SetResult(engine.SubmitRequest(second));
+                if (ids.Contains("reply")) Thread.Sleep(1);
+                else if (narrow && ids.Contains("second") && second.PreemptionCount == 0) throw NoRoom();
+            };
+            Task<(int[] Tokens, Exception? Error)> replied = Read(engine.SubmitRequest(reply)), answered = Read(await late.Task.WaitAsync(Limit));
+            (int[] Tokens, Exception? Error)[] both = await Task.WhenAll(replied, answered).WaitAsync(Limit);
+            Assert.All(both, one => Assert.Equal((Reply, null), (one.Tokens.Length, one.Error)));
+            return (both.Select(one => one.Tokens).ToArray(), second.PrefixCacheReusedTokens, second.PreemptionCount,
+                engine.ExecutorForTests.SlotGrowthPreemptionsForTests);
+        }
+
+        var roomy = await Together(narrow: false);
+        var narrow = await Together(narrow: true);
+        Assert.Equal((0, 0), (roomy.Preemptions, roomy.ForGrowth));
+        Assert.Equal((1, 1), (narrow.Preemptions, narrow.ForGrowth));
+        Assert.True(roomy.Reused >= 40, $"{roomy.Reused} tokens reused");
+        Assert.Equal(roomy.Reused, narrow.Reused);
+        Assert.Equal(roomy.Streams, narrow.Streams);
+    }
+
     /// <summary>A step that ended without memory between two layers of one of its requests (-1 rows ran: its recurrent state is ahead of
     /// its rows). That request ends with the error, the conversation's state it had taken over is neither run on nor kept (the turn
     /// asked again finds an earlier one at most), and the others of the step go on to the reply they give with memory.</summary>
@@ -480,5 +563,30 @@ public sealed class StepsWithoutProgressTests
         {
             return (tokens.ToArray(), ex);
         }
+    }
+
+    /// <summary>A reply may end on a token that was drawn a step before and needs no row of its own (a speculating request's). It does not wait
+    /// for anything: a step of such a one and of one that waits to grow had passed for one in which nothing ran, and after two of them the
+    /// youngest gives its slot back.</summary>
+    [Fact]
+    public void AReplyThatEndsWithoutARowDoesNotWait()
+    {
+        var pool = new BlockPool(4, 8, 0);
+        SequenceState Replying(string id)
+        {
+            SequenceState reply = Request(id, 4, seed: 1);
+            foreach (KvBlock block in pool.AllocateNew(1)!) reply.BlockTable.AppendBlock(block);
+            reply.AdvanceComputedTokens(4);
+            reply.AppendOutputToken(5);
+            return reply;
+        }
+        var ends = new SequenceStepResult { Sequence = Replying("ends"), SampledToken = 7 };
+        SequenceStepResult waits = SequenceStepResult.NoOp(Replying("waits"));
+
+        Assert.False(BatchExecutor.NothingRan([ends, waits]));
+        Assert.True(BatchExecutor.NothingRan([waits]));
+        Assert.True(BatchExecutor.AnAnswerLacksRoom([ends, waits]));
+        Assert.False(BatchExecutor.AnAnswerLacksRoom([ends]));
+        Assert.False(BatchExecutor.AnAnswerLacksRoom([SequenceStepResult.NoOp(Request("prompt", 4, seed: 1))]));
     }
 }

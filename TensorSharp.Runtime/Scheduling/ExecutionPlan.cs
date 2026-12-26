@@ -81,9 +81,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// reconstructable from paged storage).</summary>
         public bool SoloHasFusedCache { get; init; }
 
-        /// <summary>Solo step only: a different sequence currently owns the
-        /// model's linear KV cache, so serving this one per-sequence requires
-        /// an ownership swap (needs KV snapshot support).</summary>
+        /// <summary>Solo step only: other requests run and this one does not own
+        /// the model's primary KV cache. Served there, it takes another's state
+        /// out of the model (an ownership swap, which needs KV snapshot support),
+        /// or a primary cache beside the per-request ones the others run on.</summary>
         public bool SoloRequiresOwnershipSwap { get; init; }
 
         /// <summary>The step runs with a request adapter (a text LoRA, see

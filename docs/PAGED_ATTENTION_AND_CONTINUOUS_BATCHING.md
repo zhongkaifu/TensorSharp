@@ -166,7 +166,8 @@ prompts therefore keeps a long one from being answered about when it would have 
 **Where the device holds fewer requests than the configuration allows**, one it had no slot for goes back to the front of the
 queue, and places are then given in order of arrival. As many requests run as did when the device was full, and the next
 place is that request's, however many shorter prompts have come after it. Requests sent back in one step return in the
-order they came.
+order they came. While a running answer waits for room to grow its cache, no waiting request is started: what an ended
+request gives back is the answer's.
 
 **Prompts and running answers take turns.** A step carries prompts alone for about a third of a second, then the answers run
 alone for half that time. The engine derives the number of tokens from what its last prompt steps cost, a fixed part and one
@@ -263,7 +264,9 @@ Key points:
   `PerSequenceFused`, `MixedMultimodalSplit`, `BatchedPaged`, `PerSequence`.
   There is no separate N=1 path: a solo sequence takes `BatchedPaged` (or
   `PerSequenceFused` when it already lives in a per-request cache or must take
-  ownership from another live sequence), with `PerSequence` behind it.
+  ownership from another live sequence), with `PerSequence` behind it. With
+  speculation requested it is the same: a request alone in its step while others
+  run gets a cache of its own first and speculates on that one.
 
 ## Execution Paths
 

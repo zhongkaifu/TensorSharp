@@ -398,6 +398,97 @@ public class SchedulerCapacityAdmissionTests
         Assert.Equal(new[] { "r0", "r1", "r2", "r3" }, device.Started);
     }
 
+    /// <summary>
+    /// A request ends in the very step in which the device has no slot for another: the slot goes back when the step is over, so the other
+    /// has it in the next one. The refusal had also taken back what the end had said, and the other waited for one more to end.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASlotGivenBackInTheStepThatRefusedARequest_IsItsNext(bool turns)
+    {
+        ContinuousBatchScheduler sched = Serving(turns);
+        SequenceState stays = Sequence("stays", 10, 100), ends = Sequence("ends", 10, 1), next = Sequence("next", 10, 4);
+        sched.Submit(stays);
+        Run(sched.Schedule());
+        sched.Submit(ends);
+        sched.Submit(next);
+        SchedulerOutput step = sched.Schedule();
+        Assert.Subset(step.ScheduledWork.Select(work => work.Sequence).ToHashSet(), new HashSet<SequenceState> { ends, next });
+        Run(step, refused: next);
+        Assert.Equal((SequenceStatus.FinishedLengthCapped, SequenceStatus.Preempted), (ends.Status, next.Status));
+
+        for (int steps = 0; next.NumComputedTokens == 0; steps++)
+        {
+            Assert.True(steps < 2, "it waits for yet another request to end");
+            Run(sched.Schedule());
+        }
+        Assert.False(stays.Status.IsFinished());
+
+        void Run(SchedulerOutput output, SequenceState refused = null) => Compute(sched, output, refused: refused);
+    }
+
+    /// <summary>
+    /// A running answer waits for the device's memory. Until it goes on, or is gone, nothing new is admitted: not into what another request
+    /// gives back, nor where one that only waited goes. A request that had come later held that room to its own end, and the next one
+    /// after it. (It is not admitted beside the answers' step either: a part of its prompt that the prefix cache keeps is copied when it
+    /// is admitted, before the answers ask.)
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void WhileAnAnswerLacksRoom_NothingNewIsAdmitted(bool turns, bool aborted)
+    {
+        ContinuousBatchScheduler sched = Serving(turns);
+        SequenceState waits = Sequence("waits", 10, 100), ends = Sequence("ends", 10, 6), late = Sequence("late", 10, 4), gone = Sequence("gone", 10, 4);
+        sched.Submit(waits);
+        sched.Submit(ends);
+        while (waits.OutputTokens.Count == 0 || ends.OutputTokens.Count == 0) Compute(sched, sched.Schedule());
+        // (It finds no room in this step. The others arrive after it.)
+        Compute(sched, sched.Schedule(), lacksRoom: waits);
+        sched.Submit(late);
+        sched.Submit(gone);
+        int asked = 0;
+        for (int steps = 0; steps < 12; steps++)
+        {
+            if (steps == 8) sched.Abort("gone");
+            SchedulerOutput output = sched.Schedule();
+            asked += output.ScheduledWork.Count(work => ReferenceEquals(work.Sequence, waits));
+            Compute(sched, output, lacksRoom: waits);
+            Assert.Equal(SequenceStatus.Waiting, late.Status);
+        }
+        Assert.True(ends.Status.IsFinished());
+        Assert.Equal((12, 1), (asked, sched.RunningCount));
+
+        if (aborted) sched.Abort("waits");
+        else Compute(sched, sched.Schedule());
+        sched.Schedule();
+        Assert.Equal(SequenceStatus.Running, late.Status);
+    }
+
+    /// <summary>Plays the executor for one step.</summary>
+    /// <param name="refused">The device has no slot for this one's first rows.</param>
+    /// <param name="lacksRoom">This one's slot has no room to grow: it waits in its place.</param>
+    private static void Compute(ContinuousBatchScheduler sched, SchedulerOutput output, SequenceState refused = null, SequenceState lacksRoom = null)
+    {
+        int ran = 0;
+        foreach (ScheduledSequenceWork work in output.ScheduledWork)
+        {
+            SequenceState seq = work.Sequence;
+            if (ReferenceEquals(seq, refused) || ReferenceEquals(seq, lacksRoom)) continue;
+            ran++;
+            seq.AdvanceComputedTokens(work.NumScheduledTokens);
+            if (seq.NumComputedTokens < seq.NumTotalTokens) continue;
+            seq.AppendOutputToken(3);
+            if (seq.ShouldStopForLength()) sched.NotifyStop(seq, SequenceStatus.FinishedLengthCapped, "length", output);
+        }
+        if (refused != null) sched.DeferForSequenceSlot(refused, output, contextTokens: 256);
+        sched.NoteStepTime(output, 5 + 0.1 * output.ScheduledWork.Sum(work => work.NumScheduledTokens), stalled: ran == 0 && refused == null,
+            answerLacksRoom: output.ScheduledWork.Exists(work => ReferenceEquals(work.Sequence, lacksRoom)));
+    }
+
     [Fact]
     public void OlderSequence_StillPreemptsTheNewestWhenItNeedsBlocks()
     {

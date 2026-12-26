@@ -460,6 +460,7 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             // -------------------------------------------------------------- What the step carries.
+            if (decodeSnapshot.Count == 0) _anAnswerLacksRoom = false;
             List<PromptWork> prompts = OrderPrompts(prefillSnapshot, noContention);
             int[] dealt = DealPromptTokens(prompts, decodeSnapshot, noContention, out bool answersRun);
 
@@ -610,6 +611,10 @@ namespace TensorSharp.Runtime.Scheduling
         private int _roomFor = int.MaxValue;
         private bool _aStepShowedIt, _roomCameFree;
 
+        // Whether a running answer found no room in the last step that carried the answers: its slot could not grow, or its row had no
+        // memory to run in.
+        private bool _anAnswerLacksRoom;
+
         /// <summary>There was no room for a request beside those that run.</summary>
         /// <param name="aStepShowedIt">The model had no slot for it when its first rows came. Otherwise its admission failed.</param>
         private void NoRoomForAnother(bool aStepShowedIt)
@@ -629,11 +634,14 @@ namespace TensorSharp.Runtime.Scheduling
         /// one more than run where only a step does. So the request that was refused, at the front of the queue
         /// (<see cref="PreemptSequence"/>), is the next to run. With every place on offer again to all whenever a request ended,
         /// each time a shorter one that had come later took the only slot.
+        /// <para>None while a running answer lacks room: what the others give back is that answer's. A waiter admitted into it held it to
+        /// its own end, and the next one after it, while the answer stood still.</para>
         /// </summary>
         private int PlacesForWaiters()
         {
             if (_waiting.Count == 0) _roomFor = int.MaxValue;
             else if (_roomFor < _running.Count) _roomFor = _running.Count;
+            if (_anAnswerLacksRoom) return 0;
             int places = !_roomCameFree ? _roomFor : _aStepShowedIt ? Math.Max(_roomFor, _running.Count + 1) : int.MaxValue;
             return Math.Min(_cfg.MaxNumRunningSequences, places) - _running.Count;
         }
@@ -866,15 +874,17 @@ namespace TensorSharp.Runtime.Scheduling
         /// <param name="stalled">The device had no memory for any of it. The next step is then the others': the answers', for as long
         /// as after a step of prompts, or the prompts'. (It took no time of the answers' own, so the same one would come again, and the
         /// device's memory is given back by requests that go on to their ends.)</param>
-        internal void NoteStepTime(SchedulerOutput output, double milliseconds, bool stalled = false)
+        /// <param name="answerLacksRoom">A running answer of the step waits for the device's memory.</param>
+        internal void NoteStepTime(SchedulerOutput output, double milliseconds, bool stalled = false, bool answerLacksRoom = false)
         {
+            // (A request resumed at its prompt's end decodes in a step the answers wait for, too.)
+            bool answersRan = !_answersWaited && output.ScheduledWork.Exists(work => !work.IsPrefill);
+            if (answersRan) _anAnswerLacksRoom = answerLacksRoom;
             if (stalled)
             {
                 _owedToAnswers = _answersWaited ? AnswersPart * PromptStepMilliseconds : 0;
                 return;
             }
-            // (A request resumed at its prompt's end decodes in a step the answers wait for, too.)
-            bool answersRan = !_answersWaited && output.ScheduledWork.Exists(work => !work.IsPrefill);
             // (After an abort the device may have had any time to finish.)
             if (answersRan || _openPrompt is { } open && !(_running.TryGetValue(open.RequestId, out var running) && ReferenceEquals(running, open)))
                 (_openSteps, _openRows, _openTime, _openPrompt) = (0, 0, 0, null);
@@ -1657,6 +1667,8 @@ namespace TensorSharp.Runtime.Scheduling
             PreemptSequence(seq);
             output.PreemptedRequestIds.Add(seq.RequestId);
             NoRoomForAnother(aStepShowedIt: true);
+            // What ended in this very step held its slot while this one was refused, and gives it back now.
+            _roomCameFree = output.FinishedRequestIds.Count > 0;
             if (!_slotRefusalReported)
             {
                 _slotRefusalReported = true;

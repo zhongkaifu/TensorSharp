@@ -291,6 +291,37 @@ public class ExecutionPlannerTests
             && r.Code == TensorSharp.Runtime.Speculative.SpeculationDeclineReason.PagedStorage);
     }
 
+    /// <summary>
+    /// One request's step while others run (a prompt's, where prompts and answers take turns). Where every request can have a cache of
+    /// its own on the device it gets one: speculating on the primary cache it put the request there out of the model, and that one
+    /// put it out in turn at its next step.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SpecRequested_SoloBesideOthers_GetsACacheOfItsOwn(bool batchedForward)
+    {
+        var caps = SpecLinearCaps() with { SupportsPerSequenceFusedForward = true, BatchedForwardAvailable = batchedForward };
+        var features = Seqs(1) with { SoloRequiresOwnershipSwap = true };
+        var plan = ExecutionPlanner.PlanStep(caps, ExecutionOptions.Default, SpecConfig, features);
+
+        Assert.Equal(ExecutionPathKind.PerSequenceFused, plan.Selected);
+        Assert.Contains(plan.Rejections, r => r.Path == ExecutionPathKind.SpeculativePerSequence
+            && r.Code == TensorSharp.Runtime.Speculative.SpeculationDeclineReason.MultiSequence);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void SpecRequested_SoloBesideOthers_WithoutSuchCaches_SpeculatesOnThePrimaryOne(bool supported, bool enabled)
+    {
+        var caps = SpecLinearCaps() with { SupportsPerSequenceFusedForward = supported };
+        var features = Seqs(1) with { SoloRequiresOwnershipSwap = true };
+        var plan = ExecutionPlanner.PlanStep(caps, ExecutionOptions.Default with { PerSeqFusedEnabled = enabled }, SpecConfig, features);
+
+        Assert.Equal(ExecutionPathKind.SpeculativePerSequence, plan.Selected);
+    }
+
     [Fact]
     public void SpecRequested_ButUnprofitableOnBackend_FlagsNoticeAndServesStandardDecode()
     {

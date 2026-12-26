@@ -421,6 +421,20 @@ namespace TensorSharp.Runtime.Scheduling
             }
         }
 
+        private void ReleaseHeldOverShortage(PrefixCache.PrefixCacheCoordinator cache)
+        {
+            try
+            {
+                lock (_model.GpuComputeLock)
+                    cache.ReleaseHeldOverShortage();
+            }
+            catch (Exception ex)
+            {
+                // (As in RunIdleWork: no request waits for it.)
+                _logger.LogError(ex, "What the prefix cache held over a shortage of memory could not be released while nothing ran.");
+            }
+        }
+
         /// <summary>No step follows soon, so nothing goes ahead of what the last one left queued for the device, and a host
         /// that takes the GPU away (<see cref="ComputeGate"/>) must not find it still to be submitted.</summary>
         private void FinishQueuedWork()
@@ -723,8 +737,7 @@ namespace TensorSharp.Runtime.Scheduling
                         if (_executor.RadixCache is { HoldsOverShortage: true } cache
                             && Task.WaitAny([command], cache.LiveConversationMs) < 0
                             && Volatile.Read(ref _computeGate) is not { IsOpen: false })
-                            lock (_model.GpuComputeLock)
-                                cache.ReleaseHeldOverShortage();
+                            ReleaseHeldOverShortage(cache);
                         if (!command.GetAwaiter().GetResult())
                             break;
                     }
@@ -817,7 +830,8 @@ namespace TensorSharp.Runtime.Scheduling
                     long stepTicks = sw.ElapsedTicks;
                     Interlocked.Increment(ref _totalStepsRun);
                     Interlocked.Add(ref _totalForwardTicks, stepTicks);
-                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, BatchExecutor.NothingRan(results));
+                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, BatchExecutor.NothingRan(results),
+                        BatchExecutor.AnAnswerLacksRoom(results));
                     RecordStepMetrics(output, stepTicks);
                     RecordInterTokenLatency(results, output);
 
