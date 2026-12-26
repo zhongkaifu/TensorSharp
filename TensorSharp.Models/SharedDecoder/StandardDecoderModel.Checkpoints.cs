@@ -179,7 +179,8 @@ namespace TensorSharp.Models
         /// (one device; each rank's share on its own device under per-rank graphs; each whole-layer stage's layers on its
         /// device), so a copy can read the device instead of the host. Stages had answered no: two stages on two ggml-cuda
         /// devices cloned an exported checkpoint (synced to the host for its file) through the host, where one device
-        /// copied it on the device.</summary>
+        /// copied it on the device. (One too small for a device copy, <see cref="GgmlBasicOps.LeastStateDeviceCopyBytes"/>, is read
+        /// from the host by the copy's graph as by any other.)</summary>
         private bool DeviceCopiesResident(Slot slot)
         {
             bool ranked = RankedSlotCopies, staged = _mesh.Stages > 1;
@@ -196,14 +197,14 @@ namespace TensorSharp.Models
                         if (caches == null) continue;
                         for (int e = 0; e < caches.Length; e++)
                             if (CacheStage(e) == stage && caches[e] is { } entry && rank < entry.Length && entry[rank] is { } t
-                                && GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(t)) != t.Storage.ByteLength)
+                                && !Resident(t, t.Storage.ByteLength))
                                 return false;
                     }
                     if (slot.Recurrent == null) continue;
                     for (int l = 0; l < slot.Recurrent.Length; l++)
                         if (slot.Recurrent[l] is { } layer && StageOfLayer(l) == stage && rank < layer.Length && layer[rank]?.GraphTensors is { } tensors)
                             foreach (Tensor t in tensors)
-                                if (GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(t)) != t.ElementCount() * sizeof(float))
+                                if (!Resident(t, t.ElementCount() * sizeof(float)))
                                     return false;
                 }
                 return true;
@@ -212,6 +213,9 @@ namespace TensorSharp.Models
             {
                 if (ranked || staged) GgmlBasicOps.SetActiveRank(previous);
             }
+
+            static bool Resident(Tensor t, long bytes) => bytes < GgmlBasicOps.LeastStateDeviceCopyBytes
+                || GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(t)) == bytes;
         }
 
         /// <summary>The GGML backend keeps device copies of what graphs bind (Metal, CUDA, Vulkan; not the CPU, whose

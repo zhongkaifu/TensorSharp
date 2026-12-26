@@ -828,6 +828,9 @@ namespace TensorSharp.Models
 
             void Add(Tensor t, long size)
             {
+                // Zeros nothing would ever write over: graphs keep one this small in the host's memory, and the next sync to the
+                // host brought them over its newest bytes.
+                if (size < GgmlBasicOps.LeastStateDeviceCopyBytes) return;
                 keys.Add(TensorComputePrimitives.GetStoragePointer(t));
                 bytes.Add(size);
             }

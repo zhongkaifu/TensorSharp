@@ -2217,4 +2217,3 @@ TSG_EXPORT void TSGgml_TsmQsaAttnSetMinCells(int cells)
 {
     tsm::qsa_attn_set_min_cells(cells);
 }
-

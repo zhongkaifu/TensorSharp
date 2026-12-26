@@ -166,7 +166,9 @@ public sealed unsafe class MetalSlotCopyTests : IDisposable
     /// Graphs keep a cache or a state of fewer than 4,096 bytes in the host's memory (a convolution's last columns, a slot of a few
     /// cells): they read it there and write it back there, whatever device copy it has. So a slot copy reads and writes one there too,
     /// beside others of the same slot whose newest bytes are on the device, and makes no device copy of it: with one the copied state was
-    /// never read, and the clone went on from zeros. What has a device copy all the same is refused.
+    /// never read, and the clone went on from zeros. Past the rows it holds zeros in a slot that runs, as a new device copy does, for
+    /// a graph's padded window reads cells no row has written: a slot kept for later has them already. What has a device copy all the
+    /// same is refused.
     /// </summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(false, 0L)]
@@ -193,7 +195,8 @@ public sealed unsafe class MetalSlotCopyTests : IDisposable
             string label = $"tensor {i}";
             from[i].Check(from[i].Host, from[i].Device, label + " source");
             byte[] rows = from[i].Device ?? from[i].Host;
-            if (toHost || to[i].Bytes < least) to[i].Check(Copied(shapes[i], rows, to[i].Host), null, label);
+            if (toHost) to[i].Check(Copied(shapes[i], rows, to[i].Host), null, label);
+            else if (to[i].Bytes < least) to[i].Check(Copied(shapes[i], rows, new byte[to[i].Bytes]), null, label);
             else to[i].Check(to[i].Host, Copied(shapes[i], rows, new byte[to[i].Bytes]), label);
         }
 

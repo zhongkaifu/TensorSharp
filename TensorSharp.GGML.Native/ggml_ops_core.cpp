@@ -5514,6 +5514,15 @@ namespace
         if (!metal_stream_copy(g_backend, runs.data(), runs.size())) return 0;
         for (const StreamRun& run : by_host_runs)
             std::memcpy(static_cast<char*>(run.to->data) + run.to_offset, static_cast<const char*>(run.from->data) + run.from_offset, run.bytes);
+        // A small target of a slot that runs has no new device copy whose zeros graphs would find past the rows: its own bytes there
+        // are whatever that memory held before.
+        for (int i = 0; i < count && !to_host; ++i)
+        {
+            const TsgSlotTensorCopy& c = copies[i];
+            const std::int64_t to_head = c.to_bytes / c.heads;
+            for (std::int64_t h = 0; h < c.heads && on_host(c.to_bytes) && to_head > c.head_bytes; ++h)
+                std::memset(static_cast<char*>(c.to) + h * to_head + c.head_bytes, 0, static_cast<std::size_t>(to_head - c.head_bytes));
+        }
         if (made == 0)
         {
             clear_last_error();
@@ -5549,7 +5558,7 @@ namespace
 // has none (a checkpoint no request ran on), wrapped for the copy. The targets are written where they will be read: their
 // device copies, made here for the tensors that have none, or with `to_host` the tensors' own bytes (a slot kept for later). One
 // too small for graphs to bind a device copy of it (kLeastStateDeviceCopyBytes) is read and written in its own bytes.
-// What a new device copy holds past the bytes copied is zeroed.
+// What a new device copy, or such a small one of a slot that runs, holds past the bytes copied is zeroed.
 //
 // Through the host the same rows were written twice, into the new tensor and again into its device copy when the first graph
 // bound it, and held twice from then on: 24 to 40 and 37 to 53 ms for the 480 MB of a 13K-token prefix of Qwen4-35B-A3B on an
@@ -5558,8 +5567,8 @@ namespace
 // Tensors of which at most `host_bytes` move are copied by the host, between the same places.
 //
 // 1: done, and the device has finished. 0: not done (another backend, a tensor bound at another size, no room, a run that is no
-// whole number of words). No tensor has a device copy it did not have, and at most the rows to copy were written, in targets that
-// are written in place: the caller's copy through the host writes them all.
+// whole number of words). No tensor has a device copy it did not have, and at most the rows to copy were written (and a small one's
+// zeros past them), in targets that are written in place: the caller's copy through the host writes them all.
 TSG_EXPORT int TSGgml_CopySlotTensors(const TsgSlotTensorCopy* copies, int count, int to_host, std::int64_t host_bytes)
 {
 #if defined(TSG_GGML_USE_METAL)

@@ -1227,6 +1227,11 @@ namespace TensorSharp.GGML
         public static bool CopySlotTensors(ReadOnlySpan<SlotTensorCopy> copies, bool toHost, long hostBytes = 256 << 10)
             => GgmlNative.CopySlotTensors(copies, toHost, hostBytes);
 
+        /// <summary>A cache or a recurrent state of fewer bytes than this has no device copy that graphs read: they take it from the
+        /// host's memory and write it back there with every run (the native <c>kLeastStateDeviceCopyBytes</c>). Its newest bytes are
+        /// the host's, and a device copy made for it all the same would be brought over them.</summary>
+        public const long LeastStateDeviceCopyBytes = 4096;
+
         /// <summary>A source the zero-filling copy names but never reads (it copies no range).</summary>
         private static readonly IntPtr ZeroCopySource = Marshal.AllocHGlobal(1);
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
