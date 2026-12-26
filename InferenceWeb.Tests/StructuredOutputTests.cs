@@ -273,6 +273,22 @@ public class StructuredOutputTests
         Assert.Contains(validation.Errors, e => e.Contains("required", StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>Whether every reply of a schema is an object, which a stream of one can carry.</summary>
+    [Theory]
+    [InlineData("""{"type":"object"}""", true)]
+    [InlineData("""{"$ref":"#/$defs/item","$defs":{"item":{"type":"object"}}}""", true)]
+    [InlineData("""{"type":["object","null"]}""", false)]
+    [InlineData("""{"type":["object"]}""", false)]   // (valid, but read as any list of types)
+    [InlineData("""{"$ref":"#/$defs/item","$defs":{"item":{"type":["null","object"]}}}""", false)]
+    [InlineData("""{"$ref":"#/$defs/none"}""", false)]
+    [InlineData("""{"$ref":"#"}""", false)]
+    [InlineData("""{"properties":{}}""", false)]
+    [InlineData("""{"type":"array"}""", false)]
+    [InlineData("""true""", false)]
+    [InlineData("""{"type":""", false)]
+    public void ASchemaThatAllowsOnlyObjectsIsKnown(string schema, bool only)
+        => Assert.Equal(only, StructuredOutputValidator.AllowsOnlyObjects(StructuredOutputFormat.JsonSchema("s", schema)));
+
     [Fact]
     public void JsonSchemaValidationRequiresStrictAndAdditionalPropertiesFalse()
     {

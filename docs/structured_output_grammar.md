@@ -189,7 +189,10 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   collected, validated and sent in one piece (or answered with HTTP 422) where
   its grammar does not apply from the first token: with `"think": true`, when no
   grammar could be built, with a block-diffusion model, and when the answer is
-  held for its knowledge sources. There its reasoning is not streamed either.
+  held for its knowledge sources. So is one with `stop` strings, which can cut
+  the document short without the finish reason saying so, and one whose schema
+  root allows more than an object (`["object", "null"]`). There its reasoning is
+  not streamed either.
 - **`response_format` with `"think": true`** is accepted only on families whose
   protocol declares where the answer starts after reasoning. These include
   Gemma 4, Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Qwen4, LFM3, GPT-OSS,

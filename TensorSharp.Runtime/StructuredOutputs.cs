@@ -860,6 +860,27 @@ namespace TensorSharp.Runtime
             return true;
         }
 
+        /// <summary>Whether every reply a <c>json_schema</c> format allows is a JSON object: its root names no other type
+        /// (<c>["object", "null"]</c> is valid, too).</summary>
+        public static bool AllowsOnlyObjects(StructuredOutputFormat format)
+        {
+            ArgumentNullException.ThrowIfNull(format);
+            if (format.Kind != StructuredOutputKind.JsonSchema || string.IsNullOrWhiteSpace(format.SchemaJson)) return false;
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(format.SchemaJson);
+                JsonElement root = document.RootElement, schema = root;
+                for (int hops = 0; hops < 10 && schema.ValueKind == JsonValueKind.Object && schema.TryGetProperty("$ref", out var refEl); hops++)
+                    if (!TryResolveRef(root, refEl.GetString(), out schema, out _)) return false;
+                return schema.ValueKind == JsonValueKind.Object && schema.TryGetProperty("type", out var type)
+                    && type.ValueKind == JsonValueKind.String && type.GetString() == "object";
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+        }
+
         private static bool SchemaAllowsObject(JsonElement schema, JsonElement rootSchema)
         {
             if (schema.TryGetProperty("$ref", out var refEl))

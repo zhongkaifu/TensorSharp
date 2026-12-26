@@ -585,7 +585,8 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
     backend supports it), `TS_PAGED_ATTN_KERNEL` (Mistral 3 and Hunyuan Dense run the
     native paged attention on the GGML backends and the managed one elsewhere) and
     `TS_STRUCTURED_STREAM_BUFFER` (a structured reply streams; only a `json_schema`
-    reply that no grammar shapes from its first token is buffered whole);
+    reply that no grammar shapes from its first token, or that may end as something
+    else than a whole object, is buffered whole);
   - `TS_RETAINED_FUSED_CACHE` and `TS_PREFIX_CHECKPOINTS`, second spellings of
     `TS_RETAINED_FUSED_CACHE_MAX=0` and `TS_PREFIX_CHECKPOINTS_MAX=0`, which turn
     end-state retention and shared-prefix checkpoints off;

@@ -757,7 +757,7 @@ public sealed partial class OpenAIChatAdapter
 
         samplingConfig = WithStructuredOutputConstraint(samplingConfig, responseFormat, openaiThink);
         samplingConfig = WithToolCallGrammar(samplingConfig, toolGrammar, openaiThink);
-        bool bufferForStructured = strict && !StreamsSchemaReply(samplingConfig, knowledge);
+        bool bufferForStructured = strict && !StreamsSchemaReply(responseFormat!, samplingConfig, knowledge);
         if (strict && !bufferForStructured)
             SseWriter.ApplyHeaders(ctx.Response);
 
@@ -995,10 +995,13 @@ public sealed partial class OpenAIChatAdapter
     /// piece already belongs to a document of the schema and the end has nothing to correct (<c>max_tokens</c> can still cut
     /// it short, which the finish reason says). The others are collected, checked, normalized and sent at once: where the
     /// grammar waits for the end of the reasoning, which a model may never write; where none could be built; from a
-    /// block-diffusion model, which does not sample token by token; and an answer that is held for its sources anyway.
+    /// block-diffusion model, which does not sample token by token; an answer that is held for its sources anyway; where a stop
+    /// string may cut the document, which its finish reason would not say; and where the schema also allows something else than
+    /// an object, of which a stream (<see cref="StreamingJsonObjectFilter"/>) sends nothing.
     /// </summary>
-    private bool StreamsSchemaReply(SamplingConfig? samplingConfig, KnowledgeProtocolRequest knowledge)
-        => samplingConfig?.Grammar?.IsActive == true && !knowledge.Enabled && !_svc.IsDiffusionModel;
+    private bool StreamsSchemaReply(StructuredOutputFormat format, SamplingConfig? samplingConfig, KnowledgeProtocolRequest knowledge)
+        => samplingConfig?.Grammar?.IsActive == true && samplingConfig.StopSequences is not { Count: > 0 }
+            && !knowledge.Enabled && !_svc.IsDiffusionModel && StructuredOutputValidator.AllowsOnlyObjects(format);
 
     private async Task<bool> FlushStructuredCompletionAsync(
         HttpContext ctx,

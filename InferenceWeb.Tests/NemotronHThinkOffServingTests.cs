@@ -328,6 +328,33 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         Assert.Equal("{\"count\":7,\"unit\":\"p\"}", Assert.Single(deltas));
     }
 
+    /// <summary>
+    /// A stop string may end the reply inside the document, and its finish reason would say "stop" as for a whole one; and a schema whose
+    /// root also allows null may get a reply that a stream of objects would send nothing of, as if all were well. Such a reply is
+    /// collected and checked: the client gets one valid document, or an error, and no part of anything else.
+    /// </summary>
+    [Theory]
+    [InlineData("\"stop\":[\"pages\"]", false, "{\"count\": 7, \"unit\": \"pages\"}", null)]
+    [InlineData("\"stop\":[\"lines\"]", false, "{\"count\": 7, \"unit\": \"pages\"}", "{\"count\":7,\"unit\":\"pages\"}")]
+    [InlineData("\"stop\":[]", true, "null", null)]
+    [InlineData("\"stop\":[]", true, "{\"count\": 7, \"unit\": \"pages\"}", "{\"count\":7,\"unit\":\"pages\"}")]
+    public async Task ASchemaReplyThatMayEndOtherwise_IsCheckedBeforeItIsSent(string stop, bool orNull, string script, string? sent)
+    {
+        string format = !orNull ? CountFormat : CountFormat.Replace("\"schema\":{\"type\":\"object\"",
+            "\"schema\":{\"$ref\":\"#/$defs/reply\",\"$defs\":{\"reply\":{\"type\":[\"object\",\"null\"]") + "}}";
+        Assert.NotEqual(orNull, format == CountFormat);
+        string body = await OpenAIChat(script, stream: true, loop: false, stop + "," + format);
+
+        if (sent == null)
+        {
+            Assert.Contains("invalid_response_error", body);
+            Assert.DoesNotContain("data: ", body);
+            return;
+        }
+        Assert.Equal(sent, Assert.Single(SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0)));
+        Assert.Contains("\"finish_reason\":\"stop\"", body);
+    }
+
     [Fact]
     public void AReplyConstrainedFromItsFirstToken_IsNeverPrimedForStrayReasoning()
     {
