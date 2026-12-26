@@ -167,15 +167,15 @@ prompts therefore keeps a long one from being answered about when it would have 
 alone for half that time. The engine derives the number of tokens from what its last prompt steps cost, a fixed part and one
 per token. Where the fixed part is most of it (experts streamed from host memory: seconds, whatever the tokens), a step
 takes as many tokens as cost that much again. A prompt of at most 256 tokens is computed beside the answers and waits for no
-turn. While an even share would have no answer running yet, the answers that began early go along with whole prompt steps,
-so none of the prompts pays for them.
+turn. While an even share would have no answer running yet, the prompts keep their whole steps, and the answers that began
+early run for a twentieth of the time of each: a short answer ends there, and the other prompts hardly wait for it.
 
 An answer has a third of the time this way, however many prompts are in flight. Several long prompts that arrive beside one
 end later than they would in steps that carry 256 tokens of each, and the answer goes on several times as fast.
 
 Setting `TS_SCHED_PREFILL_CHUNK` (`--prefill-chunk-size`) turns the turns off: every step beside answers runs all of them,
-with that many prompt tokens for each prompt in flight. Apart from answers that began early, as above, none then pauses for
-longer than such a step, and prompts take longer.
+with that many prompt tokens for each prompt in flight. None then pauses for longer than such a step, except answers that
+began early, which go along with whole prompt steps, and prompts take longer.
 
 A step that several requests share carries at most 512 prompt tokens on MLX, and on `cuda` what the GPU's free memory has
 room for. Where the model runs one request of a step alone (GLM-5.2 on the CPU), every step carries all answers and a part

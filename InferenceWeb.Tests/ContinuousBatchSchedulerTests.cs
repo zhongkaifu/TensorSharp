@@ -377,6 +377,16 @@ public class ContinuousBatchSchedulerTests
         return (step, ms);
     }
 
+    /// <summary>The prompt work of the next step that has any, those of the answers alone before it done (<see cref="TimedStep"/>).</summary>
+    private static (string Id, int Tokens)[] NextPrompts(ContinuousBatchScheduler sched, double fixedMs = 38, double rowMs = 0.305)
+    {
+        for (int steps = 0; ; steps++)
+        {
+            Assert.True(steps < 1000, "the prompts get no turn");
+            if (PromptWorkOf(TimedStep(sched, fixedMs, rowMs, 20).Step) is { Length: > 0 } work) return work;
+        }
+    }
+
     /// <summary>
     /// Beside a running answer a long prompt is computed in steps of its own, sized for a third of a second from what the steps
     /// before cost, and after each the answer has half as long for itself: it gets a third of the time, and no pause of its is
@@ -456,20 +466,30 @@ public class ContinuousBatchSchedulerTests
     }
 
     /// <summary>Prompts that arrive together have whole steps until the first of them would be answered in an even share, whatever has
-    /// been answered here by then. Had the first answer called for turns, the last of sixteen would have waited half as long again.</summary>
+    /// been answered here by then. Had the first answer called for turns, the last of sixteen would have waited half as long again.
+    /// After each the answers that have begun run for a twentieth of its time, 46 ms here and five tokens: a short one ends there,
+    /// not with the last prompt.</summary>
     [Fact]
     public void Scheduler_TheFirstAnswersOfABurstTakeNoTurnsWithItsOtherPrompts()
     {
         var sched = new ContinuousBatchScheduler(TurnsConfig(16384), NewPool(16384), NullLogger.Instance);
         var burst = Enumerable.Range(0, 16).Select(i => NewSequence($"p{i}", promptLen: 4000, maxNew: 4096)).ToArray();
         foreach (var sequence in burst) sched.Submit(sequence);
-        int steps = 0;
-        for (; burst.Any(sequence => sequence.NumComputedTokens < 4000); steps++)
+        // (The first step ends a prompt, and takes no part of another.)
+        Assert.Equal(new[] { ("p0", 4000) }, PromptWorkOf(TimedStep(sched, 78, 0.205, 10).Step));
+        for (int steps = 1; burst.Any(sequence => sequence.NumComputedTokens < 4000); steps++)
         {
             Assert.True(steps < 17, "an even share answers them all in its 16th step");
-            var step = TimedStep(sched, 78, 0.205, 60).Step;
-            // (The first step ends a prompt, and takes no part of another.)
-            if (steps > 0 && burst.Any(sequence => sequence.NumComputedTokens < 4000))
+            int begun = burst.Count(sequence => sequence.NumComputedTokens >= 4000);
+            for (int token = 0; token < 5; token++)
+            {
+                var answers = TimedStep(sched, 78, 0.205, 10).Step.ScheduledWork;
+                Assert.Equal(begun, answers.Count);
+                Assert.All(answers, work => Assert.False(work.IsPrefill));
+            }
+            var step = TimedStep(sched, 78, 0.205, 10).Step;
+            Assert.All(step.ScheduledWork, work => Assert.True(work.IsPrefill));
+            if (burst.Any(sequence => sequence.NumComputedTokens < 4000))
                 Assert.Equal(4096, step.ScheduledWork.Sum(work => work.NumScheduledTokens));
         }
     }
@@ -538,10 +558,9 @@ public class ContinuousBatchSchedulerTests
             }
             sched.Submit(NewSequence("next", promptLen: 30_000, maxNew: 4));
         }
-        SchedulerOutput step;
-        for (int steps = 0; (step = TimedStep(sched, 0, 0.2, 20).Step).ScheduledWork.Exists(work => !work.IsPrefill); steps++)
-            Assert.True(steps < 20, "the prompt gets no turn");
-        Assert.Equal(1792, Assert.Single(step.ScheduledWork).NumScheduledTokens);
+        // (An even share is not done yet with the step that "short" ended in.)
+        if (first == "is passed over") Assert.Equal(new[] { ("first", 3096) }, NextPrompts(sched, 0, 0.2));
+        Assert.Equal(new[] { (first == "is passed over" ? "first" : "next", 1792) }, NextPrompts(sched, 0, 0.2));
 
         void Step((string, int) work, double milliseconds)
         {
@@ -576,7 +595,7 @@ public class ContinuousBatchSchedulerTests
         var late = NewSequence("b", promptLen: 6000, maxNew: 4);
         sched.Submit(late);
         Assert.Equal(new[] { ("a", most) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
-        int alone = 0, beside = 0;
+        int alone = 0, beside = 0;   // (of full steps)
         for (int steps = 0; late.NumComputedTokens < 6000; steps++)
         {
             Assert.True(steps < 400, "the prompt does not end");
@@ -588,8 +607,7 @@ public class ContinuousBatchSchedulerTests
             if (rows == most && step.ScheduledWork.Exists(work => !work.IsPrefill)) beside++;
             else if (rows == most) alone++;
         }
-        Assert.True(beside > 0);
-        Assert.Equal(!chosen, alone > 1);   // (turns, unless a chunk was chosen)
+        Assert.Equal((!chosen, chosen), (alone > 1, beside > 0));   // (turns, unless a chunk was chosen)
     }
 
     /// <summary>A server's first request waits for kernels to be compiled and pages to be read: its few tokens in seconds are no measure
@@ -649,7 +667,7 @@ public class ContinuousBatchSchedulerTests
         sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
         TimedStep(sched, 38, 0.305, 20);
         sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
-        Assert.Equal(new[] { ("long", 256) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(new[] { ("long", 256) }, NextPrompts(sched));
         // The answers are owed 58 ms.
         sched.Submit(NewSequence("chat", promptLen: 200, maxNew: 4096));
         sched.Submit(NewSequence("page", promptLen: 300, maxNew: 4096));
@@ -676,10 +694,10 @@ public class ContinuousBatchSchedulerTests
         a.AdvanceComputedTokens(2000);
         sched.NoteStepTime(step, 38 + 0.305 * 2000);
         // An even share would have half of each by now, and no answer yet: "b" has its whole step.
-        Assert.Equal(new[] { ("b", 2000) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(new[] { ("b", 2000) }, NextPrompts(sched));
         // A third of a second is 1,080 of these rows. (Twice as many, had the step computed both.)
         sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
-        Assert.Equal(new[] { ("long", 1024) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(new[] { ("long", 1024) }, NextPrompts(sched));
     }
 
     /// <summary>A chosen chunk size keeps every step's answers in it, whatever the steps cost.</summary>
@@ -715,7 +733,7 @@ public class ContinuousBatchSchedulerTests
         prompt.Priority = 1;
         sched.Submit(prompt);
         // The answer runs for half the 4 s of the prompt's first 256 tokens, and grows into the 32 blocks of the next 256.
-        Assert.Equal(new[] { ("prompt", 256) }, PromptWorkOf(TimedStep(sched, 4000, 0.305, 20).Step));
+        Assert.Equal(new[] { ("prompt", 256) }, NextPrompts(sched, 4000));
         while (!answer.ShouldStopForLength())
         {
             var step = TimedStep(sched, 4000, 0.305, 20).Step;

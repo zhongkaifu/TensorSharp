@@ -740,6 +740,11 @@ namespace TensorSharp.Runtime.Scheduling
         // step costs what 125 more rows do), short enough that a reader hardly sees an answer stop.
         internal const double PromptStepMilliseconds = 350, AnswersPart = 0.5;
 
+        // The part for answers that began before an even share would have ended their prompts. It is the time of the prompts that
+        // wait, so it is small, and yet a short answer ends in it. With a token beside each of their steps instead, the first of four
+        // 16K-token prompts on that machine had six tokens to answer at 5.4 s and ended at 10.5.
+        internal const double EarlyAnswersPart = 0.05;
+
         /// <summary>What a step of prompts costs on this device: a fixed part and one a row, least squares over the latest steps. Steps of
         /// about one size say nothing of the two parts, which then keep their proportion.
         /// <para>A step is left out while another of no fewer rows took at most two thirds of its time: something else held it up (a
@@ -792,9 +797,11 @@ namespace TensorSharp.Runtime.Scheduling
         private readonly PromptStepCost _promptStepCost = new();
         private int _promptStepTokens;
 
-        // The time the running answers have before the next step of prompts, and whether they waited for the step planned last.
+        // The time the running answers have before the next step of prompts, whether they waited for the step planned last, and the
+        // part of its time they have after it.
         private double _owedToAnswers;
         private bool _answersWaited;
+        private double _answersPart;
 
         // The steps before the last one that nothing waited for (NoteStepTime), and a prompt that went on after them.
         private int _openSteps;
@@ -826,7 +833,6 @@ namespace TensorSharp.Runtime.Scheduling
             }
             int tokens = LastPromptTokens();
             if (tokens == 0 || milliseconds <= 0) return;
-            if (_answersWaited) _owedToAnswers += AnswersPart * milliseconds;
             _openSteps++;
             _openRows += tokens;
             _openTime += milliseconds;
@@ -835,6 +841,8 @@ namespace TensorSharp.Runtime.Scheduling
                 _openPrompt = _lastPrompts[^1].Sequence;
                 return;
             }
+            // (Its answer, where nothing waited, begins now.)
+            _owedToAnswers += _answersPart * _openTime / _openSteps;
             _promptStepCost.Note(_openRows / _openSteps, _openTime / _openSteps);
             (_openSteps, _openRows, _openTime, _openPrompt) = (0, 0, 0, null);
         }
@@ -862,15 +870,15 @@ namespace TensorSharp.Runtime.Scheduling
         /// <list type="bullet">
         /// <item>With no answer running, the whole step. If it can end prompts it carries those alone: a part of another one would
         /// hold back their first tokens.</item>
-        /// <item>While an even share would have no answer to run yet, its whole step too, beside the answers that began here
-        /// before: only the tokens' owner changes, so nothing ends later than it would have there. Four 12K-token prompts with
-        /// answers of 128 tokens took 19.6 s on an A40 when the first to end held the others to small steps, and 14.4 s with an
-        /// even share.</item>
-        /// <item>Beside answers an even share would have, too, prompts and answers take turns (<see cref="PromptStepTokens"/>): a
-        /// step beside a decode costs what the decode costs or a prompt step's fixed part (Qwen4-35B-A3B on an A40: 131 ms for
-        /// 256 tokens, 918 for 4,096). A prompt of one chunk (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) goes beside the
-        /// answers instead of waiting for its turn. Where the sizes are chosen, every step carries a chunk for each prompt an
-        /// even share would still be computing.</item>
+        /// <item>While an even share would have no answer to run yet, its whole step too: only the tokens' owner changes, so nothing
+        /// ends later than it would have there but for the little time (<see cref="EarlyAnswersPart"/>) the answers that began
+        /// here before have after each. Four 12K-token prompts with answers of 128 tokens took 19.6 s on an A40 when the first to
+        /// end held the others to small steps, and 14.4 s with an even share.</item>
+        /// <item>With answers an even share would have, too, prompts and answers take turns (<see cref="PromptStepTokens"/>).</item>
+        /// <item>In either case the answers have their time alone: a step beside a decode costs what the decode costs or a prompt
+        /// step's fixed part (Qwen4-35B-A3B on an A40: 131 ms for 256 tokens, 918 for 4,096). A prompt of one chunk
+        /// (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) goes beside them instead of waiting for its turn. Where the sizes
+        /// are chosen, every step carries the answers, and a chunk for each prompt an even share would still be computing.</item>
         /// </list>
         /// A model that may run one sequence of a step alone gets a part of every prompt in every step (<see cref="InEqualParts"/>).
         /// </summary>
@@ -879,6 +887,7 @@ namespace TensorSharp.Runtime.Scheduling
         {
             answersRun = true;
             _answersWaited = false;
+            _answersPart = EarlyAnswersPart;
             if (answers.Count == 0) _owedToAnswers = 0;
             if (prompts.Count == 0) return [];
             if (alone)
@@ -902,14 +911,14 @@ namespace TensorSharp.Runtime.Scheduling
                 return InOrder(prompts, answers.Count > 0 && _cfg.MixedStepPrefillBudget > 0 ? _cfg.MixedStepPrefillBudget : _cfg.MaxNumBatchedTokens);
             if (answers.Count == 0)
                 return ToTheirEnds(prompts, SequenceRoundRows) is { } ending && ending[0] > 0 ? ending : InOrder(prompts, MostPromptTokens);
-            if (!PromptsTakeTurns || _evenStepLeft > 0)
-            {
-                long tokens = Math.Min(Math.Max(_evenStepLeft, besideAnswers), MostPromptTokens);
-                return InOrder(prompts, _cfg.MixedStepPrefillBudget > 0 ? Math.Min(tokens, _cfg.MixedStepPrefillBudget) : tokens);
-            }
+            long evenStep = Math.Min(Math.Max(_evenStepLeft, besideAnswers), MostPromptTokens);
+            if (!PromptsTakeTurns)
+                return InOrder(prompts, _cfg.MixedStepPrefillBudget > 0 ? Math.Min(evenStep, _cfg.MixedStepPrefillBudget) : evenStep);
             if (_owedToAnswers > 0) return ToTheirEnds(prompts, _cfg.MaxPrefillChunkSize);
             answersRun = false;
             _answersWaited = true;
+            if (_evenStepLeft > 0) return InOrder(prompts, evenStep);
+            _answersPart = AnswersPart;
             return InOrder(prompts, PromptStepTokens());
         }
 
