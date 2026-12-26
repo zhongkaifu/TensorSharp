@@ -214,6 +214,22 @@ public sealed class ParallelConversationReuseTests : IDisposable
         Assert.True(plenty[2] == shortOfMemory[2], $"{family}: reused {shortOfMemory[2]} tokens short of memory, {plenty[2]} with it");
     }
 
+    /// <summary>A new chat does not take a conversation's place: it starts from the system prompt that every conversation shares,
+    /// which stays in any case, and the one served last goes on after it as if there had been memory for both.</summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public async Task ANewChatFromTheSharedPrompt_ShortOfMemory_LeavesTheLastConversationItsState(string family)
+    {
+        int[] order = [0, 1, 0];
+        int[] plenty = await RunInTurnAsync(family, order, sharedPrefixTokens: SystemPromptTokens);
+        int[] shortOfMemory = await RunInTurnAsync(family, order,
+            beforeRequest: (model, request) => model.HostMemoryDeficitBytes = request == 1 ? long.MaxValue / 4 : 0,
+            scheduled: model => model.HostMemoryDeficitBytes = 0, sharedPrefixTokens: SystemPromptTokens);
+        Assert.True(plenty[2] > plenty[1], $"{family}: with memory the conversation reused {plenty[2]} tokens, the new chat {plenty[1]}");
+        Assert.True(plenty[1..].SequenceEqual(shortOfMemory[1..]),
+            $"{family}: reused {string.Join(" and ", shortOfMemory[1..])} tokens short of memory, {string.Join(" and ", plenty[1..])} with it");
+    }
+
     /// <summary>Conversations served one after the other are not all about to go on: short of memory, the last one keeps its
     /// state and the one before it (an agent waits for its sub-agent's turns), and the older ones go.</summary>
     [Fact]
@@ -325,7 +341,7 @@ public sealed class ParallelConversationReuseTests : IDisposable
     /// <summary>Runs one request after another: request i is the next turn of conversation <paramref name="order"/>[i]. Returns what
     /// each reused; each answers like a cold run.</summary>
     private static async Task<int[]> RunInTurnAsync(string family, int[] order, Action<OracleModel, int>? beforeRequest = null,
-        Action<OracleModel>? scheduled = null)
+        Action<OracleModel>? scheduled = null, int sharedPrefixTokens = 0)
     {
         int conversations = order.Max() + 1;
         using var model = Create(family, conversations);
@@ -345,7 +361,7 @@ public sealed class ParallelConversationReuseTests : IDisposable
             int c = order[i];
             beforeRequest?.Invoke(model, i);
             var request = new SequenceState($"c{c}t{turns[c]}", prompts[c].ToList(), MaxNew, 16, SamplingConfig.Greedy,
-                cacheScope: $"conversation{c}");
+                cacheScope: $"conversation{c}", sharedPrefixTokens: sharedPrefixTokens);
             InferenceCompletion done = await engine.SubmitRequest(request).Completion.WaitAsync(timeout.Token);
             reused[i] = done.PrefixCacheReusedTokens;
             await engine.WhenStepSettledAsync().WaitAsync(timeout.Token);
@@ -375,9 +391,11 @@ public sealed class ParallelConversationReuseTests : IDisposable
             enablePrefixCache: false).Tokens;
     }
 
-    // A shared 20-token system prompt, then a user message of its own.
+    private const int SystemPromptTokens = 20;
+
+    // A shared system prompt, then a user message of its own.
     private static List<int> FirstPrompt(int conversation)
-        => Enumerable.Range(10, 20).Concat(Enumerable.Range(0, 20).Select(k => 40 + (conversation * 13 + k * 7) % 190)).ToList();
+        => Enumerable.Range(10, SystemPromptTokens).Concat(Enumerable.Range(0, 20).Select(k => 40 + (conversation * 13 + k * 7) % 190)).ToList();
 
     private static IEnumerable<int> NextUser(int conversation, int turn)
         => Enumerable.Range(0, 10).Select(k => 40 + (conversation * 17 + turn * 5 + k * 3) % 190);

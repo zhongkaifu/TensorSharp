@@ -1139,10 +1139,10 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// bytes, oldest first, short of the public prefixes and of what runs again within moments: what <paramref name="next"/>
     /// reads and, while the shortage is one the machine can stand
     /// (<see cref="IPrefixCacheModel.ToleratedMemoryDeficitBytes"/>), what the <see cref="LiveConversations"/> most recently
-    /// used conversations continue from; past that, what <paramref name="next"/> reads, else the most recently used
-    /// conversation's (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical pressure keeps too). The memory is the
-    /// machine's, so every byte class counts: host K/V first, then recurrent state, device K/V and native slots. True when the
-    /// tree changed.</summary>
+    /// used conversations continue from; past that, what <paramref name="next"/> goes on with, or where it starts a new
+    /// conversation, what the most recently used one does (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical
+    /// pressure keeps too). The memory is the machine's, so every byte class counts: host K/V first, then recurrent state, device
+    /// K/V and native slots. True when the tree changed.</summary>
     /// <remarks>Such a state frees nothing for long: its conversation's next turn computes it again, into memory of the same
     /// size. The last one was evicted too, as soon as each turn kept it: Qwen4-35B-A3B on a 48 GB Mac (31 GB wired, the machine
     /// 0.3-4 GB under the reserve all the time) reused only the 7-22K-token shared system prompt on every agent round,
@@ -1181,7 +1181,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             {
                 _keep.Clear();
                 if (next is not null) PrefixTree.AddPlanned(next, _keep);
-                if (_keep.Count == 0 && _tree.MostRecentScopeNewestLeaf() is { } live) PrefixTree.AddConversation(live, _keep);
+                // (A new chat reads a public prefix, which stays in any case: that keeps no conversation.)
+                if (!_keep.Exists(n => n.ScopeIx != 0) && _tree.MostRecentScopeNewestLeaf() is { } live) PrefixTree.AddConversation(live, _keep);
                 EvictForDeficit(deficit - tolerated, start);
             }
             Drain();
