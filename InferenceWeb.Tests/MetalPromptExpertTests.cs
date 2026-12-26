@@ -190,17 +190,17 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         public readonly Blocks Gates, Ups, Downs, Both, SharedGate, SharedUp, SharedDown;
         public readonly float[] Share;   // the row whose product with x opens the shared expert's gate
 
-        public Layer(Gate gate, int gateFormat, int downFormat, int h, int f, int experts, int shared = 0)
+        public Layer(Gate gate, int gateFormat, int downFormat, int h, int f, int experts, int shared = 0, double scale = 1)
         {
             (_gate, _h, _f, _experts, _shared) = (gate, h, f, experts, shared);
             if (shared > 0)
             {
-                (SharedGate, SharedUp, SharedDown) = (new Blocks(15, Q8, h, shared, 4), new Blocks(16, Q8, h, shared, 4), new Blocks(17, Q8, shared, h));
+                (SharedGate, SharedUp, SharedDown) = (new Blocks(15, Q8, h, shared, 4 * scale), new Blocks(16, Q8, h, shared, 4 * scale), new Blocks(17, Q8, shared, h, scale));
                 Share = Rows(18, h, 1, 1 / Math.Sqrt(h));
             }
-            Gates = new Blocks(11, gateFormat, h, f * experts, 4) { Shape = [h, f, experts] };
-            Ups = new Blocks(12, gateFormat, h, f * experts, 4) { Shape = [h, f, experts] };
-            Downs = new Blocks(13, downFormat, f, h * experts) { Shape = [f, h, experts] };
+            Gates = new Blocks(11, gateFormat, h, f * experts, 4 * scale) { Shape = [h, f, experts] };
+            Ups = new Blocks(12, gateFormat, h, f * experts, 4 * scale) { Shape = [h, f, experts] };
+            Downs = new Blocks(13, downFormat, f, h * experts, scale) { Shape = [f, h, experts] };
             if (gate is not (Gate.FusedSwiglu or Gate.FusedGeglu)) return;
             Both = new Blocks(14, gateFormat, h, 2 * f * experts) { Shape = [h, 2 * f, experts] };   // each expert's [gate | up]
             int part = Gates.Raw.Length / experts;
@@ -457,6 +457,25 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         float[] y = last.Run(true, x, ids, weights, routes), all = last.Run(true, plain, ids, weights, routes);
         Assert.DoesNotContain(y.AsSpan(7 * h, h).ToArray(), float.IsFinite);
         for (int t = 0; t < rows; t++) if (t != 7) Assert.True(Same(y.AsSpan(t * h, h), all.AsSpan(t * h, h)), $"row {t} beside an infinity");
+    }
+
+    /// <summary>Small weights make small products of rows that are not small. As halves these keep their precision too: about 2e-6 here,
+    /// where a half counts in steps of 6e-8.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void SmallProductsKeepTheirPrecision()
+    {
+        if (!KernelsRun()) return;
+        const int h = 512, rows = 100, routes = 8;
+        (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
+        float[] x = Rows(9, h, rows, 2);
+        foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
+        {
+            var layer = new Layer(Gate.Swiglu, format, format, h, 256, 24, scale: 0.02);
+            float[] own = layer.Run(true, x, ids, weights, routes), ggml = layer.Run(false, x, ids, weights, routes);
+            double[] error = layer.Errors(false, x, ids, weights, routes, [0, 31, 64, 99], own, ggml);
+            output.WriteLine($"format {format}: {error[0]:E2} of the result (ggml-metal {error[1]:E2})");
+            Assert.InRange(error[0], 0, 1.5e-3);
+        }
     }
 
     /// <summary>A model's expert layers reach the kernels through the shared layer's sum of the routes
