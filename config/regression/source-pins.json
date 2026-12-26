@@ -288,12 +288,12 @@
     },
     {
       "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
       "architecture": "qwen4exp",
-      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/85a51187d937d87d799be9a10fa30732ee31432c?blobs=true",
-      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c",
-      "metadata_sha256": "70d619c758c187bcaba850c3a6e4d52ac7de16161a33501cbd7f36f2b9cb40c8",
-      "metadata_bytes": 27823,
+      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/3260a77d6f04ad2a5b227b1915b6a1d148140fad?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "metadata_sha256": "5888dc4729ca573753b551e6b904f72db7f8db2f664b29542d0cbc230c5c2ac6",
+      "metadata_bytes": 30569,
       "gated": false,
       "config": "config/qwen4-35b-a3b.json",
       "base_model": "Qwen/Qwen4-35B-A3B",
@@ -303,7 +303,7 @@
         {
           "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "size_bytes": 24719106144,
-          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
           "role": "weights"
         },
         {
@@ -322,12 +322,12 @@
     },
     {
       "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
       "architecture": "qwen4exp",
-      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/85a51187d937d87d799be9a10fa30732ee31432c?blobs=true",
-      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c",
-      "metadata_sha256": "70d619c758c187bcaba850c3a6e4d52ac7de16161a33501cbd7f36f2b9cb40c8",
-      "metadata_bytes": 27823,
+      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/3260a77d6f04ad2a5b227b1915b6a1d148140fad?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "metadata_sha256": "5888dc4729ca573753b551e6b904f72db7f8db2f664b29542d0cbc230c5c2ac6",
+      "metadata_bytes": 30569,
       "gated": false,
       "config": "config/qwen4-35b-a3b-cuda.json",
       "base_model": "Qwen/Qwen4-35B-A3B",
@@ -337,7 +337,7 @@
         {
           "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
           "size_bytes": 20516282464,
-          "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+          "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
           "role": "weights"
         },
         {
@@ -356,12 +356,12 @@
     },
     {
       "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
       "architecture": "qwen4exp",
-      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/85a51187d937d87d799be9a10fa30732ee31432c?blobs=true",
-      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c",
-      "metadata_sha256": "70d619c758c187bcaba850c3a6e4d52ac7de16161a33501cbd7f36f2b9cb40c8",
-      "metadata_bytes": 27823,
+      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/3260a77d6f04ad2a5b227b1915b6a1d148140fad?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "metadata_sha256": "5888dc4729ca573753b551e6b904f72db7f8db2f664b29542d0cbc230c5c2ac6",
+      "metadata_bytes": 30569,
       "gated": false,
       "config": "config/agent-qwen4-35b-a3b.json",
       "base_model": "Qwen/Qwen4-35B-A3B",
@@ -371,7 +371,7 @@
         {
           "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "size_bytes": 24719106144,
-          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
           "role": "weights"
         },
         {
@@ -383,61 +383,61 @@
       ]
     },
     {
-      "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
-      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "repository": "maternion/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "7be07e1b0043b6de7365249638ff8444041f6c9c",
       "architecture": "qwen4exp",
-      "metadata_url": "https://huggingface.co/api/models/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/revision/968bfc9877f4b31a46abe753342e83eb85fb830d?blobs=true",
-      "repository_url": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d",
-      "metadata_sha256": "28b4d49c1d6a6aadbd0f393e1dad28aaa178e794c5efda8ddbcb23ceb137f5f2",
-      "metadata_bytes": 13714,
+      "metadata_url": "https://huggingface.co/api/models/maternion/Qwen4-35B-A3B-DFlash2-GGUF/revision/7be07e1b0043b6de7365249638ff8444041f6c9c?blobs=true",
+      "repository_url": "https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c",
+      "metadata_sha256": "22a8735c16b778a964dc0fdc8d0a9ed139bfdcfdcd2daf2ba8dbacff5ad9c9c7",
+      "metadata_bytes": 14554,
       "gated": false,
       "config": "config/qwen4-35b-a3b.json",
-      "base_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "base_model": "incoai/Qwen4-35B-A3B-DFlash2",
       "files": [
         {
-          "path": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-          "size_bytes": 431124512,
-          "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+          "path": "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+          "size_bytes": 431126016,
+          "sha256": "17c84eccc8a932aa29a80d9b7458d47d186b2ce22a796a35155a4701a9ad0d62",
           "role": "drafter"
         }
       ]
     },
     {
-      "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
-      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "repository": "maternion/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "7be07e1b0043b6de7365249638ff8444041f6c9c",
       "architecture": "qwen4exp",
-      "metadata_url": "https://huggingface.co/api/models/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/revision/968bfc9877f4b31a46abe753342e83eb85fb830d?blobs=true",
-      "repository_url": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d",
-      "metadata_sha256": "28b4d49c1d6a6aadbd0f393e1dad28aaa178e794c5efda8ddbcb23ceb137f5f2",
-      "metadata_bytes": 13714,
+      "metadata_url": "https://huggingface.co/api/models/maternion/Qwen4-35B-A3B-DFlash2-GGUF/revision/7be07e1b0043b6de7365249638ff8444041f6c9c?blobs=true",
+      "repository_url": "https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c",
+      "metadata_sha256": "22a8735c16b778a964dc0fdc8d0a9ed139bfdcfdcd2daf2ba8dbacff5ad9c9c7",
+      "metadata_bytes": 14554,
       "gated": false,
       "config": "config/local/qwen4-35b-a3b-cuda-dflash2.json",
-      "base_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "base_model": "incoai/Qwen4-35B-A3B-DFlash2",
       "files": [
         {
-          "path": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-          "size_bytes": 431124512,
-          "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+          "path": "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+          "size_bytes": 431126016,
+          "sha256": "17c84eccc8a932aa29a80d9b7458d47d186b2ce22a796a35155a4701a9ad0d62",
           "role": "drafter"
         }
       ]
     },
     {
-      "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
-      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "repository": "maternion/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "7be07e1b0043b6de7365249638ff8444041f6c9c",
       "architecture": "qwen4exp",
-      "metadata_url": "https://huggingface.co/api/models/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/revision/968bfc9877f4b31a46abe753342e83eb85fb830d?blobs=true",
-      "repository_url": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d",
-      "metadata_sha256": "28b4d49c1d6a6aadbd0f393e1dad28aaa178e794c5efda8ddbcb23ceb137f5f2",
-      "metadata_bytes": 13714,
+      "metadata_url": "https://huggingface.co/api/models/maternion/Qwen4-35B-A3B-DFlash2-GGUF/revision/7be07e1b0043b6de7365249638ff8444041f6c9c?blobs=true",
+      "repository_url": "https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c",
+      "metadata_sha256": "22a8735c16b778a964dc0fdc8d0a9ed139bfdcfdcd2daf2ba8dbacff5ad9c9c7",
+      "metadata_bytes": 14554,
       "gated": false,
       "config": "config/agent-qwen4-35b-a3b.json",
-      "base_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "base_model": "incoai/Qwen4-35B-A3B-DFlash2",
       "files": [
         {
-          "path": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-          "size_bytes": 431124512,
-          "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+          "path": "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+          "size_bytes": 431126016,
+          "sha256": "17c84eccc8a932aa29a80d9b7458d47d186b2ce22a796a35155a4701a9ad0d62",
           "role": "drafter"
         }
       ]

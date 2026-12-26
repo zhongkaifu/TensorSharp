@@ -522,7 +522,7 @@ interpreters this host has instead of pretending to gate them — and an old
 script gets that error instead of watching a setting be ignored.
 
 **Qwen4 embedded MTP:** the Unsloth `UD-Q4_K_XL` package at revision
-`85a51187d937d87d799be9a10fa30732ee31432c` contains 40 decoder blocks plus
+`3260a77d6f04ad2a5b227b1915b6a1d148140fad` contains 40 decoder blocks plus
 one NextN block. Keep both shards, point `--model` at the first and add
 `--spec --spec-type draft-head` for embedded MTP without a separate `--draft-model`.
 The ggml-org package uses a separate MTP sidecar.

@@ -18,15 +18,18 @@ GGUF 或本地 Hugging Face safetensors 快照。正式版 Qwen4 与早期的 [Q
 TensorAgent 默认按 **1,048,576 token 的逻辑窗口**加载，KV 缓存初始最多分配
 **2,048** 个位置，随后按需增长；这不等于已完成满 1M token 的推理验证。
 
-首选示例使用 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)，
-revision 为 `85a51187d937d87d799be9a10fa30732ee31432c`。
+首选示例使用 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad)，
+revision 为 `3260a77d6f04ad2a5b227b1915b6a1d148140fad`。
 下载 `UD-Q4_K_XL` 的两个分片，放在一起，并让 `--model` 指向第一片。
 这个包内嵌了 NextN MTP 块：GGUF 声明 41 个块，`nextn_predict_layers = 1`，
 即 40 个解码层与 1 个草稿层。用 `--spec` 启用内嵌头，无需独立 `--draft-model`。
+这个 revision（2026 年 12 月 9 日）重新训练了草稿层：发布方测得每步平均接受 3.07 个草稿，
+首发版本为 2.51 个。模型其余部分没有变化（文件头、抽样比较的张量和第二个分片都相同），
+因此首发版本的文件仍可继续使用，无需重新下载。
 
 ```bash
 hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad \
   --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*.gguf" \
   --local-dir models/qwen4-35b-a3b
 ```
@@ -410,6 +413,8 @@ CUDA 上可以同时使用 `TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX=1`，在提交时�
 TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
 文件、可选图像投影器和可选 DFlash2 草稿。已有模型可以在模型列表中下载并加载草稿。
 成功挂载草稿且启用投机解码时，应用使用 DFlash2。没有草稿时仍可使用 n-gram 投机解码。
+与 Mac 预设一样，应用始终使用 F16 缓存（不受其 KV 缓存设置影响），草稿长度由引擎决定。
+旧版应用安装的草稿模型可以继续使用，模型列表会提供较新的版本。
 详见[应用指南](../../TensorAgent/README.md)。
 
 在 48 GB Apple Silicon Mac 上提供并发文本服务时，可在模型预设后追加
@@ -536,15 +541,26 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 ## 投机解码与验证限制
 
 Unsloth 目标模型内嵌 NextN MTP 草稿块。直接加载目标模型时，可传入 `--spec` 使用
-内嵌草稿，或传入 `--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` 使用预设中的
-[DFlash2 伴随 GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)。
+内嵌草稿，或传入 `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` 使用预设中的
+[DFlash2 伴随 GGUF](https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c)。
 传入 `--no-spec` 可关闭投机解码并跳过预设的草稿下载。DFlash2 草稿图在块内使用
 因果注意力，并读取目标模型从零开始计数的第 20、24、28、32、36 层混合器输入。
-共享运行时用目标模型验证草稿 token。该草稿头默认每轮验证最多提出四个 token，
-累积置信度阈值为 0.35。可用 `--spec-draft N` 按负载设置草稿上限。批量验证时，
+共享运行时用目标模型验证草稿 token。该草稿模型每步最多提出七个 token，运行时根据
+[在本机测量一次的步骤耗时](../speculative_decoding.md#windows-and-drafts-from-measured-cost)
+选择每一步的长度。可用 `--spec-draft N` 按负载设置草稿上限。`--spec-pmin` 会关闭这种选择，
+此时草稿模型按给定的置信度阈值每步最多提出四个 token。批量验证时，
 贪婪解码的文本可能变化。单设备加载选择此草稿头时会跳过目标模型内嵌的 MTP 块。
 在显存不超过 24 GiB 的单张 `ggml_cuda` GPU 上，该草稿头默认将单请求的预填充块
 限制在 2,048 个 token 以内。
+
+预设使用 [incoai 的草稿模型](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)，它在
+[RadixArk 的草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)基础上用长上下文继续训练。
+2026 年 12 月 25 日之前预设使用的是
+[RadixArk 的版本](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF)，其文件仍可加载。
+在 M5 Pro（`ggml_metal`，UD-Q4_K_XL）上以相同上下文重放 218 轮智能体对话记录，新草稿模型每个验证步
+产出 5.62 个 token，旧版为 5.12 个，解码速度分别为 216 与 202 tok/s；短提示上两者速度相同。
+llama.cpp 转换工具为这类草稿模型写入的文件会注明草稿模型读取目标层的哪个状态
+（`dflash.target_feature_tap`）。TensorSharp 会读取这个键，并拒绝目标模型无法提供其所需状态的草稿模型。
 
 **使用内嵌 MTP 头时显式传入 `--spec`。** 直接加载 Unsloth 权重或仅用 CUDA 基础预设时，默认采用普通解码。
 Metal 和智能体预设已配置外部 DFlash2 草稿模型，可用时自动启用。
@@ -591,7 +607,7 @@ DFlash2 的贪婪文本对照中，M5 Pro 的两组均通过 79/80 项，RTX PRO
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json)，48 GB M5 Pro：文本与 MTP 测量覆盖 512、4K、16K token 提示；投影器正确回答了四个图像问题中的三个。
 - [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json)，24 GB RTX A5000：文本、并发服务与单流 MTP 测量；GSM8K 前 50 个测试问题中答对 49 个。
-- [TensorAgent 目录条目](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs)：M5 Pro 上的 Debug Mac 应用通过了七个聊天场景，使用应用的 `q4_0` 缓存设置与投影器。这不代表 Windows 或物理 iOS 设备已经验证。
+- [TensorAgent 目录条目](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs)：M5 Pro 上的 Debug Mac 应用通过了七个聊天场景，使用应用当时的 `q4_0` 缓存与投影器。这不代表 Windows 或物理 iOS 设备已经验证。
 
 [验证工具](../../eng/validation/qwen4/README.md)提供可重复的吞吐、质量、多轮缓存
 和工具循环探针。已有检查有具体的量化、设备、提示长度和配方边界；图像准确率并非

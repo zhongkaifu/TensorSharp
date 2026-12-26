@@ -332,7 +332,7 @@ and both hosts log one startup warning that says so (`Speculative decoding stays
 OFF: …`) rather than leaving only the engine's "off (not requested)" plan line.
 
 **Qwen4 embedded MTP.** The Unsloth `Qwen4-35B-A3B` `UD-Q4_K_XL` package at
-revision `85a51187d937d87d799be9a10fa30732ee31432c` includes its NextN block
+revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad` includes its NextN block
 (41 blocks, `nextn_predict_layers = 1`). Keep both shards and point `--model`
 at `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; enable MTP
 with `--spec --spec-type draft-head` and no `--draft-model`. The ggml-org

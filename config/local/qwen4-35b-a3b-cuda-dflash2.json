@@ -4,7 +4,7 @@
   // For long single-stream requests, also apply qwen4-35b-a3b-cuda-dflash2-long-context.json.
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-../../models}",
-    "draftRepo": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d"
+    "draftRepo": "https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/resolve/7be07e1b0043b6de7365249638ff8444041f6c9c"
   },
   "environment": {
     "TS_KV_INITIAL_TOKENS": "512",
@@ -13,9 +13,9 @@
   },
   "mmproj": "none",
   "draft-model": {
-    "path": "${modelRoot}/qwen4-35b-a3b/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-    "urls": ["${draftRepo}/dflash2-Qwen4-35B-A3B-Q8_0.gguf"],
-    "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+    "path": "${modelRoot}/qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+    "urls": ["${draftRepo}/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"],
+    "sha256": "17c84eccc8a932aa29a80d9b7458d47d186b2ce22a796a35155a4701a9ad0d62",
     "optional": true
   }
 }

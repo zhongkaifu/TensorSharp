@@ -454,7 +454,7 @@ Linux 仍隐藏常见的 `/run` 端点，但本地 Unix IPC 并非完整隔离�
 于是旧脚本得到的是这条报错，而不是一个被悄悄忽略的设置。
 
 **Qwen4 内嵌 MTP：** Unsloth 的 `UD-Q4_K_XL` 包（revision
-`85a51187d937d87d799be9a10fa30732ee31432c`）包含 40 个解码层与 1 个
+`3260a77d6f04ad2a5b227b1915b6a1d148140fad`）包含 40 个解码层与 1 个
 NextN 草稿层。保留两个分片，让 `--model` 指向第一片，使用 `--spec --spec-type draft-head`
 启用内嵌 MTP，无需单独的 `--draft-model`。ggml-org 包另有独立的 MTP 伴随文件。
 

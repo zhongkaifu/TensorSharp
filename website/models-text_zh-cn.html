@@ -138,8 +138,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/Qw
 
 dotnet run --project TensorSharp.Server.Host -c Release -- \
     --config config/qwen4-35b-a3b-cuda.json --spec --spec-draft 2</code></pre>
-  <p><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c" target="_blank" rel="noopener">Unsloth 的 <code>UD-Q4_K_XL</code></a> 保留了内嵌 NextN/MTP block（GGUF 共 41 个 block，<code>nextn_predict_layers=1</code>）。下载全部两个分片，<code>--model</code> 指向第一片；用 <code>--spec</code> 启用内嵌 MTP，无需单独的 <code>--draft-model</code>。可按硬件将后端改为 <code>ggml_cuda</code>、<code>ggml_vulkan</code>、<code>ggml_cpu</code>、<code>cpu</code> 或 <code>cuda</code>，该模型族不提供 MLX 实现。</p>
-  <pre><code>hf download unsloth/Qwen4-35B-A3B-GGUF --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  <p><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad" target="_blank" rel="noopener">Unsloth 的 <code>UD-Q4_K_XL</code></a> 保留了内嵌 NextN/MTP block（GGUF 共 41 个 block，<code>nextn_predict_layers=1</code>）。下载全部两个分片，<code>--model</code> 指向第一片；用 <code>--spec</code> 启用内嵌 MTP，无需单独的 <code>--draft-model</code>。可按硬件将后端改为 <code>ggml_cuda</code>、<code>ggml_vulkan</code>、<code>ggml_cpu</code>、<code>cpu</code> 或 <code>cuda</code>，该模型族不提供 MLX 实现。</p>
+  <pre><code>hf download unsloth/Qwen4-35B-A3B-GGUF --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad \
     --include "UD-Q4_K_XL/*" --local-dir models/qwen4
 
 dotnet run --project TensorSharp.Cli -c Release -- \

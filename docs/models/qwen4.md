@@ -22,16 +22,20 @@ TensorAgent now defaults to a **1,048,576-token logical window**, with at most
 **2,048** KV cells initially and growth on demand. Loading with that limit is not
 a benchmark of a request at the full 1M window.
 
-The primary recipe uses [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)
-at revision `85a51187d937d87d799be9a10fa30732ee31432c`. Download both
+The primary recipe uses [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad)
+at revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad`. Download both
 `UD-Q4_K_XL` shards, keep them together, and pass the first to `--model`.
 This package includes the NextN MTP block: its GGUF declares 41 blocks and
 `nextn_predict_layers = 1`, leaving 40 decoder blocks. Enable the embedded
-head with `--spec`; no separate `--draft-model` is needed.
+head with `--spec`; no separate `--draft-model` is needed. This revision
+(December 9, 2026) retrained that head: the publisher measured 3.07 accepted
+drafts a step, against 2.51 for the first release. The rest of the model did not
+change (the headers, the sampled tensors and the second shard are equal), so
+files from the first release keep working and need no new download.
 
 ```bash
 hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad \
   --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*.gguf" \
   --local-dir models/qwen4-35b-a3b
 ```
@@ -574,7 +578,10 @@ TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
 preset's pinned files, optional image projector and optional DFlash2 companion.
 For an already installed model, download the draft from the Models list and
 load it there. The app uses DFlash2 when the companion attaches and speculative
-decoding is enabled. It can use n-gram drafting without the companion. See the
+decoding is enabled. It can use n-gram drafting without the companion. Like the Mac preset,
+the app keeps the cache at F16 (whatever its KV cache setting says) and leaves the draft
+limit to the engine. A draft model that an earlier version of the app installed keeps
+working, and the Models list offers the newer one. See the
 [app guide](../../TensorAgent/README.md).
 
 For concurrent text serving on a 48 GB Apple Silicon Mac, add
@@ -744,15 +751,32 @@ deliberate default difference.
 
 The Unsloth target contains an embedded NextN MTP draft block. When loading the
 target directly, select it with `--spec --spec-type draft-head`. Use
-`--spec --spec-type block --draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` for the
-[DFlash2 companion](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)
+`--spec --spec-type block --draft-model /path/to/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` for the
+[DFlash2 companion](https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c)
 that the presets use. Pass `--no-spec` to disable speculative decoding and skip
 the preset's draft download. The DFlash2
 graph uses causal attention within the block and reads the prepared mixer
 inputs at zero-based target layers 20, 24, 28, 32 and 36. The shared
-runtime verifies the draft tokens against the target. This companion defaults
-to four proposals per verify step and a cumulative confidence threshold of 0.35.
-Use `--spec-draft N` to set the proposal limit for a workload.
+runtime verifies the draft tokens against the target. The companion proposes up
+to seven tokens a step, and the runtime chooses each step's length from
+[costs that it measures once](../speculative_decoding.md#windows-and-drafts-from-measured-cost)
+on the machine. Use `--spec-draft N` to set the proposal limit for a workload.
+`--spec-pmin` turns that choice off: the drafter then proposes up to four tokens
+behind the given confidence threshold.
+
+The companion is [incoai's drafter](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2),
+trained on from [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+with long contexts. The presets used
+[RadixArk's](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) until
+December 25, 2026, and its file still loads. On an M5 Pro (`ggml_metal`, UD-Q4_K_XL),
+218 recorded turns of agent conversations were replayed with equal contexts: a
+verify step made 5.62 tokens with the new drafter and 5.12 with the old one, and
+decoding ran at 216 and 202 tokens a second. On short prompts the two were
+equally fast.
+Files that llama.cpp's converter writes for these drafters say which state of a
+layer the drafter reads (`dflash.target_feature_tap`). TensorSharp reads the key,
+and refuses a drafter whose state the target does not give.
+
 Single-device loading skips the target's embedded MTP block when this companion
 is selected. With `ggml_cuda` on one GPU of at most 24 GiB, the default
 single-request prefill step is capped at 2,048 tokens with this drafter.
@@ -821,7 +845,7 @@ Earlier full-model checks on December 4, 2026 used plain decoding or embedded MT
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json), M5 Pro with 48 GB: text and MTP measurements with 512-, 4K- and 16K-token prompts; the projector answered three of four image questions correctly.
 - [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json), RTX A5000 with 24 GB: text, concurrent serving and single-stream MTP measurements; GSM8K scored 49 of the first 50 test questions.
-- [TensorAgent catalog entry](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs): seven chat scenarios passed in the Debug Mac app on an M5 Pro, using the app's `q4_0` cache setting and the projector. This does not establish Windows or physical-iOS coverage.
+- [TensorAgent catalog entry](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs): seven chat scenarios passed in the Debug Mac app on an M5 Pro, using the `q4_0` cache the app had then and the projector. This does not establish Windows or physical-iOS coverage.
 
 The [validation harness](../../eng/validation/qwen4/README.md) provides repeatable
 throughput, quality, multi-turn cache and tool-loop probes. The recorded checks

@@ -708,7 +708,7 @@ TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
 |------|-------|----------------------|
 | [`agent-qwen3.8-27b.json`](agent-qwen3.8-27b.json) | Qwen3.8-27B (UD-Q4_K_XL, 16.4 GB) | Off — the embedded NextN head measured only ~1.04× |
 | [`agent-qwen3.6-35b-a3b.json`](agent-qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B MoE (UD-IQ2_XXS, 11 GB) | Off — MTP measured **2× slower** on this MoE |
-| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | Optional DFlash2 Q8_0 download, shared with the service presets. The runtime uses up to four proposals with a 0.35 cumulative confidence gate. Pass `--no-spec` to skip the configured draft |
+| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | **On** — the optional DFlash2 Q8_0 drafter (0.43 GB), shared with the service presets: up to seven proposals a step, the number chosen from step costs measured once on the machine. Pass `--no-spec` to skip it |
 | [`agent-muse-glimmer-1.5-30b.json`](agent-muse-glimmer-1.5-30b.json) | Muse-Glimmer 1.5 30B (INT4 as Q4_K, 15.7 GB) + vision | **On** — the DFlash 2 drafter with the engine's own window; the engine parks it where it does not pay |
 | [`agent-gemma-4-12b.json`](agent-gemma-4-12b.json) | Gemma-4 12B (QAT UD-Q4_K_XL, 6.3 GB) | **On** — MTP draft head, auto window 7 |
 | [`agent-gemma-4-26b-a4b.json`](agent-gemma-4-26b-a4b.json) | Gemma-4 26B-A4B MoE (QAT UD-Q4_K_XL, 13.3 GB) | Off — no Metal MoE measurement exists yet |
