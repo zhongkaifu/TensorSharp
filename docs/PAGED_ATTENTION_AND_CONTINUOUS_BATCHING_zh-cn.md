@@ -404,6 +404,9 @@ Qwen4-35B-A3B 需要测量时为五次，26B-A4B 读取成本表时为一次）�
 并另存一个文件。加载日志会写明是哪种情况：`Speculation costs: measured in N ms, written to PATH` 或 `Speculation costs: read PATH`。
 删除该文件即可重新测量。
 
+服务器运行期间由 Web UI 或某个请求换上的模型，也用同样的方式读取或测量成本表；TensorAgent 在电脑上加载带草稿器的目录模型时也是如此（成本表放在
+应用自己的数据目录里）。在手机上，应用不做测量，使用投机器自己的窗口和门限。
+
 **在容器中**，主目录每次启动都是新的，因此每次启动都会测量。请把成本表的目录放在服务器用户可写的挂载上：新建的命名卷属于 root，而
 `TensorSharp.Server.Host/Dockers` 的镜像以 uid 1000 运行。启动所用方法与 CUDA 内核的记录也可以放到同一个挂载上
 （`TENSORSHARP_JIT_PROFILE_DIR`；默认在服务器二进制旁，也就是容器自己的可写层里）：

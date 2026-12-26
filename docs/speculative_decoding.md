@@ -1190,7 +1190,9 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   name of each GPU the model runs on (a host with different cards keeps a table for each), the most sequences the
   scheduler runs at once and the build. Later launches read it (the load line
   `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
-  again. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
+  again. A model that the Web UI or a request makes a running server load gets its table the same way, and so does one
+  that TensorAgent loads with a drafter of its catalog on a computer (it keeps the tables in its own data folder); on a
+  phone the app does not measure, and the speculator's own window and gate apply. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
   with DFlash2 on an M5 Pro (`ggml_metal`): plain step 14.1 ms; verify 14.4 / 18.0 / 19.8 / 21.3 / 22.6 / 24.0 / 25.3 /
   26.4 ms for 1 to 8 rows, 30.0 for 9, 31.4 for 12, 34.7 for 16; a draft pass 2.3 to 2.6 ms for 1 to 7 tokens.
 - **Steps of several sequences** are measured too, because a step of four requests is not a step of one request

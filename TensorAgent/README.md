@@ -1874,7 +1874,9 @@ bytes are moving, which buys a while rather than an exemption — long enough to
 at a message, not long enough for five gigabytes. What makes that survivable is that
 nothing is ever lost: every file is written through its `.part`, so a transfer the
 system does eventually stop resumes from the byte it reached, and the app restarts it
-by itself when it comes back to the foreground. The user never taps twice.
+by itself when it comes back to the foreground. The user never taps twice. The one thing
+that starts over is a partial file of another upload: when a new build of the app names a
+newer revision of a file, the bytes kept of the older one are of no use to it.
 
 A file that another installed entry already holds byte for byte (the same pinned size and
 SHA-256) is hard-linked from there rather than downloaded, before the first transfer

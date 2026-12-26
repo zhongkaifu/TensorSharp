@@ -6122,7 +6122,9 @@ namespace TensorSharp.Models
 
         /// <summary>Rows a decode attention window grows by: 64 on Metal, whose padded tail costs
         /// more than a replay rebuild every 64 tokens (measured with Qwen 3.5's fused decode); 256
-        /// (the flash-attention KV stride) elsewhere.</summary>
+        /// (the flash-attention KV stride) elsewhere. An attention the executor runs as one node of its own
+        /// (<see cref="IGraphExecutor.TakesStepAttention"/>) is planned for the whole cache: neither this nor
+        /// TS_DECODE_WINDOW_ROWS applies to it.</summary>
         private int DecodeWindowStep => DecodeWindowRowsOverride > 0 ? DecodeWindowRowsOverride : DecodeWindowRows(GraphExecutor?.Capabilities.DecodeWindowRows ?? 256);
 
         /// <summary>The bucket a decode row's or verify window's attention window is padded to, given the executor's
