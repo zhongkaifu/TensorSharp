@@ -91,11 +91,11 @@ public sealed class AppSettings
     /// on the table. q4_0 by default because that is the trade a phone should make.
     /// </para>
     /// <para>
-    /// A REQUEST, not a guarantee. Architectures whose attention cannot read a
-    /// block-quantized cache refuse it at load and use f16 instead -- Gemma 4, whose
-    /// sliding-window layers keep a circular cache with float-only helpers, and
-    /// GPT-OSS, which keeps f16 for q4_0 (and takes q8_0 on the GGML backends only)
-    /// -- so on those this setting changes nothing and is not allowed to.
+    /// A REQUEST, not a guarantee. Entries that a quantized cache slows down for little
+    /// memory keep their own format (<see cref="Catalog.CatalogModel.KeepsKvCacheDtype"/>:
+    /// Gemma 4, Qwen4, Qwen3.8 Flash Next), and architectures whose attention cannot read
+    /// the format refuse it at load and use f16 (GLM-5.3 Flash, Muse Spark; GPT-OSS for
+    /// q4_0, and for q8_0 outside the GGML backends).
     /// Read at model construction, so a change applies to the next model that loads.
     /// </para>
     /// </summary>
@@ -223,9 +223,10 @@ public sealed class AppSettings
 
     /// <summary>
     /// The settings a desktop install starts from: the phone's defaults with its memory
-    /// trades undone. The KV cache is 8-bit rather than 4-bit (near-lossless, and what the
-    /// catalog measured for the models that take a quantized cache; the ones that cannot
-    /// read one use FP16 whatever this says), a reply may run to 8,192 tokens, which a
+    /// trades undone. The KV cache is 8-bit rather than 4-bit (near-lossless: Qwen3.5 9B,
+    /// Muse Glimmer 1.5 and Nemotron 3.5 Lightning decoded about 1% slower from it than from
+    /// FP16; entries that lose more, and models that cannot read one, use FP16 whatever this
+    /// says), a reply may run to 8,192 tokens, which a
     /// reasoning model can spend before its answer starts, and a command gets five
     /// minutes, which a package or browser install on a desktop needs. Used only when
     /// there is no settings file yet: what the user saves always wins.

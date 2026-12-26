@@ -84,15 +84,21 @@ public static class EngineMemoryPolicy
     /// whatever the PREVIOUS model set still in force.
     /// </para>
     /// <para>
+    /// An entry that keeps its own format (<see cref="CatalogModel.KeepsKvCacheDtype"/>) is
+    /// the exception, and the Settings screen says that some models ignore the choice.
+    /// </para>
+    /// <para>
     /// Asking is all this does. A family that cannot read a block-quantized cache
     /// refuses it during model construction and substitutes f16
     /// (<c>ModelBase.RefuseUnsupportedBlockQuantizedKvCache</c>), which is why a global
-    /// q4_0 is safe to default to even though half this catalog is Gemma 4.
+    /// q4_0 is safe to default to.
     /// </para>
     /// </summary>
     public static string ResolveKvCacheDtype(CatalogModel model, AppSettings? settings)
     {
         ArgumentNullException.ThrowIfNull(model);
+        if (model.KeepsKvCacheDtype)
+            return model.KvCacheDtype;
         string? chosen = settings?.KvCacheDtype?.Trim();
         if (!string.IsNullOrEmpty(chosen))
         {

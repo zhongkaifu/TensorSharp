@@ -77,6 +77,7 @@
   "models.action.retry": "再試行",
   "models.action.addVision": "画像認識を追加",
   "models.action.addDraft": "ドラフトを追加 · {size} GB",
+  "models.action.updateDraft": "ドラフトを更新 · {size} GB",
   "models.action.addIngredients": "Ingredientsを追加 · {size} GB",
   "models.action.delete": "削除",
   "models.alert.cellular.title": "Wi-Fi を待っています",

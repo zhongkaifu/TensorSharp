@@ -28,7 +28,7 @@
   "settings.generation.context.unknown": "输入和输出上下文窗口由加载的模型决定。",
   "settings.generation.kvCache.title": "KV 缓存精度",
   "settings.generation.kvCache.detail": "对话的键值缓存的存储方式。在手机上，它通常占已加载模型内存用量的一大半，因此选择 Q4 比这里其他选项节省的内存更多。",
-  "settings.generation.kvCache.note": "KV 缓存精度在下次加载模型时生效，因为缓存会随模型一起分配。有些模型的注意力机制无法读取量化缓存，因此会忽略此设置并始终使用 FP16；引擎会自动替换，不会因此失败。",
+  "settings.generation.kvCache.note": "KV 缓存精度在下次加载模型时生效，因为缓存会随模型一起分配。有些模型会忽略此设置并始终使用 FP16：它们的注意力机制无法读取量化缓存，或者像 Qwen4 那样，不量化时更快。",
   "settings.generation.toolTimeout.title": "工具超时",
   "settings.generation.toolTimeout.detail": "命令在被停止前可运行的秒数。",
   "settings.generation.reasoning.title": "默认显示推理过程",

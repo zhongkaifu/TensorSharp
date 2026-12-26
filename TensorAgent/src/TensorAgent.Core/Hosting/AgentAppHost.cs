@@ -2528,6 +2528,12 @@ public sealed class AgentAppHost : IDisposable
     public bool CatalogDraftHeadAttached => _loadedCatalogDraftPath is not null && DraftHeadAttached
         && ModelService.DraftHeadActivationError is null;
 
+    /// <summary>Whether the attached draft is the file a load would attach now. False when none is attached, and
+    /// after a newer release of it was downloaded: the engine keeps the one it loaded until the next load.</summary>
+    public bool InstalledDraftHeadAttached => CatalogDraftHeadAttached && LoadedCatalogModel() is { } model
+        && string.Equals(_loadedCatalogDraftPath,
+            InstalledDraftPath(model, Path.GetDirectoryName(ModelService.LoadedModelPath)!), StringComparison.Ordinal);
+
     /// <summary>
     /// Switch speculation on or off for the running engine without touching the saved
     /// settings - what the on-device benchmark does between its passes. Returns a
@@ -2551,8 +2557,7 @@ public sealed class AgentAppHost : IDisposable
             ? InstalledDraftPath(loadedModel, Path.GetDirectoryName(ModelService.LoadedModelPath)!)
             : model is null ? null : Models.CompanionPath(model, CatalogFileRole.Draft);
         string note = SpeculationPolicy.PrepareLoad(settings, draftHead);
-        bool draftAttached = CatalogDraftHeadAttached
-            && string.Equals(_loadedCatalogDraftPath, draftHead, StringComparison.Ordinal);
+        bool draftAttached = CatalogDraftHeadAttached && IsLoadedDraftOf(model, _loadedCatalogDraftPath, draftHead);
         string algorithm = SpeculationPolicy.ChooseAlgorithm(draftAttached);
         string tuning = SpeculationPolicy.ApplyDraftTuning(model?.DraftTuning,
             draftAttached && string.Equals(algorithm, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase));
@@ -2562,13 +2567,20 @@ public sealed class AgentAppHost : IDisposable
         return account;
     }
 
+    /// <summary>
+    /// Whether the draft the engine loaded is the one the entry has on disk, in whatever release: a download of a
+    /// newer release replaces the file under the running engine, which goes on with the draft it loaded.
+    /// </summary>
+    internal static bool IsLoadedDraftOf(CatalogModel? model, string? loadedPath, string? installedPath) =>
+        loadedPath is not null && installedPath is not null
+        && string.Equals(Path.GetDirectoryName(loadedPath), Path.GetDirectoryName(installedPath), StringComparison.Ordinal)
+        && model?.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft) is { } draft
+        && draft.IsNamed(Path.GetFileName(loadedPath));
+
     private static string? InstalledDraftPath(CatalogModel model, string directory)
     {
         CatalogFile? draft = model.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft);
-        if (draft is null)
-            return null;
-        string path = Path.Combine(directory, draft.FileName);
-        return File.Exists(path) && new FileInfo(path).Length == draft.Bytes ? path : null;
+        return draft is null ? null : ModelStore.InstalledPath(directory, draft);
     }
 
     private int _speculationBenchStarted;

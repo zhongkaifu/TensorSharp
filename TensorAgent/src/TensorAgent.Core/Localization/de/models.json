@@ -77,6 +77,7 @@
   "models.action.retry": "Erneut versuchen",
   "models.action.addVision": "Bildverarbeitung hinzufügen",
   "models.action.addDraft": "Entwurfsmodell hinzufügen · {size} GB",
+  "models.action.updateDraft": "Entwurfsmodell aktualisieren · {size} GB",
   "models.action.addIngredients": "Ingredients hinzufügen · {size} GB",
   "models.action.delete": "Löschen",
   "models.alert.cellular.title": "Warten auf WLAN",

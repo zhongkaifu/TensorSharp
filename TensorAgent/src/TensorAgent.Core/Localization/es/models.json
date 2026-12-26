@@ -77,6 +77,7 @@
   "models.action.retry": "Reintentar",
   "models.action.addVision": "Añadir visión",
   "models.action.addDraft": "Añadir borrador · {size} GB",
+  "models.action.updateDraft": "Actualizar borrador · {size} GB",
   "models.action.addIngredients": "Añadir Ingredients · {size} GB",
   "models.action.delete": "Eliminar",
   "models.alert.cellular.title": "Esperando wifi",

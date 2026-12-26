@@ -77,6 +77,7 @@
   "models.action.retry": "재시도",
   "models.action.addVision": "이미지 인식 추가",
   "models.action.addDraft": "드래프트 추가 · {size} GB",
+  "models.action.updateDraft": "드래프트 업데이트 · {size} GB",
   "models.action.addIngredients": "Ingredients 추가 · {size} GB",
   "models.action.delete": "삭제",
   "models.alert.cellular.title": "Wi-Fi 대기 중",

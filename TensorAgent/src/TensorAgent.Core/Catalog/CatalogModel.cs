@@ -88,7 +88,29 @@ public sealed record CatalogFile(
     string Url,
     long Bytes,
     string Sha256,
-    bool Optional = false);
+    bool Optional = false)
+{
+    /// <summary>
+    /// The releases earlier builds of the app installed for this file and that the model still works with. One that
+    /// is complete on disk serves until the current release replaces it (<see cref="ModelStore.InstalledPath(CatalogModel, CatalogFile)"/>),
+    /// so moving an entry to a newer upload neither asks a user to fetch gigabytes again nor silently drops the draft
+    /// head they had. A release that must go (wrong or broken bytes) is simply not listed.
+    /// <para>
+    /// A required file's earlier releases have its own name: the engine and the app find weights by that name.
+    /// </para>
+    /// </summary>
+    public IReadOnlyList<CatalogEarlierRelease> Earlier { get; init; } = Array.Empty<CatalogEarlierRelease>();
+
+    /// <summary>Whether <paramref name="fileName"/> is this file's name, in the current or an earlier release.</summary>
+    public bool IsNamed(string? fileName) =>
+        string.Equals(FileName, fileName, StringComparison.Ordinal)
+        || Earlier.Any(e => string.Equals(e.FileName, fileName, StringComparison.Ordinal));
+}
+
+/// <summary>A release of a <see cref="CatalogFile"/> that an earlier build of the app installed.</summary>
+/// <param name="FileName">The name it was stored under.</param>
+/// <param name="Bytes">Its exact size.</param>
+public sealed record CatalogEarlierRelease(string FileName, long Bytes);
 
 /// <summary>Model families the catalog knows; used for grouping in the UI and for
 /// family-specific defaults (thinking, sampling).</summary>
@@ -240,6 +262,12 @@ public sealed record CatalogModel
     /// <summary>KV cache dtype to request ("f16", "q8_0"); block-quantised caches halve KV memory
     /// where the family's fused paths accept them.</summary>
     public required string KvCacheDtype { get; init; }
+    /// <summary>
+    /// Load with <see cref="KvCacheDtype"/> whatever the app's K/V setting says. The setting trades speed for memory,
+    /// for models whose cache is a large part of what they cost. This is for an entry whose cache is small beside its
+    /// weights and whose fastest kernels read one format only.
+    /// </summary>
+    public bool KeepsKvCacheDtype { get; init; }
     /// <summary>
     /// Keep the phone's cache budget on the desktop as well (see
     /// <see cref="Hosting.EngineMemoryPolicy"/>): caches that start small and grow, at most a

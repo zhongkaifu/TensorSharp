@@ -23,7 +23,7 @@ public enum InstallState
     NotInstalled,
     /// <summary>Some required files are missing or partial.</summary>
     Partial,
-    /// <summary>Every required file is present at its expected size.</summary>
+    /// <summary>Every required file is present at its expected size, or in an earlier release that still serves.</summary>
     Installed,
 }
 
@@ -168,13 +168,27 @@ public sealed class ModelStore
     }
 
     /// <summary>Path of an installed optional/required companion by role, or null.</summary>
-    public string? CompanionPath(CatalogModel model, CatalogFileRole role)
+    public string? CompanionPath(CatalogModel model, CatalogFileRole role) =>
+        model.Files.FirstOrDefault(f => f.Role == role) is { } file ? InstalledPath(model, file) : null;
+
+    /// <summary>
+    /// The complete file on disk that serves as <paramref name="file"/>: the release the catalog names, else an
+    /// earlier one (<see cref="CatalogFile.Earlier"/>), else null.
+    /// </summary>
+    public string? InstalledPath(CatalogModel model, CatalogFile file) => InstalledPath(DirectoryFor(model), file);
+
+    internal static string? InstalledPath(string directory, CatalogFile file)
     {
-        CatalogFile? file = model.Files.FirstOrDefault(f => f.Role == role);
-        if (file is null)
-            return null;
-        string path = PathFor(model, file);
-        return IsComplete(path, file) ? path : null;
+        string path = Path.Combine(directory, file.FileName);
+        if (IsComplete(path, file))
+            return path;
+        foreach (CatalogEarlierRelease earlier in file.Earlier)
+        {
+            path = Path.Combine(directory, earlier.FileName);
+            if (IsComplete(path, earlier.Bytes))
+                return path;
+        }
+        return null;
     }
 
     public InstallState StateOf(CatalogModel model) => StateOf(model, DirectoryFor(model));
@@ -186,7 +200,7 @@ public sealed class ModelStore
         {
             if (file.Optional)
                 continue;
-            bool present = IsComplete(Path.Combine(directory, file.FileName), file);
+            bool present = InstalledPath(directory, file) is not null;
             any |= present;
             all &= present;
         }
@@ -196,7 +210,17 @@ public sealed class ModelStore
         return InstallState.NotInstalled;
     }
 
+    /// <summary>Whether the release the catalog names is complete on disk. An earlier one does not count here.</summary>
     public bool IsFileInstalled(CatalogModel model, CatalogFile file) => IsComplete(PathFor(model, file), file);
+
+    /// <summary>
+    /// Whether a download of the entry has to get <paramref name="file"/>. A required file that is installed in any
+    /// release stays as it is, because the download may be for a companion alone; an optional file is part of a
+    /// download because it was asked for, so it is brought to the current release.
+    /// </summary>
+    private static bool NeedsTransfer(string directory, CatalogFile file) => file.Optional
+        ? !IsComplete(Path.Combine(directory, file.FileName), file)
+        : InstalledPath(directory, file) is null;
 
     /// <summary>Bytes on disk for the entry, including partial files.</summary>
     public long InstalledBytes(CatalogModel model)
@@ -233,10 +257,9 @@ public sealed class ModelStore
         {
             if (!include(file))
                 continue;
-            string path = Path.Combine(directory, file.FileName);
-            if (IsComplete(path, file) || SharedCopy(model, file, root) is not null)
+            if (!NeedsTransfer(directory, file) || SharedCopy(model, file, root) is not null)
                 continue;
-            string part = ResumableDownloader.PartPath(path);
+            string part = ResumableDownloader.PartPath(Path.Combine(directory, file.FileName));
             long have = File.Exists(part) ? new FileInfo(part).Length : 0;
             remaining += Math.Max(0, file.Bytes - have);
         }
@@ -270,7 +293,8 @@ public sealed class ModelStore
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            Directory.CreateDirectory(DirectoryFor(model));
+            string directory = DirectoryFor(model);
+            Directory.CreateDirectory(directory);
             var wanted = model.Files
                 .Where(f => !f.Optional || (optionalRoles?.Contains(f.Role) ?? false))
                 .ToList();
@@ -279,10 +303,10 @@ public sealed class ModelStore
             var pending = new List<CatalogFile>();
             foreach (CatalogFile file in wanted)
             {
-                if (IsComplete(PathFor(model, file), file))
-                    doneBefore += file.Bytes;
-                else
+                if (NeedsTransfer(directory, file))
                     pending.Add(file);
+                else
+                    doneBefore += file.Bytes;
             }
 
             // Every link is made before the first transfer starts, not as each file's turn
@@ -306,6 +330,7 @@ public sealed class ModelStore
                 progress?.Report(new ModelDownloadProgress(
                     file.FileName, ++completed, pending.Count, doneBefore, total, 0, "downloading"));
                 Notify(path);
+                RemoveReplacedReleases(directory, file);
             }
 
             foreach (CatalogFile file in transfers)
@@ -319,6 +344,7 @@ public sealed class ModelStore
                 await _downloader.DownloadAsync(file.Url, path, file.Bytes, file.Sha256, fileProgress, ct).ConfigureAwait(false);
                 doneBefore += file.Bytes;
                 Notify(path);
+                RemoveReplacedReleases(directory, file);
             }
             progress?.Report(new ModelDownloadProgress(string.Empty, pending.Count, pending.Count, total, total, 0, "downloading"));
         }
@@ -326,6 +352,43 @@ public sealed class ModelStore
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Delete what earlier releases of <paramref name="file"/> left under other names once the current release is
+    /// complete. The Models list shows entries, not files, so a replaced draft head would otherwise keep its space
+    /// until the whole model is deleted. A file the running engine still has open may refuse to go (Windows); the
+    /// launch sweep, which runs before anything is loaded, takes it then.
+    /// </summary>
+    /// <returns>Bytes freed.</returns>
+    private static long RemoveReplacedReleases(string directory, CatalogFile file)
+    {
+        if (file.Earlier.Count == 0 || !IsComplete(Path.Combine(directory, file.FileName), file))
+            return 0;
+        long freed = 0;
+        foreach (CatalogEarlierRelease earlier in file.Earlier)
+        {
+            if (string.Equals(earlier.FileName, file.FileName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            string replaced = Path.Combine(directory, earlier.FileName);
+            foreach (string path in new[] { replaced, ResumableDownloader.PartPath(replaced) })
+            {
+                try
+                {
+                    if (!File.Exists(path))
+                        continue;
+                    long bytes = new FileInfo(path).Length;
+                    File.Delete(path);
+                    freed += bytes;
+                    Console.WriteLine($"TensorAgent: removed {Path.GetFileName(path)}, which {file.FileName} replaced");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Console.WriteLine($"TensorAgent: could not remove the replaced {path}: {ex.Message}");
+                }
+            }
+        }
+        return freed;
     }
 
     /// <summary>
@@ -464,6 +527,10 @@ public sealed class ModelStore
     /// files whose space stays in use under the other name.
     /// </para>
     /// <para>
+    /// A folder a claimed entry keeps loses only the earlier releases that a complete current file replaced
+    /// (<see cref="CatalogFile.Earlier"/>), for the case that the download could not delete them itself.
+    /// </para>
+    /// <para>
     /// A retired entry that was re-pointed at another file of the same model has a successor
     /// (<see cref="ModelCatalog.Successors"/>), and the successor first takes over what it can
     /// still use (<see cref="CarryOver"/>): what is reclaimed is the superseded file, not the
@@ -492,7 +559,12 @@ public sealed class ModelStore
         {
             string id = Path.GetFileName(directory);
             if (known.Contains(id))
+            {
+                if (!IsLink(directory))
+                    freed += entries.First(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase))
+                        .Files.Sum(file => RemoveReplacedReleases(directory, file));
                 continue;
+            }
             if (!reclaimable.Contains(id))
             {
                 Console.WriteLine(
@@ -767,7 +839,9 @@ public sealed class ModelStore
         return null;
     }
 
-    private static bool IsComplete(string path, CatalogFile file)
+    private static bool IsComplete(string path, CatalogFile file) => IsComplete(path, file.Bytes);
+
+    private static bool IsComplete(string path, long bytes)
     {
         if (!File.Exists(path)) return false;
         var info = new FileInfo(path);
@@ -775,7 +849,7 @@ public sealed class ModelStore
         // FileInfo.Length describes the link itself, rather than the model bytes.
         if (info.LinkTarget is not null && info.ResolveLinkTarget(true) is FileInfo target)
             info = target;
-        return info.Length == file.Bytes;
+        return info.Length == bytes;
     }
 
     private void Notify(string path)

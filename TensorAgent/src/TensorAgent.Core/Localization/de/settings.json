@@ -28,7 +28,7 @@
   "settings.generation.context.unknown": "Das geladene Modell bestimmt das Eingabe- und Ausgabekontextfenster.",
   "settings.generation.kvCache.title": "KV-Cache-Präzision",
   "settings.generation.kvCache.detail": "So wird der Schlüssel-/Wert-Cache des Gesprächs gespeichert. Auf einem Telefon beansprucht er oft mehr als die Hälfte des Speichers eines geladenen Modells; Q4 spart hier deshalb mehr Speicher als jede andere Option.",
-  "settings.generation.kvCache.note": "Die KV-Cache-Präzision gilt beim nächsten Laden eines Modells; dann wird der Cache angelegt. Manche Modelle ignorieren sie und nutzen immer FP16, weil ihre Attention keinen quantisierten Cache lesen kann. Die Engine wechselt dann das Format, statt fehlzuschlagen.",
+  "settings.generation.kvCache.note": "Die KV-Cache-Präzision gilt beim nächsten Laden eines Modells; dann wird der Cache angelegt. Manche Modelle ignorieren sie und nutzen immer FP16: Ihre Attention kann keinen quantisierten Cache lesen oder ist, wie bei Qwen4, ohne ihn schneller.",
   "settings.generation.toolTimeout.title": "Zeitlimit für Werkzeuge",
   "settings.generation.toolTimeout.detail": "Sekunden, bevor ein Befehl gestoppt wird.",
   "settings.generation.reasoning.title": "Gedankengang standardmäßig anzeigen",

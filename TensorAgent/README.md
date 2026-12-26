@@ -326,7 +326,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 
 | Model | Modalities | Required artifact(s) | Minimum system RAM tier | Source |
 | --- | --- | --- | --- | --- |
-| Gemma 4 E2B (Q8_0) | text, image, audio, video | download: 4,967,497,152-byte main GGUF + 557,368,064-byte projector | 12 GB | `ggml-org/gemma-4-E2B-it-GGUF` |
+| Gemma 4 E2B (Q8_0) | text, image, audio, video | download: 4,967,491,520-byte main GGUF + 557,368,096-byte projector; 97,817,696-byte draft optional | 12 GB | `ggml-org/gemma-4-E2B-it-GGUF` |
 | Gemma 4 E4B (IQ4_XS) | text, image, audio, video | download: 4,715,416,704-byte main GGUF + 559,874,816-byte projector; 98,653,280-byte draft optional | 12 GB | `unsloth/gemma-4-E4B-it-GGUF` + `ggml-org/gemma-4-E4B-it-GGUF` (projector and draft) |
 | Bonsai 2 27B (PTQ1_0) | text; image with optional projector | download: 5,946,648,928-byte main GGUF; 629,246,976-byte projector optional | 16 GB | `prism-ml/Ternary-Bonsai-2-27B-gguf` |
 | Qwen3.5 9B (IQ4_XS) | text; image and video with optional projector | download: 5,168,653,536-byte main GGUF; 918,166,080-byte projector optional | 12 GB | `unsloth/Qwen3.5-9B-GGUF` |
@@ -335,7 +335,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | Qwen3.8 27B (UD-IQ3_XXS) | text; image and video with optional projector | download: 10,934,860,704-byte main GGUF; 931,146,432-byte BF16 projector and 1,143,006,816-byte DFlash2 Q4_K_M drafter optional (the files of [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json)) | 32 GB | `unsloth/Qwen3.8-27B-GGUF` + `z-lab/Qwen3.8-27B-DFlash2-GGUF` |
 | Muse-Glimmer 1.5 30B (INT4 as Q4_K) | text; image and video with optional projector | download: 15,686,273,440-byte main GGUF; 1,664,293,760-byte projector and 1,883,980,192-byte DFlash 2 drafter optional (the files of [`muse-glimmer-1.5-30b.json`](../config/muse-glimmer-1.5-30b.json)) | 32 GB | `meta-models/Muse-Glimmer-1.5-30B-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
-| Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` |
+| Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector and 431,126,016-byte DFlash2 Q8_0 drafter optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` + `maternion/Qwen4-35B-A3B-DFlash2-GGUF` |
 | Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: three shards of 10,946,624, 49,979,779,296 and 28,878,402,944 bytes (78.9 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,624, 49,988,981,792 and 24,538,827,360 bytes (74.54 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen-Image 2.1 (Q4_K_M) | text or a photo in, a picture out | download: 4,189,343,904-byte DiT + 5,027,784,800-byte Qwen3-VL-8B text encoder + 675,509,688-byte VAE + 1,159,029,824-byte vision projector | 24 GB | `Abiray/Qwen-Image-2.1-GGUF` + `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `Comfy-Org/Qwen-Image-2.1` |
@@ -383,7 +383,8 @@ restart the app after editing). It cannot exceed the verified model window.
 **Reply output limit** only sets how many new tokens may be generated. Even with a
 full logical window, very long requests need enough runtime memory and longer
 prefill; the default is not a full-window benchmark. Each entry also carries a K/V cache
-precision that the "KV cache precision" setting overrides, and its model card's
+precision, which the "KV cache precision" setting overrides unless the entry keeps its own
+(Gemma 4, Qwen4 and Qwen3.8 Flash Next keep FP16), and its model card's
 sampling values (for Bonsai 2 27B, the publisher's thinking-mode recommendation:
 temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; for Qwen3.8 Flash Next, the
 `general.sampling` values its GGUF carries: temperature 1.0, top-k 20, top-p 0.95,
@@ -391,8 +392,8 @@ min-p 0). The Bonsai 2 card is marked Experimental: Bonsai2 has not been validat
 iOS. Both Qwen3.8 Flash Next entries are Experimental and read most of their weights
 from SSD: how fast they answer depends on the available page cache and the SSD. Both
 support thinking, load a 262,144-token logical context by default, and use
-`LeanCaches` to limit the app's initial allocation. The catalog suggests FP16 K/V
-when the user has not chosen another precision. Their license is
+`LeanCaches` to limit the app's initial allocation. Their K/V cache is FP16 whatever
+the setting says. Their license is
 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE).
 The `qwen3.8-flash-next-iq1m` entry was validated through TensorAgent's catalog load
 path (`AgentAppHost.UseModel`) and Web UI HTTP/SSE on Windows with an RTX 3080 Laptop
@@ -428,6 +429,13 @@ whose optional projector is missing, **Add vision** downloads just the projector
 **Add draft** independently downloads its optional speculative model. Adding a companion
 to the selected model reloads it so the new file is used; speculation still follows the
 Speculative decoding setting and the engine’s backend/sampler capability checks.
+
+**When an entry moves to a newer release of a file**, a model that is already installed
+keeps working. The entry lists the earlier releases that still serve (`CatalogFile.Earlier`),
+so the app neither calls the model incomplete nor downloads gigabytes again for weights that
+answer the same. An optional companion is offered in its newer release instead: the button
+then reads **Update draft**, the installed one serves until it is pressed, and its file is
+deleted once the new one is complete.
 
 **Pictures.** With Qwen-Image 2.1 loaded, a message is a description of a picture, or,
 with a photo attached, what to change about it. A follow-up with no attachment is read
@@ -972,9 +980,11 @@ was removed rather than left there implying it was.
 
 The rest of Settings, with its defaults: the reply output limit (256 to 262,144 new
 tokens, 2,048 by default); KV cache precision (FP16, Q8 or Q4, Q4 by default — it
-overrides the catalog entry's precision and applies at the next model load, and Gemma 4,
-whose attention cannot read a block-quantized cache, and Qwen3.8 Flash Next, whose engine
-reads only F16/F32 K/V, use FP16 whatever it says); the
+overrides the catalog entry's precision and applies at the next model load, but Gemma 4,
+Qwen4 and Qwen3.8 Flash Next use FP16 whatever it says. On an M5 Pro Gemma 4 E4B and Qwen4
+decoded 4 to 11% slower from a quantized cache, which saves little beside their weights, and
+Flash Next runs on Qwen4's kernels; Qwen3.5 9B, Muse Glimmer 1.5 and Nemotron 3.5 Lightning
+lost about 1%, so for the others the setting counts); the
 tool timeout (10 to 600 s in steps of 10, 120 by default); "Show reasoning by default"
 (off); "Reasoning effort" (Model default; Low, Medium, High or Extra high: a new chat
 thinks at that level and a saved chat keeps its own — a model whose chat template reads the
@@ -1675,8 +1685,20 @@ the 48 GB tier, measured the same way on the same M5 Pro with the app's default 
 | prompt reuse, follow-up / new chat | 99.7% / 99.7% |
 | app footprint at its highest, beside the weights | 5.5 GB beside the 24.7 GB trunk |
 
-24.7 + 5.5 GB and about 5 GB for macOS is about 35 GB, so the entry needs 48 GB rather than 32. The GGUF's built-in MTP
-head is not a catalog draft file, so the app speculates with n-gram, as above.
+24.7 + 5.5 GB and about 5 GB for macOS is about 35 GB, so the entry needs 48 GB rather than 32.
+
+Those numbers predate the entry's DFlash2 drafter and the F16 cache it now keeps. With the drafter installed the app
+speculates with it instead of n-gram, and the engine chooses how many tokens to draft at every step. Both follow a
+measurement of 2026-12-25 on the same M5 Pro (the server with the app's settings, five greedy texts of 256 tokens, two
+rounds each, tok/s):
+
+| Cache and draft limit | code | prose | Chinese | rewriting a given text | binary search tree |
+| --- | --- | --- | --- | --- | --- |
+| F16, the engine's own limit (the app now) | 136 / 125 | 92 / 90 | 85 / 91 | 377 / 379 | 219 / 224 |
+| Q8, the engine's own limit | 126 / 108 | 86 / 89 | 82 / 81 | 347 / 343 | 205 / 189 |
+| Q8, at most 4 drafts and a fixed gate (the desktop app before) | 125 / 109 | 96 / 88 | 86 / 82 | 181 / 180 | 170 / 168 |
+
+An 8-bit cache would save 0.3 GB in a full 32K window.
 
 ## Layout
 

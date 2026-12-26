@@ -44,6 +44,7 @@ public static partial class ModelCatalog
             // Desktop window 32,768.
             KvBytesPerToken = 5 * 2 * 512 * 2 * 2,
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             LeanCaches = true,
             Sampling = new CatalogSampling(1.0f, 64, 0.95f, 0.0f),
             SupportsThinking = true,
@@ -81,6 +82,7 @@ public static partial class ModelCatalog
             // Beside 18 GB of weights the 32 GB tier affords 20,480 on a desktop.
             KvBytesPerToken = 10 * 4 * 512 * 2 * 2,
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             LeanCaches = true,
             Sampling = new CatalogSampling(1.0f, 64, 0.95f, 0.0f),
             SupportsThinking = true,

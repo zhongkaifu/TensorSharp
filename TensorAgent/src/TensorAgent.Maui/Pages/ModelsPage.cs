@@ -364,7 +364,7 @@ public sealed class ModelsPage : ContentPage
         {
             _rows.Add(new ModelRow(
                 model, _app.Models, selected, deviceGB, _app.Downloads.StatusOf(model.Id),
-                loadedModel, visionReady, _app.CatalogDraftHeadAttached, _app.Paths.DeviceClass));
+                loadedModel, visionReady, _app.InstalledDraftHeadAttached, _app.Paths.DeviceClass));
         }
         if (_loadingModelId is not null)
             _rows.FirstOrDefault(r => r.Model.Id == _loadingModelId)?.BeginLoading();
@@ -1057,7 +1057,10 @@ public sealed class ModelRow : BindableObject
     public bool NeedsDraft { get; private set; }
     public long DraftBytesRemaining { get; private set; }
     public bool DraftActivationRequired { get; }
-    public string AddDraftLabel => Loc.T("models.action.addDraft", ("size", Gb(DraftBytesRemaining)));
+    /// <summary>The draft on disk is an earlier release of the entry's file.</summary>
+    public bool HasEarlierDraft { get; private set; }
+    public string AddDraftLabel => Loc.T(HasEarlierDraft ? "models.action.updateDraft" : "models.action.addDraft",
+        ("size", Gb(DraftBytesRemaining)));
     public bool NeedsIngredients { get; private set; }
     public long IngredientsBytesRemaining { get; private set; }
     public string AddIngredientsLabel => Loc.T("models.action.addIngredients", ("size", Gb(IngredientsBytesRemaining)));
@@ -1289,9 +1292,11 @@ public sealed class ModelRow : BindableObject
 
         VisionBytesRemaining = NeedsVisionProjector
             ? store.RemainingBytes(Model, new[] { CatalogFileRole.Projector }) : 0;
+        // An earlier release of the draft still speculates; the button then offers the current one.
         NeedsDraft = IsInstalled
-            && Model.Files.Any(f => f.Role == CatalogFileRole.Draft && f.Optional)
-            && store.CompanionPath(Model, CatalogFileRole.Draft) is null;
+            && Model.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft && f.Optional) is { } draft
+            && !store.IsFileInstalled(Model, draft);
+        HasEarlierDraft = NeedsDraft && store.CompanionPath(Model, CatalogFileRole.Draft) is not null;
         DraftBytesRemaining = NeedsDraft
             ? store.RemainingBytes(Model, new[] { CatalogFileRole.Draft }) : 0;
         NeedsIngredients = IsInstalled

@@ -83,6 +83,7 @@ public static partial class ModelCatalog
     // download them from. The repository replaced its UD-Q2_K_XL and UD-IQ1_M files on 2026-11-04, so main no
     // longer serves these shards.
     private const string FlashNextCommit = "766911a6b7369840a91dbcd95f9f997acaab6cd6";
+    private const string Gemma4E2bCommit = "2a8538c2e2d4687953a86c422c7c623cfd022880";
 
     public static IReadOnlyList<CatalogModel> BuiltIn { get; } = new[]
     {
@@ -94,17 +95,25 @@ public static partial class ModelCatalog
             Kind = CatalogArchitectureKind.Dense,
             Parameters = "catalog.model.gemma4E2b.parameters",
             Quantization = "Q8_0",
-            // ggml-org's upload of 2026-10-19 (6938c58e). Its 2026-11-08 and 2026-11-12 uploads changed both files.
+            // ggml-org's upload of 2026-11-12. Against its upload of 2026-10-19, which earlier builds installed, the
+            // weights carry Google's tokenizer correction (267 merges of 233 unused tokens gone) and the projector one
+            // more metadata key; the sampled tensors are equal, so an installed copy keeps serving.
             Files = new[]
             {
                 new CatalogFile(CatalogFileRole.Weights, "gemma-4-E2B-it-Q8_0.gguf",
-                    Hf("ggml-org/gemma-4-E2B-it-GGUF", "6938c58e698502037401a5f19f6905f2fb2f7dee", "gemma-4-E2B-it-Q8_0.gguf"),
-                    4_967_497_152, "996d08777aadc6bfd3c7375ef70ba25a0f55240075860754fdb18d6d860aa63a"),
+                    Hf("ggml-org/gemma-4-E2B-it-GGUF", Gemma4E2bCommit, "gemma-4-E2B-it-Q8_0.gguf"),
+                    4_967_491_520, "c36d5e6be0d91124d8b995f5ad4e1ab0d307f6d95cdd08308820350dbd96ad15")
+                {
+                    Earlier = new[] { new CatalogEarlierRelease("gemma-4-E2B-it-Q8_0.gguf", 4_967_497_152) },
+                },
                 new CatalogFile(CatalogFileRole.Projector, "mmproj-gemma-4-E2B-it-Q8_0.gguf",
-                    Hf("ggml-org/gemma-4-E2B-it-GGUF", "6938c58e698502037401a5f19f6905f2fb2f7dee", "mmproj-gemma-4-E2B-it-Q8_0.gguf"),
-                    557_368_064, "9406f99c16d68cda4f1f0552192dcc99021ea1fc6d2fd50b1dc3ccf30d04b292"),
+                    Hf("ggml-org/gemma-4-E2B-it-GGUF", Gemma4E2bCommit, "mmproj-gemma-4-E2B-it-Q8_0.gguf"),
+                    557_368_096, "042cc2561806cd3b5cb5efb25cab76911e3100c43cc09d854904f921924b1429")
+                {
+                    Earlier = new[] { new CatalogEarlierRelease("mmproj-gemma-4-E2B-it-Q8_0.gguf", 557_368_064) },
+                },
                 new CatalogFile(CatalogFileRole.Draft, "mtp-gemma-4-E2B-it-Q8_0.gguf",
-                    "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/b4243c156154b6dca9324415f8c7ccc098b4aed1/mtp-gemma-4-E2B-it-Q8_0.gguf",
+                    Hf("ggml-org/gemma-4-E2B-it-GGUF", Gemma4E2bCommit, "mtp-gemma-4-E2B-it-Q8_0.gguf"),
                     97_817_696, "c4fba8d43b40c9fab8c3db15ca6ef00fd28192208753f1f038269c176437068a", Optional: true),
             },
             Modalities = CatalogModalities.Image | CatalogModalities.Audio | CatalogModalities.Video,
@@ -116,9 +125,11 @@ public static partial class ModelCatalog
             // own a cache: 3 x 1 x 512 x 2 x 2 bytes. The sliding layers' 512-row rings
             // are a fixed 6 MiB. Desktop window 32,768.
             KvBytesPerToken = 3 * 1 * 512 * 2 * 2,
-            // f16: the cache the catalog was measured with. (The legacy Gemma 4 model declined a
-            // block-quantized cache; the shared runtime's model takes q8_0 too, at its own quality.)
+            // f16 whatever the setting says, in every Gemma 4 entry: the shared runtime reads a quantized cache too, but
+            // the E4B's Q8_0 decoded 5% slower with q8_0 and 7% slower with q4_0 (M5 Pro, 49.4 / 46.9 / 45.8 tok/s), to
+            // save at most 0.1 GB in the phone's 8K window.
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             Sampling = new CatalogSampling(1.0f, 64, 0.95f, 0.0f),
             SupportsThinking = true,
             License = GemmaLicense,
@@ -157,6 +168,7 @@ public static partial class ModelCatalog
             // sliding rings). On the 12 GB tier that affords a 16,384 desktop window.
             KvBytesPerToken = 4 * 2 * 512 * 2 * 2,
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             Sampling = new CatalogSampling(1.0f, 64, 0.95f, 0.0f),
             SupportsThinking = true,
             License = GemmaLicense,
@@ -401,8 +413,10 @@ public static partial class ModelCatalog
             WeightsPagedFromDiskBytes = 28_800_138_432 + 7_973_878_784,
             ContextLength = 32768,
             DeclaredContextLength = 262_144,
-            // f16: the qwen4exp span reads F16/F32 K/V only (sparse attention has no other path).
+            // f16 whatever the setting says: what these entries were measured with, and the only format that the fastest
+            // kernels of the sparse attention read (Qwen4, on the same runtime, decodes 4 to 11% slower with q8_0).
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             LeanCaches = true,
             // The publisher's sampling defaults (general.sampling).
             Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.0f),
@@ -456,9 +470,9 @@ public static partial class ModelCatalog
             // index key: about 27 KiB a token in f16.
             ContextLength = 32768,
             DeclaredContextLength = 262_144,
-            // f16, not q8_0: the engine's qwen4exp span reads F16/F32 K/V only, and with sparse
-            // attention it has no other path (a q8_0 request is turned into f16 at load).
+            // f16 whatever the setting says, as in the GSQ entry above.
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             LeanCaches = true,
             // The defaults the publisher embedded in the GGUF (general.sampling).
             Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.0f),
@@ -508,6 +522,7 @@ public static partial class ModelCatalog
             ContextLength = 32768,
             DeclaredContextLength = 262_144,
             KvCacheDtype = "f16",
+            KeepsKvCacheDtype = true,
             LeanCaches = true,
             Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.0f),
             SupportsThinking = true,
