@@ -1676,8 +1676,9 @@ public sealed class AgentAppHost : IDisposable
     ///
     /// <para>
     /// Not one pair, which is what this started as. <c>&lt;tool_call&gt;</c> is Qwen's
-    /// and the ChatML parsers'; Harmony (gpt-oss) writes channels, GLM writes its own
-    /// bracketed form, and Gemma writes <c>&lt;function=</c>. Handing a model back half
+    /// and the ChatML parsers', and Qwen4 now and then writes its calls as a
+    /// <c>&lt;function_calls&gt;</c> block instead; Harmony (gpt-oss) writes channels, GLM
+    /// writes its own bracketed form, and Gemma writes <c>&lt;function=</c>. Handing a model back half
     /// of any of those and asking it to carry on is asking it to finish a structure it
     /// cannot see the beginning of. The list is pinned by a test against
     /// <c>TensorSharp.Runtime/OutputParser.cs</c> so a new syntax cannot be added there
@@ -1689,6 +1690,7 @@ public sealed class AgentAppHost : IDisposable
         ("<tool_call>", "</tool_call>"),
         ("<|tool_call>", "</tool_call>"),
         ("<tool_call|>", "</tool_call>"),
+        ("<function_calls>", "</function_calls>"),
         ("<function=", "</function>"),
         ("<parameter=", "</parameter>"),
         ("<arg_key>", "</arg_key>"),
