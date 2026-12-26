@@ -113,8 +113,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Rows past the budget attend at most the budget's cells (the top blocks and the tail), so the backend
-        /// may attend only those: ggml-metal's sparse flash attention for decode and verify rows, TensorSharp's kernel
-        /// (tsm_qsa_attn) for a prompt chunk over a wide window.</summary>
+        /// may attend only those: ggml-metal's sparse flash attention for decode and verify rows, TensorSharp's kernels for a
+        /// prompt chunk (tsg_prompt_attn on the tensor API, else tsm_qsa_attn over a wide window).</summary>
         protected override int AttentionKvMax(GraphStep step, int layer, int s)
             => QsaRatio(layer) > 0 && Selects(step, layer, s) ? (int)Ple.QsaBudget : 0;
 
@@ -403,8 +403,8 @@ namespace TensorSharp.Models
         /// scheduler's 4,096-row steps at a 100K-token window needed ~1.5 GB of graph arena beside 18.6 GB of weights and the
         /// slot's caches, and a 24 GB A5000 (ggml_cuda) refused every 100K and 128K prompt. A step is capped to keep that near
         /// <see cref="QsaPromptSelectionBytes"/> (4,096 rows up to a ~19K window, 512 at 128K), as llama.cpp's 512-row
-        /// micro-batches keep its top_k_mask small. Metal's prompt kernels attend only the selected cells (tsm_qsa_attn), so
-        /// its steps keep their size.
+        /// micro-batches keep its top_k_mask small. Metal's prompt kernels attend only the selected cells (tsg_prompt_attn,
+        /// tsm_qsa_attn), so its steps keep their size.
         /// </summary>
         protected override int FamilyPromptStepTokens(int start, int remaining)
         {

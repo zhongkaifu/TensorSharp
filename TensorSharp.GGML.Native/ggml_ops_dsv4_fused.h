@@ -157,6 +157,13 @@ enum tsg_dsv4_fused_kind : int32_t
     // softmax(q k^T f0) v of q = src[0] F32 [D, T, H], k = src[1] and v = src[2], F16 or F32 [D, cells, HKV], all of any strides
     // -> F32 [D, H, T + metal_full_attention_rows], the result in the first T rows and the kernels' halves of k and v behind it.
     TSG_GRAPH_FULL_ATTENTION    = 49,
+    // Attention of a prompt's rows over F16 caches on ggml_metal (tsg_metal_prompt_attn.h; no other backend builds the node): softmax(q
+    // k^T f0 + mask) v of q = src[0] F32 [D, T, H], k = src[1], v = src[2] F16 [D, cells, HKV], of any strides, and the mask src[3]
+    // F16 [cells, T]; over the cells of a GGML_OP_TOP_K_MASK over that mask, the operands of it that i3 has a bit for follow: 1 the
+    // picks, 2 their scores, 4 the pools they name, 8 a row's further cells. With i2 1 the mask is causal, a row t seeing the cells
+    // [i1, i0 + t], and is not read (TSGgml_GraphCausalMasks sets the three at each run). -> F32 [D, H, T +
+    // metal_prompt_attention_rows], the result in the first T rows and the lists of the chosen cells behind it.
+    TSG_GRAPH_PROMPT_ATTENTION  = 50,
 };
 
 #define TSG_TOP_K_MAX 2048

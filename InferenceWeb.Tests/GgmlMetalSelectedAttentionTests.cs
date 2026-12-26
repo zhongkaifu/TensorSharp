@@ -7,6 +7,9 @@ using Half = System.Half;
 
 namespace InferenceWeb.Tests;
 
+/// <summary>The attention of a prompt's rows over chosen cells on the kernels for a GPU without Metal's tensor API (tsm_qsa_prompt.metal);
+/// where there is one, <see cref="MetalPromptAttentionTests"/>'s take it, so those are off here.</summary>
+[Collection(MetalStepKernelTests.Serial)]
 public sealed class GgmlMetalSelectedAttentionTests
 {
     private const int Dim = 256, Rows = 64, Cells = 131095, Width = 6;
@@ -22,6 +25,7 @@ public sealed class GgmlMetalSelectedAttentionTests
     public unsafe void ItIsTheSoftmaxOverTheChosenCells(int rows, int heads, int cacheHeads, int cells, int width)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using var parts = new MetalStepParts(0);
         var rng = new Random(rows * 7 + heads);
         float Unit() => (float)(rng.NextDouble() * 2 - 1);
         float[] queries = Enumerable.Range(0, heads * rows * Dim).Select(_ => Unit()).ToArray();
@@ -89,6 +93,7 @@ public sealed class GgmlMetalSelectedAttentionTests
     public unsafe void CompactsPickedCellsWithTheSameAttentionBitsAsTheMaterializedMask()
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using var parts = new MetalStepParts(0);
         using var environment = new NativeEnvScope();
         environment.Set("TS_METAL_QSA_ATTN", "1");
         var queries = new float[Rows * Dim];

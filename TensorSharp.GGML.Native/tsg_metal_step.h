@@ -37,7 +37,9 @@ enum MetalStepPart : int
                                 // keys of an index of its blocks: kernels of tsg_metal_step_attn.h
     METAL_STEP_FULL_ATTENTION = 64,   // attention without a mask, of more rows than a step's few (a picture tower's): kernels of
                                       // tsg_metal_full_attn.h, on the tensor API too
-    METAL_STEP_ALL = 127,
+    METAL_STEP_PROMPT_ATTENTION = 128,   // the attention of a prompt's rows over F16 caches, a causal one or over chosen cells: kernels
+                                         // of tsg_metal_prompt_attn.h, on the tensor API too
+    METAL_STEP_ALL = 255,
 };
 void metal_step_set_parts(int mask);   // -1: the default
 int metal_step_parts();

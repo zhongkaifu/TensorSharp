@@ -510,18 +510,9 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
                 "-DFILES=${TSM_KERNEL_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         DEPENDS ${TSM_KERNEL_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal kernels")
-    # The tensor-API kernels: a library of their own (Metal language 4.0), so a device or SDK without the tensor API keeps
+    # Strata's grouped expert GEMM for prompt chunks (tsm_moe_mm.metal) on the tensor API: a library of its own (Metal language
+    # 4.0) with ggml-common.h and quant.metal, compiled on first use where the tensor API runs, so a device or SDK without it keeps
     # every kernel above.
-    set(TSM_MPP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_qsa_attn_mm.metal")
-    set(TSM_MPP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsm_mpp_source.inc")
-    string(REPLACE ";" "\\;" TSM_MPP_FILES_ARG "${TSM_MPP_FILES}")
-    add_custom_command(OUTPUT "${TSM_MPP_INC}"
-        COMMAND ${CMAKE_COMMAND} -DOUT=${TSM_MPP_INC} -DVAR=kTsmMppSource -DMPP=1
-                "-DFILES=${TSM_MPP_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        DEPENDS ${TSM_MPP_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        COMMENT "Embedding the TensorSharp Metal tensor-API kernels")
-    # Strata's grouped expert GEMM for prompt chunks (tsm_moe_mm.metal) on the tensor API: a library of its own with
-    # ggml-common.h and quant.metal, compiled on first use where the tensor API runs.
     set(TSM_MOEMM_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/quant.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm.metal"
@@ -534,9 +525,9 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSM_MOEMM_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_moe_prompt_stage.cpp)
-    list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MPP_INC}" "${TSM_MOEMM_INC}")
+    list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MOEMM_INC}")
     set_source_files_properties(tsm/tsm_moe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
-        OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MPP_INC};${TSM_MOEMM_INC}")
+        OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MOEMM_INC}")
     # --diffusion-products int8 on the tensor API (tsg_metal_w8a8.mm): a library of its own with ggml-common.h's blocks,
     # compiled on first use where the tensor API runs.
     set(TSG_W8A8_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_w8a8.metal")
@@ -610,6 +601,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal full attention kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_full_attn.mm "${TSG_FULL_ATTN_INC}")
     set_source_files_properties(tsg_metal_full_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_FULL_ATTN_INC}")
+    # The attention of a prompt's rows on the tensor API (tsg_metal_prompt_attn.mm): a library of its own too.
+    set(TSG_PROMPT_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_attn.metal")
+    set(TSG_PROMPT_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_PROMPT_ATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_ATTN_INC} -DVAR=kTsgPromptAttnSource -DMPP=1
+                "-DFILES=${TSG_PROMPT_ATTN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_ATTN_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal prompt attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_attn.mm "${TSG_PROMPT_ATTN_INC}")
+    set_source_files_properties(tsg_metal_prompt_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_ATTN_INC}")
     # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm tsg_metal_encoder.mm)
     set_source_files_properties(tsg_metal_stream.mm tsg_metal_encoder.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

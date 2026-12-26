@@ -826,12 +826,16 @@ span 的图 arena 也在提示的各块重建之间保留。新建 Metal 缓冲�
 （`TS_METAL_QSA_ATTN_MIN_CELLS`）。
 
 第一版内核用 simdgroup 矩阵计算，单位工作量比 ggml 的 flash attention 慢约 3 倍：在 M5 上，ggml 的注意力运行在 Metal 4 tensor API（矩阵单元）上。
-该内核也改写到了这个 API 上（`tsm_qsa_attn_mm.metal`，`TS_METAL_QSA_ATTN_MM`）：采用 ggml tensor flash attention 的结构（四个 simdgroup 上
+该内核也改写到了这个 API 上：采用 ggml tensor flash attention 的结构（四个 simdgroup 上
 用 `matmul2d` 计算 Q.K^T 与 P.V，惰性重缩放，O 存于 cooperative tensor），所选 cell 的 key 与 value 收集到线程组内存。它以 Metal 语言 4.0 编译为
 独立的库，只在 M5 级设备上使用（ggml 的规则），因此没有该 API 的设备或 SDK 不影响其他内核，并回退到 simdgroup 内核。按 Flash Next 的形状
 （4096 token、24 个查询头对 2 个 kv 头、16K 窗口）每层 42 ms，此前 79 ms；与双精度参考相比误差 1.9e-4。
 相对 ggml 的 flash attention，每块：4K 窗口 +0.18 s，8K -0.20 s，12K -0.57 s，16K -0.97 s，因此这里的阈值为 8K。16K 冒烟测试：各块
 5.06 / 5.24 / 5.29 / 5.34 s，用 ggml 的注意力时为 5.06 / 5.44 / 5.86 / 6.31 s。
+
+（自 2026-12-25 起，M5 级 GPU 上提示的注意力是单独的一个节点 `tsg_prompt_attn`，因果掩码与所选 cell 都由它处理，窗口宽度不限：
+32 行（token，查询头）共用一个线程组，读取它们所选 cell 的并集。它取代了第二版内核；第一版仍用于没有 tensor API 的 GPU。见
+[qwen4_zh-cn.md](qwen4_zh-cn.md#ggml_metal-上提示的注意力)。）
 
 | 配置（同一客户端，DFlash2 Q4_K_M，3 次） | 短对话 | 长生成解码 | 4K TTFT | 16K TTFT | 多轮首轮 |
 | --- | --- | --- | --- | --- | --- |

@@ -256,12 +256,14 @@ the previous large-selection and mask paths. Real Qwen4 64K diagnostics produced
 the same 128 output token IDs as the previous host-selection path. These
 diagnostics do not change the public MLX loader policy.
 
-For GGML Metal prefill, the shared graph executor can expand a compatible
-`TopKMask` selection directly into sorted, deduplicated key lists. This skips
-materializing and scanning the selected mask, while retaining the original
-attention kernel and its accumulation order. `TS_METAL_QSA_COMPACT_PICKS=0`
-restores the mask-based compaction. All native code lives in TensorSharp; the
-fetched ggml dependency is unchanged.
+For GGML Metal prefill, the shared graph executor expands a compatible
+`TopKMask` selection directly into key lists. This skips materializing and
+scanning the selected mask. An M5-class GPU does so for
+[every prompt's attention](#a-prompts-attention-on-ggml_metal); on GPUs without
+the Metal 4 tensor API it keeps the original attention kernel and its
+accumulation order, and `TS_METAL_QSA_COMPACT_PICKS=0` restores the mask-based
+compaction. All native code lives in TensorSharp; the fetched ggml dependency is
+unchanged.
 
 The MLX executor also reuses the exact F32 scoring kernel across growing matrix
 dimensions with the same argument layout, instead of compiling a new specialization at each context width.
@@ -746,6 +748,37 @@ start with thinking off, unlike the upstream template's thinking-on default.
 The repository's [Qwen4 chat protocol tests](../../InferenceWeb.Tests/Qwen4ChatProtocolTests.cs)
 compare the GGUF template with Hugging Face reference renders and check this
 deliberate default difference.
+
+### A prompt's attention on `ggml_metal`
+
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), with the F16
+cache, a prompt's rows attend on a node of TensorSharp's own (`tsg_prompt_attn`).
+It takes a QSA layer over all of its cells and over the ones that the layer
+chose, at any window. Thirty-two rows of (token, query head) share a threadgroup
+and the cells that any of them sees, so a key or a value is read once for all of
+them; a cell that a row does not see has no weight in it. Neighbouring tokens
+choose much the same blocks: four of them chose 1.1 to 1.7 times one token's
+cells between them in an 11,000-token prompt. The node makes its lists from the
+selection itself, and the selected mask is never written out.
+
+Time to the first token of `UD-Q4_K_XL` with the
+[Metal preset](../../config/qwen4-35b-a3b.json) on the 48 GB M5 Pro, one request
+at a time, the attention's change alone:
+
+| Prompt tokens | ggml's flash attention, or the kernel before | This node |
+| ---: | ---: | ---: |
+| 2,489 | 878 ms | 847 ms |
+| 4,281 | 1,553 ms | 1,456 ms |
+| 6,743 | 2,405 ms | 2,147 ms |
+| 11,375 | 4,301 ms | 3,649 ms |
+
+It keeps the softmax weights as halves, so a row is within about 1e-3 of the
+exact one's typical size (5e-3 in a test with very sharp scores). Over 73,728 scored tokens of English and Chinese
+documents and of code, in windows of 4K and 12K, perplexity was 6.1620 with it
+and 6.1661 without; ggml's kernels alone gave 6.1655. The other models of the
+shared runtime take it for their causal and sliding masks too: on the same Mac
+their prompts became 0–5% faster. A `q8_0` or `q4_0` cache keeps ggml's flash
+attention, and so does `TS_METAL_STEP_KERNELS` without its part `128`.
 
 ## Speculative decoding and validation limits
 

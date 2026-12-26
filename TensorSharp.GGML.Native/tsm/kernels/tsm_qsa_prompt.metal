@@ -1,7 +1,7 @@
-// A QSA layer's attention for a prompt's rows over each row's chosen cells alone (TensorSharp's; TSG_METAL_SELECTED_ATTENTION,
-// tsm_moe.h): the choice as ascending lists of cells (tsm_qsa_compact from its attention mask, tsm_qsa_compact_picks from what it
-// was chosen from), the queries in halves (tsm_qsa_q_half), then the attention (tsm_qsa_attn; tsm_qsa_attn_mm.metal on the tensor
-// API).
+// A QSA layer's attention for a prompt's rows over each row's chosen cells alone, for devices without the tensor API (TensorSharp's;
+// TSG_METAL_SELECTED_ATTENTION, tsm_moe.h; tsg_prompt_attn.metal is the one with it): the choice as ascending lists of cells
+// (tsm_qsa_compact from its attention mask, tsm_qsa_compact_picks from what it was chosen from), the queries in halves
+// (tsm_qsa_q_half), then the attention (tsm_qsa_attn).
 
 constant constexpr uint kQsaThreads = 256;
 

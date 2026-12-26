@@ -252,7 +252,8 @@ over those cells. On the synthetic checkpoint it answers within 4.8e-5 of ggml's
 (`SelectedAttentionAnswersAsTheMaskedFlashAttention`, the window threshold lowered by a test hook). At 14,769 tokens
 the prompt takes 24.7-24.8 s against `Qwen4ExpModel`'s 23.5-24.3 s (two interleaved runs each). Decode at that
 length was 22.9-23.0 against 23.7-24.2 tok/s: the runtime pooled every block's indexer key again each step, where
-`Qwen4ExpModel` keeps the pooled keys.
+`Qwen4ExpModel` keeps the pooled keys. (Since 2026-12-25 an M5-class GPU runs a prompt chunk's attention on a node on the
+tensor API at any window, `tsg_metal_prompt_attn.h`; `tsm_qsa_attn` serves the other GPUs, over 12K cells or more.)
 
 The runtime keeps them too now (§2.3): a QSA cache row is [raw key | pooled key], each step pools only the blocks it
 completes (a decode or verify step its last ceil(count / ratio) complete blocks, the same values again, so its graph

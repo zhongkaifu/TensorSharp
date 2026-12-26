@@ -1011,9 +1011,13 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   read whose mix only dense products and routed experts take leaves it as their half rows. The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
   projections as halves and leave the gated output as the half rows its projection reads: the recurrence over blocks of 16
   rows, each block's 16 x 16 system solved and its rank-16 update of the state a product of halves, then the gated norm.
-  Elsewhere it is one node that scans row by row (`tsm_gdn_prompt`). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on
-  every mask row's finite cells) becomes, over a window of 8K cells or more, a node that compacts the mask into cell lists
-  and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and verify rows pass the bound to ggml
+  Elsewhere it is one node that scans row by row (`tsm_gdn_prompt`). A masked flash attention over F16 caches is a node on the tensor
+  API too (`tsg_metal_prompt_attn.h`), whatever the mask: 32 rows of (step row, query head) share a threadgroup and the cells that any
+  of them sees. A causal mask that comes as its pattern is not read; of a `TopKMask` the node takes the operands, lists each
+  threadgroup's cells from the picks, and the mask is never computed; another mask's values join the scores. Without the tensor
+  API, a flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every mask row's finite cells) becomes,
+  over a window of 12K cells or more, a node that compacts the mask into cell lists and attends only those (`tsm_qsa_compact`,
+  `tsm_qsa_attn`); decode and verify rows that the step's own attention does not take pass the bound to ggml
   (`ggml_flash_attn_ext_set_n_kv_max`). All of them are nodes of the graph (`owned_node`), encoded in the command buffers of
   ggml's nodes, their operands and results in the graph's memory. The region's ops are numbered but not built.
   Prompt chunks on Metal over an F16 or block-quantized cache also write K/V by index and attend its window padded to 64 rows
@@ -1034,9 +1038,10 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   `StepAttention` runs from the projections to the gated output: the norms and the rotary of Q and K, the writes into each sequence's
   F16 caches, the attention, the gate. Its tiles are 16 or 32 rows of (step row, query head) by 32 cells; a row attends the cells up to
   its own by the cells' order, so no mask is read; the exponentials follow each row's largest score so far, which spares a pass over the
-  scores; and a long window goes in shares of cells that run side by side and join weighted. It takes heads of 128 or 256 columns,
-  up to 16 rows of up to 64 sequences, and dense windows: layers that select cells keep ggml's flash attention, and
-  `BatchedQsaKeys` keeps their index in one node. A verify of 16 requests' 4-row windows of Qwen4-35B-A3B takes 81 ms with the node
+  scores; and a long window goes in shares of cells that run side by side and join weighted. It takes heads of 128 or 256 columns
+  and up to 16 rows of up to 64 sequences. In a layer that selects cells (`SelectedStepAttention`) the same node scores the blocks by
+  the row's index queries, keeps the best of them (of equal scores the earlier block) and attends those and the cells behind them;
+  `BatchedQsaKeys` keeps the index in one node. A verify of 16 requests' 4-row windows of Qwen4-35B-A3B takes 81 ms with the node
   and 89 ms with the ops, one of 16 requests' single rows 46.5 and 49.9 ms (M5 Pro). Over long windows the node is level with
   ggml-metal's flash attention: Qwen3.5-9B decodes 32.7-32.9 tok/s against 32.4-32.5 behind 1.7K tokens, and 25.7-26.7 against
   25.9-26.6 behind 34.7K. Since a row ends at its own cell, one window covers every sequence of the step and grows by 256 cells. With

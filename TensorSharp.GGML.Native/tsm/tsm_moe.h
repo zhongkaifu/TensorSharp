@@ -112,14 +112,11 @@ namespace tsm
     long long gdn_prompt_count();
 
     // ---- A QSA layer's attention for a prompt chunk over each token's chosen cells only (tsm_qsa_attn), instead of
-    // every cell of the window: the chosen cells of each row as an ascending list, then one threadgroup per (token, kv head),
-    // the kv head's query heads as the rows of the products (TSG_METAL_SELECTED_ATTENTION). 256-wide heads, up to 16 query heads
-    // a kv head. TS_METAL_QSA_ATTN=0 keeps ggml's flash attention; TS_METAL_QSA_ATTN_MIN_CELLS (default 8192 on the tensor API,
-    // 12288 otherwise) is the narrowest window.
+    // every cell of the window, where the device has no tensor API (tsg_metal_prompt_attn.h serves it there): the chosen cells of each
+    // row as an ascending list, then one threadgroup per (token, kv head), the kv head's query heads as the rows of the products
+    // (TSG_METAL_SELECTED_ATTENTION). 256-wide heads, up to 16 query heads a kv head. TS_METAL_QSA_ATTN=0 keeps ggml's flash
+    // attention; TS_METAL_QSA_ATTN_MIN_CELLS (default 12288) is the narrowest window.
     bool qsa_attn_supported(ggml_backend* backend, int head_dim, int n_head, int n_head_kv, int kv_type, int n_cells);
-    // Whether it runs on the Metal 4 tensor API here (tsm_qsa_attn_mm: an M5-class device; TS_METAL_QSA_ATTN_MM=0 keeps
-    // the simdgroup kernel). The default window threshold is 8192 cells then, 12288 otherwise.
-    bool qsa_attn_tensor_api(ggml_backend* backend);
     std::int64_t selected_attention_rows(std::int64_t T, int n_head, int n_head_kv, int width);   // the rows of its node, scratch and all
     bool selected_attention_run(ggml_backend* backend, ggml_tensor* node, bool wait);
     long long qsa_attn_count();

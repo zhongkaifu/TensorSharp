@@ -20,23 +20,22 @@ instantiates `moe.metal`'s kernels for DeepSeek V4.1 Flash 1214's formats; its I
 kernel's structure follow Strata's `df2_topk_part`, `df2_topk_merge` and `df2_select`
 (`metal/src/engine/msl/dflash2.metal`, same commit and terms), and the q5_K head uses the fragment mapping of Strata's
 `df2_mma8` on ggml's own blocks; its header lists the changes.
-`kernels/tsm_qsa_prompt.metal` (the attention over a QSA layer's chosen cells) is TensorSharp's own; `kernels/tsm_qsa_attn_mm.metal`
-(the attention on the Metal 4 tensor API) is TensorSharp's, structured after ggml's `kernels/fa_tensor.metal` (MIT) with
-the query heads as rows as in Strata's `qsa_attn_mm`.
+`kernels/tsm_qsa_prompt.metal` (the attention over a QSA layer's chosen cells) is TensorSharp's own.
 
 The rest of this directory is TensorSharp's own code under the repository's BSD-3-Clause license:
 `tsm_moe.mm` / `tsm_moe.h` (the plan, the dispatch geometry, the integration with the tiered MoE seams and the
 prompt-width nodes of ggml_metal's graphs), `kernels/tsm_moe_glue.metal` and `tsm_embed.cmake`. Two ideas in `tsm_moe.mm` follow
 Strata's `metal/src/mtl_rt.mm` (same MIT terms): the seams' host turns on a shared event (`run_graph_seg`), and the
-GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with its name changed. Six ideas follow
+GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with its name changed. These ideas follow
 [Splash](https://github.com/incoai/splash) (Apache License 2.0; no code of its was taken): a decode step's experts that are
 in place run while the missing ones are read (`seams_release_held`), the read-ahead's small pieces that a step's own reads
 overtake (`../ggml_ops_file_batches.cpp`), a prompt's experts read ahead of the pass that computes them, one layer
 beyond it (`../ggml_ops_moe_prompt_stage.cpp`), the tiles of a prompt's routed experts (`kernels/tsg_prompt_experts.metal`):
 one simdgroup's work each, weights decoded straight into the matrix unit's cooperative operand, the rows sorted by expert;
 a delta-net layer's recurrence over a prompt in blocks of 16 rows whose products run on the matrix units, on halves
-(`kernels/tsg_gdn_blocks.metal`), and a prompt's hyper-connection write that norms its streams for the next read in the pass
-that holds them (`kernels/tsg_step_rows.metal`).
+(`kernels/tsg_gdn_blocks.metal`), a prompt's hyper-connection write that norms its streams for the next read in the pass
+that holds them (`kernels/tsg_step_rows.metal`), and a prompt's attention whose neighbouring rows share a tile and all the cells
+that any of them chose (`kernels/tsg_prompt_attn.metal`).
 
 The kernels also read the i-quant grids and block structs of ggml's `ggml-common.h` (MIT), which the build
 prepends from the unmodified upstream checkout in `ExternalProjects/ggml`.

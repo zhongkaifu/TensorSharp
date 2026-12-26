@@ -46,6 +46,7 @@
 #include "tsg_metal_step_attn.h"
 #include "tsg_metal_draft.h"
 #include "tsg_metal_full_attn.h"
+#include "tsg_metal_prompt_attn.h"
 #include "tsg_metal_decode_attn.h"
 #include "tsg_gdn_batch.h"
 #endif
@@ -490,6 +491,9 @@ namespace
         // (owned_node, run_owned_offload).
         std::deque<tsg_dsv4_fused_desc> owned_descs;
         int owned_nodes = 0;
+        // Nodes that take a causal mask by its pattern, with the mask they read otherwise: TSGgml_GraphCausalMasks gives their
+        // descriptors its start, its floor and its block size at each run (i0, i1, i2; i2 0: by its values).
+        std::vector<std::pair<ggml_tensor*, tsg_dsv4_fused_desc*>> causal_readers;
 #if defined(TSG_GGML_USE_METAL)
         // The sequences or layers of try_serve_gdn_step_metal's nodes: the owned nodes' objects.
         std::deque<tsg_metal_gdn_step> metal_gdn_steps;
@@ -516,9 +520,6 @@ namespace
         std::vector<HcUpGemv> hc_up_gemvs;
         std::deque<tsg_decode_attention_batch> decode_attention_batches;
         std::deque<tsg_qsa_key_batch> qsa_key_batches;
-        // The scorer can read structural mask bounds directly. Keep the
-        // original dependency for other consumers and materialized masks.
-        std::vector<std::pair<ggml_tensor*, tsg_dsv4_fused_desc*>> causal_indexers;
         struct
         {
             int depth = -1;
@@ -1322,6 +1323,7 @@ namespace
                                         float scale, std::int64_t width);
 #if defined(TSG_GGML_USE_METAL)
     ggml_tensor* try_full_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale);
+    ggml_tensor* try_prompt_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask, float scale);
 #endif
 #if defined(TSG_GGML_USE_CUDA)
     ggml_backend_t inkling_backend();
@@ -2252,7 +2254,7 @@ namespace
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS || kind == TSG_GRAPH_DENSE_ROWS
-            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_FULL_ATTENTION);
+            || (kind >= TSG_GRAPH_STEP_MOE && kind <= TSG_GRAPH_PROMPT_ATTENTION);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2480,6 +2482,8 @@ namespace
             return tsg::metal_prompt_experts_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_FULL_ATTENTION)
             return tsg::metal_full_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_PROMPT_ATTENTION)
+            return tsg::metal_prompt_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_nodes_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -3203,6 +3207,11 @@ namespace
                 if (ggml_tensor* sel = try_cuda_qsa_selected_attention(g, q, k, v, mask, scale, precision, width))
                     return sel;
 #endif
+#if defined(TSG_GGML_USE_METAL)
+            if (mask != nullptr && sinks == nullptr && max_bias == 0.0f && softcap == 0.0f && !exact_f32)
+                if (ggml_tensor* prompt = try_prompt_attention(g, q, k, v, mask, scale))
+                    return prompt;
+#endif
             if (width > 0 && sinks == nullptr && q->ne[1] > 16)
             {
                 bool keep_width = false;
@@ -3794,10 +3803,28 @@ namespace
         g->owned_descs.back().f0 = scale;
         return ggml_view_3d(g->ctx, node, node->ne[0], node->ne[1], q->ne[1], node->nb[1], node->nb[2], 0);
     }
+
+    // The attention of a prompt's rows over F16 caches on TensorSharp's kernels (tsg_metal_prompt_attn.h). Under a TopKMask it reads the
+    // cells that the mask would leave open, by its operands: no mask is written. A causal mask that a run gives by its pattern is not
+    // read either. Null where it does not apply.
+    ggml_tensor* try_prompt_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask, float scale)
+    {
+        if (g_backend_type != BACKEND_TYPE_METAL || g->ranked || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0 || q->ne[1] < kPromptRows)
+            return nullptr;
+        const tsg::MetalPromptAttention a = tsg::metal_prompt_attention_of(q, k, v, mask);
+        if (!tsg::metal_prompt_attention_takes(a) || !tsg::metal_prompt_attention_available(graph_backend(g))) return nullptr;
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_ATTENTION, q->ne[0], q->ne[2], q->ne[1] + tsg::metal_prompt_attention_rows(a), 1,
+                                       { q, k, v, a.mask, a.picks, a.scores, a.pools, a.extras }, 0, "a prompt's attention");
+        tsg_dsv4_fused_desc& d = g->owned_descs.back();
+        d.f0 = scale;
+        d.i3 = (a.picks != nullptr ? 1 : 0) | (a.scores != nullptr ? 2 : 0) | (a.pools != nullptr ? 4 : 0) | (a.extras != nullptr ? 8 : 0);
+        g->causal_readers.emplace_back(a.mask, &d);
+        return ggml_view_3d(g->ctx, node, node->ne[0], node->ne[1], q->ne[1], node->nb[1], node->nb[2], 0);
+    }
 #endif
 
-    // A prompt chunk's flash attention over a wide window, where each mask row leaves at most `width` finite cells.
-    // Compact the selection into ascending cell lists and run tsm_qsa_attn. When the mask is a TopKMask, its operands
+    // The same without the tensor API: a prompt chunk's flash attention over a wide window, where each mask row leaves at most `width`
+    // finite cells. Compact the selection into ascending cell lists and run tsm_qsa_attn. When the mask is a TopKMask, its operands
     // already specify the selection, so the compact pass can skip building the mask. Null where it does not apply.
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width)
@@ -4292,7 +4319,7 @@ namespace
             {q_bf16, k_bf16, weights, visibility});
         auto* desc = &g->inkling_descs.back();
         desc->cuda_compute = tsg_qsa_selected_cuda_compute;
-        g->causal_indexers.emplace_back(visibility, desc);
+        g->causal_readers.emplace_back(visibility, desc);
         ggml_set_name(score, "tsg_qsa_prefill_index_bf16");
         return score;
     }
@@ -8458,6 +8485,29 @@ TSG_EXPORT int TSGgml_MetalFullAttentionRuns(int whatever_the_parts)
 #endif
 }
 
+/// The same for the kernels of a prompt's attention (tsg_metal_prompt_attn.h).
+TSG_EXPORT int TSGgml_MetalPromptAttentionRuns(int whatever_the_parts)
+{
+#if defined(TSG_GGML_USE_METAL)
+    if (g_backend == nullptr || g_backend_type != BACKEND_TYPE_METAL) return 0;
+    return (whatever_the_parts != 0 ? tsg::metal_prompt_attention_runs(g_backend) : tsg::metal_prompt_attention_available(g_backend)) ? 1 : 0;
+#else
+    (void) whatever_the_parts;
+    return 0;
+#endif
+}
+
+/// Diagnostics: the nodes those encoded since the process started, all of them or those over chosen cells; 0 on every other backend.
+TSG_EXPORT std::int64_t TSGgml_MetalPromptAttentionNodes(int chosen_cells)
+{
+#if defined(TSG_GGML_USE_METAL)
+    return tsg::metal_prompt_attention_nodes(chosen_cells != 0);
+#else
+    (void) chosen_cells;
+    return 0;
+#endif
+}
+
 /// Whether a prompt's delta-net layers can run in blocks on the initialized backend's GPU (tsg_gdn_blocks.metal), whatever the mask.
 TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 {
@@ -8473,7 +8523,7 @@ TSG_EXPORT std::int64_t TSGgml_MetalStepNodes()
 {
 #if defined(TSG_GGML_USE_METAL)
     return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes() + tsg::metal_step_attn_nodes()
-        + tsg::metal_full_attention_nodes();
+        + tsg::metal_full_attention_nodes() + tsg::metal_prompt_attention_nodes(false);
 #else
     return 0;
 #endif
@@ -8990,9 +9040,7 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
         if (g == nullptr || count < 0 || (count > 0 && specs == nullptr))
             throw std::runtime_error("graph builder: invalid causal mask descriptors");
         g->causal_masks.clear();
-#if defined(TSG_GGML_USE_CUDA)
-        for (const auto& pair : g->causal_indexers) pair.second->i2 = 0;
-#endif
+        for (const auto& pair : g->causal_readers) pair.second->i2 = 0;
         if (count == 0) return 1;
 #if defined(TSG_GGML_USE_CUDA) || defined(TSG_GGML_USE_METAL)
         bool supported = false;
@@ -9016,16 +9064,14 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
                     throw std::runtime_error("graph builder: invalid structural causal mask input");
                 g->causal_masks.push_back({ t, specs[3], specs[4], block_size });
             }
-#if defined(TSG_GGML_USE_CUDA)
             for (const CausalMask& mask : g->causal_masks)
-                for (const auto& [tensor, desc] : g->causal_indexers)
+                for (const auto& [tensor, desc] : g->causal_readers)
                     if (mask.tensor == tensor)
                     {
                         desc->i0 = mask.start;
                         desc->i1 = mask.floor;
                         desc->i2 = mask.block_size;
                     }
-#endif
             return 1;
         }
 #endif

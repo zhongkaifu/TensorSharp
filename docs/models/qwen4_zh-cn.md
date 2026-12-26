@@ -195,10 +195,10 @@ GGML CUDA、MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码�
 64K 诊断生成的 128 个 token ID 与原先主机选择路径完全一致；这些诊断不改变公开 MLX
 加载入口的支持策略。
 
-GGML Metal 的共享图执行器可直接将兼容的 `TopKMask` 选择展开为按位置升序排列、去重后的
-键列表，省掉选中掩码的物化与扫描，仍使用原有注意力内核及累加顺序。
-`TS_METAL_QSA_COMPACT_PICKS=0` 可恢复先生成掩码再压缩的路径。新增原生代码均属于
-TensorSharp，未修改拉取的 ggml 依赖。
+GGML Metal 的共享图执行器直接将兼容的 `TopKMask` 选择展开为键列表，省掉选中掩码的物化与扫描。
+M5 级 GPU 上，[所有提示的注意力](#ggml_metal-上提示的注意力)都这样处理；没有 Metal 4 tensor API
+的 GPU 上仍使用原有注意力内核及累加顺序，`TS_METAL_QSA_COMPACT_PICKS=0` 可恢复先生成掩码再压缩的路径。
+新增原生代码均属于 TensorSharp，未修改拉取的 ggml 依赖。
 
 MLX 执行器让参数布局相同的精确 F32 评分内核跨矩阵尺寸复用，避免上下文增长时反复编译专用版本。
 `TS_MLX_TILED_EXACT_MATMUL=1` 可选择分块实现，让多个查询共享键读取；每个输出仍按 K 递增顺序
@@ -537,6 +537,29 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 等级时，TensorSharp 端点默认关闭思考，与上游模板默认开启思考的行为不同。
 仓库中的 [Qwen4 聊天协议测试](../../InferenceWeb.Tests/Qwen4ChatProtocolTests.cs)
 对照 Hugging Face 参考渲染检查 GGUF 模板，并检查这一有意保留的默认值差异。
+
+### `ggml_metal` 上提示的注意力
+
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，使用 F16 缓存时，提示各行的注意力由 TensorSharp
+自己的节点（`tsg_prompt_attn`）计算。QSA 层读取全部位置，或只读取该层所选的位置，都由它处理，窗口宽度不限。
+32 行（token，查询头）共用一个线程组以及其中任一行能看到的位置，所以每个键和值只需为这 32 行读取一次；
+某一行看不到的位置在该行中没有权重。相邻 token 选择的块大多相同：在一段 11,000 token 的提示中，
+四个相邻 token 所选位置的并集是单个 token 的 1.1–1.7 倍。节点直接从选择结果生成列表，不再写出选中掩码。
+
+48 GB M5 Pro 上使用 [Metal 预设](../../config/qwen4-35b-a3b.json)运行 `UD-Q4_K_XL` 的首 token 时间
+（一次一个请求，只比较注意力这一项改动）：
+
+| 提示 token 数 | ggml 的 flash attention 或此前的内核 | 本节点 |
+| ---: | ---: | ---: |
+| 2,489 | 878 ms | 847 ms |
+| 4,281 | 1,553 ms | 1,456 ms |
+| 6,743 | 2,405 ms | 2,147 ms |
+| 11,375 | 4,301 ms | 3,649 ms |
+
+它把 softmax 权重取为半精度，因此每一行与精确结果的差约为其典型大小的 1e-3 以内（在分数差异极大的测试中为 5e-3）。在英文与中文文档和代码的
+73,728 个计分 token 上（窗口为 4K 与 12K），使用它时困惑度为 6.1620，不使用时为 6.1661，只用 ggml 的内核时为 6.1655。
+共享运行时的其他模型也用它处理因果掩码和滑动窗口掩码：在同一台 Mac 上，它们的提示处理快了 0–5%。
+`q8_0` 与 `q4_0` 缓存仍使用 ggml 的 flash attention，`TS_METAL_STEP_KERNELS` 去掉 `128` 部分时也是如此。
 
 ## 投机解码与验证限制
 

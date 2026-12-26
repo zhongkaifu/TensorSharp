@@ -2125,24 +2125,36 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
             Assert.True(copied.Rows[i].AsSpan().SequenceEqual(inPlace.Rows[i]), $"step {i} differs from the one over copies");
     }
 
-    /// <summary>A prompt chunk past the QSA budget attends only each row's chosen cells on TensorSharp's kernels
-    /// (tsm_qsa_compact, tsm_qsa_attn) where its window is wide enough (8K cells on the tensor API; the test hook lowers
-    /// it to the fixture's): the same rows as ggml's flash attention under the selection's mask. The kernels read an
-    /// F16 cache, pinned for this test's models only.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void SelectedAttentionAnswersAsTheMaskedFlashAttention()
+    /// <summary>A prompt chunk past the QSA budget attends only each row's chosen cells on TensorSharp's kernels: those of
+    /// tsg_metal_prompt_attn.h on the tensor API, else tsm_qsa_attn where its window is wide enough (the test hook lowers that to
+    /// the fixture's). The same rows as ggml's flash attention under the selection's mask. The kernels read an F16 cache, pinned
+    /// for this test's models only.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelectedAttentionAnswersAsTheMaskedFlashAttention(bool tensorApi)
     {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        if (tensorApi && !GgmlMetalStepKernels.PromptAttentionAvailable)
+        {
+            _output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
+            return;
+        }
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-selected.gguf"), indexerTopK: 8, qsa: true);   // dense up to 11
         using IDisposable f16 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-        float[][] masked = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
-        float[][] selected;
+        const int others = ~GgmlMetalStepKernels.PromptAttention & 0xff;
+        float[][] masked, selected;
         long passes;
+        long Passes() => tensorApi ? GgmlMetalStepKernels.PromptAttentionNodes(chosenCells: true) : GgmlBasicOps.TsmQsaAttnCount();
+        using (new MetalStepParts(others))
+            masked = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
         GgmlBasicOps.TsmQsaAttnSetMinCells(1);
         try
         {
-            long before = GgmlBasicOps.TsmQsaAttnCount();
+            using var _ = new MetalStepParts(tensorApi ? others | GgmlMetalStepKernels.PromptAttention : others);
+            long before = Passes();
             selected = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
-            passes = GgmlBasicOps.TsmQsaAttnCount() - before;
+            passes = Passes() - before;
         }
         finally
         {

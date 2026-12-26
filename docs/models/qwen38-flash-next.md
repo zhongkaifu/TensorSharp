@@ -1209,8 +1209,7 @@ attention over the same cells it differs by rounding (4.7e-5). Its cost does not
 (`TS_METAL_QSA_ATTN_MIN_CELLS`).
 
 That first kernel computed with simdgroup matrices and ran ~3x below ggml's flash attention per unit of work: on an M5,
-ggml's attention runs on the Metal 4 tensor API (the matrix units). The kernel was rewritten on that API too
-(`tsm_qsa_attn_mm.metal`, `TS_METAL_QSA_ATTN_MM`): the structure of ggml's tensor flash attention (`matmul2d` for Q.K^T
+ggml's attention runs on the Metal 4 tensor API (the matrix units). The kernel was rewritten on that API too: the structure of ggml's tensor flash attention (`matmul2d` for Q.K^T
 and P.V over four simdgroups, lazy rescaling, O in a cooperative tensor) with the chosen cells' keys and values
 gathered into threadgroup memory. It is compiled as its own library at Metal language 4.0, on M5-class devices only
 (ggml's rule), so a device or SDK without the API keeps every other kernel and falls back to the simdgroup one. At Flash
@@ -1218,6 +1217,11 @@ Next's shapes (4096 tokens, 24 query heads over 2 kv heads, a 16K window) a laye
 double-precision reference to 1.9e-4. Against ggml's flash
 attention per chunk: +0.18 s at a 4K window, -0.20 s at 8K, -0.57 s at 12K, -0.97 s at 16K, so the threshold is 8K
 there. 16K smoke: chunks 5.06 / 5.24 / 5.29 / 5.34 s instead of 5.06 / 5.44 / 5.86 / 6.31 s with ggml's attention.
+
+(Since 2026-12-25 a prompt's attention on an M5-class GPU is a node of its own, `tsg_prompt_attn`, for causal masks and
+chosen cells alike and at any window: 32 rows of (token, query head) share a threadgroup and the union of their cells.
+It replaced the second kernel; the first one still serves the GPUs without the tensor API. See
+[qwen4.md](qwen4.md#a-prompts-attention-on-ggml_metal).)
 
 | run (same client, DFlash2 Q4_K_M, 3 repeats) | short chat | long-gen decode | 4K TTFT | 16K TTFT | multi-turn first turn |
 | --- | --- | --- | --- | --- | --- |
