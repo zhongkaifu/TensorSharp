@@ -127,12 +127,45 @@ namespace TensorSharp.Runtime.Scheduling
         /// common ancestor of prompts whose later system instructions or tools differ.
         /// These hints never expand <see cref="SharedPrefixTokens"/> or override an
         /// explicit <see cref="CacheBreakpoints"/> policy.</summary>
-        public IReadOnlyList<int> PublicCheckpointBoundaries { get; }
+        public IReadOnlyList<int> PublicCheckpointBoundaries { get; private set; }
+
+        /// <summary>Below this many tokens in common with another request's public prefix a checkpoint there is not worth cutting
+        /// the prompt in two.</summary>
+        public const int MinRelatedPrefixTokens = 256;
+
+        /// <summary>That checkpoint's length is a multiple of this. Texts that part at the same place seldom part at the same
+        /// token ("You fix", "You are", "Your"), and one checkpoint is to serve them all: each such pair had left its own, a token
+        /// or two apart, and four conversations starting at once had shared none of them.</summary>
+        public const int RelatedPrefixStep = 32;
 
         /// <summary>The one of <see cref="PublicCheckpointBoundaries"/> that only this process knows: how many leading tokens of
         /// the public prefix another recent request's public prefix has too (0: none). Its checkpoint serves the next such
         /// request, not one after a restart, which has nothing to compare its prefix with, so it gets no file.</summary>
         public int RelatedPrefixTokens { get; }
+
+        // The ones the scheduler added of that kind (LearnPublicBoundary).
+        private List<int>? _learnedRelated;
+
+        /// <summary>Whether <paramref name="length"/> is a boundary that only this process knows (<see cref="RelatedPrefixTokens"/>).</summary>
+        internal bool IsRelatedPrefix(int length)
+            => (length > 0 && length == RelatedPrefixTokens) || _learnedRelated?.Contains(length) == true;
+
+        /// <summary>
+        /// Adds a boundary for requests that wait beside this one and have the public prefix up to there in common with it: the
+        /// first conversation of a kind had none before it to find that out from. False, and nothing added, where the boundary is
+        /// declared already or the request has an explicit cache policy.
+        /// </summary>
+        /// <param name="related">No request declares it as its whole public prefix: it gets no file.</param>
+        internal bool LearnPublicBoundary(int length, bool related)
+        {
+            if (CacheBreakpoints is not null || length <= 0 || length >= SharedPrefixTokens || IsPublicCheckpointBoundary(length))
+                return false;
+            var boundaries = new List<int>(PublicCheckpointBoundaries) { length };
+            boundaries.Sort();
+            PublicCheckpointBoundaries = boundaries.AsReadOnly();
+            if (related) (_learnedRelated ??= []).Add(length);
+            return true;
+        }
 
         internal bool IsPublicCheckpointBoundary(int length)
         {

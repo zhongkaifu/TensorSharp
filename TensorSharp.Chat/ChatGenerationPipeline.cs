@@ -2342,15 +2342,6 @@ namespace TensorSharp.Server
         /// <summary>Below this many shared tokens a checkpoint is not worth its copy.</summary>
         internal const int MinSharedPrefixTokens = 64;
 
-        /// <summary>Below this many tokens in common with another conversation's shared prefix a checkpoint there is not worth
-        /// cutting the prompt in two.</summary>
-        internal const int MinRelatedPrefixTokens = 256;
-
-        /// <summary>That checkpoint's length is a multiple of this. Texts that part at the same place seldom part at the same
-        /// token ("You fix", "You are", "Your"), and one checkpoint is to serve them all: each such pair had left its own, a token
-        /// or two apart, and four conversations starting at once had shared none of them.</summary>
-        internal const int RelatedPrefixStep = 32;
-
         // The rendered token run of the last few distinct shared prefixes, so a turn
         // does not re-tokenize thousands of tokens of system prompt to find where its
         // own prompt stops sharing them. Keyed by everything the render depends on.
@@ -2519,13 +2510,14 @@ namespace TensorSharp.Server
         /// the two part before their ends: conversations whose system texts differ (a date, a working directory, another task)
         /// behind the same tool declarations, or a template that puts the tools first. A recurrent model resumes only where a
         /// checkpoint of its state is, so the request that finds such a point takes one there and the next conversation of the
-        /// kind starts from it. The longest one, down to a multiple of <see cref="RelatedPrefixStep"/>; 0 where there is none of
-        /// <see cref="MinRelatedPrefixTokens"/> tokens. Both runs hold governing messages and tool declarations only, and what
-        /// is shared is a prefix of each.
+        /// kind starts from it. The longest one, down to a multiple of <see cref="SequenceState.RelatedPrefixStep"/>; 0 where
+        /// there is none of <see cref="SequenceState.MinRelatedPrefixTokens"/> tokens. Both runs hold governing messages and tool
+        /// declarations only, and what is shared is a prefix of each. (The first of several such requests that arrive at once has
+        /// nothing to compare its prefix with: the scheduler finds it, SequenceState.LearnPublicBoundary.)
         /// </summary>
         internal int ComputeRelatedPrefixTokens(ModelBase model, List<int> promptTokens, int sharedPrefixTokens)
         {
-            if (sharedPrefixTokens <= MinRelatedPrefixTokens || model?.Tokenizer == null
+            if (sharedPrefixTokens <= SequenceState.MinRelatedPrefixTokens || model?.Tokenizer == null
                 || !_sharedPrefixRenders.TryGetValue(model.Tokenizer, out SharedPrefixRenderCache cache))
                 return 0;
             List<int>[] recent;
@@ -2538,8 +2530,8 @@ namespace TensorSharp.Server
                 while (same < limit && other[same] == promptTokens[same]) same++;
                 if (same < sharedPrefixTokens) longest = Math.Max(longest, same);
             }
-            longest -= longest % RelatedPrefixStep;
-            return longest >= MinRelatedPrefixTokens ? longest : 0;
+            longest -= longest % SequenceState.RelatedPrefixStep;
+            return longest >= SequenceState.MinRelatedPrefixTokens ? longest : 0;
         }
 
         /// <summary>

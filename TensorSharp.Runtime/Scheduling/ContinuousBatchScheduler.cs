@@ -454,7 +454,8 @@ namespace TensorSharp.Runtime.Scheduling
             RotatePrefillsToResumePoint(prefillSnapshot);
             int admissibleWaiting = CountEpochWaiting(
                 Math.Max(0, _cfg.MaxNumRunningSequences - _running.Count));
-            int prefillCandidatesRemaining = prefillSnapshot.Count + admissibleWaiting;
+            PlanSharedPrefixes(prefillSnapshot, admissibleWaiting);
+            int prefillCandidatesRemaining = prefillSnapshot.Count + admissibleWaiting - _awaitingPrefix.Count;
 
             for (int i = 0; i < prefillSnapshot.Count; i++)
             {
@@ -573,9 +574,12 @@ namespace TensorSharp.Runtime.Scheduling
                         // never blocks work. (Moving it to the tail put it behind
                         // later arrivals: behind a later adapter request's whole
                         // epoch, too.)
-                        prefillCandidatesRemaining = Math.Max(0, prefillCandidatesRemaining - 1);
+                        if (!_awaitingPrefix.Contains(seq))
+                            prefillCandidatesRemaining = Math.Max(0, prefillCandidatesRemaining - 1);
                         continue;
                     }
+                    // It was to wait for a prefix, and nobody computes it this step after all.
+                    if (_awaitingPrefix.Remove(seq)) prefillCandidatesRemaining++;
                     if (length > 0 && _prefixCacheAdopt?.Invoke(seq, length) == true)
                         soleAdmission = _radixCache.RequiresSoleAdmission;
                     else if (length > 0 && _running.Count > 0 && _radixCache.LastAdoptDeclinedByModel)
@@ -715,6 +719,55 @@ namespace TensorSharp.Runtime.Scheduling
                 && served.NumComputedTokens + servedTokens < served.PrefillTarget)
                 return served.RequestId;
             return next.RequestId;
+        }
+
+        // The waiters whose public prefix an earlier prompt computes this step: they take no share of the step's budget.
+        private readonly HashSet<SequenceState> _awaitingPrefix = new();
+        private readonly Dictionary<SequenceState, int> _peeked = new();
+
+        /// <summary>
+        /// Requests that arrive together often have a long public prefix in common (sub-agents behind one set of tools, a burst of
+        /// chats behind one system prompt), and one of them is to compute it. Before the step's budget is shared out: which of the
+        /// first <paramref name="admissible"/> waiters start from a prefix that a running prefill, or a waiter ahead of them, has
+        /// yet to compute. That one learns the boundary where it did not declare it, and they leave it the whole budget: four
+        /// requests had cut the step in four and computed the same thousand tokens twice, sixteen would have read a system prompt
+        /// 256 tokens at a time. Admission still holds each back by <see cref="WaitForScheduledPublicCheckpoint"/>, so one whose
+        /// producer does not run this step does not wait for it.
+        /// </summary>
+        private void PlanSharedPrefixes(List<SequenceState> prefills, int admissible)
+        {
+            _awaitingPrefix.Clear();
+            _peeked.Clear();
+            if (admissible <= 0 || prefills.Count + admissible < 2 || !PrefixCachingActive || !_alignToSharedPrefix
+                || CanonicalPrefillChunk > 0 || _checkpointGapTokens > 0 || !_radixCache!.SharesPendingPrefixes)
+                return;
+            int Peek(SequenceState seq) => _peeked.TryGetValue(seq, out int length) ? length : _peeked[seq] = _radixCache.PeekReusablePrefix(seq);
+            int Start(SequenceState seq) => seq.BlockTable.NumBlocks > 0 ? seq.NumComputedTokens : Peek(seq);
+
+            var producers = new List<SequenceState>(prefills);
+            var node = _waiting.First;
+            for (int i = 0; i < admissible && node != null; i++, node = node.Next)
+            {
+                SequenceState seq = node.Value;
+                SequenceState? producer = null;
+                int length = 0;
+                if (seq.SharedPrefixTokens > 0)
+                    foreach (SequenceState candidate in producers)
+                    {
+                        int pending = _radixCache.PendingSharedPrefix(seq, candidate, Start, Peek);
+                        if (pending > length) (producer, length) = (candidate, pending);
+                    }
+                if (producer == null)
+                {
+                    producers.Add(seq);
+                    continue;
+                }
+                _awaitingPrefix.Add(seq);
+                if (producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens))
+                    _logger.LogInformation(
+                        "{EngineRequestId} takes a checkpoint after the {Length} prompt tokens it has in common with {Waiting}, which waits for it.",
+                        producer.RequestId, length, seq.RequestId);
+            }
         }
 
         private bool WaitForScheduledPublicCheckpoint(SequenceState sequence, SchedulerOutput output, int reusableLength)

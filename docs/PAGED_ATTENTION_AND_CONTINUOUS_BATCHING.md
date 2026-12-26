@@ -492,6 +492,15 @@ came back to can go instead. It gets no checkpoint file: after a restart there i
 compare a prefix with. Qwen4-35B-A3B on an M5 Pro, 31 agent tasks of about 1,250 prompt
 tokens, 1,069 of them tools: the median first token of a task went from 0.62 to 0.32 s.
 
+Requests that arrive together need no earlier one. Before it shares out a step, the scheduler
+compares the public prefixes of the waiting requests with the prompts ahead of them
+(`ContinuousBatchScheduler.PlanSharedPrefixes`). Where two agree for 256 tokens or more past
+the last checkpoint that they would share anyway and past what the cache holds of them, the
+first takes a checkpoint there. It computes what they share, that part or a whole public prefix,
+with the step's whole prompt budget while the others wait, and they start from its checkpoint.
+Four such agents at once on the same Mac, 1,056 of about 1,255 prompt tokens in common: their
+prompts took 0.87 s instead of 1.31 s.
+
 The budgets reuse the existing knobs: `TS_PREFIX_CHECKPOINTS_MAX` bounds the public
 checkpoints and `TS_RETAINED_FUSED_CACHE_MAX` the retained per-conversation end
 states (unset, the scheduler's running-request limit and at least 4, so every

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.AgentHost.Agents;
+using TensorSharp.Runtime.Scheduling;
 
 namespace InferenceWeb.Tests;
 
@@ -198,16 +199,16 @@ public sealed class SharedPrefixRenderTests : IDisposable
             return (shared, _pipeline.ComputeRelatedPrefixTokens(model, prompt, shared), prompt);
         }
 
-        static int InCommon(List<int> a, List<int> b) => CommonPrefix(a, b) / ChatGenerationPipeline.RelatedPrefixStep * ChatGenerationPipeline.RelatedPrefixStep;
+        static int InCommon(List<int> a, List<int> b) => CommonPrefix(a, b) / SequenceState.RelatedPrefixStep * SequenceState.RelatedPrefixStep;
 
         var first = Ask("You fix failing tests. Today is Monday.", tools, "Private question one.");
         Assert.Equal(0, first.Related);
         Assert.Equal(0, Ask("You fix failing tests. Today is Monday.", tools, "Private question two.").Related);
         var second = Ask("You fix failing tests. Today is Tuesday.", tools, "Private question three.");
         Assert.Equal(InCommon(first.Prompt, second.Prompt), second.Related);
-        Assert.InRange(second.Related, ChatGenerationPipeline.MinRelatedPrefixTokens, Math.Min(first.Shared, second.Shared) - 1);
+        Assert.InRange(second.Related, SequenceState.MinRelatedPrefixTokens, Math.Min(first.Shared, second.Shared) - 1);
         // The nearest of the recent ones counts, not the last; texts that part a few tokens apart have one place between them.
-        Assert.InRange(Ask("Review the change.", tools, "Private question four.").Related, ChatGenerationPipeline.MinRelatedPrefixTokens, second.Related - 1);
+        Assert.InRange(Ask("Review the change.", tools, "Private question four.").Related, SequenceState.MinRelatedPrefixTokens, second.Related - 1);
         var third = Ask("You fix failing tests. Today is Thursday.", tools, "Private question five.");
         Assert.True(CommonPrefix(second.Prompt, third.Prompt) > CommonPrefix(first.Prompt, second.Prompt));
         Assert.Equal((InCommon(second.Prompt, third.Prompt), second.Related), (third.Related, third.Related));

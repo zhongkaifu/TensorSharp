@@ -14,7 +14,7 @@ using Xunit;
 
 namespace InferenceWeb.Tests.PrefixCache;
 
-public class RadixHolderEngineTests
+public partial class RadixHolderEngineTests
 {
     private static SchedulerConfig Configuration(bool enabled = true, int numBlocks = 256) => new()
     {
@@ -587,9 +587,9 @@ public class RadixHolderEngineTests
     }
 
     private static (ContinuousBatchScheduler Scheduler, PrefixCacheCoordinator? Cache) PendingCheckpointScheduler(
-        OracleModel model, bool enabled = true)
+        OracleModel model, bool enabled = true, SchedulerConfig? configuration = null)
     {
-        SchedulerConfig cfg = Configuration(enabled);
+        SchedulerConfig cfg = configuration ?? Configuration(enabled);
         var pool = new BlockPool(cfg.NumBlocks, cfg.BlockSize, 64);
         var scheduler = new ContinuousBatchScheduler(cfg, pool);
         var executor = new BatchExecutor(model, pool, scheduler);

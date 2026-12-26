@@ -403,6 +403,52 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         return false;
     }
 
+    /// <summary>Whether a request can start from the checkpoint of a public prefix that another one is still computing.</summary>
+    internal bool SharesPendingPrefixes => PublicCheckpointsEnabled && CheckpointsSupported && PredictRoute() == ExpectedRoute.PerSequenceFused;
+
+    private readonly MatchPlan _peek = new();
+
+    /// <summary>How many leading tokens of <paramref name="sequence"/> the tree could serve now. Only a look: no file is read, no
+    /// memory relieved, and the plan admission acts on stays.</summary>
+    internal int PeekReusablePrefix(SequenceState sequence)
+    {
+        Drain();
+        _tree.Plan(BuildRequest(sequence, ExpectedRoute.PerSequenceFused), _peek);
+        return _peek.Length;
+    }
+
+    /// <summary>
+    /// The public prefix that <paramref name="producer"/>, which runs or is admitted ahead of <paramref name="sequence"/>, computes
+    /// for both of them in time for the second to start from its checkpoint (<see cref="SharesPendingPrefixes"/>); 0 where there is
+    /// none. Either the longest boundary of the producer's that both prompts have in common or, where they agree for at least
+    /// <see cref="SequenceState.MinRelatedPrefixTokens"/> tokens more, a boundary there, which the producer has yet to learn
+    /// (<see cref="SequenceState.LearnPublicBoundary"/>): <paramref name="sequence"/>'s whole public prefix, or a multiple of
+    /// <see cref="SequenceState.RelatedPrefixStep"/>.
+    /// </summary>
+    /// <param name="start">How many leading tokens the producer has computed or finds in the cache.</param>
+    /// <param name="reusable">How many leading tokens of <paramref name="sequence"/> the cache serves.</param>
+    internal int PendingSharedPrefix(SequenceState sequence, SequenceState producer, Func<SequenceState, int> start, Func<SequenceState, int> reusable)
+    {
+        if (sequence.FirstScheduledAt is not null || sequence.NumComputedTokens != 0 || sequence.PrefixCacheReusedTokens != 0)
+            return 0;
+        int common = Math.Min(sequence.SharedPrefixTokens, producer.SharedPrefixTokens);
+        // (No boundary past a picture is looked for: MatchesPublicPrefix says when one there is the same.)
+        foreach (MediaSpanRecord span in GetSpans(sequence)) common = Math.Min(common, span.Start);
+        if (common <= producer.NumComputedTokens) return 0;
+        common = KeyCompare.CommonPrefixLength(GetKey(sequence), GetKey(producer), common);
+
+        int declared = 0;
+        foreach (int length in producer.PublicCheckpointBoundaries)
+            if (length <= common && producer.IsPublicCheckpointBoundary(length)) declared = length;
+        int further = producer.CacheBreakpoints is not null ? 0
+            : common == sequence.SharedPrefixTokens ? common : common - common % SequenceState.RelatedPrefixStep;
+        if (Math.Max(declared, further) <= producer.NumComputedTokens) return 0;
+
+        int from = start(producer), have = reusable(sequence);
+        int pending = further - Math.Max(declared, have) >= SequenceState.MinRelatedPrefixTokens && have <= from ? further : declared;
+        return pending > Math.Max(from, have) && MatchesPublicPrefix(sequence, producer, pending) ? pending : 0;
+    }
+
     private bool MatchesPublicPrefix(SequenceState sequence, SequenceState producer, int length)
     {
         var request = BuildRequest(sequence, ExpectedRoute.PerSequenceFused);
@@ -754,7 +800,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         {
             _tree.Release(ref guard);
         }
-        if (published && publicBoundary && length != sequence.RelatedPrefixTokens)
+        if (published && publicBoundary && !sequence.IsRelatedPrefix(length))
             SaveCheckpoint(sequence, key, length, footprint);
         Trim();
     }
@@ -1269,7 +1315,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // request with any media, so an image sent as the first message after a
             // restart (or after the in-memory checkpoint was evicted) prefilled the whole
             // shared prompt again.
-            if (boundary > residentLength && boundary != sequence.RelatedPrefixTokens && !HasMediaBefore(sequence, boundary)
+            if (boundary > residentLength && !sequence.IsRelatedPrefix(boundary) && !HasMediaBefore(sequence, boundary)
                 && TryRestoreCheckpoint(sequence, store, boundary)) return;
         }
     }
