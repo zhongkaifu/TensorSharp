@@ -842,13 +842,13 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
 
     /// <summary>A file registered for the rows of its n-gram table alone (a load on a Mac whose experts are not read explicitly:
     /// ModelBase.EnableExplicitTableReads) has its experts read through the mapping, those of a tier's window too, although the
-    /// budget of an expert cache stands: an earlier model's stays.</summary>
+    /// budget of an expert cache stands: an earlier model's stays. Registered for its experts as well, later, it serves them.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(false)]
     [InlineData(true)]
     public void AFileReadForItsTableAlone_ServesNoExperts_Metal(bool tiers)
     {
-        (long Bytes, long Slices, float[][] Rows) Reads(bool experts)
+        (long Bytes, long Slices, float[][] Rows) Reads(params bool[] experts)
         {
             var before = GgmlBasicOps.HostExpertIoStats();
             float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, Prompt, model =>
@@ -858,18 +858,21 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                 foreach ((IntPtr at, long length, string path) in q.MappedRegionsForTests)
                 {
                     GgmlBasicOps.HostExpertIoUnregister(at);
-                    Assert.True(GgmlBasicOps.HostExpertIoRegister(at, length, path, experts), GgmlBasicOps.LastNativeError());
+                    foreach (bool own in experts) Assert.True(GgmlBasicOps.HostExpertIoRegister(at, length, path, own), GgmlBasicOps.LastNativeError());
                 }
                 if (tiers) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 8, q.ExpertCountForTests / 2));
             });
             var after = GgmlBasicOps.HostExpertIoStats();
             return (after.ReadBytes - before.ReadBytes, after.Hits + after.Misses - before.Hits - before.Misses, rows);
         }
-        (long table, long none, float[][] mapped) = Reads(experts: false);
-        (long both, long served, float[][] read) = Reads(experts: true);
+        (long table, long none, float[][] mapped) = Reads(false);
         Assert.True(table > 0 && none == 0, $"{table} bytes of the table's rows read explicitly, {none} slices of experts");
-        Assert.True(both > table && (tiers || served > 0), $"{both} bytes read explicitly, {served} slices of experts asked of the cache");
-        for (int i = 0; i < mapped.Length; i++) Assert.True(mapped[i].AsSpan().SequenceEqual(read[i]), $"row {i} differs");
+        foreach (bool[] registered in new[] { new[] { true }, new[] { false, true }, new[] { true, false } })
+        {
+            (long both, long served, float[][] read) = Reads(registered);
+            Assert.True(both > table && (tiers || served > 0), $"{both} bytes read explicitly, {served} slices of experts asked of the cache");
+            for (int i = 0; i < mapped.Length; i++) Assert.True(mapped[i].AsSpan().SequenceEqual(read[i]), $"row {i} differs");
+        }
     }
 
     /// <summary>A model that releases what the backend keeps for some of its file's bytes while it serves (GLM-5.3 Flash

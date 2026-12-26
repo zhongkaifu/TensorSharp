@@ -527,6 +527,16 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         }
     }
 
+    /// <summary>The wide budget needs all three: an Apple GPU before the M5 commits windows on its delta-net kernels, but reads their
+    /// rows' experts without a kernel for few rows.</summary>
+    [Theory]
+    [InlineData(true, false, 16, 64)]
+    [InlineData(true, false, 0, 6)]
+    [InlineData(false, false, 16, 6)]
+    [InlineData(true, true, 16, 6)]
+    public void AVerifysRowBudgetIsWideOnlyOnTheStepKernels(bool commitsDirectly, bool expertsFromHost, int expertRows, int budget)
+        => Assert.Equal(budget, Qwen4ExpRuntimeModel.VerifyRowBudget(commitsDirectly, expertsFromHost, expertRows));
+
     /// <summary>Where the windows leave their states to the commit and the experts have kernels for a step's rows (ggml_metal on an M5),
     /// several sequences share 64 rows, no sequence more than a verify takes. Six, as on the other backends, where the experts are
     /// read from the host.</summary>

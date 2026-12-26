@@ -401,7 +401,10 @@ namespace TensorSharp.Models
         /// once on an M5 Pro, whose replies repeat much of their files, took 9.8 s a task against 11.0 with 6 rows; 2 to 16 chats
         /// decoded as fast with either. (Older Apple GPUs run the delta-net kernels and not those of the experts.)</summary>
         protected override int ExpertVerifyRowBudget
-            => CommitsWindowsDirectly && !ServesExpertsFromHost && GraphExecutor.Capabilities.StepExpertRows > 0 ? 64 : 6;
+            => VerifyRowBudget(CommitsWindowsDirectly, ServesExpertsFromHost, GraphExecutor.Capabilities.StepExpertRows);
+
+        internal static int VerifyRowBudget(bool commitsWindowsDirectly, bool servesExpertsFromHost, int stepExpertRows)
+            => commitsWindowsDirectly && !servesExpertsFromHost && stepExpertRows > 0 ? 64 : 6;
 
         protected override int ExpertVerifyMinimumSequenceRows => 2;
 
