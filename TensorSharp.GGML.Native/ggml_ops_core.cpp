@@ -201,6 +201,26 @@ namespace tsg
         g_pending_gpu_work.mark_pending_on_device();
     }
 
+    bool device_work_pending_on(const std::vector<HostRange>& states)
+    {
+        // By where they begin, each with how far the ones up to it reach.
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans;
+        spans.reserve(states.size());
+        for (const HostRange& s : states)
+        {
+            const auto at = reinterpret_cast<std::uintptr_t>(s.data);
+            spans.emplace_back(at, at + s.bytes);
+        }
+        std::sort(spans.begin(), spans.end());
+        for (std::size_t i = 1; i < spans.size(); i++) spans[i].second = std::max(spans[i].second, spans[i - 1].second);
+        std::lock_guard<std::mutex> lock(g_queued_states_mutex);
+        return std::any_of(g_queued_states.begin(), g_queued_states.end(), [&](const HostRange& queued) {
+            const auto from = reinterpret_cast<std::uintptr_t>(queued.data);
+            const auto next = std::partition_point(spans.begin(), spans.end(), [&](const auto& s) { return s.first < from + queued.bytes; });
+            return next != spans.begin() && std::prev(next)->second > from;
+        });
+    }
+
     static void forget_queued_states()
     {
         std::lock_guard<std::mutex> lock(g_queued_states_mutex);
@@ -3895,6 +3915,11 @@ static std::recursive_mutex g_teardown_mutex;
 TSG_EXPORT void TSGgml_Shutdown()
 {
     std::lock_guard<std::recursive_mutex> teardown(g_teardown_mutex);
+#if defined(TSG_GGML_USE_METAL)
+    // TensorSharp's own command buffers (tsg_metal_stream.h) read what is freed from here on. The backend does not wait for them,
+    // and one that is held back is not even submitted yet.
+    if (g_backend_type == BACKEND_TYPE_METAL) host_read_barrier();
+#endif
     // Tear the TP communicator down first: it holds NCCL communicators and
     // pinned staging buffers that reference every rank's backend.
     tp_comm_free();

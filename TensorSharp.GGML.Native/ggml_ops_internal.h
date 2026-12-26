@@ -517,8 +517,10 @@ namespace tsg
     // Host addresses that stand for device state: [data, data + bytes).
     struct HostRange { const void* data; std::size_t bytes; };
 
-    // Queued work on device state alone (HostReadGate::mark_pending_on_device), which lives at these host addresses.
+    // Queued work on device state alone (HostReadGate::mark_pending_on_device), which lives at these host addresses; and whether
+    // any of `states` is among what was marked so and not drained since.
     void mark_pending_device_work(const std::vector<HostRange>& states);
+    bool device_work_pending_on(const std::vector<HostRange>& states);
 
     // TS_GGML_PRODUCT_RANGE (a diagnostic, off unless set): every graph runs one node at a time (the node profiler's path,
     // graph_node_profile_enabled) and, before each MUL_MAT / MUL_MAT_ID, the magnitude of its F32 operands is read back:

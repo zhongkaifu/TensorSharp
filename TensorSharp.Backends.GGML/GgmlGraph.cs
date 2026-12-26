@@ -617,7 +617,7 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static unsafe partial void TSGgml_GraphQueuedRunCounters(long* counters2);
+        internal static unsafe partial void TSGgml_GraphQueuedRunCounters(long* counters3);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

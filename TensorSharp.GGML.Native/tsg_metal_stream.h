@@ -14,6 +14,11 @@
 // A graph may also be left queued (metal_stream_end's `leave`): the next one then starts on the device when it has ended, and
 // whoever waits first answers for both. An event orders the two, not the hazard tracking: that follows Metal's buffer objects,
 // and the same state may be bound through several of them over the same pages.
+//
+// And it may be held back (StreamPlace::Held) for the next graph to go ahead of it, where the two share nothing: the commit of
+// a verify window goes behind the draft of the next one. The device then folds states while the host takes the proposals and
+// encodes the next window, where it had folded them while the draft could have run, and then waited for the host. (Without
+// an event of its own it would run beside the draft and slow it by as much as it takes.)
 #pragma once
 
 #include <functional>
@@ -24,11 +29,20 @@ struct ggml_tensor;
 
 namespace tsg
 {
+// Where a graph goes on the device: behind all that was begun before it; ahead of the work that is held back, with which it
+// shares nothing; or held back itself (one small graph that ends with `leave`), encoded but not submitted.
+enum class StreamPlace { InTurn, Ahead, Held };
+
 // Opens the stream for one graph on this Metal backend. False (another graph holds it, or no Metal device): the graph's
 // nodes then submit on their own. `graph` and `tag` name the graph in the diagnostic (metal_stream_stats). A graph that ended
 // without a wait may still run: this one's work goes behind it.
-bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph = nullptr, const char* tag = nullptr);
+bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph = nullptr, const char* tag = nullptr, StreamPlace place = StreamPlace::InTurn);
 bool metal_stream_active();
+
+// Whether a graph is held back, and its submission: right behind the next graph that is begun Ahead, or here, or before
+// anything else that begins a graph in the stream or waits for its work.
+bool metal_stream_held();
+void metal_stream_release();
 
 // The number of the graph the open stream holds (each metal_stream_begin counts one); 0 without an open stream. What a kernel
 // left in a buffer of its own for a later node of the same graph is known by it.
@@ -70,7 +84,8 @@ void metal_stream_hold(std::function<bool()> land);
 bool metal_stream_end(bool wait = true, bool leave = false);
 
 // Waits for the work of the streams that ended without a wait; false when a command buffer of it failed on the device.
-// True at once when nothing is pending.
+// True at once when nothing is pending. What had been held back for the last of them to go ahead stays queued behind it: the
+// next answer covers it.
 bool metal_stream_wait();
 
 // The tensor's bytes are the host's memory too, so a write to them submits nothing: what `land` may write.

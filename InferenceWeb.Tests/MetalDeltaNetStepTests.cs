@@ -191,8 +191,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>Runs one step of the layer, a row of each of the sequences or a verify window of each (<paramref name="counts"/> rows, the
     /// only one's: all), and returns its rows' outputs. The region's own ops stand in for a mixer: a step that ran them returns NaN.</summary>
+    /// <param name="kept">Takes the step's plan, whose disposal would wait for the device.</param>
     private static float[][] Step(Layer layer, Weights weights, Sequence[] sequences, float[][] rows, bool window, bool packed, HostTableRead late = null,
-        int[] counts = null)
+        int[] counts = null, Kept kept = null)
     {
         int n = rows.Length;
         counts ??= [n];
@@ -235,18 +236,28 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         int result = g.Op(GraphOp.Reshape, [none], [w, layer.ValueHeads, n]);
         g.EndFused([result]);
         g.Output(g.Op(GraphOp.Reshape, [result], [layer.V, n]), (long)layer.V * n);
-        using IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: true, reorder: false));
+        IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: true, reorder: false));
+        kept?.Plans.Add(plan);
         GCHandle[] pins = inputs.Select(i => GCHandle.Alloc(i.Values, GCHandleType.Pinned)).ToArray();
         try
         {
             Assert.True(plan.Run(inputs.Select(i => i.Node).ToArray(), pins.Select(p => p.AddrOfPinnedObject()).ToArray(),
                 inputs.Select(i => (long)Floats * i.Values.Length).ToArray(), late == null ? [] : [late]), plan.LastError);
+            return Enumerable.Range(0, n).Select(r => plan.Outputs[0][(r * layer.V)..((r + 1) * layer.V)]).ToArray();
         }
         finally
         {
             foreach (GCHandle pin in pins) pin.Free();
+            if (kept == null) plan.Dispose();
         }
-        return Enumerable.Range(0, n).Select(r => plan.Outputs[0][(r * layer.V)..((r + 1) * layer.V)]).ToArray();
+    }
+
+    /// <summary>Plans that live as long as their test.</summary>
+    private sealed class Kept : IDisposable
+    {
+        public readonly List<IGraphPlan> Plans = [];
+
+        public void Dispose() => Plans.ForEach(p => p.Dispose());
     }
 
     /// <summary>Matrices of ones on the diagonal, whose products are the rows of halves they are given.</summary>
@@ -735,7 +746,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         (float[] window, float[] state) = waited.Read();
 
         Step(layer, weights, [queued], rows[..8], window: true, packed: true);
-        (long runs, long behind) = GgmlBasicOps.QueuedRunCounters();
+        (long runs, long behind, long ahead) = GgmlBasicOps.QueuedRunCounters();
         GgmlBasicOps.DelayQueuedRunsForTests(held);
         try
         {
@@ -743,7 +754,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
             Assert.True(Commit(layer, [queued], 8, 3, wait: false));
             SameBits(next, Step(layer, weights, [queued], [rows[8]], window: false, packed: true)[0], "the step behind the commit");
             Assert.True(clock.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the step behind it took {clock.ElapsedMilliseconds}");
-            Assert.Equal((runs + 1, behind + 1), GgmlBasicOps.QueuedRunCounters());
+            Assert.Equal((runs + 1, behind + 1, ahead), GgmlBasicOps.QueuedRunCounters());
             Step(layer, weights, [queued], rows[..5], window: true, packed: true);
             clock.Restart();
             Assert.True(Commit(layer, [queued], 5, 5, wait: false));
@@ -752,7 +763,90 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
             Assert.True(clock.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the host had the state after {clock.ElapsedMilliseconds}");
             SameBits(state, queued.Backing[queued.StateOffset..], "the host's state after the commit");
             SameBits(window, queued.Window, "the host's convolution window after the commit");
-            Assert.Equal((runs + 2, behind + 1), GgmlBasicOps.QueuedRunCounters());
+            Assert.Equal((runs + 2, behind + 1, ahead), GgmlBasicOps.QueuedRunCounters());
+        }
+        finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+    }
+
+    /// <summary>A graph that needs none of a queued commit's states goes ahead of it, as the draft of the next window does: it is answered
+    /// while the device is still held up ahead of the commit, and whoever needs the states then waits for them. Where the graph behind a
+    /// commit did need them the next commit is submitted at once.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void AGraphThatNeedsNothingOfAQueuedCommitGoesAheadOfIt()
+    {
+        if (!KernelsRun()) return;
+        const int held = 400;
+        var layer = new Layer(16, 32, true);
+        using var weights = new Weights(layer);
+        using Sequence waited = new(layer, 7), queued = new(layer, 7), second = new(layer, 7), alone = new(layer, 8), apart = new(layer, 8);
+        using var plans = new Kept();
+        float[][] rows = layer.Rows(9, 13);
+        Step(layer, weights, [alone], [rows[0]], window: false, packed: true);
+        float[] own = Step(layer, weights, [alone], [rows[1]], window: false, packed: true)[0];
+        Step(layer, weights, [waited], rows[..8], window: true, packed: true);
+        Assert.True(Commit(layer, [waited], 8, 3));
+        (_, float[] committed) = waited.Read();
+        float[] next = Step(layer, weights, [waited], [rows[8]], window: false, packed: true)[0];
+
+        // One window's commit, then the graph that is behind it: the same sequence's next step, or that of another one, whose states are
+        // on the device already (they would be uploaded behind the commit).
+        long Behind(bool needs, bool delayed, string what)
+        {
+            foreach (Sequence s in new[] { queued, apart }) s.Reset();
+            Step(layer, weights, [apart], [rows[0]], window: false, packed: true);
+            Step(layer, weights, [queued], rows[..8], window: true, packed: true);
+            GgmlBasicOps.DelayQueuedRunsForTests(delayed ? held : 0);
+            try
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(Commit(layer, [queued], 8, 3, wait: false));
+                float[] result = Step(layer, weights, [needs ? queued : apart], [rows[needs ? 8 : 1]], window: false, packed: true, kept: plans)[0];
+                long took = clock.ElapsedMilliseconds;
+                SameBits(needs ? next : own, result, $"{what}: {(needs ? "the step behind the commit" : "another sequence's step")}");
+                return took;
+            }
+            finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+        }
+
+        Behind(needs: false, delayed: false, "warming up");
+        GgmlBasicOps.HostReadBarrier();
+        (long runs, long behind, long ahead) = GgmlBasicOps.QueuedRunCounters();
+        long took = Behind(needs: false, delayed: true, "ahead");
+        Assert.True(took < held, $"the device was held up for {held} ms ahead of the commit, and a step that needs nothing of it took {took}");
+        Assert.Equal((runs + 1, behind, ahead + 1), GgmlBasicOps.QueuedRunCounters());
+        var rest = System.Diagnostics.Stopwatch.StartNew();
+        SameBits(next, Step(layer, weights, [queued], [rows[8]], window: false, packed: true)[0], "the step behind both");
+        Assert.True(took + rest.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the step behind the commit was done after {took + rest.ElapsedMilliseconds}");
+        Assert.Equal((runs + 1, behind + 1, ahead + 1), GgmlBasicOps.QueuedRunCounters());
+
+        // Behind a commit whose states the next graph needed, the one after it goes to the device at once, whatever comes behind it.
+        Assert.True(Behind(needs: true, delayed: true, "needed") >= held, "a step did not wait for the commit before it");
+        Assert.Equal((runs + 2, behind + 2, ahead + 1), GgmlBasicOps.QueuedRunCounters());
+        Assert.True(Behind(needs: false, delayed: true, "submitted at once") >= held, "a commit was held back behind one whose states the next graph needed");
+        Assert.Equal((runs + 3, behind + 3, ahead + 1), GgmlBasicOps.QueuedRunCounters());
+        Assert.True(Behind(needs: false, delayed: true, "ahead again") < held, "a commit was not held back");
+        Assert.Equal((runs + 4, behind + 3, ahead + 2), GgmlBasicOps.QueuedRunCounters());
+
+        // The host reads the state behind both; and of two commits the second ends after the first.
+        Executor.SyncToHost(queued.Address(queued.Backing), Floats * queued.Backing.LongLength);
+        SameBits(committed, queued.Backing[queued.StateOffset..], "the host's state behind the commit");
+        foreach (Sequence s in new[] { queued, second }) s.Reset();
+        Step(layer, weights, [queued, second], [.. rows[..4], .. rows[..4]], window: true, packed: true, counts: [4, 4]);
+        waited.Reset();
+        Step(layer, weights, [waited], rows[..4], window: true, packed: true);
+        Assert.True(Commit(layer, [waited], 4, 2));
+        GgmlBasicOps.DelayQueuedRunsForTests(20);
+        try
+        {
+            Assert.True(Commit(layer, [queued], 4, 2, wait: false));
+            Assert.True(Commit(layer, [second], 4, 2, wait: false));
+            (float[] window, float[] state) = waited.Read();
+            foreach ((Sequence s, string which) in new[] { (second, "second"), (queued, "first") })
+            {
+                (float[] w, float[] m) = s.Read();
+                SameBits(window, w, $"the convolution window of the {which} of two commits");
+                SameBits(state, m, $"the state of the {which} of two commits");
+            }
         }
         finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
     }
@@ -1028,7 +1122,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     {
         if (!KernelsRun()) return;
         string path = WindowModel(family);
-        (long runs, long behind) = GgmlBasicOps.QueuedRunCounters();
+        (long runs, long behind, _) = GgmlBasicOps.QueuedRunCounters();
         (long landed, long waited) = GgmlBasicOps.LateInputCounters();
         var reference = RunWindows(path, family, inPlace: true, regions: true, queued: false, advance: false);
         // (Its graphs still run behind the zeros of the states they are the first to write: UnwrittenStateTests.)
@@ -1039,7 +1133,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         (List<float[]> Logits, long Steps, long Commits, int Room) model;
         try { model = RunWindows(path, family, inPlace: true, regions: true); }
         finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
-        (long Queued, long Behind) after = GgmlBasicOps.QueuedRunCounters();
+        var after = GgmlBasicOps.QueuedRunCounters();
         (long Landed, long Waited) reads = GgmlBasicOps.LateInputCounters();
         output.WriteLine($"{family}: {after.Queued - runs} commits left queued, {after.Behind - behind} graphs started behind one, {reads.Landed - landed} reads landed in their graph");
         for (int i = 0; i < reference.Logits.Count; i++) SameBits(reference.Logits[i], model.Logits[i], $"{family}, forward {i}");
@@ -1052,6 +1146,67 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         int ahead = GgmlBasicOps.LateInputNodesAhead();
         output.WriteLine($"at least {ahead} nodes ahead of a step's rows");
         Assert.InRange(ahead, 50, 1000);
+    }
+
+    /// <summary>A model's drafts go ahead of the commits before them, for one request and for several: the drafts, the logits and the
+    /// states of a model that waits for every commit, with the device held up ahead of each.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void DraftsGoAheadOfTheCommitsBeforeThem(int requests)
+    {
+        if (!KernelsRun()) return;
+        string target = WindowModel("dense");
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, hidden: Qwen35DenseSyntheticModelBuilder.Hidden, layers: 2,
+            slidingWindow: 200, dflash2: true, headDim: 128);
+        long ahead = GgmlBasicOps.QueuedRunCounters().Ahead;
+        var reference = Run(queued: false);
+        Assert.Equal(ahead, GgmlBasicOps.QueuedRunCounters().Ahead);
+        GgmlBasicOps.DelayQueuedRunsForTests(5);
+        List<float[]> values;
+        try { values = Run(queued: true); }
+        finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+        ahead = GgmlBasicOps.QueuedRunCounters().Ahead - ahead;
+        output.WriteLine($"{requests} requests: {ahead} drafts went ahead of a commit");
+        for (int i = 0; i < reference.Count; i++) SameBits(reference[i], values[i], $"values {i} of {reference.Count}");
+        // Ten windows: the first draft has no commit before it, nor has the one behind the plain step, which needed the commit before
+        // it, so that the next one is not held back.
+        Assert.InRange(ahead, 6, 7);
+
+        List<float[]> Run(bool queued)
+        {
+            using var model = new Qwen35RuntimeModel(target, BackendType.GgmlMetal, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true, QueuedCommitsDisabledForTests = !queued };
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            List<float[]> all = [];
+            string[] ids = new[] { "a", "b", "c" }[..requests];
+            int[] length = new[] { 20, 13, 57 }[..requests];
+            foreach (string id in ids) Assert.Equal(0, unified.EnsureSequenceSlot(id, 512));
+            Assert.True(unified.TryForwardUnified(ids, length.Select((n, r) => Enumerable.Range(0, n).Select(i => 40 + (i * (r + 3)) % 90).ToArray()).ToArray(), new int[requests],
+                new float[requests][]));
+            int features = ((ISpeculativeModel)model).SpecFeatureSize, step = 0;
+            foreach ((int width, int[] kept) in new[] { (3, new[] { 1, 3, 2 }), (5, [4, 5, 1]), (5, [5, 5, 5]), (2, [2, 1, 2]), (5, [3, 5, 1]), (5, [1, 2, 4]), (5, [5, 3, 5]), (3, [2, 1, 1]),
+                         (5, [4, 4, 5]), (5, [5, 5, 4]) })
+            {
+                int Token(int i) => 60 + (step * 5 + i * 7) % 80;
+                int[][] proposals = ids.Select(_ => new int[batched.BatchDraftBlockWidth]).ToArray();
+                float[][] confidences = ids.Select(_ => new float[batched.BatchDraftBlockWidth]).ToArray();
+                Assert.True(batched.TryDraftBatch(ids, ids.Select((_, r) => Token(r * width)).ToArray(), ids.Select(_ => new float[features]).ToArray(), (int[])length.Clone(), proposals, confidences),
+                    model.BatchedBlockDraftDeclineReason);
+                int[] tokens = Enumerable.Range(0, requests * width).Select(Token).ToArray();
+                for (int r = 0; r < requests; r++) { all.Add(Array.ConvertAll(proposals[r], id => (float)id)); all.Add(confidences[r]); }
+                var logits = new float[tokens.Length * model.Config.VocabSize];
+                Assert.True(batched.TryBatchedSpecVerifyLogits(ids, (int[])length.Clone(), width, tokens, logits, null));
+                batched.CommitBatchedSpecVerify(ids, (int[])length.Clone(), kept[..requests]);
+                all.Add(logits);
+                for (int r = 0; r < requests; r++) length[r] += kept[r];
+                if (++step != 6) continue;
+                var next = new float[requests][];   // a plain step needs the states at once
+                Assert.True(unified.TryForwardUnified(ids, ids.Select((_, r) => new[] { 90 + r }).ToArray(), (int[])length.Clone(), next));
+                for (int r = 0; r < requests; r++, length[r - 1]++) all.Add((float[])next[r].Clone());
+            }
+            return all;
+        }
     }
 
     /// <summary>Steps that cannot advance the one before them (a window of another width, a decode row after a window) start before

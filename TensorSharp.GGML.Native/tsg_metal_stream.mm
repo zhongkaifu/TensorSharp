@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <time.h>
+#include <utility>
 #include <vector>
 
 namespace
@@ -54,6 +55,7 @@ namespace
     {
         std::vector<Sent> sent;   // its command buffers, in order
         std::vector<id> kept;     // what they read and nobody else holds any more (metal_stream_keep)
+        std::uint64_t ends = 0;   // what the order event has when it ended (0: nobody is told)
         // The diagnostic's view of it.
         std::string key;
         double before = 0, began = 0, cpu_began = 0, cpu_encoded = 0, encoded_at = 0, in_ggml = 0;
@@ -71,6 +73,14 @@ namespace
         int encoded = 0, budget = kFirstNodes;
         bool failed = false;                    // a command buffer of an earlier graph failed, and nobody was told yet
         bool pending = false;                   // `now` ended without a wait: its last buffers may still run
+        tsg::StreamPlace place = tsg::StreamPlace::InTurn;   // the open graph's
+        Graph held;                             // a graph encoded to be submitted behind the next one, which shares nothing with it:
+        id<MTLCommandBuffer> back = nil;        // its command buffer, until then
+        id<MTLEvent> turn = nil;                // what it waits for on the device: the end of the graph that goes ahead ...
+        std::uint64_t turns = 0;                // ... which signals this value (two graphs that share nothing run at the same time)
+        bool turned = false;                    // ... and has
+        Graph behind_now;                       // the graph that was held back, once it was submitted behind `now` ...
+        bool followed = false;                  // ... which it was: it stays queued when `now` is answered for
         id<MTLEvent> order = nil;               // signalled at the end of each graph left queued ...
         std::uint64_t left = 0;                 // ... with this value for the last one
         long graphs = 0;                        // the streams opened so far
@@ -101,9 +111,32 @@ namespace
         if (s.open == nil)
         {
             s.open = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(s.device) commandBufferWithUnretainedReferences];
-            [s.open enqueue];
+            // A graph that is held back takes its place once it is submitted, and so does one that goes ahead of it: whoever
+            // waits for the held one while the other is being encoded waits for that one alone.
+            if (s.place == tsg::StreamPlace::InTurn) [s.open enqueue];
         }
         return s.open;
+    }
+
+    // Under s.mu, a graph held back: it is submitted, to start once the graph ahead of it has ended or, without one, at once.
+    void release(Stream& s)
+    {
+        if (!std::exchange(s.turned, false))
+        {
+            id<MTLCommandBuffer> go = [s.back.commandQueue commandBufferWithUnretainedReferences];
+            [go encodeSignalEvent:s.turn value:s.turns];
+            [go commit];
+        }
+        [s.back commit];
+        s.held.sent.push_back({ s.back, stats_level() != 0 ? uptime() : 0.0, "held back" });
+        s.back = nil;
+        if (s.pending)
+        {
+            s.behind_now = std::exchange(s.held, Graph{});
+            s.followed = true;
+        }
+        else
+            s.behind.push_back(std::exchange(s.held, Graph{}));
     }
 
     // Under s.mu.
@@ -126,6 +159,7 @@ namespace
     void count(Stream& s, int nodes)
     {
         s.encoded += nodes;
+        if (s.place == tsg::StreamPlace::Held) return;   // in one piece, at its end
         if (s.encoded >= s.budget || stats_level() == 2) submit(s);
     }
 
@@ -230,9 +264,8 @@ namespace
         settle_behind(s);
         const bool ok = ran(s.now) && !s.failed;
         if (stats_level() != 0) note(s, s.now, uptime(), thread_cpu() - s.now.cpu_began);
-        s.now.sent.clear();
-        s.now.kept.clear();
-        s.pending = false;
+        s.now = s.followed ? std::exchange(s.behind_now, Graph{}) : Graph{};
+        s.pending = std::exchange(s.followed, false);   // the graph behind it may still run
         s.failed = false;
         if (stats_level() != 0) s.returned = uptime();
         return ok;
@@ -245,7 +278,7 @@ namespace tsg
 {
 int metal_stream_stats() { return stats_level(); }
 
-bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const char* tag)
+bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const char* tag, StreamPlace place)
 {
     // TS_METAL_STREAM=0 submits every stretch and kernel by itself (measurements).
     static const bool off = [] { const char* v = std::getenv("TS_METAL_STREAM"); return v != nullptr && v[0] == '0'; }();
@@ -259,9 +292,15 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
     {
         @autoreleasepool { settle_behind(s); }
     }
+    if (s.back != nil && place != StreamPlace::Ahead)
+    {
+        @autoreleasepool { release(s); }
+    }
     if (s.pending) s.behind.push_back(std::move(s.now));
-    s.now = Graph{};
-    s.pending = false;
+    if (s.followed) s.behind.push_back(std::move(s.behind_now));
+    s.now = s.behind_now = Graph{};
+    s.pending = s.followed = false;
+    s.place = place;
     s.lands.clear();
     s.device = static_cast<ggml_metal_device_t>(ggml_backend_get_device(backend)->context);
     s.graphs++;
@@ -284,11 +323,32 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
         s.now.cpu_began = thread_cpu();
     }
     ggml_metal_device_rsets_keep_alive(s.device);   // the buffers stay wired, as for ggml-metal's own graphs
-    if (!s.behind.empty() && s.order != nil)
+    std::uint64_t ends = 0;
+    for (const Graph& g : s.behind) ends = std::max(ends, g.ends);
+    @autoreleasepool
     {
-        @autoreleasepool { [buffer(s) encodeWaitForEvent:s.order value:s.left]; }
+        if (ends != 0) [buffer(s) encodeWaitForEvent:s.order value:ends];
+        if (place == StreamPlace::Held)
+        {
+            if (s.turn == nil) s.turn = [buffer(s).device newEvent];
+            [buffer(s) encodeWaitForEvent:s.turn value:++s.turns];
+        }
     }
     return true;
+}
+
+bool metal_stream_held()
+{
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.back != nil;
+}
+
+void metal_stream_release()
+{
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    @autoreleasepool { if (s.back != nil) release(s); }
 }
 
 bool metal_stream_active()
@@ -476,7 +536,17 @@ bool metal_stream_end(bool wait, bool leave)
             id<MTLCommandBuffer> last = buffer(s);
             if (s.order == nil) s.order = [last.device newEvent];
             [last encodeSignalEvent:s.order value:++s.left];
+            s.now.ends = s.left;
+            if (s.place == StreamPlace::Held)
+            {
+                s.held = std::exchange(s.now, Graph{});
+                s.back = std::exchange(s.open, nil);
+                s.device = nullptr;
+                return true;
+            }
         }
+        if (s.place == StreamPlace::Ahead && s.back != nil && !std::exchange(s.turned, true))
+            [buffer(s) encodeSignalEvent:s.turn value:s.turns];
         submit(s);
         s.device = nullptr;
         if (stats_level() != 0)
@@ -507,8 +577,12 @@ void metal_stream_settle()
     std::lock_guard<std::mutex> lock(s.mu);
     @autoreleasepool
     {
+        if (s.back != nil) release(s);
         settle_behind(s);
-        if (s.pending) s.failed = !settle(s);
+        if (!s.pending) return;
+        bool ok = true;
+        while (s.pending) ok = settle(s) && ok;
+        s.failed = !ok;
     }
 }
 

@@ -1803,13 +1803,13 @@ namespace TensorSharp.GGML
                     throw new InvalidOperationException($"Reading a host table's rows failed: {LastNativeError()}");
         }
 
-        /// <summary>Tests: graph runs that returned with their work queued (<see cref="GgmlGraph.RunQueued"/>), and runs that started
-        /// behind such work without waiting for it.</summary>
-        public static unsafe (long Queued, long Behind) QueuedRunCounters()
+        /// <summary>Tests: graph runs that returned with their work queued (<see cref="GgmlGraph.RunQueued"/>), runs that started
+        /// behind such work without waiting for it, and runs that needed none of it and went ahead.</summary>
+        public static unsafe (long Queued, long Behind, long Ahead) QueuedRunCounters()
         {
-            long* c = stackalloc long[2];
+            long* c = stackalloc long[3];
             GgmlNative.TSGgml_GraphQueuedRunCounters(c);
-            return (c[0], c[1]);
+            return (c[0], c[1], c[2]);
         }
 
         /// <summary>Tests: the device waits <paramref name="milliseconds"/> before each queued run's work (0: as submitted), so host

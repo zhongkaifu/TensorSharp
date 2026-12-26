@@ -2650,8 +2650,9 @@ namespace
     // graph, so the host waits for the device once a graph instead of twice. `late`: the inputs still being read, sorted by
     // node, which land while the stream's graph runs, or before a graph without one. `leaves`: the caller returns with the
     // work queued (TSGgml_GraphRunQueued).
+    // `ahead`: the graph shares nothing with the work held back (tsg::metal_stream_held), which goes behind it.
     ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool* queued = nullptr,
-                                  const std::vector<tsg::HostMoeLateInput>* late = nullptr, bool leaves = false)
+                                  const std::vector<tsg::HostMoeLateInput>* late = nullptr, bool leaves = false, bool ahead = false)
     {
         tsg::NodeOffload offload = owned_offload(backend);
         if (queued != nullptr) *queued = false;
@@ -2659,7 +2660,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         // The graph's stretches and kernels share command buffers; the profiler times each by itself.
         streamed = g_backend_type == BACKEND_TYPE_METAL && !graph_node_profile_enabled()
-            && tsg::metal_stream_begin(backend, graph, tag);
+            && tsg::metal_stream_begin(backend, graph, tag, ahead ? tsg::StreamPlace::Ahead : tsg::StreamPlace::InTurn);
         if (streamed)
         {
             offload.stretch = metal_stream_stretch;
@@ -9203,7 +9204,7 @@ TSG_EXPORT int TSGgml_GraphLateInputNodesAhead() { return g_late_inputs_nodes_ah
 
 namespace
 {
-    std::atomic<long long> g_queued_runs{ 0 }, g_runs_behind_queued{ 0 };
+    std::atomic<long long> g_queued_runs{ 0 }, g_runs_behind_queued{ 0 }, g_runs_ahead_of_held{ 0 };
 
     // The run reads and writes device state alone: no input or other leaf to upload, nothing to read back.
     bool runs_on_state_alone(const TsgGraph* g, int ninputs)
@@ -9221,6 +9222,21 @@ namespace
             && g->dit_regions == 0 && !g->wide_token_products && g->fast_convs == 0
             && std::none_of(g->leaves.begin(), g->leaves.end(), [](const Leaf& l) { return l.role == LEAF_STATE && l.uploaded; });
     }
+
+    // The graph reads and writes none of the state that device work left queued is on (tsg::mark_pending_device_work): the draft
+    // of a verify window behind the commit of the window before it.
+    bool needs_no_queued_state(const TsgGraph* g)
+    {
+        std::vector<tsg::HostRange> states;
+        for (const Leaf& leaf : g->leaves)
+            if (leaf.role == LEAF_STATE && leaf.data != nullptr) states.push_back({ leaf.data, leaf.bytes });
+        return !tsg::device_work_pending_on(states);
+    }
+
+    // Whether the first graph behind the last commit left queued (g_commit_judged: it came) was such a one. The next commit is then
+    // held back for one to go ahead of it (tsg::StreamPlace); behind windows that a prompt lookup proposes the verify graph comes
+    // next, which needs it at once.
+    std::atomic<bool> g_hold_commits{ true }, g_commit_judged{ true };
 }
 
 // `queue`: a graph on device state alone (runs_on_state_alone) may return with its work submitted, not done (ggml_metal's
@@ -9245,8 +9261,21 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
         g->runs++;
 
         // Device work queued by earlier calls may still read or write these host buffers.
+        bool ahead = false;
         if (g_pending_gpu_work.host_bytes_pending() || !may_run_behind_queued(g)) host_read_barrier();
-        else if (!g_pending_gpu_work.idle()) g_runs_behind_queued.fetch_add(1, std::memory_order_relaxed);
+        else if (!g_pending_gpu_work.idle())
+        {
+#if defined(TSG_GGML_USE_METAL)
+            if (g_backend_type == BACKEND_TYPE_METAL && !queue && !g_commit_judged.exchange(true))
+            {
+                const bool apart = needs_no_queued_state(g);
+                g_hold_commits.store(apart, std::memory_order_relaxed);
+                ahead = apart && tsg::metal_stream_held();
+            }
+            if (g_backend_type == BACKEND_TYPE_METAL && !ahead) tsg::metal_stream_release();   // it may as well run while this graph is given its inputs
+#endif
+            (ahead ? g_runs_ahead_of_held : g_runs_behind_queued).fetch_add(1, std::memory_order_relaxed);
+        }
         if (g->async_pending)
         {
 #if defined(TSG_GGML_USE_CUDA)
@@ -9402,7 +9431,7 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
         {
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
             status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill",
-                                       &stream_queued.on, &late, queue);
+                                       &stream_queued.on, &late, queue, ahead);
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
@@ -9439,6 +9468,9 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
                 ggml_backend_tensor_get_async(graph_backend(g), leaf.tensor, leaf.data, 0, leaf.bytes);
                 host_results = true;
             }
+#if defined(TSG_GGML_USE_METAL)
+        if (ahead) tsg::metal_stream_release();   // behind the reads of this graph's results, which the host waits for
+#endif
 #if defined(TSG_GGML_USE_CUDA)
         // A stage whose rows go on as kept outputs and that hands the host nothing else returns with its work queued: the next
         // stage's graph takes the rows on its device behind it (TSGgml_GraphHandOff), so the host launches it while this one runs.
@@ -9483,7 +9515,7 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
             });
         }
         // What had been left queued ahead of this run ended with it: nobody has to ask for it again.
-        if (g_backend_type == BACKEND_TYPE_METAL && !g_pending_gpu_work.idle()) host_read_barrier();
+        if (g_backend_type == BACKEND_TYPE_METAL && !ahead && !g_pending_gpu_work.idle()) host_read_barrier();
         int_outputs_to_float(g);
         resolve_greedy_heads(g, false);
         clear_last_error();
@@ -9521,7 +9553,8 @@ struct TsgDeltaNetWindow
 
 // The commit of verify windows that left their state for it (GraphFusion.DeltaNetStep), any number of sequences' on any layers of
 // one shape, without a graph (ggml_metal, tsg_metal_gdn_step.h): each state and convolution window after the rows its window kept,
-// and `copies` of other states (rows without gaps). Returns with the work queued as TSGgml_GraphRunQueued does, or done (`wait`).
+// and `copies` of other states (rows without gaps). Returns with the work queued as TSGgml_GraphRunQueued does, held back for a
+// graph that needs none of it to go ahead where one is likely to come (g_hold_commits), or done (`wait`).
 // 0: nothing was written, for a state without a copy on the device or a layer the kernels do not take: the caller's commit graph
 // does it. -1: it failed.
 TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int value_heads, int taps, const TsgDeltaNetWindow* windows,
@@ -9586,7 +9619,9 @@ TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int v
                     return 0;
             }
         }
-        const bool streamed = tsg::metal_stream_begin(backend, nullptr, "delta-net commit"), queue = streamed && wait == 0;
+        const bool hold = wait == 0 && g_hold_commits.load(std::memory_order_relaxed);
+        const bool streamed = tsg::metal_stream_begin(backend, nullptr, "delta-net commit", hold ? tsg::StreamPlace::Held : tsg::StreamPlace::InTurn),
+                   queue = streamed && wait == 0;
         if (queue) tsg::metal_stream_delay();   // (tests)
         if (!streamed) host_read_barrier();
         bool ok = tsg::metal_gdn_step_commit(backend, step, moves);
@@ -9602,6 +9637,7 @@ TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int v
         {
             mark_pending_device_work(used);
             g_queued_runs.fetch_add(1, std::memory_order_relaxed);
+            g_commit_judged.store(false);
         }
         clear_last_error();
         return 1;
@@ -9617,11 +9653,13 @@ TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int v
 #endif
 }
 
-// Tests: runs that returned with their work queued, and runs that started behind such work without waiting for it.
-TSG_EXPORT void TSGgml_GraphQueuedRunCounters(long long* counters2)
+// Tests: runs that returned with their work queued, runs that started behind such work without waiting for it, and runs that went
+// ahead of such work.
+TSG_EXPORT void TSGgml_GraphQueuedRunCounters(long long* counters3)
 {
-    counters2[0] = g_queued_runs.load(std::memory_order_relaxed);
-    counters2[1] = g_runs_behind_queued.load(std::memory_order_relaxed);
+    counters3[0] = g_queued_runs.load(std::memory_order_relaxed);
+    counters3[1] = g_runs_behind_queued.load(std::memory_order_relaxed);
+    counters3[2] = g_runs_ahead_of_held.load(std::memory_order_relaxed);
 }
 
 // Tests: the device waits this long before a queued run's work (0: not at all), so host code that misses the wait for it sees

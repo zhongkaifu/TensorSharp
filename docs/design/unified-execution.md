@@ -1051,6 +1051,14 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   the first cell that it sees and how many from there on, round the ring's end. `DFlashBlockWindow` fills a block's mask and its spans
   by one rule. `RingKeys` stores the keys and values that a verify step projects for the drafter, every sequence's at once. Drafting
   seven tokens for each of 16 requests takes 7.3 ms instead of 10.1, for 8 requests 4.4 instead of 5.6, for one the same 2.6.
+* **Work nobody waits for, on ggml_metal:** the commit that moves the delta-net states past a verify's kept rows hands the host
+  nothing, so it is only queued and the next graph runs behind it, ordered by an `MTLEvent` (`IGraphPlan.RunQueued`,
+  `TSGgml_CommitDeltaNetWindows`). It gives way, too: a graph that neither reads nor writes what the queued commits touch, as a rule
+  the next draft, goes ahead of them. The commit is encoded and held back, the draft is submitted with the reads of its results, then
+  the commit, which runs while the host takes in the proposals (`StreamPlace` in `tsg_metal_stream.h`). Only the first graph after a
+  commit decides, every other one submits what is held and follows it, and a host read of a state waits for the commit that writes it
+  (`host_read_barrier`). Verifying eight rows for each of four requests of Qwen4-35B-A3B, a
+  cycle takes 59.5 ms instead of 61.6, for one request 27.1 instead of 27.4 (M5 Pro).
 * **Products of experts on GGML (Metal):** ggml-metal's matrix-matrix `mul_mat_id`, which it takes from 32 rows over
   experts of 64 columns or more, has kernels for 1, 2, 4, 5, 6, 8, 9, 10, 16 and 22 routes a row only. Its
   `supports_op` does not check, and a product of another count aborts the process when it is encoded (Inkling 2's
