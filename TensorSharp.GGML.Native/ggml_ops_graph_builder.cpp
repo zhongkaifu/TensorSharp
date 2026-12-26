@@ -1681,10 +1681,61 @@ namespace
         if (!ggml_is_contiguous(x)) x = ggml_cont(g->ctx, x);
         if (!ggml_is_contiguous(weights)) weights = ggml_cont(g->ctx, weights);
         if (ggml_tensor* halves = half_rows_beside(g, x); halves != nullptr) x = halves;
-        ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_EXPERTS, hidden, rows + tsg::metal_prompt_experts_rows(hidden, inner, rows, routes, experts),
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_EXPERTS, hidden, rows + tsg::metal_prompt_experts_rows(hidden, inner, rows, routes, experts, 0),
                                        1, 1, { x, ids, weights, gate, up, stack }, activation, "a prompt step's routed experts");
         g->owned_descs.back().f0 = limit;
         results = { ggml_view_2d(g->ctx, node, hidden, rows, node->nb[1], 0) };
+        return true;
+#else
+        (void) g; (void) s; (void) results;
+        return false;
+#endif
+    }
+
+    // GraphFusion.SharedExpertGate behind such a node, over the same rows: a second node with the dense Q8_0 shared expert in its
+    // passes, routed + sigmoid(x . w) * down(silu(gate x) * (up x)); the first then has no reader and stays out of the graph, as the
+    // shared expert's own products do. False, and the region's own ops: a shared expert that is not two products of those rows and
+    // their SwiGLU, or matrices the kernels do not take.
+    bool try_lower_prompt_shared_expert(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_SHARED_EXPERT_GATE || ns != 4 || g_backend_type != BACKEND_TYPE_METAL) return false;
+#if defined(TSG_GGML_USE_METAL)
+        ggml_tensor *output = node_at(g, s[0]), *shared = node_at(g, s[1]), *x = node_at(g, s[2]), *w = node_at(g, s[3]);
+        ggml_tensor* routed = output->view_src;
+        if (routed == nullptr || owned_kind(routed) != TSG_GRAPH_PROMPT_EXPERTS || output->view_offs != 0) return false;
+        const tsg_dsv4_fused_desc d = *owned_desc(routed);
+        const auto resident = [&](const ggml_tensor* m) {
+            const ggml_tensor* base = m;
+            while (base->view_src != nullptr) base = base->view_src;
+            const Leaf* leaf = leaf_of(g, base);
+            return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only;
+        };
+        // The matrix and the half rows of a wide dense product with nothing behind it (dense_rows).
+        const auto product_of = [&](const ggml_tensor* t) {
+            const bool wide = owned_kind(t) == TSG_GRAPH_DENSE_ROWS && t->src[1]->type == GGML_TYPE_F16 && owned_desc(t)->i1 == 0 && owned_desc(t)->i2 == 0;
+            return wide ? std::make_pair(t->src[0], t->src[1]) : std::make_pair<ggml_tensor*, ggml_tensor*>(nullptr, nullptr);
+        };
+        const auto [down, halves] = product_of(shared);
+        if (d.i1 != 0 || down == nullptr || owned_kind(halves) != TSG_GRAPH_HALF_ROWS || owned_desc(halves)->i0 != 0) return false;
+        const ggml_tensor* act = halves->src[0];
+        if (act->op != GGML_OP_GLU || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(act, 1) != 0 || act->src[1] == nullptr) return false;
+        const auto [gate, rows] = product_of(act->src[0]);
+        const auto [up, same] = product_of(act->src[1]);
+        const auto known = g->half_rows.find(x);
+        if (gate == nullptr || up == nullptr || rows != same || known == g->half_rows.end() || known->second != rows) return false;
+        // The routed experts read these rows: as the same halves, or the floats that they were made of.
+        const auto base_of = [](const ggml_tensor* t) { while (t->view_src != nullptr && t->view_offs == 0) t = t->view_src; return t; };
+        if (routed->src[0] != rows && (routed->src[0]->type != GGML_TYPE_F32 || ggml_nelements(routed->src[0]) != ggml_nelements(x) || base_of(routed->src[0]) != base_of(x))) return false;
+        const std::int64_t hidden = gate->ne[0], inner = gate->ne[1];
+        if (!tsg::metal_prompt_experts_shares(gate->type, hidden, inner) || up->type != gate->type || down->type != gate->type || !ggml_are_same_shape(gate, up) || down->ne[0] != inner
+            || down->ne[1] != hidden || hidden != routed->ne[0] || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != hidden || !resident(w))
+            return false;
+        const ggml_tensor *ids = routed->src[1], *stack = routed->src[5];
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_EXPERTS, hidden, ids->ne[1] + tsg::metal_prompt_experts_rows(hidden, stack->ne[0], ids->ne[1], ids->ne[0], stack->ne[2], inner), 1, 1,
+                                       { rows, routed->src[1], routed->src[2], routed->src[3], routed->src[4], routed->src[5], gate, up, down, w }, d.i0, "a prompt step's experts");
+        g->owned_descs.back().i1 = 1;
+        g->owned_descs.back().f0 = d.f0;
+        results = { ggml_view_2d(g->ctx, node, hidden, ids->ne[1], node->nb[1], 0) };
         return true;
 #else
         (void) g; (void) s; (void) results;
@@ -9954,7 +10005,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
             || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered)
-            || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered) || try_lower_step_experts(g, kind, srcs, nsrc, ip, nip, nfp, lowered)
+            || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered) || try_lower_prompt_shared_expert(g, kind, srcs, nsrc, lowered) || try_lower_step_experts(g, kind, srcs, nsrc, ip, nip, nfp, lowered)
             || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_draft(g, kind, srcs, nsrc, ip, nip, lowered))
         {
             open_served(g, kind, std::move(lowered));

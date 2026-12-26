@@ -19,13 +19,18 @@
 // expert follow Splash (tsm/NOTICE.md; none of its code was taken). The kernels are TensorSharp's own and read the GGUF's blocks as they lie.
 //
 // The arithmetic is that of the ggml-metal kernels they replace (kernels/mul_mm_tensor.metal's expert product, the GLU,
-// kernel_moe_reduce_f32's weighted sum): each weight is ggml's dequantized F32 value rounded once to half, a row's values are
-// rounded to halves, the sums are F32 over 32 inputs at a time in the inputs' order, and every step after them rounds as ggml's
-// does. The results are the same bits, with two exceptions. ggml-metal decodes Q4_K with a scale it rounds to half first, which
-// loses bits (relative error 4e-3 to 7e-3 of a layer's output; 3e-4 to 5e-4 here). And values that a half does not hold with all
-// its bits are divided by a power of two before they are rounded, and their products multiplied back: a row x whose largest value lies
-// outside [2^-4, 2^15], and a route's activation(gate x) * (up x) where it passes 2^15 or its row lies below 2^-4 (its size is about the
-// square of the row's). ggml-metal's halves become infinities there, or lose their bits.
+// kernel_moe_reduce_f32's weighted sum), with one more rounding: each weight is ggml's dequantized F32 value rounded once to half, a
+// row's values are rounded to halves, the sums are F32 over 32 inputs at a time in the inputs' order, and the routes' down products
+// stay halves until their weighted sum, which reads half the bytes so. Against sums in F64 a layer's result is off by 5.0e-4 to
+// 5.8e-4 of its size, ggml-metal's by 4.7e-4 to 5.3e-4, or by 2e-3 to 7e-3 with Q4_K, whose scale ggml-metal rounds to half first.
+//
+// Values that a half does not hold with all its bits are divided by a power of two before they are rounded, and what comes of them is
+// multiplied back: a row x whose largest value lies outside [2^-4, 2^15], a route's activation(gate x) * (up x) where it passes 2^15
+// or its row lies below 2^-4 (its size is about the square of the row's), and 32 columns of a down product outside [2^-10, 2^15].
+// ggml-metal's halves become infinities there, or lose their bits.
+//
+// A dense Q8_0 shared expert joins the same passes (tsg_step_rows.metal's kernels), as in Splash: its gate and up products beside the
+// routed ones, its down product beside theirs, and its rows in the sum. Apart it is five dispatches more, two of them behind barriers.
 //
 // Compiled once a weight format (TSG_PE_FMT: the ggml type's number; 0: the kernels that read no weights), with the tensor-API
 // prelude (tsm/tsm_embed.cmake -DMPP=1).
@@ -45,7 +50,7 @@ struct TsgPeArgs
     int activation;                  // 0 silu(gate) * up, 1 gelu(gate) * up (ggml's tanh form)
     float limit;                     // a clamped SwiGLU's (0: none)
     int again;                       // tsg_pe_gated's second pass
-    int pad;
+    int shared;                      // the shared expert's inner width, 0: none (its products: tsg_step_rows.metal)
 };
 
 // A tile: up to 32 entries of one expert, `first` its first place in the sorted entries.
@@ -127,6 +132,7 @@ kernel void tsg_pe_tiles(constant TsgPeArgs& a [[buffer(0)]], device uint* count
         grids[0] = uint(a.F + 31) / 32; grids[1] = at.y; grids[2] = 1;
         grids[3] = at.y; grids[4] = uint(a.H + 63) / 64; grids[5] = 1;
         grids[6] = grids[0]; grids[7] = 0; grids[8] = 1;
+        grids[9] = uint(a.T + 31) / 32; grids[10] = 0; grids[11] = 1;   // the same for the shared expert's (rows / 32, columns / 32)
     }
 }
 
@@ -147,13 +153,33 @@ kernel void tsg_pe_sort(constant TsgPeArgs& a [[buffer(0)]], device const int* i
     peak[place] = 0;
 }
 
-// A row's routes, each times its weight, added in their order with one rounding a route: ggml-metal's kernel_moe_reduce_f32.
-kernel void tsg_pe_sum(constant TsgPeArgs& a [[buffer(0)]], device const float4* y [[buffer(1)]], device const float* weight [[buffer(2)]],
-                       device float4* out [[buffer(3)]], uint2 at [[thread_position_in_grid]])
+// Each row's share of the shared expert, sigmoid(x . w), with its rows' peaks and scales as tsg_rows_gated_q8 wants to find them.
+// One simdgroup a row.
+kernel void tsg_pe_share(constant TsgPeArgs& a [[buffer(0)]], device const half* x [[buffer(1)]], device const float* scale [[buffer(2)]],
+                         device const float* w [[buffer(3)]], device float* share [[buffer(4)]], device uint* peak [[buffer(5)]],
+                         device float* unit [[buffer(6)]], uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]])
+{
+    device const half* row = x + long(t) * a.H;
+    float s = 0.0f;
+    for (int e = 4 * lane; e < a.H; e += 128) s += dot(float4(*(device const half4*) (row + e)), float4(*(device const packed_float4*) (w + e)));
+    s = simd_sum(s) * scale[t];
+    if (lane == 0) { share[t] = 1.0f / (1.0f + exp(-s)); peak[t] = 0; unit[t] = 1.0f; }
+}
+
+// A row's routes, each times its weight, added in their order with one rounding a route, as ggml-metal's kernel_moe_reduce_f32 does, and
+// the shared expert last. powers: the powers of two that 32 columns of a product were divided by.
+kernel void tsg_pe_sum(constant TsgPeArgs& a [[buffer(0)]], device const half4* y [[buffer(1)]], device const float* weight [[buffer(2)]],
+                       device float4* out [[buffer(3)]], device const char* powers [[buffer(4)]], device const float4* shared [[buffer(5)]],
+                       device const float* share [[buffer(6)]], uint2 at [[thread_position_in_grid]])
 {
     const long width = a.H / 4, entry = long(at.y) * a.routes;
     float4 s = 0.0f;
-    for (int k = 0; k < a.routes; ++k) s = fma(y[(entry + k) * width + at.x], float4(weight[entry + k]), s);
+    for (int k = 0; k < a.routes; ++k)
+    {
+        const float4 v = float4(y[(entry + k) * width + at.x]) * ldexp(1.0f, int(powers[(entry + k) * (a.H / 32) + at.x / 8]));
+        s = fma(v, float4(weight[entry + k]), s);
+    }
+    if (a.shared > 0) s = fma(shared[long(at.y) * width + at.x], float4(share[at.y]), s);
     out[long(at.y) * width + at.x] = s;
 }
 
@@ -470,10 +496,34 @@ kernel void tsg_pe_gated(constant TsgPeArgs& a [[buffer(0)]], device const half*
     }
 }
 
-// The down products of every entry: y[entry, n]. Grid (tiles, H / 64), 64 threads.
+// Whether quad i of a fragment's sums is four columns from x + 16 (i / 2) on of row y + 8 (i % 2), and which lanes hold the rest of its row: the
+// two that differ from this one in bit 0 and in bit 3, and the one that differs in both.
+static inline ushort2 tsg_pe_lane(ushort lane) { return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3)); }
+kernel void tsg_pe_layout(device atomic_uint* wrong [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]])
+{
+    matmul2d<tsg_pe_tile_mm, execution_simdgroup> op;
+    auto l = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto r = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto s = op.template get_destination_cooperative_tensor<decltype(l), decltype(r), float>();
+    const ushort2 at = tsg_pe_lane(lane);
+    bool ok = s.get_capacity() == 16;
+    for (ushort i = 0; ok && i < 16; ++i)
+    {
+        const auto e = s.get_multidimensional_index(i);
+        ok = s.is_valid_element(i) && ushort(e[0]) == at.x + 16 * (i >> 3) + (i & 3) && ushort(e[1]) == at.y + 8 * ((i >> 2) & 1);
+    }
+    if (!ok) atomic_fetch_add_explicit(wrong, 1, memory_order_relaxed);
+}
+
+// The power of two that 32 columns of a down product are divided by, by the largest of them. (Down to 2^-10 what a half loses of the small
+// ones, 2^-25, is an eighth of what it loses of that one.)
+static inline int tsg_pe_product_shift(float m) { return m >= 0x1p-10f && m <= 32768.0f ? 0 : tsg_pe_shift(m); }
+
+// The down products of every entry, y[entry, n], as halves, with those powers of two (and the entry's own, tsg_pe_gated's) in powers. (As
+// floats these rows, a step's largest by far, took a prompt's sums twice the time.) Grid (tiles, H / 64), 64 threads.
 kernel void tsg_pe_down(constant TsgPeArgs& a [[buffer(0)]], device const half* h [[buffer(1)]], device const uchar* down [[buffer(2)]],
                         device const TsgPeTile* tiles [[buffer(3)]], device const int* entry [[buffer(4)]], device const uint* peak [[buffer(5)]],
-                        device float* y [[buffer(6)]], threadgroup float2* scales [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                        device half* y [[buffer(6)]], device char* powers [[buffer(7)]], threadgroup float2* scales [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                         ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]])
 {
     const TsgPeTile t = tiles[tg.x];
@@ -487,16 +537,31 @@ kernel void tsg_pe_down(constant TsgPeArgs& a [[buffer(0)]], device const half* 
     }
     TsgPeSums sums;
     tsg_pe_tile_sums(t.rows, h, src, a.F, down + t.expert * a.down_expert + long(col0) * a.down_row, a.down_row, scales + sg * 256, lane, sums);
+    const ushort2 at = tsg_pe_lane(lane);   // (tsg_pe_layout)
+    float4 most;                            // of the lane's four rows
 #pragma unroll
-    for (ushort i = 0; i < 8; ++i)
+    for (ushort j = 0; j < 4; ++j)
     {
-        const ushort2 at = tsg_pe_sum_at(lane, 4 * (i & 3));
-        const int row = (i >> 2) * TSG_PE_FR + at.y;
+        const ushort i = 2 * j - (j & 1);   // 0, 1, 4, 5: the row's first quad; its second is the next but one
+        const float4 m = fmax(fabs(tsg_pe_quad(sums, i)), fabs(tsg_pe_quad(sums, i + 2)));
+        most[j] = fmax(fmax(m.x, m.y), fmax(m.z, m.w));
+    }
+    most = fmax(most, simd_shuffle_xor(most, ushort(1)));
+    most = fmax(most, simd_shuffle_xor(most, ushort(8)));
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j)
+    {
+        const int row = (j >> 1) * TSG_PE_FR + at.y + 8 * (j & 1);
         if (row >= t.rows) continue;
+        const ushort i = 2 * j - (j & 1);
         const uint largest = peak[t.first + row];
-        float4 v = tsg_pe_quad(sums, i);
-        if (largest != 0) v *= ldexp(1.0f, tsg_pe_shift(as_type<float>(largest)));
-        *(device float4*) (y + long(entry[t.first + row]) * a.H + col0 + at.x) = v;
+        const int shift = tsg_pe_product_shift(most[j]), power = shift + (largest != 0 ? tsg_pe_shift(as_type<float>(largest)) : 0);
+        const float by = shift != 0 ? ldexp(1.0f, -shift) : 1.0f;
+        const long to = entry[t.first + row];
+        device half* o = y + to * a.H + col0 + at.x;
+        *(device half4*) o = half4(tsg_pe_quad(sums, i) * by);
+        *(device half4*) (o + 16) = half4(tsg_pe_quad(sums, i + 2) * by);
+        if ((lane & 9) == 0) powers[to * (a.H / TSG_PE_C) + col0 / TSG_PE_C] = char(clamp(power, -127, 127));
     }
 }
 #endif

@@ -3,6 +3,7 @@
 //
 // See tsg_metal_step.h; the kernels are tsm/kernels/tsg_step_*.metal.
 #include "tsg_metal_step.h"
+#include "tsg_metal_step_rows.h"
 #include "tsg_metal_encoder.h"
 #include "tsg_metal_stream.h"
 #include "ggml_ops_internal.h"
@@ -38,6 +39,7 @@ namespace
     struct HalvesArgs { std::uint32_t K, ld, T; };                  // tsg_step_rows.metal
     struct NormedArgs { std::uint32_t K, ld, T, rms; float eps; };
     struct RowsArgs { std::uint32_t K, N, T, row_bytes, ld_y; };
+    struct RowsGatedArgs { std::uint32_t K, N, T, row_bytes, again; };
     struct SplitArgs { std::uint32_t K, ld; };
     struct SelectArgs { std::uint32_t T, E, R, normalize, ld, gated_groups, down_groups; float least, scale; };
     struct ExpertArgs { std::uint64_t expert_bytes; std::uint32_t K, N, R, row_bytes; };
@@ -908,6 +910,49 @@ std::int64_t metal_step_hc_write_rows(const MetalStepHc& h)
     if (!h.normed) return (h.hc * h.rows + width - 1) / width;
     return (static_cast<std::int64_t>(hc_normed_at(h) + halves(width * tiles(h.rows) * kRowTile)) + row - 1) / row - h.rows;
 }
+
+namespace metal
+{
+bool shared_expert_takes(int type, std::int64_t hidden, std::int64_t inner)
+{
+    return type == GGML_TYPE_Q8_0 && hidden % 32 == 0 && inner % kRowTile == 0 && hidden >= kRowTile && inner >= kRowTile && hidden < (std::int64_t(1) << 20)
+        && inner < (std::int64_t(1) << 20);
+}
+
+void encode_shared_expert_gated(id<MTLComputeCommandEncoder> enc, const SharedExpert& e, bool again)
+{
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    // (A threadgroup's memory holds the sums of eight simdgroups, half of them the gate's.)
+    const int groups = std::min(4, rows_simdgroups(GGML_TYPE_Q8_0, e.hidden, 2 * e.inner, e.rows));
+    const RowsGatedArgs a{ static_cast<std::uint32_t>(e.hidden), static_cast<std::uint32_t>(e.inner), static_cast<std::uint32_t>(e.rows),
+                           static_cast<std::uint32_t>(rows_type_bytes(GGML_TYPE_Q8_0, e.hidden)), again ? 1u : 0u };
+    [enc setComputePipelineState:pipeline(s, "tsg_rows_gated_q8", groups, false, 2 * groups)];
+    [enc setBytes:&a length:sizeof(a) atIndex:0];
+    int index = 1;
+    for (const ggml_metal_buffer_id& id : { e.x, e.scale, e.gate, e.up, e.gated, e.unit, e.peak, e.again }) bind(enc, id, index++);
+    [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(2 * groups) * 4096 atIndex:0];
+    const MTLSize threads = MTLSizeMake(static_cast<NSUInteger>(64 * groups), 1, 1);
+    if (again) [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>) e.again.metal indirectBufferOffset:e.again.offs threadsPerThreadgroup:threads];
+    else [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(tiles(e.rows)), static_cast<NSUInteger>(tiles(e.inner)), 1) threadsPerThreadgroup:threads];
+}
+
+void encode_shared_expert_down(id<MTLComputeCommandEncoder> enc, const SharedExpert& e)
+{
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    const int groups = rows_simdgroups(GGML_TYPE_Q8_0, e.inner, e.hidden, e.rows);
+    const RowsArgs a{ static_cast<std::uint32_t>(e.inner), static_cast<std::uint32_t>(e.hidden), static_cast<std::uint32_t>(e.rows),
+                      static_cast<std::uint32_t>(rows_type_bytes(GGML_TYPE_Q8_0, e.inner)), static_cast<std::uint32_t>(e.hidden) };
+    [enc setComputePipelineState:pipeline(s, "tsg_rows_dense_q8", groups, false)];
+    [enc setBytes:&a length:sizeof(a) atIndex:0];
+    int index = 1;
+    for (const ggml_metal_buffer_id& id : { e.gated, e.down, e.out, e.unit, e.out, e.out, e.out }) bind(enc, id, index++);   // (nothing follows the product)
+    [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 4096 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(tiles(e.rows)), static_cast<NSUInteger>(tiles(e.hidden)), 1)
+        threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(32 * groups), 1, 1)];
+}
+} // namespace metal
 
 bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {

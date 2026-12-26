@@ -4,6 +4,7 @@
 // See tsg_metal_prompt_experts.h.
 #include "tsg_metal_prompt_experts.h"
 #include "tsg_metal_encoder.h"
+#include "tsg_metal_step_rows.h"
 #include "ggml_ops_internal.h"
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "tsg_prompt_experts_source.inc"
 
@@ -28,7 +30,7 @@ namespace
     constexpr std::int64_t kTile = 32;          // the entries of a tile, at most (tsg_prompt_experts.metal: TSG_PE_ROWS)
     constexpr std::int64_t kBlock = 256;        // the entries a threadgroup of the plan counts (TSG_PE_BLOCK)
     constexpr NSUInteger kExperts = 1024;       // the experts at most (TSG_PE_EXPERTS)
-    constexpr std::size_t kGrid = 3 * sizeof(std::uint32_t);   // an indirect grid; the node has three: gated, down, gated again
+    constexpr std::size_t kGrid = 3 * sizeof(std::uint32_t);   // an indirect grid; the node has four: gated, down, gated again, the shared expert's gated again
 
     // tsg_prompt_experts.metal's argument block, byte for byte.
     struct Args
@@ -36,7 +38,7 @@ namespace
         std::int64_t gate_expert, down_expert;
         std::int32_t H, F, T, routes, experts, gate_row, down_row, ids_ld, activation;
         float limit;
-        std::int32_t again = 0, pad = 0;
+        std::int32_t again = 0, shared = 0;
     };
     static_assert(sizeof(Args) == 64, "TsgPeArgs");
 
@@ -93,20 +95,21 @@ namespace
     bool reads_lines(std::int64_t inputs, std::int64_t entries, std::int64_t experts) { return inputs >= kLineInputs && entries <= 32 * experts; }
 
     // The node's kernels, in the order they run.
-    struct Kernels { id<MTLComputePipelineState> halves, count, tiles, sort, gated, down, sum; };
+    struct Kernels { id<MTLComputePipelineState> halves, count, tiles, share, sort, gated, down, sum; };
     id<MTLComputePipelineState> gated_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_gated", 64, lines); }
     id<MTLComputePipelineState> down_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_down", 64, lines); }
     Kernels kernels(State& s, int gate_format, bool gate_lines, int down_format, bool down_lines)
     {
         return { pipeline(s, 0, "tsg_pe_half_rows", 256), pipeline(s, 0, "tsg_pe_count", kBlock), pipeline(s, 0, "tsg_pe_tiles", kExperts),
-                 pipeline(s, 0, "tsg_pe_sort", kBlock), gated_kernel(s, gate_format, gate_lines), down_kernel(s, down_format, down_lines),
+                 pipeline(s, 0, "tsg_pe_share", 32), pipeline(s, 0, "tsg_pe_sort", kBlock), gated_kernel(s, gate_format, gate_lines), down_kernel(s, down_format, down_lines),
                  pipeline(s, 0, "tsg_pe_sum", 256) };
     }
 
     // An M5-class GPU (ggml's rule for its own tensor kernels), or any Metal 4 device with TS_METAL_TENSOR_ENABLE=1, that compiles the
     // kernels. Under s.mu.
-    bool ready(State& s, id<MTLDevice> device)
+    bool ready(State& s, ggml_metal_device_t dev)
     {
+        id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
         if (s.state != 0 && s.device == device) return s.state > 0;
         s.device = device;
         s.pipelines.clear();
@@ -121,6 +124,7 @@ namespace
         try
         {
             (void) kernels(s, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, false);
+            if (!tsg::metal::probe_passes(dev, pipeline(s, GGML_TYPE_Q8_0, "tsg_pe_layout", 32))) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
         }
         catch (const std::exception& e)
         {
@@ -151,10 +155,10 @@ namespace
         struct Part { std::size_t at, bytes; };
         std::int64_t blocks;
         std::size_t bytes = 0;
-        Part out, halves, scale, counts, tiles, grids, order, peak, inner, products;
-        Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts)
+        Part out, halves, scale, counts, tiles, grids, order, peak, inner, products, powers, shared_inner, shared_unit, shared_peak, shared_out, share;
+        Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts, std::int64_t shared)
         {
-            const std::int64_t entries = T * routes;
+            const std::int64_t entries = T * routes, whole = (T + 31) / 32 * 32;   // whole: the shared expert's products read the rows in tiles of 32
             blocks = (entries + kBlock - 1) / kBlock;
             const auto take = [&](std::int64_t n) {
                 const Part here{ bytes, static_cast<std::size_t>(n) };
@@ -162,15 +166,21 @@ namespace
                 return here;
             };
             out = take(H * T * 4);
-            halves = take(H * T * 2);
+            halves = take(H * (shared > 0 ? whole : T) * 2);
             scale = take(T * 4);
             counts = take(blocks * experts * 4);
             tiles = take(std::min(entries, entries / kTile + experts) * 12);   // an expert's last one may be short
-            grids = take(3 * static_cast<std::int64_t>(kGrid));
+            grids = take(4 * static_cast<std::int64_t>(kGrid));
             order = take(entries * 4);
             peak = take(entries * 4);
             inner = take(entries * F * 2);
-            products = take(entries * H * 4);
+            products = take(entries * H * 2);
+            powers = take(entries * (H / kTile));
+            shared_inner = take(whole * shared * 2);
+            shared_unit = take(shared > 0 ? T * 4 : 0);
+            shared_peak = take(shared > 0 ? T * 4 : 0);
+            shared_out = take(shared > 0 ? H * T * 4 : 0);
+            share = take(shared > 0 ? T * 4 : 0);
         }
     };
 
@@ -190,16 +200,23 @@ namespace
     void run(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
     {
         const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *gate = node->src[3], *up = node->src[4], *down = node->src[5];
-        const std::int64_t H = gate->ne[0], F = gate->ne[1], experts = gate->ne[2], T = ids->ne[1], routes = ids->ne[0];
-        const Layout l(H, F, T, routes, experts);
+        const bool has_shared = d.i1 != 0;
+        const ggml_tensor *shared_gate = node->src[6], *shared_up = node->src[7], *shared_down = node->src[8], *shared_scale = node->src[9];
+        if (has_shared && (shared_gate == nullptr || shared_up == nullptr || shared_down == nullptr || shared_scale == nullptr)) throw std::runtime_error("a shared expert without its matrices");
+        const std::int64_t H = gate->ne[0], F = gate->ne[1], experts = gate->ne[2], T = ids->ne[1], routes = ids->ne[0], shared = has_shared ? shared_gate->ne[1] : 0;
+        const Layout l(H, F, T, routes, experts, shared);
         const bool half_rows = x->type == GGML_TYPE_F16;   // as TSG_GRAPH_HALF_ROWS has them: whole tiles of 32 rows, then the rows' scales
         const std::int64_t given = half_rows ? (T + 31) / 32 * 32 : T;
-        if (x->ne[0] != H || !ggml_is_contiguous(x) || (half_rows ? ggml_nbytes(x) < static_cast<std::size_t>(given * H * 2 + T * 4) : ggml_nrows(x) != T) || down->ne[0] != F || down->ne[1] != H || experts > static_cast<std::int64_t>(kExperts) || ggml_nbytes(node) < l.bytes)
+        if (x->ne[0] != H || !ggml_is_contiguous(x) || (half_rows ? ggml_nbytes(x) < static_cast<std::size_t>(given * H * 2 + T * 4) : ggml_nrows(x) != T) || down->ne[0] != F
+            || down->ne[1] != H || experts > static_cast<std::int64_t>(kExperts) || ggml_nbytes(node) < l.bytes)
             throw std::runtime_error("a node of another shape");
+        if (has_shared && (!tsg::metal::shared_expert_takes(shared_gate->type, H, shared) || !ggml_are_same_shape(shared_gate, shared_up) || shared_up->type != shared_gate->type
+            || shared_down->type != shared_gate->type || shared_down->ne[0] != shared || shared_down->ne[1] != H || shared_scale->type != GGML_TYPE_F32 || ggml_nelements(shared_scale) != H))
+            throw std::runtime_error("a shared expert of another shape");
         const Args a{ static_cast<std::int64_t>(gate->nb[2]), static_cast<std::int64_t>(down->nb[2]), static_cast<std::int32_t>(H),
                       static_cast<std::int32_t>(F), static_cast<std::int32_t>(T), static_cast<std::int32_t>(routes), static_cast<std::int32_t>(experts),
                       static_cast<std::int32_t>(gate->nb[1]), static_cast<std::int32_t>(down->nb[1]),
-                      static_cast<std::int32_t>(ids->nb[1] / sizeof(std::int32_t)), d.i0, d.f0 };
+                      static_cast<std::int32_t>(ids->nb[1] / sizeof(std::int32_t)), d.i0, d.f0, 0, static_cast<std::int32_t>(shared) };
         // Whatever may throw comes before the first dispatch.
         const Kernels k = kernels(s, gate->type, reads_lines(H, T * routes, experts), down->type, reads_lines(F, T * routes, experts));
         const Place rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
@@ -208,7 +225,27 @@ namespace
         const auto part_of = [&](const Place& of, std::int64_t from, std::int64_t bytes) { ggml_metal_buffer_id b = of.id; b.offs += static_cast<std::size_t>(from); return Place{ b, static_cast<std::size_t>(bytes) }; };
         const Place halves = half_rows ? part_of(rows, 0, given * H * 2) : here(l.halves), scale = half_rows ? part_of(rows, given * H * 2, T * 4) : here(l.scale);
         const Place out = here(l.out), counts = here(l.counts), tiles = here(l.tiles), grids = here(l.grids), order = here(l.order),
-                    peak = here(l.peak), inner = here(l.inner), products = here(l.products);
+                    peak = here(l.peak), inner = here(l.inner), products = here(l.products), powers = here(l.powers);
+        tsg::metal::SharedExpert e;
+        std::vector<Range> shared_reads, shared_marks, shared_rows, shared_sums;   // the gate's row; what its passes leave each other; their matrices
+        Place share = out, shared_out = out;
+        if (has_shared)
+        {
+            const Place sg = place(shared_gate), su = place(shared_up), sd = place(shared_down), sw = place(shared_scale), unit = here(l.shared_unit), largest = here(l.shared_peak), gated = here(l.shared_inner);
+            share = here(l.share);
+            shared_out = here(l.shared_out);
+            e = { H, shared, T, halves.id, scale.id, sg.id, su.id, sd.id, gated.id, unit.id, largest.id, grids.id, shared_out.id };
+            e.again.offs += 3 * kGrid;
+            shared_marks = { unit.range(), largest.range() };
+            shared_reads = { sg.range(), su.range() };
+            shared_rows = { gated.range() };
+            shared_sums = { sd.range() };
+        }
+        const auto joined = [](std::initializer_list<Range> some, std::initializer_list<const std::vector<Range>*> more) {
+            std::vector<Range> all(some);
+            for (const std::vector<Range>* m : more) all.insert(all.end(), m->begin(), m->end());
+            return all;
+        };
         // Over the tiles: the threadgroups that grid n counts, of two simdgroups.
         const auto tiled = [&](id<MTLComputeCommandEncoder> enc, std::size_t n) {
             // Two simdgroups' scales, then the gate's sums (tsg_pe_gated): 4 KB. Asked for twice that, tiles took 1 % less time on an M5 Pro.
@@ -217,6 +254,7 @@ namespace
                                   threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         };
 
+        // A pass is what runs at a time: its dispatches need no order among themselves.
         tsg::metal::NodeEncoder& encoder = tsg::metal::node_encoder();
         id<MTLComputeCommandEncoder> enc = half_rows ? encoder.next(dev, { picks.range() }, { counts.range() })
                                                      : encoder.next(dev, { rows.range(), picks.range() }, { halves.range(), scale.range(), counts.range() });
@@ -227,9 +265,14 @@ namespace
         }
         set(enc, k.count, a, { picks.id, counts.id });
         groups(enc, l.blocks, kBlock);
-        enc = encoder.next(dev, { counts.range() }, { counts.range(), tiles.range(), grids.range() });
+        enc = encoder.next(dev, joined({ counts.range(), halves.range(), scale.range() }, {}), joined({ counts.range(), tiles.range(), grids.range(), share.range() }, { &shared_marks }));
         set(enc, k.tiles, a, { counts.id, tiles.id, grids.id });
         groups(enc, 1, kExperts);
+        if (has_shared)
+        {
+            set(enc, k.share, a, { halves.id, scale.id, place(shared_scale).id, share.id, e.peak, e.unit });
+            groups(enc, T, 32);
+        }
         enc = encoder.next(dev, { picks.range(), counts.range() }, { order.range(), peak.range() });
         set(enc, k.sort, a, { picks.id, counts.id, order.id, peak.id });
         groups(enc, l.blocks, kBlock);
@@ -237,16 +280,19 @@ namespace
         {
             Args b = a;
             b.again = again;
-            enc = encoder.next(dev, { halves.range(), scale.range(), wg.range(), wu.range(), tiles.range(), order.range(), grids.range() },
-                               { inner.range(), peak.range(), grids.range() });
+            enc = encoder.next(dev, joined({ halves.range(), scale.range(), wg.range(), wu.range(), tiles.range(), order.range(), grids.range() }, { &shared_reads }),
+                               joined({ inner.range(), peak.range(), grids.range() }, { &shared_rows, &shared_marks }));
             set(enc, k.gated, b, { halves.id, scale.id, wg.id, wu.id, tiles.id, order.id, inner.id, peak.id, grids.id });
             tiled(enc, again != 0 ? 2 : 0);
+            if (has_shared) tsg::metal::encode_shared_expert_gated(enc, e, again != 0);
         }
-        enc = encoder.next(dev, { inner.range(), wd.range(), tiles.range(), order.range(), peak.range(), grids.range() }, { products.range() });
-        set(enc, k.down, a, { inner.id, wd.id, tiles.id, order.id, peak.id, products.id });
+        enc = encoder.next(dev, joined({ inner.range(), wd.range(), tiles.range(), order.range(), peak.range(), grids.range() }, { &shared_rows, &shared_sums, &shared_marks }),
+                           { products.range(), powers.range(), shared_out.range() });
+        set(enc, k.down, a, { inner.id, wd.id, tiles.id, order.id, peak.id, products.id, powers.id });
         tiled(enc, 1);
-        enc = encoder.next(dev, { products.range(), shares.range() }, { out.range() });
-        set(enc, k.sum, a, { products.id, shares.id, out.id });
+        if (has_shared) tsg::metal::encode_shared_expert_down(enc, e);
+        enc = encoder.next(dev, { products.range(), powers.range(), shares.range(), shared_out.range(), share.range() }, { out.range() });
+        set(enc, k.sum, a, { products.id, shares.id, out.id, powers.id, shared_out.id, share.id });
         [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H / 4), static_cast<NSUInteger>(T), 1)
             threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, static_cast<NSUInteger>(H / 4)), 1, 1)];
     }
@@ -262,7 +308,7 @@ bool metal_prompt_experts_available(ggml_backend* backend)
     std::lock_guard<std::mutex> lock(s.mu);
     @autoreleasepool
     {
-        return ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev));
+        return ready(s, dev);
     }
 }
 
@@ -301,10 +347,12 @@ bool metal_prompt_experts_reads(const ggml_tensor* stack, bool down)
     return known->second;
 }
 
-std::int64_t metal_prompt_experts_rows(std::int64_t width, std::int64_t inner, std::int64_t rows, std::int64_t routes, std::int64_t experts)
+bool metal_prompt_experts_shares(int type, std::int64_t width, std::int64_t inner) { return metal::shared_expert_takes(type, width, inner); }
+
+std::int64_t metal_prompt_experts_rows(std::int64_t width, std::int64_t inner, std::int64_t rows, std::int64_t routes, std::int64_t experts, std::int64_t shared)
 {
     const std::int64_t row = width * static_cast<std::int64_t>(sizeof(float));
-    return (static_cast<std::int64_t>(Layout(width, inner, rows, routes, experts).bytes) + row - 1) / row - rows;
+    return (static_cast<std::int64_t>(Layout(width, inner, rows, routes, experts, shared).bytes) + row - 1) / row - rows;
 }
 
 bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wait)
@@ -318,7 +366,7 @@ bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wai
         if (dev == nullptr || d == nullptr || d->kind != TSG_GRAPH_PROMPT_EXPERTS) throw std::runtime_error("not its node");
         @autoreleasepool
         {
-            if (!ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev))) throw std::runtime_error("the kernels are not available");
+            if (!ready(s, dev)) throw std::runtime_error("the kernels are not available");
             run(s, dev, node, *d);
             metal::node_encoder().encoded();
             s.nodes.fetch_add(1, std::memory_order_relaxed);

@@ -307,6 +307,59 @@ TSG_ROWS_DENSE("f16", TsgRowsF16)
 TSG_ROWS_DENSE("bf16", TsgRowsBF16)
 TSG_ROWS_DENSE("q6", TsgRowsQ6)
 
+// The gate and up products of an expert layer's shared expert, two Q8_0 matrices [K, N] (N a multiple of 32), and silu(gate) * up as the half
+// rows of its down product, with their scales in unit (tsg_metal_prompt_experts.h: they run beside the routed experts' passes, and
+// unit starts as ones and peak as zeros). TSG_STEP_S simdgroups have the gate's sums of the threadgroup's 32 rows and columns and as many
+// the up's. Where a row's values pass 2^15, or the row was scaled up, its largest is left in peak and a grid for a second pass (`again`),
+// which rounds the row's values divided by a power of two, as tsg_prompt_experts.metal does with a route's.
+struct TsgRowsGatedArgs { uint K, N, T, row_bytes, again; };
+kernel void tsg_rows_gated_q8(constant TsgRowsGatedArgs& a [[buffer(0)]], device half* h [[buffer(1)]], device const float* scale [[buffer(2)]],
+                              device const uchar* gate [[buffer(3)]], device const uchar* up [[buffer(4)]], device half* inner [[buffer(5)]],
+                              device float* unit [[buffer(6)]], device atomic_uint* peak [[buffer(7)]], device atomic_uint* grid [[buffer(8)]],
+                              threadgroup float4* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint r0 = tg.x * 32, c0 = tg.y * 32, own = r0 + lane;
+    if (a.again != 0)
+    {
+        const uint largest = own < a.T ? atomic_load_explicit(&peak[own], memory_order_relaxed) : 0u;
+        if (!simd_any(largest != 0)) return;
+        if (c0 == 0 && sg == 0 && largest != 0) unit[own] = ldexp(1.0f, tsg_rows_shift(as_type<float>(largest)));
+    }
+    TsgRowsSums sum;
+    tsg_rows_sums<TsgRowsQ8>(sum, h + ulong(r0) * a.K, a.K, (sg < TSG_STEP_S ? gate : up) + ulong(c0) * a.row_bytes, a.row_bytes, 32, sg % TSG_STEP_S, lane);
+#pragma unroll
+    for (ushort q = 0; q < 8; ++q) parts[(sg * 8 + q) * 32 + lane] = sum[q];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (ushort q = 0; q < 8; ++q)
+    {
+        const ushort2 at = tsg_rows_at(q);
+        const uint t = r0 + at.y;
+        if (q % (2 * TSG_STEP_S) != sg || t >= a.T) continue;
+        float4 g = 0.0f, u = 0.0f;
+        for (ushort p = 0; p < TSG_STEP_S; ++p) { g += parts[(p * 8 + q) * 32 + lane]; u += parts[((TSG_STEP_S + p) * 8 + q) * 32 + lane]; }
+        const float k = scale[t];
+        g *= k;
+        const float4 v = g / (1.0f + exp(-g)) * (u * k);
+        device packed_half4* to = (device packed_half4*)(inner + ulong(t) * a.N + c0 + at.x);
+        if (a.again != 0)
+        {
+            const uint largest = atomic_load_explicit(&peak[t], memory_order_relaxed);
+            if (largest != 0) *to = packed_half4(half4(v * ldexp(1.0f, -tsg_rows_shift(as_type<float>(largest)))));
+            continue;
+        }
+        *to = packed_half4(half4(v));
+        const float2 m = fmax(fabs(v.xy), fabs(v.zw));
+        const float largest = fmax(m.x, m.y);
+        if (largest > 32768.0f || k < 1.0f)
+        {
+            atomic_fetch_max_explicit(&peak[t], as_type<uint>(largest), memory_order_relaxed);
+            atomic_store_explicit(&grid[1], a.N / 32, memory_order_relaxed);
+        }
+    }
+}
+
 // The same by a matrix of floats that the matrix units read where it lies, as they do the rows: 64 columns of 64 rows over two
 // simdgroups, at 95 % of what the units can do with halves and bfloats. Of an F32 weight they take the first 11 significant bits, which
 // is all of one that was a half or a bfloat in its file; the others are off by 4.5e-4 so, as in ggml-metal's products. The operation

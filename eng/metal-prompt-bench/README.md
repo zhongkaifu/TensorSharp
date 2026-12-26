@@ -9,23 +9,25 @@ source's header has the build line and the arguments.
 ```bash
 artifacts/metal-prompt-bench time q4_K q6_K 2048 512 256 32,512,2048,4096     # a layer of Qwen4-35B-A3B UD-Q4_K_XL
 artifacts/metal-prompt-bench time q4_0 q4_0 2816 704 128 512,2048,4096        # Gemma 4 26B-A4B QAT
-artifacts/metal-prompt-bench check q5_K q6_K 2048 512 256 100,2048            # how many results have ggml-metal's bits
+artifacts/metal-prompt-bench check q5_K q6_K 2048 512 256 100,2048            # how far the results are from ggml-metal's
 ```
 
 M5 Pro (20 GPU cores), ggml v1.3.0, 8 routes a row, GPU ms a layer (ggml-metal -> TensorSharp):
 
 | Rows | Q4_K gate and up, Q6_K down, 256 experts 2048 -> 512 | Q5_K, Q5_K, the same shape | Q4_0, Q4_0, 128 experts 2816 -> 704 |
 |---:|---:|---:|---:|
-| 32 | 1.49 -> 0.99 (1.51x) | 1.76 -> 1.06 (1.67x) | 1.45 -> 1.16 (1.25x) |
-| 128 | 2.67 -> 1.76 (1.52x) | 3.11 -> 1.89 (1.65x) | 2.19 -> 1.72 (1.27x) |
-| 512 | 3.85 -> 2.36 (1.64x) | 4.31 -> 2.50 (1.73x) | 3.69 -> 2.65 (1.39x) |
-| 2,048 | 9.70 -> 5.20 (1.87x) | 10.83 -> 5.32 (2.04x) | 11.91 -> 7.99 (1.49x) |
-| 4,096 | 17.80 -> 9.31 (1.91x) | 19.88 -> 9.32 (2.13x) | 23.08 -> 15.35 (1.50x) |
+| 32 | 1.48 -> 0.99 (1.50x) | 1.75 -> 1.08 (1.61x) | 1.61 -> 1.25 (1.30x) |
+| 128 | 2.65 -> 1.74 (1.52x) | 3.07 -> 1.92 (1.60x) | 2.28 -> 1.70 (1.34x) |
+| 512 | 3.88 -> 2.26 (1.72x) | 4.32 -> 2.46 (1.76x) | 3.74 -> 2.55 (1.47x) |
+| 2,048 | 9.69 -> 4.89 (1.98x) | 10.79 -> 5.04 (2.14x) | 11.93 -> 7.67 (1.55x) |
+| 4,096 | 17.83 -> 8.85 (2.01x) | 19.92 -> 8.81 (2.26x) | 23.22 -> 14.75 (1.57x) |
 
-`check` finds ggml-metal's bits in every result for Q8_0, Q4_0, Q5_K and Q6_K. With Q4_K weights it finds a difference of
-0.6% of the result: ggml-metal divides the scale of a block's upper nibbles by 16 as a half, a subnormal for scales below 1e-3
+`check` finds results 0.02% of their size from ggml-metal's for Q8_0, Q4_0, Q5_K and Q6_K: the routes' down products stay halves
+until their weighted sum, 32 columns under a power of two, where ggml-metal's are floats. As floats they were the largest rows of a
+step by far, and the sums took twice the time. With Q4_K weights the difference is 0.6%: ggml-metal divides the scale of a block's upper nibbles by 16 as a half, a subnormal for scales below 1e-3
 (every block of Qwen4-35B-A3B's Q4_K experts, whose weights come out 0.30% off, rms), where the tiles round each weight once
-(0.02%). `MetalPromptExpertTests` compares both with sums in F64.
+(0.02%). `MetalPromptExpertTests` compares both with sums in F64: 0.050 to 0.058% off here, 0.047 to 0.053% there (0.2 to 0.7% with
+Q4_K). It also runs the node with a dense shared expert in its passes, which this bench leaves out.
 
 Halves end at 65,504 and lose bits below 6e-5, in ggml-metal's expert products as in the tiles: ggml-metal gives infinity, or zero,
 for rows of about 100 (their products pass the limit), 1e5 or 1e-6. The tiles divide such rows and products by a power of two and

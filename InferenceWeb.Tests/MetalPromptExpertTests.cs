@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -25,9 +26,10 @@ namespace InferenceWeb.Tests;
 public sealed class MetalPromptExpertCollection;
 
 /// <summary>
-/// A prompt step's routed experts on TensorSharp's Metal kernels (tsg_metal_prompt_experts.h) against ggml-metal's own ops in the same
-/// program (the gate, up and down products of the experts a row picks, the activation, the route weights and the routes' sum) and
-/// against the sums written out in F64: every weight format, activations, odd row counts and expert patterns.
+/// A prompt step's experts on TensorSharp's Metal kernels (tsg_metal_prompt_experts.h) against ggml-metal's own ops in the same
+/// program (the gate, up and down products of the experts a row picks, the activation, the route weights and the routes' sum, a dense
+/// shared expert under its gate) and against the sums written out in F64: every weight format, activations, odd row counts and expert
+/// patterns.
 /// </summary>
 [Collection(nameof(MetalPromptExpertTests))]
 public sealed class MetalPromptExpertTests(ITestOutputHelper output)
@@ -116,8 +118,8 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             return w;
         }
 
-        private double[][] _rows;
-        public double[][] All => _rows ??= Enumerable.Range(0, Rows).AsParallel().AsOrdered().Select(Row).ToArray();
+        private readonly ConcurrentDictionary<int, double[]> _rows = new();
+        public double[] At(int n) => _rows.GetOrAdd(n, Row);
     }
 
     private static float[] Rows(int seed, int values, int rows, double scale = 1)
@@ -129,10 +131,12 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         return x;
     }
 
-    /// <summary>One run of a program over weight leaves and inputs; <paramref name="own"/> false: ggml-metal's kernels.</summary>
-    private static float[][] Run(bool own, IReadOnlyList<Blocks> weights, IReadOnlyList<(Array Values, long[] Shape)> inputs,
+    /// <summary>One run of a program over weight leaves and inputs; <paramref name="own"/> false: ggml-metal's kernels, for its dense
+    /// products too.</summary>
+    private static float[][] Run(bool own, IReadOnlyList<(int Format, long[] Shape, Array Values)> weights, IReadOnlyList<(Array Values, long[] Shape)> inputs,
         Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit)
     {
+        using var dense = new MetalStepParts(own ? GgmlMetalStepKernels.Dense : 0);
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
         var pins = new List<GCHandle>();
         IntPtr Pin(Array values)
@@ -149,9 +153,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             int[] x = inputs.Select(i => g.Leaf(GraphLeafRole.Input, i.Values is int[] ? GraphFormat.I32 : GraphFormat.F32, i.Shape, IntPtr.Zero, 4L * i.Values.Length)).ToArray();
             int[] w = weights.Select(m =>
             {
-                IntPtr data = Pin(m.Raw);
+                IntPtr data = Pin(m.Values);
                 bound.Add(data);
-                return g.Leaf(GraphLeafRole.Weight, m.Format, m.Shape, data, m.Raw.Length);
+                return g.Leaf(GraphLeafRole.Weight, m.Format, m.Shape, data, Buffer.ByteLength(m.Values));
             }).ToArray();
             foreach ((int node, long floats) in emit(g, w, x)) g.Output(node, floats);
             using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Metal).Compile(g.ToProgram(replayable: false, reorder: false));
@@ -177,16 +181,23 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     private static bool Same(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
         => MemoryMarshal.AsBytes(a).SequenceEqual(MemoryMarshal.AsBytes(b));
 
-    /// <summary>A layer of <paramref name="experts"/> experts [h -> f -> h], and the program of one step over it.</summary>
+    /// <summary>A layer of <paramref name="experts"/> experts [h -> f -> h], one that all rows share beside them ([h -> shared -> h],
+    /// Q8_0), and the program of one step over it.</summary>
     private sealed class Layer
     {
         private readonly Gate _gate;
-        private readonly int _h, _f, _experts;
-        public readonly Blocks Gates, Ups, Downs, Both;
+        private readonly int _h, _f, _experts, _shared;
+        public readonly Blocks Gates, Ups, Downs, Both, SharedGate, SharedUp, SharedDown;
+        public readonly float[] Share;   // the row whose product with x opens the shared expert's gate
 
-        public Layer(Gate gate, int gateFormat, int downFormat, int h, int f, int experts)
+        public Layer(Gate gate, int gateFormat, int downFormat, int h, int f, int experts, int shared = 0)
         {
-            (_gate, _h, _f, _experts) = (gate, h, f, experts);
+            (_gate, _h, _f, _experts, _shared) = (gate, h, f, experts, shared);
+            if (shared > 0)
+            {
+                (SharedGate, SharedUp, SharedDown) = (new Blocks(15, Q8, h, shared, 4), new Blocks(16, Q8, h, shared, 4), new Blocks(17, Q8, shared, h));
+                Share = Rows(18, h, 1, 1 / Math.Sqrt(h));
+            }
             Gates = new Blocks(11, gateFormat, h, f * experts, 4) { Shape = [h, f, experts] };
             Ups = new Blocks(12, gateFormat, h, f * experts, 4) { Shape = [h, f, experts] };
             Downs = new Blocks(13, downFormat, f, h * experts) { Shape = [f, h, experts] };
@@ -201,13 +212,18 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         }
 
         /// <summary>The layer's output [h, rows] as the decoder runtime emits it (GraphFusion.MoeWeightedReduce, the routes' views
-        /// before their sum: ggml-metal fuses the two).</summary>
+        /// before their sum: ggml-metal fuses the two; then GraphFusion.SharedExpertGate).</summary>
         public float[] Run(bool own, float[] x, int[] ids, float[] weights, int routes)
         {
             int rows = ids.Length / routes;
-            Blocks[] stacks = Both != null ? [Both, Downs] : [Gates, Ups, Downs];
-            return MetalPromptExpertTests.Run(own, stacks, [(x, [_h, rows]), (ids, [routes, rows]), (weights, [1, routes, rows])], (g, w, input) =>
+            Blocks[] stacks = Both != null ? [Both, Downs] : [Gates, Ups, Downs], all = _shared > 0 ? [.. stacks, SharedGate, SharedUp, SharedDown] : stacks;
+            List<(int, long[], Array)> leaves = all.Select(b => (b.Format, b.Shape, (Array)b.Raw)).ToList();
+            if (_shared > 0) leaves.Add((GraphFormat.F32, [_h, 1], Share));
+            return MetalPromptExpertTests.Run(own, leaves, [(x, [_h, rows]), (ids, [routes, rows]), (weights, [1, routes, rows])], (g, leaf, input) =>
             {
+                int[] w = leaf[..stacks.Length], s = leaf[stacks.Length..];
+                int shared = _shared == 0 ? -1
+                    : g.Op(GraphOp.MulMat, s[2], g.Op(GraphOp.SwigluSplit, g.Op(GraphOp.MulMat, s[0], input[0]), g.Op(GraphOp.MulMat, s[1], input[0])));
                 int b = g.Op(GraphOp.Reshape, [input[0]], [_h, 1, rows]), act;
                 int first = g.Op(GraphOp.MulMatId, [w[0], b, input[1]]);
                 if (Both != null) act = g.Op(_gate == Gate.FusedGeglu ? GraphOp.Geglu : GraphOp.Swiglu, first);
@@ -235,17 +251,46 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                 if (routes > 1) g.Effect(sum);
                 sum = g.Op(GraphOp.Cont, sum);
                 g.EndFused([sum]);
+                if (shared >= 0)
+                {
+                    int routed = sum;
+                    g.BeginFused(GraphFusion.SharedExpertGate, [routed, shared, input[0], s[3]]);
+                    sum = g.Op(GraphOp.Add, routed, g.Op(GraphOp.Mul, shared, g.Op(GraphOp.Sigmoid, g.Op(GraphOp.MulMat, s[3], input[0]))));
+                    g.EndFused([sum]);
+                }
                 return [(sum, (long)_h * rows)];
             })[0];
         }
 
         /// <summary>The root mean square error of the results of rows <paramref name="which"/> over that of the F64 sums: of the values
-        /// themselves, or (<paramref name="halves"/>) of what the kernels round them to, the rows, weights and gated products as halves.</summary>
+        /// themselves, or (<paramref name="halves"/>) of what the kernels round them to, the rows, weights, gated products and routes'
+        /// products as halves.</summary>
         public double[] Errors(bool halves, float[] x, int[] ids, float[] weights, int routes, int[] which, params float[][] results)
         {
             double Weight(double w) => halves ? (double)(Half)(float)w : w;
             double[] Values(double[] v) => halves ? AsHalves(v) : v;
-            double[][] wg = Gates.All, wu = Ups.All, wd = Downs.All;
+            // Expert e of f inner values of these stacks, over a row.
+            double[] Through(Blocks gate, Blocks up, Blocks down, int e, int f, Gate kind, double[] row)
+            {
+                var inner = new double[f];
+                for (int n = 0; n < f; n++)
+                {
+                    double g = 0, u = 0;
+                    double[] rg = gate.At(e * f + n), ru = up.At(e * f + n);
+                    for (int i = 0; i < _h; i++) { g += Weight(rg[i]) * row[i]; u += Weight(ru[i]) * row[i]; }
+                    if (kind == Gate.ClampedSwiglu) { g = Math.Min(g, Limit); u = Math.Clamp(u, -Limit, Limit); }
+                    inner[n] = u * (kind is Gate.Geglu or Gate.FusedGeglu
+                        ? 0.5 * g * (1 + Math.Tanh(Math.Sqrt(2 / Math.PI) * g * (1 + 0.044715 * g * g))) : g / (1 + Math.Exp(-g)));
+                }
+                inner = Values(inner);
+                var products = new double[_h];
+                for (int n = 0; n < _h; n++)
+                {
+                    double[] rd = down.At(e * _h + n);
+                    for (int i = 0; i < f; i++) products[n] += Weight(rd[i]) * inner[i];
+                }
+                return products;
+            }
             var error = new double[results.Length];
             double mass = 0;
             Parallel.ForEach(which, t =>
@@ -254,25 +299,16 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                 double[] row = Values(x.AsSpan(t * _h, _h).ToArray().Select(v => (double)v).ToArray());
                 for (int r = 0; r < routes; r++)
                 {
-                    int e = ids[t * routes + r];
-                    var inner = new double[_f];
-                    for (int n = 0; n < _f; n++)
-                    {
-                        double g = 0, u = 0;
-                        double[] rg = wg[e * _f + n], ru = wu[e * _f + n];
-                        for (int i = 0; i < _h; i++) { g += Weight(rg[i]) * row[i]; u += Weight(ru[i]) * row[i]; }
-                        if (_gate == Gate.ClampedSwiglu) { g = Math.Min(g, Limit); u = Math.Clamp(u, -Limit, Limit); }
-                        inner[n] = u * (_gate is Gate.Geglu or Gate.FusedGeglu
-                            ? 0.5 * g * (1 + Math.Tanh(Math.Sqrt(2 / Math.PI) * g * (1 + 0.044715 * g * g))) : g / (1 + Math.Exp(-g)));
-                    }
-                    inner = Values(inner);
-                    for (int n = 0; n < _h; n++)
-                    {
-                        double v = 0;
-                        double[] rd = wd[e * _h + n];
-                        for (int i = 0; i < _f; i++) v += Weight(rd[i]) * inner[i];
-                        y[n] += v * weights[t * routes + r];
-                    }
+                    double[] v = Through(Gates, Ups, Downs, ids[t * routes + r], _f, _gate, row);
+                    if (halves) v = v.Chunk(32).SelectMany(c => AsHalves(c, Math.ScaleB(1, -10))).ToArray();
+                    for (int n = 0; n < _h; n++) y[n] += v[n] * weights[t * routes + r];
+                }
+                if (_shared > 0)
+                {
+                    double z = 0;
+                    for (int i = 0; i < _h; i++) z += Share[i] * row[i];
+                    double[] v = Through(SharedGate, SharedUp, SharedDown, 0, _shared, Gate.Swiglu, row);
+                    for (int n = 0; n < _h; n++) y[n] += v[n] / (1 + Math.Exp(-z));
                 }
                 lock (error)
                 {
@@ -288,10 +324,10 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     }
 
     /// <summary>Values as the kernels hold them: halves, divided by a power of two before where the largest is out of a half's comfortable
-    /// range (tsg_pe_shift).</summary>
-    private static double[] AsHalves(double[] v)
+    /// range (tsg_pe_shift; from <paramref name="least"/> on).</summary>
+    private static double[] AsHalves(double[] v, double least = 0.0625)
     {
-        double most = v.Max(Math.Abs), down = most is > 0 and (< 0.0625 or > 32768) ? Math.ScaleB(1, 14 - Math.ILogB(most)) : 1;
+        double most = v.Max(Math.Abs), down = most > 0 && (most < least || most > 32768) ? Math.ScaleB(1, 14 - Math.ILogB(most)) : 1;
         return v.Select(e => (double)(Half)(float)(e * down) / down).ToArray();
     }
 
@@ -303,12 +339,14 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         return (ids, Enumerable.Range(0, ids.Length).Select(_ => (float)rng.NextDouble()).ToArray());
     }
 
-    /// <summary>Every format and activation over routes that fill tiles and that do not. The results are ggml-metal's bits, but for
-    /// Q4_K weights: ggml-metal's decoding of them rounds a scale to a half that loses bits, and these are the closer sums.</summary>
+    /// <summary>Every format and activation over routes that fill tiles and that do not, alone and with a shared expert. The results are as
+    /// near to the exact sums as ggml-metal's, but for the routes' products that lie in memory as halves here (2e-4 of a value), and
+    /// nearer with Q4_K weights: ggml-metal's decoding of them rounds a scale to a half that loses bits.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
-    public void RoutedExpertsAreGgmlMetalsBits()
+    public void ExpertsAreAsExactAsGgmlMetals()
     {
         if (!KernelsRun()) return;
+        var far = new List<string>();
         foreach ((Gate gate, int gu, int d, int h, int f) in new[]
         {
             (Gate.Swiglu, Q5, Q6, 512, 256), (Gate.Swiglu, Q6, Q8, 512, 352), (Gate.Swiglu, Q8, Q5, 320, 512), (Gate.Swiglu, Q40, Q40, 64, 96),
@@ -318,51 +356,56 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             (Gate.Swiglu, Q5, Q6, 1024, 256), (Gate.Swiglu, Q6, Q5, 1024, 256), (Gate.Swiglu, Q8, Q40, 1024, 96), (Gate.Swiglu, Q40, Q8, 1024, 96),
             (Gate.Swiglu, Q8, Q5, 128, 1024), (Gate.Swiglu, Q40, Q6, 128, 1024),
         })
-            foreach ((string name, int experts, int routes, int rows, Func<int, int, Random, int> pick) in new (string, int, int, int, Func<int, int, Random, int>)[]
+            foreach ((string name, int experts, int routes, int rows, int beside, Func<int, int, Random, int> pick) in new (string, int, int, int, int, Func<int, int, Random, int>)[]
             {
-                ("random", 24, 8, 150, (t, r, rng) => (t * 7 + r * 3 + rng.Next(3)) % 24),
-                ("one expert", 24, 1, 300, (_, _, _) => 23),
-                ("each its own", 130, 1, 130, (t, _, _) => t),
-                ("four, uneven", 13, 4, 97, (t, r, _) => r == 0 ? 0 : t % 4 + 1 + 4 * (r - 1)),
-                ("two, uneven", 9, 2, 65, (t, r, _) => r == 0 ? 0 : t % 8 + 1),
-                ("more than a block of entries", 33, 5, 420, (t, r, _) => (t + r * 6) % 33),
+                ("random", 24, 8, 150, 0, (t, r, rng) => (t * 7 + r * 3 + rng.Next(3)) % 24),
+                ("random and a shared one", 24, 8, 150, 512, (t, r, rng) => (t * 7 + r * 3 + rng.Next(3)) % 24),
+                ("one expert", 24, 1, 300, 0, (_, _, _) => 23),
+                ("each its own", 130, 1, 130, 160, (t, _, _) => t),
+                ("four, uneven", 13, 4, 97, 0, (t, r, _) => r == 0 ? 0 : t % 4 + 1 + 4 * (r - 1)),
+                ("two, uneven", 9, 2, 65, 128, (t, r, _) => r == 0 ? 0 : t % 8 + 1),
+                ("more than a block of entries", 33, 5, 420, 256, (t, r, _) => (t + r * 6) % 33),
             })
             {
-                var layer = new Layer(gate, gu, d, h, f, experts);
+                int shared = h < 128 ? 0 : beside;   // the dense kernels take matrices of 128 inputs or more
+                var layer = new Layer(gate, gu, d, h, f, experts, shared);
                 (int[] ids, float[] weights) = Routes(rows, rows, routes, pick);
                 float[] x = Rows(rows, h, rows, 2);
-                long before = GgmlMetalPromptExperts.Layers;
+                long before = GgmlMetalPromptExperts.Layers, nodes = GgmlMetalStepKernels.Nodes;
                 float[] own = layer.Run(true, x, ids, weights, routes);
                 Assert.Equal(before + 1, GgmlMetalPromptExperts.Layers);
+                Assert.Equal(nodes + (shared > 0 ? 1 : 0), GgmlMetalStepKernels.Nodes);   // the rows as halves; the shared expert has no node of its own
                 float[] ggml = layer.Run(false, x, ids, weights, routes);
                 Assert.Equal(before + 1, GgmlMetalPromptExperts.Layers);
-                string what = $"{gate} formats {gu}, {d} [{h}, {f}], {name}";
-                if (gu != Q4 && d != Q4)
-                {
-                    Assert.True(Same(own, ggml), $"{what}: {own.Zip(ggml).Count(p => p.First != p.Second)} of {own.Length} values differ");
-                    continue;
-                }
-                double[] error = layer.Errors(false, x, ids, weights, routes, Enumerable.Range(0, Math.Min(rows, 40)).ToArray(), own, ggml);
-                output.WriteLine($"{what}: {error[0]:E2} of the result (ggml-metal {error[1]:E2})");
-                Assert.True(error[0] <= error[1] * 1.02 && error[0] < 1.5e-3, $"{what}: {error[0]:E2} against {error[1]:E2}");
+                double[] error = layer.Errors(false, x, ids, weights, routes, Enumerable.Range(0, 24).Select(i => i * (rows - 1) / 23).ToArray(), own, ggml);
+                string what = $"{gate} formats {gu}, {d} [{h}, {f}], {name}, {shared} shared: {error[0]:E2} of the result (ggml-metal {error[1]:E2})";
+                output.WriteLine(what);
+                if (!(error[0] <= 1.02 * Math.Sqrt(error[1] * error[1] + 2.5e-4 * 2.5e-4) && error[0] < 1.5e-3)) far.Add(what);
             }
+        Assert.Empty(far);
     }
 
-    /// <summary>A row's result is the same bits whatever rows stand beside it and wherever it stands: a chunk's cut does not show.</summary>
+    /// <summary>A row's result is the same bits whatever rows stand beside it and wherever it stands: a chunk's cut does not show. With a
+    /// shared expert nearly so: its sums over a row's inputs come in more or fewer parts by the number of rows.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
     public void ARowsResultDoesNotDependOnTheRowsBesideIt()
     {
         if (!KernelsRun()) return;
         const int h = 512, rows = 300, routes = 8;
         foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
+        foreach (int shared in new[] { 0, 128 })
         {
-            var layer = new Layer(Gate.Swiglu, format, format, h, 256, 24);
+            var layer = new Layer(Gate.Swiglu, format, format, h, 256, 24, shared);
             (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
             float[] x = Rows(5, h, rows, 2), whole = layer.Run(true, x, ids, weights, routes);
             foreach ((int first, int count) in new[] { (0, 64), (37, 90), (111, 189), (200, 17), (61, 24), (7, 31) })
-                Assert.True(Same(whole.AsSpan(first * h, count * h), layer.Run(true, x.AsSpan(first * h, count * h).ToArray(),
-                    ids.AsSpan(first * routes, count * routes).ToArray(), weights.AsSpan(first * routes, count * routes).ToArray(), routes)),
-                    $"format {format}, rows {first}..{first + count}");
+            {
+                float[] part = layer.Run(true, x.AsSpan(first * h, count * h).ToArray(), ids.AsSpan(first * routes, count * routes).ToArray(),
+                    weights.AsSpan(first * routes, count * routes).ToArray(), routes);
+                float[] same = whole.AsSpan(first * h, count * h).ToArray();
+                double most = same.Max(Math.Abs), apart = part.Zip(same).Max(p => Math.Abs((double)p.First - p.Second)) / most;
+                Assert.True(shared > 0 ? apart < 1e-6 : Same(same, part), $"format {format}, {shared} shared, rows {first}..{first + count}: {apart:E1} apart");
+            }
         }
     }
 
@@ -383,18 +426,18 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         foreach ((int t, float factor) in rare) for (int i = 0; i < h; i++) x[t * h + i] *= factor;
         var far = new List<string>();
         foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
-            foreach (Gate gate in new[] { Gate.Swiglu, Gate.Geglu, Gate.ClampedSwiglu })
+            foreach ((Gate gate, int shared) in new[] { (Gate.Swiglu, 0), (Gate.Geglu, 0), (Gate.ClampedSwiglu, 0), (Gate.Swiglu, 128) })
             {
-                var layer = new Layer(gate, format, format, h, 256, 24);
+                var layer = new Layer(gate, format, format, h, 256, 24, shared);
                 float[] own = layer.Run(true, x, ids, weights, routes), ggml = layer.Run(false, x, ids, weights, routes),
                     before = layer.Run(true, plain, ids, weights, routes);
                 for (int t = 0; t < rows; t++)
-                    if (!rare.Any(r => r.Row == t)) Assert.True(Same(own.AsSpan(t * h, h), before.AsSpan(t * h, h)), $"{gate}, format {format}, row {t}");
+                    if (!rare.Any(r => r.Row == t)) Assert.True(Same(own.AsSpan(t * h, h), before.AsSpan(t * h, h)), $"{gate}, format {format}, {shared} shared, row {t}");
                 foreach ((int t, float factor) in rare)
                 {
                     double[] error = layer.Errors(false, x, ids, weights, routes, [t], own, ggml);
                     double rounded = layer.Errors(true, x, ids, weights, routes, [t], own)[0];
-                    string what = $"{gate}, format {format}, a row times {factor:E0}: {rounded:E2} from the exact sums of its halves, " +
+                    string what = $"{gate}, format {format}, {shared} shared, a row times {factor:E0}: {rounded:E2} from the exact sums of its halves, " +
                         $"{error[0]:E2} from those of its values (ggml-metal {error[1]:E2})";
                     output.WriteLine(what);
                     // From the sums of its halves a result differs by the F32 additions and the gated products they round to another half
@@ -417,38 +460,56 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     }
 
     /// <summary>A model's expert layers reach the kernels through the shared layer's sum of the routes
-    /// (StandardDecoderModel.EmitExpertSum), here Gemma 4's: every one of a prompt step, with the logits of ggml-metal's products, and
-    /// none of a decode step.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void AGemma4PromptStepRunsItsExpertLayersOnThem()
+    /// (StandardDecoderModel.EmitExpertSum) and its shared expert's gate, here Gemma 4's and Qwen3.5's: every one of a prompt step, with
+    /// the logits of ggml-metal's products to their precision, and none of a decode step.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APromptStepRunsItsExpertLayersOnThem(bool shared)
     {
         if (!KernelsRun()) return;
         string path = Path.Combine(Path.GetTempPath(), $"ts-prompt-experts-{Guid.NewGuid():N}.gguf");
         int[] prompt = Enumerable.Range(0, 48).Select(i => 3 + i * 7 % 200).ToArray();
-        (float[] Logits, long Layers) Run(bool own)
+        (float[] Logits, long Layers, long Nodes) Run(bool own, int parts)
         {
             GgmlMetalPromptExperts.Enable(own);
+            using var step = new MetalStepParts(parts);
             try
             {
                 using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
-                long before = GgmlMetalPromptExperts.Layers;
+                (long before, long nodes) = (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.Nodes);
                 float[] logits = (float[])model.ForwardRefill(prompt).Clone();
-                long layers = GgmlMetalPromptExperts.Layers - before;
+                long layers = GgmlMetalPromptExperts.Layers - before, taken = GgmlMetalStepKernels.Nodes - nodes;
                 model.Forward([5]);
                 Assert.Equal(before + layers, GgmlMetalPromptExperts.Layers);
-                return (logits, layers);
+                return (logits, layers, taken);
             }
             finally { GgmlMetalPromptExperts.Enable(true); }
         }
         try
         {
-            var file = new Gemma4MoeSyntheticModelBuilder { SlidingWindow = 128 };
-            file.Write(path);
-            (float[] own, long taken) = Run(true);
-            (float[] ggml, long none) = Run(false);
-            Assert.Equal(file.Pattern.Length, taken);
+            int expected;
+            if (shared)
+            {
+                var file = new Qwen35MoeSyntheticModelBuilder { Layers = 4, ExpertWeightType = SyntheticGguf.GgmlType.Q6_K };
+                file.Write(path);
+                expected = file.Layers;
+            }
+            else
+            {
+                var file = new Gemma4MoeSyntheticModelBuilder { SlidingWindow = 128 };
+                file.Write(path);
+                expected = file.Pattern.Length;
+            }
+            (float[] own, long taken, long nodes) = Run(true, GgmlMetalStepKernels.Dense);
+            (float[] ggml, long none, long apart) = Run(false, GgmlMetalStepKernels.Dense);
+            Assert.Equal(expected, taken);
             Assert.Equal(0, none);
-            Assert.True(Same(own, ggml), $"{own.Zip(ggml).Count(p => p.First != p.Second)} of {own.Length} logits differ");
+            // A layer's shared expert is five nodes of its own elsewhere: gate, up, the rows between, down and its gate's product.
+            Assert.Equal(shared ? 5 * expected : 0, apart - nodes);
+            double all = Math.Sqrt(ggml.Sum(v => (double)v * v)), off = Math.Sqrt(own.Zip(ggml).Sum(p => Math.Pow((double)p.First - p.Second, 2))) / all;
+            output.WriteLine($"{off:E2} of the logits from those of ggml-metal's products");
+            Assert.InRange(off, 0, 1e-3);
         }
         finally { File.Delete(path); }
     }

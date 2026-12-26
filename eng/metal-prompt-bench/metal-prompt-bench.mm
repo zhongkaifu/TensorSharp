@@ -12,7 +12,7 @@
 // `time` runs a chain of layers, each on the rows of the one before, long enough (0.2 s) for the GPU to reach the clock it has in a
 // model's step, and prints one layer's share: the median of three chains after a first one, alone on the machine. Single launches of
 // a few ms run at a lower clock and flatter the kernel that waits for memory less. `check` runs one layer on normal rows and
-// prints how many of the results have ggml-metal's bits.
+// prints how far its results are from ggml-metal's, as a share of their size.
 //
 // Build, from the repository root, after TensorSharp.GGML.Native has been built:
 //   B=TensorSharp.GGML.Native/build; clang++ -std=c++17 -O2 -fobjc-arc -IExternalProjects/ggml/include \
@@ -104,7 +104,7 @@ namespace
         std::int64_t gate_expert, down_expert;
         std::int32_t H, F, T, routes, experts, gate_row, down_row, ids_ld, activation;
         float limit;
-        std::int32_t again, pad;
+        std::int32_t again, shared;
     };
 
     id<MTLDevice> g_device;
@@ -320,7 +320,8 @@ namespace
             id<MTLBuffer> in = buffer(x.data(), x.size() * sizeof(float)), h = buffer(nullptr, std::int64_t(T) * H * 2), scale = buffer(nullptr, T * 4),
                           id = buffer(ids.data(), ids.size() * sizeof(std::int32_t)), w = buffer(share.data(), share.size() * sizeof(float)),
                           counts = buffer(nullptr, blocks * E * 4), tiles = buffer(nullptr, std::min<std::int64_t>(entries, entries / 32 + E) * 12), grids = buffer(nullptr, 36),
-                          order = buffer(nullptr, entries * 4), peak = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 4),
+                          order = buffer(nullptr, entries * 4), peak = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 2),
+                          powers = buffer(nullptr, entries * (H / 32)),
                           y = buffer(nullptr, theirs.size() * sizeof(float));
             const Args a{ (std::int64_t) ggml_row_size(gate_type, H) * F, (std::int64_t) ggml_row_size(down_type, F) * H, H, F, T, kRoutes, E,
                           (std::int32_t) ggml_row_size(gate_type, H), (std::int32_t) ggml_row_size(down_type, F), kRoutes, 0, 0.0f, 0, 0 };
@@ -349,10 +350,11 @@ namespace
                         p.tiled(grids, args.again != 0 ? 2 : 0);
                         p.barrier();
                     }
-                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, peak, products }, narrow);
+                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, peak, products, powers }, narrow);
                     p.tiled(grids, 1);
                     p.barrier();
-                    p.set(0, "tsg_pe_sum", a, { products, w, i % 2 != 0 ? in : y });
+                    const auto out = i % 2 != 0 ? in : y;
+                    p.set(0, "tsg_pe_sum", a, { products, w, out, powers, products, w });   // the last two: a shared expert's, which this layer lacks
                     [p.enc dispatchThreads:MTLSizeMake(H / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, H / 4), 1, 1)];
                     p.barrier();
                 }
@@ -363,15 +365,13 @@ namespace
             if (check)
             {
                 const float* ours = static_cast<const float*>(y.contents);
-                std::size_t same = 0;
                 double error = 0, mass = 0;
                 for (std::size_t i = 0; i < theirs.size(); i++)
                 {
-                    same += ours[i] == theirs[i];
                     error += (double(ours[i]) - theirs[i]) * (double(ours[i]) - theirs[i]);
                     mass += double(theirs[i]) * theirs[i];
                 }
-                std::printf("; %.2f%% of the results have ggml-metal's bits, relative difference %.2g", 100.0 * same / theirs.size(), std::sqrt(error / mass));
+                std::printf("; relative difference %.2g", std::sqrt(error / mass));
             }
             std::printf("\n");
         }

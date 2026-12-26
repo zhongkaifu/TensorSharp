@@ -105,7 +105,8 @@ enum tsg_dsv4_fused_kind : int32_t
     // (or [H, 1, T]; or the F16 half rows of a TSG_GRAPH_HALF_ROWS node), I32 routes src[1] [routes, T], F32 route weights src[2] [1, routes, T], gate and up stacks src[3], src[4]
     // [H, F, experts] of one type, down stack src[5] [F, H, experts] -> F32 [H, T + metal_prompt_experts_rows], the layer's output in its
     // first T rows: the sum over a row's routes, in their order, of weight * down(activation(gate) * up). i0 the activation: 0 SwiGLU,
-    // clamped at f0 when positive, 1 GeGLU.
+    // clamped at f0 when positive, 1 GeGLU. With i1 1 (src[0] then half rows) plus sigmoid(x . src[9]) times a dense Q8_0 shared expert's
+    // rows, its gate, up and down src[6..8] and the gate's F32 row src[9] [H].
     TSG_GRAPH_PROMPT_EXPERTS    = 39,
     // A dense product on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node) -> F32 [N, T]: of a few rows, a
     // Q8_0 matrix src[0] [K, N] times F32 rows src[1] [K, T] (strided rows); of more, a Q8_0, Q6_K, F32, F16 or BF16 matrix times the T

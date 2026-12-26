@@ -31,7 +31,8 @@ GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with i
 in place run while the missing ones are read (`seams_release_held`), the read-ahead's small pieces that a step's own reads
 overtake (`../ggml_ops_file_batches.cpp`), a prompt's experts read ahead of the pass that computes them, one layer
 beyond it (`../ggml_ops_moe_prompt_stage.cpp`), the tiles of a prompt's routed experts (`kernels/tsg_prompt_experts.metal`):
-one simdgroup's work each, weights decoded straight into the matrix unit's cooperative operand, the rows sorted by expert;
+one simdgroup's work each, weights decoded straight into the matrix unit's cooperative operand, the rows sorted by expert, a dense
+shared expert in the routed ones' passes;
 a delta-net layer's recurrence over a prompt in blocks of 16 rows whose products run on the matrix units, on halves
 (`kernels/tsg_gdn_blocks.metal`), a prompt's hyper-connection write that norms its streams for the next read in the pass
 that holds them (`kernels/tsg_step_rows.metal`), and a prompt's attention whose neighbouring rows share a tile and all the cells
