@@ -55,13 +55,15 @@ namespace tsg
     // never overlaps a submission; ggml stays unchanged. CUDA and Vulkan never
     // mark the gate, so none of this applies to them.
     //
-    // mutex_ is a leaf: only sync() runs under it, and ggml_backend_synchronize
-    // calls back into nothing but the log callback, so a caller may hold any
-    // other lock (a ThreadCacheRegistry slot, the teardown lock). Only Metal
-    // async compute and a host-pointer bind (paged attention on Metal or the CPU
-    // backend) ever raise the flag. CUDA and Vulkan never do, so their callers
-    // never reach the lock: no rank thread can be held behind a sync that waits
-    // for that rank's half of an in-kernel collective.
+    // Only sync() runs under mutex_: ggml_backend_synchronize, which calls back
+    // into nothing but the log callback, and on Metal the wait for TensorSharp's
+    // own stream (metal_stream_settle), under whose lock nobody drains. So a
+    // caller may hold any other lock (a ThreadCacheRegistry slot, the teardown
+    // lock). Only Metal async compute, the runs and commits TensorSharp leaves
+    // queued there (mark_pending_on_device) and a host-pointer bind (paged
+    // attention on Metal or the CPU backend) ever raise the flag. CUDA and Vulkan
+    // never do, so their callers never reach the lock: no rank thread can be held
+    // behind a sync that waits for that rank's half of an in-kernel collective.
     class HostReadGate
     {
     public:

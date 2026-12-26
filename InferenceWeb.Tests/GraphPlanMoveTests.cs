@@ -316,6 +316,102 @@ public sealed class GraphPlanMoveTests(ITestOutputHelper output) : IDisposable
         }
     }
 
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EndedRequestsPlansAreGivenBackOnMetal(bool warned) => AssertEndedRequestsPlansAreGivenBack(BackendType.GgmlMetal, warned);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EndedRequestsPlansAreGivenBackOnCpu(bool warned) => AssertEndedRequestsPlansAreGivenBack(BackendType.GgmlCpu, warned);
+
+    /// <summary>Short of memory (the prefix cache's, or the system's warning), the plans that ended requests left go, with the compute memory each
+    /// keeps. A running request's stay, and the next request builds its own and answers as the one before.</summary>
+    private void AssertEndedRequestsPlansAreGivenBack(BackendType backend, bool warned)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using StandardDecoderModel model = Open("qwen4exp 512", backend);
+        var unified = (IUnifiedBatchModel)model;
+        var length = new Dictionary<string, int>();
+        float[] Forward(string id, int count)
+        {
+            int at = length[id];
+            var logits = new float[1][];
+            Assert.True(unified.TryForwardUnified([id], [Enumerable.Range(at, count).Select(i => 40 + i * 7 % 90).ToArray()], [at], logits));
+            length[id] = at + count;
+            return (float[])logits[0].Clone();
+        }
+        List<float[]> Request(string id)
+        {
+            length[id] = unified.EnsureSequenceSlot(id, 512);
+            return new[] { 24, 1, 5, 1, 9, 1 }.Select(count => Forward(id, count)).ToList();
+        }
+
+        Request("running");
+        int running = model.CachedGraphCountForTests, before = model.GraphBuilds;
+        List<float[]> first = Request("ended");
+        int both = model.CachedGraphCountForTests, built = model.GraphBuilds - before;
+        Assert.True(running > 0 && both > running, $"{running} plans, then {both}");
+        Assert.True(model.RetainSequenceCacheAs("ended", "kept"));   // its states stay, its plans are the next one's to take
+
+        if (warned) model.TrimIdleMemory();
+        else Assert.True(((IPrefixCacheModel)model).TryReleaseIdleScratchForPrefixCache());
+        Assert.Equal((running, running), (model.CachedGraphCountForTests, model.BoundGraphCountForTests));
+
+        int builds = model.GraphBuilds;
+        foreach (int count in new[] { 1, 5, 9, 1 }) Forward("running", count);
+        Assert.Equal(builds, model.GraphBuilds);
+        List<float[]> next = Request("next");
+        Assert.Equal(built, model.GraphBuilds - builds);
+        for (int i = 0; i < first.Count; i++) Assert.True(first[i].AsSpan().SequenceEqual(next[i]), $"step {i} of {first.Count} differs");
+    }
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void NoStepRunsOnThePlansOfAFailedOneOnMetal() => AssertNoStepRunsOnThePlansOfAFailedOne(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void NoStepRunsOnThePlansOfAFailedOneOnCpu() => AssertNoStepRunsOnThePlansOfAFailedOne(BackendType.GgmlCpu);
+
+    /// <summary>A step whose plan fails takes the cached plans with it, so that the ones after it run on plans built anew, which may be without
+    /// what failed: a step on a cached plan and one that advances the last step alike.</summary>
+    private void AssertNoStepRunsOnThePlansOfAFailedOne(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using StandardDecoderModel model = Open("dense", backend);
+        var unified = (IUnifiedBatchModel)model;
+        List<float[]> Request(string id, params int[] failing)
+        {
+            Assert.Equal(0, unified.EnsureSequenceSlot(id, 512));
+            List<float[]> rows = [];
+            int length = 0, step = 0;
+            foreach (int count in new[] { 24, 1, 1, 1, 5, 1, 1 })
+            {
+                bool Forward(float[][] logits)
+                    => unified.TryForwardUnified([id], [Enumerable.Range(length, count).Select(i => 40 + i * 7 % 90).ToArray()], [length], logits);
+                var logits = new float[1][];
+                if (failing.Contains(step++))
+                {
+                    int failed = 0, builds = model.GraphBuilds;
+                    model.GraphRunFailsForTests = _ => failed++ == 0;
+                    Assert.Contains("graph step failed", Assert.Throws<InvalidOperationException>(() => Forward(new float[1][])).Message);
+                    model.GraphRunFailsForTests = null;
+                    Assert.Equal((1, 0), (failed, model.CachedGraphCountForTests));
+                    Assert.True(Forward(logits));
+                    Assert.Equal(builds + 1, model.GraphBuilds);
+                }
+                else Assert.True(Forward(logits));
+                rows.Add((float[])logits[0].Clone());
+                length += count;
+            }
+            Assert.True(model.RetainSequenceCacheAs(id, "kept " + id));
+            return rows;
+        }
+
+        List<float[]> whole = Request("whole"), broken = Request("broken", 1, 3, 5);
+        for (int i = 0; i < whole.Count; i++) Assert.True(whole[i].AsSpan().SequenceEqual(broken[i]), $"step {i} of {whole.Count} differs");
+    }
+
     /// <summary>With a block drafter the cache holds 64 plans, on a backend without a memory budget as well: each one more costs the oldest,
     /// not all but the last eight.</summary>
     [GgmlFact(BackendType.GgmlCpu)]
@@ -349,10 +445,11 @@ public sealed class GraphPlanMoveTests(ITestOutputHelper output) : IDisposable
     public void APlanTakesOnlyStatesLikeItsOwnOnCpu() => AssertPlanTakesOnlyStatesLikeItsOwn(GgmlBackendType.Cpu);
 
     /// <summary>A program that writes a row into one state and reads it through a view beside another: moved, it does so over the states it was
-    /// given, and leaves the ones it had. States of another number or size, or one in two places, are refused, and it runs on as before.</summary>
+    /// given, and leaves the ones it had. States of another number or size, or one in two places, are refused, and it runs on as before. So is a
+    /// state whose copy on the device, which alone has its last row, is of another size: the plan's would be made from the bytes behind it.</summary>
     private static void AssertPlanTakesOnlyStatesLikeItsOwn(GgmlBackendType backend)
     {
-        const int Width = 8, Rows = 64;
+        const int Width = 64, Rows = 64;
         GgmlBasicOps.EnsureBackendAvailable(backend);
         GgmlGraphExecutor executor = GgmlGraphExecutor.For(backend);
         Assert.True(executor.Capabilities.RelocatesPlans);
@@ -363,12 +460,13 @@ public sealed class GraphPlanMoveTests(ITestOutputHelper output) : IDisposable
             t.SetElementsAsFloat(Enumerable.Range(0, rows * Width).Select(i => start + i).ToArray());
             return t;
         }
-        using Tensor a = State(0), b = State(1000), c = State(20000), d = State(300000), small = State(0, Rows / 2);
+        using Tensor a = State(0), b = State(10000), c = State(200000), d = State(3000000), small = State(0, Rows / 2), longer = State(500000, Rows * 2);
         // What the tensors hold after every write of the runs below.
         var held = new Dictionary<Tensor, float[]>(ReferenceEqualityComparer.Instance);
-        foreach (Tensor t in new[] { a, b, c, d }) held[t] = t.GetElementsAsFloat(Rows * Width);
+        foreach (Tensor t in new[] { a, b, c, d, longer }) held[t] = t.GetElementsAsFloat((int)t.ElementCount());
         int row = -1, at = -1;
-        using IGraphPlan plan = Compile();
+        using IGraphPlan moving = Compile(a, b), other = Compile(longer, d);
+        IGraphPlan plan = moving;
         var moves = Assert.IsAssignableFrom<IRelocatableGraphPlan>(plan);
 
         AssertRuns(a, b, 5, 1f);
@@ -381,12 +479,19 @@ public sealed class GraphPlanMoveTests(ITestOutputHelper output) : IDisposable
             Assert.True(moves.TryRelocate([first, second]), plan.LastError);
             AssertRuns(first, second, cell, 10 + cell);
         }
+        plan = other;
+        AssertRuns(longer, d, 6, 30f);
+        plan = moving;
+        if (backend == GgmlBackendType.Metal) Assert.False(moves.TryRelocate([longer, a]));
+        AssertRuns(c, a, 3, 40f);
+        plan = other;
+        AssertRuns(longer, d, 5, 50f);
 
-        IGraphPlan Compile()
+        IGraphPlan Compile(Tensor to, Tensor near)
         {
             var g = new GraphProgramBuilder(record: true);
-            int Leaf(Tensor t) => g.Leaf(GraphLeafRole.State, GraphFormat.F32, [Width, Rows], TensorComputePrimitives.GetStoragePointer(t), t.Storage.ByteLength);
-            int written = Leaf(a), beside = Leaf(b);
+            int Leaf(Tensor t) => g.Leaf(GraphLeafRole.State, GraphFormat.F32, [Width, t.Sizes[0]], TensorComputePrimitives.GetStoragePointer(t), t.Storage.ByteLength);
+            int written = Leaf(to), beside = Leaf(near);
             row = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Width, 1], IntPtr.Zero, Width * sizeof(float));
             at = g.Leaf(GraphLeafRole.Input, GraphFormat.I64, [1], IntPtr.Zero, sizeof(long));
             g.Effect(g.Op(GraphOp.SetRows, [written, row, at]));

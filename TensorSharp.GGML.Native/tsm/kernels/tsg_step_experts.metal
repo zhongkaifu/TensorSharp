@@ -1,7 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// A mixture-of-experts layer in a step of 1 to 16 rows (TSG_GRAPH_STEP_MOE), over tsg_step_tile.metal's products: the router, the
+// A mixture-of-experts layer in a step of 2 to 16 rows (TSG_GRAPH_STEP_MOE), over tsg_step_tile.metal's products: the router, the
 // routes and their weights, each picked expert down(silu(gate x) * (up x)) of every row that picked it, the weighted sum of a
 // row's experts, and the shared expert under its gate. An expert's weights are read once for up to eight rows.
 

@@ -98,8 +98,10 @@ namespace TensorSharp.GGML
         {
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
-            bool metalGreedyIds = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
-            bool deltaNetSteps = _deltaNetSteps = metal && OperatingSystem.IsMacOS() && MetalStepKernels(() => GgmlNative.TSGgml_MetalDeltaNetStepRuns(0));
+            // On a Mac, whichever way the process runs there: TensorAgent's app is a Mac Catalyst one, which .NET reports as iOS.
+            bool macMetal = metal && (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst());
+            bool metalGreedyIds = macMetal && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
+            bool deltaNetSteps = _deltaNetSteps = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalDeltaNetStepRuns(0));
             if (backend == GgmlBackendType.Cuda)
             {
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
@@ -114,7 +116,7 @@ namespace TensorSharp.GGML
                 _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0";
                 _captureBatchedDecode = Environment.GetEnvironmentVariable("TS_GGML_CUDA_CAPTURE_BATCHED_DECODE") == "1";
             }
-            else if (metal && OperatingSystem.IsMacOS())
+            else if (macMetal)
             {
                 // tsg_metal_decode_attn.mm: the per-sequence ops' values bit for bit, in three kernels a layer.
                 _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0";
@@ -149,7 +151,9 @@ namespace TensorSharp.GGML
                 DeltaNetStepRows = deltaNetSteps ? 16 : 0,
                 // The same of the attention (tsg_metal_step_attn.h): a verify of 16 requests' 4-row windows of Qwen4-35B-A3B took 81 ms with
                 // the node and 89 ms with the ops, an 8-row window of one request about 0.8 ms less (M5 Pro).
-                StepAttentionRows = metal && OperatingSystem.IsMacOS() && MetalStepKernels(() => GgmlNative.TSGgml_MetalStepAttentionRuns(0)) ? 16 : 0,
+                StepAttentionRows = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalStepAttentionRuns(0)) ? 16 : 0,
+                StepExpertRows = macMetal && (GgmlMetalStepKernels.Parts & GgmlMetalStepKernels.Experts) != 0
+                    && MetalStepKernels(GgmlNative.TSGgml_MetalStepKernelsRun) ? 16 : 0,
                 // Metal's concurrency reorder (+8% decode on Qwen 3.5 A3B).
                 ConcurrencyReorder = metal,
                 DecodeWindowRows = metal ? 64 : 256,
@@ -195,7 +199,7 @@ namespace TensorSharp.GGML
                 StructuralCausalMasks = backend switch
                 {
                     GgmlBackendType.Cuda => true,
-                    GgmlBackendType.Metal => OperatingSystem.IsMacOS()
+                    GgmlBackendType.Metal => macMetal
                         && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0"
                         && MetalCausalMasksSupported(),
                     _ => false,
@@ -207,7 +211,7 @@ namespace TensorSharp.GGML
                 // sequence's own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || deltaNetSteps,
                 BatchedDecodeSlidingWindows = metal,
-                SequenceCacheRows = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0",
+                SequenceCacheRows = macMetal && Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0",
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
                 FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
                 PrefillCausalConvSilu = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CAUSAL_CONV"),
@@ -709,6 +713,8 @@ namespace TensorSharp.GGML
         }
 
         public void SyncToHost(IntPtr data, long bytes) => GgmlBasicOps.SyncHostBuffer(data, bytes);
+
+        public void FinishQueuedWork() => GgmlBasicOps.HostReadBarrier();
 
         public void Invalidate(IntPtr data) => GgmlBasicOps.InvalidateHostBuffer(data);
 

@@ -1836,7 +1836,7 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_MoeRoutingCount(IntPtr gate, int numExperts, int* ids, long count);
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
-        internal static partial int TSGgml_HostExpertIoRegister(IntPtr baseAddress, long length, string path);
+        internal static partial int TSGgml_HostExpertIoRegister(IntPtr baseAddress, long length, string path, int experts);
         [LibraryImport(DllName)]
         internal static partial void TSGgml_HostExpertIoSetBudget(long bytes);
         [LibraryImport(DllName)]

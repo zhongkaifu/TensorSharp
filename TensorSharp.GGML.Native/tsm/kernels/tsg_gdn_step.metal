@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // A gated delta-net layer's mixer in a step of few rows, from its projections to its gated output, in one dispatch (TSG_METAL_GDN_ROWS,
-// TSG_METAL_GDN_WINDOW; tsg_metal_gdn_step.mm runs them): the causal convolution and its SiLU, the norms of q and k, the gates, the
+// TSG_METAL_GDN_WINDOWS; tsg_metal_gdn_step.mm runs them): the causal convolution and its SiLU, the norms of q and k, the gates, the
 // delta rule and the gated norm. A threadgroup is a value head (or those of one key head), which hands its phases their operands in
 // threadgroup memory. With S_j the state [128, 128] after row j, k_j and v_j the row's key and value, g its decay and b its beta:
 //   S_j = g S_j-1 + b (v_j - g S_j-1 k_j) k_j^T,   the row's output S_j q_j / sqrt(128).
@@ -14,7 +14,6 @@
 // Apache-2.0, reads its verify rows with it too.)
 
 constexpr constant uint TSG_GDN_S = 128;          // a head's keys and values, a multiple of 32 lanes by four
-constexpr constant ushort TSG_GDN_GROUPS = 8;   // the simdgroups of a value head: 16 rows of its state each
 
 struct tsg_gdn_step_args
 {
@@ -105,7 +104,8 @@ struct tsg_gdn_cells
 
 inline float4 tsg_gdn_gate(float4 z, bool sigmoid) { const float4 g = 1.0f / (1.0f + exp(-z)); return sigmoid ? g : z * g; }
 
-// ---- one row of each of `rows` sequences. Grid {key heads, sequences}: the value heads of a key head, eight simdgroups each.
+// ---- one row of each of `rows` sequences. Grid {key heads, sequences}: the value heads of a key head, G simdgroups each. Eight where a
+// threadgroup has room for them; an M1 or M2 gives a kernel fewer threads the more registers it uses. The results are the same bits.
 
 struct tsg_gdn_step_shared
 {
@@ -114,6 +114,7 @@ struct tsg_gdn_step_shared
     float decay[4], beta[4];
 };
 
+template <ushort G>
 kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], device const float* qkv [[buffer(1)]], device const float* z [[buffer(2)]],
                               device const float* alpha [[buffer(3)]], device const float* betas [[buffer(4)]], device const float* taps [[buffer(5)]],
                               device const float* dt [[buffer(6)]], device const float* scale [[buffer(7)]], device const float* norm [[buffer(8)]],
@@ -147,8 +148,9 @@ kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], devic
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint m = sg / TSG_GDN_GROUPS, part = sg % TSG_GDN_GROUPS, head = key_head + m * a.key_heads;
-    for (uint first = 16 * part; first < 16 * part + 16; first += 8)
+    constexpr ushort share = TSG_GDN_S / G;   // the rows of its head's state that a simdgroup moves on
+    const uint m = sg / G, part = sg % G, head = key_head + m * a.key_heads;
+    for (uint first = share * part; first < share * part + share; first += 8)
     {
         const uint cell = first + lane / 4;
         device float* cells = sequences[row].state + (ulong(head) * TSG_GDN_S + cell) * TSG_GDN_S + 32 * (lane % 4);
@@ -167,6 +169,9 @@ kernel void tsg_gdn_step_rows(constant tsg_gdn_step_args& a [[buffer(0)]], devic
     const float4 gate = tsg_gdn_gate(tsg_gdn_load(z + ulong(row) * a.ld_z + column), a.sigmoid_gate != 0);
     *(device packed_float4*)(out + ulong(row) * (a.value_heads * TSG_GDN_S) + column) = packed_float4(y * inverse * tsg_gdn_load(norm + 4 * lane) * gate);
 }
+template [[host_name("tsg_gdn_step_rows_8")]] kernel decltype(tsg_gdn_step_rows<8>) tsg_gdn_step_rows<8>;
+template [[host_name("tsg_gdn_step_rows_4")]] kernel decltype(tsg_gdn_step_rows<4>) tsg_gdn_step_rows<4>;
+template [[host_name("tsg_gdn_step_rows_2")]] kernel decltype(tsg_gdn_step_rows<2>) tsg_gdn_step_rows<2>;
 
 // ---- the verify windows of the step's sequences. Grid {value heads, sequences}: eight simdgroups, a row each (two of a window of up
 // to 16).

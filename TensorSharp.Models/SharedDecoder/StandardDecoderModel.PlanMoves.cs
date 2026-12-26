@@ -26,6 +26,9 @@ namespace TensorSharp.Models
         /// (<see cref="TryUnbindGraph"/>).</summary>
         internal int BoundGraphCountForTests => _graphCache.Values.Count(graph => graph.States != null) + _rankGraphCache.Count;
 
+        /// <summary>Tests: the cached graphs that ended requests left.</summary>
+        internal int EndedGraphCountForTests => _graphCache.Values.Count(graph => graph.RequestEnded);
+
         /// <summary>Tests: the plans over a running request's slot go, as when its states lose their device copies.</summary>
         internal void ForgetGraphsOfForTests(string requestId) => ForgetGraphsOf(_slots[requestId]);
 
@@ -35,7 +38,8 @@ namespace TensorSharp.Models
         /// A cached plan that computes what <paramref name="step"/> does over other states (the same
         /// <see cref="GraphEmitter.StructuralSignature"/>), moved to this step's and kept as its plan from now on; null where none can
         /// move. The one longest unused among those of requests that ended goes; with none, the longest unused of two or more, so
-        /// that requests stepping in turn keep a plan each. A step kept to advance on it finds its signature gone. (Two fifths of
+        /// that two requests stepping in turn keep a plan each and more pass theirs on (requests decode in shared steps, which are
+        /// one structure whatever their order in it). A step kept to advance on it finds its signature gone. (Two fifths of
         /// the cycles of Qwen4-35B-A3B's agent tasks on an M5 Pro had built their plan, 3 to 4.5 ms each, 6 to 12 with four
         /// agents at once.)
         /// </summary>
@@ -86,6 +90,31 @@ namespace TensorSharp.Models
         }
 
         private ulong _unboundGraphs;
+
+        /// <summary>The plans that ended requests left go, and with each the compute memory it keeps between its runs (158 MB for a
+        /// window of 8 rows of Qwen4-35B-A3B on ggml_metal): they only save a later request its builds, and are given back before
+        /// any conversation's state is. How many.</summary>
+        private int DropEndedGraphs()
+        {
+            int dropped = 0;
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.First; node != null;)
+            {
+                LinkedListNode<(ulong, ulong)> next = node.Next;
+                if (_graphCache[node.Value].RequestEnded)
+                {
+                    EvictGraph(node);
+                    dropped++;
+                }
+                node = next;
+            }
+            return dropped;
+        }
+
+        public override void TrimIdleMemory()
+        {
+            DropEndedGraphs();
+            base.TrimIdleMemory();
+        }
 
         private void Rekey(LinkedListNode<(ulong, ulong)> node, (ulong, ulong) signature)
         {

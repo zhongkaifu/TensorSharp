@@ -44,14 +44,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Directory.Delete(_dir, recursive: true);
     }
 
-    private bool KernelsRun()
-    {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (GgmlMetalStepKernels.AttentionAvailable) return true;
-        output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
-        return false;
-    }
-
     private static GgmlGraphExecutor Executor => GgmlGraphExecutor.For(GgmlBackendType.Metal);
 
     private static long Served(GraphFusion kind, Action run)
@@ -502,7 +494,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Each row attends the cells of its own sequence up to its own, whatever the others' lengths and rows; a step writes its
     /// rows' keys and values and nothing else, the last cell of a cache among them.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 256, true, 64, 384, new[] { 1 }, new[] { 300 }, 0)]
     [InlineData(16, 2, 256, true, 64, 384, new[] { 8 }, new[] { 0 }, 0)]
     [InlineData(16, 2, 256, true, 64, 320, new[] { 4, 4, 4 }, new[] { 0, 57, 316 }, 5)]
@@ -516,7 +508,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(64, 1, 128, false, 128, 128, new[] { 3 }, new[] { 61 }, 0)]
     public void EveryRowAttendsItsSequencesCells(int heads, int kvHeads, int width, bool gated, int turned, int capacity, int[] counts, int[] firsts, int ahead)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(heads, kvHeads, width, gated, turned);
         Sequence[] sequences = counts.Select((_, s) => new Sequence(layer, capacity, 50 + s)).ToArray();
         try
@@ -554,14 +545,13 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     /// <summary>Scores far below and above one another, the largest rising along the cells, falling, or standing in few cells or one: a
     /// row's sums follow its largest score so far, and the shares' theirs. (A score of 40 is out by a hundredth, for its factors are
     /// halves, and its weight by as much.)</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]
     public void ScoresOfAnySizeWeighAsTheyShould(int pattern)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(16, 2, 256, true, 64);
         using var a = new Sequence(layer, 512, 60);
         using var b = new Sequence(layer, 512, 61);
@@ -584,14 +574,13 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Alone in its step, a sequence's row has the same bits in a window of any rows and as a decode row, before and past the 32
     /// cells that a kernel reads at a time.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 256, true, 64, 24)]
     [InlineData(16, 2, 256, true, 64, 1000)]
     [InlineData(32, 8, 128, false, 128, 120)]
     [InlineData(12, 3, 128, true, 128, 500)]
     public void ALoneSequencesRowsAreTheSameInEveryWindow(int heads, int kvHeads, int width, bool gated, int turned, int first)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(heads, kvHeads, width, gated, turned);
         using var sequence = new Sequence(layer, 1100, 4);
         float[][] rows = layer.Rows(16, 21);
@@ -613,10 +602,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>A step's graph runs again further on, as decoding replays it: at every cell of its window it answers what a graph made
     /// there answers.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     public void AStepRunsAgainAtOtherCells()
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(16, 2, 256, true, 64);
         using var a = new Sequence(layer, 256, 1);
         using var b = new Sequence(layer, 192, 2);
@@ -640,7 +628,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     /// <summary>Rows that select see the blocks that their queries score highest, each its own choice, and the cells behind the last complete
     /// one, whatever stands in the others and whichever rows of theirs or of other sequences are beside them; a row with no more blocks than
     /// it keeps sees all its cells.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 256, true, 64, 384, 16, new[] { 1 }, new[] { 300 }, 0)]
     [InlineData(16, 2, 256, true, 64, 384, 16, new[] { 8 }, new[] { 297 }, 0)]
     [InlineData(16, 2, 256, true, 64, 384, 1, new[] { 8 }, new[] { 200 }, 0)]
@@ -653,7 +641,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(16, 2, 256, true, 64, 9000, 60, new[] { 12 }, new[] { 8186 }, 0)]
     public void EveryRowSelectsItsBlocks(int heads, int kvHeads, int width, bool gated, int turned, int capacity, int kept, int[] counts, int[] firsts, int ahead)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(heads, kvHeads, width, gated, turned);
         using var selection = new Selection(kept, turned);
         Sequence[] sequences = counts.Select((_, s) => new Sequence(layer, capacity, 50 + s, indexed: true)).ToArray();
@@ -696,7 +683,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Of blocks that score alike a row keeps the earlier ones, as all do whose keys are one, or that no query has a positive
     /// product with.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(1, 5, 130)]
     [InlineData(0, 5, 130)]
     [InlineData(0, 130, 699)]
@@ -704,7 +691,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(1, 32, 131)]
     public void OfEqualBlocksARowKeepsTheEarlier(int key, int kept, int first)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(16, 2, 256, true, 64);
         using var selection = new Selection(kept, 0);
         using var a = new Sequence(layer, 1600, 70, indexed: true);
@@ -721,7 +707,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Alone in its step, a row that selects has the same bits in a window of any rows, before and past the cells from which its
     /// shares are larger; and one whose selection keeps all its blocks has those it has without one.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 256, 64, 24, 3)]
     [InlineData(16, 2, 256, 64, 1000, 100)]
     [InlineData(32, 8, 128, 128, 120, 9)]
@@ -729,7 +715,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(16, 2, 256, 64, 4088, 2000)]
     public void ASelectingRowIsTheSameInEveryWindow(int heads, int kvHeads, int width, int turned, int first, int kept)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(heads, kvHeads, width, true, turned);
         using var selection = new Selection(kept, turned);
         using var sequence = new Sequence(layer, 4200, 4, indexed: true);
@@ -751,10 +736,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     }
 
     /// <summary>A selecting step's graph runs again further on, whichever of its rows then have more blocks than they keep.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     public void ASelectingStepRunsAgainAtOtherCells()
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(16, 2, 256, true, 64);
         using var selection = new Selection(20, 64);
         using var a = new Sequence(layer, 256, 1, indexed: true);
@@ -785,7 +769,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>A drafter's blocks over their rings: each row attends the cells that its pair names, round the ring's end, and no other,
     /// however large what those hold; the blocks' keys and values go to their cells and nowhere else.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 128, 128, 2080, 2048, true, 8, new[] { 100 })]
     [InlineData(16, 2, 128, 128, 2080, 2048, true, 8, new[] { 0, 2075, 2077, 9001 })]
     [InlineData(16, 2, 128, 128, 160, 130, true, 4, new[] { 1, 11, 21, 31, 41, 51, 61, 71, 81, 91, 101, 111, 121, 131, 141, 158, 159, 160, 300 })]
@@ -796,7 +780,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(64, 1, 128, 128, 32, 31, true, 1, new[] { 31, 0 })]
     public void EveryRowOfABlockAttendsWhatItSeesOfItsRing(int heads, int kvHeads, int width, int turned, int capacity, int window, bool causal, int rows, int[] positions)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(heads, kvHeads, width, gated: false, turned);
         Sequence[] rings = positions.Select((_, s) => new Sequence(layer, capacity, 90 + s, ring: true)).ToArray();
         try
@@ -829,10 +812,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>A block's graph runs again at other positions, as drafting replays it: before its rings are full, across their ends and
     /// past them it answers what a graph made there answers.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     public void ABlockRunsAgainAtOtherPositions()
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(16, 2, 128, false, 128);
         using var a = new Sequence(layer, 200, 1, ring: true);
         using var b = new Sequence(layer, 200, 2, ring: true);
@@ -858,14 +840,13 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Rows' keys, normed and turned, and their values go to their cells of their rings, as many rows of each as its request keeps
     /// apart, and nowhere else.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(2, 128, 128, 2080, new[] { 1 }, new[] { 0 })]
     [InlineData(2, 128, 128, 2080, new[] { 8, 16, 3 }, new[] { 2075, 100, 4159 })]
     [InlineData(8, 256, 64, 40, new[] { 5, 16 }, new[] { 38, 7 })]
     [InlineData(1, 128, 0, 64, new[] { 2 }, new[] { 63 })]
     public void RowsKeysGoToTheirRings(int kvHeads, int width, int turned, int capacity, int[] counts, int[] firsts)
     {
-        if (!KernelsRun()) return;
         using var layer = new Layer(kvHeads, kvHeads, width, gated: false, turned);
         Sequence[] rings = counts.Select((_, s) => new Sequence(layer, capacity, 30 + s, ring: true)).ToArray();
         try
@@ -912,7 +893,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Every row's raw key goes to its cell and, beside it, the key of the block it completes: the mean of the block's raw keys,
     /// normed and turned at the block's first position, whether the step's rows or earlier ones hold them.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(4, 64, new[] { 1 }, new[] { 7 }, 0)]
     [InlineData(4, 64, new[] { 1 }, new[] { 8 }, 0)]
     [InlineData(4, 64, new[] { 1, 1, 1, 1 }, new[] { 0, 1, 2, 3 }, 2)]
@@ -922,7 +903,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(8, 64, new[] { 16, 15, 1 }, new[] { 3, 8, 127 }, 11)]
     public void EveryRowKeepsItsKeyAndItsBlocks(int ratio, int turned, int[] counts, int[] firsts, int ahead)
     {
-        if (!KernelsRun()) return;
         const int d = 128, capacity = 131;
         using var layer = new Layer(1, 1, d, false, turned);
         int n = counts.Length, all = counts.Sum();
@@ -994,10 +974,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     }
 
     /// <summary>What the kernels do not take runs as its ops, here the NaNs that stand for them.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     public void OtherAttentionsRunAsTheirOps()
     {
-        if (!KernelsRun()) return;
         void Declined(Layer layer, Sequence[] sequences, int[] counts, int window, string what)
         {
             float[][] y = null;
@@ -1057,13 +1036,12 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     /// do: over the bucket of cells that a window ends in, and for Qwen4 up to the cells it attends densely, past which its layers
     /// select among blocks by the keys that these steps keep. (Texts for the selecting steps: where two blocks score within the rounding
     /// of each other, or alike, the ops may keep the other one. No text answers alike if a step's inputs are not the layer's.)</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData("dense", 0)]
     [InlineData("qwen4exp", 512)]
     [InlineData("qwen4exp", 16)]
     public void AModelsStepsAnswerAsItsOps(string family, int topK)
     {
-        if (!KernelsRun()) return;
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string path = Write(family, topK);
         int[] texts = topK == 16 ? [1, 3, 4, 7, 8] : [0];
@@ -1095,14 +1073,13 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Requests that verify their windows together run as the one kept graph wherever they stand in their caches: not anew whenever one
     /// of them leaves the window that its ops would have, and once more where the first of them begins to select what it sees.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData("dense", 0, new[] { 0 })]
     [InlineData("qwen4exp", 512, new[] { 0 })]
     [InlineData("qwen4exp", 32, new[] { 0 })]
     [InlineData("qwen4exp", 208, new[] { 0, 4 })]
     public void RequestsRunOnInOneWindow(string family, int topK, int[] built)
     {
-        if (!KernelsRun()) return;
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string path = Write(family, topK);
         var kernels = Run(region: true);
@@ -1210,7 +1187,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>A model's drafts, for one request and for several, the rings behind them written by the verify steps before them, are what
     /// its ops draft, but for a slot that they decide by a hair; and the rings hold the same rows.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(1, true, 16)]
     [InlineData(1, false, 200)]
     [InlineData(3, true, 16)]
@@ -1218,7 +1195,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     [InlineData(3, true, 200)]
     public void ADraftersBlocksAnswerAsItsOps(int requests, bool causal, int window)
     {
-        if (!KernelsRun()) return;
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "target.gguf"));
         // A drafter with convolutions whose blocks are causal is taken for Qwen4-35B-A3B's own, and by that model alone.

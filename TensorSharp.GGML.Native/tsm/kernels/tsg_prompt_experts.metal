@@ -512,6 +512,19 @@ kernel void tsg_pe_layout(device atomic_uint* wrong [[buffer(0)]], ushort lane [
         const auto e = s.get_multidimensional_index(i);
         ok = s.is_valid_element(i) && ushort(e[0]) == at.x + 16 * (i >> 3) + (i & 3) && ushort(e[1]) == at.y + 8 * ((i >> 2) & 1);
     }
+    // What tsg_pe_walk takes of the operands: the right one's elements by its first, and quads of four inputs of one row in the left one.
+    const auto r0 = r.get_multidimensional_index(ushort(0));
+    ok = ok && l.get_capacity() == 16 && r.get_capacity() == 32;
+    for (ushort i = 0; ok && i < 32; ++i)
+    {
+        const auto e = r.get_multidimensional_index(i);
+        ok = r.is_valid_element(i) && e[0] == r0[0] + 16 * (i >> 4) + (i & 3) && e[1] == r0[1] + 8 * ((i >> 2) & 3);
+    }
+    for (ushort i = 0; ok && i < 16; ++i)
+    {
+        const auto e = l.get_multidimensional_index(i), quad = l.get_multidimensional_index(ushort(i & 12));
+        ok = l.is_valid_element(i) && quad[0] % 4 == 0 && e[0] == quad[0] + (i & 3) && e[1] == quad[1];
+    }
     if (!ok) atomic_fetch_add_explicit(wrong, 1, memory_order_relaxed);
 }
 

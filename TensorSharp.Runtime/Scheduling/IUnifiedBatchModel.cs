@@ -136,6 +136,10 @@ namespace TensorSharp.Runtime.Scheduling
         float[] ForwardUnifiedMediaRows(string requestId, int[] tokens, int start, float[] lastHidden)
             => throw new NotSupportedException("This model's media prompts do not return the final hidden row.");
 
+        /// <summary>What the last step left queued for the device (a recurrent state's commit, held back for the next draft to go
+        /// ahead of it) runs now, and has run when this returns: no step follows soon.</summary>
+        void FinishQueuedWork() { }
+
         /// <summary>One short slice of work the model does while the engine has nothing to run (it prepares what the next
         /// requests would otherwise wait for); the engine calls again while it stays idle and this returns true.</summary>
         bool RunIdleSlice() => false;

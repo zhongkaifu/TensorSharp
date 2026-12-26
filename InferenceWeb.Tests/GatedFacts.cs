@@ -342,6 +342,32 @@ namespace InferenceWeb.Tests
                 : $"Requires {count} {backend} devices; {visible} visible.";
         }
 
+        /// <summary>Skip reason for a test of TensorSharp's own kernels on ggml_metal (<see cref="GgmlMetalStepKernels"/>), or null
+        /// to run: not every Apple GPU takes each of them. (In another lane the pin's reason stands.)</summary>
+        public static string MetalKernelsSkip(BackendType backend, MetalKernels kernels)
+        {
+            if (kernels == MetalKernels.None || backend != BackendType.GgmlMetal || GgmlPinSkip(backend) != null)
+                return null;
+            return s_metalKernels.GetOrAdd(kernels, static part =>
+            {
+                TensorSharp.GGML.GgmlBasicOps.EnsureBackendAvailable(TensorSharp.GGML.GgmlBackendType.Metal);
+                bool runs = part switch
+                {
+                    MetalKernels.Steps => TensorSharp.GGML.GgmlMetalStepKernels.Available,
+                    MetalKernels.DeltaNets => TensorSharp.GGML.GgmlMetalStepKernels.DeltaNetsAvailable,
+                    MetalKernels.DeltaNetBlocks => TensorSharp.GGML.GgmlMetalStepKernels.PromptBlocksAvailable,
+                    MetalKernels.Attention => TensorSharp.GGML.GgmlMetalStepKernels.AttentionAvailable,
+                    MetalKernels.FullAttention => TensorSharp.GGML.GgmlMetalStepKernels.FullAttentionAvailable,
+                    MetalKernels.PromptAttention => TensorSharp.GGML.GgmlMetalStepKernels.PromptAttentionAvailable,
+                    MetalKernels.PromptExperts => TensorSharp.GGML.GgmlMetalPromptExperts.Available,
+                    _ => throw new ArgumentOutOfRangeException(nameof(kernels)),
+                };
+                return runs ? null : $"This GPU does not run TensorSharp's {part} kernels on ggml_metal.";
+            });
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<MetalKernels, string> s_metalKernels = new();
+
         /// <summary>
         /// Skip reason for weight-gated tests, or null to run. The env var may
         /// name a file or a directory; with <paramref name="ggufContains"/> the
@@ -668,6 +694,22 @@ namespace InferenceWeb.Tests
         public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };
     }
 
+    /// <summary>[InlineData] for a row of a theory on ggml_metal that is about TensorSharp's own kernels, which skips alone on a GPU that
+    /// does not take them: the row form of <see cref="GgmlTheoryAttribute.Kernels"/>.</summary>
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class MetalKernelsInlineDataAttribute : DataAttribute
+    {
+        private readonly object[] _data;
+
+        public MetalKernelsInlineDataAttribute(MetalKernels kernels, params object[] data)
+        {
+            _data = data;
+            Skip = TestGates.MetalKernelsSkip(BackendType.GgmlMetal, kernels);
+        }
+
+        public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };
+    }
+
     /// <summary>
     /// [Fact] that needs the MLX native backend: skips visibly when it is
     /// absent and carries Requires=Mlx.
@@ -746,6 +788,21 @@ namespace InferenceWeb.Tests
             set { _devices = value; Skip ??= TestGates.GgmlDevicesSkip(GgmlBackend, value); }
         }
         private int _devices;
+
+        /// <summary>The kernels on ggml_metal the test is about; also skips on a GPU that does not take them
+        /// (<see cref="TestGates.MetalKernelsSkip"/>).</summary>
+        public MetalKernels Kernels
+        {
+            get => _kernels;
+            set { _kernels = value; Skip ??= TestGates.MetalKernelsSkip(GgmlBackend, value); }
+        }
+        private MetalKernels _kernels;
+    }
+
+    /// <summary>TensorSharp's own kernels on ggml_metal, by what a test needs of them (<see cref="GgmlFactAttribute.Kernels"/>).</summary>
+    public enum MetalKernels
+    {
+        None, Steps, DeltaNets, DeltaNetBlocks, Attention, FullAttention, PromptAttention, PromptExperts,
     }
 
     /// <summary>[Theory] variant of <see cref="GgmlFactAttribute"/>. A skipped theory
@@ -775,6 +832,15 @@ namespace InferenceWeb.Tests
             set { _devices = value; Skip ??= TestGates.GgmlDevicesSkip(GgmlBackend, value); }
         }
         private int _devices;
+
+        /// <summary>The kernels on ggml_metal the test is about; also skips on a GPU that does not take them
+        /// (<see cref="TestGates.MetalKernelsSkip"/>).</summary>
+        public MetalKernels Kernels
+        {
+            get => _kernels;
+            set { _kernels = value; Skip ??= TestGates.MetalKernelsSkip(GgmlBackend, value); }
+        }
+        private MetalKernels _kernels;
     }
 
     /// <summary>

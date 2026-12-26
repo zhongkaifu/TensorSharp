@@ -56,6 +56,7 @@ namespace
         id<MTLLibrary> library = nil;
         int ready = 0;   // 0 untried, 1 the kernels run here, -1 they do not
         int gdn_blocks = 0;   // the same of tsg_gdn_blocks.metal's, where the others run
+        bool withdrawn = false;   // a kernel that a node asked for cannot be made here: graphs built from then on have ggml's ops
         bool direct = false;  // and tsg_rows_direct keeps its sums where it looks for them; else the other tiles take its products
         std::map<std::tuple<std::string, int, bool, bool, int>, id<MTLComputePipelineState>> pipelines;   // by kernel and Constants
         std::atomic<std::int64_t> nodes{0}, gdn_layers{0};
@@ -74,13 +75,24 @@ namespace
         return env;
     }
 
+    std::runtime_error withdraw(State& s, const std::string& why)
+    {
+        s.withdrawn = true;
+        return std::runtime_error(why);
+    }
+
     // Under s.mu. A kernel of the library whose TSG_STEP_S is `simdgroups`, run by `groups` simdgroups a threadgroup (0: as many). then:
     // what follows a dense product (tsg_rows_after), or that normed rows have a beta.
     id<MTLComputePipelineState> pipeline(State& s, const std::string& name, int simdgroups, bool ragged, int groups = 0, bool tail = false, int then = 0)
     {
         const auto key = std::make_tuple(name, simdgroups, ragged, tail, then);
+        const auto fits = [&](id<MTLComputePipelineState> p) {
+            if (p.maxTotalThreadsPerThreadgroup >= static_cast<NSUInteger>(32 * (groups > 0 ? groups : simdgroups)) && p.threadExecutionWidth == 32) return p;
+            throw withdraw(s, name + " runs in " + std::to_string(p.maxTotalThreadsPerThreadgroup) + " threads a threadgroup, "
+                                  + std::to_string(p.threadExecutionWidth) + " a simdgroup here");
+        };
         auto it = s.pipelines.find(key);
-        if (it != s.pipelines.end()) return it->second;
+        if (it != s.pipelines.end()) return fits(it->second);
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
         const std::uint16_t sums = static_cast<std::uint16_t>(simdgroups);
         [constants setConstantValue:&sums type:MTLDataTypeUShort atIndex:0];
@@ -92,13 +104,10 @@ namespace
         [constants setConstantValue:&beta type:MTLDataTypeBool atIndex:4];
         NSError* error = nil;
         id<MTLFunction> f = [s.library newFunctionWithName:[NSString stringWithUTF8String:name.c_str()] constantValues:constants error:&error];
-        if (f == nil) throw std::runtime_error("no kernel " + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
+        if (f == nil) throw withdraw(s, "no kernel " + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
         id<MTLComputePipelineState> p = [s.device newComputePipelineStateWithFunction:f error:&error];
-        if (p == nil) throw std::runtime_error("pipeline " + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
-        if (p.maxTotalThreadsPerThreadgroup < static_cast<NSUInteger>(32 * (groups > 0 ? groups : simdgroups)) || p.threadExecutionWidth != 32)
-            throw std::runtime_error(name + " runs in " + std::to_string(p.maxTotalThreadsPerThreadgroup) + " threads a threadgroup, "
-                                     + std::to_string(p.threadExecutionWidth) + " a simdgroup here");
-        return s.pipelines[key] = p;
+        if (p == nil) throw withdraw(s, "pipeline " + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
+        return fits(s.pipelines[key] = p);
     }
 
     // Whether this device keeps a cooperative matrix's elements where the kernels expect them, by the kernel that looks (tsg_step_layout,
@@ -127,7 +136,8 @@ namespace
             NSError* error = nil;
             s.library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsgStepSource] options:options error:&error];
             if (s.library == nil) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "the kernels do not compile");
-            if (!layout_matches(s, dev, "tsg_step_layout")) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
+            if (!layout_matches(s, dev, "tsg_step_layout") || !layout_matches(s, dev, "tsg_rows_layout"))
+                throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
             // (Asked here, as a graph is built: a run's command buffers hold their places in the queue, before a probe's.)
             s.direct = tsg::metal::probe_passes(dev, pipeline(s, "tsg_rows_direct_layout", 1, false, 2), 64);
         }
@@ -145,6 +155,7 @@ namespace
     {
         if (s.gdn_blocks != 0) return s.gdn_blocks > 0;
         s.gdn_blocks = -1;
+        const bool withdrawn = s.withdrawn;
         try
         {
             if (!layout_matches(s, dev, "tsg_gdn_blocks_layout")) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
@@ -152,6 +163,7 @@ namespace
         }
         catch (const std::exception& e)
         {
+            s.withdrawn = withdrawn;   // (the other kernels run)
             std::fprintf(stderr, "[%s] %s: a prompt's delta-net layers run row by row.\n", kWho, e.what());
         }
         return s.gdn_blocks > 0;
@@ -761,7 +773,7 @@ namespace
         const HcArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), static_cast<std::uint32_t>(h.rows), static_cast<std::uint32_t>(h.rank), d.f0, 1, 1.0f };
         const ggml_metal_buffer_id x = bytes_of(streams, kWho), g = bytes_of(gamma, kWho), out = bytes_of(node, kWho);
         if (h.rows > kDenseRows)
-            return encode_hc_read_rows(s, dev, h, l, d.f0, x, d.i3 != 0, g, down, inject, up, out, static_cast<std::uint32_t>(d.i4 == 0 ? 1 : d.i4), d.f1 > 0.0f ? d.f1 : 1.0f);
+            return encode_hc_read_rows(s, dev, h, l, d.f0, x, d.i3 != 0, g, down, inject, up, out, static_cast<std::uint32_t>(d.i4 == 0 ? 1 : d.i4), d.f1);
         const ggml_metal_buffer_id squares = d.i3 != 0 ? at(x, all) : at(out, l.squares), low = at(out, l.low), weights = at(out, l.weights);
         if (d.i3 == 0) encode_hc_streams(s, dev, a, "tsg_step_hc_squares", x, x, x, squares, squares, false);
         const int F = h.rows <= 8 ? 1 : 2, down_groups = static_cast<int>(std::min<std::int64_t>(32, width / 32)), up_groups = static_cast<int>(std::min<std::int64_t>(4, h.rank / 32));
@@ -813,7 +825,7 @@ bool metal_step_runs(ggml_backend* backend)
     if (dev == nullptr) return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    @autoreleasepool { return ready(s, dev); }
+    @autoreleasepool { return ready(s, dev) && !s.withdrawn; }
 }
 
 bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows)
@@ -841,7 +853,7 @@ bool metal_step_gdn_runs(ggml_backend* backend)
     if (dev == nullptr) return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    @autoreleasepool { return ready(s, dev) && gdn_blocks_ready(s, dev); }
+    @autoreleasepool { return ready(s, dev) && gdn_blocks_ready(s, dev) && !s.withdrawn; }
 }
 
 bool metal_step_takes_gdn(const MetalStepGdn& g)
@@ -902,7 +914,9 @@ std::size_t metal_step_hc_weights_at(const MetalStepHc& h) { return HcLayout(h).
 
 std::size_t metal_step_hc_halves_at(const MetalStepHc& h) { return HcLayout(h).mix; }
 
-bool metal_step_hc_norms(const MetalStepHc& h) { return h.rows > kDenseRows && h.hidden <= 8192; }
+bool metal_step_hc_in_halves(const MetalStepHc& h) { return h.rows > kDenseRows; }
+
+bool metal_step_hc_norms(const MetalStepHc& h) { return metal_step_hc_in_halves(h) && h.hidden <= 8192; }
 
 std::int64_t metal_step_hc_write_rows(const MetalStepHc& h)
 {

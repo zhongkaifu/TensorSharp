@@ -108,18 +108,19 @@ enum tsg_dsv4_fused_kind : int32_t
     // clamped at f0 when positive, 1 GeGLU. With i1 1 (src[0] then half rows) plus sigmoid(x . src[9]) times a dense Q8_0 shared expert's
     // rows, its gate, up and down src[6..8] and the gate's F32 row src[9] [H].
     TSG_GRAPH_PROMPT_EXPERTS    = 39,
+    // (40 to 54 are Inkling 2's, tsg_inkling_fused.h; 90 to 152 nodes of ggml_cuda or ggml_metal alone, in headers of their own.)
     // A dense product on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node) -> F32 [N, T]: of a few rows, a
     // Q8_0 matrix src[0] [K, N] times F32 rows src[1] [K, T] (strided rows); of more, a Q8_0, Q6_K, F32, F16 or BF16 matrix times the T
     // rows of a TSG_GRAPH_HALF_ROWS node src[1], then i1's (tsg::MetalStepRows) bias and residual, the next sources, and GELU; with
     // i2 > 0 as the TSG_GRAPH_HALF_ROWS node of those T = i2 rows.
-    TSG_GRAPH_DENSE_ROWS        = 40,
+    TSG_GRAPH_DENSE_ROWS        = 160,
     // The expert layer of a step of few rows on ggml_metal's tensor API (tsg_metal_step.h; no other backend builds the node): F32 rows
     // src[0] [H, T] (strided rows), src[1] the router: its F32 matrix [H, E] (i2 & 1) or the rows' logits [E, T]; the stacks gate and up
     // src[2], src[3] [H, F, E] of one K-quant and down src[4] [F, H, E]; with i2 & 4 a dense Q8_0 shared expert gate, up, down
     // src[5..7] and its gate's F32 row src[8] [H] -> F32 [H, T + scratch], the layer's output in its first T rows: over a row's i1 most
     // probable experts, in falling order, the sum of weight * down(silu(gate x) * (up x)), plus sigmoid(src[8] x) * the shared expert.
     // i0 T; a weight is the expert's softmax probability, over the picks' sum (at least f0) where i2 & 2, times f1.
-    TSG_GRAPH_STEP_MOE          = 41,
+    TSG_GRAPH_STEP_MOE          = 161,
     // A hyper-connection's read and write on ggml_metal's tensor API (tsg_metal_step.h; no other backend
     // builds them), i0 the streams' width n, i1 their number hc. The read: F32 streams src[0] [hc n, T], gammas src[1] [hc n],
     // down src[2] [hc n, i2], inject src[3] [hc n, hc] and up src[4] [i2, hc n] (Q8_0; past 16 rows also F32, F16, BF16), f0 the norm's
@@ -127,44 +128,44 @@ enum tsg_dsv4_fused_kind : int32_t
     // (2) -> F32 [n, T + scratch], the streams' gated mean in its first T rows (unless i4, past 16 rows, is 2), the write's weights
     // [hc, T] at metal_step_hc_weights_at; with i4 & 2 the mean as the half rows of a TSG_GRAPH_HALF_ROWS node, over the power of two
     // f1, at metal_step_hc_halves_at.
-    TSG_GRAPH_STEP_HC_READ      = 42,
+    TSG_GRAPH_STEP_HC_READ      = 162,
     // The write: F32 streams src[0] [hc n, T], the block's output src[1] [n, T] and weights src[2] [hc, T] -> F32 [hc n, T + 1 or more],
     // the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows, then every stream's sum of squares [hc, T]; or, with the
     // gammas src[3] [hc n] and eps f0 of the read behind it (past 16 rows), the streams normed for it, in halves.
-    TSG_GRAPH_STEP_HC_WRITE     = 43,
+    TSG_GRAPH_STEP_HC_WRITE     = 163,
     // The small stages of a DFlash2 drafter's block on ggml_metal (tsg_metal_draft.h; no other backend builds the nodes). The dynamic
     // grouped convolution of blocks of i0 rows: F32 rows src[0] [K, T], the rows' deltas src[1] [i4, T] and the filter src[2] [K, i1, 2]
     // -> F32 [K, T]; i1 taps, groups of i2 channels, i3 the side (0 the sublayer's input, 1 its output).
-    TSG_GRAPH_DRAFT_CONV        = 44,
+    TSG_GRAPH_DRAFT_CONV        = 164,
     // The greedy walk through the lattice of i0 candidates of rank i1 at i2 positions of i3 requests (a position's rows are its
     // requests'): F32 unary scores src[0] and token ids src[1] [i0, i2 i3], the candidates' successor and predecessor rows src[2] and
     // src[3] [i1, i0 i2 i3], the projected rows src[4] [i1, i2 i3] and the anchors' predecessor rows src[5] [i1, i3] -> F32 [i3, 2 i2]:
     // every position's ids, then the probabilities of its choices.
-    TSG_GRAPH_DRAFT_WALK        = 45,
+    TSG_GRAPH_DRAFT_WALK        = 165,
     // F32 rows src[0] [K, T] (strided rows) as halves, for the products of more than a few rows (TSG_GRAPH_DENSE_ROWS) -> F16
     // [K, metal_step_half_rows]: the rows in whole tiles of 32, then the F32 scale [T] a row's products are multiplied by. i0 1 or 2: the
     // rows after a layer norm or an RMS norm of eps f0, times src[1] [K] and, given src[2] [K], plus it.
-    TSG_GRAPH_HALF_ROWS         = 46,
+    TSG_GRAPH_HALF_ROWS         = 166,
     // The gated delta-net mixer over the i2 rows T of a prompt, with i0 key heads and i1 value heads of 128 (tsg_metal_step.h; no other
     // backend builds the nodes): the projections' rows src[0] [channels, T] as F32 or F16, alphas src[1] and betas src[2] [i1, T], the
     // convolution's taps src[3] [4, channels], dt src[4] and rates src[5] [i1], its window src[6] [3, channels] and the state src[7]
     // [128, 128, i1], both moved on in place, f0 the norms' eps -> F16 [128 i1, metal_step_gdn_rows]: the recurrence's outputs as its
     // scan leaves them, for TSG_GRAPH_GDN_OUTPUTS alone.
-    TSG_GRAPH_GDN_BLOCKS        = 47,
+    TSG_GRAPH_GDN_BLOCKS        = 167,
     // Its rows, normed and gated: such a node src[0], the gates' rows src[1] [128 i0, i1] as F32 or F16 and the norm's weight src[2] [128]
     // -> F32 [128 i0, i1], i0 the value heads and i1 the rows, or F16: the TSG_GRAPH_HALF_ROWS node of those rows.
-    TSG_GRAPH_GDN_OUTPUTS       = 48,
+    TSG_GRAPH_GDN_OUTPUTS       = 168,
     // Attention of every row over every key, without a mask, on ggml_metal (tsg_metal_full_attn.h; no other backend builds the node):
     // softmax(q k^T f0) v of q = src[0] F32 [D, T, H], k = src[1] and v = src[2], F16 or F32 [D, cells, HKV], all of any strides
     // -> F32 [D, H, T + metal_full_attention_rows], the result in the first T rows and the kernels' halves of k and v behind it.
-    TSG_GRAPH_FULL_ATTENTION    = 49,
+    TSG_GRAPH_FULL_ATTENTION    = 169,
     // Attention of a prompt's rows over F16 caches on ggml_metal (tsg_metal_prompt_attn.h; no other backend builds the node): softmax(q
     // k^T f0 + mask) v of q = src[0] F32 [D, T, H], k = src[1], v = src[2] F16 [D, cells, HKV], of any strides, and the mask src[3]
     // F16 [cells, T]; over the cells of a GGML_OP_TOP_K_MASK over that mask, the operands of it that i3 has a bit for follow: 1 the
     // picks, 2 their scores, 4 the pools they name, 8 a row's further cells. With i2 1 the mask is causal, a row t seeing the cells
     // [i1, i0 + t], and is not read (TSGgml_GraphCausalMasks sets the three at each run). -> F32 [D, H, T +
     // metal_prompt_attention_rows], the result in the first T rows and the lists of the chosen cells behind it.
-    TSG_GRAPH_PROMPT_ATTENTION  = 50,
+    TSG_GRAPH_PROMPT_ATTENTION  = 170,
 };
 
 #define TSG_TOP_K_MAX 2048

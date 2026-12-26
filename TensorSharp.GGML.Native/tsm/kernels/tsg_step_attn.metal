@@ -163,7 +163,7 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
     uint tile = 0;
     for (int c = from; c < to; c += C)
     {
-        int4 row = min(c + int(at.y) + int4(0, 8, 16, 24), int(l.capacity) - 1);   // cells past a row's own weigh nothing
+        int4 row = c + int(at.y) + int4(0, 8, 16, 24);
         uint2 bits = 0;
         if (KIND == SELECTED)
         {
@@ -181,6 +181,7 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
             const int4 block = int(at.y) / 4 + int4(0, 2, 4, 6);
             row = select(row - (block - int(ctz(some))) * 4, row, ((int4(some) >> block) & 1) != 0);
         }
+        row = min(row, int(l.capacity) - 1);   // cells past a row's own weigh nothing
         auto s = score.template get_destination_cooperative_tensor<decltype(lq), decltype(rk), float>();
         _Pragma("clang loop unroll(full)")
         for (ushort i = 0; i < 16; ++i) s[i] = 0.0f;

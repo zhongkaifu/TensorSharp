@@ -122,15 +122,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         return (value, terms);
     }
 
-    private bool KernelsRun()
-    {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (GgmlMetalStepKernels.Available) return true;
-        output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
-        return false;
-    }
-
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(32, 16)]
     [InlineData(64, 20)]
     [InlineData(256, 512)]
@@ -141,7 +133,6 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(8192, 260)]
     public void ADenseProductIsTheExactOneWhateverTheStepsRows(int columns, int matrixRows)
     {
-        if (!KernelsRun()) return;
         byte[] matrix = Matrix(columns, matrixRows, 3);
         float[][] pool = Rows(columns, 41);
         List<float[]> steps = null;
@@ -203,7 +194,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     /// the same rows): a value is off the exact one by the rounding of its operands, whatever the format, the rows of the step and the
     /// size of the row's values. A row's values hardly depend on the rows beside it, but where a matrix of F32 values that are no halves
     /// or bfloats is rounded in one way for a few rows and in another for many.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(Q8, 2048, 512, 100)]
     [InlineData(Q8, 512, 2048, 17)]
     [InlineData(Q8, 4096, 34, 33)]
@@ -225,7 +216,6 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(Q6K, 256, 2048, 300)]
     public void APromptsDenseProductIsAsExactAsItsHalves(int format, int columns, int matrixRows, int rows)
     {
-        if (!KernelsRun()) return;
         byte[] first = Weights(format, columns, matrixRows, 0.02, 3), second = Weights(format, columns, 2, 0.5, 4);
         float[][] pool = Rows(columns, 41);
         float[] x = Enumerable.Range(0, rows).SelectMany(t => pool[t % MaxRows]).ToArray();
@@ -268,7 +258,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
 
     /// <summary>A bias, a residual and a GELU of many rows are part of the node of the product before them, which writes what the ops would:
     /// in tiles of its own and, of float matrices that make tiles enough, from the matrix where it lies.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(Q8, 512, 260, 40, After.BiasAndResidual)]
     [InlineData(Q8, 256, 64, 17, After.Gelu)]
     [InlineData(Q6K, 256, 100, 33, After.Residual)]
@@ -280,7 +270,6 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(GraphFormat.F16, 128, 64, 4100, After.Residual)]
     public void AProductTakesWhatFollowsItAlong(int format, int columns, int matrixRows, int rows, After after)
     {
-        if (!KernelsRun()) return;
         byte[] matrix = Weights(format, columns, matrixRows, 0.02, 5);
         float[][] pool = Rows(columns, 43);
         float[] x = Enumerable.Range(0, rows).SelectMany(t => pool[t % MaxRows]).ToArray();
@@ -319,14 +308,13 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
 
     /// <summary>The FFN of a picture tower and the projections behind an RMS norm: the norm's rows become the first product's halves, a
     /// product's GELU'd rows the next one's, three nodes in all.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(GraphFormat.F16, 144, 4304, 70, false, true)]
     [InlineData(GraphFormat.BF16, 1152, 176, 20, false, false)]
     [InlineData(GraphFormat.F32, 128, 1024, 400, true, false)]
     [InlineData(Q8, 512, 1024, 33, true, false)]
     public void ANormAndAnFfnAreThreeNodes(int format, int columns, int inner, int rows, bool rms, bool beta)
     {
-        if (!KernelsRun()) return;
         const float eps = 1e-6f;
         byte[] up = Weights(format, columns, inner, 0.02, 8), down = Weights(format, inner, columns, 0.02, 9);
         float[] gamma = Normal(new Random(10), columns), shift = Normal(new Random(11), columns, 0.3), first = Normal(new Random(12), inner, 0.2), second = Normal(new Random(13), columns, 0.2);
@@ -365,10 +353,9 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>What a product's node does not take along, and that a product read by itself too is there for its reader.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void WhatElseFollowsAProductStaysAnOpOfItsOwn()
     {
-        if (!KernelsRun()) return;
         const int columns = 256, height = 64, rows = 40;
         byte[] matrix = Weights(GraphFormat.F16, columns, height + 2, 0.02, 14);
         float[] x = Normal(new Random(15), columns * rows), bias = Normal(new Random(16), height + 2), column = Normal(new Random(17), rows);
@@ -398,10 +385,9 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
 
     /// <summary>What the kernels leave to ggml: a row alone, matrices whose rows they cannot write four at a time in a step of few rows,
     /// narrow ones in a step of many, and everything when they are off.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void OtherProductsStayGgmls()
     {
-        if (!KernelsRun()) return;
         byte[] matrix = Matrix(256, 64, 9);
         float[][] pool = Rows(256, 33);
         int[] Window(int rows) => Enumerable.Range(0, rows).Select(r => r % MaxRows).ToArray();
@@ -634,7 +620,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     private const int Q4K = (int)GgmlTensorType.Q4_K, Q5K = (int)GgmlTensorType.Q5_K, Q6K = (int)GgmlTensorType.Q6_K;
 
     /// <summary>The nodes a step's expert layer takes: one, the shared expert in it.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(2048, 512, 40, 8, Q4K, Q6K, 512, true, true)]
     [InlineData(2048, 512, 24, 8, Q5K, Q5K, 512, true, true)]
     [InlineData(1024, 256, 130, 4, Q4K, Q4K, 0, false, true)]
@@ -643,7 +629,6 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(256, 256, 24, 1, Q6K, Q4K, 64, false, false)]
     public void AnExpertLayerIsTheExactOneWhateverTheStepsRows(int hidden, int inner, int experts, int routes, int gateType, int downType, int shared, bool normalize, bool product)
     {
-        if (!KernelsRun()) return;
         ExpertLayer layer = new ExpertLayer(hidden, inner, experts, routes, gateType, downType, shared, normalize, product).Fill(17);
         float[][] pool = layer.Pool(5);
         // The router's logits as a tensor of the graph where its product is not the node's to absorb.
@@ -670,10 +655,9 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>Of two experts with one probability the lower is picked, as a stable sort gives them.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void EqualProbabilitiesGoToTheLowerExpert()
     {
-        if (!KernelsRun()) return;
         ExpertLayer layer = new ExpertLayer(256, 256, 64, 3, Q4K, Q6K, 0, true, true).Fill(29, twins: true);   // three routes: one twin of the second pair
         float[][] pool = layer.Pool(6);
         using (new MetalStepParts(GgmlMetalStepKernels.Experts))
@@ -684,10 +668,9 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>A row that is not a number spoils its own output alone.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void ARowOfNaNLeavesTheOthersAlone()
     {
-        if (!KernelsRun()) return;
         ExpertLayer layer = new ExpertLayer(512, 256, 40, 4, Q4K, Q6K, 256, true, true).Fill(31);
         float[][] pool = layer.Pool(8);
         using (new MetalStepParts(GgmlMetalStepKernels.Experts))
@@ -702,10 +685,9 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>What stays ggml's: a row alone, more rows or pairs than the kernels hold, and rows that are no whole blocks' tiles.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void OtherExpertLayersStayGgmls()
     {
-        if (!KernelsRun()) return;
         long Nodes(ExpertLayer layer, int rows)
         {
             layer.Fill(3);
@@ -727,13 +709,12 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     // ---- hyper-connections
 
     /// <summary>A write and the read behind it, or the read alone: the streams, their gated mean, the next write's weights.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(2048, 4, 256)]
     [InlineData(512, 4, 64)]
     [InlineData(256, 8, 32)]
     public void HyperConnectionsAreTheExactOnesWhateverTheStepsRows(int n, int hc, int rank)
     {
-        if (!KernelsRun()) return;
         const float eps = 1e-6f;
         int width = n * hc;
         var rng = new Random(n);
@@ -845,14 +826,13 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
 
     /// <summary>More rows than a few-row tile's: the streams' halves go through the read's products (blocks of 1,024 rows), the write is
     /// exact in F32. The weights in every format the dense products take.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(512, 4, 64, 17, Q8, Q8, Q8, true)]
     [InlineData(512, 4, 64, 70, Q8, GraphFormat.BF16, Q8, true)]
     [InlineData(256, 8, 32, 40, GraphFormat.F16, GraphFormat.F32, GraphFormat.BF16, false)]
     [InlineData(256, 4, 32, 1100, Q8, GraphFormat.BF16, Q8, true)]
     public void APromptsHyperConnectionsAreAsExactAsTheirHalves(int n, int hc, int rank, int rows, int downFormat, int injectFormat, int upFormat, bool write)
     {
-        if (!KernelsRun()) return;
         const float eps = 1e-6f;
         int width = n * hc;
         var rng = new Random(n + rows);
@@ -878,17 +858,45 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>Past a few rows a read holds the normed streams as halves: gammas over which the largest of them, a stream of one value,
+    /// is none leave the read to ggml's ops. A few-row tile's are floats.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(2800, 20, 1)]
+    [InlineData(-3000, 20, 0)]
+    [InlineData(3000, 8, 1)]
+    public void AReadTakesTheGammasItsHalvesHold(float largest, int rows, int taken)
+    {
+        const int n = 512, hc = 4, rank = 64, width = n * hc;
+        const float eps = 1e-6f;
+        var rng = new Random(rows);
+        float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray(), streams = Normal(rng, width * rows);
+        gamma[n + 3] = largest;
+        Array.Clear(streams, 5 * width + n, n);
+        streams[5 * width + n + 3] = 1e5f;
+        (int, byte[]) down = (Q8, Weights(Q8, width, rank, 0.02, 51)), inject = (Q8, Weights(Q8, width, hc, 0.02, 52)), up = (Q8, Weights(Q8, rank, width, 0.1, 53));
+        float[][] y = null;
+        using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
+            Assert.Equal(taken, Taken(() => y = HyperConnections(n, hc, rank, eps, gamma, down, inject, up, streams, null, null)));
+        for (int t = 0; t < rows; t++)
+        {
+            (double[] mean, double[] into) = ExactRead(n, hc, rank, eps, gamma, down, inject, up, streams[(t * width)..((t + 1) * width)].Select(v => (double)v).ToArray());
+            double m = Distance(y[0][(t * n)..((t + 1) * n)], mean), i = Distance(y[1][(t * hc)..((t + 1) * hc)], into);
+            output.WriteLine($"gamma {largest}, row {t} of {rows}: mean {m:E2}, weights {i:E2} off the exact ones");
+            // (One large value makes the gates large, and a gate's rounding is the mean's: ggml's own ops come as far off.)
+            Assert.True(m < 5e-2 && i < 5e-3, $"row {t}: mean {m:E2}, weights {i:E2} off the exact ones");
+        }
+    }
+
     /// <summary>Past a few rows a write norms its streams for the read behind it, and a read leaves its mean as the half rows of the products
     /// and routed experts that take it: bit for bit what the nodes make of them apart (behind a scale by one, which is none of them). A
     /// write's second read norms for itself, and a mean that something reads as floats is left as both.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(512, 4, 64, 40, false)]
     [InlineData(256, 8, 32, 70, true)]
     [InlineData(2048, 4, 256, 100, false)]
     [InlineData(256, 4, 32, 1100, true)]
     public void AWriteNormsForItsReadAndAReadRoundsForItsProducts(int n, int hc, int rank, int rows, bool floats)
     {
-        if (!KernelsRun()) return;
         const int Inner = 64, Experts = 8, Routes = 2, Columns = 96;
         const float eps = 1e-6f;
         int width = n * hc;
@@ -944,10 +952,9 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>Streams the kernels do not hold in whole tiles stay ggml's, and all when they are off.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void OtherHyperConnectionsStayGgmls()
     {
-        if (!KernelsRun()) return;
         long Nodes(int rows, int n, int hc)
         {
             var rng = new Random(4);

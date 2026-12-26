@@ -840,6 +840,38 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.True(explicitRows[i].AsSpan().SequenceEqual(mapping[i]), $"row {i}: explicitly read PLE rows changed the logits");
     }
 
+    /// <summary>A file registered for the rows of its n-gram table alone (a load on a Mac whose experts are not read explicitly:
+    /// ModelBase.EnableExplicitTableReads) has its experts read through the mapping, those of a tier's window too, although the
+    /// budget of an expert cache stands: an earlier model's stays.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFileReadForItsTableAlone_ServesNoExperts_Metal(bool tiers)
+    {
+        (long Bytes, long Slices, float[][] Rows) Reads(bool experts)
+        {
+            var before = GgmlBasicOps.HostExpertIoStats();
+            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, Prompt, model =>
+            {
+                var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                Assert.True(q.EnableHostExpertIoForTests(256L << 20), "the mapping could not be registered for explicit reads");
+                foreach ((IntPtr at, long length, string path) in q.MappedRegionsForTests)
+                {
+                    GgmlBasicOps.HostExpertIoUnregister(at);
+                    Assert.True(GgmlBasicOps.HostExpertIoRegister(at, length, path, experts), GgmlBasicOps.LastNativeError());
+                }
+                if (tiers) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 8, q.ExpertCountForTests / 2));
+            });
+            var after = GgmlBasicOps.HostExpertIoStats();
+            return (after.ReadBytes - before.ReadBytes, after.Hits + after.Misses - before.Hits - before.Misses, rows);
+        }
+        (long table, long none, float[][] mapped) = Reads(experts: false);
+        (long both, long served, float[][] read) = Reads(experts: true);
+        Assert.True(table > 0 && none == 0, $"{table} bytes of the table's rows read explicitly, {none} slices of experts");
+        Assert.True(both > table && (tiers || served > 0), $"{both} bytes read explicitly, {served} slices of experts asked of the cache");
+        for (int i = 0; i < mapped.Length; i++) Assert.True(mapped[i].AsSpan().SequenceEqual(read[i]), $"row {i} differs");
+    }
+
     /// <summary>A model that releases what the backend keeps for some of its file's bytes while it serves (GLM-5.3 Flash
     /// drops its absorbed MLA rows' device copies at load) keeps the file registered for explicit reads: the tier's window
     /// misses are still read with preads in flight, not copied from the mapping on one thread, and answer as before. The

@@ -527,12 +527,12 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         }
     }
 
-    /// <summary>Where the windows leave their states to the commit (ggml_metal's kernels for a step), several sequences share
-    /// 64 rows, no sequence more than a verify takes. Six, as on the other backends, where the experts are read from the host.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    /// <summary>Where the windows leave their states to the commit and the experts have kernels for a step's rows (ggml_metal on an M5),
+    /// several sequences share 64 rows, no sequence more than a verify takes. Six, as on the other backends, where the experts are
+    /// read from the host.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void BatchedVerifyWindowsAreWideOnTheStepKernels()
     {
-        if (!TensorSharp.GGML.GgmlMetalStepKernels.DeltaNetsAvailable) return;   // another GPU
         string wide = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-64x4.gguf"), qsa: false, expertCount: 64, expertUsedCount: 4);
         using (var model = new Qwen4ExpRuntimeModel(wide, BackendType.GgmlMetal))
         {
@@ -2130,16 +2130,10 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
     /// the fixture's). The same rows as ggml's flash attention under the selection's mask. The kernels read an F16 cache, pinned
     /// for this test's models only.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData(true)]
+    [MetalKernelsInlineData(MetalKernels.PromptAttention, true)]
     [InlineData(false)]
     public void SelectedAttentionAnswersAsTheMaskedFlashAttention(bool tensorApi)
     {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (tensorApi && !GgmlMetalStepKernels.PromptAttentionAvailable)
-        {
-            _output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
-            return;
-        }
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-selected.gguf"), indexerTopK: 8, qsa: true);   // dense up to 11
         using IDisposable f16 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
         const int others = ~GgmlMetalStepKernels.PromptAttention & 0xff;

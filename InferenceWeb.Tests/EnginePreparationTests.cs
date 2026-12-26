@@ -104,6 +104,33 @@ public sealed class EnginePreparationTests
         Assert.Equal(5, model.IdleCalls);
     }
 
+    /// <summary>What a step leaves queued for the device (a commit held back for the next step's draft) has run when the loop parks
+    /// at a closed gate, and when it has nothing left to run.</summary>
+    [Fact]
+    public async Task NothingStaysQueuedWhereNoStepFollows()
+    {
+        using var model = new UnifiedSlotModel { ForwardDelay = TimeSpan.FromMilliseconds(5) };
+        var gate = new ComputeGate();
+        using var engine = new InferenceEngine(model, Config()) { ComputeGate = gate };
+        var request = engine.SubmitRequest(Sequence("a", output: 64));
+        Assert.True(await request.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        gate.Close();
+        await Until(() => engine.StepsHeldByGate > 0);
+        Assert.False(model.Queued, "a step's work was still queued when the loop had parked");
+        int steps = model.UnifiedForwards;
+        await Task.Delay(50);
+        Assert.Equal(steps, model.UnifiedForwards);
+        gate.Open();
+        Assert.Equal(64, (await request.Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+        await Until(() => !model.Queued);
+
+        static async Task Until(Func<bool> done)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!done()) { Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10)); await Task.Delay(5); }
+        }
+    }
+
     private static string Describe(SchedulerOutput output)
         => string.Join(" ", output.ScheduledWork.Select(work => work.Sequence.RequestId + (work.IsPrefill ? ":P" : ":D")));
 
@@ -165,6 +192,9 @@ public sealed class EnginePreparationTests
         public int IdleSlices { get; init; }
         public int IdleCalls;
         public int UnifiedForwards;
+        public TimeSpan ForwardDelay { get; init; }
+        /// <summary>The last step's work waits for a next one.</summary>
+        public volatile bool Queued;
         public ModelConfig Config { get; } = new() { Architecture = "qwen35", VocabSize = 16 };
         public ITokenizer Tokenizer { get; } = new StubTokenizer();
         public IMultimodalInjector MultimodalInjector => null;
@@ -196,8 +226,16 @@ public sealed class EnginePreparationTests
                 _lengths[requestIds[s]] = starts[s] + tokens[s].Length;
                 lastRowLogits[s] = Logits();
             }
+            if (ForwardDelay > TimeSpan.Zero) Thread.Sleep(ForwardDelay);
             UnifiedForwards++;
+            Queued = true;
             return true;
+        }
+
+        public void FinishQueuedWork()
+        {
+            Assert.True(Monitor.IsEntered(((IModelArchitecture)this).GpuComputeLock));
+            Queued = false;
         }
 
         public float[] ForwardUnifiedMedia(string requestId, int[] tokens, int start) => Logits();

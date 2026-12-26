@@ -537,6 +537,8 @@ namespace tsg
     // are draining an op's GPU work.
     extern std::atomic<std::uint64_t> g_ggml_error_count;
     extern std::atomic<bool> g_backend_compute_failed;
+    // Clears it, and what ggml said of it: the backend that failed has been given back.
+    void forget_backend_failure();
 
     // A command buffer that dies on the GPU — Metal's
     // kIOGPUCommandBufferCallbackErrorOutOfMemory, say — is reported to the ggml
@@ -1324,7 +1326,7 @@ namespace tsg
     void moe_hot_tier_release();
     // Explicitly read host expert cache (ggml_ops_moe_expert_io.cpp): resolves
     // each mapped expert slice to a cached copy, reading misses together; a
-    // pointer outside every registered mapping resolves to itself.
+    // pointer outside every mapping registered for its experts resolves to itself.
     void host_expert_io_resolve(const void* const* sources, const std::size_t* bytes, int count,
         const std::uint8_t** resolved);
     // Read slices ahead into cache slots on a background team and return at once
@@ -1333,7 +1335,8 @@ namespace tsg
     // (host_moe_prefetch_experts takes it). Stats: slices read ahead, and how many
     // of them a later resolve used.
     void host_expert_io_prefetch(const void* const* sources, const std::size_t* bytes, int count);
-    // Bytes read from the model file by the file batches (ggml_ops_file_batches.h), added to the statistics.
+    // Bytes read from the model file by others (the file batches, ggml_ops_file_batches.h; a table's rows), added to the
+    // statistics (TSGgml_HostExpertIoStats).
     void host_expert_io_count_read(std::size_t bytes);
     // Prefill streaming: read `ranges` (offsets from source_base, a registered
     // mapping) straight into CPU-visible accelerator memory at destination_base +
@@ -1471,10 +1474,9 @@ namespace tsg
     // read on the device's side.
     void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes);
     bool host_expert_io_active();
-    // Descriptor and file offset of [p, p + bytes) inside a registered mapping (TSGgml_HostExpertIoRegister), or fd -1.
-    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes);
-    // Counts bytes read from a registered file by others (TSGgml_HostExpertIoStats).
-    void host_expert_io_note_read(std::size_t bytes);
+    // Descriptor and file offset of [p, p + bytes) inside a mapping registered for its experts (TSGgml_HostExpertIoRegister) or,
+    // for a `table`'s rows, inside any registered one; otherwise fd -1.
+    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes, bool table = false);
     // Unregisters the mapping that holds `ptr` (TSGgml_HostExpertIoUnregister: its owner names it).
     void host_expert_io_on_drop(const void* ptr);
     // Host bytes [begin, end) released by their owner (TSGgml_ReleaseHostRanges; TSGgml_InvalidateHostBuffer names one buffer

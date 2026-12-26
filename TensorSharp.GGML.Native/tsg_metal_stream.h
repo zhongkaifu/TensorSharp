@@ -91,8 +91,12 @@ bool metal_stream_wait();
 // The tensor's bytes are the host's memory too, so a write to them submits nothing: what `land` may write.
 bool metal_host_visible(const ggml_tensor* tensor);
 
-// Waits for that work without an answer: a failure stays for the next graph's (the drain behind host_read_barrier).
+// Waits for that work without an answer: a failure stays for the next graph's (the drain behind host_read_barrier). One of a graph
+// left queued is the backend's as well (TSGgml_HasBackendFailure), since the states it was to write are not the next graph's.
 void metal_stream_settle();
+
+// The same, and nobody is told of a failure any more: the backend it was on is given back.
+void metal_stream_reset();
 
 // Zeroes the tensors on the device and returns with that work queued, as a graph ended with `leave`: the next stream's graph
 // runs behind it, metal_stream_wait and metal_stream_settle wait for it. False (nothing done) where the stream does not open or

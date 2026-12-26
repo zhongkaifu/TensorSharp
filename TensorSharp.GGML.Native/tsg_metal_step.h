@@ -98,6 +98,7 @@ bool metal_step_takes_hc_weights(const MetalStepHc& h, int type, std::int64_t K,
 std::int64_t metal_step_hc_read_rows(const MetalStepHc& h);    // the rows of `hidden` floats a read's node has behind the mix
 std::size_t metal_step_hc_weights_at(const MetalStepHc& h);    // where in it the write's weights begin, in bytes
 std::size_t metal_step_hc_halves_at(const MetalStepHc& h);     // and the mix as half rows
+bool metal_step_hc_in_halves(const MetalStepHc& h);            // past those 16 rows: a read's normed streams are halves
 bool metal_step_hc_norms(const MetalStepHc& h);                // a write of these rows can leave the next read's normed streams
 std::int64_t metal_step_hc_write_rows(const MetalStepHc& h);   // the rows of hc * hidden floats a write's node has behind the streams
 

@@ -21,7 +21,7 @@ namespace
     constexpr std::int64_t kWidth = 128;          // a head's keys and values
     constexpr std::int64_t kWindowRows = 16, kKeyShare = 4;
     constexpr std::size_t kSequences = tsg::kMetalGdnStepSequences;
-    constexpr NSUInteger kGroups = 8, kLanes = 32;   // the simdgroups of a value head
+    constexpr NSUInteger kGroups = 8, kLanes = 32;   // the simdgroups of a value head (of a row's fewer where a threadgroup has no room for them)
 
     // tsg_gdn_step.metal's argument blocks, byte for byte.
     struct Args
@@ -38,17 +38,35 @@ namespace
     static_assert(sizeof(Args) == 40 && sizeof(Sequence) == 48 && sizeof(Copy) == 24, "tsg_gdn_step.metal");
     static_assert(kSequences * sizeof(Sequence) <= 4096, "a table goes in the encoder's own bytes");
 
-    enum Kernel { ROWS, WINDOW_8, WINDOW_16, FOLD, COPIES };
+    enum Kernel { ROWS_8, ROWS_4, ROWS_2, WINDOW_8, WINDOW_16, FOLD, COPIES };
 
     struct State
     {
         std::mutex mu;
         tsg::metal::Pipelines pipelines{ kWho, kTsgGdnStepSource,
-                                         { "tsg_gdn_step_rows", "tsg_gdn_step_window_8", "tsg_gdn_step_window_16", "tsg_gdn_step_fold", "tsg_gdn_step_copies" },
+                                         { "tsg_gdn_step_rows_8", "tsg_gdn_step_rows_4", "tsg_gdn_step_rows_2", "tsg_gdn_step_window_8", "tsg_gdn_step_window_16",
+                                           "tsg_gdn_step_fold", "tsg_gdn_step_copies" },
                                          kGroups * kLanes, kLanes, "a step's delta-net layers run as ggml's ops" };
         std::atomic<std::int64_t> nodes{0};
     };
     State& state() { static State s; return s; }
+
+    // The threads that a test leaves a threadgroup, as another GPU would (TSGgml_MetalDeltaNetStepTestThreads); 0: the pipeline's own limit.
+    std::atomic<int> g_test_threads{0};
+
+    // The kernel of a row's step whose threadgroup, `share` value heads of one key head, has room on this device, the one of the most
+    // simdgroups a head; -1 where none has. The first simdgroups take q, k and each head's v, one each.
+    int rows_kernel(const State& s, std::int64_t share)
+    {
+        const int most = g_test_threads.load(std::memory_order_acquire);
+        for (int k = ROWS_8; k <= ROWS_2; k++)
+        {
+            const std::int64_t groups = share * static_cast<std::int64_t>(kGroups >> (k - ROWS_8));
+            const NSUInteger room = most > 0 ? static_cast<NSUInteger>(most) : s.pipelines[k].maxTotalThreadsPerThreadgroup;
+            if (groups >= 2 + share && kLanes * static_cast<NSUInteger>(groups) <= room) return k;
+        }
+        return -1;
+    }
 
     std::size_t floats(std::int64_t n) { return static_cast<std::size_t>(n) * sizeof(float); }
     ggml_metal_buffer_id cells(const tsg_metal_gdn_cells& c)
@@ -117,6 +135,8 @@ namespace
         }
         if (d.layers.empty() || d.layers.size() > kSequences || node->ne[0] != V || node->ne[1] != (windows ? 2 : 1) * rows)
             throw std::runtime_error("a step of other sequences");
+        const int kernel = !windows ? rows_kernel(s, d.value_heads / d.key_heads) : widest <= 8 ? WINDOW_8 : WINDOW_16;
+        if (kernel < 0) throw std::runtime_error("a threadgroup here has no room for a key head's value heads");
 
         // The operands that every row shares or has one of.
         const std::int64_t width[4] = { 2 * K + V, V, d.value_heads, d.value_heads }, elements[4] = { 4 * (2 * K + V), d.value_heads, d.value_heads, kWidth };
@@ -144,8 +164,7 @@ namespace
         writes.push_back(range_of(out, floats(V * node->ne[1])));
         if (windows) reads.insert(reads.end(), sequences.cells_.begin(), sequences.cells_.end());
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-        const NSUInteger room = widest <= 8 ? 8 : 16;
-        [enc setComputePipelineState:s.pipelines[!windows ? ROWS : room == 8 ? WINDOW_8 : WINDOW_16]];
+        [enc setComputePipelineState:s.pipelines[kernel]];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         for (int i = 0; i < 8; i++) bind(enc, operands[i], 1 + i);
         sequences.bind(enc, 0, d.layers.size(), 9);
@@ -155,12 +174,13 @@ namespace
         {
             [enc setThreadgroupMemoryLength:32 * 16 * 2 + 32 * 16 * 8 + 32 atIndex:0];   // tsg_gdn_step_shared
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(d.key_heads), count, 1)
-                threadsPerThreadgroup:MTLSizeMake(kLanes * kGroups * static_cast<NSUInteger>(d.value_heads / d.key_heads), 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(kLanes * (kGroups >> (kernel - ROWS_8)) * static_cast<NSUInteger>(d.value_heads / d.key_heads), 1, 1)];
             return;
         }
         std::uint32_t paths[kWindowRows];   // a chain: every row behind all of those before it
         for (int r = 0; r < kWindowRows; r++) paths[r] = (2u << r) - 1;
         [enc setBytes:paths length:sizeof(paths) atIndex:11];
+        const NSUInteger room = kernel == WINDOW_8 ? 8 : 16;
         [enc setThreadgroupMemoryLength:(room * 1024 + room * room * 4 + room * 8 + 15) / 16 * 16 atIndex:0];   // tsg_gdn_window_shared
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(d.value_heads), count, 1) threadsPerThreadgroup:MTLSizeMake(kLanes * kGroups, 1, 1)];
     }
@@ -264,6 +284,15 @@ bool metal_gdn_step_takes(std::int64_t dk, std::int64_t dv, std::int64_t key_hea
         && value_heads / key_heads <= kKeyShare && value_heads <= 1024;
 }
 
+bool metal_gdn_step_has_room(ggml_backend* backend, std::int64_t key_heads, std::int64_t value_heads)
+{
+    ggml_metal_device_t dev = metal::device_of(backend);
+    if (dev == nullptr) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    @autoreleasepool { return s.pipelines.ready(dev) && rows_kernel(s, value_heads / key_heads) >= 0; }
+}
+
 bool metal_gdn_step_takes_window(std::int64_t rows, std::int64_t saved_rows) { return rows >= 1 && rows <= kWindowRows && rows <= saved_rows && saved_rows <= 4096; }
 
 bool metal_gdn_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
@@ -291,3 +320,6 @@ bool metal_gdn_step_commit(ggml_backend* backend, const tsg_metal_gdn_step& wind
 
 std::int64_t metal_gdn_step_nodes() { return state().nodes.load(std::memory_order_relaxed); }
 } // namespace tsg
+
+// For tests: a row's step runs as on a GPU that gives a threadgroup `threads` threads (0: this one's own limit). Returns the last value.
+TSG_EXPORT int TSGgml_MetalDeltaNetStepTestThreads(int threads) { return g_test_threads.exchange(std::max(0, threads), std::memory_order_acq_rel); }

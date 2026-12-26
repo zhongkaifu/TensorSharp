@@ -77,7 +77,8 @@ public class HostOSTests
                             && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
                             && Path.GetFileName(f) != "HostOS.cs"));
         }
-        sources.Add(Path.Combine(root, "TensorSharp.Backends.GGML", "GgmlNative.cs"));
+        foreach (string file in new[] { "GgmlNative.cs", "GgmlGraphExecutor.cs", "GgmlMemoryPool.cs" })
+            sources.Add(Path.Combine(root, "TensorSharp.Backends.GGML", file));
         sources.Add(Path.Combine(root, "TensorSharp.Runtime", "GgufReader.Prefault.cs"));
 
         var offenders = new List<string>();

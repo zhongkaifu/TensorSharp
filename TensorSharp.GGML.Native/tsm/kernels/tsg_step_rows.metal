@@ -1,7 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// Dense products of more rows than tsg_step_tile.metal's (TSG_GRAPH_DENSE_ROWS past 16 rows: a prompt's, a wide batch's): a matrix
+// Dense products of more rows than tsg_step_tile.metal's (TSG_GRAPH_DENSE_ROWS past 16 rows, of a Q6_K matrix past 8: a prompt's, a wide batch's): a matrix
 // [K, N] times rows kept as halves (TSG_GRAPH_HALF_ROWS), which every product of the same rows shares.
 //
 // A threadgroup computes 32 columns of 32 rows, and its TSG_STEP_S simdgroups share the K inputs, each every S-th run of 32: the
@@ -170,6 +170,41 @@ static inline void tsg_rows_sums(thread TsgRowsSums& sum, device half* rows, uin
         }
 #pragma unroll
     for (ushort q = 0; q < 8; ++q) sum[q] = float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
+}
+
+// Whether lane (x, y) = tsg_step_lane has the elements of these products, whose left operand lies in memory, where the sums above and below
+// take them: element 16 k + 4 j + i of the right operand is input 16 k + x + i of column y + 8 j (i < 4, j < 4; of the tail's, k = 0), and
+// element 4 q + i of the result is column tsg_rows_at(q).x + i of row tsg_rows_at(q).y, whichever product adds to it.
+kernel void tsg_rows_layout(device atomic_uint* wrong [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort width [[threads_per_simdgroup]])
+{
+    device half* rows = (device half*)wrong;   // asked for its type alone
+    matmul2d<kTsgRowsProduct, execution_simdgroup> op;
+    matmul2d<kTsgRowsTailProduct, execution_simdgroup> last;
+    auto first = tensor(rows, extents<int, 32, 32>(), array<int, 2>{ 1, 32 });
+    auto run = tensor(rows, extents<int, 16, 32>(), array<int, 2>{ 1, 32 });
+    auto w = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto t = last.template get_right_input_cooperative_tensor<half, half, float>();
+    auto v = op.template get_destination_cooperative_tensor<decltype(first), decltype(w), float>();
+    auto u = last.template get_destination_cooperative_tensor<decltype(run), decltype(t), float>();
+    const ushort2 at = tsg_step_lane(lane);
+    bool ok = width == 32 && w.get_capacity() == 32 && t.get_capacity() == 16 && v.get_capacity() == 32 && u.get_capacity() == 32;
+    for (ushort i = 0; ok && i < 32; ++i)
+    {
+        const auto e = w.get_multidimensional_index(i);
+        ok = w.is_valid_element(i) && uint(e[0]) == uint(i / 16 * 16 + at.x + i % 4) && uint(e[1]) == uint(at.y + i % 16 / 4 * 8);
+    }
+    for (ushort i = 0; ok && i < 16; ++i)
+    {
+        const auto e = t.get_multidimensional_index(i);
+        ok = t.is_valid_element(i) && uint(e[0]) == uint(at.x + i % 4) && uint(e[1]) == uint(at.y + i / 4 * 8);
+    }
+    for (ushort i = 0; ok && i < 32; ++i)
+    {
+        const auto e = v.get_multidimensional_index(i), f = u.get_multidimensional_index(i);
+        const ushort2 quad = tsg_rows_at(i / 4);
+        ok = v.is_valid_element(i) && uint(e[0]) == uint(quad.x + i % 4) && uint(e[1]) == uint(quad.y) && u.is_valid_element(i) && f[0] == e[0] && f[1] == e[1];
+    }
+    if (!ok) atomic_fetch_add_explicit(wrong, 1, memory_order_relaxed);
 }
 
 // The same by Q6_K rows, over every TSG_STEP_S-th block of 256 inputs from `block` on: {low 4 bits [128], high 2 bits [64], int8 scales [16],

@@ -50,6 +50,9 @@ namespace TensorSharp.Graph
         /// <see cref="GraphFusion.RingStepAttention"/> and <see cref="GraphFusion.RingKeys"/> for as many rows; 0 where it has no such
         /// operation.</summary>
         public int StepAttentionRows { get; init; }
+        /// <summary>The most rows a step may have, all sequences' together, for which the experts of a layer with their routing are one
+        /// operation of kernels made for few rows; 0 where it has no such operation, and a step's cost then follows its rows.</summary>
+        public int StepExpertRows { get; init; }
         /// <summary>A verify window's delta-net regions (prep, gated norm) read their inputs where a packed in-projection put
         /// them, a packed row apart: the window takes the projection as one product, as decode rows do, instead of a product
         /// per row block.</summary>
@@ -214,6 +217,9 @@ namespace TensorSharp.Graph
 
         /// <summary>The newest bytes of a state leaf at <paramref name="data"/> are copied back to the host.</summary>
         void SyncToHost(IntPtr data, long bytes);
+
+        /// <summary>What runs and commits left queued for the device has run when this returns (nothing to do where they wait).</summary>
+        void FinishQueuedWork() { }
 
         /// <summary>The host bytes at <paramref name="data"/> changed (or are being freed): drop device copies.</summary>
         /// <remarks>An executor that <see cref="GraphCapabilities.BindsHostPointers"/> keys the device copy of a weight or

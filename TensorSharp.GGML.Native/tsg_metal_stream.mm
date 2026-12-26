@@ -5,6 +5,7 @@
 #include "tsg_metal_stream.h"
 #include "ggml_ops_internal.h"
 #include "ggml-backend-impl.h"
+#include "ggml-impl.h"
 #include "ggml-metal.h"
 #include "ggml-metal/ggml-metal-device.h"
 #include "ggml-metal/ggml-metal-fusion.h"
@@ -55,7 +56,8 @@ namespace
     {
         std::vector<Sent> sent;   // its command buffers, in order
         std::vector<id> kept;     // what they read and nobody else holds any more (metal_stream_keep)
-        std::uint64_t ends = 0;   // what the order event has when it ended (0: nobody is told)
+        std::uint64_t ends = 0;   // left queued: what the order event has when it ended
+        bool fails = false;       // counts as failed (TSGgml_TestFailQueuedRuns)
         // The diagnostic's view of it.
         std::string key;
         double before = 0, began = 0, cpu_began = 0, cpu_encoded = 0, encoded_at = 0, in_ggml = 0;
@@ -77,18 +79,37 @@ namespace
         Graph held;                             // a graph encoded to be submitted behind the next one, which shares nothing with it:
         id<MTLCommandBuffer> back = nil;        // its command buffer, until then
         id<MTLEvent> turn = nil;                // what it waits for on the device: the end of the graph that goes ahead ...
-        std::uint64_t turns = 0;                // ... which signals this value (two graphs that share nothing run at the same time)
-        bool turned = false;                    // ... and has
+        bool turned = false;                    // ... which has given it g_turns (two graphs that share nothing run at the same time)
         Graph behind_now;                       // the graph that was held back, once it was submitted behind `now` ...
         bool followed = false;                  // ... which it was: it stays queued when `now` is answered for
-        id<MTLEvent> order = nil;               // signalled at the end of each graph left queued ...
-        std::uint64_t left = 0;                 // ... with this value for the last one
+        id<MTLEvent> order = nil;               // given its next value (g_left) at the end of each graph left queued
         long graphs = 0;                        // the streams opened so far
         std::string label;                      // the next command buffer's (diagnostic level 2)
         std::map<std::string, Shape> shapes;
         double returned = 0;                    // when the last graph's caller went on (diagnostic)
     };
     Stream& stream() { static Stream s; return s; }
+
+    // The last values of Stream::order and Stream::turn, which completion handlers read whoever holds the stream.
+    std::atomic<std::uint64_t> g_left{0}, g_turns{0};
+
+    std::atomic<int> g_queued_delay{0};        // metal_stream_delay_queued
+    std::atomic<bool> g_queued_fails{false};   // TSGgml_TestFailQueuedRuns
+
+    // Gives `event` its last value at the end of the command buffer, which is not submitted yet. Metal does not say whether one that
+    // fails still does; what waits for the event would then never start, nor the host's wait for that ever end. A queue of its own
+    // gives it the value then.
+    void signal_at_end(id<MTLCommandBuffer> b, id<MTLEvent> event, const std::atomic<std::uint64_t>& value, bool fails = false)
+    {
+        if (!fails) [b encodeSignalEvent:event value:value.load()];
+        const std::atomic<std::uint64_t>* last = &value;
+        [b addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (!fails && done.status != MTLCommandBufferStatusError) return;
+            id<MTLCommandBuffer> instead = [[done.device newCommandQueue] commandBuffer];
+            [instead encodeSignalEvent:event value:last->load()];
+            [instead commit];
+        }];
+    }
 
     int stats_level()
     {
@@ -124,7 +145,7 @@ namespace
         if (!std::exchange(s.turned, false))
         {
             id<MTLCommandBuffer> go = [s.back.commandQueue commandBufferWithUnretainedReferences];
-            [go encodeSignalEvent:s.turn value:s.turns];
+            signal_at_end(go, s.turn, g_turns);
             [go commit];
         }
         [s.back commit];
@@ -237,12 +258,20 @@ namespace
         for (const Sent& sent : g.sent) [sent.buffer waitUntilCompleted];
         bool ok = true;
         for (const Sent& sent : g.sent)
-            if (sent.buffer.status == MTLCommandBufferStatusError)
+        {
+            if (sent.buffer.status != MTLCommandBufferStatusError && !g.fails) continue;
+            const char* why = sent.buffer.error ? sent.buffer.error.localizedDescription.UTF8String : "?";
+            if (g.ends == 0)
+                std::fprintf(stderr, "[metal stream] a command buffer failed: %s\n", why);
+            else
             {
-                std::fprintf(stderr, "[metal stream] a command buffer failed: %s\n",
-                             sent.buffer.error ? sent.buffer.error.localizedDescription.UTF8String : "?");
-                ok = false;
+                // The states that a graph left queued was to write are wrong now, and whoever finds out is not whom they belong to:
+                // the backend has failed, as it has when a command buffer of ggml-metal's own does.
+                GGML_LOG_ERROR("metal stream: a command buffer left queued failed with status %d: %s\n", static_cast<int>(sent.buffer.status), why);
+                tsg::g_backend_compute_failed.store(true, std::memory_order_release);
             }
+            ok = false;
+        }
         return ok;
     }
 
@@ -270,8 +299,6 @@ namespace
         if (stats_level() != 0) s.returned = uptime();
         return ok;
     }
-
-    std::atomic<int> g_queued_delay{0};   // metal_stream_delay_queued
 }
 
 namespace tsg
@@ -324,14 +351,15 @@ bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph, const c
     }
     ggml_metal_device_rsets_keep_alive(s.device);   // the buffers stay wired, as for ggml-metal's own graphs
     std::uint64_t ends = 0;
-    for (const Graph& g : s.behind) ends = std::max(ends, g.ends);
+    for (const Graph& g : s.behind)
+        if (g.sent.empty() || g.sent.back().buffer.status != MTLCommandBufferStatusError) ends = std::max(ends, g.ends);   // (one that failed ends no more)
     @autoreleasepool
     {
         if (ends != 0) [buffer(s) encodeWaitForEvent:s.order value:ends];
         if (place == StreamPlace::Held)
         {
             if (s.turn == nil) s.turn = [buffer(s).device newEvent];
-            [buffer(s) encodeWaitForEvent:s.turn value:++s.turns];
+            [buffer(s) encodeWaitForEvent:s.turn value:++g_turns];
         }
     }
     return true;
@@ -535,8 +563,9 @@ bool metal_stream_end(bool wait, bool leave)
         {
             id<MTLCommandBuffer> last = buffer(s);
             if (s.order == nil) s.order = [last.device newEvent];
-            [last encodeSignalEvent:s.order value:++s.left];
-            s.now.ends = s.left;
+            s.now.ends = ++g_left;
+            s.now.fails = g_queued_fails.load(std::memory_order_relaxed);
+            signal_at_end(last, s.order, g_left, s.now.fails);
             if (s.place == StreamPlace::Held)
             {
                 s.held = std::exchange(s.now, Graph{});
@@ -545,8 +574,7 @@ bool metal_stream_end(bool wait, bool leave)
                 return true;
             }
         }
-        if (s.place == StreamPlace::Ahead && s.back != nil && !std::exchange(s.turned, true))
-            [buffer(s) encodeSignalEvent:s.turn value:s.turns];
+        if (s.place == StreamPlace::Ahead && s.back != nil && !std::exchange(s.turned, true)) signal_at_end(buffer(s), s.turn, g_turns);
         submit(s);
         s.device = nullptr;
         if (stats_level() != 0)
@@ -586,6 +614,14 @@ void metal_stream_settle()
     }
 }
 
+void metal_stream_reset()
+{
+    metal_stream_settle();
+    Stream& s = stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.failed = false;
+}
+
 bool metal_stream_zero(ggml_backend* backend, ggml_tensor* const* tensors, int count)
 {
     if (count <= 0) return true;
@@ -611,3 +647,14 @@ bool metal_stream_zero(ggml_backend* backend, ggml_tensor* const* tensors, int c
     return metal_stream_end(/*wait =*/ false, /*leave =*/ true);
 }
 } // namespace tsg
+
+// Tests: with `on`, the graphs left queued from here on count as failed on the device, and do not tell the one behind them that they
+// ended; without, the failure they left is forgotten, the backend being well.
+TSG_EXPORT void TSGgml_TestFailQueuedRuns(int on)
+{
+    g_queued_fails.store(on != 0, std::memory_order_relaxed);
+    if (on != 0) return;
+    tsg::host_read_barrier();
+    tsg::metal_stream_reset();
+    tsg::forget_backend_failure();
+}

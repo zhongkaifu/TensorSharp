@@ -69,6 +69,7 @@ namespace
         id<MTLLibrary> library = nil;
         std::map<std::tuple<std::string, int, int, bool, bool>, id<MTLComputePipelineState>> pipelines;
         int ready = 0;   // 0 untried, 1 the kernels run on `device`, -1 they do not
+        bool withdrawn = false;   // one that a node asked for cannot be made there: graphs built from then on have ggml's ops
         std::atomic<std::int64_t> nodes{0}, chosen{0};
     };
     State& state() { static State s; return s; }
@@ -87,9 +88,9 @@ namespace
         NSError* error = nil;
         id<MTLFunction> f = [s.library newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:constants error:&error];
         id<MTLComputePipelineState> p = f != nil ? [s.device newComputePipelineStateWithFunction:f error:&error] : nil;
+        s.withdrawn = p == nil || p.maxTotalThreadsPerThreadgroup < threads || p.threadExecutionWidth != kLanes;
         if (p == nil) throw std::runtime_error(std::string(name) + ": " + (error ? error.localizedDescription.UTF8String : "no such kernel"));
-        if (p.maxTotalThreadsPerThreadgroup < threads || p.threadExecutionWidth != kLanes)
-            throw std::runtime_error(std::string(name) + " has no room for its simdgroups here");
+        if (s.withdrawn) throw std::runtime_error(std::string(name) + " has no room for its simdgroups here");
         return s.pipelines[key] = p;
     }
 
@@ -233,7 +234,7 @@ bool metal_prompt_attention_runs(ggml_backend* backend)
     if (dev == nullptr) return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    @autoreleasepool { return ready(s, dev); }
+    @autoreleasepool { return ready(s, dev) && !s.withdrawn; }
 }
 
 bool metal_prompt_attention_available(ggml_backend* backend) { return metal_step_takes_part(METAL_STEP_PROMPT_ATTENTION) && metal_prompt_attention_runs(backend); }

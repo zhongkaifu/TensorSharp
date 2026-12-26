@@ -3707,7 +3707,7 @@ namespace TensorSharp.Models
             foreach (var (baseAddress, length, path) in _gguf.MappedRegions())
                 if ((long)table >= (long)baseAddress && (long)table < (long)baseAddress + length)
                 {
-                    if (GgmlBasicOps.HostExpertIoRegister(baseAddress, length, path)) _explicitTableFile = baseAddress;
+                    if (GgmlBasicOps.HostExpertIoRegister(baseAddress, length, path, experts: false)) _explicitTableFile = baseAddress;
                     return;
                 }
         }

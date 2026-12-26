@@ -226,8 +226,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// Whether the step loop may run right now, or null for "always".
         ///
         /// <para>
-        /// Consulted on the worker thread between two steps, which is the one place
-        /// where no command buffer is in flight. A closed gate parks the loop there:
+        /// Consulted on the worker thread between two steps. A closed gate parks the loop
+        /// there, once what the last step left queued for the GPU has run
+        /// (<see cref="IUnifiedBatchModel.FinishQueuedWork"/>): no command buffer is in flight,
         /// nothing is scheduled, nothing is submitted to the GPU, and the sequences keep
         /// their place and their cache until it opens. It exists for iOS, where an app
         /// that is not frontmost may not submit GPU work and ggml-metal treats a refused
@@ -401,6 +402,15 @@ namespace TensorSharp.Runtime.Scheduling
                 Interlocked.Increment(ref _idleSlicesRun);
                 if (!more) return;
             }
+        }
+
+        /// <summary>No step follows soon, so nothing goes ahead of what the last one left queued for the device, and a host
+        /// that takes the GPU away (<see cref="ComputeGate"/>) must not find it still to be submitted.</summary>
+        private void FinishQueuedWork()
+        {
+            if (_model is not IUnifiedBatchModel unified) return;
+            lock (_model.GpuComputeLock)
+                unified.FinishQueuedWork();
         }
 
         /// <summary>Submit a sequence for inference. Returns immediately with a
@@ -678,6 +688,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // If there's nothing in flight, block on command channel.
                 if (_scheduler.RunningCount == 0 && _scheduler.WaitingCount == 0)
                 {
+                    if (!_commands.Reader.TryPeek(out _)) FinishQueuedWork();
                     RunIdleWork();
                     try
                     {
@@ -696,14 +707,16 @@ namespace TensorSharp.Runtime.Scheduling
                     continue;
                 }
 
-                // Not while the host says the GPU is not ours. Between steps, so no
-                // command buffer is in flight when the loop parks; and BEFORE Schedule,
+                // Not while the host says the GPU is not ours. Between steps, and behind
+                // what the last one left queued, so no command buffer is in flight when
+                // the loop parks; and BEFORE Schedule,
                 // so nothing is admitted or preempted on the strength of a step that is
                 // not about to run. Commands that queue while the loop is held (an Abort,
                 // a Submit) are drained at the top of the next pass, before the step they
                 // would have changed.
                 if (Volatile.Read(ref _computeGate) is ComputeGate gate && !gate.IsOpen)
                 {
+                    FinishQueuedWork();
                     Interlocked.Increment(ref _stepsHeldByGate);
                     try { gate.Wait(_shutdownCts.Token); }
                     catch (OperationCanceledException) { break; }

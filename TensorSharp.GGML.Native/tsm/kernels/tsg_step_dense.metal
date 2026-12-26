@@ -33,4 +33,3 @@ kernel void tsg_step_dense_q8(constant TsgDenseArgs& a [[buffer(0)]], device con
 }
 template [[host_name("tsg_step_dense_q8_8")]] kernel decltype(tsg_step_dense_q8<1>) tsg_step_dense_q8<1>;
 template [[host_name("tsg_step_dense_q8_16")]] kernel decltype(tsg_step_dense_q8<2>) tsg_step_dense_q8<2>;
-template [[host_name("tsg_step_dense_q8_32")]] kernel decltype(tsg_step_dense_q8<4>) tsg_step_dense_q8<4>;

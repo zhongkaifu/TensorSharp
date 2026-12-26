@@ -95,13 +95,15 @@ namespace
             Table& kept = m_tables[table];
             if (kept.row_bytes != row_bytes)
             {
-                // (19 MB for Qwen4-35B-A3B's rows, some 16K tokens of text; its pages come as rows are kept.)
+                // (19 MB for Qwen4-35B-A3B's rows, some 16K tokens of text; its pages come as rows are kept.) A table that finds
+                // no memory for its places holds nothing (row_bytes 0), and the step fails as any other that finds none.
                 std::size_t places = 1;
                 while (places * 2 * row_bytes <= kTableBytes) places *= 2;
-                kept.row_bytes = row_bytes;
-                kept.mask = places - 1;
+                kept = Table{};
                 kept.row.assign(places, -1);
                 kept.bytes.reset(new std::uint8_t[places * row_bytes]);
+                kept.mask = places - 1;
+                kept.row_bytes = row_bytes;
             }
             for (const int i : which)
             {
@@ -185,7 +187,8 @@ namespace
         // 32 readers of cold 110-byte rows on an M5 Pro: 257K rows/s with pread, 64K faulting an MADV_RANDOM mapping.
         auto [fd, at] = moe_mapped_source(table);
         if (fd < 0 && count > 0)
-            std::tie(fd, at) = host_expert_io_source(table, (static_cast<std::size_t>(ids[order.back()]) + 1) * static_cast<std::size_t>(row_bytes));
+            std::tie(fd, at) = host_expert_io_source(table, (static_cast<std::size_t>(ids[order.back()]) + 1) * static_cast<std::size_t>(row_bytes),
+                                                    /*table =*/ true);
         const std::size_t rows = first.size() - 1;
         auto id_of = [&](std::size_t r) { return ids[order[static_cast<std::size_t>(first[r])]]; };
         // Distinct row r's entries, from its bytes.
@@ -218,7 +221,7 @@ namespace
                     }
                 });
                 recent_rows().keep(base, bytes, wanted, packed.get(), missing);
-                host_expert_io_note_read(missing.size() * bytes);
+                host_expert_io_count_read(missing.size() * bytes);
             }
             constexpr std::size_t kRowsPerTask = 256;
             if (rows <= 2 * kRowsPerTask)

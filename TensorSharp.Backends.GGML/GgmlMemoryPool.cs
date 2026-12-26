@@ -131,7 +131,7 @@ namespace TensorSharp.GGML
                 : Math.Max(GgmlHostPtrAlignment, systemPageSize);
             _useVirtualAlloc = true;
             _notesMappings = (OperatingSystem.IsLinux() && backendType is (GgmlBackendType.Cuda or GgmlBackendType.Vulkan))
-                || (OperatingSystem.IsMacOS() && backendType == GgmlBackendType.Metal);
+                || ((OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()) && backendType == GgmlBackendType.Metal);
 
             if (backendType == GgmlBackendType.Cuda || backendType == GgmlBackendType.Vulkan)
             {

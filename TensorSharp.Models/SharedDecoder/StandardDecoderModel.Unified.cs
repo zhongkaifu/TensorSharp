@@ -31,7 +31,10 @@ namespace TensorSharp.Models
 
         /// <summary>How many released slots this model parks for reuse (TS_KV_HOLDER_POOL_MAX), taken when the model is
         /// constructed (D04: model-instance scope; TensorAgent's memory policy sets it before each load).</summary>
-        private readonly int _holderPoolMax = ExecutionOptions.FromEnvironment().KvHolderPoolMax;
+        private int _holderPoolMax = ExecutionOptions.FromEnvironment().KvHolderPoolMax;
+
+        /// <summary>Tests: the released slots to park, in place of the environment's.</summary>
+        internal int HolderPoolMaxForTests { set => _holderPoolMax = value; }
 
         // ---------------------------------------------------------------- ISequenceStateStore
 
@@ -1114,6 +1117,8 @@ namespace TensorSharp.Models
 
         // The device had no room for an idle spare: none is tried again until a slot is given back.
         private bool _idleSpareRefused;
+
+        public void FinishQueuedWork() => GraphExecutor?.FinishQueuedWork();
 
         /// <summary>
         /// While the engine is idle, where recorded steps bind slots, the slot pool is filled to its cap with spare slots, a slice

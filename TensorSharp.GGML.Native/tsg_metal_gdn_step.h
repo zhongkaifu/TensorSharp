@@ -71,8 +71,9 @@ bool metal_gdn_step_runs(ggml_backend* backend);   // the same whatever the mask
 // Whether they take a layer of this shape, and windows of so many rows on it.
 bool metal_gdn_step_takes(std::int64_t dk, std::int64_t dv, std::int64_t key_heads, std::int64_t value_heads, std::int64_t taps);
 bool metal_gdn_step_takes_window(std::int64_t rows, std::int64_t saved_rows);
+// Whether a threadgroup of this device holds a key head's value heads, which a row of each sequence is computed in.
+bool metal_gdn_step_has_room(ggml_backend* backend, std::int64_t key_heads, std::int64_t value_heads);
 constexpr std::int64_t kMetalGdnStepSequences = 64;   // the most sequences of a node
-
 
 // Encodes one of the nodes behind what is already encoded. With `wait`, submits and waits. False (with the last error) when it could
 // not be encoded.

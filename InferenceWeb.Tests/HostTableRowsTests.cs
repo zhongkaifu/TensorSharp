@@ -109,7 +109,7 @@ public sealed class HostTableRowsTests : IDisposable
             bool explicitly = OperatingSystem.IsMacOS();
             foreach ((string path, float[] source) in new[] { (registered, fileRows), (another, otherRows) })
             {
-                Assert.True(GgmlBasicOps.HostExpertIoRegister(mapping, new FileInfo(path).Length, path), GgmlBasicOps.LastNativeError());
+                Assert.True(GgmlBasicOps.HostExpertIoRegister(mapping, new FileInfo(path).Length, path, experts: path == another), GgmlBasicOps.LastNativeError());
                 try
                 {
                     (long kept, long read) = GgmlBasicOps.HostTableRowCounters();

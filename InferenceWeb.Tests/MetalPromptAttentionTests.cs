@@ -32,15 +32,7 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
 
     private sealed record Shape(int Width, int Heads, int Groups, int Rows, int Cells);
 
-    private bool KernelsRun()
-    {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (GgmlMetalStepKernels.PromptAttentionAvailable) return true;
-        output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
-        return false;
-    }
-
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     [InlineData(256, 16, 2, 40, 300, 200, 0, Cells.Causal, 1f)]       // eight query heads a key/value head: four rows a tile
     [InlineData(256, 16, 2, 40, 300, 200, 0, Cells.CausalValues, 1f)]
     [InlineData(256, 16, 2, 131, 131, 0, 0, Cells.Causal, 8f)]        // a prompt from its first cell on; rows that look at a few cells
@@ -59,7 +51,6 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
     [InlineData(64, 8, 4, 37, 41, 4, 9, Cells.Causal, 1f)]            // rows that see nothing yet
     public void EveryRowAttendsWhatItsMaskLeavesIt(int width, int heads, int groups, int rows, int cells, int start, int floor, Cells kind, float peaks)
     {
-        if (!KernelsRun()) return;
         var s = new Shape(width, heads, groups, rows, cells);
         var pattern = new CausalMaskInput(cells, start, rows, floor);
         Half[] mask = MaskOf(s, pattern, kind);
@@ -81,7 +72,7 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
     /// <summary>What a selection leaves open: the cells of the pools that a row picks with a score above -inf, and its further ones,
     /// where the mask below is open. Picks and cells out of range, picks named twice, picks a row has no use for and picks a stride
     /// apart are all among them, and rows that keep nothing. No mask of the selection is computed.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     [InlineData(256, 16, 2, 40, 1200, 4, 40, true, true)]
     [InlineData(256, 16, 2, 40, 1200, 4, 40, false, true)]
     [InlineData(256, 24, 2, 21, 603, 3, 20, true, true)]       // pools that lie across two blocks of four
@@ -93,7 +84,6 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
     public void ASelectionsCellsAreAttendedWithoutItsMask(int width, int heads, int groups, int rows, int cells, int poolCells, int picks, bool pattern,
         bool extras)
     {
-        if (!KernelsRun()) return;
         var s = new Shape(width, heads, groups, rows, cells);
         var causal = new CausalMaskInput(cells, cells - rows, rows, 3);
         Half[] below = MaskOf(s, causal, pattern ? Cells.Causal : Cells.Added);
@@ -121,10 +111,9 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
     }
 
     /// <summary>A plan's run gives the mask's pattern or its values, whatever the run before it gave.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     public void EachRunHasItsOwnMask()
     {
-        if (!KernelsRun()) return;
         var s = new Shape(128, 8, 2, 40, 256);
         using var _ = new MetalStepParts(GgmlMetalStepKernels.PromptAttention);
         (CausalMaskInput Pattern, Cells Kind)[] runs =
@@ -146,10 +135,9 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
 
     /// <summary>What stays with ggml's kernels: the few rows of a decoder's step, caches in F32, other widths, scores that saturate, F32
     /// all the way, and everything when the kernels are off.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     public void OtherAttentionsStayGgmls()
     {
-        if (!KernelsRun()) return;
         long Nodes(Shape s, bool halves = true, long precision = GraphAttentionPrecision.F32Accumulation, float softcap = 0)
         {
             var pattern = new CausalMaskInput(s.Cells, s.Cells - s.Rows, s.Rows, 0);
@@ -180,7 +168,7 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
 
     /// <summary>A prompt through the shared decoder of each family whose heads the kernels take, against the same prompt on ggml's
     /// attention, and the steps behind it.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     [InlineData("qwen3.5 moe")]
     [InlineData("gemma4")]          // sliding windows; its global heads are 512 wide
     [InlineData("lfm3")]
@@ -188,7 +176,6 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
     [InlineData("muse-glimmer")]
     public void DecodersAnswerAsOnGgmlsAttention(string family)
     {
-        if (!KernelsRun()) return;
         using IDisposable cache = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
         DirectoryInfo folder = Directory.CreateTempSubdirectory("ts-prompt-attention");
         try

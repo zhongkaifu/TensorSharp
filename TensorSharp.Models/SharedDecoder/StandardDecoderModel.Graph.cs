@@ -443,7 +443,8 @@ namespace TensorSharp.Models
         /// device of the step reports its room (<see cref="StepDevicesReportRoom"/>), one device being the mesh of one. Its
         /// replayable graphs are not bounded by it: each keeps a few MB of arena (Qwen3.8 Flash Next's 20 decode, verify and draft
         /// graphs held 42 MB), and evicting them past eight whenever the device sat under a slot's room rebuilt one every step (an
-        /// MTP request decoded at 17 tok/s against 87).
+        /// MTP request decoded at 17 tok/s against 87). On ggml_metal a plan keeps more, 158 MB for a window of 8 rows of
+        /// Qwen4-35B-A3B; there those of ended requests are given back first when memory runs short (<see cref="DropEndedGraphs"/>).
         /// </summary>
         private bool BoundsReplayGraphsByDeviceRoom => LayerSplitGroup == null && AdmitsSlotsByDeviceMemory && StepDevicesReportRoom;
 
@@ -1316,9 +1317,22 @@ namespace TensorSharp.Models
         private void RunUnrecorded(DecodeReplay r, CachedGraph graph)
         {
             if (graph.Plan is IGraphTensorOutputs keep) keep.KeepTensors = false;
-            if (!r.Step.Run(graph.Plan))
-                throw new InvalidOperationException($"{Config.Architecture} graph step failed: {graph.Plan.LastError}");
+            RunPlan(r.Step, graph);
         }
+
+        /// <summary>Run <paramref name="step"/> as <paramref name="graph"/>'s plan. A run that fails, but for want of device memory, takes
+        /// every cached plan with it: kept, they would fail each later step in turn, where those built anew are without what failed
+        /// (ggml_metal leaves a kernel that the device could not make out of the graphs built after it).</summary>
+        private void RunPlan(GraphStep step, CachedGraph graph)
+        {
+            if (GraphRunFailsForTests?.Invoke(step.Counts) != true && step.Run(graph.Plan)) return;
+            var failure = new InvalidOperationException($"{Config.Architecture} graph step failed: {graph.Plan.LastError}");
+            if (!IsGraphAllocationFailure(failure)) ClearGraphCache();
+            throw failure;
+        }
+
+        /// <summary>Tests: whether a step with these rows of each sequence fails as its plan's run would, nothing run.</summary>
+        internal Func<int[], bool> GraphRunFailsForTests { get; set; }
 
 
         /// <summary>Decode steps record on executors that can (<see cref="IDecodeCaptureExecutor"/>).</summary>
@@ -1679,9 +1693,7 @@ namespace TensorSharp.Models
             }
             if (!TryRunRecorded(r, cached, slots, starts))
             {
-                if (cached.Plan is IGraphTensorOutputs keep) keep.KeepTensors = false;
-                if (!r.Step.Run(cached.Plan))
-                    throw new InvalidOperationException($"{Config.Architecture} graph step failed: {cached.Plan.LastError}");
+                RunUnrecorded(r, cached);
             }
             RestampStepLora(r.LoraStamps);
             if (r.LoraStamps != null) AdapterAdvances++;
@@ -2793,8 +2805,7 @@ namespace TensorSharp.Models
                     return graph;
                 }
                 long runStart = StepPhaseLog || _inWarmup ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                if (!step.Run(graph.Plan))
-                    throw new InvalidOperationException($"{Config.Architecture} graph step failed: {graph.Plan.LastError}");
+                RunPlan(step, graph);
                 if (StepPhaseLog) _stepRunTicks += System.Diagnostics.Stopwatch.GetTimestamp() - runStart;
                 if (_inWarmup) TensorSharp.Runtime.StartupTimeline.Add("warm-up graph steps: run", runStart);
                 GraphRuns++;

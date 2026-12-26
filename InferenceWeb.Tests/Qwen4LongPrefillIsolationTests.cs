@@ -20,17 +20,11 @@ public sealed class Qwen4LongPrefillIsolationTests(ITestOutputHelper output)
 
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(Attention.Masked)]
-    [InlineData(Attention.TensorApi)]
+    [MetalKernelsInlineData(MetalKernels.PromptAttention, Attention.TensorApi)]
     [InlineData(Attention.FromTheMask)]
     [InlineData(Attention.FromThePicks)]
     public void ChunkedPrefillsAreIndependentOnMetal(Attention attention)
     {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (attention == Attention.TensorApi && !GgmlMetalStepKernels.PromptAttentionAvailable)
-        {
-            output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
-            return;
-        }
         const int others = ~GgmlMetalStepKernels.PromptAttention & 0xff;
         using var parts = new MetalStepParts(attention == Attention.TensorApi ? others | GgmlMetalStepKernels.PromptAttention : others);
         Check(BackendType.GgmlMetal, attention);

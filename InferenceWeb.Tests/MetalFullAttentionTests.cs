@@ -29,15 +29,7 @@ public sealed class MetalFullAttentionTests(ITestOutputHelper output)
 
     private sealed record Shape(int Width, int Heads, int Groups, int Rows, int Cells);
 
-    private bool KernelsRun()
-    {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (GgmlMetalStepKernels.FullAttentionAvailable) return true;
-        output.WriteLine("NOT RUN: this GPU has no tensor API with the layout the kernels are written for");
-        return false;
-    }
-
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.FullAttention)]
     [InlineData(72, 16, 16, 144, 144, Operands.Projection, 1f)]    // a Qwen tower's heads
     [InlineData(72, 16, 16, 1021, 1021, Operands.Projection, 1f)]  // rows that fill neither the last tile nor the last run of keys
     [InlineData(72, 16, 16, 580, 580, Operands.Projection, 8f)]    // rows that look at a few keys
@@ -52,7 +44,6 @@ public sealed class MetalFullAttentionTests(ITestOutputHelper output)
     [InlineData(80, 2, 2, 4100, 90, Operands.Halves, 0f)]          // every key alike
     public void EveryRowAttendsEveryKeyAsWritten(int width, int heads, int groups, int rows, int cells, Operands operands, float peaks)
     {
-        if (!KernelsRun()) return;
         var s = new Shape(width, heads, groups, rows, cells);
         (float[] q, float[] k, float[] v) = Values(s, rows * 31 + cells);
         float scale = peaks / MathF.Sqrt(width);
@@ -70,10 +61,9 @@ public sealed class MetalFullAttentionTests(ITestOutputHelper output)
 
     /// <summary>What stays with ggml's kernels: a mask, keys and values a program holds in F32, F32 all the way, the few rows of a
     /// decoder's step, other widths, and everything when the kernels are off.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.FullAttention)]
     public void OtherAttentionsStayGgmls()
     {
-        if (!KernelsRun()) return;
         long Nodes(Shape s, Operands operands = Operands.Casts, bool mask = false, bool cast = true, long precision = GraphAttentionPrecision.F32Accumulation)
         {
             (float[] q, float[] k, float[] v) = Values(s, 5);

@@ -187,8 +187,8 @@ namespace tsg
     HostReadGate g_pending_gpu_work;
 
     // The states that queued work on the device reads or writes (mark_pending_device_work). Added before the mark that makes it pending; a
-    // drain forgets it before its sync, which covers what had been submitted by then, and a reader that finds a drain under
-    // way waits for that.
+    // drain forgets it before its sync, which covers what had been submitted by then. Whoever finds nothing here asks for a drain
+    // under way (HostReadGate::host_bytes_pending) afterwards: one that has emptied the list has said so before.
     static std::mutex g_queued_states_mutex;
     static std::vector<HostRange> g_queued_states;
 
@@ -230,16 +230,15 @@ namespace tsg
     bool host_read_barrier_for(const void* data, std::size_t bytes)
     {
         if (g_pending_gpu_work.idle()) return false;
-        if (!g_pending_gpu_work.host_bytes_pending())
-        {
-            const auto from = reinterpret_cast<std::uintptr_t>(data);
+        const auto from = reinterpret_cast<std::uintptr_t>(data);
+        const auto queued = [&] {
             std::lock_guard<std::mutex> lock(g_queued_states_mutex);
-            if (std::none_of(g_queued_states.begin(), g_queued_states.end(), [&](const HostRange& s) {
-                    const auto at = reinterpret_cast<std::uintptr_t>(s.data);
-                    return at < from + std::max<std::size_t>(bytes, 1) && from < at + s.bytes;
-                }))
-                return false;
-        }
+            return std::any_of(g_queued_states.begin(), g_queued_states.end(), [&](const HostRange& s) {
+                const auto at = reinterpret_cast<std::uintptr_t>(s.data);
+                return at < from + std::max<std::size_t>(bytes, 1) && from < at + s.bytes;
+            });
+        };
+        if (!queued() && !g_pending_gpu_work.host_bytes_pending()) return false;
         return host_read_barrier_drain();
     }
 
@@ -253,7 +252,7 @@ namespace tsg
                 sync_backend(g_backend);
 #if defined(TSG_GGML_USE_METAL)
             // A graph queued in TensorSharp's own command buffers is none of ggml-metal's: a failure of it is the next
-            // graph's to answer for (tsg_metal_stream.h).
+            // graph's to answer for, and latched beside ggml-metal's (tsg_metal_stream.h).
             metal_stream_settle();
 #endif
         });
@@ -342,6 +341,13 @@ namespace tsg
         // Bumped last so compute_graph()/sync_backend()'s before/after comparison
         // never observes a count for text it cannot yet read.
         g_ggml_error_count.fetch_add(1, std::memory_order_release);
+    }
+
+    void forget_backend_failure()
+    {
+        g_backend_compute_failed.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_ggml_error_log_mutex);
+        g_ggml_failure_log.clear();
     }
 
     static void filtered_ggml_log(enum ggml_log_level level, const char* text, void* user_data)
@@ -1543,6 +1549,10 @@ namespace tsg
                     out_addr = use_device_copy ? cached_buffer_addr(it->second) : data;
                     return true;
                 }
+#if defined(TSG_GGML_USE_METAL)
+                // As TSGgml_InvalidateHostBuffer: work queued on the copy may still run.
+                if (g_backend_type == BACKEND_TYPE_METAL) host_read_barrier_for(data, it->second.bytes);
+#endif
                 device_copy_account_remove_locked(it->second);
                 release_cached_buffer_locked(it->second);
                 g_host_buffer_cache.erase(it);
@@ -3918,7 +3928,11 @@ TSG_EXPORT void TSGgml_Shutdown()
 #if defined(TSG_GGML_USE_METAL)
     // TensorSharp's own command buffers (tsg_metal_stream.h) read what is freed from here on. The backend does not wait for them,
     // and one that is held back is not even submitted yet.
-    if (g_backend_type == BACKEND_TYPE_METAL) host_read_barrier();
+    if (g_backend_type == BACKEND_TYPE_METAL)
+    {
+        host_read_barrier();
+        tsg::metal_stream_reset();   // what failed there is not the next backend's to answer for
+    }
 #endif
     // Tear the TP communicator down first: it holds NCCL communicators and
     // pinned staging buffers that reference every rank's backend.
@@ -4091,11 +4105,7 @@ TSG_EXPORT int TSGgml_RecreateBackend()
 
     // Cleared only here. Anything latched belonged to the backend that has just been
     // freed, and keeping it would make the new one look broken from its first graph.
-    tsg::g_backend_compute_failed.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(tsg::g_ggml_error_log_mutex);
-        tsg::g_ggml_failure_log.clear();
-    }
+    tsg::forget_backend_failure();
 
     if (!tsg::ensure_backend(backend_type))
         return 0;
@@ -4663,14 +4673,12 @@ TSG_EXPORT int TSGgml_SyncHostBufferRanges(void* ptr, const std::int64_t* offset
     return 0;
 }
 
-// Background download of ranges of SRC's cached device copy into DST, another host
-// buffer, at its own offsets: a prefix checkpoint lands the request holder's
-// committed K/V rows straight in the checkpoint's host tensors while the worker
-// keeps computing. Same contract as TSGgml_SyncIdleHostBufferRanges: no barrier
-// (the caller has synchronized the work that wrote those rows), the copy runs on
-// the calling thread's own stream, and nothing may write the source ranges or free
-// either side meanwhile. Single device only. 1 copied, 0 no matching device copy,
-// -1 failure.
+// Downloads ranges of SRC's cached device copy into DST, another host buffer, at
+// its own offsets: what the device holds, for tests, with SRC's own bytes left as
+// they are. No barrier: the caller has waited for the work that wrote those ranges
+// (TSGgml_HostReadBarrierFor: a recurrent state's commit may still be queued), and
+// nothing may write them or free either side meanwhile. Single device only.
+// 1 copied, 0 no matching device copy, -1 failure.
 TSG_EXPORT int TSGgml_DownloadDeviceCopyRanges(const void* src_key, void* dst,
     const std::int64_t* src_offsets, const std::int64_t* dst_offsets, const std::int64_t* lengths, int count)
 {

@@ -399,8 +399,9 @@ namespace TensorSharp.Models
         /// sequence. Where the whole step runs on the device's kernels for few rows, which leave the windows' states to the commit
         /// (ggml_metal on an M5), 64 rows cost three times what 4 do, and the measured costs choose within them: four agents at
         /// once on an M5 Pro, whose replies repeat much of their files, took 9.8 s a task against 11.0 with 6 rows; 2 to 16 chats
-        /// decoded as fast with either.</summary>
-        protected override int ExpertVerifyRowBudget => CommitsWindowsDirectly && !ServesExpertsFromHost ? 64 : 6;
+        /// decoded as fast with either. (Older Apple GPUs run the delta-net kernels and not those of the experts.)</summary>
+        protected override int ExpertVerifyRowBudget
+            => CommitsWindowsDirectly && !ServesExpertsFromHost && GraphExecutor.Capabilities.StepExpertRows > 0 ? 64 : 6;
 
         protected override int ExpertVerifyMinimumSequenceRows => 2;
 

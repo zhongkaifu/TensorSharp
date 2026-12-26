@@ -170,14 +170,6 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         }
     }
 
-    private bool KernelsRun()
-    {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (GgmlMetalPromptExperts.Available) return true;
-        output.WriteLine("NOT RUN: this GPU has no Metal 4 tensor API");
-        return false;
-    }
-
     private static bool Same(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
         => MemoryMarshal.AsBytes(a).SequenceEqual(MemoryMarshal.AsBytes(b));
 
@@ -342,10 +334,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     /// <summary>Every format and activation over routes that fill tiles and that do not, alone and with a shared expert. The results are as
     /// near to the exact sums as ggml-metal's, but for the routes' products that lie in memory as halves here (2e-4 of a value), and
     /// nearer with Q4_K weights: ggml-metal's decoding of them rounds a scale to a half that loses bits.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void ExpertsAreAsExactAsGgmlMetals()
     {
-        if (!KernelsRun()) return;
         var far = new List<string>();
         foreach ((Gate gate, int gu, int d, int h, int f) in new[]
         {
@@ -387,10 +378,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 
     /// <summary>A row's result is the same bits whatever rows stand beside it and wherever it stands: a chunk's cut does not show. With a
     /// shared expert nearly so: its sums over a row's inputs come in more or fewer parts by the number of rows.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void ARowsResultDoesNotDependOnTheRowsBesideIt()
     {
-        if (!KernelsRun()) return;
         const int h = 512, rows = 300, routes = 8;
         foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
         foreach (int shared in new[] { 0, 128 })
@@ -412,10 +402,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     /// <summary>Rows whose values, or whose products between an expert's matrices, lie outside a half's range keep their precision.
     /// ggml-metal's expert products read both as halves, so that the same rows come out infinite, not a number or zero. The rows beside
     /// them keep their bits, and one that holds an infinity gives no finite result.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void RowsOutsideAHalfsRangeKeepTheirPrecision()
     {
-        if (!KernelsRun()) return;
         const int h = 512, rows = 100, routes = 8;
         (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
         float[] plain = Rows(9, h, rows, 2);
@@ -461,10 +450,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 
     /// <summary>Small weights make small products of rows that are not small. As halves these keep their precision too: about 2e-6 here,
     /// where a half counts in steps of 6e-8.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void SmallProductsKeepTheirPrecision()
     {
-        if (!KernelsRun()) return;
         const int h = 512, rows = 100, routes = 8;
         (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
         float[] x = Rows(9, h, rows, 2);
@@ -481,12 +469,11 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     /// <summary>A model's expert layers reach the kernels through the shared layer's sum of the routes
     /// (StandardDecoderModel.EmitExpertSum) and its shared expert's gate, here Gemma 4's and Qwen3.5's: every one of a prompt step, with
     /// the logits of ggml-metal's products to their precision, and none of a decode step.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     [InlineData(false)]
     [InlineData(true)]
     public void APromptStepRunsItsExpertLayersOnThem(bool shared)
     {
-        if (!KernelsRun()) return;
         string path = Path.Combine(Path.GetTempPath(), $"ts-prompt-experts-{Guid.NewGuid():N}.gguf");
         int[] prompt = Enumerable.Range(0, 48).Select(i => 3 + i * 7 % 200).ToArray();
         (float[] Logits, long Layers, long Nodes) Run(bool own, int parts)
@@ -535,10 +522,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 
     /// <summary>A decode or verification step keeps ggml-metal's kernels, and so do a layer of three routes a row, whose products the
     /// graph builder flattens (ggml-metal has no sort for three), and one so narrow that ggml-metal multiplies row by row.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void OtherStepsKeepGgmlsKernels()
     {
-        if (!KernelsRun()) return;
         const int h = 256;
         long before = GgmlMetalPromptExperts.Layers;
         foreach ((int f, int rows, int routes) in new[] { (256, 1, 8), (256, 16, 8), (256, 100, 3), (32, 100, 8) })

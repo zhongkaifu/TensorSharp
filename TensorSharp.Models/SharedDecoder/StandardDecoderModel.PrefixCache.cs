@@ -85,9 +85,9 @@ namespace TensorSharp.Models
         public bool TryReleaseIdleScratchForPrefixCache()
         {
             if (_backend != BackendType.GgmlMetal || _allocator is not GgmlAllocator ggml)
-                return false;
+                return DropEndedGraphs() > 0;
 
-            // Metal's compute arenas, unowned slots and retained K/V all draw from unified memory,
+            // Metal's compute arenas, unowned slots, plans and retained K/V all draw from unified memory,
             // even without DFlash. Prefer releasing resources that contain no conversation state.
             // The coordinator measures the real deficit again rather than treating these resources'
             // nominal sizes as released physical memory.
@@ -108,6 +108,7 @@ namespace TensorSharp.Models
                     released = true;
                 }
                 released |= DisposeSpareCheckpointStates() > 0;
+                released |= DropEndedGraphs() > 0;   // those of the slots just freed too
                 released |= GgmlBasicOps.ReleaseKeptArenas() > 0;
                 released |= ggml.Context.ReleasePooledMemory() > 0;
             });

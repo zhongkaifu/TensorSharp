@@ -1926,11 +1926,11 @@ namespace TensorSharp.GGML
                 GgmlNative.TSGgml_MoeRoutingCount(gate, numExperts, p, ids.Length);
         }
 
-        /// <summary>Serve host-offloaded experts mapped inside [<paramref name="baseAddress"/>,
-        /// +<paramref name="length"/>) - a read-only mapping of <paramref name="path"/> from
-        /// offset 0 - from the explicitly read host expert cache.</summary>
-        public static bool HostExpertIoRegister(IntPtr baseAddress, long length, string path)
-            => GgmlNative.TSGgml_HostExpertIoRegister(baseAddress, length, path) != 0;
+        /// <summary>Read what is mapped inside [<paramref name="baseAddress"/>, +<paramref name="length"/>) - a read-only
+        /// mapping of <paramref name="path"/> from offset 0 - from the file: the rows of its tables, and with
+        /// <paramref name="experts"/> its host-offloaded experts, from the explicitly read host expert cache.</summary>
+        public static bool HostExpertIoRegister(IntPtr baseAddress, long length, string path, bool experts = true)
+            => GgmlNative.TSGgml_HostExpertIoRegister(baseAddress, length, path, experts ? 1 : 0) != 0;
 
         /// <summary>Byte budget of the host expert cache; 0 turns it off.</summary>
         public static void HostExpertIoSetBudget(long bytes) => GgmlNative.TSGgml_HostExpertIoSetBudget(bytes);

@@ -68,6 +68,7 @@ namespace tsg
             const std::uint8_t* base = nullptr;
             std::size_t length = 0;
             int fd = -1;
+            bool experts = false;   // its experts are served here; otherwise its tables' rows alone
         };
 
         struct Slot
@@ -259,6 +260,12 @@ namespace tsg
             return nullptr;
         }
 
+        const MappedFile* find_expert_file(const void* p, std::size_t bytes)
+        {
+            const MappedFile* f = find_file(p, bytes);
+            return f != nullptr && f->experts ? f : nullptr;
+        }
+
         void free_slot(Slot* s)
         {
             g_lru.erase(s->lru);
@@ -377,7 +384,7 @@ namespace tsg
                 s->prefetched = false;
                 continue;
             }
-            const MappedFile* file = find_file(sources[i], bytes[i]);
+            const MappedFile* file = find_expert_file(sources[i], bytes[i]);
             if (file == nullptr) continue;
             Slot* s = take_slot(bytes[i]);
             if (s == nullptr) continue;     // everything pinned: read the mapping instead
@@ -436,7 +443,7 @@ namespace tsg
         for (int i = 0; i < count; ++i)
         {
             if (g_slots.count(sources[i]) != 0) continue;
-            const MappedFile* file = find_file(sources[i], bytes[i]);
+            const MappedFile* file = find_expert_file(sources[i], bytes[i]);
             if (file == nullptr) continue;
             // Pinned with the epoch of the call that just ran, so this batch neither
             // evicts that call's slots nor its own; the next resolve unpins them.
@@ -473,7 +480,7 @@ namespace tsg
         s_requests.clear();
         for (int i = 0; i < count; ++i)
         {
-            const MappedFile* file = g_files.empty() ? nullptr : find_file(sources[i], bytes[i]);
+            const MappedFile* file = find_expert_file(sources[i], bytes[i]);
             if (file == nullptr)
             {
                 std::memcpy(destinations[i], sources[i], bytes[i]);
@@ -497,26 +504,16 @@ namespace tsg
 #endif
     }
 
-    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes)
+    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes, bool table)
     {
 #if !defined(_WIN32)
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (const MappedFile* f = g_files.empty() ? nullptr : find_file(p, bytes))
+        if (const MappedFile* f = table ? find_file(p, bytes) : find_expert_file(p, bytes))
             return { f->fd, static_cast<std::uint64_t>(static_cast<const std::uint8_t*>(p) - f->base) };
 #else
-        (void)p; (void)bytes;
+        (void)p; (void)bytes; (void)table;
 #endif
         return { -1, 0 };
-    }
-
-    void host_expert_io_note_read(std::size_t bytes)
-    {
-#if !defined(_WIN32)
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_read_bytes += bytes;
-#else
-        (void)bytes;
-#endif
     }
 
     bool host_expert_io_read_rows(const std::uint8_t* table, std::size_t row_bytes, const std::int32_t* rows, int count,
@@ -570,7 +567,7 @@ namespace tsg
         g_async_src.clear(); g_async_len.clear(); g_async_dst.clear();
         for (int i = 0; i < count; ++i)
         {
-            const MappedFile* file = g_files.empty() ? nullptr : find_file(sources[i], bytes[i]);
+            const MappedFile* file = find_expert_file(sources[i], bytes[i]);
             if (file == nullptr)
             {
                 std::memcpy(destinations[i], sources[i], bytes[i]);
@@ -628,7 +625,7 @@ namespace tsg
         std::size_t last = 0;
         std::size_t wanted = 0;
         for (const auto& r : ranges) { last = std::max(last, r.first + r.second); wanted += r.second; }
-        const MappedFile* file = find_file(source_base, last);
+        const MappedFile* file = find_expert_file(source_base, last);
         if (file == nullptr) return false;
         const off_t base = static_cast<off_t>(static_cast<const std::uint8_t*>(source_base) - file->base);
         // 4 MB requests keep every reader busy without one range serializing them.
@@ -657,7 +654,7 @@ namespace tsg
     {
 #if !defined(_WIN32)
         std::lock_guard<std::mutex> lock(g_mutex);
-        return g_budget > 0 && !g_files.empty();   // (a file may be registered for its tables' rows alone)
+        return g_budget > 0 && std::any_of(g_files.begin(), g_files.end(), [](const MappedFile& f) { return f.experts; });
 #else
         return false;
 #endif
@@ -766,9 +763,6 @@ namespace tsg
     }
 }
 
-// Serve host-offloaded experts inside [base, base + length) - a read-only
-// mapping of `path` from offset 0 - from the explicitly read cache. Returns 1
-// when registered (or already registered).
 // Scattered fixed-size rows of a registered mapping - a prompt chunk's PLE n-gram rows, 16 a token from a 29 GB
 // table - read with one pread each on the I/O team, packed into dst in list order. A fault per row through the mapping
 // moved 21-59K rows/s (M5 Pro, a 4096-token chunk's 65K rows in 1.1-3.1 s); parallel reads do not queue on the VM
@@ -781,13 +775,21 @@ TSG_EXPORT int TSGgml_HostReadRows(const void* table, long long row_bytes, const
         rows, count, static_cast<std::uint8_t*>(dst)) ? 1 : 0;
 }
 
-TSG_EXPORT int TSGgml_HostExpertIoRegister(const void* base, long long length, const char* path)
+// Read what is in [base, base + length) - a read-only mapping of `path` from
+// offset 0 - from the file: the rows of its tables, and with `experts` its
+// host-offloaded experts, from the explicitly read cache. Returns 1 when
+// registered (or already registered; for its tables alone before, now for both).
+TSG_EXPORT int TSGgml_HostExpertIoRegister(const void* base, long long length, const char* path, int experts)
 {
 #if !defined(_WIN32)
     if (base == nullptr || length <= 0 || path == nullptr) return 0;
     std::lock_guard<std::mutex> lock(tsg::g_mutex);
-    for (const auto& f : tsg::g_files)
-        if (f.base == base) return 1;
+    for (auto& f : tsg::g_files)
+        if (f.base == base)
+        {
+            f.experts = f.experts || experts != 0;
+            return 1;
+        }
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { tsg::set_last_error(std::string("host expert I/O: cannot open ") + path); return 0; }
 #if defined(__APPLE__)
@@ -805,10 +807,10 @@ TSG_EXPORT int TSGgml_HostExpertIoRegister(const void* base, long long length, c
     // each one only fills the page cache, which a container's memory limit counts.
     posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
-    tsg::g_files.push_back({static_cast<const std::uint8_t*>(base), static_cast<std::size_t>(length), fd});
+    tsg::g_files.push_back({static_cast<const std::uint8_t*>(base), static_cast<std::size_t>(length), fd, experts != 0});
     return 1;
 #else
-    (void)base; (void)length; (void)path;
+    (void)base; (void)length; (void)path; (void)experts;
     return 0;
 #endif
 }

@@ -130,8 +130,8 @@ static inline void tsg_step_q8_sums(thread float4 (&sum)[F], device const uchar*
     }
 }
 
-// The sum over the threadgroup's simdgroups, one lane a (row, four columns): rows F * 8, columns 16. parts: S * F * 128 floats.
-// Returns the lane's four columns' sum of row `t`, columns `c` on; t is past the rows for a lane without work.
+// The sum over the threadgroup's simdgroups, one lane a (row, four columns): rows F * 8, columns 16. parts: S * F * 128 floats, which
+// every simdgroup fills with its own sums first.
 template <ushort F>
 static inline void tsg_step_share(thread const float4 (&sum)[F], threadgroup float* parts, ushort sg, ushort lane)
 {
@@ -140,6 +140,7 @@ static inline void tsg_step_share(thread const float4 (&sum)[F], threadgroup flo
     for (ushort f = 0; f < F; ++f) *(threadgroup float4*)(parts + ((sg * F + f) * 8 + at.y) * 16 + at.x) = sum[f];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+// Four columns' sum of row t, from column c on.
 template <ushort F>
 static inline float4 tsg_step_total(threadgroup const float* parts, uint t, uint c)
 {

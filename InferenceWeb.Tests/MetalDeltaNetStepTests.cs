@@ -40,15 +40,14 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         Directory.Delete(_dir, recursive: true);
     }
 
-    private bool KernelsRun()
-    {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
-        if (GgmlMetalStepKernels.DeltaNetsAvailable) return true;
-        output.WriteLine("NOT RUN: this GPU does not take the delta-net step kernels");
-        return false;
-    }
-
     private static GgmlGraphExecutor Executor => GgmlGraphExecutor.For(GgmlBackendType.Metal);
+
+    [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int TSGgml_HostReadBarrier();
+    [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int TSGgml_MetalDeltaNetStepTestThreads(int threads);
+    [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void TSGgml_TestFailQueuedRuns(int on);
 
     /// <summary>A layer's shape and weights, and rows of its projections: qkv, z, alpha and beta, in blocks of their own or as the
     /// parts of one packed row (as a packed in-projection leaves them).</summary>
@@ -416,7 +415,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>A step of one row a sequence: every row's output, state and window are the recurrence's, over several steps, and the
     /// bits of a step of that sequence alone.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData(16, 32, true, 1)]
     [InlineData(16, 32, true, 6)]
     [InlineData(16, 48, false, 3)]
@@ -426,7 +425,6 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     [InlineData(3, 6, true, 17)]
     public void ARowOfEverySequenceIsTheRecurrencesRow(int keyHeads, int valueHeads, bool sigmoid, int count)
     {
-        if (!KernelsRun()) return;
         var layer = new Layer(keyHeads, valueHeads, sigmoid);
         using var weights = new Weights(layer);
         Sequence[] sequences = Enumerable.Range(0, count).Select(s => new Sequence(layer, 100 + s)).ToArray();
@@ -466,9 +464,52 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         }
     }
 
+    /// <summary>A GPU whose threadgroups take fewer threads (an M1's or M2's limit falls with the registers a kernel takes) runs the
+    /// step with fewer of them on each head, to the same bits; one that has room for none of the kernels leaves it to ggml's ops.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    [InlineData(16, 32, true, 512, 256, 128)]
+    [InlineData(16, 48, false, 768, 384, 192)]
+    [InlineData(2, 2, true, 256, 128)]
+    public void FewerThreadsAThreadgroupGiveTheSameRows(int keyHeads, int valueHeads, bool sigmoid, params int[] room)
+    {
+        var layer = new Layer(keyHeads, valueHeads, sigmoid);
+        using var weights = new Weights(layer);
+        using Sequence a = new(layer, 7), b = new(layer, 8);
+        float[][] rows = layer.Rows(4, 11);
+        List<float[]> Run(int threads, long served)
+        {
+            List<float[]> all = [];
+            foreach (Sequence s in new[] { a, b }) s.Reset();
+            TSGgml_MetalDeltaNetStepTestThreads(threads);
+            try
+            {
+                Assert.Equal(served, Served(GraphFusion.DeltaNetStep, () =>
+                {
+                    for (int t = 0; t < 2; t++) all.AddRange(Step(layer, weights, [a, b], rows[(2 * t)..(2 * t + 2)], window: false, packed: t == 0));
+                }));
+            }
+            finally { TSGgml_MetalDeltaNetStepTestThreads(0); }
+            foreach (Sequence s in new[] { a, b })
+            {
+                (float[] window, float[] state) = s.Read();
+                all.Add(window);
+                all.Add(state);
+            }
+            return all;
+        }
+        List<float[]> own = Run(0, 2);
+        foreach (int threads in room)
+            foreach (int limit in new[] { threads, 2 * threads - 1 })
+            {
+                List<float[]> values = Run(limit, 2);
+                for (int i = 0; i < own.Count; i++) SameBits(own[i], values[i], $"{limit} threads, values {i}");
+            }
+        Assert.All(Run(room[^1] - 1, 0)[..4], row => Assert.All(row, v => Assert.True(float.IsNaN(v))));
+    }
+
     /// <summary>A prompt's rows, 17 at the least: every row's output is the recurrence's after the rows before it, and the state and the
     /// convolution window they leave are what the next prompt and the steps behind it go on from. Row by row, in single precision.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData(16, 32, 17, 40)]
     [InlineData(2, 4, 100, 33)]
     [InlineData(1, 2, 1100, 17)]
@@ -478,7 +519,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>The same in blocks of 16 rows whose products run on the neural accelerators, in one pass and in several, the last block
     /// full or not: keys, queries and values are rounded to halves once.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNetBlocks)]
     [InlineData(16, 32, 17, 40)]
     [InlineData(2, 4, 100, 33)]
     [InlineData(1, 2, 1300, 17)]
@@ -490,7 +531,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>Between products, as in a model, the projections and the outputs are halves that no pass converts: the rows of the two
     /// projections, their products, the blocks, the outputs and their product are all the nodes there are.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNetBlocks)]
     [InlineData(2, 4, 100, 33)]
     [InlineData(1, 2, 1300, 17)]
     [InlineData(3, 6, 49, 64)]
@@ -500,17 +541,8 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: true, products, 7, 2e-3);
     }
 
-    private bool BlocksRun()
-    {
-        if (!KernelsRun()) return false;
-        if (GgmlMetalStepKernels.PromptBlocksAvailable) return true;
-        output.WriteLine("NOT RUN: this GPU does not take the delta-net kernels in blocks");
-        return false;
-    }
-
     private void PromptsAreTheRecurrence(int keyHeads, int valueHeads, int first, int second, bool blocks, Identities products, int nodes, double bound)
     {
-        if (blocks ? !BlocksRun() : !KernelsRun()) return;
         var layer = new Layer(keyHeads, valueHeads, sigmoid: true);
         using var weights = new Weights(layer);
         using var sequence = new Sequence(layer, 7);
@@ -538,10 +570,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>A head that falls silent after loud values, its keys all alike, forgets them only by the recurrence, and its outputs are
     /// normed: what is left of an error is as large as they are. The blocks' is no larger than what projections off by their own
     /// products' rounding (4.5e-4 of a head's values) make of the exact recurrence.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNetBlocks)]
     public void AHeadFallenSilentKeepsItsRows()
     {
-        if (!BlocksRun()) return;
         var layer = new Layer(2, 4, sigmoid: true);
         using var weights = new Weights(layer);
         using var sequence = new Sequence(layer, 7);
@@ -579,7 +610,7 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>A verify window: every row's output is the recurrence's after the rows before it, with the same bits in a window of
     /// any size, and the state and the convolution window stay as they were. The commit of its first rows then leaves what as many
     /// steps of one row leave, bit for bit, in every layer.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData(16, 32, true, true)]
     [InlineData(16, 48, false, false)]
     [InlineData(2, 8, false, true)]
@@ -587,7 +618,6 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     [InlineData(3, 6, true, true)]
     public void AWindowLeavesItsStateForTheCommit(int keyHeads, int valueHeads, bool sigmoid, bool packed)
     {
-        if (!KernelsRun()) return;
         var layer = new Layer(keyHeads, valueHeads, sigmoid);
         using var weights = new Weights(layer);
         using Sequence first = new(layer, 7), second = new(layer, 8);
@@ -645,14 +675,13 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>Several sequences' verify windows as one node, each of its own rows: every row, state, convolution window and commit is
     /// that of the sequence's window alone, bit for bit, and one commit takes each window's kept rows, whatever they are.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData(16, 32, true, new[] { 4, 4, 4 })]
     [InlineData(16, 48, false, new[] { 2, 9, 5, 16 })]
     [InlineData(2, 8, true, new[] { 16, 2 })]
     [InlineData(1, 1, false, new[] { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 })]
     public void WindowsOfSeveralSequencesAreEachItsOwn(int keyHeads, int valueHeads, bool sigmoid, int[] counts)
     {
-        if (!KernelsRun()) return;
         var layer = new Layer(keyHeads, valueHeads, sigmoid);
         using var weights = new Weights(layer);
         Sequence[] sequences = counts.Select((_, s) => new Sequence(layer, 40 + s)).ToArray();
@@ -702,10 +731,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>A commit that is not the kernels' to run writes nothing and says so: a state that no graph has put on the device, a
     /// window with no row kept or more than it had, another layer's shape, and every commit with the part switched off.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public void ACommitThatIsNotTheKernelsWritesNothing()
     {
-        if (!KernelsRun()) return;
         var layer = new Layer(4, 8, true);
         using var weights = new Weights(layer);
         using Sequence ran = new(layer, 7), never = new(layer, 8);
@@ -729,10 +757,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>A commit left queued on the device: the step after it starts without the host's wait and reads what the commit left, and
     /// the host's copy of the state is taken after it. The device is held up ahead of the commit here, so whoever does not wait for it
     /// reads the state from before.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public void AQueuedCommitIsWhatTheNextStepAndTheHostRead()
     {
-        if (!KernelsRun()) return;
         const int held = 60;
         var layer = new Layer(16, 32, true);
         using var weights = new Weights(layer);
@@ -771,10 +798,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>A graph that needs none of a queued commit's states goes ahead of it, as the draft of the next window does: it is answered
     /// while the device is still held up ahead of the commit, and whoever needs the states then waits for them. Where the graph behind a
     /// commit did need them the next commit is submitted at once.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public void AGraphThatNeedsNothingOfAQueuedCommitGoesAheadOfIt()
     {
-        if (!KernelsRun()) return;
         const int held = 400;
         var layer = new Layer(16, 32, true);
         using var weights = new Weights(layer);
@@ -851,12 +877,61 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
     }
 
+    /// <summary>A commit left queued that the device did not run. What needs its states comes back although the commit's end, which was to
+    /// start it, never came, and has failed: the step behind it, the host's wait, or the step behind a graph that went ahead of it. Whoever
+    /// asks next may be another request, so the backend has failed, as behind a command buffer of ggml-metal's that did.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    [InlineData("a step")]
+    [InlineData("the host")]
+    [InlineData("a step behind another")]
+    public void WhatNeedsAQueuedCommitThatFailedFails(string who)
+    {
+        var layer = new Layer(4, 8, true);
+        using var weights = new Weights(layer);
+        using Sequence sequence = new(layer, 7), apart = new(layer, 8);
+        using var plans = new Kept();
+        float[][] rows = layer.Rows(5, 13);
+        float[] Next() => Step(layer, weights, [sequence], [rows[4]], window: false, packed: true)[0];
+        float[] Apart(int row) => Step(layer, weights, [apart], [rows[row]], window: false, packed: true, kept: plans)[0];
+        void Window(bool wait)
+        {
+            foreach (Sequence s in new[] { sequence, apart }) s.Reset();
+            Apart(0);
+            Step(layer, weights, [sequence], rows[..4], window: true, packed: true);
+            Assert.True(Commit(layer, [sequence], 4, 2, wait));
+        }
+        Window(wait: true);
+        float[] expected = Next(), own = Apart(1);
+        // Behind a commit that a graph needed nothing of, the next one is held back for such a graph to go ahead of it.
+        Window(wait: false);
+        SameBits(own, Apart(1), "a step beside the commit");
+        SameBits(expected, Next(), "the step behind a commit that ran");
+        TSGgml_TestFailQueuedRuns(1);
+        try
+        {
+            Window(wait: false);
+            if (who == "a step behind another")
+            {
+                long ahead = GgmlBasicOps.QueuedRunCounters().Ahead;
+                SameBits(own, Apart(1), "the step that went ahead");
+                Assert.Equal(ahead + 1, GgmlBasicOps.QueuedRunCounters().Ahead);
+            }
+            if (who == "the host") Executor.FinishQueuedWork();
+            else Assert.ThrowsAny<Xunit.Sdk.XunitException>(Next);
+            Assert.True(GgmlBasicOps.HasBackendFailure());
+            Assert.Contains("left queued failed", GgmlBasicOps.BackendFailureText());
+        }
+        finally { TSGgml_TestFailQueuedRuns(0); }
+        Assert.False(GgmlBasicOps.HasBackendFailure());
+        Window(wait: false);
+        SameBits(expected, Next(), "the step behind a commit, the failure forgotten");
+    }
+
     /// <summary>A buffer that a queued commit reads or writes is given back once the commit has run: a command buffer keeps no reference
     /// to it, and one that lost a buffer fails.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public void WhatAQueuedCommitUsesIsGivenBackBehindIt()
     {
-        if (!KernelsRun()) return;
         const int held = 30;
         var layer = new Layer(2, 4, true);
         using var weights = new Weights(layer);
@@ -889,10 +964,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>A step whose rows are still being read when it starts (<see cref="HostTableRead"/>) takes them as they come. Where
     /// the read fails the step fails with the read's reason, and the next one runs.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public unsafe void AStepTakesRowsThatAreStillBeingRead()
     {
-        if (!KernelsRun()) return;
         var layer = new Layer(16, 32, true);
         using var weights = new Weights(layer);
         using Sequence own = new(layer, 7), late = new(layer, 7);
@@ -920,10 +994,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>What the kernels are not written for runs as the region's ops: heads of another width, another convolution, a window
     /// wider than they take or than was saved for, more value heads a key head, and every layer with the part switched off.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public void OtherLayersRunAsTheirOps()
     {
-        if (!KernelsRun()) return;
         long Taken(Layer layer, int rows, bool window)
         {
             using var weights = new Weights(layer);
@@ -953,13 +1026,12 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>Verify windows of a model cut at any row, accepted whole and restored, and decode rows between them. As ggml's ops,
     /// windows that leave their state for the commit answer bit for bit as windows that keep a state after every row, and so do the
     /// regions that the kernels decline; the kernels answer as the ops to rounding (some forty times a layer's in these fixtures).</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData("dense")]
     [InlineData("dense-gqa")]
     [InlineData("qwen4exp")]
     public void AModelsWindowsAnswerAsItsOps(string family)
     {
-        if (!KernelsRun()) return;
         string path = WindowModel(family);
         var kernels = RunWindows(path, family, inPlace: true, regions: true);
         var ops = RunWindows(path, family, inPlace: true, regions: false);
@@ -986,13 +1058,12 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>The verify windows of several requests in one step, each request keeping rows of its own number, and decode rows of
     /// all of them between: one region a layer and one commit for all, and every request's rows answer as the ops do.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData("dense")]
     [InlineData("dense-gqa")]
     [InlineData("qwen4exp")]
     public void SeveralRequestsWindowsAreOneRegionALayerAndOneCommit(string family)
     {
-        if (!KernelsRun()) return;
         string path = WindowModel(family);
         var kernels = RunRequests(path, family, regions: true);
         var ops = RunRequests(path, family, regions: false);
@@ -1115,12 +1186,11 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>A model whose commits stay queued, over the same script, while the device is held up ahead of each: the bits of a
     /// model that waits for every commit, in the logits of every window, decode row and restore after them. Qwen4's rows of its
     /// n-gram table come in while the first layer runs: the bits of steps that read them first.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData("dense")]
     [InlineData("qwen4exp")]
     public void AModelRunsOnBehindItsCommits(string family)
     {
-        if (!KernelsRun()) return;
         string path = WindowModel(family);
         (long runs, long behind, _) = GgmlBasicOps.QueuedRunCounters();
         (long landed, long waited) = GgmlBasicOps.LateInputCounters();
@@ -1150,12 +1220,11 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
 
     /// <summary>A model's drafts go ahead of the commits before them, for one request and for several: the drafts, the logits and the
     /// states of a model that waits for every commit, with the device held up ahead of each.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData(1)]
     [InlineData(3)]
     public void DraftsGoAheadOfTheCommitsBeforeThem(int requests)
     {
-        if (!KernelsRun()) return;
         string target = WindowModel("dense");
         string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, hidden: Qwen35DenseSyntheticModelBuilder.Hidden, layers: 2,
             slidingWindow: 200, dflash2: true, headDim: 128);
@@ -1205,6 +1274,8 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
                 Assert.True(unified.TryForwardUnified(ids, ids.Select((_, r) => new[] { 90 + r }).ToArray(), (int[])length.Clone(), next));
                 for (int r = 0; r < requests; r++, length[r - 1]++) all.Add((float[])next[r].Clone());
             }
+            unified.FinishQueuedWork();   // as the engine's loop does where no step follows
+            Assert.Equal(0, TSGgml_HostReadBarrier());
             return all;
         }
     }
@@ -1212,10 +1283,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>Steps that cannot advance the one before them (a window of another width, a decode row after a window) start before
     /// their rows of the n-gram table are there too, whether their plan is kept or made for them: the bits of steps that read
     /// their rows first.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     public void EveryStepTakesItsRowsWhileItRuns()
     {
-        if (!KernelsRun()) return;
         string path = WindowModel("qwen4exp");
         long landed = GgmlBasicOps.LateInputCounters().Landed;
         var reference = RunWindows(path, "qwen4exp", inPlace: true, regions: true, advance: false);
