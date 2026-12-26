@@ -101,6 +101,9 @@ public sealed record CatalogFile(
     /// </summary>
     public IReadOnlyList<CatalogEarlierRelease> Earlier { get; init; } = Array.Empty<CatalogEarlierRelease>();
 
+    /// <summary>Whether an earlier release had this file's own name, so that a partial file under it may be that one's.</summary>
+    public bool ReplacesSameName => Earlier.Any(e => string.Equals(e.FileName, FileName, StringComparison.Ordinal));
+
     /// <summary>Whether <paramref name="fileName"/> is this file's name, in the current or an earlier release.</summary>
     public bool IsNamed(string? fileName) =>
         string.Equals(FileName, fileName, StringComparison.Ordinal)

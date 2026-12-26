@@ -169,6 +169,46 @@ public sealed class ResumableDownloaderTests : IDisposable
         Assert.Equal("bytes=" + server.RangeHeaders[^1]["bytes=".Length..], server.RangeHeaders[^1]);
     }
 
+    /// <summary>A build of the app that names a newer upload of a file finds what an earlier build had fetched of the old one.
+    /// Gone on from, it is a whole download that fails its check at the end.</summary>
+    [Fact]
+    public async Task ThePartOfAnotherUploadIsNotGoneOnFrom()
+    {
+        byte[] old = Body(2 * 1024 * 1024), body = old.Reverse().ToArray();
+        string dest = Path.Combine(_dir, "upload.bin"), part = ResumableDownloader.PartPath(dest), note = ResumableDownloader.PartNotePath(dest);
+        using (var server = new RangeServer(old) { CutAfterBytes = 700_000, CutResponses = 1 })
+            await Assert.ThrowsAsync<IOException>(() => new ResumableDownloader(maxAttempts: 1)
+                .DownloadAsync(server.Url, dest, old.Length, Sha(old), null, CancellationToken.None));
+        long kept = new FileInfo(part).Length;
+        Assert.InRange(kept, 1, old.Length - 1);
+        Assert.Equal((kept, 0L), (ResumableDownloader.ResumableBytes(dest, Sha(old)), ResumableDownloader.ResumableBytes(dest, Sha(body))));
+
+        using (var server = new RangeServer(body) { CutAfterBytes = 300_000, CutResponses = 1 })
+        {
+            await new ResumableDownloader(maxAttempts: 2).DownloadAsync(server.Url, dest, body.Length, Sha(body), null, CancellationToken.None);
+            Assert.Equal("", server.RangeHeaders[0]);   // from the start; what came of the new upload before the cut is gone on from
+            Assert.StartsWith("bytes=", server.RangeHeaders[1]);
+        }
+        Assert.Equal(body, await File.ReadAllBytesAsync(dest));
+        Assert.False(File.Exists(part) || File.Exists(note));
+    }
+
+    /// <summary>Earlier builds left no note. Their partial file is this upload's, unless the catalog knows another under its name.</summary>
+    [Theory]
+    [InlineData(false, "bytes=1000-")]
+    [InlineData(true, "")]
+    public async Task APartWithoutANoteIsGoneOnFromWhereTheNameHadOneUpload(bool replacesSameName, string range)
+    {
+        byte[] body = Body(300_000);
+        using var server = new RangeServer(body);
+        string dest = Path.Combine(_dir, "unmarked.bin");
+        await File.WriteAllBytesAsync(ResumableDownloader.PartPath(dest), replacesSameName ? new byte[1000] : body[..1000]);
+        await new ResumableDownloader(maxAttempts: 1)
+            .DownloadAsync(server.Url, dest, body.Length, Sha(body), null, CancellationToken.None, replacesSameName);
+        Assert.Equal(range, Assert.Single(server.RangeHeaders));
+        Assert.Equal(body, await File.ReadAllBytesAsync(dest));
+    }
+
     [Fact]
     public async Task RestartsWhenTheServerIgnoresRanges()
     {

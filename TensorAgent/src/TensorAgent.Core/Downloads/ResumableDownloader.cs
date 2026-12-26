@@ -81,11 +81,43 @@ public sealed class ResumableDownloader
     /// <summary>Path of the partial file kept between attempts.</summary>
     public static string PartPath(string destinationPath) => destinationPath + ".part";
 
+    /// <summary>Path of the note beside a partial file: the SHA-256 of the file whose first bytes it holds. The next
+    /// build of the app may name a newer upload of that file, and its bytes do not go on from these.</summary>
+    public static string PartNotePath(string destinationPath) => PartPath(destinationPath) + ".sha256";
+
+    /// <summary>
+    /// How much of the partial file a download of the file with <paramref name="expectedSha256"/> goes on from: all of
+    /// it, or nothing where it is of another upload. Without this a resumed transfer fetched the rest of the file, 24 GB
+    /// at worst, only to fail its check at the end.
+    /// </summary>
+    /// <param name="replacesSameName">An earlier build of the app had another upload under this name. It left no note, so
+    /// a partial file without one may be that upload's and is not gone on from; elsewhere it is.</param>
+    public static long ResumableBytes(string destinationPath, string? expectedSha256, bool replacesSameName = false)
+    {
+        var part = new FileInfo(PartPath(destinationPath));
+        if (!part.Exists)
+            return 0;
+        string note = PartNotePath(destinationPath);
+        bool same = expectedSha256 is null
+            || (File.Exists(note)
+                ? string.Equals(File.ReadAllText(note).Trim(), expectedSha256, StringComparison.OrdinalIgnoreCase)
+                : !replacesSameName);
+        return same ? part.Length : 0;
+    }
+
+    /// <summary>Delete the partial file and its note, the note last: a partial file is never left without the one it had.</summary>
+    public static void DeletePart(string destinationPath)
+    {
+        File.Delete(PartPath(destinationPath));
+        File.Delete(PartNotePath(destinationPath));
+    }
+
     /// <summary>
     /// Download <paramref name="url"/> to <paramref name="destinationPath"/>. An existing
     /// complete file is returned as-is when <paramref name="expectedBytes"/> matches (the
     /// hash is not re-checked: that costs a full read of a 7 GB file on every launch and the
-    /// store verifies once at download time). A <c>.part</c> file is resumed.
+    /// store verifies once at download time). A <c>.part</c> file of the same upload is resumed
+    /// (<see cref="ResumableBytes"/>, which <paramref name="replacesSameName"/> is for).
     /// </summary>
     public async Task DownloadAsync(
         string url,
@@ -93,7 +125,8 @@ public sealed class ResumableDownloader
         long? expectedBytes,
         string? expectedSha256,
         IProgress<DownloadProgress>? progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool replacesSameName = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
@@ -111,7 +144,6 @@ public sealed class ResumableDownloader
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
-        string part = PartPath(destinationPath);
         Exception? last = null;
 
         for (int attempt = 1; attempt <= _maxAttempts; attempt++)
@@ -119,8 +151,9 @@ public sealed class ResumableDownloader
             ct.ThrowIfCancellationRequested();
             try
             {
-                await TransferAsync(url, part, expectedBytes, expectedSha256, progress, ct).ConfigureAwait(false);
-                File.Move(part, destinationPath, overwrite: true);
+                await TransferAsync(url, destinationPath, expectedBytes, expectedSha256, replacesSameName, progress, ct).ConfigureAwait(false);
+                File.Move(PartPath(destinationPath), destinationPath, overwrite: true);
+                TryDelete(PartNotePath(destinationPath));
                 return;
             }
             catch (OperationCanceledException)
@@ -129,7 +162,8 @@ public sealed class ResumableDownloader
             }
             catch (DownloadIntegrityException)
             {
-                TryDelete(part);
+                TryDelete(PartPath(destinationPath));
+                TryDelete(PartNotePath(destinationPath));
                 throw;
             }
             catch (Exception ex) when (attempt < _maxAttempts)
@@ -149,14 +183,15 @@ public sealed class ResumableDownloader
     }
 
     private async Task TransferAsync(
-        string url, string part, long? expectedBytes, string? expectedSha256,
+        string url, string destinationPath, long? expectedBytes, string? expectedSha256, bool replacesSameName,
         IProgress<DownloadProgress>? progress, CancellationToken ct)
     {
-        long offset = File.Exists(part) ? new FileInfo(part).Length : 0;
-        if (expectedBytes is not null && offset > expectedBytes)
+        string part = PartPath(destinationPath);
+        long offset = ResumableBytes(destinationPath, expectedSha256, replacesSameName);
+        if (offset == 0 || expectedBytes is not null && offset > expectedBytes)
         {
-            // Cannot be a prefix of the file we want.
-            File.Delete(part);
+            // Another upload's, or too long to be a prefix of the file we want.
+            DeletePart(destinationPath);
             offset = 0;
         }
 
@@ -185,7 +220,7 @@ public sealed class ResumableDownloader
             // response body we already have IS the full file, so no extra request.
             offset = 0;
             hash?.GetHashAndReset();
-            File.Delete(part);
+            DeletePart(destinationPath);
         }
         if (offset > 0 && response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
         {
@@ -196,7 +231,7 @@ public sealed class ResumableDownloader
                 await VerifyWholeFileAsync(part, expectedSha256, progress, ct).ConfigureAwait(false);
                 return;
             }
-            File.Delete(part);
+            DeletePart(destinationPath);
             throw new IOException(Loc.T("host.download.partialMismatch"));
         }
         response.EnsureSuccessStatusCode();
@@ -212,6 +247,8 @@ public sealed class ResumableDownloader
                 ("expected", expectedBytes.Value.ToString("N0", Loc.Culture))));
         }
 
+        if (expectedSha256 is not null)
+            await File.WriteAllTextAsync(PartNotePath(destinationPath), expectedSha256, ct).ConfigureAwait(false);
         await using (var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
         await using (var file = new FileStream(part, FileMode.Append, FileAccess.Write, FileShare.None, 1 << 20, useAsync: true))
         {

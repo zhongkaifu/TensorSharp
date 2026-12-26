@@ -33,7 +33,11 @@ public static partial class ModelCatalog
         {
             new CatalogFile(CatalogFileRole.Weights, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
                 Hf("unsloth/Qwen4-35B-A3B-GGUF", Qwen4Commit, "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
-                24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
+                24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")
+            {
+                // The first upload differs in the MTP layer alone, and an installed one serves: same name, same size.
+                Earlier = new[] { new CatalogEarlierRelease("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144) },
+            },
             new CatalogFile(CatalogFileRole.WeightsShard, "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
                 Hf("unsloth/Qwen4-35B-A3B-GGUF", Qwen4Commit, "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"),
                 Qwen4NgramTableBytes, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),

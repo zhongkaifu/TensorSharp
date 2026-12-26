@@ -131,6 +131,26 @@ public sealed class EarlierReleaseTests : IDisposable
         Assert.Equal(InstallState.Installed, _store.StateOf(_model));
     }
 
+    /// <summary>The weights keep their name, so what an earlier build had fetched of them may be of the earlier release: it is not
+    /// counted as had, and the download starts over. The draft's name is new, and its partial file is its own.</summary>
+    [Fact]
+    public async Task APartialFileOfAnEarlierReleaseUnderTheSameNameIsStartedOver()
+    {
+        string weights = _store.PathFor(_model, _model.Weights), draft = _store.PathFor(_model, Draft);
+        await System.IO.File.WriteAllBytesAsync(ResumableDownloader.PartPath(weights), new byte[1000]);
+        await System.IO.File.WriteAllBytesAsync(ResumableDownloader.PartPath(draft), _draft.Body[..700]);
+        Assert.Equal((true, false), (_model.Weights.ReplacesSameName, Draft.ReplacesSameName));
+        Assert.Equal(_weights.Body.Length + _draft.Body.Length - 700, _store.RemainingBytes(_model, includeOptional: true));
+
+        await _store.DownloadAsync(_model, null, CancellationToken.None, new[] { CatalogFileRole.Draft });
+
+        Assert.Equal(("", "bytes=700-"), (Assert.Single(_weights.RangeHeaders), Assert.Single(_draft.RangeHeaders)));
+        Assert.Equal(_weights.Body, await System.IO.File.ReadAllBytesAsync(weights));
+        Assert.Equal(_draft.Body, await System.IO.File.ReadAllBytesAsync(draft));
+        Assert.Equal(new[] { "model.gguf", "new-draft.gguf" },
+            Directory.EnumerateFiles(_store.DirectoryFor(_model)).Select(Path.GetFileName).Order());
+    }
+
     /// <summary>The replaced draft is the one that speculates until the new one is whole.</summary>
     [Fact]
     public async Task AFailedDownloadLeavesTheEarlierReleaseInUse()
@@ -180,8 +200,9 @@ public sealed class EarlierReleaseTests : IDisposable
         Assert.False(AgentAppHost.IsLoadedDraftOf(null, old, current));
     }
 
-    /// <summary>The names and sizes the catalog lists: an earlier release is another file than the current one, and a
-    /// required file keeps its name, by which the engine and <see cref="ModelStore.WeightsPath"/> find it.</summary>
+    /// <summary>The names and sizes the catalog lists: a required file keeps its name, by which the engine and
+    /// <see cref="ModelStore.WeightsPath"/> find it. An earlier release that has the current one's size too serves as it does
+    /// (Qwen4's weights), and is listed for its partial files.</summary>
     [Fact]
     public void TheCatalogListsEarlierReleasesTheStoreCanFind()
     {
@@ -195,13 +216,12 @@ public sealed class EarlierReleaseTests : IDisposable
                     listed++;
                     string what = $"{model.Id}/{earlier.FileName}";
                     Assert.True(earlier.Bytes > 0, what);
-                    Assert.False(earlier.FileName == file.FileName && earlier.Bytes == file.Bytes, $"{what} is the current release");
                     Assert.True(file.Optional || earlier.FileName == file.FileName, $"{what}: a required file keeps its name");
                     Assert.DoesNotContain(model.Files, other => !ReferenceEquals(other, file) && other.FileName == earlier.FileName);
                 }
             }
         }
-        // Gemma 4 E2B's weights and projector, and Qwen4's draft.
-        Assert.Equal(3, listed);
+        // Gemma 4 E2B's weights and projector, and Qwen4's trunk and draft.
+        Assert.Equal(4, listed);
     }
 }

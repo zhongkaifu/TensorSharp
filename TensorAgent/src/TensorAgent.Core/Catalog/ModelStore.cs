@@ -259,8 +259,7 @@ public sealed class ModelStore
                 continue;
             if (!NeedsTransfer(directory, file) || SharedCopy(model, file, root) is not null)
                 continue;
-            string part = ResumableDownloader.PartPath(Path.Combine(directory, file.FileName));
-            long have = File.Exists(part) ? new FileInfo(part).Length : 0;
+            long have = ResumableDownloader.ResumableBytes(Path.Combine(directory, file.FileName), file.Sha256, file.ReplacesSameName);
             remaining += Math.Max(0, file.Bytes - have);
         }
         return remaining;
@@ -341,7 +340,8 @@ public sealed class ModelStore
                 var fileProgress = new Progress<DownloadProgress>(p =>
                     progress?.Report(new ModelDownloadProgress(
                         file.FileName, index, pending.Count, baseBytes + p.BytesReceived, total, p.BytesPerSecond, p.Phase)));
-                await _downloader.DownloadAsync(file.Url, path, file.Bytes, file.Sha256, fileProgress, ct).ConfigureAwait(false);
+                await _downloader.DownloadAsync(file.Url, path, file.Bytes, file.Sha256, fileProgress, ct, file.ReplacesSameName)
+                    .ConfigureAwait(false);
                 doneBefore += file.Bytes;
                 Notify(path);
                 RemoveReplacedReleases(directory, file);
@@ -371,7 +371,7 @@ public sealed class ModelStore
             if (string.Equals(earlier.FileName, file.FileName, StringComparison.OrdinalIgnoreCase))
                 continue;
             string replaced = Path.Combine(directory, earlier.FileName);
-            foreach (string path in new[] { replaced, ResumableDownloader.PartPath(replaced) })
+            foreach (string path in new[] { replaced, ResumableDownloader.PartPath(replaced), ResumableDownloader.PartNotePath(replaced) })
             {
                 try
                 {
@@ -752,8 +752,7 @@ public sealed class ModelStore
     {
         string path = PathFor(model, file);
         if (File.Exists(path)) File.Delete(path);
-        string part = ResumableDownloader.PartPath(path);
-        if (File.Exists(part)) File.Delete(part);
+        ResumableDownloader.DeletePart(path);
     }
 
     /// <summary>
@@ -793,15 +792,10 @@ public sealed class ModelStore
 
         // Removed only once the link exists, so a link that fails keeps the part file and
         // the download it falls back to resumes from it instead of starting over.
-        string part = ResumableDownloader.PartPath(path);
-        try
-        {
-            if (File.Exists(part))
-                File.Delete(part);
-        }
+        try { ResumableDownloader.DeletePart(path); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Console.WriteLine($"TensorAgent: could not remove the stale {part}: {ex.Message}");
+            Console.WriteLine($"TensorAgent: could not remove the stale {ResumableDownloader.PartPath(path)}: {ex.Message}");
         }
 
         string size = file.Bytes >= 1L << 30
