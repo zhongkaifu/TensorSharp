@@ -670,9 +670,16 @@ Greedy text is byte-identical to the per-op path on all three; Qwen3.5-0.8B perp
 (ops, parameters, extents, bound host pointers); per-run inputs (activations, positions, masks,
 KV write indices) are outside it. A decode step writes K/V by index (`set_rows`) and attends to
 a window padded to 64 rows on Metal (256 elsewhere) under a mask, so every token of a bucket has
-the same signature: it traces in hash-only mode and replays the cached graph. A cached graph lives as
+the same signature. One recording trace serves a step: its signature finds the cached graph, which is
+replayed, or its program is built. A cached graph lives as
 long as the buffers of the states it binds: a request's window buffers growing, or a conversation's
-caches given back, drop the graphs over those buffers and no others. Copies are emitted
+caches given back, drop the graphs over those buffers and no others. Where a backend can move a graph
+(`GraphCapabilities.RelocatesPlans`: ggml_metal, ggml_cpu) it is kept instead, and a step whose program was
+built for another slot's caches takes it: the state leaves, the results aliased into them and the views of
+both are pointed at the new memory (`IRelocatableGraphPlan.TryRelocate`), nodes, order and compute memory
+stay, and the results are the same bits. The next turn of a conversation, in another slot or in its own
+grown one, used to build every width of window its drafts reached again: two cycles in five of
+Qwen4-35B-A3B's agent tasks, 3 to 4.5 ms each on an M5 Pro. Copies are emitted
 only for strided inputs, and where the backend reads row-contiguous strided views (Metal, CUDA,
 as the fused Qwen graphs already rely on) the Gated DeltaNet's Q/K/V feed the norms and the
 recurrence directly. Qwen3.5-0.8B, `ggml_metal`, after replay: 9,076 / 196.7 tok/s against
@@ -1051,6 +1058,16 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   the first cell that it sees and how many from there on, round the ring's end. `DFlashBlockWindow` fills a block's mask and its spans
   by one rule. `RingKeys` stores the keys and values that a verify step projects for the drafter, every sequence's at once. Drafting
   seven tokens for each of 16 requests takes 7.3 ms instead of 10.1, for 8 requests 4.4 instead of 5.6, for one the same 2.6.
+* **Attention without a mask, and what surrounds a wide product, on ggml_metal:** a picture or sound tower's flash attention over
+  every row was more than half of an encode, because ggml-metal's tensor kernels serve a few head widths alone. `tsg_full_attn`
+  takes heads of 64, 72, 80, 96 or 128 columns from 17 rows on: it rounds the keys and values to halves itself, and each simdgroup
+  carries 16 rows of one head past all keys. In steps of more than 16 rows the kernels of the dense products also take in what each
+  used to cost a pass over the rows: the norm in front (a layer norm or an RMS norm whose half rows the product reads), and the bias, the
+  residual and the GELU behind (`tsg_rows_normed`, `TSG_ROWS_THEN` in `tsg_step_rows.metal`). An op whose result something else reads
+  too is still computed for that reader. A float matrix of 64 tiles of 64 x 64 or more is multiplied where it lies, at 31 TFLOP/s
+  against 24-28 on an M5 Pro. There an encode of 768 x 768 pixels by Qwen4's tower takes 104 ms instead of 284, and one of
+  1024 x 1024 by Qwen3.5-9B's 216 instead of 715, by Gemma 4 E4B's 70 instead of 96 and by Muse Glimmer 1.5's 1,301 instead of
+  2,017. Graphs of several ranks and diffusion graphs keep ggml-metal's attention.
 * **Work nobody waits for, on ggml_metal:** the commit that moves the delta-net states past a verify's kept rows hands the host
   nothing, so it is only queued and the next graph runs behind it, ordered by an `MTLEvent` (`IGraphPlan.RunQueued`,
   `TSGgml_CommitDeltaNetWindows`). It gives way, too: a graph that neither reads nor writes what the queued commits touch, as a rule
