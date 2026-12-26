@@ -464,19 +464,21 @@ namespace TensorSharp.Models
         /// A new cache tensor's allocation-time zero (<see cref="ModelBase.InitializeCacheTensor"/>: a padded window reads cells
         /// no row has written, which must be finite), from row <paramref name="from"/> of each head on: the rows before it are
         /// the ones a copy into the tensor writes next (a grown slot's, a copied one's). Filled whole, a 47K-token slot's growth
-        /// or copy zeroed gigabytes it then overwrote. Nothing where the allocation is zero already, or on MLX.
+        /// or copy zeroed gigabytes it then overwrote. Nothing where the allocation is zero already, on MLX, or where the copy
+        /// writes every row. A block-quantized cache is filled whole except on direct CUDA, the one backend whose fill takes a range
+        /// of its rows.
         /// </summary>
         private void ZeroCacheRows(Tensor t, int from)
         {
             if (t == null || _backend == BackendType.Mlx || t.Storage.TakeAllocationZeroGuarantee()) return;
             long heads = t.Sizes[0], cells = t.Sizes[1];
-            if (from <= 0)
+            if (from >= cells) return;
+            if (from <= 0 || (_backend != BackendType.Cuda && t.ElementType is not (DType.Float32 or DType.Float16)))
             {
                 Ops.Fill(t, 0f);
                 CacheZeroFillBytes += t.Storage.ByteLength;
                 return;
             }
-            if (from >= cells) return;
             // A head's rows past `from` are contiguous: one fill each (a block-quantized row is whole blocks).
             for (long h = 0; h < heads; h++)
             {

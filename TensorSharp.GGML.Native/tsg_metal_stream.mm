@@ -646,6 +646,40 @@ bool metal_stream_zero(ggml_backend* backend, ggml_tensor* const* tensors, int c
     metal_stream_encoded(1);
     return metal_stream_end(/*wait =*/ false, /*leave =*/ true);
 }
+
+bool metal_stream_copy(ggml_backend* backend, const StreamRun* runs, std::size_t count)
+{
+    if (count == 0) return true;
+    if (!metal_stream_begin(backend, nullptr, "copied slot")) return false;
+    {
+        Stream& s = stream();
+        std::lock_guard<std::mutex> lock(s.mu);
+        @autoreleasepool
+        {
+            const auto at = [](const ggml_tensor* t) { return ggml_metal_buffer_get_id(static_cast<ggml_metal_buffer_t>(t->buffer->context), t); };
+            id<MTLBlitCommandEncoder> encoder = [buffer(s) blitCommandEncoder];
+            for (std::size_t i = 0; i < count; i++)
+            {
+                const StreamRun& run = runs[i];
+                const ggml_metal_buffer_id to = at(run.to);
+                if (run.from == nullptr)
+                {
+                    [encoder fillBuffer:(__bridge id<MTLBuffer>) to.metal range:NSMakeRange(to.offs + run.to_offset, run.bytes) value:0];
+                    continue;
+                }
+                const ggml_metal_buffer_id from = at(run.from);
+                [encoder copyFromBuffer:(__bridge id<MTLBuffer>) from.metal
+                           sourceOffset:from.offs + run.from_offset
+                               toBuffer:(__bridge id<MTLBuffer>) to.metal
+                      destinationOffset:to.offs + run.to_offset
+                                   size:run.bytes];
+            }
+            [encoder endEncoding];
+        }
+    }
+    metal_stream_encoded(1);
+    return metal_stream_end();
+}
 } // namespace tsg
 
 // Tests: with `on`, the graphs left queued from here on count as failed on the device, and do not tell the one behind them that they

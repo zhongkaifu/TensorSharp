@@ -41,6 +41,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -1218,6 +1219,18 @@ namespace tsg
         return host_ptr_buffer_capable(backend, dev, ptr, size);
     }
 
+    // `bytes` of host memory as a buffer of the device, or null where it cannot be one. ggml-metal answers memory Metal does not
+    // wrap (pages that are not mapped, or may not be read) with a buffer that has no context: its first use would follow the null
+    // pointer, and so would its own free.
+    static ggml_backend_buffer_t wrap_host_memory(ggml_backend_dev_t dev, void* data, std::size_t bytes)
+    {
+        ggml_backend_buffer_t buffer = ggml_backend_dev_buffer_from_host_ptr(dev, data, bytes, bytes);
+        if (buffer == nullptr || buffer->context != nullptr) return buffer;
+        buffer->iface.free_buffer = nullptr;
+        ggml_backend_buffer_free(buffer);
+        return nullptr;
+    }
+
     // Hint to the OS that the given file-backed mmap region is no longer
     // needed. Pairs with offloadable LRU eviction: once Metal's MTLBuffer
     // wrapper has been freed, calling MADV_DONTNEED tells the kernel it
@@ -1440,7 +1453,7 @@ namespace tsg
             }
         }
 
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, data, bytes, bytes);
+        out_buffer = wrap_host_memory(dev, data, bytes);
         if (out_buffer == nullptr)
             return false;
 
@@ -2563,7 +2576,7 @@ namespace tsg
         std::size_t raw_bytes = static_cast<std::size_t>(desc.raw_bytes);
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         if (!can_use_host_ptr_buffer(backend, dev, desc.data, raw_bytes)) return false;
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, desc.data, raw_bytes, raw_bytes);
+        out_buffer = wrap_host_memory(dev, desc.data, raw_bytes);
         if (out_buffer == nullptr) return false;
 
         ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, raw_bytes / static_cast<std::int64_t>(sizeof(float)));
@@ -2586,7 +2599,7 @@ namespace tsg
         std::size_t raw_bytes = static_cast<std::size_t>(desc.raw_bytes);
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         if (!can_use_host_ptr_buffer(backend, dev, desc.data, raw_bytes)) return false;
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, desc.data, raw_bytes, raw_bytes);
+        out_buffer = wrap_host_memory(dev, desc.data, raw_bytes);
         if (out_buffer == nullptr) return false;
 
         ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, raw_bytes / static_cast<std::int64_t>(sizeof(float)));
@@ -2609,7 +2622,7 @@ namespace tsg
         std::size_t raw_bytes = static_cast<std::size_t>(desc.raw_bytes);
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         if (!can_use_host_ptr_buffer(backend, dev, desc.data, raw_bytes)) return false;
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, desc.data, raw_bytes, raw_bytes);
+        out_buffer = wrap_host_memory(dev, desc.data, raw_bytes);
         if (out_buffer == nullptr) return false;
 
         ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, raw_bytes / static_cast<std::int64_t>(sizeof(float)));
@@ -2634,7 +2647,7 @@ namespace tsg
         std::size_t raw_bytes = static_cast<std::size_t>(desc.raw_bytes);
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         if (!can_use_host_ptr_buffer(backend, dev, desc.data, raw_bytes)) return false;
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, desc.data, raw_bytes, raw_bytes);
+        out_buffer = wrap_host_memory(dev, desc.data, raw_bytes);
         if (out_buffer == nullptr) return false;
 
         ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, raw_bytes / static_cast<std::int64_t>(sizeof(float)));
@@ -2659,7 +2672,7 @@ namespace tsg
         std::size_t raw_bytes = static_cast<std::size_t>(desc.raw_bytes);
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         if (!can_use_host_ptr_buffer(backend, dev, desc.data, raw_bytes)) return false;
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, desc.data, raw_bytes, raw_bytes);
+        out_buffer = wrap_host_memory(dev, desc.data, raw_bytes);
         if (out_buffer == nullptr) return false;
 
         ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, raw_bytes / static_cast<std::int64_t>(sizeof(float)));
@@ -5308,6 +5321,259 @@ TSG_EXPORT int TSGgml_ZeroDeviceCopies(void* const* keys, const std::int64_t* by
     }
     clear_last_error();
     return placed;
+}
+
+// One tensor of a request slot copied into another slot's (TSGgml_CopySlotTensors): the first `head_bytes` of each of its
+// `heads` equal parts, which lie from_bytes / heads apart in the source and to_bytes / heads apart in the target.
+struct TsgSlotTensorCopy
+{
+    void* from;
+    void* to;
+    std::int64_t from_bytes;
+    std::int64_t to_bytes;
+    std::int64_t heads;
+    std::int64_t head_bytes;
+    std::int32_t group;      // device copies made for one group share buffers, which go when the group's last tensor does
+    std::int32_t reserved;
+};
+
+#if defined(TSG_GGML_USE_METAL)
+namespace
+{
+    // Device buffers a copy works with, made side by side: `host` wrapped where it lies, or `size` bytes of new memory. Freed
+    // with this unless taken over.
+    struct CopyBuffers
+    {
+        struct Buffer
+        {
+            std::size_t size = 0;
+            void* host = nullptr;
+            ggml_backend_buffer_t buffer = nullptr;
+        };
+        std::vector<Buffer> all;
+        ggml_backend_dev_t dev = nullptr;
+        ggml_backend_buffer_type_t type = nullptr;
+
+        CopyBuffers() = default;
+        CopyBuffers(const CopyBuffers&) = delete;
+        CopyBuffers& operator=(const CopyBuffers&) = delete;
+        ~CopyBuffers()
+        {
+            for (Buffer& b : all)
+                if (b.buffer != nullptr) ggml_backend_buffer_free(b.buffer);
+        }
+
+        bool make()
+        {
+            // (Each makes its pages the device's, 3 to 7 ms for a slot of 400 MB on one thread.)
+            dispatch_apply_f(all.size(), DISPATCH_APPLY_AUTO, this, [](void* context, std::size_t i) {
+                auto& self = *static_cast<CopyBuffers*>(context);
+                Buffer& b = self.all[i];
+                b.buffer = b.host != nullptr ? wrap_host_memory(self.dev, b.host, b.size)
+                                             : ggml_backend_buft_alloc_buffer(self.type, b.size);
+            });
+            return std::all_of(all.begin(), all.end(), [](const Buffer& b) { return b.buffer != nullptr; });
+        }
+    };
+
+    int copy_slot_tensors(const TsgSlotTensorCopy* copies, int count, bool to_host, std::int64_t host_bytes)
+    {
+        const auto whole_words = [](std::int64_t v) { return v % 4 == 0; };   // (a blit's offsets and lengths)
+        const auto address = [](const void* p) { return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(p)); };
+        for (int i = 0; i < count; ++i)
+        {
+            const TsgSlotTensorCopy& c = copies[i];
+            if (c.from == nullptr || c.to == nullptr || c.heads <= 0 || c.head_bytes <= 0 || c.from_bytes % c.heads != 0
+                || c.to_bytes % c.heads != 0 || c.head_bytes > c.from_bytes / c.heads || c.head_bytes > c.to_bytes / c.heads
+                || !whole_words(c.from_bytes / c.heads) || !whole_words(c.to_bytes / c.heads) || !whole_words(c.head_bytes)
+                || !whole_words(address(c.from)) || !whole_words(address(c.to)))
+                return 0;
+        }
+        // Queued work may still be writing the source, or reading a target that is written in place.
+        host_read_barrier();
+
+        CopyBuffers buffers;
+        buffers.dev = ggml_backend_get_device(g_backend);
+        buffers.type = ggml_backend_get_default_buffer_type(g_backend);
+        const std::size_t alignment = std::max<std::size_t>(ggml_backend_buft_get_alignment(buffers.type), 256);
+        const std::size_t max_size = ggml_backend_buft_get_max_size(buffers.type);
+        constexpr std::size_t kPadding = 4096;   // (past the bytes, as every other route leaves: a later bind compares the allocation's size)
+        const auto slice = [alignment](std::int64_t bytes) { return (static_cast<std::size_t>(bytes) + kPadding + alignment - 1) / alignment * alignment; };
+
+        // Where a side's bytes are: in the device copy the cache has (`buffer`), in buffers.all[at] (from `offset` of a new one), or
+        // only on the host.
+        struct Side
+        {
+            ggml_backend_buffer_t buffer = nullptr;
+            void* data = nullptr;
+            int at = -1;
+            std::size_t offset = 0;
+            bool made = false;
+        };
+        std::vector<Side> from(static_cast<std::size_t>(count)), to(static_cast<std::size_t>(count));
+        {
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            // A tensor's newest bytes are its device copy's where it has one, as a graph that binds it finds them. One of another
+            // size is another tensor's, which had this address before.
+            const auto find = [](void* key, std::int64_t bytes, Side& side) {
+                side.data = key;
+                const auto it = g_host_buffer_cache.find(key);
+                if (it == g_host_buffer_cache.end() || it->second.mode != CachedBufferMode::DeviceCopy) return true;
+                side.buffer = it->second.buffer;
+                side.data = cached_buffer_addr(it->second);
+                return side.data != nullptr && it->second.bytes == static_cast<std::size_t>(bytes);
+            };
+            for (int i = 0; i < count; ++i)
+                if (!find(copies[i].from, copies[i].from_bytes, from[i]) || !find(copies[i].to, copies[i].to_bytes, to[i])
+                    || ((to_host || to[i].buffer == nullptr) && g_host_buffer_cache.count(copies[i].to) != 0))
+                    return 0;
+
+            // The new device copies, several to a buffer. A buffer is freed with the last of its tensors: those that are replaced
+            // apart (a slot's caches when it grows, not its states) do not share one. Nor does a group take one buffer alone: they
+            // are made side by side.
+            constexpr std::size_t kBuffer = std::size_t{ 96 } << 20;
+            std::map<std::int32_t, int> open;
+            for (int i = 0; i < count && !to_host; ++i)
+            {
+                if (to[i].buffer != nullptr) continue;
+                const std::size_t size = slice(copies[i].to_bytes);
+                if (size > max_size) return 0;
+                auto it = open.find(copies[i].group);
+                if (it == open.end() || buffers.all[it->second].size + size > std::min(kBuffer, max_size))
+                {
+                    it = open.insert_or_assign(copies[i].group, static_cast<int>(buffers.all.size())).first;
+                    buffers.all.emplace_back();
+                }
+                to[i].made = true;
+                to[i].at = it->second;
+                to[i].offset = buffers.all[it->second].size;
+                buffers.all[it->second].size += size;
+            }
+        }
+        const std::size_t made = buffers.all.size();
+
+        // Small tensors are the host's to copy (a wrap costs more), and so are targets on the host that begin inside a page: the
+        // device shares no cache line with what lies before them.
+        static const std::int64_t page = sysconf(_SC_PAGESIZE);
+        const auto by_host = [&](const TsgSlotTensorCopy& c) {
+            return c.heads * c.head_bytes <= host_bytes || (to_host && address(c.to) % page != 0);
+        };
+        const auto wrap = [&buffers](std::int64_t bytes, Side& side) {
+            if (side.buffer != nullptr || side.at >= 0) return;
+            side.at = static_cast<int>(buffers.all.size());
+            CopyBuffers::Buffer& b = buffers.all.emplace_back();
+            b.size = static_cast<std::size_t>(bytes);
+            b.host = side.data;
+        };
+        for (int i = 0; i < count; ++i)
+        {
+            if (by_host(copies[i])) continue;
+            wrap(copies[i].from_bytes, from[i]);
+            wrap(copies[i].to_bytes, to[i]);
+        }
+        if (!buffers.make()) return 0;
+        for (std::size_t b = 0; b < made; ++b)
+            ggml_backend_buffer_set_usage(buffers.all[b].buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+        // The runs: a tensor's heads, and zeros in what a new copy holds past them (no kernel reads what the memory held before).
+        std::vector<ggml_tensor> tensors(2 * static_cast<std::size_t>(count));
+        std::vector<StreamRun> runs, by_host_runs;
+        const auto tensor_of = [&buffers](ggml_tensor& t, Side& side, std::int64_t bytes) {
+            if (side.at >= 0) side.buffer = buffers.all[side.at].buffer;
+            if (side.made) side.data = static_cast<char*>(ggml_backend_buffer_get_base(side.buffer)) + side.offset;
+            t = ggml_tensor{};
+            t.type = GGML_TYPE_I8;
+            t.ne[0] = bytes;
+            t.ne[1] = t.ne[2] = t.ne[3] = 1;
+            t.nb[0] = 1;
+            t.nb[1] = t.nb[2] = t.nb[3] = static_cast<std::size_t>(bytes);
+            t.buffer = side.buffer;
+            t.data = side.data;
+            return side.buffer == nullptr || metal_host_visible(&t);
+        };
+        for (int i = 0; i < count; ++i)
+        {
+            const TsgSlotTensorCopy& c = copies[i];
+            ggml_tensor &source = tensors[2 * i], &target = tensors[2 * i + 1];
+            const std::int64_t room = c.to_bytes + (to[i].made ? static_cast<std::int64_t>(kPadding) : 0);
+            if (!tensor_of(source, from[i], c.from_bytes) || !tensor_of(target, to[i], room)) return 0;
+            const std::int64_t from_head = c.from_bytes / c.heads, to_head = c.to_bytes / c.heads;
+            auto& list = by_host(c) ? by_host_runs : runs;
+            for (std::int64_t h = 0; h < c.heads; ++h)
+                list.push_back({ &source, static_cast<std::size_t>(h * from_head), &target, static_cast<std::size_t>(h * to_head),
+                                 static_cast<std::size_t>(c.head_bytes) });
+            for (std::int64_t h = 0; h < c.heads && to[i].made; ++h)
+            {
+                const std::int64_t begin = h * to_head + c.head_bytes, end = h + 1 < c.heads ? (h + 1) * to_head : room;
+                if (end > begin) runs.push_back({ nullptr, 0, &target, static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin) });
+            }
+        }
+        if (!metal_stream_copy(g_backend, runs.data(), runs.size())) return 0;
+        for (const StreamRun& run : by_host_runs)
+            std::memcpy(static_cast<char*>(run.to->data) + run.to_offset, static_cast<const char*>(run.from->data) + run.from_offset, run.bytes);
+        if (made == 0)
+        {
+            clear_last_error();
+            return 1;
+        }
+
+        // The new copies are the targets' from here on: all of them, or none (the caller then goes through the host).
+        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+        for (int i = 0; i < count; ++i)
+            if (to[i].made && g_host_buffer_cache.count(copies[i].to) != 0) return 0;
+        for (int i = 0; i < count; ++i)
+        {
+            if (!to[i].made) continue;
+            CachedHostBuffer entry;
+            entry.buffer = to[i].buffer;
+            entry.bytes = static_cast<std::size_t>(copies[i].to_bytes);
+            entry.buffer_size = slice(copies[i].to_bytes);
+            entry.mode = CachedBufferMode::DeviceCopy;
+            entry.offset = to[i].offset;
+            g_host_buffer_cache[copies[i].to] = entry;
+            g_device_copy_resident_bytes += static_cast<std::int64_t>(entry.buffer_size);
+            ++g_shared_buffer_refs[entry.buffer];
+        }
+        for (std::size_t b = 0; b < made; ++b) buffers.all[b].buffer = nullptr;
+        clear_last_error();
+        return 1;
+    }
+}
+#endif
+
+// A slot's caches and recurrent states copied by the device in one go, on ggml_metal, where a tensor's device copy is host memory
+// too but not the tensor's own. Each source is read where its newest bytes are: its device copy, or the host's bytes of one that
+// has none (a checkpoint no request ran on), wrapped for the copy. The targets are written where they will be read: their
+// device copies, made here for the tensors that have none, or with `to_host` the tensors' own bytes (a slot kept for later).
+// What a new device copy holds past the bytes copied is zeroed.
+//
+// Through the host the same rows were written twice, into the new tensor and again into its device copy when the first graph
+// bound it, and held twice from then on: 24 to 40 and 37 to 53 ms for the 480 MB of a 13K-token prefix of Qwen4-35B-A3B on an
+// M5 Pro, where this takes about 9.
+//
+// Tensors of which at most `host_bytes` move are copied by the host, between the same places.
+//
+// 1: done, and the device has finished. 0: not done (another backend, a tensor bound at another size, no room, a run that is no
+// whole number of words). No tensor has a device copy it did not have, and at most the rows to copy were written, in targets that
+// are written in place: the caller's copy through the host writes them all.
+TSG_EXPORT int TSGgml_CopySlotTensors(const TsgSlotTensorCopy* copies, int count, int to_host, std::int64_t host_bytes)
+{
+#if defined(TSG_GGML_USE_METAL)
+    if (copies == nullptr || count <= 0 || g_backend == nullptr || g_backend_type != BACKEND_TYPE_METAL || multi_device_live())
+        return 0;
+    try
+    {
+        return copy_slot_tensors(copies, count, to_host != 0, host_bytes);
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return 0;
+    }
+#else
+    (void)copies; (void)count; (void)to_host; (void)host_bytes;
+    return 0;
+#endif
 }
 
 // Diagnostic: the host-byte size recorded for `key`'s cached buffer, negated for

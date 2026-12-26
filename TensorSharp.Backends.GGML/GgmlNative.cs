@@ -27,6 +27,16 @@ public enum GgmlBackendType
     Vulkan = 4,
 }
 
+/// <summary>One tensor of a request slot copied into another slot's (<see cref="GgmlBasicOps.CopySlotTensors"/>): the first
+/// <paramref name="HeadBytes"/> of each of its <paramref name="Heads"/> equal parts, which may lie further apart in one tensor than
+/// in the other (a cache of more cells). <paramref name="Group"/>: device copies made for one group share buffers, which are freed
+/// with the group's last tensor.</summary>
+/// <param name="From">The source tensor's host address, by which its device copy is known.</param>
+/// <param name="To">The target tensor's.</param>
+[StructLayout(LayoutKind.Sequential)]
+public readonly record struct SlotTensorCopy(IntPtr From, IntPtr To, long FromBytes, long ToBytes, long Heads, long HeadBytes, int Group,
+    int Reserved = 0);
+
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct GgmlTensorView2D
     {
@@ -2226,6 +2236,10 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CopySlotTensors(SlotTensorCopy* copies, int count, int toHost, long hostBytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial long TSGgml_CachedBufferBytes(IntPtr key);
 
         [LibraryImport(DllName)]
@@ -3295,6 +3309,17 @@ internal enum GgmlIndexReductionOp
                 placed = TSGgml_ZeroDeviceCopies(k, b, keys.Length, f);
             for (int i = 0; i < flags.Length; i++) skipped[i] = flags[i] != 0;
             return placed;
+        }
+
+        /// <summary>
+        /// ggml_metal: a slot's tensors copied into another slot's by the device in one go (<see cref="SlotTensorCopy"/>), each read
+        /// where its newest bytes are and written where they will be read: into the targets' device copies (made here for the ones
+        /// that have none), or into their host bytes with <paramref name="toHost"/>. False where the caller copies through the host.
+        /// </summary>
+        public static unsafe bool CopySlotTensors(ReadOnlySpan<SlotTensorCopy> copies, bool toHost, long hostBytes)
+        {
+            fixed (SlotTensorCopy* c = copies)
+                return TSGgml_CopySlotTensors(c, copies.Length, toHost ? 1 : 0, hostBytes) == 1;
         }
 
         /// <summary>Upload all host bytes of <paramref name="key"/> into its device copy,

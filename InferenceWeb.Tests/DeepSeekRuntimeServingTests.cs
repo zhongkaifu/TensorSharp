@@ -533,6 +533,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         using var _ = KvF16();
         const int maxNew = 24;
         int[] lengths = { 37, 700, 150, 410, 90, 620, 260, 530 };
+        // (Two prompts longer than a piece that end within a round of the model's windows, 512 rows: a step carries both whole.)
+        if (pipelined) lengths[2] = 450;
         int[][] prompts = Enumerable.Range(0, concurrency).Select(r => Tokens(lengths[r], 0x68E31DA4u + (uint)r * 977u)).ToArray();
         var cfg = new SchedulerConfig
         {
@@ -980,6 +982,34 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     {
         using var _ = KvF16();
         CheckpointChecks.AssertCheckpointsContinueExactly(() => Create(fixture, BackendType.Mlx), 0, $"{fixture} mlx", prefix: Tokens(900, 0xBB67AE85u));
+    }
+
+    /// <summary>A clone made with more cells than its source has zeroes past the rows the copy wrote in every cache, the compressed
+    /// ones too: they hold a row per 4 or 128 cells, so what is left unzeroed is the prefix's rows whatever the clone's size.
+    /// Zeroed from the prefix's length in cells on, as the plain caches are, a compressed cache's rows past the source's kept what
+    /// the memory held before, and a padded window reads them.</summary>
+    [Fact]
+    public void AClonesCompressedCachesAreZeroedPastItsRows()
+    {
+        using var _ = KvF16();
+        int[] prompt = Tokens(600, 0x2545F491u);
+        using StandardDecoderModel model = Create("v41", BackendType.Cpu);
+        var slots = (IBatchedPagedModel)model;
+        slots.BindSequenceCache("a");
+        model.Forward(prompt);
+        Assert.True(slots.TryCheckpointActiveCache("shared"));
+        slots.RestorePrimaryCache();
+        var kept = new List<long>();
+        foreach (int cells in new[] { 1024, 4096 })
+        {
+            long filled = model.CacheZeroFillBytes;
+            Assert.True(model.TryCloneRetainedCache("shared", $"clone-{cells}", cells));
+            filled = model.CacheZeroFillBytes - filled;
+            Assert.Equal(cells, model.SlotCapacityForTests($"clone-{cells}"));
+            kept.Add(model.SlotCacheTensorsForTests($"clone-{cells}").Sum(t => t.Storage.ByteLength) - filled);
+        }
+        Assert.True(kept[0] > 0);
+        Assert.Equal(kept[0], kept[1]);
     }
 
     /// <summary>

@@ -587,8 +587,22 @@ A request with pending media still runs its chunk through the model's media path
 
 A slot copy (a shared-prefix checkpoint, or a clone of one) stays on the device where the executor keeps
 separate device copies (`GraphCapabilities.SeparateDeviceCopies`, CUDA). There, syncing the source
-read every cache back at its whole capacity: 134 ms for a 55-token checkpoint. On Metal and the CPU the
-host copy is cheaper, because the device reads the host bytes themselves.
+read every cache back at its whole capacity: 134 ms for a 55-token checkpoint. On the CPU the host copies,
+because graphs compute on the host bytes themselves.
+
+On `ggml_metal` a state's device copy is host memory too, but not the tensor's own, and the device copies all
+of a slot's caches and states in one go (`TSGgml_CopySlotTensors`). Each is read where its newest bytes are: a
+device copy, or the host memory of a checkpoint no request ran on. Each is written where it will be read: into
+the device copies of a request's slot, or into the host memory of a slot kept for later, and the running slot
+is not brought to the host for it. Through the host, a request's clone was written twice, into the new caches
+and into their device copies when the first graph bound them, and held twice while the request ran. For a
+13,035-token prefix of Qwen4-35B-A3B (480 MB) on an M5 Pro that took 24 to 40 and 37 to 53 ms; the copy takes
+about 9 ms.
+
+A clone is made at its request's size (`IPrefixCacheModel.ResolveCloneReservationTokens`: the request's context
+and a verify window), so its first step does not copy the rows again into a longer slot. Direct CUDA sizes slots
+to the device's room instead. Where the device, or the prefix cache's budget, has no room for the whole
+reservation, the clone is only as long as its rows and the first step decides.
 
 Pooled slots keep their device copies. Their states are reset and copied in place (`ResetInPlace`,
 `CopyFromInPlace`: write the host bytes, then upload them into the existing copy), so the graphs cached

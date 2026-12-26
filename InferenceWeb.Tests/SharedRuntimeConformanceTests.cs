@@ -19,6 +19,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace InferenceWeb.Tests;
 
@@ -440,6 +441,66 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         string path = Fixture(family);
         CheckpointChecks.AssertCheckpointsContinueExactly(() => Create(family, path, 1, 1), 1e-6, $"{family} managed");
         CheckpointChecks.AssertCheckpointsContinueExactly(() => Create(family, path, 1, 1, TestGates.PinnedGgmlBackend), 1e-5, $"{family} ggml", deviceCopies: true);
+    }
+
+    /// <summary>A finished request's slot whose newest rows are the device's may have cells in host memory nobody wrote: a copy made
+    /// on the device leaves a new slot's as they were allocated. A clone that goes through the host into that slot and is rewound
+    /// (a request that leaves the conversation half way) uploads its caches whole: past its rows they hold numbers, which a padded
+    /// window reads.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(KvCacheDtype.F16)]
+    [InlineData(KvCacheDtype.F32)]
+    [InlineData(KvCacheDtype.Q8_0)]
+    public void ARewoundCloneUploadsWhatWasWrittenOnMetal(KvCacheDtype kv) => AssertARewoundCloneUploadsWhatWasWritten(BackendType.GgmlMetal, kv);
+
+    /// <summary>Compressed caches are copied through the host there.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ARewoundCloneUploadsWhatWasWrittenOnCuda() => AssertARewoundCloneUploadsWhatWasWritten(BackendType.GgmlCuda, KvCacheDtype.Q8_0);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ARewoundCloneUploadsWhatWasWrittenOnVulkan() => AssertARewoundCloneUploadsWhatWasWritten(BackendType.GgmlVulkan, KvCacheDtype.Q8_0);
+
+    private unsafe void AssertARewoundCloneUploadsWhatWasWritten(BackendType backend, KvCacheDtype kv)
+    {
+        KvCacheDtypeConfig.RestoreForTests(kv, true);
+        string path = Fixture("mistral3", keyLength: 32);   // (a whole block of a quantized row)
+        int[] conversation = Enumerable.Range(0, 20).Select(i => 40 + (i * 11) % 150).ToArray(), other = { 91, 92, 93 };
+        const int common = 12;
+        List<float[]> Branch(ModelBase m) => other.Select(t => (float[])m.Forward(new[] { t }).Clone()).ToList();
+        List<float[]> expected;
+        using (var fresh = Create("mistral3", path, 1, 1, backend))
+        {
+            fresh.ForwardRefill(conversation);
+            Assert.True(fresh.TryTruncateKVCache(common));
+            expected = Branch(fresh);
+        }
+
+        using var model = (StandardDecoderModel)Create("mistral3", path, 1, 1, backend);
+        Assert.Equal(kv, model.KvCacheDtype);
+        var unified = (IUnifiedBatchModel)model;
+        foreach (string id in new[] { "talk", "ended" })
+        {
+            Assert.Equal(0, unified.EnsureSequenceSlot(id, 64));
+            Assert.True(unified.TryForwardUnified(new[] { id }, new[] { conversation }, new[] { 0 }, new float[1][]));
+        }
+        Assert.True(((IPrefixCacheModel)model).TryCaptureCopy("talk", "kept", out _));
+        foreach (Tensor t in model.SlotCacheTensorsForTests("ended"))
+            new Span<byte>((void*)TensorComputePrimitives.GetStoragePointer(t), checked((int)t.Storage.ByteLength)).Fill(0xFF);
+        model.OnSequenceReleased("ended");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        model.InjectedDirectSlotCopyRefusals = 1;
+        int direct = model.DeviceSlotCopies;
+        Assert.True(((IBatchedPagedModel)model).TryCloneRetainedCache("kept", "next"));
+        Assert.Equal((0, direct), (model.SlotPoolForTests.Pooled, model.DeviceSlotCopies));   // into the ended request's slot, by the host
+        Assert.False(((IBatchedPagedModel)model).BindSequenceCache("next"));
+        Assert.True(model.TryTruncateKVCache(common));
+        List<float[]> rows = Branch(model);
+        for (int i = 0; i < expected.Count; i++)
+        {
+            double rel = RelL2(rows[i], expected[i]);
+            Assert.True(rel <= 1e-5, $"{backend} {kv} row {i}: relL2 {rel:E2}");
+        }
     }
 
     /// <summary>A fixed script over one cache: prefill, decode, truncate + refill, reset, prefill.</summary>

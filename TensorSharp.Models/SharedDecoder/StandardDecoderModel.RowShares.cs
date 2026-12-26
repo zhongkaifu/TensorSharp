@@ -550,7 +550,7 @@ namespace TensorSharp.Models
                 _lastMaterializeWantedRoom = true;
                 return false;
             }
-            _slots.Add(requestId, CopySlot(checkpoint, copyCapacity));
+            _slots.Add(requestId, CopySlot(checkpoint, copyCapacity, toRun: true));
             if (donate) ConsumeCheckpoint(payloadKey, checkpoint);
             return true;
         }

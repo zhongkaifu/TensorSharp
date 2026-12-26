@@ -20,7 +20,8 @@ namespace TensorSharp.Models
     /// Shared-prefix checkpoints for every family on the runtime: a copy of a request's whole state
     /// (attention rows and recurrent states) at the boundary every conversation shares, cloned into
     /// each request that starts from it, and written to / read from files so a later process
-    /// running the same weights starts there too. Copies go through the host (rows via the block
+    /// running the same weights starts there too. Copies are made by the device where it holds the rows
+    /// (<see cref="TryCopySlotOnDevice"/>, <see cref="TryCopySlotDirectly"/>), else through the host (rows via the block
     /// transfer, which is right for every KV dtype; states via <see cref="RecurrentState.CopyFrom"/>).
     /// </summary>
     public abstract partial class StandardDecoderModel
@@ -122,11 +123,11 @@ namespace TensorSharp.Models
             // declined where that made no room: the request prefills its prompt. The failure had failed the request: a
             // conversation's next turn after long prompts had filled a ggml_cuda device.
             Slot copy;
-            try { copy = CopySlot(source, copyCapacity); }
+            try { copy = CopySlot(source, copyCapacity, toRun: true); }
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
                 FreeGraphMemory(keepKey: retainedKey);
-                try { copy = CopySlot(source, copyCapacity); }
+                try { copy = CopySlot(source, copyCapacity, toRun: true); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
                 {
                     FreeGraphMemory(keepKey: retainedKey);
@@ -221,10 +222,30 @@ namespace TensorSharp.Models
         internal bool SlotCopiesStayOnDevice => ForceDeviceSlotCopies
             || GraphExecutor is { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } };
 
+        /// <summary>One ggml_metal device: a tensor's device copy is host memory too, if not the tensor's own, and the device copies
+        /// between the two in one go (<see cref="TryCopySlotDirectly"/>).</summary>
+        internal bool CopiesSlotsDirectly => _backend == BackendType.GgmlMetal && _mesh.IsSingleDevice && LayerSplitGroup == null
+            && !ForceDeviceSlotCopies && !DirectSlotCopiesDisabledForTests && GraphExecutor is { Capabilities.BindsHostPointers: true };
+
+        /// <summary>Tests: slot copies on ggml_metal go through the host (the reference a direct copy is compared with).</summary>
+        internal bool DirectSlotCopiesDisabledForTests { get; set; }
+
+        /// <summary>Slots copied or grown by <see cref="TryCopySlotDirectly"/> (tests check the route engaged).</summary>
+        internal int DirectSlotCopies { get; private set; }
+
+        /// <summary>Tensors of which at most this many bytes move are the host's to copy in <see cref="TryCopySlotDirectly"/> (tests:
+        /// 0, the device copies all of them).</summary>
+        internal long HostCopiedTensorBytes { get; set; } = 256 << 10;
+
+        /// <summary>Direct slot copies that find no room, as when the device has none for the target's buffers (tests).</summary>
+        internal int InjectedDirectSlotCopyRefusals { get; set; }
+
         /// <summary>A deep copy of <paramref name="source"/> sized for <paramref name="capacityTokens"/>.</summary>
         /// <param name="runSlotFirst">A request will run on the copy: a pooled slot a request ran on (its recordings adopted
         /// where they are) before a spare.</param>
-        private Slot CopySlot(Slot source, int capacityTokens, bool runSlotFirst = false)
+        /// <param name="toRun">A request will run on the copy (<paramref name="runSlotFirst"/> says so too); otherwise it is kept
+        /// for later, in pageable host memory where the copy has the choice.</param>
+        private Slot CopySlot(Slot source, int capacityTokens, bool runSlotFirst = false, bool toRun = false)
         {
             if (InjectedSlotCopyAllocationFailures > 0)
             {
@@ -233,7 +254,7 @@ namespace TensorSharp.Models
             }
             SlotCopies++;
             _slotMutationDepth++;
-            try { return CopySlotCore(source, capacityTokens, runSlotFirst); }
+            try { return CopySlotCore(source, capacityTokens, runSlotFirst, toRun || runSlotFirst); }
             finally { _slotMutationDepth--; }
         }
 
@@ -254,19 +275,25 @@ namespace TensorSharp.Models
             }
         }
 
-        private Slot CopySlotCore(Slot source, int capacityTokens, bool runSlotFirst)
+        private Slot CopySlotCore(Slot source, int capacityTokens, bool runSlotFirst, bool toRun)
         {
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
             // A pooled slot's caches and states are overwritten whole and keep their device copies (cached graphs
             // bind them), so the host route writes them in place.
             Slot slot = TakePooledSlot(capacity, mustFit: true, spare: !runSlotFirst);
-            bool inPlace = slot != null;
-            if (slot != null) slot.DeviceCopiesRefused = false;   // (the copy's own binding finds the room or fails)
+            bool pooled = slot != null, inPlace = pooled, direct = CopiesSlotsDirectly && source.Length > 0, toHost = !pooled && !toRun;
+            if (slot?.DeviceCopiesRefused == true)
+            {
+                slot.DeviceCopiesRefused = false;   // (the copy's own binding finds the room, and uploads the host's memory, or fails)
+                ZeroHostRowsPast(slot, source.Length);
+            }
             if (slot == null)
             {
                 slot = new Slot { Capacity = capacity, Recurrent = _anyRecurrent ? NewRecurrentStates() : null };
-                // The copy writes rows [0, length): where slots are sized to the device's room only the rows past them are zeroed.
-                (slot.K, slot.V) = AllocateCaches(capacity, SizesSlotsToRoom ? source.Length : 0);
+                // The copy writes rows [0, length): only the rows past them are zeroed. (One the device makes into the new
+                // tensors' device copies leaves the host's bytes of those rows as they were allocated, or of all: the slot's
+                // newest bytes are then the device's, and stay so until all of them are brought to the host.)
+                (slot.K, slot.V) = AllocateCaches(capacity, direct && !toHost ? capacity : source.Length);
             }
             slot.Length = source.Length;
             slot.Reached = source.Reached;   // (a ring is copied whole, cells in place)
@@ -274,6 +301,17 @@ namespace TensorSharp.Models
             slot.DraftFollowed = -1;   // the copy has no carry
             slot.RopeDelta = source.RopeDelta;
             slot.ReplaySkipped = source.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
+            if (direct)
+            {
+                if (TryCopySlotDirectly(source, slot, states: true, toHost))
+                {
+                    AfterDeviceCopies(source, slot);
+                    slot.DeviceDirty = !toHost;
+                    if (!toHost) DeviceSlotCopies++;
+                    return slot;
+                }
+                if (!pooled && !toHost) ZeroHostRowsPast(slot, source.Length);
+            }
             try
             {
                 if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
@@ -299,6 +337,10 @@ namespace TensorSharp.Models
                 PrimeDeviceCopies(slot, overwritten: true);
                 inPlace = true;
             }
+            // Past the rows, a pooled slot's device copies hold cells its graphs may read, and its host memory what was there when a
+            // copy made on the device left it unwritten: called the newest, a rewind uploaded that.
+            bool onDevice = pooled && DeviceCopiesResident(slot);
+            if (pooled && !onDevice && KeepsDeviceCopies && (_mesh.TensorParallel == 1 || RankedSlotCopies)) ZeroHostRowsPast(slot, source.Length);
             CopyRowsOnHost(source.K, slot.K, source.Length, inPlace);
             CopyRowsOnHost(source.V, slot.V, source.Length, inPlace);
             bool kept = true;
@@ -311,9 +353,18 @@ namespace TensorSharp.Models
                             else slot.Recurrent[l][r].CopyFrom(source.Recurrent[l][r]);
                         }
             if (!kept) ClearGraphCache();
-            // Its device copies hold what the host does now.
-            slot.DeviceDirty = false;
+            slot.DeviceDirty = onDevice;
             return slot;
+        }
+
+        /// <summary>The host's memory of <paramref name="slot"/>'s caches is zeroed past their first <paramref name="rows"/> cells: a
+        /// graph is about to have it uploaded, and a padded window reads cells no row has written, which must be finite.</summary>
+        private void ZeroHostRowsPast(Slot slot, int rows)
+        {
+            foreach (Tensor[][] caches in new[] { slot.K, slot.V })
+                for (int e = 0; e < caches.Length; e++)
+                    if (caches[e] is { } entry)
+                        foreach (Tensor t in entry) ZeroCacheRows(t, e >= TotalLayers ? ExtraCacheDataRows(e, rows) : rows);
         }
 
         /// <summary>
@@ -322,15 +373,13 @@ namespace TensorSharp.Models
         /// between the two slots' device copies, and the target is left device-current. Syncing the source to the
         /// host instead read back every cache at its whole capacity (134 ms for a 55-token prompt's checkpoint on
         /// CUDA). False (nothing copied) where the copy goes through the host: a host-current source, an executor
-        /// that binds no host memory, a device that reads the host bytes themselves (Metal's shared buffers, the CPU:
-        /// a memcpy there took 4.4 ms for Qwen3.6-35B-A3B's 54-token checkpoint on an M5 Pro, a copy program binding
-        /// the new slot's 40 buffers 8.7 ms), tensor-parallel caches outside per-rank graphs, quantized rows or a state
-        /// graphs do not bind. Per-rank tensor-parallel graphs copy each rank's share on its own device: through the host,
+        /// that binds no host memory, one that computes on the host bytes themselves (the CPU), tensor-parallel caches outside
+        /// per-rank graphs, quantized rows or a state graphs do not bind. (On ggml_metal <see cref="TryCopySlotDirectly"/> comes
+        /// first, which needs no graph over the new slot's buffers.) Per-rank tensor-parallel graphs copy each rank's share on its own device: through the host,
         /// Qwen3.5-9B's 3.6K-token checkpoint on 2x A40 took 172 ms of the prompt's 1.2 s.
         /// </summary>
         /// <param name="targetBound">The target is a pooled slot whose buffers the device already holds: the copy
-        /// program binds nothing new, and costs less than a host copy on a device that reads host bytes too (Metal:
-        /// a 54-token checkpoint of Qwen3.6-35B-A3B).</param>
+        /// program binds nothing new, and costs less than a host copy without separate device copies too.</param>
         private bool TryCopySlotOnDevice(Slot source, Slot target, bool targetBound)
         {
             if (source.Length <= 0 || (_mesh.TensorParallel != 1 && !RankedSlotCopies)
@@ -352,14 +401,78 @@ namespace TensorSharp.Models
             if (!targetBound) PrimeDeviceCopies(target, overwritten: true);
 
             RunSlotCopies(source, target, source.Length, kvType, executor, states: true);
-            if (_anyRecurrent)
-                for (int l = 0; l < source.Recurrent.Length; l++)
-                    if (source.Recurrent[l] != null)
-                        for (int rank = 0; rank < source.Recurrent[l].Length; rank++)
-                            target.Recurrent[l][rank].AfterDeviceCopy(source.Recurrent[l][rank]);
+            AfterDeviceCopies(source, target);
             target.DeviceDirty = true;
             DeviceSlotCopies++;
             return true;
+        }
+
+        /// <summary>What <paramref name="source"/>'s states keep on the host, after the device copied what graphs bind of them.</summary>
+        private void AfterDeviceCopies(Slot source, Slot target)
+        {
+            if (!_anyRecurrent) return;
+            for (int l = 0; l < source.Recurrent.Length; l++)
+                if (source.Recurrent[l] != null)
+                    for (int rank = 0; rank < source.Recurrent[l].Length; rank++)
+                        target.Recurrent[l][rank].AfterDeviceCopy(source.Recurrent[l][rank]);
+        }
+
+        /// <summary>
+        /// ggml_metal: rows [0, length) of every cache of <paramref name="source"/>, and with <paramref name="states"/> what graphs
+        /// bind of its recurrent states, copied by the device in one go into <paramref name="target"/>. Each tensor is read where its
+        /// newest bytes are, a device copy or the host memory of a checkpoint no request ran on, and written where it will be read:
+        /// into the target's device copies, made here for a new slot's, or with <paramref name="toHost"/> into its host memory, for a
+        /// slot kept for later. The source stays as it is, neither brought to the host nor uploaded.
+        /// <para>Through the host a request's clone of a shared prefix was written twice, into the new caches and again into their
+        /// device copies when its first graph bound them, and held twice for as long as it ran: Qwen4-35B-A3B on an M5 Pro, a prefix
+        /// of 13K tokens (480 MB), 24-40 and 37-53 ms, where the copy takes about 9. A growth brought the whole slot down first.</para>
+        /// False where nothing was copied: the caller goes through the host.
+        /// </summary>
+        private bool TryCopySlotDirectly(Slot source, Slot target, bool states, bool toHost)
+        {
+            if (source.Length <= 0) return false;
+            if (InjectedDirectSlotCopyRefusals > 0)
+            {
+                InjectedDirectSlotCopyRefusals--;
+                return false;
+            }
+            var copies = new List<SlotTensorCopy>();
+            AddCaches(source.K, target.K);
+            AddCaches(source.V, target.V);
+            if (states && source.Recurrent != null)
+                for (int l = 0; l < source.Recurrent.Length; l++)
+                    for (int r = 0; r < (source.Recurrent[l]?.Length ?? 0); r++)
+                    {
+                        if (source.Recurrent[l][r] is not { } state) continue;
+                        Tensor[] from = state.GraphTensors, to = target.Recurrent[l][r].GraphTensors;
+                        if (from == null || to == null || from.Length != to.Length) return false;   // (a state graphs do not bind)
+                        for (int i = 0; i < from.Length; i++)
+                        {
+                            long bytes = from[i].ElementCount() * sizeof(float);
+                            if (to[i].ElementCount() * sizeof(float) != bytes) return false;   // (made for another verify window)
+                            copies.Add(new SlotTensorCopy(TensorComputePrimitives.GetStoragePointer(from[i]),
+                                TensorComputePrimitives.GetStoragePointer(to[i]), bytes, bytes, 1, bytes, Group: 1));
+                        }
+                    }
+            if (!GgmlBasicOps.CopySlotTensors(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies), toHost, HostCopiedTensorBytes))
+                return false;
+            NoteDeviceMemoryChanged();
+            DirectSlotCopies++;
+            return true;
+
+            // (Each by its own cells: a sliding-window ring past its first lap moves whole, its cells in place, and a compressed cache
+            // the rows both sides hold.)
+            void AddCaches(Tensor[][] from, Tensor[][] to)
+            {
+                for (int e = 0; e < from.Length; e++)
+                {
+                    if (from[e]?[0] is not { } f) continue;
+                    Tensor t = to[e][0];
+                    long heads = f.Sizes[0], cells = f.Sizes[1], rows = Math.Min(source.Length, Math.Min(cells, t.Sizes[1]));
+                    copies.Add(new SlotTensorCopy(TensorComputePrimitives.GetStoragePointer(f), TensorComputePrimitives.GetStoragePointer(t),
+                        f.Storage.ByteLength, t.Storage.ByteLength, heads, f.Storage.ByteLength / heads / cells * rows, Group: 0));
+                }
+            }
         }
 
         /// <summary>One copy program per (stage, rank): rows [0, <paramref name="rows"/>) of every cache entry from
@@ -432,34 +545,47 @@ namespace TensorSharp.Models
         /// Grow a slot's caches to <paramref name="capacity"/> cells on the device: new caches whose device copies are
         /// zero-filled there, the rows copied device to device, the states left as they are. Through the host, a clone
         /// that a request's reservation grew downloaded every row and uploaded them again at its next graph (Qwen3.5-9B,
-        /// ggml_cuda, a 16K-token reuse: about 0.3 s more than the host clone it replaced). False (nothing changed)
-        /// where the executor keeps no separate device copies or the rows are not on the device.
+        /// ggml_cuda, a 16K-token reuse: about 0.3 s more than the host clone it replaced). On ggml_metal the device copies
+        /// them wherever they are (<see cref="TryCopySlotDirectly"/>). False (nothing changed) where the executor keeps no
+        /// separate device copies or the rows are not on the device.
         /// </summary>
         private bool TryGrowSlotOnDevice(Slot slot, int capacity)
         {
-            if (slot.Length <= 0 || (_mesh.TensorParallel != 1 && !RankedSlotCopies)
-                || GraphExecutor is not { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } } executor)
-                return false;
+            if (slot.Length <= 0) return false;
+            IGraphExecutor executor = GraphExecutor;
+            bool direct = CopiesSlotsDirectly;
             int kvType = KvGgmlType(_kvCacheDtype.ToDType());
-            if (kvType != GraphFormat.F32 && kvType != GraphFormat.F16) return false;
-            if (!slot.DeviceDirty && !DeviceCopiesResident(slot)) return false;
+            if (!direct && ((_mesh.TensorParallel != 1 && !RankedSlotCopies)
+                || executor is not { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } }
+                || (kvType != GraphFormat.F32 && kvType != GraphFormat.F16)
+                || (!slot.DeviceDirty && !DeviceCopiesResident(slot))))
+                return false;
             if (InjectedSlotGrowthAllocationFailures > 0)
             {
                 InjectedSlotGrowthAllocationFailures--;
                 throw new InvalidOperationException($"{Config.Architecture} slot copy failed: graph builder: failed to allocate the graph's compute memory. (injected)");
             }
-            (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity);
+            (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity, direct ? capacity : 0);
             var grown = new Slot { Capacity = capacity, K = k, V = v };
+            bool copied = false;
             try
             {
-                PrimeDeviceCopies(grown, overwritten: true);
-                RunSlotCopies(slot, grown, slot.Length, kvType, executor, states: false);
+                if (direct)
+                {
+                    copied = TryCopySlotDirectly(slot, grown, states: false, toHost: false);
+                }
+                else
+                {
+                    PrimeDeviceCopies(grown, overwritten: true);
+                    RunSlotCopies(slot, grown, slot.Length, kvType, executor, states: false);
+                    copied = true;
+                }
             }
-            catch
+            finally
             {
-                foreach (Tensor t in AllCacheTensors(k).Concat(AllCacheTensors(v))) { InvalidateTensorDeviceCache(t); t.Dispose(); }
-                throw;
+                if (!copied) foreach (Tensor t in AllCacheTensors(k).Concat(AllCacheTensors(v))) { InvalidateTensorDeviceCache(t); t.Dispose(); }
             }
+            if (!copied) return false;
             ForgetGraphsOfGrowing(slot);
             foreach (Tensor t in AllCacheTensors(slot.K)) { InvalidateTensorDeviceCache(t); t.Dispose(); }
             foreach (Tensor t in AllCacheTensors(slot.V)) { InvalidateTensorDeviceCache(t); t.Dispose(); }

@@ -110,9 +110,9 @@ namespace TensorSharp.Graph
         /// address); otherwise by the leaf's object (<see cref="GraphNode.Handle"/>), and a leaf's
         /// <see cref="GraphNode.Data"/> is only an identity.</summary>
         public bool BindsHostPointers { get; init; }
-        /// <summary>A leaf bound by its host bytes is computed on through a separate device copy, moved to and from
-        /// the host by syncs; false where the device reads the host bytes themselves (Metal's shared buffers, the
-        /// CPU), so a host copy of them moves nothing across.</summary>
+        /// <summary>A leaf bound by its host bytes is computed on through a copy in the device's own memory, moved to and from
+        /// the host by syncs; false where the device computes in memory the host reads too: the host bytes themselves (the CPU;
+        /// weights on Metal), or for a state on Metal a copy of them in a shared buffer.</summary>
         public bool SeparateDeviceCopies { get; init; }
         /// <summary><see cref="GraphOp.ByteLookup"/> expands packed bytes on the device in an ordinary single-device graph.</summary>
         public bool DeviceByteLookup { get; init; }

@@ -158,12 +158,38 @@ namespace TensorSharp.Models
             return new PayloadFootprint(slot.Length, slot.Capacity, vector, PositionDelta: 0);
         }
 
-        public ResourceVector EstimateCloneBytes(string payloadKey, int targetTokens)
+        public ResourceVector EstimateCloneBytes(string payloadKey, int targetTokens) => EstimateCloneBytes(payloadKey, targetTokens, 0);
+
+        public ResourceVector EstimateCloneBytes(string payloadKey, int targetTokens, int requiredContextTokens)
         {
             if (!TryGetRetained(payloadKey, out Slot slot)) return default;
-            long bytes = CloneBytes(slot, targetTokens);
+            long bytes = CloneBytes(slot, Math.Max(targetTokens, requiredContextTokens));
             bool host = SlotBytesAreHostMemory;
             return new ResourceVector { HostKv = host ? bytes : 0, DeviceKv = host ? 0 : bytes };
+        }
+
+        /// <summary>
+        /// The cells a clone is made with: what its request's first step asks of its slot, the reservation and a verify window
+        /// past it, in the whole steps a slot grows by (<see cref="EnsureSlotCapacity"/>). Made as long as the prefix alone, the
+        /// slot grew in that step: its caches were allocated again and every row was copied a second time. Eight requests behind
+        /// one 13K-token system prompt (Qwen4-35B-A3B on an M5 Pro, 395 MB a slot) each spent 24 ms on the clone and 23 ms more
+        /// on its growth, one after the other, before the step that read their questions.
+        /// <para>Zero, a clone as long as its rows, where the copy has a target of its own (<see cref="SizesSlotsToRoom"/>) and
+        /// where the device or the cache's budget has no room for the whole reservation as it stands: the first step then grows
+        /// the slot or the request waits with its prefix (<see cref="EnsureRoomForGrowth"/>), where a clone that found no room
+        /// would be declined and the prompt read again.</para>
+        /// </summary>
+        public int ResolveCloneReservationTokens(string payloadKey, int requiredContextTokens)
+        {
+            if (requiredContextTokens <= 0 || SizesSlotsToRoom || !TryGetRetained(payloadKey, out Slot slot)) return 0;
+            int cells = ReservationCapacity(Math.Max(slot.Length, requiredContextTokens) + (long)BatchedSpecWindow(1));
+            // (A pooled slot that holds them has its memory on the device; the cache's budget counts the clone like any other.)
+            bool pooled = _slotPool?.Exists(p => p.Capacity >= cells && !p.DeviceCopiesDropped) == true;
+            if (!pooled && AdmitsSlotsByDeviceMemory && SlotShortage(cells) > 0) return 0;
+            ResourceVector bytes = EstimateCloneBytes(payloadKey, slot.Length, cells);
+            foreach (ResourceClass cls in new[] { ResourceClass.HostKv, ResourceClass.DeviceKv })
+                if (bytes[cls] > 0 && QuerySpareBytes(cls) is >= 0 and var spare && bytes[cls] > spare) return 0;
+            return cells;
         }
 
         /// <summary>

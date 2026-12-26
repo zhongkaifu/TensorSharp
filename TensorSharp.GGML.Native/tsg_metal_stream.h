@@ -103,6 +103,20 @@ void metal_stream_reset();
 // a tensor is no whole number of words.
 bool metal_stream_zero(ggml_backend* backend, ggml_tensor* const* tensors, int count);
 
+// A run of bytes from one tensor's buffer to another's, or zeros where there is no `from`. Offsets and lengths in whole words.
+struct StreamRun
+{
+    const ggml_tensor* from;
+    std::size_t from_offset;
+    const ggml_tensor* to;
+    std::size_t to_offset;
+    std::size_t bytes;
+};
+
+// Copies the runs on the device, behind the work queued before them, and waits for all of it. False when the stream does not open
+// (nothing was done), or when the device failed.
+bool metal_stream_copy(ggml_backend* backend, const StreamRun* runs, std::size_t count);
+
 // Tests: a graph ended without a wait (TSGgml_GraphRunQueued) first makes the device wait this long, so that host code which
 // reads its results without waiting for it reads the old ones. 0: as submitted.
 void metal_stream_delay_queued(int milliseconds);

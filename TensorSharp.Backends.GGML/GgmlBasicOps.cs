@@ -1215,6 +1215,18 @@ namespace TensorSharp.GGML
             return all;
         }
 
+        /// <summary>
+        /// ggml_metal: a slot's caches and recurrent states copied into another slot's by the device in one go, each read where its
+        /// newest bytes are (its device copy, else the host's) and written where they will be read: into the targets' device copies,
+        /// made here for the tensors that have none, or into their own bytes with <paramref name="toHost"/>, for a slot kept for
+        /// later. What a new device copy holds past the bytes copied is zeros. False (nothing changed but targets written in place)
+        /// on another backend and wherever the caller has to copy through the host.
+        /// </summary>
+        /// <param name="hostBytes">Tensors of which at most this many bytes move are copied by the host, between the same places: making
+        /// a buffer over a small tensor's memory costs more than its copy.</param>
+        public static bool CopySlotTensors(ReadOnlySpan<SlotTensorCopy> copies, bool toHost, long hostBytes = 256 << 10)
+            => GgmlNative.CopySlotTensors(copies, toHost, hostBytes);
+
         /// <summary>A source the zero-filling copy names but never reads (it copies no range).</summary>
         private static readonly IntPtr ZeroCopySource = Marshal.AllocHGlobal(1);
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
