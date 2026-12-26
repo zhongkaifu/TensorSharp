@@ -94,6 +94,104 @@ public partial class RadixHolderEngineTests
         Assert.True(next.FirstScheduledAt <= other.FirstScheduledAt);
     }
 
+    /// <summary>
+    /// A model that keeps a finished conversation only in the cache it computes in: whatever runs next takes that state's place. The
+    /// conversation's next turn, 30 new tokens, goes before a prompt of 20 that shares nothing and came earlier. That one went
+    /// first for its ten tokens less, and the turn computed the whole conversation again. (Beside a running request the state is
+    /// gone already: they go by what is left again.)
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheLiveConversationsNextTurn_GoesBeforeAShorterPrompt(bool besideAnother)
+    {
+        OracleModel Model() => new(new OracleTraits
+        {
+            Name = "primary", Class = FamilyClass.S, EndState = EndStateSupport.None,
+            Pages = PageSupport.None, Truncation = TruncationKind.Any, PrimaryResident = true,
+        }, 8);
+        using var engine = new InferenceEngine(Model(), Configuration());
+        var first = Request("first", Text(1, 160));
+        await Run(engine, first);
+        List<int> turn = first.PromptTokens.Concat(first.OutputTokens).Take(first.NumComputedTokens).Concat(Text(2, 30)).ToList();
+        var order = new List<string>();
+        engine.ScheduledForTests = output =>
+        {
+            lock (order)
+                foreach (ScheduledSequenceWork work in output.ScheduledWork)
+                    if (!order.Contains(work.Sequence.RequestId)) order.Add(work.Sequence.RequestId);
+        };
+        var gate = engine.ComputeGate = new ComputeGate();
+        gate.Close();
+        var requests = new List<SequenceState> { Request("shorter", Text(3, 20), "another"), Request("next", turn) };
+        if (besideAnother) requests.Insert(0, Request("running", Text(4, 5), "running"));
+        List<InferenceRequestHandle> handles = requests.Take(besideAnother ? 1 : 0).Select(request => engine.SubmitRequest(request)).ToList();
+        if (besideAnother)
+        {
+            gate.Open();
+            Assert.True(await handles[0].Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+            gate.Close();
+        }
+        handles.AddRange(requests.Skip(handles.Count).Select(request => engine.SubmitRequest(request)));
+        gate.Open();
+        foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        if (!besideAnother)
+        {
+            lock (order) Assert.Equal(new[] { "next", "shorter" }, order);
+            Assert.Equal(first.NumComputedTokens, requests[^1].PrefixCacheReusedTokens);
+        }
+        foreach (SequenceState request in requests)
+        {
+            using var cold = new InferenceEngine(Model(), Configuration(false));
+            var alone = Request("cold", request.PromptTokens.ToList());
+            await Run(cold, alone);
+            Assert.Equal(alone.OutputTokens, request.OutputTokens);
+        }
+    }
+
+    /// <summary>
+    /// A conversation's next turn, alone when it came: 20 tokens to compute of 620. Its answer began when an even share of the steps would
+    /// have begun it, too, so beside a long prompt that arrives later it has half of each prompt step's time. Its share had
+    /// counted the whole conversation: for as long as that lasted it passed for an answer that had begun early, with a twentieth.
+    /// </summary>
+    [Fact]
+    public async Task AnAnswerBehindACachedConversation_HasItsWholeTurn()
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), new SchedulerConfig
+        {
+            BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, StopRepetition = false,
+        });
+        var first = Request("first", Text(1, 600));
+        await Run(engine, first);
+
+        // (The engine has nothing to do, and leaves its scheduler alone.)
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        var turn = new SequenceState("turn", first.PromptTokens.Concat(first.OutputTokens).Take(first.NumComputedTokens).Concat(Text(2, 20)).ToList(),
+            4096, 8, SamplingConfig.Greedy, cacheScope: "conversation");
+        scheduler.Submit(turn);
+        Assert.Equal(new[] { ("turn", 20) }, Step(20));
+        Assert.Equal(first.NumComputedTokens, turn.PrefixCacheReusedTokens);
+        scheduler.Submit(new SequenceState("long", Text(3, 12_000), 4, 8, SamplingConfig.Greedy, cacheScope: "long"));
+        Assert.Equal(new[] { ("turn", 1) }, Step(20));   // (a twentieth of its own prompt's step is owed to it)
+        Assert.Equal("long", Assert.Single(Step(350)).Id);
+        int answers = 0;
+        for (; Step(20) is [("turn", 1)]; answers++) Assert.True(answers < 100, "the prompt gets no turn");
+        Assert.Equal(9, answers);   // (175 ms, 20 each)
+
+        (string Id, int Tokens)[] Step(double milliseconds)
+        {
+            SchedulerOutput output = scheduler.Schedule();
+            foreach (ScheduledSequenceWork work in output.ScheduledWork)
+            {
+                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+                if (work.Sequence.NumComputedTokens >= work.Sequence.NumTotalTokens) work.Sequence.AppendOutputToken(1);
+            }
+            scheduler.NoteStepTime(output, milliseconds);
+            return output.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens)).ToArray();
+        }
+    }
+
     [Fact]
     public async Task PublicCheckpoint_IsClonedAcrossScopes_AndSurvivesEngineRestart()
     {

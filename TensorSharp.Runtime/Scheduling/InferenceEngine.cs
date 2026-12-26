@@ -404,8 +404,18 @@ namespace TensorSharp.Runtime.Scheduling
                 _executor.ReclaimLentLogits();
                 // Slice after slice re-takes the lock: a request preparing its media goes first.
                 YieldToGpuLockWaiters();
-                lock (_model.GpuComputeLock)
-                    more = unified?.RunIdleSlice() == true || _executor.RadixCache?.SaveNextPiece() == true;
+                try
+                {
+                    lock (_model.GpuComputeLock)
+                        more = unified?.RunIdleSlice() == true || _executor.RadixCache?.SaveNextPiece() == true;
+                }
+                catch (Exception ex)
+                {
+                    // No request waits for it, and one that needs the device meets the failure itself, as its own error. Thrown on, it
+                    // ended the worker thread, and the process with it.
+                    _logger.LogError(ex, "The work done between requests failed; it goes on after the next one.");
+                    return;
+                }
                 Interlocked.Increment(ref _idleSlicesRun);
                 if (!more) return;
             }
@@ -416,8 +426,16 @@ namespace TensorSharp.Runtime.Scheduling
         private void FinishQueuedWork()
         {
             if (_model is not IUnifiedBatchModel unified) return;
-            lock (_model.GpuComputeLock)
-                unified.FinishQueuedWork();
+            try
+            {
+                lock (_model.GpuComputeLock)
+                    unified.FinishQueuedWork();
+            }
+            catch (Exception ex)
+            {
+                // (As in RunIdleWork: every reply is out, and the next request that uses the device is told.)
+                _logger.LogError(ex, "The device did not finish what the last step had left queued for it.");
+            }
         }
 
         /// <summary>Submit a sequence for inference. Returns immediately with a
@@ -799,7 +817,7 @@ namespace TensorSharp.Runtime.Scheduling
                     long stepTicks = sw.ElapsedTicks;
                     Interlocked.Increment(ref _totalStepsRun);
                     Interlocked.Add(ref _totalForwardTicks, stepTicks);
-                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, BatchExecutor.NothingRan(results));
                     RecordStepMetrics(output, stepTicks);
                     RecordInterTokenLatency(results, output);
 

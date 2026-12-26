@@ -35,23 +35,34 @@ public sealed class StepsWithoutProgressTests
         Replies,
     }
 
-    public static TheoryData<Running> Everything => new(Enum.GetValues<Running>());
+    /// <summary>Each of them, in steps that carry prompts and replies together (a chunk size was chosen), and where the two take turns.</summary>
+    public static TheoryData<Running, bool> Everything
+    {
+        get
+        {
+            var all = new TheoryData<Running, bool>();
+            foreach (Running running in Enum.GetValues<Running>())
+                foreach (bool turns in new[] { false, true }) all.Add(running, turns);
+            return all;
+        }
+    }
 
     /// <summary>No forward finds memory again, whatever it carries. Every request ends with the typed error - what a client that has
     /// text already gets at the end of its stream, and the others as their answer - within as many steps as it takes to pause and
-    /// refuse them one by one, no slot stays behind, and the next request is served.</summary>
+    /// refuse them one by one (twice as many where the replies and the prompts must have had their turn before one is paused), no slot
+    /// stays behind, and the next request is served.</summary>
     [Theory]
     [MemberData(nameof(Everything))]
-    public async Task RequestsThatNeverFindRoomAreRefusedOneByOne(Running running)
+    public async Task RequestsThatNeverFindRoomAreRefusedOneByOne(Running running, bool turns)
     {
-        Served roomy = await Serve(running, refusals: 0), served = await Serve(running, ForEver);
+        Served roomy = await Serve(running, refusals: 0, turns), served = await Serve(running, ForEver, turns);
 
         int requests = served.Streams.Length;
         Assert.All(served.Errors, error => Assert.IsType<DeviceMemoryExhaustedException>(error));
         Assert.All(served.Streams.Zip(roomy.Streams), s => Assert.Equal(s.Second.Take(s.First.Length), s.First));
         Assert.Equal(running is Running.RepliesAndAPrompt or Running.RepliesAndPrompts ? 2 : running == Running.Replies ? 3 : 0,
             served.Streams.Count(stream => stream.Length > 0));
-        Assert.InRange(served.StepsWithoutRoom, requests, requests * (requests + 1) / 2);
+        Assert.InRange(served.StepsWithoutRoom, requests, requests * (requests + 1) / (turns ? 1 : 2));
         Assert.Equal(roomy.Next, served.Next);
     }
 
@@ -69,13 +80,80 @@ public sealed class StepsWithoutProgressTests
     [InlineData(Running.Replies, 2)]
     public async Task EveryRequestFinishesOnceThereIsRoomAgain(Running running, int refusals)
     {
-        Served roomy = await Serve(running, refusals: 0), served = await Serve(running, refusals);
+        foreach (bool turns in new[] { false, true })
+        {
+            Served roomy = await Serve(running, refusals: 0, turns), served = await Serve(running, refusals, turns);
 
-        Assert.All(served.Errors, Assert.Null);
-        Assert.Equal(refusals, served.Refused);
-        Assert.All(roomy.Streams, stream => Assert.Equal(Reply, stream.Length));
-        Assert.Equal(roomy.Streams, served.Streams);
-        Assert.Equal(roomy.Next, served.Next);
+            Assert.All(served.Errors, Assert.Null);
+            Assert.Equal(refusals, served.Refused);
+            Assert.All(roomy.Streams, stream => Assert.Equal(Reply, stream.Length));
+            Assert.Equal(roomy.Streams, served.Streams);
+            Assert.Equal(roomy.Next, served.Next);
+        }
+    }
+
+    /// <summary>
+    /// Where prompts and replies take turns a step carries one kind alone, and that it found no memory says nothing of the other. A prompt
+    /// whose step finds none beside a reply keeps its slot and the rows it has computed: the reply has its turn, goes on to its
+    /// end, and the prompt goes on from there. It had given its slot back at once, and all of its rows were computed again.
+    /// </summary>
+    [Fact]
+    public async Task APromptWithoutRoomKeepsItsRowsWhileAReplyGoesOn()
+    {
+        async Task<(int[][] Streams, int[] Preemptions, int Refused)> Together(bool narrow)
+        {
+            var model = new UnifiedOnlyOracle { ContextLength = 8192 };
+            using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default, turns: true), NullLogger.Instance);
+            SamplingConfig untilTheLimit = SamplingConfig.Greedy;
+            untilTheLimit.IgnoreEos = true;
+            var reply = new SequenceState("reply", Enumerable.Range(1, 20).ToList(), 200, 8, untilTheLimit);
+            SequenceState prompt = Request("prompt", 3000, seed: 40);
+            var late = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int refused = 0;
+            model.BeforeForward = ids =>
+            {
+                if (reply.OutputTokens.Count == 3 && !late.Task.IsCompleted) late.SetResult(engine.SubmitRequest(prompt));
+                // (A step of the reply takes a while: it has not ended before the prompt's turn comes again.)
+                if (ids.Contains("reply")) Thread.Sleep(1);
+                else if (narrow && prompt.NumComputedTokens > 0 && !reply.Status.IsFinished() && ++refused > 0) throw NoRoom();
+            };
+            Task<(int[] Tokens, Exception? Error)> replied = Read(engine.SubmitRequest(reply)), prompted = Read(await late.Task.WaitAsync(Limit));
+            (int[] Tokens, Exception? Error)[] both = await Task.WhenAll(replied, prompted).WaitAsync(Limit);
+            Assert.All(both, one => Assert.Null(one.Error));
+            return (both.Select(one => one.Tokens).ToArray(), [reply.PreemptionCount, prompt.PreemptionCount], refused);
+        }
+
+        var roomy = await Together(narrow: false);
+        var narrow = await Together(narrow: true);
+        Assert.Equal(new[] { 200, Reply }, roomy.Streams.Select(stream => stream.Length));
+        Assert.True(narrow.Refused > 0, "the prompt always found room");
+        Assert.Equal(new[] { 0, 0 }, narrow.Preemptions);
+        Assert.Equal(roomy.Streams, narrow.Streams);
+    }
+
+    /// <summary>The other way round: a reply waits for room to grow, alone in its steps, beside a prompt that has memory. The prompt has its
+    /// turns, and the reply grows once that request has ended. After two such steps the prompt, the younger, had given its slot
+    /// back for the reply.</summary>
+    [Fact]
+    public async Task AReplyThatWaitsToGrowLeavesAPromptItsTurns()
+    {
+        var model = new UnifiedOnlyOracle { ContextLength = 8192 };
+        model.RunningGrowthWaits = id => id == "reply" && model.LiveSlots.Count > 1;
+        using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default with { KvGenerationReserveMax = 1 }, turns: true, step: 64),
+            NullLogger.Instance);
+        // The reply's slot is full after eight tokens; the prompt takes 79 steps, and the reply has one at least after each.
+        SequenceState reply = Request("reply", 2_040, seed: 1, openEnded: true), prompt = Request("prompt", 5_000, seed: 40);
+        var late = new TaskCompletionSource<InferenceRequestHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.BeforeForward = _ =>
+        {
+            if (reply.OutputTokens.Count == 2 && !late.Task.IsCompleted) late.SetResult(engine.SubmitRequest(prompt));
+        };
+        Task<(int[] Tokens, Exception? Error)> replied = Read(engine.SubmitRequest(reply)), prompted = Read(await late.Task.WaitAsync(Limit));
+        (int[] Tokens, Exception? Error)[] both = await Task.WhenAll(replied, prompted).WaitAsync(Limit);
+
+        Assert.All(both, one => Assert.Equal((Reply, null), (one.Tokens.Length, one.Error)));
+        Assert.True(model.RunningWaits > 2, $"the reply waited {model.RunningWaits} times to grow");
+        Assert.Equal(new[] { 0, 0 }, new[] { reply.PreemptionCount, prompt.PreemptionCount });
     }
 
     /// <summary>A reply waits for room to grow its slot, beside a request whose own forward finds none: neither ran, and each waited for
@@ -309,7 +387,7 @@ public sealed class StepsWithoutProgressTests
 
     /// <summary>The requests of <paramref name="running"/> on a device whose memory ends for the next <paramref name="refusals"/> forwards:
     /// from the arrival of the last ones on, or once all reply. Then one more request, with memory.</summary>
-    private static async Task<Served> Serve(Running running, int refusals)
+    private static async Task<Served> Serve(Running running, int refusals, bool turns)
     {
         (int early, int late) = running switch
         {
@@ -320,7 +398,7 @@ public sealed class StepsWithoutProgressTests
         int streamed = running is Running.PromptsApart or Running.Prompts ? 0 : 3;
         var model = new UnifiedOnlyOracle();
         using var engine = new InferenceEngine(model,
-            Configuration(ExecutionOptions.Default with { UnifiedPromptsApart = running == Running.PromptsApart }), NullLogger.Instance);
+            Configuration(ExecutionOptions.Default with { UnifiedPromptsApart = running == Running.PromptsApart }, turns: turns), NullLogger.Instance);
         SequenceState[] requests = Enumerable.Range(0, early + late).Select(i => Request("r" + i, 9 + 2 * i, seed: 1 + 17 * i)).ToArray();
         var arrived = new TaskCompletionSource<InferenceRequestHandle[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         int refused = 0;
@@ -360,11 +438,19 @@ public sealed class StepsWithoutProgressTests
         return new Served(replies.Select(r => r.Tokens).ToArray(), replies.Select(r => r.Error).ToArray(), refused, steps, next);
     }
 
-    private static SchedulerConfig Configuration(ExecutionOptions options, bool prefixCache = false, int blocks = 1024) => new()
-    {
-        BlockSize = 8, NumBlocks = blocks, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 16,
-        EnablePrefixCaching = prefixCache, StopRepetition = false, ExecutionOptions = options,
-    };
+    /// <param name="turns">No chunk size is chosen: prompts and replies take turns, prompts in steps of <paramref name="step"/> tokens.</param>
+    private static SchedulerConfig Configuration(ExecutionOptions options, bool prefixCache = false, int blocks = 1024, bool turns = false, int step = 512)
+        => turns
+            ? new()
+            {
+                BlockSize = 8, NumBlocks = blocks, MaxNumBatchedTokens = step, SoloPrefillChunkSize = step, MaxNumRunningSequences = 8,
+                EnablePrefixCaching = prefixCache, StopRepetition = false, ExecutionOptions = options,
+            }
+            : new()
+            {
+                BlockSize = 8, NumBlocks = blocks, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 8, MaxPrefillChunkSize = 16,
+                EnablePrefixCaching = prefixCache, StopRepetition = false, ExecutionOptions = options,
+            };
 
     private static SequenceState Request(string id, int tokens, int seed, bool openEnded = false, string? scope = null, bool spoken = false)
     {

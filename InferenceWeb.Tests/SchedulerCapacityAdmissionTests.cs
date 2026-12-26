@@ -244,6 +244,160 @@ public class SchedulerCapacityAdmissionTests
         Assert.True(totalPreemptions > 0);
     }
 
+    /// <summary>Plays the executor of a model whose device holds <paramref name="slots"/> requests: one that finds none free with its
+    /// first rows is sent back to the queue, and one that ends gives its own up.</summary>
+    private sealed class Device(ContinuousBatchScheduler sched, int slots)
+    {
+        private readonly HashSet<SequenceState> _holding = new();
+        private int _steps, _refusedIn = -1;
+        public List<string> Started { get; } = new();
+        public Dictionary<string, int> StartedIn { get; } = new();
+        public List<string> Refused { get; } = new();
+
+        public void Step()
+        {
+            SchedulerOutput output = sched.Schedule();
+            Assert.False(output.IsEmpty && sched.RunningCount > 0, "an empty plan with running requests");
+            _steps++;
+            var refused = new List<SequenceState>();
+            foreach (ScheduledSequenceWork work in output.ScheduledWork)
+            {
+                if (!_holding.Contains(work.Sequence))
+                {
+                    if (_holding.Count == slots) { refused.Add(work.Sequence); continue; }
+                    _holding.Add(work.Sequence);
+                    Started.Add(work.Sequence.RequestId);
+                    StartedIn[work.Sequence.RequestId] = _steps;
+                }
+                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+            }
+            sched.NoteStepTime(output, 5 + 0.1 * output.ScheduledWork.Sum(work => work.NumScheduledTokens));
+            // (Several at first, when nothing is known of the room. After that one, to see whether there is more now that one has ended.)
+            Assert.True(Refused.Count == 0 || refused.Count <= 1, $"{refused.Count} requests were tried for one place");
+            foreach (SequenceState seq in refused)
+            {
+                Assert.True(_refusedIn < 0 || _refusedIn == _steps, $"{seq.RequestId} was tried again though no request had ended");
+                _refusedIn = _steps;
+                Refused.Add(seq.RequestId);
+                sched.DeferForSequenceSlot(seq, output, contextTokens: 256);
+            }
+            foreach (SequenceState seq in output.ScheduledWork.Select(work => work.Sequence).Except(refused))
+            {
+                if (seq.NumComputedTokens < seq.NumTotalTokens) continue;
+                seq.AppendOutputToken(3);
+                if (!seq.ShouldStopForLength()) continue;
+                sched.NotifyStop(seq, SequenceStatus.FinishedLengthCapped, "length", output);
+                _holding.Remove(seq);
+                _refusedIn = -1;
+            }
+        }
+    }
+
+    // Prompts and answers in mixed steps (a chunk size was chosen), or taking turns.
+    private static ContinuousBatchScheduler Serving(bool turns, int numBlocks = 256)
+    {
+        SchedulerConfig cfg = !turns ? Config(numBlocks) : new SchedulerConfig
+        {
+            MaxNumRunningSequences = 4, SoloPrefillChunkSize = 64, NumBlocks = numBlocks, BlockSize = BlockSize, EnablePrefixCaching = false, StopRepetition = false,
+        };
+        return new ContinuousBatchScheduler(cfg, new BlockPool(cfg.NumBlocks, cfg.BlockSize, 0), NullLogger.Instance);
+    }
+
+    /// <summary>
+    /// A device that holds fewer requests than the configuration allows. A long prompt that found no slot has the next one that is
+    /// given back, however many shorter prompts come after it: whenever a request ended all of them were looked at again, the
+    /// shortest took the only slot, and the long one never ran while others came. (One that was refused before it was tried may go
+    /// first: it has its place at the front of the queue.) Nobody is tried again before a request ends.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    public void APromptTheDeviceHadNoSlotFor_IsTheNextToRun(int slots, bool turns)
+    {
+        ContinuousBatchScheduler sched = Serving(turns);
+        var device = new Device(sched, slots);
+        int arrivals = 0;
+        for (int i = 0; i < slots; i++) sched.Submit(Sequence($"short-{arrivals++}", 10, 4 + 3 * i));
+        device.Step();
+        sched.Submit(Sequence("long", 400, 4));
+        for (int steps = 0; !device.Started.Contains("long"); steps++)
+        {
+            Assert.True(steps < 200, $"the long prompt never runs: {device.Started.Count} others did, {device.Refused.Count} refusals");
+            sched.Submit(Sequence($"short-{arrivals++}", 10, 4));
+            device.Step();
+        }
+        Assert.InRange(device.Started.IndexOf("long"), slots, slots + 1);
+        Assert.InRange(device.Refused.Count(id => id == "long"), 1, 2);
+
+        // The others run in the order they came.
+        while (sched.RunningCount + sched.WaitingCount > 0) device.Step();
+        Assert.Equal(arrivals + 1, device.Started.Count);
+        List<string> rest = device.Started.Where(id => id != "long").ToList();
+        Assert.Equal(rest.OrderBy(id => int.Parse(id["short-".Length..])), rest);
+    }
+
+    /// <summary>The same where the K/V pool has no blocks for the long prompt beside the requests that run: none that came later starts before
+    /// there are. (Then those the pool holds beside it start with it, or a step before.)</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APromptThePoolHasNoRoomFor_IsTheNextToRun(bool turns)
+    {
+        ContinuousBatchScheduler sched = Serving(turns, numBlocks: 32);
+        var device = new Device(sched, slots: int.MaxValue);
+        int arrivals = 0;
+        for (int i = 0; i < 2; i++) sched.Submit(Sequence($"short-{arrivals++}", 40, 4 + 3 * i));
+        device.Step();
+        sched.Submit(Sequence("long", 220, 4));   // 28 of the 32 blocks
+        for (int steps = 0; !device.Started.Contains("long"); steps++)
+        {
+            Assert.True(steps < 200, $"the long prompt never runs: {device.Started.Count} others did");
+            sched.Submit(Sequence($"short-{arrivals++}", 10, 4));
+            device.Step();
+        }
+        Assert.InRange(device.Started.IndexOf("long"), 2, 4);
+        Assert.All(device.Started.Skip(2), id => Assert.InRange(device.StartedIn["long"] - device.StartedIn[id], 0, 1));
+    }
+
+    /// <summary>The request there was no room for is aborted: those behind it, which waited with it, run beside the others in the next step.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AbortingWhatThereIsNoRoomFor_LetsTheOthersRun(bool turns)
+    {
+        ContinuousBatchScheduler sched = Serving(turns, numBlocks: 32);
+        var device = new Device(sched, slots: int.MaxValue);
+        for (int i = 0; i < 2; i++) sched.Submit(Sequence($"short-{i}", 40, 30));
+        device.Step();
+        sched.Submit(Sequence("long", 220, 4));
+        sched.Submit(Sequence("behind", 10, 4));
+        for (int steps = 0; steps < 3; steps++) device.Step();
+        Assert.Equal(2, device.Started.Count);
+        Assert.True(sched.Abort("long"));
+        device.Step();
+        Assert.Equal(new[] { "short-0", "short-1", "behind" }, device.Started);
+    }
+
+    /// <summary>Several requests the device has no slot for in one step go back to the queue as they came, and run in that order: each
+    /// had been put at the front, so the last one ran first.</summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public void RequestsRefusedInOneStep_RunInTheOrderTheyCame(int slots, bool turns)
+    {
+        ContinuousBatchScheduler sched = Serving(turns);
+        var device = new Device(sched, slots);
+        for (int i = 0; i < 4; i++) sched.Submit(Sequence($"r{i}", 10, 4));
+        device.Step();
+        Assert.Equal(Enumerable.Range(slots, 4 - slots).Select(i => $"r{i}"), device.Refused);
+        while (sched.RunningCount + sched.WaitingCount > 0) device.Step();
+        Assert.Equal(new[] { "r0", "r1", "r2", "r3" }, device.Started);
+    }
+
     [Fact]
     public void OlderSequence_StillPreemptsTheNewestWhenItNeedsBlocks()
     {

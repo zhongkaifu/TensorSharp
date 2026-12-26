@@ -247,7 +247,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         RequiresSoleAdmission = false;
         LastSource = null;
         TryRestoreCheckpoint(sequence);
-        if (TryPlanPromptEnd(sequence))
+        if (TryPlanPromptEnd(sequence, _plan))
         {
             LastBlockedByScope = _plan.BlockedByScope;
             LastDeclineReason = null;
@@ -314,18 +314,18 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// first token drawn from those logits (<see cref="TryAdopt"/> hands them to the sequence). False,
     /// with the plan reset, when there is none to use; the prompt is then planned as any other.
     /// </summary>
-    private bool TryPlanPromptEnd(SequenceState sequence)
+    private bool TryPlanPromptEnd(SequenceState sequence, MatchPlan plan)
     {
         // A driven request (speech output) may need the prompt's last final hidden row, which no checkpoint keeps.
         if (!CheckpointsSupported || sequence.CacheScope is null || sequence.OutputTokens.Count != 0
             || !PromptEndKeepsLogits(sequence) || sequence.StepDriver != null)
             return false;
-        _tree.Plan(BuildRequest(sequence, ExpectedRoute.PerSequenceFused, promptEnd: true), _plan);
-        if (_plan.Kind == CandidateKind.EndState && _plan.Length == sequence.PromptTokens.Count
-            && _plan.Mode is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState
-            && _plan.PayloadNode?.EndState?.PromptLogits is not null && !IsPagedEndState(_plan))
+        _tree.Plan(BuildRequest(sequence, ExpectedRoute.PerSequenceFused, promptEnd: true), plan);
+        if (plan.Kind == CandidateKind.EndState && plan.Length == sequence.PromptTokens.Count
+            && plan.Mode is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState
+            && plan.PayloadNode?.EndState?.PromptLogits is not null && !IsPagedEndState(plan))
             return true;
-        _plan.Reset();
+        plan.Reset();
         return false;
     }
 
@@ -429,12 +429,18 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         int length;
         try
         {
-            ExpectedRoute route = PredictRoute();
-            _tree.Plan(BuildRequest(sequence, route), _estimatePlan);
-            // (The primary route reads no retained state, as in PlanReusablePrefix.)
-            length = !_estimatePlan.HasReuse || (route == ExpectedRoute.Primary && _estimatePlan.Mode
-                is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState or MaterializeMode.ConvertPrimaryThenClone)
-                ? 0 : _estimatePlan.Length;
+            // (In PlanReusablePrefix's order. The same prompt sent again resumes at its very end: looked for only before its last
+            // token, it counted for the whole prompt, and shorter ones went before it.)
+            if (TryPlanPromptEnd(sequence, _estimatePlan)) length = _estimatePlan.Length;
+            else
+            {
+                ExpectedRoute route = PredictRoute();
+                _tree.Plan(BuildRequest(sequence, route), _estimatePlan);
+                // (The primary route reads no retained state, as there.)
+                length = !_estimatePlan.HasReuse || (route == ExpectedRoute.Primary && _estimatePlan.Mode
+                    is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState or MaterializeMode.ConvertPrimaryThenClone)
+                    ? 0 : _estimatePlan.Length;
+            }
         }
         finally
         {

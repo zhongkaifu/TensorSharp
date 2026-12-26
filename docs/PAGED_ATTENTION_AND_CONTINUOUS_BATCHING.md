@@ -163,6 +163,11 @@ no answer is running carries those alone.
 A prompt that others pass over counts for what an even share of the steps would have left of it by now. No stream of short
 prompts therefore keeps a long one from being answered about when it would have been with even shares.
 
+**Where the device holds fewer requests than the configuration allows**, one it had no slot for goes back to the front of the
+queue, and places are then given in order of arrival. As many requests run as did when the device was full, and the next
+place is that request's, however many shorter prompts have come after it. Requests sent back in one step return in the
+order they came.
+
 **Prompts and running answers take turns.** A step carries prompts alone for about a third of a second, then the answers run
 alone for half that time. The engine derives the number of tokens from what its last prompt steps cost, a fixed part and one
 per token. Where the fixed part is most of it (experts streamed from host memory: seconds, whatever the tokens), a step
@@ -179,7 +184,8 @@ began early, which go along with whole prompt steps, and prompts take longer.
 
 A step that several requests share carries at most 512 prompt tokens on MLX, and on `cuda` what the GPU's free memory has
 room for. Where the model runs one request of a step alone (GLM-5.2 on the CPU), every step carries all answers and a part
-of every prompt, so that the request whose state the model holds keeps it.
+of every prompt, so that the request whose state the model holds keeps it. When nothing is running there, the next turn of
+the conversation that state belongs to goes before shorter prompts, which would take the state's place.
 
 Some models read a prompt a few rows a round (Gemma 4's sliding windows: 512). Where rounds that several prompts share are
 faster than one prompt after another, the prompts of one priority take a round's rows each in turn: on a discrete GPU (3 to
@@ -666,7 +672,9 @@ state before the window, and until they have ended verifies keep to half that wi
 all requests together. Every further refusal in a row doubles the requests that have to end
 before as many together try the whole window again.
 Where a step runs no row of any of its requests for want of memory, in whatever forwards it
-runs them (prompts apart from replies, for one), the youngest gives its slot back, waits for
+runs them (prompts apart from replies, for one), the requests that had no part in it have the next
+step: the running replies after a step of prompts, the prompts after a step of replies. If nothing
+of that runs either, or there are no others, the youngest of all gives its slot back, waits for
 another to finish and computes its prompt and output again: nothing is streamed twice, and the
 conversation it continues stays kept. So no step repeats without progress; only a request alone
 on the device ends with the error. (A reply being spoken is passed over, as under pool pressure.)

@@ -131,6 +131,46 @@ public sealed class EnginePreparationTests
         }
     }
 
+    /// <summary>What an engine does between requests can fail: the device ends the work a step had left queued with an error, or an idle
+    /// slice throws. The log says so, and the next request is served. The exception had ended the worker thread, and the process
+    /// with it.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhatFailsBetweenRequestsEndsNothing(bool queued)
+    {
+        using var model = new UnifiedSlotModel { IdleSlices = 1 };
+        var log = new ErrorLog();
+        using var engine = new InferenceEngine(model, Config(), log);
+        await Until(() => model.IdleCalls > model.IdleSlices);   // (the engine waits for its first request)
+        (queued ? ref model.QueuedWorkFails : ref model.IdleSliceFails) = true;
+        for (int request = 1; request <= 2; request++)
+        {
+            Assert.Equal(4, (await engine.SubmitRequest(Sequence("r" + request)).Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+            await Until(() => log.Errors.Count >= request);
+        }
+        Assert.Equal(2, log.Errors.Count);
+        Assert.All(log.Errors, error => Assert.IsType<InvalidOperationException>(error));
+
+        static async Task Until(Func<bool> done)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!done()) { Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10)); await Task.Delay(5); }
+        }
+    }
+
+    private sealed class ErrorLog : Microsoft.Extensions.Logging.ILogger
+    {
+        public ConcurrentQueue<Exception> Errors { get; } = new();
+        public IDisposable BeginScope<TState>(TState state) => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel level) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception exception,
+            Func<TState, Exception, string> formatter)
+        {
+            if (level == Microsoft.Extensions.Logging.LogLevel.Error) Errors.Enqueue(exception);
+        }
+    }
+
     /// <summary>What a step of prompts left queued has run before the answers that waited for it go on, though none of it was read:
     /// their own time begins then. No other step is waited for.</summary>
     [Fact]
@@ -246,6 +286,8 @@ public sealed class EnginePreparationTests
         public TimeSpan ForwardDelay { get; init; }
         /// <summary>The last step's work waits for a next one.</summary>
         public volatile bool Queued;
+        /// <summary>The device ends that work with an error; an idle slice throws.</summary>
+        public bool QueuedWorkFails, IdleSliceFails;
         public Func<int> PromptRows { get; init; } = () => int.MaxValue;
         public int SharedPromptStepRows => PromptRows();
         /// <summary>Whose rows each forward computed, how many, and whether the work of the one before was still queued.</summary>
@@ -291,12 +333,15 @@ public sealed class EnginePreparationTests
         public void FinishQueuedWork()
         {
             Assert.True(Monitor.IsEntered(((IModelArchitecture)this).GpuComputeLock));
+            bool failed = Queued && QueuedWorkFails;
             Queued = false;
+            if (failed) throw new InvalidOperationException("a command buffer left queued failed (fixture)");
         }
 
         public float[] ForwardUnifiedMedia(string requestId, int[] tokens, int start) => Logits();
 
-        public bool RunIdleSlice() => ++IdleCalls <= IdleSlices;
+        public bool RunIdleSlice()
+            => IdleSliceFails ? throw new InvalidOperationException("no memory for a spare slot (fixture)") : ++IdleCalls <= IdleSlices;
 
         private static float[] Logits()
         {

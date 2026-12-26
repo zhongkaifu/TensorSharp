@@ -680,6 +680,43 @@ public class ContinuousBatchSchedulerTests
         Assert.All(step.ScheduledWork, work => Assert.True(work.IsPrefill));
     }
 
+    /// <summary>The device had no memory for any of a step: the next one is the others', the answers' for as long as after a step of
+    /// prompts, or the prompts'. The same one had come again, for as long as its kind had the turn.</summary>
+    [Fact]
+    public void Scheduler_AStepWithoutMemoryLeavesTheOthersTheirTurn()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        sched.Submit(NewSequence("answer", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
+        Assert.Equal(new[] { ("long", 256) }, NextPrompts(sched));
+        for (int turn = 0; turn < 3; turn++)
+        {
+            SchedulerOutput step;
+            for (int steps = 0; PromptWorkOf(step = sched.Schedule()).Length == 0; steps++)
+            {
+                Assert.True(steps < 20, "the prompt gets no turn");
+                Advance(step);
+                sched.NoteStepTime(step, 20);
+            }
+            Assert.All(step.ScheduledWork, work => Assert.True(work.IsPrefill));
+            sched.NoteStepTime(step, 3, stalled: true);
+            // (175 ms, as after a prompt step of 350.)
+            for (int answers = 0; answers < 9; answers++)
+            {
+                step = sched.Schedule();
+                Assert.Equal(("answer", 1, false), step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens, work.IsPrefill)).Single());
+                if (turn == 1) break;
+                Advance(step);
+                sched.NoteStepTime(step, 20);
+            }
+            // The answer finds none either: the prompt's turn at once.
+            if (turn != 1) continue;
+            sched.NoteStepTime(step, 3, stalled: true);
+            Assert.Equal(new[] { "long" }, PromptWorkOf(sched.Schedule()).Select(work => work.Id));
+        }
+    }
+
     /// <summary>A model that runs one sequence a step leaves the others' work undone: a step's time is that of the tokens it
     /// computed, and those are what the prompts have had.</summary>
     [Fact]

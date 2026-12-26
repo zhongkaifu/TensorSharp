@@ -2139,18 +2139,34 @@ namespace TensorSharp.Runtime.Scheduling
         {
             SequenceState? lone = output.ScheduledWork.Count == 1 ? output.ScheduledWork[0].Sequence : null;
             ReclaimLentLogits(keep: lone);
-            if (lone == null) return ExecuteStepUnifiedCore(model, output);
+            if (lone == null) return Run();
             model.LendsLoneLogits = true;
             try
             {
-                return ExecuteStepUnifiedCore(model, output);
+                return Run();
             }
             finally
             {
                 model.LendsLoneLogits = false;
                 _lentLogitsOwner = lone;
             }
+
+            List<SequenceStepResult> Run()
+            {
+                List<SequenceStepResult> results = ExecuteStepUnifiedCore(model, output);
+                _stalledSteps = NothingRan(results) ? _stalledSteps + 1 : 0;
+                return results;
+            }
         }
+
+        /// <summary>Whether none of a step's requests ran a row, ended or gave its slot back: each waits for the device's memory.</summary>
+        internal static bool NothingRan(List<SequenceStepResult> results)
+            => results.Count > 0 && results.TrueForAll(result => result.IsNoOp && !result.SlotUnavailable);
+
+        /// <summary>The steps in a row, before this one, of which nothing ran (<see cref="NothingRan"/>). Prompts and running answers may
+        /// take turns, and after such a step the others have the next one (<see cref="ContinuousBatchScheduler.NoteStepTime"/>), so after
+        /// two of them every kind has had its turn.</summary>
+        private int _stalledSteps;
 
         private List<SequenceStepResult> ExecuteStepUnifiedCore(IUnifiedBatchModel model, SchedulerOutput output)
         {
@@ -2748,7 +2764,8 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>
         /// After a step a forward of which found no device memory: where none of its requests ran a row, ended or gave its slot back,
-        /// the youngest gives its own back (<see cref="ContinuousBatchScheduler.DeferForSequenceSlot"/>). Each forward left its
+        /// and those that have no part in the step (prompts wait for the answers' turn, or answers for theirs) have had their own turn
+        /// and ran nothing either, the youngest of all gives its slot back (<see cref="ContinuousBatchScheduler.DeferForSequenceSlot"/>). Each forward left its
         /// requests waiting for the others to progress (<see cref="DefersForDeviceMemory"/>), and those wait too: a prompt's rows and
         /// the replies' tokens in forwards of their own, say, or a reply whose slot has no room to grow
         /// (<see cref="ResolveGrowthShortages"/>). The same step would come again for ever. So every such step leaves one request
@@ -2756,23 +2773,18 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         private void GiveASlotBackWhereNothingRan(List<SequenceStepResult> results)
         {
-            int youngest = -1;
-            for (int i = 0; i < results.Count; i++)
-            {
-                if (!results[i].IsNoOp || results[i].SlotUnavailable) return;
-                SequenceState seq = results[i].Sequence;
-                // (What a driver chose cannot be computed again from the tokens. Such a request waits here only for room to grow: a
-                // forward that carries one ends it for want of memory. So the request a forward left waiting is always another one.)
-                if (seq.ReplyCannotBeRecomputed) continue;
-                if (youngest < 0 || ContinuousBatchScheduler.VictimRank(seq) > ContinuousBatchScheduler.VictimRank(results[youngest].Sequence)) youngest = i;
-            }
-            if (youngest < 0) return;
-            SequenceState yields = results[youngest].Sequence;
-            _logger.LogWarning("No device memory for any of the {Count} requests of a step: {EngineRequestId}, the youngest, gives its slot " +
-                "back after {OutputTokens} output tokens and is computed again once another finishes.", results.Count, yields.RequestId, yields.OutputTokens.Count);
+            if (!NothingRan(results) || (_scheduler.RunningCount > results.Count && _stalledSteps == 0)) return;
+            // (What a driver chose cannot be computed again from the tokens. Such a request waits here only for room to grow: a
+            // forward that carries one ends it for want of memory. So the request a forward left waiting is always another one.)
+            SequenceState? yields = _scheduler.GetRunningSequencesSnapshot().Where(seq => !seq.ReplyCannotBeRecomputed)
+                .MaxBy(ContinuousBatchScheduler.VictimRank);
+            if (yields == null) return;
+            _logger.LogWarning("No device memory for any of the {Count} running requests: {EngineRequestId}, the youngest, gives its slot " +
+                "back after {OutputTokens} output tokens and is computed again once another finishes.", _scheduler.RunningCount, yields.RequestId, yields.OutputTokens.Count);
             // (The conversation it continues stays kept, for its re-admission.)
             if (HasRunNothingOfItsOwn(yields)) HandBackAdoptedState(yields);
-            results[youngest] = new SequenceStepResult { Sequence = yields, SlotUnavailable = true };
+            results.RemoveAll(result => ReferenceEquals(result.Sequence, yields));
+            results.Add(new SequenceStepResult { Sequence = yields, SlotUnavailable = true });
         }
 
         /// <summary>
@@ -5347,7 +5359,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// or a released conversation may have given room back.
         /// <para>
         /// Where others run beside them but nothing of the step does, for <see cref="GrowthStallStepsBeforePreemption"/> steps in
-        /// a row (one step lets the prefix cache give back what the shortage asked of it), no request will finish to give room
+        /// a row (one step lets the prefix cache give back what the shortage asked of it, and where prompts and answers take turns
+        /// the second is the others': <see cref="_stalledSteps"/>), no request will finish to give room
         /// back: they wait here too, or for blocks of the KV pool, which leaves them out of the step. The youngest of all (lowest
         /// priority, then newest: the scheduler's own victim order) is preempted. Its slot
         /// goes back, it re-queues at the front of the waiting queue (<see cref="SequenceStepResult.SlotUnavailable"/>:
@@ -5360,14 +5373,9 @@ namespace TensorSharp.Runtime.Scheduling
         private void ResolveGrowthShortages(List<SequenceState> blocked, Exception shortage, List<ScheduledSequenceWork> prepared, List<SequenceStepResult> results)
         {
             SequenceState? victim = null;
-            if (prepared.Count > 0 || results.Count > 0 || _scheduler.RunningCount < 2)
-                _growthStallSteps = 0;
-            else if (++_growthStallSteps >= GrowthStallStepsBeforePreemption)
-            {
-                _growthStallSteps = 0;
+            if (prepared.Count == 0 && results.Count == 0 && _scheduler.RunningCount >= 2 && _stalledSteps + 1 >= GrowthStallStepsBeforePreemption)
                 victim = _scheduler.GetRunningSequencesSnapshot().OrderBy(seq => seq.ReplyCannotBeRecomputed)
                     .ThenByDescending(ContinuousBatchScheduler.VictimRank).First();
-            }
             foreach (SequenceState seq in blocked)
             {
                 if (ReferenceEquals(seq, victim)) continue;
@@ -5395,8 +5403,6 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Steps in a row in which every scheduled request waited to grow before the youngest is preempted
         /// (<see cref="ResolveGrowthShortages"/>).</summary>
         internal const int GrowthStallStepsBeforePreemption = 2;
-
-        private int _growthStallSteps;
 
         /// <summary>Requests preempted because every running request waited to grow (tests).</summary>
         internal int SlotGrowthPreemptionsForTests { get; private set; }

@@ -175,6 +175,55 @@ public partial class RadixHolderEngineTests
         Assert.Equal(PublicPrefix, waiter.PrefixCacheReusedTokens);
     }
 
+    /// <summary>The one there was no room to clone a prefix for is tried again when a request has ended, once, and before those that came
+    /// after it, however little they have to compute. Where there is still no room for it none of them runs: they took the room
+    /// it waited for, each time one ended. Once it is aborted they run, though nobody has ended.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APrefixThatHadNoRoom_IsTriedBeforeWhatCameLater(bool aborted)
+    {
+        OracleModel model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, new SchedulerConfig
+        {
+            BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
+        });
+        await Run(engine, Conversation(5, PublicPrefix));
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;   // (as below: the engine leaves it alone)
+        SequenceState[] running = Enumerable.Range(0, 4).Select(i => Request("answer-" + i, Text(9 + i, 40), "answer-" + i)).ToArray();
+        foreach (SequenceState answer in running) scheduler.Submit(answer);
+        while (running.Any(answer => answer.OutputTokens.Count == 0)) Step();
+
+        SequenceState waiter = Conversation(1, PublicPrefix, after: 2000);
+        scheduler.Submit(waiter);
+        for (int later = 0; later < 30; later++)
+        {
+            // (Alone at first: nothing is known of the room then, and the shorter ones would go before it.)
+            if (later >= 10) scheduler.Submit(Request("later-" + later, Text(40 + later, 20), "later-" + later));
+            if (later is 10 or 20) Assert.True(scheduler.Abort(running[later / 10].RequestId));
+            if (later % 10 == 0) model.FailNext("clone");
+            Assert.DoesNotContain(Step(), work => work.IsPrefill);   // (ten steps: the prompts have their turn among them)
+        }
+        Assert.True(scheduler.Abort((aborted ? waiter : running[3]).RequestId));
+        List<ScheduledSequenceWork> next = Step();
+        for (int steps = 0; !next.Exists(work => work.IsPrefill); steps++, next = Step()) Assert.True(steps < 10, "no step computes a prompt");
+        Assert.Equal(aborted ? "later-10" : waiter.RequestId, next.First(work => work.IsPrefill).Sequence.RequestId);
+        Assert.Equal(aborted ? 0 : PublicPrefix, waiter.PrefixCacheReusedTokens);
+
+        List<ScheduledSequenceWork> Step()
+        {
+            SchedulerOutput step = scheduler.Schedule();
+            Assert.NotEmpty(step.ScheduledWork);
+            foreach (ScheduledSequenceWork work in step.ScheduledWork)
+            {
+                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+                if (work.Sequence.NumComputedTokens >= work.Sequence.PrefillTarget) work.Sequence.AppendOutputToken(1);
+            }
+            scheduler.NoteStepTime(step, 20);
+            return step.ScheduledWork;
+        }
+    }
+
     /// <summary>
     /// The prompt that goes first, for the little that is left of it behind its cached prefix, finds no room for a clone of that. The
     /// step is the next prompt's: a whole one while no answer runs (an empty one would fail the request that runs), and no longer

@@ -604,17 +604,51 @@ namespace TensorSharp.Runtime.Scheduling
         private readonly record struct PromptWork(SequenceState Sequence, LinkedListNode<SequenceState>? Waiter, int Tokens, EvenShare Share,
             long Counted, int Priority);
 
-        // The waiter that the pool, or the model, had no room for: until a request ends, neither it nor one that came after it is
-        // looked at again.
-        private SequenceState? _waitsForRoom;
+        // How many requests ran when the device, or the pool, last had no room for another (int.MaxValue: none was refused since the
+        // queue was last empty), whether a step had to be run to find that out, and whether one of them has ended or given its place
+        // back since.
+        private int _roomFor = int.MaxValue;
+        private bool _aStepShowedIt, _roomCameFree;
+
+        /// <summary>There was no room for a request beside those that run.</summary>
+        /// <param name="aStepShowedIt">The model had no slot for it when its first rows came. Otherwise its admission failed.</param>
+        private void NoRoomForAnother(bool aStepShowedIt)
+        {
+            _roomFor = Math.Max(1, _running.Count);
+            _aStepShowedIt = aStepShowedIt;
+            _roomCameFree = false;
+        }
+
+        /// <summary>Whether there may be room for a request beside those that run. A lone one always has it.</summary>
+        private bool MayHaveRoom => _roomCameFree || _running.Count < _roomFor;
+
+        /// <summary>
+        /// How many waiters, in order of arrival, a step may look at: as many as there are places. Where there was no room for one
+        /// (<see cref="NoRoomForAnother"/>) that is as many as ran then, not what the configuration allows. Once one of those has
+        /// ended there may be room for more: all are looked at where admission finds out, which stops at the first without room, and
+        /// one more than run where only a step does. So the request that was refused, at the front of the queue
+        /// (<see cref="PreemptSequence"/>), is the next to run. With every place on offer again to all whenever a request ended,
+        /// each time a shorter one that had come later took the only slot.
+        /// </summary>
+        private int PlacesForWaiters()
+        {
+            if (_waiting.Count == 0) _roomFor = int.MaxValue;
+            else if (_roomFor < _running.Count) _roomFor = _running.Count;
+            int places = !_roomCameFree ? _roomFor : _aStepShowedIt ? Math.Max(_roomFor, _running.Count + 1) : int.MaxValue;
+            return Math.Min(_cfg.MaxNumRunningSequences, places) - _running.Count;
+        }
 
         /// <summary>
         /// The prompts a step may forward, in the order they take its tokens: the running requests' and those of the waiting
-        /// requests there is room for (in arrival order, up to <see cref="SchedulerConfig.MaxNumRunningSequences"/> at once).
+        /// requests there is room for (in arrival order, up to <see cref="SchedulerConfig.MaxNumRunningSequences"/> at once:
+        /// <see cref="PlacesForWaiters"/>).
         /// Of one priority, the prompt with the fewest tokens left goes first, the earlier arrival among equals: prompts that
         /// arrive together are then answered one after another instead of all at the end, and a short prompt does not wait for
         /// a long one. A prompt that others pass over counts for what an even share would have left of it by now
-        /// (<see cref="EvenShare"/>), so no stream of shorter prompts keeps it from ending about when it would have there.
+        /// (<see cref="EvenShare"/>), so no stream of shorter prompts keeps it from ending about when it would have there. Two
+        /// go before all others of their priority: a waiter where the device holds fewer requests than the configuration allows (its
+        /// place would stay empty until those with less left have ended), and one that continues the state the model computes
+        /// in, where any other would take that state's place (<see cref="ContinuesTheLiveState"/>).
         /// </summary>
         /// <param name="alone">There is no other request: nothing is compared.</param>
         private List<PromptWork> OrderPrompts(List<SequenceState> running, bool alone)
@@ -622,7 +656,8 @@ namespace TensorSharp.Runtime.Scheduling
             _peeked.Clear();
             var prompts = new List<PromptWork>(running.Count + 1);
             foreach (var seq in running) Add(seq, null, 0);
-            int places = Math.Min(_cfg.MaxNumRunningSequences, _sequenceSlotCap) - _running.Count;
+            int places = PlacesForWaiters();
+            bool scarce = _roomFor < _cfg.MaxNumRunningSequences;
             // One step runs one adapter (or none): only the waiters of the running set's, or with nothing running the first
             // waiter's, up to the first of another (adapter epochs: see TryAdmit).
             IRequestAdapter? epoch = _running.Count > 0 ? _epochAdapter : _waiting.First?.Value.Adapter;
@@ -635,7 +670,6 @@ namespace TensorSharp.Runtime.Scheduling
                     if (_running.Count > 0) LogAdapterWait(waiter);
                     break;
                 }
-                if (_running.Count > 0 && ReferenceEquals(waiter, _waitsForRoom)) break;
                 // The blocks of those before it are spoken for, though they take them only with their first tokens. A lone
                 // request always fits (Submit checks it).
                 promised += PromptBlocksNeeded(waiter);
@@ -645,7 +679,8 @@ namespace TensorSharp.Runtime.Scheduling
                     break;
                 }
                 // What a waiter would reuse of the prefix cache is not left to compute (a long conversation's next turn is short).
-                Add(waiter, node, alone || !PrefixCachingActive ? 0 : Peek(waiter));
+                int reusable = alone || !PrefixCachingActive ? 0 : Peek(waiter);
+                Add(waiter, node, reusable, first: scarce || ContinuesTheLiveState(waiter, reusable));
             }
             prompts = InTurn(prompts);
             if (HoldBackSharedPrefixes(prompts)) prompts = InTurn(prompts);
@@ -660,19 +695,27 @@ namespace TensorSharp.Runtime.Scheduling
                 && (share.Left == 0 || share.Sequence.NumComputedTokens < share.Sequence.PrefillTarget));
             return prompts;
 
-            void Add(SequenceState seq, LinkedListNode<SequenceState>? waiter, int reusable)
+            void Add(SequenceState seq, LinkedListNode<SequenceState>? waiter, int reusable, bool first = false)
             {
                 EvenShare? share = _evenShares.Find(known => ReferenceEquals(known.Sequence, seq));
                 if (share == null) _evenShares.Add(share = new EvenShare(seq));
                 int tokens = Math.Max(1, seq.PrefillTarget - Math.Max(seq.NumComputedTokens, reusable));
                 share.Work = tokens + (long)Math.Max(0, seq.NumComputedTokens - seq.PrefixCacheReusedTokens);
-                prompts.Add(new PromptWork(seq, waiter, tokens, share, Math.Min(tokens, share.Left), seq.Priority));
+                prompts.Add(new PromptWork(seq, waiter, tokens, share, first ? 0 : Math.Min(tokens, share.Left), seq.Priority));
             }
 
             // (Stable: equals stay as they came, the running ones first.)
             static List<PromptWork> InTurn(List<PromptWork> prompts)
                 => prompts.OrderByDescending(prompt => prompt.Priority).ThenBy(prompt => prompt.Counted).ToList();
         }
+
+        /// <summary>Whether a waiter would go on from the state the model computes in, which any other request takes the place of: a
+        /// model that runs one sequence of a step alone (<see cref="SetStepsAreShared"/>) and keeps a finished conversation nowhere else
+        /// (GLM-5.2 on the CPU). A shorter prompt before the conversation's next turn cost it the whole conversation.</summary>
+        /// <param name="reusable">What the prefix cache serves of its prompt now.</param>
+        private bool ContinuesTheLiveState(SequenceState waiter, int reusable)
+            => reusable > 0 && _running.Count == 0 && _stepsAreShared?.Invoke() == false
+                && reusable > _radixCache!.EstimateReusablePrefix(waiter, primaryAvailable: false);
 
         // What the prefix cache serves of the waiters a step looks at.
         private readonly Dictionary<SequenceState, int> _peeked = new();
@@ -820,9 +863,18 @@ namespace TensorSharp.Runtime.Scheduling
         /// ended none, and that no answer waited for, says little alone: it may have returned with its work queued. Its rows and its
         /// time are counted with those of the next step that was waited for, whosever prompt that ended, as steps of their
         /// average.</summary>
-        internal void NoteStepTime(SchedulerOutput output, double milliseconds)
+        /// <param name="stalled">The device had no memory for any of it. The next step is then the others': the answers', for as long
+        /// as after a step of prompts, or the prompts'. (It took no time of the answers' own, so the same one would come again, and the
+        /// device's memory is given back by requests that go on to their ends.)</param>
+        internal void NoteStepTime(SchedulerOutput output, double milliseconds, bool stalled = false)
         {
-            bool answersRan = output.ScheduledWork.Exists(work => !work.IsPrefill);
+            if (stalled)
+            {
+                _owedToAnswers = _answersWaited ? AnswersPart * PromptStepMilliseconds : 0;
+                return;
+            }
+            // (A request resumed at its prompt's end decodes in a step the answers wait for, too.)
+            bool answersRan = !_answersWaited && output.ScheduledWork.Exists(work => !work.IsPrefill);
             // (After an abort the device may have had any time to finish.)
             if (answersRan || _openPrompt is { } open && !(_running.TryGetValue(open.RequestId, out var running) && ReferenceEquals(running, open)))
                 (_openSteps, _openRows, _openTime, _openPrompt) = (0, 0, 0, null);
@@ -1085,10 +1137,11 @@ namespace TensorSharp.Runtime.Scheduling
             // (a request re-prefilled 15 times; waves took 700 s against 39 s
             // solo). Waiting in the queue costs nothing; a preempted prefill costs
             // all of its work. A lone request always fits (Submit checks it).
-            if (_running.Count > 0 && (ReferenceEquals(seq, _waitsForRoom) || !HasPromptCapacityFor(PromptBlocksNeeded(seq), makeRoom: true)))
+            if (!MayHaveRoom) return Admission.Stop;   // (this step has tried)
+            if (_running.Count > 0 && !HasPromptCapacityFor(PromptBlocksNeeded(seq), makeRoom: true))
             {
                 LogCapacityWait(seq, _running.Count);
-                _waitsForRoom = seq;
+                NoRoomForAnother(aStepShowedIt: false);
                 return Admission.Stop;
             }
 
@@ -1115,7 +1168,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // The model has no memory for another clone of a cached prefix now; a full
                     // re-prefill beside the running requests would need more. Wait for one to finish.
                     LogCloneWait(seq, length);
-                    _waitsForRoom = seq;
+                    NoRoomForAnother(aStepShowedIt: false);
                     return Admission.Stop;
                 }
                 string? why = seq.PrefixCacheReusedTokens == 0 ? _prefixCacheDeclineReason?.Invoke() : null;
@@ -1143,6 +1196,11 @@ namespace TensorSharp.Runtime.Scheduling
 
             // Can't fit. Stop admitting; we'll retry next step.
             if (!TryEnsureBlocksForStep(seq, want)) return Admission.Stop;
+
+            // What the cache served is known now. (A lone request's share had counted the whole prompt, and kept it once its last step
+            // had been planned: the reply to a long conversation's short turn then passed for one that began early.)
+            if (_evenShares.Find(share => ReferenceEquals(share.Sequence, seq)) is { } evenShare)
+                evenShare.Work = Math.Max(0, seq.PrefillTarget - seq.NumComputedTokens);
 
             // Promote to running.
             _waiting.Remove(node);
@@ -1349,8 +1407,7 @@ namespace TensorSharp.Runtime.Scheduling
         {
             if (seq == null || seq.Status.IsFinished()) return false;
             // A finishing request frees a slot; let admission try again.
-            _sequenceSlotCap = int.MaxValue;
-            _waitsForRoom = null;
+            _roomCameFree = true;
 
             // Cache the final partial trailing block into the prefix cache
             // (if there are any full blocks) before freeing.
@@ -1586,15 +1643,12 @@ namespace TensorSharp.Runtime.Scheduling
             return TryEnsureBlocksForStep(needyForBlocks, extraTokens);
         }
 
-        // Requests the model can hold slots for, learned when a new request found none
-        // (DeferForSequenceSlot); lifted when any request finishes and frees one.
-        private int _sequenceSlotCap = int.MaxValue;
-        private bool _sequenceSlotCapReported;
+        private bool _slotRefusalReported;
 
         /// <summary>
         /// The model had no device slot for <paramref name="seq"/> (<see cref="SequenceSlotUnavailableException"/>):
         /// park it back at the front of the waiting queue, and admit nothing past the requests that hold slots
-        /// until one finishes. Without the cap it would be re-admitted, and fail to get a slot, every step.
+        /// until one finishes (<see cref="PlacesForWaiters"/>). Otherwise it would be re-admitted, and fail to get a slot, every step.
         /// At least one request is always admissible: a lone request runs on the model's primary cache.
         /// </summary>
         public void DeferForSequenceSlot(SequenceState seq, SchedulerOutput output, int contextTokens)
@@ -1602,10 +1656,10 @@ namespace TensorSharp.Runtime.Scheduling
             if (seq == null || seq.Status.IsFinished() || !_running.ContainsKey(seq.RequestId)) return;
             PreemptSequence(seq);
             output.PreemptedRequestIds.Add(seq.RequestId);
-            _sequenceSlotCap = Math.Max(1, _running.Count);
-            if (!_sequenceSlotCapReported)
+            NoRoomForAnother(aStepShowedIt: true);
+            if (!_slotRefusalReported)
             {
-                _sequenceSlotCapReported = true;
+                _slotRefusalReported = true;
                 _logger.LogInformation(
                     "The model has no device slot for another concurrent request: {Running} running request(s) hold " +
                     "every slot its memory fits, so {EngineRequestId} and later arrivals wait for one to finish. Each slot " +
@@ -1623,7 +1677,7 @@ namespace TensorSharp.Runtime.Scheduling
             var freed = victim.BlockTable.Clear();
             if (freed.Count > 0) _pool.Free(freed);
 
-            _waitsForRoom = null;
+            _roomCameFree = true;
             _running.Remove(victim.RequestId);
             _runningOrder.Remove(victim);
             victim.Status = SequenceStatus.Preempted;
@@ -1632,9 +1686,13 @@ namespace TensorSharp.Runtime.Scheduling
             // includes the wait to be re-admitted and the re-prefill.
             victim.PreemptionCount++;
 
-            // Re-park at the front of the waiting queue so the victim resumes
-            // soon - we don't want preemption to permanently demote a request.
-            _waitingIndex[victim.RequestId] = _waiting.AddFirst(victim);
+            // Re-park before the requests that have not run, so the victim resumes
+            // soon - we don't want preemption to permanently demote a request - and
+            // in order of arrival among those sent back like it: several the device had
+            // no slot for in one step had come back last to first.
+            LinkedListNode<SequenceState>? next = _waiting.First;
+            while (next != null && next.Value.PreemptionCount > 0 && next.Value.Sn < victim.Sn) next = next.Next;
+            _waitingIndex[victim.RequestId] = next == null ? _waiting.AddLast(victim) : _waiting.AddBefore(next, victim);
         }
 
         /// <summary>After advancing tokens or finishing, hand the sequence's newly
