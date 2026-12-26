@@ -282,6 +282,7 @@ public class StructuredOutputTests
     [InlineData("""{"$ref":"#/$defs/item","$defs":{"item":{"type":["null","object"]}}}""", false)]
     [InlineData("""{"$ref":"#/$defs/none"}""", false)]
     [InlineData("""{"$ref":"#"}""", false)]
+    [InlineData("""{"$ref":5}""", false)]
     [InlineData("""{"properties":{}}""", false)]
     [InlineData("""{"type":"array"}""", false)]
     [InlineData("""true""", false)]
@@ -403,5 +404,202 @@ public class StructuredOutputTests
 
         Assert.True(normalized.IsValid, normalized.ErrorMessage);
         Assert.Equal("""{"item":{"name":"Ada","age":30}}""", normalized.NormalizedContent);
+    }
+
+    /// <summary>
+    /// A reference that leads back to itself with no value between describes nothing. Following it to hold a reply against the
+    /// schema never ended: the stack ran out, which ends the process and every request in it. Such a schema is refused with
+    /// the request.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"$ref":"#"}""")]
+    [InlineData("""{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}}""")]
+    [InlineData("""{"type":"object","properties":{"x":{"$ref":"#/$defs/a"}},"required":["x"],"additionalProperties":false,"$defs":{"a":{"$ref":"#/$defs/a"}}}""")]
+    [InlineData("""{"type":"object","properties":{"x":{"$ref":"#/$defs/a"}},"required":["x"],"additionalProperties":false,"$defs":{"a":{"anyOf":[{"$ref":"#/$defs/b"},{"type":"null"}]},"b":{"anyOf":[{"$ref":"#/$defs/a"},{"type":"string"}]}}}""")]
+    [InlineData("""{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false,"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}}""")]
+    public void ASchemaThatRefersToItselfWithNoValueBetween_IsRefused(string schema)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", schema);
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(format);
+        Assert.False(validation.IsValid);
+        Assert.Contains(validation.Errors, e => e.Contains("leads back to itself", StringComparison.Ordinal));
+        Assert.False(StructuredOutputValidator.NormalizeOutput("""{"x":null}""", format).IsValid);
+    }
+
+    /// <summary>A schema that refers to itself through a property or an item is a recursive one, a tree or a list: it is taken,
+    /// and replies are held against it at every level.</summary>
+    [Fact]
+    public void ARecursiveSchema_IsTaken_AndHoldsAtEveryLevel()
+    {
+        StructuredOutputFormat tree = StructuredOutputFormat.JsonSchema("tree", """
+        {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "children": { "type": "array", "items": { "$ref": "#" } }
+          },
+          "required": ["name", "children"],
+          "additionalProperties": false,
+          "$defs": { "self": { "$ref": "#" } }
+        }
+        """);
+        Assert.True(StructuredOutputValidator.ValidateSchema(tree).IsValid, StructuredOutputValidator.ValidateSchema(tree).ErrorMessage);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(
+            """{"name":"a","children":[{"children":[],"name":"b"},{"name":"c","children":[{"name":"d","children":[],"note":1}]}]}""", tree);
+        Assert.True(reply.IsValid, reply.ErrorMessage);
+        Assert.Equal("""{"name":"a","children":[{"name":"b","children":[]},{"name":"c","children":[{"name":"d","children":[]}]}]}""",
+            reply.NormalizedContent);
+        Assert.False(StructuredOutputValidator.NormalizeOutput("""{"name":"a","children":[{"name":"b","children":[{"name":5,"children":[]}]}]}""", tree).IsValid);
+
+        StructuredOutputFormat list = StructuredOutputFormat.JsonSchema("list", """
+        {
+          "type": "object",
+          "properties": { "head": { "$ref": "#/$defs/cell" } },
+          "required": ["head"],
+          "additionalProperties": false,
+          "$defs": {
+            "cell": {
+              "type": "object",
+              "properties": {
+                "value": { "type": "integer" },
+                "next": { "anyOf": [{ "$ref": "#/$defs/cell" }, { "type": "null" }] }
+              },
+              "required": ["value", "next"],
+              "additionalProperties": false
+            }
+          }
+        }
+        """);
+        Assert.True(StructuredOutputValidator.ValidateSchema(list).IsValid, StructuredOutputValidator.ValidateSchema(list).ErrorMessage);
+        reply = StructuredOutputValidator.NormalizeOutput("""{"head":{"value":1,"next":{"value":2,"extra":true}}}""", list);
+        Assert.True(reply.IsValid, reply.ErrorMessage);
+        Assert.Equal("""{"head":{"value":1,"next":{"value":2,"next":null}}}""", reply.NormalizedContent);
+    }
+
+    /// <summary>What is no schema in a schema is an error of the request, not an exception.</summary>
+    [Theory]
+    [InlineData("true", "must be a JSON object")]
+    [InlineData("""{"$ref":5}""", "must be a non-empty string")]
+    [InlineData("""{"type":"array","prefixItems":{"type":"string"},"items":{"type":"string"}}""", "`prefixItems` must be an array")]
+    [InlineData("""{"type":"array","prefixItems":[{"type":"text"}],"items":{"type":"string"}}""", "unsupported type `text`")]
+    [InlineData("""{"type":"string","enum":["\ud800"]}""", "cannot be read")]
+    [InlineData("""{"type":"object","properties":{"\ud800":{"type":"string"}},"required":[],"additionalProperties":false}""", "cannot be read")]
+    public void AMalformedPartOfASchema_IsAnErrorOfTheRequest(string property, string error)
+    {
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(StructuredOutputFormat.JsonSchema("s",
+            """{"type":"object","properties":{"x":""" + property + """},"required":["x"],"additionalProperties":false}"""));
+        Assert.False(validation.IsValid);
+        Assert.Contains(validation.Errors, e => e.Contains(error, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Definitions that each refer to many others unfold into more schemas than any machine visits, and variants that differ
+    /// only at the end of a value are tried again at each level of a nested reply: both kept a request's thread busy without
+    /// end. The first is refused with the request, the second with the reply.
+    /// </summary>
+    [Fact]
+    public void ASchemaThatUnfoldsWithoutEnd_IsRefused_InBoundedTime()
+    {
+        const int references = 300;
+        string Refer(string definition) => "{\"anyOf\":[" + string.Join(",", Enumerable.Repeat("{\"$ref\":\"#/$defs/" + definition + "\"}", references)) + "]}";
+        StructuredOutputFormat wide = StructuredOutputFormat.JsonSchema("wide",
+            "{\"type\":\"object\",\"properties\":{\"x\":" + Refer("a") + "},\"required\":[\"x\"],\"additionalProperties\":false,\"$defs\":{\"a\":"
+            + Refer("b") + ",\"b\":" + Refer("c") + ",\"c\":{\"type\":\"string\"}}}");
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(wide);
+        Assert.False(validation.IsValid);
+        Assert.Contains(validation.Errors, e => e.Contains("at most 100000 schemas", StringComparison.Ordinal));
+
+        const int levels = 24;
+        const string Node = """{"type":"object","properties":{"next":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/b"},{"type":"null"}]},"kind":{"const":"KIND"}},"required":["next","kind"],"additionalProperties":false}""";
+        StructuredOutputFormat late = StructuredOutputFormat.JsonSchema("late",
+            """{"type":"object","properties":{"x":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/b"}]}},"required":["x"],"additionalProperties":false,"$defs":{"a":"""
+            + Node.Replace("KIND", "a") + ",\"b\":" + Node.Replace("KIND", "b") + "}}");
+        Assert.True(StructuredOutputValidator.ValidateSchema(late).IsValid, StructuredOutputValidator.ValidateSchema(late).ErrorMessage);
+        string Nested(int depth) => string.Concat(Enumerable.Repeat("{\"next\":", depth)) + "null" + string.Concat(Enumerable.Repeat(",\"kind\":\"b\"}", depth));
+        StructuredOutputNormalizationResult shallow = StructuredOutputValidator.NormalizeOutput("{\"x\":" + Nested(4) + "}", late);
+        Assert.True(shallow.IsValid, shallow.ErrorMessage);
+        Assert.False(StructuredOutputValidator.NormalizeOutput("{\"x\":" + Nested(levels) + "}", late).IsValid);
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(60), $"took {time.Elapsed.TotalSeconds:F0} s");
+    }
+
+    /// <summary>The walk ends with the first enum value too many, however often a definition that lists them is referred to: they were counted
+    /// each time, and compared with the limit once the walk was over.</summary>
+    [Fact]
+    public void AnEnumReferredToManyTimes_IsRefusedAtOnce()
+    {
+        string Refer(string definition) => "{\"anyOf\":[" + string.Join(",", Enumerable.Repeat("{\"$ref\":\"#/$defs/" + definition + "\"}", 300)) + "]}";
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s",
+            "{\"type\":\"object\",\"properties\":{\"x\":" + Refer("a") + "},\"required\":[\"x\"],\"additionalProperties\":false,\"$defs\":{\"a\":"
+            + Refer("b") + ",\"b\":{\"type\":\"integer\",\"enum\":[" + string.Join(",", Enumerable.Range(0, 100_000)) + "]}}}");
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(format);
+        Assert.Contains("at most 1000 enum values", Assert.Single(validation.Errors));
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(20), $"took {time.Elapsed.TotalSeconds:F0} s");
+    }
+
+    /// <summary>The first items of a tuple are held against <c>prefixItems</c> and those after them against <c>items</c>. Held against
+    /// <c>items</c> alone, the very document the grammar of such a schema writes was refused.</summary>
+    [Theory]
+    [InlineData("[7,\"a\"]", true)]
+    [InlineData("[7]", true)]
+    [InlineData("[7,\"a\",true,false]", true)]
+    [InlineData("[\"a\",7]", false)]
+    [InlineData("[7,\"a\",\"b\"]", false)]
+    public void ATuple_IsHeldAgainstTheSchemasOfItsItems(string tuple, bool conforms)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", """
+        {
+          "type": "object",
+          "properties": {
+            "t": { "type": "array", "prefixItems": [{ "type": "integer" }, { "$ref": "#/$defs/name" }], "items": { "type": "boolean" } }
+          },
+          "required": ["t"],
+          "additionalProperties": false,
+          "$defs": { "name": { "type": "string" } }
+        }
+        """);
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput("{\"t\":" + tuple + "}", format);
+        Assert.Equal(conforms, reply.IsValid);
+        if (conforms) Assert.Equal("{\"t\":" + tuple + "}", reply.NormalizedContent);
+    }
+
+    /// <summary>
+    /// A reply of a schema that refers to itself is read as deep as it goes, up to 256 levels. A list of 50 cells had passed for one of
+    /// more than 128 levels, for each reference and each variant had counted as one; and past the 64 levels of the JSON reader's own
+    /// limit a document was none, or the end of it that has no more was taken for the whole.
+    /// </summary>
+    [Theory]
+    [InlineData(50, true)]
+    [InlineData(250, true)]
+    [InlineData(300, false)]
+    public void ADeepReply_IsReadToItsEnd(int cells, bool read)
+    {
+        StructuredOutputFormat list = StructuredOutputFormat.JsonSchema("list", """
+        {
+          "type": "object",
+          "properties": { "head": { "$ref": "#/$defs/cell" } },
+          "required": ["head"],
+          "additionalProperties": false,
+          "$defs": {
+            "cell": {
+              "type": "object",
+              "properties": {
+                "value": { "type": "integer" },
+                "next": { "anyOf": [{ "$ref": "#/$defs/cell" }, { "type": "null" }] }
+              },
+              "required": ["value", "next"],
+              "additionalProperties": false
+            }
+          }
+        }
+        """);
+        string document = "{\"head\":" + string.Concat(Enumerable.Range(0, cells).Select(i => "{\"value\":" + i + ",\"next\":")) + "null" + new string('}', cells + 1);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(document, list);
+        Assert.Equal((read, read ? document : ""), (reply.IsValid, reply.NormalizedContent));
+        if (!read) return;
+        reply = StructuredOutputValidator.NormalizeOutput(document, StructuredOutputFormat.JsonObject());
+        Assert.Equal((true, document), (reply.IsValid, reply.NormalizedContent));
     }
 }

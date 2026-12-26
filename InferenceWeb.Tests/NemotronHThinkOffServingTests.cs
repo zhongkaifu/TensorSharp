@@ -355,6 +355,50 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         Assert.Contains("\"finish_reason\":\"stop\"", body);
     }
 
+    /// <summary>
+    /// A grammar does not say everything a schema does: half of a surrogate pair is a string to it, and no JSON text. What was
+    /// sent of such a reply cannot be taken back, but its stream ends with the error the whole reply is refused with, not with the
+    /// finish reason of a complete one.
+    /// </summary>
+    [Fact]
+    public async Task AStreamedSchemaReplyThatIsNotOfItsSchema_EndsWithAnError()
+    {
+        const string Json = "{\"count\": 7, \"unit\": \"\\ud800\"}";
+        string sse = await OpenAIChat(Json, stream: true, loop: false, CountFormat);
+
+        List<JsonElement> data = SseData(sse);
+        Assert.Equal(Json, string.Concat(data.Select(d => At(d, "choices", 0, "delta", "content"))));
+        Assert.Equal("invalid_response_error", At(data[^1], "error", "type"));
+        Assert.DoesNotContain("\"finish_reason\":\"stop\"", sse);
+        Assert.EndsWith("data: [DONE]", sse.TrimEnd());
+        Assert.Contains("invalid_response_error", await OpenAIChat(Json, stream: false, loop: false, CountFormat));
+    }
+
+    /// <summary>
+    /// GLM-5.3-Flash's prompt opens the reasoning block whatever the request asks, so with thinking off a reply that never closes the
+    /// block is held to the reasoning's share of <c>max_tokens</c>. A reply held to a schema from its first token has no reasoning:
+    /// it was counted as such all the same, and its document cut at three quarters of the limit.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASchemaReplyOfAModelWhosePromptOpensTheBlock_IsNotCutAsReasoning(bool stream)
+    {
+        const int MaxTokens = 512, Budget = 384;
+        string varied = string.Concat(Enumerable.Range(0, 140).Select(i => i.ToString("D3")));
+        string json = "{\"count\": 7, \"unit\": \"" + varied + "\"}";
+        Assert.InRange(json.Length, Budget + 1, MaxTokens - 1);
+        string body = await OpenAIChat(json, stream, loop: false, CountFormat, maxTokens: MaxTokens, glm: true);
+        Assert.Contains("\"finish_reason\":\"stop\"", body);
+        Assert.Contains(varied, stream ? OpenAIDeltas(body).Content : At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
+
+        // Without a schema the same model's reply that never closes the block is cut there.
+        using JsonDocument cut = JsonDocument.Parse(await OpenAIChat("I count: " + varied + varied, stream: false, loop: false, maxTokens: MaxTokens, glm: true));
+        Assert.Equal("length", At(cut.RootElement, "choices", 0, "finish_reason"));
+        // (Some more tokens may have been drawn before the cut reaches the engine.)
+        Assert.InRange(cut.RootElement.GetProperty("usage").GetProperty("completion_tokens").GetInt32(), Budget, MaxTokens - 1);
+    }
+
     [Fact]
     public void AReplyConstrainedFromItsFirstToken_IsNeverPrimedForStrayReasoning()
     {
@@ -777,12 +821,12 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     // ---------------------------------------------------------------- surfaces
 
     private Task<string> OpenAIChat(string script, bool stream, bool loop, string extra = "", bool lfm3 = false,
-        int maxTokens = 900)
+        int maxTokens = 900, bool glm = false)
     {
         string request = "{\"model\":\"probe.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"How many lines?\"}],"
             + "\"max_tokens\":" + maxTokens + ",\"stream\":" + (stream ? "true" : "false") + LoopField(loop)
             + (extra.Length == 0 ? "" : "," + extra) + "}";
-        return Invoke(Service(script, lfm3: lfm3), request, Options(skills: false),
+        return Invoke(Service(script, lfm3: lfm3, glm: glm), request, Options(skills: false),
             (svc, options, ctx) => new OpenAIChatAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(),
                 NullLoggerFactory.Instance).ChatCompletionsAsync(ctx));
     }
@@ -879,12 +923,13 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
     private ScriptModel? _muse;
 
-    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false)
+    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false, bool glm = false)
     {
         var service = new ModelService(NullLogger<ModelService>.Instance,
             (path, _, _, _) => lfm3
                 ? new ScriptModel(path, Lfm3Template, script, msPerToken, "lfm3", "<|im_start|>assistant\n")
                 : muse ? _muse = new ScriptModel(path, MuseGlimmer15ProtocolTests.Template, script, msPerToken, "muse-glimmer-1.5", "<|start|>assistant")
+                : glm ? new ScriptModel(path, null, script, msPerToken, "glm5next", "<|assistant|><think>")
                 : new ScriptModel(path, ReasoningTemplate, script, msPerToken));
         service.EngineHost.SchedulerConfigOverride = new SchedulerConfig
         {
@@ -929,7 +974,7 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
         private readonly int _msPerToken;
 
-        public ScriptModel(string path, string template, string script, int msPerToken, string architecture = "nemotron_h",
+        public ScriptModel(string path, string? template, string script, int msPerToken, string architecture = "nemotron_h",
             string assistantMarker = "<SPECIAL_11>Assistant\n") : base(path, BackendType.Cpu)
         {
             _script = script;

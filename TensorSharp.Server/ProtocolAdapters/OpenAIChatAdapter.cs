@@ -766,9 +766,12 @@ public sealed partial class OpenAIChatAdapter
         bool useStreamParser = openaiThink || (openaiTools != null && openaiTools.Count > 0)
             || OutputParserFactory.IsAlwaysRequired(_svc.Architecture, _svc.ChatTemplate, samplingConfig);
         var buffer = bufferForStructured ? new StringBuilder() : null;
+        // What was sent of a json_schema reply that streams, to be held against its schema at the end.
+        var sentDocument = strict && !bufferForStructured ? new StringBuilder() : null;
         var knowledgeAnswer = knowledge.Enabled ? new StringBuilder() : null;
         Task EmitContentAsync(string content)
         {
+            sentDocument?.Append(content);
             if (knowledgeAnswer != null) { knowledgeAnswer.Append(content); return Task.CompletedTask; }
             // A spoken reply's content is its transcript, spoken as it streams.
             if (spoken != null) return spoken.SayAsync(content);
@@ -943,6 +946,9 @@ public sealed partial class OpenAIChatAdapter
                         await EmitContentAsync(finalContent).ConfigureAwait(false);
                 }
             }
+            if (sentDocument != null && !FinishReasonMapper.IsTruncated(update.FinishReason)
+                && !await EndsAsItsSchemaAsync(ctx, responseFormat!, sentDocument.ToString()).ConfigureAwait(false))
+                return;
             if (knowledgeAnswer != null && knowledgeAnswer.Length > 0)
             {
                 string answer = knowledge.Normalize(knowledgeAnswer.ToString(), structured: responseFormat != null);
@@ -993,7 +999,8 @@ public sealed partial class OpenAIChatAdapter
     /// <summary>
     /// Whether a <c>json_schema</c> reply can be sent as it is generated: its grammar applies from the first token, so every
     /// piece already belongs to a document of the schema and the end has nothing to correct (<c>max_tokens</c> can still cut
-    /// it short, which the finish reason says). The others are collected, checked, normalized and sent at once: where the
+    /// it short, which the finish reason says; for what no grammar holds a document to, see
+    /// <see cref="EndsAsItsSchemaAsync"/>). The others are collected, checked, normalized and sent at once: where the
     /// grammar waits for the end of the reasoning, which a model may never write; where none could be built; from a
     /// block-diffusion model, which does not sample token by token; an answer that is held for its sources anyway; where a stop
     /// string may cut the document, which its finish reason would not say; and where the schema also allows something else than
@@ -1002,6 +1009,30 @@ public sealed partial class OpenAIChatAdapter
     private bool StreamsSchemaReply(StructuredOutputFormat format, SamplingConfig? samplingConfig, KnowledgeProtocolRequest knowledge)
         => samplingConfig?.Grammar?.IsActive == true && samplingConfig.StopSequences is not { Count: > 0 }
             && !knowledge.Enabled && !_svc.IsDiffusionModel && StructuredOutputValidator.AllowsOnlyObjects(format);
+
+    /// <summary>
+    /// Whether the <c>json_schema</c> reply that was streamed is a document of its schema. A grammar does not say everything the
+    /// schema does (half of a surrogate pair is a string to it), and an engine that failed ends a document anywhere. Such a
+    /// reply is ended with an error in place of its finish reason, which would call it complete; a collected one is answered
+    /// with the same error as HTTP 422.
+    /// </summary>
+    private async Task<bool> EndsAsItsSchemaAsync(HttpContext ctx, StructuredOutputFormat format, string document)
+    {
+        var result = StructuredOutputValidator.NormalizeOutput(document, format);
+        if (result.IsValid)
+            return true;
+        _loggerFactory.CreateLogger("TensorSharp.Server.OpenAI.StructuredOutput")
+            .LogWarning("A streamed json_schema reply of {Characters} characters is not a document of its schema and ends with an error: {Reason}",
+                document.Length, result.ErrorMessage);
+        await SseWriter.WriteEventAsync(ctx.Response, InvalidResponse(result), ctx.RequestAborted).ConfigureAwait(false);
+        await SseWriter.WriteDoneSentinelAsync(ctx.Response, ctx.RequestAborted).ConfigureAwait(false);
+        await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>The error of a reply that is not what its <c>response_format</c> asks for.</summary>
+    private static object InvalidResponse(StructuredOutputNormalizationResult result)
+        => new { error = new { message = result.ErrorMessage, type = "invalid_response_error", details = result.Errors } };
 
     private async Task<bool> FlushStructuredCompletionAsync(
         HttpContext ctx,
@@ -1028,15 +1059,7 @@ public sealed partial class OpenAIChatAdapter
         if (!normalized.IsValid)
         {
             ctx.Response.StatusCode = 422;
-            await ctx.Response.WriteAsJsonAsync(new
-            {
-                error = new
-                {
-                    message = normalized.ErrorMessage,
-                    type = "invalid_response_error",
-                    details = normalized.Errors,
-                },
-            }).ConfigureAwait(false);
+            await ctx.Response.WriteAsJsonAsync(InvalidResponse(normalized)).ConfigureAwait(false);
             return false;
         }
 
@@ -1134,15 +1157,7 @@ public sealed partial class OpenAIChatAdapter
             if (!normalized.IsValid)
             {
                 ctx.Response.StatusCode = 422;
-                await ctx.Response.WriteAsJsonAsync(new
-                {
-                    error = new
-                    {
-                        message = normalized.ErrorMessage,
-                        type = "invalid_response_error",
-                        details = normalized.Errors,
-                    },
-                }).ConfigureAwait(false);
+                await ctx.Response.WriteAsJsonAsync(InvalidResponse(normalized)).ConfigureAwait(false);
                 return;
             }
 

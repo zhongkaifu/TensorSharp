@@ -154,6 +154,18 @@ Refused with a 400, because a context-free grammar cannot express them: `not`,
 `patternProperties`. Refusing beats silently ignoring — a caller is never told a
 constraint was applied when it was not.
 
+Also refused with a 400: a schema that leads back to itself with no value in
+between (`{"$ref": "#"}`, or two definitions that only refer to each other),
+because it describes no document. A definition may refer to itself from a property
+or from `items`; the reply is then checked up to 256 levels deep. A schema may
+have 10 levels, 5,000 properties, 1,000 enum values, and 100,000 schemas counting
+a definition each time it is referred to.
+
+A schema whose grammar would nest thousands of levels deep gets none (a chain of
+that many definitions, each a reference to the next, inside a `oneOf` that is not
+walked for these limits). Its reply is checked when it is complete, like that of a
+schema without a grammar.
+
 **Anything not modelled is relaxed, never approximated.** An unsupported regex
 construct widens to an unconstrained string rather than compiling to a
 nearly-right grammar. A grammar that is too tight is far worse than one that is
@@ -168,7 +180,12 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   filled the budget inside a string value. Give structured requests headroom.
 - **Property order is fixed** to the schema's declared order. Permuting *n*
   optional keys would need *n!* alternates.
-- **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation.
+- **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation. Beside an
+  object's own `properties` neither `oneOf` nor `allOf` takes part: the grammar
+  and the check of the reply both follow the properties.
+- **An `enum` beside a `type` offers the values the type allows.** With
+  `{"type": "string", "enum": ["a", null]}` the reply is never `null`; write
+  `"type": ["string", "null"]` to allow it.
 - Under `--tp N` and on non-GGML backends the constraint applies normally; it
   operates on logits and is independent of the compute backend.
 - **Only `/v1/chat/completions` attaches the grammar.** On `/v1/responses`,
@@ -185,7 +202,10 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   non-streaming reply that does not conform returns HTTP 422. A streamed reply
   is sent as it is generated, in the model's own spacing, because the grammar
   has already shaped every piece; when `max_tokens` cuts it short, the stream
-  ends with finish reason `length`. A streamed `json_schema` reply is still
+  ends with finish reason `length`. What was sent of a `json_schema` reply is
+  checked when it ends: for the little a grammar does not express, such as half of
+  a surrogate pair in a string, the stream ends with an `error` of type
+  `invalid_response_error` instead of a finish reason. A `json_schema` reply is still
   collected, validated and sent in one piece (or answered with HTTP 422) where
   its grammar does not apply from the first token: with `"think": true`, when no
   grammar could be built, with a block-diffusion model, and when the answer is

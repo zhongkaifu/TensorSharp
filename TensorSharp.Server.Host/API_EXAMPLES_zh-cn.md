@@ -2522,7 +2522,7 @@ print()
 - `json_object` 或 `json_schema` 不能与启用的客户端工具同时使用。使用 `"tool_choice": "none"` 可保留工具列表但关闭调用。只有模型协议声明了推理结束标记时才能同时显式设置 `"think": true`，否则返回 HTTP 400。见[支持范围与限制](../docs/structured_output_grammar.md#limits-worth-knowing)。
 - `/v1/chat/completions` 上的 `json_object` / `json_schema` 请求在**JSON 语法**约束下解码（语法依据分词器构建，`json_schema` 还依据 schema），会破坏对象的 token 无法被采样，爱闲聊的模型也无法在对象前输出散文。对上述家族，`think: true` 请求要等推理块结束后才启用语法。无法为某个 schema 构建语法时（仅限未开启 `think` 的请求；上述家族的 `think: true` 请求会直接失败），服务端回退到另一种约束：只把**首个采样 token** 限制为以 `{` 开头的候选。`/v1/responses` 的 `text.format` 请求只依靠 prompt 指令与校验。
 - 流式请求会逐 token 返回 JSON 对象（自动剥离 Markdown 代码围栏和多余标签），因此首 token 时延（TTFT）反映的是 prefill 延迟；被 `max_tokens` 截断的回复以结束原因 `length` 收尾。流式 `json_schema` 回复的语法如果不是从首个 token 起生效（`"think": true`、无法为 schema 构建语法、块扩散模型，或答案要等知识来源），或者请求带有 `stop` 字符串，或 schema 的根节点还允许对象以外的类型（如 `["object", "null"]`），仍会先缓存并按 schema 归一化，再以单个 chunk 发出。非流式请求始终归一化。
-- 非法 schema 返回 HTTP `400`；非流式或缓存后发出的输出未能通过校验则返回 HTTP `422`（已经开始的流无法再更改状态码）。
+- 非法 schema 返回 HTTP `400`，包括中间不经过任何值就引用回自身的 schema（`{"$ref": "#"}`）；非流式或缓存后发出的输出未能通过校验则返回 HTTP `422`。已经开始的 `json_schema` 流无法再更改状态码，会以类型为 `invalid_response_error` 的 `error` 事件结束，不再给出结束原因。
 
 ---
 

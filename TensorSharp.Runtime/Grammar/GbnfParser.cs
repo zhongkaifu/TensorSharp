@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -43,15 +44,22 @@ namespace TensorSharp.Runtime.Grammar
         {
             if (source == null) throw new ArgumentNullException(nameof(source));
 
-            var state = new ParserState(source);
-            state.ParseAll();
+            try
+            {
+                var state = new ParserState(source);
+                state.ParseAll();
 
-            if (!state.SymbolIds.TryGetValue("root", out int rootId))
-                throw new GrammarParseException("grammar must define a 'root' rule");
+                if (!state.SymbolIds.TryGetValue("root", out int rootId))
+                    throw new GrammarParseException("grammar must define a 'root' rule");
 
-            Grammar grammar = state.Builder.Build(rootId);
-            DetectLeftRecursion(grammar);
-            return grammar;
+                Grammar grammar = state.Builder.Build(rootId);
+                DetectLeftRecursion(grammar);
+                return grammar;
+            }
+            catch (InsufficientExecutionStackException)
+            {
+                throw new GrammarParseException("grammar nests its groups, or chains its rules, too deep");
+            }
         }
 
         /// <summary>
@@ -77,6 +85,7 @@ namespace TensorSharp.Runtime.Grammar
         {
             if (inProgress[ruleId]) return true;
             if (visited[ruleId]) return false;
+            RuntimeHelpers.EnsureSufficientExecutionStack();
             visited[ruleId] = true;
             inProgress[ruleId] = true;
 
@@ -261,6 +270,7 @@ namespace TensorSharp.Runtime.Grammar
 
             private List<GrammarElement> ParseSequence(string ruleName, int ruleId, bool isNested)
             {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
                 var seq = new List<GrammarElement>();
 
                 while (true)

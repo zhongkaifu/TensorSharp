@@ -878,6 +878,9 @@ namespace TensorSharp.Server
             cfg = WithThinkingBudget(cfg, model.Tokenizer, arch, channelBudget, out bool samplingEndsThinking,
                 budgetThinking, inputTokens, recordedSuffix, tools?.Count > 0);
             cfg = WithToolCallGrammar(cfg, model.Tokenizer, arch, model.Config.ChatTemplate, tools, enableThinking, _logger);
+            // A reply held to a form from its first token has no reasoning to budget, whatever block its prompt opens. Read
+            // before anything is generated: a delayed grammar turns active with its trigger.
+            bool startsInForm = OutputParserFactory.ConstrainsReplyStart(cfg);
 
             // Where the prompt every conversation on this host shares ends, so the
             // engine can checkpoint its state there once and start the next new chat
@@ -973,7 +976,7 @@ namespace TensorSharp.Server
             ThinkingBudgetChannelCounter thinkingChannels = parsedThinkingBudget > 0 && !samplingEndsThinking
                 && ChatProtocolRegistry.For(arch)?.ThinkingBudgetUsesOutputParser == true
                 ? new ThinkingBudgetChannelCounter(arch, enableThinking, tools, recordedSuffix) : null;
-            StringBuilder thinkingScan = thinkingBudget > 0 && !samplingEndsThinking && thinkingChannels == null
+            StringBuilder thinkingScan = thinkingBudget > 0 && !samplingEndsThinking && thinkingChannels == null && !startsInForm
                 ? new StringBuilder() : null;
             bool thinkingClosed = false;
             int thinkingTokens = 0;

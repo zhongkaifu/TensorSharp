@@ -12,6 +12,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -102,9 +103,16 @@ ws     ::= [ \t\n]{0,20}
 
             using (doc)
             {
-                var ctx = new CompileContext(doc.RootElement);
-                string rootRef = ctx.Visit(doc.RootElement, "root");
-                return ctx.Emit(rootRef);
+                try
+                {
+                    var ctx = new CompileContext(doc.RootElement);
+                    string rootRef = ctx.Visit(doc.RootElement, "root");
+                    return ctx.Emit(rootRef);
+                }
+                catch (InsufficientExecutionStackException)
+                {
+                    throw new GrammarParseException("response_format schema refers or nests too deep for a grammar");
+                }
             }
         }
 
@@ -235,6 +243,7 @@ ws     ::= [ \t\n]{0,20}
             /// <summary>Compile <paramref name="schema"/>, returning the rule name that matches it.</summary>
             public string Visit(JsonElement schema, string name)
             {
+                RuntimeHelpers.EnsureSufficientExecutionStack();   // (thousands of definitions, each a reference to the next)
                 if (schema.ValueKind == JsonValueKind.True || schema.ValueKind == JsonValueKind.Undefined)
                     return Primitive("value");
                 if (schema.ValueKind == JsonValueKind.False)
@@ -255,7 +264,9 @@ ws     ::= [ \t\n]{0,20}
                 if (schema.TryGetProperty("enum", out JsonElement enumEl) &&
                     enumEl.ValueKind == JsonValueKind.Array && enumEl.GetArrayLength() > 0)
                 {
-                    var alts = enumEl.EnumerateArray().Select(LiteralOf);
+                    // A value beside a "type" that rules it out (OpenAPI's nullable strings list null) is no valid document.
+                    List<JsonElement> values = enumEl.EnumerateArray().Where(value => IsOfDeclaredType(value, schema)).ToList();
+                    var alts = (values.Count > 0 ? values : enumEl.EnumerateArray().ToList()).Select(LiteralOf);
                     return AddRule(Sanitize(name), "(" + string.Join(" | ", alts) + ") " + Primitive("ws"));
                 }
 
@@ -289,10 +300,18 @@ ws     ::= [ \t\n]{0,20}
                 return VisitTyped(schema, type, name);
             }
 
+            /// <summary>
+            /// A schema's alternatives (<c>anyOf</c>, <c>oneOf</c>) or the union of its parts (<c>allOf</c>), as a rule. A schema
+            /// with properties of its own is compiled from those: a <c>oneOf</c> or an <c>allOf</c> beside them only narrows what
+            /// they already describe, which <see cref="StructuredOutputValidator"/> does not check either, and a rule made of
+            /// the combinator alone would leave them out.
+            /// </summary>
             private bool TryVisitCombinator(JsonElement schema, string name, out string rule)
             {
                 rule = string.Empty;
-                foreach (string key in new[] { "anyOf", "oneOf" })
+                bool hasProperties = schema.TryGetProperty("properties", out JsonElement own) &&
+                    own.ValueKind == JsonValueKind.Object && own.EnumerateObject().Any();
+                foreach (string key in hasProperties ? new[] { "anyOf" } : new[] { "anyOf", "oneOf" })
                 {
                     if (schema.TryGetProperty(key, out JsonElement arr) &&
                         arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
@@ -309,7 +328,7 @@ ws     ::= [ \t\n]{0,20}
                     }
                 }
 
-                if (schema.TryGetProperty("allOf", out JsonElement all) &&
+                if (!hasProperties && schema.TryGetProperty("allOf", out JsonElement all) &&
                     all.ValueKind == JsonValueKind.Array && all.GetArrayLength() > 0)
                 {
                     // Shallow merge: union the properties and required lists of
@@ -414,6 +433,24 @@ ws     ::= [ \t\n]{0,20}
                 return true;
             }
 
+            private static bool IsOfDeclaredType(JsonElement value, JsonElement schema)
+            {
+                string? type = ReadType(schema, out string[]? union);
+                return union != null ? union.Any(Matches) : type == null || Matches(type);
+
+                bool Matches(string name) => name switch
+                {
+                    "string" => value.ValueKind == JsonValueKind.String,
+                    "number" => value.ValueKind == JsonValueKind.Number,
+                    "integer" => value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out double number) && number == Math.Floor(number),
+                    "boolean" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+                    "null" => value.ValueKind == JsonValueKind.Null,
+                    "object" => value.ValueKind == JsonValueKind.Object,
+                    "array" => value.ValueKind == JsonValueKind.Array,
+                    _ => true,
+                };
+            }
+
             private static string? ReadType(JsonElement schema, out string[]? union)
             {
                 union = null;
@@ -507,6 +544,7 @@ ws     ::= [ \t\n]{0,20}
                 string BuildOptionalTail(int from, bool needsLeadingComma)
                 {
                     if (from >= optional.Count) return string.Empty;
+                    RuntimeHelpers.EnsureSufficientExecutionStack();
                     string inner = BuildOptionalTail(from + 1, true);
                     string comma = needsLeadingComma ? "\",\" ws " : string.Empty;
                     string body = $"{comma}{KeyValue(optional[from])}{(inner.Length > 0 ? " " + inner : string.Empty)}";

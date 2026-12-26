@@ -235,6 +235,46 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, "{\"v\": true}").Accepted);
     }
 
+    /// <summary>
+    /// <c>oneOf</c> and <c>allOf</c> beside an object's own properties narrow them, and the validator of the reply reads the
+    /// properties alone: the grammar must not be made of the combinator in their place, or every document it lets through is refused.
+    /// </summary>
+    [Theory]
+    [InlineData("oneOf", "[{\"type\":\"object\",\"properties\":{\"c\":{\"type\":\"integer\"}},\"required\":[\"c\"],\"additionalProperties\":false}]")]
+    [InlineData("allOf", "[{\"type\":\"object\",\"properties\":{\"c\":{\"type\":\"integer\"}},\"required\":[\"c\"],\"additionalProperties\":false}]")]
+    [InlineData("oneOf", "[{\"required\":[\"a\"]},{\"required\":[\"b\"]}]")]
+    [InlineData("allOf", "[{\"required\":[\"a\"]}]")]
+    public void ACombinatorBesideProperties_DoesNotReplaceThem(string combinator, string members)
+    {
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+            + "\"b\":{\"type\":\"string\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false,\"" + combinator + "\":" + members
+            + "}},\"required\":[\"x\"],\"additionalProperties\":false}");
+        Assert.True(Feed(g, "{\"x\": {\"a\": 1, \"b\": \"x\"}}").Complete);
+        Assert.False(Feed(g, "{\"x\": {\"c\": 1}}").Accepted);
+    }
+
+    /// <summary>
+    /// Of an <c>enum</c> the grammar offers the values its <c>type</c> allows: a nullable string of an OpenAPI schema lists null
+    /// beside a type that rules it out, and a reply that chose it was no document of the schema. Where the type rules out every value the
+    /// list alone is kept, since a grammar must offer something.
+    /// </summary>
+    [Theory]
+    [InlineData("\"string\"", "\"a\"", true)]
+    [InlineData("\"string\"", "null", false)]
+    [InlineData("\"string\"", "3", false)]
+    [InlineData("[\"string\",\"null\"]", "null", true)]
+    [InlineData("[\"string\",\"null\"]", "3", false)]
+    [InlineData("\"integer\"", "3", true)]
+    [InlineData("\"integer\"", "2.5", false)]
+    [InlineData("\"number\"", "2.5", true)]
+    [InlineData("\"boolean\"", "\"a\"", true)]
+    public void AnEnumOffersWhatItsTypeAllows(string type, string value, bool offered)
+    {
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":" + type
+            + ",\"enum\":[\"a\",null,3,2.5]}},\"required\":[\"x\"],\"additionalProperties\":false}");
+        Assert.Equal(offered, Feed(g, "{\"x\": " + value + "}").Complete);
+    }
+
     [Fact]
     public void SchemaCompilerBoundsIntegerRanges()
     {
@@ -673,5 +713,56 @@ public class GrammarConstrainedDecodingTests
         var c = new GrammarConstraint(Grammar.JsonObject(), tok);
         Assert.True(c.IsActive);
         Assert.False(Allows(c, tok.LookupToken("a")));
+    }
+
+    // ------------------------------------------------------------------
+    // Input that nests without end
+    // ------------------------------------------------------------------
+
+    /// <summary>What nests, or refers, thousands of levels deep. The first two are schemas, with the depth in a place that is not looked into
+    /// when the request's schema is checked.</summary>
+    public enum Endless { References, OptionalProperties, Groups, Rules }
+
+    /// <summary>
+    /// The compiler of a schema and the parser of a grammar go down such input by calls of their own. They ran out of stack, which ends the
+    /// process and every request in it; they say that there is no grammar for it.
+    /// </summary>
+    [Theory]
+    [InlineData(Endless.References)]
+    [InlineData(Endless.OptionalProperties)]
+    [InlineData(Endless.Groups)]
+    [InlineData(Endless.Rules)]
+    public void WhatNestsWithoutEnd_IsNoGrammar(Endless input)
+    {
+        const int Levels = 20_000;
+        static string All(Func<int, string> one, string separator) => string.Join(separator, Enumerable.Range(0, Levels).Select(one));
+        Action read = input switch
+        {
+            Endless.References => () => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"x\":{\"oneOf\":[{\"$ref\":\"#/definitions/d0\"}]}},"
+                + "\"required\":[\"x\"],\"additionalProperties\":false,\"definitions\":{"
+                + All(i => $"\"d{i}\":{{\"$ref\":\"#/definitions/d{i + 1}\"}}", ",") + $",\"d{Levels}\":{{\"type\":\"null\"}}}}}}"),
+            Endless.OptionalProperties => () => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"x\":{\"oneOf\":[{\"type\":\"object\",\"properties\":{"
+                + All(i => $"\"p{i}\":{{\"type\":\"null\"}}", ",") + "}}]}},\"required\":[\"x\"],\"additionalProperties\":false}"),
+            Endless.Groups => () => Grammar.Parse("root ::= " + new string('(', Levels) + "\"a\"" + new string(')', Levels) + "\n"),
+            _ => () => Grammar.Parse("root ::= r0\n" + All(i => $"r{i} ::= r{i + 1}", "\n") + $"\nr{Levels} ::= \"a\"\n"),
+        };
+        Exception? thrown = null;
+        // (A stack of a known size, about that of a server's threads.)
+        var thread = new Thread(() => thrown = Record.Exception(read), maxStackSize: 1 << 20);
+        thread.Start();
+        thread.Join();
+        Assert.Contains("too deep", Assert.IsType<GrammarParseException>(thrown).Message);
+    }
+
+    /// <summary>A tuple's grammar and the check of the reply agree: what the grammar writes is a document of its schema.</summary>
+    [Fact]
+    public void WhatTheGrammarOfATupleWrites_IsADocumentOfItsSchema()
+    {
+        const string Schema = "{\"type\":\"object\",\"properties\":{\"t\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"integer\"},{\"type\":\"string\"}],"
+            + "\"items\":{\"type\":\"boolean\"}}},\"required\":[\"t\"],\"additionalProperties\":false}";
+        const string Document = "{\"t\": [3, \"a\"]}";
+        Assert.True(Feed(Grammar.FromJsonSchema(Schema), Document).Complete);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(Document, StructuredOutputFormat.JsonSchema("s", Schema));
+        Assert.True(reply.IsValid, reply.ErrorMessage);
     }
 }
