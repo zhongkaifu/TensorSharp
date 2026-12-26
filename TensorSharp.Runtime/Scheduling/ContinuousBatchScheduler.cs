@@ -635,7 +635,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// (<see cref="PreemptSequence"/>), is the next to run. With every place on offer again to all whenever a request ended,
         /// each time a shorter one that had come later took the only slot.
         /// <para>None while a running answer lacks room: what the others give back is that answer's. A waiter admitted into it held it to
-        /// its own end, and the next one after it, while the answer stood still.</para>
+        /// its own end, and the next one after it, while the answer stood still. (One that holds a slot already gives it back:
+        /// <see cref="TakeBackWhatWaitersHold"/>.)</para>
         /// </summary>
         private int PlacesForWaiters()
         {
@@ -1677,6 +1678,29 @@ namespace TensorSharp.Runtime.Scheduling
                     "every slot its memory fits, so {EngineRequestId} and later arrivals wait for one to finish. Each slot " +
                     "holds a whole context ({Context} tokens); a smaller MAX_CONTEXT fits more at once. Reported once.",
                     _running.Count, seq.RequestId, contextTokens);
+            }
+        }
+
+        /// <summary>
+        /// The device had no room for a request of the step that ran, so no waiting one keeps any. A waiter holds a slot when it adopted a
+        /// cached prefix in a step that then had no tokens left for it: a chunk, or a group of media rows, that is not cut
+        /// (<see cref="PromptTokensForStep"/>). What waits never ends, and no waiter runs while an answer lacks room
+        /// (<see cref="PlacesForWaiters"/>): an answer whose slot had to grow waited for that one for ever, and every later request with it.
+        /// The waiter keeps its place in the queue and adopts the prefix again.
+        /// </summary>
+        /// <param name="handBack">Gives a state that is no copy back to the prefix cache.</param>
+        internal void TakeBackWhatWaitersHold(SchedulerOutput output, Action<SequenceState> handBack)
+        {
+            foreach (SequenceState waiter in _waiting)
+            {
+                if (waiter.BlockTable.NumBlocks == 0) continue;
+                handBack(waiter);
+                var freed = waiter.BlockTable.Clear();
+                if (freed.Count > 0) _pool.Free(freed);
+                waiter.ResetForPreemption();
+                waiter.PrefixCacheReusedTokens = 0;
+                output.PreemptedRequestIds.Add(waiter.RequestId);
+                _roomCameFree = true;
             }
         }
 

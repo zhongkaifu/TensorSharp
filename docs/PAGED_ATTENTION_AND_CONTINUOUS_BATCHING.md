@@ -167,7 +167,8 @@ prompts therefore keeps a long one from being answered about when it would have 
 queue, and places are then given in order of arrival. As many requests run as did when the device was full, and the next
 place is that request's, however many shorter prompts have come after it. Requests sent back in one step return in the
 order they came. While a running answer waits for room to grow its cache, no waiting request is started: what an ended
-request gives back is the answer's.
+request gives back is the answer's. A waiting request that already holds its cached prefix gives that back as well, and takes
+it again when it starts.
 
 **Prompts and running answers take turns.** A step carries prompts alone for about a third of a second, then the answers run
 alone for half that time. The engine derives the number of tokens from what its last prompt steps cost, a fixed part and one

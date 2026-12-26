@@ -183,6 +183,8 @@ public sealed class StepsWithoutProgressTests
         {
             if (reply.OutputTokens.Count == 2 && !submitted.Task.IsCompleted) submitted.SetResult(engine.SubmitRequest(late));
             if (ids.Contains("late")) replied ??= reply.Status.IsFinished();
+            // (The other's reply takes a while: it has not ended before the first one needs room.)
+            if (other.OutputTokens.Count > 0 && ids.Contains("other")) Thread.Sleep(1);
         };
         Task<(int[] Tokens, Exception? Error)> first = Read(engine.SubmitRequest(reply)), second = Read(engine.SubmitRequest(other));
         (int[] Tokens, Exception? Error)[] all = await Task.WhenAll(first, second, Read(await submitted.Task.WaitAsync(Limit))).WaitAsync(Limit);
@@ -193,6 +195,59 @@ public sealed class StepsWithoutProgressTests
         Assert.True(replied, "the later request took the room the reply waited for");
         Assert.Equal(new[] { 0, 0 }, new[] { reply.PreemptionCount, other.PreemptionCount });
         Assert.Equal(continues, late.PrefixCacheReusedTokens >= 40);
+    }
+
+    /// <summary>
+    /// A waiting request may hold a slot: the state its prompt continues became its own when it was to be admitted, and the step then
+    /// had no tokens left for a whole chunk of it, where a model reads prompts in chunks, or groups of media rows, that are not cut. What
+    /// waits never ends. A reply that finds no room to grow has that slot's too, and the conversation in it is kept for the waiting
+    /// request: the reply had waited for it for ever, and every later request with it.
+    /// </summary>
+    [Fact]
+    public async Task AWaitingRequestKeepsNoSlotThatAReplyNeeds()
+    {
+        var model = new UnifiedOnlyOracle { ContextLength = 8192 };
+        using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default with { KvGenerationReserveMax = 1 }, prefixCache: true),
+            NullLogger.Instance);
+        engine.SchedulerForTests.SetCanonicalPrefillChunk(32);
+        SequenceState turn = Request("turn", 40, seed: 3, scope: "conversation");
+        Assert.Null((await Read(engine.SubmitRequest(turn)).WaitAsync(Limit)).Error);
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);
+        // The reply's slot is full after eight tokens. Until then every step carries its token and 32 of the other's 800: of a step's 64
+        // tokens 31 are left, too few for a chunk of the conversation's next turn.
+        SequenceState reply = Request("reply", 2_040, seed: 1, openEnded: true, scope: "reply"), other = Request("other", 800, seed: 20, scope: "other");
+        var next = new SequenceState("next", turn.PromptTokens.Concat(turn.OutputTokens).Concat(Enumerable.Range(0, 2_000).Select(i => 60 + i % 70)).ToList(),
+            Reply, 8, reply.SamplingConfig, cacheScope: "conversation");
+        TaskCompletionSource<InferenceRequestHandle> second = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            third = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool heldASlot = false;
+        bool? grew = null;
+        int stoodAt = int.MaxValue;
+        model.RunningGrowthWaits = id =>
+        {
+            if (id != "reply" || model.LiveSlots.Count == 1) return false;
+            stoodAt = reply.NumComputedTokens;
+            return true;
+        };
+        model.BeforeForward = ids =>
+        {
+            if (reply.OutputTokens.Count == 2 && !second.Task.IsCompleted) second.SetResult(engine.SubmitRequest(other));
+            if (other.NumComputedTokens > 0 && !third.Task.IsCompleted) third.SetResult(engine.SubmitRequest(next));
+            heldASlot |= next.Status == SequenceStatus.Waiting && model.HasSequenceState("next");
+            if (ids.Contains("next")) grew ??= reply.NumComputedTokens > stoodAt;
+        };
+        Task<(int[] Tokens, Exception? Error)> first = Read(engine.SubmitRequest(reply));
+        (int[] Tokens, Exception? Error)[] all = await Task.WhenAll(first, Read(await second.Task.WaitAsync(Limit)), Read(await third.Task.WaitAsync(Limit)))
+            .WaitAsync(Limit);
+
+        Assert.All(all, one => Assert.Equal((Reply, null), (one.Tokens.Length, one.Error)));
+        Assert.True(heldASlot, "the waiting request never held a slot");
+        Assert.True(model.RunningWaits > 0, "the reply never waited to grow");
+        Assert.True(grew, "the next turn ran before the reply had its room");
+        Assert.Equal(new[] { 0, 0, 0 }, new[] { reply, other, next }.Select(request => request.PreemptionCount));
+        Assert.True(next.PrefixCacheReusedTokens >= 40, $"the next turn continued {next.PrefixCacheReusedTokens} tokens of its conversation");
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);
+        Assert.Empty(model.LiveSlots);
     }
 
     /// <summary>A reply waits for room to grow its slot, beside a request whose own forward finds none: neither ran, and each waited for

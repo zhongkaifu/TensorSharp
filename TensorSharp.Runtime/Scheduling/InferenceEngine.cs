@@ -837,6 +837,8 @@ namespace TensorSharp.Runtime.Scheduling
 
                     // Post-step: emit tokens, detect stop conditions, finish sequences.
                     ApplyResults(results, output);
+                    if (results.Exists(result => result.IsNoOp || result.SlotUnavailable))
+                        _scheduler.TakeBackWhatWaitersHold(output, _executor.HandBackAdoptedState);
 
                     // Notify the model about sequences whose per-request state can
                     // now be reclaimed (finished, preempted, errored). Hybrid

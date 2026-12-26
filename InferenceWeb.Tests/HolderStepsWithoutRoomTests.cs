@@ -19,7 +19,7 @@ namespace InferenceWeb.Tests;
 
 public sealed class HolderStepsWithoutRoomTests
 {
-    private const int Reply = 12;
+    private const int Reply = 40;
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
 
     /// <summary>
@@ -135,6 +135,8 @@ public sealed class HolderStepsWithoutRoomTests
         int arrived = 1;
         model.BeforeForward = () =>
         {
+            // (Steps take a while: no reply has ended before the next request's prompt has its turn.)
+            if (requests[0].OutputTokens.Count > 0) Thread.Sleep(1);
             if (arrived == requests.Length || requests[arrived - 1].OutputTokens.Count < 2) return;
             handles[arrived].SetResult(engine.SubmitRequest(requests[arrived]));
             arrived++;

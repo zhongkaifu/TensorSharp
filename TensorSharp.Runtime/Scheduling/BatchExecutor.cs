@@ -3126,7 +3126,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// with the slot.) A conversation has one state of its own, which went with the slot: its next turn, made to wait, then
         /// computed the whole history again.
         /// </summary>
-        private void HandBackAdoptedState(SequenceState seq)
+        internal void HandBackAdoptedState(SequenceState seq)
         {
             if (RadixCache == null || !seq.HoldsDonatedState || seq.NumComputedTokens <= 0) return;
             seq.HoldsDonatedState = false;

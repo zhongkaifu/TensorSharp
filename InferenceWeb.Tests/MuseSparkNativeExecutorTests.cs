@@ -98,7 +98,7 @@ public sealed class MuseSparkNativeExecutorTests : IDisposable
 
     private async Task Arriving(BackendType backend, bool roomForTwo)
     {
-        const int Reply = 100;
+        const int Reply = 180;   // (long enough that the next request comes while it is written)
         if (backend != BackendType.GgmlCpu) Environment.SetEnvironmentVariable("TS_MUSE_SPARK_KV_PAD", null);
         Environment.SetEnvironmentVariable("MAX_CONTEXT", "512");
         using var model = new MuseSparkModel(new MuseSparkSyntheticModelBuilder(contextLength: 512).Write(Path.Combine(_dir, Guid.NewGuid() + ".gguf")), backend);
