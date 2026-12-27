@@ -674,6 +674,10 @@ namespace TensorSharp.Runtime.Scheduling
             for (LinkedListNode<SequenceState>? node = _waiting.First; node != null && places > 0; node = node.Next, places--)
             {
                 SequenceState waiter = node.Value;
+                // (It gave its slot back for one that has not had the room yet.)
+                if (waiter.GaveRoomTo is var (served, tokens) && _running.TryGetValue(served.RequestId, out var runs) && ReferenceEquals(runs, served)
+                    && served.NumComputedTokens < tokens) continue;
+                waiter.GaveRoomTo = null;
                 if (!ReferenceEquals(waiter.Adapter, epoch))
                 {
                     if (_running.Count > 0) LogAdapterWait(waiter);
@@ -1689,7 +1693,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// The waiter keeps its place in the queue and adopts the prefix again.
         /// </summary>
         /// <param name="handBack">Gives a state that is no copy back to the prefix cache.</param>
-        internal void TakeBackWhatWaitersHold(SchedulerOutput output, Action<SequenceState> handBack)
+        /// <param name="lacksRoom">The running request that found none (null: only one that was to join them did). The waiter is not looked at before
+        /// that one has run, a prompt to its end: it would have its slot again at the next step, ahead of the prompt, and at every step
+        /// the prompt stood still.</param>
+        internal void TakeBackWhatWaitersHold(SchedulerOutput output, Action<SequenceState> handBack, SequenceState? lacksRoom)
         {
             foreach (SequenceState waiter in _waiting)
             {
@@ -1699,6 +1706,7 @@ namespace TensorSharp.Runtime.Scheduling
                 if (freed.Count > 0) _pool.Free(freed);
                 waiter.ResetForPreemption();
                 waiter.PrefixCacheReusedTokens = 0;
+                waiter.GaveRoomTo = lacksRoom == null ? null : (lacksRoom, Math.Max(lacksRoom.NumComputedTokens + 1, lacksRoom.PrefillTarget));
                 output.PreemptedRequestIds.Add(waiter.RequestId);
                 _roomCameFree = true;
             }

@@ -475,6 +475,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// cache, not a copy of it (until the executor hands it back, BatchExecutor.HandBackAdoptedState, or preempts it).</summary>
         internal bool HoldsDonatedState { get; set; }
 
+        /// <summary>The running request this waiting one gave its slot back for, and how many tokens that one has to have computed before
+        /// this one is looked at again (<see cref="ContinuousBatchScheduler.TakeBackWhatWaitersHold"/>).</summary>
+        internal (SequenceState Request, int Tokens)? GaveRoomTo { get; set; }
+
         /// <summary>Cumulative NextN/MTP speculative-decoding counters for this
         /// request, attached by the executor when speculation arms. Null when
         /// the sequence never ran speculatively. Diagnostic only; the engine

@@ -250,6 +250,54 @@ public sealed class StepsWithoutProgressTests
         Assert.Empty(model.LiveSlots);
     }
 
+    /// <summary>
+    /// The same where it is a prompt whose rows find no memory beside a reply. The waiting request does not take its slot again before
+    /// that prompt has been read. It had it at the next step, ahead of the prompt: that stood still until the reply ended, and at
+    /// every step until then a cached state was taken over and handed back.
+    /// </summary>
+    [Fact]
+    public async Task AWaitingRequestKeepsNoSlotThatAPromptNeeds()
+    {
+        const int Long = 400;
+        var model = new UnifiedOnlyOracle { ContextLength = 8192 };
+        using var engine = new InferenceEngine(model, Configuration(ExecutionOptions.Default, prefixCache: true), NullLogger.Instance);
+        engine.SchedulerForTests.SetCanonicalPrefillChunk(32);
+        SequenceState turn = Request("turn", 40, seed: 3, scope: "conversation");
+        Assert.Null((await Read(engine.SubmitRequest(turn)).WaitAsync(Limit)).Error);
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);
+        // Every step carries the reply's token and 32 of the prompt's 800, and has 31 left: too few for a chunk of the conversation's next turn.
+        var reply = new SequenceState("reply", Enumerable.Range(0, 20).Select(i => 1 + i).ToList(), Long, 8, turn.SamplingConfig, cacheScope: "reply");
+        SequenceState prompt = Request("prompt", 800, seed: 20, scope: "prompt");
+        var next = new SequenceState("next", turn.PromptTokens.Concat(turn.OutputTokens).Concat(Enumerable.Range(0, 2_000).Select(i => 60 + i % 70)).ToList(),
+            Reply, 8, turn.SamplingConfig, cacheScope: "conversation");
+        TaskCompletionSource<InferenceRequestHandle> second = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            third = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int refused = 0, writtenWhenRead = 0;
+        model.BeforeForward = ids =>
+        {
+            if (reply.OutputTokens.Count == 2 && !second.Task.IsCompleted) second.SetResult(engine.SubmitRequest(prompt));
+            if (prompt.NumComputedTokens > 0 && !third.Task.IsCompleted) third.SetResult(engine.SubmitRequest(next));
+            if (writtenWhenRead == 0 && prompt.OutputTokens.Count > 0) writtenWhenRead = reply.OutputTokens.Count;
+            if (!ids.Contains("prompt") || next.Status != SequenceStatus.Waiting || !model.HasSequenceState("next")) return;
+            refused++;
+            throw NoRoom();
+        };
+        Task<(int[] Tokens, Exception? Error)> first = Read(engine.SubmitRequest(reply));
+        (int[] Tokens, Exception? Error)[] all = await Task.WhenAll(first, Read(await second.Task.WaitAsync(Limit)), Read(await third.Task.WaitAsync(Limit)))
+            .WaitAsync(Limit);
+
+        Assert.Equal(new[] { Long, Reply, Reply }, all.Select(one => one.Tokens.Length));
+        Assert.All(all, one => Assert.Null(one.Error));
+        // The state was taken over once in vain, and once to go on from.
+        Assert.Equal((1, 2), (refused, model.Materializations));
+        // 25 chunks, one of them asked for twice.
+        Assert.InRange(writtenWhenRead, 20, 40);
+        Assert.Equal(new[] { 0, 0, 0 }, new[] { reply, prompt, next }.Select(request => request.PreemptionCount));
+        Assert.True(next.PrefixCacheReusedTokens >= 40, $"the next turn continued {next.PrefixCacheReusedTokens} tokens of its conversation");
+        await engine.WhenStepSettledAsync().WaitAsync(Limit);
+        Assert.Empty(model.LiveSlots);
+    }
+
     /// <summary>A reply waits for room to grow its slot, beside a request whose own forward finds none: neither ran, and each waited for
     /// the other. The other gives its slot back, the reply goes on to its end, and the other is refused when it is alone. A spoken reply
     /// (a driver chooses its slots) waits to grow like any other, but never for a forward's memory: a forward that carries one ends it,

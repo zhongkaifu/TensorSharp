@@ -137,6 +137,7 @@ public sealed class MuseSparkNativeExecutorTests : IDisposable
                 if (roomForTwo && replies.Count == 2) GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", "100000000");
                 InferenceRequestHandle handle = engine.SubmitRequest(request);
                 var begun = new List<int> { await handle.Tokens.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60)) };
+                if (!roomForTwo && replies.Count > 0) Assert.False(replies[^1].IsCompleted, "the reply before it had ended");
                 replies.Add(Rest(handle, begun));
             }
             int[][] together = await Task.WhenAll(replies).WaitAsync(TimeSpan.FromSeconds(60));

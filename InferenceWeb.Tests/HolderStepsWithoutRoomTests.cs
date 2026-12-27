@@ -19,7 +19,7 @@ namespace InferenceWeb.Tests;
 
 public sealed class HolderStepsWithoutRoomTests
 {
-    private const int Reply = 40;
+    private const int Reply = 120;
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
 
     /// <summary>
