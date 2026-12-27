@@ -215,7 +215,7 @@ namespace TensorSharp.Runtime
             string? problem = null;
             try
             {
-                using JsonDocument? doc = string.IsNullOrWhiteSpace(body) ? null : JsonDocument.Parse(body.Trim());
+                using JsonDocument? doc = string.IsNullOrWhiteSpace(body) ? null : JsonText.Parse(body.Trim());
                 if (doc != null && doc.RootElement.ValueKind != JsonValueKind.Object)
                     problem = "its body is not a JSON object.";
                 else if (doc != null)

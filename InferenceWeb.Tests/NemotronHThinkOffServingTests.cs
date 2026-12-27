@@ -366,20 +366,21 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
     /// <summary>
     /// A stop string may end the reply inside the document, and its finish reason would say "stop" as for a whole one; and a schema whose
-    /// root also allows null may get a reply that a stream of objects would send nothing of, as if all were well. Such a reply is
-    /// collected and checked: the client gets one valid document, or an error, and no part of anything else.
+    /// root also allows null is one whose reply need not be an object, of which a stream of objects would send nothing, as if all were
+    /// well. Such a reply is collected and checked: the client gets one valid document, or an error, and no part of anything else.
     /// </summary>
     [Theory]
-    [InlineData("\"stop\":[\"pages\"]", false, "{\"count\": 7, \"unit\": \"pages\"}", null)]
-    [InlineData("\"stop\":[\"lines\"]", false, "{\"count\": 7, \"unit\": \"pages\"}", "{\"count\":7,\"unit\":\"pages\"}")]
-    [InlineData("\"stop\":[]", true, "null", null)]
-    [InlineData("\"stop\":[]", true, "{\"count\": 7, \"unit\": \"pages\"}", "{\"count\":7,\"unit\":\"pages\"}")]
-    public async Task ASchemaReplyThatMayEndOtherwise_IsCheckedBeforeItIsSent(string stop, bool orNull, string script, string? sent)
+    [InlineData("\"stop\":[\"pages\"]", false, 900, null)]
+    [InlineData("\"stop\":[\"lines\"]", false, 900, "{\"count\":7,\"unit\":\"pages\"}")]
+    [InlineData("\"stop\":[]", true, 20, null)]
+    [InlineData("\"stop\":[]", true, 900, "{\"count\":7,\"unit\":\"pages\"}")]
+    public async Task ASchemaReplyThatMayEndOtherwise_IsCheckedBeforeItIsSent(string stop, bool orNull, int maxTokens, string? sent)
     {
+        const string Script = "{\"count\": 7, \"unit\": \"pages\"}";
         string format = !orNull ? CountFormat : CountFormat.Replace("\"schema\":{\"type\":\"object\"",
             "\"schema\":{\"$ref\":\"#/$defs/reply\",\"$defs\":{\"reply\":{\"type\":[\"object\",\"null\"]") + "}}";
         Assert.NotEqual(orNull, format == CountFormat);
-        string body = await OpenAIChat(script, stream: true, loop: false, stop + "," + format);
+        string body = await OpenAIChat(Script, stream: true, loop: false, stop + "," + format, maxTokens: maxTokens);
 
         if (sent == null)
         {
@@ -389,25 +390,38 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         }
         Assert.Equal(sent, Assert.Single(SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0)));
         Assert.Contains("\"finish_reason\":\"stop\"", body);
+        // (An object is all that such a schema's reply can be: a model that would say null is held to one.)
+        if (orNull) Assert.StartsWith("{", At(JsonDocument.Parse(await OpenAIChat("null", stream: false, loop: false, format)).RootElement, "choices", 0, "message", "content"));
     }
 
     /// <summary>
-    /// A grammar does not say everything a schema does: half of a surrogate pair is a string to it, and no JSON text. What was
-    /// sent of such a reply cannot be taken back, but its stream ends with the error the whole reply is refused with, not with the
-    /// finish reason of a complete one.
+    /// A grammar does not say everything that a reply is checked for: a list of lists has no end to it, and is read up to 256 levels deep.
+    /// What was sent of such a reply cannot be taken back, but its stream ends with the error the whole reply is refused with, not with
+    /// the finish reason of a complete one.
     /// </summary>
     [Fact]
     public async Task AStreamedSchemaReplyThatIsNotOfItsSchema_EndsWithAnError()
     {
-        const string Json = "{\"count\": 7, \"unit\": \"\\ud800\"}";
-        string sse = await OpenAIChat(Json, stream: true, loop: false, CountFormat);
+        const string Lists = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"lists\",\"strict\":true,\"schema\":{\"type\":\"object\","
+            + "\"properties\":{\"of\":{\"$ref\":\"#/$defs/list\"}},\"required\":[\"of\"],\"additionalProperties\":false,"
+            + "\"$defs\":{\"list\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/list\"}}}}}}";
+        static string Nested(int levels)
+        {
+            // (With spaces at irregular places: a text that repeats itself is ended as a loop.)
+            string bits = string.Concat(Enumerable.Range(0, 99).Select(i => Convert.ToString(i, 2)))[..levels];
+            return "{\"of\": " + bits.Replace("0", "[").Replace("1", "[ ") + bits.Replace("0", "]").Replace("1", "] ") + "}";
+        }
+        string json = Nested(260);
+        string sse = await OpenAIChat(json, stream: true, loop: false, Lists);
 
         List<JsonElement> data = SseData(sse);
-        Assert.Equal(Json, string.Concat(data.Select(d => At(d, "choices", 0, "delta", "content"))));
+        Assert.Equal(json, string.Concat(data.Select(d => At(d, "choices", 0, "delta", "content"))));
         Assert.Equal("invalid_response_error", At(data[^1], "error", "type"));
         Assert.DoesNotContain("\"finish_reason\":\"stop\"", sse);
         Assert.EndsWith("data: [DONE]", sse.TrimEnd());
-        Assert.Contains("invalid_response_error", await OpenAIChat(Json, stream: false, loop: false, CountFormat));
+        Assert.Contains("invalid_response_error", await OpenAIChat(json, stream: false, loop: false, Lists));
+        string taken = await OpenAIChat(Nested(250), stream: false, loop: false, Lists);
+        Assert.Equal(Nested(250).Replace(" ", ""), At(JsonDocument.Parse(taken).RootElement, "choices", 0, "message", "content"));
     }
 
     /// <summary>

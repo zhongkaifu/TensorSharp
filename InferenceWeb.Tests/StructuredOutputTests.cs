@@ -509,6 +509,144 @@ public class StructuredOutputTests
         Assert.Equal(Reply, reply.NormalizedContent);
     }
 
+    /// <summary>
+    /// Of the variants that take a value the one counts that takes it as it is. The first made up a null that only it has, or left out a
+    /// field that only a later one knows. Where all of them change the value it is the one that leaves out the least, then that which fills
+    /// in the least.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"a":"x"}""", """{"a":"x"}""")]
+    [InlineData("""{"a":"x","b":5}""", """{"a":"x","b":5}""")]
+    [InlineData("""{"a":"x","c":1,"n":null,"m":null}""", """{"a":"x","c":1,"n":null,"m":null}""")]
+    [InlineData("""{"a":"x","c":1}""", """{"a":"x","c":1,"n":null,"m":null}""")]
+    [InlineData("""{"a":"x","b":5,"z":0}""", """{"a":"x","b":5}""")]
+    [InlineData("""{"a":"x","z":0}""", """{"a":"x"}""")]
+    [InlineData("""{"c":1}""", null)]
+    public void OfSeveralVariants_TheOneThatFitsBestIsTaken(string value, string? kept)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", """
+        {
+          "type": "object",
+          "properties": { "v": { "type": "array", "items": { "anyOf": [
+            { "type": "object", "properties": { "a": { "type": "string" }, "c": { "type": ["integer", "null"] }, "n": { "type": ["string", "null"] }, "m": { "type": "null" } },
+              "required": ["a", "c", "n", "m"], "additionalProperties": false },
+            { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": false },
+            { "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": "integer" } }, "required": ["a", "b"], "additionalProperties": false }
+          ] } } },
+          "required": ["v"],
+          "additionalProperties": false
+        }
+        """);
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput("{\"v\":[{\"a\":\"\"}," + value + "]}", format);
+        Assert.Equal(kept != null, reply.IsValid);
+        if (kept != null) Assert.Equal("{\"v\":[{\"a\":\"\"}," + kept + "]}", reply.NormalizedContent);
+    }
+
+    /// <summary>
+    /// What a <c>oneOf</c>, an <c>allOf</c> or a list of values says of an object that has no properties of its own is not checked, and so
+    /// nothing of the object is left out: {} was all that came back of it. One that is described as having none has none.
+    /// </summary>
+    [Theory]
+    [InlineData("\"oneOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}],", true)]
+    [InlineData("\"properties\":{},\"allOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}],", true)]
+    [InlineData("\"enum\":[{\"a\":\"x\"},{\"a\":\"y\"}],", true)]
+    [InlineData("\"const\":{\"a\":\"x\"},", true)]
+    [InlineData("\"properties\":{},", false)]
+    [InlineData("", false)]
+    public void AnObjectWithoutPropertiesOfItsOwn_IsKeptWhereItIsDescribedElsewhere(string keywords, bool kept)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"object\"," + keywords
+            + "\"required\":[],\"additionalProperties\":false}},\"required\":[\"v\"],\"additionalProperties\":false}");
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput("{\"v\":{\"a\":\"x\"}}", format);
+        Assert.True(reply.IsValid, reply.ErrorMessage);
+        Assert.Equal(kept ? "{\"v\":{\"a\":\"x\"}}" : "{\"v\":{}}", reply.NormalizedContent);
+    }
+
+    /// <summary>A number comes back as the one that was written. Of <c>["integer", "number"]</c> the first refused 1.5 and made 1e300 the
+    /// highest integer of 64 bits, as did an integer with more digits than those hold.</summary>
+    [Theory]
+    [InlineData("[\"integer\",\"number\"]", "1.5", "1.5")]
+    [InlineData("[\"integer\",\"number\"]", "1e300", "1e300")]
+    [InlineData("[\"number\",\"null\"]", "12345678901234567890.5", "12345678901234567890.5")]
+    [InlineData("\"integer\"", "340282366920938463463374607431768211455", "340282366920938463463374607431768211455")]
+    [InlineData("\"integer\"", "-1e20", "-1e20")]
+    [InlineData("\"integer\"", "7.0", "7")]
+    [InlineData("\"integer\"", "1.5", null)]
+    public void ANumber_StaysTheOneThatWasWritten(string type, string number, string? kept)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":" + type
+            + "}},\"required\":[\"v\"],\"additionalProperties\":false}");
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput("{\"v\":" + number + "}", format);
+        Assert.Equal((kept != null, kept == null ? "" : "{\"v\":" + kept + "}"), (reply.IsValid, reply.NormalizedContent));
+    }
+
+    /// <summary>
+    /// The reply is the first object of its text, whole. Of one that was cut off, or that cannot be read, an object that lies within it
+    /// was taken for the reply, and of a list its last cell. Half of a surrogate pair, which JSON can write and no text can hold, is no
+    /// reason: it reads as an unknown character.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"name":"a","next":{"name":"b","next":null}""", null)]
+    [InlineData("""{"name":"a",,"next":{"name":"b","next":null}}""", null)]
+    [InlineData("""Of the set {x} it is {"name":"a","next":null}, not {"name":"b","next":null}.""", """{"name":"a","next":null}""")]
+    [InlineData("""A { opens it: {"name":"a","next":null}""", """{"name":"a","next":null}""")]
+    [InlineData("""{"name":} {"name":"a","next":{"name":"b","next":null}}""", """{"name":"a","next":{"name":"b","next":null}}""")]
+    [InlineData("""{"name":"a\ud800","next":{"name":"b","next":null}}""", "{\"name\":\"a\ufffd\",\"next\":{\"name\":\"b\",\"next\":null}}")]
+    public void APartOfTheReply_IsNotTheReply(string text, string? read)
+    {
+        StructuredOutputFormat list = StructuredOutputFormat.JsonSchema("s",
+            """{"type":"object","properties":{"name":{"type":"string"},"next":{"anyOf":[{"$ref":"#"},{"type":"null"}]}},"required":["name","next"],"additionalProperties":false}""");
+        foreach (StructuredOutputFormat format in new[] { list, StructuredOutputFormat.JsonObject() })
+        {
+            StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(text, format);
+            Assert.Equal((read != null, read ?? ""), (reply.IsValid, reply.NormalizedContent));
+        }
+    }
+
+    /// <summary>What a model wrote is read with whole characters: <see cref="JsonElement.GetString"/> throws at half of a surrogate pair.</summary>
+    [Theory]
+    [InlineData("\\ud83d\\ude00", "\ud83d\ude00")]
+    [InlineData("\\uD83Dx\\n", "\ufffdx\n")]
+    [InlineData("x\\ude00", "x\ufffd")]
+    [InlineData("\\ud83d\\ud83d\\ude00", "\ufffd\ud83d\ude00")]
+    [InlineData("\\\\ud83d", "\\ud83d")]
+    [InlineData("\\\\\\ud83d", "\\\ufffd")]
+    [InlineData("\\u00e9\\ud7ff\\ue000", "\u00e9\ud7ff\ue000")]
+    public void HalfOfASurrogatePair_ReadsAsAnUnknownCharacter(string written, string read)
+    {
+        using JsonDocument document = JsonText.Parse("{\"" + written + "\":[\"" + written + "\"]}");
+        JsonProperty property = Assert.Single(document.RootElement.EnumerateObject());
+        Assert.Equal((read, read), (property.Name, property.Value[0].GetString()));
+        Assert.ThrowsAny<JsonException>(() => JsonText.Parse("\"" + written + "\\ud83"));
+    }
+
+    /// <summary>The errors of a schema are a message to a person: sixteen lines, of a schema whose every name is a hundred thousand
+    /// characters long as of any other. Each repeated the names on the way to it.</summary>
+    [Theory]
+    [InlineData("x", 2, 6)]
+    [InlineData("x", 1000, 16)]
+    [InlineData("\ud83d\ude00", 2, 6)]
+    [InlineData("\ud83d\ude00x", 2, 6)]
+    public void TheErrorsOfASchema_AreShort(string part, int properties, int errors)
+    {
+        // (Of each property its type and that it is not required, of both objects the name of their one.)
+        string name = string.Concat(Enumerable.Repeat(part, 100_000 / part.Length));
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s",
+            "{\"type\":\"object\",\"properties\":{\"" + name + "\":{\"type\":\"object\",\"properties\":{"
+            + string.Join(",", Enumerable.Range(0, properties).Select(i => $"\"p{i}\":{{\"type\":\"text\"}}")) + "},\"required\":[\"" + name + "\"],\"additionalProperties\":false}},"
+            + "\"required\":[],\"additionalProperties\":false}");
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(format);
+        // (Written out for each of the thousand below it, the name comes to 200 MB.)
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 50_000_000);
+        Assert.Equal(errors, validation.Errors.Count);
+        Assert.All(validation.Errors, error => Assert.InRange(error.Length, 1, 1_001));
+        Assert.All(validation.Errors, error => Assert.DoesNotContain(error.EnumerateRunes(), rune => rune == Rune.ReplacementChar));
+        Assert.Contains(validation.Errors, error => error.Contains("p0: unsupported type `text`", StringComparison.Ordinal));
+    }
+
     /// <summary>What is no schema in a schema is an error of the request, not an exception.</summary>
     [Theory]
     [InlineData("true", "must be a JSON object")]

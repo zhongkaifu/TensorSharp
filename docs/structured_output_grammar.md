@@ -59,9 +59,11 @@ Three pieces, in `TensorSharp.Runtime/Grammar/`:
    element model, so grammars are portable between the two engines. Rules are
    flattened into one array so a parse position is a single `int`.
 2. **Pushdown matcher** (`GrammarMatcher.cs`) — tracks the *set* of viable parse
-   stacks, because a grammar is ambiguous in general. UTF-8 is decoded
-   incrementally, so a multi-byte character split across byte-fallback tokens
-   still matches.
+   stacks, because a grammar is ambiguous in general. The stacks share their lower
+   levels: written out one by one they would double with each level that a reply nests
+   where two alternatives begin alike (an expression whose two kinds of node both start
+   with their left side). UTF-8 is decoded incrementally, so a multi-byte character split
+   across byte-fallback tokens still matches.
 3. **Token masking** (`GrammarTokenVocabulary.cs`, `GrammarConstraint.cs`) — see
    below.
 
@@ -148,9 +150,21 @@ prefixes.
 
 Enforced: `type` (single or union), `enum`, `const`, `properties`, `required`,
 `additionalProperties`, `items`, `prefixItems`, `minItems`/`maxItems`, `anyOf`,
-`oneOf`, shallow `allOf`, `$ref`/`$defs` including recursive schemas,
+`oneOf`, `allOf`, `$ref`/`$defs` including recursive schemas,
 `minLength`/`maxLength`, `pattern` (regex subset), the `date` / `time` /
-`date-time` / `uuid` formats, and `minimum`/`maximum` on integers.
+`date-time` / `uuid` formats, and on integers `minimum`/`maximum` and their
+exclusive forms.
+
+An object that an `allOf` puts together has the properties of all its parts, each once
+and as every part describes it. The parts may be references, further `allOf`s, or an
+`anyOf`, which gives the object one form for each variant (up to 64). Lists of values
+that hold together come down to the values that are in all of them. A `type` holds for the
+parts of its schema, whether or not they repeat it.
+
+Properties come in the order of the schema, the required ones first; of the optional ones
+any may be left out. A number may have 39 digits before the point (a 128-bit integer),
+28 behind it and three in its exponent. A string cannot hold half of a surrogate pair:
+the escape of a first half goes on to the second.
 
 Property names and the values of `enum` and `const` are offered in their own
 characters (`正面`, `don't`, `R&D`), with a backslash only where JSON needs one. The
@@ -171,7 +185,9 @@ a definition each time it is referred to.
 
 A schema whose grammar would nest thousands of levels deep gets none (a chain of
 that many definitions, each a reference to the next, inside a `oneOf` that is not
-walked for these limits). Its reply is checked when it is complete, like that of a
+walked for these limits). Neither does one whose grammar would be longer than 16 million
+characters (definitions that name one another several times in every property); 4,900
+properties come to 600,000. Such a reply is checked when it is complete, like that of any
 schema without a grammar.
 
 A `pattern` is a search, as JSON Schema defines it: without `^` or `$` anything may
@@ -209,9 +225,14 @@ unreachable and the request fails mid-string.
   filled the budget inside a string value. Give structured requests headroom.
 - **Property order is fixed** to the schema's declared order. Permuting *n*
   optional keys would need *n!* alternates.
-- **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation. Beside an
-  object's own `properties` neither `oneOf` nor `allOf` takes part: the grammar
-  and the check of the reply both follow the properties.
+- **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation. Beside the
+  `properties` of an object that is closed (`additionalProperties: false`, which every
+  object that the check walks must have) neither `oneOf` nor `allOf` takes part: the
+  grammar and the check of the reply both follow the properties.
+- **Of an `anyOf` the check takes the variant that fits best**: one that takes the value as
+  it is, or else the one that leaves out the fewest properties and then fills in the
+  fewest nulls. What `oneOf`, `allOf`, `pattern`, lengths and bounds say is held by the
+  grammar only; the check does not look at them.
 - **An `enum` beside a `type` offers the values the type allows.** With
   `{"type": "string", "enum": ["a", null]}` the reply is never `null`; write
   `"type": ["string", "null"]` to allow it.
@@ -232,9 +253,9 @@ unreachable and the request fails mid-string.
   is sent as it is generated, in the model's own spacing, because the grammar
   has already shaped every piece; when `max_tokens` cuts it short, the stream
   ends with finish reason `length`. What was sent of a `json_schema` reply is
-  checked when it ends: for the little a grammar does not express, such as half of
-  a surrogate pair in a string, the stream ends with an `error` of type
-  `invalid_response_error` instead of a finish reason. A `json_schema` reply is still
+  checked when it ends: for the little a grammar does not express, such as a reply of a
+  recursive schema that nests more than 256 levels deep, the stream ends with an `error` of
+  type `invalid_response_error` instead of a finish reason. A `json_schema` reply is still
   collected, validated and sent in one piece (or answered with HTTP 422) where
   its grammar does not apply from the first token: with `"think": true`, when no
   grammar could be built, with a block-diffusion model, and when the answer is
@@ -253,9 +274,9 @@ unreachable and the request fails mid-string.
   `reasoning_effort` asked for thinking, the server disables thinking for
   this request and keeps the JSON constraint.
 - **A schema the compiler cannot turn into a grammar** falls back to the
-  first-token nudge, and a warning is logged. The exception is a `think`
-  request on the families above, which fails instead, because the delayed
-  grammar is required there.
+  first-token nudge, and a warning is logged. A reply that does not begin with the
+  document has no such first token (a `think` request on the families above, and every
+  reply of a model that writes a header first): it is only checked when it is complete.
 
 ## Using it
 

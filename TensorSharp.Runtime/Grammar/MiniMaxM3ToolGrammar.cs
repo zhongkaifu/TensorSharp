@@ -196,9 +196,9 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
                 return rule;
             }
             if (s.TryGetProperty("enum", out JsonElement values) && values.ValueKind == JsonValueKind.Array && values.GetArrayLength() > 0)
-                return "(" + string.Join(" | ", values.EnumerateArray().Select(v => Literal(JsonText.Of(v)))) + ")";
+                return "(" + string.Join(" | ", values.EnumerateArray().Select(Listed)) + ")";
             if (s.TryGetProperty("const", out JsonElement constant))
-                return Literal(JsonText.Of(constant));
+                return Listed(constant);
             string type = Type(s);
             if (type.Contains('|'))
                 return "ws (" + type.Replace("|", " | ", StringComparison.Ordinal) + ") ws";
@@ -225,6 +225,11 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
                     return "ws value";
             }
         }
+
+        /// <summary>A value of a schema's list. The parser ends a parameter at the marker of its close tag, wherever that stands: within
+        /// a JSON text it is written with an escape.</summary>
+        private static string Listed(JsonElement value) =>
+            Literal(JsonText.Of(value).Replace(Ns, Ns.Replace("<", "\\u003c", StringComparison.Ordinal), StringComparison.Ordinal));
 
         private string StringValue(JsonElement s, string close)
         {

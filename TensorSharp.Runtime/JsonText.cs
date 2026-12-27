@@ -8,6 +8,7 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
+using System;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -24,6 +25,31 @@ namespace TensorSharp.Runtime
         public static string Of(string value) => Write(new StringBuilder(value.Length + 8), value).ToString();
 
         public static string Of(JsonElement value) => Write(new StringBuilder(), value).ToString();
+
+        /// <summary>The document of a text that a model wrote. Half of a surrogate pair among its escapes, which JSON allows and
+        /// no text can hold, reads as U+FFFD: <see cref="JsonElement.GetString"/> would throw at it.</summary>
+        public static JsonDocument Parse(string json, JsonDocumentOptions options = default) => JsonDocument.Parse(WithWholePairs(json), options);
+
+        internal static string WithWholePairs(string json)
+        {
+            if (!json.Contains("\\ud", StringComparison.OrdinalIgnoreCase)) return json;
+            var text = new StringBuilder(json.Length);
+            for (int i = 0, length; i < json.Length; i += length)
+            {
+                int unit = EscapedUnit(json, i);
+                bool pair = unit is >= 0xD800 and <= 0xDBFF && EscapedUnit(json, i + 6) is >= 0xDC00 and <= 0xDFFF;
+                // (Another escape is two characters: the second of two backslashes begins none.)
+                length = Math.Min(pair ? 12 : unit >= 0 ? 6 : json[i] == '\\' ? 2 : 1, json.Length - i);
+                if (unit is >= 0xD800 and <= 0xDFFF && !pair) text.Append("\\ufffd");
+                else text.Append(json, i, length);
+            }
+            return text.ToString();
+        }
+
+        /// <summary>The number of the escape at <paramref name="at"/>, -1 where none stands.</summary>
+        private static int EscapedUnit(string json, int at) =>
+            at + 6 <= json.Length && json[at] == '\\' && json[at + 1] == 'u'
+                && ushort.TryParse(json.AsSpan(at + 2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit) ? unit : -1;
 
         private static StringBuilder Write(StringBuilder text, string value)
         {

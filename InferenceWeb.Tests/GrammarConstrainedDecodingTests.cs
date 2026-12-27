@@ -66,6 +66,10 @@ public class GrammarConstrainedDecodingTests
         return (accepted, accepted && state.CanTerminate);
     }
 
+    /// <summary>The grammar of an object whose one property <c>v</c> has <paramref name="schema"/>.</summary>
+    private static Grammar WithValue(string schema, string definitions = "{}") => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"v\":"
+        + schema + "},\"required\":[\"v\"],\"additionalProperties\":false,\"definitions\":" + definitions + "}");
+
     private static bool Allows(GrammarConstraint c, int tokenId)
     {
         ulong[] mask = c.CurrentMask();
@@ -156,6 +160,23 @@ public class GrammarConstrainedDecodingTests
         // the one every tool-call schema actually uses.
         var grammar = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}");
         Assert.Equal(valid, Feed(grammar, text).Complete);
+    }
+
+    /// <summary>JSON allows the escape of half a surrogate pair, and no text can hold one: that of a first half goes on to the second.</summary>
+    [Theory]
+    [InlineData("\\ud83d\\ude00", true)]
+    [InlineData("a\\uD83D\\uDE00\\n", true)]
+    [InlineData("\\ud7ff\\ue000", true)]
+    [InlineData("\\ud83d", false)]
+    [InlineData("\\ud83dx", false)]
+    [InlineData("\\ud83d\\n", false)]
+    [InlineData("\\ud83d\\ud83d\\ude00", false)]
+    [InlineData("\\ude00", false)]
+    public void AnEscapedCharacter_IsAWholeOne(string text, bool taken)
+    {
+        string document = "{\"v\": \"" + text + "\"}";
+        foreach (Grammar g in new[] { Grammar.JsonObject(), Grammar.FromJsonSchema(null), WithValue("{}"), WithValue("{\"type\":\"string\"}"), WithValue("{\"type\":\"string\",\"minLength\":1}") })
+            Assert.Equal(taken, Feed(g, document).Complete);
     }
 
     [Fact]
@@ -260,6 +281,18 @@ public class GrammarConstrainedDecodingTests
         Assert.True(Feed(g, "{\"x\": {}}").Complete);
     }
 
+    /// <summary>So it is where the root refers to a definition, or lists its values.</summary>
+    [Theory]
+    [InlineData("""{"$ref":"#/$defs/r","$defs":{"r":{"type":["object","null"],"properties":{"x":{"type":"null"}},"required":["x"],"additionalProperties":false}}}""")]
+    [InlineData("""{"$ref":"#/$defs/r","$defs":{"r":{"anyOf":[{"$ref":"#/$defs/o"},{"type":"null"}]},"o":{"type":"object","properties":{"x":{"type":"null"}},"required":["x"],"additionalProperties":false}}}""")]
+    [InlineData("""{"type":["object","null"],"enum":[null,{"x":null}],"properties":{"x":{"type":"null"}},"required":["x"],"additionalProperties":false}""")]
+    public void WhateverTheRootAllows_AnObjectIsWritten(string schema)
+    {
+        var g = Grammar.FromJsonSchema(schema);
+        Assert.False(Feed(g, "null").Accepted);
+        Assert.True(Feed(g, "{\"x\":null}").Complete);
+    }
+
     [Fact]
     public void SchemaCompilerHandlesRecursiveRefs()
     {
@@ -301,6 +334,157 @@ public class GrammarConstrainedDecodingTests
             + "}},\"required\":[\"x\"],\"additionalProperties\":false}");
         Assert.True(Feed(g, "{\"x\": {\"a\": 1, \"b\": \"x\"}}").Complete);
         Assert.False(Feed(g, "{\"x\": {\"c\": 1}}").Accepted);
+    }
+
+    /// <summary>Of an <c>anyOf</c> the validator of the reply takes a variant and passes over the properties beside it, closed ones too: so
+    /// does the grammar.</summary>
+    [Theory]
+    [InlineData("""{"kind":"text","value":"a"}""", true)]
+    [InlineData("""{"kind":"count","value":3}""", true)]
+    [InlineData("""{"kind":"text","value":3}""", false)]
+    [InlineData("""{"kind":"other","value":3}""", false)]
+    public void AnAnyOfBesideClosedProperties_IsTheObject(string document, bool taken)
+    {
+        static string Closed(string kind, string value) => "\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"" + kind + "},\"value\":{\"type\":"
+            + value + "}},\"required\":[\"kind\",\"value\"],\"additionalProperties\":false";
+        Grammar g = WithValue("{" + Closed("", "[\"string\",\"integer\"]") + ",\"anyOf\":[{" + Closed(",\"const\":\"text\"", "\"string\"") + "},{"
+            + Closed(",\"const\":\"count\"", "\"integer\"") + "}]}");
+        Assert.Equal(taken, Feed(g, "{\"v\":" + document + "}").Complete);
+    }
+
+    private const string Animals = """
+        {"Animal":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},
+         "Dog":{"allOf":[{"$ref":"#/definitions/Animal"},{"type":"object","properties":{"breed":{"type":"string"}},"required":["breed"]}]}}
+        """;
+
+    /// <summary>
+    /// An object that several schemas describe together has the properties of all of them, each once and as all of them describe it. Of what
+    /// extends an extension those of the first were missing, beside a base those of an <c>anyOf</c>, and a property that two of them name was
+    /// written twice.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"allOf":[{"$ref":"#/definitions/Dog"},{"type":"object","properties":{"owner":{"type":"string"}},"required":["owner"]}]}""",
+        """{"name":"Rex","breed":"Lab","owner":"Ann"}""", """{"owner":"Ann"}""")]
+    [InlineData("""{"allOf":[{"$ref":"#/definitions/Animal"},{"anyOf":[{"type":"object","properties":{"wings":{"type":"integer"}},"required":["wings"]},{"type":"object","properties":{"legs":{"type":"integer"}},"required":["legs"]}]}]}""",
+        """{"name":"Rex","legs":4}""", """{"name":"Rex"}""")]
+    [InlineData("""{"allOf":[{"$ref":"#/definitions/Dog"},{"type":"object","properties":{"breed":{"const":"Lab"}},"required":["breed"]}]}""",
+        """{"name":"Rex","breed":"Lab"}""", """{"name":"Rex","breed":"Pug"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"breed":{"const":"Lab"}},"required":["breed"]},{"$ref":"#/definitions/Dog"}]}""",
+        """{"breed":"Lab","name":"Rex"}""", """{"breed":"Pug","name":"Rex"}""")]
+    [InlineData("""{"allOf":[{"$ref":"#/definitions/Animal"},{"type":"object","properties":{"name":{"type":"string","enum":["Rex","Ann"]}}},{"type":"object","properties":{"name":{"enum":["Ann","Bob"]}}}]}""",
+        """{"name":"Ann"}""", """{"name":"Rex"}""")]
+    [InlineData("""{"allOf":[{"$ref":"#/definitions/Dog"},{"type":"object","properties":{"breed":{"const":"Lab"}},"required":["breed"]}]}""",
+        """{"name":"Rex","breed":"Lab"}""", """{"name":"Rex","breed":"Lab","breed":"Lab"}""")]
+    [InlineData("""{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"oneOf":[{"properties":{"wings":{"type":"integer"}},"required":["wings"]},{"properties":{"legs":{"type":"integer"}},"required":["legs"]}]}""",
+        """{"name":"Rex","wings":2}""", """{"wings":2}""")]
+    public void SeveralDescriptionsOfOneObject_HoldTogether(string schema, string taken, string refused)
+    {
+        Grammar g = WithValue(schema, Animals);
+        Assert.True(Feed(g, "{\"v\":" + taken + "}").Complete);
+        Assert.False(Feed(g, "{\"v\":" + refused + "}").Complete);
+    }
+
+    /// <summary>What several schemas say of a value that is no object holds together as far as a grammar can say it: the values that are in
+    /// all lists, the types that all allow, and besides what the one says that says the most.</summary>
+    [Theory]
+    [InlineData("""{"allOf":[{"enum":["a","b"]},{"enum":["b","c"]}]}""", "\"b\"", "\"a\"")]
+    [InlineData("""{"allOf":[{"enum":["a","b"]},{"enum":["b","c"]}]}""", "\"b\"", "\"c\"")]
+    [InlineData("""{"allOf":[{"type":["string","integer"]},{"type":["integer","null"]}]}""", "3", "\"a\"")]
+    [InlineData("""{"allOf":[{"type":["string","integer"]},{"type":["integer","null"]}]}""", "3", "null")]
+    [InlineData("""{"allOf":[{"description":"a code","type":"string"},{"maxLength":3}]}""", "\"abc\"", "\"abcd\"")]
+    [InlineData("""{"allOf":[{"description":"a code","type":"string"},{"maxLength":3}]}""", "\"abc\"", "[1]")]
+    public void SeveralDescriptionsOfOneValue_HoldTogether(string schema, string taken, string refused)
+    {
+        Grammar g = WithValue(schema);
+        Assert.True(Feed(g, "{\"v\":" + taken + "}").Complete);
+        Assert.False(Feed(g, "{\"v\":" + refused + "}").Complete);
+    }
+
+    /// <summary>A type holds for the parts of its schema, which seldom name one: of a string that has one of two patterns any value was
+    /// taken.</summary>
+    [Theory]
+    [InlineData("""{"type":"string","anyOf":[{"pattern":"^a"},{"pattern":"^b"}]}""", "\"bc\"", "5")]
+    [InlineData("""{"type":"string","anyOf":[{"pattern":"^a"},{"pattern":"^b"}]}""", "\"ab\"", "\"c\"")]
+    [InlineData("""{"type":"string","allOf":[{"minLength":3},{"pattern":"^a"}]}""", "\"abc\"", "{\"x\":1}")]
+    [InlineData("""{"type":["string","null"],"oneOf":[{"maxLength":2},{"pattern":"^abc$"}]}""", "null", "7")]
+    [InlineData("""{"type":"integer","anyOf":[{"minimum":0,"maximum":3},{"type":"number","minimum":10,"maximum":12}]}""", "11", "2.5")]
+    [InlineData("""{"type":["string","null"],"anyOf":[{"type":"integer"},{"type":"string","maxLength":2},{"type":"null"}]}""", "null", "7")]
+    public void AType_HoldsForThePartsOfItsSchema(string schema, string taken, string refused)
+    {
+        Grammar g = WithValue(schema);
+        Assert.True(Feed(g, "{\"v\":" + taken + "}").Complete);
+        Assert.False(Feed(g, "{\"v\":" + refused + "}").Complete);
+    }
+
+    /// <summary>
+    /// A number has the digits that it needs, those of a 128-bit integer and of a decimal: after 16 a longer one was ended, and the reply
+    /// went on as if that were the number. One that would never end is still ended.
+    /// </summary>
+    [Theory]
+    [InlineData("integer", "1234567890123456789", true)]
+    [InlineData("integer", "-9223372036854775808", true)]
+    [InlineData("integer", "340282366920938463463374607431768211455", true)]
+    [InlineData("integer", "1000000000000000000000000000000000000000", false)]
+    [InlineData("integer", "012", false)]
+    [InlineData("integer", "1.5", false)]
+    [InlineData("number", "1234567890123456789.25", true)]
+    [InlineData("number", "-0.1234567890123456789012345678", true)]
+    [InlineData("number", "0.12345678901234567890123456789", false)]
+    [InlineData("number", "1.5e-300", true)]
+    [InlineData("number", "1e1000", false)]
+    public void ANumber_KeepsItsDigits(string type, string number, bool taken)
+    {
+        string document = "{\"v\":" + number + "}";
+        Assert.Equal(taken, Feed(WithValue("{\"type\":\"" + type + "\"}"), document).Complete);
+        Assert.Equal(taken && number[0] != '-', Feed(WithValue("{\"type\":\"" + type + "\",\"minimum\":0}"), document).Complete);
+        if (type == "number")
+            foreach (Grammar any in new[] { Grammar.JsonObject(), Grammar.FromJsonSchema(null), WithValue("{}") })
+                Assert.Equal(taken, Feed(any, document).Complete);
+    }
+
+    /// <summary>A bound of an integer may lie between two of them.</summary>
+    [Theory]
+    [InlineData("\"minimum\":0.5,\"maximum\":3.5", 1, 3)]
+    [InlineData("\"exclusiveMinimum\":0,\"exclusiveMaximum\":3.5", 1, 3)]
+    [InlineData("\"exclusiveMinimum\":0,\"exclusiveMaximum\":4", 1, 3)]
+    [InlineData("\"minimum\":-1.5,\"maximum\":-0.5", -1, -1)]
+    [InlineData("\"exclusiveMinimum\":2.5,\"exclusiveMaximum\":5.5", 3, 5)]
+    public void ABoundOfAnInteger_NeedNotBeOne(string bounds, int first, int last)
+    {
+        Grammar g = WithValue("{\"type\":\"integer\"," + bounds + "}");
+        for (int n = -6; n <= 6; n++)
+            Assert.Equal(n >= first && n <= last, Feed(g, "{\"v\":" + n + "}").Complete);
+    }
+
+    /// <summary>
+    /// The times that .NET, Python and Go write have seven, six and nine digits after the second: with more than six the grammar had the
+    /// model leave some out.
+    /// </summary>
+    [Theory]
+    [InlineData("date-time", "2026-12-27T09:30:00.1234567Z", true)]
+    [InlineData("date-time", "2026-12-27T09:30:00.123456789+01:00", true)]
+    [InlineData("date-time", "2026-12-27T09:30:00.1234567890Z", false)]
+    [InlineData("time", "09:30:00.123456789", true)]
+    public void ATime_KeepsItsDigits(string format, string time, bool taken) =>
+        Assert.Equal(taken, Feed(WithValue("{\"type\":\"string\",\"format\":\"" + format + "\"}"), "{\"v\":\"" + time + "\"}").Complete);
+
+    /// <summary>Any of the optional properties may be there, in the order of the schema and behind the required ones: after the first that was
+    /// left out no other could follow.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnyOfTheOptionalProperties_MayBeThere(bool oneIsRequired)
+    {
+        string[] names = oneIsRequired ? ["b", "a", "c", "d"] : ["a", "b", "c", "d"];
+        Grammar g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"},\"c\":{\"type\":\"integer\"},"
+            + "\"d\":{\"type\":\"integer\"}},\"required\":[" + (oneIsRequired ? "\"b\"" : "") + "],\"additionalProperties\":false}");
+        for (int set = 0; set < 16; set++)
+        {
+            string[] some = names.Where((_, i) => (set >> i & 1) != 0).ToArray();
+            string Document(IEnumerable<string> of) => "{" + string.Join(",", of.Select(name => $"\"{name}\":1")) + "}";
+            Assert.Equal(!oneIsRequired || some.Contains("b"), Feed(g, Document(some)).Complete);
+            if (some.Length > 1) Assert.False(Feed(g, Document(some.AsEnumerable().Reverse())).Complete);
+        }
     }
 
     /// <summary>
@@ -447,6 +631,54 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, Any + "\"").Accepted);
     }
 
+    /// <summary>The digits of a number are copies, too. All numbers of a schema share those of one: thousands of them beside the highest
+    /// counts came to more than the parser of the grammar reads.</summary>
+    [Fact]
+    public void ManyNumbersBesideTheHighestCounts_HaveAGrammar()
+    {
+        IEnumerable<string> properties = Enumerable.Range(0, 5).Select(i => $"\"text{i}\":{{\"type\":\"string\",\"maxLength\":100000}}")
+            .Concat(Enumerable.Range(0, 400).Select(i => $"\"word{i}\":{{\"type\":\"string\",\"maxLength\":1000}}"))
+            .Concat(Enumerable.Range(0, 4000).Select(i => $"\"n{i}\":{{\"type\":\"{(i % 2 == 0 ? "number" : "integer")}\"}}"));
+        Grammar g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{" + string.Join(",", properties) + "},\"required\":[],\"additionalProperties\":false}");
+        Assert.True(Feed(g, "{\"word7\":\"a\",\"n0\":-1.5e3,\"n3999\":12}").Complete);
+        Assert.False(Feed(g, "{\"n3999\":1.").Accepted);
+    }
+
+    /// <summary>
+    /// Definitions that name each other in every property several times over have more to write than any machine: such a schema has no
+    /// grammar, and says so at once. A few levels of them have one, with each property once.
+    /// </summary>
+    [Theory]
+    [InlineData(3, true)]
+    [InlineData(9, false)]
+    public void DefinitionsThatMultiply_HaveAGrammarWithinBounds(int levels, bool compiles)
+    {
+        static string List(int count, Func<int, string> one) => string.Join(",", Enumerable.Range(0, count).Select(one));
+        string Together(int level) => "{\"allOf\":[" + List(5, _ => $"{{\"$ref\":\"#/definitions/d{level}\"}}") + "]}";
+        string definitions = "{" + List(levels, level => $"\"d{level}\":{{\"type\":\"object\",\"properties\":{{"
+            + List(5, i => $"\"p{i}\":{(level == levels - 1 ? "{\"type\":\"null\"}" : Together(level + 1))}")
+            + "},\"required\":[" + List(5, i => $"\"p{i}\"") + "]}") + "}";
+        if (!compiles)
+        {
+            Assert.Contains("too large for a grammar", Assert.Throws<GrammarParseException>(() => WithValue(Together(0), definitions)).Message);
+            return;
+        }
+        string Value(int level) => level == levels ? "null" : "{" + List(5, i => $"\"p{i}\":" + Value(level + 1)) + "}";
+        Assert.True(Feed(WithValue(Together(0), definitions), "{\"v\":" + Value(0) + "}").Complete);
+    }
+
+    /// <summary>The name of a rule holds those of the properties that it lies in. A name as long as a schema may be, above thousands of
+    /// others, was written once for each of them: 900 million characters.</summary>
+    [Fact]
+    public void ALongNameAboveManyProperties_IsNotWrittenForEachOfThem()
+    {
+        string name = new('x', 90_000);
+        Grammar g = WithValue("{\"type\":\"object\",\"properties\":{\"" + name + "\":{\"type\":\"object\",\"properties\":{"
+            + string.Join(",", Enumerable.Range(0, 2000).Select(i => $"\"p{i}\":{{\"enum\":[{i}]}}")) + "},\"required\":[]}},\"required\":[\"" + name + "\"]}");
+        Assert.True(Feed(g, "{\"v\":{\"" + name + "\":{\"p3\":3,\"p1999\":1999}}}").Complete);
+        Assert.False(Feed(g, "{\"v\":{\"" + name + "\":{\"p3\":4").Accepted);
+    }
+
     /// <summary>Names of definitions that differ only in what a rule's name cannot have are two rules.</summary>
     [Fact]
     public void DefinitionsWhoseNamesLookAlike_StayTwo()
@@ -466,8 +698,136 @@ public class GrammarConstrainedDecodingTests
         var matcher = new GrammarMatcher(Grammar.Parse("root ::= (x | y)*\nx ::= \"a\"\ny ::= \"a\" | \"b\""));
         GrammarState state = matcher.InitialState;
         for (int i = 0; i < 16; i++) state = matcher.AcceptCodePoint(state, 'a');
-        Assert.InRange(state.Stacks.Length, 1, 4);
+        Assert.InRange(state.Stacks.Tops.Length, 1, 4);
         Assert.True(state.CanTerminate);
+    }
+
+    /// <summary>
+    /// The two kinds of node of an expression both begin with their left side, which is a node again: which of the two it is shows only
+    /// behind it. The ways to read what lies open doubled at each level, to 16,000 at fourteen; they share what they have in common, and a
+    /// level costs the same however deep it lies.
+    /// </summary>
+    [Fact]
+    public void AlternativesThatBeginAlike_CostTheSameAtEachLevel()
+    {
+        static string Node(string op) => "{\"type\":\"object\",\"properties\":{\"left\":{\"anyOf\":[{\"$ref\":\"#/definitions/node\"},{\"type\":\"integer\"}]},"
+            + "\"op\":{\"const\":\"" + op + "\"},\"right\":{\"type\":\"integer\"}},\"required\":[\"left\",\"op\",\"right\"],\"additionalProperties\":false}";
+        var matcher = new GrammarMatcher(WithValue("{\"$ref\":\"#/definitions/node\"}", "{\"node\":{\"anyOf\":[" + Node("+") + "," + Node("-") + "]}}"));
+        GrammarState state = matcher.InitialState;
+        void Follow(string text)
+        {
+            foreach (char c in text)
+            {
+                state = matcher.AcceptCodePoint(state, c);
+                Assert.InRange(state.Size, 1, 4_000);
+            }
+        }
+        Follow("{\"v\":");
+        for (int level = 0; level < 300; level++) Follow("{\"left\":");
+        Follow("1");
+        for (int level = 0; level < 300; level++) Follow(",\"op\":\"" + "+-"[level % 2] + "\",\"right\":2}");
+        Assert.False(state.IsDead);
+        Assert.False(state.CanTerminate);
+        Follow("}");
+        Assert.True(state.CanTerminate);
+    }
+
+    /// <summary>Two ways to read a text may differ in every level that lies open, thousands of them: they are put together, and compared,
+    /// without a call for each on the stack.</summary>
+    [Fact]
+    public void WaysThatDifferInEveryLevel_NeedNoStackOfTheirOwn()
+    {
+        const int Levels = 3_000;
+        var matcher = new GrammarMatcher(Grammar.Parse("root ::= s | t\ns ::= \"(\" s \")\" | \"(\" u\nt ::= \"(\" t \"]\" | \"(\" u\nu ::= \"(\" u | \"a\""));
+        GrammarState? first = null, second = null;
+        bool same = false;
+        var thread = new Thread(() =>
+        {
+            GrammarState Follow() => Enumerable.Repeat('(', Levels).Aggregate(matcher.InitialState, (state, c) => matcher.AcceptCodePoint(state, c));
+            (first, second) = (Follow(), Follow());
+            same = first.Equals(second);
+        }, maxStackSize: 1 << 18);
+        thread.Start();
+        thread.Join();
+        Assert.True(same);
+        Assert.NotSame(first, second);
+        // (The levels made for a state count as its own, which is what the memory of the masks is kept within.)
+        Assert.InRange(first!.Size, 100L * Levels, 1_000L * Levels);
+        GrammarState ended = matcher.AcceptCodePoint(first!, 'a');
+        Assert.True(ended.CanTerminate);
+        foreach (char close in ")]")
+        {
+            GrammarState state = ended;
+            for (int level = 0; level < Levels - 1; level++) state = matcher.AcceptCodePoint(state, close);
+            Assert.True(state.CanTerminate);
+            Assert.True(matcher.AcceptCodePoint(state, close).IsDead);
+        }
+        Assert.True(matcher.AcceptCodePoint(matcher.AcceptCodePoint(ended, ')'), ']').IsDead);
+    }
+
+    /// <summary>Two texts that leave the same open are at one state, whatever they said before: its mask and its transitions are made once.</summary>
+    [Fact]
+    public void TextsThatLeaveTheSameOpen_ReachOneState()
+    {
+        var cache = new GrammarMaskCache(Grammar.JsonObject(), GrammarTokenVocabulary.ForTokenizer(new PieceTokenizer("a", "{")));
+        GrammarState At(string text) => text.Aggregate(cache.InitialState, (state, c) => cache.Advance(state, c));
+        GrammarState state = At("{\"a\":[{\"b\":1},[");
+        foreach (string other in new[] { "{\"cc\":[[],[", "{ \"d\" : [ 1, {\"e\":[2]},\"f\", [" }) Assert.Same(state, At(other));
+        foreach (string other in new[] { "{\"a\":[", "{\"a\":[[[", "{\"a\":[{\"b\":[", "{\"a\":[{\"b\":1},[1" })
+        {
+            Assert.NotEqual(state, At(other));
+            Assert.False(At(other).IsDead);
+        }
+        // (States are found by their hash, which is of all that lies open: of what comes next alone, those of a list at any depth would have one.)
+        Assert.InRange(Enumerable.Range(1, 200).Select(depth => At("{\"a\":" + new string('[', depth)).GetHashCode()).Distinct().Count(), 190, 200);
+    }
+
+    /// <summary>The texts of small grammars, as found by writing out their rules: those the matcher takes to their end, and no others.</summary>
+    [Fact]
+    public void AMatcher_TakesWhatTheRulesOfItsGrammarWrite()
+    {
+        const int Longest = 5;
+        var random = new Random(11);
+        var texts = new List<string> { "" };
+        for (int i = 0; texts[i].Length < Longest; i++) texts.AddRange([texts[i] + "a", texts[i] + "b"]);
+        int grammars = 0, rich = 0;
+        for (int n = 0; n < 4000; n++)
+        {
+            // rules, of alternatives, of items: letters and rules
+            var rules = new List<List<List<string>>>();
+            int count = random.Next(1, 5);
+            for (int rule = 0; rule < count; rule++)
+                rules.Add(Enumerable.Range(0, random.Next(1, 4)).Select(_ => Enumerable.Range(0, random.Next(0, 5))
+                    .Select(_ => random.Next(2) == 0 ? "ab"[random.Next(2)].ToString() : "r" + random.Next(count)).ToList()).ToList());
+            string text = "root ::= r0\n" + string.Join("\n", rules.Select((alternatives, rule) => $"r{rule} ::= " + string.Join(" | ",
+                alternatives.Select(items => items.Count == 0 ? "\"\"" : string.Join(" ", items.Select(item => item[0] == 'r' ? item : $"\"{item}\""))))));
+            Grammar grammar;
+            try { grammar = Grammar.Parse(text); }
+            catch (GrammarParseException) { continue; }   // (a rule that begins with itself)
+
+            var written = rules.Select(_ => new HashSet<string>()).ToArray();
+            for (bool more = true; more;)
+            {
+                more = false;
+                for (int rule = 0; rule < count; rule++)
+                    foreach (List<string> items in rules[rule])
+                    {
+                        List<string> begun = [""];
+                        foreach (string item in items)
+                            begun = begun.SelectMany(_ => item[0] == 'r' ? written[item[1] - '0'] : [item], (head, tail) => head + tail).Where(t => t.Length <= Longest).Distinct().ToList();
+                        foreach (string t in begun) more |= written[rule].Add(t);
+                    }
+            }
+            foreach (string t in texts)
+            {
+                (bool accepted, bool complete) = Feed(grammar, t);
+                Assert.True(complete == written[0].Contains(t), $"'{t}' of\n{text}");
+                Assert.True(accepted || !written[0].Any(whole => whole.StartsWith(t, StringComparison.Ordinal)), $"'{t}' is a beginning of\n{text}");
+            }
+            grammars++;
+            if (written[0].Count > 4) rich++;
+        }
+        Assert.True(grammars > 1000 && rich > 100, $"{grammars} grammars, {rich} of them with more than four texts");
     }
 
     [Fact]
@@ -1000,9 +1360,9 @@ public class GrammarConstrainedDecodingTests
     // Input that nests without end
     // ------------------------------------------------------------------
 
-    /// <summary>What nests, or refers, thousands of levels deep. The first two are schemas, with the depth in a place that is not looked into
+    /// <summary>What nests, or refers, thousands of levels deep. The first is a schema, with the depth in a place that is not looked into
     /// when the request's schema is checked.</summary>
-    public enum Endless { References, OptionalProperties, Groups, Rules }
+    public enum Endless { References, Groups, Rules }
 
     /// <summary>
     /// The compiler of a schema and the parser of a grammar go down such input by calls of their own. They ran out of stack, which ends the
@@ -1010,7 +1370,6 @@ public class GrammarConstrainedDecodingTests
     /// </summary>
     [Theory]
     [InlineData(Endless.References)]
-    [InlineData(Endless.OptionalProperties)]
     [InlineData(Endless.Groups)]
     [InlineData(Endless.Rules)]
     public void WhatNestsWithoutEnd_IsNoGrammar(Endless input)
@@ -1022,8 +1381,6 @@ public class GrammarConstrainedDecodingTests
             Endless.References => () => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"x\":{\"oneOf\":[{\"$ref\":\"#/definitions/d0\"}]}},"
                 + "\"required\":[\"x\"],\"additionalProperties\":false,\"definitions\":{"
                 + All(i => $"\"d{i}\":{{\"$ref\":\"#/definitions/d{i + 1}\"}}", ",") + $",\"d{Levels}\":{{\"type\":\"null\"}}}}}}"),
-            Endless.OptionalProperties => () => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"x\":{\"oneOf\":[{\"type\":\"object\",\"properties\":{"
-                + All(i => $"\"p{i}\":{{\"type\":\"null\"}}", ",") + "}}]}},\"required\":[\"x\"],\"additionalProperties\":false}"),
             Endless.Groups => () => Grammar.Parse("root ::= " + new string('(', Levels) + "\"a\"" + new string(')', Levels) + "\n"),
             _ => () => Grammar.Parse("root ::= r0\n" + All(i => $"r{i} ::= r{i + 1}", "\n") + $"\nr{Levels} ::= \"a\"\n"),
         };
@@ -1035,15 +1392,33 @@ public class GrammarConstrainedDecodingTests
         Assert.Contains("too deep", Assert.IsType<GrammarParseException>(thrown).Message);
     }
 
-    /// <summary>A tuple's grammar and the check of the reply agree: what the grammar writes is a document of its schema.</summary>
+    /// <summary>The optional properties of an object do not nest, however many there are: each lay in the one before it.</summary>
     [Fact]
-    public void WhatTheGrammarOfATupleWrites_IsADocumentOfItsSchema()
+    public void ThousandsOfOptionalProperties_HaveAGrammar()
+    {
+        const int Count = 20_000;
+        Grammar? g = null;
+        var thread = new Thread(() => g = WithValue("{\"oneOf\":[{\"type\":\"object\",\"properties\":{"
+            + string.Join(",", Enumerable.Range(0, Count).Select(i => $"\"p{i}\":{{\"type\":\"null\"}}")) + "}}]}"), maxStackSize: 1 << 20);
+        thread.Start();
+        thread.Join();
+        foreach (string value in new[] { "{}", "{\"p19999\":null}", "{\"p0\":null,\"p7\":null,\"p19999\":null}" })
+            Assert.True(Feed(g!, "{\"v\":" + value + "}").Complete, value);
+        Assert.False(Feed(g!, "{\"v\":{\"p7\":null,\"p0\":").Accepted);
+    }
+
+    /// <summary>A tuple's grammar and the check of the reply agree: what the grammar writes is a document of its schema.</summary>
+    [Theory]
+    [InlineData("[3, \"a\"]")]
+    [InlineData("[3, \"a\", true, false]")]
+    public void WhatTheGrammarOfATupleWrites_IsADocumentOfItsSchema(string tuple)
     {
         const string Schema = "{\"type\":\"object\",\"properties\":{\"t\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"integer\"},{\"type\":\"string\"}],"
             + "\"items\":{\"type\":\"boolean\"}}},\"required\":[\"t\"],\"additionalProperties\":false}";
-        const string Document = "{\"t\": [3, \"a\"]}";
-        Assert.True(Feed(Grammar.FromJsonSchema(Schema), Document).Complete);
-        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(Document, StructuredOutputFormat.JsonSchema("s", Schema));
+        string document = "{\"t\": " + tuple + "}";
+        Assert.True(Feed(Grammar.FromJsonSchema(Schema), document).Complete);
+        Assert.False(Feed(Grammar.FromJsonSchema(Schema), "{\"t\": [3, \"a\", \"b\"]}").Accepted);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(document, StructuredOutputFormat.JsonSchema("s", Schema));
         Assert.True(reply.IsValid, reply.ErrorMessage);
     }
 }

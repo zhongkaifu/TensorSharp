@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -249,10 +250,12 @@ namespace TensorSharp.Runtime
         private const int MaxSchemaNodes = 100_000;
 
         /// <summary>How many times a reply's values are held against a schema. A reply takes a few times its number of values; the
-        /// variants of nested <c>anyOf</c>s that differ late in the value are tried again at each of its levels.</summary>
-        private const int MaxNormalizationSteps = 2_000_000;
+        /// variants of nested <c>anyOf</c>s that differ late in the value are tried again at each of its levels. Beside a variant
+        /// that fits, another that fits better is looked for only at first.</summary>
+        private const int MaxNormalizationSteps = 3_000_000, MaxStepsToABetterVariant = 1_000_000;
+        private const long PropertyLeftOut = 1L << 32;
 
-        private const int MaxSchemaEnumValues = 1_000, MaxSchemaCharacters = 120_000;
+        private const int MaxSchemaEnumValues = 1_000, MaxSchemaCharacters = 120_000, MaxSchemaErrors = 16;
 
         /// <summary>How deep a reply is read. The reader's own 64 levels are a list of as many cells, and the grammar of a schema that
         /// refers to itself ends nowhere.</summary>
@@ -459,19 +462,19 @@ namespace TensorSharp.Runtime
         private static void ValidateSchemaNode(JsonElement schema, string path, int depth, int level,
             bool isRoot, SchemaValidationContext ctx)
         {
-            if (ctx.Errors.Count >= 16 || ctx.TotalPropertyCount > MaxSchemaProperties || ctx.TotalEnumValues > MaxSchemaEnumValues
+            if (ctx.Errors.Count >= MaxSchemaErrors || ctx.TotalPropertyCount > MaxSchemaProperties || ctx.TotalEnumValues > MaxSchemaEnumValues
                 || ctx.TotalStringBytes > MaxSchemaCharacters || ++ctx.Nodes > MaxSchemaNodes)
                 return;
 
             if (depth > 10)
             {
-                ctx.Errors.Add($"Schema nesting exceeds the supported depth of 10 at {path}.");
+                ctx.Report($"Schema nesting exceeds the supported depth of 10 at {path}.");
                 return;
             }
 
             if (schema.ValueKind != JsonValueKind.Object)
             {
-                ctx.Errors.Add($"{path}: a schema must be a JSON object.");
+                ctx.Report($"{path}: a schema must be a JSON object.");
                 return;
             }
 
@@ -484,19 +487,19 @@ namespace TensorSharp.Runtime
                 string? refPath = RefPath(refEl);
                 if (!TryResolveRef(ctx.RootSchema, refPath, out JsonElement target, out string? refError))
                 {
-                    ctx.Errors.Add($"{path}: {refError}");
+                    ctx.Report($"{path}: {refError}");
                     return;
                 }
 
                 if (ctx.ActiveRefs.TryGetValue(refPath!, out int followedAt))
                 {
                     if (followedAt == level)
-                        ctx.Errors.Add($"{path}: `$ref` `{refPath}` leads back to itself without describing a value.");
+                        ctx.Report($"{path}: `$ref` `{refPath}` leads back to itself without describing a value.");
                     return;
                 }
 
                 ctx.ActiveRefs.Add(refPath!, level);
-                ValidateSchemaNode(target, $"{path}->$ref({refPath})", depth + 1, level, false, ctx);
+                ValidateSchemaNode(target, At(path, $"->$ref({refPath})"), depth + 1, level, false, ctx);
                 ctx.ActiveRefs.Remove(refPath!);
                 return;
             }
@@ -504,18 +507,18 @@ namespace TensorSharp.Runtime
             if (schema.TryGetProperty("anyOf", out var anyOfEl))
             {
                 if (isRoot)
-                    ctx.Errors.Add("Structured outputs do not allow `anyOf` at the root schema.");
+                    ctx.Report("Structured outputs do not allow `anyOf` at the root schema.");
 
                 if (anyOfEl.ValueKind != JsonValueKind.Array || anyOfEl.GetArrayLength() == 0)
                 {
-                    ctx.Errors.Add($"{path}: `anyOf` must be a non-empty array.");
+                    ctx.Report($"{path}: `anyOf` must be a non-empty array.");
                     return;
                 }
 
                 int idx = 0;
                 foreach (var variant in anyOfEl.EnumerateArray())
                 {
-                    ValidateSchemaNode(variant, $"{path}.anyOf[{idx}]", depth + 1, level, false, ctx);
+                    ValidateSchemaNode(variant, At(path, $".anyOf[{idx}]"), depth + 1, level, false, ctx);
                     idx++;
                 }
             }
@@ -529,7 +532,7 @@ namespace TensorSharp.Runtime
                 if (!schema.TryGetProperty("additionalProperties", out var apEl) ||
                     apEl.ValueKind != JsonValueKind.False)
                 {
-                    ctx.Errors.Add($"{path}: `additionalProperties: false` is required for every object schema.");
+                    ctx.Report($"{path}: `additionalProperties: false` is required for every object schema.");
                 }
 
                 var propertyNames = new HashSet<string>(StringComparer.Ordinal);
@@ -537,7 +540,7 @@ namespace TensorSharp.Runtime
                 {
                     if (propsEl.ValueKind != JsonValueKind.Object)
                     {
-                        ctx.Errors.Add($"{path}: `properties` must be an object.");
+                        ctx.Report($"{path}: `properties` must be an object.");
                     }
                     else
                     {
@@ -546,14 +549,14 @@ namespace TensorSharp.Runtime
                             propertyNames.Add(prop.Name);
                             ctx.TotalPropertyCount++;
                             ctx.TotalStringBytes += prop.Name.Length;
-                            ValidateSchemaNode(prop.Value, $"{path}.properties.{prop.Name}", depth + 1, level + 1, false, ctx);
+                            ValidateSchemaNode(prop.Value, At(path, $".properties.{prop.Name}"), depth + 1, level + 1, false, ctx);
                         }
                     }
                 }
 
                 if (!schema.TryGetProperty("required", out var requiredEl) || requiredEl.ValueKind != JsonValueKind.Array)
                 {
-                    ctx.Errors.Add($"{path}: `required` must be an array listing every property.");
+                    ctx.Report($"{path}: `required` must be an array listing every property.");
                 }
                 else
                 {
@@ -567,13 +570,13 @@ namespace TensorSharp.Runtime
                     foreach (var propName in propertyNames)
                     {
                         if (!requiredNames.Contains(propName))
-                            ctx.Errors.Add($"{path}: property `{propName}` must be listed in `required`.");
+                            ctx.Report($"{path}: property `{propName}` must be listed in `required`.");
                     }
 
                     foreach (var reqName in requiredNames)
                     {
                         if (!propertyNames.Contains(reqName))
-                            ctx.Errors.Add($"{path}: `required` contains unknown property `{reqName}`.");
+                            ctx.Report($"{path}: `required` contains unknown property `{reqName}`.");
                     }
                 }
             }
@@ -581,19 +584,19 @@ namespace TensorSharp.Runtime
             if (arrayLike)
             {
                 if (!schema.TryGetProperty("items", out var itemsEl))
-                    ctx.Errors.Add($"{path}: array schemas must define `items`.");
+                    ctx.Report($"{path}: array schemas must define `items`.");
                 else
-                    ValidateSchemaNode(itemsEl, $"{path}.items", depth + 1, level + 1, false, ctx);
+                    ValidateSchemaNode(itemsEl, At(path, ".items"), depth + 1, level + 1, false, ctx);
 
                 if (schema.TryGetProperty("prefixItems", out var prefixEl))
                 {
                     if (prefixEl.ValueKind != JsonValueKind.Array)
-                        ctx.Errors.Add($"{path}: `prefixItems` must be an array.");
+                        ctx.Report($"{path}: `prefixItems` must be an array.");
                     else
                     {
                         int idx = 0;
                         foreach (var item in prefixEl.EnumerateArray())
-                            ValidateSchemaNode(item, $"{path}.prefixItems[{idx++}]", depth + 1, level + 1, false, ctx);
+                            ValidateSchemaNode(item, At(path, $".prefixItems[{idx++}]"), depth + 1, level + 1, false, ctx);
                     }
                 }
             }
@@ -602,7 +605,7 @@ namespace TensorSharp.Runtime
             {
                 if (defsEl.ValueKind != JsonValueKind.Object)
                 {
-                    ctx.Errors.Add($"{path}: `$defs` must be an object.");
+                    ctx.Report($"{path}: `$defs` must be an object.");
                 }
                 else
                 {
@@ -610,10 +613,24 @@ namespace TensorSharp.Runtime
                     {
                         ctx.TotalStringBytes += def.Name.Length;
                         // A definition describes no value of this schema: a level of its own.
-                        ValidateSchemaNode(def.Value, $"{path}.$defs.{def.Name}", depth + 1, level + 1, false, ctx);
+                        ValidateSchemaNode(def.Value, At(path, $".$defs.{def.Name}"), depth + 1, level + 1, false, ctx);
                     }
                 }
             }
+        }
+
+        /// <summary>The path one step further.</summary>
+        private static string At(string path, string step) => Shortened(path + Shortened(step, 200), 400);
+
+        /// <summary>A long text by its ends: a name may have a hundred thousand characters, and lie above as many values.</summary>
+        private static string Shortened(string text, int most)
+        {
+            if (text.Length <= most) return text;
+            // (Not between the two halves of a character.)
+            int head = most / 2, tail = text.Length - most / 2;
+            if (char.IsHighSurrogate(text[head - 1])) head--;
+            if (char.IsLowSurrogate(text[tail])) tail++;
+            return $"{text[..head]}…{text[tail..]}";
         }
 
         private static void RegisterUnsupportedKeywords(JsonElement schema, string path, SchemaValidationContext ctx)
@@ -621,7 +638,7 @@ namespace TensorSharp.Runtime
             foreach (var prop in schema.EnumerateObject())
             {
                 if (UnsupportedKeywords.Contains(prop.Name))
-                    ctx.Errors.Add($"{path}: `{prop.Name}` is not supported by structured outputs.");
+                    ctx.Report($"{path}: `{prop.Name}` is not supported by structured outputs.");
             }
         }
 
@@ -631,7 +648,7 @@ namespace TensorSharp.Runtime
             {
                 if (enumEl.ValueKind != JsonValueKind.Array)
                 {
-                    ctx.Errors.Add($"{path}: `enum` must be an array.");
+                    ctx.Report($"{path}: `enum` must be an array.");
                     return;
                 }
 
@@ -656,7 +673,7 @@ namespace TensorSharp.Runtime
         {
             foreach ((string least, string most) in BoundPairs)
                 if (Bound(least) is double low && Bound(most) is double high && low > high)
-                    ctx.Errors.Add($"{path}: `{least}` is greater than `{most}`.");
+                    ctx.Report($"{path}: `{least}` is greater than `{most}`.");
 
             double? Bound(string keyword) => schema.TryGetProperty(keyword, out var bound) && bound.ValueKind == JsonValueKind.Number
                 && bound.TryGetDouble(out double value) ? value : null;
@@ -674,7 +691,7 @@ namespace TensorSharp.Runtime
                 if (SupportedPrimitiveTypes.Contains(typeName))
                     types.Add(typeName);
                 else
-                    ctx.Errors.Add($"{path}: unsupported type `{typeName}`.");
+                    ctx.Report($"{path}: unsupported type `{typeName}`.");
                 return types;
             }
 
@@ -684,7 +701,7 @@ namespace TensorSharp.Runtime
                 {
                     if (item.ValueKind != JsonValueKind.String)
                     {
-                        ctx.Errors.Add($"{path}: `type` arrays may only contain strings.");
+                        ctx.Report($"{path}: `type` arrays may only contain strings.");
                         continue;
                     }
 
@@ -692,12 +709,12 @@ namespace TensorSharp.Runtime
                     if (SupportedPrimitiveTypes.Contains(typeName))
                         types.Add(typeName);
                     else
-                        ctx.Errors.Add($"{path}: unsupported type `{typeName}`.");
+                        ctx.Report($"{path}: unsupported type `{typeName}`.");
                 }
                 return types;
             }
 
-            ctx.Errors.Add($"{path}: `type` must be a string or array of strings.");
+            ctx.Report($"{path}: `type` must be a string or array of strings.");
             return types;
         }
 
@@ -710,7 +727,7 @@ namespace TensorSharp.Runtime
                 errors.Add($"{path}: the response is nested too deep.");
                 return false;
             }
-            if (++ctx.Steps > MaxNormalizationSteps)
+            if (++ctx.Steps > ctx.MaxSteps)
             {
                 errors.Add($"{path}: the response takes too many attempts to match the variants of the schema.");
                 return false;
@@ -729,11 +746,24 @@ namespace TensorSharp.Runtime
 
             if (schema.TryGetProperty("anyOf", out var anyOfEl))
             {
+                // The first variant that takes the value as it is, or else the one that leaves out the least of it, and fills in the least.
+                long before = ctx.Changes, least = long.MaxValue;
+                int maxSteps = ctx.MaxSteps;
                 foreach (var variant in anyOfEl.EnumerateArray())
                 {
-                    var variantErrors = new List<string>();
-                    if (TryNormalizeValue(value, variant, ctx, path, variantErrors, out normalized))
-                        return true;
+                    ctx.Changes = before;
+                    if (TryNormalizeValue(value, variant, ctx, path, new List<string>(), out JsonNode? fitting) && ctx.Changes - before < least)
+                        (normalized, least) = (fitting, ctx.Changes - before);
+                    if (least == 0)
+                        break;
+                    if (least < long.MaxValue)
+                        ctx.MaxSteps = Math.Min(maxSteps, MaxStepsToABetterVariant);
+                }
+                ctx.MaxSteps = maxSteps;
+                if (least < long.MaxValue)
+                {
+                    ctx.Changes = before + least;
+                    return true;
                 }
 
                 errors.Add($"{path}: value did not match any schema in `anyOf`.");
@@ -776,24 +806,30 @@ namespace TensorSharp.Runtime
                 return false;
             }
 
-            var result = new JsonObject();
-            if (!schema.TryGetProperty("properties", out var propsEl) || propsEl.ValueKind != JsonValueKind.Object)
+            // (What these say of an object without properties of its own is not checked, so nothing of it is left out.)
+            bool described = schema.TryGetProperty("properties", out var propsEl) && propsEl.ValueKind == JsonValueKind.Object
+                && propsEl.EnumerateObject().Any();
+            if (!described && new[] { "oneOf", "allOf", "enum", "const" }.Any(keyword => schema.TryGetProperty(keyword, out _)))
             {
-                normalized = result;
+                normalized = NodeOf(value);
                 return true;
             }
 
-            foreach (var prop in propsEl.EnumerateObject())
+            var result = new JsonObject();
+            ctx.Changes += value.GetPropertyCount() * PropertyLeftOut;
+            foreach (var prop in described ? propsEl.EnumerateObject() : default)
             {
                 if (value.TryGetProperty(prop.Name, out var childValue))
                 {
-                    if (!TryNormalizeValue(childValue, prop.Value, ctx, $"{path}.{prop.Name}", errors, out JsonNode? childNode))
+                    if (!TryNormalizeValue(childValue, prop.Value, ctx, At(path, "." + prop.Name), errors, out JsonNode? childNode))
                         return false;
                     result[prop.Name] = childNode;
+                    ctx.Changes -= PropertyLeftOut;
                 }
                 else if (AllowsNull(prop.Value, ctx.RootSchema))
                 {
                     result[prop.Name] = null;
+                    ctx.Changes++;
                 }
                 else
                 {
@@ -836,7 +872,7 @@ namespace TensorSharp.Runtime
             int index = 0;
             foreach (var item in value.EnumerateArray())
             {
-                if (!TryNormalizeValue(item, index < described ? prefixEl[index] : itemsEl, ctx, $"{path}[{index}]", errors, out JsonNode? childNode))
+                if (!TryNormalizeValue(item, index < described ? prefixEl[index] : itemsEl, ctx, At(path, $"[{index}]"), errors, out JsonNode? childNode))
                     return false;
                 result.Add(childNode);
                 index++;
@@ -874,6 +910,12 @@ namespace TensorSharp.Runtime
                 return true;
             }
 
+            if (types.Contains("number") && value.ValueKind == JsonValueKind.Number)
+            {
+                normalized = NodeOf(value);
+                return normalized != null;
+            }
+
             if (types.Contains("integer") && value.ValueKind == JsonValueKind.Number)
             {
                 if (value.TryGetInt64(out long asInt))
@@ -884,18 +926,13 @@ namespace TensorSharp.Runtime
 
                 if (value.TryGetDouble(out double asDouble) && Math.Abs(asDouble - Math.Round(asDouble)) < 1e-9)
                 {
-                    normalized = JsonValue.Create((long)Math.Round(asDouble));
+                    // (Beyond 2^53 a double is not the number that was written.)
+                    normalized = Math.Abs(asDouble) < 1L << 53 ? JsonValue.Create((long)Math.Round(asDouble)) : NodeOf(value);
                     return true;
                 }
 
                 errors.Add($"{path}: expected an integer.");
                 return false;
-            }
-
-            if (types.Contains("number") && value.ValueKind == JsonValueKind.Number)
-            {
-                normalized = NodeOf(value);
-                return normalized != null;
             }
 
             if (types.Contains("null") && value.ValueKind == JsonValueKind.Null)
@@ -1106,13 +1143,18 @@ namespace TensorSharp.Runtime
                     return true;
             }
 
-            for (int i = 0; i < trimmed.Length; i++)
+            // The first object in the text around it. What lies within one that cannot be read, or that was cut off, is not the reply.
+            for (int i = trimmed.IndexOf('{'); i >= 0; i = trimmed.IndexOf('{', i))
             {
-                if (trimmed[i] != '{')
-                    continue;
-
-                if (TryReadBalancedObject(trimmed, i, out string? candidate) && TryParseCandidate(candidate, out json))
+                // (A brace of the text, as in "the set {x}", begins no object.)
+                if (trimmed.AsSpan(i + 1).TrimStart() is not ['"' or '}', ..])
+                    i++;
+                else if (!TryReadBalancedObject(trimmed, i, out string? candidate))
+                    break;
+                else if (TryParseCandidate(candidate, out json))
                     return true;
+                else
+                    i += candidate.Length;
             }
 
             error = "The model response did not contain a valid JSON object.";
@@ -1127,7 +1169,7 @@ namespace TensorSharp.Runtime
 
             try
             {
-                using var doc = JsonDocument.Parse(candidate, ReplyReading);
+                using var doc = JsonText.Parse(candidate, ReplyReading);
                 if (doc.RootElement.ValueKind != JsonValueKind.Object)
                     return false;
                 json = JsonSerializer.Serialize(doc.RootElement, ReplyWriting);
@@ -1195,6 +1237,13 @@ namespace TensorSharp.Runtime
 
             public JsonElement RootSchema { get; }
             public List<string> Errors { get; }
+
+            public void Report(string error)
+            {
+                if (Errors.Count < MaxSchemaErrors)
+                    Errors.Add(Shortened(error, 1_000));
+            }
+
             /// <summary>The references being followed, with the level each was followed at.</summary>
             public Dictionary<string, int> ActiveRefs { get; } = new(StringComparer.Ordinal);
             public int Nodes { get; set; }
@@ -1207,6 +1256,11 @@ namespace TensorSharp.Runtime
         {
             public JsonElement RootSchema { get; } = rootSchema;
             public int Steps { get; set; }
+            public int MaxSteps { get; set; } = MaxNormalizationSteps;
+
+            /// <summary>What was changed of the reply so far: one for each null that was filled in, and for each property that was left
+            /// out more than any number of those.</summary>
+            public long Changes { get; set; }
         }
     }
 }

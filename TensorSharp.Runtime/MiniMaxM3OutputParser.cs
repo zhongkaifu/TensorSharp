@@ -556,7 +556,7 @@ namespace TensorSharp.Runtime
                 return false;
             try
             {
-                using JsonDocument document = JsonDocument.Parse(text);
+                using JsonDocument document = JsonText.Parse(text);
                 value = ChatMlOutputParser.JsonElementToObject(document.RootElement);
                 return true;
             }

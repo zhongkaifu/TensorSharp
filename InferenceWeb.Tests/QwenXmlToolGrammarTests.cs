@@ -105,6 +105,21 @@ public partial class QwenXmlToolGrammarTests
         Assert.Equal(acceptedPrefix, Tokens.Decode(Tokens.Encode(reply).Take(rejected).ToList()));
     }
 
+    /// <summary>JSON has an escape for half of a surrogate pair, and no text can hold one: a string of a call goes on to the whole.</summary>
+    [Fact]
+    public void AStringInTheJsonOfACall_HoldsWholeCharacters()
+    {
+        var plan = QwenXmlToolGrammar.Compile(Tools, QwenXmlToolChoice.Required);
+        AssertAccepted(plan, Call("create_event", Param("title", "Tea") + Param("attendees", "[\"a\\ud83d\\ude00\\u00fc\"]")));
+        AssertRejected(plan, Call("create_event", Param("title", "Tea") + Param("attendees", "[\"a\\ud83d\"]")),
+            "<tool_call>\n<function=create_event>\n" + Param("title", "Tea") + "<parameter=attendees>\n[\"a\\ud83d");
+        // (The grammar of a call that the model opens itself has rules of its own, and begins behind the tag.)
+        var matcher = new GrammarMatcher(Grammar.Parse(QwenXmlToolGrammar.Compile(Tools, QwenXmlToolChoice.Auto).Source));
+        foreach ((string attendees, bool taken) in new[] { ("[\"a\\ud83d\\ude00\\u00fc\"]", true), ("[\"a\\ud83d\"]", false), ("[\"a\\ude00\"]", false) })
+            Assert.Equal(taken, Call("create_event", Param("title", "Tea") + Param("attendees", attendees))["<tool_call>".Length..]
+                .Aggregate(matcher.InitialState, (state, c) => matcher.AcceptCodePoint(state, c)).CanTerminate);
+    }
+
     public static IEnumerable<object[]> Replies() =>
     [
         [Call("get_weather", Param("city", "Paris"))],

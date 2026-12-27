@@ -125,6 +125,47 @@ public class MiniMaxM3ProtocolToolGrammarTests
         [Invoke("get_time", Arg("city", "Paris")) + Invoke("magic_int", Arg("ref", "1"))],
     ];
 
+    /// <summary>
+    /// The parser ends a parameter at the marker of its close tag, wherever that stands. An object of an <c>enum</c> that holds the marker is
+    /// offered with an escape in it, and the call reads back as the value of the list; as it was, the call ended within it.
+    /// </summary>
+    [Theory]
+    [InlineData("enum\": [{\"rule\": \"r\"}, {\"rule\": \"VALUE\"}]")]
+    [InlineData("const\": {\"rule\": \"VALUE\"}")]
+    public void AListedObjectWithTheCloseTag_ReadsBackAsItself(string listed)
+    {
+        string text = "a" + Ns + "</how>b";
+        List<ToolFunction> tools = ToolFunction.ParseList("[{\"name\": \"rate\", \"parameters\": {\"type\": \"object\", \"properties\": {\"how\": {\"type\": \"object\", \""
+            + listed.Replace("VALUE", text) + "}}, \"required\": [\"how\"]}}]");
+        MiniMaxM3ToolGrammar plan = MiniMaxM3ToolGrammar.Compile(tools, MiniMaxM3ToolChoice.Required);
+        string Reply(string value) => "</mm:think>" + Open + Invoke("rate", Arg("how", "{\"rule\":\"" + value + "\"}")) + Close;
+        bool Taken(string value)
+        {
+            GrammarConstraint constraint = plan.NewConstraint(Tokens, false);
+            constraint.AcceptBytes(Encoding.UTF8.GetBytes(Reply(value)));
+            return constraint.IsComplete && !constraint.IsDead;
+        }
+        string escaped = text.Replace("<", "\\u003c").Replace("\\u003c/how", "</how");
+        Assert.True(Taken(escaped));
+        Assert.False(Taken(text));
+        var parser = new MiniMaxM3OutputParser();
+        parser.Init(false, tools);
+        ToolCall call = Assert.Single(parser.Add(Reply(escaped), true).ToolCalls!);
+        Assert.Equal(text, JsonSerializer.SerializeToElement(call.Arguments["how"]).GetProperty("rule").GetString());
+    }
+
+    /// <summary>JSON has an escape for half of a surrogate pair, and no text can hold one: a string of a call goes on to the whole.</summary>
+    [Fact]
+    public void AStringInTheJsonOfACall_HoldsWholeCharacters()
+    {
+        MiniMaxM3ToolGrammar plan = MiniMaxM3ToolGrammar.Compile(
+            ToolFunction.ParseList("[{\"name\": \"note\", \"parameters\": {\"type\": \"object\", \"properties\": {\"of\": {\"type\": \"object\"}}, \"required\": [\"of\"]}}]"),
+            MiniMaxM3ToolChoice.Required);
+        AssertAccepted(plan, "</mm:think>" + Open + Invoke("note", Arg("of", "{\"a\": \"\\ud83d\\ude00\"}")) + Close);
+        AssertRejected(plan, "</mm:think>" + Open + Invoke("note", Arg("of", "{\"a\": \"\\ud83d\"}")) + Close,
+            "</mm:think>" + Open + Ns + "<invoke name=\"note\">" + Ns + "<of>{\"a\": \"\\ud83d");
+    }
+
     /// <summary>Enum values are offered as a model writes them: an emoji stood in the grammar as two halves, which no text has.</summary>
     [Theory]
     [InlineData("👍", true)]

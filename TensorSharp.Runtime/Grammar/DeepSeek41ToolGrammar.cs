@@ -133,7 +133,7 @@ public sealed class DeepSeek41ToolGrammar : IToolCallGrammar
             // The DSML parser locates delimiters before parsing embedded JSON.
             // Require JSON strings to spell '<' as \u003c so a string value can
             // contain any XML/DSML text without becoming envelope markup.
-            Add("char", "[^<\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" [0-9a-fA-F]{4})");
+            Add("char", "[^<\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" unit)");
         }
         public string Next(string prefix) => prefix + "-" + _next++;
         public void Add(string name, string body) => _rules[name] = body;

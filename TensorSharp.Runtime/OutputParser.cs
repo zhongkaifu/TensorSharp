@@ -1542,7 +1542,7 @@ namespace TensorSharp.Runtime
             if (raw.Length == 0) return Array.Empty<ToolCall>();
             try
             {
-                using var doc = JsonDocument.Parse(raw);
+                using var doc = JsonText.Parse(raw);
                 var root = doc.RootElement;
                 var calls = new List<ToolCall>();
                 if (root.ValueKind == JsonValueKind.Array)
@@ -1626,7 +1626,7 @@ namespace TensorSharp.Runtime
         {
             try
             {
-                using var doc = JsonDocument.Parse(json);
+                using var doc = JsonText.Parse(json);
                 if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
                 foreach (var prop in doc.RootElement.EnumerateObject())
                     args[prop.Name] = _argumentTyper.TypeJson(name, prop.Name, prop.Value);
@@ -1715,7 +1715,7 @@ namespace TensorSharp.Runtime
             {
                 try
                 {
-                    using var doc = JsonDocument.Parse(value);
+                    using var doc = JsonText.Parse(value);
                     return JsonElementToObject(doc.RootElement);
                 }
                 catch (JsonException)
@@ -2171,7 +2171,7 @@ namespace TensorSharp.Runtime
             string json = Gemma4ArgsToJson(argsStr);
             try
             {
-                using var doc = JsonDocument.Parse(json);
+                using var doc = JsonText.Parse(json);
                 var args = new Dictionary<string, object?>();
                 foreach (var prop in doc.RootElement.EnumerateObject())
                     args[prop.Name] = typer != null
@@ -2619,7 +2619,7 @@ namespace TensorSharp.Runtime
                 string? problem = null;
                 try
                 {
-                    using var doc = JsonDocument.Parse(raw);
+                    using var doc = JsonText.Parse(raw);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
                         // JSON carries its own types; the declared schema settles the ones
@@ -3323,7 +3323,7 @@ namespace TensorSharp.Runtime
             {
                 try
                 {
-                    using var doc = JsonDocument.Parse(t);
+                    using var doc = JsonText.Parse(t);
                     return ChatMlOutputParser.JsonElementToObject(doc.RootElement);
                 }
                 catch
@@ -3711,7 +3711,7 @@ namespace TensorSharp.Runtime
 
             try
             {
-                using var doc = JsonDocument.Parse(value);
+                using var doc = JsonText.Parse(value);
                 return JsonElementToObject(doc.RootElement);
             }
             catch (JsonException)

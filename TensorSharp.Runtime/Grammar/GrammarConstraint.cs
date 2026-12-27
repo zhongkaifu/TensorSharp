@@ -575,8 +575,8 @@ namespace TensorSharp.Runtime.Grammar
 
         // --- a grammar the reply may never need (see OnDemand) ---
         private readonly Task<GrammarMaskCache?>? _onDemand;
-        private static readonly GrammarState NothingYet = new(new[] { Array.Empty<int>() });
-        private static readonly GrammarState NoContinuation = new(Array.Empty<int[]>());
+        private static readonly GrammarState NothingYet = new(StackSet.Empty);
+        private static readonly GrammarState NoContinuation = new(StackSet.None);
 
         public GrammarConstraint(Grammar grammar, ITokenizer tokenizer)
             : this(new GrammarMaskCache(grammar, GrammarTokenVocabulary.ForTokenizer(tokenizer)), tokenizer)
@@ -831,7 +831,7 @@ namespace TensorSharp.Runtime.Grammar
             }
             if (!GrammarMatcher.TryFeedByte(ref _partial, value, out uint cp, out bool complete))
             {
-                _state = new GrammarState(Array.Empty<int[]>());
+                _state = new GrammarState(StackSet.None);
                 return false;
             }
             if (complete) _state = _cache!.Advance(_state, cp);

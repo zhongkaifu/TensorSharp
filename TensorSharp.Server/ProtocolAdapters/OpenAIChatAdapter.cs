@@ -1012,10 +1012,10 @@ public sealed partial class OpenAIChatAdapter
             && !knowledge.Enabled && !_svc.IsDiffusionModel && StructuredOutputValidator.AllowsOnlyObjects(format);
 
     /// <summary>
-    /// Whether the <c>json_schema</c> reply that was streamed is a document of its schema. A grammar does not say everything the
-    /// schema does (half of a surrogate pair is a string to it), and an engine that failed ends a document anywhere. Such a
-    /// reply is ended with an error in place of its finish reason, which would call it complete; a collected one is answered
-    /// with the same error as HTTP 422.
+    /// Whether the <c>json_schema</c> reply that was streamed is a document of its schema. A grammar does not hold a reply to
+    /// everything it is checked for (it lets one of a recursive schema nest without end), and an engine that failed ends a document
+    /// anywhere. Such a reply is ended with an error in place of its finish reason, which would call it complete; a collected one is
+    /// answered with the same error as HTTP 422.
     /// </summary>
     private async Task<bool> EndsAsItsSchemaAsync(HttpContext ctx, StructuredOutputFormat format, string document)
     {

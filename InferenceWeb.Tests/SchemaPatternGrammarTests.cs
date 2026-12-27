@@ -355,7 +355,7 @@ public class SchemaPatternGrammarTests
         for (int i = 0; i < 1000; i++)
         {
             state = matcher.AcceptCodePoint(state, "name of person 0, a b c "[i % 24]);
-            Assert.InRange(state.Stacks.Length, 1, 40);   // (of the ways on from there one for each kind of character)
+            Assert.InRange(state.Stacks.Tops.Length, 1, 40);   // (of the ways on from there one for each kind of character)
         }
         Assert.True(Follow(matcher, state, "\"").CanTerminate);
     }
@@ -441,6 +441,22 @@ public class SchemaPatternGrammarTests
         state = Follow(matcher, state, "\", \"b\": \"xxx");
         Assert.True(Follow(matcher, state, "x").IsDead);
         Assert.True(Follow(matcher, state, "\", \"c\": \"xxxxx\"}").CanTerminate);
+    }
+
+    /// <summary>What stands beside a pattern in a part of an <c>allOf</c> holds as well: its values, its length, its type.</summary>
+    [Theory]
+    [InlineData("\"enum\":[\"ab\",\"ac\"]", "ac", "ad")]
+    [InlineData("\"const\":\"ab\"", "ab", "ac")]
+    [InlineData("\"maxLength\":3", "abc", "abcd")]
+    [InlineData("\"minLength\":2", "ab", "a")]
+    public void WhatStandsBesideThePatternOfAPart_Holds(string keywords, string good, string bad)
+    {
+        var matcher = new GrammarMatcher(Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":[\"string\",\"null\"],\"allOf\":[{\"type\":\"string\","
+            + Pattern("^a") + "," + keywords + "}]}},\"required\":[\"v\"],\"additionalProperties\":false}"));
+        bool TakesValue(string json) => Follow(matcher, matcher.InitialState, "{\"v\":" + json + "}").CanTerminate;
+        Assert.True(TakesValue("\"" + good + "\""));
+        Assert.False(TakesValue("\"" + bad + "\""));
+        Assert.False(TakesValue("null"));
     }
 
     /// <summary>The states of a pattern beside a length are the product of both. Where that is too many the pattern holds alone.</summary>

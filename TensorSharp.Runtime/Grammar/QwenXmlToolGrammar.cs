@@ -380,7 +380,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
             Add("j-pair", "j-string j-ws \":\" j-ws j-value");
             Add("j-array", "\"[\" j-ws (j-value (j-ws \",\" j-ws j-value)* j-ws)? \"]\"");
             Add("j-string", "\"\\\"\" j-char* \"\\\"\"");
-            Add("j-char", "[^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" [0-9a-fA-F]{4})");
+            Add("j-char", "[^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" unit)");
             Add("j-integer", "\"-\"? (\"0\" | [1-9] [0-9]*)");
             Add("j-number", "j-integer (\".\" [0-9]+)? ([eE] [-+]? [0-9]+)?");
             // A text value whose </parameter> was part of it: the parser ends the value there, finds text where a tag

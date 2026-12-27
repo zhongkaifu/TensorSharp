@@ -324,6 +324,17 @@ public sealed class DeepSeek41ToolGrammarTests
         Assert.Equal(value, call.Arguments["city"]);
     }
 
+    /// <summary>JSON has an escape for half of a surrogate pair, and no text can hold one: a string of a call goes on to the whole.</summary>
+    [Theory]
+    [InlineData("a\\ud83e\\udd8a\\n", true)]
+    [InlineData("a\\ud83e", false)]
+    [InlineData("a\\udd8a", false)]
+    public void AStringInTheJsonOfACall_HoldsWholeCharacters(string city, bool taken)
+    {
+        var plan = DeepSeek41ToolGrammar.Compile(new[] { Weather() }, DeepSeek41ToolChoice.Required);
+        Assert.Equal(taken, Accepts(plan, Call("get_weather", Parameter("city", "\"" + city + "\"", false) + Parameter("units", "celsius"))));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -99,6 +99,48 @@ public sealed class CutOffToolCallTests : IDisposable
 
     // ---------------------------------------------------------------- every family
 
+    /// <summary>
+    /// JSON has an escape for half of a surrogate pair, a model may write it, and no text can hold one: the reader of the string threw, and
+    /// the request failed with a part of its reply sent. It reads as an unknown character, in the JSON of a call as in a value that is JSON.
+    /// </summary>
+    [Theory]
+    [InlineData("chatml-xml", true)]
+    [InlineData("chatml-xml", false)]
+    [InlineData("chatml-invoke", true)]
+    [InlineData("chatml-json", true)]
+    [InlineData("chatml-json-in-text", true)]
+    [InlineData("gemma4", true)]
+    [InlineData("glm", true)]
+    [InlineData("glm", false)]
+    [InlineData("harmony", true)]
+    [InlineData("muse", true)]
+    [InlineData("muse", false)]
+    [InlineData("inkling2", true)]
+    [InlineData("dsml", true)]
+    [InlineData("minimax", true)]
+    public void HalfOfASurrogatePairInACall_IsReadAsACharacter(string form, bool declared)
+    {
+        const string Ns = "]<]minimax[>[", Meant = "x\ufffd y";
+        Form call = form switch
+        {
+            "minimax" => new("minimax-m3", $"{Ns}<tool_call>\n{Ns}<invoke name=\"shell\">{Ns}<command>", $"{Ns}</command>{Ns}</invoke>\n{Ns}</tool_call>"),
+            // (OpenAI's form: the arguments are a text, which is JSON.)
+            "chatml-json-in-text" => new("qwen35", "<tool_call>\n{\"name\": \"shell\", \"arguments\": \"{\\\"command\\\": \\\"", "\\\"}\"}\n</tool_call>"),
+            _ => Write(form),
+        };
+        string written = form == "chatml-json-in-text" ? "x\\\\ud83d y" : "x\\ud83d y";
+        bool isText = form is "chatml-json" or "chatml-json-in-text" or "harmony" or "inkling2";   // (the command is a text of the call's own JSON)
+        string reply = call.Open.Replace("string=\"true\"", "string=\"false\"").Replace("<|\"|>", "")
+            + (isText ? written : "{\"to\": \"" + written + "\"}") + call.Close.Replace("<|\"|>", "");
+        string schema = declared ? Schema.Replace("\"string\"", "\"object\"") : "{\"type\":\"object\",\"properties\":{}}";
+        List<ToolFunction> tools = isText ? Shell() : ToolFunction.ParseList("[{\"name\":\"shell\",\"parameters\":" + schema + "}]");
+        IOutputParser parser = OutputParserFactory.Create(call.Architecture);
+        parser.Init(false, tools);
+        List<ToolCall> calls = [.. parser.Add(reply, false).ToolCalls ?? [], .. FinishReasonMapper.EndReply(parser, "eos").ToolCalls ?? []];
+        object? command = Assert.Single(calls).Arguments["command"];
+        Assert.Equal(Meant, isText ? command : JsonSerializer.SerializeToElement(command).GetProperty("to").GetString());
+    }
+
     [Theory]
     [InlineData("chatml-xml")]
     [InlineData("chatml-invoke")]
