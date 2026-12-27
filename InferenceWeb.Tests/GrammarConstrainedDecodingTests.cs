@@ -297,6 +297,29 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, "{\"id\": \"ABC-9\"}").Accepted);
     }
 
+    /// <summary>
+    /// Inside a character class a dash and a caret are written with a backslash: by the formats with a time zone, and for each pattern that
+    /// has one there. The parser knew neither, and one such string left its whole schema without a grammar.
+    /// </summary>
+    [Theory]
+    [InlineData("\"format\":\"date-time\"", "2026-12-27T08:15:30.25+01:00", "2026-12-27 08:15:30Z")]
+    [InlineData("\"format\":\"date-time\"", "2026-12-27T08:15:30-08:00", "2026-12-27T08:15:30^08:00")]
+    [InlineData("\"format\":\"time\"", "08:15:30-05:00", "08:15:30")]
+    [InlineData("\"format\":\"date\"", "2026-12-27", "27.12.2026")]
+    [InlineData("\"format\":\"uuid\"", "0f8fad5b-d9cb-469f-a165-70867728950e", "0f8fad5bd9cb469fa16570867728950e")]
+    [InlineData("\"pattern\":\"^[a-z0-9-]+$\"", "a-row-of-4", "a_row")]
+    [InlineData("\"pattern\":\"^[\\\\w.-]+@[\\\\w-]+\\\\.[a-z]{2,}$\"", "a.b-c@d-e.org", "a^b@d.org")]
+    [InlineData("\"pattern\":\"^[a\\\\-c]{3}$\"", "a-c", "abc")]
+    [InlineData("\"pattern\":\"^[+^]x$\"", "^x", "-x")]
+    public void AClassWithADashOrACaret_KeepsTheGrammarOfItsSchema(string keyword, string good, string bad)
+    {
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"s\":{\"type\":\"string\"," + keyword
+            + "}},\"required\":[\"n\",\"s\"],\"additionalProperties\":false}");
+        Assert.True(Feed(g, "{\"n\": 1, \"s\": \"" + good + "\"}").Complete);
+        Assert.False(Feed(g, "{\"n\": 1, \"s\": \"" + bad + "\"}").Complete);
+        Assert.False(Feed(g, "{\"n\": \"1\"").Accepted);
+    }
+
     [Fact]
     public void UnsupportedPatternRelaxesRatherThanRejecting()
     {

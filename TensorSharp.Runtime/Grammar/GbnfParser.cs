@@ -478,6 +478,8 @@ namespace TensorSharp.Runtime.Grammar
                         case '"':
                         case '[':
                         case ']':
+                        case '-':   // (inside a character class, no range)
+                        case '^':   // (nor a negation)
                             _i += 2;
                             return e;
                         default:

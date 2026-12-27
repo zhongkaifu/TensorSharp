@@ -406,6 +406,24 @@ public class StructuredOutputTests
         Assert.Equal("""{"item":{"name":"Ada","age":30}}""", normalized.NormalizedContent);
     }
 
+    /// <summary>Bounds with nothing between them are refused with the request, wherever they stand. No grammar can be written for them, so
+    /// the reply was held to the types alone.</summary>
+    [Theory]
+    [InlineData("\"type\":\"string\",\"minLength\":4,\"maxLength\":2", false)]
+    [InlineData("\"type\":\"string\",\"minLength\":2,\"maxLength\":2", true)]
+    [InlineData("\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":1", false)]
+    [InlineData("\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":0,\"maxItems\":0", true)]
+    [InlineData("\"type\":\"number\",\"minimum\":1.5,\"maximum\":1.25", false)]
+    [InlineData("\"type\":\"integer\",\"minimum\":-3,\"maximum\":-2", true)]
+    public void BoundsWithNothingBetweenThem_AreRefused(string keywords, bool taken)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{"
+            + keywords + "}]}},\"required\":[\"x\"],\"additionalProperties\":false}");
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(format);
+        Assert.Equal(taken, validation.IsValid);
+        if (!taken) Assert.Contains("is greater than", Assert.Single(validation.Errors), StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// A reference that leads back to itself with no value between describes nothing. Following it to hold a reply against the
     /// schema never ended: the stack ran out, which ends the process and every request in it. Such a schema is refused with

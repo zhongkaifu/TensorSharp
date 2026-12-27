@@ -477,6 +477,7 @@ namespace TensorSharp.Runtime
 
             RegisterUnsupportedKeywords(schema, path, ctx);
             RegisterEnumAndConstStats(schema, path, ctx);
+            RegisterContradictoryBounds(schema, path, ctx);
 
             if (schema.TryGetProperty("$ref", out var refEl))
             {
@@ -645,6 +646,20 @@ namespace TensorSharp.Runtime
 
             if (schema.TryGetProperty("const", out var constEl) && constEl.ValueKind == JsonValueKind.String)
                 ctx.TotalStringBytes += constEl.GetString()?.Length ?? 0;
+        }
+
+        private static readonly (string Least, string Most)[] BoundPairs =
+            [("minLength", "maxLength"), ("minItems", "maxItems"), ("minimum", "maximum")];
+
+        /// <summary>Nothing lies between such bounds: no reply keeps both, and no grammar can be written for them.</summary>
+        private static void RegisterContradictoryBounds(JsonElement schema, string path, SchemaValidationContext ctx)
+        {
+            foreach ((string least, string most) in BoundPairs)
+                if (Bound(least) is double low && Bound(most) is double high && low > high)
+                    ctx.Errors.Add($"{path}: `{least}` is greater than `{most}`.");
+
+            double? Bound(string keyword) => schema.TryGetProperty(keyword, out var bound) && bound.ValueKind == JsonValueKind.Number
+                && bound.TryGetDouble(out double value) ? value : null;
         }
 
         private static HashSet<string> ReadTypeList(JsonElement schema, string path, SchemaValidationContext ctx)

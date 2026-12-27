@@ -613,8 +613,9 @@ public sealed partial class OpenAIChatAdapter
     /// are simply not available to sample.
     /// <para>
     /// Falls back to the first-token constraint if a grammar cannot be built
-    /// (an exotic schema, say), or with thinking on to the check of the complete
-    /// reply: a request that degrades to that is far better than one that 500s.
+    /// (an exotic schema, say), or for a reply that does not begin with the
+    /// document (thinking is on, say) to the check of the complete reply: a
+    /// request that degrades to that is far better than one that 500s.
     /// </para>
     /// </remarks>
     private SamplingConfig? WithStructuredOutputConstraint(
@@ -658,7 +659,8 @@ public sealed partial class OpenAIChatAdapter
         catch (Exception ex)
         {
             // A reply that reasons first has no first token to hold to the document. It is checked at its end, as every such reply is.
-            bool reasonsFirst = enableThinking && HasDelayedThinkingGrammar(_svc.Architecture);
+            // (Some models write a header before every reply, with thinking off too.)
+            bool reasonsFirst = OutputParserFactory.GrammarActivationTrigger(_svc.Architecture, enableThinking) != null;
             _loggerFactory.CreateLogger("TensorSharp.Server.OpenAI.StructuredOutput")
                 .LogWarning(ex, "Could not build a grammar for {Kind}; falling back to {Fallback}.", responseFormat.Kind,
                     reasonsFirst ? "the check of the complete reply" : "the first-token constraint");

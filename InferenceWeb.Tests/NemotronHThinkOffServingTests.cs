@@ -330,24 +330,37 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     }
 
     /// <summary>
-    /// A schema that no grammar can be made of (bounds that contradict each other here; definitions that chain thousands deep) is not
-    /// refused, and its reply is checked when it has ended. With thinking on that request failed (HTTP 500).
+    /// A schema that no grammar can be made of (a pattern here that is no regular expression; definitions that chain thousands deep) is
+    /// not refused, and its reply is checked when it has ended, streamed or not. With thinking on that request failed (HTTP 500), and
+    /// that of a model that writes a header before every reply was held to begin with the document, thinking or not.
     /// </summary>
     [Theory]
-    [InlineData(false, "{\"x\": null}", true)]
-    [InlineData(true, "I count.</think>{\"x\": null}", true)]
-    [InlineData(true, "I count.</think>{\"x\": 7}", false)]
-    public async Task ASchemaWithoutAGrammar_IsCheckedWhenTheReplyHasEnded(bool think, string script, bool conforms)
+    [InlineData(false, false, "{\"x\": null}", true)]
+    [InlineData(false, false, "{\"x\": 7}", false)]
+    [InlineData(true, false, "I count.</think>{\"x\": null}", true)]
+    [InlineData(true, false, "I count.</think>{\"x\": 7}", false)]
+    [InlineData(false, true, "<|message|>{\"x\": null}", true)]
+    [InlineData(true, true, "<|channel|>final<|message|>{\"x\": null}", true)]
+    [InlineData(false, true, "<|channel|>final<|message|>{\"x\": 7}", false)]
+    public async Task ASchemaWithoutAGrammar_IsCheckedWhenTheReplyHasEnded(bool think, bool harmony, string script, bool conforms)
     {
-        const string Schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"minLength\":4,\"maxLength\":2}]}},"
+        const string Schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"pattern\":\"^a{4,2}$\"}]}},"
             + "\"required\":[\"x\"],\"additionalProperties\":false}";
         Assert.Throws<GrammarParseException>(() => Grammar.FromJsonSchema(Schema));
-        string body = await OpenAIChat(script, stream: false, loop: false, (think ? "\"think\":true," : "")
-            + "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bounds\",\"strict\":true,\"schema\":" + Schema + "}}");
-        if (conforms)
-            Assert.Equal("{\"x\":null}", At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
-        else
-            Assert.Contains("invalid_response_error", body);
+        foreach (bool stream in new[] { false, true })
+        {
+            string body = await OpenAIChat(script, stream, loop: false, (think ? "\"think\":true," : "")
+                + "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bounds\",\"strict\":true,\"schema\":" + Schema + "}}", harmony: harmony);
+            if (!conforms)
+            {
+                Assert.Contains("invalid_response_error", body);
+                Assert.DoesNotContain("data: ", body);
+            }
+            else if (stream)
+                Assert.Equal("{\"x\":null}", Assert.Single(SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0)));
+            else
+                Assert.Equal("{\"x\":null}", At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
+        }
     }
 
     /// <summary>
@@ -416,7 +429,7 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
         // Without a schema the same model's reply that never closes the block is cut there.
         using JsonDocument cut = JsonDocument.Parse(await OpenAIChat("I count: " + varied + varied, stream: false, loop: false, maxTokens: MaxTokens,
-            glm: true, msPerToken: 1));
+            glm: true, msPerToken: 4));
         Assert.Equal("length", At(cut.RootElement, "choices", 0, "finish_reason"));
         // (Some more tokens may have been drawn before the cut reaches the engine.)
         Assert.InRange(cut.RootElement.GetProperty("usage").GetProperty("completion_tokens").GetInt32(), Budget, MaxTokens - 1);
@@ -844,12 +857,12 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     // ---------------------------------------------------------------- surfaces
 
     private Task<string> OpenAIChat(string script, bool stream, bool loop, string extra = "", bool lfm3 = false,
-        int maxTokens = 900, bool glm = false, int msPerToken = 0)
+        int maxTokens = 900, bool glm = false, int msPerToken = 0, bool harmony = false)
     {
         string request = "{\"model\":\"probe.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"How many lines?\"}],"
             + "\"max_tokens\":" + maxTokens + ",\"stream\":" + (stream ? "true" : "false") + LoopField(loop)
             + (extra.Length == 0 ? "" : "," + extra) + "}";
-        return Invoke(Service(script, msPerToken, lfm3: lfm3, glm: glm), request, Options(skills: false),
+        return Invoke(Service(script, msPerToken, lfm3: lfm3, glm: glm, harmony: harmony), request, Options(skills: false),
             (svc, options, ctx) => new OpenAIChatAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(),
                 NullLoggerFactory.Instance).ChatCompletionsAsync(ctx));
     }
@@ -946,13 +959,14 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
     private ScriptModel? _muse;
 
-    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false, bool glm = false)
+    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false, bool glm = false, bool harmony = false)
     {
         var service = new ModelService(NullLogger<ModelService>.Instance,
             (path, _, _, _) => lfm3
                 ? new ScriptModel(path, Lfm3Template, script, msPerToken, "lfm3", "<|im_start|>assistant\n")
                 : muse ? _muse = new ScriptModel(path, MuseGlimmer15ProtocolTests.Template, script, msPerToken, "muse-glimmer-1.5", "<|start|>assistant")
                 : glm ? new ScriptModel(path, null, script, msPerToken, "glm5next", "<|assistant|><think>")
+                : harmony ? new ScriptModel(path, null, script, msPerToken, "gpt-oss", "<|start|>assistant")
                 : new ScriptModel(path, ReasoningTemplate, script, msPerToken));
         service.EngineHost.SchedulerConfigOverride = new SchedulerConfig
         {

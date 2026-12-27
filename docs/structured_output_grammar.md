@@ -154,7 +154,8 @@ Refused with a 400, because a context-free grammar cannot express them: `not`,
 `patternProperties`. Refusing beats silently ignoring — a caller is never told a
 constraint was applied when it was not.
 
-Also refused with a 400: a schema that leads back to itself with no value in
+Also refused with a 400: bounds with nothing between them (`minLength` above
+`maxLength`, and so for items and numbers), and a schema that leads back to itself with no value in
 between (`{"$ref": "#"}`, or two definitions that only refer to each other),
 because it describes no document. A definition may refer to itself from a property
 or from `items`; the reply is then checked up to 256 levels deep. A schema may
