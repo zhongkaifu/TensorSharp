@@ -353,7 +353,8 @@ UD-Q2_K_XL 文件共 78.9 GB，分三个分片：28.8 GB 的 n-gram（PLE）表�
   落到统一内存上）：
   - *固定槽位* 在整次加载期间保存每层被路由最多的专家，依据 **路由画像** 选出：每个主机接缝统计它路由到的
     专家 id，模型释放时把计数合并进每个模型一个的文件（`~/.cache/tensorsharp/moe-routing/`，
-    `TENSORSHARP_MOE_PROFILE_DIR` / `TENSORSHARP_MOE_PROFILE`）。预算按"每字节覆盖最多路由"在各层之间分配，
+    `TENSORSHARP_MOE_PROFILE_DIR` / `TENSORSHARP_MOE_PROFILE`）。启动时自己运行的部分（内核预热、推测步骤的计时）
+    不计入，因为那些词元不来自任何文本。预算按"每字节覆盖最多路由"在各层之间分配，
     默认等于旧方案按整层常驻的 14.4 GB（`TS_MOE_HOT_TIER_GB`）。
   - *窗口槽位*（显式 I/O 预算 `TS_HOST_MOE_IO_CACHE_GB` 的 7/8）按需填充：没有槽位的专家被路由到时，用 `pread`
     直接读进最久未用的槽位（Metal 共享内存，文件以 `F_NOCACHE` 打开）。在 M5 Pro 的 SSD 上，8-16 路并发读取

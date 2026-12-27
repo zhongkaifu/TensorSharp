@@ -620,6 +620,8 @@ it and reads those parts from the SSD as tokens need them.
     from a **routing profile**: every host seam counts the expert ids it routes, and the
     counts are merged into a per-model file (`~/.cache/tensorsharp/moe-routing/`,
     `TENSORSHARP_MOE_PROFILE_DIR` / `TENSORSHARP_MOE_PROFILE`) when the model is disposed.
+    What the start-up runs of its own (the kernels' warm-up, the timing of the speculation
+    steps) is left out: its tokens are of no text.
     The budget is spent across layers where it covers the most routes per byte; by default
     it is the 14.4 GB the old plan wired as whole layers (`TS_MOE_HOT_TIER_GB`).
   - *Window slots* (7/8 of the explicit-I/O budget, `TS_HOST_MOE_IO_CACHE_GB`) are filled on

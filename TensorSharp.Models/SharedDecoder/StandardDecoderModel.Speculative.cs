@@ -500,7 +500,7 @@ namespace TensorSharp.Models
 
         /// <summary>With a drafter attached, also warm each verify width (and its commit), so the first
         /// request does not compile the kernels and build the graphs a verify of each width needs.</summary>
-        public override void WarmUpKernels()
+        public override void WarmUpKernels() => WithoutCountingRoutes(() =>
         {
             base.WarmUpKernels();
             using (TensorSharp.Runtime.StartupTimeline.Begin("verify widths"))
@@ -514,7 +514,7 @@ namespace TensorSharp.Models
                 PrepareSpeculation(SpeculationOptions.FromEnvironment());
             using (TensorSharp.Runtime.StartupTimeline.Begin("configured verifier profile"))
                 WarmConfiguredSpeculativeVerifier();
-        }
+        });
 
         /// <summary>
         /// The products a speculating request's prompt step runs to write its block drafter's ring (<see cref="EmitDFlashFollow"/>:

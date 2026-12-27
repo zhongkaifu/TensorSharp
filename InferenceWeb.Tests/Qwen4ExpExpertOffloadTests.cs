@@ -1225,6 +1225,55 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.Equal(plain[i], recorded[i]);
     }
 
+    /// <summary>
+    /// The warm-up of the kernels, and the timing of the steps that a speculation takes, run tokens of no text. A routing profile leaves
+    /// their routes out and keeps those of the requests before and behind them. On Qwen3.8-Flash-Next the timing alone routed enough for the
+    /// next load to take the profile for a complete one: it read 19 GB of the experts that no text had asked for.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MadeUpTokens_StayOutOfTheRoutingProfile_Metal(bool timing)
+    {
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), 16);
+        string? draft = timing ? Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, dflash2: true) : null;
+        int layers = 0;
+        MoeRoutingProfile Profile(string name, bool madeUp)
+        {
+            MoeCpuOffloadConfig.Reset();
+            MoeCpuOffloadConfig.SetAllLayers();
+            string file = Path.Combine(_dir, name);
+            _env.Set("TENSORSHARP_MOE_PROFILE", file);
+            using (var model = new Qwen4ExpRuntimeModel(target, BackendType.GgmlMetal, draftModelPath: draft))
+            {
+                layers = model.Config.NumLayers;
+                model.ForwardRefill(Prompt);
+                model.ResetKVCache();
+                if (madeUp)
+                {
+                    if (timing) Assert.True(TimeSpeculation(model));
+                    else model.WarmUpKernels();
+                    for (int l = 0; l < layers; l++) Assert.DoesNotContain(model.RoutingCountsForTests(l) ?? [], count => count > 0);
+                }
+                model.ForwardRefill(LongPrompt);
+            }
+            MoeRoutingProfile? profile = MoeRoutingProfile.TryLoad(file, "qwen4exp-fixture", layers, Qwen4ExpSyntheticModelBuilder.Experts);
+            _env.Set("TENSORSHARP_MOE_PROFILE", null);
+            return Assert.IsType<MoeRoutingProfile>(profile);
+        }
+        bool TimeSpeculation(ModelBase model)
+        {
+            model.PrepareSpeculation(new TensorSharp.Runtime.Speculative.SpeculationOptions { Enabled = true }, Path.Combine(_dir, "costs"));
+            return ((StandardDecoderModel)model).SpecCostTable != null;
+        }
+        MoeRoutingProfile plain = Profile("plain.json", madeUp: false), with = Profile("with.json", madeUp: true);
+        for (int l = 0; l < layers; l++)
+        {
+            Assert.Contains(plain.Counts(l).ToArray(), count => count > 0);
+            Assert.Equal(plain.Counts(l).ToArray(), with.Counts(l).ToArray());
+        }
+    }
+
     /// <summary>A 160-token prefill streams each offloaded layer's experts to the accelerator. The
     /// seam then reads a result the stream path published through an asynchronous download on
     /// Metal; before the drain was added it passed on the PREVIOUS layer's expert output (relative error 2e-2

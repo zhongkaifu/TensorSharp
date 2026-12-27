@@ -65,7 +65,7 @@ public abstract partial class StandardDecoderModel
     {
         ArgumentNullException.ThrowIfNull(options);
         if (Environment.GetEnvironmentVariable("TS_SPEC_ADAPTIVE") != "0")
-            LoadOrCalibrateSpeculationCosts(options, directory ?? SpeculationCostTable.DefaultDirectory());
+            WithoutCountingRoutes(() => LoadOrCalibrateSpeculationCosts(options, directory ?? SpeculationCostTable.DefaultDirectory()));
     }
 
     /// <summary><see cref="PrepareSpeculation"/>'s table, under <paramref name="directory"/>. True when this call measured it
