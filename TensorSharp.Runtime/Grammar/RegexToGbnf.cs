@@ -9,37 +9,47 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
 using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Text;
 
 namespace TensorSharp.Runtime.Grammar
 {
     /// <summary>
     /// Translates the regular-expression subset that appears in JSON Schema
-    /// <c>pattern</c> keywords into a GBNF fragment.
+    /// <c>pattern</c> keywords into a GBNF fragment: the JSON text, without its
+    /// quotes, of the strings that the pattern matches.
     /// </summary>
     /// <remarks>
-    /// Supported: literals, <c>.</c>, character classes (including negation,
-    /// ranges and the <c>\d \w \s</c> shorthands), groups, alternation, and the
-    /// <c>* + ? {m} {m,} {m,n}</c> quantifiers. Anchors <c>^</c>/<c>$</c> are
-    /// accepted and dropped, since a schema pattern is implicitly anchored to
-    /// the whole string here.
+    /// Supported, as ECMA-262 defines them: literals, <c>.</c>, character
+    /// classes, the <c>\d \w \s</c> shorthands and their negations, groups,
+    /// alternation, and the <c>* + ? {m} {m,} {m,n}</c> quantifiers.
+    /// <para>
+    /// A pattern may match anywhere in the string, as JSON Schema has it: where
+    /// an alternative does not begin with <c>^</c>, or end with <c>$</c>, any
+    /// characters may come before, or after, what it matches. They are the
+    /// schema grammar's rule <c>char</c>.
+    /// </para>
+    /// <para>
+    /// The pattern speaks of the string and the grammar of its JSON text, where
+    /// a quote, a backslash and a line break are written with a backslash.
+    /// </para>
     /// <para>
     /// Anything else — backreferences, lookaround, non-greedy quantifiers, named
-    /// groups, unicode property escapes — makes <see cref="TryConvert"/> return
-    /// false, and the caller falls back to an unconstrained string. Producing an
-    /// approximate grammar would risk rejecting valid output, which is the one
-    /// failure mode constrained decoding must not have.
+    /// groups, anchors inside the pattern, unicode property escapes — makes
+    /// <see cref="TryConvert"/> return false, and the caller falls back to an
+    /// unconstrained string. Producing an approximate grammar would risk
+    /// rejecting valid output, which is the one failure mode constrained
+    /// decoding must not have.
     /// </para>
     /// </remarks>
     internal static class RegexToGbnf
     {
-        public static bool TryConvert(string pattern, out string gbnf)
-            => TryConvert(pattern, out gbnf, out _);
-
         /// <summary>
-        /// As <see cref="TryConvert(string, out string)"/>, additionally naming
-        /// the unsupported construct in <paramref name="failReason"/> on failure
-        /// so the caller can tell the operator why the pattern is not enforced.
+        /// The grammar of <paramref name="pattern"/>; or false, and in
+        /// <paramref name="failReason"/> the construct that has none, so the
+        /// caller can tell the operator why the pattern is not enforced.
         /// </summary>
         public static bool TryConvert(string pattern, out string gbnf, out string? failReason)
         {
@@ -52,14 +62,7 @@ namespace TensorSharp.Runtime.Grammar
             }
             try
             {
-                var p = new Parser(pattern);
-                string body = p.ParseAlternation();
-                if (!p.AtEnd)
-                {
-                    failReason = "trailing input after the parsable prefix";
-                    return false;
-                }
-                gbnf = body;
+                gbnf = new Parser(pattern).Pattern();
                 return true;
             }
             catch (NotSupportedException ex)
@@ -69,114 +72,144 @@ namespace TensorSharp.Runtime.Grammar
             }
         }
 
+        /// <summary>Elements of a grammar, and whether they may match no character at all.</summary>
+        private readonly record struct Piece(string Text, bool MayBeEmpty);
+
         private sealed class Parser
         {
+            private const int LastCodePoint = 0x10FFFF;
+
+            /// <summary>Groups inside groups, each a call inside a call.</summary>
+            private const int DeepestGroup = 100;
+
+            /// <summary>What a JSON string never holds as it is: control characters, the quote and the backslash, and half a
+            /// surrogate pair. (Nor DEL, as in the rule <c>char</c>.)</summary>
+            private static readonly (int From, int To)[] NotAsItself =
+                { (0, 0x1F), ('"', '"'), ('\\', '\\'), (0x7F, 0x7F), (0xD800, 0xDFFF) };
+
+            /// <summary>What it writes with a backslash, and the letter behind it, as a GBNF class has it.</summary>
+            private static readonly (char Char, string Letter)[] Escaped =
+                { ('"', "\\\""), ('\\', "\\\\"), ('\b', "b"), ('\f', "f"), ('\n', "n"), ('\r', "r"), ('\t', "t") };
+
+            private static readonly (int From, int To)[] Digits = { ('0', '9') };
+            private static readonly (int From, int To)[] WordCharacters = { ('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z') };
+            private static readonly (int From, int To)[] LineEnds = { ('\n', '\n'), ('\r', '\r'), (0x2028, 0x2029) };
+            private static readonly (int From, int To)[] Spaces =
+            {
+                ('\t', '\r'), (' ', ' '), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029),
+                (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000), (0xFEFF, 0xFEFF),
+            };
+
             private readonly string _s;
             private int _i;
+            private int _depth;
 
-            public Parser(string s)
+            public Parser(string s) { _s = s; }
+
+            private char Cur => At(0);
+
+            private char At(int offset) => _i + offset < _s.Length ? _s[_i + offset] : '\0';
+
+            private bool Take(char c)
             {
-                _s = s;
-                _i = 0;
-                // A JSON Schema pattern is a search by definition, but for
-                // generation we treat it as matching the entire string; explicit
-                // anchors are therefore redundant rather than meaningful.
-                if (_i < _s.Length && _s[_i] == '^') _i++;
-            }
-
-            public bool AtEnd
-            {
-                get
-                {
-                    if (_i < _s.Length && _s[_i] == '$' && _i + 1 == _s.Length) _i++;
-                    return _i >= _s.Length;
-                }
-            }
-
-            private char Cur => _i < _s.Length ? _s[_i] : '\0';
-
-            public string ParseAlternation()
-            {
-                var sb = new StringBuilder();
-                sb.Append(ParseSequence());
-                while (Cur == '|')
-                {
-                    _i++;
-                    sb.Append(" | ").Append(ParseSequence());
-                }
-                return sb.ToString();
-            }
-
-            private string ParseSequence()
-            {
-                var sb = new StringBuilder();
-                bool first = true;
-                while (_i < _s.Length && Cur != '|' && Cur != ')')
-                {
-                    if (Cur == '$' && _i + 1 == _s.Length) break;
-                    string atom = ParseAtom();
-                    atom = ParseQuantifier(atom);
-                    if (!first) sb.Append(' ');
-                    sb.Append(atom);
-                    first = false;
-                }
-                return sb.Length == 0 ? "\"\"" : sb.ToString();
-            }
-
-            private string ParseAtom()
-            {
-                char c = Cur;
-                if (c == '(')
-                {
-                    _i++;
-                    // Only plain and non-capturing groups; anything else is a
-                    // construct we do not model.
-                    if (Cur == '?')
-                    {
-                        if (_i + 1 < _s.Length && _s[_i + 1] == ':') _i += 2;
-                        else throw new NotSupportedException("lookaround or named group");
-                    }
-                    string inner = ParseAlternation();
-                    if (Cur != ')') throw new NotSupportedException("unbalanced group");
-                    _i++;
-                    return "(" + inner + ")";
-                }
-                if (c == '[') return ParseCharClass();
-                if (c == '.') { _i++; return "[^\"\\\\]"; }
-                if (c == '\\') return ParseEscape(inClass: false);
-                if (c == '*' || c == '+' || c == '?' || c == '{')
-                    throw new NotSupportedException("quantifier with no atom");
+                if (_i >= _s.Length || _s[_i] != c) return false;
                 _i++;
-                return Literal(c);
+                return true;
             }
 
-            private string ParseQuantifier(string atom)
+            /// <summary>The next code point of the pattern.</summary>
+            private int Next()
             {
-                if (_i >= _s.Length) return atom;
-                char c = Cur;
-                string suffix;
-                if (c == '*') { _i++; suffix = "*"; }
-                else if (c == '+') { _i++; suffix = "+"; }
-                else if (c == '?') { _i++; suffix = "?"; }
-                else if (c == '{')
+                char c = _s[_i++];
+                return char.IsHighSurrogate(c) && char.IsLowSurrogate(Cur) ? char.ConvertToUtf32(c, _s[_i++]) : c;
+            }
+
+            public string Pattern()
+            {
+                var alternatives = new List<string>();
+                do
                 {
-                    int save = _i;
-                    _i++;
-                    int start = _i;
-                    while (_i < _s.Length && char.IsDigit(_s[_i])) _i++;
-                    if (_i == start) { _i = save; return atom; }
-                    string min = _s.Substring(start, _i - start);
-                    string max = min;
-                    if (Cur == ',')
-                    {
+                    string before = Take('^') ? "" : "char* ";
+                    string match = Sequence().Text;
+                    alternatives.Add(before + match + (Take('$') ? "" : " char*"));
+                }
+                while (Take('|'));
+                if (_i < _s.Length) throw new NotSupportedException(Cur == ')' ? "unbalanced group" : "anchor inside the pattern");
+                return alternatives.Count == 1 ? alternatives[0] : "(" + string.Join(" | ", alternatives) + ")";
+            }
+
+            private Piece Sequence()
+            {
+                var sb = new StringBuilder();
+                bool mayBeEmpty = true;
+                while (_i < _s.Length && Cur is not ('|' or ')' or '^' or '$'))
+                {
+                    Piece next = Quantified(Atom());
+                    if (sb.Length > 0) sb.Append(' ');
+                    sb.Append(next.Text);
+                    mayBeEmpty &= next.MayBeEmpty;
+                }
+                return new Piece(sb.Length == 0 ? "\"\"" : sb.ToString(), mayBeEmpty);
+            }
+
+            private Piece Atom()
+            {
+                switch (Cur)
+                {
+                    case '(':
+                        return Group();
+                    case '[':
+                        return new Piece(OneOf(Class()), false);
+                    case '\\':
+                        return new Piece(OneOf(Escape()), false);
+                    case '.':
                         _i++;
-                        int ms = _i;
-                        while (_i < _s.Length && char.IsDigit(_s[_i])) _i++;
-                        max = _i > ms ? _s.Substring(ms, _i - ms) : string.Empty;
+                        return new Piece(OneOf(AllBut(LineEnds)), false);
+                    case '*' or '+' or '?' or '{':
+                        throw new NotSupportedException("quantifier with no atom");
+                    default:
+                        int c = Next();
+                        return new Piece(OneOf(new[] { (c, c) }), false);
+                }
+            }
+
+            private Piece Group()
+            {
+                _i++;
+                if (Take('?') && !Take(':')) throw new NotSupportedException("lookaround or named group");
+                if (++_depth > DeepestGroup) throw new NotSupportedException("groups nested too deep");
+                var alternatives = new List<string>();
+                bool mayBeEmpty = false;
+                do
+                {
+                    Piece one = Sequence();
+                    alternatives.Add(one.Text);
+                    mayBeEmpty |= one.MayBeEmpty;
+                }
+                while (Take('|'));
+                if (!Take(')')) throw new NotSupportedException(_i < _s.Length ? "anchor inside the pattern" : "unbalanced group");
+                _depth--;
+                return new Piece("(" + string.Join(" | ", alternatives) + ")", mayBeEmpty);
+            }
+
+            private Piece Quantified(Piece atom)
+            {
+                string suffix;
+                bool endless = false, mayBeNone = false;
+                if (Take('*')) { suffix = "*"; endless = mayBeNone = true; }
+                else if (Take('+')) { suffix = "+"; endless = true; }
+                else if (Take('?')) { suffix = "?"; mayBeNone = true; }
+                else if (Take('{'))
+                {
+                    int min = Count(), max = min;
+                    if (Take(','))
+                    {
+                        endless = Cur == '}';
+                        if (!endless) max = Count();
                     }
-                    if (Cur != '}') { _i = save; return atom; }
-                    _i++;
-                    suffix = max.Length == 0 ? "{" + min + ",}" : "{" + min + "," + max + "}";
+                    if (!Take('}')) throw new NotSupportedException("brace that is no quantifier");
+                    suffix = endless ? $"{{{min},}}" : $"{{{min},{max}}}";
+                    mayBeNone = min == 0;
                 }
                 else
                 {
@@ -185,106 +218,138 @@ namespace TensorSharp.Runtime.Grammar
 
                 if (Cur == '?')
                     throw new NotSupportedException("non-greedy quantifier");
-
-                // A quantifier binds to a single element in GBNF too, so a
-                // multi-element atom must be parenthesised.
-                bool needsGroup = atom.Length > 1 &&
-                                  !(atom[0] == '(' && atom[atom.Length - 1] == ')') &&
-                                  !(atom[0] == '[' && atom[atom.Length - 1] == ']') &&
-                                  !(atom[0] == '"' && atom[atom.Length - 1] == '"' && atom.Length <= 4);
-                return (needsGroup ? "(" + atom + ")" : atom) + suffix;
+                // The matcher would go round such a loop without taking a character.
+                if (endless && atom.MayBeEmpty)
+                    throw new NotSupportedException("endless repetition of what may be empty");
+                return new Piece(atom.Text + suffix, mayBeNone || atom.MayBeEmpty);
             }
 
-            private string ParseCharClass()
+            private int Count()
+            {
+                int start = _i;
+                while (char.IsAsciiDigit(Cur)) _i++;
+                return int.TryParse(_s.AsSpan(start, _i - start), NumberStyles.None, CultureInfo.InvariantCulture, out int count)
+                    ? count
+                    : throw new NotSupportedException("brace that is no quantifier");
+            }
+
+            // ---- sets of characters, as inclusive ranges of code points
+
+            private (int From, int To)[] Class()
             {
                 _i++;   // '['
-                var sb = new StringBuilder("[");
-                if (Cur == '^') { sb.Append('^'); _i++; }
-                bool any = false;
-                while (_i < _s.Length && Cur != ']')
+                bool negated = Take('^');
+                // Of `[]a]` ECMA-262 reads a class of nothing, others one of two characters.
+                if (Cur == ']') throw new NotSupportedException("empty character class");
+                var set = new List<(int From, int To)>();
+                while (!Take(']'))
                 {
-                    if (Cur == '\\')
+                    if (_i >= _s.Length) throw new NotSupportedException("unterminated character class");
+                    (int From, int To)[] low = ClassAtom();
+                    set.AddRange(low);
+                    if (Cur != '-' || At(1) is ']' or '\0') continue;
+                    _i++;
+                    (int From, int To)[] high = ClassAtom();
+                    if (IsOne(low) && IsOne(high))
                     {
-                        sb.Append(ParseEscape(inClass: true));
-                        any = true;
-                        continue;
+                        if (high[0].To < low[0].From) throw new NotSupportedException("range that ends before it begins");
+                        set.Add((low[0].From, high[0].To));
                     }
-                    char c = _s[_i++];
-                    sb.Append(ClassChar(c));
-                    any = true;
-                    if (Cur == '-' && _i + 1 < _s.Length && _s[_i + 1] != ']')
+                    else   // no range has a set for its end: the dash is one more character
                     {
-                        _i++;
-                        char hi = Cur == '\\' ? throw new NotSupportedException("escaped range bound") : _s[_i++];
-                        sb.Append('-').Append(ClassChar(hi));
+                        set.Add(('-', '-'));
+                        set.AddRange(high);
                     }
                 }
-                if (Cur != ']') throw new NotSupportedException("unterminated character class");
-                _i++;
-                if (!any) throw new NotSupportedException("empty character class");
-                sb.Append(']');
-                return sb.ToString();
+                return negated ? AllBut(set) : set.ToArray();
             }
 
-            private string ParseEscape(bool inClass)
+            private (int From, int To)[] ClassAtom()
+            {
+                if (Cur == '\\') return Escape();
+                int c = Next();
+                return new[] { (c, c) };
+            }
+
+            private static bool IsOne((int From, int To)[] set) => set.Length == 1 && set[0].From == set[0].To;
+
+            /// <summary>What a backslash and the character behind it stand for.</summary>
+            private (int From, int To)[] Escape()
             {
                 _i++;   // backslash
                 if (_i >= _s.Length) throw new NotSupportedException("trailing backslash");
-                char c = _s[_i++];
+                int c = Next();
                 switch (c)
                 {
-                    case 'd': return inClass ? "0-9" : "[0-9]";
-                    case 'D': return inClass ? throw new NotSupportedException("\\D in class") : "[^0-9]";
-                    case 'w': return inClass ? "a-zA-Z0-9_" : "[a-zA-Z0-9_]";
-                    case 'W': return inClass ? throw new NotSupportedException("\\W in class") : "[^a-zA-Z0-9_]";
-                    case 's': return inClass ? " \\t\\n\\r" : "[ \\t\\n\\r]";
-                    case 'S': return inClass ? throw new NotSupportedException("\\S in class") : "[^ \\t\\n\\r]";
-                    case 'n': return inClass ? "\\n" : "\"\\n\"";
-                    case 'r': return inClass ? "\\r" : "\"\\r\"";
-                    case 't': return inClass ? "\\t" : "\"\\t\"";
+                    case 'd': return Digits;
+                    case 'D': return AllBut(Digits);
+                    case 'w': return WordCharacters;
+                    case 'W': return AllBut(WordCharacters);
+                    case 's': return Spaces;
+                    case 'S': return AllBut(Spaces);
+                    case 'n': c = '\n'; break;
+                    case 'r': c = '\r'; break;
+                    case 't': c = '\t'; break;
                     case 'u':
-                    {
-                        if (_i + 4 > _s.Length) throw new NotSupportedException("truncated \\u escape");
-                        string hex = _s.Substring(_i, 4);
-                        _i += 4;
-                        if (!int.TryParse(hex, System.Globalization.NumberStyles.HexNumber,
-                                          System.Globalization.CultureInfo.InvariantCulture, out int cp))
-                            throw new NotSupportedException("bad \\u escape");
-                        return inClass ? "\\u" + hex : Literal((char)cp);
-                    }
+                        c = Hex();
+                        if (char.IsHighSurrogate((char)c) && Cur == '\\' && At(1) == 'u')
+                        {
+                            _i += 2;
+                            int low = Hex();
+                            if (!char.IsLowSurrogate((char)low)) throw new NotSupportedException("half a surrogate pair");
+                            c = char.ConvertToUtf32((char)c, (char)low);
+                        }
+                        break;
                     default:
-                        if (char.IsLetterOrDigit(c))
-                            throw new NotSupportedException($"unsupported escape \\{c}");
-                        return inClass ? ClassChar(c) : Literal(c);
+                        if (c >= 0x80 || char.IsAsciiLetterOrDigit((char)c))
+                            throw new NotSupportedException($"unsupported escape \\{char.ConvertFromUtf32(c is >= 0xD800 and <= 0xDFFF ? 0xFFFD : c)}");
+                        break;
                 }
+                return new[] { (c, c) };
             }
 
-            /// <summary>Escape a character for use inside a GBNF character class.</summary>
-            private static string ClassChar(char c) => c switch
+            private int Hex()
             {
-                ']' => "\\]",
-                '[' => "\\[",
-                '\\' => "\\\\",
-                '-' => "\\-",
-                '^' => "\\^",
-                '"' => "\\\"",
-                '\n' => "\\n",
-                '\r' => "\\r",
-                '\t' => "\\t",
-                _ => c < 0x20 || c > 0x7e ? "\\u" + ((int)c).ToString("X4") : c.ToString(),
-            };
+                if (_i + 4 > _s.Length || !_s.AsSpan(_i, 4).ToString().All(char.IsAsciiHexDigit)) throw new NotSupportedException("bad \\u escape");
+                int c = int.Parse(_s.AsSpan(_i, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+                _i += 4;
+                return c;
+            }
 
-            /// <summary>Escape a character as a standalone GBNF string literal.</summary>
-            private static string Literal(char c) => c switch
+            /// <summary>The code points outside <paramref name="set"/>.</summary>
+            private static (int From, int To)[] AllBut(IEnumerable<(int From, int To)> set)
             {
-                '"' => "\"\\\"\"",
-                '\\' => "\"\\\\\"",
-                '\n' => "\"\\n\"",
-                '\r' => "\"\\r\"",
-                '\t' => "\"\\t\"",
-                _ => c < 0x20 || c > 0x7e
-                    ? "[\\u" + ((int)c).ToString("X4") + "]"
-                    : "\"" + c + "\"",
+                var others = new List<(int From, int To)>();
+                int next = 0;
+                foreach ((int from, int to) in set.OrderBy(range => range.From))
+                {
+                    if (from > next) others.Add((next, from - 1));
+                    next = Math.Max(next, to + 1);
+                }
+                if (next <= LastCodePoint) others.Add((next, LastCodePoint));
+                return others.ToArray();
+            }
+
+            /// <summary>The JSON text of one character of <paramref name="set"/>: the character, or a backslash and its letter.</summary>
+            private static string OneOf((int From, int To)[] set)
+            {
+                (int From, int To)[] itself = AllBut(AllBut(set).Concat(NotAsItself));
+                string letters = string.Concat(Escaped.Where(e => set.Any(range => range.From <= e.Char && e.Char <= range.To)).Select(e => e.Letter));
+                if (itself.Length == 0 && letters.Length == 0) throw new NotSupportedException("character that JSON has no letter for");
+
+                string plain = "[" + string.Concat(itself.Select(range =>
+                    range.From == range.To ? Bound(range.From) : Bound(range.From) + "-" + Bound(range.To))) + "]";
+                string escaped = "\"\\\\\" [" + letters + "]";
+                return letters.Length == 0 ? plain : itself.Length == 0 ? "(" + escaped + ")" : "(" + plain + " | " + escaped + ")";
+            }
+
+            /// <summary>A code point as a GBNF character class writes it.</summary>
+            private static string Bound(int c) => c switch
+            {
+                ']' or '[' or '-' or '^' => "\\" + (char)c,
+                > ' ' and <= '~' => ((char)c).ToString(),
+                <= 0xFFFF => "\\u" + c.ToString("X4", CultureInfo.InvariantCulture),
+                _ => "\\U" + c.ToString("X8", CultureInfo.InvariantCulture),
             };
         }
     }

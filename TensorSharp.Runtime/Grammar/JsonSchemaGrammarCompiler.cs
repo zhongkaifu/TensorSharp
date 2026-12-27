@@ -624,14 +624,27 @@ ws     ::= [ \t\n]{0,20}
                 Primitive("char");
                 string baseName = Sanitize(name);
 
+                // A pattern before a format: every validator checks the one, not every one the other.
+                if (schema.TryGetProperty("pattern", out JsonElement pat) &&
+                    pat.ValueKind == JsonValueKind.String)
+                {
+                    string patternText = pat.GetString()!;
+                    if (RegexToGbnf.TryConvert(patternText, out string regexBody, out string? why))
+                        return AddRule(baseName, $"\"\\\"\" {regexBody} \"\\\"\" ws");
+                    if (patternText.Length > 0)
+                        WarnPatternNotEnforced(patternText, why);
+                    // fall through: the string still has its format, or is bounded by min/maxLength.
+                }
+
                 if (schema.TryGetProperty("format", out JsonElement fmt) &&
                     fmt.ValueKind == JsonValueKind.String)
                 {
                     string? pattern = fmt.GetString() switch
                     {
                         "date" => "[0-9]{4} \"-\" [0-9]{2} \"-\" [0-9]{2}",
+                        // RFC 3339 asks for the offset, but a time of day seldom has one, and not every validator takes it.
                         "time" => "[0-9]{2} \":\" [0-9]{2} \":\" [0-9]{2} (\".\" [0-9]{1,6})? " +
-                                  "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})",
+                                  "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})?",
                         "date-time" => "[0-9]{4} \"-\" [0-9]{2} \"-\" [0-9]{2} \"T\" " +
                                        "[0-9]{2} \":\" [0-9]{2} \":\" [0-9]{2} (\".\" [0-9]{1,6})? " +
                                        "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})",
@@ -641,17 +654,6 @@ ws     ::= [ \t\n]{0,20}
                     };
                     if (pattern != null)
                         return AddRule(baseName, $"\"\\\"\" {pattern} \"\\\"\" ws");
-                }
-
-                if (schema.TryGetProperty("pattern", out JsonElement pat) &&
-                    pat.ValueKind == JsonValueKind.String)
-                {
-                    string patternText = pat.GetString()!;
-                    if (RegexToGbnf.TryConvert(patternText, out string regexBody, out string? why))
-                        return AddRule(baseName, $"\"\\\"\" {regexBody} \"\\\"\" ws");
-                    if (patternText.Length > 0)
-                        WarnPatternNotEnforced(patternText, why);
-                    // fall through: the string is still bounded by min/maxLength.
                 }
 
                 int min = ReadInt(schema, "minLength", 0);

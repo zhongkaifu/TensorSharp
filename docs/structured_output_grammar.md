@@ -167,8 +167,14 @@ that many definitions, each a reference to the next, inside a `oneOf` that is no
 walked for these limits). Its reply is checked when it is complete, like that of a
 schema without a grammar.
 
+A `pattern` is a search, as JSON Schema defines it: without `^` or `$` anything may
+stand before the match or after it. `\d`, `\w`, `\s` and `.` are those of ECMA-262.
+A string with both a `pattern` and a `format` is held to the pattern, which every
+validator checks. A `time` may have an offset or none; a `date-time` has one.
+
 **Anything not modelled is relaxed, never approximated.** An unsupported regex
-construct widens to an unconstrained string rather than compiling to a
+construct (lookaround, a backreference, a lazy quantifier, `\b`, `\p{…}`, an anchor
+inside the pattern) widens to an unconstrained string rather than compiling to a
 nearly-right grammar. A grammar that is too tight is far worse than one that is
 too loose: it makes valid output unreachable and the request fails mid-string.
 

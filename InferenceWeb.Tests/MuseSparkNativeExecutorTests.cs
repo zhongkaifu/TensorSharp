@@ -127,29 +127,36 @@ public sealed class MuseSparkNativeExecutorTests : IDisposable
             alone.Add(await Rest(engine.SubmitRequest(request), []));
         }
 
-        SequenceState[] requests = Requests();
-        var replies = new List<Task<int[]>>();
-        try
+        // (On a machine that stalls this thread for as long as a reply takes, the next request comes too late: such a round is repeated.)
+        bool beside = false;
+        for (int round = 0; !beside && round < 5; round++)
         {
-            using var engine = new InferenceEngine(model, Configuration(), NullLogger.Instance);
-            foreach (SequenceState request in requests)
+            SequenceState[] requests = Requests();
+            var replies = new List<Task<int[]>>();
+            beside = true;
+            try
             {
-                if (roomForTwo && replies.Count == 2) GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", "100000000");
-                InferenceRequestHandle handle = engine.SubmitRequest(request);
-                var begun = new List<int> { await handle.Tokens.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60)) };
-                if (!roomForTwo && replies.Count > 0) Assert.False(replies[^1].IsCompleted, "the reply before it had ended");
-                replies.Add(Rest(handle, begun));
+                using var engine = new InferenceEngine(model, Configuration(), NullLogger.Instance);
+                foreach (SequenceState request in requests)
+                {
+                    if (roomForTwo && replies.Count == 2) GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", "100000000");
+                    InferenceRequestHandle handle = engine.SubmitRequest(request);
+                    var begun = new List<int> { await handle.Tokens.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60)) };
+                    if (!roomForTwo && replies.Count > 0) beside &= !replies[^1].IsCompleted;
+                    replies.Add(Rest(handle, begun));
+                }
+                int[][] together = await Task.WhenAll(replies).WaitAsync(TimeSpan.FromSeconds(60));
+                Assert.All(together, reply => Assert.Equal(Reply, reply.Length));
+                for (int i = 0; i < together.Length; i++) Assert.Equal(alone[i][..8], together[i][..8]);
             }
-            int[][] together = await Task.WhenAll(replies).WaitAsync(TimeSpan.FromSeconds(60));
-            Assert.All(together, reply => Assert.Equal(Reply, reply.Length));
-            for (int i = 0; i < together.Length; i++) Assert.Equal(alone[i][..8], together[i][..8]);
+            finally
+            {
+                GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", null);
+            }
+            Assert.Equal(new[] { 0, 0 }, requests[..2].Select(request => request.PreemptionCount));
+            Assert.Equal(roomForTwo, requests[2].PreemptionCount > 0);
         }
-        finally
-        {
-            GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", null);
-        }
-        Assert.Equal(new[] { 0, 0 }, requests[..2].Select(request => request.PreemptionCount));
-        Assert.Equal(roomForTwo, requests[2].PreemptionCount > 0);
+        Assert.True(beside, "in no round did each request come while the one before it was answered");
     }
 
     [GgmlFact(BackendType.GgmlCpu)]
