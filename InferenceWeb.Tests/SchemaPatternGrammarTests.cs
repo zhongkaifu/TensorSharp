@@ -106,6 +106,8 @@ public class SchemaPatternGrammarTests
     [InlineData("^(a?b?-?){1,2}$")]
     [InlineData("^((a|ab)-?){2,}$")]
     [InlineData("^(a|ab|b){2,3}$")]
+    [InlineData("^ab|^a-b?$|ab?$|a0")]
+    [InlineData("^(ab|abb?-?|a|ab|a[b-])$")]
     [InlineData("^(?:-?(a|ab|b){1,2}){1,2}$")]
     [InlineData(@"^\x61\t?$")]
     [InlineData(@"^[\x20-\x7E]+$")]
@@ -145,7 +147,30 @@ public class SchemaPatternGrammarTests
         Agree(keywords, Matcher(keywords), text => text.Length >= min && (max < 0 || text.Length <= max) && all.All(regex => regex.IsMatch(text)));
     }
 
-    private static void Agree(string pattern, GrammarMatcher matcher, Func<string, bool> matchesIt)
+    /// <summary>
+    /// A part that comes several times has a place in the automaton for each of its copies, but for those that another one makes
+    /// superfluous. Here the copies differ in length, so that a string stands in some of them and not in others between.
+    /// </summary>
+    [Theory]
+    [InlineData("^(a|aaa){3,}$")]
+    [InlineData("^(a|aaa){1,3}$")]
+    [InlineData("^(a|aaa){2}$")]
+    [InlineData("^((a|aaa){2,}b?){2,}$")]
+    [InlineData("^((a|aaa){0,2}b?){1,3}$")]
+    [InlineData("^((a|aaa){3,}|b){2,3}$")]
+    [InlineData("^(a{2,3}|b){2,3}-?$")]
+    [InlineData("^((a|ab){1,2}-?){2,3}$")]
+    [InlineData("^(?:(a|aaa){2,}|a-){2}$")]
+    [InlineData("^((ab?){2,}-?){2,}$")]
+    [InlineData("(a|aaa){2,3}-")]
+    [InlineData("b(a|aaa){3,}$")]
+    public void AGrammar_TakesEveryNumberOfCopies(string pattern)
+    {
+        var regex = new Regex(pattern, RegexOptions.ECMAScript);
+        Agree(pattern, Matcher(Pattern(pattern)), regex.IsMatch, "ab-", 8);
+    }
+
+    private static void Agree(string pattern, GrammarMatcher matcher, Func<string, bool> matchesIt, string alphabet = Alphabet, int longest = 3)
     {
         int matches = 0, others = 0;
         void Check(string text, GrammarState state)
@@ -159,8 +184,8 @@ public class SchemaPatternGrammarTests
                 else others++;
             }
             Assert.All(NotJson, wrong => Assert.True(Follow(matcher, state, wrong).IsDead, $"{pattern}: \"{Json(text)} goes on with {Json(wrong)}"));
-            if (text.Length < 3)
-                foreach (char c in Alphabet) Check(text + c, Follow(matcher, state, Json(c.ToString())));
+            if (text.Length < longest)
+                foreach (char c in alphabet) Check(text + c, Follow(matcher, state, Json(c.ToString())));
         }
         Check("", Follow(matcher, matcher.InitialState, "\""));
         Assert.True(matches > 0 && others > 0);
@@ -184,6 +209,7 @@ public class SchemaPatternGrammarTests
     [InlineData("^[😀-🙏]+$", "😀🙏", "☺")]
     [InlineData(@"^[\uD83D\uDE00-\uD83D\uDE4F]$", "😀", "a")]
     [InlineData("^.$", "😀", "ab")]
+    [InlineData(@"^(0-|\d:)$", "7:", "7-")]
     [InlineData("^a😀?b$", "a😀b", "a☺b")]
     public void AGrammar_ServesThePatternsOfSchemas(string pattern, string good, string bad)
     {
@@ -232,25 +258,40 @@ public class SchemaPatternGrammarTests
     public void GroupsWithoutAnEnd_LeaveTheStringFree() =>
         Assert.True(Takes(Matcher(Pattern("^" + new string('(', 100_000) + "a" + new string(')', 100_000) + "$")), "anything"));
 
+    /// <summary>Alternatives that begin alike share what they have in common, of which there may be more than calls inside calls.</summary>
+    [Fact]
+    public void AlternativesThatPartLate_AreHeldTo()
+    {
+        string common = new('a', 20_000);
+        GrammarMatcher matcher = Matcher(Pattern($"^({common}b|{common}c|{common[..150]}d)$"));
+        GrammarState state = Follow(matcher, matcher.InitialState, "\"" + common);
+        Assert.True(Follow(matcher, state, "b\"").CanTerminate);
+        Assert.True(Follow(matcher, state, "c\"").CanTerminate);
+        Assert.True(Follow(matcher, state, "d").IsDead);
+        Assert.True(Takes(matcher, common[..150] + "d"));
+        Assert.False(Takes(matcher, common[..150] + "b"));
+    }
+
     /// <summary>
     /// A reply may match a pattern in as many ways as it has characters. Each was followed by itself, with its own count of what it had
     /// matched, and a thousand characters took half a minute: at any time a reply stands at one place of the pattern.
     /// </summary>
     [Theory]
-    [InlineData(".{10,2000}")]
-    [InlineData(".{1,4000}")]
-    [InlineData("^.{10,2000}$")]
-    [InlineData("a.{0,2000}b")]
-    [InlineData("[a-z ]{3,2000}@?")]
-    [InlineData(@"^(\w+\W*){10,1000}$")]
-    [InlineData(@"^(\S+\s?){1,1000}$")]
-    [InlineData("(a|ab|abc)*x?")]
-    [InlineData("^(.*a|n.*)*$")]
-    [InlineData(null)]
-    public void ALongReply_StandsAtOnePlaceOfAPattern(string? pattern)
+    [InlineData(".{10,2000}", "name of")]
+    [InlineData(".{1,4000}", "")]
+    [InlineData("^.{10,2000}$", "name of")]
+    [InlineData("a.{0,2000}b", "name of")]
+    [InlineData("[a-z ]{3,2000}@?", "NAME OF")]
+    [InlineData(@"^(\w+\W*){10,1000}$", "name of a, b")]
+    [InlineData(@"^(\S+\s?){1,1000}$", " name")]
+    [InlineData("^([a-z]|[a-z ,]{2}|name |[0-9])*$", "Name of")]
+    [InlineData("^(.*a|n.*)*$", "of")]
+    [InlineData(null, "name of person 1000")]
+    public void ALongReply_StandsAtOnePlaceOfAPattern(string? pattern, string other)
     {
-        pattern ??= string.Join('|', Enumerable.Range(0, 600).Select(i => "name of person " + i * 7919 % 1000));
+        pattern ??= string.Join('|', Enumerable.Range(0, 600).Select(i => "name of person " + i * 7919 % 1000 + "[^0]"));
         GrammarMatcher matcher = Matcher(Pattern(pattern));
+        Assert.False(Takes(matcher, other));
         GrammarState state = Follow(matcher, matcher.InitialState, "\"");
         for (int i = 0; i < 1000; i++)
         {
@@ -259,6 +300,13 @@ public class SchemaPatternGrammarTests
         }
         Assert.True(Follow(matcher, state, "\"").CanTerminate);
     }
+
+    /// <summary>Of a string that a pattern holds for, whatever comes next, nothing is counted any more.</summary>
+    [Theory]
+    [InlineData(".{10,2000}")]
+    [InlineData("^.{10,2000}")]
+    public void APatternThatHolds_HasNoMorePlaces(string pattern) =>
+        Assert.InRange(Grammar.FromJsonSchema("{\"type\":\"string\"," + Pattern(pattern) + "}").RuleCount, 11, 100);
 
     /// <summary>No text begins that cannot end: neither where only a character that JSON does not write could follow, nor where the
     /// string is as long as it may be.</summary>

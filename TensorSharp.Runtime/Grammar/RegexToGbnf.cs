@@ -112,7 +112,7 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>One part after the other (of none: nothing).</summary>
         private sealed record Sequence(params Node[] Parts) : Node;
 
-        private sealed record Either(params Node[] Parts) : Node;
+        private sealed record Either(params Sequence[] Parts) : Node;
 
         /// <summary>A part several times; <paramref name="Max"/> -1: without an end.</summary>
         private sealed record Repeated(Node Part, int Min, int Max) : Node;
@@ -179,18 +179,20 @@ namespace TensorSharp.Runtime.Grammar
 
             public Node Pattern()
             {
-                var alternatives = new List<Node>();
+                // Alternatives with the same anchors share what may stand before them and after.
+                var alternatives = new List<(bool Begins, bool Ends, Sequence Part)>();
                 do
                 {
-                    var parts = new List<Node>();
-                    if (!Take('^')) parts.Add(new Repeated(AnyCharacter, 0, -1));
-                    parts.Add(Parts());
-                    if (!Take('$')) parts.Add(new Rest());
-                    alternatives.Add(new Sequence(parts.ToArray()));
+                    bool begins = Take('^');
+                    Sequence part = Parts();
+                    alternatives.Add((begins, Take('$'), part));
                 }
                 while (Take('|'));
                 if (_i < _s.Length) throw new NotSupportedException(Cur == ')' ? "unbalanced group" : "anchor inside the pattern");
-                return new Either(alternatives.ToArray());
+                return new Either(alternatives.GroupBy(one => (one.Begins, one.Ends), one => one.Part).Select(some => new Sequence(
+                    some.Key.Begins ? new Sequence() : new Repeated(AnyCharacter, 0, -1),
+                    new Either(some.ToArray()),
+                    some.Key.Ends ? new Sequence() : new Rest())).ToArray());
             }
 
             private Sequence Parts()
@@ -226,7 +228,7 @@ namespace TensorSharp.Runtime.Grammar
                 _i++;
                 if (Take('?') && !Take(':')) throw new NotSupportedException("lookaround or named group");
                 if (++_depth > DeepestGroup) throw new NotSupportedException("groups nested too deep");
-                var alternatives = new List<Node>();
+                var alternatives = new List<Sequence>();
                 do alternatives.Add(Parts());
                 while (Take('|'));
                 if (!Take(')')) throw new NotSupportedException(_i < _s.Length ? "anchor inside the pattern" : "unbalanced group");
@@ -361,6 +363,10 @@ namespace TensorSharp.Runtime.Grammar
             /// <summary>The elementary operations that one translation may take: about a tenth of a second.</summary>
             private const int MostWork = 5_000_000;
 
+            /// <summary>The characters that alternatives share before they part, in groups inside groups together: each is a call
+            /// inside a call.</summary>
+            private const int MostShared = 200;
+
             /// <summary>What a JSON string never holds as it is: control characters, the quote and the backslash, and half a
             /// surrogate pair. (Nor DEL, as in the rule <c>char</c>.)</summary>
             private static readonly (int From, int To)[] NotAsItself =
@@ -379,6 +385,7 @@ namespace TensorSharp.Runtime.Grammar
             private readonly List<int> _starts = new();
             private readonly Effort _effort;
             private int _work;
+            private int _shared;
 
             // Of a part that may come several times each copy has places of its own: the place in its first copy that one is like, and
             // for each repetition around it how much it allows to follow. Of two places alike, one that allows as much of each as the
@@ -430,11 +437,9 @@ namespace TensorSharp.Runtime.Grammar
                     case One one:
                         return Place(one.Of, next);
                     case Sequence sequence:
-                        for (int i = sequence.Parts.Length - 1; i >= 0; i--) next = Before(sequence.Parts[i], next);
-                        return next;
+                        return BeforeRest(sequence, 0, next);
                     case Either either:
-                        return either.Parts.Length == 1 ? Before(either.Parts[0], next)
-                            : Place(null, Array.ConvertAll(either.Parts, part => Before(part, next)));
+                        return BeforeOneOf(either.Parts, 0, next);
                     case Repeated repeated:
                         int after = next, first = -1;
                         if (repeated.Max < 0)
@@ -468,6 +473,37 @@ namespace TensorSharp.Runtime.Grammar
                         _rests.Add(rest);
                         return rest;
                 }
+            }
+
+            private int BeforeRest(Sequence sequence, int from, int next)
+            {
+                for (int i = sequence.Parts.Length - 1; i >= from; i--) next = Before(sequence.Parts[i], next);
+                return next;
+            }
+
+            /// <summary>
+            /// The place before what is left of alternatives behind <paramref name="from"/> parts. Those that go on with the same
+            /// character share its place: a string would stand in as many at once as a list has names.
+            /// </summary>
+            private int BeforeOneOf(Sequence[] alternatives, int from, int next)
+            {
+                Work(alternatives.Length);
+                var ways = new List<int>();
+                foreach (IGrouping<int, Sequence> some in alternatives.GroupBy(one =>
+                    from < one.Parts.Length && one.Parts[from] is One { Of: [var only] } && only.From == only.To ? only.From : -1))
+                {
+                    Sequence[] together = some.ToArray();
+                    if (some.Key < 0 || together.Length == 1 || _shared == MostShared)
+                    {
+                        foreach (Sequence one in together) ways.Add(BeforeRest(one, from, next));
+                        continue;
+                    }
+                    _shared++;
+                    int behind = BeforeOneOf(together, from + 1, next);
+                    _shared--;
+                    ways.Add(Before(together[0].Parts[from], behind));
+                }
+                return ways.Count == 1 ? ways[0] : Place(null, ways.ToArray());
             }
 
             private int[][] SortCharacters()

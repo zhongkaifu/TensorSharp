@@ -377,6 +377,29 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, Any + "\"").Accepted);
     }
 
+    /// <summary>Names of definitions that differ only in what a rule's name cannot have are two rules.</summary>
+    [Fact]
+    public void DefinitionsWhoseNamesLookAlike_StayTwo()
+    {
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/$defs/My Item\"},\"b\":{\"$ref\":\"#/$defs/my_item\"},"
+            + "\"c\":{\"$ref\":\"#/$defs/My Item\"}},\"required\":[\"a\",\"b\",\"c\"],\"additionalProperties\":false,"
+            + "\"$defs\":{\"My Item\":{\"type\":\"integer\"},\"my_item\":{\"type\":\"boolean\"}}}");
+        Assert.True(Feed(g, "{\"a\": 1, \"b\": true, \"c\": 2}").Complete);
+        Assert.False(Feed(g, "{\"a\": true").Accepted);
+        Assert.False(Feed(g, "{\"a\": 1, \"b\": 1").Accepted);
+    }
+
+    /// <summary>A text that a grammar takes in several ways stands once at each place of it: here every character doubled the ways.</summary>
+    [Fact]
+    public void AnAmbiguousGrammar_HasEachPlaceOnce()
+    {
+        var matcher = new GrammarMatcher(Grammar.Parse("root ::= (x | y)*\nx ::= \"a\"\ny ::= \"a\" | \"b\""));
+        GrammarState state = matcher.InitialState;
+        for (int i = 0; i < 16; i++) state = matcher.AcceptCodePoint(state, 'a');
+        Assert.InRange(state.Stacks.Length, 1, 4);
+        Assert.True(state.CanTerminate);
+    }
+
     [Fact]
     public void UnsupportedPatternRelaxesRatherThanRejecting()
     {
