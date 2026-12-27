@@ -12,6 +12,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace TensorSharp.Runtime.Grammar
@@ -29,7 +30,11 @@ namespace TensorSharp.Runtime.Grammar
     /// and <c>$</c> hold an alternative to the string's beginning and end.
     /// <para>
     /// The pattern speaks of the string and the grammar of its JSON text, where
-    /// a quote, a backslash and a line break are written with a backslash.
+    /// a quote, a backslash and a line break are written with a backslash, and
+    /// any character may be, by its number: <c>\u00e9</c>. Where a pattern takes
+    /// nothing but ASCII text without quotes and backslashes it has no numbers:
+    /// a reply that began one, for what the pattern does not take, could only
+    /// end it as some letter.
     /// </para>
     /// <para>
     /// The rules are the states of a deterministic automaton: at every character
@@ -98,6 +103,9 @@ namespace TensorSharp.Runtime.Grammar
         }
 
         private const int LastCodePoint = 0x10FFFF;
+
+        /// <summary>The halves of surrogate pairs: of characters beyond U+FFFF the two UTF-16 units.</summary>
+        private const int FirstHalf = 0xD800, SecondHalves = 0xDC00, LastHalf = 0xDFFF;
 
         /// <summary>The most places of a pattern whose counts are written out; a count with a higher maximum has none.</summary>
         private const int MostPlaces = 200_000;
@@ -209,9 +217,9 @@ namespace TensorSharp.Runtime.Grammar
                     case '(':
                         return Group();
                     case '[':
-                        return new One(Class());
+                        return OneOf(Class());
                     case '\\':
-                        return new One(Escape());
+                        return OneOf(Escape());
                     case '.':
                         _i++;
                         return new One(AllBut(LineEnds));
@@ -219,12 +227,20 @@ namespace TensorSharp.Runtime.Grammar
                         throw new NotSupportedException("quantifier with no atom");
                     default:
                         int c = Next();
-                        return new One(new[] { (c, c) });
+                        return OneOf(new[] { (c, c) });
                 }
             }
 
+            /// <summary>A pattern that names the halves of surrogate pairs (<c>\ud83c[\udf00-\udfff]</c>) means the characters that
+            /// two of them make: neither is one by itself.</summary>
+            private static One OneOf((int From, int To)[] set) =>
+                set.Length > 0 && set.All(range => range.From >= FirstHalf && range.To <= LastHalf)
+                    ? throw new NotSupportedException("half a surrogate pair")
+                    : new One(set);
+
             private Node Group()
             {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
                 _i++;
                 if (Take('?') && !Take(':')) throw new NotSupportedException("lookaround or named group");
                 if (++_depth > DeepestGroup) throw new NotSupportedException("groups nested too deep");
@@ -367,14 +383,20 @@ namespace TensorSharp.Runtime.Grammar
             /// inside a call.</summary>
             private const int MostShared = 200;
 
-            /// <summary>What a JSON string never holds as it is: control characters, the quote and the backslash, and half a
-            /// surrogate pair. (Nor DEL, as in the rule <c>char</c>.)</summary>
-            private static readonly (int From, int To)[] NotAsItself =
-                { (0, 0x1F), ('"', '"'), ('\\', '\\'), (0x7F, 0x7F), (0xD800, 0xDFFF) };
+            /// <summary>What a JSON string never holds as it is: control characters, the quote and the backslash. (Nor DEL, as in
+            /// the rule <c>char</c>.)</summary>
+            private static readonly (int From, int To)[] NotAsItself = { (0, 0x1F), ('"', '"'), ('\\', '\\'), (0x7F, 0x7F) };
 
-            /// <summary>What it writes with a backslash, and the letter behind it, as a GBNF class has it.</summary>
+            /// <summary>What it writes with a backslash and a letter, as a GBNF class has it.</summary>
             private static readonly (char Char, string Letter)[] Escaped =
-                { ('"', "\\\""), ('\\', "\\\\"), ('\b', "b"), ('\f', "f"), ('\n', "n"), ('\r', "r"), ('\t', "t") };
+                { ('"', "\\\""), ('\\', "\\\\"), ('/', "/"), ('\b', "b"), ('\f', "f"), ('\n', "n"), ('\r', "r"), ('\t', "t") };
+
+            /// <summary>ASCII text that stands for itself.</summary>
+            private static readonly (int From, int To)[] PlainText = { (' ', '!'), ('#', '['), (']', '~') };
+
+            /// <summary>The sets that have all their characters by number; further ones have those that are not
+            /// <see cref="PlainText"/>, which are much the same in every state of a long list.</summary>
+            private const int MostSetsInFull = 1_000;
 
             // A place: the characters that lead on from it (null: none do), where they lead or, without characters, where the
             // string stands at the same time (nowhere: it may end here), and the pattern it is of.
@@ -430,6 +452,7 @@ namespace TensorSharp.Runtime.Grammar
             /// <summary>The place before <paramref name="node"/>, after which the string stands at <paramref name="next"/>.</summary>
             private int Before(Node node, int next)
             {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
                 Work(1);
                 if (_next.Count > MostPlaces) throw new NotSupportedException("too large");
                 switch (node)
@@ -487,6 +510,7 @@ namespace TensorSharp.Runtime.Grammar
             /// </summary>
             private int BeforeOneOf(Sequence[] alternatives, int from, int next)
             {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
                 Work(alternatives.Length);
                 var ways = new List<int>();
                 foreach (IGrouping<int, Sequence> some in alternatives.GroupBy(one =>
@@ -534,7 +558,7 @@ namespace TensorSharp.Runtime.Grammar
                     }
                     _kinds[kinds[held]].Add((bounds[i], bounds[i + 1] - 1));
                 }
-                bool[] written = _kinds.Select(kind => Written(kind) is not ("", "")).ToArray();
+                bool[] written = _kinds.Select(kind => kind.Any(range => range.From < FirstHalf || range.To > LastHalf)).ToArray();
                 int[][] writtenOf = kindsOf.Select(some => some?.Where(kind => written[kind]).ToArray() ?? Array.Empty<int>()).ToArray();
                 return _characters.Select(characters => characters == null ? Array.Empty<int>() : writtenOf[sets[characters]]).ToArray();
             }
@@ -612,7 +636,10 @@ namespace TensorSharp.Runtime.Grammar
                     ways.Add(on);
                     if (_states[state].All(_rests.Contains)) continue;
                     foreach (int place in _states[state])
+                    {
+                        Work(_kindsOf[place].Length);
                         foreach (int kind in _kindsOf[place]) (to[kind] ??= new List<int>()).Add(_next[place][0]);
+                    }
                     for (int kind = 0; kind < to.Length; kind++)
                     {
                         if (to[kind] is not { Count: > 0 } next) continue;
@@ -621,7 +648,7 @@ namespace TensorSharp.Runtime.Grammar
                         if (number >= 0) on.Add((kind, number));
                     }
                     Work(to.Length);
-                    if ((alternatives += 1 + on.Count) > most) throw new NotSupportedException("too large");
+                    if ((alternatives += 1 + on.Select(way => way.To).Distinct().Count()) > most) throw new NotSupportedException("too large");
                 }
 
                 // Only the states that the string can still end from.
@@ -645,7 +672,8 @@ namespace TensorSharp.Runtime.Grammar
                 if (good.Length == 0 || !good[0]) throw new NotSupportedException("no string that JSON can write matches it");
 
                 var rules = new List<(string Name, string Body)>();
-                var sets = new Dictionary<int[], (string Itself, string Escaped)>(IntArrayComparer.Instance);
+                var named = new Dictionary<string, string>(StringComparer.Ordinal);
+                var sets = new Dictionary<int[], Text>(IntArrayComparer.Instance);
                 for (int state = 0; state < _states.Count; state++)
                 {
                     if (!good[state]) continue;
@@ -656,39 +684,109 @@ namespace TensorSharp.Runtime.Grammar
                     }
                     var itself = new List<string>();
                     var escaped = new List<string>();
-                    foreach (IGrouping<int, int> way in ways[state].Where(way => good[way.To]).GroupBy(way => way.To, way => way.Kind))
+                    (Text Set, string Then)[] on = ways[state].Where(way => good[way.To]).GroupBy(way => way.To, way => way.Kind)
+                        .Select(way => (Written(way.ToArray()), $"{name}_{way.Key}")).ToArray();
+                    bool plain = on.All(way => way.Set.IsPlain);
+                    foreach ((Text set, string then) in on)
                     {
-                        int[] kinds = way.ToArray();
-                        if (!sets.TryGetValue(kinds, out (string Itself, string Escaped) set))
-                        {
-                            set = Written(kinds.SelectMany(kind => _kinds[kind]));
-                            if (set.Itself.Length > 80)   // (a set of many characters is written once)
-                            {
-                                rules.Add(($"{name}_set{sets.Count}", set.Itself));
-                                set.Itself = $"{name}_set{sets.Count}";
-                            }
-                            sets.Add(kinds, set);
-                        }
-                        if (set.Itself.Length > 0) itself.Add($"{set.Itself} {name}_{way.Key}");
-                        if (set.Escaped.Length > 0) escaped.Add($"{set.Escaped} {name}_{way.Key}");
+                        if (set.Itself.Length > 0) itself.Add($"{set.Itself} {then}");
+                        if (set.Letters.Length > 0) escaped.Add($"{set.Letters} {then}");
+                        if (!plain && set.Number.Length > 0) escaped.Add($"\"u\" {set.Number} {then}");
                     }
                     if (escaped.Count > 0) itself.Add("\"\\\\\" " + (escaped.Count == 1 ? escaped[0] : "(" + string.Join(" | ", escaped) + ")"));
                     if (ends[state]) itself.Add("\"\"");
                     rules.Add(($"{name}_{state}", string.Join(" | ", itself)));
                 }
                 return rules;
+
+                Text Written(int[] kinds)
+                {
+                    if (sets.TryGetValue(kinds, out Text? known)) return known;
+                    bool inFull = sets.Count < MostSetsInFull;
+                    Work((inFull ? 100 : 20) * kinds.Sum(kind => _kinds[kind].Count));
+                    (int From, int To)[] others = AllBut(kinds.SelectMany(kind => _kinds[kind])), set = AllBut(others);
+                    string letters = string.Concat(Escaped.Where(e => !others.Any(range => range.From <= e.Char && e.Char <= range.To)).Select(e => e.Letter));
+                    (int From, int To)[] notPlain = AllBut(others.Concat(PlainText));
+                    var text = new Text(Once(Class(AllBut(others.Concat(NotAsItself)))), letters.Length == 0 ? "" : "[" + letters + "]",
+                        Once(Number(inFull ? set : notPlain)), notPlain.Length == 0);
+                    sets.Add(kinds, text);
+                    return text;
+                }
+
+                // (What many characters take is written once.)
+                string Once(string text)
+                {
+                    if (text.Length <= 80) return text;
+                    if (!named.TryGetValue(text, out string? rule))
+                    {
+                        named.Add(text, rule = $"{name}_set{named.Count}");
+                        rules.Add((rule, text));
+                    }
+                    return rule;
+                }
             }
 
-            /// <summary>The JSON text of one character of <paramref name="set"/> as GBNF classes: of those that stand for themselves,
-            /// and of the letters behind the backslash of the others. Either may be empty.</summary>
-            private static (string Itself, string Escaped) Written(IEnumerable<(int From, int To)> set)
+            /// <summary>The JSON text of one character of a set: as itself, as a letter behind a backslash, and behind a backslash and a
+            /// <c>u</c> by its number. Each may be empty.</summary>
+            private sealed record Text(string Itself, string Letters, string Number, bool IsPlain);
+
+            /// <summary>One of the characters of <paramref name="set"/>, whose ranges are in order and do not touch, by its number: four
+            /// digits, or those of both halves of its surrogate pair.</summary>
+            private static string Number((int From, int To)[] set)
             {
-                (int From, int To)[] others = AllBut(set);
-                string itself = string.Concat(AllBut(others.Concat(NotAsItself)).Select(range =>
-                    range.From == range.To ? Bound(range.From) : Bound(range.From) + "-" + Bound(range.To)));
-                string letters = string.Concat(Escaped.Where(e => !others.Any(range => range.From <= e.Char && e.Char <= range.To)).Select(e => e.Letter));
-                return (itself.Length == 0 ? "" : "[" + itself + "]", letters.Length == 0 ? "" : "[" + letters + "]");
+                var ways = new List<string>();
+                (int From, int To)[] alone = Within(set, 0, FirstHalf).Concat(Within(set, LastHalf + 1, 0xFFFF - LastHalf).Select(range =>
+                    (range.From + LastHalf + 1, range.To + LastHalf + 1))).ToArray();
+                if (alone.Length > 0) ways.Add(Digits(alone, 4));
+
+                var pairs = new List<((int From, int To) First, (int From, int To) Second)>();
+                foreach ((int from, int to) in Within(set, 0x10000, LastCodePoint - 0xFFFF))
+                {
+                    int first = FirstHalf + (from >> 10), last = FirstHalf + (to >> 10);
+                    int begin = SecondHalves + (from & 0x3FF), end = SecondHalves + (to & 0x3FF);
+                    if (first < last && begin > SecondHalves)
+                    {
+                        pairs.Add(((first, first), (begin, LastHalf)));
+                        (first, begin) = (first + 1, SecondHalves);
+                    }
+                    if (first < last && end < LastHalf)
+                    {
+                        pairs.Add(((last, last), (SecondHalves, end)));
+                        (last, end) = (last - 1, LastHalf);
+                    }
+                    pairs.Add(((first, last), (begin, end)));
+                }
+                foreach (IGrouping<(int From, int To), (int From, int To)> pair in pairs.GroupBy(one => one.First, one => one.Second))
+                    ways.Add($"{Digits(new[] { pair.Key }, 4)} \"\\\\u\" {Digits(pair.ToArray(), 4)}");
+                return ways.Count < 2 ? string.Concat(ways) : "(" + string.Join(" | ", ways) + ")";
             }
+
+            /// <summary>The hexadecimal numbers of <paramref name="count"/> digits in <paramref name="ranges"/>.</summary>
+            private static string Digits((int From, int To)[] ranges, int count)
+            {
+                int each = 1 << 4 * (count - 1);
+                if (ranges is [(0, int last)] && last == 16 * each - 1) return string.Join(" ", Enumerable.Repeat("[0-9A-Fa-f]", count));
+                string[] ways = Enumerable.Range(0, 16)
+                    .Select(digit => (Digit: digit, Behind: Within(ranges, digit * each, each)))
+                    .Where(way => way.Behind.Length > 0)
+                    .GroupBy(way => count == 1 ? "" : " " + Digits(way.Behind, count - 1), way => way.Digit)
+                    .Select(some => Class(AllBut(AllBut(some.SelectMany(Written)))) + some.Key).ToArray();
+                return ways.Length == 1 ? ways[0] : "(" + string.Join(" | ", ways) + ")";
+
+                static (int, int)[] Written(int digit) =>
+                    digit < 10 ? new[] { ('0' + digit, '0' + digit) } : new[] { ('A' + digit - 10, 'A' + digit - 10), ('a' + digit - 10, 'a' + digit - 10) };
+            }
+
+            /// <summary>What <paramref name="ranges"/> have of the <paramref name="count"/> numbers from <paramref name="from"/> on,
+            /// counted from there.</summary>
+            private static (int From, int To)[] Within((int From, int To)[] ranges, int from, int count) =>
+                ranges.Where(range => range.To >= from && range.From < from + count)
+                    .Select(range => (Math.Max(range.From - from, 0), Math.Min(range.To - from, count - 1))).ToArray();
+
+            /// <summary>Ranges of characters, in order, as a GBNF character class; of none: nothing.</summary>
+            private static string Class((int From, int To)[] ranges) =>
+                ranges.Length == 0 ? "" : "[" + string.Concat(ranges.Select(range =>
+                    range.From == range.To ? Bound(range.From) : Bound(range.From) + "-" + Bound(range.To))) + "]";
 
             /// <summary>A code point as a GBNF character class writes it.</summary>
             private static string Bound(int c) => c switch

@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace TensorSharp.Runtime.Grammar;
@@ -22,7 +21,6 @@ public sealed class DeepSeek41ToolGrammar : IToolCallGrammar
     // argument and can absorb the rest of the response. Literal values bearing
     // these prefixes still use the lossless JSON-string representation below.
     private static readonly string[] RawReserved = { ParameterClose, "<param", "</param", "<invoke", "</invoke", "<｜DSML｜ parameter", "<｜DSML｜ invoke", "</｜DSML｜ invoke>", CallsClose };
-    private static readonly JsonSerializerOptions JsonOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     public string Source { get; }
     public DeepSeek41ToolChoice Choice { get; }
 
@@ -107,7 +105,7 @@ public sealed class DeepSeek41ToolGrammar : IToolCallGrammar
             throw Unsupported($"{kind} names must be nonempty and contain no quotes, angle brackets or control characters");
     }
 
-    private static string Literal(string value) => JsonSerializer.Serialize(value, JsonOptions);
+    private static string Literal(string value) => Grammar.Literal(value);
 
     internal static bool ContainsReservedMarkup(string value)
         => RawReserved.Any(marker => value.Contains(marker, StringComparison.Ordinal));
@@ -248,7 +246,7 @@ public sealed class DeepSeek41ToolGrammar : IToolCallGrammar
                         var property = properties[i];
                         string value = valueRules[i];
                         string present = (hasPrevious != 0 ? "\",\" ws " : "") +
-                            Literal(JsonSerializer.Serialize(property.Name)) + " \":\" ws " + value + " " + prefix + "-" + (i + 1) + "-1";
+                            JsonString(property.Name) + " \":\" ws " + value + " " + prefix + "-" + (i + 1) + "-1";
                         Add(name, required.Contains(property.Name) ? present : present + " | " + prefix + "-" + (i + 1) + "-" + hasPrevious);
                     }
                 string rule = Next("object");
@@ -279,8 +277,13 @@ public sealed class DeepSeek41ToolGrammar : IToolCallGrammar
                 _ => false,
             };
             if (!valid) throw Unsupported("enum/const value does not match its primitive parameter type");
-            return Literal(JsonSerializer.Serialize(value));
+            return value.ValueKind == JsonValueKind.String ? JsonString(value.GetString()!) : Literal(value.GetRawText());
         }
+
+        /// <summary>A string as the model writes it in JSON; one that holds a tag of the envelope, where the parser of the reply would
+        /// find it, by the numbers of its characters.</summary>
+        private static string JsonString(string text) =>
+            Literal(ContainsReservedMarkup(text) ? JsonSerializer.Serialize(text) : JsonText.Of(text));
 
         private static string Type(JsonElement schema, string fallback = "any")
         {

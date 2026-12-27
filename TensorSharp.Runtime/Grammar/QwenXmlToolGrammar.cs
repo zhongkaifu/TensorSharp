@@ -198,22 +198,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
             throw Unsupported($"{kind} names must be nonempty and contain no whitespace, angle brackets or control characters");
     }
 
-    /// <summary>A GBNF literal: the characters themselves but for what its syntax escapes.</summary>
-    private static string Literal(string value)
-    {
-        var literal = new StringBuilder(value.Length + 2).Append('"');
-        foreach (char c in value)
-            _ = c switch
-            {
-                '"' or '\\' => literal.Append('\\').Append(c),
-                '\n' => literal.Append("\\n"),
-                '\r' => literal.Append("\\r"),
-                '\t' => literal.Append("\\t"),
-                < ' ' or '\x7F' => literal.Append("\\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture)),
-                _ => literal.Append(c),
-            };
-        return literal.Append('"').ToString();
-    }
+    private static string Literal(string value) => Grammar.Literal(value);
 
     private sealed class Rules
     {

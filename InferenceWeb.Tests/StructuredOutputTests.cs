@@ -494,6 +494,21 @@ public class StructuredOutputTests
         Assert.Equal("""{"head":{"value":1,"next":{"value":2,"next":null}}}""", reply.NormalizedContent);
     }
 
+    /// <summary>A checked reply is the text that the model wrote, not its characters' numbers: a client shows it, and sends it back with
+    /// the next turn.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ACheckedReply_KeepsItsCharacters(bool schema)
+    {
+        const string Reply = "{\"mood\":\"正面 😀 R&D　don't \\\"x\\\" \\\\ \\n\",\"n\":1.50}";
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(Reply.Replace("正", "\\u6b63").Replace(",", " , "), schema
+            ? StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"mood\":{\"type\":\"string\"},\"n\":{\"type\":\"number\"}},\"required\":[\"mood\",\"n\"],\"additionalProperties\":false}")
+            : StructuredOutputFormat.JsonObject());
+        Assert.True(reply.IsValid, reply.ErrorMessage);
+        Assert.Equal(Reply, reply.NormalizedContent);
+    }
+
     /// <summary>What is no schema in a schema is an error of the request, not an exception.</summary>
     [Theory]
     [InlineData("true", "must be a JSON object")]

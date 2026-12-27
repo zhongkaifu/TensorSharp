@@ -143,11 +143,15 @@ ws     ::= [ \t\n]{0,20}
             private readonly Dictionary<string, string?> _patternRules = new(StringComparer.Ordinal);
             private int _counter;
 
-            /// <summary>The most copies that one count, and all of a schema's together with its patterns, are written out to.</summary>
-            private const int MostCopiesOfOne = 100_000, MostCopies = 500_000;
+            /// <summary>The most copies that one count, and all of a schema's together with its patterns, are written out to.
+            /// Small counts have some of their own: five long texts leave the list of three behind them its length.</summary>
+            private const int MostCopiesOfOne = 100_000, MostCopies = 500_000, SmallCount = 1_000, MostCopiesOfSmallOnes = 400_000;
             private const int MostPatternAlternatives = 150_000;
             private readonly RegexToGbnf.Effort _patternEffort = new();
             private int _copies;
+
+            private int CopiesLeft =>
+                Math.Max(MostCopies - _copies, Math.Clamp(MostCopies + MostCopiesOfSmallOnes - _copies, 0, SmallCount));
 
             public CompileContext(JsonElement documentRoot) => _documentRoot = documentRoot;
 
@@ -281,6 +285,8 @@ ws     ::= [ \t\n]{0,20}
                     return combined;
 
                 string? type = ReadType(schema, out string[]? unionTypes);
+                // (Of the document itself only the object: a reply that is anything else is refused, whatever its schema allows.)
+                if (name == "root" && unionTypes?.Contains("object") == true) (type, unionTypes) = ("object", null);
                 if (unionTypes != null)
                 {
                     var alts = new List<string>();
@@ -339,7 +345,8 @@ ws     ::= [ \t\n]{0,20}
                     all.ValueKind == JsonValueKind.Array && all.GetArrayLength() > 0)
                 {
                     // (Several patterns of one string, which VisitString takes together.)
-                    if (ReadType(schema, out _) == "string" && all.EnumerateArray().All(IsPattern))
+                    if ((ReadType(schema, out string[]? types) == "string" || types?.Contains("string") == true) &&
+                        all.EnumerateArray().All(IsPattern))
                         return false;
                     // Shallow merge: union the properties and required lists of
                     // the object-shaped members. Anything else falls back to the
@@ -693,7 +700,7 @@ ws     ::= [ \t\n]{0,20}
                 if (patterns.Count > 0)
                 {
                     string name = $"pattern_{_patternRules.Count}";   // (no name of the schema's has an underscore here)
-                    int most = Math.Min(MostPatternAlternatives, MostCopies - _copies);
+                    int most = Math.Min(MostPatternAlternatives, CopiesLeft);
                     // Lengths beside a pattern multiply its states: where that is too many the pattern stands alone.
                     List<(string Name, string Body)>? rules = RegexToGbnf.Rules(patterns, min, max, name, most, _patternEffort, out string? reason);
                     if (rules == null && (min > 0 || max >= 0))
@@ -722,7 +729,7 @@ ws     ::= [ \t\n]{0,20}
             /// </summary>
             private (int Min, int Max) Counted(int min, int max)
             {
-                int most = Math.Min(MostCopiesOfOne, MostCopies - _copies);
+                int most = Math.Min(MostCopiesOfOne, CopiesLeft);
                 if (max > most) max = -1;
                 min = Math.Clamp(min, 0, most);
                 _copies += Math.Max(Math.Max(min, max), 0);
@@ -768,54 +775,13 @@ ws     ::= [ \t\n]{0,20}
                 schema.TryGetProperty(key, out JsonElement e) &&
                 e.ValueKind == JsonValueKind.Number && e.TryGetDouble(out double v) ? v : (double?)null;
 
-            /// <summary>Render a JSON value as a GBNF literal matching exactly it.</summary>
-            private string LiteralOf(JsonElement value)
-            {
-                switch (value.ValueKind)
-                {
-                    case JsonValueKind.String:
-                        return GbnfString(JsonSerializer.Serialize(value.GetString()));
-                    case JsonValueKind.Number:
-                        return GbnfString(value.GetRawText());
-                    case JsonValueKind.True: return GbnfString("true");
-                    case JsonValueKind.False: return GbnfString("false");
-                    case JsonValueKind.Null: return GbnfString("null");
-                    default:
-                        // Structured const/enum members are compared literally
-                        // against their compact JSON encoding.
-                        return GbnfString(JsonSerializer.Serialize(value));
-                }
-            }
-
-            /// <summary>Quote a raw string as a GBNF terminal, escaping as GBNF requires.</summary>
-            private static string GbnfString(string raw)
-            {
-                var sb = new StringBuilder(raw.Length + 8);
-                sb.Append('"');
-                foreach (char c in raw)
-                {
-                    switch (c)
-                    {
-                        case '"': sb.Append("\\\""); break;
-                        case '\\': sb.Append("\\\\"); break;
-                        case '\n': sb.Append("\\n"); break;
-                        case '\r': sb.Append("\\r"); break;
-                        case '\t': sb.Append("\\t"); break;
-                        default:
-                            if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("X4"));
-                            else sb.Append(c);
-                            break;
-                    }
-                }
-                sb.Append('"');
-                return sb.ToString();
-            }
+            /// <summary>Render a JSON value as a GBNF literal matching exactly it: objects and arrays in their compact form.</summary>
+            private static string LiteralOf(JsonElement value) => Grammar.Literal(JsonText.Of(value));
 
             /// <summary>Quote a property name as a JSON string terminal.</summary>
             private static string GbnfPropertyName(string propertyName) =>
-                GbnfString(JsonSerializer.Serialize(propertyName));
+                Grammar.Literal(JsonText.Of(propertyName));
         }
-
     }
 
     /// <summary>
@@ -833,20 +799,24 @@ ws     ::= [ \t\n]{0,20}
             if (max - min + 1 <= MaxEnumerated)
             {
                 var parts = new List<string>();
-                for (long v = min; v <= max; v++)
+                for (long v = min; ; v++)   // (the highest of all numbers has none after it)
+                {
                     parts.Add("\"" + v.ToString(CultureInfo.InvariantCulture) + "\"");
+                    if (v == max) break;
+                }
                 return "(" + string.Join(" | ", parts) + ")";
             }
 
             // Wider ranges: constrain the digit count and sign, which bounds the
             // magnitude without enumerating. Deliberately a superset at the
             // extremes rather than a subset -- see the compiler's contract.
-            long absMax = Math.Max(Math.Abs(min), Math.Abs(max));
-            int digits = absMax.ToString(CultureInfo.InvariantCulture).Length;
+            int digits = Math.Max(Digits(min), Digits(max));
             string sign = min < 0 ? "\"-\"? " : string.Empty;
             return digits <= 1
                 ? $"({sign}[0-9])"
                 : $"({sign}([0-9] | [1-9] [0-9]{{0,{digits - 1}}}))";
+
+            static int Digits(long v) => v.ToString(CultureInfo.InvariantCulture).TrimStart('-').Length;
         }
     }
 }

@@ -405,7 +405,7 @@ namespace TensorSharp.Runtime
                 return new StructuredOutputNormalizationResult
                 {
                     IsValid = true,
-                    NormalizedContent = normalizedNode.ToJsonString(ReplyWriting)
+                    NormalizedContent = JsonText.Of(JsonSerializer.SerializeToElement(normalizedNode, ReplyWriting))
                 };
             }
             catch (Exception ex)
@@ -441,7 +441,7 @@ namespace TensorSharp.Runtime
                 return new StructuredOutputNormalizationResult
                 {
                     IsValid = true,
-                    NormalizedContent = JsonSerializer.Serialize(doc.RootElement, ReplyWriting)
+                    NormalizedContent = JsonText.Of(doc.RootElement)
                 };
             }
             catch (Exception ex)

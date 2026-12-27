@@ -42,8 +42,16 @@ public class SchemaPatternGrammarTests
         _ => c.ToString(),
     }));
 
-    private static bool Takes(GrammarMatcher matcher, string text) =>
-        Follow(matcher, matcher.InitialState, "\"" + Json(text) + "\"").CanTerminate;
+    private static bool Takes(GrammarMatcher matcher, string text) => TakesJson(matcher, Json(text));
+
+    private static bool TakesJson(GrammarMatcher matcher, string json) =>
+        Follow(matcher, matcher.InitialState, "\"" + json + "\"").CanTerminate;
+
+    /// <summary>The same characters by their numbers, but for letters, digits and the like where those are <paramref name="plain"/>;
+    /// and a slash with the backslash that some write before it.</summary>
+    private static string Numbered(string text, bool plain) => string.Concat(text.Select((c, i) =>
+        plain && c is >= ' ' and <= '~' and not ('"' or '\\') ? c == '/' ? "\\/" : c.ToString()
+        : "\\u" + ((int)c).ToString(i % 2 == 0 ? "x4" : "X4")));
 
     /// <summary>
     /// Every string of up to three of the alphabet's characters, against .NET's own regular expressions.
@@ -180,6 +188,9 @@ public class SchemaPatternGrammarTests
             {
                 bool expected = matchesIt(text);
                 Assert.True(expected == takes, $"{pattern} on \"{Json(text)}\": the pattern says {expected}, its grammar {takes}");
+                // Written in another way it is the same string. (Letters by their numbers a grammar need not take: no model writes them so.)
+                Assert.True(expected == TakesJson(matcher, Numbered(text, plain: true)), $"{pattern} on \"{Numbered(text, plain: true)}\": {expected}");
+                Assert.True(expected || !TakesJson(matcher, Numbered(text, plain: false)), $"{pattern} on \"{Numbered(text, plain: false)}\"");
                 if (expected) matches++;
                 else others++;
             }
@@ -216,7 +227,54 @@ public class SchemaPatternGrammarTests
         GrammarMatcher matcher = Matcher(Pattern(pattern));
         Assert.True(Takes(matcher, good));
         Assert.False(Takes(matcher, bad));
+        Assert.True(TakesJson(matcher, Numbered(good, plain: true)));
+        Assert.False(TakesJson(matcher, Numbered(bad, plain: true)));
     }
+
+    /// <summary>
+    /// What a model may write by its number, or with a backslash that JSON allows and does not need, in a string whose pattern is about
+    /// something else: the pattern held such a string to one way of writing it, and the reply had to go on with another character.
+    /// </summary>
+    [Theory]
+    [InlineData("^https?://", "https:\\/\\/example.org\\/a", true)]
+    [InlineData("^https?://", "http:\\/\\/\\u4f8b\\u5B50", true)]
+    [InlineData("^https?://", "ftp:\\/\\/example.org", false)]
+    [InlineData("^.{2}$", "\\ud83d\\ude00a", true)]          // one character of two halves
+    [InlineData("^.{2}$", "\\ud83d\\ude00", false)]
+    [InlineData("^.{2}$", "\\ud83d\\u0061", false)]          // a half with no other
+    [InlineData("^.{2}$", "\\ude00a", false)]
+    [InlineData("^[😀-😎]$", "\\uD83D\\uDE0e", true)]
+    [InlineData("^[😀-😎]$", "\\ud83d\\ude0f", false)]
+    [InlineData("^[😀-😎]$", "\\ud83c\\ude00", false)]
+    [InlineData("^[😀-𠀀]$", "\\ud83d\\uddff", false)]
+    [InlineData("^[😀-𠀀]$", "\\ud83e\\udd00", true)]
+    [InlineData("^[😀-𠀀]$", "\\ud840\\udc00", true)]
+    [InlineData("^[😀-𠀀]$", "\\ud840\\udc01", false)]
+    [InlineData("^[^a]$", "\\udbff\\udfff", true)]
+    [InlineData("^[^a]$", "\\u0000", true)]
+    [InlineData("^[^a]$", "\\u0061", false)]
+    [InlineData("^[^a]$", "\\ud800", false)]
+    [InlineData("^[^a]$", "\\uffff", true)]
+    [InlineData("^(a\\x01|b)$", "a\\u0001", true)]
+    [InlineData("^(a\\x01|b)$", "a", false)]
+    [InlineData("^[^\\x01]$", "\\u0001", false)]
+    [InlineData("^[^\\x01]$", "\\u0002", true)]
+    [InlineData("^[\\u4e00-\\u9fa5]$", "\\u4DFF", false)]
+    [InlineData("^[\\u4e00-\\u9fa5]$", "\\u4e00", true)]
+    [InlineData("^[\\u4e00-\\u9fa5]$", "\\u9fa5", true)]
+    [InlineData("^[\\u4e00-\\u9fa5]$", "\\u9FA6", false)]
+    public void ACharacter_MayBeWrittenByItsNumber(string pattern, string json, bool taken) =>
+        Assert.Equal(taken, TakesJson(Matcher(Pattern(pattern)), json));
+
+    /// <summary>Of a word's letters no model writes one by its number, and a grammar that offered it had twice as many ways on at each: where
+    /// nothing but letters, digits and signs can stand, there is no other way to write them.</summary>
+    [Theory]
+    [InlineData("^[a-z]{3}$", "\\u0061bc", false)]
+    [InlineData("^[A-Z]{2}-\\d+$", "A\\u0042-7", false)]
+    [InlineData("^https?://", "https:\\u002f\\u002f", false)]
+    [InlineData("^[a-zé]{3}$", "\\u0061b\\u00e9", true)]
+    public void Letters_StandForThemselves(string pattern, string json, bool taken) =>
+        Assert.Equal(taken, TakesJson(Matcher(Pattern(pattern)), json));
 
     /// <summary>What has no grammar leaves its string free, and the rest of the schema as it is.</summary>
     [Theory]
@@ -239,7 +297,8 @@ public class SchemaPatternGrammarTests
     [InlineData("^a{,2}$")]
     [InlineData("^+$")]
     [InlineData(@"^\ud83d$")]
-    [InlineData(@"^\u0001$")]
+    [InlineData(@"^(a|\ud83d)$")]     // half of a character among others, too: what its strings are no text can say
+    [InlineData(@"^a[\ud800-\udfff]?$")]
     [InlineData("^a\\")]
     // what an automaton of a sensible size cannot tell apart
     [InlineData("^(a|b)*a(a|b){30}$")]
@@ -308,11 +367,9 @@ public class SchemaPatternGrammarTests
     public void APatternThatHolds_HasNoMorePlaces(string pattern) =>
         Assert.InRange(Grammar.FromJsonSchema("{\"type\":\"string\"," + Pattern(pattern) + "}").RuleCount, 11, 100);
 
-    /// <summary>No text begins that cannot end: neither where only a character that JSON does not write could follow, nor where the
-    /// string is as long as it may be.</summary>
+    /// <summary>No text begins that cannot end, as where the string is as long as it may be.</summary>
     [Theory]
-    [InlineData("^(a\\x01|b)$", "", "a")]
-    [InlineData("^(a\\x01|b)$", "", "bb")]
+    [InlineData("^(ab|b)$", "", "bb")]
     [InlineData("^(ab-|b)$", ",\"maxLength\":2", "a")]
     [InlineData("^a+$", ",\"maxLength\":2", "aaa")]
     public void ATextThatCannotEnd_DoesNotBegin(string pattern, string length, string text)
@@ -321,6 +378,56 @@ public class SchemaPatternGrammarTests
         GrammarState state = Follow(matcher, matcher.InitialState, "\"" + text[..^1]);
         Assert.False(state.IsDead);
         Assert.True(Follow(matcher, state, text[^1..]).IsDead);
+    }
+
+    /// <summary>A question with a long answer has thousands of places, and at each of them several kinds of characters go on to the same
+    /// next one: they count as the one way that they are.</summary>
+    [Theory]
+    [InlineData("^(Answer|Question|Summary|Result): .{1,8000}$", "Answer: yes", "Reply: yes")]
+    [InlineData("^[^<>&'\"]{1,60000}$", "a name", "a <b>")]
+    public void ALongAnswer_IsHeldToItsBeginning(string pattern, string good, string bad)
+    {
+        GrammarMatcher matcher = Matcher(Pattern(pattern));
+        Assert.True(Takes(matcher, good));
+        Assert.False(Takes(matcher, bad));
+    }
+
+    /// <summary>A state of ninety thousand optional characters goes on to as many, at each of the characters that the text behind them tells
+    /// apart. Following them took all of a machine's memory before the pattern was given up.</summary>
+    [Theory]
+    [InlineData("^(.?){90000}", 0)]
+    [InlineData("^(.?){90000}", 3000)]
+    [InlineData("^([a-m]?[g-z]?[0-9]?é?){20000}", 0)]
+    public void AStateOfManyPlaces_IsCountedBeforeItIsFilled(string pattern, int length)
+    {
+        string text = string.Concat(Enumerable.Range(0, length).Select(i => (char)(0x4E00 + i)));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(Takes(Matcher(Pattern(pattern + text + "$")), "anything -"));
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 1L << 30);
+    }
+
+    /// <summary>Beside a long text of its own characters a class stands without another one of them in every state. Written out, thousands of
+    /// scattered characters hundreds of times are gigabytes.</summary>
+    [Fact]
+    public void ManyLargeSets_AreCountedBeforeTheyAreWritten()
+    {
+        string scattered = string.Concat(Enumerable.Range(0, 10_000).Select(i => (char)(0x4E00 + 2 * i))), own = string.Concat(Enumerable.Range(0, 800).Select(i => (char)(0xAC00 + i)));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(Takes(Matcher(Pattern($"^(?:[{scattered}{own[0]}-{own[^1]}]*|{own}#)$")), "anything"));
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 1L << 30);
+    }
+
+    /// <summary>A nullable string keeps its patterns, however many there are.</summary>
+    [Theory]
+    [InlineData("\"pattern\":\"^a\"")]
+    [InlineData("\"allOf\":[{\"pattern\":\"^a\"},{\"pattern\":\"b$\"}]")]
+    public void ANullableString_KeepsItsPatterns(string keywords)
+    {
+        var matcher = new GrammarMatcher(Grammar.FromJsonSchema("{\"type\":[\"string\",\"null\"]," + keywords + "}"));
+        Assert.True(Takes(matcher, "a-b"));
+        Assert.False(Takes(matcher, "b"));
+        Assert.True(Follow(matcher, matcher.InitialState, "null").CanTerminate);
+        Assert.True(Follow(matcher, matcher.InitialState, "7").IsDead);
     }
 
     /// <summary>A pattern that a schema has more than once is compiled once, but for each length of its own.</summary>

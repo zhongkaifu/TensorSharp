@@ -10,6 +10,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -123,6 +125,23 @@ namespace TensorSharp.Runtime.Grammar
         /// <c>root</c> rule.
         /// </summary>
         public static Grammar Parse(string gbnf) => GbnfParser.Parse(gbnf);
+
+        /// <summary>A literal of GBNF: the characters themselves but for what its syntax escapes.</summary>
+        internal static string Literal(string text)
+        {
+            var literal = new StringBuilder(text.Length + 2).Append('"');
+            foreach (char c in text)
+                _ = c switch
+                {
+                    '"' or '\\' => literal.Append('\\').Append(c),
+                    '\n' => literal.Append("\\n"),
+                    '\r' => literal.Append("\\r"),
+                    '\t' => literal.Append("\\t"),
+                    < ' ' or '\x7F' => literal.Append("\\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture)),
+                    _ => literal.Append(c),
+                };
+            return literal.Append('"').ToString();
+        }
 
         /// <summary>
         /// Compile a JSON Schema (or <c>null</c>/empty for "any JSON value") into

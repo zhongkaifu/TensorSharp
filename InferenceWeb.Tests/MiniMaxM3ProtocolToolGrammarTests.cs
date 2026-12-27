@@ -125,6 +125,21 @@ public class MiniMaxM3ProtocolToolGrammarTests
         [Invoke("get_time", Arg("city", "Paris")) + Invoke("magic_int", Arg("ref", "1"))],
     ];
 
+    /// <summary>Enum values are offered as a model writes them: an emoji stood in the grammar as two halves, which no text has.</summary>
+    [Theory]
+    [InlineData("👍", true)]
+    [InlineData("正面", true)]
+    [InlineData("👌", false)]
+    public void EnumValuesOfAnyCharacters_AreOfferedAsTheyAre(string mood, bool offered)
+    {
+        List<ToolFunction> tools = ToolFunction.ParseList("""
+            [{"name": "rate", "parameters": {"type": "object", "properties": {"mood": {"type": "string", "enum": ["正面", "👍"]}}, "required": ["mood"]}}]
+            """);
+        GrammarConstraint constraint = MiniMaxM3ToolGrammar.Compile(tools, MiniMaxM3ToolChoice.Required).NewConstraint(Tokens, false);
+        constraint.AcceptBytes(Encoding.UTF8.GetBytes("</mm:think>" + Open + Invoke("rate", Arg("mood", mood)) + Close));
+        Assert.Equal(offered, constraint.IsComplete && !constraint.IsDead);
+    }
+
     [Theory]
     [MemberData(nameof(LlamaReplies))]
     public void Required_AdmitsWellFormedCallsAndTheyParseBack(string calls)

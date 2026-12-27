@@ -210,6 +210,56 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, "{\"c\": \"red\", \"k\": 8}").Accepted);
     }
 
+    /// <summary>
+    /// The values of an <c>enum</c> and the names of properties are written as they are. .NET's writer puts anything but plain Latin
+    /// letters by its number, and that alone was offered: a model that would have said \u6b63 chose among digits.
+    /// </summary>
+    [Theory]
+    [InlineData("\u6b63\u9762", "\"\u6b63\u9762\"")]
+    [InlineData("don't", "\"don't\"")]
+    [InlineData("R&D <a+b>", "\"R&D <a+b>\"")]
+    [InlineData("😀 caf\u00e9", "\"😀 caf\u00e9\"")]
+    [InlineData("\"C:\\temp\"\n", "\"\\\"C:\\\\temp\\\"\\n\"")]
+    [InlineData("a\u0001\u007f/", "\"a\\u0001\u007f/\"")]
+    public void ANameOrAValue_IsWrittenAsItIs(string text, string json)
+    {
+        string schema = JsonSerializer.Serialize(text);   // (the request may write it by its numbers)
+        var value = Grammar.FromJsonSchema("{\"enum\":[\"other\"," + schema + "]}");
+        Assert.True(Feed(value, json).Complete);
+        Assert.True(Feed(value, "\"other\"").Complete);
+        Assert.True(Feed(Grammar.FromJsonSchema("{\"const\":[1.50,{\"a\":" + schema + "}]}"), "[1.50,{\"a\":" + json + "}]").Complete);
+        var name = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{" + schema + ":{\"type\":\"integer\"}},\"required\":[" + schema + "],\"additionalProperties\":false}");
+        Assert.True(Feed(name, "{" + json + ": 1}").Complete);
+        Assert.Equal(text, JsonDocument.Parse(json).RootElement.GetString());
+    }
+
+    /// <summary>Of a rule of several alternatives the root is one like any other: its first was the only one that a text could begin.</summary>
+    [Fact]
+    public void TheRoot_HasAllOfItsAlternatives()
+    {
+        var g = Grammar.Parse("root ::= \"a\" x | \"b\" | x \"c\" | \"\"\nx ::= \"d\" | \"e\"");
+        foreach (string text in new[] { "ad", "ae", "b", "dc", "ec", "" }) Assert.True(Feed(g, text).Complete, text);
+        foreach (string text in new[] { "a", "d", "bc", "c" }) Assert.False(Feed(g, text).Complete, text);
+        var either = Grammar.FromJsonSchema("{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"},{\"type\":\"null\"}]}");
+        foreach (string text in new[] { "7", "\"seven\"", "null" }) Assert.True(Feed(either, text).Complete, text);
+        Assert.False(Feed(either, "true").Accepted);
+    }
+
+    /// <summary>A reply is an object, whatever else the schema of the document allows: any other is refused at its end.</summary>
+    [Theory]
+    [InlineData("[\"object\",\"null\"]")]
+    [InlineData("[\"null\",\"object\"]")]
+    public void ADocumentThatMayBeNull_IsWrittenAsAnObject(string types)
+    {
+        string schema = "{\"type\":" + types + ",\"properties\":{\"x\":{\"type\":" + types + ",\"properties\":{},\"required\":[],\"additionalProperties\":false}},\"required\":[\"x\"],\"additionalProperties\":false}";
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(StructuredOutputFormat.JsonSchema("s", schema));
+        Assert.True(validation.IsValid, validation.ErrorMessage);
+        var g = Grammar.FromJsonSchema(schema);
+        Assert.False(Feed(g, "null").Accepted);
+        Assert.True(Feed(g, "{\"x\": null}").Complete);
+        Assert.True(Feed(g, "{\"x\": {}}").Complete);
+    }
+
     [Fact]
     public void SchemaCompilerHandlesRecursiveRefs()
     {
@@ -332,6 +382,8 @@ public class GrammarConstrainedDecodingTests
     [InlineData("\"type\":\"array\",\"items\":{\"type\":\"null\"},\"minItems\":1,\"maxItems\":2147483647", "[null, null]", "[]")]
     [InlineData("\"type\":\"string\",\"minLength\":2147483647", null, "\"a\"")]
     [InlineData("\"type\":\"array\",\"minItems\":2147483647", null, "[1]")]
+    [InlineData("\"type\":\"integer\",\"minimum\":9223372036854775807,\"maximum\":9223372036854775807", "9223372036854775807", "7")]
+    [InlineData("\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":-9223372036854774000", "-9223372036854775000", "\"7\"")]
     public void TheHighestCounts_HaveAGrammar(string keywords, string? good, string bad)
     {
         var g = Grammar.FromJsonSchema("{" + keywords + "}");
@@ -350,6 +402,24 @@ public class GrammarConstrainedDecodingTests
         Assert.Throws<GrammarParseException>(() => Grammar.Parse("root ::= [a-z]{1,2000000000}"));
         Assert.Throws<GrammarParseException>(() => Grammar.Parse("root ::= [a-z]{99999999999}"));
         Assert.Throws<GrammarParseException>(() => Grammar.Parse("root ::= " + string.Join(" ", Enumerable.Repeat("[a-z]{0,90000}", 30))));
+    }
+
+    /// <summary>Long texts may use up what the counts of a schema have together. A short list behind them is still a short list, and a short
+    /// pattern is held.</summary>
+    [Fact]
+    public void AShortList_KeepsItsLengthBehindLongTexts()
+    {
+        const int Texts = 8;
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{"
+            + string.Concat(Enumerable.Range(0, Texts).Select(i => $"\"t{i}\":{{\"type\":\"string\",\"maxLength\":100000}},"))
+            + "\"list\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3},\"code\":{\"type\":\"string\",\"pattern\":\"^[A-Z]{3}$\"}},\"required\":["
+            + string.Concat(Enumerable.Range(0, Texts).Select(i => $"\"t{i}\",")) + "\"list\",\"code\"],\"additionalProperties\":false}");
+        Assert.InRange(g.ElementCount, 1, 3_000_000);
+        string texts = "{" + string.Concat(Enumerable.Range(0, Texts).Select(i => $"\"t{i}\": \"a\", "));
+        Assert.True(Feed(g, texts + "\"list\": [1, 2, 3], \"code\": \"ABC\"}").Complete);
+        Assert.False(Feed(g, texts + "\"list\": [1, 2, 3, 4").Accepted);
+        Assert.False(Feed(g, texts + "\"list\": []").Accepted);
+        Assert.False(Feed(g, texts + "\"list\": [1], \"code\": \"AB\"").Accepted);
     }
 
     /// <summary>A definition may have the name of one of the grammar's own rules, which took its place wherever the schema has any value,
@@ -712,6 +782,114 @@ public class GrammarConstrainedDecodingTests
         var c2 = GrammarLibrary.NewConstraint(b, tok);
         Assert.Same(c1.CurrentMask(), c2.CurrentMask());
         Assert.NotSame(c1, c2);
+    }
+
+    /// <summary>
+    /// A client may send another schema with every request, and each kept its grammar and masks as long as the model was loaded: seven
+    /// megabytes a schema. Those that were not used for the longest go; one in use is the same for all of its requests.
+    /// </summary>
+    [Fact]
+    public void GrammarLibrary_KeepsTheSchemasUsedLast()
+    {
+        var tok = new PieceTokenizer("{", "}", "\"", "a", ":", " ", "1");
+        static string Schema(int i) => $"{{\"type\":\"object\",\"properties\":{{\"p{i}\":{{\"type\":\"integer\"}}}},\"required\":[\"p{i}\"],\"additionalProperties\":false}}";
+        GrammarMaskCache used = GrammarLibrary.ForJsonSchema(Schema(0), tok), once = GrammarLibrary.ForJsonSchema(Schema(1), tok);
+        for (int i = 2; i < 3 * GrammarLibrary.MostKept; i++)
+        {
+            _ = GrammarLibrary.ForJsonSchema(Schema(i), tok);
+            Assert.Same(used, GrammarLibrary.ForJsonSchema(Schema(0), tok));
+        }
+        GrammarMaskCache again = GrammarLibrary.ForJsonSchema(Schema(1), tok);
+        Assert.NotSame(once, again);
+        // Who holds one goes on with it.
+        Assert.Equal(GrammarLibrary.NewConstraint(once, tok).CurrentMask(), GrammarLibrary.NewConstraint(again, tok).CurrentMask());
+    }
+
+    [Fact]
+    public void WhatWasUsedLast_StaysWithinItsNumberAndItsSize()
+    {
+        var kept = new LastUsed<int[]>(3, 1000, value => 8 * value[0]);
+        bool Has(string key) => kept.TryGet(key, out _);
+        for (int i = 0; i < 4; i++) kept.Add("k" + i, [1]);
+        Assert.Equal(3, kept.Count);
+        Assert.False(Has("k0"));
+        Assert.True(Has("k1"));      // (used, and so newer than k2)
+        kept.Add("k4", [1]);
+        Assert.False(Has("k2"));
+        Assert.True(Has("k1") && Has("k3"));
+        kept.Add("large", [100]);    // 800 of the 1000, with 24 of the others and the keys
+        Assert.Equal(3, kept.Count);
+        int[] grows = [1];
+        kept.Add("grows", grows);
+        Assert.True(Has("large"));
+        grows[0] = 50;               // what a kept value takes now counts, not what it took at first
+        Assert.True(Has("grows"));
+        Assert.Equal(1, kept.Count);
+        kept.Add("too large", [1000]);
+        Assert.True(Has("too large"));
+        Assert.Equal(1, kept.Count);
+    }
+
+    /// <summary>
+    /// A reply through a counted pattern stands in another state at each character. What a grammar keeps of them is bounded, and dropping
+    /// it all changes nothing: not for a reply that is in the middle, nor for one that begins.
+    /// </summary>
+    [Fact]
+    public void AMaskCacheThatDropsWhatItKept_GivesTheSameMasks()
+    {
+        const int Limit = 40_000;
+        var tok = new PieceTokenizer("{", "}", "\"", "a", "ab", "bcd", "é", "1", "\\", "t", "\"}", "😀", "正面");
+        Grammar grammar = Grammar.FromJsonSchema("{\"type\":\"string\",\"pattern\":\"^(a|b|é).{10,400}[^a]$\"}");
+        var large = new GrammarMaskCache(grammar, GrammarTokenVocabulary.ForTokenizer(tok));
+        var small = new GrammarMaskCache(grammar, GrammarTokenVocabulary.ForTokenizer(tok), Limit);
+        long whole = small.Size;
+        object[] first = OfTheBeginning(large), firstOfSmall = OfTheBeginning(small);
+        GrammarConstraint[] pair = [GrammarLibrary.NewConstraint(large, tok), GrammarLibrary.NewConstraint(small, tok)];
+        GrammarConstraint? behind = null, behindToo = null;
+        string text = "\"" + string.Concat(Enumerable.Repeat("abcdé\\t1a", 30)) + "b\"";
+        for (int i = 0; i < text.Length; i++)
+        {
+            Assert.Equal(pair[0].CurrentMask(), pair[1].CurrentMask());
+            Assert.InRange(small.Size - whole, 0, Limit);
+            if (i == 20) (behind, behindToo) = (pair[0].Fork(), pair[1].Fork());
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(text[i].ToString());
+            foreach (GrammarConstraint one in pair) one.AcceptBytes(bytes);
+        }
+        Assert.All(pair, one => Assert.True(one.IsComplete && !one.IsDead));
+        Assert.True(large.Size - whole > 10 * Limit, $"{large.Size - whole} bytes were kept without the limit");
+        Assert.Equal(behind!.CurrentMask(), behindToo!.CurrentMask());
+        Assert.Equal(GrammarLibrary.NewConstraint(large, tok).CurrentMask(), GrammarLibrary.NewConstraint(small, tok).CurrentMask());
+        // The small one has nothing left, of any kind, of what it kept first.
+        Assert.All(first.Zip(OfTheBeginning(large)), kept => Assert.Same(kept.First, kept.Second));
+        Assert.All(firstOfSmall.Zip(OfTheBeginning(small)), kept => Assert.NotSame(kept.First, kept.Second));
+
+        object[] OfTheBeginning(GrammarMaskCache cache)
+        {
+            GrammarState start = cache.InitialState, inside = cache.Advance(start, '"');
+            PartialUtf8 half = PartialUtf8.Empty;
+            Assert.True(GrammarMatcher.TryFeedByte(ref half, 0xC3, out _, out _));
+            return
+            [
+                inside, cache.GetMask(start), cache.GetMask(inside, half), cache.GetLeadingWhitespaceMask(start),
+                cache.GetDelayedMask(start, PartialUtf8.Empty, new GrammarByteTriggers(["{a"]), 0, 0, tok),
+            ];
+        }
+    }
+
+    /// <summary>A mask cache counts the states that it keeps, and what is memoized on them.</summary>
+    [Fact]
+    public void AMaskCache_CountsItsStates()
+    {
+        var tok = new PieceTokenizer("a", "\"");
+        var cache = new GrammarMaskCache(Grammar.FromJsonSchema("{\"type\":\"string\",\"minLength\":50}"), GrammarTokenVocabulary.ForTokenizer(tok));
+        long before = cache.Size, states = 0;
+        GrammarState state = cache.InitialState;
+        foreach (char c in "\"" + new string('a', 40))
+        {
+            state = cache.Advance(state, c);
+            states += state.Size + 8L * cache.Matcher.ClassCount;
+        }
+        Assert.Equal(states, cache.Size - before);
     }
 
     [Fact]

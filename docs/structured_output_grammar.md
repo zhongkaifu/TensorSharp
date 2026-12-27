@@ -67,7 +67,8 @@ Three pieces, in `TensorSharp.Runtime/Grammar/`:
 
 `JsonSchemaGrammarCompiler.cs` compiles JSON Schema to GBNF, with
 `RegexToGbnf.cs` translating the supported `pattern` subset, and
-`GrammarLibrary.cs` caches the result per (grammar, tokenizer). Tool calls use
+`GrammarLibrary.cs` caches the result per (grammar, tokenizer): the 64 grammars that
+were used last, or those that take 256 MB with their masks. Tool calls use
 the same matcher with a grammar specific to the model's protocol, such as
 [DeepSeek V4.1's DSML](models/deepseek41.md#chat-tools-and-json).
 
@@ -133,7 +134,9 @@ TensorSharp instead borrows the structure xgrammar and outlines use:
   its whole subtree.
 - **A mask cache keyed on the parser state.** JSON generation cycles through a
   handful of states ("expecting a key", "inside a string", "after a comma"), so
-  in steady state producing a mask is a dictionary lookup.
+  in steady state producing a mask is a dictionary lookup. A string with a counted
+  pattern has another state at every character; past 128 MB a grammar's cache
+  starts anew.
 - **A transition memo**, so the trie walk does not re-derive the same character
   transition once per node.
 
@@ -148,6 +151,10 @@ Enforced: `type` (single or union), `enum`, `const`, `properties`, `required`,
 `oneOf`, shallow `allOf`, `$ref`/`$defs` including recursive schemas,
 `minLength`/`maxLength`, `pattern` (regex subset), the `date` / `time` /
 `date-time` / `uuid` formats, and `minimum`/`maximum` on integers.
+
+Property names and the values of `enum` and `const` are offered in their own
+characters (`正面`, `don't`, `R&D`), with a backslash only where JSON needs one. The
+content of a checked reply comes back in the same way.
 
 Refused with a 400, because a context-free grammar cannot express them: `not`,
 `if`/`then`/`else`, `dependentSchemas`, `dependentRequired`, `multipleOf`,
@@ -175,18 +182,23 @@ do several patterns of one string in an `allOf`. A string with both a `pattern` 
 `format` is held to the pattern, which every validator checks. A `time` may have an
 offset or none; a `date-time` has one.
 
+The pattern speaks of the string, and the reply may write it in any way that JSON has:
+`\/` for a slash, `\u00e9` for `é`. Only where nothing but ASCII letters, digits and
+signs can follow must they be written as themselves.
+
 Every copy of a counted part is a rule of the grammar. A `maxLength` or `maxItems`
 above 100,000 is therefore as good as none, and a `minLength` or `minItems` ends
-there; all counts of a schema together have 500,000 copies.
+there. All counts of a schema together have 500,000 copies, and those up to 1,000 have
+400,000 more: a short list keeps its length behind several long texts.
 
 **Anything not modelled is relaxed, never approximated.** An unsupported regex
 construct (lookaround, a backreference, a lazy quantifier, `\b`, `\p{…}`, an anchor
-inside the pattern) widens to an unconstrained string rather than compiling to a
-nearly-right grammar. So does a pattern whose automaton would be too large, such as
-`^(a|b)*a(a|b){30}$`, which has to remember the last 31 characters; one that would be
-too large only together with the string's lengths holds without them. A grammar that is
-too tight is far worse than one that is too loose: it makes valid output unreachable
-and the request fails mid-string.
+inside the pattern, half of a surrogate pair) widens to an unconstrained string rather
+than compiling to a nearly-right grammar. So does a pattern whose automaton would be too
+large, such as `^(a|b)*a(a|b){30}$`, which has to remember the last 31 characters; one
+that would be too large only together with the string's lengths holds without them. A
+grammar that is too tight is far worse than one that is too loose: it makes valid output
+unreachable and the request fails mid-string.
 
 ## Limits worth knowing
 
@@ -228,8 +240,8 @@ and the request fails mid-string.
   grammar could be built, with a block-diffusion model, and when the answer is
   held for its knowledge sources. So is one with `stop` strings, which can cut
   the document short without the finish reason saying so, and one whose schema
-  root allows more than an object (`["object", "null"]`). There its reasoning is
-  not streamed either.
+  root allows more than an object (`["object", "null"]`; the reply is an object
+  all the same). There its reasoning is not streamed either.
 - **`response_format` with `"think": true`** is accepted only on families whose
   protocol declares where the answer starts after reasoning. These include
   Gemma 4, Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Qwen4, LFM3, GPT-OSS,

@@ -95,6 +95,25 @@ namespace TensorSharp.Runtime.Grammar
             }
         }
 
+        /// <summary>About the bytes that the state takes before anything is memoized on it.</summary>
+        internal long Size
+        {
+            get
+            {
+                long size = 128;
+                foreach (int[] stack in Stacks) size += 32 + 4L * stack.Length;
+                return size;
+            }
+        }
+
+        /// <summary>Drop what is memoized on the state.</summary>
+        internal void Forget()
+        {
+            Next = null;
+            WideNext = null;
+            PartialAccepts = PartialAcceptsDeep = null;
+        }
+
         /// <summary>No viable parse remains: nothing can be accepted from here.</summary>
         public bool IsDead => Stacks.Length == 0;
 
@@ -168,6 +187,9 @@ namespace TensorSharp.Runtime.Grammar
         private readonly uint[] _classStarts;
         private readonly ushort[]? _bmpClass;
 
+        /// <summary>The bytes of the table of classes that every matcher has.</summary>
+        internal const int TableBytes = 2 * 0x10000;
+
         /// <summary>Number of code-point classes.</summary>
         internal int ClassCount => _classStarts.Length;
 
@@ -239,27 +261,25 @@ namespace TensorSharp.Runtime.Grammar
         private GrammarState BuildInitialState()
         {
             var stacks = new List<int[]>();
-            int start = _grammar.RuleStart(_grammar.RootRuleId);
-            // Seed with the root rule's first alternate; AdvanceStack expands the
-            // remaining alternates and every reachable non-terminal.
-            var seed = _grammar.IsEndOfSequence(start)
-                ? Array.Empty<int>()
-                : new[] { start };
-            AdvanceStack(seed, stacks);
-            return Canonicalize(stacks);
+            var seen = new HashSet<int[]>(IntArrayComparer.Instance);
+            for (int start = _grammar.RuleStart(_grammar.RootRuleId); ; start++)
+            {
+                AdvanceStack(_grammar.IsEndOfSequence(start) ? Array.Empty<int>() : new[] { start }, stacks, seen);
+                while (!_grammar.IsEndOfSequence(start)) start++;
+                if (_grammar[start].Type != GrammarElementType.Alt) return Canonicalize(stacks);
+            }
         }
 
         /// <summary>
         /// Expand a stack until its top is a terminal (or it is empty),
-        /// pushing every resulting stack into <paramref name="output"/>, some
-        /// perhaps more than once (<see cref="Canonicalize"/> keeps one).
-        /// Mirrors llama.cpp's <c>llama_grammar_advance_stack</c>.
+        /// adding to <paramref name="output"/> every resulting stack that the
+        /// stacks expanded before with the same <paramref name="seen"/> did not
+        /// lead to. Mirrors llama.cpp's <c>llama_grammar_advance_stack</c>.
         /// </summary>
-        private void AdvanceStack(int[] stack, List<int[]> output)
+        private void AdvanceStack(int[] stack, List<int[]> output, HashSet<int[]> seen)
         {
             var todo = new Stack<int[]>();
             todo.Push(stack);
-            var seen = new HashSet<int[]>(IntArrayComparer.Instance);
 
             while (todo.Count > 0)
             {
@@ -316,11 +336,7 @@ namespace TensorSharp.Runtime.Grammar
             // Sorting makes states reached by different expansion orders compare
             // equal, which is what the mask cache depends on.
             stacks.Sort(CompareStacks);
-            var unique = new List<int[]>(stacks.Count);
-            for (int i = 0; i < stacks.Count; i++)
-                if (i == 0 || CompareStacks(stacks[i - 1], stacks[i]) != 0)
-                    unique.Add(stacks[i]);
-            return new GrammarState(unique.ToArray());
+            return new GrammarState(stacks.ToArray());
         }
 
         private static int CompareStacks(int[] a, int[] b)
@@ -437,6 +453,7 @@ namespace TensorSharp.Runtime.Grammar
         public GrammarState AcceptCodePoint(GrammarState state, uint codePoint)
         {
             var next = new List<int[]>();
+            var seen = new HashSet<int[]>(IntArrayComparer.Instance);
             foreach (int[] stack in state.Stacks)
             {
                 if (stack.Length == 0) continue;
@@ -448,7 +465,7 @@ namespace TensorSharp.Runtime.Grammar
                 var reduced = new int[stack.Length - (keep ? 0 : 1)];
                 Array.Copy(stack, reduced, stack.Length - 1);
                 if (keep) reduced[stack.Length - 1] = after;
-                AdvanceStack(reduced, next);
+                AdvanceStack(reduced, next, seen);
             }
             return Canonicalize(next);
         }

@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace TensorSharp.Runtime.Grammar
@@ -115,15 +116,54 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>Most classes a grammar may have for <see cref="GrammarState.Next"/> to be an array (else a dictionary).</summary>
         private const int MaxClassRow = 512;
 
-        /// <summary>Cap on retained masks; each costs vocabSize/8 bytes.</summary>
-        private const int MaxCachedMasks = 4096;
+        /// <summary>
+        /// The bytes of states, transitions and masks that a cache keeps. Past them all go, and are made again as replies need
+        /// them. A mask costs vocabSize/8 bytes and a state inside a string nearly as much; most replies have few of them, but
+        /// one with a counted pattern has others at every character.
+        /// </summary>
+        private const long MostKept = 128L << 20;
+        private readonly long _mostKept;
+        private long _kept;
 
-        public GrammarMaskCache(Grammar grammar, GrammarTokenVocabulary vocab)
+        public GrammarMaskCache(Grammar grammar, GrammarTokenVocabulary vocab) : this(grammar, vocab, MostKept)
+        {
+        }
+
+        internal GrammarMaskCache(Grammar grammar, GrammarTokenVocabulary vocab, long mostKept)
         {
             if (grammar == null) throw new ArgumentNullException(nameof(grammar));
             _vocab = vocab ?? throw new ArgumentNullException(nameof(vocab));
+            _mostKept = mostKept;
             _matcher = new GrammarMatcher(grammar);
-            InitialState = Intern(_matcher.InitialState);
+            InitialState = _matcher.InitialState;
+            _interned[InitialState] = InitialState;
+        }
+
+        /// <summary>About the bytes that the grammar takes, with what the cache keeps for it.</summary>
+        internal long Size => Volatile.Read(ref _kept) + 8L * _matcher.Grammar.ElementCount + GrammarMatcher.TableBytes;
+
+        /// <summary>Count <paramref name="bytes"/> about to be kept. (States that are in use stay good without the cache: a
+        /// constraint goes on from its own.)</summary>
+        private void Keep(long bytes)
+        {
+            if (_kept + bytes > _mostKept)
+            {
+                _interned.Clear();
+                _masks.Clear();
+                _partialMasks.Clear();
+                _delayedMasks.Clear();
+                _leadingMasks.Clear();
+                InitialState.Forget();
+                _interned[InitialState] = InitialState;
+                _kept = 0;
+            }
+            Volatile.Write(ref _kept, _kept + bytes);
+        }
+
+        private ulong[] KeepMask<TKey>(Dictionary<TKey, ulong[]> masks, TKey key, ulong[] mask) where TKey : notnull
+        {
+            Keep(8L * mask.Length);
+            return masks[key] = mask;
         }
 
         public GrammarState InitialState { get; }
@@ -133,6 +173,7 @@ namespace TensorSharp.Runtime.Grammar
         private GrammarState Intern(GrammarState state)
         {
             if (_interned.TryGetValue(state, out GrammarState? existing)) return existing;
+            Keep(state.Size);
             _interned[state] = state;
             return state;
         }
@@ -153,13 +194,18 @@ namespace TensorSharp.Runtime.Grammar
             int cls = _matcher.ClassOf(codePoint);
             if (_matcher.ClassCount <= MaxClassRow)
             {
-                GrammarState?[] row = state.Next ??= new GrammarState?[_matcher.ClassCount];
+                if (state.Next is not { } row)
+                {
+                    Keep(8L * _matcher.ClassCount);
+                    row = state.Next = new GrammarState?[_matcher.ClassCount];
+                }
                 return row[cls] ??= Intern(_matcher.AcceptCodePoint(state, codePoint));
             }
 
             var wide = state.WideNext ??= new Dictionary<int, GrammarState>();
             if (wide.TryGetValue(cls, out GrammarState? next)) return next;
             next = Intern(_matcher.AcceptCodePoint(state, codePoint));
+            Keep(32);
             wide[cls] = next;
             return next;
         }
@@ -171,18 +217,21 @@ namespace TensorSharp.Runtime.Grammar
         {
             int slot = GrammarMatcher.PartialSlot(partial);
             if (slot < 0) return _matcher.AcceptsPartial(state, partial);
-            byte[] memo;
-            if (slot < GrammarMatcher.PartialSlots) memo = state.PartialAccepts ??= new byte[GrammarMatcher.PartialSlots];
-            else
-            {
-                memo = state.PartialAcceptsDeep ??= new byte[GrammarMatcher.DeepPartialSlots];
-                slot -= GrammarMatcher.PartialSlots;
-            }
+            bool deep = slot >= GrammarMatcher.PartialSlots;
+            if (deep) slot -= GrammarMatcher.PartialSlots;
+            byte[] memo = (deep ? state.PartialAcceptsDeep : state.PartialAccepts) ?? NewMemo(state, deep);
             byte known = memo[slot];
             if (known != 0) return known == 1;
             bool accepts = _matcher.AcceptsPartial(state, partial);
             memo[slot] = accepts ? (byte)1 : (byte)2;
             return accepts;
+        }
+
+        private byte[] NewMemo(GrammarState state, bool deep)
+        {
+            var memo = new byte[deep ? GrammarMatcher.DeepPartialSlots : GrammarMatcher.PartialSlots];
+            Keep(memo.Length);
+            return deep ? state.PartialAcceptsDeep = memo : state.PartialAccepts = memo;
         }
 
         /// <summary>The mask of <paramref name="state"/> (and <paramref name="partial"/>) if it is cached already, else null:
@@ -244,10 +293,7 @@ namespace TensorSharp.Runtime.Grammar
                 // down each branch and abandoning a subtree the moment its prefix
                 // stops being derivable.
                 Walk(state, PartialUtf8.Empty, mask);
-
-                if (_masks.Count >= MaxCachedMasks) _masks.Clear();
-                _masks[state] = mask;
-                return mask;
+                return KeepMask(_masks, state, mask);
             }
         }
 
@@ -260,8 +306,7 @@ namespace TensorSharp.Runtime.Grammar
                 if (_partialMasks.TryGetValue(key, out ulong[]? cached)) return cached;
                 var mask = new ulong[_vocab.MaskWords];
                 Walk(state, partial, mask);
-                if (_partialMasks.Count >= MaxCachedMasks) _partialMasks.Clear();
-                return _partialMasks[key] = mask;
+                return KeepMask(_partialMasks, key, mask);
             }
         }
 
@@ -310,8 +355,7 @@ namespace TensorSharp.Runtime.Grammar
                     }
                     if (!allowed) mask[id >> 6] &= ~(1UL << (id & 63));
                 }
-                if (_delayedMasks.Count >= MaxCachedMasks) _delayedMasks.Clear();
-                return _delayedMasks[key] = mask;
+                return KeepMask(_delayedMasks, key, mask);
             }
         }
 
@@ -386,8 +430,7 @@ namespace TensorSharp.Runtime.Grammar
                 if (_leadingMasks.TryGetValue(state, out ulong[]? cached)) return cached;
                 var mask = new ulong[_vocab.MaskWords];
                 DescendLeading(0, state, mask);
-                if (_leadingMasks.Count >= MaxCachedMasks) _leadingMasks.Clear();
-                return _leadingMasks[state] = mask;
+                return KeepMask(_leadingMasks, state, mask);
             }
         }
 
