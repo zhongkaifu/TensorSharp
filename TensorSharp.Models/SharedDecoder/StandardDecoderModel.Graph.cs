@@ -3623,8 +3623,8 @@ namespace TensorSharp.Models
             // The ranks prune the rows the head does not read as one device does: one decision from rank 0's step, which every
             // rank applies, so their partials and the all-reduces that sum them keep one shape. The vocabulary-split head picks
             // each sequence's last row from the step's rows (EmitVocabSplitHead): the KV-shared tail's cut prunes the step's rows
-            // with the stream (GraphStep.PruneToLastRows), the last layer's feed-forward cut leaves them, so that head runs
-            // the last layer's feed-forward over every row.
+            // with the stream (GraphStep.PruneToLastRows), the last layer's cut does for the runtime's own experts and does not
+            // for a dense feed-forward, so that head runs the last layer's feed-forward over every row.
             bool vocabHead = _vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits;
             RowPruning pruning = PlanRowPruning(lead, request, span.From, span.To, span.Head, headReadsCutStream: !vocabHead);
             // A family's row replay (RowReplay) cuts every rank's rows alike inside its replay layer, as one device's: the same

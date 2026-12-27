@@ -276,8 +276,10 @@ The n-gram history (the last `ngram − 1` tokens per request) is slot state. It
 
 On ggml_metal a step's graph starts without its rows, which are read from the table's file while the layers before the one that owns
 PLE run, and those of a prompt's next step are read behind them. Nothing can be read ahead of a prompt's first step: an M5 Pro waited
-176 ms for the rows of 4,096 tokens of new text. A lone prompt therefore computes a first part of an eighth of a step while the
-others' rows are read (`PromptHeadTokens`, asked by the scheduler), unless enough of them are still in memory from an earlier text.
+176 ms for the rows of 4,096 tokens of new text. A lone prompt therefore computes a first part while the others' rows are read
+(`PromptHeadTokens`, asked by the scheduler): an eighth of its first step, or the tokens that would have a short step of their own at
+its end (up to three eighths). None where a checkpoint's boundary ends the first step before half its size, or where the rows are
+still in memory from an earlier text.
 
 ### 2.5 MoE with host seams and tiers in a program
 

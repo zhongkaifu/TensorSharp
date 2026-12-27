@@ -97,7 +97,8 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
 
     /// <summary>The step that ends a prompt computes its last layer's experts for the row the head reads where the device holds them.
     /// A host's take every row of the prompt: a few run as a decode step's there, without the low-ranked routes to experts the tier
-    /// misses. So do those whose routes are being counted for a later load's tiers.</summary>
+    /// misses. So do those whose routes are being counted for a later load's tiers, in the steps before that one too, whose stream
+    /// nobody reads.</summary>
     [GgmlFact(BackendType.GgmlCpu)]
     public void PromptsLastExperts_AreCutOnTheDeviceAlone_Cpu() => PromptsLastExperts(BackendType.GgmlCpu);
 
@@ -112,11 +113,15 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
 
     private void PromptsLastExperts(BackendType backend)
     {
-        (int Cut, long Routes) Last(Action configure, bool counted)
+        (int Cut, long Routes) Last(Action configure, bool counted, int steps = 1)
         {
             int cut = 0;
             long routes = 0;
-            Run(backend, configure, LongPrompt, [], counted ? model => model.RecordDeviceRoutesForTests(true) : null, model =>
+            Run(backend, configure, LongPrompt, [], model =>
+            {
+                if (steps > 1) ((StandardDecoderModel)model).PromptChunkTokensForTests = LongPrompt.Length / steps;
+                if (counted) model.RecordDeviceRoutesForTests(true);
+            }, model =>
             {
                 cut = ((StandardDecoderModel)model).LastLayerPrunedSteps;
                 routes = model.RoutingCountsForTests(model.Config.NumLayers - 1) is ulong[] counts ? (long)counts.Aggregate(0UL, (a, c) => a + c) : 0;
@@ -128,6 +133,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         Assert.Equal((1, 0), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: false));   // the last four stay on the device
         Assert.Equal((0, every), Last(MoeCpuOffloadConfig.SetAllLayers, counted: false));
         Assert.Equal((0, every), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: true));
+        Assert.Equal((0, every), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: true, steps: 4));
     }
 
     private void OffloadedExperts(BackendType backend)

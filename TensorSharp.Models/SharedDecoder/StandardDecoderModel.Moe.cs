@@ -39,6 +39,9 @@ namespace TensorSharp.Models
         /// <summary>Routed experts a MoE layer holds (tests size tiers from it).</summary>
         internal int ExpertCountForTests => _numExperts;
 
+        /// <summary>Whether <paramref name="layer"/> has routed experts (known once the weights loaded).</summary>
+        private protected bool HasRoutedExperts(int layer) => _moeLayer[layer];
+
         /// <summary>Routed experts a MoE layer holds (known once the weights loaded).</summary>
         private protected int ExpertCount => _numExperts;
 

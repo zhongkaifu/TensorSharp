@@ -1286,13 +1286,13 @@ namespace TensorSharp.Runtime.Scheduling
         private void SoloPrefillStep(SequenceState seq, int promptUncomputed, ref int cap, ref int tokenBudget)
         {
             if (_soloPrefillPolicy == null || promptUncomputed <= 0) return;
-            int step = _soloPrefillPolicy.PreferredSoloPrefillTokens(seq.NumComputedTokens, promptUncomputed), own = 0;
+            int step = _soloPrefillPolicy.PreferredSoloPrefillTokens(seq.NumComputedTokens, promptUncomputed);
             if (step <= 0)
             {
-                if (seq.FirstScheduledAt != null || CanonicalPrefillChunk > 0) return;
-                own = Math.Min(cap, tokenBudget);
-                step = own > 0 && _soloPrefillPolicy.TakesPromptHeads ? _soloPrefillPolicy.PromptHeadTokens(seq.PromptTokens, seq.NumComputedTokens, own) : 0;
-                if (step <= 0 || step >= Math.Min(own, promptUncomputed)) return;
+                if (seq.FirstScheduledAt != null || CanonicalPrefillChunk > 0 || !_soloPrefillPolicy.TakesPromptHeads) return;
+                int own = Math.Min(cap, tokenBudget), first = AlignSharedPrefixBoundary(seq, Math.Min(own, promptUncomputed));
+                step = first > 0 ? _soloPrefillPolicy.PromptHeadTokens(seq.PromptTokens, seq.NumComputedTokens, first, own) : 0;
+                if (step <= 0 || step >= first) return;
             }
             // Image rows replace token embeddings inside the call, which a model
             // that pipelines its prefill runs one micro-batch at a time: such a
@@ -1301,7 +1301,6 @@ namespace TensorSharp.Runtime.Scheduling
             foreach (var span in seq.MediaSpans)
                 if (span.Start < s1 && span.End > s0) return;
             cap = step;
-            seq.NextPromptStep = own;
             tokenBudget = Math.Max(tokenBudget, step);
         }
 
@@ -1311,7 +1310,7 @@ namespace TensorSharp.Runtime.Scheduling
             ref int tokenBudget, SchedulerOutput output)
         {
             int cap = CanonicalPrefillChunk > 0 ? CanonicalPrefillChunk : alone ? soloPrefillCap : int.MaxValue;
-            seq.NextPromptStep = 0;
+            seq.NextPromptStep = alone ? Math.Min(cap, tokenBudget) : 0;
             if (alone) SoloPrefillStep(seq, uncomputed, ref cap, ref tokenBudget);
             int desired = Math.Min(uncomputed, cap), available = Math.Min(tokenBudget, atMost);
             int want;

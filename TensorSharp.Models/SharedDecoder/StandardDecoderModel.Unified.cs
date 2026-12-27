@@ -95,7 +95,7 @@ namespace TensorSharp.Models
         public virtual bool TakesPromptHeads => false;
 
         /// <inheritdoc cref="ISoloPrefillBudgetModel.PromptHeadTokens"/>
-        public virtual int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int step) => 0;
+        public virtual int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int first, int step) => 0;
 
         /// <inheritdoc />
         /// <remarks>What bounds a lone prompt's step on MLX and direct CUDA (<see cref="PreferredSoloPrefillTokens"/>): the rows'

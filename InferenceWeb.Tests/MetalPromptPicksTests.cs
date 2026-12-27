@@ -29,8 +29,13 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
     /// <summary>Where the pools' keys stand: rows of a cache that a table names, one behind the other in a cache, or floats made in the graph.</summary>
     public enum Keys { Listed, Strided, Pooled }
 
-    /// <summary>What a row sees of the pools: those before it, given by the pattern or by the values, or any, with something added to the scores.</summary>
-    public enum Seen { Causal, CausalValues, Added }
+    /// <summary>What a row sees of the pools: those before it, given by the pattern (of all, or from a floor on) or by the values, or any,
+    /// with something added to the scores, infinities among it or not.</summary>
+    public enum Seen { Causal, CausalFrom, CausalValues, Added, AddedWithInfinities }
+
+    private static bool Adds(Seen seen) => seen is Seen.Added or Seen.AddedWithInfinities;
+
+    private const int Floor = 2900;
 
     private sealed record Index(int Dims, int Heads, int Rows, int Pools, int PoolCells, int Start, int Top)
     {
@@ -40,12 +45,14 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     [InlineData(4, 300, 7680, 4, 30500, 512, Keys.Listed, Seen.Causal, 2)]
     [InlineData(4, 300, 7680, 4, 30500, 512, Keys.Listed, Seen.CausalValues, 2)]
+    [InlineData(4, 300, 7680, 4, 30500, 512, Keys.Listed, Seen.CausalFrom, 2)]
     [InlineData(4, 700, 640, 4, 1800, 512, Keys.Listed, Seen.Causal, 2)]        // rows that see fewer pools than they may pick, and more
     [InlineData(3, 97, 5001, 4, 19900, 512, Keys.Strided, Seen.Causal, 2)]
     [InlineData(8, 65, 2100, 2, 4150, 300, Keys.Pooled, Seen.Causal, 2)]
     [InlineData(1, 17, 3000, 4, 12000, 1024, Keys.Listed, Seen.Causal, 2)]
     [InlineData(4, 130, 4000, 4, 0, 512, Keys.Listed, Seen.Added, 2)]           // some rows with fewer pools than they may pick
     [InlineData(2, 64, 9000, 4, 35990, 512, Keys.Pooled, Seen.Added, 2)]
+    [InlineData(4, 97, 9000, 4, 35990, 512, Keys.Listed, Seen.AddedWithInfinities, 2)]   // fewer of them than a row picks, and more
     [InlineData(1, 140, 9000, 4, 35900, 512, Keys.Strided, Seen.Causal, 0)]     // so few different scores that their order alone decides
     [InlineData(4, 1000, 15360, 4, 60500, 512, Keys.Listed, Seen.Causal, 2)]    // more scores than are kept at a time
     public void TheBestPoolsOfEveryRowArePicked(int heads, int rows, int pools, int poolCells, int start, int top, Keys keys, Seen seen, int largest)
@@ -136,11 +143,13 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
             Mask = new Half[s.Pools * s.Rows];
             for (int r = 0; r < s.Rows; r++)
             {
-                int sees = Math.Min(s.Pools, (s.Start + r + 1) / s.PoolCells);
-                bool few = seen == Seen.Added && r % 11 == 5;
+                int sees = Math.Min(s.Pools, (s.Start + r + 1) / s.PoolCells), from = seen == Seen.CausalFrom ? Floor : 0;
+                bool few = Adds(seen) && r % 11 == 5;
                 for (int p = 0; p < s.Pools; p++)
-                    Mask[r * s.Pools + p] = seen != Seen.Added ? p < sees ? Half.Zero : Half.NegativeInfinity
+                    Mask[r * s.Pools + p] = !Adds(seen) ? p >= from && p < sees ? Half.Zero : Half.NegativeInfinity
                         : rng.Next(few ? 40 : 3) != (few ? 1 : 0) ? few ? Half.NegativeInfinity : (Half)(rng.Next(5) * 0.5f - 1f) : few ? Half.One : Half.NegativeInfinity;
+                if (seen == Seen.AddedWithInfinities && r % 3 != 0)
+                    for (int p = rng.Next(20); p < s.Pools; p += 1 + rng.Next(r % 3 == 1 ? 60 : 20)) Mask[r * s.Pools + p] = Half.PositiveInfinity;
             }
         }
     }
@@ -220,8 +229,13 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
         {
             int query = Leaf(GraphFormat.F32, [s.Dims, s.Heads, s.Rows], i => runs[i].X.Queries);
             int weights = Leaf(GraphFormat.F32, [s.Heads, s.Rows], i => runs[i].X.Weights);
-            object Pattern(int i, int cells, int block) => new CausalMaskInput(cells, runs[i].S.Start, s.Rows, 0, block);
-            int visible = Leaf(GraphFormat.F16, [s.Pools, s.Rows], i => seen == Seen.Causal ? Pattern(i, s.Pools, s.PoolCells) : runs[i].X.Mask);
+            object Pattern(int i, int cells, int block, int floor = 0) => new CausalMaskInput(cells, runs[i].S.Start, s.Rows, floor, block);
+            int visible = Leaf(GraphFormat.F16, [s.Pools, s.Rows], i => seen switch
+            {
+                Seen.Causal => Pattern(i, s.Pools, s.PoolCells),
+                Seen.CausalFrom => Pattern(i, s.Pools, s.PoolCells, Floor),
+                _ => runs[i].X.Mask,
+            });
             // A cache with the pools' keys in the second half of the rows that `order` says.
             int key;
             switch (keys)
@@ -247,7 +261,7 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
             }
             int score = g.Op(GraphOp.LightningIndexer, [query, key, weights, visible]);
             int picks = g.Op(GraphOp.TopK, [score], [s.Top]);
-            int mask = Leaf(GraphFormat.F16, [s.Cells, s.Rows], i => seen == Seen.Added ? new CausalMaskInput(s.Cells, s.Cells, s.Rows, 0) : Pattern(i, s.Cells, 1));
+            int mask = Leaf(GraphFormat.F16, [s.Cells, s.Rows], i => Adds(seen) ? new CausalMaskInput(s.Cells, s.Cells, s.Rows, 0) : Pattern(i, s.Cells, 1));
             int cells = Leaf(GraphFormat.I32, [s.PoolCells, s.Pools], _ => Enumerable.Range(0, s.Cells).ToArray());
             int last = Leaf(GraphFormat.I32, [tail, s.Rows], i =>
             {

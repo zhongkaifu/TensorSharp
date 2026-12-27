@@ -28,11 +28,12 @@ namespace TensorSharp.Runtime.Scheduling
         bool TakesPromptHeads => false;
 
         /// <summary>How many of the tokens of a lone <paramref name="prompt"/> from <paramref name="start"/>, where it begins, run as a
-        /// step ahead of the scheduler's own of <paramref name="step"/> tokens; 0 (the default) for none. For a model that reads host
+        /// step ahead of the scheduler's own; 0 (the default) for none. Those have <paramref name="step"/> tokens, the first of them
+        /// <paramref name="first"/>: fewer where the prompt ends there, or a checkpoint's boundary cuts it. For a model that reads host
         /// data for a prompt's rows: its device waits for the whole first step's, which nobody could name to it before
         /// (<see cref="IModelArchitecture.PrepareNextPrefillChunk"/>), and these are computed while it reads the others'. Asked once a
         /// request, before its first step, where the model has no step of its own there.</summary>
-        int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int step) => 0;
+        int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int first, int step) => 0;
 
         /// <summary>Prompt tokens too few to be worth a prefill step of their own: a public
         /// shared-prefix checkpoint boundary at most this far past the prefix a request reused from

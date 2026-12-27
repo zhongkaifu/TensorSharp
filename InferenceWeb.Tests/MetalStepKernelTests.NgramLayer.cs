@@ -50,6 +50,8 @@ public sealed partial class MetalStepKernelTests
                 float[] x = Normal(rng, width * rows), key = Normal(rng, width * rows, 3), value = Normal(rng, n * rows, 0.7);
                 Array.Clear(x, 3 * width + n, n);       // a stream of zeros, whose score is none: the gate is a half
                 Array.Clear(value, 5 * n, n);           // and a row without a value
+                Array.Clear(x, 6 * width, n);           // and one with a score below the floor, which its gate takes
+                (x[6 * width], key[6 * width]) = (1, 1e-5f);
                 float[][] y = null;
                 Assert.Equal(2, Taken(() => y = Step(
                     [(GraphFormat.F32, [width], keyGamma), (GraphFormat.F32, [width], streamGamma), (GraphFormat.F32, [width], gatedGamma), (GraphFormat.F32, [width, taps], tap),

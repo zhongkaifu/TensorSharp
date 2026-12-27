@@ -115,6 +115,17 @@ namespace
             NSError* error = nil;
             s.library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsgPromptPicksSource] options:options error:&error];
             if (s.library == nil) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "the kernels do not compile");
+            // Those of Qwen4's index, made now: a device without room for them keeps ggml's ops from its first graph on.
+            ggml_tensor q{}, keys{}, rows{};
+            q.ne[1] = 4;
+            keys.type = GGML_TYPE_F16;
+            tsg::MetalPromptPicks usual;
+            usual.q = &q;
+            usual.keys = &keys;
+            usual.rows = &rows;
+            for (const char* name : { "tsg_prompt_picks_queries", "tsg_prompt_picks_keys" }) pipeline(s, name, usual, false, kPackThreads);
+            pipeline(s, "tsg_prompt_picks_score", usual, false, kScoreThreads);
+            pipeline(s, "tsg_prompt_picks_top", usual, false, kTopThreads);
         }
         catch (const std::exception& e)
         {

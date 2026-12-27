@@ -471,8 +471,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// which for a request continuing an adopted cache is not at token zero.</summary>
         internal bool PrefillReservationTaken { get; set; }
 
-        /// <summary>The tokens of the prompt's step after the planned one, where that one is a first part of its own
-        /// (<see cref="ISoloPrefillBudgetModel.PromptHeadTokens"/>); 0: about as many as the planned one's.</summary>
+        /// <summary>The tokens a lone prompt's step after the planned one has: the scheduler's own, though the planned one ends at a
+        /// checkpoint's boundary or is a first part (<see cref="ISoloPrefillBudgetModel.PromptHeadTokens"/>). 0 for a prompt beside
+        /// others: about as many as the planned one's.</summary>
         internal int NextPromptStep { get; set; }
 
         /// <summary>The slot this request adopted at admission is its conversation's kept state itself, donated by the prefix

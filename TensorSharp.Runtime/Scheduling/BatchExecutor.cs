@@ -5241,7 +5241,7 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         /// <summary>The prompt's chunk after the one of <paramref name="width"/> tokens about to run, of the same width (or of the
-        /// scheduler's own, behind a first part of the prompt: <see cref="SequenceState.NextPromptStep"/>), as a
+        /// scheduler's own step, where that is larger: <see cref="SequenceState.NextPromptStep"/>), as a
         /// hint: a model can prepare its host work while this chunk computes
         /// (<see cref="IModelArchitecture.PrepareNextPrefillChunk"/>; it checks the chunk it is given).</summary>
         private void HintNextPrefillChunk(SequenceState seq, int width)

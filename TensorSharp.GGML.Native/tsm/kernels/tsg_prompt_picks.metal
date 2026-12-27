@@ -202,7 +202,7 @@ kernel void tsg_prompt_picks_top(constant TsgPicksArgs& a [[buffer(0)]], device 
     const float2 ends = team.range(low, high);
     const uint kept = atomic_load_explicit(counters, memory_order_relaxed);
     bool settled = false;
-    if (kept <= a.top && !(from > -INFINITY)) {           // all it sees
+    if (kept <= a.top && from == -INFINITY) {             // all it sees (`from` is no number where the sample held infinities)
         for (uint i = tid; i < a.top; i += kThreads) out[i] = i < kept ? int(pool[i]) : -1;
         return;
     }

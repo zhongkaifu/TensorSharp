@@ -75,8 +75,8 @@ namespace TensorSharp.Models
         protected override bool GgmlCudaBackendFusions => true;
 
         /// <summary>The step that ends a prompt runs its last layer's experts, their hyper-connections and the final mixer on the
-        /// rows the head reads only.</summary>
-        protected override bool PrunesLastLayerRows => true;
+        /// rows the head reads only. (A dense last layer's cut would leave the step its rows, which the hyper-connections go by.)</summary>
+        protected override bool PrunesLastLayerRows => HasRoutedExperts(Config.NumLayers - 1);
 
         protected override bool UseNativeFp4BatchedDecode =>
             UseCudaNvfp4Decode && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null;
@@ -1195,11 +1195,11 @@ namespace TensorSharp.Models
         /// there: a first step with fewer new tokens than half of one stays whole, since its rows take no longer, and tokens that would
         /// have a round of their own at the prompt's end go first instead.
         /// </summary>
-        public override int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int step)
+        public override int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int first, int step)
         {
-            int remaining = prompt.Count - start, head = Math.Clamp(remaining / 8 / 32 * 32, step / 16, step / 8), last = remaining % step;
-            if (remaining < step / 2 || head <= SmallChunkRows || NewTextTokens(prompt, start, Math.Min(remaining, step)) < step / 2) return 0;
-            return remaining > step && last > head && last <= 3 * head ? last : head;
+            int head = Math.Clamp(first / 8 / 32 * 32, step / 16, step / 8), last = first < step ? 0 : (prompt.Count - start) % step;
+            if (first < step / 2 || head <= SmallChunkRows || NewTextTokens(prompt, start, first) < step / 2) return 0;
+            return last > head && last <= 3 * head ? last : head;
         }
 
         /// <summary>About how many of <paramref name="count"/> tokens of <paramref name="prompt"/> from <paramref name="start"/> need rows
