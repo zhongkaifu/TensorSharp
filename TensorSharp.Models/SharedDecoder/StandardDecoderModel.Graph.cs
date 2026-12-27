@@ -796,6 +796,11 @@ namespace TensorSharp.Models
         /// <summary>The widest verify window a sequence advances (and records) instead of tracing each time.</summary>
         private protected const int MaxAdvancedWindowRows = 8;
 
+        /// <summary>The widest window that runs as its kept step moved on: <see cref="MaxAdvancedWindowRows"/> where a kept step holds
+        /// a device recording of its width, every replayable one where it is its plan alone. The rows a prompt lookup proposes come
+        /// in windows of up to 16, and a trace of one is some 5% of its step on a fast GPU (Qwen4-35B-A3B: 1.4 of 28.5 ms).</summary>
+        private int WidestAdvancedWindow => GraphExecutor is IDecodeCaptureExecutor ? MaxAdvancedWindowRows : SmallChunkRows;
+
         /// <summary>What else, beyond the rows, counts and outputs, decides what a step emits: a family whose graph
         /// depends on where its sequences are (QSA selects past its budget) names it, so a streamed step never frees
         /// nodes by the last readers of a template emitted the other way.</summary>
@@ -874,6 +879,12 @@ namespace TensorSharp.Models
         private readonly Dictionary<string, List<DecodeReplay>> _decodeReplays = new(StringComparer.Ordinal);
         internal bool SingleDecodeAffinityForTests { get; set; }
         private long _graphEpoch;   // bumped whenever cached graphs are dropped
+
+        /// <summary>The kinds of replayable steps (what they emit, their rows and sequences) whose last trace found a kept plan.</summary>
+        private readonly HashSet<(string Shape, int Rows, int Sequences)> _tracesFindPlans = new();
+
+        /// <summary>Steps traced for their signature alone that found no plan and were traced again (tests).</summary>
+        internal int SignatureTracesRepeated { get; private set; }
 
         private DecodeReplay FindDecodeReplay(string shape, Slot[] slots, DFlashFollowPlan followDFlash)
         {
@@ -1652,7 +1663,7 @@ namespace TensorSharp.Models
                 deltas[s] = starts[s] - r.Starts[s];
                 // What the kept graph binds: the same caches and states (a batched step may hand them in another slot
                 // object), the same capacity and rotary offset.
-                if ((deltas[s] < 1 && !ring) || !ReferenceEquals(slot.K, r.K[s]) || !ReferenceEquals(slot.V, r.V[s])
+                if ((deltas[s] < r.Step.LeastAdvance && !ring) || !ReferenceEquals(slot.K, r.K[s]) || !ReferenceEquals(slot.V, r.V[s])
                     || !ReferenceEquals(slot.Recurrent, r.Recurrent[s]) || slot.Capacity != r.Capacity[s] || slot.RopeDelta != r.RopeDelta[s])
                     return false;
             }
@@ -2666,14 +2677,14 @@ namespace TensorSharp.Models
             CachedGraph graph = null;
             owned = false;
             outputs = default;
-            // A decode step, or a verify window of up to 8 rows a sequence (its recurrent snapshots indexed by row, not by
-            // position), runs as the kept step of its width advanced to its positions; each width keeps its own.
+            // A decode step, or a verify window (its recurrent snapshots indexed by row, not by position), runs as the kept step of
+            // its width advanced to its positions; each width keeps its own.
             Tensor[] advancing = advanceInputs ?? (advanceHidden != null ? new[] { advanceHidden } : null);
             // An adapter's step advances too where the graphs apply it (its kept step binds the adapter's factors, keyed by it).
             bool advance = replayable && advancing != null && !deviceOutputs && DecodeStepsAdvance
                 && !DecodeAdvanceDisabled && (StepAdapter == null || AppliesTextLoraInGraphs) && GraphExecutor.Capabilities.Replays
                 && counts.Length > 0 && counts[0] >= 1
-                && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots)
+                && counts[0] <= WidestAdvancedWindow && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots)
                 // (Not the forward that carries media rows: a kept step's masks and stream input are another forward's.)
                 && !CarriesMedia(rows, slots.Length);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
@@ -2725,14 +2736,18 @@ namespace TensorSharp.Models
                         return graph;
                     }
                 }
-                // One trace serves both: its signature finds a kept plan, and its program is built where none is kept.
+                // One trace serves both: its signature finds a kept plan, and its program is built where none is kept. While the
+                // steps of its kind find their plans, one is traced for its signature alone (keeping the nodes is a quarter of a
+                // trace), and once more with them where it finds none.
                 bool timed = StepPhaseLog || _inWarmup;
                 long traceStart = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record: true)
-                    { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
-                outputs = emit(step);
-                if (replayable)
+                (string, int, int) traced = (shape, rows, slots.Length);
+                for (bool record = !replayable || !_tracesFindPlans.Contains(traced); ; record = true)
                 {
+                    step = new GraphStep(this, rows, slots, first, counts, starts, replayable, snapshots, record)
+                        { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors };
+                    outputs = emit(step);
+                    if (!replayable) break;
                     if (_graphCache.TryGetValue(step.Signature, out graph))
                     {
                         _graphLru.Remove(step.Signature);
@@ -2743,9 +2758,16 @@ namespace TensorSharp.Models
                     else graph = TakeMovedGraph(step);
                     if (graph != null)
                     {
+                        _tracesFindPlans.Add(traced);
                         step.AdoptReads(graph);
                         if (StepPhaseLog) _stepTraceTicks += System.Diagnostics.Stopwatch.GetTimestamp() - traceStart;
+                        break;
                     }
+                    _tracesFindPlans.Remove(traced);
+                    if (record) break;
+                    step.Dispose();
+                    step = null;
+                    SignatureTracesRepeated++;
                 }
                 if (graph == null)
                 {
@@ -7246,6 +7268,11 @@ namespace TensorSharp.Models
             /// densely only within its budget); an advance past it is refused.</summary>
             internal void LimitAdvance(int start, int maxStart, int sequence) => (_advanceLimits ??= new()).Add((start, maxStart, sequence));
 
+            /// <summary>The fewest positions an advance moves a sequence on: one, or none for a step that writes no rows - the tokens
+            /// of one draft of an assistant that reads the trunk's cache alone (Gemma 4's) all stand at the trunk's length, and each
+            /// but the first had been traced, a tenth of its time.</summary>
+            internal int LeastAdvance => _inputMeta.Exists(m => m.Kind == InputKind.WriteRows) ? 1 : 0;
+
             /// <summary>Rewrite this step's inputs for every row one position on, with <paramref name="hidden"/> as its
             /// rows (its row inputs in order; one tensor binds them all): positions and write rows plus one, decode masks
             /// one column wider (each must stay inside its window and every limit honored: false, nothing changed, when
@@ -7267,21 +7294,21 @@ namespace TensorSharp.Models
                 bool uniform = true;
                 foreach (int d in deltas)
                 {
-                    if (d < 1) return false;
+                    if (d < LeastAdvance) return false;
                     uniform &= d == deltas[0];
                 }
                 // A sequence's input moves by its delta; one no sequence owns, by the deltas' common value (-1: they differ).
                 int Delta(int sequence) => sequence >= 0 && sequence < deltas.Length ? deltas[sequence] : uniform ? deltas[0] : -1;
                 foreach (InputMeta m in _inputMeta)
                 {
-                    if (m.Kind is InputKind.DecodeMask or InputKind.WriteRows && Delta(m.Sequence) < 1) return false;
+                    if (m.Kind is InputKind.DecodeMask or InputKind.WriteRows && Delta(m.Sequence) < 0) return false;
                     if (m.Kind == InputKind.DecodeMask && m.Ring == 0 && m.Start + m.Count + Delta(m.Sequence) > m.Offset + m.Window) return false;
                     if (m.Kind == InputKind.Positions && !uniform && m.Values.Length != Rows) return false;
                 }
                 if (_advanceLimits != null)
                 {
                     foreach ((int start, int max, int sequence) in _advanceLimits)
-                        if (Delta(sequence) < 1 || start + Delta(sequence) > max) return false;
+                        if (Delta(sequence) < 0 || start + Delta(sequence) > max) return false;
                     for (int i = 0; i < _advanceLimits.Count; i++)
                         _advanceLimits[i] = _advanceLimits[i] with { Start = _advanceLimits[i].Start + Delta(_advanceLimits[i].Sequence) };
                 }
