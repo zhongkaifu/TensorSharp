@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 struct ggml_tensor;
 struct ggml_backend;
@@ -39,7 +40,8 @@ enum MetalStepPart : int
                                       // tsg_metal_full_attn.h, on the tensor API too
     METAL_STEP_PROMPT_ATTENTION = 128,   // the attention of a prompt's rows over F16 caches, a causal one or over chosen cells: kernels
                                          // of tsg_metal_prompt_attn.h, on the tensor API too
-    METAL_STEP_ALL = 255,
+    METAL_STEP_PROMPT_PICKS = 256,       // the cells chosen for those rows by an index of their pools: kernels of tsg_metal_prompt_picks.h
+    METAL_STEP_ALL = 511,
 };
 void metal_step_set_parts(int mask);   // -1: the default
 int metal_step_parts();
@@ -103,10 +105,22 @@ bool metal_step_hc_in_halves(const MetalStepHc& h);            // past those 16 
 bool metal_step_hc_norms(const MetalStepHc& h);                // a write of these rows can leave the next read's normed streams
 std::int64_t metal_step_hc_write_rows(const MetalStepHc& h);   // the rows of hc * hidden floats a write's node has behind the streams
 
+// The n-gram layer of more than 16 rows (TSG_GRAPH_STEP_NGRAM): each sequence's rows of the step, one sequence's behind the other's, and
+// its history F32 [hidden * hc, (taps - 1) * distance].
+struct MetalStepNgram
+{
+    struct Sequence { std::int64_t rows = 0; ggml_tensor* past = nullptr; };
+    std::vector<Sequence> sequences;
+    std::int64_t taps = 0, distance = 0;
+    float eps = 0.0f, floor = 0.0f;
+};
+bool metal_step_takes_ngram(const MetalStepHc& h, const MetalStepNgram& l);           // a rule over the shapes alone
+std::int64_t metal_step_ngram_rows(const MetalStepHc& h, const MetalStepNgram& l);   // the rows its node has behind the streams
+
 // Encodes one of the route's nodes behind what is already encoded, in the encoder TensorSharp's nodes share
 // (tsg_metal_encoder.h). With `wait`, submits and waits. False (with the last error) when it could not be encoded.
 bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait);
 
-// Diagnostics: the nodes encoded since the process started.
-std::int64_t metal_step_nodes();
+// Diagnostics: the nodes encoded since the process started, all of them or the n-gram layers' alone.
+std::int64_t metal_step_nodes(bool ngram = false);
 } // namespace tsg

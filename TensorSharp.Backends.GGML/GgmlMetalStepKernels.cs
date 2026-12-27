@@ -15,7 +15,8 @@ namespace TensorSharp.GGML
     /// prompt's, and on every Apple GPU a gated delta-net layer's whole mixer in a decode or verify step, one pass over its
     /// recurrent state (tsg_metal_gdn_step.h), and the small stages of a DFlash2 drafter's block (tsg_metal_draft.h). Attention without
     /// a mask, a picture tower's, has its kernels too (tsg_metal_full_attn.h), and so has a prompt's over the caches
-    /// (tsg_metal_prompt_attn.h). The graph builder uses them by itself; this is for tests and measurements.
+    /// (tsg_metal_prompt_attn.h) with the index that chooses its cells (tsg_metal_prompt_picks.h). The graph builder uses them by
+    /// itself; this is for tests and measurements.
     /// </summary>
     public static class GgmlMetalStepKernels
     {
@@ -26,7 +27,8 @@ namespace TensorSharp.GGML
         /// dense shared expert.</summary>
         public const int Experts = 2;
 
-        /// <summary>Hyper-connection reads and writes, whose weights may be of the types <see cref="Dense"/> takes.</summary>
+        /// <summary>Hyper-connection reads and writes, whose weights may be of the types <see cref="Dense"/> takes, and the n-gram
+        /// layer that adds to a prompt's streams.</summary>
         public const int HyperConnections = 4;
 
         /// <summary>Gated delta-net layers: a step's whole mixer and a verify window's commit, and a prompt's rows in blocks. An
@@ -47,6 +49,13 @@ namespace TensorSharp.GGML
         /// <summary>The attention of a prompt's rows over caches of halves: a causal one, or one over the cells chosen for each
         /// row.</summary>
         public const int PromptAttention = 128;
+
+        /// <summary>The cells that <see cref="PromptAttention"/> reads for each row, where an index scores their pools: the scores and
+        /// the best of them.</summary>
+        public const int PromptPicks = 256;
+
+        /// <summary>All of them.</summary>
+        public const int All = 511;
 
         /// <summary>The parts of a step the kernels take, a mask of the constants above; 0 none, -1 the default (all of them,
         /// or what TS_METAL_STEP_KERNELS says). A graph compiled before a change keeps the nodes it was built with.</summary>
@@ -78,11 +87,17 @@ namespace TensorSharp.GGML
         /// <summary>The nodes those encoded since the process started: all of them, or those over chosen cells alone.</summary>
         public static long PromptAttentionNodes(bool chosenCells = false) => GgmlNative.TSGgml_MetalPromptAttentionNodes(chosenCells ? 1 : 0);
 
+        /// <summary>The nodes that the kernels of <see cref="PromptPicks"/> encoded since the process started.</summary>
+        public static long PromptPicksNodes => GgmlNative.TSGgml_MetalPromptAttentionNodes(2);
+
         /// <summary>Whether a prompt's delta-net layers can run in blocks of rows on the initialized backend's GPU, with
         /// <see cref="DeltaNets"/> among the parts; elsewhere they run row by row.</summary>
         public static bool PromptBlocksAvailable => GgmlNative.TSGgml_MetalDeltaNetBlocksRun() != 0;
 
         /// <summary>The nodes they encoded since the process started.</summary>
-        public static long Nodes => GgmlNative.TSGgml_MetalStepNodes();
+        public static long Nodes => GgmlNative.TSGgml_MetalStepNodes(0);
+
+        /// <summary>The prompts' n-gram layers among them.</summary>
+        public static long NgramLayerNodes => GgmlNative.TSGgml_MetalStepNodes(1);
     }
 }

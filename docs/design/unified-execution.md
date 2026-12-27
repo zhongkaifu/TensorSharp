@@ -1029,13 +1029,18 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   products to kernels on the tensor API (`tsg_step_rows`: products of halves in tiles of 32 rows, whose one conversion the
   products of the same rows share; a Q6_K matrix, as a rule the output head, from 9 rows on, so that the rows several
   requests verify at once take it too: 16 requests' 64 rows went from 94 to 89 ms). A write whose streams only the next read takes norms them for it in the same pass, and a
-  read whose mix only dense products and routed experts take leaves it as their half rows. The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
+  read whose mix only dense products and routed experts take leaves it as their half rows. `NgramLayer`, Qwen4's n-gram layer behind
+  its two products, is one node: a gate a stream, the convolution over the sequence's rows before, the new streams and, in the same
+  pass, what the next read norms of them (3 ms of a 4,096-row step on an M5 Pro, 23 as ggml's operators). The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
   projections as halves and leave the gated output as the half rows its projection reads: the recurrence over blocks of 16
   rows, each block's 16 x 16 system solved and its rank-16 update of the state a product of halves, then the gated norm.
   Elsewhere it is one node that scans row by row (`tsm_gdn_prompt`). A masked flash attention over F16 caches is a node on the tensor
   API too (`tsg_metal_prompt_attn.h`), whatever the mask: 32 rows of (step row, query head) share a threadgroup and the cells that any
   of them sees. A causal mask that comes as its pattern is not read; of a `TopKMask` the node takes the operands, lists each
-  threadgroup's cells from the picks, and the mask is never computed; another mask's values join the scores. Without the tensor
+  threadgroup's cells from the picks, and the mask is never computed; another mask's values join the scores. Picks that come from an
+  index of 128 columns a head are a node in front of it (`tsg_metal_prompt_picks.h`): the index's scores in tiles of 64 rows and 64
+  blocks, and of each row the best ones from one reading of its scores, which a sample of them has cut down before; the scores are
+  not kept, where ggml's take 480 MB of a 4,096-row step behind 60K cells. Without the tensor
   API, a flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every mask row's finite cells) becomes,
   over a window of 12K cells or more, a node that compacts the mask into cell lists and attends only those (`tsm_qsa_compact`,
   `tsm_qsa_attn`); decode and verify rows that the step's own attention does not take pass the bound to ggml
@@ -1047,6 +1052,10 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   prompt, M5 Pro: 7.3-7.5 s before, 5.79-5.85 s after, `Qwen4ExpModel` 5.69-5.83 s (same text as before);
   Qwen3.5-0.8B perplexity 19.8009 for both paths, Qwen3.6-35B-A3B Q4_K_M 1,825 tokens 1.03 s against
   1.05 s.
+* **Rows that nothing reads:** a prompt's step that ends it computes its last layer's feed-forward, experts too, for the row the
+  head reads (`PrunesLastLayerRows`), and one whose stream nothing reads leaves it out: the last mixer then only writes its cache.
+  Experts on the host keep every row (a few rows run as a decode step's there, without the low-ranked routes to experts that the
+  tier misses), and so does a layer whose routes are counted for a later load's tiers.
 * **A few-row step's own nodes on ggml_metal:** a decode or verify step takes a few rows through many small kernels, each behind a
   barrier of its own, and on the shader cores a second row costs as much as the first. The native builder serves whole regions of such
   a step as nodes of TensorSharp's own (`TS_METAL_STEP_KERNELS` has a bit for each), whose products run on the neural accelerators of

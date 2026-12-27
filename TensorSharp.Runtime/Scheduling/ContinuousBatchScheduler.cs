@@ -1281,12 +1281,19 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         /// <summary>A lone prompt's step from the model's policy, when it has one for this
-        /// position: it replaces the cap and, for this one sequence, the token budget.</summary>
+        /// position: it replaces the cap and, for this one sequence, the token budget. Where it has none, the request's first step may
+        /// be a part that runs ahead of the scheduler's own steps (<see cref="ISoloPrefillBudgetModel.PromptHeadTokens"/>).</summary>
         private void SoloPrefillStep(SequenceState seq, int promptUncomputed, ref int cap, ref int tokenBudget)
         {
             if (_soloPrefillPolicy == null || promptUncomputed <= 0) return;
-            int step = _soloPrefillPolicy.PreferredSoloPrefillTokens(seq.NumComputedTokens, promptUncomputed);
-            if (step <= 0) return;
+            int step = _soloPrefillPolicy.PreferredSoloPrefillTokens(seq.NumComputedTokens, promptUncomputed), own = 0;
+            if (step <= 0)
+            {
+                if (seq.FirstScheduledAt != null || CanonicalPrefillChunk > 0) return;
+                own = Math.Min(cap, tokenBudget);
+                step = own > 0 && _soloPrefillPolicy.TakesPromptHeads ? _soloPrefillPolicy.PromptHeadTokens(seq.PromptTokens, seq.NumComputedTokens, own) : 0;
+                if (step <= 0 || step >= Math.Min(own, promptUncomputed)) return;
+            }
             // Image rows replace token embeddings inside the call, which a model
             // that pipelines its prefill runs one micro-batch at a time: such a
             // step keeps the scheduler's own, budget-bounded size.
@@ -1294,6 +1301,7 @@ namespace TensorSharp.Runtime.Scheduling
             foreach (var span in seq.MediaSpans)
                 if (span.Start < s1 && span.End > s0) return;
             cap = step;
+            seq.NextPromptStep = own;
             tokenBudget = Math.Max(tokenBudget, step);
         }
 
@@ -1303,6 +1311,7 @@ namespace TensorSharp.Runtime.Scheduling
             ref int tokenBudget, SchedulerOutput output)
         {
             int cap = CanonicalPrefillChunk > 0 ? CanonicalPrefillChunk : alone ? soloPrefillCap : int.MaxValue;
+            seq.NextPromptStep = 0;
             if (alone) SoloPrefillStep(seq, uncomputed, ref cap, ref tokenBudget);
             int desired = Math.Min(uncomputed, cap), available = Math.Min(tokenBudget, atMost);
             int want;

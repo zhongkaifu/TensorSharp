@@ -47,6 +47,7 @@
 #include "tsg_metal_draft.h"
 #include "tsg_metal_full_attn.h"
 #include "tsg_metal_prompt_attn.h"
+#include "tsg_metal_prompt_picks.h"
 #include "tsg_metal_decode_attn.h"
 #include "tsg_gdn_batch.h"
 #endif
@@ -369,6 +370,8 @@ namespace
         FUSED_RING_STEP_ATTENTION = 79,             // GraphFusion.RingStepAttention
         FUSED_RING_KEYS = 80,                       // GraphFusion.RingKeys
         FUSED_SELECTED_STEP_ATTENTION = 81,         // GraphFusion.SelectedStepAttention
+        // The n-gram layer of a prompt's rows behind its products, one node on ggml_metal (try_lower_ngram).
+        FUSED_NGRAM_LAYER = 82,                     // GraphFusion.NgramLayer
         FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
     };
 
@@ -475,6 +478,8 @@ namespace
         std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_tokens;
         // F32 rows as TSG_GRAPH_HALF_ROWS nodes, by the rows: one for every product that takes them (dense_rows).
         std::unordered_map<const ggml_tensor*, ggml_tensor*> half_rows;
+        // The best so many of an index's scores as TSG_GRAPH_PROMPT_PICKS nodes, by the scores: one for every layer that shares them.
+        std::map<std::pair<const ggml_tensor*, std::int64_t>, ggml_tensor*> prompt_picks;
         std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // The rotated INT8 form of --diffusion-products int8 (tsg_int8_rot.h, int8rot_product): the weights' rotated rows
@@ -504,6 +509,7 @@ namespace
         // The sequences of try_serve_step_attention_metal's and try_serve_index_keys_metal's nodes.
         std::deque<tsg_metal_step_attn> metal_step_attns;
         std::deque<tsg_metal_step_index> metal_step_indexes;
+        std::deque<tsg::MetalStepNgram> metal_ngram_layers;   // of try_lower_ngram's nodes
 #endif
 #if defined(TSG_GGML_USE_CUDA)
         // Inkling 2's fused nodes (try_serve_inkling) and their descriptors (the nodes' userdata, so their addresses must
@@ -1877,18 +1883,23 @@ namespace
         if (!floats(gamma, width) || !matrix(down, width, h.rank) || !matrix(inject, width, h.hc) || !matrix(up, h.rank, width) || !available()) return false;
         const float most = tsg::metal_step_hc_in_halves(h) ? hc_normed_most(g, gamma, h.hidden) : 0.0f;
         if (!(most <= 65504.0f)) return false;   // a half's largest
-        // Behind a write of the same rows, the write's pass does what of the read needs the streams alone: their squares, or for many
-        // rows the streams normed for this read (one read's; another finds neither).
+        // Behind a write of the same rows, or an n-gram layer, the write's pass does what of the read needs the streams alone: their squares,
+        // or for many rows the streams normed for this read (one read's; another finds neither).
         ggml_tensor* written = streams->view_src;
-        const bool behind = written != nullptr && owned_kind(written) == TSG_GRAPH_STEP_HC_WRITE && streams->view_offs == 0 && written->ne[0] == width
-            && ggml_nelements(written->src[1]) == h.hidden * h.rows && written->src[3] == nullptr;
+        const bool ngram = written != nullptr && owned_kind(written) == TSG_GRAPH_STEP_NGRAM;
+        const int next = ngram ? 7 : 3;
+        const bool behind = written != nullptr && (ngram || owned_kind(written) == TSG_GRAPH_STEP_HC_WRITE) && streams->view_offs == 0 && written->ne[0] == width
+            && ggml_nelements(written->src[1]) == h.hidden * h.rows && written->src[next] == nullptr && (!ngram || tsg::metal_step_hc_norms(h));
         if (behind && tsg::metal_step_hc_norms(h))
         {
             h.normed = true;
-            written->src[3] = gamma;
+            written->src[next] = gamma;
             owned_desc(written)->f0 = fp[0];
-            written->ne[1] = h.rows + tsg::metal_step_hc_write_rows(h);
-            written->nb[3] = written->nb[2] = written->nb[1] * static_cast<std::size_t>(written->ne[1]);
+            if (!ngram)   // (which has the room)
+            {
+                written->ne[1] = h.rows + tsg::metal_step_hc_write_rows(h);
+                written->nb[3] = written->nb[2] = written->nb[1] * static_cast<std::size_t>(written->ne[1]);
+            }
         }
         ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_READ, h.hidden, h.rows + tsg::metal_step_hc_read_rows(h), 1, 1, { streams, gamma, down, inject, up },
                                        static_cast<int>(h.hidden), "a step's hyper-connection read");
@@ -2311,7 +2322,7 @@ namespace
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS
-            || (kind >= TSG_GRAPH_DENSE_ROWS && kind <= TSG_GRAPH_PROMPT_ATTENTION);
+            || (kind >= TSG_GRAPH_DENSE_ROWS && kind <= TSG_GRAPH_STEP_NGRAM);
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -2526,7 +2537,7 @@ namespace
             return tsm::gdn_prompt_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == tsm::TSG_METAL_SELECTED_ATTENTION)
             return tsm::selected_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if ((owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE)
+        if ((owned_kind(node) >= TSG_GRAPH_DENSE_ROWS && owned_kind(node) <= TSG_GRAPH_STEP_HC_WRITE) || owned_kind(node) == TSG_GRAPH_STEP_NGRAM
             || (owned_kind(node) >= TSG_GRAPH_HALF_ROWS && owned_kind(node) <= TSG_GRAPH_GDN_OUTPUTS))
             return tsg::metal_step_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_GDN_ROWS && owned_kind(node) <= TSG_METAL_GDN_WINDOWS)
@@ -2541,6 +2552,8 @@ namespace
             return tsg::metal_full_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_GRAPH_PROMPT_ATTENTION)
             return tsg::metal_prompt_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_PROMPT_PICKS)
+            return tsg::metal_prompt_picks_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_nodes_flush();
         if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
             return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -3864,6 +3877,28 @@ namespace
         return ggml_view_3d(g->ctx, node, node->ne[0], node->ne[1], q->ne[1], node->nb[1], node->nb[2], 0);
     }
 
+    // The pools that an attention's rows keep, where they are the best of an index's scores, on TensorSharp's kernels
+    // (tsg_metal_prompt_picks.h): picks of -1 for what a row does not see, so that the attention needs no scores. As they are elsewhere.
+    void pick_prompt_pools(TsgGraph* g, tsg::MetalPromptAttention& a)
+    {
+        const tsg::MetalPromptPicks p = tsg::metal_prompt_picks_of(a.picks);
+        // (Picks without scores keep whatever the attention's own mask leaves them: the same where the index went by that mask.)
+        if (p.scores == nullptr || (a.scores != nullptr ? a.scores != p.scores : a.mask != p.mask) || !tsg::metal_prompt_picks_takes(p)
+            || !tsg::metal_prompt_picks_available(graph_backend(g)))
+            return;
+        ggml_tensor*& picks = g->prompt_picks[{ p.scores, p.top }];
+        if (picks == nullptr)
+        {
+            const std::int64_t rows = p.q->ne[2];
+            ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_PICKS, p.top, rows + tsg::metal_prompt_picks_rows(p), 1, 1,
+                                           { p.q, p.keys, p.weights, p.mask, p.rows }, 0, "the picks of a prompt's index", GGML_TYPE_I32);
+            g->causal_readers.emplace_back(p.mask, &g->owned_descs.back());
+            picks = ggml_view_2d(g->ctx, node, p.top, rows, node->nb[1], 0);
+        }
+        a.picks = picks;
+        a.scores = nullptr;
+    }
+
     // The attention of a prompt's rows over F16 caches on TensorSharp's kernels (tsg_metal_prompt_attn.h). Under a TopKMask it reads the
     // cells that the mask would leave open, by its operands: no mask is written. A causal mask that a run gives by its pattern is not
     // read either. Null where it does not apply.
@@ -3871,10 +3906,11 @@ namespace
     {
         if (g_backend_type != BACKEND_TYPE_METAL || g->ranked || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0 || q->ne[1] < kPromptRows)
             return nullptr;
-        const tsg::MetalPromptAttention a = tsg::metal_prompt_attention_of(q, k, v, mask);
+        tsg::MetalPromptAttention a = tsg::metal_prompt_attention_of(q, k, v, mask);
         if (!tsg::metal_prompt_attention_takes(a) || !tsg::metal_prompt_attention_available(graph_backend(g))
             || !tsg::metal_graph_ops_available(graph_backend(g)))
             return nullptr;
+        pick_prompt_pools(g, a);
         ggml_tensor* node = owned_node(g, TSG_GRAPH_PROMPT_ATTENTION, q->ne[0], q->ne[2], q->ne[1] + tsg::metal_prompt_attention_rows(a), 1,
                                        { q, k, v, a.mask, a.picks, a.scores, a.pools, a.extras }, 0, "a prompt's attention");
         tsg_dsv4_fused_desc& d = g->owned_descs.back();
@@ -6563,6 +6599,50 @@ namespace
     }
 #endif
 
+    // GraphFusion.NgramLayer on ggml_metal as one node (TSG_GRAPH_STEP_NGRAM), whose streams the next read takes as those of a write.
+    // False, and the region's own ops: few rows, other shapes, or a device without the kernels.
+    bool try_lower_ngram(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_NGRAM_LAYER || g_backend_type != BACKEND_TYPE_METAL || nip < 5 || nfp < 2 || ns != 7 + nip - 4) return false;
+#if defined(TSG_GGML_USE_METAL)
+        if (g->ranked || g->wide_token_products || g->dit_regions > 0 || g->fast_convs > 0 || tsg::bonsai_any_transform()) return false;
+        const std::int64_t hidden = ip[0], hc = ip[1], width = hidden * hc, history = (ip[2] - 1) * ip[3];
+        if (hidden <= 0 || hc <= 0 || ip[2] < 2 || ip[3] < 1) return false;
+        const auto floats = [](const ggml_tensor* t, std::int64_t n) { return f32_contiguous(t) && ggml_nelements(t) == n; };
+        ggml_tensor *streams = node_at(g, s[0]), *key = node_at(g, s[1]), *value = node_at(g, s[2]);
+        const tsg::MetalStepHc h{ hidden, hc, 32, ggml_nelements(value) / hidden, true };
+        tsg::MetalStepNgram l;
+        l.taps = ip[2];
+        l.distance = ip[3];
+        l.eps = fp[0];
+        l.floor = fp[1];
+        for (int i = 7; i < ns; i++)
+        {
+            ggml_tensor* past = node_at(g, s[i]);
+            if (!own_cache_leaf(g, past, GGML_TYPE_F32) || ggml_nelements(past) != width * history) return false;
+            l.sequences.push_back({ ip[4 + i - 7], past });
+        }
+        if (!floats(streams, width * h.rows) || !floats(key, width * h.rows) || !floats(value, hidden * h.rows) || !floats(node_at(g, s[3]), width) || !floats(node_at(g, s[4]), width)
+            || !floats(node_at(g, s[5]), width) || !floats(node_at(g, s[6]), width * l.taps) || !tsg::metal_step_takes_ngram(h, l)
+            || !tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_HC) || !tsg::metal_graph_ops_available(graph_backend(g)))
+            return false;
+        for (const auto& q : l.sequences) keep_indirect_graph_leaf(g, q.past);
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_NGRAM, width, h.rows + tsg::metal_step_ngram_rows(h, l), 1, 1,
+                                       { streams, value, key, node_at(g, s[3]), node_at(g, s[4]), node_at(g, s[5]), node_at(g, s[6]) }, static_cast<int>(hidden), "a prompt's n-gram layer");
+        g->metal_ngram_layers.push_back(std::move(l));
+        g->owned_descs.back().i1 = static_cast<int>(hc);
+        g->owned_descs.back().object = &g->metal_ngram_layers.back();
+        // It moves the sequences' histories on: at its place in the program, whoever reads its output.
+        g->effects.push_back(node);
+        g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
+        results = { ggml_view_2d(g->ctx, node, width, h.rows, node->nb[1], 0) };
+        return true;
+#else
+        (void) g; (void) s; (void) ip; (void) fp; (void) results;
+        return false;
+#endif
+    }
+
     // GraphFusion.DitAttention lowered on any backend (no tensor parallelism) as MiniMax-H3's native DiT graphs build it:
     // tsg::h3_attend, with the keys padded to 64 and the queries chunked on ggml-metal's tensor API (the per-graph mask
     // shared) and ggml's flash kernel or the explicit softmax elsewhere, exactly the nodes the region's ops build there.
@@ -7362,6 +7442,8 @@ namespace
                 visit(l.cells, false);
                 if (l.positions != nullptr) visit(l.positions, false);
             }
+        else if (kind == TSG_GRAPH_STEP_NGRAM)
+            for (const auto& q : static_cast<const tsg::MetalStepNgram*>(object)->sequences) visit(q.past, true);
         else return false;
         return true;
     }
@@ -7375,7 +7457,7 @@ namespace
         explicit SequenceNodeOrder(TsgGraph* g)
         {
             if (g->metal_gdn_steps.empty() && g->metal_attn_batches.empty() && g->metal_kv_batches.empty() && g->metal_row_batches.empty()
-                && g->metal_step_attns.empty() && g->metal_step_indexes.empty())
+                && g->metal_step_attns.empty() && g->metal_step_indexes.empty() && g->metal_ngram_layers.empty())
                 return;
             struct Last { ggml_tensor* node; int at; };
             std::unordered_map<const ggml_tensor*, Last> writers, readers;   // of a tensor's memory, among the nodes so far
@@ -8519,12 +8601,12 @@ TSG_EXPORT int TSGgml_MetalStepKernelsRun()
 #endif
 }
 
-/// Which kernels a step asked for that this device turned out not to run, a bit each for a step's (tsg_metal_step.h) and a prompt's
-/// attention (tsg_metal_prompt_attn.h): that step failed, and graphs built since are without them.
+/// Which kernels a step asked for that this device turned out not to run, a bit each for a step's (tsg_metal_step.h), a prompt's attention
+/// (tsg_metal_prompt_attn.h) and its index (tsg_metal_prompt_picks.h): that step failed, and graphs built since are without them.
 TSG_EXPORT int TSGgml_MetalKernelsLeftOut()
 {
 #if defined(TSG_GGML_USE_METAL)
-    return (tsg::metal_step_withdrawn() ? 1 : 0) | (tsg::metal_prompt_attention_withdrawn() ? 2 : 0);
+    return (tsg::metal_step_withdrawn() ? 1 : 0) | (tsg::metal_prompt_attention_withdrawn() ? 2 : 0) | (tsg::metal_prompt_picks_withdrawn() ? 4 : 0);
 #else
     return 0;
 #endif
@@ -8592,13 +8674,14 @@ TSG_EXPORT int TSGgml_MetalPromptAttentionRuns(int whatever_the_parts)
 #endif
 }
 
-/// Diagnostics: the nodes those encoded since the process started, all of them or those over chosen cells; 0 on every other backend.
-TSG_EXPORT std::int64_t TSGgml_MetalPromptAttentionNodes(int chosen_cells)
+/// Diagnostics: the nodes those encoded since the process started, `which` 0 all of them, 1 those over chosen cells, or 2 the nodes that
+/// choose cells by an index (tsg_metal_prompt_picks.h); 0 on every other backend.
+TSG_EXPORT std::int64_t TSGgml_MetalPromptAttentionNodes(int which)
 {
 #if defined(TSG_GGML_USE_METAL)
-    return tsg::metal_prompt_attention_nodes(chosen_cells != 0);
+    return which == 2 ? tsg::metal_prompt_picks_nodes() : tsg::metal_prompt_attention_nodes(which != 0);
 #else
-    (void) chosen_cells;
+    (void) which;
     return 0;
 #endif
 }
@@ -8613,13 +8696,16 @@ TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 #endif
 }
 
-/// Diagnostics: the nodes those kernels encoded since the process started; 0 on every other backend.
-TSG_EXPORT std::int64_t TSGgml_MetalStepNodes()
+/// Diagnostics: the nodes those kernels encoded since the process started, `which` 0 all of them, or 1 the prompts' n-gram layers
+/// (TSG_GRAPH_STEP_NGRAM); 0 on every other backend.
+TSG_EXPORT std::int64_t TSGgml_MetalStepNodes(int which)
 {
 #if defined(TSG_GGML_USE_METAL)
+    if (which != 0) return tsg::metal_step_nodes(true);
     return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_draft_nodes() + tsg::metal_step_attn_nodes()
-        + tsg::metal_full_attention_nodes() + tsg::metal_prompt_attention_nodes(false);
+        + tsg::metal_full_attention_nodes() + tsg::metal_prompt_attention_nodes(false) + tsg::metal_prompt_picks_nodes();
 #else
+    (void) which;
     return 0;
 #endif
 }
@@ -10088,7 +10174,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
             || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_pair_rotary(g, kind, srcs, nsrc, lowered)
             || try_lower_prompt_experts(g, kind, srcs, nsrc, lowered) || try_lower_prompt_shared_expert(g, kind, srcs, nsrc, lowered) || try_lower_step_experts(g, kind, srcs, nsrc, ip, nip, nfp, lowered)
-            || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_draft(g, kind, srcs, nsrc, ip, nip, lowered))
+            || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_ngram(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered)
+            || try_lower_draft(g, kind, srcs, nsrc, ip, nip, lowered))
         {
             open_served(g, kind, std::move(lowered));
             return 2;

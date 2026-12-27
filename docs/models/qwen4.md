@@ -769,7 +769,11 @@ runtime places them, so other models take the ones that fit them.
 - **Prompt steps.** The routed experts run in tiles with the shared one beside
   them, the delta-net recurrence in blocks of 16 rows, the hyper-connection
   streams in blocks that stay in the GPU's cache, and the attention as described
-  [below](#a-prompts-attention-on-ggml_metal).
+  [below](#a-prompts-attention-on-ggml_metal). A sparse layer's choice of its
+  cells is one node, and so is the n-gram layer. The step that ends a prompt runs
+  its last layer's experts for the one row that the head reads, and the steps
+  before it leave them out. A lone request's first tokens run ahead while the
+  n-gram rows of the others are read from the file.
 - **Requests that start together** compute the text they share once.
 
 `TS_METAL_STEP_KERNELS` switches the parts

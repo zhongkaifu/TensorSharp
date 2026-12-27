@@ -1821,6 +1821,8 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_HostTableRowCounters(long* counters2);
         [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_HostTableRowsHeld(IntPtr table, long rowBytes, int* ids, int count);
+        [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_GraphLateInputCounters(long* counters2);
         [LibraryImport(DllName)]
         internal static partial int TSGgml_GraphLateInputNodesAhead();

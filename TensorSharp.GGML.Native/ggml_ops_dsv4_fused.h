@@ -166,6 +166,19 @@ enum tsg_dsv4_fused_kind : int32_t
     // [i1, i0 + t], and is not read (TSGgml_GraphCausalMasks sets the three at each run). -> F32 [D, H, T +
     // metal_prompt_attention_rows], the result in the first T rows and the lists of the chosen cells behind it.
     TSG_GRAPH_PROMPT_ATTENTION  = 170,
+    // The best of an index's pools for each row of a prompt, on ggml_metal (tsg_metal_prompt_picks.h; no other backend builds the node): of
+    // GGML_OP_LIGHTNING_INDEXER's scores by its operands, queries src[0] F32 [D, heads, T], keys src[1] F16 or F32 [D, 1, pools], heads'
+    // weights src[2] [heads, T] and mask src[3] F16 [pools, T], or with src[4] I32 [pools] the keys in those rows of a table src[1]
+    // [D, any]. The mask as TSG_GRAPH_PROMPT_ATTENTION's, by i0, i1 and i2, here of pools of i2 cells. -> I32 [top, T +
+    // metal_prompt_picks_rows], in no order, -1 where a row sees fewer than top; what the kernels work with behind the first T rows.
+    TSG_GRAPH_PROMPT_PICKS      = 171,
+    // GraphFusion.NgramLayer on ggml_metal (tsg_metal_step.h, tsg_step_ngram.metal): the streams src[0] [n * hc, T] with what a row's n-grams
+    // add to them, by the products of their embeddings, values src[1] [n, T] and keys src[2] [n * hc, T], the gammas src[3], src[4] and
+    // src[5] of the keys', the streams' and the gated values' norms and the taps src[6] [n * hc, taps]; n = i0, hc = i1. Its object, a
+    // MetalStepNgram, has the sequences' rows and histories, which move on past the step inside the node. -> F32 [n * hc, T +
+    // metal_step_ngram_rows]: the new streams, and for the read behind it what a TSG_GRAPH_STEP_HC_WRITE leaves, src[7] and f0 being that
+    // read's gammas and eps.
+    TSG_GRAPH_STEP_NGRAM        = 172,
 };
 
 #define TSG_TOP_K_MAX 2048

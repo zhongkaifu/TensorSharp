@@ -98,8 +98,14 @@ namespace TensorSharp.Models
 
         /// <summary>A family that emits its own routed experts and sizes them by <see cref="GraphStep.FeedForwardRows"/> lets a
         /// prompt step's last layer run them on the rows the head reads only (<see cref="PrunesLastLayerRows"/>); the runtime's
-        /// own MoE sizes its routes by the step's rows. Default: no.</summary>
+        /// own MoE sizes its routes by the step's rows, which that cut leaves it (<see cref="GraphStep.PruneToLastRows"/>).
+        /// Default: no.</summary>
         protected virtual bool PrunesExpertLastLayer => false;
+
+        /// <summary>A layer's feed-forward, or what joins it to the stream, writes a state that later steps read (Inkling 2's ends in a
+        /// convolution). No step may leave it out then; in every other family a step whose stream nothing reads runs no feed-forward
+        /// after its last cache (<see cref="UnreadStreamFrom"/>). Default: no.</summary>
+        protected virtual bool FeedForwardWritesState => false;
 
         /// <summary>
         /// Whether a step's rows take the family's float weight <paramref name="weight"/> (dense F32, or a matrix stored as F16 /
@@ -161,9 +167,9 @@ namespace TensorSharp.Models
         /// sequences' last rows, and the other rows' feed-forward (dead work: nothing reads it) is not computed. The rows kept
         /// take products of fewer rows (a matrix-vector kernel where the step had a matrix-matrix one), so their logits round
         /// differently from the unpruned step's: off by default, a family opts in where it measures faster and its parity
-        /// holds. A MoE last layer, a step reading every row's logits or the final rows, captures past the stack, draft follows
-        /// and the drafter's rings never prune (<see cref="PrunesLastLayer"/>). Tensor-parallel ranks prune alike, except under
-        /// a vocabulary-split head (<see cref="EmitRankedStep"/>).
+        /// holds. A step reading every row's logits or the final rows, captures past the stack, draft follows and a drafter that
+        /// reads the stream leaving the stack never prune (<see cref="PrunesLastLayer"/>). Tensor-parallel ranks prune alike, except
+        /// under a vocabulary-split head (<see cref="EmitRankedStep"/>).
         /// </summary>
         protected virtual bool PrunesLastLayerRows => false;
 
@@ -3275,14 +3281,16 @@ namespace TensorSharp.Models
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.mixer", h[r], width);
                     }
                 }
-                // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows).
+                // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows). The runtime's own experts
+                // take the step's rows, so there the step itself is cut.
                 if (walk.Pruning.LastFeedForward && layer == Config.NumLayers - 1)
                     for (int r = 0; r < ranks; r++)
                     {
                         h[r] = EmitLastRows(steps[r], h[r], width);
-                        steps[r].FeedForwardRows = steps[r].Sequences;
+                        if (_moeLayer[layer] && !PrunesExpertLastLayer) steps[r].PruneToLastRows();
+                        else steps[r].FeedForwardRows = steps[r].Sequences;
                     }
-                if (_hasFfn[layer] && !(unread && layer == end - 1 && LeavesOutLastFeedForward(layer)))
+                if (_hasFfn[layer] && !(unread && layer == end - 1 && !FeedForwardWritesState))
                 {
                     // The gathered expert layout (GathersExperts): every rank's activation shares, their sum over the ranks, then
                     // every rank's output rows (the block's sum below gathers them), each phase emitted for every rank before the
@@ -3346,11 +3354,13 @@ namespace TensorSharp.Models
         /// <summary>
         /// The layer from which on a step over layers [<paramref name="from"/>, <paramref name="to"/>) that ends in the head runs
         /// for nothing, as nothing reads its stream; -1 where something does. A step that asks for no logits and no hidden rows
-        /// (a prompt's 512-row ring steps and scheduler chunks before its last) runs for the caches it writes, and what a family
-        /// prunes to the rows the head reads (<see cref="PrunesKvSharedRows"/>: the KV-shared tail, which writes none;
-        /// <see cref="PrunesLastLayerRows"/>: the last feed-forward) it leaves out whole there, as llama.cpp's graphs run it over
-        /// zero output rows. Gemma 4 E4B's 18-layer tail and its head had run over the last row of every 512-row step, and the
-        /// 262,144 logits were read back and dropped: 7 of a step's 68 ms at 10K context on an A40.
+        /// (a prompt's 512-row ring steps and scheduler chunks before its last) runs for the caches it writes, and what writes none
+        /// it leaves out whole: the KV-shared tail (<see cref="PrunesKvSharedRows"/>) and the last feed-forward, as llama.cpp's
+        /// graphs run them over zero output rows. Gemma 4 E4B's 18-layer tail and its head had run over the last row of every
+        /// 512-row step, and the 262,144 logits were read back and dropped: 7 of a step's 68 ms at 10K context on an A40. The last
+        /// mixer is then left with the rows it writes to its cache, as an executor drops what nothing reads: routed experts, whose
+        /// routes enter a ggml graph as an effect (<see cref="PlaceRoutesBeforeExperts"/>), had kept Qwen4-35B-A3B's last sparse
+        /// attention and router in every 4,096-row step: 15 of its 1,150 ms on an M5 Pro at a prompt's start, 50 behind 60K tokens.
         /// <para>Exact: the caches a step writes do not depend on it. Not with a draft layer's follow (it reads the stream), with a
         /// drafter's targets or a capture past that point, or under the tests' taps.</para>
         /// </summary>
@@ -3359,16 +3369,10 @@ namespace TensorSharp.Models
             if (request.ReadsStream || to != Config.NumLayers || to <= from || _productTaps != null || UnreadStreamPruningDisabledForTests)
                 return -1;
             int tail = PrunesKvSharedRows ? KvSharedTailStart : -1, unread = tail > from ? tail : to;
-            if (unread == to && !LeavesOutLastFeedForward(to - 1)) return -1;
+            if (unread == to && (FeedForwardWritesState || CountsRoutes(to - 1))) return -1;
             if (request.FollowDFlash != null && Array.Exists(DFlashSettings.TargetLayerIds, t => t >= unread)) return -1;
             return Array.Exists(request.CaptureLayers, c => c >= unread) ? -1 : unread;
         }
-
-        /// <summary>Whether a step whose stream nothing reads leaves <paramref name="layer"/>'s feed-forward out as the last of its
-        /// walk: in a family that prunes the rows the head does not read, so whose feed-forward writes no state (Inkling 2's ends
-        /// in a convolution that does), a dense one or experts it prunes there too (<see cref="PrunesExpertLastLayer"/>).</summary>
-        private bool LeavesOutLastFeedForward(int layer)
-            => (PrunesLastLayerRows || PrunesKvSharedRows) && (!_moeLayer[layer] || PrunesExpertLastLayer);
 
         /// <summary>Tests: a step whose stream nothing reads emits every layer all the same.</summary>
         internal bool UnreadStreamPruningDisabledForTests { get; set; }
@@ -3383,17 +3387,26 @@ namespace TensorSharp.Models
         internal int KvSharedTailPrunedSteps { get; private set; }
 
         /// <summary>Whether this step runs its last layer's feed-forward on each sequence's last row only
-        /// (<see cref="PrunesLastLayerRows"/>): the family opts in, the step holds the last layer and more rows than sequences, the
-        /// layer's feed-forward is dense, and the head reads nothing but those rows.</summary>
+        /// (<see cref="PrunesLastLayerRows"/>): the family opts in, the step holds the last layer and more rows than sequences, and
+        /// nothing reads another row of the stream that leaves it: not the head, a draft layer, a capture or a drafter's targets past
+        /// the stack. The runtime's own experts take the step's rows, which only a prompt step's can be cut to
+        /// (<see cref="GraphStep.PruneToLastRows"/>); a host's keep every row, since a few rows run as a decode step's there, which
+        /// leaves out their low-ranked routes to experts the tier misses (<see cref="RouteTailSkip"/>).</summary>
         private bool PrunesLastLayer(GraphStep step, GraphRequest request, int from, int to)
         {
             int last = Config.NumLayers - 1;
             return PrunesLastLayerRows && !LastLayerPruningDisabledForTests && from <= last && to == Config.NumLayers && step.Rows > step.Sequences
-                && (!_moeLayer[last] || PrunesExpertLastLayer)
+                && (!_moeLayer[last] || PrunesExpertLastLayer
+                    || !step.IsDecode && !step.BlockRows && !IsExpertLayerOffloaded(last) && !CountsRoutes(last))
                 && (request.LastRowLogits || request.LastRowHidden) && !request.AllRowLogits && !request.CaptureFinal
-                && request.FollowDraft == DraftFollow.None && request.FollowDFlash == null
+                && request.FollowDraft == DraftFollow.None
+                && !(request.FollowDFlash != null && Array.Exists(DFlashSettings.TargetLayerIds, t => t >= Config.NumLayers))
                 && !Array.Exists(request.CaptureLayers, c => c >= Config.NumLayers);
         }
+
+        /// <summary>Whether <paramref name="layer"/>'s routes are counted for a later load's tiers, which takes those of every row
+        /// (<see cref="RecordRoutingForALaterTier"/>).</summary>
+        private bool CountsRoutes(int layer) => _recordingDeviceRoutes && _moeLayer[layer];
 
         /// <summary>Tests: every step runs its last layer over every row (<see cref="PrunesLastLayerRows"/> off).</summary>
         internal bool LastLayerPruningDisabledForTests { get; set; }

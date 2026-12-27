@@ -347,6 +347,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphLateInputs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsBegin" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsFree" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowsHeld" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsTake" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RecreateBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReduceLastDimF32" SymbolType="Function" />

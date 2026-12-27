@@ -941,7 +941,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | `TS_SCHED_MAX_BATCHED_TOKENS` | 调度器每步 token 预算（默认：`4096`）。 |
 | `TS_SCHED_MAX_RUNNING_SEQS` | 同时在执行的最大序列数（默认：`16`）。 |
 | `TS_SCHED_PREFILL_CHUNK` | 同时运行回复的一步中，每个请求的 prompt token 数（默认不设置：prompt 与回复[轮流执行](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#一步计算哪些-prompt)）；没有回复的步骤使用完整的批 token 预算。 |
-| `TS_SCHED_SOLO_PREFILL_CHUNK` | SOLO（无争用）prompt 全新部分（start_pos = 0）的 prefill 分块大小——单个无争用请求会以大分块走融合 prefill 路径（默认：`8192`，受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束）。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark：8192 token，可超过 `TS_SCHED_MAX_BATCHED_TOKENS`——在未设置该变量时自行决定步长；设置了该变量则按上述方式生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。 |
+| `TS_SCHED_SOLO_PREFILL_CHUNK` | SOLO（无争用）prompt 全新部分（start_pos = 0）的 prefill 分块大小——单个无争用请求会以大分块走融合 prefill 路径（默认：`8192`，受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束）。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark：8192 token，可超过 `TS_SCHED_MAX_BATCHED_TOKENS`——在未设置该变量时自行决定步长；设置了该变量则按上述方式生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。在 M5 级 Mac 上，Qwen4 沿用这里的步长，只是先计算其中八分之一，同时从文件读取其余 token 的 n-gram 行；设置该变量则不再有这一步。 |
 | `TS_SCHED_NUM_BLOCKS` | 引擎块池的物理块数（默认：`256`）。 |
 | `TS_SCHED_BLOCK_SIZE` | 引擎侧每块的 token 数（默认：只靠页面做跨请求复用的家族，即 Hunyuan Dense 与 Mistral 3，为 `16`；其余为 `256`）。 |
 | `TS_SCHED_PREFIX_CACHE` | `0` 关闭跨请求的全部提示复用：Radix 前缀缓存的页面、保留的终态和共享前缀检查点。无论开关如何，复用都按会话隔离：另一个会话的状态只共享到系统提示词加工具声明前缀为止（见 [docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md)）。页面方面：由批处理分页步写入的页面在模型自己的分页存储中被复用（请求一开始就是分页驻留）；主机 slab 页面被恢复到线性 cache；两种可读形式都没有的页面不会被复用，改为重新 prefill。 |

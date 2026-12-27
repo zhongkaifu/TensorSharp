@@ -4,6 +4,8 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Collections.Generic;
+
 namespace TensorSharp.Runtime.Scheduling
 {
     /// <summary>
@@ -21,6 +23,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// (it may exceed <see cref="SchedulerConfig.MaxNumBatchedTokens"/>); 0 for the
         /// scheduler's own step.</summary>
         int PreferredSoloPrefillTokens(int start, int remaining);
+
+        /// <summary>Whether <see cref="PromptHeadTokens"/> may ask for a first part.</summary>
+        bool TakesPromptHeads => false;
+
+        /// <summary>How many of the tokens of a lone <paramref name="prompt"/> from <paramref name="start"/>, where it begins, run as a
+        /// step ahead of the scheduler's own of <paramref name="step"/> tokens; 0 (the default) for none. For a model that reads host
+        /// data for a prompt's rows: its device waits for the whole first step's, which nobody could name to it before
+        /// (<see cref="IModelArchitecture.PrepareNextPrefillChunk"/>), and these are computed while it reads the others'. Asked once a
+        /// request, before its first step, where the model has no step of its own there.</summary>
+        int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int step) => 0;
 
         /// <summary>Prompt tokens too few to be worth a prefill step of their own: a public
         /// shared-prefix checkpoint boundary at most this far past the prefix a request reused from

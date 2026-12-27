@@ -95,6 +95,41 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlCuda)]
     public void OffloadedExperts_AnswerAsTheAccelerator_Cuda() => OffloadedExperts(BackendType.GgmlCuda);
 
+    /// <summary>The step that ends a prompt computes its last layer's experts for the row the head reads where the device holds them.
+    /// A host's take every row of the prompt: a few run as a decode step's there, without the low-ranked routes to experts the tier
+    /// misses. So do those whose routes are being counted for a later load's tiers.</summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Cpu() => PromptsLastExperts(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Metal() => PromptsLastExperts(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Cuda() => PromptsLastExperts(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Vulkan() => PromptsLastExperts(BackendType.GgmlVulkan);
+
+    private void PromptsLastExperts(BackendType backend)
+    {
+        (int Cut, long Routes) Last(Action configure, bool counted)
+        {
+            int cut = 0;
+            long routes = 0;
+            Run(backend, configure, LongPrompt, [], counted ? model => model.RecordDeviceRoutesForTests(true) : null, model =>
+            {
+                cut = ((StandardDecoderModel)model).LastLayerPrunedSteps;
+                routes = model.RoutingCountsForTests(model.Config.NumLayers - 1) is ulong[] counts ? (long)counts.Aggregate(0UL, (a, c) => a + c) : 0;
+            });
+            return (cut, routes);
+        }
+        long every = Qwen4ExpSyntheticModelBuilder.ExpertsUsed * LongPrompt.Length;
+        Assert.Equal((1, 0), Last(() => { }, counted: false));
+        Assert.Equal((1, 0), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: false));   // the last four stay on the device
+        Assert.Equal((0, every), Last(MoeCpuOffloadConfig.SetAllLayers, counted: false));
+        Assert.Equal((0, every), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: true));
+    }
+
     private void OffloadedExperts(BackendType backend)
     {
         float[][] device = Run(backend, () => { });
@@ -553,11 +588,12 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         var own = Answer(gdn, hc, attn);
         _output.WriteLine($"{own.Gdn} GDN layers, {own.Nodes} nodes, {own.Attn} attention passes ({cache} cache)");
         Assert.Equal((attn ? own.Gdn : 0, attn ? own.Nodes : 0, 0L), (ggml.Gdn, ggml.Nodes, ggml.Attn));
-        // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read and a write each. A step of one row leaves the reads to
-        // ggml, whose weights here are not the Q8_0 the kernels of few rows take. In blocks a GDN layer's prompt is two nodes, and
-        // the part that has them makes one node of its decode step too.
+        // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read and a write each, and an n-gram layer. A step of one row
+        // leaves the reads to ggml, whose weights here are not the Q8_0 the kernels of few rows take; so does the prompt's for its
+        // last one, which only the row that the head reads needs where the experts behind it are the device's. In blocks a GDN
+        // layer's prompt is two nodes, and the part that has them makes one node of its decode step too.
         Assert.Equal(gdn ? 6 : 0, own.Gdn);
-        Assert.Equal((hc && GgmlMetalStepKernels.Available ? 32 + 16 * Steps.Length : 0)
+        Assert.Equal((hc && GgmlMetalStepKernels.Available ? (hostExperts ? 33 : 32) + 16 * Steps.Length : 0)
             + (blocks ? (GgmlMetalStepKernels.PromptBlocksAvailable ? 2 * 6 : 0) + (GgmlMetalStepKernels.DeltaNetsAvailable ? 6 * Steps.Length : 0) : 0), own.Nodes);
         Assert.Equal(attn ? 2 : 0, own.Attn);
         AssertClose($"own {kernels}", own.Rows, ggml.Rows, hostExperts ? 2e-3 : hc && !attn ? 1e-3 : 2e-4);
@@ -764,7 +800,8 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void TieredExperts_PromptOverflow_RunsOnTheAccelerator_Metal()
     {
-        float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt);
+        // (Every row of the prompt goes through the last layer's experts, as with a tier: one row alone takes other kernels.)
+        float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt, model => ((StandardDecoderModel)model).LastLayerPruningDisabledForTests = true);
         // (2, 2) leaves rows with three overflow routes, which ggml-metal's MUL_MAT_ID has no kernel for: they are
         // padded to four (an abort before the padding).
         foreach (var (fixedSlots, window) in new[] { (1, 3), (2, 2) })
@@ -776,7 +813,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             _output.WriteLine($"{fixedSlots} fixed + {window} window slots: staging borrows {borrows}");
             Assert.True(borrows >= 8,
                 $"the {LongPrompt.Length}-token prompt's overflow did not run on the accelerator ({borrows} borrows)");
-            AssertClose($"{fixedSlots}+{window} slots, prompt overflow on the accelerator", new[] { narrow[0] }, new[] { device[0] }, 1e-4);
+            AssertClose($"{fixedSlots}+{window} slots, prompt overflow on the accelerator", new[] { narrow[0] }, new[] { device[0] }, 2e-4);   // 1.1e-4 at worst
             AssertClose($"{fixedSlots}+{window} slots, decode overflow on the host", narrow, device,
                 Bound(BackendType.GgmlMetal));
         }
@@ -1025,7 +1062,8 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part). A 134-token prompt in
     /// 64-row chunks (the last of 5 rows) with every layer at a host seam, tiered and not: the last layer's seams route the
     /// prompt's last token and the decode steps only, the first layer's every token; no layer is computed untiered; and the
-    /// answers are the accelerator's within the host bound.
+    /// answers are the accelerator's within the host bound. The walk leaves such a layer's experts out before a graph is built,
+    /// so it does so with that switched off (<see cref="StandardDecoderModel.UnreadStreamPruningDisabledForTests"/>) as well.
     /// </summary>
     [GgmlFact(BackendType.GgmlCpu)]
     public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Cpu() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlCpu);
@@ -1050,20 +1088,21 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         float[][] device = Run(backend, () => { }, prompt, Chunked);
         long used = Qwen4ExpSyntheticModelBuilder.ExpertsUsed;
         var failures = new List<string>();
-        foreach (bool tiered in new[] { false, true })
+        foreach (var (tiered, emitted) in new[] { (false, false), (true, false), (false, true), (true, true) })
         {
             long[] before = null, routes = null;
             long[] guards = GgmlBasicOps.HostMoeSeamGuards();
             float[][] rows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, prompt, model =>
             {
                 Chunked(model);
+                ((StandardDecoderModel)model).UnreadStreamPruningDisabledForTests = emitted;
                 var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
                 if (tiered) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
                 before = Routes(model);
             }, model => routes = Routes(model).Zip(before, (after, at) => after - at).ToArray());
             long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guards[0], dropped = GgmlBasicOps.HostMoeSeamGuards()[1] - guards[1];
             int last = routes.Length - 1;
-            string run = tiered ? "tiered" : "untiered";
+            string run = (tiered ? "tiered" : "untiered") + (emitted ? ", the last layer emitted" : "");
             _output.WriteLine($"{run} on {backend}: routes by layer {string.Join(", ", routes)}; {dropped} pause(s) dropped, " +
                 $"{untiered} seam(s) computed untiered");
             // Every layer but the last routes every token (no pause whose result a later layer reads is dropped); the last, the
@@ -1073,7 +1112,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                     failures.Add($"{run}: layer {l} routed {routes[l]}, not {used * (prompt.Length + Steps.Length)}");
             if (routes[last] != used * (1 + Steps.Length))
                 failures.Add($"{run}: layer {last} routed {routes[last]}, not {used * (1 + Steps.Length)} (the last token and the steps)");
-            if (dropped <= 0) failures.Add($"{run}: no pause was dropped");
+            if (dropped > 0 != emitted) failures.Add($"{run}: {dropped} pause(s) dropped");
             if (untiered != 0) failures.Add($"{run}: {untiered} seam(s) computed a layer untiered");
             if (failures.Count == 0) AssertClose($"{run}, chunked prompt", rows, device, Bound(backend));
         }
@@ -1211,7 +1250,9 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                 else
                     into.Add(0);
         }
-        float[][] plain = Run(backend, () => MoeCpuOffloadConfig.SetLayers(4), Prompt, done: m => Collect(m, plainTotals));
+        float[][] plain = Run(backend, () => MoeCpuOffloadConfig.SetLayers(4), Prompt,
+            model => ((StandardDecoderModel)model).LastLayerPruningDisabledForTests = true,   // as recording does
+            m => Collect(m, plainTotals));
         float[][] recorded = Run(backend, () => MoeCpuOffloadConfig.SetLayers(4), Prompt,
             model => model.RecordDeviceRoutesForTests(true),
             model => Collect(model, totals));

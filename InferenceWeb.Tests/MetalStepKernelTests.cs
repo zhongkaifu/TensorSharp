@@ -22,7 +22,7 @@ namespace InferenceWeb.Tests;
 /// million, a row's bits the same however many rows the step has, and ggml's own nodes where the kernels do not run.
 /// </summary>
 [Collection(MetalStepKernelTests.Serial)]
-public sealed class MetalStepKernelTests(ITestOutputHelper output)
+public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
 {
     /// <summary>The kernels are a switch of the process: nothing else compiles a graph while a test has set it.</summary>
     public const string Serial = "Metal step kernels (process switch)";

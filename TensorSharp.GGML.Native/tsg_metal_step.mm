@@ -74,7 +74,7 @@ namespace
         std::map<std::tuple<std::string, int, bool, bool, int>, id<MTLComputePipelineState>> pipelines;   // by kernel and Constants
         std::map<std::tuple<const void*, int, int, int, bool>, Sharing> sharing;   // by what `sharing_kernels` and `sharing_experts` are asked
         int test_room = 0;   // the state of tsg::metal::test_room() that these hold for
-        std::atomic<std::int64_t> nodes{0}, gdn_layers{0};
+        std::atomic<std::int64_t> nodes{0}, ngram_nodes{0}, gdn_layers{0};
     };
     State& state() { static State s; return s; }
 
@@ -752,6 +752,94 @@ namespace
         encode_hc_streams(s, dev, a, "tsg_step_hc_write", bytes_of(streams, kWho), bytes_of(block, kWho), bytes_of(weights, kWho), out, at(out, all), true);
     }
 
+    // Behind a TSG_GRAPH_STEP_NGRAM node's streams: what the read behind it takes, where a write leaves it; every row's gate and factor, two
+    // floats a stream; and the rows that will be the sequences' histories.
+    struct NgramLayout
+    {
+        std::size_t gates, pasts, past, bytes;   // `past`: of a sequence
+        NgramLayout(const tsg::MetalStepHc& h, const tsg::MetalStepNgram& l)
+        {
+            const std::int64_t width = h.hidden * h.hc;
+            const auto lines = [](std::size_t n) { return (n + 255) & ~std::size_t(255); };
+            gates = lines(hc_normed_at(h) + halves(width * tiles(h.rows) * kRowTile));   // (whose last tile the read's products take whole)
+            pasts = lines(gates + 2 * floats(h.hc * h.rows));
+            past = floats(width * (l.taps - 1) * l.distance);
+            bytes = pasts + l.sequences.size() * past;
+        }
+    };
+
+    // tsg_step_ngram.metal's argument block, byte for byte.
+    struct NgramArgs { std::uint32_t n, hc, first, rows, taps, distance, past; float eps, floor, next_eps; };
+
+    void run_ngram(State& s, ggml_metal_device_t dev, ggml_tensor* node, const tsg_dsv4_fused_desc& d)
+    {
+        using namespace tsg::metal;
+        const auto* l = static_cast<const tsg::MetalStepNgram*>(d.object);
+        for (int i = 0; i < 7; i++)
+            if (l == nullptr || node->src[i] == nullptr) throw std::runtime_error("an n-gram layer without its operands");
+        const ggml_tensor *streams = node->src[0], *value = node->src[1], *key = node->src[2], *next = node->src[7] != nullptr ? node->src[7] : node->src[5];
+        const tsg::MetalStepHc h{ d.i0, d.i1, 32, ggml_nelements(value) / d.i0, true };
+        const std::int64_t width = h.hidden * h.hc, past_rows = (l->taps - 1) * l->distance;
+        const std::size_t all = floats(width * h.rows);
+        const NgramLayout layout(h, *l);
+        bool fits = tsg::metal_step_takes_ngram(h, *l) && ggml_nbytes(streams) == all && ggml_nbytes(key) == all && ggml_nbytes(node->src[6]) == floats(width * l->taps)
+            && ggml_nbytes(next) == floats(width) && ggml_nbytes(node) >= layout.bytes;
+        for (int i = 3; i < 6; i++) fits = fits && ggml_nbytes(node->src[i]) == floats(width);
+        for (const auto& q : l->sequences) fits = fits && ggml_nbytes(q.past) == layout.past;
+        if (!fits) throw std::runtime_error("an n-gram layer of another shape");
+
+        const auto whole = [](const ggml_tensor* t) { return range_of(bytes_of(t, kWho), ggml_nbytes(t)); };
+        const auto threads = [&](NSUInteger grid_rows) { return MTLSizeMake(static_cast<NSUInteger>(h.hc), grid_rows, 1); };
+        const ggml_metal_buffer_id out = bytes_of(node, kWho), gates = at(out, layout.gates);
+        const Range gated = range_of(gates, 2 * floats(h.hc * h.rows));
+        const ggml_tensor *gamma = node->src[5], *taps = node->src[6];
+        NgramArgs a{ static_cast<std::uint32_t>(h.hidden), static_cast<std::uint32_t>(h.hc), 0, static_cast<std::uint32_t>(h.rows), static_cast<std::uint32_t>(l->taps),
+                     static_cast<std::uint32_t>(l->distance), static_cast<std::uint32_t>(past_rows), l->eps, l->floor, d.f0 };
+        id<MTLComputeCommandEncoder> enc = nil;
+        const auto start = [&](std::initializer_list<Range> reads, std::initializer_list<Range> writes, const char* name, int simdgroups) {
+            enc = node_encoder().next(dev, reads, writes);
+            [enc setComputePipelineState:pipeline(s, name, 1, false, simdgroups)];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+        };
+        start({ whole(streams), whole(value), whole(key), whole(node->src[3]), whole(node->src[4]) }, { gated }, "tsg_ngram_gates", 8);
+        NSUInteger index = 1;
+        for (const ggml_tensor* t : { streams, value, key, static_cast<const ggml_tensor*>(node->src[3]), static_cast<const ggml_tensor*>(node->src[4]) }) bind(enc, bytes_of(t, kWho), index++);
+        bind(enc, gates, index);
+        [enc setThreadgroupMemoryLength:8 * 4 * sizeof(float) atIndex:0];
+        [enc dispatchThreadgroups:threads(static_cast<NSUInteger>(h.rows)) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        const char* rows = h.hidden <= 2048 ? "tsg_ngram_rows_2" : h.hidden <= 4096 ? "tsg_ngram_rows_4" : "tsg_ngram_rows_8";
+        std::int64_t first = 0;
+        for (std::size_t i = 0; i < l->sequences.size(); i++)
+        {
+            const auto& q = l->sequences[i];
+            const ggml_metal_buffer_id normed = at(out, hc_normed_at(h)), kept = at(out, layout.pasts + i * layout.past);
+            a.first = static_cast<std::uint32_t>(first);
+            a.rows = static_cast<std::uint32_t>(q.rows);
+            start({ whole(streams), whole(value), gated, whole(gamma), whole(taps), whole(q.past), whole(next) },
+                  { range_of(at(out, floats(width * first)), floats(width * q.rows)), range_of(at(normed, halves(width * first)), halves(width * q.rows)) }, rows, 8);
+            index = 1;
+            for (const ggml_metal_buffer_id& b : { bytes_of(streams, kWho), bytes_of(value, kWho), gates, bytes_of(gamma, kWho), bytes_of(taps, kWho), bytes_of(q.past, kWho), out,
+                                                   bytes_of(next, kWho), normed }) bind(enc, b, index++);
+            [enc setThreadgroupMemoryLength:8 * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:threads(static_cast<NSUInteger>(q.rows)) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            start({ whole(value), gated, whole(gamma), whole(q.past) }, { range_of(kept, layout.past) }, "tsg_ngram_past", 8);
+            index = 1;
+            for (const ggml_metal_buffer_id& b : { bytes_of(value, kWho), gates, bytes_of(gamma, kWho), bytes_of(q.past, kWho), kept }) bind(enc, b, index++);
+            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(width / 4), static_cast<NSUInteger>(past_rows), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            first += q.rows;
+        }
+        for (std::size_t i = 0; i < l->sequences.size(); i++)
+        {
+            const ggml_metal_buffer_id kept = at(out, layout.pasts + i * layout.past);
+            enc = node_encoder().next(dev, { range_of(kept, layout.past) }, { whole(l->sequences[i].past) });
+            [enc setComputePipelineState:pipeline(s, "tsg_ngram_kept", 1, false, 8)];
+            bind(enc, kept, 0);
+            bind(enc, bytes_of(l->sequences[i].past, kWho), 1);
+            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(width * past_rows / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
     // A read of more rows than the few-row kernels', a block of rows at a time: the normed streams as halves, the down product and
     // beside it the write's weights, the mix as floats (`to` 1), as the halves of its dense products (2) or as both (3), over `unit`.
     // `squares`: the write before left them behind the streams; or, with h.normed, the normed streams themselves.
@@ -996,6 +1084,25 @@ std::int64_t metal_step_hc_write_rows(const MetalStepHc& h)
     return (static_cast<std::int64_t>(hc_normed_at(h) + halves(width * tiles(h.rows) * kRowTile)) + row - 1) / row - h.rows;
 }
 
+bool metal_step_takes_ngram(const MetalStepHc& h, const MetalStepNgram& l)
+{
+    // (A threadgroup of 256 threads has a stream of up to 8,192 values, as the write that norms it.)
+    if (!metal_step_takes_hc(h) || !metal_step_hc_norms(h) || l.taps < 2 || l.taps > 16 || l.distance < 1 || l.distance > 64 || l.sequences.empty()) return false;
+    std::int64_t rows = 0;
+    for (const auto& s : l.sequences)
+    {
+        if (s.rows < 1 || s.past == nullptr) return false;
+        rows += s.rows;
+    }
+    return rows == h.rows;
+}
+
+std::int64_t metal_step_ngram_rows(const MetalStepHc& h, const MetalStepNgram& l)
+{
+    const std::int64_t row = h.hc * h.hidden * static_cast<std::int64_t>(sizeof(float));
+    return (static_cast<std::int64_t>(NgramLayout(h, l).bytes) + row - 1) / row - h.rows;
+}
+
 namespace metal
 {
 bool shared_expert_takes(int type, std::int64_t hidden, std::int64_t inner)
@@ -1058,12 +1165,14 @@ bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             case TSG_GRAPH_STEP_MOE: run_moe(s, dev, node, *d); break;
             case TSG_GRAPH_STEP_HC_READ: run_hc_read(s, dev, node, *d); break;
             case TSG_GRAPH_STEP_HC_WRITE: run_hc_write(s, dev, node, *d); break;
+            case TSG_GRAPH_STEP_NGRAM: run_ngram(s, dev, node, *d); break;
             case TSG_GRAPH_GDN_BLOCKS: run_gdn_blocks(s, dev, node, *d); break;
             case TSG_GRAPH_GDN_OUTPUTS: run_gdn_outputs(s, dev, node, *d); break;
             default: throw std::runtime_error("not one of its nodes");
             }
             metal::node_encoder().encoded();
             s.nodes.fetch_add(1, std::memory_order_relaxed);
+            if (d->kind == TSG_GRAPH_STEP_NGRAM) s.ngram_nodes.fetch_add(1, std::memory_order_relaxed);
             if (wait) metal::node_encoder().wait();
         }
         return !(wait && metal::node_encoder().failed());
@@ -1076,7 +1185,7 @@ bool metal_step_run(ggml_backend* backend, ggml_tensor* node, bool wait)
     }
 }
 
-std::int64_t metal_step_nodes() { return state().nodes.load(std::memory_order_relaxed); }
+std::int64_t metal_step_nodes(bool ngram) { return (ngram ? state().ngram_nodes : state().nodes).load(std::memory_order_relaxed); }
 
 std::int64_t metal_step_gdn_layers() { return state().gdn_layers.load(std::memory_order_relaxed); }
 } // namespace tsg

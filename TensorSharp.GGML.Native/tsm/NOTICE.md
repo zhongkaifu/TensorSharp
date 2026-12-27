@@ -37,6 +37,10 @@ a delta-net layer's recurrence over a prompt in blocks of 16 rows whose products
 (`kernels/tsg_gdn_blocks.metal`), a prompt's hyper-connection write that norms its streams for the next read in the pass
 that holds them (`kernels/tsg_step_rows.metal`), and a prompt's attention whose neighbouring rows share a tile and all the cells
 that any of them chose (`kernels/tsg_prompt_attn.metal`).
+Two more follow [inferrax](https://github.com/erfanzar/inferrax) (MIT License, Copyright (c) 2026 Erfan Zare Chavoshi; no code of its
+was taken): an index's scores in tiles of 64 rows and 64 blocks whose operands the matrix units read themselves, with each row's best
+blocks told apart in threadgroup memory instead of sorted (`kernels/tsg_prompt_picks.metal`), and the n-gram layer of a prompt's rows
+in one kernel behind its products, which Splash has as well (`kernels/tsg_step_ngram.metal`).
 
 The kernels also read the i-quant grids and block structs of ggml's `ggml-common.h` (MIT), which the build
 prepends from the unmodified upstream checkout in `ExternalProjects/ggml`.

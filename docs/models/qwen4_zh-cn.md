@@ -551,7 +551,9 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
   [文本所在的那部分词表](../speculative_decoding.md#the-part-of-the-vocabulary-a-block-is-drafted-from)打分；
   一步的 n-gram 行在其第一层运行时读取。
 - **提示步。** 路由专家以分块方式计算，共享专家同时进行；delta-net 递推每 16 行一块；超连接流分块处理，
-  使数据留在 GPU 缓存中；注意力见[下文](#ggml_metal-上提示的注意力)。
+  使数据留在 GPU 缓存中；注意力见[下文](#ggml_metal-上提示的注意力)。稀疏层对 cell 的选择是一个节点，n-gram 层也是一个节点。
+  结束提示的那一步只为输出头读取的那一行计算最后一层的专家，之前的各步不计算它们。单个请求的前一部分 token 先行计算，
+  同时从文件读取其余 token 的 n-gram 行。
 - **同时到达的请求**共有的文本只计算一次。
 
 `TS_METAL_STEP_KERNELS` 可分别开关各部分（[开关列表](../env_var_feature_matrix_zh-cn.md)）。`q8_0` 或 `q4_0` 缓存仍使用

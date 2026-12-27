@@ -571,7 +571,8 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     # The products of a decode or verify step on the tensor API (tsg_metal_step.mm): a library of its own too.
     set(TSG_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_tile.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_dense.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_rows.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_blocks.metal")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_rows.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_ngram.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_blocks.metal")
     set(TSG_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_source.inc")
     string(REPLACE ";" "\\;" TSG_STEP_FILES_ARG "${TSG_STEP_FILES}")
     add_custom_command(OUTPUT "${TSG_STEP_INC}"
@@ -611,6 +612,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal prompt attention kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_attn.mm "${TSG_PROMPT_ATTN_INC}")
     set_source_files_properties(tsg_metal_prompt_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_ATTN_INC}")
+    # The pools an index picks for them on the tensor API (tsg_metal_prompt_picks.mm): a library of its own too.
+    set(TSG_PROMPT_PICKS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_picks.metal")
+    set(TSG_PROMPT_PICKS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_picks_source.inc")
+    add_custom_command(OUTPUT "${TSG_PROMPT_PICKS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_PICKS_INC} -DVAR=kTsgPromptPicksSource -DMPP=1
+                "-DFILES=${TSG_PROMPT_PICKS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_PICKS_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal prompt index kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_picks.mm "${TSG_PROMPT_PICKS_INC}")
+    set_source_files_properties(tsg_metal_prompt_picks.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_PICKS_INC}")
     # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm tsg_metal_encoder.mm)
     set_source_files_properties(tsg_metal_stream.mm tsg_metal_encoder.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

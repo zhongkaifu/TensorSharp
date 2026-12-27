@@ -1822,14 +1822,23 @@ namespace TensorSharp.Runtime.Scheduling
                     Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
                 return null;
             }
-            solo.UseSchedulerSoloStep(Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
+            int own = Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens);
+            solo.UseSchedulerSoloStep(own);
             int step = solo.PreferredSoloPrefillTokens(0, int.MaxValue / 2);
+            if (step <= 0 && solo.TakesPromptHeads)
+            {
+                scheduler.SetSoloPrefillPolicy(solo);
+                logger.LogInformation(
+                    "Lone prompts prefill in the scheduler's steps of up to {Tokens} tokens, a long one's first tokens ahead of them " +
+                    "while the model reads its table for the others; TS_SCHED_SOLO_PREFILL_CHUNK sets steps without that part " +
+                    "(bounded by TS_SCHED_MAX_BATCHED_TOKENS)", own);
+                return solo;
+            }
             if (step <= 0)
             {
                 logger.LogInformation(
                     "The model has no lone-prompt step of its own here (its prefill does not pipeline across devices); " +
-                    "lone prompts prefill in the scheduler's steps of up to {Tokens} tokens",
-                    Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
+                    "lone prompts prefill in the scheduler's steps of up to {Tokens} tokens", own);
                 return null;
             }
             scheduler.SetSoloPrefillPolicy(solo);

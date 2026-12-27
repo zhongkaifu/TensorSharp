@@ -2140,13 +2140,14 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
     /// the fixture's). The same rows as ggml's flash attention under the selection's mask. The kernels read an F16 cache, pinned
     /// for this test's models only.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
-    [MetalKernelsInlineData(MetalKernels.PromptAttention, true)]
-    [InlineData(false)]
-    public void SelectedAttentionAnswersAsTheMaskedFlashAttention(bool tensorApi)
+    [MetalKernelsInlineData(MetalKernels.PromptAttention, true, true)]
+    [MetalKernelsInlineData(MetalKernels.PromptAttention, true, false)]
+    [InlineData(false, false)]
+    public void SelectedAttentionAnswersAsTheMaskedFlashAttention(bool tensorApi, bool ownPicks)
     {
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-selected.gguf"), indexerTopK: 8, qsa: true);   // dense up to 11
         using IDisposable f16 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-        const int others = ~GgmlMetalStepKernels.PromptAttention & 0xff;
+        const int prompt = GgmlMetalStepKernels.PromptAttention, picks = GgmlMetalStepKernels.PromptPicks, others = GgmlMetalStepKernels.All & ~(prompt | picks);
         float[][] masked, selected;
         long passes;
         long Passes() => tensorApi ? GgmlMetalStepKernels.PromptAttentionNodes(chosenCells: true) : GgmlBasicOps.TsmQsaAttnCount();
@@ -2155,10 +2156,11 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
         GgmlBasicOps.TsmQsaAttnSetMinCells(1);
         try
         {
-            using var _ = new MetalStepParts(tensorApi ? others | GgmlMetalStepKernels.PromptAttention : others);
-            long before = Passes();
+            using var _ = new MetalStepParts(others | (tensorApi ? prompt : 0) | (ownPicks ? picks : 0));
+            long before = Passes(), picked = GgmlMetalStepKernels.PromptPicksNodes;
             selected = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
             passes = Passes() - before;
+            Assert.Equal(ownPicks ? 2 : 0, GgmlMetalStepKernels.PromptPicksNodes - picked);
         }
         finally
         {

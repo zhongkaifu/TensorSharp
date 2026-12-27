@@ -121,6 +121,15 @@ namespace
                 at = at->first >= base && at->first < base + bytes ? m_tables.erase(at) : std::next(at);
         }
 
+        int held(const std::uint8_t* table, std::size_t row_bytes, const int* rows, int count)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto at = m_tables.find(table);
+            if (at == m_tables.end() || at->second.row_bytes != row_bytes) return 0;
+            const Table& kept = at->second;
+            return static_cast<int>(std::count_if(rows, rows + count, [&](int row) { return kept.row[static_cast<std::size_t>(row) & kept.mask] == row; }));
+        }
+
         void counts(long long* taken, long long* read)
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -372,6 +381,17 @@ TSG_EXPORT int TSGgml_HostTableRowsTake(void* read, float* out, long long count)
 TSG_EXPORT void TSGgml_HostTableRowsFree(void* read)
 {
     delete static_cast<RowsRead*>(read);
+}
+
+// How many of the table's rows `ids` are in memory from an earlier read (0 where none are kept: macOS alone keeps them).
+TSG_EXPORT int TSGgml_HostTableRowsHeld(const void* table, long long row_bytes, const int* ids, int count)
+{
+    if (table == nullptr || row_bytes <= 0 || ids == nullptr || count <= 0) return 0;
+#if defined(__APPLE__)
+    return recent_rows().held(static_cast<const std::uint8_t*>(table), static_cast<std::size_t>(row_bytes), ids, count);
+#else
+    return 0;
+#endif
 }
 
 // Tests: the rows of registered tables that were kept from an earlier read, and those read from their file (macOS).

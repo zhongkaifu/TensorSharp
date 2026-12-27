@@ -70,7 +70,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// Default 8192. Env: <c>TS_SCHED_SOLO_PREFILL_CHUNK</c>.
         /// <para>A model that implements <see cref="ISoloPrefillBudgetModel"/> (Muse Spark with
         /// pipelined prefill) chooses a lone prompt's steps itself, possibly above
-        /// <see cref="MaxNumBatchedTokens"/>, unless this value was set (in code or through the
+        /// <see cref="MaxNumBatchedTokens"/>, or lets a first part of a long prompt run ahead of
+        /// these (Qwen4 on ggml_metal), unless this value was set (in code or through the
         /// environment variable): a chosen value always applies as documented above.</para></summary>
         public int SoloPrefillChunkSize
         {

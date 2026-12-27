@@ -91,6 +91,12 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual int FamilyPromptStepTokens(int start, int remaining) => 0;
 
+        /// <inheritdoc cref="ISoloPrefillBudgetModel.TakesPromptHeads"/>
+        public virtual bool TakesPromptHeads => false;
+
+        /// <inheritdoc cref="ISoloPrefillBudgetModel.PromptHeadTokens"/>
+        public virtual int PromptHeadTokens(IReadOnlyList<int> prompt, int start, int step) => 0;
+
         /// <inheritdoc />
         /// <remarks>What bounds a lone prompt's step on MLX and direct CUDA (<see cref="PreferredSoloPrefillTokens"/>): the rows'
         /// activations are held together, whoever's they are. On direct CUDA the rows the device has room for now, nothing given up

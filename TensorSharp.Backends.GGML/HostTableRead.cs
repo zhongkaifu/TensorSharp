@@ -32,6 +32,13 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException($"Reading a host table's rows failed: {GgmlBasicOps.LastNativeError()}");
         }
 
+        /// <summary>How many of the table's rows <paramref name="ids"/> an earlier read left in memory; 0 on a system where none stay.</summary>
+        public static unsafe int RowsInMemory(IntPtr table, long rowBytes, ReadOnlySpan<int> ids)
+        {
+            fixed (int* i = ids)
+                return GgmlNative.TSGgml_HostTableRowsHeld(table, rowBytes, i, ids.Length);
+        }
+
         /// <summary>Wait for the rows and copy them out.</summary>
         public unsafe void CopyTo(Span<float> rows)
         {

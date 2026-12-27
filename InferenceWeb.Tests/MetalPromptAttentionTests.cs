@@ -201,7 +201,7 @@ public sealed class MetalPromptAttentionTests(ITestOutputHelper output)
                 nodes = GgmlMetalStepKernels.PromptAttentionNodes() - before;
                 return [.. rows];
             }
-            const int others = ~GgmlMetalStepKernels.PromptAttention & 0xff;
+            const int others = GgmlMetalStepKernels.All & ~GgmlMetalStepKernels.PromptAttention;
             float[][] theirs = Answer(others, out long none), ours = Answer(others | GgmlMetalStepKernels.PromptAttention, out long nodes);
             double[] errors = Qwen4ExpRuntimeTests.RowErrors(theirs, ours);
             output.WriteLine($"{family}: {nodes} nodes; rows apart from ggml's attention by {string.Join(" ", errors.Select(e => e.ToString("E1")))}");

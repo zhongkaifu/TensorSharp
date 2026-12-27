@@ -685,6 +685,15 @@ namespace TensorSharp.Graph
         /// [2 * i, capacity] (F16: a cell's own key, then its block's). Ip: whether there is a gate, the rotary's width, the cells of the
         /// longest window, the cells of a block, the blocks a row keeps, the sequences. Fp and result: those of <see cref="StepAttention"/>.</summary>
         SelectedStepAttention = 81,
+
+        /// <summary>Qwen4's n-gram layer in a step of a prompt's rows, behind the products of the rows' n-gram embeddings: the norms of
+        /// their keys and of the streams, each stream's gate out of the product of the two, the gated values, their causal convolution over
+        /// the rows <c>distance</c> apart and its SiLU, and the sum of all with the streams; each sequence's history moves on past its rows
+        /// inside the region. Its ops are what the layer emits without it. Inputs: the streams [n * hc, rows], the keys [n * hc, rows], the
+        /// values [n, rows], the F32 gammas [n * hc] of the keys', the streams' and the gated values' norms, the taps [n * hc, taps]; then
+        /// each sequence's history [n * hc, (taps - 1) * distance], the last normed gated values. Ip: n, hc, taps, distance, then each
+        /// sequence's rows. Fp: the norms' eps, the scores' floor. Result: the streams [n * hc, rows].</summary>
+        NgramLayer = 82,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

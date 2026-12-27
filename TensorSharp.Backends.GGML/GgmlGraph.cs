@@ -753,7 +753,7 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static partial long TSGgml_MetalPromptAttentionNodes(int chosen_cells);
+        internal static partial long TSGgml_MetalPromptAttentionNodes(int which);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -765,7 +765,7 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static partial long TSGgml_MetalStepNodes();
+        internal static partial long TSGgml_MetalStepNodes(int which);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
