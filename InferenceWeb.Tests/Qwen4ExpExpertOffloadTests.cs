@@ -613,7 +613,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// and weights, the FFN input, moe_out) instead of downloading the input, streaming it through a graph of its own and
     /// uploading the result. Same kernels on the same bytes, so the prompt answers bit for bit as the round trip; decode
     /// keeps the host kernels either way.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void PromptExperts_GemmAtTheSeam_AnswerAsTheRoundTrip_Metal()
     {
         string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-q2.gguf"), 16,
@@ -669,7 +669,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>). The conveyor takes such a span by default (Q2_0 experts, from 128 rows;
     /// <c>TS_HOST_MOE_PROMPT_COLD=device</c> is the same default); <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> keeps the 160-token prompt
     /// past the window's split.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void TieredExperts_PromptConveyor_AnswersAsTheStream_Metal()
     {
         string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-q2.gguf"), 16,

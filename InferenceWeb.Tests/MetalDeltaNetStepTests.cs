@@ -1067,7 +1067,8 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         Assert.All(kernels.Regions, step => Assert.Equal((kernels.Layers, 1L), step));
         Assert.All(ops.Regions.Concat(declined.Regions), step => Assert.Equal((0L, 0L), step));
         // (From 17 rows on a dense product rounds its inputs to halves, and a packed projection's rows by the product they are part of:
-        // it is one product with the region and four without.)
+        // it is one product with the region and four without. With the Metal 4 tensor API the wide steps of either are within 1.6e-3 of the
+        // managed CPU's logits, without it within 6.6e-3, so as far from each other.)
         (double Few, double Many) Apart(List<float[]> a, List<float[]> b)
         {
             double[] each = a.Zip(b, Distance).ToArray();
@@ -1077,7 +1078,8 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         var (_, manyDeclined) = Apart(declined.Logits, opsWithout.Logits);
         output.WriteLine($"{family}: kernels against ops {few:E2}, from the first wide step on {many:E2} (declined {manyDeclined:E2}); {kernels.Regions.Count} steps of {kernels.Layers} regions");
         for (int i = 0; i < kernels.Wide; i++) SameBits(opsWithout.Logits[i], declined.Logits[i], $"{family}, output {i}, declined regions");
-        Assert.True(few <= 1e-4 && many <= 2e-3 && manyDeclined <= 2e-3, $"{few:E2}, {many:E2}, {manyDeclined:E2}");
+        double rounded = GgmlMetalStepKernels.Available ? 2e-3 : 1e-2;
+        Assert.True(few <= 1e-4 && many <= rounded && manyDeclined <= rounded, $"{few:E2}, {many:E2}, {manyDeclined:E2}");
     }
 
     /// <summary>Three requests' windows and decode rows: every row's logits, the first of them of a step of more than 16 rows, the

@@ -112,7 +112,7 @@ public sealed class TsmMoeKernelTests
     /// pass, down, each row's weighted sum in route order. Against a double-precision reference over ggml's own
     /// dequantization that rounds where the kernels do (x and the SwiGLU product to fp16, as the matrix units take them):
     /// within accumulation-order noise; against the unrounded reference: fp16's rounding.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     [InlineData(40)]
     [InlineData(301)]
     public void PromptExpertGemm_AnswersAsTheDoublePrecisionReference(int rows)
@@ -214,7 +214,7 @@ public sealed class TsmMoeKernelTests
     /// of one expert behind one decode (Strata's mm_gu6 / mm_down6). Experts with one row, a part of a subtile, one full tile
     /// and several; the plain and the clamped SwiGLU. Against the double-precision reference that rounds x and the SwiGLU
     /// product to fp16 as the kernels do; and in one pass or three, the same bits.</summary>
-    [GgmlTheory(BackendType.GgmlMetal)]
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     [InlineData((int)SyntheticGguf.GgmlType.Q2_0, (int)SyntheticGguf.GgmlType.Q2_0, 133, 0f)]
     [InlineData((int)SyntheticGguf.GgmlType.IQ2_XXS, (int)SyntheticGguf.GgmlType.IQ1_M, 40, 0f)]
     [InlineData((int)SyntheticGguf.GgmlType.IQ2_XXS, (int)SyntheticGguf.GgmlType.IQ2_XXS, 133, 0.75f)]
