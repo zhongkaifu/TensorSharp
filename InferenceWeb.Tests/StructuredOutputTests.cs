@@ -543,6 +543,54 @@ public class StructuredOutputTests
         if (kept != null) Assert.Equal("{\"v\":[{\"a\":\"\"}," + kept + "]}", reply.NormalizedContent);
     }
 
+    private const string A = """{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}""";
+    private const string AB = """{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}""";
+    private const string AC = """{"type":"object","properties":{"a":{"type":"integer"},"c":{"type":"null"}},"required":["a","c"],"additionalProperties":false}""";
+    private const string AD = """{"type":"object","properties":{"a":{"type":"integer"},"d":{"type":"null"}},"required":["a","d"],"additionalProperties":false}""";
+
+    /// <summary>What is left out or filled in counts for the value wherever it lies in it, and of two variants that change as much the first is
+    /// taken. A value that the schema lists is the one that is made, null where the type allows it, and what a definition allows to be null is
+    /// filled in.</summary>
+    [Theory]
+    [InlineData("{\"anyOf\":[" + A + "," + AB + "]}", """{"a":1,"b":2}""", """{"a":1,"b":2}""")]
+    [InlineData("{\"anyOf\":[{\"type\":\"array\",\"items\":" + A + "},{\"type\":\"array\",\"items\":" + AB + "}]}", """[{"a":1,"b":2}]""", """[{"a":1,"b":2}]""")]
+    [InlineData("{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"o\":" + A + "},\"required\":[\"o\"],\"additionalProperties\":false},"
+        + "{\"type\":\"object\",\"properties\":{\"o\":" + AB + "},\"required\":[\"o\"],\"additionalProperties\":false}]}", """{"o":{"a":1,"b":2}}""", """{"o":{"a":1,"b":2}}""")]
+    [InlineData("{\"anyOf\":[" + AC + "," + AD + "]}", """{"a":1}""", """{"a":1,"c":null}""")]
+    [InlineData("""{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false,"enum":[{"a":1},{"a":2}]}""", """{"a":1,"z":0}""", """{"a":1}""")]
+    [InlineData("""{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false,"enum":[{"a":1},{"a":2}]}""", """{"a":3}""", null)]
+    [InlineData("""{"type":["string","null"],"enum":["x","y"]}""", "null", "null")]
+    [InlineData("""{"type":["string","null"],"enum":["x","y"]}""", "\"z\"", null)]
+    [InlineData("""{"type":"object","properties":{"m":{"$ref":"#/$defs/maybe"}},"required":["m"],"additionalProperties":false}""", "{}", """{"m":null}""")]
+    [InlineData("""{"type":"object","properties":{"m":{"$ref":"#/$defs/one"}},"required":["m"],"additionalProperties":false}""", "{}", null)]
+    public void WhatIsChanged_CountsWhereverItLies(string schema, string value, string? kept)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"v\":" + schema
+            + "},\"required\":[\"v\"],\"additionalProperties\":false,\"$defs\":{\"maybe\":{\"type\":[\"string\",\"null\"]},\"one\":{\"type\":\"string\"}}}");
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput("{\"v\":" + value + "}", format);
+        Assert.Equal((kept != null, kept == null ? null : "{\"v\":" + kept + "}"), (reply.IsValid, reply.IsValid ? reply.NormalizedContent : null));
+    }
+
+    /// <summary>Where a variant takes a value with something of it left out, a better one is sought among the others, but not until no time is left
+    /// for the rest of the reply.</summary>
+    [Fact]
+    public void ABetterVariant_IsNotSoughtWithoutEnd()
+    {
+        static string With(string items, string more, string required) => "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"array\",\"items\":" + items + "}" + more
+            + "},\"required\":[" + required + "],\"additionalProperties\":false}";
+        string slow = "{\"anyOf\":[" + string.Concat(Enumerable.Repeat("{\"type\":\"integer\"},", 5_000)) + "{\"type\":\"string\"}]}";
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"v\":{\"anyOf\":[" + With("{\"type\":\"string\"}", "", "\"x\"") + ","
+            + With(slow, ",\"z\":{\"type\":\"integer\"}", "\"x\",\"z\"") + "]},\"n\":{\"type\":\"integer\"}},\"required\":[\"v\",\"n\"],\"additionalProperties\":false}");
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        static string Texts(int count) => "{\"v\":{\"x\":[" + string.Join(",", Enumerable.Repeat("\"a\"", count)) + "]";
+        foreach ((int texts, bool sought) in new[] { (10, true), (10_000, false) })
+        {
+            StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(Texts(texts) + ",\"z\":1},\"n\":2}", format);
+            Assert.Equal((true, Texts(texts) + (sought ? ",\"z\":1" : "") + "},\"n\":2}"), (reply.IsValid, reply.NormalizedContent));
+        }
+    }
+
     /// <summary>
     /// What a <c>oneOf</c>, an <c>allOf</c> or a list of values says of an object that has no properties of its own is not checked, and so
     /// nothing of the object is left out: {} was all that came back of it. One that is described as having none has none.
@@ -594,6 +642,11 @@ public class StructuredOutputTests
     [InlineData("""A { opens it: {"name":"a","next":null}""", """{"name":"a","next":null}""")]
     [InlineData("""{"name":} {"name":"a","next":{"name":"b","next":null}}""", """{"name":"a","next":{"name":"b","next":null}}""")]
     [InlineData("""{"name":"a\ud800","next":{"name":"b","next":null}}""", "{\"name\":\"a\ufffd\",\"next\":{\"name\":\"b\",\"next\":null}}")]
+    [InlineData("""{"name":"Write ```{}``` there","next":""", null)]
+    [InlineData("""It is {"name":"Write ```{}``` there","next":null}.""", """{"name":"Write ```{}``` there","next":null}""")]
+    [InlineData("""Not {"name":"a","next":null} but ```json {"name":"b","next":null}``` it is.""", """{"name":"b","next":null}""")]
+    [InlineData("""It is {"name":"a","next":null} or ```json {"name":"b","next":{"name":"c","next":null}""", null)]
+    [InlineData("""```json {"name":"a","next":null}``` or ```json {"name":"b","next":null}```""", """{"name":"a","next":null}""")]
     public void APartOfTheReply_IsNotTheReply(string text, string? read)
     {
         StructuredOutputFormat list = StructuredOutputFormat.JsonSchema("s",
@@ -664,9 +717,9 @@ public class StructuredOutputTests
     }
 
     /// <summary>
-    /// Definitions that each refer to many others unfold into more schemas than any machine visits, and variants that differ
-    /// only at the end of a value are tried again at each level of a nested reply: both kept a request's thread busy without
-    /// end. The first is refused with the request, the second with the reply.
+    /// Definitions that each refer to many others unfold into more schemas than any machine visits, and each item of a list may be held
+    /// against as many variants as a schema can have: both kept a request's thread busy without end. The first is refused with the
+    /// request, the second with the reply.
     /// </summary>
     [Fact]
     public void ASchemaThatUnfoldsWithoutEnd_IsRefused_InBoundedTime()
@@ -681,16 +734,12 @@ public class StructuredOutputTests
         Assert.False(validation.IsValid);
         Assert.Contains(validation.Errors, e => e.Contains("at most 100000 schemas", StringComparison.Ordinal));
 
-        const int levels = 24;
-        const string Node = """{"type":"object","properties":{"next":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/b"},{"type":"null"}]},"kind":{"const":"KIND"}},"required":["next","kind"],"additionalProperties":false}""";
-        StructuredOutputFormat late = StructuredOutputFormat.JsonSchema("late",
-            """{"type":"object","properties":{"x":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/b"}]}},"required":["x"],"additionalProperties":false,"$defs":{"a":"""
-            + Node.Replace("KIND", "a") + ",\"b\":" + Node.Replace("KIND", "b") + "}}");
-        Assert.True(StructuredOutputValidator.ValidateSchema(late).IsValid, StructuredOutputValidator.ValidateSchema(late).ErrorMessage);
-        string Nested(int depth) => string.Concat(Enumerable.Repeat("{\"next\":", depth)) + "null" + string.Concat(Enumerable.Repeat(",\"kind\":\"b\"}", depth));
-        StructuredOutputNormalizationResult shallow = StructuredOutputValidator.NormalizeOutput("{\"x\":" + Nested(4) + "}", late);
-        Assert.True(shallow.IsValid, shallow.ErrorMessage);
-        Assert.False(StructuredOutputValidator.NormalizeOutput("{\"x\":" + Nested(levels) + "}", late).IsValid);
+        StructuredOutputFormat many = StructuredOutputFormat.JsonSchema("many", "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"array\",\"items\":{\"anyOf\":["
+            + string.Join(",", Enumerable.Repeat("{\"type\":\"integer\"}", 90_000)) + ",{\"type\":\"string\"}]}}},\"required\":[\"x\"],\"additionalProperties\":false}");
+        Assert.True(StructuredOutputValidator.ValidateSchema(many).IsValid, StructuredOutputValidator.ValidateSchema(many).ErrorMessage);
+        StructuredOutputNormalizationResult Texts(int count) => StructuredOutputValidator.NormalizeOutput("{\"x\":[" + string.Join(",", Enumerable.Repeat("\"a\"", count)) + "]}", many);
+        Assert.True(Texts(3).IsValid, Texts(3).ErrorMessage);
+        Assert.Contains("too many attempts", Texts(100_000).ErrorMessage);
         Assert.True(time.Elapsed < TimeSpan.FromSeconds(60), $"took {time.Elapsed.TotalSeconds:F0} s");
     }
 
@@ -772,5 +821,60 @@ public class StructuredOutputTests
         if (!read) return;
         reply = StructuredOutputValidator.NormalizeOutput(document, StructuredOutputFormat.JsonObject());
         Assert.Equal((true, document), (reply.IsValid, reply.NormalizedContent));
+    }
+
+    /// <summary>
+    /// Variants that differ only at the end of a value are held against it at each level of a nested reply, and each of them against all that
+    /// lies below: the work doubled with a level, and from 18 of them on the reply was refused, or came back without what the shorter
+    /// variant does not name. What a definition makes of a part of the reply is worked out once.
+    /// </summary>
+    [Theory]
+    [InlineData("\"kind\":{\"const\":\"a\"}", "\"kind\":{\"const\":\"b\"}", "\"kind\":\"b\"")]
+    [InlineData("\"name\":{\"type\":\"string\"}", "\"name\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}", "\"name\":\"n\",\"size\":3")]
+    public void VariantsThatDifferAtTheEnd_AreHeldOnceAgainstEachLevel(string first, string second, string written)
+    {
+        const string Any = "{\"anyOf\":[{\"$ref\":\"#/$defs/a\"},{\"$ref\":\"#/$defs/b\"},{\"type\":\"null\"}]}";
+        static string Node(string properties) => "{\"type\":\"object\",\"properties\":{\"next\":" + Any + "," + properties + "},\"required\":[\"next\","
+            + string.Join(",", JsonDocument.Parse("{" + properties + "}").RootElement.EnumerateObject().Select(property => $"\"{property.Name}\"")) + "],\"additionalProperties\":false}";
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"x\":" + Any
+            + "},\"required\":[\"x\"],\"additionalProperties\":false,\"$defs\":{\"a\":" + Node(first) + ",\"b\":" + Node(second) + "}}");
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        const int Levels = 200;
+        string document = "{\"x\":" + string.Concat(Enumerable.Repeat("{\"next\":", Levels)) + "null" + string.Concat(Enumerable.Repeat("," + written + "}", Levels)) + "}";
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        StructuredOutputNormalizationResult reply = StructuredOutputValidator.NormalizeOutput(document, format);
+        Assert.Equal((true, document), (reply.IsValid, reply.NormalizedContent));
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(20), $"took {time.Elapsed.TotalSeconds:F0} s");
+    }
+
+    /// <summary>An object is held to a schema that names properties and no type, as the grammar holds it. It was passed on unread.</summary>
+    [Theory]
+    [InlineData("{\"a\":\"x\"}", true)]
+    [InlineData("{\"a\":5}", false)]
+    [InlineData("{}", false)]
+    public void AnObject_IsHeldToASchemaWithoutAType(string value, bool conforms)
+    {
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", """
+        {"type":"object","properties":{"v":{"properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}},"required":["v"],"additionalProperties":false}
+        """);
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        Assert.Equal(conforms, StructuredOutputValidator.NormalizeOutput("{\"v\":" + value + "}", format).IsValid);
+    }
+
+    /// <summary>The search for the object of a reply reads its text once, whatever it is full of. That for a code block began anew at each of
+    /// its marks and went over all white space behind them: half a minute for six thousand line ends.</summary>
+    [Theory]
+    [InlineData("```json", "\n", 200_000)]
+    [InlineData("", "```", 100_000)]
+    [InlineData("", "```json\n{", 50_000)]
+    [InlineData("", "{\"", 100_000)]
+    [InlineData("", "{\"a\":1,,}", 50_000)]
+    [InlineData("", "{ ", 100_000)]
+    public void AReplyWithoutAnObject_IsReadOnce(string first, string again, int times)
+    {
+        string text = first + string.Concat(Enumerable.Repeat(again, times));
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(StructuredOutputValidator.NormalizeOutput(text, StructuredOutputFormat.JsonObject()).IsValid);
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(20), $"took {time.Elapsed.TotalSeconds:F0} s");
     }
 }

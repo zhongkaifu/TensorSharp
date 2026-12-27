@@ -696,6 +696,24 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
         AssertOtherSums(own, less);
     }
 
+    /// <summary>The kernel that sums a row's experts has threadgroups of 256 threads: with room for fewer the layer stays ggml's, as
+    /// <see cref="AKernelWithoutRoomIsLeftOutOfLaterPlans"/>.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    public void AnExpertLayerWithoutRoomForItsSumIsGgmls()
+    {
+        ExpertLayer layer = new ExpertLayer(256, 256, 12, 2, Q4K, Q6K, 0, true, true).Fill(3);
+        float[] x = Normal(new Random(2), layer.Hidden * 2);
+        void Run() => layer.Run(x);
+        using var parts = new MetalStepParts(GgmlMetalStepKernels.Experts);
+        Assert.Equal(1, Taken(Run));
+        using (new MetalThreads(256, "tsg_step_combine")) Assert.Equal(1, Taken(Run));
+        using (new MetalThreads(255, "tsg_step_combine"))
+        {
+            Assert.Contains("tsg_step_combine runs in 255 threads a threadgroup", Assert.ThrowsAny<Exception>(Run).Message);
+            Assert.Equal(0, Taken(Run));
+        }
+    }
+
     private float[][] ExactExperts(int hidden, int inner, int experts, int routes, int gateType, int downType, int shared, bool normalize, bool product)
     {
         ExpertLayer layer = new ExpertLayer(hidden, inner, experts, routes, gateType, downType, shared, normalize, product).Fill(17);

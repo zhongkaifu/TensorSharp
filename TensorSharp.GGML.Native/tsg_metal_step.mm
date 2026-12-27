@@ -662,7 +662,7 @@ namespace
                 l.inner_halves, inner_halves, { down }, l.products, products, 3 * sizeof(std::uint32_t));
         {
             const CombineArgs a{ u(H), u(R), has_shared ? 1u : 0u };
-            id<MTLComputeCommandEncoder> enc = start({ products, weights, shared, gates }, { result }, pipeline(s, "tsg_step_combine", 1, false), &a, sizeof(a));
+            id<MTLComputeCommandEncoder> enc = start({ products, weights, shared, gates }, { result }, pipeline(s, "tsg_step_combine", 1, false, 8), &a, sizeof(a));
             bind(enc, at(out, l.products), 1);
             bind(enc, at(out, l.weights), 2);
             bind(enc, at(out, has_shared ? l.shared : l.products), 3);

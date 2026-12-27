@@ -155,11 +155,25 @@ Enforced: `type` (single or union), `enum`, `const`, `properties`, `required`,
 `date-time` / `uuid` formats, and on integers `minimum`/`maximum` and their
 exclusive forms.
 
-An object that an `allOf` puts together has the properties of all its parts, each once
-and as every part describes it. The parts may be references, further `allOf`s, or an
-`anyOf`, which gives the object one form for each variant (up to 64). Lists of values
-that hold together come down to the values that are in all of them. A `type` holds for the
-parts of its schema, whether or not they repeat it.
+A value may be described in several places: by the keywords of its schema, by the parts
+of an `allOf`, and by an `anyOf` or a `oneOf` beside them. What they say holds together.
+An object has the properties of all of them, each once and as every place describes it; a
+string or a list keeps the lengths of all, a number the bounds; lists of values come down
+to the values that are in each; and of several types those are left that all allow. The
+parts may be references and have parts of their own. Alternatives are multiplied out: an
+object has one form for each way to choose among them, and with more than 64 it may be any
+object.
+
+A `$ref` stands for the place of the document that it names, which may lie in a list
+(`#/$defs/shape/anyOf/1`); special characters of a name may be percent-encoded or not.
+Keywords beside a `$ref` are ignored. A definition may be built on the one that it lies in,
+as a node whose child is a node with a rank.
+
+The bounds of an integer hold to the last digit, at any size. A tuple (`prefixItems`) has
+all the items that are described one by one, unless a `minItems` says that it may have
+fewer. A schema that names properties and no `type` describes an object, and one with
+`items` a list. By the letter of JSON Schema a tuple may always have fewer items, and such
+a schema says nothing of other values; few who write one mean that.
 
 Properties come in the order of the schema, the required ones first; of the optional ones
 any may be left out. A number may have 39 digits before the point (a 128-bit integer),
@@ -173,7 +187,9 @@ content of a checked reply comes back in the same way.
 Refused with a 400, because a context-free grammar cannot express them: `not`,
 `if`/`then`/`else`, `dependentSchemas`, `dependentRequired`, `multipleOf`,
 `patternProperties`. Refusing beats silently ignoring — a caller is never told a
-constraint was applied when it was not.
+constraint was applied when it was not. The parts of an `allOf` or a `oneOf` are not
+searched for them. There the properties that `then`, `else` and `dependentSchemas` name may
+appear with any value, and the others say nothing.
 
 Also refused with a 400: bounds with nothing between them (`minLength` above
 `maxLength`, and so for items and numbers), and a schema that leads back to itself with no value in
@@ -186,9 +202,10 @@ a definition each time it is referred to.
 A schema whose grammar would nest thousands of levels deep gets none (a chain of
 that many definitions, each a reference to the next, inside a `oneOf` that is not
 walked for these limits). Neither does one whose grammar would be longer than 16 million
-characters (definitions that name one another several times in every property); 4,900
-properties come to 600,000. Such a reply is checked when it is complete, like that of any
-schema without a grammar.
+characters; 4,900 properties with names of twenty come to 400,000. The parts that are put
+together on the way count as well: a property that a thousand parts of an `allOf` describe
+is too much, and so are definitions that are each made of the next ten times over, five
+deep. Such a reply is checked when it is complete, like that of any schema without a grammar.
 
 A `pattern` is a search, as JSON Schema defines it: without `^` or `$` anything may
 stand before the match or after it. `\d`, `\w`, `\s` and `.` are those of ECMA-262.
@@ -228,7 +245,8 @@ unreachable and the request fails mid-string.
 - **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation. Beside the
   `properties` of an object that is closed (`additionalProperties: false`, which every
   object that the check walks must have) neither `oneOf` nor `allOf` takes part: the
-  grammar and the check of the reply both follow the properties.
+  grammar and the check of the reply both follow the properties. One without properties
+  of its own has those of its parts.
 - **Of an `anyOf` the check takes the variant that fits best**: one that takes the value as
   it is, or else the one that leaves out the fewest properties and then fills in the
   fewest nulls. What `oneOf`, `allOf`, `pattern`, lengths and bounds say is held by the

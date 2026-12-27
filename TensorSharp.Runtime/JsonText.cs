@@ -51,7 +51,7 @@ namespace TensorSharp.Runtime
             at + 6 <= json.Length && json[at] == '\\' && json[at + 1] == 'u'
                 && ushort.TryParse(json.AsSpan(at + 2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit) ? unit : -1;
 
-        private static StringBuilder Write(StringBuilder text, string value)
+        internal static StringBuilder Write(StringBuilder text, string value)
         {
             text.Append('"');
             foreach (char c in value)
@@ -69,7 +69,7 @@ namespace TensorSharp.Runtime
             return text.Append('"');
         }
 
-        private static StringBuilder Write(StringBuilder text, JsonElement value)
+        internal static StringBuilder Write(StringBuilder text, JsonElement value)
         {
             string between = "";
             switch (value.ValueKind)

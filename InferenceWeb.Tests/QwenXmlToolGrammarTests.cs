@@ -120,6 +120,34 @@ public partial class QwenXmlToolGrammarTests
                 .Aggregate(matcher.InitialState, (state, c) => matcher.AcceptCodePoint(state, c)).CanTerminate);
     }
 
+    /// <summary>
+    /// The parser ends a parameter at the first close tag behind it. An object of an <c>enum</c> that holds one is offered with an escape in it,
+    /// and the call reads back as the value of the list; as it was, the call ended within it.
+    /// </summary>
+    [Fact]
+    public void AListedObjectWithTheCloseTag_ReadsBackAsItself()
+    {
+        const string Text = "a</parameter>b";
+        List<ToolFunction> tools = ToolFunction.ParseList("[{\"name\":\"rate\",\"parameters\":{\"type\":\"object\",\"properties\":{\"how\":{\"type\":\"object\",\"enum\":[{\"rule\":\"r\"},{\"rule\":\""
+            + Text + "\"}]}},\"required\":[\"how\"]}}]");
+        static string Reply(string rule) => Call("rate", Param("how", "{\"rule\":\"" + rule + "\"}"));
+        string escaped = Text.Replace("<", "\\u003c");
+        var plan = QwenXmlToolGrammar.Compile(tools, QwenXmlToolChoice.Required);
+        AssertAccepted(plan, Reply("r"));
+        AssertAccepted(plan, Reply(escaped));
+        AssertRejected(plan, Reply(Text), "<tool_call>\n<function=rate>\n<parameter=how>\n{\"rule\":\"a");
+        // (The grammar of a call that the model opens itself, which begins behind the tag.)
+        var matcher = new GrammarMatcher(Grammar.Parse(QwenXmlToolGrammar.Compile(tools, QwenXmlToolChoice.Auto).Source));
+        Assert.True(Reply(escaped)["<tool_call>".Length..].Aggregate(matcher.InitialState, (state, c) => matcher.AcceptCodePoint(state, c)).CanTerminate);
+        foreach (string architecture in new[] { "lfm3", "qwen4exp" })
+        {
+            var parser = ChatProtocolRegistry.For(architecture)!.CreateOutputParser!();
+            parser.Init(false, tools);
+            ToolCall call = Assert.Single(parser.Add(Reply(escaped), true).ToolCalls!);
+            Assert.Equal(Text, JsonSerializer.SerializeToElement(call.Arguments["how"]).GetProperty("rule").GetString());
+        }
+    }
+
     public static IEnumerable<object[]> Replies() =>
     [
         [Call("get_weather", Param("city", "Paris"))],

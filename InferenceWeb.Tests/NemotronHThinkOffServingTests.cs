@@ -330,7 +330,7 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     }
 
     /// <summary>
-    /// A schema that no grammar can be made of (lengths with nothing between them, in a <c>oneOf</c>, which is not looked into for such;
+    /// A schema that no grammar is made of (one that says too much of a value in a <c>oneOf</c>, which is not looked into with the request;
     /// definitions that chain thousands deep) is not refused, and its reply is checked when it has ended, streamed or not. With thinking on
     /// that request failed (HTTP 500), and that of a model that writes a header before every reply was held to begin with the document,
     /// thinking or not.
@@ -345,13 +345,14 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     [InlineData(false, true, "<|channel|>final<|message|>{\"x\": 7}", false)]
     public async Task ASchemaWithoutAGrammar_IsCheckedWhenTheReplyHasEnded(bool think, bool harmony, string script, bool conforms)
     {
-        const string Schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"oneOf\":[{\"type\":\"string\",\"minLength\":4,\"maxLength\":2}]}]}},"
-            + "\"required\":[\"x\"],\"additionalProperties\":false}";
-        Assert.Throws<GrammarParseException>(() => Grammar.FromJsonSchema(Schema));
+        string schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false,\"oneOf\":[{\"allOf\":["
+            + "{\"properties\":{" + string.Join(",", Enumerable.Range(0, 200).Select(i => $"\"p{i}\":{{}}")) + "}},{\"oneOf\":[" + string.Join(",", Enumerable.Repeat("{}", 64)) + "]},"
+            + string.Join(",", Enumerable.Repeat("{\"oneOf\":[{}]}", 60)) + "]}]}]}},\"required\":[\"x\"],\"additionalProperties\":false}";
+        Assert.Contains("too large for a grammar", Assert.Throws<GrammarParseException>(() => Grammar.FromJsonSchema(schema)).Message);
         foreach (bool stream in new[] { false, true })
         {
             string body = await OpenAIChat(script, stream, loop: false, (think ? "\"think\":true," : "")
-                + "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bounds\",\"strict\":true,\"schema\":" + Schema + "}}", harmony: harmony);
+                + "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"much\",\"strict\":true,\"schema\":" + schema + "}}", harmony: harmony);
             if (!conforms)
             {
                 Assert.Contains("invalid_response_error", body);

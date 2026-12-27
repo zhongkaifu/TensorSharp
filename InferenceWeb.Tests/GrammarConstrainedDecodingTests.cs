@@ -66,6 +66,15 @@ public class GrammarConstrainedDecodingTests
         return (accepted, accepted && state.CanTerminate);
     }
 
+    /// <summary>Whether a grammar writes the object whose one property <c>v</c> has <paramref name="value"/>, which is JSON: no grammar writes what
+    /// is none.</summary>
+    private static bool WritesValue(Grammar g, string value)
+    {
+        string document = "{\"v\":" + value + "}";
+        JsonDocument.Parse(document).Dispose();
+        return Feed(g, document).Complete;
+    }
+
     /// <summary>The grammar of an object whose one property <c>v</c> has <paramref name="schema"/>.</summary>
     private static Grammar WithValue(string schema, string definitions = "{}") => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"v\":"
         + schema + "},\"required\":[\"v\"],\"additionalProperties\":false,\"definitions\":" + definitions + "}");
@@ -347,14 +356,16 @@ public class GrammarConstrainedDecodingTests
     {
         static string Closed(string kind, string value) => "\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"" + kind + "},\"value\":{\"type\":"
             + value + "}},\"required\":[\"kind\",\"value\"],\"additionalProperties\":false";
-        Grammar g = WithValue("{" + Closed("", "[\"string\",\"integer\"]") + ",\"anyOf\":[{" + Closed(",\"const\":\"text\"", "\"string\"") + "},{"
-            + Closed(",\"const\":\"count\"", "\"integer\"") + "}]}");
-        Assert.Equal(taken, Feed(g, "{\"v\":" + document + "}").Complete);
+        string schema = "{" + Closed("", "[\"string\",\"integer\"]") + ",\"anyOf\":[{" + Closed(",\"const\":\"text\"", "\"string\"") + "},{"
+            + Closed(",\"const\":\"count\"", "\"integer\"") + "}]}";
+        Assert.Equal(taken, WritesValue(WithValue(schema), document));
+        Assert.Equal(taken, WritesValue(WithValue("{\"description\":\"of two kinds\",\"allOf\":[" + schema + "]}"), document));
     }
 
     private const string Animals = """
         {"Animal":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},
-         "Dog":{"allOf":[{"$ref":"#/definitions/Animal"},{"type":"object","properties":{"breed":{"type":"string"}},"required":["breed"]}]}}
+         "Dog":{"allOf":[{"$ref":"#/definitions/Animal"},{"type":"object","properties":{"breed":{"type":"string"}},"required":["breed"]}]},
+         "Pet":{"$ref":"#/definitions/Dog"}}
         """;
 
     /// <summary>
@@ -377,15 +388,138 @@ public class GrammarConstrainedDecodingTests
         """{"name":"Rex","breed":"Lab"}""", """{"name":"Rex","breed":"Lab","breed":"Lab"}""")]
     [InlineData("""{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"oneOf":[{"properties":{"wings":{"type":"integer"}},"required":["wings"]},{"properties":{"legs":{"type":"integer"}},"required":["legs"]}]}""",
         """{"name":"Rex","wings":2}""", """{"wings":2}""")]
+    [InlineData("""{"oneOf":[{"properties":{"a":{"type":"string"}},"required":["a"]},{"properties":{"b":{"type":"string"}},"required":["b"]}],"anyOf":[{"properties":{"c":{"type":"string"}},"required":["c"]},{"properties":{"d":{"type":"string"}},"required":["d"]}]}""",
+        """{"b":"x","c":"y"}""", """{"c":"y"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"kind":{"enum":["a","b"]}},"required":["kind"]},{"if":{"properties":{"kind":{"const":"a"}}},"then":{"properties":{"x":{"type":"string"}},"required":["x"]}}]}""",
+        """{"kind":"a","x":"y"}""", """{"x":"y"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"kind":{"enum":["a","b"]}},"required":["kind"]},{"if":{"properties":{"kind":{"const":"a"}}},"then":{"properties":{"x":{"type":"string"}},"required":["x"]}}]}""",
+        """{"kind":"b"}""", """{"kind":"b","y":"x"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"kind":{"enum":["a","b"]}},"required":["kind"]},{"if":{"properties":{"kind":{"const":"a"}}},"then":{"required":["x"]},"else":{"properties":{"y":{"type":"integer"}}}}]}""",
+        """{"kind":"a","x":[1]}""", """{"kind":"a","z":[1]}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"kind":{"enum":["a","b"]}},"required":["kind"]},{"if":{"properties":{"kind":{"const":"a"}}},"then":{"required":["x"]},"else":{"properties":{"y":{"type":"integer"}}}}]}""",
+        """{"kind":"b","y":2}""", """{"y":2}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"card":{"type":"string"}}},{"dependentSchemas":{"card":{"properties":{"address":{"type":"string"}},"required":["address"]}}}]}""",
+        """{"card":"4711","address":"x"}""", """{"card":4711}""")]
+    [InlineData("""{"allOf":[{"$ref":"#/definitions/Pet"},{"required":["name"]}]}""", """{"name":"Rex","breed":"Lab"}""", """{"name":"Rex"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"required":["a","b"]}]}""", """{"a":"x","b":[1]}""", """{"a":"x"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false,"allOf":[{"properties":{"b":{"type":"string"}}}]},{"required":["a"]}]}""",
+        """{"a":"x"}""", """{"a":"x","b":"y"}""")]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false,"oneOf":[{"properties":{"b":{"type":"string"}}}]},{"required":["a"]}]}""",
+        """{"a":"x"}""", """{"a":"x","b":"y"}""")]
     public void SeveralDescriptionsOfOneObject_HoldTogether(string schema, string taken, string refused)
     {
         Grammar g = WithValue(schema, Animals);
-        Assert.True(Feed(g, "{\"v\":" + taken + "}").Complete);
-        Assert.False(Feed(g, "{\"v\":" + refused + "}").Complete);
+        Assert.True(WritesValue(g, taken));
+        Assert.False(WritesValue(g, refused));
     }
 
-    /// <summary>What several schemas say of a value that is no object holds together as far as a grammar can say it: the values that are in
-    /// all lists, the types that all allow, and besides what the one says that says the most.</summary>
+    /// <summary>A value of several types has all of them, whatever is said of it in several places: of a nullable object that is described
+    /// again null was left out, and of a text or an object all but the text. Each type keeps what is said of it.</summary>
+    [Theory]
+    [InlineData("""{"type":["object","null"],"properties":{"a":{"type":"string"}},"required":["a"],"allOf":[{"type":["object","null"],"properties":{"b":{"type":"string"}}}]}""",
+        new[] { "null", """{"a":"x"}""", """{"a":"x","b":"y"}""" }, new[] { """{"b":"y"}""", "5" })]
+    [InlineData("""{"allOf":[{"type":"object","properties":{"up":{"type":["object","null"],"properties":{"id":{"type":"integer"}},"required":["id"]}},"required":["up"]},{"type":"object","properties":{"up":{"description":"The parent"}}}]}""",
+        new[] { """{"up":null}""", """{"up":{"id":1}}""" }, new[] { "{}", """{"up":{}}""", """{"up":5}""" })]
+    [InlineData("""{"type":["string","object"],"properties":{"x":{"type":"string"}},"allOf":[{"description":"a name, or more of it"}]}""",
+        new[] { "\"abc\"", """{"x":"a"}""" }, new[] { "5", """{"x":5}""" })]
+    [InlineData("""{"properties":{"x":{"type":"string"}}}""", new[] { """{"x":"a"}""" }, new[] { "5", """{"x":5}""" })]
+    [InlineData("""{"items":{"type":"string"}}""", new[] { "[]", """["a"]""" }, new[] { "5", "[5]" })]
+    [InlineData("""{"type":["string","object"],"allOf":[{"properties":{"x":{"type":"string"}}}]}""", new[] { "\"abc\"", """{"x":"a"}""" }, new[] { "5", """{"x":5}""" })]
+    [InlineData("""{"type":"object","allOf":[{"$ref":"#/definitions/MaybeA"}]}""", new[] { """{"a":"x"}""" }, new[] { "null", "{}" })]
+    [InlineData("""{"type":"object","properties":{"one":{"$ref":"#/definitions/MaybeA"},"two":{"type":"object","allOf":[{"$ref":"#/definitions/MaybeA"}]},"three":{"$ref":"#/definitions/MaybeA"}},"required":["one","two","three"]}""",
+        new[] { """{"one":null,"two":{"a":"x"},"three":null}""" }, new[] { """{"one":null,"two":null,"three":null}""" })]
+    [InlineData("""{"type":"object","properties":{"a":{"type":"integer"}},"anyOf":[{"enum":[{"c":1}]},{"required":["b"]}]}""", new[] { """{"c":1}""" }, new[] { "5" })]
+    [InlineData("""{"allOf":[{"type":["array","object"],"items":{"type":"integer"},"properties":{"id":{"type":"integer"}}},{"title":"P"}]}""",
+        new[] { "[1]", """{"id":1}""" }, new[] { """["a"]""", """{"id":"a"}""", "1" })]
+    [InlineData("""{"allOf":[{"oneOf":[{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]},{"type":"null"}]},{"oneOf":[{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},{"type":"null"}]}]}""",
+        new[] { "null", """{"id":1,"name":"x"}""" }, new[] { """{"id":1}""", """{"name":"x"}""" })]
+    [InlineData("""{"allOf":[{"type":["array","null"],"items":{"type":"string"}},{"minItems":1}]}""", new[] { "null", """["a"]""" }, new[] { "[]", "[1]" })]
+    [InlineData("""{"allOf":[{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"items":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},"maxItems":2}]}""",
+        new[] { "[]", """[{"id":1,"name":"x"},{"id":2,"name":"y"}]""" },
+        new[] { """[{"id":1}]""", """[{"name":"x"}]""", """[{"id":1,"name":"x"},{"id":2,"name":"y"},{"id":3,"name":"z"}]""" })]
+    [InlineData("""{"allOf":[{"type":"array","prefixItems":[{},{}]},{"items":{"type":"string"}}]}""", new[] { """["a"]""", """["a","b","c"]""" }, new[] { "{}" })]
+    [InlineData("""{"allOf":[{"type":"integer","minimum":3,"maximum":7},{"exclusiveMinimum":4,"exclusiveMaximum":9.5},{"minimum":1.5,"maximum":8}]}""", new[] { "5", "7" }, new[] { "4", "8", "6.5" })]
+    [InlineData("""{"allOf":[{"type":"string","minLength":1,"maxLength":3,"allOf":[{"allOf":[{"minLength":2,"maxLength":4}]}]},{"minLength":0,"maxLength":5}]}""",
+        new[] { "\"ab\"", "\"abc\"" }, new[] { "\"a\"", "\"abcd\"" })]
+    [InlineData("""{"allOf":[{"type":"number"},{"type":["integer","string"]}]}""", new[] { "5" }, new[] { "5.5", "\"a\"" })]
+    public void EveryTypeOfAValue_KeepsWhatIsSaidOfIt(string schema, string[] taken, string[] refused)
+    {
+        Grammar g = WithValue(schema, """{"MaybeA":{"type":["object","null"],"properties":{"a":{"type":"string"}},"required":["a"]}}""");
+        foreach (string value in taken) Assert.True(WritesValue(g, value), value);
+        foreach (string value in refused) Assert.False(WritesValue(g, value), value);
+    }
+
+    /// <summary>A part that says nothing of the value, a title or a description, changes nothing: the alternatives of an object that several places
+    /// describe are multiplied out to 64 at most, and a union of a hundred beside its description would be any object.</summary>
+    [Theory]
+    [InlineData("""{"$ref":"#/definitions/Event"}""")]
+    [InlineData("""{"description":"what happened","allOf":[{"$ref":"#/definitions/Event"}]}""")]
+    [InlineData("""{"allOf":[{"title":"Event"},{"$ref":"#/definitions/Event"},{"description":"what happened"}]}""")]
+    public void APartThatSaysNothing_ChangesNothing(string schema)
+    {
+        Grammar g = WithValue(schema, "{\"Event\":{\"oneOf\":[" + string.Join(",", Enumerable.Range(0, 100).Select(i => "{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"k" + i
+            + "\"}},\"required\":[\"kind\"],\"additionalProperties\":false}")) + "]}}");
+        Assert.True(WritesValue(g, "{\"kind\":\"k99\"}"));
+        Assert.False(WritesValue(g, "{\"kind\":\"k100\"}"));
+    }
+
+    /// <summary>A definition may be built on the one that it lies in, as a node whose child is a node with a rank. Such a value lies in itself
+    /// without a reference that says so, and its schema had no grammar.</summary>
+    [Theory]
+    [InlineData("""{"type":"object","properties":{"name":{"type":"string"},"child":{"allOf":[{"$ref":"#/definitions/Node"}],"properties":{"rank":{"type":"integer"}}}},"required":["name"]}""",
+        """{"name":"x","child":{"name":"y","child":{"name":"z","rank":2},"rank":1}}""", """{"name":"x","child":{"rank":1}}""")]
+    [InlineData("""{"type":"object","properties":{"name":{"type":"string"},"nodes":{"type":"array","items":{"allOf":[{"$ref":"#/definitions/Node"},{"type":"object","properties":{"weight":{"type":"integer"}},"required":["weight"]}]}}},"required":["name"]}""",
+        """{"name":"x","nodes":[{"name":"y","weight":1,"nodes":[{"name":"z","weight":2}]}]}""", """{"name":"x","nodes":[{"name":"y","weight":1,"nodes":[{"name":"z"}]}]}""")]
+    [InlineData("""{"type":"object","properties":{"name":{"type":"string"},"child":{"$ref":"#/definitions/Ranked"}},"required":["name"]}""",
+        """{"name":"x","child":{"name":"y","child":{"name":"z"},"rank":1}}""", """{"name":"x","child":{"name":"y","rank":"1"}}""")]
+    [InlineData("""{"type":"object","properties":{"name":{"type":"string"},"child":{"anyOf":[{"allOf":[{"$ref":"#/definitions/Node"},{"description":"one below"}]},{"type":"null"}]}},"required":["name","child"],"additionalProperties":false}""",
+        """{"name":"x","child":{"name":"y","child":null}}""", """{"name":"x","child":{"name":"y"}}""")]
+    public void WhatIsBuiltOnTheDefinitionItLiesIn_HasAGrammar(string node, string taken, string refused)
+    {
+        Grammar g = WithValue("""{"$ref":"#/definitions/Node"}""",
+            "{\"Node\":" + node + ",\"Ranked\":{\"allOf\":[{\"$ref\":\"#/definitions/Node\"}],\"properties\":{\"rank\":{\"type\":\"integer\"}}}}");
+        Assert.True(WritesValue(g, taken));
+        Assert.False(WritesValue(g, refused));
+    }
+
+    private const string Kinds = """
+        [{"type":"object","properties":{"kind":{"const":"created"},"by":{"type":"string"}},"required":["kind","by"]},
+         {"type":"object","properties":{"kind":{"const":"deleted"},"reason":{"type":"string"}},"required":["kind","reason"]}]
+        """;
+
+    /// <summary>The root may be described in several places like any other value: of a <c>oneOf</c> beside an <c>allOf</c> nothing was kept.
+    /// Where the places leave no value, it is any object: a reply is one.</summary>
+    [Theory]
+    [InlineData("\"allOf\":[{\"$ref\":\"#/definitions/Event\"}],\"oneOf\":" + Kinds, """{"id":1,"kind":"deleted","reason":"x"}""", """{"kind":"deleted","reason":"x"}""")]
+    [InlineData("\"allOf\":[{\"$ref\":\"#/definitions/Event\"},{\"oneOf\":" + Kinds + "}]", """{"id":1,"kind":"created","by":"x"}""", """{"id":1}""")]
+    [InlineData("\"oneOf\":" + Kinds, """{"kind":"created","by":"x"}""", """{"id":1}""")]
+    [InlineData("\"allOf\":[{\"type\":[\"object\",\"null\"],\"properties\":{\"a\":{\"type\":\"null\"}},\"required\":[\"a\"]}]", """{"a":null}""", "null")]
+    [InlineData("\"allOf\":[{\"type\":\"string\"}]", """{"a":[1]}""", "\"a\"")]
+    public void TheRoot_IsAllThatIsSaidOfIt(string keywords, string taken, string refused)
+    {
+        string schema = "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false," + keywords
+            + ",\"definitions\":{\"Event\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}}}";
+        StructuredOutputSchemaValidationResult validation = StructuredOutputValidator.ValidateSchema(StructuredOutputFormat.JsonSchema("s", schema));
+        Assert.True(validation.IsValid, validation.ErrorMessage);
+        Assert.True(Feed(Grammar.FromJsonSchema(schema), taken).Complete);
+        Assert.False(Feed(Grammar.FromJsonSchema(schema), refused).Complete);
+    }
+
+    /// <summary>An object that is said to have no properties has none, where nothing else that is said of it names one.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"allOf\":[{\"description\":\"none\"}]")]
+    [InlineData(",\"anyOf\":[{\"description\":\"none\"},{\"type\":\"object\"}]")]
+    [InlineData(",\"allOf\":[{\"type\":\"object\"}],\"oneOf\":[{\"type\":\"null\"},{\"type\":\"object\"}]")]
+    public void AnObjectWithoutProperties_HasNone(string keywords)
+    {
+        Grammar g = WithValue("{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false" + keywords + "}");
+        Assert.True(Feed(g, "{\"v\":{}}").Complete);
+        Assert.False(Feed(g, "{\"v\":{\"").Accepted);
+    }
+
+    /// <summary>What several schemas say of a value that is no object holds together: the values that are in all lists, the types that all
+    /// allow, and the bounds of all.</summary>
     [Theory]
     [InlineData("""{"allOf":[{"enum":["a","b"]},{"enum":["b","c"]}]}""", "\"b\"", "\"a\"")]
     [InlineData("""{"allOf":[{"enum":["a","b"]},{"enum":["b","c"]}]}""", "\"b\"", "\"c\"")]
@@ -393,11 +527,14 @@ public class GrammarConstrainedDecodingTests
     [InlineData("""{"allOf":[{"type":["string","integer"]},{"type":["integer","null"]}]}""", "3", "null")]
     [InlineData("""{"allOf":[{"description":"a code","type":"string"},{"maxLength":3}]}""", "\"abc\"", "\"abcd\"")]
     [InlineData("""{"allOf":[{"description":"a code","type":"string"},{"maxLength":3}]}""", "\"abc\"", "[1]")]
+    [InlineData("""{"allOf":[{"type":"string","maxLength":5},{"maxLength":2}]}""", "\"ab\"", "\"abc\"")]
+    [InlineData("""{"allOf":[{"type":"string","minLength":3},{"maxLength":2}]}""", "\"a\"", "5")]
+    [InlineData("""{"allOf":[{"type":"integer","maximum":10},{"maximum":5}]}""", "5", "7")]
     public void SeveralDescriptionsOfOneValue_HoldTogether(string schema, string taken, string refused)
     {
         Grammar g = WithValue(schema);
-        Assert.True(Feed(g, "{\"v\":" + taken + "}").Complete);
-        Assert.False(Feed(g, "{\"v\":" + refused + "}").Complete);
+        Assert.True(WritesValue(g, taken));
+        Assert.False(WritesValue(g, refused));
     }
 
     /// <summary>A type holds for the parts of its schema, which seldom name one: of a string that has one of two patterns any value was
@@ -405,6 +542,8 @@ public class GrammarConstrainedDecodingTests
     [Theory]
     [InlineData("""{"type":"string","anyOf":[{"pattern":"^a"},{"pattern":"^b"}]}""", "\"bc\"", "5")]
     [InlineData("""{"type":"string","anyOf":[{"pattern":"^a"},{"pattern":"^b"}]}""", "\"ab\"", "\"c\"")]
+    [InlineData("""{"type":"string","minLength":2,"anyOf":[{"pattern":"^a"},{"pattern":"^b"}]}""", "\"abc\"", "\"cd\"")]
+    [InlineData("""{"type":"string","anyOf":[{"enum":[1,2]},{"enum":["a"]}]}""", "\"a\"", "1")]
     [InlineData("""{"type":"string","allOf":[{"minLength":3},{"pattern":"^a"}]}""", "\"abc\"", "{\"x\":1}")]
     [InlineData("""{"type":["string","null"],"oneOf":[{"maxLength":2},{"pattern":"^abc$"}]}""", "null", "7")]
     [InlineData("""{"type":"integer","anyOf":[{"minimum":0,"maximum":3},{"type":"number","minimum":10,"maximum":12}]}""", "11", "2.5")]
@@ -412,8 +551,8 @@ public class GrammarConstrainedDecodingTests
     public void AType_HoldsForThePartsOfItsSchema(string schema, string taken, string refused)
     {
         Grammar g = WithValue(schema);
-        Assert.True(Feed(g, "{\"v\":" + taken + "}").Complete);
-        Assert.False(Feed(g, "{\"v\":" + refused + "}").Complete);
+        Assert.True(WritesValue(g, taken));
+        Assert.False(WritesValue(g, refused));
     }
 
     /// <summary>
@@ -442,6 +581,21 @@ public class GrammarConstrainedDecodingTests
                 Assert.Equal(taken, Feed(any, document).Complete);
     }
 
+    /// <summary>Of the bounds of a number that may have a fraction the grammar keeps the sign: there is none where the lowest is not below nought.</summary>
+    [Theory]
+    [InlineData("\"minimum\":0", false)]
+    [InlineData("\"minimum\":0.5", false)]
+    [InlineData("\"exclusiveMinimum\":0", false)]
+    [InlineData("\"minimum\":-0.5", true)]
+    [InlineData("\"exclusiveMinimum\":-0.5", true)]
+    [InlineData("\"maximum\":3", true)]
+    public void ANumberWithAFraction_IsNegativeWhereItsBoundsAllowIt(string bounds, bool negative)
+    {
+        Grammar g = WithValue("{\"type\":\"number\"," + bounds + "}");
+        Assert.True(WritesValue(g, "0.75"));
+        Assert.Equal(negative, WritesValue(g, "-0.25"));
+    }
+
     /// <summary>A bound of an integer may lie between two of them.</summary>
     [Theory]
     [InlineData("\"minimum\":0.5,\"maximum\":3.5", 1, 3)]
@@ -454,6 +608,41 @@ public class GrammarConstrainedDecodingTests
         Grammar g = WithValue("{\"type\":\"integer\"," + bounds + "}");
         for (int n = -6; n <= 6; n++)
             Assert.Equal(n >= first && n <= last, Feed(g, "{\"v\":" + n + "}").Complete);
+    }
+
+    /// <summary>The bounds of an integer hold to the last digit. Beyond 2^53 a <see cref="double"/> stands for several integers: the one that a
+    /// schema allowed could not be written, and one that it did not allow was.</summary>
+    [Theory]
+    [InlineData("\"minimum\":9007199254740993,\"maximum\":9007199254740993", "9007199254740993", "9007199254740992")]
+    [InlineData("\"minimum\":9007199254740993,\"maximum\":9007199254740993", "9007199254740993", "9007199254740994")]
+    [InlineData("\"minimum\":1234567890123456789,\"maximum\":1234567890123456799", "1234567890123456789", "1234567890123456788")]
+    [InlineData("\"minimum\":1234567890123456789,\"maximum\":1234567890123456799", "1234567890123456799", "1234567890123456800")]
+    [InlineData("\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807", "-9223372036854775808", "-9223372036854775809")]
+    [InlineData("\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807", "9223372036854775807", "9223372036854775808")]
+    [InlineData("\"minimum\":10", "10", "9")]
+    [InlineData("\"minimum\":10", "340282366920938463463374607431768211455", "-10")]
+    [InlineData("\"exclusiveMaximum\":-9", "-10", "-9")]
+    [InlineData("\"exclusiveMaximum\":-9", "-9223372036854775808", "10")]
+    public void ABoundOfManyDigits_IsHeldToTheLast(string bounds, string taken, string refused)
+    {
+        Grammar g = WithValue("{\"type\":\"integer\"," + bounds + "}");
+        Assert.True(WritesValue(g, taken));
+        Assert.False(WritesValue(g, refused));
+    }
+
+    /// <summary>Every pair of bounds, or one bound alone, against the integers about all of them.</summary>
+    [Fact]
+    public void AnyTwoBounds_HoldTheIntegersBetweenThem()
+    {
+        int[] bounds = [-1000, -999, -101, -100, -99, -31, -20, -11, -10, -9, -1, 0, 1, 8, 9, 10, 11, 19, 20, 31, 99, 100, 101, 109, 999, 1000];
+        int[] numbers = [.. Enumerable.Range(-125, 251), .. new[] { 199, 200, 989, 990, 998, 999, 1000, 1001, 1099, 1100, 9999, 10000 }.SelectMany(n => new[] { -n, n })];
+        foreach (int? least in bounds.Select(n => (int?)n).Append(null))
+            foreach (int? most in bounds.Select(n => (int?)n).Append(null))
+            {
+                if (least > most) continue;
+                var g = Grammar.FromJsonSchema("{\"type\":\"integer\"" + (least == null ? "" : $",\"minimum\":{least}") + (most == null ? "" : $",\"maximum\":{most}") + "}");
+                Assert.All(numbers, n => Assert.Equal((least, most, n, !(n < least) && !(n > most)), (least, most, n, Feed(g, n.ToString()).Complete)));
+            }
     }
 
     /// <summary>
@@ -631,6 +820,55 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, Any + "\"").Accepted);
     }
 
+    /// <summary>The rules within a definition's have names that begin with its own, and another definition may be called that: the two stood for
+    /// one another, and the one that may be anything had to be the object that it lies in.</summary>
+    [Fact]
+    public void ADefinition_MayHaveTheNameOfAnothersRule()
+    {
+        const string Any = "{\"anyOf\":[{\"description\":\"anything\"}]}";
+        static string Holding(string value) => "{\"type\":\"object\",\"properties\":{\"p\":" + value + ",\"q\":{\"type\":\"string\"}},\"required\":[\"p\",\"q\"]}";
+        static void HoldsAnything(string name, string definitions)
+        {
+            Grammar g = WithValue("{\"$ref\":\"#/definitions/" + name + "\"}", definitions);
+            foreach (string value in new[] { "5", "\"y\"", "{\"p\":null}" }) Assert.True(Feed(g, "{\"v\":{\"p\":" + value + ",\"q\":\"x\"}}").Complete, $"{value} in {name}");
+            Assert.False(Feed(g, "{\"v\":{\"p\":5,\"q\":5").Accepted, name);
+        }
+        foreach ((string name, string other) in new[] { ("x", "x-def"), ("x-def", "x"), ("x", "x-def-p"), ("x-def-p", "x"), ("x", "x-p") })
+            HoldsAnything(name, "{\"" + name + "\":" + Holding("{\"$ref\":\"#/definitions/" + other + "\"}") + ",\"" + other + "\":" + Any + "}");
+        // (A long name is cut off, and what comes behind it with it.)
+        for (int length = 50; length <= 70; length++)
+            HoldsAnything(new string('t', length), "{\"" + new string('t', length) + "\":" + Holding(Any) + "}");
+    }
+
+    /// <summary>A reference is a pointer to any place of the document, into a list as well, with the characters of its names as they are or by
+    /// their numbers. The grammar and the check of the reply follow it to the same.</summary>
+    [Theory]
+    [InlineData("one value")]
+    [InlineData("one%20value")]
+    [InlineData("a~1b")]
+    [InlineData("a~1b%2Fc")]
+    [InlineData("m~0n")]
+    [InlineData("café")]
+    [InlineData("caf%C3%A9")]
+    [InlineData("100%")]
+    [InlineData("List%3Cint%3E")]
+    [InlineData("several/anyOf/1")]
+    [InlineData("pair/prefixItems/0")]
+    public void AReference_LeadsToAnyPlaceOfTheDocument(string place)
+    {
+        const string One = "{\"type\":\"integer\"}";
+        string schema = "{\"type\":\"object\",\"properties\":{\"v\":{\"$ref\":\"#/$defs/" + place + "\"}},\"required\":[\"v\"],\"additionalProperties\":false,\"$defs\":{"
+            + string.Concat(new[] { "one value", "a/b", "a/b/c", "m~n", "café", "100%", "List%3Cint%3E" }.Select(name => $"\"{name}\":{One},"))
+            + "\"several\":{\"anyOf\":[{\"type\":\"string\"}," + One + "]},\"pair\":{\"type\":\"array\",\"prefixItems\":[" + One + "],\"items\":{\"type\":\"string\"}}}}";
+        StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", schema);
+        Assert.True(StructuredOutputValidator.ValidateSchema(format).IsValid, StructuredOutputValidator.ValidateSchema(format).ErrorMessage);
+        foreach ((string document, bool fits) in new[] { ("{\"v\":7}", true), ("{\"v\":\"7\"}", false), ("{\"v\":null}", false) })
+        {
+            Assert.Equal(fits, Feed(Grammar.FromJsonSchema(schema), document).Complete);
+            Assert.Equal(fits, StructuredOutputValidator.NormalizeOutput(document, format).IsValid);
+        }
+    }
+
     /// <summary>The digits of a number are copies, too. All numbers of a schema share those of one: thousands of them beside the highest
     /// counts came to more than the parser of the grammar reads.</summary>
     [Fact]
@@ -645,26 +883,28 @@ public class GrammarConstrainedDecodingTests
     }
 
     /// <summary>
-    /// Definitions that name each other in every property several times over have more to write than any machine: such a schema has no
-    /// grammar, and says so at once. A few levels of them have one, with each property once.
+    /// Definitions that name each other in every property several times over have more documents than any machine writes, and nearly as many
+    /// rules, were each reference one of its own. The grammar has every property once: of nine levels as of three.
     /// </summary>
     [Theory]
-    [InlineData(3, true)]
-    [InlineData(9, false)]
-    public void DefinitionsThatMultiply_HaveAGrammarWithinBounds(int levels, bool compiles)
+    [InlineData(3)]
+    [InlineData(9)]
+    public void DefinitionsThatMultiply_HaveEachPropertyOnce(int levels)
     {
         static string List(int count, Func<int, string> one) => string.Join(",", Enumerable.Range(0, count).Select(one));
         string Together(int level) => "{\"allOf\":[" + List(5, _ => $"{{\"$ref\":\"#/definitions/d{level}\"}}") + "]}";
         string definitions = "{" + List(levels, level => $"\"d{level}\":{{\"type\":\"object\",\"properties\":{{"
             + List(5, i => $"\"p{i}\":{(level == levels - 1 ? "{\"type\":\"null\"}" : Together(level + 1))}")
             + "},\"required\":[" + List(5, i => $"\"p{i}\"") + "]}") + "}";
-        if (!compiles)
-        {
-            Assert.Contains("too large for a grammar", Assert.Throws<GrammarParseException>(() => WithValue(Together(0), definitions)).Message);
-            return;
-        }
+        Grammar g = WithValue(Together(0), definitions);
+        Assert.InRange(g.RuleCount, 1, 1_000 * levels);
         string Value(int level) => level == levels ? "null" : "{" + List(5, i => $"\"p{i}\":" + Value(level + 1)) + "}";
-        Assert.True(Feed(WithValue(Together(0), definitions), "{\"v\":" + Value(0) + "}").Complete);
+        if (levels == 3) Assert.True(Feed(g, "{\"v\":" + Value(0) + "}").Complete);
+        // (A whole document of nine levels has two million values: down to the last level, and one up again.)
+        string down = "{\"v\":" + string.Concat(Enumerable.Repeat("{\"p0\":", levels)) + "null";
+        Assert.True(Feed(g, down + ",\"p1\":null,\"p2\":null,\"p3\":null,\"p4\":null},\"p1\":{\"p0\":").Accepted);
+        Assert.False(Feed(g, down + ",\"p2\":").Accepted);
+        Assert.False(Feed(g, down + ",\"p1\":null,\"p2\":null,\"p3\":null,\"p4\":null}}").Accepted);
     }
 
     /// <summary>The name of a rule holds those of the properties that it lies in. A name as long as a schema may be, above thousands of
@@ -1405,6 +1645,67 @@ public class GrammarConstrainedDecodingTests
         foreach (string value in new[] { "{}", "{\"p19999\":null}", "{\"p0\":null,\"p7\":null,\"p19999\":null}" })
             Assert.True(Feed(g!, "{\"v\":" + value + "}").Complete, value);
         Assert.False(Feed(g!, "{\"v\":{\"p7\":null,\"p0\":").Accepted);
+    }
+
+    /// <summary>A tuple has all the items that its schema describes, unless a <c>minItems</c> says that it may have fewer. By the letter it always
+    /// may; few who write one mean that, and the grammar let a model close a pair behind its first item.</summary>
+    [Theory]
+    [InlineData("", "[\"a\",1]", "[\"a\"]")]
+    [InlineData("", "[\"a\",1,true,false]", "[]")]
+    [InlineData(",\"minItems\":0", "[]", "[1]")]
+    [InlineData(",\"minItems\":1", "[\"a\"]", "[]")]
+    [InlineData(",\"minItems\":1", "[\"a\",1,true]", "[\"a\",true]")]
+    [InlineData(",\"minItems\":4,\"maxItems\":5", "[\"a\",1,true,false]", "[\"a\",1,true]")]
+    [InlineData(",\"minItems\":4,\"maxItems\":5", "[\"a\",1,true,false,true]", "[\"a\",1,true,false,true,true]")]
+    [InlineData(",\"maxItems\":1", "[\"a\"]", "[\"a\",1]")]
+    [InlineData(",\"maxItems\":2", "[\"a\",1]", "[\"a\",1,true]")]
+    public void ATuple_HasAllOfItsItems_UnlessItMayHaveFewer(string counts, string taken, string refused)
+    {
+        const string Pair = "{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"integer\"}],\"items\":";
+        Grammar g = WithValue(Pair + "{\"type\":\"boolean\"}" + counts + "}");
+        Assert.True(WritesValue(g, taken));
+        Assert.False(WritesValue(g, refused));
+        g = WithValue(Pair + "false}");
+        Assert.True(Feed(g, "{\"v\":[\"a\",1]}").Complete);
+        Assert.False(Feed(g, "{\"v\":[\"a\",1,").Accepted);
+    }
+
+    /// <summary>Items that a tuple has to have and that nothing describes may be anything.</summary>
+    [Fact]
+    public void TheItemsBehindATuple_MayBeAnything()
+    {
+        Grammar g = WithValue("{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}],\"minItems\":2}");
+        Assert.True(Feed(g, "{\"v\":[\"a\",{\"b\":[1]}]}").Complete);
+        Assert.False(Feed(g, "{\"v\":[\"a\"]").Accepted);
+    }
+
+    /// <summary>
+    /// What is looked at on the way to a grammar counts with its text. In places that the check of a request's schema does not walk (an
+    /// <c>allOf</c>, a <c>oneOf</c>) a schema of a megabyte can have a hundred thousand parts, and each was held against all that had come
+    /// before it. It has its grammar at once, or none.
+    /// </summary>
+    [Theory]
+    [InlineData("types", 40_000)]
+    [InlineData("lists", 40_000)]
+    [InlineData("properties", 40_000)]
+    [InlineData("names", 300_000)]
+    [InlineData("alternatives", 100_000)]
+    public void ASchemaOfManyParts_TakesNoLongerThanItsText(string parts, int count)
+    {
+        static string List(int count, Func<int, string> one) => "[" + string.Join(",", Enumerable.Range(0, count).Select(one)) + "]";
+        string schema = parts switch
+        {
+            "types" => "{\"allOf\":[{\"enum\":" + List(count, i => $"\"a{i}\"") + "}," + List(count, i => $"{{\"type\":\"string\",\"title\":\"{i}\"}}")[1..] + "}",
+            "lists" => "{\"allOf\":[{\"enum\":" + List(count, _ => "[]") + "}," + List(count, i => $"{{\"enum\":[[{i}]]}}")[1..] + "}",
+            "properties" => "{\"allOf\":" + List(count, i => "{\"properties\":{\"p\":{\"minLength\":" + i + "}}}") + "}",
+            "names" => "{\"allOf\":[{\"oneOf\":" + List(64, _ => "{}") + "},{\"required\":" + List(count, i => $"\"a{i}\"") + "}]}",
+            _ => "{\"allOf\":[{\"required\":" + List(count, i => $"\"a{i}\"") + "}," + List(count / 10, _ => "{\"oneOf\":[{}]}")[1..] + "}",
+        };
+        // (By the memory it takes on the way, which is the same on every machine: at most 620 MB; 25 GB where each part copies those before it.)
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        if (Record.Exception(() => WithValue(schema)) is { } none)
+            Assert.Contains("too large for a grammar", Assert.IsType<GrammarParseException>(none).Message);
+        Assert.InRange((GC.GetAllocatedBytesForCurrentThread() - before) >> 20, 0, 1_024);
     }
 
     /// <summary>A tuple's grammar and the check of the reply agree: what the grammar writes is a document of its schema.</summary>

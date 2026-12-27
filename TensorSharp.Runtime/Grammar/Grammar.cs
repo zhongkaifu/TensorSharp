@@ -75,8 +75,8 @@ namespace TensorSharp.Runtime.Grammar
     /// Rules are stored <b>flattened</b> into a single element array with an
     /// index of where each rule starts, rather than as a jagged array. A parse
     /// position is then a single <c>int</c> instead of a (rule, offset) pair or
-    /// a pointer, which is what makes a matcher stack a plain <c>int[]</c> —
-    /// cheap to copy, compare and hash, and therefore usable as a token-mask
+    /// a pointer, which is what lets a matcher keep its stacks as numbers that are
+    /// cheap to share, compare and hash, and therefore usable as a token-mask
     /// cache key (see <see cref="GrammarMatcher"/>). Walking off the end of a
     /// rule is impossible because every alternate is terminated by an
     /// <see cref="GrammarElementType.End"/> element that the matcher never steps

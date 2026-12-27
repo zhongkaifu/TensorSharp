@@ -346,7 +346,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
                     JsonValueKind.True => new[] { "\"true\"", "\"True\"" },
                     JsonValueKind.False => new[] { "\"false\"", "\"False\"" },
                     JsonValueKind.Null => new[] { "\"null\"", "\"None\"" },
-                    _ => new[] { Literal(value.GetRawText()) },
+                    _ => new[] { Listed(value) },
                 }).Concat(nullable ? new[] { "\"null\"", "\"None\"" } : Array.Empty<string>()).Distinct()) + ") line";
             var kinds = new List<string>();
             foreach (string type in types)
@@ -412,7 +412,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
                 // The parser keeps a string value's text and JSON-parses anything else, so
                 // strings are written bare and other literals as JSON.
                 var alternatives = values.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String
-                    ? Literal(v.GetString()!) : Literal(v.GetRawText())).Distinct().ToList();
+                    ? Literal(v.GetString()!) : Listed(v)).Distinct().ToList();
                 return "\"\\n\"? (" + string.Join(" | ", alternatives) + ") \"\\n\"?";
             }
             string type = Type(s);
@@ -426,6 +426,11 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
                 _ => Raw(),   // string, a union with string, or no type at all
             };
         }
+
+        /// <summary>A value of a schema's list as JSON. The parser ends a parameter at its close tag, wherever that stands: within a string of
+        /// the value it is written with an escape.</summary>
+        private static string Listed(JsonElement value) =>
+            Literal(value.GetRawText().Replace(ParameterClose, "\\u003c" + ParameterClose[1..], StringComparison.Ordinal));
 
         /// <summary>Raw text up to the parameter's close (the parser reads a declared string
         /// as text, so it may hold newlines, quotes and markup other than that close).</summary>
