@@ -5,7 +5,8 @@
 // output, over caches of halves that each sequence keeps for itself. Three dispatches: the rows' queries and keys normed and turned,
 // the keys and values stored in their cells; the rows against the cached cells, in shares of cells; the shares put together.
 // A layer with an index of its blocks (four cells each) selects those that a row sees: three more kernels turn the rows' index queries,
-// score the blocks' keys and mark the best. The last kernel keeps those keys.
+// score the blocks' keys and mark the best, or list them for a row whose sequence has many more: it goes over its list alone, so that its
+// work does not grow with the cells before it. The last kernel keeps those keys.
 
 struct TsgStepAttnArgs
 {
@@ -20,14 +21,16 @@ struct TsgStepAttnArgs
     uint ld_a, ask;                 // floats between two rows of the index queries, and between two of a row's four
     uint kept;                      // the most blocks of a row
     uint words;                     // of 32 blocks each, between two rows' marks (32 times as many scores)
+    uint listed_from;               // a row that ends here or further on goes over the list of its blocks [kept + 1]
+    uint list_share;                // and the cells of a share of it, a multiple of 32
 };
 struct TsgStepAttnLane { ulong k, v, cells, index; uint first, rows, capacity, pad; };   // a sequence: its caches, its rows' cells, its rows in the step
 struct TsgStepAttnTile { ushort lane, first, rows, pad; };                       // rows of the step that go over their sequence's cells together
 
 // The caches are halves, and a row sees the cells up to its own (DENSE), or those of them whose blocks are marked for it (SELECTED). RING:
 // they are rings of floats, as a drafter keeps them, and `spans` says which cells a row sees: from the first of the pair on as many as
-// the second, round the ring's end.
-enum TsgStepAttnKind { DENSE, RING, SELECTED };
+// the second, round the ring's end. LISTED: one row and its blocks by their list, the cells of one after those of another.
+enum TsgStepAttnKind { DENSE, RING, SELECTED, LISTED };
 template <int KIND> static inline half4 tsg_step_attn_cached(ulong cache, ulong at)
 {
     return KIND == RING ? half4(*(device const float4*) (cache + at * 4)) : *(device const half4*) (cache + at * 2);
@@ -45,6 +48,9 @@ static inline uint tsg_step_attn_share(uint share, uint end)
     while (share * 32 < end) share *= 2;
     return share;
 }
+
+// The cells in the list of a row that ends at `end`: of the blocks it keeps, and of the one that its cell leaves open.
+static inline uint tsg_step_attn_listed(uint kept, uint end) { return (min(end / 4, kept) + (end % 4 != 0)) * 4; }
 
 // Four neighbouring columns from 4 * i of a normed head, turned at `position`; `o` are those they pair with.
 static inline float4 tsg_step_attn_turn(float4 z, float4 o, uint i, float position, uint turned, float base, float freq, float amp)
@@ -111,6 +117,7 @@ constexpr constant auto kTsgStepAttnWeigh = matmul2d_descriptor(16, 32, 32, fals
 // of them are the business of D / 128 simdgroups, a simdgroup 128 of a head's columns: it multiplies its columns of 32 cells' keys, adds
 // the others' part of the scores, weighs the cells (a softmax as it goes) and adds up its columns of their values in registers. SELECTED:
 // 32 cells without a block of any of the tile's rows are passed over, and a row's sums are what they are without the other rows' blocks.
+// LISTED: `marks` are the rows' lists, and the 32 cells are those of the next eight blocks of the tile's one row.
 template <int D, int KIND>
 kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float* parts [[buffer(1)]], device float* tails [[buffer(2)]],
                                 constant TsgStepAttnArgs& a [[buffer(3)]], constant TsgStepAttnLane* lanes [[buffer(4)]],
@@ -127,7 +134,12 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
     int end = 0;
     if (KIND == RING) for (int r = 0; r < int(t.rows); r++) end = max(end, tsg_step_attn_end(spans[t.first + r], l.capacity));
     else end = int(cells[t.rows - 1]) + 1;
-    const int share = int(tsg_step_attn_share(a.share, uint(end))), from = int(g.z) * share, to = min(from + share, end);
+    if (KIND == LISTED)
+    {
+        marks += ulong(t.first) * (a.kept + 1);
+        end = int(tsg_step_attn_listed(a.kept, uint(end)));
+    }
+    const int share = int(KIND == LISTED ? a.list_share : tsg_step_attn_share(a.share, uint(end))), from = int(g.z) * share, to = min(from + share, end);
     if (from >= end) return;
     // A thread's two lines, eight apart; those past the tile's are zeros.
     const ushort2 at = tsg_step_attn_lane(lane);
@@ -181,6 +193,11 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
             const int4 block = int(at.y) / 4 + int4(0, 2, 4, 6);
             row = select(row - (block - int(ctz(some))) * 4, row, ((int4(some) >> block) & 1) != 0);
         }
+        if (KIND == LISTED)
+        {
+            row = select(c + int(at.y) % 4, row, row < to);   // past the list's end the first of these once more
+            row = int4(marks[row.x / 4], marks[row.y / 4], marks[row.z / 4], marks[row.w / 4]) * 4 + int(at.y) % 4;
+        }
         row = min(row, int(l.capacity) - 1);   // cells past a row's own weigh nothing
         auto s = score.template get_destination_cooperative_tensor<decltype(lq), decltype(rk), float>();
         _Pragma("clang loop unroll(full)")
@@ -222,7 +239,8 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
         _Pragma("clang loop unroll(full)")
         for (ushort h = 0; h < 2; ++h)
         {
-            const int4 cell = c + int(at.x) + h * 16 + int4(0, 1, 2, 3);
+            int4 cell = c + int(at.x) + h * 16 + int4(0, 1, 2, 3);
+            if (KIND == LISTED) cell = cell.x < to ? int(marks[cell.x / 4]) * 4 + int4(0, 1, 2, 3) : INT_MAX;
             int4 x = cell, y = cell;   // the cells of the lines' spans they are
             if (KIND == RING)
             {
@@ -320,7 +338,9 @@ kernel void tsg_step_attn_merge(device const float* parts [[buffer(0)]], device 
     int end = 0;
     if (KIND == RING) end = tsg_step_attn_end(spans[row], l.capacity);
     else end = int(((device const long*) l.cells)[row - l.first]) + 1;
-    const uint share = tsg_step_attn_share(a.share, uint(end)), shares = min(SHARES, (uint(end) + share - 1) / share);
+    const bool listed = KIND == SELECTED && uint(end) >= a.listed_from;
+    if (listed) end = int(tsg_step_attn_listed(a.kept, uint(end)));
+    const uint share = listed ? a.list_share : tsg_step_attn_share(a.share, uint(end)), shares = min(SHARES, (uint(end) + share - 1) / share);
     const ulong each = ulong(a.heads) * a.rows, mine = (ulong(head / group) * a.rows + row) * group + head % group;
     float most = -1e30f, sum = 0.0f, weight[SHARES];
     for (uint s = 0; s < shares; s++) most = max(most, tails[(s * each + mine) * 2]);
@@ -341,11 +361,13 @@ kernel void tsg_step_attn_merge(device const float* parts [[buffer(0)]], device 
     }
 }
 
+#define TSG_STEP_ATTN_TILES(D, KIND, NAME) \
+template [[host_name("tsg_step_attn_tiles_" NAME)]] kernel void tsg_step_attn_tiles<D, KIND>(device const half*, device float*, device float*, constant TsgStepAttnArgs&, \
+    constant TsgStepAttnLane*, constant TsgStepAttnTile*, device const int2*, device const uint*, threadgroup float4*, uint3, ushort, ushort, ushort);
 #define TSG_STEP_ATTN(D, KIND, NAME) \
+TSG_STEP_ATTN_TILES(D, KIND, NAME) \
 template [[host_name("tsg_step_attn_prep_" NAME)]] kernel void tsg_step_attn_prep<D, KIND>(device const float*, device const float*, device const float*, device const float*, \
     device const float*, device const int*, device half4*, constant TsgStepAttnArgs&, constant TsgStepAttnLane*, constant uchar*, uint2, ushort); \
-template [[host_name("tsg_step_attn_tiles_" NAME)]] kernel void tsg_step_attn_tiles<D, KIND>(device const half*, device float*, device float*, constant TsgStepAttnArgs&, \
-    constant TsgStepAttnLane*, constant TsgStepAttnTile*, device const int2*, device const uint*, threadgroup float4*, uint3, ushort, ushort, ushort); \
 template [[host_name("tsg_step_attn_merge_" NAME)]] kernel void tsg_step_attn_merge<D, KIND>(device const float*, device const float*, device const float*, device float*, \
     constant TsgStepAttnArgs&, constant TsgStepAttnLane*, constant uchar*, device const int2*, uint2, ushort);
 TSG_STEP_ATTN(128, DENSE, "128")
@@ -354,6 +376,8 @@ TSG_STEP_ATTN(128, RING, "128_ring")
 TSG_STEP_ATTN(256, RING, "256_ring")
 TSG_STEP_ATTN(128, SELECTED, "128_selected")
 TSG_STEP_ATTN(256, SELECTED, "256_selected")
+TSG_STEP_ATTN_TILES(128, LISTED, "128_listed")
+TSG_STEP_ATTN_TILES(256, LISTED, "256_listed")
 
 // What a row is to see of a layer with an index: heads of 128, four a row, over the keys of its blocks of four cells, each behind the raw
 // key in the block's last cell of the sequence's index cache [256 a cell].
@@ -436,8 +460,10 @@ kernel void tsg_step_attn_score(device const half* asks [[buffer(0)]], device fl
 
 // One threadgroup of 128 threads a row: the marks of the blocks it sees, 32 a word. Of those complete at its cell the a.kept of the
 // highest scores, of equal ones the earlier, and the block that its cell leaves open. The lowest score kept is found eight bits at a time.
+// A row that goes by its list gets the numbers of those blocks in their order instead.
 kernel void tsg_step_attn_mark(device const uint* scores [[buffer(0)]], device uint* marks [[buffer(1)]], constant TsgStepAttnArgs& a [[buffer(2)]],
                                constant TsgStepAttnLane* lanes [[buffer(3)]], constant uchar* lane_of [[buffer(4)]],
+                               device uint* lists [[buffer(5)]],
                                uint row [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                                ushort at [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]])
 {
@@ -449,6 +475,8 @@ kernel void tsg_step_attn_mark(device const uint* scores [[buffer(0)]], device u
     const int cell = int(cells[row - l.first]), blocks = (cell + 1) / kTsgIndexBlock, words = int(cells[l.rows - 1]) / (32 * kTsgIndexBlock) + 1;
     scores += ulong(row) * a.words * 32;
     marks += ulong(row) * a.words;
+    const bool listed = uint(cell) + 1 >= a.listed_from;
+    lists += ulong(row) * (a.kept + 1);
     // A score that is no less than zero orders as its bits do.
     const auto key = [&](int block) { return scores[block] & 0x7FFFFFFF; };
     uint least = 0, wanted = 0, equal = 0;   // the keys above `least` are kept and, where more than `wanted` are equal to it, the first of those
@@ -499,8 +527,8 @@ kernel void tsg_step_attn_mark(device const uint* scores [[buffer(0)]], device u
         }
     }
     const bool all = equal <= wanted;   // of the keys equal to the least (or, in a bin that is kept whole, from it on)
-    uint before = 0;                    // equal keys of earlier words
-    if (!all) threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = 0, already = 0;       // equal keys of earlier words, and blocks in the list
+    if (!all || listed) threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int base = 0; base < words; base += THREADS)
     {
         const int word = base + t;
@@ -528,7 +556,20 @@ kernel void tsg_step_attn_mark(device const uint* scores [[buffer(0)]], device u
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if ((cell + 1) % kTsgIndexBlock != 0 && blocks / 32 == word) marked |= 1u << (blocks % 32);
-        if (word < words) marks[word] = marked;
+        if (!listed)
+        {
+            if (word < words) marks[word] = marked;
+            continue;
+        }
+        const uint count = popcount(marked);
+        uint to = simd_prefix_exclusive_sum(count), sum = 0;
+        if (at == 31) said[sg] = to + count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int s = 0; s < int(sg); s++) to += said[s];
+        for (int s = 0; s < SIMDS; s++) sum += said[s];
+        for (to += already; marked != 0; marked &= marked - 1) lists[to++] = word * 32 + ctz(marked);
+        already += sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
