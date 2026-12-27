@@ -263,6 +263,10 @@ namespace TensorSharp.Graph
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>
         bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
 
+        /// <summary>Which of its own kernels the executor found, as a step asked for them, that the device does not run, a bit for each
+        /// kind: that step fails, and the programs compiled after it are without them. 0 while there are none.</summary>
+        int KernelsLeftOut => 0;
+
         /// <summary>Load, on the calling thread, the kernel code this executor's first steps would otherwise load on their way
         /// (modules it loads at first use): a model's load runs it on a thread of each device's own while its weights go resident.
         /// <paramref name="experts"/>: the model has routed experts. Nothing where the executor loads nothing lazily.</summary>

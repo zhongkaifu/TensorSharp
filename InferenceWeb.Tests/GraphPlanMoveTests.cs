@@ -412,6 +412,64 @@ public sealed class GraphPlanMoveTests(ITestOutputHelper output) : IDisposable
         for (int i = 0; i < whole.Count; i++) Assert.True(whole[i].AsSpan().SequenceEqual(broken[i]), $"step {i} of {whole.Count} differs");
     }
 
+    /// <summary>A device that turns out not to run a kernel fails the step that asks for it, here one row's, a verify's or the warm-up's prompt.
+    /// The warm-up starts again on graphs without it and goes through: the model then answers as where those kernels never ran.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData("tsg_step_hc")]
+    [InlineData("tsg_step_dense")]
+    [InlineData("tsg_rows_halves")]
+    public void TheWarmUpStartsAgainWithoutAKernelThatTheDeviceDoesNotRun(string kernels)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), indexerTopK: 512, q8HcInject: true),
+            draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, dflash2: true);
+        // (Its speculation timed beforehand, into a directory of the test's own: the warm-up finds the table.)
+        Qwen4ExpRuntimeModel Timed()
+        {
+            var model = new Qwen4ExpRuntimeModel(target, BackendType.GgmlMetal, draftModelPath: draft);
+            model.PrepareSpeculation(new SpeculationOptions { Enabled = true }, Path.Combine(_dir, "costs"));
+            Assert.NotNull(model.SpecCostTable);
+            return model;
+        }
+        long WarmUp(StandardDecoderModel model)
+        {
+            long runs = model.GraphRuns;
+            model.WarmUpKernels();
+            return model.GraphRuns - runs;
+        }
+        List<float[]> Answers(StandardDecoderModel model)
+        {
+            var unified = (IUnifiedBatchModel)model;
+            Assert.Equal(0, unified.EnsureSequenceSlot("a", 512));
+            int length = 0;
+            return new[] { 12, 1, 5, 1 }.Select(count =>
+            {
+                var logits = new float[1][];
+                Assert.True(unified.TryForwardUnified(["a"], [Enumerable.Range(length, count).Select(i => 40 + i * 7 % 90).ToArray()], [length], logits));
+                length += count;
+                return (float[])logits[0].Clone();
+            }).ToList();
+        }
+
+        List<float[]> without;
+        long whole;
+        // (A step's attention runs where the other few-row kernels do.)
+        using (new MetalStepParts(GgmlMetalStepKernels.DeltaNets | GgmlMetalStepKernels.Draft | GgmlMetalStepKernels.PromptAttention))
+        using (Qwen4ExpRuntimeModel model = Timed()) (whole, without) = (WarmUp(model), Answers(model));
+
+        using Qwen4ExpRuntimeModel left = Timed();
+        IGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
+        Assert.Equal(0, executor.KernelsLeftOut);
+        using (new MetalThreads(31, kernels))
+        {
+            long runs = WarmUp(left);
+            Assert.Equal(1, executor.KernelsLeftOut);
+            Assert.True(runs >= whole && left.SlotPoolForTests.Pooled > 0, $"the warm-up ended after {runs} graphs, a whole one runs {whole}");
+            List<float[]> answers = Answers(left);
+            for (int i = 0; i < without.Count; i++) Assert.True(without[i].AsSpan().SequenceEqual(answers[i]), $"step {i} of {without.Count} differs");
+        }
+    }
+
     /// <summary>With a block drafter the cache holds 64 plans, on a backend without a memory budget as well: each one more costs the oldest,
     /// not all but the last eight.</summary>
     [GgmlFact(BackendType.GgmlCpu)]

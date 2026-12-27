@@ -131,7 +131,56 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(2048, 1024)]
     [InlineData(4096, 64)]
     [InlineData(8192, 260)]
-    public void ADenseProductIsTheExactOneWhateverTheStepsRows(int columns, int matrixRows)
+    public void ADenseProductIsTheExactOneWhateverTheStepsRows(int columns, int matrixRows) => ExactDense(columns, matrixRows);
+
+    /// <summary>A GPU whose threadgroups have room for fewer threads (the limit falls with the registers that a kernel takes) shares a sum among
+    /// fewer simdgroups: as exact, and a row's bits the same whatever rows its step has, also where one of a product's kernels has less room.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData("tsg_step_dense", 1023)]
+    [InlineData("tsg_step_dense", 256)]
+    [InlineData("tsg_step_dense", 32)]
+    [InlineData("tsg_step_dense_q8_8", 512)]
+    [InlineData("tsg_step_dense_q8_16", 511)]
+    public void ADenseProductInLessRoomIsAsExact(string kernels, int threads)
+    {
+        float[][] own = ExactDense(4096, 64), less;
+        using (new MetalThreads(threads, kernels)) less = ExactDense(4096, 64);
+        AssertOtherSums(own, less);
+    }
+
+    /// <summary>Rows summed in another order: fewer simdgroups took part.</summary>
+    private static void AssertOtherSums(float[][] own, float[][] less)
+        => Assert.Contains(Enumerable.Range(0, own.Length), t => !own[t].AsSpan().SequenceEqual(less[t]));
+
+    /// <summary>Where not even one simdgroup a sum has room, the step that asks for the kernel fails and says so, and the plans built after it run
+    /// ggml's.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    public void AKernelWithoutRoomIsLeftOutOfLaterPlans()
+    {
+        byte[] matrix = Matrix(256, 64, 3);
+        float[][] pool = Rows(256, 41);
+        float[] y = null, ggml;
+        void Product() => y = Run(matrix, 256, 64, pool, 256, [0, 1])[0];
+        int LeftOut() => GgmlGraphExecutor.For(GgmlBackendType.Metal).KernelsLeftOut;
+        using (new MetalStepParts(0))
+        {
+            Product();
+            ggml = y;
+        }
+        using var parts = new MetalStepParts(GgmlMetalStepKernels.Dense);
+        Assert.Equal((1, 0), (Taken(Product), LeftOut()));
+        using (new MetalThreads(31, "tsg_step_dense"))
+        {
+            Assert.Contains("tsg_step_dense_q8_8 runs in 31 threads a threadgroup", Assert.ThrowsAny<Exception>(Product).Message);
+            Assert.Equal(1, LeftOut());
+            Assert.Equal((0, 1), (Taken(Product), LeftOut()));
+            Assert.Equal(ggml, y);
+        }
+        Assert.Equal((1, 0), (Taken(Product), LeftOut()));   // (its own room again)
+    }
+
+    /// <summary>The product of 16 rows, held to the exact one.</summary>
+    private float[][] ExactDense(int columns, int matrixRows)
     {
         byte[] matrix = Matrix(columns, matrixRows, 3);
         float[][] pool = Rows(columns, 41);
@@ -153,6 +202,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             output.WriteLine($"[{columns}, {matrixRows}], row {t}: {worst:E2} of the terms' magnitude off the exact product, ggml's kernel {ggmls:E2}");
             Assert.True(worst < 1e-6, $"[{columns}, {matrixRows}], row {t}: {worst:E2} of the terms' magnitude off the exact product, ggml's kernel {ggmls:E2}");
         }
+        return rows;
     }
 
     /// <summary>A matrix [columns, rows] in a format a prompt's products take, its values about <paramref name="scale"/>.</summary>
@@ -628,6 +678,25 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(512, 256, 600, 2, Q6K, Q5K, 0, true, true)]
     [InlineData(256, 256, 24, 1, Q6K, Q4K, 64, false, false)]
     public void AnExpertLayerIsTheExactOneWhateverTheStepsRows(int hidden, int inner, int experts, int routes, int gateType, int downType, int shared, bool normalize, bool product)
+        => ExactExperts(hidden, inner, experts, routes, gateType, downType, shared, normalize, product);
+
+    /// <summary>As <see cref="ADenseProductInLessRoomIsAsExact"/>.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData("tsg_step_gated_", 511, 512)]
+    [InlineData("tsg_step_gated_", 64, 512)]
+    [InlineData("tsg_step_down_", 32, 1024)]
+    [InlineData("tsg_step_dense_gated_q8_8", 511, 512)]
+    [InlineData("tsg_step_dense_gated_q8_16", 64, 512)]
+    [InlineData("tsg_step_dense", 100, 512)]
+    public void AnExpertLayerInLessRoomIsAsExact(string kernels, int threads, int inner)
+    {
+        float[][] Layer() => ExactExperts(2048, inner, 24, 4, Q4K, Q6K, 512, true, true);
+        float[][] own = Layer(), less;
+        using (new MetalThreads(threads, kernels)) less = Layer();
+        AssertOtherSums(own, less);
+    }
+
+    private float[][] ExactExperts(int hidden, int inner, int experts, int routes, int gateType, int downType, int shared, bool normalize, bool product)
     {
         ExpertLayer layer = new ExpertLayer(hidden, inner, experts, routes, gateType, downType, shared, normalize, product).Fill(17);
         float[][] pool = layer.Pool(5);
@@ -652,6 +721,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             output.WriteLine($"{what}, row {t}: {own:E2} off the exact layer, ggml's kernels {ggmls:E2}");
             Assert.True(own < 5e-6, $"{what}, row {t}: {own:E2} off the exact layer, ggml's kernels {ggmls:E2}");
         }
+        return rows;
     }
 
     /// <summary>Of two experts with one probability the lower is picked, as a stable sort gives them.</summary>
@@ -713,9 +783,28 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(2048, 4, 256)]
     [InlineData(512, 4, 64)]
     [InlineData(256, 8, 32)]
-    public void HyperConnectionsAreTheExactOnesWhateverTheStepsRows(int n, int hc, int rank)
+    public void HyperConnectionsAreTheExactOnesWhateverTheStepsRows(int n, int hc, int rank) => ExactHyperConnections(n, hc, rank);
+
+    /// <summary>As <see cref="ADenseProductInLessRoomIsAsExact"/>.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(2048, 4, 256, "tsg_step_hc_down", 1023)]
+    [InlineData(2048, 4, 256, "tsg_step_hc_down_8", 300)]
+    [InlineData(2048, 4, 256, "tsg_step_hc_down_16", 32)]
+    [InlineData(2048, 4, 256, "tsg_step_hc_mix", 511)]
+    [InlineData(2048, 4, 256, "tsg_step_hc_mix_16", 128)]
+    [InlineData(256, 8, 32, "tsg_step_hc", 256)]
+    public void HyperConnectionsInLessRoomAreAsExact(int n, int hc, int rank, string kernels, int threads)
+    {
+        float[][] own = ExactHyperConnections(n, hc, rank), less;
+        using (new MetalThreads(threads, kernels)) less = ExactHyperConnections(n, hc, rank);
+        AssertOtherSums(own, less);
+    }
+
+    /// <summary>The means of a read alone, all held to the exact ones.</summary>
+    private float[][] ExactHyperConnections(int n, int hc, int rank)
     {
         const float eps = 1e-6f;
+        float[][] mixed = null;
         int width = n * hc;
         var rng = new Random(n);
         float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray();
@@ -736,7 +825,8 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
             using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
                 Assert.Equal(windows.Length * (write ? 2 : 1), Taken(() => { foreach (int[] window in windows) steps.Add(Run(window, write)); }));
             string what = $"{hc} streams of {n}, rank {rank}, {(write ? "a write and its read" : "a read alone")}";
-            float[][] mixed = SameBits(what + ", mean", windows, steps.Select(s => s[0]).ToList(), n), injected = SameBits(what + ", weights", windows, steps.Select(s => s[1]).ToList(), hc),
+            mixed = SameBits(what + ", mean", windows, steps.Select(s => s[0]).ToList(), n);
+            float[][] injected = SameBits(what + ", weights", windows, steps.Select(s => s[1]).ToList(), hc),
                 written = write ? SameBits(what + ", streams", windows, steps.Select(s => s[2]).ToList(), width) : streams;
             float[][] ggml;
             using (new MetalStepParts(0)) ggml = Run(windows[^1], write);
@@ -760,6 +850,7 @@ public sealed class MetalStepKernelTests(ITestOutputHelper output)
                 Assert.True(m < 3e-6 && i2 < 1e-5 && w2 < 1e-6, line);
             }
         }
+        return mixed;
     }
 
     /// <summary>The streams [hc n, rows] with a block's output written into them (GraphFusion.HcScatter).</summary>
@@ -994,4 +1085,14 @@ internal sealed class MetalStepParts : IDisposable
     private readonly int _before = GgmlMetalStepKernels.Parts;
     public MetalStepParts(int mask) => GgmlMetalStepKernels.Parts = mask;
     public void Dispose() => GgmlMetalStepKernels.Parts = _before;
+}
+
+/// <summary>While it lives, a step's few-row and delta-net kernels whose names begin with <paramref name="kernels"/> have
+/// <paramref name="threads"/> threads a threadgroup, as on another GPU.</summary>
+internal sealed class MetalThreads : IDisposable
+{
+    [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void TSGgml_MetalTestThreads(int threads, [MarshalAs(UnmanagedType.LPUTF8Str)] string kernels);
+    public MetalThreads(int threads, string kernels) => TSGgml_MetalTestThreads(threads, kernels);
+    public void Dispose() => TSGgml_MetalTestThreads(0, "");
 }

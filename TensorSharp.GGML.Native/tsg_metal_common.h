@@ -13,6 +13,8 @@
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -59,6 +61,22 @@ inline ggml_metal_buffer_id bytes_of(const ggml_tensor* t, const char* who)
 inline void bind(id<MTLComputeCommandEncoder> enc, const ggml_metal_buffer_id& r, int index)
 {
     [enc setBuffer:(__bridge id<MTLBuffer>) r.metal offset:r.offs atIndex:static_cast<NSUInteger>(index)];
+}
+
+// The threads that a threadgroup of a kernel may have here, which the GPU, its compiler and the registers that the kernel takes decide.
+// Tests lower it for the kernels whose names begin with some letters, as another GPU would (TSGgml_MetalTestThreads).
+struct TestRoom
+{
+    std::atomic<int> threads{0}, changes{0};   // threads: 0 for the kernels' own
+    std::string kernels;                       // written while threads is 0
+};
+inline TestRoom& test_room() { static TestRoom r; return r; }
+inline NSUInteger room_of(const std::string& kernel, id<MTLComputePipelineState> p)
+{
+    const TestRoom& test = test_room();
+    const int most = test.threads.load(std::memory_order_acquire);
+    const NSUInteger own = p.maxTotalThreadsPerThreadgroup;
+    return most > 0 && kernel.compare(0, test.kernels.size(), test.kernels) == 0 ? std::min(static_cast<NSUInteger>(most), own) : own;
 }
 
 // The compile options ggml-metal gives its own libraries (ggml-metal-device.m): the default math mode (fast), language 4.0
@@ -116,6 +134,7 @@ public:
     }
 
     id<MTLComputePipelineState> operator[](int kernel) const { return pipelines_[static_cast<std::size_t>(kernel)]; }
+    NSUInteger room(int kernel) const { return room_of(names_[static_cast<std::size_t>(kernel)], (*this)[kernel]); }   // of its threadgroups, in threads
 
 private:
     const char *who_, *source_, *otherwise_;

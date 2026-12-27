@@ -50,6 +50,7 @@ bool metal_step_takes_part(MetalStepPart part);   // by the mask alone
 // once on stderr when it does not.
 bool metal_step_available(ggml_backend* backend, MetalStepPart part);
 bool metal_step_runs(ggml_backend* backend);   // the same whatever the mask
+bool metal_step_withdrawn();   // a step asked for a kernel that this device does not run: it failed, and graphs built since are without them
 
 // Whether the dense kernels take `rows` rows times a matrix [K, N] of this ggml type with `row_bytes` a row: a rule over the
 // shape alone, fixed when the graph is built.

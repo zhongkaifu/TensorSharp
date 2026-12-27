@@ -54,6 +54,7 @@
     <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetBlocksRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetStepRuns" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalFullAttentionRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalKernelsLeftOut" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalPromptAttentionNodes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalPromptAttentionRuns" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalStepAttentionRuns" SymbolType="Function" />

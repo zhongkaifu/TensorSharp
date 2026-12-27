@@ -32,6 +32,7 @@ MetalPromptAttention metal_prompt_attention_of(ggml_tensor* q, ggml_tensor* k, g
 // TS_METAL_TENSOR_ENABLE=1), and TS_METAL_STEP_KERNELS (tsg_metal_step.h) takes them. The second whatever that says.
 bool metal_prompt_attention_available(ggml_backend* backend);
 bool metal_prompt_attention_runs(ggml_backend* backend);
+bool metal_prompt_attention_withdrawn();   // as metal_step_withdrawn (tsg_metal_step.h)
 
 // Whether the kernels take it: D of 64, 128, 192 or 256, H a multiple of HKV of at most 32 times it (16 with picks). From what number
 // of rows is the caller's choice.

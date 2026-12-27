@@ -500,7 +500,24 @@ namespace TensorSharp.Models
 
         /// <summary>With a drafter attached, also warm each verify width (and its commit), so the first
         /// request does not compile the kernels and build the graphs a verify of each width needs.</summary>
+        /// <remarks>Where the device turns out not to run a kernel of the executor's (<see cref="IGraphExecutor.KernelsLeftOut"/>), the
+        /// step that asked for it fails: the warm-up starts again, on graphs without it, so that neither the load nor a request ends by it.</remarks>
         public override void WarmUpKernels() => WithoutCountingRoutes(() =>
+        {
+            int LeftOut() => GraphExecutor?.KernelsLeftOut ?? 0;
+            for (int before = LeftOut(); ; before = LeftOut())
+            {
+                try { WarmUpSteps(); }
+                catch (InvalidOperationException ex) when ((LeftOut() & ~before) != 0 && DistributedControlGroup?.NodeCount is not > 1)
+                {
+                    Console.Error.WriteLine($"[{Config.Architecture}] {ex.Message}: the warm-up starts again without that kernel.");
+                }
+                if ((LeftOut() & ~before) == 0) return;
+                ResetKVCache();
+            }
+        });
+
+        private void WarmUpSteps()
         {
             base.WarmUpKernels();
             using (TensorSharp.Runtime.StartupTimeline.Begin("verify widths"))
@@ -514,7 +531,7 @@ namespace TensorSharp.Models
                 PrepareSpeculation(SpeculationOptions.FromEnvironment());
             using (TensorSharp.Runtime.StartupTimeline.Begin("configured verifier profile"))
                 WarmConfiguredSpeculativeVerifier();
-        });
+        }
 
         /// <summary>
         /// The products a speculating request's prompt step runs to write its block drafter's ring (<see cref="EmitDFlashFollow"/>:

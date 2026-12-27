@@ -420,6 +420,8 @@ namespace TensorSharp.GGML
                 _ => false,
             });
 
+        public int KernelsLeftOut => Backend == GgmlBackendType.Metal ? GgmlNative.TSGgml_MetalKernelsLeftOut() : 0;
+
         public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
             => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);
 

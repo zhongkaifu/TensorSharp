@@ -8519,6 +8519,17 @@ TSG_EXPORT int TSGgml_MetalStepKernelsRun()
 #endif
 }
 
+/// Which kernels a step asked for that this device turned out not to run, a bit each for a step's (tsg_metal_step.h) and a prompt's
+/// attention (tsg_metal_prompt_attn.h): that step failed, and graphs built since are without them.
+TSG_EXPORT int TSGgml_MetalKernelsLeftOut()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return (tsg::metal_step_withdrawn() ? 1 : 0) | (tsg::metal_prompt_attention_withdrawn() ? 2 : 0);
+#else
+    return 0;
+#endif
+}
+
 /// Whether the kernels of a gated delta-net layer (tsg_metal_gdn_step.h) take a step on the initialized backend's GPU: by the mask
 /// above too, or with `whatever_the_parts` whether they run there at all.
 TSG_EXPORT int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts)

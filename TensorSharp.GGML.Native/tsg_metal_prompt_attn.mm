@@ -237,6 +237,13 @@ bool metal_prompt_attention_runs(ggml_backend* backend)
     @autoreleasepool { return ready(s, dev) && !s.withdrawn; }
 }
 
+bool metal_prompt_attention_withdrawn()
+{
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.withdrawn;
+}
+
 bool metal_prompt_attention_available(ggml_backend* backend) { return metal_step_takes_part(METAL_STEP_PROMPT_ATTENTION) && metal_prompt_attention_runs(backend); }
 
 MetalPromptAttention metal_prompt_attention_of(ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask)

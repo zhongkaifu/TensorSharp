@@ -51,19 +51,14 @@ namespace
     };
     State& state() { static State s; return s; }
 
-    // The threads that a test leaves a threadgroup, as another GPU would (TSGgml_MetalDeltaNetStepTestThreads); 0: the pipeline's own limit.
-    std::atomic<int> g_test_threads{0};
-
     // The kernel of a row's step whose threadgroup, `share` value heads of one key head, has room on this device, the one of the most
     // simdgroups a head; -1 where none has. The first simdgroups take q, k and each head's v, one each.
     int rows_kernel(const State& s, std::int64_t share)
     {
-        const int most = g_test_threads.load(std::memory_order_acquire);
         for (int k = ROWS_8; k <= ROWS_2; k++)
         {
             const std::int64_t groups = share * static_cast<std::int64_t>(kGroups >> (k - ROWS_8));
-            const NSUInteger room = most > 0 ? static_cast<NSUInteger>(most) : s.pipelines[k].maxTotalThreadsPerThreadgroup;
-            if (groups >= 2 + share && kLanes * static_cast<NSUInteger>(groups) <= room) return k;
+            if (groups >= 2 + share && kLanes * static_cast<NSUInteger>(groups) <= s.pipelines.room(k)) return k;
         }
         return -1;
     }
@@ -320,6 +315,3 @@ bool metal_gdn_step_commit(ggml_backend* backend, const tsg_metal_gdn_step& wind
 
 std::int64_t metal_gdn_step_nodes() { return state().nodes.load(std::memory_order_relaxed); }
 } // namespace tsg
-
-// For tests: a row's step runs as on a GPU that gives a threadgroup `threads` threads (0: this one's own limit). Returns the last value.
-TSG_EXPORT int TSGgml_MetalDeltaNetStepTestThreads(int threads) { return g_test_threads.exchange(std::max(0, threads), std::memory_order_acq_rel); }

@@ -108,7 +108,7 @@ namespace TensorSharp.Models
         }
         /// <summary>Whole-layer transport, separate from tensor-parallel sharding.</summary>
         protected ILayerSplitGroup LayerSplitGroup { get; }
-        private ITensorParallelGroup DistributedControlGroup => (ITensorParallelGroup)LayerSplitGroup ?? _tpGroup;
+        private protected ITensorParallelGroup DistributedControlGroup => (ITensorParallelGroup)LayerSplitGroup ?? _tpGroup;
         protected int TpDegree => _tpGroup?.Degree ?? 1;
         /// <summary>False for a component model that runs on a group its parent model owns. True: the group this model was
         /// handed is given to its backend session (<see cref="Backends.BackendSession.OwnGroup"/>), which disposes it with its

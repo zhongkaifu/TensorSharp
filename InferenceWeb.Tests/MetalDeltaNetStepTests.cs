@@ -45,8 +45,6 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
     private static extern int TSGgml_HostReadBarrier();
     [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int TSGgml_MetalDeltaNetStepTestThreads(int threads);
-    [DllImport("GgmlOps", CallingConvention = CallingConvention.Cdecl)]
     private static extern void TSGgml_TestFailQueuedRuns(int on);
 
     /// <summary>A layer's shape and weights, and rows of its projections: qkv, z, alpha and beta, in blocks of their own or as the
@@ -480,15 +478,11 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         {
             List<float[]> all = [];
             foreach (Sequence s in new[] { a, b }) s.Reset();
-            TSGgml_MetalDeltaNetStepTestThreads(threads);
-            try
-            {
+            using (new MetalThreads(threads, "tsg_gdn_step"))
                 Assert.Equal(served, Served(GraphFusion.DeltaNetStep, () =>
                 {
                     for (int t = 0; t < 2; t++) all.AddRange(Step(layer, weights, [a, b], rows[(2 * t)..(2 * t + 2)], window: false, packed: t == 0));
                 }));
-            }
-            finally { TSGgml_MetalDeltaNetStepTestThreads(0); }
             foreach (Sequence s in new[] { a, b })
             {
                 (float[] window, float[] state) = s.Read();
