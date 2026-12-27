@@ -132,10 +132,14 @@ namespace TensorSharp.Runtime.Grammar
             return false;
         }
 
+        /// <summary>The most copies that a grammar's counts may write out in all; each is a rule or a part of one.</summary>
+        private const int MostCopies = 1_000_000;
+
         private sealed class ParserState
         {
             private readonly string _src;
             private int _i;
+            private int _copies;
 
             public readonly Grammar.Builder Builder = new();
             public readonly Dictionary<string, int> SymbolIds = new(StringComparer.Ordinal);
@@ -391,6 +395,10 @@ namespace TensorSharp.Runtime.Grammar
             {
                 if (min < 0 || (max >= 0 && max < min))
                     throw new GrammarParseException($"invalid repetition bounds {{{min},{max}}}");
+                int copies = Math.Max(min, max);
+                if (copies > MostCopies - _copies)
+                    throw new GrammarParseException($"grammar repeats its parts more than {MostCopies} times");
+                _copies += copies;
 
                 var body = seq.GetRange(from, seq.Count - from);
                 seq.RemoveRange(from, seq.Count - from);
@@ -457,7 +465,9 @@ namespace TensorSharp.Runtime.Grammar
                 while (!Eof && char.IsDigit(Cur)) _i++;
                 if (_i == start)
                     throw new GrammarParseException($"expecting integer at offset {_i}");
-                return int.Parse(_src.AsSpan(start, _i - start), CultureInfo.InvariantCulture);
+                return int.TryParse(_src.AsSpan(start, _i - start), NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+                    ? value
+                    : throw new GrammarParseException($"number too large at offset {start}");
             }
 
             /// <summary>Parse one (possibly escaped) character, returning its code point.</summary>

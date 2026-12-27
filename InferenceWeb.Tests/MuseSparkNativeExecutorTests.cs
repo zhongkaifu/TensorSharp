@@ -154,9 +154,10 @@ public sealed class MuseSparkNativeExecutorTests : IDisposable
                 GgmlMuseSparkNative.SetOption("TS_MUSE_SPARK_SLOT_HEADROOM_MB", null);
             }
             Assert.Equal(new[] { 0, 0 }, requests[..2].Select(request => request.PreemptionCount));
-            Assert.Equal(roomForTwo, requests[2].PreemptionCount > 0);
+            if (roomForTwo) beside = requests[2].PreemptionCount > 0;   // (it had to wait: the two before it still wrote)
+            else Assert.Equal(0, requests[2].PreemptionCount);
         }
-        Assert.True(beside, "in no round did each request come while the one before it was answered");
+        Assert.True(beside, "in no round did each request come while those before it were answered");
     }
 
     [GgmlFact(BackendType.GgmlCpu)]

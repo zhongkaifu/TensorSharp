@@ -97,6 +97,19 @@ public class SchemaPatternGrammarTests
     [InlineData("^(?:a|b0){1,2}$")]
     [InlineData("^(a|){2}b$")]
     [InlineData("^(a?b?)?0*$")]
+    [InlineData("^(a*)*$")]
+    [InlineData("^(a|b?)+$")]
+    [InlineData("^(a?){2,}$")]
+    [InlineData("a{2,}b?")]
+    [InlineData("(a|ab)(b|-)?$")]
+    [InlineData("a.{0,1}b|^-")]
+    [InlineData("^(a?b?-?){1,2}$")]
+    [InlineData("^((a|ab)-?){2,}$")]
+    [InlineData("^(a|ab|b){2,3}$")]
+    [InlineData("^(?:-?(a|ab|b){1,2}){1,2}$")]
+    [InlineData(@"^\x61\t?$")]
+    [InlineData(@"^[\x20-\x7E]+$")]
+    [InlineData(@"^[^\0-\x1F]+$")]
     public void AGrammar_TakesWhatItsPatternMatches(string pattern, bool forEcmaOnly = false)
     {
         // (.NET reads `[]^-]` as one class of three characters, ECMA-262 as an empty one: such a pattern has no grammar)
@@ -106,14 +119,41 @@ public class SchemaPatternGrammarTests
             return;
         }
         var regex = new Regex(pattern, RegexOptions.ECMAScript);
-        GrammarMatcher matcher = Matcher(Pattern(pattern));
+        Agree(pattern, Matcher(Pattern(pattern)), regex.IsMatch);
+    }
+
+    /// <summary>
+    /// A string's length beside its pattern, and several patterns of one string, which zod writes as an <c>allOf</c>: the grammar takes
+    /// what agrees with all of them.
+    /// </summary>
+    [Theory]
+    [InlineData("^a+$", null, 2, -1)]
+    [InlineData("^a+$", null, 0, 2)]
+    [InlineData("b", null, 1, 2)]
+    [InlineData("^$|a", null, 0, 1)]
+    [InlineData("^a", "b$", 0, -1)]
+    [InlineData("a", "b", 0, 2)]
+    [InlineData("^[ab]+$", "^[b-]*$", 2, 3)]
+    [InlineData("^.*$", "^[^a]*$", 0, -1)]
+    [InlineData("^b", "^(?!a)", 0, 2)]   // (the second has no grammar, and holds for every string that the first matches)
+    public void AGrammar_TakesWhatAllOfItsKeywordsAllow(string pattern, string? second, int min, int max)
+    {
+        string keywords = second == null ? Pattern(pattern) : "\"allOf\":[{" + Pattern(pattern) + "},{" + Pattern(second) + "}]";
+        if (min > 0) keywords += ",\"minLength\":" + min;
+        if (max >= 0) keywords += ",\"maxLength\":" + max;
+        Regex[] all = new[] { pattern, second }.OfType<string>().Select(text => new Regex(text, RegexOptions.ECMAScript)).ToArray();
+        Agree(keywords, Matcher(keywords), text => text.Length >= min && (max < 0 || text.Length <= max) && all.All(regex => regex.IsMatch(text)));
+    }
+
+    private static void Agree(string pattern, GrammarMatcher matcher, Func<string, bool> matchesIt)
+    {
         int matches = 0, others = 0;
         void Check(string text, GrammarState state)
         {
             bool takes = Follow(matcher, state, "\"").CanTerminate;
             if (!text.EndsWith('\n'))   // (.NET's `$` also stands before a last line break)
             {
-                bool expected = regex.IsMatch(text);
+                bool expected = matchesIt(text);
                 Assert.True(expected == takes, $"{pattern} on \"{Json(text)}\": the pattern says {expected}, its grammar {takes}");
                 if (expected) matches++;
                 else others++;
@@ -164,9 +204,8 @@ public class SchemaPatternGrammarTests
     [InlineData("a^b")]
     [InlineData("a$b")]
     [InlineData("^(^a$)$")]
-    [InlineData("^(a*)*$")]
-    [InlineData("^(a|b?)+$")]
-    [InlineData("^(a?){2,}$")]
+    [InlineData("^a{2,1}$")]
+    [InlineData("^a{2,99999999999}$")]
     [InlineData("^[a$")]
     [InlineData("^[b-a]$")]
     [InlineData("^(a$")]
@@ -176,6 +215,10 @@ public class SchemaPatternGrammarTests
     [InlineData(@"^\ud83d$")]
     [InlineData(@"^\u0001$")]
     [InlineData("^a\\")]
+    // what an automaton of a sensible size cannot tell apart
+    [InlineData("^(a|b)*a(a|b){30}$")]
+    [InlineData("^((a{0,30}){0,30}){0,30}$")]
+    [InlineData("^(((a{0,99}){0,99}){0,99}){0,99}$")]
     public void APatternWithoutAGrammar_LeavesItsStringFree(string pattern)
     {
         var matcher = new GrammarMatcher(Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\"," + Pattern(pattern)
@@ -188,6 +231,86 @@ public class SchemaPatternGrammarTests
     [Fact]
     public void GroupsWithoutAnEnd_LeaveTheStringFree() =>
         Assert.True(Takes(Matcher(Pattern("^" + new string('(', 100_000) + "a" + new string(')', 100_000) + "$")), "anything"));
+
+    /// <summary>
+    /// A reply may match a pattern in as many ways as it has characters. Each was followed by itself, with its own count of what it had
+    /// matched, and a thousand characters took half a minute: at any time a reply stands at one place of the pattern.
+    /// </summary>
+    [Theory]
+    [InlineData(".{10,2000}")]
+    [InlineData(".{1,4000}")]
+    [InlineData("^.{10,2000}$")]
+    [InlineData("a.{0,2000}b")]
+    [InlineData("[a-z ]{3,2000}@?")]
+    [InlineData(@"^(\w+\W*){10,1000}$")]
+    [InlineData(@"^(\S+\s?){1,1000}$")]
+    [InlineData("(a|ab|abc)*x?")]
+    [InlineData("^(.*a|n.*)*$")]
+    [InlineData(null)]
+    public void ALongReply_StandsAtOnePlaceOfAPattern(string? pattern)
+    {
+        pattern ??= string.Join('|', Enumerable.Range(0, 600).Select(i => "name of person " + i * 7919 % 1000));
+        GrammarMatcher matcher = Matcher(Pattern(pattern));
+        GrammarState state = Follow(matcher, matcher.InitialState, "\"");
+        for (int i = 0; i < 1000; i++)
+        {
+            state = matcher.AcceptCodePoint(state, "name of person 0, a b c "[i % 24]);
+            Assert.InRange(state.Stacks.Length, 1, 40);   // (of the ways on from there one for each kind of character)
+        }
+        Assert.True(Follow(matcher, state, "\"").CanTerminate);
+    }
+
+    /// <summary>No text begins that cannot end: neither where only a character that JSON does not write could follow, nor where the
+    /// string is as long as it may be.</summary>
+    [Theory]
+    [InlineData("^(a\\x01|b)$", "", "a")]
+    [InlineData("^(a\\x01|b)$", "", "bb")]
+    [InlineData("^(ab-|b)$", ",\"maxLength\":2", "a")]
+    [InlineData("^a+$", ",\"maxLength\":2", "aaa")]
+    public void ATextThatCannotEnd_DoesNotBegin(string pattern, string length, string text)
+    {
+        GrammarMatcher matcher = Matcher(Pattern(pattern) + length);
+        GrammarState state = Follow(matcher, matcher.InitialState, "\"" + text[..^1]);
+        Assert.False(state.IsDead);
+        Assert.True(Follow(matcher, state, text[^1..]).IsDead);
+    }
+
+    /// <summary>A pattern that a schema has more than once is compiled once, but for each length of its own.</summary>
+    [Fact]
+    public void OnePatternOfSeveralStrings_KeepsTheLengthOfEach()
+    {
+        var matcher = new GrammarMatcher(Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"pattern\":\"^x+$\",\"maxLength\":2},"
+            + "\"b\":{\"type\":\"string\",\"pattern\":\"^x+$\",\"maxLength\":3},\"c\":{\"type\":\"string\",\"pattern\":\"^x+$\"}},\"required\":[\"a\",\"b\",\"c\"],\"additionalProperties\":false}"));
+        GrammarState state = Follow(matcher, matcher.InitialState, "{\"a\": \"xx");
+        Assert.True(Follow(matcher, state, "x").IsDead);
+        state = Follow(matcher, state, "\", \"b\": \"xxx");
+        Assert.True(Follow(matcher, state, "x").IsDead);
+        Assert.True(Follow(matcher, state, "\", \"c\": \"xxxxx\"}").CanTerminate);
+    }
+
+    /// <summary>The states of a pattern beside a length are the product of both. Where that is too many the pattern holds alone.</summary>
+    [Fact]
+    public void ALengthThatMultipliesAPattern_IsLeftOut()
+    {
+        GrammarMatcher matcher = Matcher(Pattern("^([a-z]{1,40}-)+$") + ",\"maxLength\":90000");
+        Assert.True(Takes(matcher, "a-row-"));
+        Assert.False(Takes(matcher, "a-row"));
+    }
+
+    /// <summary>What the patterns of a schema may cost, they may together: a hundred that are too large took a hundred times as long.</summary>
+    [Fact]
+    public void PatternsBeyondWhatASchemaMayCost_AreLeftOut()
+    {
+        static Grammar Behind(int large) => Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{"
+            + string.Concat(Enumerable.Range(0, large).Select(i => $"\"p{i}\":{{\"type\":\"string\",{Pattern("^(a|b)*a(a|b){" + (30 + i) + "}$")}}},"))
+            + "\"last\":{\"type\":\"string\"," + Pattern("^a$") + "}},\"required\":[\"last\"],\"additionalProperties\":false}");
+        foreach ((int large, bool held) in new[] { (2, true), (100, false) })
+        {
+            var matcher = new GrammarMatcher(Behind(large));
+            Assert.Equal(held, Follow(matcher, matcher.InitialState, "{\"last\": \"b").IsDead);
+            Assert.True(Follow(matcher, matcher.InitialState, "{\"last\": \"a\"}").CanTerminate);
+        }
+    }
 
     /// <summary>Every validator checks a pattern and not every one a format: the grammar keeps to the pattern where it has both, and to
     /// the format where the pattern has no grammar.</summary>

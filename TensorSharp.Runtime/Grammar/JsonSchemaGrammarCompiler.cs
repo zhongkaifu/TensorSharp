@@ -140,7 +140,14 @@ ws     ::= [ \t\n]{0,20}
             private readonly Dictionary<string, string> _rules = new(StringComparer.Ordinal);
             private readonly Dictionary<string, string> _refCache = new(StringComparer.Ordinal);
             private readonly HashSet<string> _emitted = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, string?> _patternRules = new(StringComparer.Ordinal);
             private int _counter;
+
+            /// <summary>The most copies that one count, and all of a schema's together with its patterns, are written out to.</summary>
+            private const int MostCopiesOfOne = 100_000, MostCopies = 500_000;
+            private const int MostPatternAlternatives = 150_000;
+            private readonly RegexToGbnf.Effort _patternEffort = new();
+            private int _copies;
 
             public CompileContext(JsonElement documentRoot) => _documentRoot = documentRoot;
 
@@ -331,6 +338,9 @@ ws     ::= [ \t\n]{0,20}
                 if (!hasProperties && schema.TryGetProperty("allOf", out JsonElement all) &&
                     all.ValueKind == JsonValueKind.Array && all.GetArrayLength() > 0)
                 {
+                    // (Several patterns of one string, which VisitString takes together.)
+                    if (ReadType(schema, out _) == "string" && all.EnumerateArray().All(IsPattern))
+                        return false;
                     // Shallow merge: union the properties and required lists of
                     // the object-shaped members. Anything else falls back to the
                     // first member, which is a superset of the intersection.
@@ -405,8 +415,9 @@ ws     ::= [ \t\n]{0,20}
                 // schema ($defs/node with a child of the same type) terminates:
                 // the nested $ref hits _refCache and emits this name instead of
                 // descending forever.
-                string ruleName = Sanitize(reference.Substring(reference.LastIndexOf('/') + 1));
-                if (ruleName == "root" || _rules.ContainsKey(ruleName))
+                // (Under a name of its own: a definition may be called "String" or "Value", as rules here are.)
+                string ruleName = "def-" + Sanitize(reference.Substring(reference.LastIndexOf('/') + 1));
+                while (_rules.ContainsKey(ruleName))
                     ruleName = $"{ruleName}-{_counter++}";
                 _refCache[reference] = ruleName;
                 _rules[ruleName] = Primitive("value");     // placeholder, replaced below
@@ -596,8 +607,7 @@ ws     ::= [ \t\n]{0,20}
                     ? Visit(items, baseName + "-item")
                     : Primitive("value");
 
-                int min = ReadInt(schema, "minItems", 0);
-                int max = ReadInt(schema, "maxItems", -1);
+                (int min, int max) = Counted(ReadInt(schema, "minItems", 0), ReadInt(schema, "maxItems", -1));
 
                 string body;
                 if (min <= 0 && max < 0)
@@ -624,17 +634,12 @@ ws     ::= [ \t\n]{0,20}
                 Primitive("char");
                 string baseName = Sanitize(name);
 
+                int min = ReadInt(schema, "minLength", 0);
+                int max = ReadInt(schema, "maxLength", -1);
+
                 // A pattern before a format: every validator checks the one, not every one the other.
-                if (schema.TryGetProperty("pattern", out JsonElement pat) &&
-                    pat.ValueKind == JsonValueKind.String)
-                {
-                    string patternText = pat.GetString()!;
-                    if (RegexToGbnf.TryConvert(patternText, out string regexBody, out string? why))
-                        return AddRule(baseName, $"\"\\\"\" {regexBody} \"\\\"\" ws");
-                    if (patternText.Length > 0)
-                        WarnPatternNotEnforced(patternText, why);
-                    // fall through: the string still has its format, or is bounded by min/maxLength.
-                }
+                if (VisitPatterns(schema, min, max) is string matching)
+                    return AddRule(baseName, $"\"\\\"\" {matching} \"\\\"\" ws");
 
                 if (schema.TryGetProperty("format", out JsonElement fmt) &&
                     fmt.ValueKind == JsonValueKind.String)
@@ -656,13 +661,72 @@ ws     ::= [ \t\n]{0,20}
                         return AddRule(baseName, $"\"\\\"\" {pattern} \"\\\"\" ws");
                 }
 
-                int min = ReadInt(schema, "minLength", 0);
-                int max = ReadInt(schema, "maxLength", -1);
+                (min, max) = Counted(min, max);
                 if (min <= 0 && max < 0)
                     return Primitive("string");
 
                 string rep = max < 0 ? $"{{{min},}}" : $"{{{min},{max}}}";
                 return AddRule(baseName, $"\"\\\"\" char{rep} \"\\\"\" ws");
+            }
+
+            /// <summary>
+            /// The rule of the text that a string's patterns match, within its length: of its <c>pattern</c> and of those in its
+            /// <c>allOf</c>, which is how zod writes several. Null for a string without one, or without one that has a grammar.
+            /// </summary>
+            private string? VisitPatterns(JsonElement schema, int min, int max)
+            {
+                IEnumerable<JsonElement> parts = new[] { schema };
+                if (schema.TryGetProperty("allOf", out JsonElement all) && all.ValueKind == JsonValueKind.Array)
+                    parts = parts.Concat(all.EnumerateArray());
+                List<string> texts = parts.Where(IsPattern).Select(part => part.GetProperty("pattern").GetString()!).ToList();
+                if (texts.Count == 0) return null;
+
+                string key = $"{min} {max} {JsonSerializer.Serialize(texts)}";
+                if (_patternRules.TryGetValue(key, out string? known)) return known;
+                var patterns = new List<RegexToGbnf.Node>();
+                foreach (string text in texts)
+                {
+                    if (RegexToGbnf.Parse(text, out string? why) is { } pattern) patterns.Add(pattern);
+                    else WarnPatternNotEnforced(text, why);
+                }
+                string? rule = null;
+                if (patterns.Count > 0)
+                {
+                    string name = $"pattern_{_patternRules.Count}";   // (no name of the schema's has an underscore here)
+                    int most = Math.Min(MostPatternAlternatives, MostCopies - _copies);
+                    // Lengths beside a pattern multiply its states: where that is too many the pattern stands alone.
+                    List<(string Name, string Body)>? rules = RegexToGbnf.Rules(patterns, min, max, name, most, _patternEffort, out string? reason);
+                    if (rules == null && (min > 0 || max >= 0))
+                        rules = RegexToGbnf.Rules(patterns, 0, -1, name, most, _patternEffort, out reason);
+                    if (rules == null)
+                    {
+                        foreach (string text in texts) WarnPatternNotEnforced(text, reason);
+                    }
+                    else
+                    {
+                        foreach ((string part, string body) in rules) _rules[part] = body;
+                        _copies += rules.Count;
+                        rule = name + "_0";
+                    }
+                }
+                return _patternRules[key] = rule;
+            }
+
+            private static bool IsPattern(JsonElement schema) =>
+                schema.ValueKind == JsonValueKind.Object && schema.TryGetProperty("pattern", out JsonElement pattern) &&
+                pattern.ValueKind == JsonValueKind.String;
+
+            /// <summary>
+            /// A count as the grammar enforces it. Every copy is a rule, and a schema may ask for two billion
+            /// (<c>"maxLength": 2147483647</c>): a maximum that no reply comes near is none, and a minimum ends there.
+            /// </summary>
+            private (int Min, int Max) Counted(int min, int max)
+            {
+                int most = Math.Min(MostCopiesOfOne, MostCopies - _copies);
+                if (max > most) max = -1;
+                min = Math.Clamp(min, 0, most);
+                _copies += Math.Max(Math.Max(min, max), 0);
+                return (min, max);
             }
 
             private string VisitNumeric(JsonElement schema, string name, bool integer)

@@ -330,9 +330,10 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     }
 
     /// <summary>
-    /// A schema that no grammar can be made of (a pattern here that is no regular expression; definitions that chain thousands deep) is
-    /// not refused, and its reply is checked when it has ended, streamed or not. With thinking on that request failed (HTTP 500), and
-    /// that of a model that writes a header before every reply was held to begin with the document, thinking or not.
+    /// A schema that no grammar can be made of (lengths with nothing between them, in a <c>oneOf</c>, which is not looked into for such;
+    /// definitions that chain thousands deep) is not refused, and its reply is checked when it has ended, streamed or not. With thinking on
+    /// that request failed (HTTP 500), and that of a model that writes a header before every reply was held to begin with the document,
+    /// thinking or not.
     /// </summary>
     [Theory]
     [InlineData(false, false, "{\"x\": null}", true)]
@@ -344,7 +345,7 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     [InlineData(false, true, "<|channel|>final<|message|>{\"x\": 7}", false)]
     public async Task ASchemaWithoutAGrammar_IsCheckedWhenTheReplyHasEnded(bool think, bool harmony, string script, bool conforms)
     {
-        const string Schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"pattern\":\"^a{4,2}$\"}]}},"
+        const string Schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"oneOf\":[{\"type\":\"string\",\"minLength\":4,\"maxLength\":2}]}]}},"
             + "\"required\":[\"x\"],\"additionalProperties\":false}";
         Assert.Throws<GrammarParseException>(() => Grammar.FromJsonSchema(Schema));
         foreach (bool stream in new[] { false, true })

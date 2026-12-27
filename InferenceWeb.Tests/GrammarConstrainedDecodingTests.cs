@@ -321,6 +321,62 @@ public class GrammarConstrainedDecodingTests
         Assert.False(Feed(g, "{\"n\": \"1\"").Accepted);
     }
 
+    /// <summary>
+    /// Every copy of a counted part is a rule of the grammar. The highest count that a schema may have, which some programs write for "no
+    /// limit", took all of the machine's memory: a maximum that no reply comes near is none, and a minimum ends where no reply does.
+    /// </summary>
+    [Theory]
+    [InlineData("\"type\":\"string\",\"minLength\":1,\"maxLength\":2147483647", "\"a\"", "\"\"")]
+    [InlineData("\"type\":\"string\",\"pattern\":\"^.{1,2147483647}$\"", "\"a\"", "\"\"")]
+    [InlineData("\"type\":\"string\",\"pattern\":\"^a\",\"maxLength\":2147483647", "\"ab\"", "\"b\"")]
+    [InlineData("\"type\":\"array\",\"items\":{\"type\":\"null\"},\"minItems\":1,\"maxItems\":2147483647", "[null, null]", "[]")]
+    [InlineData("\"type\":\"string\",\"minLength\":2147483647", null, "\"a\"")]
+    [InlineData("\"type\":\"array\",\"minItems\":2147483647", null, "[1]")]
+    public void TheHighestCounts_HaveAGrammar(string keywords, string? good, string bad)
+    {
+        var g = Grammar.FromJsonSchema("{" + keywords + "}");
+        Assert.InRange(g.ElementCount, 1, 1_000_000);
+        if (good != null) Assert.True(Feed(g, good).Complete);
+        Assert.False(Feed(g, bad).Complete);
+    }
+
+    /// <summary>Nor do many counts together, or those of a grammar that a request brings.</summary>
+    [Fact]
+    public void CountsBeyondWhatAGrammarHolds_AreRefusedOrLeftOut()
+    {
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{"
+            + string.Join(",", Enumerable.Range(0, 200).Select(i => $"\"p{i}\":{{\"type\":\"string\",\"maxLength\":{90_000 + i}}}")) + "}}");
+        Assert.InRange(g.RuleCount, 1, 1_000_000);
+        Assert.Throws<GrammarParseException>(() => Grammar.Parse("root ::= [a-z]{1,2000000000}"));
+        Assert.Throws<GrammarParseException>(() => Grammar.Parse("root ::= [a-z]{99999999999}"));
+        Assert.Throws<GrammarParseException>(() => Grammar.Parse("root ::= " + string.Join(" ", Enumerable.Repeat("[a-z]{0,90000}", 30))));
+    }
+
+    /// <summary>A definition may have the name of one of the grammar's own rules, which took its place wherever the schema has any value,
+    /// any string and so on.</summary>
+    [Theory]
+    [InlineData("Value")]
+    [InlineData("String")]
+    [InlineData("Number")]
+    [InlineData("null")]
+    [InlineData("Char")]
+    [InlineData("ws")]
+    [InlineData("Object-any")]
+    [InlineData("array_any")]
+    [InlineData("root")]
+    [InlineData("def-x")]
+    public void ADefinition_MayHaveTheNameOfARule(string name)
+    {
+        var g = Grammar.FromJsonSchema("{\"type\":\"object\",\"properties\":{\"any\":{},\"d\":{\"$ref\":\"#/$defs/" + name + "\"},\"n\":{\"type\":\"number\"},"
+            + "\"s\":{\"type\":\"string\"},\"e\":{\"$ref\":\"#/$defs/x\"},\"z\":{\"type\":\"null\"}},\"required\":[\"any\",\"d\",\"n\",\"s\",\"e\",\"z\"],"
+            + "\"additionalProperties\":false,\"$defs\":{\"" + name + "\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"x\":{\"type\":\"boolean\"}}}");
+        const string Any = "{\"any\": {\"a\": [1.5, \"b\", null, {}]}, \"d\": ";
+        const string Rest = ", \"n\": 2.5, \"s\": \"text\", \"e\": true, \"z\": null}";
+        Assert.True(Feed(g, Any + "2" + Rest).Complete);
+        Assert.False(Feed(g, Any + "4").Accepted);
+        Assert.False(Feed(g, Any + "\"").Accepted);
+    }
+
     [Fact]
     public void UnsupportedPatternRelaxesRatherThanRejecting()
     {

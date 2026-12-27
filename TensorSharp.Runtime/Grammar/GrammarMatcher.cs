@@ -251,7 +251,8 @@ namespace TensorSharp.Runtime.Grammar
 
         /// <summary>
         /// Expand a stack until its top is a terminal (or it is empty),
-        /// pushing every resulting stack into <paramref name="output"/>.
+        /// pushing every resulting stack into <paramref name="output"/>, some
+        /// perhaps more than once (<see cref="Canonicalize"/> keeps one).
         /// Mirrors llama.cpp's <c>llama_grammar_advance_stack</c>.
         /// </summary>
         private void AdvanceStack(int[] stack, List<int[]> output)
@@ -267,7 +268,7 @@ namespace TensorSharp.Runtime.Grammar
 
                 if (cur.Length == 0)
                 {
-                    if (!ContainsStack(output, cur)) output.Add(cur);
+                    output.Add(cur);
                     continue;
                 }
 
@@ -301,20 +302,13 @@ namespace TensorSharp.Runtime.Grammar
                     case GrammarElementType.Char:
                     case GrammarElementType.CharNot:
                     case GrammarElementType.CharAny:
-                        if (!ContainsStack(output, cur)) output.Add(cur);
+                        output.Add(cur);
                         break;
                     default:
                         throw new InvalidOperationException(
                             $"grammar stack left on element type {e.Type} at {pos}");
                 }
             }
-        }
-
-        private static bool ContainsStack(List<int[]> list, int[] candidate)
-        {
-            foreach (int[] s in list)
-                if (IntArrayComparer.Instance.Equals(s, candidate)) return true;
-            return false;
         }
 
         private static GrammarState Canonicalize(List<int[]> stacks)

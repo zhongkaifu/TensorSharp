@@ -21,19 +21,20 @@ namespace TensorSharp.Runtime.Grammar
     /// caches, keyed by grammar source and tokenizer.
     /// </summary>
     /// <remarks>
-    /// Compiling a schema is cheap; warming its masks is not. The first visit to
-    /// a permissive state — "inside a JSON string", where almost the whole
-    /// vocabulary is legal — walks the entire token trie. That cost is per
-    /// <i>state</i>, not per request, so it must be paid once per (grammar,
-    /// model) and then shared, otherwise every request re-pays it and structured
-    /// output looks slow for no reason. Entries are held weakly against the
-    /// tokenizer so they die with the model.
+    /// Compiling a schema is cheap unless it has large patterns; warming its
+    /// masks is not. The first visit to a permissive state — "inside a JSON
+    /// string", where almost the whole vocabulary is legal — walks the entire
+    /// token trie. That cost is per <i>state</i>, not per request, so it must be
+    /// paid once per (grammar, model) and then shared, otherwise every request
+    /// re-pays it and structured output looks slow for no reason. Entries are
+    /// held weakly against the tokenizer so they die with the model.
     /// </remarks>
     public static class GrammarLibrary
     {
         private sealed class PerTokenizer
         {
             public readonly Dictionary<string, GrammarMaskCache> ByGrammarSource = new(StringComparer.Ordinal);
+            public readonly Dictionary<string, GrammarMaskCache> BySchema = new(StringComparer.Ordinal);
             public readonly Dictionary<string, (Task<GrammarMaskCache?> Grammar, long Used)> OnDemand = new(StringComparer.Ordinal);
             public long Uses;
         }
@@ -111,8 +112,16 @@ namespace TensorSharp.Runtime.Grammar
         /// any-JSON-value grammar, which is what <c>response_format:
         /// {"type":"json_object"}</c> means when no schema is supplied.
         /// </summary>
-        public static GrammarMaskCache ForJsonSchema(string? schemaJson, ITokenizer tokenizer) =>
-            ForGbnf(JsonSchemaGrammarCompiler.Compile(schemaJson), tokenizer);
+        public static GrammarMaskCache ForJsonSchema(string? schemaJson, ITokenizer tokenizer)
+        {
+            PerTokenizer per = Cache.GetValue(tokenizer, _ => new PerTokenizer());
+            string schema = schemaJson ?? "";
+            lock (per)
+                if (per.BySchema.TryGetValue(schema, out GrammarMaskCache? hit)) return hit;
+            GrammarMaskCache made = ForGbnf(JsonSchemaGrammarCompiler.Compile(schemaJson), tokenizer);
+            lock (per) per.BySchema[schema] = made;
+            return made;
+        }
 
         /// <summary>Shared mask cache for "any single JSON object".</summary>
         public static GrammarMaskCache ForJsonObject(ITokenizer tokenizer) =>

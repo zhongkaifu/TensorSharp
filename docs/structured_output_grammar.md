@@ -169,14 +169,24 @@ schema without a grammar.
 
 A `pattern` is a search, as JSON Schema defines it: without `^` or `$` anything may
 stand before the match or after it. `\d`, `\w`, `\s` and `.` are those of ECMA-262.
-A string with both a `pattern` and a `format` is held to the pattern, which every
-validator checks. A `time` may have an offset or none; a `date-time` has one.
+It is compiled to the states of a deterministic automaton, so that a reply costs the
+same however many ways it matches. `minLength` and `maxLength` beside it hold too, as
+do several patterns of one string in an `allOf`. A string with both a `pattern` and a
+`format` is held to the pattern, which every validator checks. A `time` may have an
+offset or none; a `date-time` has one.
+
+Every copy of a counted part is a rule of the grammar. A `maxLength` or `maxItems`
+above 100,000 is therefore as good as none, and a `minLength` or `minItems` ends
+there; all counts of a schema together have 500,000 copies.
 
 **Anything not modelled is relaxed, never approximated.** An unsupported regex
 construct (lookaround, a backreference, a lazy quantifier, `\b`, `\p{…}`, an anchor
 inside the pattern) widens to an unconstrained string rather than compiling to a
-nearly-right grammar. A grammar that is too tight is far worse than one that is
-too loose: it makes valid output unreachable and the request fails mid-string.
+nearly-right grammar. So does a pattern whose automaton would be too large, such as
+`^(a|b)*a(a|b){30}$`, which has to remember the last 31 characters; one that would be
+too large only together with the string's lengths holds without them. A grammar that is
+too tight is far worse than one that is too loose: it makes valid output unreachable
+and the request fails mid-string.
 
 ## Limits worth knowing
 
