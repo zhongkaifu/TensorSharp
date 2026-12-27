@@ -3245,13 +3245,16 @@ public sealed class Qwen35RuntimeTests : IDisposable
         int cells = cache.ResolveCloneReservationTokens("prefix", wanted);
         Assert.InRange(cells, asked, asked + 1024);
 
-        // A slot made for the request, of the clones' size (its memory is theirs next): what they must answer.
+        // A slot made for the request, of the clones' size (its memory is theirs next): what they must answer. And another: the
+        // blocks that come back first may go to a clone's small states (GgmlMemoryPool on ggml_cuda), its caches then take these.
+        Assert.Equal(0, unified.EnsureSequenceSlot("beside", cells));
         Assert.Equal(0, unified.EnsureSequenceSlot("whole", cells));
         Assert.Equal(cells, model.SlotCapacityForTests("whole"));
         Assert.True(unified.TryForwardUnified(new[] { "whole" }, new[] { prefix }, new[] { 0 }, new float[1][]));
         float[] expected = Answer("whole");
         Assert.True(cache.EstimateCloneBytes("prefix", prefix.Length, cells).TotalBytes > cache.EstimateCloneBytes("prefix", prefix.Length).TotalBytes);
         LeaveWrittenMemory("whole");
+        LeaveWrittenMemory("beside");
         long filled = model.CacheZeroFillBytes;
         int direct = model.DirectSlotCopies;
         model.InjectedDirectSlotCopyRefusals = throughHost ? 1 : 0;
