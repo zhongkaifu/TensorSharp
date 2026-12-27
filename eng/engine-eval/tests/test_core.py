@@ -7,11 +7,12 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from evalcore import client, corpus, engines, profiles, records, util  # noqa: E402
+from evalcore import client, corpus, engines, machine, profiles, records, util  # noqa: E402
 
 
 class CorpusTests(unittest.TestCase):
@@ -269,6 +270,55 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(reply.error, "the server sent no usage block")
         dead = client.ChatClient("http://127.0.0.1:9", model="m").chat([{"role": "user", "content": "x"}], timeout=2)
         self.assertFalse(dead.ok)
+
+
+class MachineTests(unittest.TestCase):
+    """nvidia-smi on a card cut in partitions: its queries have no memory, its table has the partitions'."""
+
+    LIST = """GPU 0: NVIDIA RTX PRO 6000 Blackwell Server Edition (UUID: GPU-eadae074)
+  MIG 1g.24gb     Device  0: (UUID: MIG-69b8cd82-ace5)
+  MIG 1g.24gb     Device  1: (UUID: MIG-81a758af-8d05)
+"""
+    TABLE = """| MIG devices:                                                                            |
+| GPU  GI  CI  MIG |              Shared Memory-Usage |        Vol|        Shared         |
+|==================+==================================+===========+=======================|
+|  0    4   0   0  |            8172MiB / 24192MiB    | 46      0 |  1   1    1    0    1 |
+|                  |               0MiB /  8327MiB    |           |                       |
+|  0    6   0   1  |           18808MiB / 24192MiB    | 46      0 |  1   1    1    0    1 |
+|                  |               0MiB /  8327MiB    |           |                       |
+"""
+
+    def smi(self, whole_card):
+        def run(cmd, timeout=20):
+            if cmd[1:] == ["-L"]:
+                return self.LIST if whole_card is None else self.LIST.splitlines()[0]
+            if len(cmd) == 1:
+                return self.TABLE
+            if cmd[1].startswith("--query-gpu=index"):
+                used, total = whole_card or ("[Insufficient Permissions]",) * 2
+                return f"0, NVIDIA RTX PRO 6000, {total}, {used}, 595.112.07\n"
+            if cmd[1] == "--query-gpu=memory.used":
+                return f"{whole_card[0] if whole_card else '[Insufficient Permissions]'}\n"
+            return "77, 512\n" if whole_card else "[Insufficient Permissions], [Insufficient Permissions]\n"
+        return mock.patch.object(machine, "_run", run)
+
+    def test_a_partition_reports_its_own_memory(self):
+        with self.smi(None), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "MIG-81a758af-8d05"}):
+            self.assertEqual(machine.vram_mib([77]), (18808.0, 18808.0))
+            (gpu,) = machine.gpus()
+            self.assertIsNone(gpu["memory_total_mib"])
+            self.assertEqual([(p["profile"], p["memory_total_mib"]) for p in gpu["mig_partitions"]], [("1g.24gb", 24192.0)])
+
+    def test_both_partitions_count_together(self):
+        with self.smi(None), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "MIG-69b8cd82-ace5,MIG-81a758af-8d05"}):
+            self.assertEqual(machine.vram_mib([77]), (26980.0, 26980.0))
+
+    def test_a_whole_card_is_read_as_before(self):
+        with self.smi(("600", "24564")):
+            self.assertEqual(machine.vram_mib([77]), (512.0, 600.0))
+            (gpu,) = machine.gpus()
+            self.assertEqual((gpu["memory_total_mib"], gpu["memory_used_mib"]), (24564.0, 600.0))
+            self.assertNotIn("mig_partitions", gpu)
 
 
 class UtilTests(unittest.TestCase):

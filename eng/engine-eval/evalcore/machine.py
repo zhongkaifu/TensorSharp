@@ -39,6 +39,33 @@ def load_average():
         return None
 
 
+def _number(text: str) -> float | None:
+    """nvidia-smi writes "[N/A]" or "[Insufficient Permissions]" where it has no number."""
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def mig_partitions() -> list:
+    """The MIG partitions CUDA_VISIBLE_DEVICES names (all of them when it names none), with their memory. nvidia-smi's queries
+    know only whole cards; its lists have the partitions."""
+    uuids, gpu = {}, None
+    for line in _run(["nvidia-smi", "-L"]).splitlines():
+        if m := re.match(r"GPU (\d+):", line):
+            gpu = int(m.group(1))
+        elif m := re.match(r"\s+MIG (\S+)\s+Device\s+(\d+): \(UUID: (MIG-[^)]+)\)", line):
+            uuids[gpu, int(m.group(2))] = (m.group(3), m.group(1))
+    if not uuids:
+        return []
+    wanted, found = os.environ.get("CUDA_VISIBLE_DEVICES", ""), []
+    for m in re.finditer(r"^\|\s+(\d+)\s+\d+\s+\d+\s+(\d+)\s+\|\s+(\d+)MiB\s*/\s*(\d+)MiB", _run(["nvidia-smi"]), re.M):
+        uuid, profile = uuids.get((int(m.group(1)), int(m.group(2))), (None, None))
+        if uuid and ("MIG-" not in wanted or uuid in wanted):
+            found.append({"uuid": uuid, "profile": profile, "memory_used_mib": float(m.group(3)), "memory_total_mib": float(m.group(4))})
+    return found
+
+
 def gpus() -> list:
     """NVIDIA GPUs as nvidia-smi names them (one query, never -l)."""
     out = _run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version",
@@ -47,8 +74,11 @@ def gpus() -> list:
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) >= 5:
-            found.append({"index": int(parts[0]), "name": parts[1], "memory_total_mib": float(parts[2]),
-                          "memory_used_mib": float(parts[3]), "driver": parts[4]})
+            found.append({"index": int(parts[0]), "name": parts[1], "memory_total_mib": _number(parts[2]),
+                          "memory_used_mib": _number(parts[3]), "driver": parts[4]})
+    if any(gpu["memory_total_mib"] is None for gpu in found) and (partitions := mig_partitions()):
+        for gpu in found:
+            gpu["mig_partitions"] = partitions
     return found
 
 
@@ -127,6 +157,11 @@ def vram_mib(pids) -> tuple:
     used = _run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"])
     if not used.strip():
         return None, None
+    if not any(_number(x) is not None for x in used.splitlines()):
+        # Partitions of a card: a server has its own to itself.
+        partitions = mig_partitions()
+        total = round(sum(p["memory_used_mib"] for p in partitions), 1) if partitions else None
+        return total, total
     mine, wanted = 0.0, set(pids)
     for line in apps.splitlines():
         parts = [p.strip() for p in line.split(",")]
