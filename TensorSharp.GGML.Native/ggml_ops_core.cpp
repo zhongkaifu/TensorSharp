@@ -1225,10 +1225,15 @@ namespace tsg
     static ggml_backend_buffer_t wrap_host_memory(ggml_backend_dev_t dev, void* data, std::size_t bytes)
     {
         ggml_backend_buffer_t buffer = ggml_backend_dev_buffer_from_host_ptr(dev, data, bytes, bytes);
-        if (buffer == nullptr || buffer->context != nullptr) return buffer;
-        buffer->iface.free_buffer = nullptr;
-        ggml_backend_buffer_free(buffer);
-        return nullptr;
+#if defined(TSG_GGML_USE_METAL)
+        if (buffer != nullptr && buffer->context == nullptr)
+        {
+            buffer->iface.free_buffer = nullptr;
+            ggml_backend_buffer_free(buffer);
+            return nullptr;
+        }
+#endif
+        return buffer;
     }
 
     // Hint to the OS that the given file-backed mmap region is no longer
