@@ -21,7 +21,7 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
 
 | 硬件 | 预设 | 文件 | 实测（2026-11-08） |
 | --- | --- | --- | --- |
-| Apple Silicon，48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0`（两个分片，66.4 GB）+ DFlash2 Q4_K_M 草稿模型，`ggml_metal` | M5 Pro：解码 43-48 tok/s，4K / 16K 提示首 token 5.8-6.0 / 22.7-24.3 秒，四个请求并发合计 43.4 tok/s，Strata 的 12 项正确性检查全部通过 |
+| Apple Silicon，48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0`（两个分片，66.4 GB）+ DFlash2 Q4_K_M 草稿模型，`ggml_metal` | M5 Pro：解码 51-94 tok/s，2K-8K token 的提示 1,170-1,200 tok/s，四个请求并发合计 86 tok/s（2026 年 12 月 26 日），Strata 的 12 项正确性检查全部通过 |
 | NVIDIA，32 GB 显存 + 约 45 GB 内存 | `config/qwen3.8-flash-next-cuda.json` | 同一 `Q2_0` + 共享 MTP 头，`--backend cuda`（共享运行时运行在 CUDA 图执行器上） | 尚未在运行时上重新测量；已移除的直连 CUDA 引擎在 RTX 5090 上实测：解码 131-250 tok/s，4K / 16K / 100K 提示首 token 1.0 / 4.2 / 30.4 秒 |
 | Apple Silicon，UD-Q2_K_XL 文件 | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL（三个分片）+ 共享 MTP 头 | M5 Pro：解码约 31 tok/s（之前的预设） |
 
@@ -102,6 +102,7 @@ Apple Silicon 预设（`config/qwen3.8-flash-next.json`：GSQ-RCO `Q2_0` 加 DFl
 - **`--benchmark`**（512 token 提示，128 个固定 token，无草稿模型）：794 / 38.4 tok/s。llama.cpp master `77783978` 在相同文件上 `llama-bench --n-cpu-moe 32`（随机 token，路由不同）：318 / 26.8。
 - **经符号链接访问的模型**（Hugging Face 快照、由链接组成的目录）曾按链接本身计算大小：路由档案的标识把两个分片记为 262 字节，加载因而只用窗口专家槽（decode 29 对 33 tok/s，needle 提示 4.8 对 3.2 s）。模型文件现在穿过链接计算大小（`ModelFileLength`）。
 - `--backend mlx` 仍然拒绝：66 GB 文件放在 48 GB 的 Mac 上，且索引器、超连接与 n-gram 表都没有 MLX kernel。
+- **2026 年 12 月 26 日**，同一预设、同一台 Mac，`0e0c7deee` -> 本版本，经服务端取 3 次的中位数，每次启动都有完整的路由档案（16,220 个专家，22.4 GB）：0.5K / 2K / 8K token 的提示 744 / 974 / 1,001 -> 903 / 1,174 / 1,201 tok/s；decode 代码 / 散文 / 中文 / 改写 80 / 50 / 45 / 67 -> 94 / 54 / 51 / 91 tok/s；1 / 2 / 4 路并发合计 75 / 66 / 49 -> 92 / 78 / 86 tok/s。没有档案、所有槽按需填充时，本版本早 3.6 秒就绪，在这些提示上一样快。
 - **长请求之后的并发（已修复）。** 刚启动的服务端 4 路并发合计 66-69 tok/s，同一进程跑过 4K token 提示和长回答之后降到 49-51（2 路：57 -> 42）。2026-11-09 的代码（已移除的引擎）两种情况都是 63。二分查找定位到引起它的提交：Qwen-VL 视觉塔加载时的预热（0abb5235，2026-11-23）让投影器权重一直绑定在 GPU 上，这 1.4 GB 常驻（wired）内存是纯文本服务端从未用过的，它占用了主机专家读取所用的内存。现在当语言模型从主机内存提供专家时，视觉塔跳过预热，并在每个请求的图片编码完成后释放设备副本：4 路并发刚启动时 66.0，跑过图片、4K token 提示和长回答之后 67.3（2 路 56.8 与 55.6）；第一张图片的首 token 0.87 s，有预热时为 1.06-1.16 s。`--mmproj none` 测得相同结果（65.8 / 68.6）。之后多个序列共用 6 行 verify，而不是 8 行（`Qwen4ExpRuntimeModel.ExpertVerifyRowBudget`；四个及以上一起普通解码）：4 路刚启动 82.0、之后 81.6（2 路 57.3 与 55.1）；预设基准 2 路合计 43-50 tok/s，4 路 63-64（上文为 36-39 与 43-47）。
 
 ### 在 A40 上的验证，2026-11-30

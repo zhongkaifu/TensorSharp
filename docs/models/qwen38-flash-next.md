@@ -22,7 +22,7 @@ image input needs its matching vision projector, such as `mmproj-BF16.gguf` or
 
 | Hardware | Preset | Files | Measured (2026-11-08) |
 | --- | --- | --- | --- |
-| Apple Silicon, 48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0` (two shards, 66.4 GB) + DFlash2 Q4_K_M drafter, `ggml_metal` | M5 Pro: decode 43-48 tok/s, 4K / 16K prompt TTFT 5.8-6.0 / 22.7-24.3 s, four requests at once 43.4 tok/s, Strata's sanity checks 12/12 |
+| Apple Silicon, 48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0` (two shards, 66.4 GB) + DFlash2 Q4_K_M drafter, `ggml_metal` | M5 Pro: decode 51-94 tok/s, prompts of 2K-8K tokens 1,170-1,200 tok/s, four requests at once 86 tok/s (December 26, 2026), Strata's sanity checks 12/12 |
 | NVIDIA, 32 GB VRAM + ~45 GB RAM | `config/qwen3.8-flash-next-cuda.json` | the same `Q2_0` + the shared MTP head, `--backend cuda` (the shared runtime on the CUDA graph executor) | not re-measured on the runtime; the removed direct-CUDA engine measured, on an RTX 5090: decode 131-250 tok/s, 4K / 16K / 100K prompt TTFT 1.0 / 4.2 / 30.4 s |
 | Apple Silicon, UD-Q2_K_XL files | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL (three shards) + shared MTP head | M5 Pro: ~31 tok/s decode (the previous preset) |
 
@@ -134,6 +134,11 @@ The Apple Silicon preset (`config/qwen3.8-flash-next.json`: GSQ-RCO `Q2_0` and t
   (`ModelFileLength`).
 - `--backend mlx` stays refused: 66 GB of files on a 48 GB Mac, and no MLX kernels for the indexer, the
   hyper-connections or the n-gram table.
+- **December 26, 2026**, the same preset and Mac, `0e0c7deee` -> this version, medians of 3 through the server, every
+  start with a full routing profile (16,220 experts, 22.4 GB): prompts of 0.5K / 2K / 8K tokens 744 / 974 / 1,001 -> 903 /
+  1,174 / 1,201 tok/s; decode on code / prose / Chinese / an edit 80 / 50 / 45 / 67 -> 94 / 54 / 51 / 91 tok/s; one / two /
+  four requests at once 75 / 66 / 49 -> 92 / 78 / 86 tok/s. Started without a profile, every slot filled on demand, this
+  version was ready 3.6 s sooner and as fast on these prompts.
 - **Concurrency after long requests (fixed).** Four requests decoded 66-69 tok/s in all on a fresh server and 49-51
   after a 4K-token prompt and a long answer in the same process (two: 57 -> 42). The tree of 2026-11-09 (the removed
   engine) held 63 either way, and a bisect found the commit that started it: the Qwen-VL tower's load-time warm-up

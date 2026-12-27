@@ -16,8 +16,8 @@ namespace TensorSharp.Runtime
 {
     /// <summary>
     /// JSON as a model writes it: without spaces, and with a backslash only before what cannot stand in a string as it is. (.NET's
-    /// encoders write Chinese, an emoji or the <c>&amp;</c> of <c>R&amp;D</c> by their numbers. A model that may choose between
-    /// labels only by the digits of their characters chooses badly, and a client that shows a reply's text shows the digits.)
+    /// encoders write Chinese, an emoji or the <c>&amp;</c> of <c>R&amp;D</c> by their numbers. Held to those, Qwen4 took four to
+    /// five times the tokens for a Chinese label, and a client that shows a reply's text shows the numbers.)
     /// </summary>
     internal static class JsonText
     {

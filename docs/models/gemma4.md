@@ -634,10 +634,11 @@ On one device a MoE layer norms its dense and routed outputs and adds them, as l
 keep `[dense | routed]` for their single all-reduce (one device had concatenated them too, and copied both halves back out).
 26B-A4B `ggml_metal` pp512 2,088 -> 2,228 tok/s (llama.cpp 2,218), the greedy text unchanged.
 
-On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs much of 26B-A4B's steps on TensorSharp's own
-kernels ([design](../design/unified-execution.md)): a prompt's routed experts and, with the F16 cache, its attention, and the
-dense products with the norms around them. Requests to the server on the 48 GB M5 Pro with the QAT `UD-Q4_K_XL` file (its experts
-are Q4_0) and its MTP drafter, medians, December 26, 2026:
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs part of 26B-A4B's prompt steps on TensorSharp's
+own kernels ([design](../design/unified-execution.md)): the routed experts with their router and, with the F16 cache, the attention
+of the 25 sliding-window layers, together 45% of a 512-token step's GPU time. The rest, and the steps that write an answer, run on
+ggml's kernels. Requests to the server on the 48 GB M5 Pro with the QAT `UD-Q4_K_XL` file (its experts are Q4_0) and its MTP
+drafter, medians, December 26, 2026:
 
 | | `0e0c7deee` | This version |
 | --- | ---: | ---: |

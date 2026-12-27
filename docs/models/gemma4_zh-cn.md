@@ -499,8 +499,9 @@ prompt 最后一步之前的各步（环形缓存的 512 行步与调度器的�
 
 单设备上，MoE 层对 dense 与路由两路输出分别做 norm 后相加，与 llama.cpp 计算图一致；张量并行的各 rank 仍保留 `[dense | routed]`，以便只做一次 all-reduce（此前单设备也先拼接，再把两半各复制出来）。26B-A4B `ggml_metal` 的 pp512 从 2,088 提高到 2,228 tok/s（llama.cpp 2,218），贪心输出不变。
 
-在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算 26B-A4B 每一步的大部分工作
-（[设计文档](../design/unified-execution.md)）：prompt 的路由专家、使用 F16 缓存时 prompt 的注意力，以及 dense 乘积和它们前后的 norm。
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算 26B-A4B 处理 prompt 时的一部分工作
+（[设计文档](../design/unified-execution.md)）：路由专家及其路由器，以及使用 F16 缓存时 25 个滑动窗口层的注意力，合计占 512 个 token 的
+一步 GPU 时间的 45%。其余部分和生成回答的步骤使用 ggml 的 kernel。
 在 48 GB M5 Pro 上向服务器发送请求，使用 QAT `UD-Q4_K_XL` 文件（专家为 Q4_0）及其 MTP 草稿器，取中位数，2026 年 12 月 26 日：
 
 | | `0e0c7deee` | 本版本 |
