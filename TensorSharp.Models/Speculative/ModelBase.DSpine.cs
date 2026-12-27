@@ -186,7 +186,7 @@ namespace TensorSharp.Models
             {
                 NumLayers = n, Hidden = cfg.HiddenSize, NumHeads = cfg.NumHeads, NumKvHeads = cfg.NumKVHeads,
                 HeadDim = cfg.HeadDim, Vocab = Config.VocabSize, CodeSize = cfg.DSpineCodeSize, Rank = cfg.DSpineRank,
-                TopK = cfg.DSpineTopK, RingRows = cfg.RingRows, RingDtype = GgmlTypeF32, SlidingWindow = cfg.SlidingWindow,
+                TopK = cfg.DSpineTopK, RingRows = cfg.RingRows, RingDtype = DFlashRingGgmlType, SlidingWindow = cfg.SlidingWindow,
                 Eps = cfg.Eps, BridgeEps = cfg.DSpineEps, RopeBase = cfg.RopeBase, RopeFreqScale = 1f,
                 KqScale = 1f / MathF.Sqrt(cfg.HeadDim),
             };

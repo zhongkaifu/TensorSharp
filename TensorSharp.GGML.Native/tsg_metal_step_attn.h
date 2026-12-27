@@ -44,8 +44,8 @@ struct tsg_metal_step_attn
     bool gated = false;
     float eps = 0.0f, base = 0.0f, freq = 1.0f, amp = 1.0f, scale = 1.0f;
     std::int64_t window = 0;   // cells: no row's is past them (a ring's are all it has)
-    // The caches are halves and a row sees the cells up to its own; or they are rings of floats, and a row the cells from the first of
-    // its pair [2, n] on, as many as the second, round the ring's end.
+    // The caches are halves. A row sees the cells up to its own; or, in a ring, those from the first of its pair [2, n] on, as many as the
+    // second, round the ring's end.
     bool ring = false;
     ggml_tensor* spans = nullptr;
     // With an index a row sees, of its sequence's blocks of four cells that are complete at its own, the `kept` that its index queries score

@@ -425,26 +425,43 @@ namespace TensorSharp.Models
                 _dflashCaptureSlot[cfg.TargetLayerIds[i]] = i;
 
             _dflashRingRows = cfg.RingRows;
-            _dflashRingK = new Tensor[cfg.NumLayers];
-            _dflashRingV = new Tensor[cfg.NumLayers];
+            DFlashRingType = ChooseDFlashRingType();
+            (_dflashRingK, _dflashRingV) = NewDFlashRingTensors();
+            _hasDFlash = true;
+
+            Console.WriteLine($"  DFlash drafter ready: {cfg}");
+            Console.WriteLine($"  DFlash KV ring: {_dflashRingRows} rows x {cfg.NumLayers} layers " +
+                $"({DFlashRingTensorBytes / (1024 * 1024)} MB {(DFlashRingType == DType.Float16 ? "F16" : "F32")})");
+        }
+
+        /// <summary>What every ring of the model's drafter keeps its keys and values as.</summary>
+        private protected DType DFlashRingType { get; private set; } = DType.Float32;
+
+        /// <summary><see cref="DFlashRingType"/>, chosen as the drafter is attached: floats, or halves where a device's own kernels go
+        /// over the rings (StandardDecoderModel.BlockDraft.cs).</summary>
+        private protected virtual DType ChooseDFlashRingType() => DType.Float32;
+
+        /// <summary>A ring's tensors: each draft layer's K and V [kv heads, rows, head_dim].</summary>
+        private (Tensor[] K, Tensor[] V) NewDFlashRingTensors()
+        {
+            DFlashConfig cfg = _dflash;
+            Tensor[] k = new Tensor[cfg.NumLayers], v = new Tensor[cfg.NumLayers];
             for (int il = 0; il < cfg.NumLayers; il++)
             {
-                _dflashRingK[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
-                _dflashRingV[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
+                k[il] = new Tensor(DFlashRingAllocator, DFlashRingType, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
+                v[il] = new Tensor(DFlashRingAllocator, DFlashRingType, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
                 // Unconditional zero fill (not InitializeCacheTensor, which skips
                 // GgmlCuda): the ring is only ever read over positions that have
                 // been written, but a finite ring keeps a mis-sized window from
                 // silently producing NaNs instead of failing loudly.
-                Ops.Fill(_dflashRingK[il], 0f);
-                Ops.Fill(_dflashRingV[il], 0f);
+                Ops.Fill(k[il], 0f);
+                Ops.Fill(v[il], 0f);
             }
-
-            _hasDFlash = true;
-
-            long ringBytes = 2L * cfg.NumLayers * cfg.NumKVHeads * _dflashRingRows * cfg.HeadDim * sizeof(float);
-            Console.WriteLine($"  DFlash drafter ready: {cfg}");
-            Console.WriteLine($"  DFlash KV ring: {_dflashRingRows} rows x {cfg.NumLayers} layers ({ringBytes / (1024 * 1024)} MB F32)");
+            return (k, v);
         }
+
+        /// <summary>The bytes of a ring's tensors.</summary>
+        private long DFlashRingTensorBytes => 2L * _dflash.NumLayers * _dflash.NumKVHeads * _dflashRingRows * _dflash.HeadDim * DFlashRingType.Size();
 
         /// <summary>Where the drafter's rings (and their carries) live: the model's allocator, or the device of the stage that
         /// runs the drafter's programs (StandardDecoderModel: the head's, under a whole-layer split).</summary>
@@ -1089,6 +1106,24 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>Copies <paramref name="len"/> of a ring's rows from <paramref name="slot"/> on into the floats
+        /// <paramref name="rows"/> [kvHeads, *, headDim] at <paramref name="at"/>.</summary>
+        private unsafe void CopyFromDFlashRing(Tensor rows, int at, Tensor ring, int slot, int len)
+        {
+            if (ring.ElementType == DType.Float32)
+            {
+                using Tensor from = ring.Narrow(1, slot, len), to = rows.Narrow(1, at, len);
+                Ops.Copy(to, from);
+                return;
+            }
+            long hd = ring.Sizes[2];
+            ushort* halves = GetHalfPtrForRead(ring);
+            float* floats = GetFloatPtr(rows);
+            for (long h = 0; h < ring.Sizes[0]; h++)
+                TensorComputePrimitives.F16ToF32(floats + (h * rows.Sizes[1] + at) * hd, halves + (h * ring.Sizes[1] + slot) * hd, checked((int)(len * hd)));
+            InvalidateTensorDeviceCache(rows);
+        }
+
         /// <summary>Scatters a head-first [kvHeads, n, headDim] tensor into the ring
         /// at (startPos + i) % ringRows, splitting the write at the wrap.</summary>
         private void DFlashRingWrite(Tensor ring, Tensor headFirst, int startPos, int n)
@@ -1102,7 +1137,9 @@ namespace TensorSharp.Models
                 int slot = (startPos + first + done) % rows;
                 int len = Math.Min(keep - done, rows - slot);
                 using var src = headFirst.Narrow(1, first + done, len);
-                CopyToCache(ring, src, slot, len);
+                // A cache of halves takes its rows from one run of floats, not from a view.
+                using Tensor packed = ring.ElementType == DType.Float16 ? Ops.NewContiguous(src) : null;
+                CopyToCache(ring, packed ?? src, slot, len);
                 done += len;
             }
         }
@@ -1401,12 +1438,8 @@ namespace TensorSharp.Models
             {
                 int slot = (winStart + done) % rings;
                 int len = Math.Min(w - done, rings - slot);
-                using (var srcK = _dflashRingK[il].Narrow(1, slot, len))
-                using (var dstK = gk.Narrow(1, done, len))
-                    Ops.Copy(dstK, srcK);
-                using (var srcV = _dflashRingV[il].Narrow(1, slot, len))
-                using (var dstV = gv.Narrow(1, done, len))
-                    Ops.Copy(dstV, srcV);
+                CopyFromDFlashRing(gk, done, _dflashRingK[il], slot, len);
+                CopyFromDFlashRing(gv, done, _dflashRingV[il], slot, len);
                 done += len;
             }
 

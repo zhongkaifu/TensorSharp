@@ -131,9 +131,8 @@ namespace TensorSharp.Models
         private long[] _dflashInjectIdx;
         private int[] _dflashInjectPos;
 
-        /// <summary>GGML_TYPE_F32. The ring is allocated as Float32 (see the ring
-        /// construction in the loader), and the kernel needs the ggml enum value.</summary>
-        private const int GgmlTypeF32 = 0;
+        /// <summary><see cref="DFlashRingType"/> as the ggml type the fused kernels bind the rings as.</summary>
+        private int DFlashRingGgmlType => DFlashRingType == DType.Float16 ? 1 : 0;
 
         /// <summary>
         /// The backend set the legacy Muse-Glimmer trunk kernel had (deleted in
@@ -561,6 +560,7 @@ namespace TensorSharp.Models
             // See DFlashInjectKv: the frontier must be able to move backwards.
             NoteDFlashRingWrite(startPos + skip, keep);
             _dflashRingHostStale = true;
+            _dflashFusedInjects++;
             return true;
         }
 
@@ -595,7 +595,7 @@ namespace TensorSharp.Models
                 a.Fc, a.FcType, a.FcNe0, a.FcNe1, a.FcBytes, a.EncNorm,
                 a.K, a.KType, a.KNe0, a.KNe1, a.KBytes,
                 a.V, a.VType, a.VNe0, a.VNe1, a.VBytes,
-                a.KNorm, ringK, ringV, GgmlTypeF32, a.Scales);
+                a.KNorm, ringK, ringV, DFlashRingGgmlType, a.Scales);
         }
 
         /// <summary>
@@ -664,7 +664,7 @@ namespace TensorSharp.Models
                 a.Gate, a.GateType, a.GateNe0, a.GateNe1, a.GateBytes,
                 a.Up, a.UpType, a.UpNe0, a.UpNe1, a.UpBytes,
                 a.Down, a.DownType, a.DownNe0, a.DownNe1, a.DownBytes,
-                a.RingK, a.RingV, GgmlTypeF32,
+                a.RingK, a.RingV, DFlashRingGgmlType,
                 a.OutNorm,
                 a.TokEmbd, a.TokEmbdType, a.TokEmbdNe0, a.TokEmbdNe1, a.TokEmbdBytes,
                 a.LmHead, a.LmHeadType, a.LmHeadNe0, a.LmHeadNe1, a.LmHeadBytes,
@@ -680,6 +680,7 @@ namespace TensorSharp.Models
                 cfg.HasSelector ? _dflashSelScores : null, cfg.HasSelector ? _dflashSelCand : null, a.Scales);
             if (!ok)
                 return -1;
+            _dflashFusedBlocks++;
 
             if (cfg.HasSelector)
             {
@@ -700,6 +701,12 @@ namespace TensorSharp.Models
             }
             return drafted;
         }
+
+        private long _dflashFusedBlocks, _dflashFusedInjects;
+
+        /// <summary>Tests: the blocks and the context writes that ran as the fused GGML drafter's graphs. Where one of them fails, the per-op
+        /// drafter takes its place without a word.</summary>
+        internal (long Blocks, long Injects) FusedDFlashRunsForTests => (_dflashFusedBlocks, _dflashFusedInjects);
 
         private float[] _dflashSelScores;
         private int[] _dflashSelCand;

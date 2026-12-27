@@ -6448,7 +6448,7 @@ namespace
 
     // GraphFusion.StepAttention on ggml_metal: the attention of a step of few rows a sequence, every sequence's in one node
     // (tsg_metal_step_attn.h), and GraphFusion.SelectedStepAttention, where each row sees the blocks it selects; GraphFusion.RingStepAttention,
-    // a drafter's block over its rings, and GraphFusion.RingKeys, rows' keys and values into them alone, are the same node over floats. A
+    // a drafter's block over its rings, and GraphFusion.RingKeys, rows' keys and values into them alone, are the same node. A
     // region the kernels do not take runs its ops.
     bool try_serve_step_attention_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
                                         std::vector<ggml_tensor*>& results)
@@ -6484,12 +6484,11 @@ namespace
         a.eps = fp[0]; a.base = fp[1]; a.freq = fp[2]; a.amp = fp[3];
         if (!keys) a.scale = fp[4];
         std::int64_t rows = 0;
-        const ggml_type type = a.ring ? GGML_TYPE_F32 : GGML_TYPE_F16;
         for (int i = 0; i < n; i++)
         {
             const int* own = s + shared + each * i;
             tsg_metal_step_attn::Lane l{ node_at(g, own[0]), node_at(g, own[1]), node_at(g, own[2]), selected ? node_at(g, own[3]) : nullptr };
-            if (!own_cache_leaf(g, l.k, type) || !own_cache_leaf(g, l.v, type) || l.cells == nullptr || !own_input_leaf(g, l.cells, GGML_TYPE_I64, l.cells->ne[0])
+            if (!own_cache_leaf(g, l.k) || !own_cache_leaf(g, l.v) || l.cells == nullptr || !own_input_leaf(g, l.cells, GGML_TYPE_I64, l.cells->ne[0])
                 || (selected && !own_cache_leaf(g, l.index)))
                 return false;
             for (const auto& other : a.lanes)

@@ -1056,8 +1056,8 @@ static int df_draft_block(
             }
             else
             {
-                ggml_tensor* kb = ggml_cont(ctx, ggml_permute(ctx, k3, 0, 2, 1, 3));   // [hd, b, kv_heads]
-                ggml_tensor* vb = ggml_cont(ctx, ggml_permute(ctx, v3, 0, 2, 1, 3));
+                ggml_tensor* kb = ggml_cast(ctx, ggml_permute(ctx, k3, 0, 2, 1, 3), lt.ring_k->type);   // [hd, b, kv_heads]
+                ggml_tensor* vb = ggml_cast(ctx, ggml_permute(ctx, v3, 0, 2, 1, 3), lt.ring_v->type);
                 kcat = ggml_concat(ctx, lt.ring_k, kb, 1);
                 vcat = ggml_concat(ctx, lt.ring_v, vb, 1);
             }

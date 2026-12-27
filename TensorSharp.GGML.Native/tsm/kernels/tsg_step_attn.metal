@@ -28,18 +28,11 @@ struct TsgStepAttnLane { ulong k, v, cells, index; uint first, rows, capacity, p
 struct TsgStepAttnTile { ushort lane, first, rows, pad; };                       // rows of the step that go over their sequence's cells together
 
 // The caches are halves, and a row sees the cells up to its own (DENSE), or those of them whose blocks are marked for it (SELECTED). RING:
-// they are rings of floats, as a drafter keeps them, and `spans` says which cells a row sees: from the first of the pair on as many as
-// the second, round the ring's end. LISTED: one row and its blocks by their list, the cells of one after those of another.
+// they are a drafter's rings, and `spans` says which cells a row sees: from the first of the pair on as many as the second, round the
+// ring's end. LISTED: one row and its blocks by their list, the cells of one after those of another.
 enum TsgStepAttnKind { DENSE, RING, SELECTED, LISTED };
-template <int KIND> static inline half4 tsg_step_attn_cached(ulong cache, ulong at)
-{
-    return KIND == RING ? half4(*(device const float4*) (cache + at * 4)) : *(device const half4*) (cache + at * 2);
-}
-template <int KIND> static inline void tsg_step_attn_keep(ulong cache, ulong at, float4 y)
-{
-    if (KIND == RING) *(device float4*) (cache + at * 4) = y;
-    else *(device half4*) (cache + at * 2) = half4(y);
-}
+// A cache's halves from `at` on, four at a time.
+static inline device half4* tsg_step_attn_cache(ulong cache, ulong at) { return (device half4*) (cache + at * 2); }
 // One past the last cell that a row sees, or the ring's end where its cells go round it.
 static inline int tsg_step_attn_end(int2 span, uint capacity) { return min(span.x + span.y, int(capacity)); }
 // The cells of a share for a row that ends at `end`: so that a row's sums are cut alike whatever rows are beside it.
@@ -65,7 +58,7 @@ static inline float4 tsg_step_attn_turn(float4 z, float4 o, uint i, float positi
 
 // One simdgroup a head and row, the key heads behind the query heads (none for keys alone). Queries go to [kv head][row][head of its group][D], times the
 // scores' scale; keys, and the values beside them, to the row's cell of its sequence's caches.
-template <int D, int KIND>
+template <int D>
 kernel void tsg_step_attn_prep(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]],
                                device const float* q_norm [[buffer(3)]], device const float* k_norm [[buffer(4)]],
                                device const int* positions [[buffer(5)]], device half4* queries [[buffer(6)]],
@@ -95,14 +88,14 @@ kernel void tsg_step_attn_prep(device const float* q [[buffer(0)]], device const
     if (key)
     {
         device const float4* value = (device const float4*) (v + ulong(row) * a.ld_v + kv * D);
-        for (int p = 0; p < P; p++) tsg_step_attn_keep<KIND>(l.v, cell + (at + p * 32) * 4, value[at + p * 32]);
+        for (int p = 0; p < P; p++) *tsg_step_attn_cache(l.v, cell + (at + p * 32) * 4) = half4(value[at + p * 32]);
     }
     for (int p = 0; p < P; p++)
     {
         const uint i = at + p * 32, pairs = a.turned / 8;
         const uint other = i < pairs ? i + pairs : i < 2 * pairs ? i - pairs : i;
         const float4 z = tsg_step_attn_turn(y[p] * unit * weight[i], from[other] * unit * weight[other], i, float(positions[row]), a.turned, a.base, a.freq, a.amp);
-        if (key) tsg_step_attn_keep<KIND>(l.k, cell + i * 4, z);
+        if (key) *tsg_step_attn_cache(l.k, cell + i * 4) = half4(z);
         else to[i] = half4(z * a.scale);
     }
 }
@@ -214,7 +207,7 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
                 _Pragma("clang loop unroll(full)")
                 for (ushort j = 0; j < 4; ++j)
                 {
-                    const half4 y = tsg_step_attn_cached<KIND>(l.k, columns + ulong(row[j]) * D + run * 32 + h * 16);
+                    const half4 y = *tsg_step_attn_cache(l.k, columns + ulong(row[j]) * D + run * 32 + h * 16);
                     _Pragma("clang loop unroll(full)")
                     for (ushort i = 0; i < 4; ++i) rk[h * 16 + j * 4 + i] = y[i];
                 }
@@ -291,7 +284,7 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
         for (ushort n = 0; n < 4; ++n) \
         { \
             const ulong y = columns + ulong(row[n]) * D + from_column; \
-            const half4 y0 = tsg_step_attn_cached<KIND>(l.v, y), y1 = tsg_step_attn_cached<KIND>(l.v, y + 16); \
+            const half4 y0 = *tsg_step_attn_cache(l.v, y), y1 = *tsg_step_attn_cache(l.v, y + 16); \
             _Pragma("clang loop unroll(full)") \
             for (ushort i = 0; i < 4; ++i) { rv[n / 2 * 16 + n % 2 * 4 + i] = y0[i]; rv[n / 2 * 16 + 8 + n % 2 * 4 + i] = y1[i]; } \
         } \
@@ -326,7 +319,7 @@ kernel void tsg_step_attn_tiles(device const half* q [[buffer(0)]], device float
 }
 
 // One simdgroup a head and row: its shares' sums, each at its own largest score, over the sum of all weights, times the gate's sigmoid.
-template <int D, int KIND>
+template <int D, bool RINGS>
 kernel void tsg_step_attn_merge(device const float* parts [[buffer(0)]], device const float* tails [[buffer(1)]], device const float* gates [[buffer(2)]],
                                 device float* out [[buffer(3)]], constant TsgStepAttnArgs& a [[buffer(4)]], constant TsgStepAttnLane* lanes [[buffer(5)]],
                                 constant uchar* lane_of [[buffer(6)]], device const int2* spans [[buffer(7)]],
@@ -336,9 +329,9 @@ kernel void tsg_step_attn_merge(device const float* parts [[buffer(0)]], device 
     const uint head = g.x, row = g.y, group = a.heads / a.kv_heads;
     constant TsgStepAttnLane& l = lanes[lane_of[row]];
     int end = 0;
-    if (KIND == RING) end = tsg_step_attn_end(spans[row], l.capacity);
+    if (RINGS) end = tsg_step_attn_end(spans[row], l.capacity);
     else end = int(((device const long*) l.cells)[row - l.first]) + 1;
-    const bool listed = KIND == SELECTED && uint(end) >= a.listed_from;
+    const bool listed = !RINGS && uint(end) >= a.listed_from;
     if (listed) end = int(tsg_step_attn_listed(a.kept, uint(end)));
     const uint share = listed ? a.list_share : tsg_step_attn_share(a.share, uint(end)), shares = min(SHARES, (uint(end) + share - 1) / share);
     const ulong each = ulong(a.heads) * a.rows, mine = (ulong(head / group) * a.rows + row) * group + head % group;
@@ -364,20 +357,20 @@ kernel void tsg_step_attn_merge(device const float* parts [[buffer(0)]], device 
 #define TSG_STEP_ATTN_TILES(D, KIND, NAME) \
 template [[host_name("tsg_step_attn_tiles_" NAME)]] kernel void tsg_step_attn_tiles<D, KIND>(device const half*, device float*, device float*, constant TsgStepAttnArgs&, \
     constant TsgStepAttnLane*, constant TsgStepAttnTile*, device const int2*, device const uint*, threadgroup float4*, uint3, ushort, ushort, ushort);
-#define TSG_STEP_ATTN(D, KIND, NAME) \
-TSG_STEP_ATTN_TILES(D, KIND, NAME) \
-template [[host_name("tsg_step_attn_prep_" NAME)]] kernel void tsg_step_attn_prep<D, KIND>(device const float*, device const float*, device const float*, device const float*, \
-    device const float*, device const int*, device half4*, constant TsgStepAttnArgs&, constant TsgStepAttnLane*, constant uchar*, uint2, ushort); \
-template [[host_name("tsg_step_attn_merge_" NAME)]] kernel void tsg_step_attn_merge<D, KIND>(device const float*, device const float*, device const float*, device float*, \
+#define TSG_STEP_ATTN_MERGE(D, RINGS, NAME) \
+template [[host_name("tsg_step_attn_merge_" NAME)]] kernel void tsg_step_attn_merge<D, RINGS>(device const float*, device const float*, device const float*, device float*, \
     constant TsgStepAttnArgs&, constant TsgStepAttnLane*, constant uchar*, device const int2*, uint2, ushort);
-TSG_STEP_ATTN(128, DENSE, "128")
-TSG_STEP_ATTN(256, DENSE, "256")
-TSG_STEP_ATTN(128, RING, "128_ring")
-TSG_STEP_ATTN(256, RING, "256_ring")
-TSG_STEP_ATTN(128, SELECTED, "128_selected")
-TSG_STEP_ATTN(256, SELECTED, "256_selected")
-TSG_STEP_ATTN_TILES(128, LISTED, "128_listed")
-TSG_STEP_ATTN_TILES(256, LISTED, "256_listed")
+#define TSG_STEP_ATTN(D, NAME) \
+template [[host_name("tsg_step_attn_prep_" NAME)]] kernel void tsg_step_attn_prep<D>(device const float*, device const float*, device const float*, device const float*, \
+    device const float*, device const int*, device half4*, constant TsgStepAttnArgs&, constant TsgStepAttnLane*, constant uchar*, uint2, ushort); \
+TSG_STEP_ATTN_TILES(D, DENSE, NAME) \
+TSG_STEP_ATTN_TILES(D, RING, NAME "_ring") \
+TSG_STEP_ATTN_TILES(D, SELECTED, NAME "_selected") \
+TSG_STEP_ATTN_TILES(D, LISTED, NAME "_listed") \
+TSG_STEP_ATTN_MERGE(D, false, NAME) \
+TSG_STEP_ATTN_MERGE(D, true, NAME "_ring")
+TSG_STEP_ATTN(128, "128")
+TSG_STEP_ATTN(256, "256")
 
 // What a row is to see of a layer with an index: heads of 128, four a row, over the keys of its blocks of four cells, each behind the raw
 // key in the block's last cell of the sequence's index cache [256 a cell].

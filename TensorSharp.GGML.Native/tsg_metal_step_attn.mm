@@ -43,21 +43,21 @@ namespace
     static_assert(sizeof(Args) == 88 && sizeof(Lane) == 48 && sizeof(Tile) == 8 && sizeof(IndexArgs) == 24 && sizeof(IndexLane) == 40, "tsg_step_attn.metal");
     static_assert(kLanes * sizeof(Lane) <= 4096 && kLanes * sizeof(IndexLane) <= 4096 && kRows <= 4096, "a table goes in the encoder's own bytes");
 
-    // The first three for heads of 128, then for heads of 256, then both over rings, then both of a selection; the last: over lists of blocks.
-    enum Kernel { PREP, TILES, MERGE, WIDE, RING = 2 * WIDE, SELECTED = 4 * WIDE, INDEX = 6 * WIDE, ASK, SCORE, MARK, LISTED, LISTED_WIDE };
+    // In pairs, for heads of 128 and of 256: what every attention has, its tiles and their merge by what its rows see; then an index's own.
+    enum Kernel { PREP = 0, TILES = 2, RING_TILES = 4, SELECTED_TILES = 6, LISTED_TILES = 8, MERGE = 10, RING_MERGE = 12, INDEX = 14, ASK, SCORE, MARK };
 
     struct State
     {
         std::mutex mu;
         tsg::metal::Pipelines pipelines{ kWho, kTsgStepAttnSource,
-                                         { "tsg_step_attn_prep_128", "tsg_step_attn_tiles_128", "tsg_step_attn_merge_128",
-                                           "tsg_step_attn_prep_256", "tsg_step_attn_tiles_256", "tsg_step_attn_merge_256",
-                                           "tsg_step_attn_prep_128_ring", "tsg_step_attn_tiles_128_ring", "tsg_step_attn_merge_128_ring",
-                                           "tsg_step_attn_prep_256_ring", "tsg_step_attn_tiles_256_ring", "tsg_step_attn_merge_256_ring",
-                                           "tsg_step_attn_prep_128_selected", "tsg_step_attn_tiles_128_selected", "tsg_step_attn_merge_128_selected",
-                                           "tsg_step_attn_prep_256_selected", "tsg_step_attn_tiles_256_selected", "tsg_step_attn_merge_256_selected",
-                                           "tsg_step_index_keys", "tsg_step_attn_ask", "tsg_step_attn_score", "tsg_step_attn_mark",
-                                           "tsg_step_attn_tiles_128_listed", "tsg_step_attn_tiles_256_listed" },
+                                         { "tsg_step_attn_prep_128", "tsg_step_attn_prep_256",
+                                           "tsg_step_attn_tiles_128", "tsg_step_attn_tiles_256",
+                                           "tsg_step_attn_tiles_128_ring", "tsg_step_attn_tiles_256_ring",
+                                           "tsg_step_attn_tiles_128_selected", "tsg_step_attn_tiles_256_selected",
+                                           "tsg_step_attn_tiles_128_listed", "tsg_step_attn_tiles_256_listed",
+                                           "tsg_step_attn_merge_128", "tsg_step_attn_merge_256",
+                                           "tsg_step_attn_merge_128_ring", "tsg_step_attn_merge_256_ring",
+                                           "tsg_step_index_keys", "tsg_step_attn_ask", "tsg_step_attn_score", "tsg_step_attn_mark" },
                                          256, kSimd, "a step's attention runs as ggml's ops" };
         std::atomic<std::int64_t> nodes{0};
     };
@@ -250,7 +250,8 @@ namespace
                      ld[ASKS], ask, static_cast<std::uint32_t>(a.kept), static_cast<std::uint32_t>(words), static_cast<std::uint32_t>(listed),
                      static_cast<std::uint32_t>(share_to(kListShare, list_cells(a))) };
         }
-        int kernels() const { return (a.head_dim == 256 ? WIDE : 0) + (a.ring ? RING : a.kept > 0 ? SELECTED : 0); }
+        // A kernel for the node's heads.
+        int of(Kernel kernel) const { return kernel + (a.head_dim == 256 ? 1 : 0); }
 
         API_AVAILABLE(macos(13.0), ios(16.0))
         void bind_lanes(id<MTLComputeCommandEncoder> enc, NSUInteger at) const
@@ -273,7 +274,7 @@ namespace
         {
             using namespace tsg::metal;
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-            [enc setComputePipelineState:s.pipelines[kernels() + PREP]];
+            [enc setComputePipelineState:s.pipelines[of(PREP)]];
             for (int i = Q; i <= POSITIONS; i++) bind(enc, a.heads == 0 && i == Q ? in[K] : a.heads == 0 && i == Q_NORM ? in[K_NORM] : in[i], i);
             bind(enc, queries, 6);
             [enc setBytes:&args length:sizeof(args) atIndex:7];
@@ -385,14 +386,14 @@ namespace
                 [enc dispatchThreadgroups:MTLSizeMake(count, static_cast<NSUInteger>(a.kv_heads), static_cast<NSUInteger>(in)) threadsPerThreadgroup:MTLSizeMake(simdgroups * kSimd, 1, 1)];
             }
         };
-        over(with.kernels() + TILES, plan.tiles, plan.shares, a.kept > 0 ? marks : queries);   // what is chosen: read by a selection alone
-        over(D == 256 ? LISTED_WIDE : LISTED, plan.lists, by_list, lists);
+        over(with.of(a.ring ? RING_TILES : a.kept > 0 ? SELECTED_TILES : TILES), plan.tiles, plan.shares, a.kept > 0 ? marks : queries);   // what is chosen: read by a selection alone
+        over(with.of(LISTED_TILES), plan.lists, by_list, lists);
 
         reads = parts;
         reads.push_back(seen_range);
         if (a.gated) reads.push_back(range_of(with.in[Operands::GATES], ggml_nbytes(node->src[Operands::GATES])));
         enc = node_encoder().next(dev, reads, { range_of(out, floats(rows * width)) });
-        [enc setComputePipelineState:s.pipelines[with.kernels() + MERGE]];
+        [enc setComputePipelineState:s.pipelines[with.of(a.ring ? RING_MERGE : MERGE)]];
         bind(enc, sums, 0);
         bind(enc, tails, 1);
         bind(enc, with.in[a.gated ? Operands::GATES : Operands::Q], 2);
@@ -489,7 +490,7 @@ bool metal_step_attn_takes(const tsg_metal_step_attn& a)
     {
         if (!cells_of(l.cells)) return false;
         for (const ggml_tensor* c : { l.k, l.v })
-            if (c == nullptr || c->type != (a.ring ? GGML_TYPE_F32 : GGML_TYPE_F16) || !ggml_is_contiguous(c) || c->ne[0] != a.head_dim || c->ne[1] != l.k->ne[1]
+            if (c == nullptr || c->type != GGML_TYPE_F16 || !ggml_is_contiguous(c) || c->ne[0] != a.head_dim || c->ne[1] != l.k->ne[1]
                 || c->ne[2] != a.kv_heads || c->ne[3] != 1)
                 return false;
         if (l.k->ne[1] < l.cells->ne[0] || (a.ring && l.k->ne[1] != a.window)) return false;

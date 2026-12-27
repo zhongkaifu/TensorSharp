@@ -31,6 +31,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     private const int Floats = sizeof(float), Longs = sizeof(long), Ints = sizeof(int);
     private const float Eps = 1e-6f, Base = 1e7f;
 
+    /// <summary>How far a key that the kernels norm and turn may be from the exact one, relative to it or to 1.</summary>
+    private const double KeyRounding = 2e-3;
+
     private const int OtherParts = GgmlMetalStepKernels.Dense | GgmlMetalStepKernels.Experts | GgmlMetalStepKernels.HyperConnections | GgmlMetalStepKernels.DeltaNets
         | GgmlMetalStepKernels.Draft;
 
@@ -103,8 +106,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
     }
 
-    /// <summary>Values that a sequence keeps on the device: a K or V cache [width, capacity, heads] or an index's [width, capacity] of
-    /// halves, or a drafter's ring of floats.</summary>
+    /// <summary>Values that a sequence keeps on the device, a K or V cache [width, capacity, heads] or an index's [width, capacity]: halves,
+    /// or floats, which the kernels do not take.</summary>
     private sealed class Cache : IDisposable
     {
         private readonly bool _floats;
@@ -122,10 +125,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
 
         public float[] Start { get; }
-
-        /// <summary>How far a key that the kernels norm and turn is from the exact one, relative to it or to 1: in floats what a position of
-        /// some thousands leaves of its angle.</summary>
-        public double Rounding => _floats ? 1e-3 : 2e-3;
 
         /// <summary>A value as the cache keeps it.</summary>
         public float Kept(double value) => _floats ? (float)value : (float)(Half)value;
@@ -233,9 +232,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
     }
 
-    private sealed class Sequence(Layer layer, int capacity, int seed, bool ring = false, bool indexed = false) : IDisposable
+    private sealed class Sequence(Layer layer, int capacity, int seed, bool ring = false, bool indexed = false, bool floats = false) : IDisposable
     {
-        public readonly Cache K = new(ring, seed, layer.Width, capacity, layer.KvHeads), V = new(ring, seed + 1000, layer.Width, capacity, layer.KvHeads);
+        public readonly Cache K = new(floats, seed, layer.Width, capacity, layer.KvHeads), V = new(floats, seed + 1000, layer.Width, capacity, layer.KvHeads);
         public readonly Cache Index = indexed ? new(false, seed + 2000, 2 * Selection.Width, capacity) : null;
         public int Capacity => capacity;
         public bool IsRing => ring;
@@ -476,7 +475,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             {
                 int cell = i / layer.Width % p.Of.Capacity;
                 bool own = (cell - p.Cell(0) + p.Of.Capacity) % p.Of.Capacity < p.Count;
-                double allowed = own && rounded ? cache.Rounding * Math.Max(1, Math.Abs(expected[i])) : 0;
+                double allowed = own && rounded ? KeyRounding * Math.Max(1, Math.Abs(expected[i])) : 0;
                 if (!(Math.Abs(now[i] - expected[i]) <= allowed)) Assert.Fail($"{what}: cell {cell}, value {i % layer.Width} is {now[i]:G9}, not {expected[i]:G9}");
             }
         }
@@ -1006,6 +1005,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(layer, [one, one], [1, 1], 64, "one sequence twice");
         Declined(narrow, [other], [1], 64, "heads of 64");
         Declined(odd, [one], [1], 64, "a rotary over 124 columns");
+        using var floats = new Sequence(layer, 64, 1, floats: true);
+        Declined(layer, [floats], [1], 64, "caches of floats");
         using (new MetalStepParts(OtherParts)) Declined(layer, [one], [1], 64, "the part switched off");
         using var plain = new Layer(4, 2, 128, false, 128);
         using var narrowPlain = new Layer(4, 2, 64, false, 64);
@@ -1015,7 +1016,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(plain, [ring], [17], 64, "17 rows of a ring");
         Declined(plain, [ring, ring], [1, 1], 64, "one ring twice");
         Declined(plain, [ring, longer], [1, 1], 64, "rings of two lengths");
-        Declined(plain, [ring, one], [1, 1], 64, "a ring beside a cache of halves");
+        using var floatRing = new Sequence(plain, 64, 1, ring: true, floats: true);
+        Declined(plain, [floatRing], [1], 64, "a ring of floats");
+        Declined(plain, [ring, floatRing], [1, 1], 64, "a ring of floats beside one of halves");
         Declined(narrowPlain, [narrowRing], [1], 64, "a ring of heads of 64");
         using (new MetalStepParts(OtherParts)) Declined(plain, [ring], [1], 64, "a ring, the part switched off");
         Assert.Equal(1, Served(GraphFusion.StepAttention, () =>
