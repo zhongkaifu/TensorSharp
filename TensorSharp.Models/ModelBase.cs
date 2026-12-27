@@ -3609,20 +3609,7 @@ namespace TensorSharp.Models
             Console.WriteLine($"  Other:           {otherMs:F0} ms ({100 * otherMs / totalMs:F1}%)");
         }
 
-        public int SampleGreedy(float[] logits)
-        {
-            int maxIdx = 0;
-            float maxVal = logits[0];
-            for (int i = 1; i < logits.Length; i++)
-            {
-                if (logits[i] > maxVal)
-                {
-                    maxVal = logits[i];
-                    maxIdx = i;
-                }
-            }
-            return maxIdx;
-        }
+        public int SampleGreedy(float[] logits) => TokenSampler.FirstLargest(logits);
 
         /// <summary>
         /// Sample a token using the given sampling configuration.

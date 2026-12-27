@@ -3887,9 +3887,7 @@ namespace TensorSharp.Runtime.Scheduling
                 if (!target.TryBatchedSpecVerifyLogits(_id, _position, 1, _token, _features!, ref _logits, vocab, out float[] row))
                     throw new InvalidOperationException("The target declined a canonical verify row.");
                 ForwardTicks += timestamp() - started;
-                int best = 0;
-                for (int v = 1; v < vocab; v++)
-                    if (row[v] > row[best]) best = v;
+                int best = TokenSampler.FirstLargest(row.AsSpan(0, vocab));
 
                 target.CommitBatchedSpecVerify(_id, _position, _kept);
                 if (_features != null)
@@ -4510,7 +4508,7 @@ namespace TensorSharp.Runtime.Scheduling
                 seq.AppendOutputToken(anchors[i]);
             }
             // Each sequence's drafts against its own rows. A sequence's acceptance touches only its own state (output,
-            // sampler, grammar), so sequences that sample draw in parallel: a sampled row is a copy, penalties and a
+            // sampler, grammar), so sequences that sample draw in parallel: a sampled row is penalties, a mask and a
             // top-k pass over the whole vocabulary, and four sequences' rows one after another held the GPU idle.
             void Accept(int i)
             {
@@ -4535,10 +4533,7 @@ namespace TensorSharp.Runtime.Scheduling
                     var sampler = seq.GetOrCreateSampler();
                     if (!sampler.IsPlainGreedyArgmax)
                         return sampler.SampleRow(buf, seq.OutputTokens);
-                    int best = 0;
-                    for (int v = 1; v < vocab; v++)
-                        if (buf[v] > buf[best]) best = v;
-                    return RowDraw(seq, best);
+                    return RowDraw(seq, TokenSampler.FirstLargest(buf));
                 }
                 int draw = stopped ? -1 : Draw(0);
                 while (!stopped && m < drafts[i].Count && draw == drafts[i][m])

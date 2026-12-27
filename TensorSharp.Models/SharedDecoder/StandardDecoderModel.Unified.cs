@@ -639,10 +639,7 @@ namespace TensorSharp.Models
                 if (_greedySuppressed is { } suppression)
                     foreach (int id in suppression.Ids)
                         if ((uint)id < (uint)row.Length) row[id] = float.NegativeInfinity;
-                int best = 0;
-                for (int v = 1; v < row.Length; v++)
-                    if (row[v] > row[best]) best = v;
-                nextTokens[s] = best;
+                nextTokens[s] = TokenSampler.FirstLargest(row);
             }
         }
 

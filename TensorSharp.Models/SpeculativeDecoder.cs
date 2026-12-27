@@ -380,7 +380,7 @@ namespace TensorSharp.Models
                 int Draw(float[] rowLogits)
                 {
                     if (sampler == null)
-                        return Argmax(rowLogits, _vocab);
+                        return TokenSampler.FirstLargest(rowLogits.AsSpan(0, _vocab));
                     return sampler.Sample(rowLogits, history);
                 }
 
@@ -474,22 +474,6 @@ namespace TensorSharp.Models
                         break; // budget exhausted mid-step
                 }
             }
-        }
-
-        private static int Argmax(float[] logits, int vocab)
-        {
-            int best = 0;
-            float bestVal = logits[0];
-            for (int i = 1; i < vocab; i++)
-            {
-                float v = logits[i];
-                if (v > bestVal)
-                {
-                    bestVal = v;
-                    best = i;
-                }
-            }
-            return best;
         }
     }
 }

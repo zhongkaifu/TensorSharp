@@ -916,6 +916,12 @@ namespace TensorSharp.Runtime.Grammar
         public void ApplyMask(float[] logits, bool allowEos)
         {
             if (logits == null) throw new ArgumentNullException(nameof(logits));
+            ApplyMask(logits.AsSpan(), allowEos);
+        }
+
+        /// <summary><see cref="ApplyMask(float[], bool)"/> over one row of a larger buffer.</summary>
+        public void ApplyMask(Span<float> logits, bool allowEos)
+        {
             if (_cache == null) return;   // on demand, and not asked for yet
             ulong[] mask = CurrentMask();
             int vocab = Math.Min(logits.Length, _cache.Vocabulary.VocabSize);

@@ -422,11 +422,7 @@ namespace TensorSharp.Models
                 for (int row = 0; row < rows; row++)
                 {
                     if (ids) { idsOut[row] = (int)result.Logits[row]; continue; }   // the ids as F32 values (exact below 2^24)
-                    var span = new ReadOnlySpan<float>(result.Logits, row * vocab, vocab);
-                    int best = 0;
-                    for (int v = 1; v < vocab; v++)
-                        if (span[v] > span[best]) best = v;
-                    idsOut[row] = best;
+                    idsOut[row] = TokenSampler.FirstLargest(new ReadOnlySpan<float>(result.Logits, row * vocab, vocab));
                 }
             }
             else if (logitsOut != null)
