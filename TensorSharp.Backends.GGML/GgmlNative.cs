@@ -2128,6 +2128,12 @@ internal enum GgmlIndexReductionOp
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ReleaseHostRanges(IntPtr* bases, ulong* lengths, int nranges, IntPtr* keys, int nkeys);
 
+        /// <summary>Drops what is kept for a block of host memory that goes back to the system: the device copies and zero-copy wraps keyed
+        /// inside it, on every rank. Returns how many there were.</summary>
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_ForgetHostBlock(IntPtr start, ulong bytes);
+
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_SyncHostBuffer(IntPtr ptr, long byteCount);

@@ -455,6 +455,16 @@ namespace TensorSharp.GGML
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
         }
 
+        /// <summary>What the backend keeps for a block's bytes goes with the block. A model disposed while another one lives frees its
+        /// caches and states before it releases what the device holds of its memory, and that release knows only the blocks the pool still
+        /// has: of the others the device copies stayed, memory nobody used until the last model went, and a cache or a state that a later
+        /// model got at such an address and size was taken to be on the device already, with a disposed model's numbers in it.</summary>
+        private static void ForgetBlock(in PoolBlock block)
+        {
+            try { GgmlNative.TSGgml_ForgetHostBlock(block.Ptr, block.Size); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+        }
+
         private void AdviseHostHugePages(IntPtr ptr, nuint size)
         {
             // This is a hint, not MAP_HUGETLB or a forced collapse. A rejected or
@@ -481,7 +491,9 @@ namespace TensorSharp.GGML
             // The OS operation remains outside the pool lock. Count completed
             // releases separately from failed unmaps; never claim a failed
             // release was reclaimed. Snapshots are exact once workers join.
-            if (_notesMappings && block.OwnsMapping) NoteMapping(block.Ptr, 0);   // (before its addresses can be another mapping's)
+            // Both before its addresses can be another mapping's.
+            ForgetBlock(block);
+            if (_notesMappings && block.OwnsMapping) NoteMapping(block.Ptr, 0);
             bool freed = FreeToSystem(block);
             lock (_lock)
             {

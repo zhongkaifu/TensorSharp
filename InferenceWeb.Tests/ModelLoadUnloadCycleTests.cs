@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using TensorSharp;
+using TensorSharp.GGML;
 using System.Threading;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
@@ -124,6 +125,47 @@ public sealed class ModelLoadUnloadCycleTests : IDisposable
         AssertSame(uninterrupted, carried, $"lfm3 kept loaded on {backend}");
         _output.WriteLine($"{backend}: lfm3 kept loaded through {others.Length} other loads and disposes mid-sequence, " +
             "every step bit for bit an uninterrupted run's");
+    }
+
+    /// <summary>
+    /// What a disposed model's caches and states held on the device goes with it while another model lives, of every request it ran: its
+    /// pool keeps 32 of the blocks it frees, and the others were back with the system before the model gave up its device copies. Those
+    /// stayed until the last model went, under addresses that the next model's caches could get. (One of the models has more caches in its
+    /// first slot alone than a pool keeps.)
+    /// </summary>
+    [Fact]
+    public void AModelDisposedBesideAnotherLeavesNoDeviceCopy()
+    {
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        Dictionary<string, string> paths = Fixtures();
+        paths["mistral3 of 20 layers"] = new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", LayerCount = 20 }.Write(Path.Combine(_dir, "deep.gguf"));
+        using ModelBase kept = ModelBase.Create(paths["lfm3"], backend);
+        Rows(kept);
+        long own = GgmlBasicOps.DeviceCopyCacheResidentBytes(), most = 0;
+        foreach ((string family, string path) in paths)
+        {
+            var caches = new List<IntPtr>();
+            using (ModelBase model = ModelBase.Create(path, backend))
+            {
+                Rows(model);
+                var requests = (IBatchedPagedModel)model;
+                for (int i = 0; i < 20; i++)
+                {
+                    requests.BindSequenceCache($"r{i}");
+                    model.ForwardRefill(Prompt);
+                    model.Forward(new[] { Decode[0] });
+                }
+                if (model is StandardDecoderModel shared)
+                    for (int i = 0; i < 20; i++)
+                        caches.AddRange(shared.SlotCacheTensorsForTests($"r{i}").Select(TensorComputePrimitives.GetStoragePointer));
+                most = Math.Max(most, GgmlBasicOps.DeviceCopyCacheResidentBytes() - own);
+            }
+            Assert.True(caches.Count > 32, $"{family}: {caches.Count} caches, no more than a pool keeps");
+            Assert.All(caches, data => Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(data)));
+            Assert.Equal(own, GgmlBasicOps.DeviceCopyCacheResidentBytes());
+        }
+        if (backend != BackendType.GgmlCpu) Assert.True(most > 0, "no model had a device copy");
+        _output.WriteLine($"{backend}: {paths.Count} families, up to {most / 1048576.0:F1} MB of device copies each, none left behind");
     }
 
     /// <summary>

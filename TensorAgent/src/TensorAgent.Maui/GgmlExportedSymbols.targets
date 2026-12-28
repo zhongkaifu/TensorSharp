@@ -101,6 +101,7 @@
     <ReferenceNativeSymbol Include="TSGgml_FastConvQueuedOverride" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FlashAttnFallbackCount" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FlashAttnSupported" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ForgetHostBlock" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulSplitF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedFFNActProjectQuantF32" SymbolType="Function" />
@@ -392,7 +393,6 @@
     <ReferenceNativeSymbol Include="TSGgml_WanVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroDeviceCopies" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_ZeroCachedCudaCopies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroExistingDeviceCopies" SymbolType="Function" />
   </ItemGroup>
 </Project>

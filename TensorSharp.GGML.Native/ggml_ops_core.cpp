@@ -4575,6 +4575,36 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
     }
 }
 
+// A block of host memory goes back to the system (GgmlMemoryPool), and its addresses may be the next mapping's: what is kept for its bytes,
+// a device copy or a zero-copy wrap keyed inside [base, base + bytes) on any rank, goes first. Left behind, whatever was mapped there next
+// found it under its own key, took a copy of the same size for its own newest bytes and a wrap for its own pages. Called for every such
+// block, so it looks at the buffer caches alone; an owner that releases all it has calls TSGgml_ReleaseHostRanges. Returns how many went.
+TSG_EXPORT int TSGgml_ForgetHostBlock(const void* base, std::uint64_t bytes)
+{
+    if (base == nullptr || bytes == 0) return 0;
+    try
+    {
+        const auto from = reinterpret_cast<std::uintptr_t>(base);
+        std::vector<void*> keys;
+        for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
+        {
+            tsg::ScopedRank rank(r);
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            for (const auto& [ptr, cached] : g_host_buffer_cache)
+                if (reinterpret_cast<std::uintptr_t>(ptr) - from < bytes) keys.push_back(ptr);
+        }
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        for (void* key : keys) TSGgml_InvalidateHostBuffer(key);
+        return static_cast<int>(keys.size());
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return -1;
+    }
+}
+
 // Host bytes the host-expert streams hold page-locked (cudaHostRegister by host_pin_range), process total; 0 off CUDA.
 TSG_EXPORT long long TSGgml_HostPinnedBytes()
 {
