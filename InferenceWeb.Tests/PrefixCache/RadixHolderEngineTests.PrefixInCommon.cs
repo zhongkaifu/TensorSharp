@@ -232,18 +232,19 @@ public partial class RadixHolderEngineTests
     /// carry nothing for the one that waits for room.
     /// </summary>
     [Theory]
-    [InlineData(false, 17, 0)]
-    [InlineData(true, 300, 0)]      // (the step was to end with it)
-    [InlineData(true, 900, 900)]    // (too few rows after it for that)
-    [InlineData(true, 2000, 0)]
-    public async Task AStepWhoseFirstPromptFindsNoRoom_IsTheNextOnes(bool answering, int afterThePrefix, int less)
+    [InlineData(false, 17, 38, 0)]
+    [InlineData(true, 300, 4, 0)]       // (the step was to end with it)
+    [InlineData(true, 300, 38, 300)]    // (a step more costs too much for that)
+    [InlineData(true, 900, 38, 900)]
+    [InlineData(true, 2000, 38, 0)]
+    public async Task AStepWhoseFirstPromptFindsNoRoom_IsTheNextOnes(bool answering, int afterThePrefix, double fixedPart, int less)
     {
         OracleModel model = OracleFakes.R(8);
         using var engine = new InferenceEngine(model, new SchedulerConfig
         {
             BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
         });
-        engine.StepTimeForTests = StepTime;
+        engine.StepTimeForTests = step => StepTime(step, fixedPart);
         await Run(engine, Conversation(5, PublicPrefix));
         // (The engine has nothing to do, and leaves its scheduler alone.)
         ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
@@ -291,14 +292,16 @@ public partial class RadixHolderEngineTests
                 work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
                 if (work.Sequence.NumComputedTokens >= work.Sequence.PrefillTarget) work.Sequence.AppendOutputToken(1);
             }
-            scheduler.NoteStepTime(step, StepTime(step));
+            scheduler.NoteStepTime(step, StepTime(step, fixedPart));
             return step.ScheduledWork;
         }
     }
 
     /// <summary>38 ms and 0.305 a row for a step of prompts, 20 for one of answers.</summary>
-    private static double StepTime(SchedulerOutput step)
-        => step.ScheduledWork.Where(work => work.IsPrefill).Sum(work => work.NumScheduledTokens) is > 0 and int rows ? 38 + 0.305 * rows : 20;
+    private static double StepTime(SchedulerOutput step) => StepTime(step, fixedPart: 38);
+
+    private static double StepTime(SchedulerOutput step, double fixedPart)
+        => step.ScheduledWork.Where(work => work.IsPrefill).Sum(work => work.NumScheduledTokens) is > 0 and int rows ? fixedPart + 0.305 * rows : 20;
 
     /// <summary>A prompt that the cache holds whole has its first token before the step, so none ends early for it: another one's 1,000
     /// rows (305 ms) stay beside it.</summary>

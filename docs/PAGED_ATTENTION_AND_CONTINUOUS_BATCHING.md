@@ -163,8 +163,9 @@ no answer is running carries those alone.
 **A step ends early where that serves more than it costs.** All prompts of a step have their first tokens when the whole step is
 over. One that carries prompts alone therefore stops behind one of those it ends, if the prompts up to there gain more by the
 rows left out than the others lose by a further step: its fixed part for every request, and for the prompts left over also the
-answers' turn in between, which puts off both their first token and their end. Of 16 mixed requests at once (chats of 75 tokens
-to documents of 8K) the median first token came after 0.43 s instead of 1.09, and the last answer was over no later (12.0 s, 12.1;
+answers' turn in between, which puts off both their first token and their end. They must gain more even if the step takes a
+fifth longer than expected. Of 16 mixed requests at once (chats of 75 tokens to documents of 8K) the median first token came after
+0.63 s instead of 1.30 and the median answer was over after 4.2 s instead of 5.0, the last one as before (12.0 s, 11.9;
 Qwen4-35B-A3B on an M5 Pro). The engine knows the fixed part once it has timed steps of different sizes, and cuts none before.
 Steps end before a prompt once, and again as long as that has put it off by at most a tenth of the time its own tokens take, so
 short prompts that keep coming do not hold a long one off. No step ends early for a reply that opens with a header its client does not see (GPT-OSS, Inkling 2 and Muse, and Gemma 4
@@ -185,7 +186,8 @@ alone for half that time. The engine derives the number of tokens from what its 
 per token. Where the fixed part is most of it (experts streamed from host memory: seconds, whatever the tokens), a step
 takes as many tokens as cost that much again. A prompt of at most 256 tokens is computed beside the answers and waits for no
 turn. While an even share would have no answer running yet, the prompts keep their whole steps, and the answers that began
-early run for a twentieth of the time of each: a short answer ends there, and the other prompts hardly wait for it.
+early run for a twentieth of the time of each: a short answer ends there, and the other prompts hardly wait for it. Where they
+began because a step ended early, they take turns with the prompts it left out.
 
 An answer has a third of the time this way, however many prompts are in flight. Several long prompts that arrive beside one
 end later than they would in steps that carry 256 tokens of each, and the answer goes on several times as fast.

@@ -983,7 +983,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// <item>While an even share would have no answer to run yet, its whole step too: only the tokens' owner changes, so nothing
         /// ends later than it would have there but for the little time (<see cref="EarlyAnswersPart"/>) the answers that began
         /// here before have after each. Four 12K-token prompts with answers of 128 tokens took 19.6 s on an A40 when the first to
-        /// end held the others to small steps, and 14.4 s with an even share.</item>
+        /// end held the others to small steps, and 14.4 s with an even share. (A step that ended early for them is not made up for:
+        /// they go on in turns with the prompts it left out.)</item>
         /// <item>With answers an even share would have, too, prompts and answers take turns (<see cref="PromptStepTokens"/>).</item>
         /// <item>In either case the answers have their time alone: a step beside a decode costs what the decode costs or a prompt
         /// step's fixed part (Qwen4-35B-A3B on an A40: 131 ms for 256 tokens, 918 for 4,096). A prompt of one chunk
@@ -1040,10 +1041,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// up to one of the prompts it ends. Those up to that one have their first tokens earlier by the time of the rows left out,
         /// every other prompt later by what a further step costs: its fixed part, and the answers' turn before it. Every request,
         /// the ones that answer already too, also ends later by that fixed part, and those other prompts' by the answers' turn as well,
-        /// in which they had no token. The step ends where the first ones gain the most more than all of that, if they do anywhere.
+        /// in which they had no token. The step ends where the first ones gain the most more than all of that, if they do anywhere, and
+        /// would also if it took a part longer than foretold (<see cref="Unforeseen"/>): a prompt more in it costs something, too, and
+        /// the first rows of a mixture's step more than its later ones. (Four requests, a rewrite of 343 tokens behind three of 60 to 80,
+        /// had their first tokens 17 ms earlier on average for ends 180 ms later: Qwen4-35B-A3B on an A40.)
         /// Of sixteen requests that arrived together the ten with at most 475 tokens had waited for all 2,200 of another in their
         /// step: 1.1 s for a first token instead of 0.4 (Qwen4-35B-A3B on an M5 Pro). Of eight with 31 tokens behind a cached text,
         /// six could have theirs 32 ms earlier, and all eight would end 50 to 75 ms later.
+        /// The answers that begin with it take turns with the prompts it left out, unless an even share would have none of them yet.
+        /// Sixteen mixed requests on that A40 ended 5% later where the rest came in one step, for which the eight that had begun waited
+        /// 0.9 s behind their first tokens.
         /// A first token that is part of a header gains nothing (<see cref="SequenceState.AnswerOpensUnseen"/>): the first text comes some
         /// steps of the answers later, behind the step of the prompts left over. Every one of sixteen requests had it later, by 0.12 s
         /// of 0.93 (Muse Glimmer 1.5 on an A40).
@@ -1057,16 +1064,20 @@ namespace TensorSharp.Runtime.Scheduling
         {
             _wholeStep = dealt.Sum(tokens => (long)tokens);
             if (!_promptStepCost.PartsAreKnown || !StepsEndEarlyForTests) return dealt;
-            double further = _promptStepCost.Fixed + _answersStepTime, everyone = (prompts.Count + _answersRunning) * _promptStepCost.Fixed, most = 0;
+            double further = _promptStepCost.Fixed + _answersStepTime, most = 0;
             long rest = _wholeStep;
             int end = dealt.Length, first = prompts.FindLastIndex(prompt => !MayBePutOff(prompt.Share));
             for (int i = 0, waited = 0; i < dealt.Length && dealt[i] >= prompts[i].Tokens; i++)
             {
                 rest -= dealt[i];
                 if (!prompts[i].Answered && !prompts[i].Sequence.AnswerOpensUnseen) waited++;
-                double gain = waited * _promptStepCost.PerRow * rest - (dealt.Length - i - 1) * (further + _answersStepTime) - everyone;
+                double unforeseen = Unforeseen * (_promptStepCost.Fixed + _promptStepCost.PerRow * (_wholeStep - rest));
+                double gain = waited * (_promptStepCost.PerRow * rest - unforeseen)
+                    - (dealt.Length - i - 1) * (further + _answersStepTime + unforeseen)
+                    - (prompts.Count + _answersRunning) * (_promptStepCost.Fixed + unforeseen);
                 if (i >= first && gain > most) (most, end) = (gain, i + 1);
             }
+            if (end < dealt.Length) _evenStepLeft = 0;
             for (int i = end; i < dealt.Length; i++)
             {
                 dealt[i] = 0;
@@ -1079,8 +1090,9 @@ namespace TensorSharp.Runtime.Scheduling
                 => share.TimesPutOff == 0 || share.PutOff + further <= PutOffPart * (_promptStepCost.Fixed + _promptStepCost.PerRow * share.Work);
         }
 
-        // The part of a prompt's own time that steps which end before it may put it off by (EndedEarly).
-        private const double PutOffPart = 0.1;
+        // The part of a prompt's own time that steps which end before it may put it off by, and the part of a step's time by which it may
+        // take longer than foretold (EndedEarly).
+        private const double PutOffPart = 0.1, Unforeseen = 0.2;
 
         /// <summary>Tests: false leaves every step whole.</summary>
         internal bool StepsEndEarlyForTests { get; set; } = true;
