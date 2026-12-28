@@ -33,8 +33,10 @@ namespace TensorSharp.Models
     /// (<see cref="IReplyTokenPolicy"/>), as HF's generate does.</item>
     /// </list>
     /// </summary>
-    public partial class Lfm3RuntimeModel : ISpeechOutputModel, ISpeechSynthesisModel, IReplyTokenPolicy, ISpeechOutputLoader
+    public partial class Lfm3RuntimeModel : ISpeechOutputModel, ISpeechSynthesisModel, ISpeechTranscribingModel, IReplyTokenPolicy, ISpeechOutputLoader
     {
+        (string System, string Text) ISpeechTranscribingModel.TranscriptionPrompt(string language) => (Lfm3AudioPrompt.AsrSystemPrompt(language), "");
+
         /// <summary>llama.cpp's default frame limit of a TTS reply (40.96 s).</summary>
         public const int DefaultSpeechFrames = 512;
 

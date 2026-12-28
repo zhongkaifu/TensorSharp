@@ -97,9 +97,10 @@ namespace TensorSharp.Server.Realtime
         private void Hear(byte[] audio)
         {
             float[] samples = _toModel.Add(RealtimeAudio.Decode(_options.InputEncoding, audio));
-            if (_options.TurnDetection == null && _buffer.Count + samples.Length > Samples(LongestTurn))
+            // What the detector has heard goes with its turn; the rest waits for the client, or for the model's answer about a turn.
+            if (_buffer.Count - (_options.TurnDetection == null ? 0 : _framed) + samples.Length > Samples(LongestTurn))
                 throw new RealtimeRequestException("input_audio_buffer_full", "audio",
-                    $"The input audio buffer holds {LongestTurn / 60:0} minutes, the most there may be: commit or clear it.");
+                    $"{LongestTurn / 60:0} minutes of audio wait in the input audio buffer, the most there may be: commit it, clear it or send the next more slowly.");
             long now = _time.GetTimestamp();
             if (_heardAt != 0) _ahead = Math.Max(0, _ahead - _time.GetElapsedTime(_heardAt, now).TotalSeconds);
             _heardAt = now;
@@ -142,8 +143,12 @@ namespace TensorSharp.Server.Realtime
             }
         }
 
-        private int Prefix(RealtimeTurnDetection detection)
-            => Samples((detection.Prefix?.TotalSeconds ?? (Judges(detection) ? JudgedPrefix : DefaultPrefix)) + FirstSound);
+        private int Prefix(RealtimeTurnDetection detection) => Samples(PrefixOf(detection, Judges(detection)).TotalSeconds + FirstSound);
+
+        /// <summary>How much audio from before the speech a turn has.</summary>
+        /// <param name="judged">The model says when it is over.</param>
+        internal static TimeSpan PrefixOf(RealtimeTurnDetection detection, bool judged)
+            => detection.Prefix ?? TimeSpan.FromSeconds(judged ? JudgedPrefix : DefaultPrefix);
 
         private bool Judges(RealtimeTurnDetection detection) => detection.AsksModel && _model.TurnPolicy != null;
 

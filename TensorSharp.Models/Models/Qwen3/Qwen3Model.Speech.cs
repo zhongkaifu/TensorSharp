@@ -151,6 +151,8 @@ namespace TensorSharp.Models
 
         public string SpokenReplySystemPrompt(string language) => SophonPrompts.System(SophonCodes.LanguageCode(language));
 
+        public string SpokenReplyToolsPrompt(string language) => SophonPrompts.Tools(SophonCodes.LanguageCode(language));
+
         /// <summary>Speak a text while it is written. A language it is not in is taken as the text's own.</summary>
         public ISpokenText SpeakText(SpeechReplyOptions options)
         {

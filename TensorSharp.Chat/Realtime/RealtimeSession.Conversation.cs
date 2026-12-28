@@ -268,8 +268,10 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The language the client named for the conversation, or null.</summary>
         private string NamedLanguage => _options.Language ?? _options.Transcription?.Language;
 
-        /// <summary>The language the conversation seems to be in, or null.</summary>
-        private string LikelyLanguage => _spokenLanguage ?? _model.LanguageOf(_options.Instructions);
+        /// <summary>The language the conversation seems to be in, or null: what the user types tells it, and what the model says to
+        /// what it hears.</summary>
+        private string LikelyLanguage => _model.LanguageOf(_entries.FindLast(entry => !entry.Hidden && entry.Item.Role == "user")?.Text)
+            ?? _spokenLanguage ?? _model.LanguageOf(_options.Instructions);
 
         private string WriteClip(ReadOnlySpan<float> samples, int rate)
         {

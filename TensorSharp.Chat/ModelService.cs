@@ -941,6 +941,12 @@ namespace TensorSharp.Server
                 session, history, maxTokens, cancellationToken, samplingConfig, enableThinking, speech, lora);
         }
 
+        /// <summary>A reply in a live conversation (<see cref="TensorSharp.Server.Realtime.RealtimeSession"/>).</summary>
+        internal virtual IAsyncEnumerable<ChatStreamUpdate>
+            LiveReplyStreamAsync(ChatSession session, TensorSharp.Server.Realtime.RealtimeReplyRequest request, int maxTokens,
+                SamplingConfig sampling, CancellationToken cancellationToken)
+            => _generation.LiveReplyStreamAsync(session, request, maxTokens, sampling, cancellationToken);
+
         /// <summary>
         /// Speech synthesis by the loaded model's TTS prompt on the engine (a speaking LLM: LFM3-Omni), batched with every
         /// other request: updates carry the PCM as each frame is decoded, then a terminal update with the counts.

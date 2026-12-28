@@ -16,7 +16,7 @@ namespace TensorSharp.Server.Realtime
         public bool TranscribesOnly { get; init; }
 
         /// <summary>The system prompt; null for the model's own (<see cref="TensorSharp.Models.Audio.ISpeechOutputModel.SpokenReplySystemPrompt"/>).</summary>
-        public string Instructions { get; init; }
+        public string? Instructions { get; init; }
 
         /// <summary>Replies are speech with its transcript; else text.</summary>
         public bool Speaks { get; init; } = true;
@@ -26,22 +26,25 @@ namespace TensorSharp.Server.Realtime
         public RealtimeAudioEncoding OutputEncoding { get; init; }
 
         /// <summary>One of the model's voices; null for its first.</summary>
-        public string Voice { get; init; }
+        public string? Voice { get; init; }
 
         /// <summary>The conversation's language (a code). Null: the one the model last replied in.</summary>
-        public string Language { get; init; }
+        public string? Language { get; init; }
 
         /// <summary>Write down what the user says; null for not.</summary>
-        public RealtimeTranscription Transcription { get; init; }
+        public RealtimeTranscription? Transcription { get; init; }
 
         /// <summary>How the end of the user's turn is found; null when the client says when (it commits the audio and asks for the
         /// response itself).</summary>
-        public RealtimeTurnDetection TurnDetection { get; init; } = new();
+        public RealtimeTurnDetection? TurnDetection { get; init; } = new();
 
         public IReadOnlyList<ToolFunction> Tools { get; init; } = Array.Empty<ToolFunction>();
 
         /// <summary>"auto", "none", "required" or a function's name after "function:".</summary>
         public string ToolChoice { get; init; } = "auto";
+
+        /// <summary>A reply may call more than one function.</summary>
+        public bool CallsInParallel { get; init; } = true;
 
         /// <summary>The most tokens a response may have; null for the model's default.</summary>
         public int? MaxOutputTokens { get; init; }
@@ -50,7 +53,7 @@ namespace TensorSharp.Server.Realtime
         public bool ForgetsOldTurns { get; init; } = true;
 
         /// <summary>The text's sampling; null for the host's defaults.</summary>
-        public SamplingConfig Sampling { get; init; }
+        public SamplingConfig? Sampling { get; init; }
 
         /// <summary>The speech's temperature and seed; null for the model's default and a random one.</summary>
         public float? SpeechTemperature { get; init; }
@@ -61,7 +64,7 @@ namespace TensorSharp.Server.Realtime
     /// <summary>Writing down what the user says.</summary>
     /// <param name="Language">The language spoken (a code), or null.</param>
     /// <param name="Prompt">What the transcript should be guided by, or null.</param>
-    internal sealed record RealtimeTranscription(string Language = null, string Prompt = null);
+    internal sealed record RealtimeTranscription(string? Language = null, string? Prompt = null);
 
     /// <summary>How the end of the user's turn is found while they stream their microphone.</summary>
     internal sealed record RealtimeTurnDetection
@@ -87,6 +90,10 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>The user's speech stops the response that is being given.</summary>
         public bool Interrupts { get; init; } = true;
+
+        /// <summary>How soon the client wants the turn taken for over by what the user says ("low", "medium", "high", "auto"),
+        /// from which it chose the rest; null where it asked for silence.</summary>
+        public string? Eagerness { get; init; }
     }
 
     /// <summary>What a client asks one response to be; what it leaves out is the session's.</summary>
@@ -97,31 +104,31 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>What the response answers instead of the conversation: items of its own and of the conversation (an item with only
         /// an id); null for the conversation.</summary>
-        public IReadOnlyList<RealtimeItem> Input { get; init; }
+        public IReadOnlyList<RealtimeItem>? Input { get; init; }
 
-        public string Instructions { get; init; }
+        public string? Instructions { get; init; }
 
         public bool? Speaks { get; init; }
 
         public RealtimeAudioEncoding? OutputEncoding { get; init; }
 
-        public string Voice { get; init; }
+        public string? Voice { get; init; }
 
-        public IReadOnlyList<ToolFunction> Tools { get; init; }
+        public IReadOnlyList<ToolFunction>? Tools { get; init; }
 
-        public string ToolChoice { get; init; }
+        public string? ToolChoice { get; init; }
 
         /// <summary>The most tokens; null for the session's, <see cref="int.MaxValue"/> for no limit.</summary>
         public int? MaxOutputTokens { get; init; }
 
         /// <summary>The client's own notes, given back with the response.</summary>
-        public IReadOnlyDictionary<string, string> Metadata { get; init; }
+        public IReadOnlyDictionary<string, string>? Metadata { get; init; }
     }
 
     /// <summary>A client's request that cannot be done, as the client is told.</summary>
     internal sealed class RealtimeRequestException : Exception
     {
-        public RealtimeRequestException(string code, string param, string message) : base(message)
+        public RealtimeRequestException(string code, string? param, string message) : base(message)
         {
             Code = code;
             Param = param;
@@ -131,6 +138,6 @@ namespace TensorSharp.Server.Realtime
         public string Code { get; }
 
         /// <summary>The field at fault, or null.</summary>
-        public string Param { get; }
+        public string? Param { get; }
     }
 }

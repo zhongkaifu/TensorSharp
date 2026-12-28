@@ -90,9 +90,18 @@ namespace TensorSharp.Server
             return result;
         }
 
-        private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(ChatSession session, List<ChatMessage> history,
-            int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken, SamplingConfig samplingConfig, bool enableThinking,
+        private IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(ChatSession session, List<ChatMessage> history,
+            int maxTokens, CancellationToken cancellationToken, SamplingConfig samplingConfig, bool enableThinking,
             ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, TextLoraAdapter lora)
+            => SpokenTextReplyAsync(
+                ct => ChatStreamWithMetricsAsync(session, history, maxTokens, ct, samplingConfig, null, enableThinking,
+                    new ChatTurnContext { Adapter = lora }),
+                speaker, speech, language, maxLeadSeconds: null, cancellationToken);
+
+        /// <summary>A text reply, spoken as it is written (<see cref="ReplySpeaker.For"/>).</summary>
+        private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
+            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             // What a driven reply would refuse, refused before anything is generated (the protocols answer it with a 400).
             if (speech.Voice != null && !speaker.IsSpeechVoice(speech.Voice))
@@ -102,10 +111,8 @@ namespace TensorSharp.Server
                 throw new ArgumentOutOfRangeException(nameof(speech), $"speech temperature {t}: it is 0 (argmax) or more.");
             var clock = Stopwatch.StartNew();
             var stats = new SynthesizedReplyStats();
-            await foreach (ChatStreamUpdate update in SpeakTextReplyAsync(
-                ct => ChatStreamWithMetricsAsync(session, history, maxTokens, ct, samplingConfig, null, enableThinking,
-                    new ChatTurnContext { Adapter = lora }),
-                ct => ReplySpeaker.For(speaker, speech, language, SpeechSynthesisStreamAsync, ct),
+            await foreach (ChatStreamUpdate update in SpeakTextReplyAsync(textReply,
+                ct => ReplySpeaker.For(speaker, speech, language, SpeechSynthesisStreamAsync, ct, maxLeadSeconds),
                 stats, cancellationToken).ConfigureAwait(false))
             {
                 if (update.Done)
@@ -133,6 +140,7 @@ namespace TensorSharp.Server
         /// <summary>
         /// A text reply spoken as it is generated: <paramref name="textReply"/>'s updates pass through as they come; its text
         /// goes to the speaker <paramref name="newSpeaker"/> makes, whose audio updates are passed through between the text ones.
+        /// The words before a function call are spoken at once, whatever comes after it.
         /// The terminal update is the text reply's, with the speech's frames (every piece's, in order) and sample rate and
         /// the whole request's time; it carries no <see cref="ChatStreamUpdate.SpokenTurn"/>: the reply is a text turn, which a
         /// later request renders (and reuses) as its text. An error of either side ends the stream with it (the text's
@@ -164,6 +172,7 @@ namespace TensorSharp.Server
                     }
                     output.Writer.TryWrite(update);
                     speaker.Say(update.Piece);
+                    if (update.ParsedToolCalls is { Count: > 0 }) speaker.Pause();
                 }
                 speaker.Complete();
             }, CancellationToken.None);

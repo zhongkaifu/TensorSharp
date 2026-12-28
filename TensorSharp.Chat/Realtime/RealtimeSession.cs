@@ -45,7 +45,7 @@ namespace TensorSharp.Server.Realtime
         private int _clips;
 
         /// <param name="model">Disposed with the session.</param>
-        public RealtimeSession(IRealtimeModel model, RealtimeSessionOptions options, ILogger logger, TimeProvider time = null)
+        public RealtimeSession(IRealtimeModel model, RealtimeSessionOptions options, ILogger logger, TimeProvider? time = null)
         {
             _model = model ?? throw new ArgumentNullException(nameof(model));
             _options = options ?? throw new ArgumentNullException(nameof(options));
@@ -64,7 +64,7 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>Change the options. What <paramref name="change"/> makes of them holds from the next reply on; it may refuse with
         /// a <see cref="RealtimeRequestException"/>.</summary>
-        public void Update(Func<RealtimeSessionOptions, RealtimeSessionOptions> change, string eventId = null) => Request(eventId, () =>
+        public void Update(Func<RealtimeSessionOptions, RealtimeSessionOptions> change, string? eventId = null) => Request(eventId, () =>
         {
             RealtimeSessionOptions before = _options, after = change(before);
             DropDraft();
@@ -86,30 +86,33 @@ namespace TensorSharp.Server.Realtime
         });
 
         /// <summary>The user's audio, in the session's input encoding.</summary>
-        public void AppendAudio(byte[] audio, string eventId = null) => Request(eventId, () => Hear(audio));
+        public void AppendAudio(byte[] audio, string? eventId = null) => Request(eventId, () => Hear(audio));
 
         /// <summary>The audio so far is a turn of the user's. No reply starts (<see cref="CreateResponse"/> asks for it).</summary>
-        public void CommitAudio(string eventId = null) => Request(eventId, Commit);
+        public void CommitAudio(string? eventId = null) => Request(eventId, Commit);
 
         /// <summary>Forget the audio that is not committed.</summary>
-        public void ClearAudio(string eventId = null) => Request(eventId, Clear);
+        public void ClearAudio(string? eventId = null) => Request(eventId, Clear);
 
         /// <summary>Put an item into the conversation: after <paramref name="previousItemId"/>, at its start ("root") or at its end
         /// (null).</summary>
-        public void CreateItem(RealtimeItem item, string previousItemId = null, string eventId = null)
+        public void CreateItem(RealtimeItem item, string? previousItemId = null, string? eventId = null)
             => Request(eventId, () => Insert(item, previousItemId));
 
-        public void DeleteItem(string itemId, string eventId = null) => Request(eventId, () => Delete(itemId));
+        public void DeleteItem(string itemId, string? eventId = null) => Request(eventId, () => Delete(itemId));
 
-        public void RetrieveItem(string itemId, string eventId = null) => Request(eventId, () => Retrieve(itemId));
+        public void RetrieveItem(string itemId, string? eventId = null) => Request(eventId, () => Retrieve(itemId));
 
         /// <summary>The user heard only so much of a spoken reply: what the session itself reckons is replaced.</summary>
-        public void TruncateItem(string itemId, int audioEndMs, string eventId = null) => Request(eventId, () => Truncate(itemId, audioEndMs));
+        public void TruncateItem(string itemId, int audioEndMs, string? eventId = null) => Request(eventId, () => Truncate(itemId, audioEndMs));
 
-        public void CreateResponse(RealtimeResponseOptions options, string eventId = null) => Request(eventId, () => Create(options ?? new()));
+        public void CreateResponse(RealtimeResponseOptions? options, string? eventId = null) => Request(eventId, () => Create(options ?? new()));
 
         /// <summary>Stop a response: the conversation's where <paramref name="responseId"/> is null.</summary>
-        public void CancelResponse(string responseId = null, string eventId = null) => Request(eventId, () => Cancel(responseId));
+        public void CancelResponse(string? responseId = null, string? eventId = null) => Request(eventId, () => Cancel(responseId));
+
+        /// <summary>Tell the client, in its turn, that a request of theirs cannot be done.</summary>
+        public void Refuse(RealtimeRequestException reason, string? eventId = null) => Request(eventId, () => throw reason);
 
         public async ValueTask DisposeAsync()
         {
@@ -120,7 +123,7 @@ namespace TensorSharp.Server.Realtime
             _ending.Dispose();
         }
 
-        private void Request(string eventId, Action action) => _work.Writer.TryWrite(() =>
+        private void Request(string? eventId, Action action) => _work.Writer.TryWrite(() =>
         {
             if (_ending.IsCancellationRequested) return;
             try

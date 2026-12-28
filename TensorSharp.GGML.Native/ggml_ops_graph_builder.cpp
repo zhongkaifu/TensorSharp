@@ -3227,12 +3227,15 @@ namespace
                         + std::to_string(src(0)->ne[0]) + ", " + std::to_string(src(0)->ne[1]) + ", " + std::to_string(src(0)->ne[2]) + ", "
                         + std::to_string(src(0)->ne[3]) + "] to " + extents + " (" + std::to_string(count) + ")");
             }
+            // Values the IR knows as packed may be a strided view here: OP_TOP_K's picks for several rows, the first columns of
+            // their argsort. ggml's reshape would end the process.
+            ggml_tensor* x = ggml_is_contiguous(src(0)) ? src(0) : ggml_cont(ctx, src(0));
             switch (nip)
             {
-            case 1: return ggml_reshape_1d(ctx, src(0), ip[0]);
-            case 2: return ggml_reshape_2d(ctx, src(0), ip[0], ip[1]);
-            case 3: return ggml_reshape_3d(ctx, src(0), ip[0], ip[1], ip[2]);
-            case 4: return ggml_reshape_4d(ctx, src(0), ip[0], ip[1], ip[2], ip[3]);
+            case 1: return ggml_reshape_1d(ctx, x, ip[0]);
+            case 2: return ggml_reshape_2d(ctx, x, ip[0], ip[1]);
+            case 3: return ggml_reshape_3d(ctx, x, ip[0], ip[1], ip[2]);
+            case 4: return ggml_reshape_4d(ctx, x, ip[0], ip[1], ip[2], ip[3]);
             default: throw std::runtime_error("graph builder: reshape needs 1-4 extents");
             }
         }

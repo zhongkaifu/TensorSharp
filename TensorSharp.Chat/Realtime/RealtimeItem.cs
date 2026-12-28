@@ -30,29 +30,29 @@ namespace TensorSharp.Server.Realtime
     /// id.</summary>
     internal sealed record RealtimeItem
     {
-        public string Id { get; init; }
+        public string? Id { get; init; }
 
         public RealtimeItemKind Kind { get; init; }
 
         public RealtimeItemStatus Status { get; init; } = RealtimeItemStatus.Completed;
 
         /// <summary>A message's: "user", "assistant" or "system".</summary>
-        public string Role { get; init; }
+        public string? Role { get; init; }
 
         /// <summary>A message's.</summary>
         public IReadOnlyList<RealtimeContent> Content { get; init; } = Array.Empty<RealtimeContent>();
 
         /// <summary>A function call's and its output's.</summary>
-        public string CallId { get; init; }
+        public string? CallId { get; init; }
 
         /// <summary>A function call's.</summary>
-        public string Name { get; init; }
+        public string? Name { get; init; }
 
         /// <summary>A function call's: a JSON object.</summary>
-        public string Arguments { get; init; }
+        public string? Arguments { get; init; }
 
         /// <summary>A function call output's.</summary>
-        public string Output { get; init; }
+        public string? Output { get; init; }
     }
 
     internal enum RealtimeContentKind
@@ -67,9 +67,9 @@ namespace TensorSharp.Server.Realtime
     internal sealed record RealtimeContent(RealtimeContentKind Kind)
     {
         /// <summary>A text part's text, an audio part's transcript (null while there is none).</summary>
-        public string Text { get; init; }
+        public string? Text { get; init; }
 
         /// <summary>An audio part's sound in the session's encoding, where the client sent it or asked for it; else null.</summary>
-        public byte[] Audio { get; init; }
+        public byte[]? Audio { get; init; }
     }
 }

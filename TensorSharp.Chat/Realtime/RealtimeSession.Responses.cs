@@ -195,6 +195,7 @@ namespace TensorSharp.Server.Realtime
                 LikelyLanguage = LikelyLanguage,
                 Tools = choice == "none" || tools.Count == 0 ? null : tools.ToList(),
                 ToolChoice = choice,
+                CallsInParallel = session.CallsInParallel,
                 MaxTokens = asked.MaxOutputTokens ?? session.MaxOutputTokens,
                 Sampling = session.Sampling,
                 SpeechTemperature = session.SpeechTemperature,
@@ -204,7 +205,7 @@ namespace TensorSharp.Server.Realtime
             {
                 Asked = asked,
                 Speaks = speaks,
-                Voice = request.Voice,
+                Voice = speaks ? request.Voice ?? _model.Voices.FirstOrDefault() : null,
                 Encoding = encoding,
                 MaxOutputTokens = request.MaxTokens,
                 Question = question,

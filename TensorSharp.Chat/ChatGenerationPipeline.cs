@@ -313,6 +313,11 @@ namespace TensorSharp.Server
         /// mode, voice and speech sampling. Null for a text reply.</summary>
         public TensorSharp.Models.Audio.SpeechReplyOptions Speech { get; set; }
 
+        /// <summary>Words the reply has said already, from which it goes on (a live conversation's, cut short by a sound that
+        /// turned out to be none of a turn's): they follow the prompt, and the reply is what comes after them. Null for a reply
+        /// from its beginning.</summary>
+        public string ReplyPrefix { get; set; }
+
         /// <summary>The LoRA adapter the request resolved (<c>ModelService.TryResolveLora</c>),
         /// or null for the base model. Every generation of the turn, including skill-loop
         /// rounds and sub-agents, runs with it; it never affects another request.</summary>
@@ -849,6 +854,17 @@ namespace TensorSharp.Server
                 speechDriver = speaker.CreateSpeechDriver(inputTokens, speech);
             }
 
+            // What the generation prompt itself ends with is read from the prompt without the words the reply goes on from.
+            string recordedSuffix = RecordedGenerationSuffix(model.Tokenizer, inputTokens, arch, enableThinking,
+                model.Config.ChatTemplate);
+            bool goesOn = !string.IsNullOrEmpty(turnContext.ReplyPrefix);
+            if (goesOn)
+            {
+                inputTokens = new List<int>(inputTokens);
+                inputTokens.AddRange(model.Tokenizer.Encode(turnContext.ReplyPrefix, addSpecial: false));
+                effectiveMaxTokens = ClampGenerationReserve(effectiveMaxTokens, inputTokens.Count, contextLimit);
+            }
+
             promptTokenCount = inputTokens.Count;
             if (requestTelemetry.IsRecording && effectiveMaxTokens != maxTokens)
                 requestTelemetry.SetTag(EffectiveMaxTokensAttribute, effectiveMaxTokens);
@@ -873,8 +889,6 @@ namespace TensorSharp.Server
             // With thinking off only a family whose model opens its channel itself is
             // given a (small) cap; WithThinkingBudget ignores it for every other family.
             int channelBudget = budgetThinking ? thinkingBudget : UnrequestedThinkingBudgetFor(effectiveMaxTokens);
-            string recordedSuffix = RecordedGenerationSuffix(model.Tokenizer, inputTokens, arch, enableThinking,
-                model.Config.ChatTemplate);
             cfg = WithThinkingBudget(cfg, model.Tokenizer, arch, channelBudget, out bool samplingEndsThinking,
                 budgetThinking, inputTokens, recordedSuffix, tools?.Count > 0);
             cfg = WithToolCallGrammar(cfg, model.Tokenizer, arch, model.Config.ChatTemplate, tools, enableThinking, _logger);
@@ -1242,8 +1256,9 @@ namespace TensorSharp.Server
                     Role = "assistant",
                     Content = assistantText,
                     // A spoken reply's output holds a placeholder for each speech frame, whose input was the frame's row,
-                    // not that token's embedding: the next turn re-renders its transcript instead of splicing them.
-                    RawOutputTokens = speechDriver != null ? null : generatedTokens,
+                    // not that token's embedding: the next turn re-renders its transcript instead of splicing them. So it
+                    // does a reply that went on from words, whose tokens are only its second part.
+                    RawOutputTokens = speechDriver != null || goesOn ? null : generatedTokens,
                     RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                     RawGenerationSuffix = recordedSuffix,
                 },
@@ -1283,7 +1298,7 @@ namespace TensorSharp.Server
             {
                 // Carried so the skills loop can splice this round back verbatim on its
                 // next render instead of re-tokenizing it. See RawOutputTokens.
-                RawOutputTokens = speechDriver != null ? null : generatedTokens,
+                RawOutputTokens = speechDriver != null || goesOn ? null : generatedTokens,
                 Timings = wasCancelled ? null
                     : GenerationTimings.Of(completion, seq, requestStartUtc, promptTokenCount, kvCacheReusedTokens, generatedTokens.Count),
                 ReasoningTokens = reasoningTokens,

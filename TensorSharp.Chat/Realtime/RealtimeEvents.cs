@@ -16,7 +16,7 @@ namespace TensorSharp.Server.Realtime
     internal sealed record RealtimeSessionChanged(bool Created, string SessionId, RealtimeSessionOptions Options) : RealtimeEvent;
 
     /// <summary>A client's request that could not be done (<paramref name="ClientEventId"/> names it), or a failure of the host's.</summary>
-    internal sealed record RealtimeError(bool Server, string Code, string Param, string Message, string ClientEventId) : RealtimeEvent;
+    internal sealed record RealtimeError(bool Server, string Code, string? Param, string Message, string? ClientEventId) : RealtimeEvent;
 
     // ---- the user's audio; times are in the session's audio, from its first sample
 
@@ -24,15 +24,15 @@ namespace TensorSharp.Server.Realtime
 
     internal sealed record RealtimeSpeechStopped(long AudioEndMs, string ItemId) : RealtimeEvent;
 
-    internal sealed record RealtimeAudioCommitted(string PreviousItemId, string ItemId) : RealtimeEvent;
+    internal sealed record RealtimeAudioCommitted(string? PreviousItemId, string ItemId) : RealtimeEvent;
 
     internal sealed record RealtimeAudioCleared : RealtimeEvent;
 
     // ---- the conversation
 
-    internal sealed record RealtimeItemAdded(string PreviousItemId, RealtimeItem Item) : RealtimeEvent;
+    internal sealed record RealtimeItemAdded(string? PreviousItemId, RealtimeItem Item) : RealtimeEvent;
 
-    internal sealed record RealtimeItemDone(string PreviousItemId, RealtimeItem Item) : RealtimeEvent;
+    internal sealed record RealtimeItemDone(string? PreviousItemId, RealtimeItem Item) : RealtimeEvent;
 
     /// <summary>An item the client asked for, with its sound.</summary>
     internal sealed record RealtimeItemRetrieved(RealtimeItem Item) : RealtimeEvent;
@@ -92,7 +92,7 @@ namespace TensorSharp.Server.Realtime
         public string Id { get; init; }
 
         /// <summary>The conversation it belongs to, or null for none.</summary>
-        public string ConversationId { get; init; }
+        public string? ConversationId { get; init; }
 
         public RealtimeResponseStatus Status { get; init; }
 
@@ -100,22 +100,22 @@ namespace TensorSharp.Server.Realtime
         public bool UserSpoke { get; init; }
 
         /// <summary>A failed one's reason.</summary>
-        public string Error { get; init; }
+        public string? Error { get; init; }
 
         public IReadOnlyList<RealtimeItem> Output { get; init; } = Array.Empty<RealtimeItem>();
 
         public bool Speaks { get; init; }
 
-        public string Voice { get; init; }
+        public string? Voice { get; init; }
 
         public RealtimeAudioEncoding OutputEncoding { get; init; }
 
         public int? MaxOutputTokens { get; init; }
 
-        public IReadOnlyDictionary<string, string> Metadata { get; init; }
+        public IReadOnlyDictionary<string, string>? Metadata { get; init; }
 
         /// <summary>What it took; null while it goes on, and where the end was not reached.</summary>
-        public RealtimeUsage Usage { get; init; }
+        public RealtimeUsage? Usage { get; init; }
     }
 
     /// <summary>What a response took: speech counts by its frames. <paramref name="CachedTokens"/> of the input were computed before.</summary>
