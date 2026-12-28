@@ -2559,7 +2559,7 @@ public sealed class AgentAppHost : IDisposable
         string note = SpeculationPolicy.PrepareLoad(settings, draftHead);
         bool draftAttached = CatalogDraftHeadAttached && IsLoadedDraftOf(model, _loadedCatalogDraftPath, draftHead);
         string algorithm = SpeculationPolicy.ChooseAlgorithm(draftAttached);
-        string tuning = SpeculationPolicy.ApplyDraftTuning(model?.DraftTuning,
+        string tuning = SpeculationPolicy.ApplyDraftTuning(model?.DraftTuning, ModelService.LoadedBackend,
             draftAttached && string.Equals(algorithm, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase));
         bool live = ModelService.EngineHost.UpdateSpeculation(SpeculationOptions.FromEnvironment());
         string account = $"{note}; algorithm {algorithm}, {tuning}; {(live ? "applied to the running engine" : "no engine standing, applies at the next load")}";
@@ -3135,7 +3135,7 @@ public sealed class AgentAppHost : IDisposable
                                 draftHead, ModelService.Model is IDraftHead { HasDraftHead: true })
                                 && ModelService.DraftHeadActivationError is null;
                             string algorithm = SpeculationPolicy.ChooseAlgorithm(draftAttached);
-                            string tuning = SpeculationPolicy.ApplyDraftTuning(model.DraftTuning,
+                            string tuning = SpeculationPolicy.ApplyDraftTuning(model.DraftTuning, backend.Value,
                                 draftAttached && string.Equals(algorithm, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase));
                             // Also hand it to the engine host: a settings switch flipped while this
                             // model was loading was remembered with the algorithm chosen before the

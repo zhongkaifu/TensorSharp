@@ -4147,7 +4147,7 @@
       },
       "status": "configured",
       "notes": [
-        "NVIDIA ggml_cuda profile: UD-IQ3_XXS with the DFlash2 Q4_K_M drafter (7 drafts, no confidence gate), MAX_CONTEXT 32768; the same files as qwen3.8-27b-metal-dflash2.",
+        "NVIDIA ggml_cuda profile: UD-IQ3_XXS with the DFlash2 Q4_K_M drafter (its windows sized by the engine), MAX_CONTEXT 32768; the same files as qwen3.8-27b-metal-dflash2.",
         "No automatic runner scenario claims it: a ggml_cuda multi-row verify is not row-invariant (greedy text can differ from plain decode at near-ties), so the speculation scenario's exact-sequence assertion does not apply; the qwen3.8-27b preset carries the family's scenarios."
       ]
     },

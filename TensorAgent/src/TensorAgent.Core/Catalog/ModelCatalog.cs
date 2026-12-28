@@ -315,11 +315,11 @@ public static partial class ModelCatalog
             // eng/qwen38-engine-bench.py: long generation 34.5 tok/s (plain 21.3), 49.7 after a
             // 4K-token prompt. DFlash2 stays the drafter: Tencent's DSpine (converted locally, no
             // published GGUF) was faster only after 4K-8K prompts (65.0) and tied elsewhere.
-            // The same files and settings are the fastest on ggml_cuda, the backend the desktop app
-            // picks on an NVIDIA GPU (config/qwen3.8-27b-cuda-dflash2.json): on an RTX 5090,
-            // 2026-11-10, long generation 155-178 tok/s against 89-96 plain, and four requests at
-            // once 168-192 in all.
-            DraftTuning = new CatalogDraftTuning(MaxDraftTokens: 7, MinDraftProb: 0f),
+            // On ggml_cuda, the backend the desktop app picks on an NVIDIA GPU, the same files run with the
+            // engine's own choice of each window (config/qwen3.8-27b-cuda-dflash2.json): on an A40,
+            // 2026-12-27, it decoded code 4%, prose 10% and rewritten text 55% faster than these seven
+            // drafts, and 16 requests at once at 2.5 times their speed. It is not measured on ggml_metal.
+            DraftTuning = new CatalogDraftTuning("ggml_metal", MaxDraftTokens: 7, MinDraftProb: 0f),
             SupportsThinking = true,
             License = ApacheLicense,
             Notes = "catalog.model.qwen38Size27b.notes",

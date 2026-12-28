@@ -152,21 +152,23 @@ public static class SpeculationPolicy
 
     /// <summary>
     /// After <see cref="ChooseAlgorithm(bool)"/>, before the engine reads the environment: the
-    /// entry's measured draft window and confidence gate while its own draft file speculates,
-    /// and the engine's defaults otherwise. Otherwise means CLEARED, so one model's tuning never
+    /// entry's measured draft window and confidence gate while its own draft file speculates on the
+    /// backend they were measured on, and the engine's defaults otherwise. Otherwise means CLEARED, so one model's tuning never
     /// carries over to the next model or to n-gram. A value from the launch environment
     /// wins, as <c>TS_SPEC</c> does. Returns a short account for the log.
     /// </summary>
     /// <param name="tuning">The entry's <see cref="CatalogModel.DraftTuning"/>.</param>
+    /// <param name="backend">The backend that runs the model, by its canonical name.</param>
     /// <param name="catalogDraftSpeculates">The catalog's draft file attached and the algorithm
     /// is <c>auto</c>, the configuration the tuning was measured in.</param>
-    public static string ApplyDraftTuning(CatalogDraftTuning? tuning, bool catalogDraftSpeculates)
-        => ApplyDraftTuning(tuning, catalogDraftSpeculates, LaunchDraftTokens, LaunchMinDraftProb);
+    public static string ApplyDraftTuning(CatalogDraftTuning? tuning, string? backend, bool catalogDraftSpeculates)
+        => ApplyDraftTuning(tuning, backend, catalogDraftSpeculates, LaunchDraftTokens, LaunchMinDraftProb);
 
-    internal static string ApplyDraftTuning(CatalogDraftTuning? tuning, bool catalogDraftSpeculates,
+    internal static string ApplyDraftTuning(CatalogDraftTuning? tuning, string? backend, bool catalogDraftSpeculates,
         string? launchDraftTokens, string? launchMinDraftProb)
     {
-        CatalogDraftTuning? applied = catalogDraftSpeculates ? tuning : null;
+        CatalogDraftTuning? applied = catalogDraftSpeculates && string.Equals(tuning?.Backend, backend, StringComparison.OrdinalIgnoreCase)
+            ? tuning : null;
         if (string.IsNullOrWhiteSpace(launchDraftTokens))
             Environment.SetEnvironmentVariable(DraftTokensVariable,
                 applied?.MaxDraftTokens.ToString(CultureInfo.InvariantCulture));

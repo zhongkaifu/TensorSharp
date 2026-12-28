@@ -655,7 +655,7 @@ public sealed class CatalogTests
         Assert.Equal("Qwen3.8-27B-DFlash2-Q4_K_M.gguf", draft.FileName);
         Assert.Equal(1_143_006_816, draft.Bytes);
         Assert.Equal("1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd", draft.Sha256);
-        Assert.Equal(new CatalogDraftTuning(7, 0f), qwen.DraftTuning);
+        Assert.Equal(new CatalogDraftTuning("ggml_metal", 7, 0f), qwen.DraftTuning);
 
         CatalogModel muse = ModelCatalog.Find("muse-glimmer-30b-q4kxl")!;
         Assert.Equal(CatalogFamily.MuseGlimmer, muse.Family);
@@ -728,6 +728,8 @@ public sealed class CatalogTests
             Assert.Contains(m.Files, f => f.Role == CatalogFileRole.Draft);
             Assert.InRange(m.DraftTuning!.MaxDraftTokens, 1, SpeculationOptions.MaxAllowedDraftTokens);
             Assert.InRange(m.DraftTuning.MinDraftProb, 0f, 1f);
+            // By the name the server gives a loaded model's backend, or it would never apply.
+            Assert.Contains(m.DraftTuning.Backend, new[] { "ggml_metal", "ggml_cuda", "ggml_vulkan", "ggml_cpu", "mlx", "cuda", "cpu" });
         }
     }
 

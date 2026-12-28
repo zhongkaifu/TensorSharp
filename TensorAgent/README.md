@@ -1536,7 +1536,8 @@ On 2026-11-05 the Qwen3.8 27B entry moved to the files of
 [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json): UD-IQ3_XXS
 (10.9 GB), the BF16 projector and the DFlash2 Q4_K_M drafter. The app runs that drafter with
 7 drafts per step and no confidence gate, the config's measured settings (the entry's
-`DraftTuning`, applied only while that drafter speculates). In the Debug Mac app on the same
+`DraftTuning`, applied only while that drafter speculates on `ggml_metal`; on `ggml_cuda` the engine's own
+windows measured faster). In the Debug Mac app on the same
 M5 Pro it passed the same seven `chat-e2e.py` scenarios, and every turn after the first
 reused 98.3-99.7% of its prompt. The first turn reused nothing because the warm-up ran with
 thinking on and the question had it off. The footprint peaked at 9.9 GB

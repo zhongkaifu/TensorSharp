@@ -158,10 +158,11 @@ public sealed record CatalogSampling(float Temperature, int TopK, float TopP, fl
     public float? RepetitionPenalty { get; init; }
 }
 
-/// <summary>How an entry's own draft file speculates, for an entry whose drafter measured faster
-/// away from the engine's defaults: tokens drafted per step (the CLI's <c>--spec-draft</c>) and
-/// the draft-confidence gate (<c>--spec-pmin</c>; 0 verifies every draft).</summary>
-public sealed record CatalogDraftTuning(int MaxDraftTokens, float MinDraftProb);
+/// <summary>How an entry's own draft file speculates on <paramref name="Backend"/>, for an entry whose
+/// drafter measured faster there away from the engine's defaults: tokens drafted per step (the CLI's
+/// <c>--spec-draft</c>) and the draft-confidence gate (<c>--spec-pmin</c>; 0 verifies every draft).
+/// Any other backend keeps the defaults.</summary>
+public sealed record CatalogDraftTuning(string Backend, int MaxDraftTokens, float MinDraftProb);
 
 /// <summary>
 /// A built-in model the user can pick. Everything the app needs to obtain, size and
@@ -283,9 +284,10 @@ public sealed record CatalogModel
     public required CatalogSampling Sampling { get; init; }
     /// <summary>
     /// The draft window and confidence gate for the entry's <see cref="CatalogFileRole.Draft"/>
-    /// file, or null for the engine's defaults. Applied only while that file is what speculates
-    /// (<see cref="Hosting.SpeculationPolicy.ApplyDraftTuning(CatalogDraftTuning?, bool)"/>): the
-    /// numbers were measured with it, and n-gram's gate thresholds a different quantity.
+    /// file, or null for the engine's defaults. Applied only while that file is what speculates, on the
+    /// backend it was measured on
+    /// (<see cref="Hosting.SpeculationPolicy.ApplyDraftTuning(CatalogDraftTuning?, string?, bool)"/>):
+    /// n-gram's gate thresholds a different quantity.
     /// </summary>
     public CatalogDraftTuning? DraftTuning { get; init; }
     /// <summary>Whether the family has a thinking channel the app may enable.</summary>
