@@ -549,7 +549,7 @@ struct encoder {
             require(ggml_backend_supports_op(backend, node),
                 "backend does not support " + std::string(ggml_op_name(node->op)));
         }
-        g->allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        g->allocator = tsg::new_graph_allocator(backend);
         require(g->allocator && ggml_gallocr_alloc_graph(g->allocator, g->allocation_graph ? g->allocation_graph : g->gf),
             "cannot allocate inference graph");
         if (ggml_backend_is_cpu(backend)) {
@@ -716,7 +716,7 @@ struct encoder {
             g->tokens = ggml_new_tensor_1d(g->ctx, GGML_TYPE_I32, count); ggml_set_input(g->tokens);
             g->output = ggml_scale(g->ctx, ggml_get_rows(g->ctx, weight("token_embd.weight"), g->tokens), std::sqrt(float(dim)));
             ggml_set_output(g->output); ggml_build_forward_expand(g->gf, g->output);
-            g->allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            g->allocator = tsg::new_graph_allocator(backend);
             require(g->allocator && ggml_gallocr_alloc_graph(g->allocator, g->gf), "cannot allocate token embedding output");
             cached_rows = std::move(g);
         }

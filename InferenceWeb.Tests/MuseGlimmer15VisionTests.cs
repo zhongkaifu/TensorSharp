@@ -84,8 +84,9 @@ public sealed class MuseGlimmer15VisionTests(ITestOutputHelper output) : IDispos
     private void Verify(BackendType backend)
     {
         // MLX's float products on an M5 round toward zero in 19-bit mantissas (TF32): 2.5e-3 measured where ggml_metal and the
-        // managed backend are within 1e-3.
-        double near = backend == BackendType.Mlx ? 5e-3 : 1e-3;
+        // managed backend are within 1e-3. ggml_cuda asks cuBLAS for TF32 too, which rounds to nearest: 1.1e-3 on Blackwell cards,
+        // just under 1e-3 on Ampere.
+        double near = backend switch { BackendType.Mlx => 5e-3, BackendType.GgmlCuda => 2e-3, _ => 1e-3 };
         using var lane = new MuseGlimmerVisionTowerTests.Lane(backend);
         using MuseGlimmerVisionTower tower = MuseGlimmerVisionTowerTests.Tower(lane, Mmproj(PatchKernels.Release15));
         using MuseGlimmerVisionTower release10 = MuseGlimmerVisionTowerTests.Tower(lane, Mmproj(PatchKernels.Release10Summed));

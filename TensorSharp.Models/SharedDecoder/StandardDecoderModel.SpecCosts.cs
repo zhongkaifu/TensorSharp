@@ -61,15 +61,15 @@ public abstract partial class StandardDecoderModel
     /// Only where speculation is configured, the cost governor measures (TS_SPEC_ADAPTIVE is not 0) and the operator set
     /// no gate of their own: elsewhere nothing reads a table.
     /// </summary>
-    private void LoadOrCalibrateSpeculationCosts()
+    public override void PrepareSpeculation(SpeculationOptions options, string directory = null)
     {
-        if (Environment.GetEnvironmentVariable("TS_SPEC_ADAPTIVE") == "0")
-            return;
-        LoadOrCalibrateSpeculationCosts(SpeculationOptions.FromEnvironment(), SpeculationCostTable.DefaultDirectory());
+        ArgumentNullException.ThrowIfNull(options);
+        if (Environment.GetEnvironmentVariable("TS_SPEC_ADAPTIVE") != "0")
+            WithoutCountingRoutes(() => LoadOrCalibrateSpeculationCosts(options, directory ?? SpeculationCostTable.DefaultDirectory()));
     }
 
-    /// <summary><see cref="LoadOrCalibrateSpeculationCosts()"/> for these options, with the tables under
-    /// <paramref name="directory"/>. True when the table was measured by this call (false: read, or none).</summary>
+    /// <summary><see cref="PrepareSpeculation"/>'s table, under <paramref name="directory"/>. True when this call measured it
+    /// (false: read, or none).</summary>
     internal bool LoadOrCalibrateSpeculationCosts(SpeculationOptions options, string directory)
     {
         if (_specCosts != null)
@@ -96,7 +96,17 @@ public abstract partial class StandardDecoderModel
                 return false;
             }
             var clock = Stopwatch.StartNew();
-            try { table = CalibrateSpeculationCosts(speculator); }
+            try
+            {
+                table = CalibrateSpeculationCosts(speculator);
+                // A host that keeps nothing for later requests keeps nothing of the timing: not the rings its sixteen lanes drafted
+                // on (20 MB each for Qwen4-35B-A3B's drafter), nor the plans over them and the slots.
+                if (_holderPoolMax <= 0)
+                {
+                    ReleaseIdleDFlashRings();
+                    DropEndedGraphs();
+                }
+            }
             catch (Exception ex) when (ex is not (StackOverflowException or AccessViolationException))
             {
                 // A load never fails for its calibration: without a table the speculator's own window and gate apply.
@@ -203,13 +213,13 @@ public abstract partial class StandardDecoderModel
 
     /// <summary>
     /// Times plain decode steps, verify steps of every window the trunk takes and draft passes of every width the drafter
-    /// is asked for, on a pooled throwaway slot over a short dummy prompt (the graphs, caches and commits a request's
+    /// is asked for, on a throwaway slot over a short dummy prompt (the graphs, caches and commits a request's
     /// steps use). A width that finds no memory for its buffers is marked as one the device cannot verify. Null where
     /// the unified verify does not run here (several devices, an executor that does not replay plans).
     /// </summary>
     internal SpeculationCostTable CalibrateSpeculationCosts(ISpeculator speculator, int promptTokens = 24)
     {
-        if (_holderPoolMax <= 0 || !Mesh.IsSingleDevice || !SupportsUnifiedBatching
+        if (!Mesh.IsSingleDevice || !SupportsUnifiedBatching
             || GraphExecutor?.Capabilities.Replays != true || CanonicalGreedyPrefillChunk > 0)
             return null;
         int slotWindow = Math.Min(BatchedSpecWindow(1), SpeculationCostTable.MaxRows);
@@ -487,7 +497,11 @@ public abstract partial class StandardDecoderModel
                 }
                 batch.DraftMicros[Math.Min(width, SpeculationCostTable.MaxRows)] = SettledDraftMicros(() =>
                 {
-                    foreach (string id in lanes) target.BindDraftState(id);
+                    foreach (string id in lanes)
+                    {
+                        target.BindDraftState(id);
+                        NoteDraftText([safeToken]);   // the head's rows an ordinary text's drafts score
+                    }
                     long t0 = Stopwatch.GetTimestamp();
                     return target.TryDraftBatch(lanes, anchors, carries, (int[])position.Clone(), tokens, confidences)
                         ? Stopwatch.GetTimestamp() - t0 : 0;
@@ -574,6 +588,7 @@ public abstract partial class StandardDecoderModel
                     confidences.Clear();
                     // (A verify's commit leaves the primary cache bound: the pass runs on the calibration slot.)
                     ((IBatchedSpeculativeTarget)this).BindDraftState(key);
+                    NoteDraftText([safeToken]);
                     long t0 = Stopwatch.GetTimestamp();
                     speculator.ProposeScored(new DraftContext { LastToken = safeToken, Position = position, MaxTokens = k, CarryHidden = carry },
                         drafts, confidences);

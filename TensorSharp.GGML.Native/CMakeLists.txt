@@ -499,7 +499,6 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_formats.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_glue.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_gdn_prompt.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_qsa_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_causal_mask.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_df_tail.metal")
@@ -511,24 +510,13 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
                 "-DFILES=${TSM_KERNEL_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         DEPENDS ${TSM_KERNEL_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal kernels")
-    # The tensor-API kernels: a library of their own (Metal language 4.0), so a device or SDK without the tensor API keeps
+    # Strata's grouped expert GEMM for prompt chunks (tsm_moe_mm.metal) on the tensor API: a library of its own (Metal language
+    # 4.0) with ggml-common.h and quant.metal, compiled on first use where the tensor API runs, so a device or SDK without it keeps
     # every kernel above.
-    set(TSM_MPP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_qsa_attn_mm.metal")
-    set(TSM_MPP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsm_mpp_source.inc")
-    string(REPLACE ";" "\\;" TSM_MPP_FILES_ARG "${TSM_MPP_FILES}")
-    add_custom_command(OUTPUT "${TSM_MPP_INC}"
-        COMMAND ${CMAKE_COMMAND} -DOUT=${TSM_MPP_INC} -DVAR=kTsmMppSource -DMPP=1
-                "-DFILES=${TSM_MPP_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        DEPENDS ${TSM_MPP_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        COMMENT "Embedding the TensorSharp Metal tensor-API kernels")
-    # Strata's grouped expert GEMM for prompt chunks (tsm_moe_mm.metal) and the fused hyper-connection read
-    # (tsm_hc_read.metal) on the tensor API: a library of its own with ggml-common.h and quant.metal, compiled on first
-    # use where the tensor API runs.
     set(TSM_MOEMM_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/quant.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm_ragged.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_read.metal")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm_ragged.metal")
     set(TSM_MOEMM_INC "${CMAKE_CURRENT_BINARY_DIR}/tsm_moe_mm_source.inc")
     string(REPLACE ";" "\\;" TSM_MOEMM_FILES_ARG "${TSM_MOEMM_FILES}")
     add_custom_command(OUTPUT "${TSM_MOEMM_INC}"
@@ -537,9 +525,9 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSM_MOEMM_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_moe_prompt_stage.cpp)
-    list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MPP_INC}" "${TSM_MOEMM_INC}")
+    list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MOEMM_INC}")
     set_source_files_properties(tsm/tsm_moe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
-        OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MPP_INC};${TSM_MOEMM_INC}")
+        OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MOEMM_INC}")
     # --diffusion-products int8 on the tensor API (tsg_metal_w8a8.mm): a library of its own with ggml-common.h's blocks,
     # compiled on first use where the tensor API runs.
     set(TSG_W8A8_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_w8a8.metal")
@@ -580,6 +568,20 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_experts.mm "${TSG_PROMPT_EXPERTS_INC}")
     set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC}")
+    # The products of a decode or verify step on the tensor API (tsg_metal_step.mm): a library of its own too.
+    set(TSG_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_tile.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_dense.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_rows.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_ngram.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_blocks.metal")
+    set(TSG_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_source.inc")
+    string(REPLACE ";" "\\;" TSG_STEP_FILES_ARG "${TSG_STEP_FILES}")
+    add_custom_command(OUTPUT "${TSG_STEP_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_STEP_INC} -DVAR=kTsgStepSource -DMPP=1
+                "-DFILES=${TSG_STEP_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_STEP_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal step kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_step.mm "${TSG_STEP_INC}")
+    set_source_files_properties(tsg_metal_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_STEP_INC}")
     # Grouped-query attention on the tensor API (tsg_metal_gqa_attn.mm): a library of its own too.
     set(TSG_GQA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gqa_attn.metal")
     set(TSG_GQA_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gqa_attn_source.inc")
@@ -590,9 +592,39 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal grouped-query attention kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gqa_attn.mm "${TSG_GQA_INC}")
     set_source_files_properties(tsg_metal_gqa_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GQA_INC}")
+    # Attention without a mask on the tensor API (tsg_metal_full_attn.mm): a library of its own too.
+    set(TSG_FULL_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_full_attn.metal")
+    set(TSG_FULL_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_full_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_FULL_ATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_FULL_ATTN_INC} -DVAR=kTsgFullAttnSource -DMPP=1
+                "-DFILES=${TSG_FULL_ATTN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_FULL_ATTN_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal full attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_full_attn.mm "${TSG_FULL_ATTN_INC}")
+    set_source_files_properties(tsg_metal_full_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_FULL_ATTN_INC}")
+    # The attention of a prompt's rows on the tensor API (tsg_metal_prompt_attn.mm): a library of its own too.
+    set(TSG_PROMPT_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_attn.metal")
+    set(TSG_PROMPT_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_PROMPT_ATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_ATTN_INC} -DVAR=kTsgPromptAttnSource -DMPP=1
+                "-DFILES=${TSG_PROMPT_ATTN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_ATTN_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal prompt attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_attn.mm "${TSG_PROMPT_ATTN_INC}")
+    set_source_files_properties(tsg_metal_prompt_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_ATTN_INC}")
+    # The pools an index picks for them on the tensor API (tsg_metal_prompt_picks.mm): a library of its own too.
+    set(TSG_PROMPT_PICKS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_picks.metal")
+    set(TSG_PROMPT_PICKS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_picks_source.inc")
+    add_custom_command(OUTPUT "${TSG_PROMPT_PICKS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_PICKS_INC} -DVAR=kTsgPromptPicksSource -DMPP=1
+                "-DFILES=${TSG_PROMPT_PICKS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_PICKS_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal prompt index kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_picks.mm "${TSG_PROMPT_PICKS_INC}")
+    set_source_files_properties(tsg_metal_prompt_picks.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_PICKS_INC}")
     # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
-    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm)
-    set_source_files_properties(tsg_metal_stream.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm tsg_metal_encoder.mm)
+    set_source_files_properties(tsg_metal_stream.mm tsg_metal_encoder.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
     set_source_files_properties(tsg_metal_kq.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_KQ_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
@@ -617,17 +649,36 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal graph-op kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_graph_ops.mm "${TSG_GRAPHOPS_INC}")
     set_source_files_properties(tsg_metal_graph_ops.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GRAPHOPS_INC}")
-    # A gated delta-net layer's decode step over several sequences (tsg_metal_gdn.mm): ggml-metal's convolution and scan
-    # arithmetic over each sequence's own window and state, compiled with ggml-metal's options.
-    set(TSG_GDN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_decode.metal")
-    set(TSG_GDN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gdn_decode_source.inc")
-    add_custom_command(OUTPUT "${TSG_GDN_INC}"
-        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GDN_INC} -DVAR=kTsgGdnDecodeSource -DGGML_COMMON=${TSM_GGML_COMMON}
-                "-DFILES=${TSG_GDN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        DEPENDS ${TSG_GDN_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        COMMENT "Embedding TensorSharp's Metal batched delta-net decode kernels")
-    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn.mm "${TSG_GDN_INC}")
-    set_source_files_properties(tsg_metal_gdn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_INC}")
+    # A gated delta-net layer's whole mixer in a step of few rows, and a verify window's commit (tsg_metal_gdn_step.mm).
+    set(TSG_GDN_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_step.metal")
+    set(TSG_GDN_STEP_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gdn_step_source.inc")
+    add_custom_command(OUTPUT "${TSG_GDN_STEP_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GDN_STEP_INC} -DVAR=kTsgGdnStepSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_GDN_STEP_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_GDN_STEP_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal delta-net step kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn_step.mm "${TSG_GDN_STEP_INC}")
+    set_source_files_properties(tsg_metal_gdn_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_STEP_INC}")
+    # The attention of a step of few rows, every sequence's at once (tsg_metal_step_attn.mm).
+    set(TSG_STEP_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_attn.metal")
+    set(TSG_STEP_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_STEP_ATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_STEP_ATTN_INC} -DVAR=kTsgStepAttnSource -DMPP=1
+                "-DFILES=${TSG_STEP_ATTN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_STEP_ATTN_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal step attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_step_attn.mm "${TSG_STEP_ATTN_INC}")
+    set_source_files_properties(tsg_metal_step_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_STEP_ATTN_INC}")
+    # A DFlash2 drafter's convolutions and its walk through the candidates (tsg_metal_draft.mm).
+    set(TSG_DRAFT_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_draft.metal")
+    set(TSG_DRAFT_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_draft_source.inc")
+    add_custom_command(OUTPUT "${TSG_DRAFT_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_DRAFT_INC} -DVAR=kTsgDraftSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_DRAFT_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_DRAFT_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal drafter kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_draft.mm "${TSG_DRAFT_INC}")
+    set_source_files_properties(tsg_metal_draft.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DRAFT_INC}")
     # A decode step's attention over several sequences (tsg_metal_decode_attn.mm): ggml-metal's own few-query kernel, its
     # source embedded as it is and called for each sequence from TensorSharp's kernels.
     set(TSG_GGML_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src/ggml-metal")

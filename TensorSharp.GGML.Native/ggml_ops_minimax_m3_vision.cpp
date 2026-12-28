@@ -170,7 +170,7 @@ namespace
 
         // Local allocator: the [patches, 6144] activations are returned before the
         // language model runs again.
-        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+        ggml_gallocr_t galloc = new_graph_allocator(g_backend);
         if (galloc == nullptr || !ggml_gallocr_alloc_graph(galloc, graph))
         {
             if (galloc != nullptr)

@@ -24,6 +24,7 @@ namespace InferenceWeb.Tests;
 /// stage S10 deleted it: <see cref="MiniMaxH3ImageGoldens"/>) with ComfyUI's tiling and blending, at the batch sizes the legacy
 /// graph could not hold off ggml_cuda's fused path, one program a row, plans replayed and released.
 /// </summary>
+[Collection(MetalStepKernelTests.Serial)]
 public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
 {
     /// <summary>Enough blocks that a row of 11 tiles overflows the legacy graph's node budget off the fused path.</summary>
@@ -39,13 +40,14 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
 
     private static void Pin(BackendType backend) => GgmlBasicOps.EnsureBackendAvailable(TestGates.GgmlBackendTypeOf(backend));
 
-    private void AssertSamePixels(RgbImage want, RgbImage got, string what)
+    /// <param name="apart">The most a value may be off; 0: the same bits.</param>
+    private void AssertSamePixels(RgbImage want, RgbImage got, string what, float apart = 0)
     {
         Assert.Equal(want.Width, got.Width);
         Assert.Equal(want.Height, got.Height);
         int differ = 0, first = -1;
         for (int i = 0; i < want.Pixels.Length; i++)
-            if (BitConverter.SingleToInt32Bits(want.Pixels[i]) != BitConverter.SingleToInt32Bits(got.Pixels[i]))
+            if (BitConverter.SingleToInt32Bits(want.Pixels[i]) != BitConverter.SingleToInt32Bits(got.Pixels[i]) && !(Math.Abs(want.Pixels[i] - got.Pixels[i]) <= apart))
             {
                 if (first < 0) first = i;
                 differ++;
@@ -57,19 +59,22 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
     }
 
     /// <summary>A frozen case's canvas through the runtime decoder on <paramref name="backend"/>, held to the legacy pixels
-    /// frozen for it (byte for byte on the lane they were frozen on).</summary>
+    /// frozen for it: byte for byte on the lane they were frozen on, which on ggml_metal is ggml-metal's kernels; with TensorSharp's
+    /// (<see cref="GgmlMetalStepKernels"/>), whose products round another way, as another lane's.</summary>
     private MiniMaxH3ImageVaeCodec VerifyFrozen(BackendType backend, MiniMaxH3ImageVaeFixture fx, string name, int batchLimit = MiniMaxH3ImageVaeCodec.MaxBatch)
     {
         Pin(backend);
         MiniMaxH3ImageGoldens.VaeCase c = Array.Find(MiniMaxH3ImageGoldens.VaeCases, v => v.Name == name)!;
         Assert.Equal(c.Blocks, fx.Blocks);
         float[] latent = MiniMaxH3ImageGoldens.NormalizedLatent(c.LatentH, c.LatentW, c.Seed);
+        if (backend == BackendType.GgmlMetal)
+            using (new MetalStepParts(0))
+            using (var frozen = new MiniMaxH3ImageVaeCodec(fx.VaePath, backend) { BatchLimit = batchLimit })
+                Check(frozen);
         var codec = new MiniMaxH3ImageVaeCodec(fx.VaePath, backend) { BatchLimit = batchLimit };
         try
         {
-            RgbImage got = codec.Decode(latent, c.LatentH, c.LatentW);
-            MiniMaxH3ImageGoldens.Check(name, MiniMaxH3ImageGoldens.LaneKey(backend), MiniMaxH3ImageGoldens.FileSha(fx.VaePath),
-                new[] { got.Pixels }, 3e-3, output.WriteLine);
+            Check(codec, otherKernels: backend == BackendType.GgmlMetal);
             return codec;
         }
         catch
@@ -77,6 +82,10 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
             codec.Dispose();
             throw;
         }
+
+        void Check(MiniMaxH3ImageVaeCodec decoder, bool otherKernels = false)
+            => MiniMaxH3ImageGoldens.Check(name, MiniMaxH3ImageGoldens.LaneKey(backend), MiniMaxH3ImageGoldens.FileSha(fx.VaePath),
+                new[] { decoder.Decode(latent, c.LatentH, c.LatentW).Pixels }, 3e-3, output.WriteLine, otherKernels);
     }
 
     /// <summary>A row of 11 tiles (a 2048-pixel-wide canvas) is one program on ggml_cpu, whose graph the legacy decoder could
@@ -149,8 +158,10 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
     }
 
     /// <summary>A row longer than the batch limit takes two programs (the limit and the rest), both cached, and decodes as
-    /// the legacy decoder did with the same limit. (Off ggml_cuda a row's pixels do not depend on its split; on ggml_cuda
-    /// cuDNN's batched attention plans by batch, so they do, for both decoders alike.)</summary>
+    /// the legacy decoder did with the same limit. (Off ggml_cuda a row's pixels do not depend on its split, but on
+    /// ggml_metal for a rounding here and there: TensorSharp's kernels add a product's terms in tiles that go by its rows, and a last bit
+    /// decides now and then which half an operand of the next product becomes. On ggml_cuda cuDNN's batched attention plans by batch,
+    /// so they do, for both decoders alike.)</summary>
     [PinnedGgmlServesFact(MiniMaxH3ImageFamily.ArchitectureId)]
     public void ARowSplitAcrossProgramsDecodesAsTheLegacyDecoderSplitTheSameWay()
     {
@@ -164,7 +175,7 @@ public sealed class MiniMaxH3ImageVaeCodecTests(ITestOutputHelper output)
         Assert.Equal(2, split.Compiles);
         if (backend == BackendType.GgmlCuda) return;
         using var whole = new MiniMaxH3ImageVaeCodec(fx.VaePath, backend);
-        AssertSamePixels(want, whole.Decode(latent, c.LatentH, c.LatentW), $"{backend} 11 tiles in one program");
+        AssertSamePixels(want, whole.Decode(latent, c.LatentH, c.LatentW), $"{backend} 11 tiles in one program", backend == BackendType.GgmlMetal ? 2e-4f : 0);
     }
 
     /// <summary>Released workspaces and device copies are made again by the next decode, to the same pixels; the latent's

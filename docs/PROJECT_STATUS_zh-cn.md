@@ -139,9 +139,9 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   Gemma 4 模型的 MLX 逐算子入口、直连 CUDA 引擎的分片加载器，以及 V4.1 模型中仅属于 DeepSeek V4 的成员。默认路径没有任何变化。
   下列环境变量随其选择的路径一并移除，现在设置会让服务端或 CLI 在启动时报错并给出建议（`RemovedEnvironmentVariables`）：
   `TS_SPEC_TURNS`、`TS_MLX_GDN_ROWS_FUSED`、`TS_HOST_MOE_VERIFY`、`TS_SWA_DECODE_FLAT`、`TS_PREFILL_LEARNED_STEP_CAP`、
-  `TS_INKLING_SPLIT_ROWS`、`TS_INKLING_CAPTURE_ALL`、`TS_MPS_CONV_STAGED`，以及十七个重复拼写（报错信息会给出保留的名字）：
+  `TS_INKLING_SPLIT_ROWS`、`TS_INKLING_CAPTURE_ALL`、`TS_MPS_CONV_STAGED`，以及十五个重复拼写（报错信息会给出保留的名字）：
   `TS_GGML_CUDA_BATCHED_DECODE_ATTN`、`TS_GGML_CUDA_BATCHED_KV_STORES`、`TS_Q4E_CUDA_HC_READ` / `_HC_PIPELINE` /
-  `_HC_ASYNC_TILES` / `_FAST_SLOT_RESET` / `_LAZY_REC_STATE` / `_GREEDY_PREFILL`、八个 prefill 功能的 `TS_Q4E_CUDA_` 拼写
+  `_HC_ASYNC_TILES` / `_GREEDY_PREFILL`、八个 prefill 功能的 `TS_Q4E_CUDA_` 拼写
   （`GDN_PREFILL`、`GDN_PREFILL_NORM`、`PREFILL_CAUSAL_CONV`、`PREFILL_CONV_L2_NORM`、`GDN_PACKED_PREFILL`、
   `GDN_PACKED_RAGGED_PREFILL`、`SPARSE_PREFILL`、`PREFILL_JOIN`：请使用 `TS_GGML_CUDA_<功能>`）和 `TS_WAN_VAE_CUDNN_CONV`
   （请使用 `TS_VAE_CUDNN_CONV`）。`TENSOR_PARALLELISM_PLAN.md` 与各模型卡片中关于已移除引擎的章节已删除；放置方式的设计记录见
@@ -426,7 +426,7 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   - `TS_BATCHED_N1_FAST_PATH`（单个请求总在模型支持处走融合单序列 decode）、`TS_FUSED_LAYER_PREFILL` 与
     `TS_GEMMA4_FORCE_UNFUSED`（融合逐层 prefill 总在后端支持处运行）、`TS_PAGED_ATTN_KERNEL`（Mistral 3 与
     Hunyuan Dense 在 GGML 后端走原生分页注意力，其他后端走托管实现）以及 `TS_STRUCTURED_STREAM_BUFFER`
-    （`json_object` 流式输出，只有 `json_schema` 缓冲整个响应）；
+    （结构化回复流式输出，只有语法不从首个 token 起生效、或可能不以完整对象结束的 `json_schema` 回复才缓冲整个响应）；
   - `TS_RETAINED_FUSED_CACHE` 与 `TS_PREFIX_CHECKPOINTS`：它们是 `TS_RETAINED_FUSED_CACHE_MAX=0` 与
     `TS_PREFIX_CHECKPOINTS_MAX=0` 的第二种写法，后两者分别关闭结束状态保留与共享前缀检查点；
   - `TS_GEMMA4_BATCHED_CAPS`：Gemma 4 的批量 decode（现为共享解码运行时的批处理图步骤）始终覆盖

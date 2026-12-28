@@ -116,6 +116,13 @@ namespace TensorSharp.Runtime.Scheduling
                     "({Policy}); a step that reaches such a group takes it whole, past the prefill chunk beside decode steps, " +
                     "so a request answers the same alone and beside others",
                     mediaSteps);
+            if (model is IUnifiedBatchModel rounds)
+            {
+                _scheduler.SetSequenceRoundRows(() => rounds.SequenceRoundRows);
+                _scheduler.SetSharedPromptStepRows(() => rounds.SharedPromptStepRows);
+            }
+            _scheduler.SetStepsAreShared(() => ExecutionPlanner.PlanAdmission(ExecutionCapabilities.ForAdmission(model), ExecutionOptions).Route
+                == AdmissionRoute.Slots);
             int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
             int alonePrefill = (model as IUnifiedBatchModel)?.PromptStepsAloneChunk ?? 0;
             if (canonicalPrefill > 0)
@@ -226,8 +233,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// Whether the step loop may run right now, or null for "always".
         ///
         /// <para>
-        /// Consulted on the worker thread between two steps, which is the one place
-        /// where no command buffer is in flight. A closed gate parks the loop there:
+        /// Consulted on the worker thread between two steps. A closed gate parks the loop
+        /// there, once what the last step left queued for the GPU has run
+        /// (<see cref="IUnifiedBatchModel.FinishQueuedWork"/>): no command buffer is in flight,
         /// nothing is scheduled, nothing is submitted to the GPU, and the sequences keep
         /// their place and their cache until it opens. It exists for iOS, where an app
         /// that is not frontmost may not submit GPU work and ggml-metal treats a refused
@@ -396,10 +404,51 @@ namespace TensorSharp.Runtime.Scheduling
                 _executor.ReclaimLentLogits();
                 // Slice after slice re-takes the lock: a request preparing its media goes first.
                 YieldToGpuLockWaiters();
-                lock (_model.GpuComputeLock)
-                    more = unified?.RunIdleSlice() == true || _executor.RadixCache?.SaveNextPiece() == true;
+                try
+                {
+                    lock (_model.GpuComputeLock)
+                        more = unified?.RunIdleSlice() == true || _executor.RadixCache?.SaveNextPiece() == true;
+                }
+                catch (Exception ex)
+                {
+                    // No request waits for it, and one that needs the device meets the failure itself, as its own error. Thrown on, it
+                    // ended the worker thread, and the process with it.
+                    _logger.LogError(ex, "The work done between requests failed; it goes on after the next one.");
+                    return;
+                }
                 Interlocked.Increment(ref _idleSlicesRun);
                 if (!more) return;
+            }
+        }
+
+        private void ReleaseHeldOverShortage(PrefixCache.PrefixCacheCoordinator cache)
+        {
+            try
+            {
+                lock (_model.GpuComputeLock)
+                    cache.ReleaseHeldOverShortage();
+            }
+            catch (Exception ex)
+            {
+                // (As in RunIdleWork: no request waits for it.)
+                _logger.LogError(ex, "What the prefix cache held over a shortage of memory could not be released while nothing ran.");
+            }
+        }
+
+        /// <summary>No step follows soon, so nothing goes ahead of what the last one left queued for the device, and a host
+        /// that takes the GPU away (<see cref="ComputeGate"/>) must not find it still to be submitted.</summary>
+        private void FinishQueuedWork()
+        {
+            if (_model is not IUnifiedBatchModel unified) return;
+            try
+            {
+                lock (_model.GpuComputeLock)
+                    unified.FinishQueuedWork();
+            }
+            catch (Exception ex)
+            {
+                // (As in RunIdleWork: every reply is out, and the next request that uses the device is told.)
+                _logger.LogError(ex, "The device did not finish what the last step had left queued for it.");
             }
         }
 
@@ -678,25 +727,34 @@ namespace TensorSharp.Runtime.Scheduling
                 // If there's nothing in flight, block on command channel.
                 if (_scheduler.RunningCount == 0 && _scheduler.WaitingCount == 0)
                 {
+                    if (!_commands.Reader.TryPeek(out _)) FinishQueuedWork();
                     RunIdleWork();
                     try
                     {
                         // Wait for at least one command to arrive.
-                        if (!_commands.Reader.WaitToReadAsync(_shutdownCts.Token).AsTask().GetAwaiter().GetResult())
+                        Task<bool> command = _commands.Reader.WaitToReadAsync(_shutdownCts.Token).AsTask();
+                        // What the prefix cache holds over a shortage of memory for turns expected within moments goes when none came.
+                        if (_executor.RadixCache is { HoldsOverShortage: true } cache
+                            && Task.WaitAny([command], cache.LiveConversationMs) < 0
+                            && Volatile.Read(ref _computeGate) is not { IsOpen: false })
+                            ReleaseHeldOverShortage(cache);
+                        if (!command.GetAwaiter().GetResult())
                             break;
                     }
                     catch (OperationCanceledException) { break; }
                     continue;
                 }
 
-                // Not while the host says the GPU is not ours. Between steps, so no
-                // command buffer is in flight when the loop parks; and BEFORE Schedule,
+                // Not while the host says the GPU is not ours. Between steps, and behind
+                // what the last one left queued, so no command buffer is in flight when
+                // the loop parks; and BEFORE Schedule,
                 // so nothing is admitted or preempted on the strength of a step that is
                 // not about to run. Commands that queue while the loop is held (an Abort,
                 // a Submit) are drained at the top of the next pass, before the step they
                 // would have changed.
                 if (Volatile.Read(ref _computeGate) is ComputeGate gate && !gate.IsOpen)
                 {
+                    FinishQueuedWork();
                     Interlocked.Increment(ref _stepsHeldByGate);
                     try { gate.Wait(_shutdownCts.Token); }
                     catch (OperationCanceledException) { break; }
@@ -761,6 +819,7 @@ namespace TensorSharp.Runtime.Scheduling
                     try
                     {
                         results = _executor.ExecuteStep(output);
+                        if (_scheduler.AnswersWaitForTheDevice) (_model as IUnifiedBatchModel)?.FinishQueuedWork();
                     }
                     catch (Exception ex)
                     {
@@ -771,11 +830,16 @@ namespace TensorSharp.Runtime.Scheduling
                     long stepTicks = sw.ElapsedTicks;
                     Interlocked.Increment(ref _totalStepsRun);
                     Interlocked.Add(ref _totalForwardTicks, stepTicks);
+                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, BatchExecutor.NothingRan(results),
+                        BatchExecutor.AnAnswerLacksRoom(results));
                     RecordStepMetrics(output, stepTicks);
                     RecordInterTokenLatency(results, output);
 
                     // Post-step: emit tokens, detect stop conditions, finish sequences.
                     ApplyResults(results, output);
+                    if (results.Exists(result => result.IsNoOp || result.SlotUnavailable))
+                        _scheduler.TakeBackWhatWaitersHold(output, _executor.HandBackAdoptedState,
+                            results.Find(result => result.IsNoOp && !result.SlotUnavailable)?.Sequence);
 
                     // Notify the model about sequences whose per-request state can
                     // now be reclaimed (finished, preempted, errored). Hybrid
@@ -1758,14 +1822,23 @@ namespace TensorSharp.Runtime.Scheduling
                     Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
                 return null;
             }
-            solo.UseSchedulerSoloStep(Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
+            int own = Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens);
+            solo.UseSchedulerSoloStep(own);
             int step = solo.PreferredSoloPrefillTokens(0, int.MaxValue / 2);
+            if (step <= 0 && solo.TakesPromptHeads)
+            {
+                scheduler.SetSoloPrefillPolicy(solo);
+                logger.LogInformation(
+                    "Lone prompts prefill in the scheduler's steps of up to {Tokens} tokens, a long one's first tokens ahead of them " +
+                    "while the model reads its table for the others; TS_SCHED_SOLO_PREFILL_CHUNK sets steps without that part " +
+                    "(bounded by TS_SCHED_MAX_BATCHED_TOKENS)", own);
+                return solo;
+            }
             if (step <= 0)
             {
                 logger.LogInformation(
                     "The model has no lone-prompt step of its own here (its prefill does not pipeline across devices); " +
-                    "lone prompts prefill in the scheduler's steps of up to {Tokens} tokens",
-                    Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
+                    "lone prompts prefill in the scheduler's steps of up to {Tokens} tokens", own);
                 return null;
             }
             scheduler.SetSoloPrefillPolicy(solo);

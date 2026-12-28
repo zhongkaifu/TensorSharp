@@ -150,6 +150,9 @@ namespace TensorSharp.Models
                 InvalidateTensorDeviceCache(carried);
             }
             int[] carriedAt = carriedLanes.ToArray();
+            // One head product for every lane: over the widest part of the vocabulary any of them drafts from.
+            int part = ProgramDraftPart(lanes[0].DraftPart);
+            for (int j = 1; j < m; j++) part = WiderDraftPart(part, ProgramDraftPart(lanes[j].DraftPart));
             _dflashLanes = lanes;
             _dflashLaneAnchors = (int[])anchors.Clone();
             CachedGraph graph = null;
@@ -157,8 +160,8 @@ namespace TensorSharp.Models
             try
             {
                 graph = RunTraced(m * b, slots, first, counts, starts, replayable: b <= SmallChunkRows, snapshots: false, attentionFloor: 0,
-                    step => EmitDFlashBlockLanes(step, embedded, carried, carriedAt), out StepOutputs outputs, out owned,
-                    shape: DFlashLanesShape + m + (mc == m ? "" : ":c" + key), advanceInputs: mc > 0 ? new[] { embedded, carried } : new[] { embedded });
+                    step => EmitDFlashBlockLanes(step, embedded, carried, carriedAt, part), out StepOutputs outputs, out owned,
+                    shape: DFlashLanesShape + m + DraftPartShape(part) + (mc == m ? "" : ":c" + key), advanceInputs: mc > 0 ? new[] { embedded, carried } : new[] { embedded });
                 if (graph == null) return false;   // a trace the lowering does not express: nothing ran
                 // Each output is a run of every lane's values of one position or more, positions in order (row e * m + j is
                 // lane j's position e): the ids' outputs, then the confidences'.
@@ -193,6 +196,7 @@ namespace TensorSharp.Models
                 _dflashLanes = null;
             }
             BatchedBlockDrafts++;
+            if (part >= 0) DraftPartBlocks += m;
             return true;
         }
 
@@ -201,9 +205,10 @@ namespace TensorSharp.Models
         /// <paramref name="carriedLanes"/> into their rings (the other lanes' rings hold theirs: a batched verify wrote them),
         /// then the draft layers over [anchor, MASK x (b-1)] of every lane at its positions p .. p + b - 1 (each lane's K/V rows
         /// into its ring, its queries over its ring under its mask), then the head over each lane's rows 1 .. b - 1 in position
-        /// order. Its outputs (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences.
+        /// order, scoring part <paramref name="part"/> of the vocabulary (-1: all of it). Its outputs
+        /// (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences.
         /// </summary>
-        private StepOutputs EmitDFlashBlockLanes(GraphStep step, Tensor embedded, Tensor carried, int[] carriedLanes)
+        private StepOutputs EmitDFlashBlockLanes(GraphStep step, Tensor embedded, Tensor carried, int[] carriedLanes, int part = -1)
         {
             DFlashConfig cfg = DFlashSettings;
             string prefix = DFlashConfig.WeightPrefix;
@@ -245,8 +250,10 @@ namespace TensorSharp.Models
                 int lane = j;
                 carryRows[j] = carryOf[j] >= 0 ? DFlashRingRowsInput(step, 1, lane, offset: -1) : -1;
                 blockRows[j] = DFlashRingRowsInput(step, b, lane);
-                masks[j] = DFlashBlockMaskInputs(step, b, lane, () => _dflashLanes[lane].SlotPositions);
+                masks[j] = DFlashBlockMaskInputs(step, b, lane, () => _dflashLanes[lane].Held);
             }
+            // A lane whose ring takes its carried row here writes twice, which the block's region has no room for.
+            int[] spans = mc == 0 ? DFlashRingSpanInputs(step, b, lane => _dflashLanes[lane].Held) : null;
             // The convolution's taps reach back up to taps - 1 rows; the rows before each lane's block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1) * m], hidden, (long)(cfg.ConvKernelSize - 1) * m) : -1;
@@ -270,9 +277,7 @@ namespace TensorSharp.Models
                     attnTaps = step.MatMul(names[DfAttnConvProj], h);
                     h = EmitDFlashConv(step, h, attnTaps, names[DfAttnConvBase], side: 0, b, zeros, m);
                 }
-                int q = EmitDFlashHeads(step, names[DfAttnQ], names[DfAttnQBias], h, heads, rows, names[DfAttnQNorm]);
-                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, rows, names[DfAttnKNorm]);
-                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], h), hd, kvHeads, rows);
+                (int q, int k, int v) = EmitDFlashBlockHeads(step, il, h, rows, spans, blockRows, lane => (_dflashLanes[lane].K, _dflashLanes[lane].V));
                 var laneRings = new int[2 * m];
                 for (int j = 0; j < m; j++)
                 {
@@ -316,7 +321,9 @@ namespace TensorSharp.Models
                     fa = fa < 0 ? attended : step.Op(GraphOp.Concat, [fa, attended], [2]);
                 }
                 if (attendRegion) step.EndFused(stackalloc[] { fa });
-                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, rows));
+                fa = step.Reshape(fa, (long)heads * hd, rows);
+                if (spans != null) step.EndFused(stackalloc[] { fa });
+                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], fa);
                 if (cfg.HasConv) attn = EmitDFlashConv(step, attn, attnTaps, names[DfAttnConvBase], side: 1, b, zeros, m);
                 x = step.Op(GraphOp.Add, attn, x);
 
@@ -346,11 +353,11 @@ namespace TensorSharp.Models
                     step.RewriteInput(anchorsAt, _dflashLaneAnchors);
                     return true;
                 });
-                draft = EmitDFlashSelector(step, headRows, gamma, m, anchorsAt);
+                draft = EmitDFlashSelector(step, headRows, gamma, m, anchorsAt, part: part);
             }
             else
             {
-                draft = EmitDFlashTop1(step, headRows, gamma * m);
+                draft = EmitDFlashTop1(step, headRows, gamma * m, part: part);
             }
             return new StepOutputs { Logits = -1, Final = -1, Hidden = -1, Draft = draft };
         }

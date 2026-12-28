@@ -183,6 +183,58 @@ public class Qwen3VLRuntimeTests : IDisposable
         Assert.True(RelL2(scalar, graphs) > 1e-4, "the table did not change the rotation of the media rows");
     }
 
+    /// <summary>
+    /// A history cut back to rows before its picture goes on as text that never saw one: the rows to come rotate at their own
+    /// index again. Cut back to rows behind the picture, it goes on with the picture's offset. (It kept the picture's offset
+    /// whatever was cut: another question over the same system prompt was answered with every new row rotated a few places early.)
+    /// </summary>
+    [Theory]
+    [InlineData(4, true)]
+    [InlineData(4, false)]
+    [InlineData(MediaAt, true)]
+    [InlineData(MediaAt + MediaRows, true)]
+    [InlineData(MediaAt + MediaRows + 3, true)]
+    [InlineData(MediaAt + MediaRows + 3, false)]
+    public void AHistoryCutBackRotatesAsItsRowsDid(int kept, bool graphs)
+    {
+        using var kv = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture();
+        int[] more = Enumerable.Range(0, 9).Select(i => 60 + (i * 11) % 150).ToArray();
+        bool picture = kept > MediaAt;
+        float[] media = Random(MediaRows * Hidden, 1);
+
+        Qwen3VLModel Load()
+        {
+            var model = Assert.IsType<Qwen3VLModel>(ModelBase.Create(path, Backend));
+            model.GraphLoweringEnabled = graphs;
+            return model;
+        }
+
+        float[] expected;
+        using (Qwen3VLModel fresh = Load())
+        {
+            if (picture)
+            {
+                ((IMRoPEPositionSink)fresh).SetMRoPEPositions(Table()[..(3 * kept)]);
+                fresh.SetVisionEmbeddings(Rows(fresh, media, taps: null), MediaAt);
+            }
+            fresh.Forward(Prompt[..kept]);
+            expected = (float[])fresh.Forward(more).Clone();
+        }
+
+        using Qwen3VLModel model = Load();
+        ((IMRoPEPositionSink)model).SetMRoPEPositions(Table());
+        model.SetVisionEmbeddings(Rows(model, media, taps: null), MediaAt);
+        model.Forward(Prompt);
+        Assert.Equal(-4, model.ActiveRopeDelta);
+        model.TruncateKVCache(kept);
+        Assert.Equal(picture ? -4 : 0, model.ActiveRopeDelta);
+        float[] actual = model.Forward(more);
+        // (The managed products of up to 8 rows round otherwise than those of the 24: 1.6e-4 measured. With the picture's offset the
+        // rows before it gave 0.29.)
+        Assert.True(RelL2(actual, expected) <= 1e-3, $"{kept} rows kept: relL2 {RelL2(actual, expected):E2}");
+    }
+
     /// <summary>Routed experts on the host (--cpu-moe), on one device and on whole-layer stages, answer as the experts on
     /// the device.</summary>
     [Theory]

@@ -7,6 +7,8 @@
 using System.Runtime.InteropServices;
 
 using TensorSharp;
+using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -159,7 +161,29 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
     [InlineData("dflash-wide")]
-    public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant) => DraftsMatch(BackendType.GgmlMetal, variant);
+    // Heads that its step attention takes (GraphFusion.RingStepAttention).
+    [InlineData("dflash@128")]
+    [InlineData("dflash2@128")]
+    [InlineData("dflash-perlayer@128")]
+    public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant)
+    {
+        GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
+        long attentions = executor.RegionsServed(GraphFusion.RingStepAttention);
+        // By default the graph's dense products run on TensorSharp's kernels and the per-op drafter's on ggml's: past 16 rows both
+        // round their operands to halves, but not to the same ones.
+        DraftsMatch(BackendType.GgmlMetal, variant, ringTolerance: 1e-3);
+        Assert.Equal(variant.EndsWith("@128", StringComparison.Ordinal) && GgmlMetalStepKernels.AttentionAvailable, executor.RegionsServed(GraphFusion.RingStepAttention) > attentions);
+        int parts = GgmlMetalStepKernels.Parts;
+        try
+        {
+            GgmlMetalStepKernels.Parts = 0;
+            DraftsMatch(BackendType.GgmlMetal, variant);
+        }
+        finally
+        {
+            GgmlMetalStepKernels.Parts = parts;
+        }
+    }
 
     [MlxTheory]
     [InlineData("dflash")]
@@ -252,12 +276,9 @@ public sealed class GraphBlockDraftTests : IDisposable
             { DecodeAdvanceDisabled = true, GraphBlockDraftOnMetalForTests = true };
         string label = $"{backend} {variant}";
         int recorded = 0, built = 0, moved = 0;
-        // The first request runs past position 40; the second starts again at 9, after another state's buffers changed.
+        // The first request runs past position 40; the second starts again at 9.
         List<string> mismatches = DraftBitwise(kept, traced, new[] { 21, 9 },
-            beforeRequest: request =>
-            {
-                if (request == 1) Interlocked.Increment(ref StandardDecoderModel.RecurrentState.BindingChanges);
-            },
+            beforeRequest: null,
             afterPrompt: request =>
             {
                 // (The prompt's rows reach the ring in one program of their width; the server's prompt step writes them itself.)
@@ -350,12 +371,25 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-k4b16")]
     public void DFlashConvRegionDraftsAsItsOpsOnDirectCuda(string variant) => ConvRegionDraftsAsItsOps(BackendType.Cuda, variant);
 
+    /// <summary>ggml_metal's node for them (tsg_metal_draft.h) in the drafter's graph program.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dflash2")]
+    [InlineData("dflash2-k4b5")]
+    [InlineData("dflash2-k2b2")]
+    [InlineData("dflash2-k4b16")]
+    public void DFlashConvRegionDraftsAsItsOpsOnMetal(string variant)
+    {
+        long before = GgmlMetalStepKernels.Nodes;
+        ConvRegionDraftsAsItsOps(BackendType.GgmlMetal, variant);
+        Assert.True(GgmlMetalStepKernels.Nodes > before, $"{variant}: no convolution ran on the region's kernel");
+    }
+
     private void ConvRegionDraftsAsItsOps(BackendType backend, string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
-        using var region = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft);
-        using var ops = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { DFlashConvRegionsDisabledForTests = true };
+        using var region = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true };
+        using var ops = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true, DFlashConvRegionsDisabledForTests = true };
         string label = $"{backend} {variant}";
         Assert.True(region.DFlashSettings.HasConv, $"{label}: the drafter has no convolution");
         List<string> mismatches = DraftBitwise(region, ops, new[] { 21, 9 });
@@ -1301,10 +1335,13 @@ public sealed class GraphBlockDraftTests : IDisposable
         string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "q35-dense.gguf"));
         int hidden = Qwen35DenseSyntheticModelBuilder.Hidden;
         string path = Path.Combine(_dir, variant + ".gguf");
+        // {variant}@{heads' width}
+        int headDim = 64;
+        if (variant.IndexOf('@') is int split and > 0) (variant, headDim) = (variant[..split], int.Parse(variant[(split + 1)..]));
         string draft = variant switch
         {
-            "dflash" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16),
-            "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true),
+            "dflash" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16, headDim: headDim),
+            "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true, headDim: headDim),
             "dflash2-q8" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, slidingWindow: 16, dflash2: true,
                 codebookType: SyntheticGguf.GgmlType.Q8_0),
             // Every matrix in a block format, as ggml_metal's fused selector binds them.
@@ -1327,9 +1364,9 @@ public sealed class GraphBlockDraftTests : IDisposable
             "dflash-perlayer" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, layers: 3, slidingWindow: 16,
                 perLayer: new Qwen4ExpSyntheticModelBuilder.DFlashLayout
                 {
-                    Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { 32, 0, 0, 0 },
+                    Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { headDim / 2, 0, 0, 0 },
                     ContextLength = 48, MaskSlots = true,
-                }),
+                }, headDim: headDim),
             // A 128-row ring the test's positions never wrap, its lone blocks attending only the slots written so far
             // (StandardDecoderModel.DFlashRingAttentionSlots, with a 16-position granule: DraftsMatch), against the per-op drafter's
             // whole ring.
@@ -1348,7 +1385,8 @@ public sealed class GraphBlockDraftTests : IDisposable
 
     /// <summary>The graph drafter on <paramref name="backend"/> against the per-op drafter on <paramref name="reference"/>
     /// (the same backend unless named).</summary>
-    private void DraftsMatch(BackendType backend, string variant, BackendType? reference = null, bool ringKernel = true)
+    private void DraftsMatch(BackendType backend, string variant, BackendType? reference = null, bool ringKernel = true,
+        double ringTolerance = RingTolerance)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
@@ -1381,7 +1419,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         var mismatches = new List<string>();
         double worstConfidence = 0, worstRing = 0;
         int partings = 0;
-        worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, "prompt", mismatches));
+        worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, "prompt", mismatches, ringTolerance));
 
         for (int cycle = 0; cycle < Cycles; cycle++)
         {
@@ -1413,7 +1451,7 @@ public sealed class GraphBlockDraftTests : IDisposable
                     partings++;
                 break;
             }
-            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} draft", mismatches));
+            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} draft", mismatches, ringTolerance));
 
             // Verify [last, drafts] on the trunk and keep an accept count that walks 0 .. gamma, so the catch-ups take
             // every width (the tokens kept are the window's whatever the trunk predicted: the drafters see one stream).
@@ -1428,7 +1466,7 @@ public sealed class GraphBlockDraftTests : IDisposable
             Array.Copy(pending, catchUp, feat);
             Array.Copy(hWindow, 0, catchUp, feat, (long)accepted * feat);
             foreach (IDraftHead d in drafters) d.DraftCatchUp(window[..(accepted + 1)], catchUp, position);
-            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} commit", mismatches));
+            worstRing = Math.Max(worstRing, CompareRings(graph, perOp, label, $"cycle {cycle} commit", mismatches, ringTolerance));
 
             pending = hWindow[(accepted * feat)..((accepted + 1) * feat)];
             last = Argmax(windowLogits, (long)accepted * vocab, vocab);

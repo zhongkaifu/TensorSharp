@@ -77,6 +77,7 @@
   "models.action.retry": "重试",
   "models.action.addVision": "添加视觉",
   "models.action.addDraft": "添加草稿模型 · {size} GB",
+  "models.action.updateDraft": "更新草稿模型 · {size} GB",
   "models.action.addIngredients": "添加 Ingredients · {size} GB",
   "models.action.delete": "删除",
   "models.alert.cellular.title": "正在等待 Wi-Fi",

@@ -40,11 +40,12 @@ namespace TensorSharp.GGML
             return allocatedZero || GgmlBasicOps.NeverWritten(buffer, ByteLength);
         }
 
-        /// <summary>Clear all host bytes of an owned Linux CUDA mapping by discarding its pages.
+        /// <summary>Clear all host bytes of an owned mapping by discarding its pages, where the device has copies of its own
+        /// (ggml_cuda and ggml_vulkan) and the system hands discarded pages out as zeros (Linux).
         /// The caller owns the whole storage and must invalidate any device-side copies separately.</summary>
         public bool TryZeroHostPages()
         {
-            if (!OperatingSystem.IsLinux() || Context.BackendType != GgmlBackendType.Cuda)
+            if (!OperatingSystem.IsLinux() || Context.BackendType is not (GgmlBackendType.Cuda or GgmlBackendType.Vulkan))
                 return false;
             EnsureHostReadable();
             return Context.MemoryPool.TryZeroAnonymousPages(buffer, ByteLength);
@@ -67,7 +68,8 @@ namespace TensorSharp.GGML
                 //   2) If host code writes to the recycled block via
                 //      TensorComputePrimitives.GetFloatPointer, EnsureHostReadable()
                 //      drains pending work first.
-                Context.MemoryPool.Free(buffer, ByteLength);
+                if (Finalizing) Context.MemoryPool.FreeFromFinalizer(buffer, ByteLength);
+                else Context.MemoryPool.Free(buffer, ByteLength);
                 buffer = IntPtr.Zero;
             }
         }
@@ -89,11 +91,13 @@ namespace TensorSharp.GGML
         /// kernels return without waiting on the Metal command buffer, so by the
         /// time host code reaches <see cref="TensorComputePrimitives.GetFloatPointer"/>
         /// the GPU may still be writing to this storage's bytes; this call
-        /// guarantees we synchronize before returning the raw pointer.
+        /// guarantees we synchronize before returning the raw pointer. A graph
+        /// left queued on device state (a recurrent state's commit) is waited
+        /// for only by whoever takes that state's bytes.
         /// </summary>
         public override void EnsureHostReadable()
         {
-            GgmlBasicOps.HostReadBarrier();
+            GgmlBasicOps.HostReadBarrier(buffer, ByteLength);
         }
 
         public override IntPtr PtrAtElement(long index)

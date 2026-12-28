@@ -37,6 +37,17 @@ namespace TensorSharp.Models
         private readonly int _ropeDim;
         private readonly RotarySpec _rotary;
 
+        /// <summary>
+        /// The 248,320 ids the Qwen3.5 to Qwen4 tokenizers share, by script: English and most Latin-script text and code up to
+        /// 95,724, Chinese up to 148,275, then the languages the vocabulary was extended with (Latin-script words of some among
+        /// them), and the control tokens from 248,044. English text and code so draft from 38.7% of the head's rows and Chinese
+        /// from 59.8%.
+        /// </summary>
+        internal static readonly DraftVocabularyPart[] DraftVocabulariesOf248320 = [new(95_744, 248_000), new(148_288, 248_000)];
+
+        protected override ReadOnlySpan<DraftVocabularyPart> BlockDraftVocabularies
+            => Config.VocabSize == 248_320 ? DraftVocabulariesOf248320 : default;
+
         // Gated DeltaNet geometry (global).
         private readonly int _numKHeads;
         private readonly int _numVHeads;
@@ -495,19 +506,17 @@ namespace TensorSharp.Models
         {
             var executor = ExecutorFor(scope.Allocator);
             return new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk,
-                WindowStateRows(executor), EnableLazyHostStateZero, SavesVerifyInputsForReplay);
+                WindowStateRows(executor), SavesVerifyInputsForReplay);
         }
 
         protected virtual bool SavesVerifyInputsForReplay => false;
 
-        /// <summary>An additional model opt-in to lazy zeroing of new recurrent host allocations.</summary>
-        protected virtual bool EnableLazyHostStateZero => false;
-
-        /// <summary>The widest verify window that updates its states in place
-        /// (<see cref="TensorSharp.Graph.GraphCapabilities.WindowStateInPlace"/>: MTP's windows and drafts of up to 8 rows), else 1 (a window
-        /// keeps a state after each row and its commit copies one).</summary>
+        /// <summary>The widest verify window that leaves its states as they are for the commit to step
+        /// (<see cref="TensorSharp.Graph.GraphCapabilities.WindowStateInPlace"/>, to
+        /// <see cref="TensorSharp.Graph.GraphCapabilities.WindowStateRows"/> rows), else 1 (a window keeps a state after each row and its
+        /// commit copies one).</summary>
         protected int WindowStateRows(TensorSharp.Graph.IGraphExecutor executor)
-            => executor?.Capabilities.WindowStateInPlace == true && !_windowStatesInPlaceOff ? 8 : 1;
+            => executor?.Capabilities is { WindowStateInPlace: true } able && !_windowStatesInPlaceOff ? able.WindowStateRows : 1;
 
         /// <summary>Tests: a model constructed on this thread while it is set keeps a state after each verify window row
         /// (as on executors without in-place windows). Read at construction, which creates the first states.</summary>

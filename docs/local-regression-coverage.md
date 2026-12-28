@@ -63,7 +63,7 @@ companions and requested scenario may narrow these sets further.
 | DiffusionGemma / Jev | Q3/Q4 and Jev presets | Separate diffusion generation. No ordinary tools/audio/video_url path. Jev video uses sampled image frames; speech uses an external ASR service. |
 | BERT / Nomic-BERT | MiniLM, Snowflake, Nomic | `cpu`, `ggml_cpu`, `ggml_cuda`, `ggml_metal`; no direct CUDA, MLX or Vulkan. |
 | EmbeddingGemma2 | Text preset | Six routes, no Vulkan. Media embeddings require the optional matching projector; the text preset alone does not cover media. |
-| Qwen-Image-2.1 | Base/Turbo, 14 LoRA plugins | Managed CPU and four GGML routes only; direct CUDA/MLX refused. Requires dedicated VAE and Qwen3-VL encoder. Image editing needs projector and explicit fixture/mask. |
+| Qwen-Image-2.1 | Base/Turbo, 16 LoRA plugins | Managed CPU and four GGML routes only; direct CUDA/MLX refused. Requires dedicated VAE and Qwen3-VL encoder. Image editing needs projector and explicit fixture/mask. |
 | MiniMax-H3 | FL2VA + Ref2VA and two Turbo LoRA plugins | Six documented routes; Vulkan unqualified. Single device. Audio VAE needed for 32 kHz stereo output. |
 | LTX2.5 | Distilled native pipeline and optional Ingredients adapter | Experimental; six accepted names map to three owned executors: `ggml_cuda`→`cuda`, `ggml_metal`→`mlx`, `ggml_cpu`→`cpu`. These aliases do not qualify GGML kernels. Vulkan refused. Ingredients access is separately gated. |
 | Wan2.2 | TI2V base/Turbo, two-expert I2V A14B | Six routes, MLX refused; single device. Correct VAE and both A14B expert files required; no audio output. |
@@ -80,7 +80,7 @@ SHA-256/size entries: [Muse-Glimmer](https://huggingface.co/unsloth/Muse-Glimmer
 [Muse-Spark](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/c00670568b6ce5e56a247f67091247984df2a01e),
 [MiniMax-M3.1](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/tree/b17b7f5459c0b8f127ea12ee774409b282521d6a),
 [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0),
-and [Qwen3.8 Flash Next IQ1_M](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-IQ1_M).
+and [Qwen3.8 Flash Next IQ1_M](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-IQ1_M).
 The 24 selected file identities and metadata response hashes are preserved in
 [`source-pins.json`](../config/regression/source-pins.json). No model weights
 were downloaded for this verification. Every registered family now has at
@@ -97,13 +97,13 @@ metadata identifies the official `Qwen/Qwen3.5-0.8B` base and the implemented
 regression target; that source evidence does not mean it ran in this session.
 
 The IQ1_M preset uses the separate `Qwen3.8-Flash-Next-GGUF` directory layout.
-Its three trunk files total 74,538,755,776 bytes, and the optional matching
-BF16 projector is 907,542,944 bytes. Their immutable publisher hashes match the
-supplied inventory identities; this source audit did not reread the local
-weights. The existing Q2_K_XL preset and its file identities remain distinct.
-Direct CUDA's expert decoder does not admit GGUF IQ1_M tensors; the quantization
-filename alone does not establish the individual tensor types of a mixed
-checkpoint. The new preset therefore retains the managed CPU and four GGML
+Its three trunk files total 68,007,094,938 bytes, and the optional matching
+BF16 projector is 907,542,944 bytes. They are the publisher's upload of
+2026-11-13, pinned from its metadata on 2026-12-27; the supplied local inventory
+holds the upload before it (74,538,755,776 bytes, the same file names). The
+Q2_K_XL preset and its file identities remain distinct. By its file headers the
+upload's experts are Q2_0, IQ2_XXS, IQ2_S, IQ2_XS and IQ4_NL, a mixture no run
+on direct CUDA has qualified. The preset therefore retains the managed CPU and four GGML
 routes, with direct CUDA pending separate tensor-layout qualification. This
 is a conservative preset restriction, not a claim that every IQ1_M-named
 checkpoint is incompatible with direct CUDA.

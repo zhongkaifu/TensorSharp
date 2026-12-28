@@ -112,8 +112,7 @@ namespace TensorSharp.Models
         {
             DFlashConfig cfg = DFlashSettings;
             string prefix = DFlashConfig.WeightPrefix;
-            int hd = cfg.HeadDim, kvHeads = cfg.NumKVHeads, rows = step.Rows, n = step.Sequences;
-            const long f = sizeof(float);
+            int rows = step.Rows, n = step.Sequences;
             int x = -1;
             foreach (int tap in taps)
                 x = x < 0 ? tap : step.Op(GraphOp.Concat, [x, tap], [0]);   // [feature, rows]
@@ -135,19 +134,8 @@ namespace TensorSharp.Models
             var ringRows = new int[n];
             for (int s = 0; s < n; s++)
                 ringRows[s] = plan.Keep[s] > 0 ? DFlashRingRowsInput(step, step.Counts[s], s) : -1;
-            long kRow = (long)hd * kvHeads * f;
             for (int il = 0; il < cfg.NumLayers; il++)
-            {
-                (int k, int v) = EmitDFlashContextKv(step, il, g, rows, positionsNode);
-                for (int s = 0; s < n; s++)
-                {
-                    if (plan.Keep[s] <= 0) continue;
-                    int count = step.Counts[s];
-                    EmitDFlashRingWrite(step, il, step.View3(k, hd, kvHeads, count, hd * f, kRow, step.First[s] * kRow),
-                        v < 0 ? -1 : step.View3(v, hd, kvHeads, count, hd * f, kRow, step.First[s] * kRow), count, ringRows[s], out _, out _,
-                        plan.RingK[s][il], plan.RingV[s][il]);
-                }
-            }
+                EmitDFlashContextWrites(step, il, g, positionsNode, step.Counts, ringRows, s => (plan.RingK[s], plan.RingV[s]));
         }
 
         /// <summary>The commit of a verify that kept the rings (<see cref="_keptVerify"/>): each sequence's kept rows bookkept

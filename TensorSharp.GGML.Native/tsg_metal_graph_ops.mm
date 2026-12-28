@@ -60,7 +60,6 @@ namespace
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
         id<MTLCommandBuffer> last = nil;
         id<MTLBuffer> candidates = nil;   // the top-k's block winners: values, then columns
-        std::vector<id<MTLBuffer>> retired;   // outgrown ones a stream may still read, until its graph is done
         std::atomic<bool> failed{false};
         bool said = false;
     };
@@ -226,7 +225,7 @@ bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 const NSUInteger held = static_cast<NSUInteger>(rows * blocks * d->i0) * sizeof(float);
                 if (s.candidates == nil || s.candidates.length < 2 * held)
                 {
-                    if (shared != nil && s.candidates != nil) s.retired.push_back(s.candidates);   // the stream may still read it
+                    tsg::metal_stream_keep((__bridge void*) s.candidates);   // the stream may still read it
                     s.candidates = [device newBufferWithLength:2 * held options:MTLResourceStorageModePrivate];
                 }
                 [enc setComputePipelineState:pipeline(s, "tsg_top_k_part")];
@@ -289,7 +288,6 @@ bool metal_graph_ops_finish()
         std::lock_guard<std::mutex> lock(s.mu);
         last = s.last;
         s.last = nil;
-        s.retired.clear();
     }
     if (last != nil) [last waitUntilCompleted];
     return !s.failed.exchange(false, std::memory_order_acq_rel);

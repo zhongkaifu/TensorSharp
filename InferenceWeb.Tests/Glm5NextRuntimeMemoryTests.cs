@@ -362,7 +362,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
 
     /// <summary>
     /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
-    /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
+    /// pages back on ggml_cuda (Linux) instead of writing zeros into them (RecurrentState.TryGiveBackHostPages): after a prompt and a
     /// reset no page of the states' host allocations holds memory of the process (pagemap: present and exclusively mapped; a page
     /// read again after it was given back maps the shared zero page, which mincore counts and RSS does not), where clearing them on
     /// the host made every page resident
@@ -376,7 +376,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
         Assert.True(OperatingSystem.IsLinux(), "the pages are given back on Linux only");
         string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-        Glm5NextRuntimeModel.LazyHostResetForTests.Value = lazy;
+        StandardDecoderModel.RecurrentState.HostPagesKeptForTests.Value = !lazy;
         try
         {
             using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda);
@@ -386,13 +386,13 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
             (long resident, long pages) = ResidentPages(model.KdaStateHostTensorsForTests);
             float[] again = (float[])model.Forward(prompt).Clone();
             Assert.True(MuseGlimmerGoldens.Sha(first) == MuseGlimmerGoldens.Sha(again), "the request after the reset answers otherwise");
-            output.WriteLine($"lazyHostReset {lazy}: after a reset {resident} of the KDA states' {pages} host pages resident; the next request bit for bit the first");
+            output.WriteLine($"pages given back {lazy}: after a reset {resident} of the KDA states' {pages} host pages resident; the next request bit for bit the first");
             if (lazy) Assert.Equal(0, resident);
             else Assert.True(resident > 0, "clearing the states on the host made no page resident: the measure sees nothing");
         }
         finally
         {
-            Glm5NextRuntimeModel.LazyHostResetForTests.Value = null;
+            StandardDecoderModel.RecurrentState.HostPagesKeptForTests.Value = false;
         }
     }
 

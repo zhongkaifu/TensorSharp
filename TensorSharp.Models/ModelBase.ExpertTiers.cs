@@ -222,9 +222,7 @@ namespace TensorSharp.Models
             _routingProfileExperts = numExperts;
             _routingProfile = MoeRoutingProfile.TryLoad(path, identity, n, numExperts)
                 ?? new MoeRoutingProfile(identity, n, numExperts);
-            for (int l = 0; l < n; l++)
-                if (TryGetLayerExperts(l, out var gate, out _, out _))
-                    GgmlBasicOps.MoeRoutingReset(gate.Data);
+            ForgetRoutes();
             if (!_routingProfileExitHook)
             {
                 // A CLI run can end without disposing the model; the counters are in native
@@ -241,7 +239,7 @@ namespace TensorSharp.Models
         /// throws: a profile is an optimization.</summary>
         private protected void SaveRoutingProfile()
         {
-            if (_routingProfile == null || _routingProfilePath == null)
+            if (_routingProfile == null || _routingProfilePath == null || _runsMadeUpTokens)
                 return;
             try
             {
@@ -272,6 +270,37 @@ namespace TensorSharp.Models
             {
                 Console.Error.WriteLine($"[moe-offload] routing profile not saved: {ex.Message}");
             }
+        }
+
+        private bool _runsMadeUpTokens;
+
+        /// <summary>
+        /// Run what feeds the model tokens of its own: the warm-up of the kernels, and the timing of the steps that a speculation
+        /// takes. The routing profile leaves their routes out. They are of no text, and on Qwen3.8-Flash-Next enough to cover a
+        /// profile by themselves: the next start read 19 GB of the experts they had met into its tier.
+        /// </summary>
+        private protected void WithoutCountingRoutes(Action run)
+        {
+            if (_runsMadeUpTokens || _routingProfile == null)
+            {
+                run();
+                return;
+            }
+            SaveRoutingProfile();   // (what was counted before is of the workload)
+            _runsMadeUpTokens = true;
+            try { run(); }
+            finally
+            {
+                _runsMadeUpTokens = false;
+                ForgetRoutes();
+            }
+        }
+
+        private void ForgetRoutes()
+        {
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (TryGetLayerExperts(l, out var gate, out _, out _))
+                    GgmlBasicOps.MoeRoutingReset(gate.Data);
         }
 
         /// <summary>Report the tier statistics (<c>TS_MOE_TIER_STATS=1</c>), save the profile and
@@ -505,9 +534,7 @@ namespace TensorSharp.Models
         /// <summary>Test hook: record (or stop recording) accelerator-resident layers' routing.</summary>
         internal void RecordDeviceRoutesForTests(bool on)
         {
-            for (int l = 0; l < Config.NumLayers; l++)
-                if (TryGetLayerExperts(l, out var gate, out _, out _))
-                    GgmlBasicOps.MoeRoutingReset(gate.Data);
+            ForgetRoutes();
             GgmlBasicOps.MoeRoutingRecordDevice(on);
             _recordingDeviceRoutes = on;
         }

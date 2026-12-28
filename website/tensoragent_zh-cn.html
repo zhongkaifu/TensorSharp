@@ -93,7 +93,7 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
   <h2 id="daily-use">5 · 使用照片、文件、图片和视频</h2>
   <ul>
     <li><strong>询问照片或文件：</strong>选择 <strong>+ → 照片</strong>或<strong>文件</strong>，附上内容，并说明需求。加载的模型必须支持该输入。视觉模型缺少可选投影器时，选择<strong>模型 → 添加视觉</strong>，完成后点击<strong>启用视觉</strong>。<strong>设置 → 下载 → 包含可选文件</strong>会在后续下载中包含投影器及可用的草稿头。</li>
-    <li><strong>生成图片：</strong>加载 <strong>Qwen-Image 2.1</strong> 或 <strong>Qwen-Image 2.1 Turbo</strong> 后描述图片。Turbo 使用固定 8 步、CFG 1 配方，Q5_K_S 为 24 GB 档位，Q8_0 为 32 GB 档位，并复用基础版的编码器/VAE 文件；它不接受步数蒸馏 LoRA。编辑照片时附上照片并说明修改；缩略图旁的<strong>选择区域</strong>可涂选要改的部分。完成后可<strong>比较原图</strong>或<strong>再次编辑</strong>。<strong>模型 → LoRA 插件</strong>可另行下载兼容插件：基础版共十四个，Turbo 为四个风格/编辑插件。见<a href="models-image_zh-cn.html#mask-editing">图片编辑指南</a>。</li>
+    <li><strong>生成图片：</strong>加载 <strong>Qwen-Image 2.1</strong> 或 <strong>Qwen-Image 2.1 Turbo</strong> 后描述图片。Turbo 使用固定 8 步、CFG 1 配方，Q5_K_S 为 24 GB 档位，Q8_0 为 32 GB 档位，并复用基础版的编码器/VAE 文件；它不接受步数蒸馏 LoRA。编辑照片时附上照片并说明修改；缩略图旁的<strong>选择区域</strong>可涂选要改的部分。完成后可<strong>比较原图</strong>或<strong>再次编辑</strong>。<strong>模型 → LoRA 插件</strong>可另行下载兼容插件：基础版共十六个，Turbo 为四个风格/编辑插件。见<a href="models-image_zh-cn.html#mask-editing">图片编辑指南</a>。</li>
     <li><strong>生成视频：</strong>选择 LTX 2.5 Distilled 或对应 MiniMax-H3 条目，并按模型能力附图。LTX 使用 48 GB 实验档位，官方伴随文件需要获得访问许可。应用视频生成需要 GPU；Windows 媒体生成仍不在现有桌面验证范围。<a href="models-video_zh-cn.html">配方与限制 →</a></li>
     <li><strong>保留结果：</strong>打开生成文件的链接，保存或复制到自己的文件夹。聊天保留文字记录，但生成文件和上传附件位于应用缓存；清理缓存或移除应用前，请另存重要文件。</li>
   </ul>

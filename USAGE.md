@@ -179,7 +179,7 @@ directory also holds presets for chat models (`gemma-4-*`, `qwen3.5-9b-*`,
 `qwen3.6-*`, `gpt-oss-20b`), agent hosting (`agent-*`), embedding services
 (`embedding-*`), DiffusionGemma and Jev (`diffusiongemma-*`,
 `jev-diffusiongemma-q4`) and video (`minimax-h3-*`, `wan-video-*`), and
-[`config/lora/`](config/lora/) holds fourteen Qwen-Image-2.1 LoRA plug-ins, two
+[`config/lora/`](config/lora/) holds sixteen Qwen-Image-2.1 LoRA plug-ins, two
 MiniMax-H3 Turbo plug-ins and three MiniMax-H3-Image plug-ins. See
 [`config/README.md`](config/README.md) for the full reference.
 
@@ -522,7 +522,7 @@ interpreters this host has instead of pretending to gate them — and an old
 script gets that error instead of watching a setting be ignored.
 
 **Qwen4 embedded MTP:** the Unsloth `UD-Q4_K_XL` package at revision
-`85a51187d937d87d799be9a10fa30732ee31432c` contains 40 decoder blocks plus
+`3260a77d6f04ad2a5b227b1915b6a1d148140fad` contains 40 decoder blocks plus
 one NextN block. Keep both shards, point `--model` at the first and add
 `--spec --spec-type draft-head` for embedded MTP without a separate `--draft-model`.
 The ggml-org package uses a separate MTP sidecar.
@@ -928,7 +928,7 @@ of quietly losing a setting.
 | `--upload-quota-mb <N>` | Total budget for the upload directory — client uploads, decoded attachments and generated outputs (edited images, videos). A request that would exceed it is rejected before any model work runs. Default: off. Env: `TS_UPLOAD_QUOTA_MB`. |
 | `--upload-ttl-hours <N>` | Delete upload-directory files older than this many hours (fractions allowed). Default: off, because chat sessions reference attachments by path and may reuse them; enable it on a server untrusted clients can reach. Env: `TS_UPLOAD_TTL_HOURS`. |
 | `--no-prefix-cache` | Disable runtime radix prefix reuse (it sets `TS_SCHED_PREFIX_CACHE=0`), startup shared-prompt warmup, and persistence between launches. Caching is enabled by default; when the Web UI is enabled, the server forwards its shared prompt at startup and saves the result, so the first message of a process costs the same as any other (measured 21.8s → 0.7s on an agent configuration), and a later launch restores it. The files live in `prefix-cache/<model>/` beside the binary, at most two per model; `TENSORSHARP_PREFIX_CACHE_DIR` moves the root. |
-| `--prefill-chunk-size <N>` | Maximum prefill tokens per request in a mixed prefill+decode step, so active streams get frequent GPU turns (default: `256`). Prefill-only batches still divide and consume the full device token budget. Env: `TS_SCHED_PREFILL_CHUNK`. |
+| `--prefill-chunk-size <N>` | Prompt tokens per request in a step that also runs answers. Not set (the default), [prompts and running answers take turns](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#which-prompt-a-step-computes): about a third of a second of prompts, then half as long for the answers alone. Set it (for example `256`) where answers must not pause that long; prompts then take longer. Env: `TS_SCHED_PREFILL_CHUNK`. |
 | `--spec` / `--no-spec` | Enable speculative decoding (default off). `--spec` is the explicit opt-in for drafters embedded in the trunk checkpoint (the NextN blocks of Qwen 3.6, Qwen 3.8 27B, [Qwen4 Unsloth UD-Q4_K_XL](docs/models/qwen4.md), GLM 5.2 and GLM-5.3) and for `--spec-type ngram`. Only the embedded heads load extra weights. A drafter that ships as its own GGUF is enabled by `--draft-model` alone, and an explicit `--no-spec` vetoes either. The shared decoder runtime also supports [speculation for concurrent requests](docs/speculative_decoding.md#concurrent-requests). The draft head proposes up to `--spec-draft` tokens per step and the trunk verifies them in one batched forward, with the request's own sampler (penalties included) driving both drafting and verification, so output matches standard decode up to floating-point near-ties between the verify and decode kernels ([what greedy parity delivers](docs/speculative_decoding.md#what-greedy-parity-delivers)). [Gemma 4’s assistant](docs/models/gemma4.md#123-the-drafter-on-the-runtime) runs on every graph executor. Use n-gram instead under tensor parallelism. `--spec` does not turn off radix prefix reuse. GLM-5.3-Flash (`glm5next`) drafts with its own NextN head on the shared decoder runtime, loading the block only when the run drafts with it, and also takes `--spec --spec-type ngram`; its KDA state is committed from each verify row's saved inputs on a partial rejection (default window 3). Across nodes the driver, which runs the last stage, drafts; see the [GLM card](docs/models/glm.md#speculative-decoding-on-glm-53-flash). Env: `TS_SPEC`. |
 | `--spec-type <name>` | Speculation algorithm: `auto` (default) / `draft-head` / `block` / `ngram`. It never turns speculation on — neither do `--spec-draft` and `--spec-pmin` — so pair it with `--spec` (or a `--draft-model`); given without either, and with `TS_SPEC` unset, the server logs a startup WARNING that speculation stays off. `ngram` needs no trained weights — it drafts by finding where the last few tokens occurred earlier in the context and proposing what followed, so it is strong wherever the answer quotes its input. The model must support verification on the selected placement. Env: `TS_SPEC_TYPE`. |
 | `--spec-draft <N>` | Maximum tokens drafted per speculative step (default `8`; a block drafter clamps it to its trained block size, which is also its default there). On Qwen 3.5 under the GGML backends, keep a typed value at 7 or lower: nine verify rows diverged from plain greedy on the removed `Qwen35Model`, and that has not been re-measured on the shared runtime. Env: `TS_SPEC_DRAFT`. |
@@ -1041,8 +1041,8 @@ latency, quality or delegation-rate measurements are published. Full design:
 | `TS_SCHED_DISABLE_BATCHED` | `1` forces the per-sequence KV-swap fallback even when a model implements `IBatchedPagedModel`. The CLI shortcut is `--no-continuous-batching`. |
 | `TS_SCHED_MAX_BATCHED_TOKENS` | Scheduler per-step token budget (default: `4096`). |
 | `TS_SCHED_MAX_RUNNING_SEQS` | Maximum in-flight sequences (default: `16`). |
-| `TS_SCHED_PREFILL_CHUNK` | Per-request prefill cap in a mixed prefill+decode step (default: `256`); prefill-only steps fairly consume the full batched-token budget. |
-| `TS_SCHED_SOLO_PREFILL_CHUNK` | Prefill chunk size for the fresh (start_pos = 0) part of a SOLO prompt — one uncontended request gets big fused-prefill chunks (default: `8192`, bounded by `TS_SCHED_MAX_BATCHED_TOKENS`). A model with its own lone-prompt steps — Muse Spark with pipelined prefill: 8192 tokens, which may exceed `TS_SCHED_MAX_BATCHED_TOKENS` — sizes them unless this variable is set; a set value applies as described and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. |
+| `TS_SCHED_PREFILL_CHUNK` | Prompt tokens per request in a step that also runs answers (default: unset, prompts and answers [take turns](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#which-prompt-a-step-computes)); steps without answers use the full batched-token budget. |
+| `TS_SCHED_SOLO_PREFILL_CHUNK` | Prefill chunk size for the fresh (start_pos = 0) part of a SOLO prompt — one uncontended request gets big fused-prefill chunks (default: `8192`, bounded by `TS_SCHED_MAX_BATCHED_TOKENS`). A model with its own lone-prompt steps — Muse Spark with pipelined prefill: 8192 tokens, which may exceed `TS_SCHED_MAX_BATCHED_TOKENS` — sizes them unless this variable is set; a set value applies as described and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. Qwen4 on an M5-class Mac keeps these steps, and computes a small part of one first (mostly an eighth) while the n-gram rows of the others are read from the file; a set value leaves that part out. |
 | `TS_SCHED_NUM_BLOCKS` | Physical blocks in the engine block pool (default: `256`). |
 | `TS_SCHED_BLOCK_SIZE` | Tokens per block on the engine side (default: `16` for a family whose only cross-request reuse is its pages, Hunyuan Dense and Mistral 3; `256` otherwise). |
 | `TS_SCHED_PREFIX_CACHE` | `0` disables all prompt reuse across requests: the Radix prefix cache's pages, retained end states and shared-prefix checkpoints. Reuse is isolated per conversation either way: another conversation's state is shared only up to the system-prompt-and-tools prefix (see [docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#prompt-reuse-across-requests-conversation-scopes-and-media-identity)). Pages: a page written by a batched paged step is adopted in the model's paged storage (the request starts as a paged resident); a host-slab page is restored into the linear cache; a page that has neither form a request can read is not adopted and re-prefills. |
@@ -1198,7 +1198,7 @@ flag, and its error names `--lora`; `TS_QWEN_IMAGE_LORA` is refused at load with
 the same advice.
 
 On Qwen-Image-2.1-Turbo (`--qwen-image-variant turbo`), which is step-distilled
-already, a plug-in that carries a sampling recipe (the four step-distillation plug-ins
+already, a plug-in that carries a sampling recipe (the six step-distillation plug-ins
 below, or any config with `"sampling"`) is refused at load with the reason; plug-ins
 without a recipe load. TensorAgent offers Film Stills, Grainscape, Casual Phone Photo
 and Voxel Style on Turbo. These change the look and can redraw parts of the scene; see
@@ -1246,6 +1246,8 @@ license; several are under the Qwen Research License (non-commercial).
 | Plug-in | What it is | Steps / CFG | Strength |
 |---|---|---|---|
 | `qwen-image-2.1-viggle-turbo.json` | Viggle Turbo v0.2.1, a DMD2 / SenseFlow step-distillation LoRA (the r128 file) | 6 by default, 4–8 supported; raw sigma nodes through the checkpoint's dynamic shift; CFG 1 | 1.0 |
+| `qwen-image-2.1-pruna-6step.json` | Pruna 6-step v0.2, a step-distillation LoRA that keeps to the base model's own pictures; its card recommends it for edits | 6, raw sigma nodes through the checkpoint's dynamic shift; CFG 1 | 1.0 (alpha is folded into the file) |
+| `qwen-image-2.1-pruna-6step-upsampled.json` | Pruna 6-step v0.2 that also distills the prompt upsampler: richer scenes from short prompts, with details that were not asked for | 6, raw sigma nodes through the checkpoint's dynamic shift; CFG 1 | 1.0 (as above) |
 | `qwen-image-2.1-pruna-8step.json` | Pruna 8-step v0.1, a DMD step-distillation LoRA | 8, fixed sigmas, no shift; CFG 1 | 1.0 (the file's PEFT alpha 128 at rank 64 makes the applied scale 2) |
 | `qwen-image-2.1-pruna-5step.json` | Pruna 5-step v0.1, faster than the 8-step one with lower quality | 5, fixed sigmas, no shift; CFG 1 | 1.0 (applied scale 2, as above) |
 | `qwen-image-2.1-fun-acc-4step.json` | Alibaba PAI Fun-Acc, a parallel decoding distillation (PDD) bundle: rank-64 deltas, four per-step output heads that replace `proj_out`, and replaced Q/K and text norm gains. Forwards its `pdd_config.json` | 4, the bundle's fixed grid, bf16 timesteps; CFG 1 | 1.0 |
@@ -1908,7 +1910,7 @@ Notes:
   resident. Offload buys the fit here, not the speed — it frees enough VRAM to
   raise the sized context from 342,272 to 646,400 tokens.
 * **Qwen 3.8 Flash Next plans the offload itself on Apple silicon.** Its
-  UD-Q2_K_XL file is 78.9 GB: 46.1 GB of routed experts and a 28.8 GB n-gram
+  UD-Q2_K_XL file is 79.6 GB: 46.0 GB of routed experts and a 28.8 GB n-gram
   table. Unset, `ggml_metal` keeps whole layers' experts on the GPU while they
   fit both the Metal working set and the RAM the offloaded layers need for their
   page cache, offloads the first layers and logs the plan (`[moe-offload]

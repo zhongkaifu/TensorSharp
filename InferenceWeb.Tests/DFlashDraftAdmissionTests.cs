@@ -193,16 +193,18 @@ public sealed class DFlashDraftAdmissionTests : IDisposable
     /// <summary>Qwen4-35B-A3B's causal DFlash2 companion in its two numberings: llama.cpp's export (foobarbif's, the taps the
     /// streams entering [20, 24, 28, 32, 36]) runs as recorded, magnitudedev's export of the same checkpoint ([19, 23, 27,
     /// 31, 35], read by Magnitude's qwen4exp family as the streams leaving those layers) moves up one; any other drafter, or
-    /// another target, is not the companion.</summary>
+    /// another target, is not the companion. A header that says which state of a layer it reads (llama.cpp's converter since
+    /// then) is the companion by that, whatever it was trained from.</summary>
     [Fact]
     public void Qwen4CompanionIsAdmittedInBothNumberings()
     {
-        string Companion(string name, int[] targets, bool repo) => Draft(name, layers: 2, dflash2: true, edit: (kv, _) =>
+        string Companion(string name, int[] targets, bool repo, string tap = null) => Draft(name, layers: 2, dflash2: true, edit: (kv, _) =>
         {
             Replace(kv, new U32 { Key = "dflash.selector_rank", V = 256 });
             Replace(kv, new U32 { Key = "dflash.selector_top_k", V = 16 });
             Replace(kv, new I32Arr { Key = "dflash.target_layers", V = targets });
             if (repo) kv.Add(new Str { Key = "general.base_model.0.repo_url", V = "https://huggingface.co/Qwen/Qwen4-35B-A3B" });
+            if (tap != null) kv.Add(new Str { Key = "dflash.target_feature_tap", V = tap });
         });
         int Offset(string path, int hidden = 2048, int layers = 40)
         {
@@ -216,9 +218,40 @@ public sealed class DFlashDraftAdmissionTests : IDisposable
         Assert.Equal(-1, Offset(magnitude, hidden: 4096));
         Assert.Equal(-1, Offset(Companion("unpinned", new[] { 20, 24, 28, 32, 36 }, repo: false)));
         Assert.Equal(-1, Offset(Companion("other", new[] { 2, 5, 7 }, repo: true)));
+        Assert.Equal(0, Offset(Companion("says-mixer", new[] { 20, 24, 28, 32, 36 }, repo: false, tap: "attn_input")));
+        Assert.Equal(-1, Offset(Companion("says-layer", new[] { 20, 24, 28, 32, 36 }, repo: true, tap: "layer_input")));
+        Assert.Equal(-1, Offset(Companion("says-else", new[] { 20, 24, 28, 32, 36 }, repo: true, tap: "attn_output")));
+        Assert.Equal(-1, Offset(Companion("says-and-leaves", new[] { 19, 23, 27, 31, 35 }, repo: false, tap: "attn_input")));
         var cfg = Parse(magnitude);
         cfg.UseTargetLayers(Array.ConvertAll(cfg.TargetLayerIds, id => id + 1));
         Assert.Equal(new[] { 20, 24, 28, 32, 36 }, cfg.TargetLayerIds);
+    }
+
+    /// <summary>dflash.target_feature_tap: the stream entering a layer is what every drafter without the key reads; a mixer's
+    /// input is read by a causal DFlash2 on a target that gives it, and refused elsewhere, as is a state of another name.</summary>
+    [Fact]
+    public void TheStateADrafterWasTrainedOnIsReadFromItsHeader()
+    {
+        string Tapping(string name, string tap, bool causal) => Draft(name, layers: 2, dflash2: true, edit: (kv, _) =>
+        {
+            if (tap != null) kv.Add(new Str { Key = "dflash.target_feature_tap", V = tap });
+            kv.RemoveAll(k => k.Key == "dflash.attention.causal");
+            kv.Add(new Bool { Key = "dflash.attention.causal", V = causal });
+        });
+        DFlashConfig Read(string path, bool gives)
+        {
+            using var gguf = new GgufFile(path);
+            return DFlashConfig.FromGguf(gguf, allowCausalDFlash2: gives);
+        }
+        Assert.True(Read(Tapping("mixer", "attn_input", causal: true), gives: true).MixerInputTaps);
+        Assert.False(Read(Tapping("layer", "layer_input", causal: false), gives: false).MixerInputTaps);
+        foreach (var (name, tap, causal, gives, reason) in new[]
+        {
+            ("mixer-elsewhere", "attn_input", false, false, "dflash.target_feature_tap = attn_input"),
+            ("mixer-not-causal", "attn_input", false, true, "dflash.target_feature_tap = attn_input"),
+            ("unknown", "attn_output", true, true, "'attn_output' is neither layer_input nor attn_input"),
+        })
+            Assert.Contains(reason, Assert.Throws<NotSupportedException>(() => Read(Tapping(name, tap, causal), gives)).Message);
     }
 
     /// <summary>Through a target's load: a header the drafter cannot run is a refusal (ModelLoadRefusal: exit 2, one line),

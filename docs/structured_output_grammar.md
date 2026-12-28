@@ -59,15 +59,18 @@ Three pieces, in `TensorSharp.Runtime/Grammar/`:
    element model, so grammars are portable between the two engines. Rules are
    flattened into one array so a parse position is a single `int`.
 2. **Pushdown matcher** (`GrammarMatcher.cs`) — tracks the *set* of viable parse
-   stacks, because a grammar is ambiguous in general. UTF-8 is decoded
-   incrementally, so a multi-byte character split across byte-fallback tokens
-   still matches.
+   stacks, because a grammar is ambiguous in general. The stacks share their lower
+   levels: written out one by one they would double with each level that a reply nests
+   where two alternatives begin alike (an expression whose two kinds of node both start
+   with their left side). UTF-8 is decoded incrementally, so a multi-byte character split
+   across byte-fallback tokens still matches.
 3. **Token masking** (`GrammarTokenVocabulary.cs`, `GrammarConstraint.cs`) — see
    below.
 
 `JsonSchemaGrammarCompiler.cs` compiles JSON Schema to GBNF, with
 `RegexToGbnf.cs` translating the supported `pattern` subset, and
-`GrammarLibrary.cs` caches the result per (grammar, tokenizer). Tool calls use
+`GrammarLibrary.cs` caches the result per (grammar, tokenizer): the 64 grammars that
+were used last, or those that take 256 MB with their masks. Tool calls use
 the same matcher with a grammar specific to the model's protocol, such as
 [DeepSeek V4.1's DSML](models/deepseek41.md#chat-tools-and-json).
 
@@ -133,7 +136,9 @@ TensorSharp instead borrows the structure xgrammar and outlines use:
   its whole subtree.
 - **A mask cache keyed on the parser state.** JSON generation cycles through a
   handful of states ("expecting a key", "inside a string", "after a comma"), so
-  in steady state producing a mask is a dictionary lookup.
+  in steady state producing a mask is a dictionary lookup. A string with a counted
+  pattern has another state at every character; past 128 MB a grammar's cache
+  starts anew.
 - **A transition memo**, so the trie walk does not re-derive the same character
   transition once per node.
 
@@ -145,19 +150,88 @@ prefixes.
 
 Enforced: `type` (single or union), `enum`, `const`, `properties`, `required`,
 `additionalProperties`, `items`, `prefixItems`, `minItems`/`maxItems`, `anyOf`,
-`oneOf`, shallow `allOf`, `$ref`/`$defs` including recursive schemas,
+`oneOf`, `allOf`, `$ref`/`$defs` including recursive schemas,
 `minLength`/`maxLength`, `pattern` (regex subset), the `date` / `time` /
-`date-time` / `uuid` formats, and `minimum`/`maximum` on integers.
+`date-time` / `uuid` formats, and on integers `minimum`/`maximum` and their
+exclusive forms.
+
+A value may be described in several places: by the keywords of its schema, by the parts
+of an `allOf`, and by an `anyOf` or a `oneOf` beside them. What they say holds together.
+An object has the properties of all of them, each once and as every place describes it; a
+string or a list keeps the lengths of all, a number the bounds; lists of values come down
+to the values that are in each; and of several types those are left that all allow. The
+parts may be references and have parts of their own. Alternatives are multiplied out: an
+object has one form for each way to choose among them, and with more than 64 it may be any
+object.
+
+A `$ref` stands for the place of the document that it names, which may lie in a list
+(`#/$defs/shape/anyOf/1`); special characters of a name may be percent-encoded or not.
+Keywords beside a `$ref` are ignored. A definition may be built on the one that it lies in,
+as a node whose child is a node with a rank.
+
+The bounds of an integer hold to the last digit, at any size. A tuple (`prefixItems`) has
+all the items that are described one by one, unless a `minItems` says that it may have
+fewer. A schema that names properties and no `type` describes an object, and one with
+`items` a list. By the letter of JSON Schema a tuple may always have fewer items, and such
+a schema says nothing of other values; few who write one mean that.
+
+Properties come in the order of the schema, the required ones first; of the optional ones
+any may be left out. A number may have 39 digits before the point (a 128-bit integer),
+28 behind it and three in its exponent. A string cannot hold half of a surrogate pair:
+the escape of a first half goes on to the second.
+
+Property names and the values of `enum` and `const` are offered in their own
+characters (`正面`, `don't`, `R&D`), with a backslash only where JSON needs one. The
+content of a checked reply comes back in the same way.
 
 Refused with a 400, because a context-free grammar cannot express them: `not`,
 `if`/`then`/`else`, `dependentSchemas`, `dependentRequired`, `multipleOf`,
 `patternProperties`. Refusing beats silently ignoring — a caller is never told a
-constraint was applied when it was not.
+constraint was applied when it was not. The parts of an `allOf` or a `oneOf` are not
+searched for them. There the properties that `then`, `else` and `dependentSchemas` name may
+appear with any value, and the others say nothing.
+
+Also refused with a 400: bounds with nothing between them (`minLength` above
+`maxLength`, and so for items and numbers), and a schema that leads back to itself with no value in
+between (`{"$ref": "#"}`, or two definitions that only refer to each other),
+because it describes no document. A definition may refer to itself from a property
+or from `items`; the reply is then checked up to 256 levels deep. A schema may
+have 10 levels, 5,000 properties, 1,000 enum values, and 100,000 schemas counting
+a definition each time it is referred to.
+
+A schema whose grammar would nest thousands of levels deep gets none (a chain of
+that many definitions, each a reference to the next, inside a `oneOf` that is not
+walked for these limits). Neither does one whose grammar would be longer than 16 million
+characters; 4,900 properties with names of twenty come to 400,000. The parts that are put
+together on the way count as well: a property that a thousand parts of an `allOf` describe
+is too much, and so are definitions that are each made of the next ten times over, five
+deep. Such a reply is checked when it is complete, like that of any schema without a grammar.
+
+A `pattern` is a search, as JSON Schema defines it: without `^` or `$` anything may
+stand before the match or after it. `\d`, `\w`, `\s` and `.` are those of ECMA-262.
+It is compiled to the states of a deterministic automaton, so that a reply costs the
+same however many ways it matches. `minLength` and `maxLength` beside it hold too, as
+do several patterns of one string in an `allOf`. A string with both a `pattern` and a
+`format` is held to the pattern, which every validator checks. A `time` may have an
+offset or none; a `date-time` has one.
+
+The pattern speaks of the string, and the reply may write it in any way that JSON has:
+`\/` for a slash, `\u00e9` for `é`. Only where nothing but ASCII letters, digits and
+signs can follow must they be written as themselves.
+
+Every copy of a counted part is a rule of the grammar. A `maxLength` or `maxItems`
+above 100,000 is therefore as good as none, and a `minLength` or `minItems` ends
+there. All counts of a schema together have 500,000 copies, and those up to 1,000 have
+400,000 more: a short list keeps its length behind several long texts.
 
 **Anything not modelled is relaxed, never approximated.** An unsupported regex
-construct widens to an unconstrained string rather than compiling to a
-nearly-right grammar. A grammar that is too tight is far worse than one that is
-too loose: it makes valid output unreachable and the request fails mid-string.
+construct (lookaround, a backreference, a lazy quantifier, `\b`, `\p{…}`, an anchor
+inside the pattern, half of a surrogate pair) widens to an unconstrained string rather
+than compiling to a nearly-right grammar. So does a pattern whose automaton would be too
+large, such as `^(a|b)*a(a|b){30}$`, which has to remember the last 31 characters; one
+that would be too large only together with the string's lengths holds without them. A
+grammar that is too tight is far worse than one that is too loose: it makes valid output
+unreachable and the request fails mid-string.
 
 ## Limits worth knowing
 
@@ -168,7 +242,18 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   filled the budget inside a string value. Give structured requests headroom.
 - **Property order is fixed** to the schema's declared order. Permuting *n*
   optional keys would need *n!* alternates.
-- **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation.
+- **`oneOf` is compiled as `anyOf`.** "Exactly one" needs negation. Beside the
+  `properties` of an object that is closed (`additionalProperties: false`, which every
+  object that the check walks must have) neither `oneOf` nor `allOf` takes part: the
+  grammar and the check of the reply both follow the properties. One without properties
+  of its own has those of its parts.
+- **Of an `anyOf` the check takes the variant that fits best**: one that takes the value as
+  it is, or else the one that leaves out the fewest properties and then fills in the
+  fewest nulls. What `oneOf`, `allOf`, `pattern`, lengths and bounds say is held by the
+  grammar only; the check does not look at them.
+- **An `enum` beside a `type` offers the values the type allows.** With
+  `{"type": "string", "enum": ["a", null]}` the reply is never `null`; write
+  `"type": ["string", "null"]` to allow it.
 - Under `--tp N` and on non-GGML backends the constraint applies normally; it
   operates on logits and is independent of the compute backend.
 - **Only `/v1/chat/completions` attaches the grammar.** On `/v1/responses`,
@@ -180,10 +265,22 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   Sending `"tool_choice": "none"` drops the tools, so a request that still
   carries its tool catalog can ask for JSON after a tool round. Requested
   skills are allowed and are written into the prompt instead of being offered
-  as tools. The prompt instruction and output validation still run alongside
-  the grammar, and a non-conforming result returns HTTP 422 on a non-streaming
-  or buffered response (`json_schema`); a streamed `json_object` is filtered to
-  the balanced object but not validated.
+  as tools. The prompt instruction still runs alongside the grammar.
+- **A whole reply is validated, a streamed one is not held for it.** A
+  non-streaming reply that does not conform returns HTTP 422. A streamed reply
+  is sent as it is generated, in the model's own spacing, because the grammar
+  has already shaped every piece; when `max_tokens` cuts it short, the stream
+  ends with finish reason `length`. What was sent of a `json_schema` reply is
+  checked when it ends: for the little a grammar does not express, such as a reply of a
+  recursive schema that nests more than 256 levels deep, the stream ends with an `error` of
+  type `invalid_response_error` instead of a finish reason. A `json_schema` reply is still
+  collected, validated and sent in one piece (or answered with HTTP 422) where
+  its grammar does not apply from the first token: with `"think": true`, when no
+  grammar could be built, with a block-diffusion model, and when the answer is
+  held for its knowledge sources. So is one with `stop` strings, which can cut
+  the document short without the finish reason saying so, and one whose schema
+  root allows more than an object (`["object", "null"]`; the reply is an object
+  all the same). There its reasoning is not streamed either.
 - **`response_format` with `"think": true`** is accepted only on families whose
   protocol declares where the answer starts after reasoning. These include
   Gemma 4, Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Qwen4, LFM3, GPT-OSS,
@@ -195,9 +292,9 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   `reasoning_effort` asked for thinking, the server disables thinking for
   this request and keeps the JSON constraint.
 - **A schema the compiler cannot turn into a grammar** falls back to the
-  first-token nudge, and a warning is logged. The exception is a `think`
-  request on the families above, which fails instead, because the delayed
-  grammar is required there.
+  first-token nudge, and a warning is logged. A reply that does not begin with the
+  document has no such first token (a `think` request on the families above, and every
+  reply of a model that writes a header first): it is only checked when it is complete.
 
 ## Using it
 

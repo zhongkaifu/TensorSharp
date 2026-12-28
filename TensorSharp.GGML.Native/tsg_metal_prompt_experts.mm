@@ -1,18 +1,11 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// See tsg_metal_prompt_experts.h. Uses ggml-metal's unchanged device helpers at the build revision (its MTLDevice, its command
-// queue, a tensor's MTLBuffer), as tsg_metal_gqa_attn.mm does.
+// See tsg_metal_prompt_experts.h.
 #include "tsg_metal_prompt_experts.h"
-#include "tsg_metal_stream.h"
-#include "ggml_ops_dsv4_fused.h"
+#include "tsg_metal_encoder.h"
+#include "tsg_metal_step_rows.h"
 #include "ggml_ops_internal.h"
-#include "ggml-backend-impl.h"
-#include "ggml-impl.h"
-#include "ggml-metal.h"
-#include "ggml-metal/ggml-metal-device.h"
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -23,14 +16,21 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "tsg_prompt_experts_source.inc"
 
 namespace
 {
-    constexpr std::int64_t kTileRows = 32;   // the entries of a tile (tsg_prompt_experts.metal: TSG_PE_ROWS)
-    constexpr std::int64_t kBlock = 1024;    // the entries a threadgroup of the plan counts (TSG_PE_BLOCK)
+    using tsg::metal::Range;
+
+    constexpr const char* kWho = "prompt experts";
+    constexpr std::int64_t kTile = 32;          // the entries of a tile, at most (tsg_prompt_experts.metal: TSG_PE_ROWS)
+    constexpr std::int64_t kBlock = 256;        // the entries a threadgroup of the plan counts (TSG_PE_BLOCK)
+    constexpr NSUInteger kExperts = 1024;       // the experts at most (TSG_PE_EXPERTS)
+    constexpr std::size_t kGrid = 3 * sizeof(std::uint32_t);   // an indirect grid; the node has four: gated, down, gated again, the shared expert's gated again
 
     // tsg_prompt_experts.metal's argument block, byte for byte.
     struct Args
@@ -38,7 +38,7 @@ namespace
         std::int64_t gate_expert, down_expert;
         std::int32_t H, F, T, routes, experts, gate_row, down_row, ids_ld, activation;
         float limit;
-        std::int32_t again = 0, pad = 0;
+        std::int32_t again = 0, shared = 0;
     };
     static_assert(sizeof(Args) == 64, "TsgPeArgs");
 
@@ -48,20 +48,12 @@ namespace
         id<MTLDevice> device = nil;
         int state = 0;                                  // 0 untried, 1 ready, -1 not here
         std::map<int, id<MTLLibrary>> libraries;        // by weight format (0: the kernels that read no weights)
-        std::map<std::string, id<MTLComputePipelineState>> pipelines;
-        std::map<std::pair<int, bool>, bool> usable;    // by weight format and (true) down weights
-        id<MTLCommandBuffer> last = nil;
-        std::atomic<bool> failed{false};
+        std::map<std::tuple<int, std::string, bool>, id<MTLComputePipelineState>> pipelines;   // by weight format, kernel, TSG_PE_LINES
+        std::map<std::tuple<int, bool, bool>, bool> usable;   // by weight format, (true) down weights, (true) rows long enough for lines
         std::atomic<long long> nodes{0};
     };
     State& state() { static State s; return s; }
     std::atomic<int> g_enabled{1};
-
-    ggml_metal_device_t metal_device(ggml_backend_t backend)
-    {
-        if (backend == nullptr || !ggml_backend_is_metal(backend)) return nullptr;
-        return static_cast<ggml_metal_device_t>(ggml_backend_get_device(backend)->context);
-    }
 
     // The kernels of one weight format, compiled on first use. Under s.mu.
     id<MTLLibrary> library(State& s, int format)
@@ -74,43 +66,50 @@ namespace
         NSError* error = nil;
         id<MTLLibrary> l = [s.device newLibraryWithSource:[NSString stringWithUTF8String:kTsgPromptExpertsSource] options:options error:&error];
         if (l == nil)
-            throw std::runtime_error("prompt experts: the kernels of weight format " + std::to_string(format) + ": "
-                                     + (error ? error.localizedDescription.UTF8String : "?"));
+            throw std::runtime_error("the kernels of weight format " + std::to_string(format) + ": " + (error ? error.localizedDescription.UTF8String : "?"));
         return s.libraries[format] = l;
     }
 
-    // `threads`: what a threadgroup of it is dispatched with. Under s.mu.
-    id<MTLComputePipelineState> pipeline(State& s, int format, const char* name, NSUInteger threads)
+    // `threads`: what a threadgroup of it is dispatched with; `lines`: see reads_lines. Under s.mu.
+    id<MTLComputePipelineState> pipeline(State& s, int format, const char* name, NSUInteger threads, bool lines = false)
     {
-        const std::string key = std::to_string(format) + name;
+        const auto key = std::make_tuple(format, std::string(name), lines);
         auto it = s.pipelines.find(key);
         if (it != s.pipelines.end()) return it->second;
-        id<MTLFunction> f = [library(s, format) newFunctionWithName:[NSString stringWithUTF8String:name]];
-        if (f == nil) throw std::runtime_error(std::string("prompt experts: no kernel ") + name);
+        MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+        [constants setConstantValue:&lines type:MTLDataTypeBool atIndex:0];
         NSError* error = nil;
+        id<MTLFunction> f = [library(s, format) newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:constants error:&error];
+        if (f == nil) throw std::runtime_error(std::string("no kernel ") + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
         id<MTLComputePipelineState> p = [s.device newComputePipelineStateWithFunction:f error:&error];
-        if (p == nil)
-            throw std::runtime_error(std::string("prompt experts: pipeline ") + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
+        if (p == nil) throw std::runtime_error(std::string("pipeline ") + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
         if (p.maxTotalThreadsPerThreadgroup < threads || p.threadExecutionWidth != 32)
-            throw std::runtime_error(std::string("prompt experts: ") + name + " runs in " + std::to_string(p.maxTotalThreadsPerThreadgroup)
-                                     + " threads a threadgroup, " + std::to_string(p.threadExecutionWidth) + " a simdgroup here");
+            throw std::runtime_error(std::string(name) + " runs in " + std::to_string(p.maxTotalThreadsPerThreadgroup) + " threads a threadgroup, "
+                                     + std::to_string(p.threadExecutionWidth) + " a simdgroup here");
         return s.pipelines[key] = p;
     }
 
+    // Whether tiles over weight rows of `inputs` read them a line at a time first (tsg_prompt_experts.metal: tsg_pe_lines): while they
+    // wait for the memory. Past 32 entries an expert they have more to compute, and rows of 512 inputs gained nothing.
+    constexpr std::int64_t kLineInputs = 1024;
+    bool reads_lines(std::int64_t inputs, std::int64_t entries, std::int64_t experts) { return inputs >= kLineInputs && entries <= 32 * experts; }
+
     // The node's kernels, in the order they run.
-    struct Kernels { id<MTLComputePipelineState> halves, count, tiles, sort, gated, down, sum; };
-    id<MTLComputePipelineState> gated_kernel(State& s, int format) { return pipeline(s, format, "tsg_pe_gated", 64); }
-    id<MTLComputePipelineState> down_kernel(State& s, int format) { return pipeline(s, format, "tsg_pe_down", 64); }
-    Kernels kernels(State& s, int gate_format, int down_format)
+    struct Kernels { id<MTLComputePipelineState> halves, count, tiles, share, sort, gated, down, sum; };
+    id<MTLComputePipelineState> gated_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_gated", 64, lines); }
+    id<MTLComputePipelineState> down_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_down", 64, lines); }
+    Kernels kernels(State& s, int gate_format, bool gate_lines, int down_format, bool down_lines)
     {
-        return { pipeline(s, 0, "tsg_pe_half_rows", 256), pipeline(s, 0, "tsg_pe_count", kBlock), pipeline(s, 0, "tsg_pe_tiles", kBlock),
-                 pipeline(s, 0, "tsg_pe_sort", kBlock), gated_kernel(s, gate_format), down_kernel(s, down_format), pipeline(s, 0, "tsg_pe_sum", 256) };
+        return { pipeline(s, 0, "tsg_pe_half_rows", 256), pipeline(s, 0, "tsg_pe_count", kBlock), pipeline(s, 0, "tsg_pe_tiles", kExperts),
+                 pipeline(s, 0, "tsg_pe_share", 32), pipeline(s, 0, "tsg_pe_sort", kBlock), gated_kernel(s, gate_format, gate_lines), down_kernel(s, down_format, down_lines),
+                 pipeline(s, 0, "tsg_pe_sum", 256) };
     }
 
     // An M5-class GPU (ggml's rule for its own tensor kernels), or any Metal 4 device with TS_METAL_TENSOR_ENABLE=1, that compiles the
     // kernels. Under s.mu.
-    bool ready(State& s, id<MTLDevice> device)
+    bool ready(State& s, ggml_metal_device_t dev)
     {
+        id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
         if (s.state != 0 && s.device == device) return s.state > 0;
         s.device = device;
         s.pipelines.clear();
@@ -124,78 +123,178 @@ namespace
         if (![device supportsFamily:(MTLGPUFamily)5002] || (!recent && !(force != nullptr && force[0] == '1'))) return false;
         try
         {
-            (void) kernels(s, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+            (void) kernels(s, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, false);
+            if (!tsg::metal::probe_passes(dev, pipeline(s, GGML_TYPE_Q8_0, "tsg_pe_layout", 32))) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
         }
         catch (const std::exception& e)
         {
-            std::fprintf(stderr, "[prompt experts] %s: routed experts run on ggml-metal's kernels.\n", e.what());
+            std::fprintf(stderr, "[%s] %s: routed experts run on ggml-metal's kernels.\n", kWho, e.what());
             return false;
         }
         s.state = 1;
         return true;
     }
 
-    // Bytes of a tensor in its MTLBuffer.
+    // Bytes of a tensor in its MTLBuffer, as an operand and as what a dispatch depends on.
     struct Place
     {
-        id<MTLBuffer> buffer;
-        NSUInteger offset;
-        Place at(std::size_t bytes) const { return { buffer, offset + bytes }; }
+        ggml_metal_buffer_id id;
+        std::size_t bytes;
+        Range range() const { return tsg::metal::range_of(id, bytes); }
     };
     Place place(const ggml_tensor* t)
     {
-        ggml_backend_buffer_t buffer = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
-        if (buffer == nullptr) throw std::runtime_error("prompt experts: an unbound tensor");
-        const ggml_metal_buffer_id bid = ggml_metal_buffer_get_id(static_cast<ggml_metal_buffer_t>(buffer->context), t);
-        if (bid.metal == nullptr) throw std::runtime_error("prompt experts: a tensor outside every Metal buffer");
-        if (bid.offs % 4 != 0) throw std::runtime_error("prompt experts: an operand off a 4-byte boundary");
-        return { (__bridge id<MTLBuffer>) bid.metal, bid.offs };
+        const ggml_metal_buffer_id bid = tsg::metal::bytes_of(t, kWho);
+        if (bid.offs % 4 != 0) throw std::runtime_error("an operand off a 4-byte boundary");
+        return { bid, ggml_nbytes(t) };
     }
 
-    // The node's memory: its results, then what its passes leave for one another, by byte offset.
+    // The node's memory: its results, then what its passes leave for one another.
     struct Layout
     {
+        struct Part { std::size_t at, bytes; };
         std::int64_t blocks;
         std::size_t bytes = 0;
-        std::size_t out, halves, scale, counts, tiles, grids, order, peak, inner, products;
-        Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts)
+        Part out, halves, scale, counts, tiles, grids, order, peak, inner, products, powers, shared_inner, shared_unit, shared_peak, shared_out, share;
+        Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts, std::int64_t shared)
         {
-            const std::int64_t entries = T * routes;
+            const std::int64_t entries = T * routes, whole = (T + 31) / 32 * 32;   // whole: the shared expert's products read the rows in tiles of 32
             blocks = (entries + kBlock - 1) / kBlock;
             const auto take = [&](std::int64_t n) {
-                const std::size_t here = bytes;
-                bytes += (static_cast<std::size_t>(n) + 255) & ~std::size_t(255);
+                const Part here{ bytes, static_cast<std::size_t>(n) };
+                bytes += (here.bytes + 255) & ~std::size_t(255);
                 return here;
             };
             out = take(H * T * 4);
-            halves = take(H * T * 2);
+            halves = take(H * (shared > 0 ? whole : T) * 2);
             scale = take(T * 4);
             counts = take(blocks * experts * 4);
-            tiles = take((entries / kTileRows + experts + 1) * 12);
-            grids = take(3 * 12);
+            tiles = take(std::min(entries, entries / kTile + experts) * 12);   // an expert's last one may be short
+            grids = take(4 * static_cast<std::int64_t>(kGrid));
             order = take(entries * 4);
             peak = take(entries * 4);
             inner = take(entries * F * 2);
-            products = take(entries * H * 4);
+            products = take(entries * H * 2);
+            powers = take(entries * (H / kTile));
+            shared_inner = take(whole * shared * 2);
+            shared_unit = take(shared > 0 ? T * 4 : 0);
+            shared_peak = take(shared > 0 ? T * 4 : 0);
+            shared_out = take(shared > 0 ? H * T * 4 : 0);
+            share = take(shared > 0 ? T * 4 : 0);
         }
     };
 
     // The arguments at 0 and the operands from 1 on, in their order.
-    void set(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> kernel, const Args& a, std::initializer_list<Place> operands)
+    void set(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> kernel, const Args& a, std::initializer_list<ggml_metal_buffer_id> operands)
     {
         [enc setComputePipelineState:kernel];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
-        NSUInteger index = 1;
-        for (const Place& p : operands) [enc setBuffer:p.buffer offset:p.offset atIndex:index++];
+        int index = 1;
+        for (const ggml_metal_buffer_id& id : operands) tsg::metal::bind(enc, id, index++);
     }
     void groups(id<MTLComputeCommandEncoder> enc, std::int64_t count, NSUInteger threads)
     {
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(count), 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
-    void tiled(id<MTLComputeCommandEncoder> enc, const Place& grid)
+
+    void run(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
     {
-        [enc setThreadgroupMemoryLength:4096 atIndex:0];   // two simdgroups' scales, then the gate's sums (tsg_pe_gated)
-        [enc dispatchThreadgroupsWithIndirectBuffer:grid.buffer indirectBufferOffset:grid.offset threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *gate = node->src[3], *up = node->src[4], *down = node->src[5];
+        const bool has_shared = d.i1 != 0;
+        const ggml_tensor *shared_gate = node->src[6], *shared_up = node->src[7], *shared_down = node->src[8], *shared_scale = node->src[9];
+        if (has_shared && (shared_gate == nullptr || shared_up == nullptr || shared_down == nullptr || shared_scale == nullptr)) throw std::runtime_error("a shared expert without its matrices");
+        const std::int64_t H = gate->ne[0], F = gate->ne[1], experts = gate->ne[2], T = ids->ne[1], routes = ids->ne[0], shared = has_shared ? shared_gate->ne[1] : 0;
+        const Layout l(H, F, T, routes, experts, shared);
+        const bool half_rows = x->type == GGML_TYPE_F16;   // as TSG_GRAPH_HALF_ROWS has them: whole tiles of 32 rows, then the rows' scales
+        const std::int64_t given = half_rows ? (T + 31) / 32 * 32 : T;
+        if (x->ne[0] != H || !ggml_is_contiguous(x) || (half_rows ? ggml_nbytes(x) < static_cast<std::size_t>(given * H * 2 + T * 4) : ggml_nrows(x) != T) || down->ne[0] != F
+            || down->ne[1] != H || experts > static_cast<std::int64_t>(kExperts) || ggml_nbytes(node) < l.bytes)
+            throw std::runtime_error("a node of another shape");
+        if (has_shared && (!tsg::metal::shared_expert_takes(shared_gate->type, H, shared) || !ggml_are_same_shape(shared_gate, shared_up) || shared_up->type != shared_gate->type
+            || shared_down->type != shared_gate->type || shared_down->ne[0] != shared || shared_down->ne[1] != H || shared_scale->type != GGML_TYPE_F32 || ggml_nelements(shared_scale) != H))
+            throw std::runtime_error("a shared expert of another shape");
+        const Args a{ static_cast<std::int64_t>(gate->nb[2]), static_cast<std::int64_t>(down->nb[2]), static_cast<std::int32_t>(H),
+                      static_cast<std::int32_t>(F), static_cast<std::int32_t>(T), static_cast<std::int32_t>(routes), static_cast<std::int32_t>(experts),
+                      static_cast<std::int32_t>(gate->nb[1]), static_cast<std::int32_t>(down->nb[1]),
+                      static_cast<std::int32_t>(ids->nb[1] / sizeof(std::int32_t)), d.i0, d.f0, 0, static_cast<std::int32_t>(shared) };
+        // Whatever may throw comes before the first dispatch.
+        const Kernels k = kernels(s, gate->type, reads_lines(H, T * routes, experts), down->type, reads_lines(F, T * routes, experts));
+        const Place rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
+        const ggml_metal_buffer_id own = place(node).id;
+        const auto here = [&](const Layout::Part& p) { ggml_metal_buffer_id b = own; b.offs += p.at; return Place{ b, p.bytes }; };
+        const auto part_of = [&](const Place& of, std::int64_t from, std::int64_t bytes) { ggml_metal_buffer_id b = of.id; b.offs += static_cast<std::size_t>(from); return Place{ b, static_cast<std::size_t>(bytes) }; };
+        const Place halves = half_rows ? part_of(rows, 0, given * H * 2) : here(l.halves), scale = half_rows ? part_of(rows, given * H * 2, T * 4) : here(l.scale);
+        const Place out = here(l.out), counts = here(l.counts), tiles = here(l.tiles), grids = here(l.grids), order = here(l.order),
+                    peak = here(l.peak), inner = here(l.inner), products = here(l.products), powers = here(l.powers);
+        tsg::metal::SharedExpert e;
+        std::vector<Range> shared_reads, shared_marks, shared_rows, shared_sums;   // the gate's row; what its passes leave each other; their matrices
+        Place share = out, shared_out = out;
+        if (has_shared)
+        {
+            const Place sg = place(shared_gate), su = place(shared_up), sd = place(shared_down), sw = place(shared_scale), unit = here(l.shared_unit), largest = here(l.shared_peak), gated = here(l.shared_inner);
+            share = here(l.share);
+            shared_out = here(l.shared_out);
+            e = { H, shared, T, halves.id, scale.id, sg.id, su.id, sd.id, gated.id, unit.id, largest.id, grids.id, shared_out.id };
+            e.again.offs += 3 * kGrid;
+            shared_marks = { unit.range(), largest.range() };
+            shared_reads = { sg.range(), su.range() };
+            shared_rows = { gated.range() };
+            shared_sums = { sd.range() };
+        }
+        const auto joined = [](std::initializer_list<Range> some, std::initializer_list<const std::vector<Range>*> more) {
+            std::vector<Range> all(some);
+            for (const std::vector<Range>* m : more) all.insert(all.end(), m->begin(), m->end());
+            return all;
+        };
+        // Over the tiles: the threadgroups that grid n counts, of two simdgroups.
+        const auto tiled = [&](id<MTLComputeCommandEncoder> enc, std::size_t n) {
+            // Two simdgroups' scales, then the gate's sums (tsg_pe_gated): 4 KB. Asked for twice that, tiles took 1 % less time on an M5 Pro.
+            [enc setThreadgroupMemoryLength:8192 atIndex:0];
+            [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>) grids.id.metal indirectBufferOffset:grids.id.offs + n * kGrid
+                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        };
+
+        // A pass is what runs at a time: its dispatches need no order among themselves.
+        tsg::metal::NodeEncoder& encoder = tsg::metal::node_encoder();
+        id<MTLComputeCommandEncoder> enc = half_rows ? encoder.next(dev, { picks.range() }, { counts.range() })
+                                                     : encoder.next(dev, { rows.range(), picks.range() }, { halves.range(), scale.range(), counts.range() });
+        if (!half_rows)
+        {
+            set(enc, k.halves, a, { rows.id, halves.id, scale.id });
+            groups(enc, T, 256);
+        }
+        set(enc, k.count, a, { picks.id, counts.id });
+        groups(enc, l.blocks, kBlock);
+        enc = encoder.next(dev, joined({ counts.range(), halves.range(), scale.range() }, {}), joined({ counts.range(), tiles.range(), grids.range(), share.range() }, { &shared_marks }));
+        set(enc, k.tiles, a, { counts.id, tiles.id, grids.id });
+        groups(enc, 1, kExperts);
+        if (has_shared)
+        {
+            set(enc, k.share, a, { halves.id, scale.id, place(shared_scale).id, share.id, e.peak, e.unit });
+            groups(enc, T, 32);
+        }
+        enc = encoder.next(dev, { picks.range(), counts.range() }, { order.range(), peak.range() });
+        set(enc, k.sort, a, { picks.id, counts.id, order.id, peak.id });
+        groups(enc, l.blocks, kBlock);
+        for (std::int32_t again = 0; again < 2; ++again)   // the second time over no tiles, unless values left a half's range
+        {
+            Args b = a;
+            b.again = again;
+            enc = encoder.next(dev, joined({ halves.range(), scale.range(), wg.range(), wu.range(), tiles.range(), order.range(), grids.range() }, { &shared_reads }),
+                               joined({ inner.range(), peak.range(), grids.range() }, { &shared_rows, &shared_marks }));
+            set(enc, k.gated, b, { halves.id, scale.id, wg.id, wu.id, tiles.id, order.id, inner.id, peak.id, grids.id });
+            tiled(enc, again != 0 ? 2 : 0);
+            if (has_shared) tsg::metal::encode_shared_expert_gated(enc, e, again != 0);
+        }
+        enc = encoder.next(dev, joined({ inner.range(), wd.range(), tiles.range(), order.range(), peak.range(), grids.range() }, { &shared_rows, &shared_sums, &shared_marks }),
+                           { products.range(), powers.range(), shared_out.range() });
+        set(enc, k.down, a, { inner.id, wd.id, tiles.id, order.id, peak.id, products.id, powers.id });
+        tiled(enc, 1);
+        if (has_shared) tsg::metal::encode_shared_expert_down(enc, e);
+        enc = encoder.next(dev, { products.range(), powers.range(), shares.range(), shared_out.range(), share.range() }, { out.range() });
+        set(enc, k.sum, a, { products.id, shares.id, out.id, powers.id, shared_out.id, share.id });
+        [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H / 4), static_cast<NSUInteger>(T), 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, static_cast<NSUInteger>(H / 4)), 1, 1)];
     }
 }
 
@@ -203,13 +302,13 @@ namespace tsg
 {
 bool metal_prompt_experts_available(ggml_backend* backend)
 {
-    ggml_metal_device_t dev = metal_device(backend);
+    ggml_metal_device_t dev = metal::device_of(backend);
     if (dev == nullptr || g_enabled.load(std::memory_order_relaxed) == 0) return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
     @autoreleasepool
     {
-        return ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev));
+        return ready(s, dev);
     }
 }
 
@@ -229,126 +328,58 @@ bool metal_prompt_experts_reads(const ggml_tensor* stack, bool down)
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.state <= 0) return false;
     // A graph that finds a kernel missing keeps ggml's products, where a node it had built would fail.
-    auto [known, first] = s.usable.try_emplace({ static_cast<int>(stack->type), down }, false);
+    const bool wide = stack->ne[0] >= kLineInputs;
+    auto [known, first] = s.usable.try_emplace({ static_cast<int>(stack->type), down, wide }, false);
     if (!first) return known->second;
     @autoreleasepool
     {
         try
         {
-            (void) (down ? down_kernel(s, stack->type) : gated_kernel(s, stack->type));
+            for (const bool lines : { false, true })
+                if (wide || !lines) (void) (down ? down_kernel(s, stack->type, lines) : gated_kernel(s, stack->type, lines));
             known->second = true;
         }
         catch (const std::exception& e)
         {
-            std::fprintf(stderr, "[prompt experts] %s: experts of this format run on ggml-metal's kernels.\n", e.what());
+            std::fprintf(stderr, "[%s] %s: experts of this format run on ggml-metal's kernels.\n", kWho, e.what());
         }
     }
     return known->second;
 }
 
-std::int64_t metal_prompt_experts_rows(std::int64_t width, std::int64_t inner, std::int64_t rows, std::int64_t routes, std::int64_t experts)
+bool metal_prompt_experts_shares(int type, std::int64_t width, std::int64_t inner) { return metal::shared_expert_takes(type, width, inner); }
+
+std::int64_t metal_prompt_experts_rows(std::int64_t width, std::int64_t inner, std::int64_t rows, std::int64_t routes, std::int64_t experts, std::int64_t shared)
 {
     const std::int64_t row = width * static_cast<std::int64_t>(sizeof(float));
-    return (static_cast<std::int64_t>(Layout(width, inner, rows, routes, experts).bytes) + row - 1) / row - rows;
+    return (static_cast<std::int64_t>(Layout(width, inner, rows, routes, experts, shared).bytes) + row - 1) / row - rows;
 }
 
 bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
     try
     {
-        ggml_metal_device_t dev = metal_device(backend);
-        if (dev == nullptr) throw std::runtime_error("prompt experts: not a Metal backend");
-        const auto* p = reinterpret_cast<const ggml_custom_op_params*>(node->op_params);
-        const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
-        if (d == nullptr || d->magic != TSG_DSV4_FUSED_MAGIC || d->kind != TSG_GRAPH_PROMPT_EXPERTS)
-            throw std::runtime_error("prompt experts: a node of another kind");
-        const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *gate = node->src[3], *up = node->src[4], *down = node->src[5];
-        const std::int64_t H = gate->ne[0], F = gate->ne[1], experts = gate->ne[2], T = ids->ne[1], routes = ids->ne[0];
-        const Layout l(H, F, T, routes, experts);
-        if (x->ne[0] != H || ggml_nrows(x) != T || down->ne[0] != F || down->ne[1] != H || ggml_nbytes(node) < l.bytes)
-            throw std::runtime_error("prompt experts: a node of another shape");
-        const Args a{ static_cast<std::int64_t>(gate->nb[2]), static_cast<std::int64_t>(down->nb[2]), static_cast<std::int32_t>(H),
-                      static_cast<std::int32_t>(F), static_cast<std::int32_t>(T), static_cast<std::int32_t>(routes), static_cast<std::int32_t>(experts),
-                      static_cast<std::int32_t>(gate->nb[1]), static_cast<std::int32_t>(down->nb[1]),
-                      static_cast<std::int32_t>(ids->nb[1] / sizeof(std::int32_t)), d->i0, d->f0 };
-
-        State& s = state();
-        std::lock_guard<std::mutex> lock(s.mu);
+        ggml_metal_device_t dev = metal::device_of(backend);
+        const tsg_dsv4_fused_desc* d = metal::own_desc(node);
+        if (dev == nullptr || d == nullptr || d->kind != TSG_GRAPH_PROMPT_EXPERTS) throw std::runtime_error("not its node");
         @autoreleasepool
         {
-            if (!ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev)))
-                throw std::runtime_error("prompt experts: the kernels are not available");
-            // Whatever may throw comes before the encoder.
-            const Kernels k = kernels(s, gate->type, down->type);
-            const Place own = place(node), rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
-            const Place halves = own.at(l.halves), scale = own.at(l.scale), counts = own.at(l.counts), tiles = own.at(l.tiles), grids = own.at(l.grids),
-                        order = own.at(l.order), peak = own.at(l.peak), inner = own.at(l.inner), products = own.at(l.products);
-
-            id<MTLCommandBuffer> shared = wait ? nil : (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
-            id<MTLCommandBuffer> cb = shared != nil ? shared : [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];   // serial: each pass reads what the one before wrote
-            set(enc, k.halves, a, { rows, halves, scale });
-            groups(enc, T, 256);
-            set(enc, k.count, a, { picks, counts });
-            groups(enc, l.blocks, kBlock);
-            set(enc, k.tiles, a, { counts, tiles, grids });
-            groups(enc, 1, kBlock);
-            set(enc, k.sort, a, { picks, counts, order, peak });
-            groups(enc, l.blocks, kBlock);
-            const auto gated = [&](std::int32_t again, std::size_t grid) {
-                Args b = a;
-                b.again = again;
-                set(enc, k.gated, b, { halves, scale, wg, wu, tiles, order, inner, peak, grids });
-                tiled(enc, grids.at(grid));
-            };
-            gated(0, 0);
-            gated(1, 24);   // of no tiles, unless values left a half's range
-            set(enc, k.down, a, { inner, wd, tiles, order, peak, products });
-            tiled(enc, grids.at(12));
-            set(enc, k.sum, a, { products, shares, own });
-            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H / 4), static_cast<NSUInteger>(T), 1)
-                threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, static_cast<NSUInteger>(H / 4)), 1, 1)];
-            [enc endEncoding];
+            if (!ready(s, dev)) throw std::runtime_error("the kernels are not available");
+            run(s, dev, node, *d);
+            metal::node_encoder().encoded();
             s.nodes.fetch_add(1, std::memory_order_relaxed);
-            if (shared != nil)
-            {
-                tsg::metal_stream_encoded(1);
-                return true;
-            }
-            State* sp = &s;
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                if (done.status == MTLCommandBufferStatusError)
-                {
-                    std::fprintf(stderr, "[prompt experts] a command buffer failed: %s\n",
-                                 done.error ? done.error.localizedDescription.UTF8String : "?");
-                    sp->failed.store(true, std::memory_order_release);
-                }
-            }];
-            [cb commit];
-            s.last = cb;
-            if (wait) [cb waitUntilCompleted];
-            return !wait || cb.status != MTLCommandBufferStatusError;
+            if (wait) metal::node_encoder().wait();
         }
+        return !(wait && metal::node_encoder().failed());
     }
     catch (const std::exception& e)
     {
-        set_last_error(e.what());
-        std::fprintf(stderr, "[prompt experts] %s\n", e.what());
+        set_last_error(std::string(kWho) + ": " + e.what());
+        std::fprintf(stderr, "[%s] %s\n", kWho, e.what());
         return false;
     }
-}
-
-bool metal_prompt_experts_finish()
-{
-    State& s = state();
-    id<MTLCommandBuffer> last = nil;
-    {
-        std::lock_guard<std::mutex> lock(s.mu);
-        last = s.last;
-        s.last = nil;
-    }
-    if (last != nil) [last waitUntilCompleted];
-    return !s.failed.exchange(false, std::memory_order_acq_rel);
 }
 
 long long metal_prompt_experts_count() { return state().nodes.load(std::memory_order_relaxed); }

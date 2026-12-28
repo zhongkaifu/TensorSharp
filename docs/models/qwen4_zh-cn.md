@@ -18,15 +18,18 @@ GGUF 或本地 Hugging Face safetensors 快照。正式版 Qwen4 与早期的 [Q
 TensorAgent 默认按 **1,048,576 token 的逻辑窗口**加载，KV 缓存初始最多分配
 **2,048** 个位置，随后按需增长；这不等于已完成满 1M token 的推理验证。
 
-首选示例使用 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)，
-revision 为 `85a51187d937d87d799be9a10fa30732ee31432c`。
+首选示例使用 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad)，
+revision 为 `3260a77d6f04ad2a5b227b1915b6a1d148140fad`。
 下载 `UD-Q4_K_XL` 的两个分片，放在一起，并让 `--model` 指向第一片。
 这个包内嵌了 NextN MTP 块：GGUF 声明 41 个块，`nextn_predict_layers = 1`，
 即 40 个解码层与 1 个草稿层。用 `--spec` 启用内嵌头，无需独立 `--draft-model`。
+这个 revision（2026 年 12 月 9 日）重新训练了草稿层：发布方测得每步平均接受 3.07 个草稿，
+首发版本为 2.51 个。模型其余部分没有变化（文件头、抽样比较的张量和第二个分片都相同），
+因此首发版本的文件仍可继续使用，无需重新下载。
 
 ```bash
 hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad \
   --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*.gguf" \
   --local-dir models/qwen4-35b-a3b
 ```
@@ -106,9 +109,6 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 - `TS_Q4E_CUDA_PLE_UVA=1` 在 Linux 加载模型时页锁定受支持的 FP8 PLE Safetensors 映射。2 至 16 路
   单 token 解码只上传行 ID，由 GPU 查表。此选项使用页锁定的系统内存保存表；注册不可用时由主机查表。
 - `TS_Q4E_CUDA_PLE_UVA_PREFILL=1` 在表注册成功时，也为总计不超过 1,024 行的多请求预填充启用映射查表。
-- `TS_GGML_CUDA_FAST_SLOT_RESET=1` 在单卡 CUDA 上原地清零复用槽的 GDN 和 PLE 状态副本。
-- `TS_GGML_CUDA_LAZY_REC_STATE=1` 在 Linux 上为新分配的 CUDA 循环状态重置复用的主机匿名页，
-  页内容在读取时按需归零。
 - `TS_UNIFIED_GREEDY_PREFILL=1` 在单卡 CUDA 上为符合条件的贪心请求直接从最后一个多 token 提示块
   返回首 token ID。此路径在关闭前缀缓存和投机解码时生效。
 - `TS_GGML_CUDA_PREFILL_JOIN=1` 让 CUDA 执行器一次完成各请求不等长提示行的拼接。
@@ -192,10 +192,10 @@ GGML CUDA、MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码�
 64K 诊断生成的 128 个 token ID 与原先主机选择路径完全一致；这些诊断不改变公开 MLX
 加载入口的支持策略。
 
-GGML Metal 的共享图执行器可直接将兼容的 `TopKMask` 选择展开为按位置升序排列、去重后的
-键列表，省掉选中掩码的物化与扫描，仍使用原有注意力内核及累加顺序。
-`TS_METAL_QSA_COMPACT_PICKS=0` 可恢复先生成掩码再压缩的路径。新增原生代码均属于
-TensorSharp，未修改拉取的 ggml 依赖。
+GGML Metal 的共享图执行器直接将兼容的 `TopKMask` 选择展开为键列表，省掉选中掩码的物化与扫描。
+M5 级 GPU 上，[所有提示的注意力](#ggml_metal-上提示的注意力)都这样处理；没有 Metal 4 tensor API
+的 GPU 上仍使用原有注意力内核及累加顺序，`TS_METAL_QSA_COMPACT_PICKS=0` 可恢复先生成掩码再压缩的路径。
+新增原生代码均属于 TensorSharp，未修改拉取的 ggml 依赖。
 
 MLX 执行器让参数布局相同的精确 F32 评分内核跨矩阵尺寸复用，避免上下文增长时反复编译专用版本。
 `TS_MLX_TILED_EXACT_MATMUL=1` 可选择分块实现，让多个查询共享键读取；每个输出仍按 K 递增顺序
@@ -291,8 +291,10 @@ RTX PRO 4000 Blackwell 实测同时加载投影器和 DFlash2，完成了 16,407
 以及随后的两路同时活跃的请求。
 
 因果 DFlash2 会按并发批次大小比较推测验证和每路只验证一个 token 的成本。
-Metal 上三路及以上的 Qwen4 解码默认走普通批处理。活跃请求降为一路或两路时，
-运行时可以继续使用草稿。
+所有请求合计的验证预算是 6 行，因此三路及以上的 Qwen4 解码每步可以各验证一个草稿 token。
+在配备 M5 级 GPU、专家常驻 GPU 内存的 Mac 上，预算是 64 行：四路以内每路最多验证 16 行，
+八路各 8 行，十六路各 4 行，具体宽度由实测的每步成本在此范围内选定。
+当测量结果表明每路只验证一个 token 更划算时，成本调控器会暂停该批次大小的草稿。
 
 手动下载时，可用指向第一分片的 `--model`、所需的 `--backend` 与媒体输入匹配的
 `--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
@@ -408,6 +410,8 @@ CUDA 上可以同时使用 `TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX=1`，在提交时�
 TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
 文件、可选图像投影器和可选 DFlash2 草稿。已有模型可以在模型列表中下载并加载草稿。
 成功挂载草稿且启用投机解码时，应用使用 DFlash2。没有草稿时仍可使用 n-gram 投机解码。
+与 Mac 预设一样，应用始终使用 F16 缓存（不受其 KV 缓存设置影响），草稿长度由引擎决定。
+旧版应用安装的草稿模型可以继续使用，模型列表会提供较新的版本。
 详见[应用指南](../../TensorAgent/README.md)。
 
 在 48 GB Apple Silicon Mac 上提供并发文本服务时，可在模型预设后追加
@@ -531,18 +535,103 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 仓库中的 [Qwen4 聊天协议测试](../../InferenceWeb.Tests/Qwen4ChatProtocolTests.cs)
 对照 Hugging Face 参考渲染检查 GGUF 模板，并检查这一有意保留的默认值差异。
 
+### M5 级 Mac 上的速度（`ggml_metal`）
+
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，使用 F16 缓存、专家权重在 GPU 内存中时，
+一步的计算几乎全部由 TensorSharp 自己的 kernel 完成（[设计](../design/unified-execution.md)）。
+它们由共享运行时安排，其他模型也会用到其中适合自己的部分。
+
+- **不超过 16 行的解码步与验证步。** 专家层连同共享专家、超连接的读或写、一个 delta-net 层、一层的注意力连同位置选择，
+  以及草稿模型的注意力、卷积和候选选择，各为一个节点。一个节点处理该步中的所有请求。
+  验证 8 行的一步为 26 ms（此前 35 ms），16 行为 34 ms（此前 56 ms），4 个请求各 8 行为 49 ms（此前 149 ms）。
+- **两步之间。** delta-net 状态越过已接受各行的更新排在下一次起草之后执行；草稿模型只对
+  [文本所在的那部分词表](../speculative_decoding.md#the-part-of-the-vocabulary-a-block-is-drafted-from)打分；
+  一步的 n-gram 行在其第一层运行时读取。
+- **提示步。** 路由专家以分块方式计算，共享专家同时进行；delta-net 递推每 16 行一块；超连接流分块处理，
+  使数据留在 GPU 缓存中；注意力见[下文](#ggml_metal-上提示的注意力)。稀疏层对 cell 的选择是一个节点，n-gram 层也是一个节点。
+  结束提示的那一步只为输出头读取的那一行计算最后一层的专家，之前的各步不计算它们。单个请求的前一部分 token 先行计算，
+  同时从文件读取其余 token 的 n-gram 行。
+- **同时到达的请求**共有的文本只计算一次。
+
+`TS_METAL_STEP_KERNELS` 可分别开关各部分（[开关列表](../env_var_feature_matrix_zh-cn.md)）。`q8_0` 或 `q4_0` 缓存仍使用
+ggml 的注意力 kernel：使用 `q8_0` 时解码慢 4–11%。
+
+48 GB M5 Pro 上的 `UD-Q4_K_XL`，中位数，温度 0，关闭思考，2026 年 12 月 26 日和 27 日测量，各引擎单独运行。TensorSharp 使用各版本自己的
+[Metal 预设](../../config/qwen4-35b-a3b.json)，两个版本的草稿模型不同（见[下文](#投机解码与验证限制)）；
+Splash 使用精确模式、同一个 GGUF 文件和 incoai 的草稿模型：
+
+|  | `0e0c7deee` | 当前版本 | Splash 1.9.1 |
+| --- | ---: | ---: | ---: |
+| 0.5K / 2K / 8K token 的提示（tok/s） | 1,472 / 1,913 / 2,014 | 2,626 / 3,265 / 3,331 | 2,805 / 3,378 / 3,453 |
+| 短提示的首 token：代码 / 英文散文 / 中文（ms） | 141 / 134 / 165 | 85 / 71 / 65 | 63 / 61 / 54 |
+| 解码：代码 / 英文散文 / 中文（tok/s） | 96 / 67 / 61 | 152 / 95 / 85 | 180 / 111 / 100 |
+| 解码：照抄并改写输入（tok/s） | 189 | 345 | 293 |
+| 解码：8K 文档之后（tok/s） | 74 | 117 | 152 |
+| 4 / 8 / 16 个请求同时，总速度（tok/s） | 133 / 199 / 239 | 181 / 263 / 364 | 212 / 301 / 424 |
+| 4 个 16K 提示同时：首 token 中位数（s） | 37.6 | 12.9 | 12.5 |
+| 16 个不同类型的请求同时：单个请求用时的中位数（s） | 20.2 | 5.11 | 5.03 |
+| 31 个智能体任务：单个任务用时的中位数（s） | 7.64 | 3.01 | 3.04 |
+
+单个新的英文散文提示的首 token 时间（秒），2026 年 12 月 27 日测量，各运行一次：
+
+| 提示 token 数 | `0e0c7deee` | 当前版本 | Splash 1.9.1 |
+| ---: | ---: | ---: | ---: |
+| 3,952 | 2.91 | 1.27 | 1.23 |
+| 14,119 | 7.51 | 4.24 | 4.14 |
+| 29,534 | 15.6 | 8.87 | 8.88 |
+| 67,751 | 40.4 | 20.9 | 21.1 |
+| 121,004 | 81.7 | 39.0 | 39.4 |
+
+这些 kernel 也更忠实于文件中的权重：ggml-metal 的矩阵 kernel 解码其 Q4_K 专家时误差为 0.30%（均方根），TensorSharp 的为 0.02%。
+因此贪心回复的措辞可能与早期版本不同。99 道题（其中 50 道来自 GSM8K）逐个运行时答对 96 道，4 道同时运行时答对 94 道
+（`0e0c7deee` 为 95 道和 95 道，Splash 为 94 道和 95 道）；73,728 个 token 真实文本上的困惑度为 6.164（之前为 6.166）。
+
+### `ggml_metal` 上提示的注意力
+
+在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，使用 F16 缓存时，提示各行的注意力由 TensorSharp
+自己的节点（`tsg_prompt_attn`）计算。QSA 层读取全部位置，或只读取该层所选的位置，都由它处理，窗口宽度不限。
+32 行（token，查询头）共用一个线程组以及其中任一行能看到的位置，所以每个键和值只需为这 32 行读取一次；
+某一行看不到的位置在该行中没有权重。相邻 token 选择的块大多相同：在一段 11,000 token 的提示中，
+四个相邻 token 所选位置的并集是单个 token 的 1.1–1.7 倍。节点直接从选择结果生成列表，不再写出选中掩码。
+
+48 GB M5 Pro 上使用 [Metal 预设](../../config/qwen4-35b-a3b.json)运行 `UD-Q4_K_XL` 的首 token 时间
+（一次一个请求，只比较注意力这一项改动）：
+
+| 提示 token 数 | ggml 的 flash attention 或此前的内核 | 本节点 |
+| ---: | ---: | ---: |
+| 2,489 | 878 ms | 847 ms |
+| 4,281 | 1,553 ms | 1,456 ms |
+| 6,743 | 2,405 ms | 2,147 ms |
+| 11,375 | 4,301 ms | 3,649 ms |
+
+它把 softmax 权重取为半精度，因此每一行与精确结果的差约为其典型大小的 1e-3 以内（在分数差异极大的测试中为 5e-3）。在英文与中文文档和代码的
+73,728 个计分 token 上（窗口为 4K 与 12K），使用它时困惑度为 6.1620，不使用时为 6.1661，只用 ggml 的内核时为 6.1655。
+共享运行时的其他模型也用它处理因果掩码和滑动窗口掩码：在同一台 Mac 上，它们的提示处理快了 0–5%。
+`q8_0` 与 `q4_0` 缓存仍使用 ggml 的 flash attention，`TS_METAL_STEP_KERNELS` 去掉 `128` 部分时也是如此。
+
 ## 投机解码与验证限制
 
 Unsloth 目标模型内嵌 NextN MTP 草稿块。直接加载目标模型时，可传入 `--spec` 使用
-内嵌草稿，或传入 `--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` 使用预设中的
-[DFlash2 伴随 GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)。
+内嵌草稿，或传入 `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` 使用预设中的
+[DFlash2 伴随 GGUF](https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c)。
 传入 `--no-spec` 可关闭投机解码并跳过预设的草稿下载。DFlash2 草稿图在块内使用
 因果注意力，并读取目标模型从零开始计数的第 20、24、28、32、36 层混合器输入。
-共享运行时用目标模型验证草稿 token。该草稿头默认每轮验证最多提出四个 token，
-累积置信度阈值为 0.35。可用 `--spec-draft N` 按负载设置草稿上限。批量验证时，
+共享运行时用目标模型验证草稿 token。该草稿模型每步最多提出七个 token，运行时根据
+[在本机测量一次的步骤耗时](../speculative_decoding.md#windows-and-drafts-from-measured-cost)
+选择每一步的长度。可用 `--spec-draft N` 按负载设置草稿上限。`--spec-pmin` 会关闭这种选择，
+此时草稿模型按给定的置信度阈值每步最多提出四个 token。批量验证时，
 贪婪解码的文本可能变化。单设备加载选择此草稿头时会跳过目标模型内嵌的 MTP 块。
 在显存不超过 24 GiB 的单张 `ggml_cuda` GPU 上，该草稿头默认将单请求的预填充块
 限制在 2,048 个 token 以内。
+
+预设使用 [incoai 的草稿模型](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)，它在
+[RadixArk 的草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)基础上用长上下文继续训练。
+2026 年 12 月 25 日之前预设使用的是
+[RadixArk 的版本](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF)，其文件仍可加载。
+在 M5 Pro（`ggml_metal`，UD-Q4_K_XL）上以相同上下文重放 218 轮智能体对话记录，新草稿模型每个验证步
+产出 5.62 个 token，旧版为 5.12 个，解码速度分别为 216 与 202 tok/s；短提示上两者速度相同。
+llama.cpp 转换工具为这类草稿模型写入的文件会注明草稿模型读取目标层的哪个状态
+（`dflash.target_feature_tap`）。TensorSharp 会读取这个键，并拒绝目标模型无法提供其所需状态的草稿模型。
 
 **使用内嵌 MTP 头时显式传入 `--spec`。** 直接加载 Unsloth 权重或仅用 CUDA 基础预设时，默认采用普通解码。
 Metal 和智能体预设已配置外部 DFlash2 草稿模型，可用时自动启用。
@@ -565,31 +654,13 @@ Metal 和智能体预设已配置外部 DFlash2 草稿模型，可用时自动�
 型号和一种量化，并不改变默认设置。
 
 DFlash2 的贪婪文本对照中，M5 Pro 的两组均通过 79/80 项，RTX PRO 4000 Blackwell
-的两组均通过 80/80 项，各设备的逐项评分与普通解码一致。M5 Pro 上的代码续写从
-39.2 提升到 61.5 tok/s，提速随提示变化。
-
-在 GPU 支持 Metal 4 tensor API 的 Mac（M5 及更新）上，`ggml_metal` 用 TensorSharp 自己的 kernel 计算提示步的路由专家，
-并直接读取打包的注意力投影而不复制其中的各个块，超连接流则按能留在 GPU 缓存中的行块读取
-（[设计文档](../design/unified-execution.md)）。48 GB M5 Pro 上 `UD-Q4_K_XL` 的提示处理速度
-（单请求、F16 缓存、不使用草稿模型，每行两个提示、共 4 次请求的中位数，最后一行为 2 次）：
-
-| 提示 token 数 | 之前（tok/s） | 之后（tok/s） | 提升 |
-| ---: | ---: | ---: | ---: |
-| 500 | 1,329 | 1,465 | 1.10x |
-| 2,139 | 1,796 | 2,012 | 1.12x |
-| 8,288 | 1,668 | 1,944 | 1.17x |
-| 31,944 | 1,555 | 1,775 | 1.14x |
-
-解码速度（58 tok/s）和内存占用没有变化。提示步也更忠实于文件中的权重：ggml-metal 的矩阵 kernel 解码其 Q4_K 专家时
-误差为 0.30%（均方根），TensorSharp 的 kernel 为 0.02%。因此贪心回复可能与早期版本不同：在两段 4,096 token 的文本上，
-5.2% 的位置最优 token 不同（不用提示步、而是逐 token 读取同样的文本时，与之前的版本有 9.0% 的位置不同，与现在的版本有 8.5%）。
-平均负对数似然在误差范围内不变：之前 2.2531，之后 2.2520，逐 token 读取 2.2572。
+的两组均通过 80/80 项，各设备的逐项评分与普通解码一致。
 
 此前在 2026 年 12 月 4 日使用普通解码或内嵌 MTP 进行了完整模型检查：
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json)，48 GB M5 Pro：文本与 MTP 测量覆盖 512、4K、16K token 提示；投影器正确回答了四个图像问题中的三个。
 - [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json)，24 GB RTX A5000：文本、并发服务与单流 MTP 测量；GSM8K 前 50 个测试问题中答对 49 个。
-- [TensorAgent 目录条目](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs)：M5 Pro 上的 Debug Mac 应用通过了七个聊天场景，使用应用的 `q4_0` 缓存设置与投影器。这不代表 Windows 或物理 iOS 设备已经验证。
+- [TensorAgent 目录条目](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs)：M5 Pro 上的 Debug Mac 应用通过了七个聊天场景，使用应用当时的 `q4_0` 缓存与投影器。这不代表 Windows 或物理 iOS 设备已经验证。
 
 [验证工具](../../eng/validation/qwen4/README.md)提供可重复的吞吐、质量、多轮缓存
 和工具循环探针。已有检查有具体的量化、设备、提示长度和配方边界；图像准确率并非

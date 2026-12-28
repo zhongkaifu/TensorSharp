@@ -218,7 +218,7 @@ public sealed class LoraCatalogTests : IDisposable
     {
         string[] bases = { LoraCatalog.QwenImage, LoraCatalog.MiniMaxH3Keyframes, LoraCatalog.MiniMaxH3Image, LoraCatalog.WanTi2v, LoraCatalog.WanI2vA14b };
         Assert.All(LoraCatalog.BuiltIn, l => Assert.Contains(l.BaseModelId, bases));
-        Assert.Equal(14, LoraCatalog.For(LoraCatalog.QwenImage).Count);
+        Assert.Equal(16, LoraCatalog.For(LoraCatalog.QwenImage).Count);
         Assert.Equal(new[] { H3Turbo8, H3Turbo4 }, LoraCatalog.For(LoraCatalog.MiniMaxH3Keyframes).Select(l => l.Id));
         Assert.Equal(new[] { Pdmd }, LoraCatalog.For(LoraCatalog.MiniMaxH3Image).Select(l => l.Id));
         Assert.Equal(new[] { WanTurbo }, LoraCatalog.For(LoraCatalog.WanTi2v).Select(l => l.Id));

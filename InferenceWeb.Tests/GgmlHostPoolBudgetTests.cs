@@ -1,6 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 using System.Runtime.InteropServices;
+using TensorSharp;
 using TensorSharp.GGML;
 
 namespace InferenceWeb.Tests;
@@ -54,10 +55,12 @@ public sealed class GgmlHostPoolBudgetTests
         pool.Free(smallAgain, 1 * MiB);
     }
 
-    [LinuxHostMappingFact]
-    public void RecycledCudaMappingsCanDiscardOwnedPagesBeforeReuse()
+    [LinuxHostMappingTheory]
+    [InlineData((int)GgmlBackendType.Cuda)]
+    [InlineData((int)GgmlBackendType.Vulkan)]
+    public void RecycledMappingsOfADeviceWithCopiesCanDiscardOwnedPagesBeforeReuse(int backend)
     {
-        using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cuda, retainBudgetBytes: 64 * MiB);
+        using var pool = new MuseSparkHostPoolTests.Pool((GgmlBackendType)backend, retainBudgetBytes: 64 * MiB);
         int page = Environment.SystemPageSize;
         foreach (long bytes in new[] { 3L * page, 12 * MiB })
         {
@@ -84,7 +87,7 @@ public sealed class GgmlHostPoolBudgetTests
     }
 
     [LinuxHostMappingFact]
-    public void NonCudaPoolKeepsItsHostContents()
+    public void APoolWhoseHostMemoryIsTheDevicesKeepsItsContents()
     {
         using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cpu);
         int page = Environment.SystemPageSize;
@@ -93,6 +96,82 @@ public sealed class GgmlHostPoolBudgetTests
         Assert.False(pool.TryZeroAnonymousPages(pointer, page));
         Assert.Equal(0x42, Marshal.ReadByte(pointer, 0));
         pool.Free(pointer, page);
+    }
+
+    /// <summary>A block given back on the finalizer's thread, beside whatever the other threads do, does not go to the system there: what a
+    /// device holds of it goes along, which on ggml_metal may wait for queued work while another thread submits. It goes with the next
+    /// block asked for or given back; a closed pool, whose owner has released what the device held, waits for none.</summary>
+    [Theory]
+    [InlineData("free")]
+    [InlineData("allocate")]
+    [InlineData("trim")]
+    public void ABlockThatAFinalizerGivesBackGoesWithTheNextCall(string next)
+    {
+        using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cuda);
+        const long large = 256 * MiB;   // (no pool keeps it; its pages are never touched)
+        IntPtr first = pool.Allocate(large), second = pool.Allocate(large), third = pool.Allocate(large), last = pool.Allocate(large);
+        IntPtr small = pool.Allocate(MiB);
+        long frees = pool.Stats.SystemFrees;
+        pool.FreeFromFinalizer(first, large);
+        Assert.Equal(frees, pool.Stats.SystemFrees);
+        Assert.Equal(4, pool.Stats.OutstandingBlocks);
+        if (next == "free") pool.Free(small, MiB);   // (the pool keeps that one)
+        else if (next == "allocate") pool.Allocate(MiB);
+        else pool.Trim();
+        Assert.Equal(frees + 1, pool.Stats.SystemFrees);
+        pool.FreeFromFinalizer(second, large);
+        Assert.Equal(frees + 1, pool.Stats.SystemFrees);
+        pool.Close();
+        long closed = pool.Stats.SystemFrees;   // (that block and those the pool kept)
+        Assert.True(closed >= frees + 2, $"{closed} of at least {frees + 2} blocks went back");
+        pool.FreeFromFinalizer(third, large);
+        Assert.Equal(closed + 1, pool.Stats.SystemFrees);
+        pool.Free(last, large);
+        Assert.Equal(0, pool.Stats.SystemFreeFailures);
+    }
+
+    /// <summary>A pool that nobody asks for anything again (a model that was dropped, not disposed): its blocks go with another pool's next
+    /// call. Until then they count as memory the pools hold, and what a trim gives back includes them.</summary>
+    [Fact]
+    public void WhatAFinalizerGaveBackGoesWithAnyPoolsNextCall()
+    {
+        using var dropped = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cuda);
+        using var other = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cuda);
+        const long large = 256 * MiB;   // (as above)
+        IntPtr first = dropped.Allocate(large), second = dropped.Allocate(large);
+        (long retained, long outstanding, _) = GgmlBasicOps.HostPoolTotals();
+        dropped.FreeFromFinalizer(first, large);
+        // (At least so much: a finalizer may give back something of another test's meanwhile.)
+        (long left, long handed, _) = GgmlBasicOps.HostPoolTotals();
+        Assert.True(left >= retained + large && handed <= outstanding - large, $"{left - retained} bytes more held, {outstanding - handed} fewer handed out");
+        other.Allocate(MiB);
+        Assert.Equal((1, 0), (dropped.Stats.SystemFrees, other.Stats.SystemFrees));
+        dropped.FreeFromFinalizer(second, large);
+        long given = other.Trim();
+        Assert.True(given >= large, $"{given} bytes");
+        Assert.Equal((2, 0), (dropped.Stats.SystemFrees, dropped.Stats.SystemFreeFailures));
+    }
+
+    /// <summary>A tensor that nobody released takes that way.</summary>
+    [Fact]
+    public void ATensorThatNobodyReleasedGoesWithTheNextCall()
+    {
+        var context = new GgmlContext([0], TestGates.PinnedGgmlBackendType);
+        var allocator = new GgmlAllocator(context, 0);
+        Lose(allocator);
+        long frees = context.GetHostPoolStatistics().SystemFrees;
+        for (int i = 0; i < 20 && context.GetHostPoolStatistics().OutstandingBlocks > 0; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.Equal(0, context.GetHostPoolStatistics().OutstandingBlocks);
+        Assert.Equal(frees, context.GetHostPoolStatistics().SystemFrees);
+        bool kept = context.GetHostPoolStatistics().RetainedBytes >= 256 * MiB;   // (ggml_cuda's pool keeps freed blocks up to a budget)
+        using (new Tensor(allocator, DType.Float32, 1)) Assert.Equal(kept ? frees : frees + 1, context.GetHostPoolStatistics().SystemFrees);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Lose(IAllocator allocator) => _ = new Tensor(allocator, DType.Float32, 256 * MiB / sizeof(float));
     }
 
     [Fact]

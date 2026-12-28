@@ -28,7 +28,7 @@
   "settings.generation.context.unknown": "The loaded model determines the input + output context window.",
   "settings.generation.kvCache.title": "KV cache precision",
   "settings.generation.kvCache.detail": "How the conversation's key/value cache is stored. On a phone this is often the larger half of what a loaded model costs, so Q4 buys back more memory than any other choice here.",
-  "settings.generation.kvCache.note": "KV cache precision applies the next time a model is loaded — the cache is allocated when the model is. Some models ignore it and always use FP16, because their attention cannot read a quantized cache; the engine substitutes rather than failing.",
+  "settings.generation.kvCache.note": "KV cache precision applies the next time a model is loaded — the cache is allocated when the model is. Some models ignore it and always use FP16: their attention cannot read a quantized cache or, as with Qwen4, is faster without one.",
   "settings.generation.toolTimeout.title": "Tool timeout",
   "settings.generation.toolTimeout.detail": "Seconds before a command is stopped.",
   "settings.generation.reasoning.title": "Show reasoning by default",

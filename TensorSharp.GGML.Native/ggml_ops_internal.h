@@ -514,6 +514,14 @@ namespace tsg
         g_pending_gpu_work.mark_pending();
     }
 
+    // Host addresses that stand for device state: [data, data + bytes).
+    struct HostRange { const void* data; std::size_t bytes; };
+
+    // Queued work on device state alone (HostReadGate::mark_pending_on_device), which lives at these host addresses; and whether
+    // any of `states` is among what was marked so and not drained since.
+    void mark_pending_device_work(const std::vector<HostRange>& states);
+    bool device_work_pending_on(const std::vector<HostRange>& states);
+
     // TS_GGML_PRODUCT_RANGE (a diagnostic, off unless set): every graph runs one node at a time (the node profiler's path,
     // graph_node_profile_enabled) and, before each MUL_MAT / MUL_MAT_ID, the magnitude of its F32 operands is read back:
     // the largest |x| of the rows (src1) and of an F32 activation src0, the elements past F16's 65504 and the largest
@@ -529,6 +537,8 @@ namespace tsg
     // are draining an op's GPU work.
     extern std::atomic<std::uint64_t> g_ggml_error_count;
     extern std::atomic<bool> g_backend_compute_failed;
+    // Clears it, and what ggml said of it: the backend that failed has been given back.
+    void forget_backend_failure();
 
     // A command buffer that dies on the GPU — Metal's
     // kIOGPUCommandBufferCallbackErrorOutOfMemory, say — is reported to the ggml
@@ -703,6 +713,10 @@ namespace tsg
             return false;
         return host_read_barrier_drain();
     }
+
+    // The barrier for host code that takes these bytes alone: work queued on device state (mark_pending_device_work) is waited
+    // for only where the state is among them, any other pending work always. Returns true when this call ran the sync.
+    bool host_read_barrier_for(const void* data, std::size_t bytes);
 
     // Test builds count every cached buffer released (freed, or handed to an
     // allocator that may free it) while marked work is still pending: such work
@@ -1144,20 +1158,6 @@ namespace tsg
         // Strata's read-ahead). Null when the next layer has no window or TS_MOE_TIER_PREFETCH=0.
         ggml_tensor* pred_next = nullptr;
 
-        // A device operation in place of host experts (no host work, no transfers): the cut follows the last of
-        // device_inputs in graph order, and device_op encodes its work on the accelerator's queue right after that
-        // segment is submitted, before the next one, which reads what it writes (the graph builder's prompt-width GDN,
-        // hyper-connection and selected-attention operations on TensorSharp's Metal kernels). False with set_last_error on
-        // a failure.
-        std::function<bool(ggml_backend_t)> device_op;
-        const char* device_name = "device op";   // what TS_GGML_NODE_PROFILE's prompt-pass report calls it
-        std::vector<ggml_tensor*> device_inputs;
-        // What it writes (tensors bound outside the allocator): no node before the cut may read them, which
-        // host_moe_build_segment_ends checks - a node order that put a reader first would read stale values.
-        std::vector<ggml_tensor*> device_outputs;
-        // It writes nothing but device_outputs (no state): the graph builder drops it where nothing reads them, as it drops a
-        // pause whose result nothing reads (drop_unread_host_moe). False: it always runs.
-        bool device_pure = false;
     };
 
     // Page-locked host copies of the experts a discrete tier does not hold in a fixed slot (ggml_ops_moe_pinned_window.cpp):
@@ -1326,7 +1326,7 @@ namespace tsg
     void moe_hot_tier_release();
     // Explicitly read host expert cache (ggml_ops_moe_expert_io.cpp): resolves
     // each mapped expert slice to a cached copy, reading misses together; a
-    // pointer outside every registered mapping resolves to itself.
+    // pointer outside every mapping registered for its experts resolves to itself.
     void host_expert_io_resolve(const void* const* sources, const std::size_t* bytes, int count,
         const std::uint8_t** resolved);
     // Read slices ahead into cache slots on a background team and return at once
@@ -1335,7 +1335,8 @@ namespace tsg
     // (host_moe_prefetch_experts takes it). Stats: slices read ahead, and how many
     // of them a later resolve used.
     void host_expert_io_prefetch(const void* const* sources, const std::size_t* bytes, int count);
-    // Bytes read from the model file by the file batches (ggml_ops_file_batches.h), added to the statistics.
+    // Bytes read from the model file by others (the file batches, ggml_ops_file_batches.h; a table's rows), added to the
+    // statistics (TSGgml_HostExpertIoStats).
     void host_expert_io_count_read(std::size_t bytes);
     // Prefill streaming: read `ranges` (offsets from source_base, a registered
     // mapping) straight into CPU-visible accelerator memory at destination_base +
@@ -1473,8 +1474,9 @@ namespace tsg
     // read on the device's side.
     void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes);
     bool host_expert_io_active();
-    // Descriptor and file offset of [p, p + bytes) inside a registered mapping (TSGgml_HostExpertIoRegister), or fd -1.
-    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes);
+    // Descriptor and file offset of [p, p + bytes) inside a mapping registered for its experts (TSGgml_HostExpertIoRegister) or,
+    // for a `table`'s rows, inside any registered one; otherwise fd -1.
+    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes, bool table = false);
     // Unregisters the mapping that holds `ptr` (TSGgml_HostExpertIoUnregister: its owner names it).
     void host_expert_io_on_drop(const void* ptr);
     // Host bytes [begin, end) released by their owner (TSGgml_ReleaseHostRanges; TSGgml_InvalidateHostBuffer names one buffer
@@ -1899,8 +1901,11 @@ namespace tsg
     // node that reads it, and `land` waits for the values and queues their upload.
     struct HostMoeLateInput { int node; std::function<bool()> land; };
 
-    // The rows a TSGgml_HostTableRowsBegin handle reads, once they are there; null (last error set) where the read failed.
-    const std::vector<float>* host_table_rows_wait(void* read);
+    // The rows a TSGgml_HostTableRowsBegin handle reads, once they are there; no data (last error set) where the read failed.
+    struct HostTableRowsRead { const float* data = nullptr; std::size_t count = 0; };
+    HostTableRowsRead host_table_rows_wait(const void* read);
+    // The mapping [base, base + bytes) is no longer registered for explicit reads: the rows kept of its tables go.
+    void host_table_forget(const void* base, std::size_t bytes);
 
     // Execute `graph` as the alternating accelerator/host sequence described
     // above. `seg_end` must come from host_moe_build_segment_ends. `backend`
@@ -2297,9 +2302,17 @@ namespace tsg
 
     bool is_pointer_aligned(const void* ptr, std::size_t alignment);
     std::size_t get_host_ptr_alignment(ggml_backend_t backend, ggml_backend_dev_t dev);
+    // An allocator for graphs that `backend` computes. On ggml_metal every tensor it places starts at a cache line (128 bytes).
+    // ggml-metal's buffers place them at 32, so a small tensor whose size depends on a step's rows moved all that follow it off
+    // the lines, and a matrix product that writes there takes up to 1.4 times as long (M5 Pro, [2048 -> 8192]: 3.9 against 2.7 ms
+    // for 2,489 rows, by nothing but the address).
+    ggml_gallocr_t new_graph_allocator(ggml_backend_t backend);
     bool prefers_device_local_cache(ggml_backend_dev_t dev);
     bool can_use_host_ptr_buffer(ggml_backend_t backend, ggml_backend_dev_t dev, const void* ptr, std::size_t size);
     bool host_ptr_buffer_capable(ggml_backend_t backend, ggml_backend_dev_t dev, const void* ptr, std::size_t size);
+    // A cache or recurrent state of fewer bytes than this has no device copy that graphs read: they bind it in their compute
+    // memory, which every run fills from the host's bytes and writes back there (bind_leaf). Its newest bytes are the host's.
+    constexpr std::size_t kLeastStateDeviceCopyBytes = 4096;
     // Returns true when a cached backend buffer was actually freed. Callers that
     // must invalidate downstream state keyed on that buffer use the result to skip
     // the work when the pointer had no device copy to begin with.

@@ -931,7 +931,10 @@ internal sealed class PrefixTree
         LockPath(anchor);
         RadixNode? x = plan.PayloadNode;
         if (x is not null)
+        {
             LockState(x);
+            x.Served++;
+        }
         TouchPath(anchor);
         if (x is not null && !ReferenceEquals(x, anchor)) Touch(x);
         Version++;
@@ -1484,10 +1487,10 @@ internal sealed class PrefixTree
 
     /// <summary>
     /// Evict (§5.11): leaf-first LRU, tier by tier up to <paramref name="ceiling"/>, until
-    /// <paramref name="need"/> units of <paramref name="cls"/> are freed. <paramref name="keep"/>, when given, is
-    /// passed over in every tier (<see cref="MostRecentScopeNewestLeaf"/>).
+    /// <paramref name="need"/> units of <paramref name="cls"/> are freed. The nodes of <paramref name="keep"/>, when given,
+    /// are passed over in every tier (<see cref="CollectConversations"/>).
     /// </summary>
-    internal bool Evict(ResourceClass cls, long need, ReleaseReason why, EvictionTier ceiling, RadixNode? keep = null)
+    internal bool Evict(ResourceClass cls, long need, ReleaseReason why, EvictionTier ceiling, List<RadixNode>? keep = null)
     {
         Counters.EvictCalls++;
         if (need <= 0) return true;
@@ -1519,11 +1522,11 @@ internal sealed class PrefixTree
         return freed >= need;
     }
 
-    private RadixNode? FirstWithBytes(byte listId, ResourceClass cls, bool stateOnly, RadixNode? keep = null)
+    private RadixNode? FirstWithBytes(byte listId, ResourceClass cls, bool stateOnly, List<RadixNode>? keep = null)
     {
         for (RadixNode? n = Lists.First(listId); n is not null; n = n.LruNext)
         {
-            if (ReferenceEquals(n, keep)) continue;
+            if (keep is not null && keep.Contains(n)) continue;
             long bytes = stateOnly ? n.EndState!.Bytes[cls] : n.Bytes[cls];
             if (bytes > 0) return n;
             Counters.EvictScanSkips++;
@@ -1669,8 +1672,12 @@ internal sealed class PrefixTree
             // shorter common state at the expense of a longer endpoint makes
             // every warm request recompute that endpoint. Before both branches
             // exist the ancestor remains available for the first new branch.
-            DetachEndState(ancestor, ReleaseReason.Evicted);
-            CollectFrom(ancestor);
+            // One that has gone on serving new branches stays while a branch
+            // nobody came back to can go: conversations that share their tools and
+            // have a system text of their own each leave such an end.
+            RadixNode victim = FindIdleBranchOf(ancestor, requestedPublicState) ?? ancestor;
+            DetachEndState(victim, ReleaseReason.Evicted);
+            CollectFrom(victim);
             Counters.Evictions++;
         }
         ok &= EnforceCount(() => _publicEndStates > _options.PublicMax,
@@ -1680,15 +1687,34 @@ internal sealed class PrefixTree
         return ok;
     }
 
+    private static bool MayGoFirst(RadixNode candidate, RadixNode? requestedPublicState) =>
+        candidate.EndState is { } state && state.Kind != EndStateKind.PrimaryResident
+        && candidate.StateLockRef == 0 && candidate.PinRef == 0 && !candidate.IsDonationPending
+        && !ReferenceEquals(candidate, requestedPublicState);
+
+    /// <summary>The least recently used public end state below <paramref name="ancestor"/> that has served no request, when the
+    /// ancestor has served two or more; else null.</summary>
+    private RadixNode? FindIdleBranchOf(RadixNode ancestor, RadixNode? requestedPublicState)
+    {
+        if (ancestor.Served < 2) return null;
+        RadixNode? idle = null;
+        foreach (RadixNode candidate in _publicBoundaries)
+        {
+            if (candidate.Served != 0 || candidate.Depth <= ancestor.Depth || !MayGoFirst(candidate, requestedPublicState)
+                || idle is not null && idle.LastAccess <= candidate.LastAccess) continue;
+            RadixNode? above = candidate.Parent;
+            while (above is not null && above.Depth > ancestor.Depth) above = above.Parent;
+            if (ReferenceEquals(above, ancestor)) idle = candidate;
+        }
+        return idle;
+    }
+
     private RadixNode? FindCoveredPublicAncestor(RadixNode? requestedPublicState)
     {
         RadixNode? victim = null;
         foreach (RadixNode candidate in _publicBoundaries)
         {
-            if (candidate.EndState is null || candidate.EndState.Kind == EndStateKind.PrimaryResident
-                || candidate.StateLockRef != 0 || candidate.PinRef != 0 || candidate.IsDonationPending
-                || ReferenceEquals(candidate, requestedPublicState))
-                continue;
+            if (!MayGoFirst(candidate, requestedPublicState)) continue;
             RadixNode? firstBranch = null;
             foreach (RadixNode descendant in _publicBoundaries)
             {
@@ -1759,6 +1785,69 @@ internal sealed class PrefixTree
             if (rec.LastUseTick > newestUse) { newestUse = rec.LastUseTick; keep = rec.NewestLeaf; }
         }
         return keep;
+    }
+
+    private readonly RadixNode?[] _newestEnd = new RadixNode?[2 * EvictionLists.TierCount + 1];
+
+    /// <summary>Adds what the <paramref name="count"/> most recently used conversations continue from
+    /// (<see cref="AddConversation"/>) to <paramref name="into"/>, the newest first. A conversation is a leaf outside the public
+    /// scope, whichever scope holds it: a scope that trusts its clients with each other's prefixes holds many. (The leaf just
+    /// kept, whose path is still locked, is on a state list.)</summary>
+    internal void CollectConversations(int count, List<RadixNode> into)
+    {
+        for (byte id = 1; id < _newestEnd.Length; id++)
+            _newestEnd[id] = EvictionLists.TierOf(id) == EvictionTier.Retired ? null : Lists.Last(id);
+        for (; count > 0; count--)
+        {
+            int newest = 0;
+            for (int id = 1; id < _newestEnd.Length; id++)
+            {
+                while (_newestEnd[id] is { } other && (other.ScopeIx == 0 || other.Children.Count != 0)) _newestEnd[id] = other.LruPrev;
+                if (_newestEnd[id] is { } n && (newest == 0 || n.LastAccess > _newestEnd[newest]!.LastAccess)) newest = id;
+            }
+            if (newest == 0) break;
+            RadixNode leaf = _newestEnd[newest]!;
+            _newestEnd[newest] = leaf.LruPrev;
+            AddConversation(leaf, into);
+        }
+        Array.Clear(_newestEnd);
+    }
+
+    /// <summary>Adds what the conversation that ends at <paramref name="leaf"/> continues from to <paramref name="into"/>: the
+    /// leaf's state, which the next turn extends, and the nearest one before it that is the conversation's own (the end of the
+    /// last prompt), which the next turn goes back to where the chat template drops the last answer's reasoning.</summary>
+    internal static void AddConversation(RadixNode leaf, List<RadixNode> into)
+    {
+        into.Add(leaf);
+        for (RadixNode? n = leaf.Parent; n is { IsRoot: false } && n.ScopeIx != 0; n = n.Parent)
+            if (n.EndState is not null)
+            {
+                into.Add(n);
+                return;
+            }
+    }
+
+    /// <summary>Adds the nodes <paramref name="plan"/> reads (its state, or the pages along its path) to <paramref name="into"/>.</summary>
+    internal static void AddPlanned(MatchPlan plan, List<RadixNode> into)
+    {
+        if (!plan.HasReuse) return;
+        if (plan.PayloadNode is { } state) into.Add(state);
+        for (RadixNode? n = plan.PageCount > 0 ? plan.AnchorParent : null; n is { IsRoot: false }; n = n.Parent)
+            into.Add(n);
+    }
+
+    /// <summary>Whether <see cref="Evict"/> up to <paramref name="ceiling"/> finds anything outside <paramref name="keep"/>.</summary>
+    internal bool HoldsBeyond(EvictionTier ceiling, List<RadixNode> keep)
+    {
+        foreach (ResourceClass cls in s_byteClasses)
+        {
+            if (_cached[cls] <= 0) continue;
+            for (int t = 0; t <= (int)ceiling; t++)
+                if (FirstWithBytes(EvictionLists.ListId(LruKind.Leaf, (EvictionTier)t), cls, stateOnly: false, keep) is not null
+                    || FirstWithBytes(EvictionLists.ListId(LruKind.State, (EvictionTier)t), cls, stateOnly: true, keep) is not null)
+                    return true;
+        }
+        return false;
     }
 
     /// <summary>

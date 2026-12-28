@@ -59,6 +59,20 @@ public sealed class HostMemorySpareSeamTests : IDisposable
         }
     }
 
+    /// <summary>A Mac short of memory stands part of its reserve gone while conversations take turns; a machine that is not
+    /// short, or is not measured, has nothing to stand.</summary>
+    [Fact]
+    public void AModelStandsHalfTheReserveOfAMachineShortOfMemory()
+    {
+        using ModelBase model = Load();
+        model.HostMemorySpareForTests = () => -1;
+        Assert.InRange(model.ToleratedMemoryDeficitBytes(), 3_500_000_000L, long.MaxValue);
+        model.HostMemorySpareForTests = () => 1;
+        Assert.Equal(0, model.ToleratedMemoryDeficitBytes());
+        model.HostMemorySpareForTests = () => null;
+        Assert.Equal(0, model.ToleratedMemoryDeficitBytes());
+    }
+
     [Fact]
     public void TheAssemblyDefaultIsSetOnce()
         => Assert.Throws<InvalidOperationException>(() => ModelBase.UseHostMemorySpareDefaultForTests(() => null));

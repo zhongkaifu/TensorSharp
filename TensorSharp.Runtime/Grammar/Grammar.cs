@@ -10,6 +10,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -73,8 +75,8 @@ namespace TensorSharp.Runtime.Grammar
     /// Rules are stored <b>flattened</b> into a single element array with an
     /// index of where each rule starts, rather than as a jagged array. A parse
     /// position is then a single <c>int</c> instead of a (rule, offset) pair or
-    /// a pointer, which is what makes a matcher stack a plain <c>int[]</c> —
-    /// cheap to copy, compare and hash, and therefore usable as a token-mask
+    /// a pointer, which is what lets a matcher keep its stacks as numbers that are
+    /// cheap to share, compare and hash, and therefore usable as a token-mask
     /// cache key (see <see cref="GrammarMatcher"/>). Walking off the end of a
     /// rule is impossible because every alternate is terminated by an
     /// <see cref="GrammarElementType.End"/> element that the matcher never steps
@@ -123,6 +125,23 @@ namespace TensorSharp.Runtime.Grammar
         /// <c>root</c> rule.
         /// </summary>
         public static Grammar Parse(string gbnf) => GbnfParser.Parse(gbnf);
+
+        /// <summary>A literal of GBNF: the characters themselves but for what its syntax escapes.</summary>
+        internal static string Literal(string text)
+        {
+            var literal = new StringBuilder(text.Length + 2).Append('"');
+            foreach (char c in text)
+                _ = c switch
+                {
+                    '"' or '\\' => literal.Append('\\').Append(c),
+                    '\n' => literal.Append("\\n"),
+                    '\r' => literal.Append("\\r"),
+                    '\t' => literal.Append("\\t"),
+                    < ' ' or '\x7F' => literal.Append("\\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture)),
+                    _ => literal.Append(c),
+                };
+            return literal.Append('"').ToString();
+        }
 
         /// <summary>
         /// Compile a JSON Schema (or <c>null</c>/empty for "any JSON value") into

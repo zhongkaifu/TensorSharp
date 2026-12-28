@@ -190,7 +190,7 @@ public class GrammarMaskFastPathTests
     }
 
     [Fact]
-    public void GreedyDrawUnderAGrammarIsTheMaskedDrawAndSkipsTheMaskWhenItCan()
+    public void ADrawUnderAGrammarIsTheMaskedDraw_AndAGreedyOneSkipsTheMaskWhenItCan()
     {
         var vocab = MakeVocab();
         var grammar = Grammar.JsonObject();
@@ -201,6 +201,7 @@ public class GrammarMaskFastPathTests
         {
             new SamplingConfig { Temperature = 0f, RepetitionPenalty = 1f },
             new SamplingConfig { Temperature = 0f, RepetitionPenalty = 1.3f, PresencePenalty = 0.5f, FrequencyPenalty = 0.25f },
+            new SamplingConfig { Temperature = 0.8f, TopK = 5, RepetitionPenalty = 1f, Seed = 11 },
         };
         int kept = 0, masked = 0, prefixes = 0;
         foreach (byte[] prefix in Prefixes())
@@ -233,6 +234,13 @@ public class GrammarMaskFastPathTests
                 var plain = template.Clone();
                 int expected = new TokenSampler(plain).Sample(referenceRow, history);
                 Assert.True(expected == drawn, $"prefix {Convert.ToHexString(prefix)} trial {trial}: drew {drawn}, masked draw {expected}");
+
+                // And drawn where the row lies between others (a verify's): the same, and theirs stay as they are.
+                float[] rows = [.. logits, .. logits, .. logits];
+                Assert.Equal(expected, new TokenSampler(config).SampleRow(rows.AsSpan(length, length), history));
+                Assert.Equal(row, rows[length..(2 * length)]);
+                Assert.Equal(logits, rows[..length]);
+                Assert.Equal(logits, rows[(2 * length)..]);
 
                 kept += sampler.GrammarGreedyKept;
                 masked += sampler.GrammarGreedyMasked;

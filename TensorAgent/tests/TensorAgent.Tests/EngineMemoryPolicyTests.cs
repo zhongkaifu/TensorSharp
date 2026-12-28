@@ -330,31 +330,28 @@ public sealed class EngineMemoryPolicyTests : IDisposable
     }
 
     /// <summary>
-    /// A catalog entry must not ask for a K/V dtype its family cannot read.
+    /// The entries whose fastest kernels read an F16 cache only keep one, whatever the setting says.
     ///
     /// <para>
-    /// Gemma 4 declines a block-quantized cache (the legacy model's SupportsBlockQuantizedKvCache):
-    /// its sliding-window layers use a CIRCULAR cache whose managed helpers are float-only,
-    /// and an ordinary prompt can reach them. Setting q8_0 on a Gemma entry therefore
-    /// does not merely fall back -- before the load-time refusal it crashed the app
-    /// with "Requires a Float32 tensor, but found Q8_0" out of CopyToCacheCircular the moment
-    /// a user typed. Qwen3.5 takes the fused graph, whose native side is dtype-generic,
-    /// and keeps the memory win.
+    /// The legacy engines of Gemma 4 and Qwen 3.8 Flash Next refused a block-quantized cache.
+    /// The shared runtime reads one, so without the entry's word the app's default (q8_0 on a
+    /// desktop, q4_0 on a phone) would reach the engine and cost speed: 5% and 7% on Gemma 4 E4B,
+    /// 4 to 11% on Qwen4 with q8_0, for a cache that is small beside the weights.
     /// </para>
     /// </summary>
     [Fact]
-    public void NoEntryAsksForAKvDtypeItsFamilyCannotRead()
+    public void TheFamiliesAQuantizedCacheSlowsDownKeepTheirF16Cache()
     {
-        foreach (CatalogModel m in ModelCatalog.BuiltIn)
+        List<CatalogModel> kept = ModelCatalog.BuiltIn
+            .Where(m => m.Family is CatalogFamily.Gemma4 or CatalogFamily.Qwen4 or CatalogFamily.Qwen38FlashNext)
+            .ToList();
+
+        Assert.Equal(8, kept.Count);
+        foreach (CatalogModel m in kept)
         {
-            bool blockQuant = m.KvCacheDtype is "q8_0" or "q4_0";
-            if (m.Family == CatalogFamily.Gemma4)
-            {
-                Assert.False(blockQuant,
-                    $"{m.Id} asks for {m.KvCacheDtype}, but Gemma 4 refuses a block-quantized cache; "
-                    + "its circular sliding-window helpers are float-only and the managed path is "
-                    + "reachable from a plain prompt");
-            }
+            Assert.True(m.KeepsKvCacheDtype && m.KvCacheDtype == "f16", $"{m.Id} asks for {m.KvCacheDtype} and lets the setting change it");
+            Assert.Equal("f16", EngineMemoryPolicy.ResolveKvCacheDtype(m, new AppSettings()));
+            Assert.Equal("f16", EngineMemoryPolicy.ResolveKvCacheDtype(m, AppSettings.DesktopDefaults()));
         }
     }
 

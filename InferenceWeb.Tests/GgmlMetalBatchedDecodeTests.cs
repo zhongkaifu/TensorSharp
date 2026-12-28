@@ -165,6 +165,45 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
         const int dim = 32, cells = 8, sequences = 3, cell = 5;
         using var graph = new Graph(reorder: true);
+        int[] caches = StoreARowEach(graph, kind, dim, cells, sequences, cell, effect: true);
+        int stored = caches.Length / sequences;
+        // Each cell's product with ones: the stored row's sum in one of them, the empty cache's zeros in the others.
+        int ones = graph.Input(GgmlType.F32, [dim, 1], Enumerable.Repeat(1f, dim).ToArray(), sizeof(float));
+        float[][] sums = caches.Select(cache => graph.Output(graph.Op(GgmlGraphOp.MulMat, [cache, ones], []), cells)).ToArray();
+        graph.Run();
+        for (int s = 0; s < sequences; s++)
+            for (int c = 0; c < stored; c++)
+            {
+                float expected = 2f * Enumerable.Range(s * dim, dim).Sum(i => 1 + (i + c) % 7);
+                Assert.Equal(Enumerable.Range(0, cells).Select(t => t == cell ? expected : 0f), sums[s * stored + c]);
+            }
+    }
+
+    /// <summary>A region that stores runs though nothing reads what it computes and no effect names it: a prompt step that hands the
+    /// host nothing reads no output of its last layer, whose states the next step starts from.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(GraphFusion.BatchedDecodeKvStores)]
+    [InlineData(GraphFusion.SequenceRowWrites)]
+    public void ARegionThatStoresRunsThoughNothingReadsIt(GraphFusion kind)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        const int dim = 32, cells = 8, sequences = 3, cell = 5;
+        using var graph = new Graph();
+        int[] caches = StoreARowEach(graph, kind, dim, cells, sequences, cell, effect: false);
+        int stored = caches.Length / sequences;
+        float[][] read = caches.Select(cache => graph.Output(graph.Op(GgmlGraphOp.Cast, [cache], [GgmlType.F32]), dim * cells)).ToArray();
+        // (The first run may read the caches before its stores, which nothing in the graph waits for.)
+        graph.Run();
+        graph.Run();
+        for (int s = 0; s < sequences; s++)
+            for (int c = 0; c < stored; c++)
+                Assert.Equal(Enumerable.Range(0, dim * cells).Select(i => i / dim == cell ? 2f * (1 + (s * dim + i % dim + c) % 7) : 0f), read[s * stored + c]);
+    }
+
+    /// <summary>Each sequence's row (two for a K/V store), made by the graph, goes to <paramref name="cell"/> of that sequence's own cache
+    /// in a region of <paramref name="kind"/>. Returns the caches; <paramref name="effect"/>: the region's result is an effect of the program.</summary>
+    private static int[] StoreARowEach(Graph graph, GraphFusion kind, int dim, int cells, int sequences, int cell, bool effect)
+    {
         int stored = kind == GraphFusion.BatchedDecodeKvStores ? 2 : 1;   // rows a sequence: K and V, or one
         // The rows are made by the graph: their store waits for them, and the optimizer looks for nodes to run meanwhile.
         var rows = new int[stored];
@@ -181,26 +220,17 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
             operands.Add(graph.Input(GgmlType.I64, [1], new long[] { cell }, sizeof(long)));
         }
         Assert.True(graph.Native.FusedBegin((int)kind, operands.ToArray(), stored == 2 ? [] : [0L], []), "the region runs as a kernel");
-        int effect = -1;
+        int store = -1;
         for (int s = 0; s < sequences; s++)
             for (int c = 0; c < stored; c++)
             {
                 int row = graph.Op(GgmlGraphOp.View, [rows[c]], [3, dim, 1, 1, 1, dim * 4, dim * 4, 0, (long)s * dim * 4]);
-                if (effect >= 0) graph.Native.Effect(effect);
-                effect = graph.Op(GgmlGraphOp.SetRows, [caches[s * stored + c], row, operands[stored + s * (stored + 1) + stored]], []);
+                if (store >= 0) graph.Native.Effect(store);
+                store = graph.Op(GgmlGraphOp.SetRows, [caches[s * stored + c], row, operands[stored + s * (stored + 1) + stored]], []);
             }
-        graph.Native.FusedEnd([effect]);
-        graph.Native.Effect(effect);
-        // Each cell's product with ones: the stored row's sum in one of them, the empty cache's zeros in the others.
-        int ones = graph.Input(GgmlType.F32, [dim, 1], Enumerable.Repeat(1f, dim).ToArray(), sizeof(float));
-        float[][] sums = caches.Select(cache => graph.Output(graph.Op(GgmlGraphOp.MulMat, [cache, ones], []), cells)).ToArray();
-        graph.Run();
-        for (int s = 0; s < sequences; s++)
-            for (int c = 0; c < stored; c++)
-            {
-                float expected = 2f * Enumerable.Range(s * dim, dim).Sum(i => 1 + (i + c) % 7);
-                Assert.Equal(Enumerable.Range(0, cells).Select(t => t == cell ? expected : 0f), sums[s * stored + c]);
-            }
+        graph.Native.FusedEnd([store]);
+        if (effect) graph.Native.Effect(store);
+        return caches;
     }
 
     /// <summary>A model's decode steps of several requests give every request the bits its sequences' own ops give, with the
@@ -237,13 +267,16 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
             var kinds = new List<GraphFusion> { GraphFusion.BatchedDecodeKvStores };
             if (family is not ("qwen4exp, selecting" or "inkling2")) kinds.Add(GraphFusion.BatchedDenseDecodeAttention);
             if (family.StartsWith("qwen4exp", StringComparison.Ordinal))
-                kinds.AddRange([GraphFusion.DeltaNetDecodeConvs, GraphFusion.DeltaNetDecodeScans, GraphFusion.SequenceRowWrites, GraphFusion.SequenceRowReads]);
+                kinds.AddRange([GraphFusion.SequenceRowWrites, GraphFusion.SequenceRowReads]);
             GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
-            (float[][] Rows, long[] Served) Decode(bool together)
+            (float[][] Rows, long[] Served, long Mixers) Decode(bool together)
             {
                 long[] before = kinds.Select(executor.RegionsServed).ToArray();
+                long mixers = executor.RegionsServed(GraphFusion.DeltaNetStep);
                 using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
                 ((StandardDecoderModel)model).BatchedDecodeAttentionDisabledForTests = !together;
+                // The regions of a GPU without the tensor API; with it a step's attention is one (MetalStepAttentionTests).
+                ((StandardDecoderModel)model).StepAttentionRegionDisabledForTests = true;
                 if (model is Qwen35RuntimeModel qwen) qwen.BatchedDecodeRegionsDisabledForTests = !together;
                 var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
                 string[] ids = ["a", "b", "c"];
@@ -264,13 +297,16 @@ public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
                     Assert.True(slots.TryForwardBatchedFusedDecode(ids, tokens, length.Select(n => n + step).ToArray(), logits));
                     rows.AddRange(logits.Select(row => (float[])row.Clone()));
                 }
-                return (rows.ToArray(), kinds.Select((kind, i) => executor.RegionsServed(kind) - before[i]).ToArray());
+                return (rows.ToArray(), kinds.Select((kind, i) => executor.RegionsServed(kind) - before[i]).ToArray(),
+                    executor.RegionsServed(GraphFusion.DeltaNetStep) - mixers);
             }
             var alone = Decode(together: false);
             var together = Decode(together: true);
             output.WriteLine($"{family}: " + string.Join(", ", kinds.Select((kind, i) => $"{kind} {together.Served[i]}")));
             Assert.All(alone.Served, served => Assert.Equal(0, served));
             Assert.All(together.Served, served => Assert.True(served > 0));
+            // A delta-net layer's mixer is one kernel for every request's row, or one for each request.
+            if (family.StartsWith("qwen4exp", StringComparison.Ordinal)) Assert.Equal(3 * together.Mixers, alone.Mixers);
             for (int r = 0; r < alone.Rows.Length; r++) AssertSameBits(alone.Rows[r], together.Rows[r], $"{family}, row {r}");
         }
         finally

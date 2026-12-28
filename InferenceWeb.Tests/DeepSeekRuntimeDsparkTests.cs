@@ -1426,7 +1426,9 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// tiered and untiered, and a 700-token prompt runs as two pieces (512 and 188 rows), or under YOCO as a cut piece and
     /// its replay: the pieces drop the last layer's pause where nothing reads it, so its seams route the final piece's rows
     /// only (YOCO: the replay's, not the cut piece's kept row) while every other layer routes all of its rows, every decode
-    /// step routes on every layer, no layer is computed untiered, and the answers stay the device-resident model's.
+    /// step routes on every layer, no layer is computed untiered, and the answers stay the device-resident model's. The walk leaves
+    /// an unread last layer's experts out before a graph is built, so the pieces emit no such pause, and drop one only with that
+    /// switched off (<see cref="StandardDecoderModel.UnreadStreamPruningDisabledForTests"/>).
     /// </summary>
     [GgmlFact(BackendType.GgmlCpu)]
     public void AnUnreadLastLayerRunsNoHostSeamOnGgmlCpu() => AnUnreadLastLayerRunsNoHostSeam(BackendType.GgmlCpu);
@@ -1463,10 +1465,11 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         foreach (bool yoco in new[] { false, true })
         {
             // Rows of the prompt and each decode step; each layer's host routes over the prompt and over the steps.
-            List<float[]> Rows(bool hosted, bool tiered, out long[] promptRoutes, out long[] stepRoutes, out int pieceRows)
+            List<float[]> Rows(bool hosted, bool tiered, bool emitted, out long[] promptRoutes, out long[] stepRoutes, out int pieceRows)
             {
                 using IDisposable scope = hosted ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
                 using StandardDecoderModel model = Create("v41", null, backend, _dir, yoco);
+                model.UnreadStreamPruningDisabledForTests = emitted;
                 if (tiered) Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
                 long[] Routes() => Enumerable.Range(0, last + 1).Select(l => model.RoutingCountsForTests(l) is { } counts
                     ? (long)counts.Aggregate(0UL, (a, b) => a + b) : 0).ToArray();
@@ -1480,19 +1483,19 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 stepRoutes = end.Zip(afterPrompt, (x, y) => x - y).ToArray();
                 return rows;
             }
-            List<float[]> device = Rows(hosted: false, tiered: false, out _, out _, out _);
-            foreach (bool tiered in new[] { false, true })
+            List<float[]> device = Rows(hosted: false, tiered: false, emitted: false, out _, out _, out _);
+            foreach (var (tiered, emitted) in new[] { (false, false), (true, false), (false, true), (true, true) })
             {
                 long[] guards = GgmlBasicOps.HostMoeSeamGuards();
-                List<float[]> rows = Rows(hosted: true, tiered, out long[] routes, out long[] steps, out int pieceRows);
+                List<float[]> rows = Rows(hosted: true, tiered, emitted, out long[] routes, out long[] steps, out int pieceRows);
                 long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guards[0], dropped = GgmlBasicOps.HostMoeSeamGuards()[1] - guards[1];
                 double worst = 0;
                 for (int i = 0; i < rows.Count; i++)
                     worst = rows[i].All(float.IsFinite) ? Math.Max(worst, RelL2(rows[i], device[i])) : double.PositiveInfinity;
-                string run = $"{(yoco ? "yoco" : "pieces")}, {(tiered ? "tiered" : "untiered")}";
+                string run = $"{(yoco ? "yoco" : "pieces")}, {(tiered ? "tiered" : "untiered")}{(emitted ? ", the last layer emitted" : "")}";
                 output.WriteLine($"v41 {run} on {backend}: prompt routes by layer {string.Join(", ", routes)}; decode {string.Join(", ", steps)}; " +
                     $"{dropped} pause(s) dropped, {untiered} seam(s) computed untiered; rows {worst:E3} from the device-resident model's");
-                if (dropped <= 0) failures.Add($"{run}: no pause was dropped (the test no longer reaches an unread last layer)");
+                if (dropped > 0 != emitted) failures.Add($"{run}: {dropped} pause(s) dropped");
                 if (untiered != 0) failures.Add($"{run}: {untiered} seam(s) computed a layer untiered");
                 // The pieces: every layer but the last routes every prompt row (no pause a later layer reads is dropped), the last
                 // only the final piece's. YOCO: the layers before its replay route every row; the replay layers the replay's rows

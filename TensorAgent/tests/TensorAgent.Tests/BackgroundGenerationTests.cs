@@ -487,6 +487,7 @@ public sealed class BackgroundGenerationTests : IDisposable
     [InlineData("Calling it now: <function=search", false)]                // Gemma
     [InlineData("Thinking about it <think>the user wants", false)]         // reasoning left open
     [InlineData("<|tool_call>{\"name\":\"shell\"", false)]                 // GLM-style opener
+    [InlineData("I will look.\n<function_calls>\n<invoke name=\"shell\">", false)]  // the block Qwen4 sometimes writes
     public void AFragmentHalfwayThroughANonQwenSyntaxIsAlsoNotContinued(string soFar, bool expected)
     {
         Assert.Equal(expected, AgentAppHost.CanBeCarriedOn(soFar.PadRight(60, '.')));

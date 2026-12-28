@@ -1309,7 +1309,7 @@ static int fused_vision_encoder_f32_impl(
     // Dedicated gallocr (freed below): liveness-reuse bounds the activation peak
     // to ~max-concurrent (not the 27-block sum). Freed each encode so the encoder
     // buffer is not held resident while the language model decodes.
-    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+    ggml_gallocr_t galloc = new_graph_allocator(g_backend);
     if (galloc == nullptr || !ggml_gallocr_alloc_graph(galloc, graph))
     {
         if (galloc != nullptr) ggml_gallocr_free(galloc);

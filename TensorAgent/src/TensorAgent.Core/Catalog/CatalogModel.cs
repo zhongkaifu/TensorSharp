@@ -88,7 +88,32 @@ public sealed record CatalogFile(
     string Url,
     long Bytes,
     string Sha256,
-    bool Optional = false);
+    bool Optional = false)
+{
+    /// <summary>
+    /// The releases earlier builds of the app installed for this file and that the model still works with. One that
+    /// is complete on disk serves until the current release replaces it (<see cref="ModelStore.InstalledPath(CatalogModel, CatalogFile)"/>),
+    /// so moving an entry to a newer upload neither asks a user to fetch gigabytes again nor silently drops the draft
+    /// head they had. A release that must go (wrong or broken bytes) is simply not listed.
+    /// <para>
+    /// A required file's earlier releases have its own name: the engine and the app find weights by that name.
+    /// </para>
+    /// </summary>
+    public IReadOnlyList<CatalogEarlierRelease> Earlier { get; init; } = Array.Empty<CatalogEarlierRelease>();
+
+    /// <summary>Whether an earlier release had this file's own name, so that a partial file under it may be that one's.</summary>
+    public bool ReplacesSameName => Earlier.Any(e => string.Equals(e.FileName, FileName, StringComparison.Ordinal));
+
+    /// <summary>Whether <paramref name="fileName"/> is this file's name, in the current or an earlier release.</summary>
+    public bool IsNamed(string? fileName) =>
+        string.Equals(FileName, fileName, StringComparison.Ordinal)
+        || Earlier.Any(e => string.Equals(e.FileName, fileName, StringComparison.Ordinal));
+}
+
+/// <summary>A release of a <see cref="CatalogFile"/> that an earlier build of the app installed.</summary>
+/// <param name="FileName">The name it was stored under.</param>
+/// <param name="Bytes">Its exact size.</param>
+public sealed record CatalogEarlierRelease(string FileName, long Bytes);
 
 /// <summary>Model families the catalog knows; used for grouping in the UI and for
 /// family-specific defaults (thinking, sampling).</summary>
@@ -133,10 +158,11 @@ public sealed record CatalogSampling(float Temperature, int TopK, float TopP, fl
     public float? RepetitionPenalty { get; init; }
 }
 
-/// <summary>How an entry's own draft file speculates, for an entry whose drafter measured faster
-/// away from the engine's defaults: tokens drafted per step (the CLI's <c>--spec-draft</c>) and
-/// the draft-confidence gate (<c>--spec-pmin</c>; 0 verifies every draft).</summary>
-public sealed record CatalogDraftTuning(int MaxDraftTokens, float MinDraftProb);
+/// <summary>How an entry's own draft file speculates on <paramref name="Backend"/>, for an entry whose
+/// drafter measured faster there away from the engine's defaults: tokens drafted per step (the CLI's
+/// <c>--spec-draft</c>) and the draft-confidence gate (<c>--spec-pmin</c>; 0 verifies every draft).
+/// Any other backend keeps the defaults.</summary>
+public sealed record CatalogDraftTuning(string Backend, int MaxDraftTokens, float MinDraftProb);
 
 /// <summary>
 /// A built-in model the user can pick. Everything the app needs to obtain, size and
@@ -241,6 +267,12 @@ public sealed record CatalogModel
     /// where the family's fused paths accept them.</summary>
     public required string KvCacheDtype { get; init; }
     /// <summary>
+    /// Load with <see cref="KvCacheDtype"/> whatever the app's K/V setting says. The setting trades speed for memory,
+    /// for models whose cache is a large part of what they cost. This is for an entry whose cache is small beside its
+    /// weights and whose fastest kernels read one format only.
+    /// </summary>
+    public bool KeepsKvCacheDtype { get; init; }
+    /// <summary>
     /// Keep the phone's cache budget on the desktop as well (see
     /// <see cref="Hosting.EngineMemoryPolicy"/>): caches that start small and grow, at most a
     /// little of the reply reserved ahead, one finished conversation kept, nothing parked.
@@ -252,9 +284,10 @@ public sealed record CatalogModel
     public required CatalogSampling Sampling { get; init; }
     /// <summary>
     /// The draft window and confidence gate for the entry's <see cref="CatalogFileRole.Draft"/>
-    /// file, or null for the engine's defaults. Applied only while that file is what speculates
-    /// (<see cref="Hosting.SpeculationPolicy.ApplyDraftTuning(CatalogDraftTuning?, bool)"/>): the
-    /// numbers were measured with it, and n-gram's gate thresholds a different quantity.
+    /// file, or null for the engine's defaults. Applied only while that file is what speculates, on the
+    /// backend it was measured on
+    /// (<see cref="Hosting.SpeculationPolicy.ApplyDraftTuning(CatalogDraftTuning?, string?, bool)"/>):
+    /// n-gram's gate thresholds a different quantity.
     /// </summary>
     public CatalogDraftTuning? DraftTuning { get; init; }
     /// <summary>Whether the family has a thinking channel the app may enable.</summary>
@@ -296,6 +329,22 @@ public sealed record CatalogModel
     /// <summary>The weights GGUF and its later shards, in shard order.</summary>
     public IEnumerable<CatalogFile> WeightFiles =>
         Files.Where(f => f.Role is CatalogFileRole.Weights or CatalogFileRole.WeightsShard);
+    /// <summary>
+    /// The sets of weight shards that earlier builds of the app installed and that still make this model, each in shard order, for
+    /// an entry whose publisher cut its files anew. A set counts as a whole: shards of two releases never make one model, even
+    /// under the same names. One that is complete on disk is the entry's weights (<see cref="ModelStore.InstalledWeights"/>) and
+    /// nothing asks for its gigabytes again; deleting the model and downloading it brings the current release. The earlier
+    /// releases of a file that does not depend on the others are <see cref="CatalogFile.Earlier"/>.
+    /// </summary>
+    public IReadOnlyList<CatalogEarlierRelease[]> EarlierWeights { get; init; } = Array.Empty<CatalogEarlierRelease[]>();
+    /// <summary>Whether <paramref name="fileName"/> is the file the engine is pointed at for this entry, in the current release or
+    /// an earlier set.</summary>
+    public bool IsWeightsName(string? fileName, StringComparison comparison = StringComparison.Ordinal) =>
+        string.Equals(Weights.FileName, fileName, comparison)
+        || EarlierWeights.Any(shards => string.Equals(shards[0].FileName, fileName, comparison));
+    /// <summary>Whether an earlier release had <paramref name="file"/>'s own name, so that a partial file under it may be that one's.</summary>
+    public bool ReplacesSameName(CatalogFile file) => file.ReplacesSameName
+        || EarlierWeights.Any(shards => shards.Any(shard => string.Equals(shard.FileName, file.FileName, StringComparison.Ordinal)));
     /// <summary>Every byte of the weights, all shards.</summary>
     public long WeightsBytes => WeightFiles.Sum(f => f.Bytes);
     /// <summary>The weights a token reads in full: everything not paged from disk on demand.</summary>

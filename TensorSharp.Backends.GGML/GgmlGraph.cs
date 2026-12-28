@@ -214,14 +214,14 @@ namespace TensorSharp.GGML
                 return Check(GgmlNative.TSGgml_GraphOp(Handle, (int)op, ps, srcs.Length, pi, ip.Length, pf, fp.Length), op.ToString());
         }
 
-        /// <summary>A fused region of <paramref name="kind"/> (GraphFusion) begins: true when a device operation computes
+        /// <summary>A fused region of <paramref name="kind"/> (GraphFusion) begins: true when a kernel of the backend's computes
         /// it (its ops up to <see cref="FusedEnd"/> are numbered but not built).</summary>
         public bool FusedBegin(int kind, ReadOnlySpan<int> srcs, ReadOnlySpan<long> ip, ReadOnlySpan<float> fp)
             => FusedBegin(kind, srcs, ip, fp, out _);
 
         /// <summary>As <see cref="FusedBegin(int, ReadOnlySpan{int}, ReadOnlySpan{long}, ReadOnlySpan{float})"/>;
-        /// <paramref name="lowered"/> is true when the backend builds the region as graph nodes of its own instead of its ops
-        /// (GraphFusion.DitAttention: MiniMax-H3's attention nodes), which no device operation serves.</summary>
+        /// <paramref name="lowered"/> is true when the backend builds the region as other graph nodes instead of its ops
+        /// (GraphFusion.DitAttention: MiniMax-H3's attention nodes), which does not count as served.</summary>
         public unsafe bool FusedBegin(int kind, ReadOnlySpan<int> srcs, ReadOnlySpan<long> ip, ReadOnlySpan<float> fp, out bool lowered)
         {
             fixed (int* ps = srcs)
@@ -305,8 +305,29 @@ namespace TensorSharp.GGML
             return ok != 0;
         }
 
+        /// <summary>Run a graph without inputs or outputs; on ggml_metal it may return with its work queued
+        /// (TSGgml_GraphRunQueued). False (with the native error) when it failed.</summary>
+        public bool RunQueued()
+        {
+            int ok = GgmlNative.TSGgml_GraphRunQueued(Handle);
+            IsBuilt = true;
+            return ok != 0;
+        }
+
+        /// <summary>Point the built graph at other host memory for its states: <paramref name="data"/>, each of
+        /// <paramref name="bytes"/>, in the order their leaves were added (TSGgml_GraphRebindStates). The next runs are those of a
+        /// graph built over them. False (with the native error), and the graph as it was, where the backend or a state refuses.</summary>
+        internal unsafe bool TryRebindStates(ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes)
+        {
+            if (data.Length != bytes.Length) throw new ArgumentException("one byte count per state", nameof(bytes));
+            fixed (IntPtr* pd = data)
+            fixed (long* pb = bytes)
+                return GgmlNative.TSGgml_GraphRebindStates(Handle, (void**)pd, pb, data.Length) != 0;
+        }
+
         /// <summary>The next run's inputs whose handle is a <see cref="HostTableRead"/> take its rows: a graph that pauses for host
-        /// experts on ggml_cuda starts while they are read, any other waits for them.</summary>
+        /// experts on ggml_cuda, and one with nodes of TensorSharp's own on ggml_metal, starts while they are read; any other
+        /// waits for them.</summary>
         internal unsafe bool SetLateInputs(ReadOnlySpan<int> inputs, ReadOnlySpan<object> handles)
         {
             int count = 0;
@@ -467,20 +488,18 @@ namespace TensorSharp.GGML
 
         /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes (those it had for the
         /// allocator alone included), those that run a kernel, the leaves every run uploads besides its inputs and their bytes, the
-        /// state leaves it downloads and their bytes, and the device bytes it keeps for its intermediates between runs (0 from a
-        /// native library that does not report them). Null before the graph is built (on its first run) or with a native library
-        /// that has no census.</summary>
+        /// state leaves it downloads and their bytes, the device bytes it keeps for its intermediates between runs, and the nodes
+        /// whose results start off a cache line (both 0 from a native library that does not report them). Null before the graph is
+        /// built (on its first run) or with a native library that has no census.</summary>
         public unsafe long[] Census()
         {
             if (_handle == IntPtr.Zero || !IsBuilt || s_noCensus) return null;
-            long* values = stackalloc long[7];
-            values[6] = 0;
+            long* values = stackalloc long[8];
+            values[6] = values[7] = 0;
             try
             {
-                int written = GgmlNative.TSGgml_GraphCensus(_handle, values, 7);
-                return written >= 6
-                    ? new[] { values[0], values[1], values[2], values[3], values[4], values[5], written >= 7 ? values[6] : 0 }
-                    : null;
+                int written = GgmlNative.TSGgml_GraphCensus(_handle, values, 8);
+                return written >= 6 ? new System.ReadOnlySpan<long>(values, 8).ToArray() : null;
             }
             catch (EntryPointNotFoundException)
             {
@@ -590,6 +609,22 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRunQueued(IntPtr graph);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphRebindStates(IntPtr graph, void** data, long* bytes, int n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial void TSGgml_GraphQueuedRunCounters(long* counters3);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_GraphDelayQueuedRuns(int milliseconds);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphMetalCausalMasksSupported();
 
         [LibraryImport(DllName)]
@@ -683,6 +718,54 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GetMetalGroupedExperts();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_SetMetalStepKernels(int mask);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GetMetalStepKernels();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalStepKernelsRun();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalKernelsLeftOut();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalStepAttentionRuns(int whatever_the_parts);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalFullAttentionRuns(int whatever_the_parts);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalPromptAttentionRuns(int whatever_the_parts);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_MetalPromptAttentionNodes(int which);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalStepAttentionTakes(int head_dim, int heads, int kv_heads);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MetalDeltaNetBlocksRun();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_MetalStepNodes(int which);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

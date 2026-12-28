@@ -44,22 +44,157 @@ namespace TensorSharp.Runtime.Grammar
     }
 
     /// <summary>
+    /// A set of parser stacks, read from the top: the positions on top in ascending order, each with the set of the stacks that lie
+    /// below it, and whether the empty stack is one of them.
+    /// </summary>
+    /// <remarks>
+    /// Written out one by one, the stacks double with every level that a reply nests where two alternatives begin alike (the
+    /// nodes of an expression that name their left side before their operator): 16,000 at fourteen levels. Of the levels here each is
+    /// kept once, whatever lies on it. A set has one form only, so that states reached by different routes compare and hash equal.
+    /// </remarks>
+    internal sealed class StackSet
+    {
+        /// <summary>No stack, and the empty one alone.</summary>
+        public static readonly StackSet None = new(false, [], []), Empty = new(true, [], []);
+
+        public readonly bool HasEmpty;
+        public readonly int[] Tops;
+        public readonly StackSet[] Below;
+        public readonly ulong Hash;
+
+        public StackSet(int top, StackSet below) : this(false, [top], [below])
+        {
+        }
+
+        private StackSet(bool hasEmpty, int[] tops, StackSet[] below)
+        {
+            (HasEmpty, Tops, Below) = (hasEmpty, tops, below);
+            ulong hash = hasEmpty ? 3UL : 5UL;
+            for (int i = 0; i < tops.Length; i++)
+                hash = Mix(Mix(hash ^ (uint)tops[i]) ^ below[i].Hash);
+            Hash = hash;
+
+            static ulong Mix(ulong value)
+            {
+                value = (value ^ (value >> 32)) * 0x9E3779B97F4A7C15UL;
+                return value ^ (value >> 29);
+            }
+        }
+
+        /// <summary>The set of <paramref name="stacks"/>, each a top with what lies below it, and of the empty one.
+        /// <paramref name="levels"/> goes up by the sets that are made below it.</summary>
+        public static StackSet Of(List<(int Top, StackSet Below)> stacks, bool hasEmpty, ref int levels)
+        {
+            if (stacks.Count == 0) return hasEmpty ? Empty : None;
+            if (stacks.Count == 1) return new(hasEmpty, [stacks[0].Top], [stacks[0].Below]);
+            stacks.Sort(static (a, b) => a.Top.CompareTo(b.Top));
+            int count = 0;
+            for (int i = 0; i < stacks.Count; i++)
+            {
+                if (count > 0 && stacks[count - 1].Top == stacks[i].Top)
+                    stacks[count - 1] = (stacks[i].Top, Union(stacks[count - 1].Below, stacks[i].Below, ref levels));
+                else
+                    stacks[count++] = stacks[i];
+            }
+            var (tops, below) = (new int[count], new StackSet[count]);
+            for (int i = 0; i < count; i++)
+                (tops[i], below[i]) = stacks[i];
+            return new(hasEmpty, tops, below);
+        }
+
+        /// <summary>The stacks of both sets. (Without recursion: a reply may nest as deep as it is long.)</summary>
+        private static StackSet Union(StackSet a, StackSet b, ref int levels)
+        {
+            if (ReferenceEquals(a, b)) return a;
+            var (tops, below) = (new List<int>(a.Tops.Length + b.Tops.Length), new List<StackSet>(a.Tops.Length + b.Tops.Length));
+            // Those that others wait for are made first; what two sets share is made once, however many ways lead to it.
+            Dictionary<(StackSet, StackSet), StackSet>? known = null;
+            Stack<(StackSet, StackSet)>? todo = null;
+            while (true)
+            {
+                tops.Clear();
+                below.Clear();
+                bool waits = false;
+                for (int i = 0, j = 0; i < a.Tops.Length || j < b.Tops.Length;)
+                {
+                    int left = i < a.Tops.Length ? a.Tops[i] : int.MaxValue, right = j < b.Tops.Length ? b.Tops[j] : int.MaxValue;
+                    StackSet? under = left < right ? a.Below[i] : b.Below[j];
+                    if (left == right && !ReferenceEquals(a.Below[i], under))
+                    {
+                        (StackSet, StackSet) pair = (a.Below[i], under);
+                        if (!(known ??= new()).TryGetValue(pair, out under))
+                        {
+                            todo ??= new();
+                            if (!waits) todo.Push((a, b));
+                            waits = true;
+                            todo.Push(pair);
+                        }
+                    }
+                    tops.Add(Math.Min(left, right));
+                    below.Add(under!);
+                    if (left <= right) i++;
+                    if (right <= left) j++;
+                }
+                if (!waits)
+                {
+                    levels++;
+                    var union = new StackSet(a.HasEmpty || b.HasEmpty, tops.ToArray(), below.ToArray());
+                    known?.Add((a, b), union);
+                    if (todo == null || todo.Count == 0) return union;   // (the first pair is the last one made)
+                }
+                do (a, b) = todo!.Pop();
+                while (known!.ContainsKey((a, b)));
+            }
+        }
+
+        /// <summary>Whether two sets have the same stacks. (Without recursion as well.)</summary>
+        public static bool Same(StackSet a, StackSet b)
+        {
+            HashSet<(StackSet, StackSet)>? seen = null;
+            Stack<(StackSet, StackSet)>? todo = null;
+            while (true)
+            {
+                if (!ReferenceEquals(a, b) && seen?.Add((a, b)) != false)
+                {
+                    if (a.Hash != b.Hash || a.HasEmpty != b.HasEmpty || !a.Tops.AsSpan().SequenceEqual(b.Tops)) return false;
+                    // The last one that differs next, those before it later: most sets have only one.
+                    int next = -1;
+                    for (int i = 0; i < a.Below.Length; i++)
+                    {
+                        if (ReferenceEquals(a.Below[i], b.Below[i])) continue;
+                        if (next >= 0 && !(ReferenceEquals(a.Below[i], a.Below[next]) && ReferenceEquals(b.Below[i], b.Below[next])))
+                        {
+                            seen ??= new();
+                            (todo ??= new()).Push((a.Below[next], b.Below[next]));
+                        }
+                        next = i;
+                    }
+                    if (next >= 0)
+                    {
+                        (a, b) = (a.Below[next], b.Below[next]);
+                        continue;
+                    }
+                }
+                if (todo == null || todo.Count == 0) return true;
+                (a, b) = todo.Pop();
+            }
+        }
+    }
+
+    /// <summary>
     /// The set of parser stacks a grammar can currently be in — the matcher's
     /// entire state, and the key its token masks are cached under.
     /// </summary>
     /// <remarks>
     /// A grammar is ambiguous in general, so the matcher tracks every viable
     /// parse simultaneously (a pushdown automaton with a set of stacks) rather
-    /// than backtracking. Stacks are <c>int[]</c> of flattened element
-    /// positions, kept sorted and deduplicated so that two states reached by
-    /// different routes compare and hash equal — which is what lets the mask
-    /// cache hit. An <b>empty</b> stack in the set means the grammar may
-    /// legally end here.
+    /// than backtracking. Two states reached by different routes compare and
+    /// hash equal, which is what lets the mask cache hit. An <b>empty</b> stack
+    /// in the set means the grammar may legally end here.
     /// </remarks>
     public sealed class GrammarState : IEquatable<GrammarState>
     {
-        internal readonly int[][] Stacks;
-        private readonly int _hash;
+        internal readonly StackSet Stacks;
 
         /// <summary>Memoized transitions out of this state by code-point class (<see cref="GrammarMatcher.ClassOf"/>; null
         /// entries not yet computed), kept by the one <see cref="GrammarMaskCache"/> whose matcher made the state and read
@@ -80,52 +215,28 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>See <see cref="PartialAccepts"/>.</summary>
         internal byte[]? PartialAcceptsDeep;
 
-        internal GrammarState(int[][] stacks)
+        internal GrammarState(StackSet stacks, int levels = 1) => (Stacks, Size) = (stacks, 128 + 144L * levels);
+
+        /// <summary>About the bytes that the state takes before anything is memoized on it, with the levels of its stacks that were made for it.</summary>
+        internal long Size { get; }
+
+        /// <summary>Drop what is memoized on the state.</summary>
+        internal void Forget()
         {
-            Stacks = stacks;
-            unchecked
-            {
-                int h = 17;
-                foreach (int[] s in stacks)
-                {
-                    h = h * 31 + s.Length;
-                    foreach (int p in s) h = h * 31 + p;
-                }
-                _hash = h;
-            }
+            Next = null;
+            WideNext = null;
+            PartialAccepts = PartialAcceptsDeep = null;
         }
 
         /// <summary>No viable parse remains: nothing can be accepted from here.</summary>
-        public bool IsDead => Stacks.Length == 0;
+        public bool IsDead => Stacks.Tops.Length == 0 && !Stacks.HasEmpty;
 
         /// <summary>True when the grammar may terminate in this state.</summary>
-        public bool CanTerminate
-        {
-            get
-            {
-                foreach (int[] s in Stacks)
-                    if (s.Length == 0) return true;
-                return false;
-            }
-        }
+        public bool CanTerminate => Stacks.HasEmpty;
 
-        public bool Equals(GrammarState? other)
-        {
-            if (ReferenceEquals(this, other)) return true;
-            if (other is null || other._hash != _hash || other.Stacks.Length != Stacks.Length)
-                return false;
-            for (int i = 0; i < Stacks.Length; i++)
-            {
-                int[] a = Stacks[i], b = other.Stacks[i];
-                if (a.Length != b.Length) return false;
-                for (int j = 0; j < a.Length; j++)
-                    if (a[j] != b[j]) return false;
-            }
-            return true;
-        }
-
+        public bool Equals(GrammarState? other) => other is not null && StackSet.Same(Stacks, other.Stacks);
         public override bool Equals(object? obj) => Equals(obj as GrammarState);
-        public override int GetHashCode() => _hash;
+        public override int GetHashCode() => (int)Stacks.Hash;
     }
 
     /// <summary>
@@ -167,6 +278,9 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>First code point of each class, ascending from 0.</summary>
         private readonly uint[] _classStarts;
         private readonly ushort[]? _bmpClass;
+
+        /// <summary>The bytes of the table of classes that every matcher has.</summary>
+        internal const int TableBytes = 2 * 0x10000;
 
         /// <summary>Number of code-point classes.</summary>
         internal int ClassCount => _classStarts.Length;
@@ -238,103 +352,93 @@ namespace TensorSharp.Runtime.Grammar
 
         private GrammarState BuildInitialState()
         {
-            var stacks = new List<int[]>();
-            int start = _grammar.RuleStart(_grammar.RootRuleId);
-            // Seed with the root rule's first alternate; AdvanceStack expands the
-            // remaining alternates and every reachable non-terminal.
-            var seed = _grammar.IsEndOfSequence(start)
-                ? Array.Empty<int>()
-                : new[] { start };
-            AdvanceStack(seed, stacks);
-            return Canonicalize(stacks);
+            var expansion = new Expansion(_grammar);
+            expansion.Enter((int)_grammar.RootRuleId, StackSet.Empty);
+            return expansion.ToState();
         }
 
         /// <summary>
-        /// Expand a stack until its top is a terminal (or it is empty),
-        /// pushing every resulting stack into <paramref name="output"/>.
-        /// Mirrors llama.cpp's <c>llama_grammar_advance_stack</c>.
+        /// The stacks that some lead to once every rule on top of them is
+        /// entered, down to a terminal on each or to the empty one. Mirrors
+        /// llama.cpp's <c>llama_grammar_advance_stack</c>.
         /// </summary>
-        private void AdvanceStack(int[] stack, List<int[]> output)
+        private struct Expansion(Grammar grammar)
         {
-            var todo = new Stack<int[]>();
-            todo.Push(stack);
-            var seen = new HashSet<int[]>(IntArrayComparer.Instance);
+            // Every stack met so far (what comes after _next still to be looked at), and by themselves those that end in a terminal.
+            private readonly List<(int Top, StackSet Below)> _met = new(8), _terminals = new(4);
+            private HashSet<(int, StackSet)>? _known;
+            private int _next, _levels = 1;
+            private bool _hasEmpty;
 
-            while (todo.Count > 0)
+            /// <summary>Go on at <paramref name="pos"/>, which may be the end of its sequence, with <paramref name="below"/> beneath.</summary>
+            public void Go(int pos, StackSet below)
             {
-                int[] cur = todo.Pop();
-                if (!seen.Add(cur)) continue;
-
-                if (cur.Length == 0)
+                if (!grammar.IsEndOfSequence(pos))
                 {
-                    if (!ContainsStack(output, cur)) output.Add(cur);
-                    continue;
+                    Meet(pos, below);
+                    return;
                 }
+                _hasEmpty |= below.HasEmpty;
+                for (int i = 0; i < below.Tops.Length; i++)
+                    Meet(below.Tops[i], below.Below[i]);
+            }
 
-                int pos = cur[cur.Length - 1];
-                GrammarElement e = _grammar[pos];
-
-                switch (e.Type)
+            /// <summary>Enter each alternate of a rule.</summary>
+            public void Enter(int rule, StackSet below)
+            {
+                for (int start = grammar.RuleStart(rule); ; start++)
                 {
-                    case GrammarElementType.RuleRef:
-                    {
-                        int subpos = _grammar.RuleStart((int)e.Value);
-                        while (true)
-                        {
-                            // Drop the non-terminal, keep what follows it, then
-                            // descend into this alternate.
-                            int extra = (!_grammar.IsEndOfSequence(pos + 1) ? 1 : 0) +
-                                        (!_grammar.IsEndOfSequence(subpos) ? 1 : 0);
-                            var next = new int[cur.Length - 1 + extra];
-                            Array.Copy(cur, next, cur.Length - 1);
-                            int k = cur.Length - 1;
-                            if (!_grammar.IsEndOfSequence(pos + 1)) next[k++] = pos + 1;
-                            if (!_grammar.IsEndOfSequence(subpos)) next[k] = subpos;
-                            todo.Push(next);
-
-                            while (!_grammar.IsEndOfSequence(subpos)) subpos++;
-                            if (_grammar[subpos].Type == GrammarElementType.Alt) subpos++;
-                            else break;
-                        }
-                        break;
-                    }
-                    case GrammarElementType.Char:
-                    case GrammarElementType.CharNot:
-                    case GrammarElementType.CharAny:
-                        if (!ContainsStack(output, cur)) output.Add(cur);
-                        break;
-                    default:
-                        throw new InvalidOperationException(
-                            $"grammar stack left on element type {e.Type} at {pos}");
+                    Go(start, below);
+                    while (!grammar.IsEndOfSequence(start)) start++;
+                    if (grammar[start].Type != GrammarElementType.Alt) return;
                 }
             }
-        }
 
-        private static bool ContainsStack(List<int[]> list, int[] candidate)
-        {
-            foreach (int[] s in list)
-                if (IntArrayComparer.Instance.Equals(s, candidate)) return true;
-            return false;
-        }
+            private void Meet(int top, StackSet below)
+            {
+                if (_known != null)
+                {
+                    if (!_known.Add((top, below))) return;
+                }
+                else
+                {
+                    foreach ((int Top, StackSet Below) met in _met)
+                        if (met.Top == top && ReferenceEquals(met.Below, below)) return;
+                    if (_met.Count == 32) _known = new(_met) { (top, below) };
+                }
+                _met.Add((top, below));
+            }
 
-        private static GrammarState Canonicalize(List<int[]> stacks)
-        {
-            // Sorting makes states reached by different expansion orders compare
-            // equal, which is what the mask cache depends on.
-            stacks.Sort(CompareStacks);
-            var unique = new List<int[]>(stacks.Count);
-            for (int i = 0; i < stacks.Count; i++)
-                if (i == 0 || CompareStacks(stacks[i - 1], stacks[i]) != 0)
-                    unique.Add(stacks[i]);
-            return new GrammarState(unique.ToArray());
-        }
-
-        private static int CompareStacks(int[] a, int[] b)
-        {
-            int n = Math.Min(a.Length, b.Length);
-            for (int i = 0; i < n; i++)
-                if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
-            return a.Length.CompareTo(b.Length);
+            public GrammarState ToState()
+            {
+                while (_next < _met.Count)
+                {
+                    (int pos, StackSet below) = _met[_next++];
+                    GrammarElement e = grammar[pos];
+                    switch (e.Type)
+                    {
+                        case GrammarElementType.RuleRef:
+                            // What follows the non-terminal stays below its rule; a last one needs no way back.
+                            if (!grammar.IsEndOfSequence(pos + 1))
+                            {
+                                below = new StackSet(pos + 1, below);
+                                _levels++;
+                            }
+                            Enter((int)e.Value, below);
+                            break;
+                        case GrammarElementType.Char:
+                        case GrammarElementType.CharNot:
+                        case GrammarElementType.CharAny:
+                            _terminals.Add((pos, below));
+                            break;
+                        default:
+                            throw new InvalidOperationException(
+                                $"grammar stack left on element type {e.Type} at {pos}");
+                    }
+                }
+                StackSet stacks = StackSet.Of(_terminals, _hasEmpty, ref _levels);
+                return new GrammarState(stacks, _levels + stacks.Tops.Length / 8);
+            }
         }
 
         /// <summary>
@@ -442,21 +546,14 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>Advance the state by one complete code point.</summary>
         public GrammarState AcceptCodePoint(GrammarState state, uint codePoint)
         {
-            var next = new List<int[]>();
-            foreach (int[] stack in state.Stacks)
+            var expansion = new Expansion(_grammar);
+            StackSet stacks = state.Stacks;
+            for (int i = 0; i < stacks.Tops.Length; i++)
             {
-                if (stack.Length == 0) continue;
-                int pos = stack[stack.Length - 1];
-                var (matched, after) = MatchChar(pos, codePoint);
-                if (!matched) continue;
-
-                bool keep = !_grammar.IsEndOfSequence(after);
-                var reduced = new int[stack.Length - (keep ? 0 : 1)];
-                Array.Copy(stack, reduced, stack.Length - 1);
-                if (keep) reduced[stack.Length - 1] = after;
-                AdvanceStack(reduced, next);
+                var (matched, after) = MatchChar(stacks.Tops[i], codePoint);
+                if (matched) expansion.Go(after, stacks.Below[i]);
             }
-            return Canonicalize(next);
+            return expansion.ToState();
         }
 
         /// <summary>
@@ -467,11 +564,8 @@ namespace TensorSharp.Runtime.Grammar
         {
             if (partial.IsInvalid) return false;
             if (partial.Remaining == 0) return !state.IsDead;
-            foreach (int[] stack in state.Stacks)
-            {
-                if (stack.Length == 0) continue;
-                if (MatchPartialChar(stack[stack.Length - 1], partial)) return true;
-            }
+            foreach (int top in state.Stacks.Tops)
+                if (MatchPartialChar(top, partial)) return true;
             return false;
         }
 
@@ -485,7 +579,7 @@ namespace TensorSharp.Runtime.Grammar
             foreach (byte b in bytes)
             {
                 if (!TryFeedByte(ref partial, b, out uint codePoint, out bool complete))
-                    return new GrammarState(Array.Empty<int[]>());
+                    return new GrammarState(StackSet.None);
                 if (!complete) continue;
                 state = AcceptCodePoint(state, codePoint);
                 if (state.IsDead) return state;

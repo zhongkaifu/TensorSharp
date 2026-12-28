@@ -138,7 +138,7 @@ entry is skipped, so nothing is fetched for it.`。`--config` 可重复出现以
 因此在全新机器上也能直接运行。该目录还提供聊天模型（`gemma-4-*`、`qwen3.5-9b-*`、`qwen3.6-*`、
 `gpt-oss-20b`）、智能体托管（`agent-*`）、嵌入服务（`embedding-*`）、DiffusionGemma 与 Jev
 （`diffusiongemma-*`、`jev-diffusiongemma-q4`）以及视频（`minimax-h3-*`、`wan-video-*`）的预设，
-[`config/lora/`](config/lora/) 中则有十四个 Qwen-Image-2.1 LoRA 插件、两个 MiniMax-H3 Turbo 插件和三个 MiniMax-H3-Image 插件。完整说明见
+[`config/lora/`](config/lora/) 中则有十六个 Qwen-Image-2.1 LoRA 插件、两个 MiniMax-H3 Turbo 插件和三个 MiniMax-H3-Image 插件。完整说明见
 [`config/README.md`](config/README.md)。
 
 ## 控制台应用
@@ -454,7 +454,7 @@ Linux 仍隐藏常见的 `/run` 端点，但本地 Unix IPC 并非完整隔离�
 于是旧脚本得到的是这条报错，而不是一个被悄悄忽略的设置。
 
 **Qwen4 内嵌 MTP：** Unsloth 的 `UD-Q4_K_XL` 包（revision
-`85a51187d937d87d799be9a10fa30732ee31432c`）包含 40 个解码层与 1 个
+`3260a77d6f04ad2a5b227b1915b6a1d148140fad`）包含 40 个解码层与 1 个
 NextN 草稿层。保留两个分片，让 `--model` 指向第一片，使用 `--spec --spec-type draft-head`
 启用内嵌 MTP，无需单独的 `--draft-model`。ggml-org 包另有独立的 MTP 伴随文件。
 
@@ -836,7 +836,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--upload-quota-mb <N>` | 上传目录的总预算——客户端上传、解码出的附件与生成的产物（编辑后的图像、视频）。会超出预算的请求在任何模型计算之前就被拒绝。默认：关闭。环境变量：`TS_UPLOAD_QUOTA_MB`。 |
 | `--upload-ttl-hours <N>` | 删除上传目录中早于此小时数的文件（可带小数）。默认：关闭，因为聊天会话按路径引用附件，之后可能还会用到；服务端对不受信任的客户端开放时再启用。环境变量：`TS_UPLOAD_TTL_HOURS`。 |
 | `--no-prefix-cache` | 关闭运行时的 Radix 前缀复用（它会设置 `TS_SCHED_PREFIX_CACHE=0`），也不在对外服务之前准备所有会话共享的那段提示词，不在两次启动之间保留它。默认情况下服务端会在启动时把这段提示词前向一次并保存结果，于是一个进程的第一条消息与其他消息代价相同（在一个 agent 配置上实测 21.8s → 0.7s），之后的启动会恢复它。文件保存在二进制文件旁的 `prefix-cache/<model>/` 中，每个模型最多两个；`TENSORSHARP_PREFIX_CACHE_DIR` 可以改变根目录。 |
-| `--prefill-chunk-size <N>` | 混合 prefill+decode 步中每个请求的 prefill 上限，使活跃输出流更频繁地轮到 GPU（默认：`256`）；仅有 prefill 时仍会公平用满设备 token 预算。环境变量：`TS_SCHED_PREFILL_CHUNK`。 |
+| `--prefill-chunk-size <N>` | 同时运行回复的一步中，每个请求的 prompt token 数。默认不设置，此时[prompt 与正在运行的回复轮流执行](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#一步计算哪些-prompt)：先计算约三分之一秒的 prompt，再让回复单独运行一半的时间。如果回复不能停顿这么久，可设置它（例如 `256`），代价是 prompt 更慢。环境变量：`TS_SCHED_PREFILL_CHUNK`。 |
 | `--spec` / `--no-spec` | 启用投机解码（默认关闭）。`--spec` 是内嵌在主干检查点里的草稿器（Qwen 3.6、Qwen 3.8 27B、[Qwen4 Unsloth UD-Q4_K_XL](docs/models/qwen4_zh-cn.md)、GLM 5.2 与 GLM-5.3 的 NextN 块）以及 `--spec-type ngram` 的显式开关。只有前者会加载额外权重。以独立 GGUF 发布的草稿器只需 `--draft-model` 即可启用，显式的 `--no-spec` 则对两者都是否决。共享解码运行时还支持[并发请求的投机解码](docs/speculative_decoding.md#concurrent-requests)。草稿头每步最多提议 `--spec-draft` 个 token，主干网络用一次批量前向完成验证；起草与验证均由该请求自己的采样器（含惩罚项）驱动，输出与标准 decode 一致（验证与 decode kernel 的浮点差异足以翻转的近平局处除外，见[贪心一致性的实际含义](docs/speculative_decoding.md#what-greedy-parity-delivers)）。[Gemma 4 的独立草稿头](docs/models/gemma4_zh-cn.md#123-运行时上的草稿器)支持各个图执行器，张量并行下可改用 n-gram。`--spec` 不会关闭 Radix 前缀复用。GLM-5.3-Flash（`glm5next`）在共享解码运行时上用自带的 NextN 头起草，只在运行用它起草时加载该块，也接受 `--spec --spec-type ngram`；部分被拒时，其 KDA 状态由各验证行保存的输入提交（默认窗口 3）。跨节点时由运行最后一个阶段的驱动节点起草。环境变量：`TS_SPEC`。 |
 | `--spec-type <name>` | 投机算法：`auto`（默认）/ `draft-head` / `block` / `ngram`。它从不开启投机——`--spec-draft` 与 `--spec-pmin` 也不会——因此要与 `--spec`（或 `--draft-model`）搭配；两者都没有且未设置 `TS_SPEC` 时，服务端会在启动时打印一条 WARNING，说明投机保持关闭。`ngram` 不需要任何训练权重——它在上文里找最近几个 token 曾经出现过的位置，把当时紧随其后的内容拿来当草稿，因此凡是答案大量引用输入的场景都很强。需要模型在当前设备布局下支持草稿验证。环境变量：`TS_SPEC_TYPE`。 |
 | `--spec-draft <N>` | 每个投机步最多起草的 token 数（默认 `8`；块级草稿器会把它夹到自己训练时的块大小以内，在那里默认也是该块大小）。在 GGML 后端上对 Qwen 3.5 显式传入的值请保持 7 或更小：九行验证批在已移除的 `Qwen35Model` 上偏离普通贪心解码，共享运行时尚未重测。环境变量：`TS_SPEC_DRAFT`。 |
@@ -940,8 +940,8 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | `TS_SCHED_DISABLE_BATCHED` | `1` 会即使模型实现了 `IBatchedPagedModel`，也强制回退到按序列 KV 交换。CLI 快捷方式是 `--no-continuous-batching`。 |
 | `TS_SCHED_MAX_BATCHED_TOKENS` | 调度器每步 token 预算（默认：`4096`）。 |
 | `TS_SCHED_MAX_RUNNING_SEQS` | 同时在执行的最大序列数（默认：`16`）。 |
-| `TS_SCHED_PREFILL_CHUNK` | 混合 prefill+decode 步中每请求的 prefill 上限（默认：`256`）；仅 prefill 的步骤会公平用满批 token 预算。 |
-| `TS_SCHED_SOLO_PREFILL_CHUNK` | SOLO（无争用）prompt 全新部分（start_pos = 0）的 prefill 分块大小——单个无争用请求会以大分块走融合 prefill 路径（默认：`8192`，受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束）。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark：8192 token，可超过 `TS_SCHED_MAX_BATCHED_TOKENS`——在未设置该变量时自行决定步长；设置了该变量则按上述方式生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。 |
+| `TS_SCHED_PREFILL_CHUNK` | 同时运行回复的一步中，每个请求的 prompt token 数（默认不设置：prompt 与回复[轮流执行](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#一步计算哪些-prompt)）；没有回复的步骤使用完整的批 token 预算。 |
+| `TS_SCHED_SOLO_PREFILL_CHUNK` | SOLO（无争用）prompt 全新部分（start_pos = 0）的 prefill 分块大小——单个无争用请求会以大分块走融合 prefill 路径（默认：`8192`，受 `TS_SCHED_MAX_BATCHED_TOKENS` 约束）。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark：8192 token，可超过 `TS_SCHED_MAX_BATCHED_TOKENS`——在未设置该变量时自行决定步长；设置了该变量则按上述方式生效，并关闭模型自己的步长。只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。在 M5 级 Mac 上，Qwen4 沿用这里的步长，只是先计算其中一小部分（通常是八分之一），同时从文件读取其余 token 的 n-gram 行；设置该变量则不再有这一步。 |
 | `TS_SCHED_NUM_BLOCKS` | 引擎块池的物理块数（默认：`256`）。 |
 | `TS_SCHED_BLOCK_SIZE` | 引擎侧每块的 token 数（默认：只靠页面做跨请求复用的家族，即 Hunyuan Dense 与 Mistral 3，为 `16`；其余为 `256`）。 |
 | `TS_SCHED_PREFIX_CACHE` | `0` 关闭跨请求的全部提示复用：Radix 前缀缓存的页面、保留的终态和共享前缀检查点。无论开关如何，复用都按会话隔离：另一个会话的状态只共享到系统提示词加工具声明前缀为止（见 [docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md](docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md)）。页面方面：由批处理分页步写入的页面在模型自己的分页存储中被复用（请求一开始就是分页驻留）；主机 slab 页面被恢复到线性 cache；两种可读形式都没有的页面不会被复用，改为重新 prefill。 |
@@ -1063,7 +1063,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/qwen-image-2.1.js
 会指明 `--lora`；`TS_QWEN_IMAGE_LORA` 在加载时被拒绝，并给出同样的建议。
 
 Qwen-Image-2.1-Turbo（`--qwen-image-variant turbo`）本身已经过步数蒸馏：带采样配方的插件
-（下表中的四个步数蒸馏插件，或任何带 `"sampling"` 的配置）在加载时被拒绝并说明原因；不带
+（下表中的六个步数蒸馏插件，或任何带 `"sampling"` 的配置）在加载时被拒绝并说明原因；不带
 配方的插件可以加载。TensorAgent 为 Turbo 提供 Film Stills、Grainscape、Casual Phone Photo
 与 Voxel Style，均保留 Turbo 的 8 步与 CFG 1；风格变化可能重画部分场景。新增两个适配器的
 已在 Unsloth Q5_K_S 上验证实际图像与 TensorAgent 的生成、插件及编辑路径；Q8 的插件图像质量与延迟尚未单独验证。见
@@ -1107,6 +1107,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/q
 | 插件 | 说明 | 步数 / CFG | 强度 |
 |---|---|---|---|
 | `qwen-image-2.1-viggle-turbo.json` | Viggle Turbo v0.2.1，DMD2 / SenseFlow 步数蒸馏 LoRA（r128 文件） | 默认 6 步，支持 4–8 步；原始 sigma 节点经过检查点的动态偏移；CFG 1 | 1.0 |
+| `qwen-image-2.1-pruna-6step.json` | Pruna 6-step v0.2，步数蒸馏 LoRA，贴近基础模型自身的画面；其模型卡推荐用于编辑 | 6 步，原始 sigma 节点经过检查点的动态偏移；CFG 1 | 1.0（alpha 已折入文件） |
+| `qwen-image-2.1-pruna-6step-upsampled.json` | 同时蒸馏了提示词增强器的 Pruna 6-step v0.2：简短提示词也能得到更丰富的画面，但会加入未要求的细节 | 6 步，原始 sigma 节点经过检查点的动态偏移；CFG 1 | 1.0（同上） |
 | `qwen-image-2.1-pruna-8step.json` | Pruna 8-step v0.1，DMD 步数蒸馏 LoRA | 8 步，固定 sigma，不偏移；CFG 1 | 1.0（文件中 PEFT alpha 128、rank 64，实际缩放为 2） |
 | `qwen-image-2.1-pruna-5step.json` | Pruna 5-step v0.1，比 8 步版本更快、质量更低 | 5 步，固定 sigma，不偏移；CFG 1 | 1.0（实际缩放为 2，同上） |
 | `qwen-image-2.1-fun-acc-4step.json` | 阿里巴巴 PAI Fun-Acc，并行解码蒸馏（PDD）包：rank-64 增量、四个替换 `proj_out` 的逐步输出头，以及替换的 Q/K 与文本归一化增益。转发其 `pdd_config.json` | 4 步，包内固定网格，bf16 时间步；CFG 1 | 1.0 |
@@ -1665,7 +1667,7 @@ token）——注意卸载配置离这张卡的 16 GB 有多远，以及 GPT-OSS
   时为 915.9 / 43.9。这里卸载买到的是「装得下」而不是速度——它腾出的显存把可用
   上下文从 342,272 抬到了 646,400 token。
 * **Qwen 3.8 Flash Next 在 Apple 芯片上自行规划卸载。** 它的 UD-Q2_K_XL 文件有
-  78.9 GB：46.1 GB 路由专家，外加 28.8 GB 的 n-gram 表。未设置时，`ggml_metal` 会在
+  79.6 GB：46.0 GB 路由专家，外加 28.8 GB 的 n-gram 表。未设置时，`ggml_metal` 会在
   同时满足 Metal 工作集与被卸载层页缓存所需内存的前提下，把整层专家留在 GPU 上，卸载
   最前面的若干层，并打印计划（`[moe-offload] qwen4exp (planned): ...`）；
   `--n-cpu-moe N` 可覆盖它。超过这个点再多常驻也不会更快：常驻的一层要占住全部 512 个

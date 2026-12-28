@@ -77,7 +77,7 @@ K=V head with sinks, a 128-token raw window, a lightning indexer (64 heads of 12
 | **Compressor state rings** (`[2·head, 9+extra]` kv/score F32 per CSA layer; `[head, 129+extra]` HCA; V4.1 `[head, 3+extra]`) with a -inf score row | native `comp_state_*`, persisted per ubatch | recurrent state beside the KV cache (`CreateRecurrentState`, `DeviceGdnState`) | G3, G4 |
 | **Lightning indexer + top-k**; V4.1 MXFP4 indexer queries; skipped below the budget | ggml `lightning_indexer`, `argsort_top_k`; `TOPK_MASK` fused or decomposed | `GraphOp.LightningIndexer`, `TopK`, `TopKMask` (Qwen4Exp QSA), `AttentionKvMax` | G5 |
 | **V4.1 candidate block filtering** (block max-pool, newest block +inf, top 2048 blocks of 8, mask for later index layers) | fused `CANDIDATE_SCORES/MASK` | none | G5 |
-| Sparse decode gather (`KGATHER`, raw compaction), owned sparse prefill | fused, CUDA only | none (masked dense attention; Metal's `tsm_qsa_attn` compact attention for QSA) | G5 (perf) |
+| Sparse decode gather (`KGATHER`, raw compaction), owned sparse prefill | fused, CUDA only | none (masked dense attention; Metal's `tsg_prompt_attn` and `tsm_qsa_attn`, which attend QSA's chosen cells) | G5 (perf) |
 | **V4.1 cache/activation quantization**: mode 0 FP8 E4M3/E8M0 block 32 (raw K, DSpark rings), 1 MXFP4 (indexer q/k), 2 NVFP4 E4M3-scaled block 16 (compressed K); BF16 rounding around; stored F16 | `dsv41_quant.h`, fused `DSV41_FUSED_QUANT` (CPU, CUDA) | `Cast` F16/F32 only | G6 |
 | **MoE**: sqrt(softplus) routing in F32, bias for selection only, weights from the unbiased scores, normalized (floor 6.1e-5), x`expert_weights_scale`; hash layers route by `ffn_gate_tid2eid[token]`; clamped SwiGLU (`swiglu_clamp_exp/shexp`); ungated shared expert | native `build_moe` + fused `MOE_TOPK/WEIGHTS/EXPERT_REDUCE/SWIGLU_CLAMP`; CUDA `MoeSelect(RouterSqrtSoftplus)` | `EmitMoe`: softmax, `TopK`, renormalize; `RoutedExperts`/`MoeSelect` fusions softmax-only; host experts kinds SwiGLU/OAI/GeGLU/relu² | G7 |
 | V4.1 visual router bias (`exp_probs_b_vl`: image rows select with another bias) | native, image ubatches unfused | none | G7, G11 |
@@ -886,7 +886,6 @@ still use needs an explicit wait):
 | A link's creation (the process's first hand-off of a pair) | the stage the hand-off follows | nothing toggles device state under it any more: the peer self-test that enabled and disabled peer access with that stage in flight corrupted its results on the A40 VMs (S5-10); the link now only makes its two events and staging |
 | Page-locked staging growth | the link's last copies through the old buffer | before the old buffer is freed the host waits for the link's `consumed` (the copy out of it; the copy into it precedes it on the event chain), and `cudaFreeHost` synchronizes too; the new size at least doubles (the old size read before it is cleared) |
 | A replaying graph's staged inputs (pinned block) | the block's copy, queued on the graph's stream | rewritten only after the graph's fence (its last run's end, or a later hand-off copy out of it) |
-| Device-operation IO buffers (`device_io`, served regions) | operands written and read by device operations | the graph's stream only (no host upload into them) |
 
 **Exact F32 on ggml_cuda, one table** (the three mechanisms after the S4/S7 merge; one lowering point each, kept apart because
 their bit targets differ):

@@ -282,7 +282,8 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>The last host gather (ids, rows): a replayable step that misses the graph cache is emitted twice.</summary>
+        /// <summary>The last host gather (ids, rows): a step of several ranks is emitted once a rank, and again where it finds no
+        /// plan.</summary>
         private (int Layer, int[] Ids, float[] Rows) _engramLast;
 
         /// <summary>The table rows <paramref name="ids"/> of Engram layer <paramref name="e"/>, dequantized: [ids, head dim].</summary>

@@ -34,6 +34,9 @@ namespace TensorSharp
         // at ElementCount * ElementType.Size() as before.
         public long ByteLength => ElementType.ByteLengthFor(ElementCount);
 
+        /// <summary>The last reference is gone and the memory given back: its address may be another storage's by now.</summary>
+        public bool IsReleased => IsDestroyed();
+
         public bool IsOwnerExclusive()
         {
             return GetCurrentRefCount() == 1;

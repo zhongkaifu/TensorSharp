@@ -13,8 +13,13 @@
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace tsg::metal
 {
@@ -58,6 +63,22 @@ inline void bind(id<MTLComputeCommandEncoder> enc, const ggml_metal_buffer_id& r
     [enc setBuffer:(__bridge id<MTLBuffer>) r.metal offset:r.offs atIndex:static_cast<NSUInteger>(index)];
 }
 
+// The threads that a threadgroup of a kernel may have here, which the GPU, its compiler and the registers that the kernel takes decide.
+// Tests lower it for the kernels whose names begin with some letters, as another GPU would (TSGgml_MetalTestThreads).
+struct TestRoom
+{
+    std::atomic<int> threads{0}, changes{0};   // threads: 0 for the kernels' own
+    std::string kernels;                       // written while threads is 0
+};
+inline TestRoom& test_room() { static TestRoom r; return r; }
+inline NSUInteger room_of(const std::string& kernel, id<MTLComputePipelineState> p)
+{
+    const TestRoom& test = test_room();
+    const int most = test.threads.load(std::memory_order_acquire);
+    const NSUInteger own = p.maxTotalThreadsPerThreadgroup;
+    return most > 0 && kernel.compare(0, test.kernels.size(), test.kernels) == 0 ? std::min(static_cast<NSUInteger>(most), own) : own;
+}
+
 // The compile options ggml-metal gives its own libraries (ggml-metal-device.m): the default math mode (fast), language 4.0
 // where the device has the tensor API. A kernel that follows one of ggml-metal's statement for statement needs the same.
 inline MTLCompileOptions* ggml_options(ggml_metal_device_t dev)
@@ -65,6 +86,84 @@ inline MTLCompileOptions* ggml_options(ggml_metal_device_t dev)
     MTLCompileOptions* options = [MTLCompileOptions new];
     if (ggml_metal_device_get_props(dev)->has_tensor) options.languageVersion = (MTLLanguageVersion) (4 << 16);
     return options;
+}
+
+// The pipelines of one embedded source file, compiled at their first use on a device. Under the caller's lock.
+class Pipelines
+{
+public:
+    // Every kernel has room for `threads` threads a threadgroup and simdgroups of `lanes`; `otherwise` says what happens on a device
+    // where one does not.
+    Pipelines(const char* who, const char* source, std::vector<const char*> names, NSUInteger threads, NSUInteger lanes, const char* otherwise)
+        : who_(who), source_(source), otherwise_(otherwise), names_(std::move(names)), threads_(threads), lanes_(lanes) {}
+
+    // Whether the kernels run on this device; said once on stderr when they do not compile there.
+    bool ready(ggml_metal_device_t dev)
+    {
+        id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        if (answer_ != 0 && device_ == device) return answer_ > 0;
+        device_ = device;
+        answer_ = -1;
+        pipelines_.clear();
+        if (@available(macOS 13.0, iOS 16.0, *)) {}
+        else return false;   // no device addresses
+        // Matrix products of a simdgroup, and its lanes' shuffles: what ggml-metal needs of a device for its own matrix kernels.
+        if (![device supportsFamily:MTLGPUFamilyApple7]) return false;
+        try
+        {
+            NSError* error = nil;
+            id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:source_] options:ggml_options(dev) error:&error];
+            if (library == nil) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "the kernels do not compile");
+            for (const char* name : names_)
+            {
+                id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
+                id<MTLComputePipelineState> p = f != nil ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+                if (p == nil) throw std::runtime_error(std::string(name) + ": " + (error ? error.localizedDescription.UTF8String : "no such kernel"));
+                if (p.maxTotalThreadsPerThreadgroup < threads_ || p.threadExecutionWidth != lanes_)
+                    throw std::runtime_error(std::string(name) + " has no room for its simdgroups here");
+                pipelines_.push_back(p);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::fprintf(stderr, "[%s] %s: %s.\n", who_, e.what(), otherwise_);
+            return false;
+        }
+        answer_ = 1;
+        return true;
+    }
+
+    id<MTLComputePipelineState> operator[](int kernel) const { return pipelines_[static_cast<std::size_t>(kernel)]; }
+    NSUInteger room(int kernel) const { return room_of(names_[static_cast<std::size_t>(kernel)], (*this)[kernel]); }   // of its threadgroups, in threads
+
+private:
+    const char *who_, *source_, *otherwise_;
+    std::vector<const char*> names_;
+    NSUInteger threads_, lanes_;
+    id<MTLDevice> device_ = nil;
+    std::vector<id<MTLComputePipelineState>> pipelines_;
+    int answer_ = 0;   // 0 untried, 1 the kernels run here, -1 they do not
+};
+
+// Whether a kernel that looks where this device keeps a cooperative matrix's elements finds them where the kernels beside it expect
+// them: it counts what lies elsewhere in buffer(0), in one threadgroup of one simdgroup. Throws when it does not run.
+inline bool probe_passes(ggml_metal_device_t dev, id<MTLComputePipelineState> probe, NSUInteger threads = 32)
+{
+    id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+    id<MTLBuffer> wrong = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (wrong == nil) throw std::runtime_error("no memory");
+    *static_cast<std::uint32_t*>(wrong.contents) = 0;
+    id<MTLCommandBuffer> commands = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
+    [enc setComputePipelineState:probe];
+    [enc setBuffer:wrong offset:0 atIndex:0];
+    [enc setBuffer:wrong offset:128 atIndex:1];   // (tensors that are only asked for their layout)
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    [enc endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("the layout probe did not run");
+    return *static_cast<const std::uint32_t*>(wrong.contents) == 0;
 }
 
 // Buffers a kernel reaches through device addresses in its argument tables: each is made resident for the encoder once.

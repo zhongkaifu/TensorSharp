@@ -68,7 +68,7 @@ namespace TensorSharp.GGML
         // "free(): invalid pointer" / "munmap_chunk(): invalid pointer".
         private readonly Dictionary<IntPtr, PoolBlock> _outstanding = new Dictionary<IntPtr, PoolBlock>();
         private readonly bool _useVirtualAlloc;
-        private readonly bool _notesMappings;   // devices with their own memory: NoteMapping
+        private readonly bool _notesMappings;   // backends whose caches have copies of their own: NoteMapping
         private readonly int _pageSize;
         private readonly int _initialBlockCount;
         private readonly GgmlBackendType _backendType;
@@ -95,8 +95,8 @@ namespace TensorSharp.GGML
         // Every pool of the process, for a diagnostic total of its host memory (HostTotals); weak, so a closed context's pool goes.
         private static readonly List<WeakReference<GgmlMemoryPool>> s_pools = new();
 
-        /// <summary>Diagnostics: the host memory of every live pool of the process: its blocks held for reuse (retained, free), its
-        /// blocks handed out (outstanding: tensors' host buffers), and the pools counted.</summary>
+        /// <summary>Diagnostics: the host memory of every live pool of the process: its blocks held for reuse or about to go back to the
+        /// system (retained, free), its blocks handed out (outstanding: tensors' host buffers), and the pools counted.</summary>
         internal static (long RetainedBytes, long OutstandingBytes, int Pools) HostTotals()
         {
             long retained = 0, outstanding = 0;
@@ -115,6 +115,8 @@ namespace TensorSharp.GGML
                     }
                 }
             }
+            lock (s_leftByFinalizers)
+                foreach (var (_, block) in s_leftByFinalizers) retained += (long)block.Size;
             return (retained, outstanding, pools);
         }
 
@@ -130,7 +132,8 @@ namespace TensorSharp.GGML
                 ? Math.Max(MetalPageSize, systemPageSize)
                 : Math.Max(GgmlHostPtrAlignment, systemPageSize);
             _useVirtualAlloc = true;
-            _notesMappings = OperatingSystem.IsLinux() && backendType is (GgmlBackendType.Cuda or GgmlBackendType.Vulkan);
+            _notesMappings = (OperatingSystem.IsLinux() && backendType is (GgmlBackendType.Cuda or GgmlBackendType.Vulkan))
+                || ((OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()) && backendType == GgmlBackendType.Metal);
 
             if (backendType == GgmlBackendType.Cuda || backendType == GgmlBackendType.Vulkan)
             {
@@ -200,6 +203,9 @@ namespace TensorSharp.GGML
                 foreach (PoolBlock b in _outstanding.Values) ranges.Add((b.Ptr, (long)b.Size));
                 foreach (PoolBlock b in _available) ranges.Add((b.Ptr, (long)b.Size));
                 foreach (PoolBlock b in _budgeted) ranges.Add((b.Ptr, (long)b.Size));
+                lock (s_leftByFinalizers)
+                    foreach (var (pool, b) in s_leftByFinalizers)
+                        if (ReferenceEquals(pool, this)) ranges.Add((b.Ptr, (long)b.Size));
                 return ranges;
             }
         }
@@ -223,6 +229,7 @@ namespace TensorSharp.GGML
 
         private IntPtr AllocateCore(long byteLength, out bool zeroed)
         {
+            ReleaseLeftByFinalizers();
             zeroed = false;
             nuint size = (nuint)byteLength;
             nuint alignedSize = AlignSize(size);
@@ -297,7 +304,7 @@ namespace TensorSharp.GGML
         // a cached address alone does not prove provenance (Free also handles unknown pointers).
         internal bool TryZeroAnonymousPages(IntPtr ptr, long byteLength)
         {
-            if (!OperatingSystem.IsLinux() || _backendType != GgmlBackendType.Cuda || byteLength <= 0)
+            if (!OperatingSystem.IsLinux() || _backendType is not (GgmlBackendType.Cuda or GgmlBackendType.Vulkan) || byteLength <= 0)
                 return false;
 
             lock (_lock)
@@ -314,10 +321,60 @@ namespace TensorSharp.GGML
         public void Free(IntPtr ptr, long byteLength)
         {
             if (ptr == IntPtr.Zero) return;
+            ReleaseLeftByFinalizers();
+            foreach (PoolBlock block in TakeBack(ptr, byteLength)) ReleaseToSystem(block);
+        }
+
+        /// <summary><see cref="Free"/> on the finalizer's thread. A block that goes back to the system takes along what the device holds
+        /// of it (<see cref="ForgetBlock"/>), and on ggml_metal that may wait for queued work, which must not overlap another
+        /// thread's submission (ggml_ops_host_read_gate.h): the next block asked of any pool or given back to one takes these
+        /// along. A closed pool's owner has released what the device held.</summary>
+        internal void FreeFromFinalizer(IntPtr ptr, long byteLength)
+        {
+            if (ptr == IntPtr.Zero) return;
+            List<PoolBlock> release;
+            lock (_lock)
+            {
+                release = TakeBack(ptr, byteLength);
+                if (!_closed)
+                {
+                    lock (s_leftByFinalizers)
+                        foreach (PoolBlock block in release) s_leftByFinalizers.Add((this, block));
+                    return;
+                }
+            }
+            foreach (PoolBlock block in release) ReleaseToSystem(block);
+        }
+
+        // One list for all pools: one whose owner nobody released either is not asked for anything again.
+        private static readonly List<(GgmlMemoryPool Pool, PoolBlock Block)> s_leftByFinalizers = new();
+
+        /// <returns>The bytes returned to the system by this call.</returns>
+        private static long ReleaseLeftByFinalizers()
+        {
+            (GgmlMemoryPool Pool, PoolBlock Block)[] left;
+            lock (s_leftByFinalizers)
+            {
+                if (s_leftByFinalizers.Count == 0) return 0;
+                left = s_leftByFinalizers.ToArray();
+                s_leftByFinalizers.Clear();
+            }
+            long bytes = 0;
+            foreach (var (pool, block) in left)
+            {
+                pool.ReleaseToSystem(block);
+                bytes += (long)block.Size;
+            }
+            return bytes;
+        }
+
+        /// <summary>The block comes back to the pool, which keeps it for reuse or not; returned: the blocks that go to the system.</summary>
+        private List<PoolBlock> TakeBack(IntPtr ptr, long byteLength)
+        {
             if (s_traceSites) ReleaseSite(ptr);
 
             PoolBlock block;
-            List<PoolBlock> evicted = null;
+            var evicted = new List<PoolBlock>();
             lock (_lock)
             {
                 bool known = _outstanding.Remove(ptr, out block);
@@ -336,7 +393,7 @@ namespace TensorSharp.GGML
                     _available.Add(block);
                     _retainedBytes += (long)block.Size;
                     _peakRetainedBytes = Math.Max(_peakRetainedBytes, _retainedBytes);
-                    return;
+                    return evicted;
                 }
 
                 if (!_closed && known && block.IsVirtual && (long)block.Size <= _retainBudgetBytes)
@@ -345,9 +402,6 @@ namespace TensorSharp.GGML
                     _budgetedBytes += (long)block.Size;
                     _retainedBytes += (long)block.Size;
                     _peakRetainedBytes = Math.Max(_peakRetainedBytes, _retainedBytes);
-                    if (_budgetedBytes <= _retainBudgetBytes)
-                        return;
-                    evicted = new List<PoolBlock>();
                     while (_budgetedBytes > _retainBudgetBytes && _budgeted.Count > 0)
                     {
                         PoolBlock oldest = _budgeted[0];
@@ -356,16 +410,11 @@ namespace TensorSharp.GGML
                         _retainedBytes -= (long)oldest.Size;
                         evicted.Add(oldest);
                     }
+                    return evicted;
                 }
             }
-
-            if (evicted == null)
-            {
-                ReleaseToSystem(block);
-                return;
-            }
-            foreach (PoolBlock old in evicted)
-                ReleaseToSystem(old);
+            evicted.Add(block);
+            return evicted;
         }
 
         private bool _closed;
@@ -400,11 +449,12 @@ namespace TensorSharp.GGML
         /// </summary>
         public long Trim()
         {
+            long bytes = ReleaseLeftByFinalizers();
             List<PoolBlock> release;
             lock (_lock)
             {
                 if (_available.Count == 0 && _budgeted.Count == 0)
-                    return 0;
+                    return bytes;
                 release = new List<PoolBlock>(_available);
                 release.AddRange(_budgeted);
                 _available.Clear();
@@ -412,7 +462,6 @@ namespace TensorSharp.GGML
                 _budgetedBytes = 0;
                 _retainedBytes = 0;
             }
-            long bytes = 0;
             foreach (PoolBlock block in release)
             {
                 bytes += (long)block.Size;
@@ -454,6 +503,16 @@ namespace TensorSharp.GGML
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
         }
 
+        /// <summary>What the backend keeps for a block's bytes goes with the block. A model disposed while another one lives frees its
+        /// caches and states before it releases what the device holds of its memory, and that release knows only the blocks the pool still
+        /// has: of the others the device copies stayed, memory nobody used until the last model went, and a cache or a state that a later
+        /// model got at such an address and size was taken to be on the device already, with a disposed model's numbers in it.</summary>
+        private static void ForgetBlock(in PoolBlock block)
+        {
+            try { GgmlNative.TSGgml_ForgetHostBlock(block.Ptr, block.Size); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+        }
+
         private void AdviseHostHugePages(IntPtr ptr, nuint size)
         {
             // This is a hint, not MAP_HUGETLB or a forced collapse. A rejected or
@@ -480,7 +539,9 @@ namespace TensorSharp.GGML
             // The OS operation remains outside the pool lock. Count completed
             // releases separately from failed unmaps; never claim a failed
             // release was reclaimed. Snapshots are exact once workers join.
-            if (_notesMappings && block.OwnsMapping) NoteMapping(block.Ptr, 0);   // (before its addresses can be another mapping's)
+            // Both before its addresses can be another mapping's.
+            ForgetBlock(block);
+            if (_notesMappings && block.OwnsMapping) NoteMapping(block.Ptr, 0);
             bool freed = FreeToSystem(block);
             lock (_lock)
             {

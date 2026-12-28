@@ -28,7 +28,7 @@
   "settings.generation.context.unknown": "El modelo cargado determina la ventana de contexto de entrada y salida.",
   "settings.generation.kvCache.title": "Precisión de la caché KV",
   "settings.generation.kvCache.detail": "Cómo se almacena la caché de claves y valores de la conversación. En un teléfono suele representar más de la mitad de la memoria de un modelo cargado, por lo que Q4 recupera más memoria que cualquier otra opción de aquí.",
-  "settings.generation.kvCache.note": "La precisión de la caché KV se aplica la próxima vez que se cargue un modelo, que es cuando se reserva la caché. Algunos modelos la ignoran y usan siempre FP16 porque su atención no puede leer una caché cuantizada; el motor sustituye el formato en lugar de fallar.",
+  "settings.generation.kvCache.note": "La precisión de la caché KV se aplica la próxima vez que se cargue un modelo, que es cuando se reserva la caché. Algunos modelos la ignoran y usan siempre FP16: su atención no puede leer una caché cuantizada o, como en Qwen4, es más rápida sin ella.",
   "settings.generation.toolTimeout.title": "Tiempo límite de las herramientas",
   "settings.generation.toolTimeout.detail": "Segundos antes de detener un comando.",
   "settings.generation.reasoning.title": "Mostrar el razonamiento por defecto",

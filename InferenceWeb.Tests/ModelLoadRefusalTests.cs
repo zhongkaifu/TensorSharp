@@ -261,6 +261,31 @@ public class ModelLoadRefusalTests : IDisposable
             () => HostedModelGuard.TryEnsureHostedModelLoaded(svc, "hosted.gguf", hosted, null, "cpu", out _));
     }
 
+    /// <summary>A model a host loads for a request has its speculation sized before the first one, as a server's start does it in
+    /// its warm-up; asked for again while it is loaded, it is left alone.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHostsLoadPreparesTheModelsSpeculation(bool webUi)
+    {
+        string hosted = WriteMinimalGguf("hosted.gguf");
+        FakeModel model = null;
+        using var svc = new ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => model = new FakeModel(path));
+        if (webUi)
+        {
+            var service = new WebUiChatService(
+                svc, new SessionManager(), Options(hosted), new UploadStoragePolicy(_dir),
+                new SkillRegistry(new SkillRegistryOptions()),
+                codeRunner: null, workspaces: null, codeArtifacts: null,
+                NullLoggerFactory.Instance);
+            await service.LoadModelAsync(JsonSerializer.Deserialize<JsonElement>("""{"model":"hosted.gguf"}"""), CancellationToken.None);
+        }
+        else
+            for (int request = 0; request < 2; request++)
+                Assert.True(HostedModelGuard.TryEnsureHostedModelLoaded(svc, "hosted.gguf", hosted, null, "cpu", out string error), error);
+        Assert.Equal(1, model.Prepared);
+    }
+
     [Fact]
     public async Task WebUiLoad_Refused_Is500WithTheReasonAndTheModelStillLoaded()
     {
@@ -440,6 +465,10 @@ public class ModelLoadRefusalTests : IDisposable
             : base(ggufPath, BackendType.Cpu)
         {
         }
+
+        public int Prepared { get; private set; }
+
+        public override void PrepareSpeculation(TensorSharp.Runtime.Speculative.SpeculationOptions options, string directory = null) => Prepared++;
 
         protected override float[] ForwardCore(int[] tokens) => Array.Empty<float>();
 

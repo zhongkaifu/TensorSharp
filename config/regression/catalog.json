@@ -374,6 +374,8 @@
         "lora-qwen-image-2.1-object-mover",
         "lora-qwen-image-2.1-object-remover",
         "lora-qwen-image-2.1-pruna-5step",
+        "lora-qwen-image-2.1-pruna-6step",
+        "lora-qwen-image-2.1-pruna-6step-upsampled",
         "lora-qwen-image-2.1-pruna-8step",
         "lora-qwen-image-2.1-viggle-turbo",
         "lora-qwen-image-2.1-voxel-style",
@@ -1237,7 +1239,7 @@
       "file_sizes": {
         "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
         "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240,
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+        "Qwen4-35B-A3B-DFlash2-Q8_0.gguf": 431126016
       },
       "notes": [
         "Privileged host settings are never replayed automatically; use isolated fixture tools. Existing absolute skills/model defaults need explicit overrides."
@@ -2714,6 +2716,64 @@
       "status": "configured"
     },
     {
+      "id": "lora-qwen-image-2.1-pruna-6step",
+      "config": "config/lora/qwen-image-2.1-pruna-6step.json",
+      "kind": "plugin",
+      "family": "qwen_image",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/qwen-image-2.1-pruna-6step.json",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
+        "docs/models/qwenimage21.md"
+      ],
+      "layout": "dense",
+      "requires_configs": [
+        "config/qwen-image-2.1.json"
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-qwen-image-2.1-pruna-6step-upsampled",
+      "config": "config/lora/qwen-image-2.1-pruna-6step-upsampled.json",
+      "kind": "plugin",
+      "family": "qwen_image",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/qwen-image-2.1-pruna-6step-upsampled.json",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
+        "docs/models/qwenimage21.md"
+      ],
+      "layout": "dense",
+      "requires_configs": [
+        "config/qwen-image-2.1.json"
+      ],
+      "status": "configured"
+    },
+    {
       "id": "lora-qwen-image-2.1-pruna-8step",
       "config": "config/lora/qwen-image-2.1-pruna-8step.json",
       "kind": "plugin",
@@ -4087,7 +4147,7 @@
       },
       "status": "configured",
       "notes": [
-        "NVIDIA ggml_cuda profile: UD-IQ3_XXS with the DFlash2 Q4_K_M drafter (7 drafts, no confidence gate), MAX_CONTEXT 32768; the same files as qwen3.8-27b-metal-dflash2.",
+        "NVIDIA ggml_cuda profile: UD-IQ3_XXS with the DFlash2 Q4_K_M drafter (its windows sized by the engine), MAX_CONTEXT 32768; the same files as qwen3.8-27b-metal-dflash2.",
         "No automatic runner scenario claims it: a ggml_cuda multi-row verify is not row-invariant (greedy text can differ from plain decode at near-ties), so the speculation scenario's exact-sequence assertion does not apply; the qwen3.8-27b preset carries the family's scenarios."
       ]
     },
@@ -4226,9 +4286,10 @@
       ],
       "layout": "moe",
       "file_sizes": {
-        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf": 10946624,
-        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf": 49979779296,
-        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf": 28878402944,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf": 10946618,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00004.gguf": 49732486272,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00004.gguf": 1037181344,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00004-of-00004.gguf": 28800138432,
         "mmproj-BF16.gguf": 907542944,
         "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf": 2786568256
       },
@@ -4327,16 +4388,16 @@
       ],
       "layout": "moe",
       "file_sizes": {
-        "Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf": 10946624,
-        "Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf": 49988981792,
-        "Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf": 24538827360,
+        "Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf": 10946618,
+        "Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf": 39196009888,
+        "Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf": 28800138432,
         "mmproj-BF16.gguf": 907542944
       },
       "status": "configured",
       "notes": [
-        "Distinct UD-IQ1_M quantization: all three shard SHA256 values and exact sizes match the supplied local inventory identities at the pinned publisher revision. It is not an alias for UD-Q2_K_XL.",
-        "Trunk size is 74538755776 bytes; on-disk size does not establish residency or throughput. Full-resident planning remains conservative; explicit CPU MoE needs independent RAM/VRAM peak requirements.",
-        "MLX is refused by this architecture. Direct cuda is not automatically qualified for this quant: CudaMoe does not decode IQ1_M expert tensors and metadata-only verification does not reveal this mixed checkpoint's tensor layouts. Qualify those layouts before expanding this preset's backend matrix.",
+        "Distinct UD-IQ1_M quantization: all three shard SHA256 values and exact sizes are the publisher's metadata at the pinned revision. It is not an alias for UD-Q2_K_XL.",
+        "Trunk size is 68007094938 bytes; on-disk size does not establish residency or throughput. Full-resident planning remains conservative; explicit CPU MoE needs independent RAM/VRAM peak requirements.",
+        "MLX is refused by this architecture. Direct cuda is not automatically qualified for this quant: this upload's experts are Q2_0, IQ2_XXS, IQ2_S, IQ2_XS and IQ4_NL by its file headers, and no run on that backend has qualified the mixture. Qualify it before expanding this preset's backend matrix.",
         "Optional matching BF16 projector is required for image/video fixtures. No learned draft or offload policy is enabled by this config."
       ]
     },
@@ -4385,10 +4446,10 @@
         "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
         "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240,
         "mmproj-F16.gguf": 899283200,
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+        "Qwen4-35B-A3B-DFlash2-Q8_0.gguf": 431126016
       },
       "notes": [
-        "unsloth UD-Q4_K_XL (pinned 85a51187), two shards: the trunk and the 11.5 GB per-layer-input n-gram table the engine reads row by row on the host. The Apple Silicon preset and TensorAgent's qwen4-35b-a3b-q4kxl entry (48 GB tier); M5 Pro 48 GB, 2026-12-04: decode 54-56 tok/s after 512 prompt tokens, 4K TTFT 2.4-2.5 s. Files verified by size and sha256 against the publisher's API."
+        "unsloth UD-Q4_K_XL (pinned 3260a77d), two shards: the trunk and the 11.5 GB per-layer-input n-gram table the engine reads row by row on the host. The Apple Silicon preset and TensorAgent's qwen4-35b-a3b-q4kxl entry (48 GB tier); M5 Pro 48 GB, 2026-12-04: decode 54-56 tok/s after 512 prompt tokens, 4K TTFT 2.4-2.5 s. Files verified by size and sha256 against the publisher's API."
       ],
       "status": "configured"
     },
@@ -4516,7 +4577,7 @@
         "mmproj-F16.gguf": 899283200
       },
       "notes": [
-        "unsloth UD-IQ4_XS (pinned 85a51187), every expert on one 24 GB GPU. RTX A5000, 2026-12-04: decode 104 tok/s after 512 prompt tokens, 465 tok/s for 16 streams in all; files of the same sizes downloaded from main the day before."
+        "unsloth UD-IQ4_XS (pinned 3260a77d), every expert on one 24 GB GPU. RTX A5000, 2026-12-04: decode 104 tok/s after 512 prompt tokens, 465 tok/s for 16 streams in all; files of the same sizes downloaded from main the day before."
       ],
       "status": "configured"
     },
@@ -4581,7 +4642,7 @@
       ],
       "layout": "moe",
       "file_sizes": {
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+        "Qwen4-35B-A3B-DFlash2-Q8_0.gguf": 431126016
       },
       "notes": [
         "Apply after the Qwen4 UD-IQ4_XS CUDA preset. The optional DFlash2 companion enables speculative decoding with continuous batching and the scheduler's usual admission limits.",

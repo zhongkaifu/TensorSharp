@@ -139,9 +139,9 @@ public sealed class SpeculationPolicyTests : IDisposable
     [Fact]
     public void TheEntrysDraftTuningReachesTheEngineOnlyWhileItsDraftSpeculates()
     {
-        var tuning = new CatalogDraftTuning(MaxDraftTokens: 7, MinDraftProb: 0f);
+        var tuning = new CatalogDraftTuning("ggml_metal", MaxDraftTokens: 7, MinDraftProb: 0f);
 
-        string note = SpeculationPolicy.ApplyDraftTuning(tuning, catalogDraftSpeculates: true,
+        string note = SpeculationPolicy.ApplyDraftTuning(tuning, "ggml_metal", catalogDraftSpeculates: true,
             launchDraftTokens: null, launchMinDraftProb: null);
         Assert.Equal("7", Environment.GetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable));
         Assert.Equal("0", Environment.GetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable));
@@ -152,15 +152,26 @@ public sealed class SpeculationPolicyTests : IDisposable
         Assert.Equal(0f, options.MinDraftProb);
 
         // The drafter did not attach (n-gram instead): the defaults, not the tuning.
-        SpeculationPolicy.ApplyDraftTuning(tuning, catalogDraftSpeculates: false,
+        SpeculationPolicy.ApplyDraftTuning(tuning, "ggml_metal", catalogDraftSpeculates: false,
             launchDraftTokens: null, launchMinDraftProb: null);
         Assert.Null(Environment.GetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable));
         Assert.Null(Environment.GetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable));
 
+        // Nor on a backend it was not measured on, nor before a model runs on any.
+        foreach (string? backend in new[] { "ggml_cuda", "mlx", null })
+        {
+            SpeculationPolicy.ApplyDraftTuning(tuning, "ggml_metal", catalogDraftSpeculates: true,
+                launchDraftTokens: null, launchMinDraftProb: null);
+            Assert.Equal("draft window default, confidence gate default", SpeculationPolicy.ApplyDraftTuning(tuning, backend,
+                catalogDraftSpeculates: true, launchDraftTokens: null, launchMinDraftProb: null));
+            Assert.Null(Environment.GetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable));
+            Assert.Null(Environment.GetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable));
+        }
+
         // The next model declares none: what the previous one set is cleared.
-        SpeculationPolicy.ApplyDraftTuning(tuning, catalogDraftSpeculates: true,
+        SpeculationPolicy.ApplyDraftTuning(tuning, "ggml_metal", catalogDraftSpeculates: true,
             launchDraftTokens: null, launchMinDraftProb: null);
-        string defaults = SpeculationPolicy.ApplyDraftTuning(null, catalogDraftSpeculates: true,
+        string defaults = SpeculationPolicy.ApplyDraftTuning(null, "ggml_metal", catalogDraftSpeculates: true,
             launchDraftTokens: null, launchMinDraftProb: null);
         Assert.Null(Environment.GetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable));
         Assert.Null(Environment.GetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable));
@@ -172,13 +183,13 @@ public sealed class SpeculationPolicyTests : IDisposable
     {
         Environment.SetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable, "4");
         Environment.SetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable, "0.5");
-        SpeculationPolicy.ApplyDraftTuning(new CatalogDraftTuning(7, 0f), catalogDraftSpeculates: true,
+        SpeculationPolicy.ApplyDraftTuning(new CatalogDraftTuning("ggml_metal", 7, 0f), "ggml_metal", catalogDraftSpeculates: true,
             launchDraftTokens: "4", launchMinDraftProb: "0.5");
         Assert.Equal("4", Environment.GetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable));
         Assert.Equal("0.5", Environment.GetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable));
 
         // And a developer's value is not cleared when the next model declares nothing.
-        SpeculationPolicy.ApplyDraftTuning(null, catalogDraftSpeculates: false,
+        SpeculationPolicy.ApplyDraftTuning(null, "ggml_metal", catalogDraftSpeculates: false,
             launchDraftTokens: "4", launchMinDraftProb: "0.5");
         Assert.Equal("4", Environment.GetEnvironmentVariable(SpeculationPolicy.DraftTokensVariable));
         Assert.Equal("0.5", Environment.GetEnvironmentVariable(SpeculationPolicy.MinDraftProbVariable));

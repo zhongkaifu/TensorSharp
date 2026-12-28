@@ -198,22 +198,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
             throw Unsupported($"{kind} names must be nonempty and contain no whitespace, angle brackets or control characters");
     }
 
-    /// <summary>A GBNF literal: the characters themselves but for what its syntax escapes.</summary>
-    private static string Literal(string value)
-    {
-        var literal = new StringBuilder(value.Length + 2).Append('"');
-        foreach (char c in value)
-            _ = c switch
-            {
-                '"' or '\\' => literal.Append('\\').Append(c),
-                '\n' => literal.Append("\\n"),
-                '\r' => literal.Append("\\r"),
-                '\t' => literal.Append("\\t"),
-                < ' ' or '\x7F' => literal.Append("\\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture)),
-                _ => literal.Append(c),
-            };
-        return literal.Append('"').ToString();
-    }
+    private static string Literal(string value) => Grammar.Literal(value);
 
     private sealed class Rules
     {
@@ -361,7 +346,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
                     JsonValueKind.True => new[] { "\"true\"", "\"True\"" },
                     JsonValueKind.False => new[] { "\"false\"", "\"False\"" },
                     JsonValueKind.Null => new[] { "\"null\"", "\"None\"" },
-                    _ => new[] { Literal(value.GetRawText()) },
+                    _ => new[] { Listed(value) },
                 }).Concat(nullable ? new[] { "\"null\"", "\"None\"" } : Array.Empty<string>()).Distinct()) + ") line";
             var kinds = new List<string>();
             foreach (string type in types)
@@ -395,7 +380,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
             Add("j-pair", "j-string j-ws \":\" j-ws j-value");
             Add("j-array", "\"[\" j-ws (j-value (j-ws \",\" j-ws j-value)* j-ws)? \"]\"");
             Add("j-string", "\"\\\"\" j-char* \"\\\"\"");
-            Add("j-char", "[^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" [0-9a-fA-F]{4})");
+            Add("j-char", "[^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" unit)");
             Add("j-integer", "\"-\"? (\"0\" | [1-9] [0-9]*)");
             Add("j-number", "j-integer (\".\" [0-9]+)? ([eE] [-+]? [0-9]+)?");
             // A text value whose </parameter> was part of it: the parser ends the value there, finds text where a tag
@@ -427,7 +412,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
                 // The parser keeps a string value's text and JSON-parses anything else, so
                 // strings are written bare and other literals as JSON.
                 var alternatives = values.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String
-                    ? Literal(v.GetString()!) : Literal(v.GetRawText())).Distinct().ToList();
+                    ? Literal(v.GetString()!) : Listed(v)).Distinct().ToList();
                 return "\"\\n\"? (" + string.Join(" | ", alternatives) + ") \"\\n\"?";
             }
             string type = Type(s);
@@ -441,6 +426,11 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
                 _ => Raw(),   // string, a union with string, or no type at all
             };
         }
+
+        /// <summary>A value of a schema's list as JSON. The parser ends a parameter at its close tag, wherever that stands: within a string of
+        /// the value it is written with an escape.</summary>
+        private static string Listed(JsonElement value) =>
+            Literal(value.GetRawText().Replace(ParameterClose, "\\u003c" + ParameterClose[1..], StringComparison.Ordinal));
 
         /// <summary>Raw text up to the parameter's close (the parser reads a declared string
         /// as text, so it may hold newlines, quotes and markup other than that close).</summary>

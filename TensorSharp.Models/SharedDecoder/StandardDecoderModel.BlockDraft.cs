@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 
 using TensorSharp.Graph;
 
@@ -79,7 +80,7 @@ namespace TensorSharp.Models
         /// Why the drafter does not run as graph programs here, or null. Whole graphs on one device (not per-rank graphs,
         /// not a multi-node pipeline), and a DFlash, DFlash2 or DSpark drafter (DSpine has its own graphs). A DSpark Markov
         /// head chains its rows on the device (<see cref="EmitDFlashMarkov"/>), attention sinks are the attention op's fifth
-        /// operand, and a block-causal drafter's mask closes the block's later slots (<see cref="FillDFlashBlockMask"/>).
+        /// operand, and a block-causal drafter's mask closes the block's later slots (<see cref="DFlashBlockWindow"/>).
         /// </summary>
         private string GraphBlockDraftRefusal()
         {
@@ -125,13 +126,19 @@ namespace TensorSharp.Models
             InvalidateTensorDeviceCache(_dflashTokenIds);
             _dflashTokenIds?.Dispose();
             _dflashTokenIds = null;
+            ReleaseDraftPartTokens();
             _dflashRingSlots = null;
             DisposeFamilyDrafter();
         }
 
         /// <summary>The F32 ids <paramref name="indices"/> (I32 [n], contiguous) stand for: [1, n].</summary>
-        private int EmitDFlashTokenIds(GraphStep step, int indices)
+        private int EmitDFlashTokenIds(GraphStep step, int indices, int part = -1)
         {
+            if (part >= 0)
+            {
+                (Tensor ids, int[] rows) = DraftPartTokens(part);
+                return step.Op(GraphOp.GetRows, step.TensorWeight(ids, 1, rows.Length), indices);
+            }
             int vocab = Config.VocabSize;
             if (_dflashTokenIds == null)
             {
@@ -171,7 +178,7 @@ namespace TensorSharp.Models
         private protected override void OnDFlashRingDisposing(Tensor[] ringK)
         {
             if (_dflashRingSlots == null || !_dflashRingSlots.Remove(ringK, out Slot slot)) return;
-            if (GraphsKeyedByIdentity) ForgetDFlashFollowGraphsOf(ringK);
+            ForgetDFlashFollowGraphsOf(ringK);
             ForgetGraphsOf(slot);
         }
 
@@ -285,10 +292,17 @@ namespace TensorSharp.Models
         /// <summary>weight · x as heads [head_dim, heads, rows], each RMS-normed with <paramref name="norm"/> (the drafter's
         /// epsilon) and rotated at the step's positions, or at <paramref name="positions"/> (I32 [rows]) when given.</summary>
         private int EmitDFlashHeads(GraphStep step, string weight, string bias, int x, int heads, int rows, string norm, int positions = -1)
+            => TurnDFlashHeads(step, DFlashHeads(step, weight, bias, x, heads, rows), norm, positions);
+
+        /// <summary>weight · x as heads [head_dim, heads, rows].</summary>
+        private int DFlashHeads(GraphStep step, string weight, string bias, int x, int heads, int rows)
+            => step.Reshape(DFlashProjection(step, weight, bias, x), DFlashSettings.HeadDim, heads, rows);
+
+        /// <summary>The heads <paramref name="y"/>, each RMS-normed with <paramref name="norm"/> and rotated at the step's positions, or at
+        /// <paramref name="positions"/> (I32 [rows]) when given.</summary>
+        private int TurnDFlashHeads(GraphStep step, int y, string norm, int positions = -1)
         {
-            DFlashConfig cfg = DFlashSettings;
-            int y = step.Reshape(DFlashProjection(step, weight, bias, x), cfg.HeadDim, heads, rows);
-            int normed = step.RmsNorm(y, step.Weight(norm), cfg.Eps);
+            int normed = step.RmsNorm(y, step.Weight(norm), DFlashSettings.Eps);
             return positions >= 0 ? step.RopeAt(normed, DFlashRotary, positions) : step.Rope(normed, DFlashRotary);
         }
 
@@ -301,9 +315,10 @@ namespace TensorSharp.Models
 
         /// <summary>K and V [head_dim, kv_heads, n] into draft layer <paramref name="layer"/>'s ring at the rows
         /// <paramref name="ringRows"/>; returns the written rings (reading them orders the read after the write). The bound
-        /// ring, or <paramref name="ringKTensor"/> / <paramref name="ringVTensor"/> (another request's).</summary>
+        /// ring, or <paramref name="ringKTensor"/> / <paramref name="ringVTensor"/> (another request's). With
+        /// <paramref name="effect"/> false the caller takes the V ring's write as an effect.</summary>
         private void EmitDFlashRingWrite(GraphStep step, int layer, int k, int v, int n, int ringRows, out int ringK, out int ringV,
-            Tensor ringKTensor = null, Tensor ringVTensor = null)
+            Tensor ringKTensor = null, Tensor ringVTensor = null, bool effect = true)
         {
             DFlashConfig cfg = DFlashSettings;
             int hd = cfg.HeadDim, kvHeads = cfg.NumKVHeads, rows = DFlashRingRows;
@@ -318,7 +333,7 @@ namespace TensorSharp.Models
             int cv = step.State(ringVTensor ?? _dflashRingV[layer], GraphFormat.F32, hd, rows, kvHeads);
             int vRows = n == 1 ? step.Reshape(v, hd, 1, kvHeads) : step.Cont(step.Permute(v, 0, 2, 1, 3));
             ringV = step.Op(GraphOp.SetRows, cv, vRows, ringRows);
-            step.Effect(ringV);
+            if (effect) step.Effect(ringV);
         }
 
         // ---------------------------------------------------------------- the trunk's own steps keep the ring
@@ -588,6 +603,7 @@ namespace TensorSharp.Models
             // llama.cpp's dflash graph feeds build_inp_embd straight in: no trunk embedding scale (DFlashEmbedding).
             Tensor embedded = DFlashEmbedding(ids);
             _graphDraftAnchor = anchorToken;
+            int part = BoundDraftPart();
             CachedGraph graph = null;
             bool owned = false;
             int stage = DraftProgramStage;
@@ -596,8 +612,8 @@ namespace TensorSharp.Models
             {
                 graph = RunTraced(b, new[] { DFlashRingSlot() }, new[] { 0 }, new[] { b }, new[] { position },
                     replayable: b <= SmallChunkRows, snapshots: false, attentionFloor: 0,
-                    step => cfg.FamilyBlocks ? EmitFamilyDraftBlock(step, embedded, b) : EmitDFlashBlock(step, embedded, b), out StepOutputs outputs, out owned,
-                    shape: DFlashBlockShape, advanceInputs: new[] { embedded });
+                    step => cfg.FamilyBlocks ? EmitFamilyDraftBlock(step, embedded, b) : EmitDFlashBlock(step, embedded, b, part), out StepOutputs outputs, out owned,
+                    shape: DFlashBlockShape + DraftPartShape(part), advanceInputs: new[] { embedded });
                 if (graph == null) return -1;   // a trace the lowering does not express: nothing ran
                 // The ids' outputs, then the confidences', each half gamma values in block order.
                 int half = outputs.Draft.Length / 2, at = 0;
@@ -610,7 +626,7 @@ namespace TensorSharp.Models
                         if (confOut != null && at < confOut.Length) confOut[at] = confValues[i];
                     }
                 }
-                if (outputs.Trace != null) LastDFlashTraceForTests = ReadDFlashTrace(graph, outputs.Trace, gamma);
+                if (outputs.Trace != null) LastDFlashTraceForTests = ReadDFlashTrace(graph, outputs.Trace, gamma, DraftPartRows(part));
             }
             catch (InvalidOperationException e) when (_backend == BackendType.GgmlCuda && IsGraphAllocationFailure(e))
             {
@@ -632,14 +648,14 @@ namespace TensorSharp.Models
             // The block's K/V rows went into the ring's future slots on the device.
             _dflashRingHostStale = true;
             GraphBlockDrafts++;
+            if (part >= 0) DraftPartBlocks++;
             return gamma;
         }
 
         /// <summary>Tests: a lone block's trace outputs (<see cref="StepOutputs.Trace"/>) as each slot's logits, candidates and
         /// scores.</summary>
-        private DFlashSlotTrace[] ReadDFlashTrace(CachedGraph graph, int[] trace, int gamma)
+        private DFlashSlotTrace[] ReadDFlashTrace(CachedGraph graph, int[] trace, int gamma, int vocab)
         {
-            int vocab = Config.VocabSize;
             float[] logits = graph.Outputs[trace[0]];
             var slots = new DFlashSlotTrace[gamma];
             // A Markov head's trace holds each draft's column after the head's logits: a slot's logits are its column.
@@ -660,9 +676,10 @@ namespace TensorSharp.Models
         /// <summary>
         /// The block's program: the draft layers over [anchor, MASK x (b-1)] at positions p .. p + b - 1, then the head over
         /// rows 1 .. b - 1 (every row for a Markov head that samples from the anchor). Its outputs
-        /// (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences, in block order.
+        /// (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences, in block order. The head
+        /// scores part <paramref name="part"/> of the vocabulary (-1: all of it; StandardDecoderModel.DraftVocabulary.cs).
         /// </summary>
-        private StepOutputs EmitDFlashBlock(GraphStep step, Tensor embedded, int b)
+        private StepOutputs EmitDFlashBlock(GraphStep step, Tensor embedded, int b, int part = -1)
         {
             DFlashConfig cfg = DFlashSettings;
             int hidden = cfg.HiddenSize, hd = cfg.HeadDim, heads = cfg.NumHeads, kvHeads = cfg.NumKVHeads, gamma = b - 1;
@@ -674,6 +691,7 @@ namespace TensorSharp.Models
             int slots = DFlashRingAttentionSlots(step.Starts[0], b);
             if (slots < DFlashRingRows) step.LimitAdvance(step.Starts[0], slots - b, 0);
             int[] masks = DFlashBlockMaskInputs(step, b, slots: slots);
+            int[] spans = slots == DFlashRingRows ? DFlashRingSpanInputs(step, b, _ => DFlashRingHeld()) : null;
             // The convolution's taps reach back up to taps - 1 rows; the rows before the block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1)], hidden, cfg.ConvKernelSize - 1) : -1;
@@ -693,9 +711,7 @@ namespace TensorSharp.Models
                     attnTaps = step.MatMul(names[DfAttnConvProj], h);
                     h = EmitDFlashConv(step, h, attnTaps, names[DfAttnConvBase], side: 0, b, zeros);
                 }
-                int q = EmitDFlashHeads(step, names[DfAttnQ], names[DfAttnQBias], h, heads, b, names[DfAttnQNorm]);
-                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, b, names[DfAttnKNorm]);
-                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], h), hd, kvHeads, b);
+                (int q, int k, int v) = EmitDFlashBlockHeads(step, il, h, b, spans, [ringRows], _ => (_dflashRingK, _dflashRingV));
                 EmitDFlashRingWrite(step, il, k, v, b, ringRows, out int ringK, out int ringV);
                 if (slots < DFlashRingRows)
                 {
@@ -706,7 +722,9 @@ namespace TensorSharp.Models
                 // Attention sinks (the DSpark module's): one logit per head in each query's softmax, the op's fifth operand.
                 int sinks = cfg.HasAttentionSinks ? step.Weight(names[DfAttnSinks]) : -1;
                 int fa = step.FlashAttention(step.Permute(q, 0, 2, 1, 3), ringK, ringV, masks[il], scale, sinks: sinks);
-                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, b));
+                fa = step.Reshape(fa, (long)heads * hd, b);
+                if (spans != null) step.EndFused(stackalloc[] { fa });
+                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], fa);
                 if (cfg.HasConv) attn = EmitDFlashConv(step, attn, attnTaps, names[DfAttnConvBase], side: 1, b, zeros);
                 x = step.Op(GraphOp.Add, attn, x);
 
@@ -733,31 +751,34 @@ namespace TensorSharp.Models
             }
             // Row 0 is the anchor's own prediction, which neither head reads.
             int rows = step.View2(cur, hidden, gamma, hidden * 4L, hidden * 4L);
-            int[] draft = cfg.HasSelector ? EmitDFlashSelector(step, rows, gamma, trace: trace) : EmitDFlashTop1(step, rows, gamma, trace);
+            int[] draft = cfg.HasSelector ? EmitDFlashSelector(step, rows, gamma, trace: trace, part: part)
+                : EmitDFlashTop1(step, rows, gamma, trace, part);
             return new StepOutputs { Logits = -1, Final = -1, Hidden = -1, Draft = draft, Trace = trace?.ToArray() };
         }
 
         /// <summary>The additive mask [ringRows, b] (F16) of sequence <paramref name="sequence"/>'s block attending its ring,
-        /// whose slots hold the positions <paramref name="held"/> returns (the bound ring's when null), refilled when the step
+        /// which holds the positions <paramref name="held"/> returns (the bound ring's when null), refilled when the step
         /// advances: over <paramref name="window"/> positions with the block <paramref name="causal"/> or not (the drafter's
         /// when null, every layer's alike).</summary>
-        private int DFlashBlockMaskInput(GraphStep step, int b, int sequence = 0, Func<int[]> held = null, int? window = null, bool? causal = null,
-            int slots = 0)
+        private int DFlashBlockMaskInput(GraphStep step, int b, int sequence = 0, Func<(int From, int End)> held = null, int? window = null,
+            bool? causal = null, int slots = 0)
         {
-            held ??= BuildRingSlotPositions;
-            int swa = window ?? DFlashSettings.SlidingWindow;
-            bool blockCausal = causal ?? DFlashSettings.CausalBlock;
+            held ??= DFlashRingHeld;
+            DFlashBlockWindow seen = DFlashSeen(window ?? DFlashSettings.SlidingWindow, causal ?? DFlashSettings.CausalBlock);
             if (slots <= 0) slots = DFlashRingRows;
             var mask = new ushort[(long)slots * b];
-            FillDFlashBlockMask(mask, held(), step.Starts[sequence], b, swa, blockCausal, slots);
+            seen.FillMask(mask, held(), step.Starts[sequence], b, slots);
             int node = step.InputF16(mask, slots, b);
             step.RefillOnAdvance(node, () =>
             {
-                FillDFlashBlockMask(mask, held(), step.Starts[sequence], b, swa, blockCausal, slots);
+                seen.FillMask(mask, held(), step.Starts[sequence], b, slots);
                 return true;
             });
             return node;
         }
+
+        /// <summary>What a layer's block sees of its ring, over <paramref name="window"/> positions and <paramref name="causal"/> or not.</summary>
+        private DFlashBlockWindow DFlashSeen(int window, bool causal) => new(DFlashRingRows, window, DFlashSettings.WindowBeforeAnchor, causal);
 
         /// <summary>
         /// The ring slots a block at <paramref name="p"/> attends: until the ring wraps, every position the ring holds and the
@@ -783,11 +804,15 @@ namespace TensorSharp.Models
         /// <summary>Tests: a finer granule, so a small ring's windows change within a test's positions (on every backend).</summary>
         internal int DFlashRingWindowStepForTests { get; set; }
 
-
         /// <summary>Each draft layer's mask (<see cref="DFlashBlockMaskInput"/>): one per distinct window and block causality, in
         /// layer order, so a drafter whose layers all attend alike has the one mask it always had and Qwen3.5-4B's (causal
         /// sliding layers 0-4, a bidirectional global layer 5) has two.</summary>
-        private int[] DFlashBlockMaskInputs(GraphStep step, int b, int sequence = 0, Func<int[]> held = null, int slots = 0)
+        private int[] DFlashBlockMaskInputs(GraphStep step, int b, int sequence = 0, Func<(int From, int End)> held = null, int slots = 0)
+            => ByDFlashLayerKind((window, causal) => DFlashBlockMaskInput(step, b, sequence, held, window, causal, slots));
+
+        /// <summary>What <paramref name="make"/> makes for every draft layer, once for each distinct window and block causality, in
+        /// layer order.</summary>
+        private int[] ByDFlashLayerKind(Func<int, bool, int> make)
         {
             DFlashConfig cfg = DFlashSettings;
             var byLayer = new int[cfg.NumLayers];
@@ -795,40 +820,122 @@ namespace TensorSharp.Models
             for (int il = 0; il < cfg.NumLayers; il++)
             {
                 var kind = (cfg.LayerWindow(il), cfg.IsCausalLayer(il));
-                if (!made.TryGetValue(kind, out int node))
-                    made[kind] = node = DFlashBlockMaskInput(step, b, sequence, held, kind.Item1, kind.Item2, slots);
+                if (!made.TryGetValue(kind, out int node)) made[kind] = node = make(kind.Item1, kind.Item2);
                 byLayer[il] = node;
             }
             return byLayer;
         }
 
-        /// <summary>
-        /// Query p + s sees the ring slot of a position q of the ring's valid run (<paramref name="held"/>: BuildRingSlotPositions'
-        /// map) with q &lt; p and
-        /// (p + s) - q &lt; sliding_window, as the per-op drafter's window mask does, and every slot of the block itself
-        /// (rows (p + i) % ringRows: attention inside the block is non-causal), or, for a block-causal drafter
-        /// (<see cref="DFlashConfig.CausalBlock"/>, the DSpark module), the block's slots 0 .. s. Built from the ring's
-        /// bookkeeping alone, so nothing is read back.
-        /// </summary>
-        private void FillDFlashBlockMask(ushort[] mask, int[] held, int p, int b, int swa, bool causal, int slots = 0)
+        // ---------------------------------------------------------------- the block's attention as one operation
+
+        /// <summary>Tests: a block's attention over its rings and the writes into them run as their ops, not as
+        /// <see cref="GraphFusion.RingStepAttention"/> and <see cref="GraphFusion.RingKeys"/> regions.</summary>
+        internal bool DFlashRingRegionsDisabledForTests { get; set; }
+
+        /// <summary>Whether the executor may take <paramref name="rows"/> rows a request of a draft layer's attention, or of its keys and
+        /// values, as one operation (<see cref="GraphCapabilities.StepAttentionRows"/>).</summary>
+        private bool TakesDFlashRingRegions(GraphStep step, int rows)
+            => rows <= GraphExecutor.Capabilities.StepAttentionRows && !DFlashRingRegionsDisabledForTests && step.Degree == 1 && step.Sequences <= 64
+                && !DFlashSettings.FamilyBlocks && !DFlashSettings.HasAttentionSinks
+                && DFlashRotary is { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null };
+
+        /// <summary>What every row of the step's blocks sees of its request's ring (<see cref="DFlashBlockWindow.TryFillSpans"/>, I32
+        /// [2 * rows]), one input for each kind of layer, in layer order, refilled when the step advances. Null where the executor has no
+        /// operation for the block's attention, or a row sees no such run of cells.</summary>
+        private int[] DFlashRingSpanInputs(GraphStep step, int b, Func<int, (int From, int End)> held)
         {
-            const ushort open = 0, closed = 0xFC00;   // F16 0 and -inf
-            int ringRows = DFlashRingRows;
-            if (slots <= 0) slots = ringRows;
-            bool beforeAnchor = DFlashSettings.WindowBeforeAnchor;
-            for (int s = 0; s < b; s++)
+            if (!TakesDFlashRingRegions(step, b)) return null;
+            int n = step.Sequences;
+            bool runs = true;
+            int[] byLayer = ByDFlashLayerKind((window, causal) =>
             {
-                Span<ushort> row = mask.AsSpan(s * slots, slots);
-                int query = p + s;
-                for (int slot = 0; slot < slots; slot++)
+                DFlashBlockWindow seen = DFlashSeen(window, causal);
+                var spans = new int[2 * n * b];
+                bool Fill()
                 {
-                    int q = held[slot];
-                    // Every row sees the window's positions before the anchor ((p - 1 - swa, p - 1]), or its own window.
-                    bool inWindow = beforeAnchor ? p - q <= swa : query - q < swa;
-                    row[slot] = q >= 0 && q < p && inWindow ? open : closed;
+                    for (int j = 0; j < n; j++)
+                        if (!seen.TryFillSpans(spans.AsSpan(2 * j * b, 2 * b), held(j), step.Starts[j], b)) return false;
+                    return true;
                 }
-                for (int i = 0; i < b; i++) row[(p + i) % ringRows] = !causal || i <= s ? open : closed;
+                runs &= Fill();
+                int node = step.InputI32(spans, spans.Length);
+                step.RefillOnAdvance(node, Fill);
+                return node;
+            });
+            return runs ? byLayer : null;
+        }
+
+        /// <summary>A block layer's queries [head_dim, heads, rows] and keys, normed and rotated, and its values [head_dim, kv_heads, rows],
+        /// from the sublayer's input <paramref name="h"/>. With <paramref name="spans"/> (<see cref="DFlashRingSpanInputs"/>) they, the
+        /// writes into the rings and the attention are a <see cref="GraphFusion.RingStepAttention"/> region, which the caller closes with
+        /// the attention's rows.</summary>
+        private (int Q, int K, int V) EmitDFlashBlockHeads(GraphStep step, int layer, int h, int rows, int[] spans, ReadOnlySpan<int> ringRows,
+            Func<int, (Tensor[] K, Tensor[] V)> rings)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            string[] names = _dflashLayerNames[layer];
+            int hd = cfg.HeadDim, heads = cfg.NumHeads, kvHeads = cfg.NumKVHeads;
+            if (spans == null)
+                return (EmitDFlashHeads(step, names[DfAttnQ], names[DfAttnQBias], h, heads, rows, names[DfAttnQNorm]),
+                    EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, rows, names[DfAttnKNorm]),
+                    DFlashHeads(step, names[DfAttnV], names[DfAttnVBias], h, kvHeads, rows));
+            int q = DFlashHeads(step, names[DfAttnQ], names[DfAttnQBias], h, heads, rows), k = DFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, rows);
+            int v = DFlashHeads(step, names[DfAttnV], names[DfAttnVBias], h, kvHeads, rows);
+            var inputs = new List<int>(7 + 3 * ringRows.Length) { q, k, v, step.Weight(names[DfAttnQNorm]), step.Weight(names[DfAttnKNorm]), step.Positions, spans[layer] };
+            for (int j = 0; j < ringRows.Length; j++) AddDFlashRing(step, inputs, layer, rings(j), ringRows[j]);
+            RotarySpec rope = DFlashRotary;
+            step.BeginFused(GraphFusion.RingStepAttention, CollectionsMarshal.AsSpan(inputs), stackalloc long[] { rope.Dims, ringRows.Length },
+                stackalloc[] { cfg.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor, 1f / MathF.Sqrt(hd) });
+            return (TurnDFlashHeads(step, q, names[DfAttnQNorm]), TurnDFlashHeads(step, k, names[DfAttnKNorm]), v);
+        }
+
+        /// <summary>Draft layer <paramref name="layer"/>'s K and V of the encoded rows <paramref name="g"/> [hidden, rows], those of
+        /// <paramref name="counts"/> rows a request one after another at <paramref name="positions"/> (I32 [rows]), into each request's
+        /// rings at the cells <paramref name="ringRows"/> (-1: that request's are not written): a <see cref="GraphFusion.RingKeys"/> region
+        /// where the executor may run it as one operation.</summary>
+        private void EmitDFlashContextWrites(GraphStep step, int layer, int g, int positions, int[] counts, int[] ringRows, Func<int, (Tensor[] K, Tensor[] V)> rings)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            int hd = cfg.HeadDim, kvHeads = cfg.NumKVHeads, n = counts.Length, rows = 0, most = 0;
+            foreach (int count in counts) (rows, most) = (rows + count, Math.Max(most, count));
+            bool whole = TakesDFlashRingRegions(step, most) && Array.TrueForAll(ringRows, node => node >= 0);
+            int k, v;
+            if (whole)
+            {
+                string[] names = _dflashLayerNames[layer];
+                k = DFlashHeads(step, names[DfAttnK], names[DfAttnKBias], g, kvHeads, rows);
+                v = DFlashHeads(step, names[DfAttnV], names[DfAttnVBias], g, kvHeads, rows);
+                var inputs = new List<int>(4 + 3 * n) { k, v, step.Weight(names[DfAttnKNorm]), positions };
+                for (int s = 0; s < n; s++) AddDFlashRing(step, inputs, layer, rings(s), ringRows[s]);
+                RotarySpec rope = DFlashRotary;
+                step.BeginFused(GraphFusion.RingKeys, CollectionsMarshal.AsSpan(inputs), stackalloc long[] { rope.Dims, n },
+                    stackalloc[] { cfg.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor });
+                k = TurnDFlashHeads(step, k, names[DfAttnKNorm], positions);
             }
+            else (k, v) = EmitDFlashContextKv(step, layer, g, rows, positions);
+            const long f = sizeof(float);
+            long kRow = (long)hd * kvHeads * f;
+            int last = -1;
+            for (int s = 0, first = 0; s < n; first += counts[s], s++)
+            {
+                if (ringRows[s] < 0) continue;
+                (Tensor[] ringK, Tensor[] ringV) = rings(s);
+                EmitDFlashRingWrite(step, layer, step.View3(k, hd, kvHeads, counts[s], hd * f, kRow, first * kRow),
+                    v < 0 ? -1 : step.View3(v, hd, kvHeads, counts[s], hd * f, kRow, first * kRow), counts[s], ringRows[s], out _, out last,
+                    ringK[layer], ringV[layer], effect: !whole || s + 1 < n);
+            }
+            if (!whole) return;
+            step.EndFused(stackalloc[] { last });
+            step.Effect(last);
+        }
+
+        /// <summary>A request's rings of draft layer <paramref name="layer"/> and the cells of its rows, as a region's inputs.</summary>
+        private void AddDFlashRing(GraphStep step, List<int> inputs, int layer, (Tensor[] K, Tensor[] V) ring, int ringRows)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            inputs.Add(step.State(ring.K[layer], GraphFormat.F32, cfg.HeadDim, DFlashRingRows, cfg.NumKVHeads));
+            inputs.Add(step.State(ring.V[layer], GraphFormat.F32, cfg.HeadDim, DFlashRingRows, cfg.NumKVHeads));
+            inputs.Add(ringRows);
         }
 
         /// <summary>
@@ -894,9 +1001,11 @@ namespace TensorSharp.Models
         /// <summary>The target head's raw logits of <paramref name="n"/> rows <paramref name="rows"/>: [vocab, n], the first
         /// Config.VocabSize rows of a head padded past the vocabulary (Inkling 2's 201024 rows over 200058 tokens) made contiguous,
         /// so no padding row is ever a candidate; a head of the vocabulary's rows is the product alone (the program as it was).
-        /// <paramref name="columns"/> &gt;= 0 names the product's columns (MatMul's third operand).</summary>
-        private int EmitDFlashHeadLogits(GraphStep step, int rows, int n, int columns)
+        /// <paramref name="columns"/> &gt;= 0 names the product's columns (MatMul's third operand). Over a part of the vocabulary
+        /// (<paramref name="part"/> &gt;= 0) the scores are its tokens' alone: [the part's rows, n].</summary>
+        private int EmitDFlashHeadLogits(GraphStep step, int rows, int n, int columns, int part = -1)
         {
+            if (part >= 0) return EmitDraftPartLogits(step, rows, part);
             int logits = columns >= 0 ? step.MatMul(DFlashTargetOutputWeightName, rows, columns) : step.MatMul(DFlashTargetOutputWeightName, rows);
             long padded = DFlashTargetHeadRows();
             return padded > Config.VocabSize ? step.Cont(step.View2(logits, Config.VocabSize, n, padded * sizeof(float), 0)) : logits;
@@ -904,15 +1013,15 @@ namespace TensorSharp.Models
 
         /// <summary>Plain DFlash: each row's top-1 of the target head's softmax and its probability (the head's raw logits:
         /// no logit scale, no softcap). Outputs: the ids as F32 [gamma], the confidences [gamma].</summary>
-        private int[] EmitDFlashTop1(GraphStep step, int rows, int gamma, List<int> trace = null)
+        private int[] EmitDFlashTop1(GraphStep step, int rows, int gamma, List<int> trace = null, int part = -1)
         {
-            int vocab = Config.VocabSize;
-            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1);
+            int vocab = DraftPartRows(part);
+            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1, part);
             trace?.Add(step.Output(logits, (long)vocab * gamma));
             int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { logits }, default, stackalloc[] { 1f, 0f });
             int best = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { probs }, stackalloc long[] { 1 }));        // I32 [1, gamma]
             int conf = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, vocab, gamma), best);                                // [1, 1, gamma]
-            int ids = EmitDFlashTokenIds(step, step.Reshape(best, gamma));
+            int ids = EmitDFlashTokenIds(step, step.Reshape(best, gamma), part);
             return new[] { step.Output(ids, gamma), step.Output(conf, gamma) };
         }
 
@@ -976,20 +1085,22 @@ namespace TensorSharp.Models
         /// anchors are <paramref name="anchors"/> (I32 [lanes]), the products and gathers run over the lane dimension, and
         /// each output holds the lanes' values in order (F32 [lanes]).</para>
         /// </summary>
-        private int[] EmitDFlashSelector(GraphStep step, int rows, int gamma, int lanes = 1, int anchors = -1, List<int> trace = null)
+        private int[] EmitDFlashSelector(GraphStep step, int rows, int gamma, int lanes = 1, int anchors = -1, List<int> trace = null,
+            int part = -1)
         {
             DFlashConfig cfg = DFlashSettings;
-            int vocab = Config.VocabSize, k = cfg.SelectorTopK, rank = cfg.SelectorRank;
+            int vocab = DraftPartRows(part), k = cfg.SelectorTopK, rank = cfg.SelectorRank;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            if (lanes > 1) return EmitDFlashSelectorLanes(step, rows, gamma, lanes, anchors);
-            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1);                                                      // [vocab, gamma]
+            if (lanes > 1) return EmitDFlashSelectorLanes(step, rows, gamma, lanes, anchors, part);
+            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1, part);                                                // [vocab, gamma]
             trace?.Add(step.Output(logits, (long)vocab * gamma));
             int cand = EmitDFlashSelectorCandidates(step, logits, vocab, gamma, k);                                         // I32 [k, gamma]
             int unary = EmitDFlashUnaryTransform(step,
                 step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, gamma), cand), k, gamma));
             int flat = step.Reshape(cand, (long)k * gamma);
-            int candIds = EmitDFlashTokenIds(step, flat);                                                                  // [1, k * gamma]
+            int candIds = EmitDFlashTokenIds(step, flat, part);                                                            // [1, k * gamma]
+            flat = EmitDraftPartTokenRows(step, flat, (long)k * gamma, part);
             int projected = step.MatMul(prefix + "selector_hidden.weight", rows);                                         // [rank, gamma]
             int successors = EmitDFlashCodebookRows(step, prefix + "selector_successor.weight", flat);                     // [rank, k * gamma]
             int predecessors = gamma > 1 ? EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", flat) : -1;
@@ -1005,6 +1116,10 @@ namespace TensorSharp.Models
 
             var outputs = new int[2 * gamma];
             int chosen = -1;
+            // The walk is one region (tests that trace it read its scores).
+            if (trace == null)
+                step.BeginFused(GraphFusion.DFlashSelectorWalk, stackalloc[] { unary, candIds, successors, gamma > 1 ? predecessors : successors, projected, pred },
+                    stackalloc long[] { k, rank, gamma, 1 });
             for (int e = 0; e < gamma; e++)
             {
                 if (e > 0)
@@ -1014,14 +1129,16 @@ namespace TensorSharp.Models
                 int score = step.Op(GraphOp.Add, step.View2(unary, k, 1, k * f, (long)e * k * f), transition);
                 chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [score], [1]));          // I32 [1, 1]
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { score }, default, stackalloc[] { 1f, 0f });
-                outputs[e] = step.Output(step.Op(GraphOp.GetRows, step.View2(candIds, 1, k, f, (long)e * k * f), chosen), 1);
-                outputs[gamma + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k), chosen), 1);
+                outputs[e] = step.Op(GraphOp.GetRows, step.View2(candIds, 1, k, f, (long)e * k * f), chosen);
+                outputs[gamma + e] = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k), chosen);
                 if (trace != null)
                 {
                     trace.Add(step.Output(step.Cont(step.View2(candIds, 1, k, f, (long)e * k * f)), k));
                     trace.Add(step.Output(score, k));
                 }
             }
+            if (trace == null) step.EndFused(outputs);
+            for (int i = 0; i < outputs.Length; i++) outputs[i] = step.Output(outputs[i], 1);
             return outputs;
         }
 
@@ -1057,18 +1174,19 @@ namespace TensorSharp.Models
         /// (a gather over the lane dimension), its transitions one product a lane (a batched product), its choice each lane's
         /// first-max candidate. The same ops a lane as the walk of one block, with the lanes as a dimension.
         /// </summary>
-        private int[] EmitDFlashSelectorLanes(GraphStep step, int rows, int gamma, int lanes, int anchors)
+        private int[] EmitDFlashSelectorLanes(GraphStep step, int rows, int gamma, int lanes, int anchors, int part = -1)
         {
             DFlashConfig cfg = DFlashSettings;
-            int vocab = Config.VocabSize, k = cfg.SelectorTopK, rank = cfg.SelectorRank, n = gamma * lanes;
+            int vocab = DraftPartRows(part), k = cfg.SelectorTopK, rank = cfg.SelectorRank, n = gamma * lanes;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = EmitDFlashHeadLogits(step, rows, n, -1);                                                          // [vocab, n]
+            int logits = EmitDFlashHeadLogits(step, rows, n, -1, part);                                                    // [vocab, n]
             int cand = EmitDFlashSelectorCandidates(step, logits, vocab, n, k);                                             // I32 [k, n]
             int unary = EmitDFlashUnaryTransform(step,
                 step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, n), cand), k, n));
             int flat = step.Reshape(cand, (long)k * n);
-            int candIds = EmitDFlashTokenIds(step, flat);                                                                  // [1, k * n]
+            int candIds = EmitDFlashTokenIds(step, flat, part);                                                            // [1, k * n]
+            flat = EmitDraftPartTokenRows(step, flat, (long)k * n, part);
             int projected = step.MatMul(prefix + "selector_hidden.weight", rows);                                         // [rank, n]
             int successors = EmitDFlashCodebookRows(step, prefix + "selector_successor.weight", flat);                     // [rank, k * n]
             int predecessors = gamma > 1 ? EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", flat) : -1;
@@ -1077,6 +1195,8 @@ namespace TensorSharp.Models
             long block = (long)lanes * k;   // a position's candidates, every lane's
             var outputs = new int[2 * gamma];
             int chosen = -1;
+            step.BeginFused(GraphFusion.DFlashSelectorWalk, stackalloc[] { unary, candIds, successors, gamma > 1 ? predecessors : successors, projected, pred },
+                stackalloc long[] { k, rank, gamma, lanes });
             for (int e = 0; e < gamma; e++)
             {
                 if (e > 0)
@@ -1088,9 +1208,11 @@ namespace TensorSharp.Models
                 int score = step.Reshape(step.Op(GraphOp.Add, step.View3(unary, k, 1, lanes, k * f, k * f, e * block * f), transition), k, lanes);
                 chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [score], [1]));          // I32 [1, lanes]
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { score }, default, stackalloc[] { 1f, 0f });
-                outputs[e] = step.Output(step.Op(GraphOp.GetRows, step.View3(candIds, 1, k, lanes, f, k * f, e * block * f), chosen), lanes);
-                outputs[gamma + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k, lanes), chosen), lanes);
+                outputs[e] = step.Op(GraphOp.GetRows, step.View3(candIds, 1, k, lanes, f, k * f, e * block * f), chosen);
+                outputs[gamma + e] = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k, lanes), chosen);
             }
+            step.EndFused(outputs);
+            for (int i = 0; i < outputs.Length; i++) outputs[i] = step.Output(outputs[i], lanes);
             return outputs;
         }
 

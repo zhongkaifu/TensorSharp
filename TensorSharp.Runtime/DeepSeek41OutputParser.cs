@@ -81,7 +81,7 @@ namespace TensorSharp.Runtime
                 {
                     try
                     {
-                        using var document = JsonDocument.Parse(value);
+                        using var document = JsonText.Parse(value);
                         parsed = typer.TypeJson(tool, key, document.RootElement);
                     }
                     catch (JsonException)

@@ -11,7 +11,7 @@ namespace TensorAgent.Tests;
 public sealed class Qwen38FlashNextIq1MCatalogTests : IDisposable
 {
     private const string Id = "qwen3.8-flash-next-iq1m";
-    private const string Repo = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/";
+    private const string Repo = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/f5d175de2cf7f720d45d6064019a81fcf056e986/";
     private readonly string _root = Path.Combine(Path.GetTempPath(), "tensoragent-flash-iq1m-" + Guid.NewGuid().ToString("N"));
 
     private static CatalogModel Model => ModelCatalog.Find(Id)!;
@@ -33,12 +33,12 @@ public sealed class Qwen38FlashNextIq1MCatalogTests : IDisposable
 
         (string Name, long Bytes, string Sha)[] expected =
         {
-            ("Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf", 10_946_624,
-                "6584f289c808a486ac33aef20906774bcf6616785535c03b842072951e5112d2"),
-            ("Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf", 49_988_981_792,
-                "a7cbafba2cbc1ccde484ed05e1bbeaef4d67e0924ef51cc8b8de18e62edb5586"),
-            ("Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf", 24_538_827_360,
-                "ae757ff9347651adacc7746f137d8c29b51f25cf6bb27cd49086ef45bd8cc203"),
+            ("Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf", 10_946_618,
+                "b0d883bb9464021f31074145af74bfc2aa2d4bf0cf506f26f6f5107f4ca6ce17"),
+            ("Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf", 39_196_009_888,
+                "bddcd79634ccddbb2e0951345c73c6ae8bd7b12594f55a2a529474701757391e"),
+            ("Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf", 28_800_138_432,
+                "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6"),
         };
         CatalogFile[] weights = model.WeightFiles.ToArray();
         Assert.Equal(3, weights.Length);
@@ -61,7 +61,7 @@ public sealed class Qwen38FlashNextIq1MCatalogTests : IDisposable
         Assert.True(projector.Optional);
         Assert.Equal(CatalogModalities.Image | CatalogModalities.Video, model.Modalities);
         Assert.Equal(5, model.Files.Count);
-        Assert.Equal(74_538_755_776, model.WeightsBytes);
+        Assert.Equal(68_007_094_938, model.WeightsBytes);
         Assert.Equal(model.WeightsBytes, model.TotalBytes);
         CatalogFile draft = Assert.Single(model.Files, f => f.Role == CatalogFileRole.Draft);
         Assert.True(draft.Optional);
@@ -81,8 +81,8 @@ public sealed class Qwen38FlashNextIq1MCatalogTests : IDisposable
         Assert.Equal(48, q2.MinDeviceMemoryGB);
         Assert.DoesNotContain(ModelCatalog.ForDevice(32), m => m.Id == q2.Id);
         Assert.Contains(ModelCatalog.ForDevice(48), m => m.Id == q2.Id);
-        Assert.Equal(63_468_682_240, Model.WeightsPagedFromDiskBytes);
-        Assert.Equal(11_070_073_536, Model.ResidentWeightsBytes);
+        Assert.Equal(57_793_264_640, Model.WeightsPagedFromDiskBytes);
+        Assert.Equal(10_213_830_298, Model.ResidentWeightsBytes);
         Assert.True(Model.WeightsBytes > Model.MinDeviceMemoryGB * 1_000_000_000L);
         Assert.True(Model.ResidentWeightsBytes < Model.MinDeviceMemoryGB * 1_000_000_000L);
     }

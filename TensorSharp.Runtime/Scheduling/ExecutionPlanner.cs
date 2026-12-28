@@ -161,6 +161,13 @@ namespace TensorSharp.Runtime.Scheduling
                         rejections.Add(new ExecutionPathRejection(
                             ExecutionPathKind.SpeculativePerSequence, "sequence lives in a per-request fused cache (the fused path speculates on it itself when the trunk follows the bound holder)",
                             SpeculationDeclineReason.FusedCache));
+                    else if (features.SoloRequiresOwnershipSwap && batchedEnabled && batchedImpl
+                             && caps.SupportsPerSequenceFusedForward && options.PerSeqFusedEnabled)
+                        // (Prompts and answers take turns, so a step of one request is common beside others: on the primary cache
+                        // each such step would put the state of the request before it out of the model, and back.)
+                        rejections.Add(new ExecutionPathRejection(
+                            ExecutionPathKind.SpeculativePerSequence, "other requests run beside it: it gets a per-request cache of its own instead of the primary one",
+                            SpeculationDeclineReason.MultiSequence));
                     else
                     {
                         candidates.Add(ExecutionPathKind.SpeculativePerSequence); // terminal
@@ -170,10 +177,12 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             // ---- Per-sequence fused decode (N>=2, a fused-resident solo, or
-            // a solo request that must take ownership from another live
-            // sequence). The last case moves the prior primary cache into a
-            // per-request holder instead of serializing a potentially enormous
-            // hybrid recurrent state through managed paged slabs.
+            // a solo request beside others that run). The last case moves the
+            // primary cache of one that ran alone until now into a per-request
+            // holder instead of serializing a potentially enormous
+            // hybrid recurrent state through managed paged slabs, and a request
+            // there is no room for waits (a holder is refused as the request's
+            // own error, the primary cache as the whole step's).
             if (batchedEnabled && batchedImpl && caps.SupportsPerSequenceFusedForward)
             {
                 bool wanted = features.SequenceCount >= 2

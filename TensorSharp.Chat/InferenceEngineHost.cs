@@ -155,6 +155,30 @@ namespace TensorSharp.Server
             }
         }
 
+        /// <summary>
+        /// Before the loaded model's first request: size its speculation from what a step costs here
+        /// (<see cref="TensorSharp.Models.ModelBase.PrepareSpeculation"/>), with the options its engine will run with (null: the
+        /// environment's) and the tables under <paramref name="directory"/> (null: the user's cache). A server's start does it in
+        /// its warm-up; every other load asks for it here. The first load of a model with a build measures for some seconds, and
+        /// requests wait for it; later ones read a file. With an engine standing, whose requests keep state on the model, it does
+        /// nothing. It never fails a load: without the measurement the drafter's own window and gate apply.
+        /// </summary>
+        public void PrepareSpeculation(SpeculationOptions options = null, string directory = null)
+        {
+            lock (_gate)
+            {
+                var model = _lifecycle.Model;
+                if (_disposed || _engine != null || model == null || model.IsRetiring) return;
+                GpuLockWaiters.EnterBetweenSteps(model.GpuComputeLock);
+                try { model.PrepareSpeculation(options ?? SpeculationOptions.FromEnvironment(), directory); }
+                catch (Exception ex) when (ex is not (StackOverflowException or AccessViolationException))
+                {
+                    _logger.LogWarning(ex, "The model's speculation was not prepared; its drafter's own settings apply");
+                }
+                finally { System.Threading.Monitor.Exit(model.GpuComputeLock); }
+            }
+        }
+
         /// <summary>Peek at the live concurrency counters of the already-built
         /// engine without constructing one. Returns false when no engine exists
         /// yet (no model loaded, the model can't use the engine, or no request

@@ -56,7 +56,8 @@ namespace TensorSharp.Models
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
             public int DraftStart;                 // the draft layers attend to rows from here on
-            public int RopeDelta;                  // rotary position = KV index + this past a position table
+            public RopeOffset[] RopeOffsets = [];  // rotary position = KV index + the last one's delta past a position table (never written in place)
+            public int RopeDelta => DeltaOf(RopeOffsets);
             public int VerifyRows;                 // a batched verify's window, its recurrent states awaiting the commit
             public int DraftFollowed = -1;         // the draft layer holds the trunk's own rows through here (see DraftFollowReady)
             public bool Spare;                     // made ahead of a request (no recordings bind it yet), see ReplenishSpareSlot
@@ -306,6 +307,13 @@ namespace TensorSharp.Models
         /// <summary>Tests: the capacities of the pooled slots.</summary>
         internal int[] PooledCapacitiesForTests => _slotPool?.Select(p => p.Capacity).ToArray() ?? Array.Empty<int>();
 
+        /// <summary>Tests: the pooled slots are taken for ones whose device copies a shortage dropped.</summary>
+        internal void CountPooledCopiesAsDroppedForTests() => _slotPool?.ForEach(p => p.DeviceCopiesDropped = true);
+
+        /// <summary>Tests: a request's slot's caches, every entry's K and V on every rank.</summary>
+        internal Tensor[] SlotCacheTensorsForTests(string requestId)
+            => TryGetSlot(requestId, out Slot slot) ? AllCacheTensors(slot.K).Concat(AllCacheTensors(slot.V)).ToArray() : Array.Empty<Tensor>();
+
         /// <summary>Tests: a request's slot's recurrent states, each host allocation once (the whole tensors, not their views).</summary>
         internal IEnumerable<Tensor> SlotRecurrentHostTensorsForTests(string requestId)
         {
@@ -386,7 +394,7 @@ namespace TensorSharp.Models
             Recurrent = _recurrentPrimary,
             DeviceDirty = _cacheDeviceDirty,
             DraftStart = _draftStart,
-            RopeDelta = _ropeDelta,
+            RopeOffsets = _ropeOffsets,
             DraftFollowed = _draftFollowed,
             DraftCarry = _draftCarry,
             ReplayCallStart = _replayCallStart,
@@ -405,7 +413,7 @@ namespace TensorSharp.Models
             _recurrentPrimary = slot.Recurrent;
             _cacheDeviceDirty = slot.DeviceDirty;
             _draftStart = slot.DraftStart;
-            _ropeDelta = slot.RopeDelta;
+            _ropeOffsets = slot.RopeOffsets;
             _draftFollowed = slot.DraftFollowed;
             _draftCarry = slot.DraftCarry;
             _replayCallStart = slot.ReplayCallStart;
@@ -821,6 +829,9 @@ namespace TensorSharp.Models
 
             void Add(Tensor t, long size)
             {
+                // Zeros nothing would ever write over: graphs keep one this small in the host's memory, and the next sync to the
+                // host brought them over its newest bytes.
+                if (size < GgmlBasicOps.LeastStateDeviceCopyBytes) return;
                 keys.Add(TensorComputePrimitives.GetStoragePointer(t));
                 bytes.Add(size);
             }
@@ -878,7 +889,7 @@ namespace TensorSharp.Models
             pooled.Length = 0;
             pooled.DraftStart = 0;
             pooled.DraftFollowed = -1;
-            pooled.RopeDelta = 0;
+            pooled.RopeOffsets = [];
             pooled.VerifyRows = 0;
             pooled.StatesAhead = false;
             pooled.ReplaySkipped = null;
@@ -887,7 +898,7 @@ namespace TensorSharp.Models
 
         /// <summary>A slot's caches at <paramref name="capacity"/> cells: K and V per layer and rank, then the extra key
         /// caches (K only).</summary>
-        /// <param name="zeroFrom">The rows a copy writes next (<see cref="ZeroCacheRows"/>): only the rows past them are zeroed.</param>
+        /// <param name="zeroFrom">The cells a copy writes next (<see cref="ZeroCacheRows"/>): only the rows past them are zeroed.</param>
         private (Tensor[][] K, Tensor[][] V) AllocateCaches(int capacity, int zeroFrom = 0)
         {
             var k = new Tensor[CacheEntries][];
@@ -901,6 +912,8 @@ namespace TensorSharp.Models
         /// rank's, into <paramref name="k"/> and <paramref name="v"/>; nothing for an entry this node does not hold.</summary>
         private void AllocateCacheEntry(Tensor[][] k, Tensor[][] v, int e, int capacity, int zeroFrom = 0)
         {
+            // (A compressed cache holds a row per block of cells: by the cells' count, none of its rows past the copied ones would be zeroed.)
+            if (e >= TotalLayers) zeroFrom = ExtraCacheDataRows(e, zeroFrom);
             Tensor first = NewCacheTensor(e, 0, capacity, value: false, zeroFrom);
             if (first == null) return;
             k[e] = new Tensor[_mesh.TensorParallel];
@@ -1053,7 +1066,7 @@ namespace TensorSharp.Models
             try
             {
                 SyncGrowingSlotToHost(slot);
-                (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity);
+                (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity, slot.Length);
                 // Only this slot's graphs bound the caches it gives up: every other request's steps and recordings stay. Clearing
                 // the whole cache when a pooled 512-cell slot grew for a 4K prompt had every slot's decode trace and record again
                 // (Qwen3.8 Flash Next on an A40: five graphs and two parked recordings, 2,200 allocations and a 109 ms recording).

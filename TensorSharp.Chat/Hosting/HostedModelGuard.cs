@@ -132,6 +132,7 @@ namespace TensorSharp.Server.Hosting
             try
             {
                 svc.LoadModel(resolvedModelPath, hostedMmProjPath, backend);
+                svc.EngineHost.PrepareSpeculation();
             }
             catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string refusal))
             {

@@ -64,21 +64,59 @@ namespace TensorSharp.Models
 
         private bool? _anyQsa;
 
-        /// <summary>Each sequence's attention, dense (within the budget) or selecting: the two emit different graphs.</summary>
+        /// <summary>Each sequence's attention, dense (within the budget) or selecting: the two emit different graphs. A step whose whole
+        /// attention is one operation (<see cref="BeginStepSelection"/>) selects for all its sequences or for none.</summary>
         protected override string EmissionVariant(int[] counts, int[] starts)
         {
             _anyQsa ??= Enumerable.Range(0, Config.NumLayers).Any(l => QsaRatio(l) > 0);
             if (_anyQsa != true) return null;
             var modes = new char[counts.Length];
             for (int s = 0; s < counts.Length; s++) modes[s] = starts[s] + counts[s] > Ple.QsaBudget ? 's' : 'd';
+            if (Array.IndexOf(modes, 's') >= 0 && TakesStepSelection(counts)) Array.Fill(modes, 's');
             return new string(modes);
         }
 
+        /// <summary>Whether sequence <paramref name="s"/>'s rows select their cells in <paramref name="layer"/>: past the budget, or beside
+        /// rows of other sequences that are, in one operation.</summary>
+        private bool Selects(GraphStep step, int layer, int s) => step.Starts[s] + step.Counts[s] > Ple.QsaBudget || StepQueriesOf(step, layer) >= 0;
+
+        /// <summary>The index queries of every row, as projected, of the layer whose attention in the step is one operation that selects.</summary>
+        private (GraphStep Step, int Layer, int Node) _stepQueries = (null, -1, -1);
+        private int StepQueriesOf(GraphStep step, int layer) => ReferenceEquals(_stepQueries.Step, step) && _stepQueries.Layer == layer ? _stepQueries.Node : -1;
+
+        private bool TakesStepSelection(int[] counts)
+            => MayTakeStepAttention(counts) && !QsaRegionDisabledForTests && KvCacheGraphType == GraphFormat.F16
+                && GraphExecutor.TakesStepSelection(Qsa.Dim, Qsa.Heads, QsaBlock);
+
+        private int? _qsaBlock;
+        /// <summary>The cells of a block, where every layer that has any has blocks of as many; 0 otherwise.</summary>
+        private int QsaBlock
+        {
+            get
+            {
+                if (_qsaBlock is { } known) return known;
+                int[] ratios = Enumerable.Range(0, Config.NumLayers).Select(QsaRatio).Where(r => r > 0).Distinct().ToArray();
+                _qsaBlock = ratios.Length == 1 ? ratios[0] : 0;
+                return _qsaBlock.Value;
+            }
+        }
+
+        protected override StepAttentionSelection? BeginStepSelection(GraphStep step, int layer, int x)
+        {
+            if (QsaRatio(layer) <= 0 || !TakesStepSelection(step.Counts)) return null;
+            QsaSpec q = Qsa;
+            int queries = step.MatMul(LayerName(layer, "indexer.q_proj.weight"), x);   // [d * heads, rows]
+            _stepQueries = (step, layer, queries);
+            var index = new int[step.Sequences];
+            for (int s = 0; s < index.Length; s++) index[s] = QsaCache(step, layer, s);
+            return new(step.Reshape(queries, q.Dim, q.Heads, step.Rows), LayerName(layer, "indexer.q_norm.weight"), index, QsaRatio(layer), q.TopK / QsaRatio(layer));
+        }
+
         /// <summary>Rows past the budget attend at most the budget's cells (the top blocks and the tail), so the backend
-        /// may attend only those: ggml-metal's sparse flash attention for decode and verify rows, TensorSharp's kernel
-        /// (tsm_qsa_attn) for a prompt chunk over a wide window.</summary>
+        /// may attend only those: ggml-metal's sparse flash attention for decode and verify rows, TensorSharp's kernels for a
+        /// prompt chunk (tsg_prompt_attn on the tensor API, else tsm_qsa_attn over a wide window).</summary>
         protected override int AttentionKvMax(GraphStep step, int layer, int s)
-            => QsaRatio(layer) > 0 && step.Starts[s] + step.Counts[s] > Ple.QsaBudget ? (int)Ple.QsaBudget : 0;
+            => QsaRatio(layer) > 0 && Selects(step, layer, s) ? (int)Ple.QsaBudget : 0;
 
         /// <summary>A QSA layer's slots keep each cell's [raw indexer key | its block's pooled key, in the block's last
         /// cell].</summary>
@@ -139,6 +177,29 @@ namespace TensorSharp.Models
                 int last = -1;
                 for (int s = 0; s < writes.Length; s++)
                     last = EmitWrite(writes[s], effect: s + 1 < writes.Length);
+                step.EndFused(stackalloc[] { last });
+                step.Effect(last);
+                return;
+            }
+            if (WritesKeysTogether(step, d, kvType, rope))
+            {
+                int n = step.Sequences;
+                var writes = new QsaKeyWrite[n];
+                var inputs = new int[2 + 3 * n];
+                var ip = new long[2 + n];
+                (inputs[0], inputs[1], ip[0], ip[1]) = (raw, step.Weight(norm), rope.Dims, ratio);
+                bool text = true;
+                for (int s = 0; s < n; s++)
+                {
+                    var write = writes[s] = Prepare(s, sharePoolInputs: true);
+                    (inputs[2 + 3 * s], inputs[3 + 3 * s], inputs[4 + 3 * s]) = (write.Cache, write.WriteRows, write.Pools > 0 ? write.Table : write.WriteRows);
+                    ip[2 + s] = write.Pools;
+                    text &= !write.MultiAxis;
+                }
+                if (text) step.BeginFused(GraphFusion.BatchedQsaKeys, inputs, ip, stackalloc[] { Config.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor });
+                int last = -1;
+                for (int s = 0; s < n; s++) last = EmitWrite(writes[s], effect: s + 1 < n || !text);
+                if (!text) return;
                 step.EndFused(stackalloc[] { last });
                 step.Effect(last);
                 return;
@@ -259,6 +320,16 @@ namespace TensorSharp.Models
             return EverySequencePoolsOneTextBlock(step, ratio);
         }
 
+        /// <summary>Whether the rows of a step, few of each sequence, write their indexer keys as one region of the executor's
+        /// (<see cref="GraphCapabilities.StepAttentionRows"/>).</summary>
+        private bool WritesKeysTogether(GraphStep step, int dim, int kvType, RotarySpec rope)
+        {
+            int most = GraphExecutor.Capabilities.StepAttentionRows;
+            return most > 0 && !StepAttentionRegionDisabledForTests && !QsaKeysRegionDisabledForTests && step.Degree == 1 && step.Sequences <= 64
+                && step.PositionTable < 0 && dim == 128 && kvType == GraphFormat.F16 && rope is { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null }
+                && Array.TrueForAll(step.Counts, count => count <= most) && !AnyExpertLayerOffloaded();
+        }
+
         /// <summary>Whether every sequence of the step has one row and pools one block, at text positions.</summary>
         private bool EverySequencePoolsOneTextBlock(GraphStep step, int ratio)
         {
@@ -332,8 +403,8 @@ namespace TensorSharp.Models
         /// scheduler's 4,096-row steps at a 100K-token window needed ~1.5 GB of graph arena beside 18.6 GB of weights and the
         /// slot's caches, and a 24 GB A5000 (ggml_cuda) refused every 100K and 128K prompt. A step is capped to keep that near
         /// <see cref="QsaPromptSelectionBytes"/> (4,096 rows up to a ~19K window, 512 at 128K), as llama.cpp's 512-row
-        /// micro-batches keep its top_k_mask small. Metal's prompt kernels attend only the selected cells (tsm_qsa_attn), so
-        /// its steps keep their size.
+        /// micro-batches keep its top_k_mask small. Metal's prompt kernels attend only the selected cells (tsg_prompt_attn,
+        /// tsm_qsa_attn), so its steps keep their size.
         /// </summary>
         protected override int FamilyPromptStepTokens(int start, int remaining)
         {
@@ -405,6 +476,9 @@ namespace TensorSharp.Models
         /// <summary>QSA layers open their own region over a window's attention (<see cref="BeginWindowAttention"/>).</summary>
         protected override bool WindowAttentionHasRegion => true;
 
+        /// <summary>The budget's cells, in whole blocks of 256 for the ops of an executor that does not take the region.</summary>
+        protected override int DenseDecodeCells => (int)Math.Min((Ple.QsaBudget + 255) / 256 * 256, int.MaxValue);
+
         protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer)
         {
             for (int s = 0; s < step.Sequences; s++)
@@ -416,7 +490,7 @@ namespace TensorSharp.Models
         {
             int ratio = QsaRatio(layer);
             if (ratio <= 0 || step.Starts[s] + step.Counts[s] <= Ple.QsaBudget || step.PositionTable >= 0 || step.FloorOf(s) > 0
-                || QsaRegionDisabledForTests)
+                || QsaRegionDisabledForTests || StepQueriesOf(step, layer) >= 0)
                 return false;
             // A decode row or verify window answers as its rows decoded alone (speculation stays lossless): one that straddles
             // the budget holds rows a lone decode step runs on the ops (dense below the budget), so it runs on them too.
@@ -457,9 +531,17 @@ namespace TensorSharp.Models
         private int EmitIndexerQuery(GraphStep step, int layer, int x, int s)
         {
             QsaSpec q = Qsa;
-            int count = step.Counts[s];
-            int xs = step.Sequences == 1 ? x : step.View2(x, Config.HiddenSize, count, Config.HiddenSize * 4L, step.First[s] * Config.HiddenSize * 4L);
-            int query = step.MatMul(LayerName(layer, "indexer.q_proj.weight"), step.Cont(xs));                // [d * heads, count]
+            int count = step.Counts[s], projected = StepQueriesOf(step, layer), query;                        // [d * heads, count]
+            if (projected >= 0)
+            {
+                long row = q.Dim * q.Heads * 4L;
+                query = step.Sequences == 1 ? projected : step.Cont(step.View2(projected, q.Dim * q.Heads, count, row, step.First[s] * row));
+            }
+            else
+            {
+                int xs = step.Sequences == 1 ? x : step.View2(x, Config.HiddenSize, count, Config.HiddenSize * 4L, step.First[s] * Config.HiddenSize * 4L);
+                query = step.MatMul(LayerName(layer, "indexer.q_proj.weight"), step.Cont(xs));
+            }
             query = step.RmsNorm(step.Reshape(query, q.Dim, q.Heads, count), LayerName(layer, "indexer.q_norm.weight"));
             return step.PositionTable >= 0 ? step.Rope(query, GraphRotary) : step.RopeAt(query, GraphRotary, step.SequencePositions(s));
         }
@@ -469,7 +551,7 @@ namespace TensorSharp.Models
             int ratio = QsaRatio(layer);
             int start = step.Starts[s], count = step.Counts[s];
             if (ratio <= 0) return mask;
-            if (start + count <= Ple.QsaBudget)
+            if (!Selects(step, layer, s))
             {
                 step.LimitAdvance(start, (int)Math.Min(int.MaxValue, Ple.QsaBudget - count), s);   // past it, a step selects
                 return mask;
@@ -485,7 +567,7 @@ namespace TensorSharp.Models
             // blocks stay invisible to each query. The fixed view can replay as the window advances across pool boundaries.
             var capabilities = GraphExecutor?.Capabilities;
             bool stridedVerify = canViewKeys && !StridedVerifyIndexKeysDisabledForTests && capabilities?.StridedVerifyIndexKeys == true
-                && step.RecurrentSnapshots && start >= Ple.QsaBudget && (long)pools * ratio <= slot.Capacity;
+                && step.RecurrentSnapshots && start >= Ple.QsaBudget && (long)pools * ratio <= slot.Capacity && StepQueriesOf(step, layer) < 0;
             // One-shot prompt selection uses a view only when all the blocks finish inside the chunk.
             bool stridedPrefill = canViewKeys && capabilities?.StridedPrefillIndexKeys == true
                 && !step.IsDecode && !step.RecurrentSnapshots && count > SmallChunkRows

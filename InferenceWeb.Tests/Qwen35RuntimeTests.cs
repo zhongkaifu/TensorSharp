@@ -15,6 +15,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 using TensorSharp;
 using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace InferenceWeb.Tests;
 
@@ -1825,26 +1826,29 @@ public sealed class Qwen35RuntimeTests : IDisposable
 
     /// <summary>
     /// A recycled slot's recurrent states are reset by zeroing their device copies where they live (the backend's own memset,
-    /// IHostStateGraphExecutor.TryZeroDeviceCopies; ggml-cuda and ggml-vulkan, one device or a layer split's stages), not by
+    /// IHostStateGraphExecutor.TryZeroDeviceCopies; ggml-cuda and ggml-vulkan, one device, a layer split's stages or the ranks of a
+    /// tensor-parallel model, each with its share of every state), not by
     /// clearing the host values and uploading them: the request that takes the slot runs bit for bit as the first did on its
-    /// fresh slot, and as a request whose slot is reset the old way. On the pinned GGML backend, over one stage and (where the
-    /// backend has two devices) two; where the backend does not zero its copies (ggml_cpu, ggml_metal) the old way runs and the
-    /// comparison still holds.
+    /// fresh slot, and as a request whose slot is reset the old way. On the pinned GGML backend, on one device and (where the
+    /// backend has them) over two and four; where the backend does not zero its copies (ggml_cpu, ggml_metal) the old way runs and
+    /// the comparison still holds.
     /// </summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void ARecycledSlotsStatesZeroedOnTheirDevicesRunAsAFreshSlot(int stages)
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(1, 2)]
+    [InlineData(2, 2)]
+    public void ARecycledSlotsStatesZeroedOnTheirDevicesRunAsAFreshSlot(int stages, int ranks)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         BackendType backend = TestGates.PinnedGgmlBackend;
-        if (stages > 1 && TestGates.GgmlDeviceCount < stages)
+        if (stages * ranks > 1 && TestGates.GgmlDeviceCount < stages * ranks)
         {
-            _output.WriteLine($"{backend}: {TestGates.GgmlDeviceCount} device(s), no {stages}-stage split here");
+            _output.WriteLine($"{backend}: {TestGates.GgmlDeviceCount} device(s), no {stages} stage(s) of {ranks} rank(s) here");
             return;
         }
         int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
-        using var model = Create(Fixture("dense"), stages: stages, backend: backend);
+        using var model = new Qwen35RuntimeModel(Fixture("dense"), backend, ranks, null, stages);
         var unified = (IUnifiedBatchModel)model;
         List<float[]> Request(string id)
         {
@@ -1874,7 +1878,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(1, model.SlotPoolForTests.Pooled);
         Same(first, Request("b"), "a recycled slot");
         bool zeroes = backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
-        _output.WriteLine($"{backend}, {stages} stage(s): {model.DeviceStateZeroResets} reset(s) zeroed on the devices");
+        _output.WriteLine($"{backend}, {stages} stage(s) of {ranks} rank(s): {model.DeviceStateZeroResets} reset(s) zeroed on the devices");
         int zeroed = model.DeviceStateZeroResets;
         if (zeroes) Assert.True(zeroed >= 1, "the recycled slot's states were not zeroed on their devices");
         else Assert.Equal(0, zeroed);
@@ -3165,6 +3169,170 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(1, model.AdoptedGrowthWaits);
     }
 
+    /// <summary>A clone of a cached prefix holds the cells its request's first step asks for: that step allocates nothing, copies
+    /// no row a second time, and answers as a slot made for the request does. Where the device has no room for them as it stands
+    /// the clone is as long as its rows (it then waits for its growth beside running requests, as above). Every clone was as long
+    /// as its rows: behind a 13K-token system prompt (Qwen4-35B-A3B on an M5 Pro, 395 MB a slot) each request's first step then
+    /// spent 23 ms copying them all again. Both routes zero what the copy does not write, in memory that held other rows.</summary>
+    [Theory]
+    [InlineData("dense", KvCacheDtype.F32)]
+    [InlineData("moe", KvCacheDtype.F16)]
+    public void ACloneHoldsItsRequestsReservation(string fixture, KvCacheDtype kv) => AssertACloneHoldsItsRequestsReservation(BackendType.Cpu, fixture, kv);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("dense", KvCacheDtype.F16)]
+    [InlineData("dense", KvCacheDtype.Q8_0)]
+    public void ACloneHoldsItsRequestsReservationOnGgmlCpu(string fixture, KvCacheDtype kv) => AssertACloneHoldsItsRequestsReservation(BackendType.GgmlCpu, fixture, kv);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dense", KvCacheDtype.F32)]
+    [InlineData("dense", KvCacheDtype.F16)]
+    [InlineData("dense", KvCacheDtype.Q8_0)]
+    [InlineData("moe", KvCacheDtype.F16)]
+    [InlineData("dense", KvCacheDtype.F16, true)]
+    [InlineData("moe", KvCacheDtype.Q8_0, true)]
+    public void ACloneHoldsItsRequestsReservationOnMetal(string fixture, KvCacheDtype kv, bool throughHost = false)
+        => AssertACloneHoldsItsRequestsReservation(BackendType.GgmlMetal, fixture, kv, throughHost);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dense", KvCacheDtype.F16)]
+    [InlineData("dense", KvCacheDtype.Q8_0)]
+    public void ACloneHoldsItsRequestsReservationOnCuda(string fixture, KvCacheDtype kv) => AssertACloneHoldsItsRequestsReservation(BackendType.GgmlCuda, fixture, kv);
+
+    /// <param name="throughHost">ggml_metal: the device refuses the copies, which then go through the host.</param>
+    private unsafe void AssertACloneHoldsItsRequestsReservation(BackendType backend, string fixture, KvCacheDtype kv, bool throughHost = false)
+    {
+        bool onDevice = backend == BackendType.GgmlMetal && !throughHost;
+        KvCacheDtypeConfig.RestoreForTests(kv, true);
+        using var model = Create(Fixture(fixture), backend: backend);
+        Assert.Equal(kv, model.KvCacheDtype);
+        const long gb = 1L << 30;
+        (long Free, long Total)? memory = (64 * gb, 64 * gb);
+        model.DeviceMemoryProbe = () => memory;
+        model.HostMemorySpareForTests = () => 64 * gb;
+        model.HolderPoolMaxForTests = 0;   // a finished request's memory goes back to the allocator
+        var unified = (IUnifiedBatchModel)model;
+        var cache = (IPrefixCacheModel)model;
+        int[] prefix = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray(), question = { 11, 12, 13 };
+        const int wanted = 1500;   // the request's prompt and its answer
+        int asked = wanted + ((IBatchedSpeculativeTarget)model).BatchedSpecWindow(1);
+        float[] Answer(string id)
+        {
+            var row = new float[1][];
+            Assert.True(unified.TryForwardUnified(new[] { id }, new[] { question }, new[] { prefix.Length }, row));
+            return (float[])row[0].Clone();
+        }
+        // A request of the clones' size that ended: its memory is the next slot's, and all of it was written (NaN here).
+        void LeaveWrittenMemory(string id)
+        {
+            foreach (Tensor t in model.SlotCacheTensorsForTests(id))
+                new Span<byte>((void*)TensorComputePrimitives.GetStoragePointer(t), checked((int)t.Storage.ByteLength)).Fill(0xFF);
+            model.OnSequenceReleased(id);
+        }
+        void AssertZeroPastTheRows(string id)
+        {
+            foreach (Tensor t in model.SlotCacheTensorsForTests(id))
+            {
+                if (backend != BackendType.Cpu) TensorSharp.GGML.GgmlBasicOps.SyncHostBuffer(TensorComputePrimitives.GetStoragePointer(t), t.Storage.ByteLength);
+                long rowBytes = t.Storage.ByteLength / t.Sizes[0] / t.Sizes[1];
+                for (long h = 0; h < t.Sizes[0]; h++)
+                    Assert.False(new Span<byte>((byte*)TensorComputePrimitives.GetStoragePointer(t) + (h * t.Sizes[1] + prefix.Length) * rowBytes,
+                        checked((int)((t.Sizes[1] - prefix.Length) * rowBytes))).ContainsAnyExcept((byte)0), $"{id}: head {h} keeps what its memory held");
+            }
+        }
+
+        Assert.Equal(0, unified.EnsureSequenceSlot("done", 64));
+        Assert.True(unified.TryForwardUnified(new[] { "done" }, new[] { prefix }, new[] { 0 }, new float[1][]));
+        Assert.True(model.RetainSequenceCacheAs("done", "prefix"));
+
+        int cells = cache.ResolveCloneReservationTokens("prefix", wanted);
+        Assert.InRange(cells, asked, asked + 1024);
+
+        // A slot made for the request, of the clones' size (its memory is theirs next): what they must answer. And another: the
+        // blocks that come back first may go to a clone's small states (GgmlMemoryPool on ggml_cuda), its caches then take these.
+        Assert.Equal(0, unified.EnsureSequenceSlot("beside", cells));
+        Assert.Equal(0, unified.EnsureSequenceSlot("whole", cells));
+        Assert.Equal(cells, model.SlotCapacityForTests("whole"));
+        Assert.True(unified.TryForwardUnified(new[] { "whole" }, new[] { prefix }, new[] { 0 }, new float[1][]));
+        float[] expected = Answer("whole");
+        Assert.True(cache.EstimateCloneBytes("prefix", prefix.Length, cells).TotalBytes > cache.EstimateCloneBytes("prefix", prefix.Length).TotalBytes);
+        LeaveWrittenMemory("whole");
+        LeaveWrittenMemory("beside");
+        long filled = model.CacheZeroFillBytes;
+        int direct = model.DirectSlotCopies;
+        model.InjectedDirectSlotCopyRefusals = throughHost ? 1 : 0;
+        Assert.True(cache.TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "prefix", "next", prefix.Length, prefix.Length, cells)));
+        Assert.Equal(0, model.InjectedDirectSlotCopyRefusals);
+        filled = model.CacheZeroFillBytes - filled;
+        Tensor[] caches = model.SlotCacheTensorsForTests("next");
+        if (backend == BackendType.Cpu)
+            Assert.Equal(caches.Sum(t => t.Storage.ByteLength / t.Sizes[1] * (t.Sizes[1] - prefix.Length)), filled);
+        else if (onDevice)
+        {
+            // Into device copies made with it: the host writes nothing.
+            Assert.Equal(direct + 1, model.DirectSlotCopies);
+            Assert.Equal(0, filled);
+            foreach (Tensor t in caches)
+                Assert.False(new Span<byte>((void*)TensorComputePrimitives.GetStoragePointer(t), checked((int)t.Storage.ByteLength)).ContainsAnyExcept((byte)0xFF));
+        }
+        else
+            Assert.True(filled > 0, "the clone was not made in the finished request's memory");
+        AssertZeroPastTheRows("next");
+        Assert.Equal(prefix.Length, unified.EnsureSequenceSlot("next", asked));
+        Assert.Equal(caches, model.SlotCacheTensorsForTests("next"));   // the same tensors: not grown
+        Assert.True(expected.AsSpan().SequenceEqual(Answer("next")), "the clone answers as the slot made for the request");
+
+        // As long as its rows, it grows in the first step.
+        Assert.True(cache.TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "prefix", "grown", prefix.Length, prefix.Length)));
+        Assert.True(model.SlotCapacityForTests("grown") < asked);
+        LeaveWrittenMemory("next");
+        filled = model.CacheZeroFillBytes;
+        int growths = model.DeviceSlotGrowths;
+        model.InjectedDirectSlotCopyRefusals = throughHost ? 1 : 0;
+        Assert.Equal(prefix.Length, unified.EnsureSequenceSlot("grown", asked));
+        Assert.Equal(0, model.InjectedDirectSlotCopyRefusals);
+        Assert.Equal(cells, model.SlotCapacityForTests("grown"));
+        if (onDevice)
+        {
+            Assert.Equal(growths + 1, model.DeviceSlotGrowths);
+            Assert.Equal(filled, model.CacheZeroFillBytes);
+        }
+        else
+            Assert.True(model.CacheZeroFillBytes > filled, "the slot was not grown in the finished request's memory");
+        AssertZeroPastTheRows("grown");
+        Assert.True(expected.AsSpan().SequenceEqual(Answer("grown")), "the grown slot answers as the slot made for the request");
+
+        // No request, no reservation; nor for a state that is not kept.
+        Assert.Equal(0, cache.ResolveCloneReservationTokens("prefix", 0));
+        Assert.Equal(0, cache.ResolveCloneReservationTokens("gone", wanted));
+
+        // The verify window past a reservation is part of it where that ends on a whole step too.
+        Assert.True(asked > wanted);
+        Assert.True(cache.ResolveCloneReservationTokens("prefix", 1024) > 1024);
+
+        // A device without the room, or a cache budget without it: as long as its rows. A pooled slot that holds them has the
+        // device's room already; the budget counts the clone all the same (it was made at its whole size past the budget, which
+        // then evicted the prefix or declined the clone).
+        AssertRoomDecides(backend is BackendType.Cpu or BackendType.GgmlCpu);
+        model.HolderPoolMaxForTests = 4;
+        model.OnSequenceReleased("grown");
+        Assert.Equal(new[] { cells }, model.PooledCapacitiesForTests);
+        AssertRoomDecides(true);
+        model.CountPooledCopiesAsDroppedForTests();   // its next graph allocates them again
+        AssertRoomDecides(backend is BackendType.Cpu or BackendType.GgmlCpu);
+
+        void AssertRoomDecides(bool withoutDeviceRoom)
+        {
+            memory = (1, 64 * gb);
+            Assert.Equal(withoutDeviceRoom ? cells : 0, cache.ResolveCloneReservationTokens("prefix", wanted));
+            memory = (64 * gb, 64 * gb);
+            if (cache.EstimateCloneBytes("prefix", prefix.Length)[ResourceClass.HostKv] <= 0) return;
+            model.HostMemorySpareForTests = () => 1;
+            Assert.Equal(0, cache.ResolveCloneReservationTokens("prefix", wanted));
+            model.HostMemorySpareForTests = () => 64 * gb;
+        }
+    }
+
     /// <summary>A running request's slot growing to a larger reservation (a request without an output limit reserves a share at
     /// a time and grows it as it generates, BatchExecutor.StepReservation) must fit beside the other requests' slots, as a new
     /// or adopted slot must: on a full device it waits (SequenceSlotUnavailableException, which the executor turns into taking
@@ -3317,9 +3485,53 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlVulkan)]
     public void SlotsGrowOnTheDeviceOnVulkan(BackendType backend) => AssertSlotsGrowOnTheDevice(backend);
 
-    private void AssertSlotsGrowOnTheDevice(BackendType backend)
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(KvCacheDtype.F32)]
+    [InlineData(KvCacheDtype.F16)]
+    [InlineData(KvCacheDtype.Q8_0)]
+    public void SlotsGrowOnTheDeviceOnMetal(KvCacheDtype kv) => AssertSlotsGrowOnTheDevice(BackendType.GgmlMetal, kv);
+
+    /// <summary>ggml_metal: a checkpoint of a running request reads the rows where the graphs left them, and is kept in host memory
+    /// alone. The request's slot is not brought to the host for it (its host pages, untouched until then, held the slot a second
+    /// time for as long as it ran), and goes on as it was.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(KvCacheDtype.F16)]
+    [InlineData(KvCacheDtype.Q8_0)]
+    public unsafe void ACheckpointLeavesTheRunningSlotOnTheDevice(KvCacheDtype kv)
     {
-        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        KvCacheDtypeConfig.RestoreForTests(kv, true);
+        using var model = Create(Fixture("moe"), backend: BackendType.GgmlMetal);
+        var unified = (IUnifiedBatchModel)model;
+        int[] prompt = Enumerable.Range(0, 37).Select(i => 41 + (i * 7) % 90).ToArray();
+        float[] Next(string id, int position)
+        {
+            var row = new float[1][];
+            Assert.True(unified.TryForwardUnified(new[] { id }, new[] { new[] { 71 } }, new[] { position }, row));
+            return (float[])row[0].Clone();
+        }
+
+        Assert.Equal(0, unified.EnsureSequenceSlot("run", 64));
+        Assert.True(unified.TryForwardUnified(new[] { "run" }, new[] { prompt }, new[] { 0 }, new float[1][]));
+        Tensor[] running = model.SlotCacheTensorsForTests("run");
+        foreach (Tensor t in running)
+            new Span<byte>((void*)TensorComputePrimitives.GetStoragePointer(t), checked((int)t.Storage.ByteLength)).Fill(0xA5);
+        Assert.True(((IPrefixCacheModel)model).TryCaptureCopy("run", "kept", out _));
+        foreach (Tensor t in running)
+            Assert.False(new Span<byte>((void*)TensorComputePrimitives.GetStoragePointer(t), checked((int)t.Storage.ByteLength)).ContainsAnyExcept((byte)0xA5),
+                "the running slot was brought to the host");
+        Tensor[] kept = model.SlotCachesForTests("kept").Where(layer => layer != null).SelectMany(layer => layer).ToArray();
+        Assert.NotEmpty(kept);
+        foreach (Tensor t in kept)
+            Assert.Equal(0, TensorSharp.GGML.GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(t)));
+
+        float[] expected = Next("run", prompt.Length);
+        Assert.True(((IBatchedPagedModel)model).TryCloneRetainedCache("kept", "next"));
+        Assert.True(expected.AsSpan().SequenceEqual(Next("next", prompt.Length)));
+    }
+
+    private void AssertSlotsGrowOnTheDevice(BackendType backend, KvCacheDtype kv = KvCacheDtype.F32)
+    {
+        KvCacheDtypeConfig.RestoreForTests(kv, true);
         string path = Fixture("dense");
         int[] prompt = Enumerable.Range(0, 37).Select(i => 41 + (i * 7) % 90).ToArray();
         int[] tail = { 71, 72, 73, 74 };
@@ -3345,6 +3557,15 @@ public sealed class Qwen35RuntimeTests : IDisposable
         int before = model.DeviceSlotGrowths;
         Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("a", 2048));   // past the fresh slot's 512 cells
         Assert.True(model.DeviceSlotGrowths > before, "the slot grew through the host");
+        // Its rows are the device's from then on: what reads them on the host before the next step brings them there.
+        model.DirectSlotCopiesDisabledForTests = true;
+        int copies = model.DeviceSlotCopies;
+        Assert.True(((IPrefixCacheModel)model).TryCaptureCopy("a", "kept", out _));
+        model.DirectSlotCopiesDisabledForTests = false;
+        if (backend == BackendType.GgmlMetal) Assert.Equal(copies, model.DeviceSlotCopies);
+        Assert.True(((IBatchedPagedModel)model).TryCloneRetainedCache("kept", "b"));
+        Assert.True(unified.TryForwardUnified(new[] { "b" }, new[] { new[] { tail[0] } }, new[] { prompt.Length }, rows));
+        Assert.True(RelL2(rows[0], expected[0]) <= 1e-5, $"a copy of the grown slot: relL2 {RelL2(rows[0], expected[0]):E2}");
         for (int i = 0; i < tail.Length; i++)
         {
             Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { tail[i] } }, new[] { prompt.Length + i }, rows));
@@ -3540,8 +3761,8 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCuda, false)]
     public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
-    /// <summary>ggml_metal serves the regions with TensorSharp's kernels (tsg_metal_gdn.mm), which follow ggml-metal's
-    /// ssm_conv and gated_delta_net: every row equals each sequence's own ops' bit for bit.</summary>
+    /// <summary>ggml_metal runs a layer's whole mixer as one kernel (GraphFusion.DeltaNetStep, tsg_metal_gdn_step.mm), over the rows
+    /// of every sequence or one for each of them: every row has the same bits either way.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(BackendType.GgmlMetal, true)]
     [InlineData(BackendType.GgmlMetal, false)]
@@ -3578,12 +3799,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
             } : null,
         }.Write(Path.Combine(_dir, packed ? "q35-batched-decode.gguf" : "q35-batched-decode-mixed.gguf"));
         const int sequences = 5, steps = 4;
+        bool metal = backend == BackendType.GgmlMetal;
         List<float[]> Run(bool batched, bool packDecode, out long served, out long packedServed)
         {
             using var model = Create(path, backend: backend);
             // The GGML executor is the backend's, shared by every model: the run's own count is the difference.
             var ggml = model.GraphExecutorForTests as TensorSharp.GGML.GgmlGraphExecutor;
-            long before = ggml?.DeltaNetDecodeRegionsServed ?? 0;
+            long before = ggml == null ? 0 : metal ? ggml.RegionsServed(TensorSharp.Graph.GraphFusion.DeltaNetStep) : ggml.DeltaNetDecodeRegionsServed;
             long packedBefore = ggml?.PackedDeltaNetDecodeRegionsServed ?? 0;
             model.BatchedDecodeRegionsDisabledForTests = !batched;
             model.BatchedDecodeRegionsForcedForTests = batched && backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal);
@@ -3612,7 +3834,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
                     length[i]++;
                 }
             }
-            served = (ggml?.DeltaNetDecodeRegionsServed ?? 0) - before;
+            served = (ggml == null ? 0 : metal ? ggml.RegionsServed(TensorSharp.Graph.GraphFusion.DeltaNetStep) : ggml.DeltaNetDecodeRegionsServed) - before;
             packedServed = (ggml?.PackedDeltaNetDecodeRegionsServed ?? 0) - packedBefore;
             Assert.Equal(batched, model.BatchedDecodeLayersForTests > 0);   // the batched form was emitted (or not), every backend
             foreach (string id in ids) model.OnSequenceReleased(id);
@@ -3633,9 +3855,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
             Assert.Equal(served, servedControl);
             Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_GDN_PACKED_DECODE") == "1" ? served : 0, packedServed);
         }
-        else Assert.Equal(0, servedControl);
-        // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
-        if (backend is BackendType.GgmlCuda or BackendType.GgmlMetal)
+        else if (!metal) Assert.Equal(0, servedControl);
+        // Each delta-net layer (three of the four), in every plan compiled: its convolutions and scans, or on ggml_metal its mixer, a
+        // region a sequence in the per-sequence form.
+        if (metal)
+            Assert.True(served >= 3 && served % 3 == 0 && servedControl >= 3 * sequences && servedControl % (3 * sequences) == 0,
+                $"delta-net mixers served: {served}, {servedControl} a sequence apart");
+        else if (backend == BackendType.GgmlCuda)
             Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
         else Assert.Equal(0, served);
     }

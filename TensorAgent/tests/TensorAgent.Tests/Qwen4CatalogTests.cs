@@ -7,18 +7,21 @@
 //
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
+using System.Text.Json;
 using TensorAgent.Core.Catalog;
+using TensorAgent.Core.Hosting;
+using TensorAgent.Core.Settings;
 
 namespace TensorAgent.Tests;
 
 /// <summary>
 /// Qwen4-35B-A3B on a 48 GB Mac: config/qwen4-35b-a3b.json's UD-Q4_K_XL shards and projector, pinned by size and
-/// sha256 at unsloth/Qwen4-35B-A3B-GGUF 85a51187.
+/// sha256 at unsloth/Qwen4-35B-A3B-GGUF 3260a77d.
 /// </summary>
 public sealed class Qwen4CatalogTests
 {
     private const string Id = "qwen4-35b-a3b-q4kxl";
-    private const string Pin = "/resolve/85a51187d937d87d799be9a10fa30732ee31432c/";
+    private const string Pin = "/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/";
 
     private static CatalogModel Model => Assert.Single(ModelCatalog.BuiltIn, m => m.Id == Id);
 
@@ -33,7 +36,7 @@ public sealed class Qwen4CatalogTests
         CatalogFile[] weights = model.WeightFiles.ToArray();
         Assert.Equal(2, weights.Length);
         Assert.Equal(("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144L,
-                "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+                "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
             (weights[0].FileName, weights[0].Bytes, weights[0].Sha256));
         Assert.Equal(("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240L,
                 "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
@@ -52,18 +55,56 @@ public sealed class Qwen4CatalogTests
         Assert.True(projector.Optional);
     }
 
+    /// <summary>The app and the engine preset move to a newer upload together: every file of
+    /// config/qwen4-35b-a3b.json is the entry's, at the same URL and hash, and the entry has no other.</summary>
     [Fact]
-    public void ItOffersThePinnedDFlash2CompanionWithMeasuredTuning()
+    public void ItsFilesAreTheEnginePresets()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "TensorSharp.slnx")))
+            directory = directory.Parent;
+        Assert.NotNull(directory);
+        using JsonDocument preset = JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(directory.FullName, "config", "qwen4-35b-a3b.json")),
+            new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        JsonElement root = preset.RootElement, variables = root.GetProperty("variables");
+        string Url(JsonElement artifact) => Assert.Single(artifact.GetProperty("urls").EnumerateArray()).GetString()!
+            .Replace("${repo}", variables.GetProperty("repo").GetString(), StringComparison.Ordinal)
+            .Replace("${draftRepo}", variables.GetProperty("draftRepo").GetString(), StringComparison.Ordinal);
+        JsonElement model = root.GetProperty("model");
+        var expected = new[] { model, root.GetProperty("mmproj"), root.GetProperty("draft-model") }
+            .Concat(model.GetProperty("files").EnumerateArray())
+            .Select(artifact => (Url(artifact), artifact.GetProperty("sha256").GetString()!));
+
+        Assert.Equal(expected.Order(), Model.Files.Select(f => (f.Url, f.Sha256)).Order());
+    }
+
+    /// <summary>The preset's drafter, with the engine's own choice of each window: a fixed gate would turn the
+    /// measured-cost policy and prompt lookup off. The drafter earlier builds installed keeps speculating.</summary>
+    [Fact]
+    public void ItOffersThePresetsDFlash2CompanionAndLeavesTheWindowsToTheEngine()
     {
         CatalogModel model = Model;
         CatalogFile draft = Assert.Single(model.Files, f => f.Role == CatalogFileRole.Draft);
-        Assert.Equal(("dflash2-Qwen4-35B-A3B-Q8_0.gguf", 431_124_512L,
-                "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a"),
+        Assert.Equal(("Qwen4-35B-A3B-DFlash2-Q8_0.gguf", 431_126_016L,
+                "17c84eccc8a932aa29a80d9b7458d47d186b2ce22a796a35155a4701a9ad0d62"),
             (draft.FileName, draft.Bytes, draft.Sha256));
-        Assert.Equal("https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+        Assert.Equal("https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/resolve/7be07e1b0043b6de7365249638ff8444041f6c9c/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
             draft.Url);
         Assert.True(draft.Optional);
-        Assert.Equal(new CatalogDraftTuning(4, 0.35f), model.DraftTuning);
+        Assert.Equal(new CatalogEarlierRelease("dflash2-Qwen4-35B-A3B-Q8_0.gguf", 431_124_512L), Assert.Single(draft.Earlier));
+        Assert.Null(model.DraftTuning);
+    }
+
+    /// <summary>The decode step's sparse-attention kernels read an f16 cache alone, so the app's default of a
+    /// quantized one does not apply here.</summary>
+    [Theory]
+    [InlineData("q8_0")]
+    [InlineData("q4_0")]
+    public void ItsCacheStaysF16WhateverTheSettingSays(string chosen)
+    {
+        Assert.Equal("f16", Model.KvCacheDtype);
+        Assert.Equal("f16", EngineMemoryPolicy.ResolveKvCacheDtype(Model, new AppSettings { KvCacheDtype = chosen }));
     }
 
     [Fact]

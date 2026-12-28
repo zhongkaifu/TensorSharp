@@ -47,10 +47,13 @@ public sealed class ParallelConversationReuseTests : IDisposable
         int[][] eight = await RunAsync(family, 8);
         for (int turn = 1; turn < Turns; turn++)
         {
-            Assert.True(two[turn][0] > 0, $"{family}: two parallel conversations reused nothing on turn {turn}");
+            // One conversation may reuse more than the others: the one whose state the primary cache still holds goes first (it
+            // has the least left to compute) and continues it to its exact end, where a family of pages reuses whole pages.
+            int each = two[turn].Min();
+            Assert.True(each > 0, $"{family}: two parallel conversations reused {string.Join("/", two[turn])} tokens on turn {turn}");
             for (int i = 0; i < eight[turn].Length; i++)
-                Assert.True(eight[turn][i] == two[turn][0],
-                    $"{family} turn {turn}: conversation {i} of 8 reused {eight[turn][i]} tokens, each of 2 reused {two[turn][0]}");
+                Assert.True(eight[turn][i] >= each,
+                    $"{family} turn {turn}: conversation {i} of 8 reused {eight[turn][i]} tokens, each of 2 reused {each}");
         }
     }
 
@@ -177,6 +180,128 @@ public sealed class ParallelConversationReuseTests : IDisposable
             Assert.Equal(1, reuse[1].Count(tokens => tokens > 0));
     }
 
+    /// <summary>
+    /// Conversations that take turns, on a machine a little short of memory: the oldest state is the one whose turn comes next.
+    /// Four agents at once with Qwen4-35B-A3B on a 48 GB Mac were 4-480 MiB short, and 8 of their 32 later turns had lost what
+    /// they continue from and prefilled the conversation again, into memory of the same size. While the shortage is one the
+    /// machine can stand (<see cref="IPrefixCacheModel.ToleratedMemoryDeficitBytes"/>), conversations served side by side reuse
+    /// as much as with memory.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public async Task UnderADeficitTheMachineCanStand_ConversationsSideBySide_KeepTheirTurns(string family)
+    {
+        const int conversations = 4;
+        int[][] plenty = await RunAsync(family, conversations);
+        int[][] shortOfMemory = await RunAsync(family, conversations, (model, _) =>
+        {
+            model.HostMemoryDeficitBytes = 1 << 20;
+            model.ToleratedDeficitBytes = 1 << 20;
+        });
+        for (int turn = 1; turn < Turns; turn++)
+            Assert.True(plenty[turn].SequenceEqual(shortOfMemory[turn]),
+                $"{family} turn {turn}: reused [{string.Join(", ", shortOfMemory[turn])}] short of memory, [{string.Join(", ", plenty[turn])}] with it");
+    }
+
+    /// <summary>What is evicted to admit a request is never what that request continues from, though it is the oldest: two
+    /// conversations take turns, and the machine is short of memory when the first one's next turn arrives.</summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public async Task WhatARequestContinuesFrom_IsNotEvictedToAdmitIt(string family)
+    {
+        int[] plenty = await RunInTurnAsync(family, [0, 1, 0]);
+        int[] shortOfMemory = await RunInTurnAsync(family, [0, 1, 0],
+            beforeRequest: (model, request) => model.HostMemoryDeficitBytes = request == 2 ? long.MaxValue / 4 : 0,
+            scheduled: model => model.HostMemoryDeficitBytes = 0);
+        Assert.True(plenty[2] > 0, $"{family}: with memory the conversation reused nothing");
+        Assert.True(plenty[2] == shortOfMemory[2], $"{family}: reused {shortOfMemory[2]} tokens short of memory, {plenty[2]} with it");
+    }
+
+    /// <summary>A new chat does not take a conversation's place: it starts from the system prompt that every conversation shares,
+    /// which stays in any case, and the one served last goes on after it as if there had been memory for both.</summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public async Task ANewChatFromTheSharedPrompt_ShortOfMemory_LeavesTheLastConversationItsState(string family)
+    {
+        int[] order = [0, 1, 0];
+        int[] plenty = await RunInTurnAsync(family, order, sharedPrefixTokens: SystemPromptTokens);
+        int[] shortOfMemory = await RunInTurnAsync(family, order,
+            beforeRequest: (model, request) => model.HostMemoryDeficitBytes = request == 1 ? long.MaxValue / 4 : 0,
+            scheduled: model => model.HostMemoryDeficitBytes = 0, sharedPrefixTokens: SystemPromptTokens);
+        Assert.True(plenty[2] > plenty[1], $"{family}: with memory the conversation reused {plenty[2]} tokens, the new chat {plenty[1]}");
+        Assert.True(plenty[1..].SequenceEqual(shortOfMemory[1..]),
+            $"{family}: reused {string.Join(" and ", shortOfMemory[1..])} tokens short of memory, {string.Join(" and ", plenty[1..])} with it");
+    }
+
+    /// <summary>Conversations served one after the other are not all about to go on: short of memory, the last one keeps its
+    /// state and the one before it (an agent waits for its sub-agent's turns), and the older ones go.</summary>
+    [Fact]
+    public async Task UnderADeficitTheMachineCanStand_OfConversationsOneAfterAnother_TheLastTwoStay()
+    {
+        int[] order = [0, 1, 2, 3, 3, 2];
+        int[] plenty = await RunInTurnAsync("R", order);
+        void ShortOfMemory(OracleModel model, int _) => (model.HostMemoryDeficitBytes, model.ToleratedDeficitBytes) = (1 << 20, 1 << 20);
+        int[] lastTwo = await RunInTurnAsync("R", order, ShortOfMemory);
+        int[] older = await RunInTurnAsync("R", [0, 1, 2, 3, 1], ShortOfMemory);
+        Assert.Equal(plenty[4..], lastTwo[4..]);
+        Assert.True(older[4] < plenty[4], $"the third last conversation still reused {older[4]} tokens");
+    }
+
+    /// <summary>What was kept over a shortage of memory for turns expected within moments goes once none came, but for the most
+    /// recently used conversation's.</summary>
+    [Fact]
+    public async Task WhatIsHeldOverAShortageOfMemory_IsGivenBack_WhenNoTurnComes()
+    {
+        const int conversations = 4;
+        long held = 0, left = 0;
+        await RunAsync("R", conversations, (model, _) =>
+        {
+            model.HostMemoryDeficitBytes = 1 << 20;
+            model.ToleratedDeficitBytes = 1 << 20;
+        }, (engine, turn) =>
+        {
+            if (turn != Turns - 1) return;
+            PrefixCacheCoordinator cache = engine.RadixCache!;
+            Assert.True(cache.HoldsOverShortage);
+            held = CachedBytes(engine);
+            cache.ReleaseHeldOverShortage();
+            left = CachedBytes(engine);
+            Assert.False(cache.HoldsOverShortage);
+        });
+        Assert.InRange(left, 1, held / 2);
+    }
+
+    /// <summary>What is held over a shortage of memory is given back while the engine idles, and that this fails costs no request: the
+    /// turns after it are answered. The engine's thread had ended with it, and with the thread every later request.</summary>
+    [Fact]
+    public async Task AFailureToGiveBackWhatIsHeld_LeavesTheEngineServing()
+    {
+        OracleModel? served = null;
+        bool failed = false;
+        await RunAsync("R", 4, (model, _) =>
+        {
+            served = model;
+            model.HostMemoryDeficitBytes = 1 << 20;
+            model.ToleratedDeficitBytes = 1 << 20;
+        }, (engine, turn) =>
+        {
+            PrefixCacheCoordinator cache = engine.RadixCache!;
+            cache.LiveConversationMs = 500;   // (from the end of the next turn on)
+            if (turn != Turns - 2) return;
+            Assert.True(cache.HoldsOverShortage);
+            using var asked = new ManualResetEventSlim();
+            served!.BeforeDeficitQuery = () =>
+            {
+                served.BeforeDeficitQuery = null;
+                failed = true;
+                asked.Set();
+                throw new InvalidOperationException("the machine's memory cannot be read (fixture)");
+            };
+            Assert.True(asked.Wait(TimeSpan.FromSeconds(20)), "nothing was given back while the engine idled");
+        });
+        Assert.True(failed);
+    }
+
     private static long CachedBytes(InferenceEngine engine)
     {
         ResourceVector c = engine.RadixCache!.Tree.Cached;
@@ -247,6 +372,39 @@ public sealed class ParallelConversationReuseTests : IDisposable
         return reused;
     }
 
+    /// <summary>Runs one request after another: request i is the next turn of conversation <paramref name="order"/>[i]. Returns what
+    /// each reused; each answers like a cold run.</summary>
+    private static async Task<int[]> RunInTurnAsync(string family, int[] order, Action<OracleModel, int>? beforeRequest = null,
+        Action<OracleModel>? scheduled = null, int sharedPrefixTokens = 0)
+    {
+        int conversations = order.Max() + 1;
+        using var model = Create(family, conversations);
+        var config = new SchedulerConfig
+        {
+            BlockSize = 16, NumBlocks = 1024, MaxNumRunningSequences = conversations, MaxNumBatchedTokens = 512,
+            SoloPrefillChunkSize = 512, EnablePrefixCaching = true, StopRepetition = false,
+        };
+        using var engine = new InferenceEngine(model, config, NullLogger.Instance);
+        if (scheduled != null) engine.ScheduledForTests = _ => scheduled(model);
+        var prompts = Enumerable.Range(0, conversations).Select(FirstPrompt).ToArray();
+        var turns = new int[conversations];
+        var reused = new int[order.Length];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        for (int i = 0; i < order.Length; i++)
+        {
+            int c = order[i];
+            beforeRequest?.Invoke(model, i);
+            var request = new SequenceState($"c{c}t{turns[c]}", prompts[c].ToList(), MaxNew, 16, SamplingConfig.Greedy,
+                cacheScope: $"conversation{c}", sharedPrefixTokens: sharedPrefixTokens);
+            InferenceCompletion done = await engine.SubmitRequest(request).Completion.WaitAsync(timeout.Token);
+            reused[i] = done.PrefixCacheReusedTokens;
+            await engine.WhenStepSettledAsync().WaitAsync(timeout.Token);
+            Assert.Equal(Cold(family, prompts[c], timeout.Token), request.OutputTokens);
+            prompts[c] = prompts[c].Concat(request.OutputTokens).Concat(NextUser(c, turns[c]++)).ToList();
+        }
+        return reused;
+    }
+
     private static OracleModel Create(string family, int conversations)
     {
         OracleModel model = AllFamilies.Single(f => f.Name == family).Create();
@@ -267,9 +425,11 @@ public sealed class ParallelConversationReuseTests : IDisposable
             enablePrefixCache: false).Tokens;
     }
 
-    // A shared 20-token system prompt, then a user message of its own.
+    private const int SystemPromptTokens = 20;
+
+    // A shared system prompt, then a user message of its own.
     private static List<int> FirstPrompt(int conversation)
-        => Enumerable.Range(10, 20).Concat(Enumerable.Range(0, 20).Select(k => 40 + (conversation * 13 + k * 7) % 190)).ToList();
+        => Enumerable.Range(10, SystemPromptTokens).Concat(Enumerable.Range(0, 20).Select(k => 40 + (conversation * 13 + k * 7) % 190)).ToList();
 
     private static IEnumerable<int> NextUser(int conversation, int turn)
         => Enumerable.Range(0, 10).Select(k => 40 + (conversation * 17 + turn * 5 + k * 3) % 190);

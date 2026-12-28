@@ -527,6 +527,38 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         }
     }
 
+    /// <summary>The wide budget needs all three: an Apple GPU before the M5 commits windows on its delta-net kernels, but reads their
+    /// rows' experts without a kernel for few rows.</summary>
+    [Theory]
+    [InlineData(true, false, 16, 64)]
+    [InlineData(true, false, 0, 6)]
+    [InlineData(false, false, 16, 6)]
+    [InlineData(true, true, 16, 6)]
+    public void AVerifysRowBudgetIsWideOnlyOnTheStepKernels(bool commitsDirectly, bool expertsFromHost, int expertRows, int budget)
+        => Assert.Equal(budget, Qwen4ExpRuntimeModel.VerifyRowBudget(commitsDirectly, expertsFromHost, expertRows));
+
+    /// <summary>Where the windows leave their states to the commit and the experts have kernels for a step's rows (ggml_metal on an M5),
+    /// several sequences share 64 rows, no sequence more than a verify takes. Six, as on the other backends, where the experts are
+    /// read from the host.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    public void BatchedVerifyWindowsAreWideOnTheStepKernels()
+    {
+        string wide = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-64x4.gguf"), qsa: false, expertCount: 64, expertUsedCount: 4);
+        using (var model = new Qwen4ExpRuntimeModel(wide, BackendType.GgmlMetal))
+        {
+            var batched = (TensorSharp.Runtime.Speculative.IBatchedSpeculativeTarget)model;
+            int whole = batched.BatchedSpecWindow(1);
+            Assert.Equal((whole, whole, whole), (batched.BatchedSpecWindow(2), batched.BatchedSpecWindow(3), batched.BatchedSpecWindow(4)));
+            Assert.Equal((8, 4, 2), (batched.BatchedSpecWindow(8), batched.BatchedSpecWindow(16), batched.BatchedSpecWindow(40)));
+        }
+        using (MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests())
+        using (var model = new Qwen4ExpRuntimeModel(wide, BackendType.GgmlMetal))
+        {
+            var batched = (TensorSharp.Runtime.Speculative.IBatchedSpeculativeTarget)model;
+            Assert.Equal((3, 2, 2), (batched.BatchedSpecWindow(2), batched.BatchedSpecWindow(3), batched.BatchedSpecWindow(8)));
+        }
+    }
+
     /// <summary>TS_Q4E_HC_Q8=1 on the shared runtime: the BF16 hyper-connection matrices become Q8_0 at load for every
     /// backend (the managed CPU here), and the answers stay within Q8_0's rounding of the BF16 read.</summary>
     [Fact]
@@ -2000,10 +2032,9 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
 }
 
 /// <summary>
-/// The runtime's prompt chunks on Metal's prompt-width kernels (TensorSharp's tsm kernels as device operations between
-/// graph segments, as Qwen4ExpModel runs them): a 66-row prompt is wide enough for them (64 rows,
-/// TS_METAL_PROMPT_OPS_MIN_ROWS) and within the dense QSA budget of a top-k of 64 (67 cells). In the collection of
-/// the other tests that count the kernels' passes.
+/// The runtime's prompt chunks on Metal's prompt-width kernels (nodes of TensorSharp's own past 16 rows): a 66-row prompt is
+/// wide enough for them and within the dense QSA budget of a top-k of 64 (67 cells). In the collection of the other tests that
+/// count the kernels' passes.
 /// </summary>
 [Collection("MoeCpuOffloadConfig")]
 public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
@@ -2042,23 +2073,42 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
         }
     }
 
-    /// <summary>The delta-net layers' mixer (GraphFusion.DeltaNetPrompt) on tsm_gdn_prompt and every half-layer's
-    /// hyper-connection read (GraphFusion.HcRead) on tsm_hc_read: the same rows as the ops on Metal (the prompt in
-    /// two 33-row chunks, below the kernels' width), and as the managed runtime.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void PromptKernelsAnswerAsTheirOps()
+    /// <summary>The delta-net layers' mixer (GraphFusion.DeltaNetPrompt) on tsm_gdn_prompt or, where the GPU has the tensor API, on
+    /// tsg_gdn_blocks, there with every half-layer's hyper-connection read and write and the dense products on tsg_step_rows:
+    /// the same rows as the ops on Metal,
+    /// in one chunk and in two of 33 rows, and as the managed runtime.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(66)]
+    [InlineData(33)]
+    public void PromptKernelsAnswerAsTheirOps(int firstChunk)
     {
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"), indexerTopK: 64, qsa: true);
-        float[][] ops = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), 33);
-        long gdnBefore = GgmlBasicOps.TsmGdnPromptCount(), readBefore = GgmlBasicOps.TsmHcReadCount();
-        float[][] kernel = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
-        long layers = GgmlBasicOps.TsmGdnPromptCount() - gdnBefore, reads = GgmlBasicOps.TsmHcReadCount() - readBefore;
-        float[][] managed = Rows(new Qwen4ExpRuntimeModel(path, BackendType.Cpu), Prompt.Length);
-        _output.WriteLine($"gdn kernel layers {layers}, hc reads {reads}; kernel vs ops {string.Join(" ", Qwen4ExpRuntimeTests.RowErrors(ops, kernel).Select(e => e.ToString("E1")))}; "
+        int parts = GgmlMetalStepKernels.Parts;
+        float[][] ops;
+        using (var env = new NativeEnvScope())
+        {
+            env.Set("TS_METAL_GDN_PROMPT", "0");
+            GgmlMetalStepKernels.Parts = 0;
+            try
+            {
+                long none = GgmlBasicOps.TsmGdnPromptCount() + GgmlMetalStepKernels.Nodes;
+                ops = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), firstChunk);
+                Assert.Equal(none, GgmlBasicOps.TsmGdnPromptCount() + GgmlMetalStepKernels.Nodes);
+            }
+            finally
+            {
+                GgmlMetalStepKernels.Parts = parts;
+            }
+        }
+        long gdnBefore = GgmlBasicOps.TsmGdnPromptCount(), nodesBefore = GgmlMetalStepKernels.Nodes;
+        float[][] kernel = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), firstChunk);
+        long layers = GgmlBasicOps.TsmGdnPromptCount() - gdnBefore, nodes = GgmlMetalStepKernels.Nodes - nodesBefore;
+        float[][] managed = Rows(new Qwen4ExpRuntimeModel(path, BackendType.Cpu), firstChunk);
+        _output.WriteLine($"gdn kernel layers {layers}, step-kernel nodes {nodes}; kernel vs ops {string.Join(" ", Qwen4ExpRuntimeTests.RowErrors(ops, kernel).Select(e => e.ToString("E1")))}; "
             + $"kernel vs managed {string.Join(" ", Qwen4ExpRuntimeTests.RowErrors(managed, kernel).Select(e => e.ToString("E1")))}");
-        Assert.Equal(6, layers);   // the fixture's six delta-net layers, once each
-        Assert.Equal(16, reads);   // its eight layers' two half-layers
-        Qwen4ExpRuntimeTests.AssertClose(ops, kernel, 1e-3, "metal kernel vs ops");   // 4.5e-5 measured (M5 Pro)
+        Assert.Equal(6 * (Prompt.Length / firstChunk), layers);   // the fixture's six delta-net layers, once a chunk
+        Assert.True(!GgmlMetalStepKernels.Available || nodes >= 32 * (Prompt.Length / firstChunk), $"{nodes} nodes: eight layers' two half-layers read and write in every chunk");
+        Qwen4ExpRuntimeTests.AssertClose(ops, kernel, 2e-3, "metal kernel vs ops");
         Qwen4ExpRuntimeTests.AssertClose(managed, kernel, 2e-2, "metal kernel vs managed");
     }
 
@@ -2085,24 +2135,32 @@ public sealed class Qwen4ExpRuntimePromptKernelTests : IDisposable
             Assert.True(copied.Rows[i].AsSpan().SequenceEqual(inPlace.Rows[i]), $"step {i} differs from the one over copies");
     }
 
-    /// <summary>A prompt chunk past the QSA budget attends only each row's chosen cells on TensorSharp's kernels
-    /// (tsm_qsa_compact, tsm_qsa_attn) where its window is wide enough (8K cells on the tensor API; the test hook lowers
-    /// it to the fixture's): the same rows as ggml's flash attention under the selection's mask. The kernels read an
-    /// F16 cache, pinned for this test's models only.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void SelectedAttentionAnswersAsTheMaskedFlashAttention()
+    /// <summary>A prompt chunk past the QSA budget attends only each row's chosen cells on TensorSharp's kernels: those of
+    /// tsg_metal_prompt_attn.h on the tensor API, else tsm_qsa_attn where its window is wide enough (the test hook lowers that to
+    /// the fixture's). The same rows as ggml's flash attention under the selection's mask. The kernels read an F16 cache, pinned
+    /// for this test's models only.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [MetalKernelsInlineData(MetalKernels.PromptAttention, true, true)]
+    [MetalKernelsInlineData(MetalKernels.PromptAttention, true, false)]
+    [InlineData(false, false)]
+    public void SelectedAttentionAnswersAsTheMaskedFlashAttention(bool tensorApi, bool ownPicks)
     {
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-selected.gguf"), indexerTopK: 8, qsa: true);   // dense up to 11
         using IDisposable f16 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-        float[][] masked = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
-        float[][] selected;
+        const int prompt = GgmlMetalStepKernels.PromptAttention, picks = GgmlMetalStepKernels.PromptPicks, others = GgmlMetalStepKernels.All & ~(prompt | picks);
+        float[][] masked, selected;
         long passes;
+        long Passes() => tensorApi ? GgmlMetalStepKernels.PromptAttentionNodes(chosenCells: true) : GgmlBasicOps.TsmQsaAttnCount();
+        using (new MetalStepParts(others))
+            masked = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
         GgmlBasicOps.TsmQsaAttnSetMinCells(1);
         try
         {
-            long before = GgmlBasicOps.TsmQsaAttnCount();
+            using var _ = new MetalStepParts(others | (tensorApi ? prompt : 0) | (ownPicks ? picks : 0));
+            long before = Passes(), picked = GgmlMetalStepKernels.PromptPicksNodes;
             selected = Rows(new Qwen4ExpRuntimeModel(path, BackendType.GgmlMetal), Prompt.Length);
-            passes = GgmlBasicOps.TsmQsaAttnCount() - before;
+            passes = Passes() - before;
+            Assert.Equal(ownPicks ? 2 : 0, GgmlMetalStepKernels.PromptPicksNodes - picked);
         }
         finally
         {

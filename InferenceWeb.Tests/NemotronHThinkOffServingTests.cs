@@ -13,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.ProtocolAdapters;
@@ -273,6 +274,181 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         Assert.Equal(new[] { "<think>", "</think>", "<TOOLCALL>[]</TOOLCALL>" },
             parsed.RootElement.GetProperty("tags").EnumerateArray().Select(t => t.GetString()));
         Assert.Equal(3, parsed.RootElement.GetProperty("count").GetInt32());
+    }
+
+    private const string CountFormat = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"count\",\"strict\":true,"
+        + "\"schema\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"unit\":{\"type\":\"string\"}},"
+        + "\"required\":[\"count\",\"unit\"],\"additionalProperties\":false}}}";
+
+    /// <summary>
+    /// A json_schema reply its grammar shapes from the first token is sent as it is generated: many deltas, in the model's
+    /// own spelling. It was held until complete, so its first text took as long as the whole reply. One that
+    /// <c>max_tokens</c> cuts short ends its stream with the finish reason "length"; the whole reply to the same request
+    /// is refused, as it cannot be parsed.
+    /// </summary>
+    [Theory]
+    [InlineData(900)]
+    [InlineData(20)]
+    public async Task ASchemaReply_StreamsAsItIsGenerated(int maxTokens)
+    {
+        const string Json = "{\"count\": 7,\n \"unit\": \"pages\"}";
+        string sse = await OpenAIChat(Json + "\n", stream: true, loop: false, CountFormat, maxTokens: maxTokens);
+
+        List<string> deltas = SseData(sse).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0).ToList();
+        Assert.Equal(maxTokens < Json.Length ? Json[..maxTokens] : Json, string.Concat(deltas));
+        Assert.True(deltas.Count >= 10, $"{deltas.Count} content deltas: the reply was held");
+        Assert.Contains("\"finish_reason\":\"" + (maxTokens < Json.Length ? "length" : "stop") + "\"", sse);
+
+        string whole = await OpenAIChat(Json, stream: false, loop: false, CountFormat, maxTokens: maxTokens);
+        if (maxTokens < Json.Length)
+            Assert.Contains("invalid_response_error", whole);
+        else
+            Assert.Equal("{\"count\":7,\"unit\":\"pages\"}", At(JsonDocument.Parse(whole).RootElement, "choices", 0, "message", "content"));
+    }
+
+    /// <summary>
+    /// With thinking on the grammar waits for the end of the reasoning, which the reply may never write: until then nothing
+    /// holds the text to the schema, so it is collected and checked, and the client gets one valid document or an error,
+    /// never a stream of something else.
+    /// </summary>
+    [Theory]
+    [InlineData("I count.</think>{\"count\": 7, \"unit\": \"p\"}", 900, true)]
+    [InlineData("I count.</think>{\"count\": 7, \"unit\": \"p\"}", 30, false)]
+    [InlineData("I count, and it is {\"count\": \"seven\"}", 900, false)]
+    public async Task ASchemaReplyAfterReasoning_IsCheckedBeforeItIsSent(string script, int maxTokens, bool conforms)
+    {
+        string body = await OpenAIChat(script, stream: true, loop: false, "\"think\":true," + CountFormat, maxTokens: maxTokens);
+
+        if (!conforms)
+        {
+            Assert.Contains("invalid_response_error", body);
+            Assert.DoesNotContain("data: ", body);
+            return;
+        }
+        List<string> deltas = SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0).ToList();
+        Assert.Equal("{\"count\":7,\"unit\":\"p\"}", Assert.Single(deltas));
+    }
+
+    /// <summary>
+    /// A schema that no grammar is made of (one that says too much of a value in a <c>oneOf</c>, which is not looked into with the request;
+    /// definitions that chain thousands deep) is not refused, and its reply is checked when it has ended, streamed or not. With thinking on
+    /// that request failed (HTTP 500), and that of a model that writes a header before every reply was held to begin with the document,
+    /// thinking or not.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false, "{\"x\": null}", true)]
+    [InlineData(false, false, "{\"x\": 7}", false)]
+    [InlineData(true, false, "I count.</think>{\"x\": null}", true)]
+    [InlineData(true, false, "I count.</think>{\"x\": 7}", false)]
+    [InlineData(false, true, "<|message|>{\"x\": null}", true)]
+    [InlineData(true, true, "<|channel|>final<|message|>{\"x\": null}", true)]
+    [InlineData(false, true, "<|channel|>final<|message|>{\"x\": 7}", false)]
+    public async Task ASchemaWithoutAGrammar_IsCheckedWhenTheReplyHasEnded(bool think, bool harmony, string script, bool conforms)
+    {
+        string schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false,\"oneOf\":[{\"allOf\":["
+            + "{\"properties\":{" + string.Join(",", Enumerable.Range(0, 200).Select(i => $"\"p{i}\":{{}}")) + "}},{\"oneOf\":[" + string.Join(",", Enumerable.Repeat("{}", 64)) + "]},"
+            + string.Join(",", Enumerable.Repeat("{\"oneOf\":[{}]}", 60)) + "]}]}]}},\"required\":[\"x\"],\"additionalProperties\":false}";
+        Assert.Contains("too large for a grammar", Assert.Throws<GrammarParseException>(() => Grammar.FromJsonSchema(schema)).Message);
+        foreach (bool stream in new[] { false, true })
+        {
+            string body = await OpenAIChat(script, stream, loop: false, (think ? "\"think\":true," : "")
+                + "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"much\",\"strict\":true,\"schema\":" + schema + "}}", harmony: harmony);
+            if (!conforms)
+            {
+                Assert.Contains("invalid_response_error", body);
+                Assert.DoesNotContain("data: ", body);
+            }
+            else if (stream)
+                Assert.Equal("{\"x\":null}", Assert.Single(SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0)));
+            else
+                Assert.Equal("{\"x\":null}", At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
+        }
+    }
+
+    /// <summary>
+    /// A stop string may end the reply inside the document, and its finish reason would say "stop" as for a whole one; and a schema whose
+    /// root also allows null is one whose reply need not be an object, of which a stream of objects would send nothing, as if all were
+    /// well. Such a reply is collected and checked: the client gets one valid document, or an error, and no part of anything else.
+    /// </summary>
+    [Theory]
+    [InlineData("\"stop\":[\"pages\"]", false, 900, null)]
+    [InlineData("\"stop\":[\"lines\"]", false, 900, "{\"count\":7,\"unit\":\"pages\"}")]
+    [InlineData("\"stop\":[]", true, 20, null)]
+    [InlineData("\"stop\":[]", true, 900, "{\"count\":7,\"unit\":\"pages\"}")]
+    public async Task ASchemaReplyThatMayEndOtherwise_IsCheckedBeforeItIsSent(string stop, bool orNull, int maxTokens, string? sent)
+    {
+        const string Script = "{\"count\": 7, \"unit\": \"pages\"}";
+        string format = !orNull ? CountFormat : CountFormat.Replace("\"schema\":{\"type\":\"object\"",
+            "\"schema\":{\"$ref\":\"#/$defs/reply\",\"$defs\":{\"reply\":{\"type\":[\"object\",\"null\"]") + "}}";
+        Assert.NotEqual(orNull, format == CountFormat);
+        string body = await OpenAIChat(Script, stream: true, loop: false, stop + "," + format, maxTokens: maxTokens);
+
+        if (sent == null)
+        {
+            Assert.Contains("invalid_response_error", body);
+            Assert.DoesNotContain("data: ", body);
+            return;
+        }
+        Assert.Equal(sent, Assert.Single(SseData(body).Select(d => At(d, "choices", 0, "delta", "content")).Where(t => t.Length > 0)));
+        Assert.Contains("\"finish_reason\":\"stop\"", body);
+        // (An object is all that such a schema's reply can be: a model that would say null is held to one.)
+        if (orNull) Assert.StartsWith("{", At(JsonDocument.Parse(await OpenAIChat("null", stream: false, loop: false, format)).RootElement, "choices", 0, "message", "content"));
+    }
+
+    /// <summary>
+    /// A grammar does not say everything that a reply is checked for: a list of lists has no end to it, and is read up to 256 levels deep.
+    /// What was sent of such a reply cannot be taken back, but its stream ends with the error the whole reply is refused with, not with
+    /// the finish reason of a complete one.
+    /// </summary>
+    [Fact]
+    public async Task AStreamedSchemaReplyThatIsNotOfItsSchema_EndsWithAnError()
+    {
+        const string Lists = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"lists\",\"strict\":true,\"schema\":{\"type\":\"object\","
+            + "\"properties\":{\"of\":{\"$ref\":\"#/$defs/list\"}},\"required\":[\"of\"],\"additionalProperties\":false,"
+            + "\"$defs\":{\"list\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/list\"}}}}}}";
+        static string Nested(int levels)
+        {
+            // (With spaces at irregular places: a text that repeats itself is ended as a loop.)
+            string bits = string.Concat(Enumerable.Range(0, 99).Select(i => Convert.ToString(i, 2)))[..levels];
+            return "{\"of\": " + bits.Replace("0", "[").Replace("1", "[ ") + bits.Replace("0", "]").Replace("1", "] ") + "}";
+        }
+        string json = Nested(260);
+        string sse = await OpenAIChat(json, stream: true, loop: false, Lists);
+
+        List<JsonElement> data = SseData(sse);
+        Assert.Equal(json, string.Concat(data.Select(d => At(d, "choices", 0, "delta", "content"))));
+        Assert.Equal("invalid_response_error", At(data[^1], "error", "type"));
+        Assert.DoesNotContain("\"finish_reason\":\"stop\"", sse);
+        Assert.EndsWith("data: [DONE]", sse.TrimEnd());
+        Assert.Contains("invalid_response_error", await OpenAIChat(json, stream: false, loop: false, Lists));
+        string taken = await OpenAIChat(Nested(250), stream: false, loop: false, Lists);
+        Assert.Equal(Nested(250).Replace(" ", ""), At(JsonDocument.Parse(taken).RootElement, "choices", 0, "message", "content"));
+    }
+
+    /// <summary>
+    /// GLM-5.3-Flash's prompt opens the reasoning block whatever the request asks, so with thinking off a reply that never closes the
+    /// block is held to the reasoning's share of <c>max_tokens</c>. A reply held to a schema from its first token has no reasoning:
+    /// it was counted as such all the same, and its document cut at three quarters of the limit.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASchemaReplyOfAModelWhosePromptOpensTheBlock_IsNotCutAsReasoning(bool stream)
+    {
+        const int MaxTokens = 512, Budget = 384;
+        string varied = string.Concat(Enumerable.Range(0, 140).Select(i => i.ToString("D3")));
+        string json = "{\"count\": 7, \"unit\": \"" + varied + "\"}";
+        Assert.InRange(json.Length, Budget + 1, MaxTokens - 1);
+        string body = await OpenAIChat(json, stream, loop: false, CountFormat, maxTokens: MaxTokens, glm: true);
+        Assert.Contains("\"finish_reason\":\"stop\"", body);
+        Assert.Contains(varied, stream ? OpenAIDeltas(body).Content : At(JsonDocument.Parse(body).RootElement, "choices", 0, "message", "content"));
+
+        // Without a schema the same model's reply that never closes the block is cut there.
+        using JsonDocument cut = JsonDocument.Parse(await OpenAIChat("I count: " + varied + varied, stream: false, loop: false, maxTokens: MaxTokens,
+            glm: true, msPerToken: 4));
+        Assert.Equal("length", At(cut.RootElement, "choices", 0, "finish_reason"));
+        // (Some more tokens may have been drawn before the cut reaches the engine.)
+        Assert.InRange(cut.RootElement.GetProperty("usage").GetProperty("completion_tokens").GetInt32(), Budget, MaxTokens - 1);
     }
 
     [Fact]
@@ -623,9 +799,10 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         string format = kind == "json_object" ? "{\"type\":\"json_object\"}"
             : "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"count\",\"strict\":true,\"schema\":{\"type\":\"object\","
               + "\"properties\":{\"count\":{\"type\":\"integer\"}},\"required\":[\"count\"],\"additionalProperties\":false}}}";
-        (string text, _, string body) = await Muse("chat", stream, loop: false, "{\"count\":7}", "\"response_format\":" + format);
+        (string text, int pieces, string body) = await Muse("chat", stream, loop: false, "{\"count\":7}", "\"response_format\":" + format);
 
         Assert.Equal("{\"count\":7}", text);
+        Assert.True(stream ? pieces >= 5 : pieces == 1, $"{pieces} pieces");
         Assert.DoesNotContain("reasoning_content\":\"", body);
         Assert.Contains(MuseDirectAnswer + "{\"count\":7}", _muse!.Fed.ToString());
     }
@@ -696,12 +873,12 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
     // ---------------------------------------------------------------- surfaces
 
     private Task<string> OpenAIChat(string script, bool stream, bool loop, string extra = "", bool lfm3 = false,
-        int maxTokens = 900)
+        int maxTokens = 900, bool glm = false, int msPerToken = 0, bool harmony = false)
     {
         string request = "{\"model\":\"probe.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"How many lines?\"}],"
             + "\"max_tokens\":" + maxTokens + ",\"stream\":" + (stream ? "true" : "false") + LoopField(loop)
             + (extra.Length == 0 ? "" : "," + extra) + "}";
-        return Invoke(Service(script, lfm3: lfm3), request, Options(skills: false),
+        return Invoke(Service(script, msPerToken, lfm3: lfm3, glm: glm, harmony: harmony), request, Options(skills: false),
             (svc, options, ctx) => new OpenAIChatAdapter(svc, options, Uploads(), Registry(false), null, Workspaces(),
                 NullLoggerFactory.Instance).ChatCompletionsAsync(ctx));
     }
@@ -798,12 +975,14 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
     private ScriptModel? _muse;
 
-    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false)
+    private ModelService Service(string script, int msPerToken = 0, bool lfm3 = false, bool muse = false, bool glm = false, bool harmony = false)
     {
         var service = new ModelService(NullLogger<ModelService>.Instance,
             (path, _, _, _) => lfm3
                 ? new ScriptModel(path, Lfm3Template, script, msPerToken, "lfm3", "<|im_start|>assistant\n")
                 : muse ? _muse = new ScriptModel(path, MuseGlimmer15ProtocolTests.Template, script, msPerToken, "muse-glimmer-1.5", "<|start|>assistant")
+                : glm ? new ScriptModel(path, null, script, msPerToken, "glm5next", "<|assistant|><think>")
+                : harmony ? new ScriptModel(path, null, script, msPerToken, "gpt-oss", "<|start|>assistant")
                 : new ScriptModel(path, ReasoningTemplate, script, msPerToken));
         service.EngineHost.SchedulerConfigOverride = new SchedulerConfig
         {
@@ -848,7 +1027,7 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
         private readonly int _msPerToken;
 
-        public ScriptModel(string path, string template, string script, int msPerToken, string architecture = "nemotron_h",
+        public ScriptModel(string path, string? template, string script, int msPerToken, string architecture = "nemotron_h",
             string assistantMarker = "<SPECIAL_11>Assistant\n") : base(path, BackendType.Cpu)
         {
             _script = script;

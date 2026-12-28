@@ -7,21 +7,93 @@ using Half = System.Half;
 
 namespace InferenceWeb.Tests;
 
+/// <summary>The attention of a prompt's rows over chosen cells on the kernels for a GPU without Metal's tensor API (tsm_qsa_prompt.metal);
+/// where there is one, <see cref="MetalPromptAttentionTests"/>'s take it, so those are off here.</summary>
+[Collection(MetalStepKernelTests.Serial)]
 public sealed class GgmlMetalSelectedAttentionTests
 {
     private const int Dim = 256, Rows = 64, Cells = 131095, Width = 6;
     private const int BlockCells = 3, Blocks = 6, Picks = 8, PickStride = 10, Extras = 6;
 
-    static GgmlMetalSelectedAttentionTests()
+    /// <summary>The kernel against a double-precision softmax over the same cells, the queries rounded to halves as it takes them: a
+    /// prompt's rows, some with fewer cells than the most, several query heads a cache head, and the mask's value added at each
+    /// chosen cell.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(17, 4, 2, 300, 40)]
+    [InlineData(40, 16, 2, 600, 67)]
+    [InlineData(19, 24, 2, 600, 67)]
+    public unsafe void ItIsTheSoftmaxOverTheChosenCells(int rows, int heads, int cacheHeads, int cells, int width)
     {
-        // The bridge keeps the seam's buffers between graphs. Release them before Metal's device singleton exits.
-        AppDomain.CurrentDomain.ProcessExit += static (_, _) => GgmlBasicOps.Shutdown();
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using var parts = new MetalStepParts(0);
+        var rng = new Random(rows * 7 + heads);
+        float Unit() => (float)(rng.NextDouble() * 2 - 1);
+        float[] queries = Enumerable.Range(0, heads * rows * Dim).Select(_ => Unit()).ToArray();
+        Half[] keys = Enumerable.Range(0, cacheHeads * cells * Dim).Select(_ => (Half)Unit()).ToArray(), values = Array.ConvertAll(keys, _ => (Half)Unit());
+        var mask = new Half[rows * cells];
+        Array.Fill(mask, Half.NegativeInfinity);
+        var chosen = new int[rows][];
+        for (int t = 0; t < rows; t++)
+        {
+            // blocks of four cells and some alone, half as many in every third row
+            var set = new SortedSet<int>();
+            int count = t % 3 == 0 ? width / 2 : width;
+            while (set.Count + 4 <= count) { int block = rng.Next(cells / 4); for (int c = 0; c < 4; c++) set.Add(block * 4 + c); }
+            while (set.Count < count) set.Add(rng.Next(cells));
+            chosen[t] = [.. set];
+            foreach (int c in set) mask[t * cells + c] = rng.Next(4) == 0 ? (Half)(-0.5f) : (Half)0f;
+        }
+        const float scale = 1f / 16f;
+        var actual = new float[queries.Length];
+        long before = GgmlBasicOps.TsmQsaAttnCount();
+        GgmlBasicOps.TsmQsaAttnSetMinCells(1);
+        try
+        {
+            using var graph = new GgmlGraph(16);
+            int Input(int type, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, 0, 0);
+            int[] inputs = [Input(GgmlType.F32, Dim, rows, heads), Input(GgmlType.F16, Dim, cells, cacheHeads), Input(GgmlType.F16, Dim, cells, cacheHeads),
+                Input(GgmlType.F16, cells, rows)];
+            int output = graph.Op(GgmlGraphOp.FlashAttnExt, inputs, [10, width], [scale]);
+            fixed (float* q = queries, y = actual)
+            fixed (Half* k = keys, v = values, m = mask)
+            {
+                graph.Output(output, (nint)y, actual.LongLength * sizeof(float));
+                Assert.True(graph.Run(inputs, [(nint)q, (nint)k, (nint)v, (nint)m],
+                    [queries.LongLength * sizeof(float), keys.LongLength * sizeof(ushort), values.LongLength * sizeof(ushort), mask.LongLength * sizeof(ushort)]),
+                    GgmlBasicOps.LastNativeError());
+            }
+        }
+        finally
+        {
+            GgmlBasicOps.TsmQsaAttnSetMinCells(0);
+        }
+        Assert.Equal(1, GgmlBasicOps.TsmQsaAttnCount() - before);
+        double off = 0, all = 0;
+        for (int t = 0; t < rows; t++)
+            for (int h = 0; h < heads; h++)
+            {
+                int cache = h / (heads / cacheHeads) * cells;
+                double[] share = chosen[t].Select(c =>
+                {
+                    double dot = 0;
+                    for (int d = 0; d < Dim; d++) dot += (double)(Half)queries[(h * rows + t) * Dim + d] * (double)keys[(cache + c) * Dim + d];
+                    return Math.Exp(dot * scale + (double)mask[t * cells + c]);
+                }).ToArray();
+                double sum = share.Sum();
+                for (int d = 0; d < Dim; d++)
+                {
+                    double exact = chosen[t].Select((c, j) => share[j] * (double)values[(cache + c) * Dim + d]).Sum() / sum, difference = actual[(t * heads + h) * Dim + d] - exact;
+                    (off, all) = (off + difference * difference, all + exact * exact);
+                }
+            }
+        Assert.InRange(Math.Sqrt(off / all), 0, 2e-3);
     }
 
     [GgmlFact(BackendType.GgmlMetal)]
     public unsafe void CompactsPickedCellsWithTheSameAttentionBitsAsTheMaterializedMask()
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using var parts = new MetalStepParts(0);
         using var environment = new NativeEnvScope();
         environment.Set("TS_METAL_QSA_ATTN", "1");
         var queries = new float[Rows * Dim];

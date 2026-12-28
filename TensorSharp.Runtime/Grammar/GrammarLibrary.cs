@@ -21,25 +21,29 @@ namespace TensorSharp.Runtime.Grammar
     /// caches, keyed by grammar source and tokenizer.
     /// </summary>
     /// <remarks>
-    /// Compiling a schema is cheap; warming its masks is not. The first visit to
-    /// a permissive state — "inside a JSON string", where almost the whole
-    /// vocabulary is legal — walks the entire token trie. That cost is per
-    /// <i>state</i>, not per request, so it must be paid once per (grammar,
-    /// model) and then shared, otherwise every request re-pays it and structured
-    /// output looks slow for no reason. Entries are held weakly against the
-    /// tokenizer so they die with the model.
+    /// Compiling a schema is cheap unless it has large patterns; warming its
+    /// masks is not. The first visit to a permissive state — "inside a JSON
+    /// string", where almost the whole vocabulary is legal — walks the entire
+    /// token trie. That cost is per <i>state</i>, not per request, so it must be
+    /// paid once per (grammar, model) and then shared, otherwise every request
+    /// re-pays it and structured output looks slow for no reason. Entries are
+    /// held weakly against the tokenizer so they die with the model. Those not
+    /// used for the longest go when there are many or they take much: a client
+    /// may send another schema with every request. Requests keep what they hold.
     /// </remarks>
     public static class GrammarLibrary
     {
         private sealed class PerTokenizer
         {
-            public readonly Dictionary<string, GrammarMaskCache> ByGrammarSource = new(StringComparer.Ordinal);
-            public readonly Dictionary<string, (Task<GrammarMaskCache?> Grammar, long Used)> OnDemand = new(StringComparer.Ordinal);
-            public long Uses;
+            public readonly LastUsed<GrammarMaskCache> ByGrammarSource = new(MostKept, MostBytes, grammar => grammar.Size);
+            public readonly LastUsed<string> SourceBySchema = new(MostKept, MostBytes, source => 2L * source.Length);
+            public readonly LastUsed<Task<GrammarMaskCache?>> OnDemand =
+                new(MostKept, MostBytes, grammar => grammar.IsCompletedSuccessfully ? grammar.Result?.Size ?? 0 : 0);
         }
 
-        /// <summary>Most grammars <see cref="OnDemand"/> keeps for a tokenizer.</summary>
-        internal const int MaxOnDemand = 64;
+        /// <summary>The most grammars kept for a tokenizer, and the most memory that they take.</summary>
+        internal const int MostKept = 64;
+        private const long MostBytes = 256L << 20;
 
         private static readonly ConditionalWeakTable<ITokenizer, PerTokenizer> Cache = new();
 
@@ -58,11 +62,11 @@ namespace TensorSharp.Runtime.Grammar
                 ? string.Join(",", allowedControlTokens.Distinct().OrderBy(i => i)) + "\n" + gbnf : gbnf;
             lock (per)
             {
-                if (per.ByGrammarSource.TryGetValue(cacheKey, out GrammarMaskCache? hit))
+                if (per.ByGrammarSource.TryGet(cacheKey, out GrammarMaskCache? hit))
                     return hit;
                 var grammar = Grammar.Parse(gbnf);
                 var built = new GrammarMaskCache(grammar, GrammarTokenVocabulary.ForTokenizer(tokenizer, allowedControlTokens));
-                per.ByGrammarSource[cacheKey] = built;
+                per.ByGrammarSource.Add(cacheKey, built);
                 return built;
             }
         }
@@ -71,8 +75,7 @@ namespace TensorSharp.Runtime.Grammar
         /// The shared cache of a grammar the reply may never need (<see cref="GrammarConstraint.OnDemand"/>), made on a
         /// worker so that no request waits for it, and kept under <paramref name="key"/> for the requests after it: an
         /// agent sends the same tools with every turn. <paramref name="make"/> gives the GBNF and the control tokens it may
-        /// match. Where it throws, <paramref name="failed"/> is told once and the answer kept is null: no grammar. The
-        /// least recently used entry past <see cref="MaxOnDemand"/> is dropped; requests that hold it keep it.
+        /// match. Where it throws, <paramref name="failed"/> is told once and the answer kept is null: no grammar.
         /// </summary>
         internal static Task<GrammarMaskCache?> OnDemand(string key, ITokenizer tokenizer,
             Func<(string Gbnf, IReadOnlyCollection<int> AllowedControlTokens)> make, Action<Exception> failed)
@@ -80,14 +83,7 @@ namespace TensorSharp.Runtime.Grammar
             PerTokenizer per = Cache.GetValue(tokenizer, _ => new PerTokenizer());
             lock (per.OnDemand)
             {
-                long now = ++per.Uses;
-                if (per.OnDemand.TryGetValue(key, out var known))
-                {
-                    per.OnDemand[key] = (known.Grammar, now);
-                    return known.Grammar;
-                }
-                if (per.OnDemand.Count >= MaxOnDemand)
-                    per.OnDemand.Remove(per.OnDemand.MinBy(entry => entry.Value.Used).Key);
+                if (per.OnDemand.TryGet(key, out Task<GrammarMaskCache?>? known)) return known;
                 Task<GrammarMaskCache?> grammar = Task.Run(() =>
                 {
                     try
@@ -101,7 +97,7 @@ namespace TensorSharp.Runtime.Grammar
                         return null;
                     }
                 });
-                per.OnDemand[key] = (grammar, now);
+                per.OnDemand.Add(key, grammar);
                 return grammar;
             }
         }
@@ -111,8 +107,19 @@ namespace TensorSharp.Runtime.Grammar
         /// any-JSON-value grammar, which is what <c>response_format:
         /// {"type":"json_object"}</c> means when no schema is supplied.
         /// </summary>
-        public static GrammarMaskCache ForJsonSchema(string? schemaJson, ITokenizer tokenizer) =>
-            ForGbnf(JsonSchemaGrammarCompiler.Compile(schemaJson), tokenizer);
+        public static GrammarMaskCache ForJsonSchema(string? schemaJson, ITokenizer tokenizer)
+        {
+            PerTokenizer per = Cache.GetValue(tokenizer, _ => new PerTokenizer());
+            string schema = schemaJson ?? "";
+            string? source;
+            lock (per) per.SourceBySchema.TryGet(schema, out source);
+            if (source == null)
+            {
+                source = JsonSchemaGrammarCompiler.Compile(schemaJson);
+                lock (per) per.SourceBySchema.Add(schema, source);
+            }
+            return ForGbnf(source, tokenizer);
+        }
 
         /// <summary>Shared mask cache for "any single JSON object".</summary>
         public static GrammarMaskCache ForJsonObject(ITokenizer tokenizer) =>

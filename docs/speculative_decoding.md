@@ -332,7 +332,7 @@ and both hosts log one startup warning that says so (`Speculative decoding stays
 OFF: …`) rather than leaving only the engine's "off (not requested)" plan line.
 
 **Qwen4 embedded MTP.** The Unsloth `Qwen4-35B-A3B` `UD-Q4_K_XL` package at
-revision `85a51187d937d87d799be9a10fa30732ee31432c` includes its NextN block
+revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad` includes its NextN block
 (41 blocks, `nextn_predict_layers = 1`). Keep both shards and point `--model`
 at `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; enable MTP
 with `--spec --spec-type draft-head` and no `--draft-model`. The ggml-org
@@ -497,6 +497,20 @@ The runtime can draft and verify several requests together. Each request
 keeps its own state (see [Concurrent requests](#concurrent-requests)).
 The fused GGML and per-op paths described below also appear in older
 measurements. Check the model card for current placement limits.
+
+### The part of the vocabulary a block is drafted from
+
+A DFlash block is scored with the target's output head, often the largest product of a draft. Qwen4-35B-A3B's
+has 248,320 rows (417 MB as Q6_K), and most of them belong to other scripts than the text's. A family can name
+the parts its vocabulary falls into (`StandardDecoderModel.BlockDraftVocabularies`); Qwen's tokenizer has two:
+38.7% of the rows for English, other Latin-script text and code, 59.8% with Chinese as well, both with the
+control tokens. A request drafts from the narrowest part that holds the last 64 tokens of its text, or from
+the whole vocabulary when none does, and requests drafted together from the widest of theirs. The verify
+scores every token as before, so the answers stay what they were: a token outside the part is never proposed,
+and once the target has chosen one, the request drafts from the wider part until the window has passed over it.
+On an M5 Pro a block for English text takes 2.7 ms instead of 3.7, with the same acceptance over 633 steps.
+`ggml_metal` and `ggml_cpu` do this; the other backends draft from the whole vocabulary. Splash drafts its Qwen
+targets this way.
 
 ### Repeated text on Muse-Glimmer
 
@@ -1176,9 +1190,11 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   name of each GPU the model runs on (a host with different cards keeps a table for each), the most sequences the
   scheduler runs at once and the build. Later launches read it (the load line
   `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
-  again. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
-  with DFlash2 on an M5 Pro (`ggml_metal`): plain step 17.0 ms; verify 17.1 / 22.8 / 25.6 / 28.6 / 30.8 / 33.4 / 36.2 /
-  39.1 ms for 1 to 8 rows, 46.1 for 9, 54.3 for 12, 65.4 for 16; a draft pass 3.8 to 4.7 ms for 1 to 7 tokens.
+  again. A model that the Web UI or a request makes a running server load gets its table the same way, and so does one
+  that TensorAgent loads with a drafter of its catalog on a computer (it keeps the tables in its own data folder); on a
+  phone the app does not measure, and the speculator's own window and gate apply. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
+  with DFlash2 on an M5 Pro (`ggml_metal`): plain step 14.1 ms; verify 14.4 / 18.0 / 19.8 / 21.3 / 22.6 / 24.0 / 25.3 /
+  26.4 ms for 1 to 8 rows, 30.0 for 9, 31.4 for 12, 34.7 for 16; a draft pass 2.3 to 2.6 ms for 1 to 7 tokens.
 - **Steps of several sequences** are measured too, because a step of four requests is not a step of one request
   with four times the rows: each sequence reads its own cache, a routed layer reads each row's own experts, and the
   plain step of several is another graph than their one-row verify. For 2, 4, 8 and 16 sequences (up to
@@ -1213,7 +1229,9 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   the trunk's own window (16 rows a sequence) with the table's cost as the bound was measured and not adopted: the
   table prices a steady step at a 24-token context, and windows that widen and change from step to step cost more
   than it says (`ggml_cuda` ran a verify 4 to 6 ms dearer after a step of another shape), so Qwen4-35B-A3B with its
-  MTP head on an A40 decoded 174 / 222 tok/s in all at 4 / 8 requests against the budget's 198 / 277.
+  MTP head on an A40 decoded 174 / 222 tok/s in all at 4 / 8 requests against the budget's 198 / 277. On a Mac whose GPU
+  runs the few-row step kernels (M5-class, `ggml_metal`, experts in GPU memory) more rows are cheap and the budget is 64:
+  16 rows each for up to four requests, 8 for eight, 4 for sixteen, and the table decides within that.
 - **The draft width** (a per-token head's chain, a block drafted as wide as its window) is the count whose expected
   yield pays for its passes and rows, planned again every four steps and after a window that kept all or none of its
   drafts. A block made in one pass is asked for whole, so DFlash2 proposes its seven.

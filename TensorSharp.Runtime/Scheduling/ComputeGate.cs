@@ -157,8 +157,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// <para>
         /// For the engine's own worker thread, which is synchronous by design: it runs
         /// one scheduler step after another and has no async context to yield to. A
-        /// closed gate parks it here between two steps, which is exactly the point
-        /// where no command buffer is in flight.
+        /// closed gate parks it here between two steps, once what the last one left
+        /// queued has run: no command buffer is in flight.
         /// </para>
         /// </summary>
         /// <exception cref="OperationCanceledException">The wait was cancelled, typically by the engine shutting down.</exception>

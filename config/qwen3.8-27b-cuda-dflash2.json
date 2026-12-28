@@ -1,21 +1,28 @@
 {
-  // Qwen3.8-27B on NVIDIA through ggml_cuda at its fastest: the UD-IQ3_XXS GGUF with the DFlash2 block drafter, 7
-  // drafts a step, every one verified (no confidence gate), greedy. Shared CLI/Server.Host profile; add --chat only
-  // for the interactive CLI.
+  // Qwen3.8-27B on NVIDIA through ggml_cuda at its fastest: the UD-IQ3_XXS GGUF with the DFlash2 block drafter, greedy. The
+  // engine chooses how many tokens each step drafts and verifies. Shared CLI/Server.Host profile; add --chat only for the
+  // interactive CLI.
   //
   //   TensorSharp.Cli         --config config/qwen3.8-27b-cuda-dflash2.json --chat
   //   TensorSharp.Server.Host --config config/qwen3.8-27b-cuda-dflash2.json
   //
-  // Measured on an RTX 5090 (32 GB), 2026-11-10, at d4f33229 (after 74310bb0's VRAM fix), eng/qwen38-engine-bench.py,
+  // The first start on a machine measures what a step costs there (9.6 s on an A40; kept on disk, so later starts only read it),
+  // and each step is sized from that. "spec-pmin" turns the choice off, so leave it unset.
+  //
+  // Measured on an RTX A40 (48 GB), 2026-12-27, two runs of each form, decode tok/s of this file against the 7 drafts a step
+  // without a confidence gate that it asked for until then: code 99-101 against 96-97, prose 64-65 against 58-59, Chinese 55-59
+  // against 49, a text rewritten 232-243 against 153-154. In all with 4 requests at once 122-128 against 123-125, with 8
+  // 156-162 against 167, with 16 233-244 against 92.
+  //
+  // Measured with those 7 drafts on an RTX 5090 (32 GB), 2026-11-10, at d4f33229 (after 74310bb0's VRAM fix), eng/qwen38-engine-bench.py,
   // five single passes on a VM whose host load swung them by up to ~15%, decode tok/s: long generation 155-178
   // (89-96 without the drafter), 170-189 after a 16K-token prompt, 196-220 on the quality tasks, four requests at
   // once 168-192 in all. After a 4K-token prompt 140-251: a single 54-token answer, so one slow window moves it.
-  // 48% of drafts accepted on free generation; per window the draft costs 2.3 ms and the verify 18.9 ms. This file
-  // as written, run back to back with those settings on the same build, gave the same text in every scenario and the
-  // same speed within the VM's noise; its VRAM peak was 27.4 GB on the 32 GB card with the projector loaded. 24 GB
-  // cards were not tested: if it does not fit, drop the projector (--mmproj none) or lower MAX_CONTEXT.
+  // 48% of drafts accepted on free generation; per window the draft costs 2.3 ms and the verify 18.9 ms. The VRAM peak
+  // was 27.4 GB on the 32 GB card with the projector loaded. 24 GB cards were not tested: if it does not fit, drop the
+  // projector (--mmproj none) or lower MAX_CONTEXT.
   //
-  // This preset runs on any GPU ggml_cuda supports, but it was measured on the RTX 5090 only.
+  // This preset runs on any GPU ggml_cuda supports, but it was measured on these two only.
   //
   // For mostly long-prompt work, Tencent's DSpine drafter is faster here: 15 drafts with a 0.35 confidence gate
   // (--spec-draft 15 --spec-pmin 0.35) decode 416-431 tok/s after a 4K prompt and 233-252 after 16K, but 146-160
@@ -44,10 +51,6 @@
     "sha256": "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd"
   },
   "backend": "ggml_cuda",
-
-  // 7 drafts per step, every one verified (no confidence gate).
-  "spec-draft": 7,
-  "spec-pmin": 0,
 
   "max-tokens": 1024,
   "temperature": 0,

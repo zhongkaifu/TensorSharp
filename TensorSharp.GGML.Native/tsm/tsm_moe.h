@@ -84,84 +84,44 @@ namespace tsm
     // Fill a graph's F16 input from its causal descriptor on the queue that runs the graph.
     bool causal_mask_encode(ggml_backend* backend, ggml_tensor* mask, int start, int floor, int block_size);
 
+    // Nodes of TensorSharp's own that only ggml_metal's graphs have (tsg_dsv4_fused_desc; the graph builder's owned_node), encoded
+    // with the nodes around them (tsg_metal_encoder.h).
+    enum : int
+    {
+        // A delta-net layer's mixer for more rows than a step's kernels take (tsg_metal_gdn_step.h): F32 qkv src[0] [(2 i0 + i1) 128, T],
+        // z src[1] [i1 128, T], alpha and beta src[2], src[3] [i1, T], the convolution's taps src[4] [4, channels], dt and a src[5],
+        // src[6] [i1], the norm's weight src[7] [128], the convolution's history src[8] [3, channels] and the recurrent state src[9]
+        // [128, 128, i1], both updated in place; f0 the norm's eps -> F32 [i1 128, T + scratch], the gated output in its first T rows.
+        TSG_METAL_GDN_PROMPT = 133,
+        // A prompt's attention over each row's chosen cells alone: F32 queries src[0] [256, T, H], F16 caches src[1], src[2]
+        // [256, cells, kv heads] (any strides), F16 mask src[3] [cells, T]; its finite cells are the choice, at most i0 a row, or
+        // src[4..7] are what a TOP_K_MASK over that mask chooses from (picks, scores, blocks, extra; i1 has a bit for each of the
+        // last three that is there); f0 the scale -> F32 [256 H, T + scratch], flash attention's output in its first T rows.
+        TSG_METAL_SELECTED_ATTENTION = 134,
+    };
+
     // ---- A GDN layer's recurrence for a prompt chunk (tsm/kernels/tsm_gdn_prompt.metal, ported from Strata's
     // gdn_prompt.metal): conv + SiLU + q/k L2 norms + gates, the state scan, the gated RMS norm - three dispatches in
-    // place of ggml's transpose, concat, ssm_conv, q/k/v copies, head repeat, gated delta net and norm. The span cuts
-    // its graph after the layer's input projections and encodes these on ggml-metal's queue between the two segments
-    // (hazard tracking orders them); the conv history and the recurrent state (ggml's layout) are updated in place.
+    // place of ggml's transpose, concat, ssm_conv, q/k/v copies, head repeat, gated delta net and norm.
     // TS_METAL_GDN_PROMPT=0 keeps ggml's ops.
-    struct GdnPromptIO
-    {
-        const ggml_tensor* qkv = nullptr;      // [channels, T]: q | k | v
-        const ggml_tensor* z = nullptr;        // [h_v * 128, T]
-        const ggml_tensor* alpha = nullptr;    // [h_v, T]
-        const ggml_tensor* beta = nullptr;     // [h_v, T]
-        const ggml_tensor* conv_w = nullptr;   // [4, channels]
-        const ggml_tensor* dt = nullptr;       // [h_v]
-        const ggml_tensor* a = nullptr;        // [h_v]
-        const ggml_tensor* norm_w = nullptr;   // [128]
-        ggml_tensor* conv_state = nullptr;     // [3, channels], updated in place
-        ggml_tensor* ssm_state = nullptr;      // [128, 128, h_v], updated in place
-        ggml_tensor* y = nullptr;              // [h_v * 128, T], written
-        int T = 0, h_k = 0, h_v = 0, channels = 0;
-        float eps = 0.0f;
-    };
     // Whether the kernels take this layer's shapes (128-wide heads, a 4-tap conv) on this backend.
     bool gdn_prompt_supported(ggml_backend* backend, int head_k_dim, int head_v_dim, int h_k, int h_v, int d_conv);
-    // Encodes and commits (without waiting) the layer's three passes. False with set_last_error on a failure.
-    bool gdn_prompt_encode(ggml_backend* backend, const GdnPromptIO& io);
+    std::int64_t gdn_prompt_rows(std::int64_t T, int h_k, int h_v);   // the rows of its node, scratch and all
+    bool gdn_prompt_run(ggml_backend* backend, ggml_tensor* node, bool wait);
     // Prompt chunks whose GDN layers ran on these kernels (a test proves the path engaged).
     long long gdn_prompt_count();
 
-    // ---- A prompt chunk's hyper-connection element-wise passes (tsm/kernels/tsm_hc_prompt.metal, after Strata's
-    // gr_epi_up / gr_norm_h): one pass each in place of ggml's chains, encoded between graph segments like the GDN
-    // kernels. Tensors F32 and contiguous. TS_METAL_HC_PROMPT=0 keeps ggml's ops.
-    bool hc_prompt_supported(ggml_backend* backend);
-    // mixed [n, T] = (sum over the hc streams of xn * sigmoid(G)) / hc; xn and G [hc * n, T].
-    bool hc_mix_encode(ggml_backend* backend, const ggml_tensor* xn, const ggml_tensor* G, ggml_tensor* mixed,
-                       int n_embd, int hc, int T);
-    // out [hc * n, T] = res + b (x) 2 sigmoid(inject / hc); b [n, T], inject [hc, T]; out may be res.
-    bool hc_scatter_encode(ggml_backend* backend, const ggml_tensor* res, const ggml_tensor* b, const ggml_tensor* inject,
-                           ggml_tensor* out, int n_embd, int hc, int T);
-    // Hyper-connection passes that ran on these kernels (a test proves the path engaged).
-    long long hc_prompt_count();
-
-    // ---- A QSA layer's cell selection for a prompt chunk (tsm/kernels/tsm_qsa_prompt.metal): the per-token block
-    // scores (relu, head sum, bias) and a radix select of the `width` best allowed cells, written as the attention
-    // mask, in place of ggml's gather of every cell's score, two transposes and a top-k sort over [cells, T].
-    // scores F32 [B, H, T], bias F32 [B, T], cell_blocks I32 [cells], masks F16 [cells, T]. Cutoff ties are taken
-    // lowest cell first. TS_METAL_QSA_SELECT=0 keeps ggml's ops.
-    // mask_out (F16 [cells, T]) and / or idx (I32 [width, T], each token's chosen cells ascending) with cnt (I32 [T]);
-    // either may be null.
-    bool qsa_select_supported(ggml_backend* backend);
-    bool qsa_select_encode(ggml_backend* backend, const ggml_tensor* scores, const ggml_tensor* bias,
-                           const ggml_tensor* cell_blocks, const ggml_tensor* mask_in, ggml_tensor* mask_out,
-                           ggml_tensor* idx, ggml_tensor* cnt, int T, int n_cells, int n_blocks, int heads, int width);
-    // Selections that ran on these kernels (a test proves the path engaged).
-    long long qsa_select_count();
-
     // ---- A QSA layer's attention for a prompt chunk over each token's chosen cells only (tsm_qsa_attn), instead of
-    // every cell of the window: one threadgroup per (token, kv head), the kv head's query heads as the rows of the
-    // products. q F32 [D, T, H]; k, v the F16 caches [D, cells, kv heads] (any row / head strides); idx and cnt from
-    // qsa_select_encode; mask_in F16 [cells, T] (each chosen cell's own mask value is added); out F32 [D, H, T] (ggml's
-    // flash-attention layout). D = 256, up to 16 query heads a kv head. TS_METAL_QSA_ATTN=0 keeps ggml's flash
-    // attention; TS_METAL_QSA_ATTN_MIN_CELLS (default 8192 on the tensor API, 12288 otherwise) is the narrowest window.
+    // every cell of the window, where the device has no tensor API (tsg_metal_prompt_attn.h serves it there): the chosen cells of each
+    // row as an ascending list, then one threadgroup per (token, kv head), the kv head's query heads as the rows of the products
+    // (TSG_METAL_SELECTED_ATTENTION). 256-wide heads, up to 16 query heads a kv head. TS_METAL_QSA_ATTN=0 keeps ggml's flash
+    // attention; TS_METAL_QSA_ATTN_MIN_CELLS (default 12288) is the narrowest window.
     bool qsa_attn_supported(ggml_backend* backend, int head_dim, int n_head, int n_head_kv, int kv_type, int n_cells);
-    // Whether it runs on the Metal 4 tensor API here (tsm_qsa_attn_mm: an M5-class device; TS_METAL_QSA_ATTN_MM=0 keeps
-    // the simdgroup kernel). The default window threshold is 8192 cells then, 12288 otherwise.
-    bool qsa_attn_tensor_api(ggml_backend* backend);
-    bool qsa_attn_encode(ggml_backend* backend, const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
-                         const ggml_tensor* idx, const ggml_tensor* cnt, const ggml_tensor* mask_in, ggml_tensor* out,
-                         int T, int n_head, int n_head_kv, int n_cells, int width, float scale);
+    std::int64_t selected_attention_rows(std::int64_t T, int n_head, int n_head_kv, int width);   // the rows of its node, scratch and all
+    bool selected_attention_run(ggml_backend* backend, ggml_tensor* node, bool wait);
     long long qsa_attn_count();
-    // A selection given as its attention mask (F16 [cells, T]: the chosen cells finite, the rest -inf) as
-    // qsa_attn_encode's lists: idx I32 [width, T], each token's finite cells ascending, and cnt I32 [T].
-    bool qsa_compact_encode(ggml_backend* backend, const ggml_tensor* mask, ggml_tensor* idx, ggml_tensor* cnt,
-                            int T, int n_cells, int width);
-    // A compatible TOP_K_MASK can provide the same ordered cells from its inputs, without allocating its result.
+    // Whether a TOP_K_MASK's operands give the chosen cells without its result (TS_METAL_QSA_COMPACT_PICKS=0: never).
     bool qsa_compact_picks_supported(const ggml_tensor* selection);
-    bool qsa_compact_picks_encode(ggml_backend* backend, const ggml_tensor* selection, ggml_tensor* idx,
-                                  ggml_tensor* cnt, int width);
     // The narrowest window qsa_attn_supported takes, for tests (0: the default and TS_METAL_QSA_ATTN_MIN_CELLS).
     void qsa_attn_set_min_cells(int cells);
 
@@ -254,28 +214,6 @@ namespace tsm
     void wait_handle(void* handle);
     double handle_gpu_ms(void* handle);   // waits, then its command buffer's time on the accelerator
     void release_handle(void* handle);
-
-    // ---- A prompt chunk's hyper-connection read in one pass on the matrix units (tsm/kernels/tsm_hc_read.metal, after
-    // Strata's gr_norm_h / gemm_f16 / gr_epi_down / gemm_hc_up): xn = rms_norm(each stream) * gamma in fp16, the down
-    // projection and the injection weights in one GEMM, silu(down / hc), and the up projection whose epilogue mixes
-    // the streams, in place of ggml's norm, three matmuls and element-wise passes. The weights are dequantized to fp16
-    // a chunk. TS_METAL_HC_READ=0 keeps the ggml path.
-    struct HcReadIO
-    {
-        const ggml_tensor* res = nullptr;       // F32 [n_embd * hc, T], the residual (read only)
-        const ggml_tensor* gamma = nullptr;     // F32 [n_embd * hc]
-        const ggml_tensor* w_down = nullptr;    // [n_embd * hc, lr]
-        const ggml_tensor* w_inject = nullptr;  // [n_embd * hc, hc]
-        const ggml_tensor* w_up = nullptr;      // [lr, n_embd * hc]
-        ggml_tensor* mixed = nullptr;           // F32 [n_embd, T], written
-        ggml_tensor* inject = nullptr;          // F32 [hc, T], written
-        int T = 0, n_embd = 0, hc = 0, lr = 0;
-        float eps = 0.0f;
-    };
-    // Whether the kernels take these weight types (F32, F16, BF16, Q8_0) and shapes on this backend.
-    bool hc_read_supported(ggml_backend* backend, int down_type, int inject_type, int up_type, int n_embd, int hc, int lr);
-    bool hc_read_encode(ggml_backend* backend, const HcReadIO& io);
-    long long hc_read_count();
 
     // ---- The end of a DFlash2 draft (tsm/kernels/tsm_df_tail.metal): the target's q5_K output head over the block's
     // proposal rows on the matrix units, the top-16 of each row, and the candidate selector's transition lattice over

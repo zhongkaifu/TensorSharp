@@ -177,6 +177,27 @@ public sealed class DeepSeek41ToolGrammarTests
         Assert.False(Accepts(DeepSeek41ToolGrammar.Compile(new[] { Weather() }, DeepSeek41ToolChoice.Required), text));
     }
 
+    /// <summary>Names and enum values are offered as a model writes them. An emoji stood in the grammar as two halves, which no text has, and
+    /// Chinese in a nested value by its numbers alone.</summary>
+    [Fact]
+    public void NamesAndValuesOfAnyCharacters_AreOfferedAsTheyAre()
+    {
+        var tool = new ToolFunction { Name = "rate", ParametersSchemaJson = """
+            {"type":"object","properties":{"心情":{"type":"string","enum":["正面","👍"]},
+             "tags":{"type":"array","items":{"type":"string","enum":["don't","👎","否"]}},
+             "o":{"type":"object","properties":{"键😀":{"type":"integer"}},"required":["键😀"],"additionalProperties":false}},
+             "required":["心情","tags","o"],"additionalProperties":false}
+            """ };
+        var plan = DeepSeek41ToolGrammar.Compile(new[] { tool }, DeepSeek41ToolChoice.Required);
+        static string Rate(string mood, string tags, string o) =>
+            Call("rate", Parameter("心情", mood) + Parameter("tags", tags, false) + Parameter("o", o, false));
+        Assert.True(Accepts(plan, Rate("👍", "[\"don't\", \"👎\", \"否\"]", "{\"键😀\": 1}")));
+        Assert.True(Accepts(plan, Rate("正面", "[]", "{\"键😀\": 1}")));
+        Assert.False(Accepts(plan, Rate("👌", "[]", "{\"键😀\": 1}")));
+        Assert.False(Accepts(plan, Rate("👍", "[\"👌\"]", "{\"键😀\": 1}")));
+        Assert.False(Accepts(plan, Rate("👍", "[]", "{\"键😁\": 1}")));
+    }
+
     [Theory]
     [InlineData(true, true)]
     [InlineData(false, false)]
@@ -301,6 +322,17 @@ public sealed class DeepSeek41ToolGrammarTests
         parser.Init(false, new() { Weather() });
         var call = Assert.Single(parser.Add(text, true).ToolCalls!);
         Assert.Equal(value, call.Arguments["city"]);
+    }
+
+    /// <summary>JSON has an escape for half of a surrogate pair, and no text can hold one: a string of a call goes on to the whole.</summary>
+    [Theory]
+    [InlineData("a\\ud83e\\udd8a\\n", true)]
+    [InlineData("a\\ud83e", false)]
+    [InlineData("a\\udd8a", false)]
+    public void AStringInTheJsonOfACall_HoldsWholeCharacters(string city, bool taken)
+    {
+        var plan = DeepSeek41ToolGrammar.Compile(new[] { Weather() }, DeepSeek41ToolChoice.Required);
+        Assert.Equal(taken, Accepts(plan, Call("get_weather", Parameter("city", "\"" + city + "\"", false) + Parameter("units", "celsius"))));
     }
 
     [Theory]

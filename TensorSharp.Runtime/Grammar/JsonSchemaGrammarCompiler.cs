@@ -12,6 +12,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -35,16 +36,16 @@ namespace TensorSharp.Runtime.Grammar
     /// <item><c>type</c> (single or union), <c>enum</c>, <c>const</c></item>
     /// <item><c>properties</c>, <c>required</c>, <c>additionalProperties</c></item>
     /// <item><c>items</c>, <c>prefixItems</c>, <c>minItems</c>, <c>maxItems</c></item>
-    /// <item><c>anyOf</c>, <c>oneOf</c>, shallow <c>allOf</c> merge</item>
+    /// <item><c>anyOf</c>, <c>oneOf</c> and <c>allOf</c>, whose members may be made of others</item>
     /// <item><c>$ref</c> into <c>$defs</c>/<c>definitions</c> (including recursive schemas)</item>
     /// <item><c>minLength</c>/<c>maxLength</c>, <c>pattern</c> (regex subset), and the
     ///       <c>date</c>/<c>time</c>/<c>date-time</c>/<c>uuid</c> formats</item>
-    /// <item><c>minimum</c>/<c>maximum</c> on integers, and sign-only bounds on numbers</item>
+    /// <item><c>minimum</c>/<c>maximum</c> on integers, exclusive ones too, and sign-only bounds on numbers</item>
     /// </list>
     /// <para>
     /// Not modelled (deliberately relaxed): <c>patternProperties</c>,
     /// <c>uniqueItems</c>, <c>multipleOf</c>, <c>not</c>, <c>if</c>/<c>then</c>/<c>else</c>,
-    /// <c>dependentSchemas</c>, and exclusive numeric bounds on non-integers.
+    /// <c>dependentSchemas</c>, and numeric bounds on non-integers.
     /// </para>
     /// </remarks>
     public static class JsonSchemaGrammarCompiler
@@ -53,15 +54,19 @@ namespace TensorSharp.Runtime.Grammar
         /// A string character excludes the raw control characters (U+0000-U+001F,
         /// U+007F) that RFC 8259 requires to be escaped - the same class llama.cpp's
         /// json.gbnf uses. Without it a model could put a literal newline inside a
-        /// string and the "constrained" output would not parse.</summary>
+        /// string and the "constrained" output would not parse. The escape of half a
+        /// surrogate pair goes on to the other half: no text can hold one alone.
+        /// A number ends somewhere, for a model that does not find its end, but not
+        /// before a 128-bit integer does or the digits of a decimal.</summary>
         public const string JsonObjectGrammar = @"
 root   ::= object
 value  ::= object | array | string | number | boolean | null
 object ::= ""{"" ws ( string "":"" ws value ("","" ws string "":"" ws value)* )? ""}"" ws
 array  ::= ""["" ws ( value ("","" ws value)* )? ""]"" ws
 string ::= ""\"""" char* ""\"""" ws
-char   ::= [^""\\\x7F\x00-\x1F] | ""\\"" ([""\\bfnrt/] | ""u"" [0-9a-fA-F]{4})
-number ::= ""-""? ([0-9] | [1-9] [0-9]{0,15}) (""."" [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})? ws
+char   ::= [^""\\\x7F\x00-\x1F] | ""\\"" ([""\\bfnrt/] | ""u"" unit)
+unit   ::= [0-9a-cA-CefEF] [0-9a-fA-F]{3} | [dD] ([0-7] [0-9a-fA-F]{2} | [89abAB] [0-9a-fA-F]{2} ""\\u"" [dD] [c-fC-F] [0-9a-fA-F]{2})
+number ::= ""-""? ([0-9] | [1-9] [0-9]{0,38}) (""."" [0-9]{1,28})? ([eE] [-+]? [0-9]{1,3})? ws
 boolean::= (""true"" | ""false"") ws
 null   ::= ""null"" ws
 ws     ::= [ \t\n]{0,20}
@@ -74,8 +79,9 @@ value  ::= object | array | string | number | boolean | null
 object ::= ""{"" ws ( string "":"" ws value ("","" ws string "":"" ws value)* )? ""}"" ws
 array  ::= ""["" ws ( value ("","" ws value)* )? ""]"" ws
 string ::= ""\"""" char* ""\"""" ws
-char   ::= [^""\\\x7F\x00-\x1F] | ""\\"" ([""\\bfnrt/] | ""u"" [0-9a-fA-F]{4})
-number ::= ""-""? ([0-9] | [1-9] [0-9]{0,15}) (""."" [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})? ws
+char   ::= [^""\\\x7F\x00-\x1F] | ""\\"" ([""\\bfnrt/] | ""u"" unit)
+unit   ::= [0-9a-cA-CefEF] [0-9a-fA-F]{3} | [dD] ([0-7] [0-9a-fA-F]{2} | [89abAB] [0-9a-fA-F]{2} ""\\u"" [dD] [c-fC-F] [0-9a-fA-F]{2})
+number ::= ""-""? ([0-9] | [1-9] [0-9]{0,38}) (""."" [0-9]{1,28})? ([eE] [-+]? [0-9]{1,3})? ws
 boolean::= (""true"" | ""false"") ws
 null   ::= ""null"" ws
 ws     ::= [ \t\n]{0,20}
@@ -102,9 +108,15 @@ ws     ::= [ \t\n]{0,20}
 
             using (doc)
             {
-                var ctx = new CompileContext(doc.RootElement);
-                string rootRef = ctx.Visit(doc.RootElement, "root");
-                return ctx.Emit(rootRef);
+                try
+                {
+                    var ctx = new CompileContext(doc.RootElement);
+                    return ctx.Emit(ctx.VisitDocument());
+                }
+                catch (InsufficientExecutionStackException)
+                {
+                    throw new GrammarParseException("response_format schema refers or nests too deep for a grammar");
+                }
             }
         }
 
@@ -128,24 +140,48 @@ ws     ::= [ \t\n]{0,20}
 
         private sealed class CompileContext
         {
-            private readonly JsonElement _documentRoot;
+            private readonly JsonReferences _references;
             private readonly Dictionary<string, string> _rules = new(StringComparer.Ordinal);
-            private readonly Dictionary<string, string> _refCache = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, string> _visited = new(StringComparer.Ordinal);
+            private readonly HashSet<string> _begun = new(StringComparer.Ordinal);
+            private readonly Dictionary<(string Reference, bool Infer), string[]?> _types = new();
             private readonly HashSet<string> _emitted = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, string?> _patternRules = new(StringComparer.Ordinal);
             private int _counter;
 
-            public CompileContext(JsonElement documentRoot) => _documentRoot = documentRoot;
+            /// <summary>The most copies that one count, and all of a schema's together with its patterns, are written out to.
+            /// Small counts have some of their own: five long texts leave the list of three behind them its length.</summary>
+            private const int MostCopiesOfOne = 100_000, MostCopies = 500_000, SmallCount = 1_000, MostCopiesOfSmallOnes = 400_000;
+            private const int MostPatternAlternatives = 150_000;
+            private readonly RegexToGbnf.Effort _patternEffort = new();
+            private int _copies;
+
+            /// <summary>The most characters that a schema's rules, and all that is looked at on the way to them, may come to.
+            /// A schema of 4,900 properties comes to 400,000; definitions that refer to one another several times in every member
+            /// would never end.</summary>
+            private const int MostText = 16_000_000;
+            private long _text;
+
+            private void Spend(long characters)
+            {
+                if ((_text += characters) > MostText)
+                    throw new GrammarParseException("response_format schema is too large for a grammar");
+            }
+
+            private int CopiesLeft =>
+                Math.Max(MostCopies - _copies, Math.Clamp(MostCopies + MostCopiesOfSmallOnes - _copies, 0, SmallCount));
+
+            public CompileContext(JsonElement documentRoot) => _references = new(documentRoot);
+
+            /// <summary>The rule of the document. One that may be an object is offered as nothing else, and so is one whose schema leaves no value:
+            /// a reply that is none is refused.</summary>
+            public string VisitDocument() =>
+                AllTypesOf(_references.Root, infer: false) is [] ? Primitive("object-any") : Visit(_references.Root, "document", ["object"]);
 
             public string Emit(string rootRule)
             {
-                var sb = new StringBuilder();
-                // Emit `root ::= <rule>` as an alias rather than inlining the
-                // rule's body under the name "root". Inlining drops the original
-                // name, and a recursive schema ($defs/node whose child is a node)
-                // still references it -- leaving a dangling non-terminal that
-                // parses fine but can never be entered.
-                if (rootRule != "root")
-                    sb.Append("root ::= ").AppendLine(rootRule);
+                // `root` is an alias: a schema that lies in itself refers to its rule by name.
+                var sb = new StringBuilder("root ::= ").AppendLine(rootRule);
                 foreach (var kv in _rules)
                     sb.Append(kv.Key).Append(" ::= ").AppendLine(kv.Value);
                 return sb.ToString();
@@ -153,17 +189,21 @@ ws     ::= [ \t\n]{0,20}
 
             private string AddRule(string name, string body)
             {
+                Spend(name.Length + body.Length);
                 string unique = name;
-                while (_rules.ContainsKey(unique) && _rules[unique] != body)
+                // (What stands in the rule of a schema that is still being compiled is not its own.)
+                while (_rules.TryGetValue(unique, out string? other) && (other != body || _begun.Contains(unique)))
                     unique = $"{name}-{_counter++}";
                 _rules[unique] = body;
                 return unique;
             }
 
-            private string Sanitize(string name)
+            /// <summary>The part of a rule's name that comes from the schema: a name holds those of all that it lies in, so of a
+            /// long one the beginning.</summary>
+            private static string Sanitize(string name)
             {
-                var sb = new StringBuilder(name.Length);
-                foreach (char c in name)
+                var sb = new StringBuilder();
+                foreach (char c in name.AsSpan(0, Math.Min(name.Length, 64)))
                     sb.Append(char.IsLetterOrDigit(c) || c == '-' ? c : '-');
                 string s = sb.ToString().Trim('-');
                 if (s.Length == 0) s = "x";
@@ -187,16 +227,38 @@ ws     ::= [ \t\n]{0,20}
                             _rules["string"] = "\"\\\"\" char* \"\\\"\" ws";
                             break;
                         case "char":
-                            _rules["char"] = "[^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" [0-9a-fA-F]{4})";
+                            _rules["char"] = "[^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" unit)";
+                            _rules["unit"] = "[0-9a-cA-CefEF] [0-9a-fA-F]{3} | [dD] ([0-7] [0-9a-fA-F]{2} | " +
+                                "[89abAB] [0-9a-fA-F]{2} \"\\\\u\" [dD] [c-fC-F] [0-9a-fA-F]{2})";
                             break;
-                        case "integer":
-                            Primitive("ws");
-                            _rules["integer"] = "\"-\"? ([0-9] | [1-9] [0-9]{0,15}) ws";
+                        case "digits":
+                            _rules["digits"] = "[0-9] | [1-9] [0-9]{0,38}";
                             break;
-                        case "number":
-                            Primitive("ws");
-                            _rules["number"] =
-                                "\"-\"? ([0-9] | [1-9] [0-9]{0,15}) (\".\" [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})? ws";
+                        case "fraction":
+                            _rules["fraction"] = "(\".\" [0-9]{1,28})? ([eE] [-+]? [0-9]{1,3})?";
+                            break;
+                        case "integer" or "integer-from-0":
+                            _rules[name] = $"{(name == "integer" ? "\"-\"? " : "")}{Primitive("digits")} {Primitive("ws")}";
+                            break;
+                        case "number" or "number-from-0":
+                            _rules[name] = $"{(name == "number" ? "\"-\"? " : "")}{Primitive("digits")} {Primitive("fraction")} {Primitive("ws")}";
+                            break;
+                        case "date":
+                            Text("[0-9]{4} \"-\" [0-9]{2} \"-\" [0-9]{2}");
+                            break;
+                        case "time":
+                            // RFC 3339 asks for the offset, but a time of day seldom has one, and not every validator takes it.
+                            Text("[0-9]{2} \":\" [0-9]{2} \":\" [0-9]{2} (\".\" [0-9]{1,9})? " +
+                                 "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})?");
+                            break;
+                        case "date-time":
+                            Text("[0-9]{4} \"-\" [0-9]{2} \"-\" [0-9]{2} \"T\" " +
+                                 "[0-9]{2} \":\" [0-9]{2} \":\" [0-9]{2} (\".\" [0-9]{1,9})? " +
+                                 "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})");
+                            break;
+                        case "uuid":
+                            Text("[0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" " +
+                                 "[0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12}");
                             break;
                         case "boolean":
                             Primitive("ws");
@@ -230,13 +292,15 @@ ws     ::= [ \t\n]{0,20}
                     }
                 }
                 return name;
+
+                void Text(string content) => _rules[name] = $"\"\\\"\" {content} \"\\\"\" {Primitive("ws")}";
             }
 
             /// <summary>Compile <paramref name="schema"/>, returning the rule name that matches it.</summary>
-            public string Visit(JsonElement schema, string name)
+            /// <param name="around">The types that the schema around it names: a part of that one often names none.</param>
+            public string Visit(JsonElement schema, string name, string[]? around = null)
             {
-                if (schema.ValueKind == JsonValueKind.True || schema.ValueKind == JsonValueKind.Undefined)
-                    return Primitive("value");
+                RuntimeHelpers.EnsureSufficientExecutionStack();   // (thousands of definitions, each a reference to the next)
                 if (schema.ValueKind == JsonValueKind.False)
                 {
                     // Matches nothing. Represent as an unsatisfiable rule so the
@@ -244,202 +308,468 @@ ws     ::= [ \t\n]{0,20}
                     return AddRule(Sanitize(name), "\"\\u0000\"");
                 }
                 if (schema.ValueKind != JsonValueKind.Object)
-                    return Primitive("value");
-
-                if (schema.TryGetProperty("$ref", out JsonElement refEl) && refEl.ValueKind == JsonValueKind.String)
-                    return VisitRef(refEl.GetString()!, name);
-
-                if (schema.TryGetProperty("const", out JsonElement constEl))
-                    return AddRule(Sanitize(name), LiteralOf(constEl) + " " + Primitive("ws"));
-
-                if (schema.TryGetProperty("enum", out JsonElement enumEl) &&
-                    enumEl.ValueKind == JsonValueKind.Array && enumEl.GetArrayLength() > 0)
-                {
-                    var alts = enumEl.EnumerateArray().Select(LiteralOf);
-                    return AddRule(Sanitize(name), "(" + string.Join(" | ", alts) + ") " + Primitive("ws"));
-                }
-
-                if (TryVisitCombinator(schema, name, out string combined))
-                    return combined;
-
-                string? type = ReadType(schema, out string[]? unionTypes);
-                if (unionTypes != null)
-                {
-                    var alts = new List<string>();
-                    foreach (string t in unionTypes)
-                        alts.Add(VisitTyped(schema, t, $"{name}-{t}"));
-                    return AddRule(Sanitize(name), string.Join(" | ", alts));
-                }
-
-                if (type == null)
-                {
-                    // No type keyword: infer from the shape-bearing keywords, else
-                    // accept any value.
-                    if (schema.TryGetProperty("properties", out _) ||
-                        schema.TryGetProperty("required", out _) ||
-                        schema.TryGetProperty("additionalProperties", out _))
-                        type = "object";
-                    else if (schema.TryGetProperty("items", out _) ||
-                             schema.TryGetProperty("prefixItems", out _))
-                        type = "array";
-                    else
-                        return Primitive("value");
-                }
-
-                return VisitTyped(schema, type, name);
+                    return OfTypes(around, name, (type, name) => VisitTyped([], type, name));
+                if (ReferenceOf(schema) is string reference)
+                    return VisitRef(reference, around, name);
+                // An object that is closed around properties of its own (every checked schema's is) is compiled from them: the
+                // others only narrow what they describe, which StructuredOutputValidator does not check either.
+                return !IsClosed(schema) && (Members(schema, "allOf").Count > 0 || Statements(schema) > 1)
+                    ? VisitTogether([schema], name, around) : VisitAlone(schema, name, around);
             }
 
-            private bool TryVisitCombinator(JsonElement schema, string name, out string rule)
+            /// <summary>The rule of a schema that says one thing of its values: which they are, what alternatives they have, or how those of its
+            /// type look.</summary>
+            private string VisitAlone(JsonElement schema, string name, string[]? around)
             {
-                rule = string.Empty;
-                foreach (string key in new[] { "anyOf", "oneOf" })
-                {
-                    if (schema.TryGetProperty(key, out JsonElement arr) &&
-                        arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
-                    {
-                        var alts = new List<string>();
-                        int i = 0;
-                        foreach (JsonElement sub in arr.EnumerateArray())
-                            alts.Add(Visit(sub, $"{name}-{i++}"));
-                        // oneOf is compiled as anyOf: enforcing "exactly one"
-                        // needs negation, which a CFG cannot express. Being
-                        // permissive here is the safe direction.
-                        rule = AddRule(Sanitize(name), string.Join(" | ", alts));
-                        return true;
-                    }
-                }
+                string[]? types = TypesOf(schema, around);
+                if (TryVisitListed([schema], name, types, out string rule)) return rule;
+                if (VariantsOf(schema).Count > 0) return VisitVariants(schema, name, types);
+                // No type keyword: infer from the shape-bearing keywords, else
+                // accept any value.
+                return OfTypes(types ?? InferredTypesOf(schema), name, (type, name) => VisitTyped([schema], type, name));
+            }
 
-                if (schema.TryGetProperty("allOf", out JsonElement all) &&
-                    all.ValueKind == JsonValueKind.Array && all.GetArrayLength() > 0)
-                {
-                    // Shallow merge: union the properties and required lists of
-                    // the object-shaped members. Anything else falls back to the
-                    // first member, which is a superset of the intersection.
-                    var merged = MergeAllOf(all);
-                    if (merged != null)
+            /// <summary>
+            /// The rule of a value that every one of <paramref name="schemas"/> describes, type by type: an object has the properties that any of them
+            /// names and a list their items, each as all of them describe it, and a text or a number keeps the bounds of all. Where only one
+            /// says anything the rule is its own, which may be that of the definition that this one lies in. (What is put together may lie in
+            /// itself without a reference that says so: it goes by its text.)
+            /// </summary>
+            private string VisitTogether(List<JsonElement> schemas, string name, string[]? around) =>
+                VisitOnce($"{string.Join(' ', around ?? [])}\n{string.Join('\n', schemas.Select(schema => schema.GetRawText()))}", Sanitize(name),
+                    name => PutTogether(schemas, name, around));
+
+            private string PutTogether(List<JsonElement> schemas, string name, string[]? around)
+            {
+                string[]? types = Within(AllTypes(infer: false), around) ?? AllTypes(infer: true);
+                var parts = new OrderedDictionary<string, (JsonElement Schema, JsonElement Described)>(StringComparer.Ordinal);
+                if (!schemas.TrueForAll(schema => TryGather(schema, parts, 0)))
+                    return OfTypes(types, name, (type, name) => VisitTyped([], type, name));
+
+                List<(JsonElement Schema, JsonElement Described)> saying = parts.Values.Where(part => Statements(part.Described) > 0).ToList();
+                List<JsonElement> described = saying.ConvertAll(part => part.Described);
+                if (TryVisitListed(described, name, types, out string rule)) return rule;
+                if (saying is [(JsonElement one, JsonElement alone)] && Statements(alone) == 1)
+                    return ReferenceOf(one) is string reference ? VisitRef(reference, types, name) : VisitAlone(alone, name, types);
+                return OfTypes(types, name, (type, name) => type == "object" ? VisitObjects(schemas, name) : VisitTyped(described, type, name));
+
+                string[]? AllTypes(bool infer) => schemas.Select(schema => AllTypesOf(schema, infer)).Aggregate((string[]?)null, Both);
+            }
+
+            /// <summary>The rule of a value of one of <paramref name="types"/>; of any, where these are not known.</summary>
+            private string OfTypes(string[]? types, string name, Func<string, string, string> visit) =>
+                types is null or [] ? Primitive("value") : types is [string only] ? visit(only, name)
+                    : AddRule(Sanitize(name), string.Join(" | ", types.Select(type => visit(type, $"{name}-{type}"))));
+
+            /// <summary>The rule of a schema's alternatives. <c>oneOf</c> is compiled as <c>anyOf</c>: enforcing "exactly one" needs negation, which a
+            /// CFG cannot express. Being permissive here is the safe direction.</summary>
+            private string VisitVariants(JsonElement schema, string name, string[]? types)
+            {
+                List<JsonElement> variants = VariantsOf(schema);
+                // (A variant of another type than the schema is none: null of a document, which is an object.)
+                List<JsonElement> possible = variants.FindAll(variant => Both(AllTypesOf(variant, infer: false), types) is not []);
+                if (possible.Count > 0)
+                    variants = possible;
+                return AddRule(Sanitize(name), string.Join(" | ", variants.Select((variant, i) => Visit(variant, $"{name}-{i}", types))));
+            }
+
+            /// <summary>The alternatives that a schema's rule is made of. Beside the properties of a closed object that is an <c>anyOf</c> whose
+            /// variants have some of their own: the check of the reply takes those, too.</summary>
+            private List<JsonElement> VariantsOf(JsonElement schema)
+            {
+                List<JsonElement> variants = Members(schema, "anyOf");
+                if (IsClosed(schema))
+                    return variants.Exists(variant => TryDescribed(variant, out variant) && HasProperties(variant)) ? variants : new();
+                return variants.Count > 0 ? variants : Members(schema, "oneOf");
+            }
+
+            /// <summary>
+            /// The rule of a value that at least one of <paramref name="schemas"/> lists (<c>enum</c>, <c>const</c>): of the values that are in
+            /// every list and of <paramref name="types"/>, as OpenAPI's nullable strings list null beside the type "string", and as what
+            /// extends a definition lists one of its values. Where that leaves none, of all of the first list.
+            /// </summary>
+            private bool TryVisitListed(List<JsonElement> schemas, string name, string[]? types, out string rule)
+            {
+                List<JsonElement>? first = null, valid = null;
+                foreach (JsonElement schema in schemas)
+                    foreach (List<JsonElement> list in new[] { schema.TryGetProperty("const", out JsonElement value) ? new() { value } : new(), Members(schema, "enum") })
                     {
-                        rule = VisitMergedObject(merged, name);
-                        return true;
+                        if (list.Count == 0) continue;
+                        Spend(list.Count + (valid?.Count ?? 0));
+                        HashSet<string>? texts = first == null ? null : list.Select(TextOf).ToHashSet(StringComparer.Ordinal);
+                        valid = texts == null ? list : valid!.FindAll(known => known.ValueKind is JsonValueKind.Object or JsonValueKind.Array || texts.Contains(TextOf(known)));
+                        first ??= list;
                     }
-                    rule = Visit(all[0], name);
+                rule = string.Empty;
+                if (first == null) return false;
+                valid = valid!.FindAll(known => IsOf(known, types));
+                rule = AddRule(Sanitize(name), $"({string.Join(" | ", (valid.Count > 0 ? valid : first).Select(LiteralOf))}) {Primitive("ws")}");
+                return true;
+
+                // (1 and 1.0 are one value.)
+                static string TextOf(JsonElement value) =>
+                    value.ValueKind == JsonValueKind.Number ? JsonText.ValueOf(value) : JsonText.Of(value);
+            }
+
+            /// <summary>Adds the schemas that hold together where this one does: what it refers to, and the parts of its <c>allOf</c>. False where
+            /// that goes on without an end. (A property's schemas, and definitions that build on one another, name the same part several times.)</summary>
+            private bool TryGather(JsonElement schema, OrderedDictionary<string, (JsonElement Schema, JsonElement Described)> parts, int depth)
+            {
+                Spend(32);
+                if (depth > MostParts) return false;
+                if (!TryDescribed(schema, out JsonElement described) || described.ValueKind != JsonValueKind.Object) return true;
+                string text = described.GetRawText();
+                Spend(text.Length);
+                return !parts.TryAdd(text, (schema, described)) || IsClosed(described) ||
+                    Members(described, "allOf").TrueForAll(part => TryGather(part, parts, depth + 1));
+            }
+
+            /// <summary>How many things a schema says of its values besides their types: what its own keywords say is one, and each keyword
+            /// that offers alternatives, or properties for some values only, says another.</summary>
+            private static int Statements(JsonElement schema)
+            {
+                if (IsClosed(schema)) return 1;
+                bool own = false, conditional = false, any = false, one = false;
+                foreach (JsonProperty keyword in schema.EnumerateObject())
+                    switch (keyword.Name)
+                    {
+                        case "properties":
+                            own |= HasProperties(schema);
+                            break;
+                        case "required":
+                            own |= Members(schema, "required").Count > 0;
+                            break;
+                        case "additionalProperties":
+                            own |= keyword.Value.ValueKind == JsonValueKind.False;
+                            break;
+                        case "enum" or "const" or "items" or "prefixItems" or "minItems" or "maxItems" or "minLength" or "maxLength" or "pattern" or "format"
+                            or "minimum" or "maximum" or "exclusiveMinimum" or "exclusiveMaximum":
+                            own = true;
+                            break;
+                        case "anyOf":
+                            any = Members(schema, "anyOf").Count > 0;
+                            break;
+                        case "oneOf":
+                            one = Members(schema, "oneOf").Count > 0;
+                            break;
+                        case "then" or "else" or "dependentSchemas":
+                            conditional = true;
+                            break;
+                    }
+                return new[] { own, conditional, any, one }.Count(says => says);
+            }
+
+            /// <summary>The members of a keyword that is a list.</summary>
+            private static List<JsonElement> Members(JsonElement schema, string keyword) =>
+                schema.TryGetProperty(keyword, out JsonElement list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().ToList() : new();
+
+            private static bool HasProperties(JsonElement schema) => schema.ValueKind == JsonValueKind.Object &&
+                schema.TryGetProperty("properties", out JsonElement own) && own.ValueKind == JsonValueKind.Object && own.EnumerateObject().Any();
+
+            /// <summary>Whether an object has the properties that this schema names, and no others.</summary>
+            private static bool IsClosed(JsonElement schema) => HasProperties(schema) &&
+                schema.TryGetProperty("additionalProperties", out JsonElement others) && others.ValueKind == JsonValueKind.False;
+
+            /// <summary>What several schemas say of one object: its properties, in the order in which they come up, which of them it has to
+            /// have, the names of those that it has for some values only (<c>then</c>, <c>else</c>, <c>dependentSchemas</c>), and whether it has
+            /// no others.</summary>
+            private sealed class ObjectParts
+            {
+                public OrderedDictionary<string, PropertyParts> Properties { get; init; } = new(StringComparer.Ordinal);
+                public HashSet<string> Required { get; init; } = new(StringComparer.Ordinal);
+                public HashSet<string> Conditional { get; init; } = new(StringComparer.Ordinal);
+                public bool Closed { get; set; }
+                public int Size => 32 * Properties.Count + Required.Count + Conditional.Count;
+                public ObjectParts Copy() => new()
+                {
+                    Properties = new(Properties, StringComparer.Ordinal), Required = new(Required, StringComparer.Ordinal), Conditional = new(Conditional, StringComparer.Ordinal),
+                    Closed = Closed,
+                };
+            }
+
+            /// <summary>The different schemas of one property by their text, and its rule once there is one: alternatives share what they have in common.</summary>
+            private sealed class PropertyParts(OrderedDictionary<string, JsonElement> schemas)
+            {
+                public readonly OrderedDictionary<string, JsonElement> Schemas = schemas;
+                public string? Rule;
+            }
+
+            /// <summary>The most alternatives that the unions of an object are multiplied out to, and how deep its parts are followed.</summary>
+            private const int MostAlternatives = 64, MostParts = 32;
+
+            /// <summary>
+            /// The rule of an object that every one of <paramref name="schemas"/> describes. Where what they say cannot be written out it is any
+            /// object: one with the properties of some would leave out those of the others.
+            /// </summary>
+            private string VisitObjects(List<JsonElement> schemas, string name)
+            {
+                var objects = new List<ObjectParts> { new() };
+                if (!schemas.TrueForAll(schema => TryAddTo(ref objects, schema, 0)) || objects.Count == 0)
+                    return Primitive("object-any");
+                return AddRule(Sanitize(name), string.Join(" | ", objects.Select(RuleOf).Distinct()));
+
+                string RuleOf(ObjectParts parts)
+                {
+                    if (parts.Properties.Count == 0) return AnyObject(parts.Closed, name);
+                    List<(string Name, string Rule, bool Required)> properties = parts.Properties.Select(property => (property.Key,
+                        property.Value.Rule ??= VisitAll(property.Value.Schemas, $"{Sanitize(name)}-{Sanitize(property.Key)}"), parts.Required.Contains(property.Key))).ToList();
+                    properties.AddRange(Undescribed(parts.Required, required: true));
+                    properties.AddRange(Undescribed(parts.Conditional.Except(parts.Required), required: false));
+                    return BuildObjectRule(properties, name);
+
+                    IEnumerable<(string, string, bool)> Undescribed(IEnumerable<string> names, bool required) =>
+                        names.Where(one => !parts.Properties.ContainsKey(one)).Select(one => (one, Primitive("value"), required));
+                }
+            }
+
+            /// <summary>The rule of a value that all of <paramref name="schemas"/> describe, with their texts. One has one rule for all that extend
+            /// the same definition.</summary>
+            private string VisitAll(OrderedDictionary<string, JsonElement> schemas, string name) =>
+                schemas.Count > 1 ? VisitTogether(schemas.Values.ToList(), name, null)
+                    : VisitOnce(schemas.GetAt(0).Key, Sanitize(name), name => Visit(schemas.GetAt(0).Value, name));
+
+            /// <summary>
+            /// Adds to every one of <paramref name="objects"/> what <paramref name="schema"/> says of an object: its own properties, those of its
+            /// <c>allOf</c> (a definition that is built on another, and that one on a third), and for each member of a union an object of its own;
+            /// for one that allows none, none. False where that is not all it says, or has no end.
+            /// </summary>
+            private bool TryAddTo(ref List<ObjectParts> objects, JsonElement schema, int depth)
+            {
+                Spend(32);
+                if (depth > MostParts || !TryDescribed(schema, out schema)) return false;
+                if (schema.ValueKind != JsonValueKind.Object) return schema.ValueKind == JsonValueKind.True;
+                if ((TypesOf(schema, null) ?? InferredTypesOf(schema))?.Contains("object") == false)
+                {
+                    objects = new();
                     return true;
                 }
-
-                return false;
-            }
-
-            private sealed class MergedObject
-            {
-                public readonly List<(string Name, JsonElement Schema)> Properties = new();
-                public readonly HashSet<string> Required = new(StringComparer.Ordinal);
-                public bool AllowAdditional = true;
-            }
-
-            private MergedObject? MergeAllOf(JsonElement all)
-            {
-                var m = new MergedObject();
-                foreach (JsonElement sub in all.EnumerateArray())
-                {
-                    JsonElement s = sub;
-                    if (s.ValueKind == JsonValueKind.Object &&
-                        s.TryGetProperty("$ref", out JsonElement r) && r.ValueKind == JsonValueKind.String)
+                bool closed = IsClosed(schema);
+                foreach (JsonProperty keyword in schema.EnumerateObject())
+                    switch (keyword.Name)
                     {
-                        if (!TryResolveRef(r.GetString()!, out s)) return null;
+                        case "enum" or "const":
+                            return false;
+                        case "properties" when keyword.Value.ValueKind == JsonValueKind.Object:
+                            foreach (JsonProperty property in keyword.Value.EnumerateObject())
+                            {
+                                string text = property.Value.GetRawText();
+                                foreach (ObjectParts parts in objects)
+                                {
+                                    var known = parts.Properties.GetValueOrDefault(property.Name)?.Schemas;
+                                    Spend(text.Length / objects.Count + 32L * (1 + (known?.Count ?? 0)));
+                                    if (known?.ContainsKey(text) == true) continue;
+                                    parts.Properties[property.Name] = new(new(known ?? new()) { [text] = property.Value });
+                                }
+                            }
+                            break;
+                        case "additionalProperties" when keyword.Value.ValueKind == JsonValueKind.False:
+                            foreach (ObjectParts parts in objects) parts.Closed = true;
+                            break;
+                        case "required":
+                            foreach (JsonElement required in Members(schema, "required").Where(required => required.ValueKind == JsonValueKind.String))
+                                foreach (ObjectParts parts in objects)
+                                {
+                                    Spend(1);
+                                    parts.Required.Add(required.GetString()!);
+                                }
+                            break;
+                        case "allOf" when !closed:
+                            foreach (JsonElement part in Members(schema, "allOf"))
+                                if (!TryAddTo(ref objects, part, depth + 1)) return false;
+                            break;
+                        case "anyOf" or "oneOf" when !closed && Members(schema, keyword.Name) is { Count: > 0 } variants:
+                            var alternatives = new List<ObjectParts>();
+                            foreach (JsonElement variant in variants)
+                            {
+                                Spend(32 + objects.Sum(parts => (long)parts.Size));
+                                List<ObjectParts> these = objects.ConvertAll(parts => parts.Copy());
+                                if (!TryAddTo(ref these, variant, depth + 1) || alternatives.Count + these.Count > MostAlternatives) return false;
+                                alternatives.AddRange(these);
+                            }
+                            objects = alternatives;
+                            break;
+                        case "then" or "else" when !closed:
+                            AddConditional(objects, keyword.Value);
+                            break;
+                        case "dependentSchemas" when !closed && keyword.Value.ValueKind == JsonValueKind.Object:
+                            foreach (JsonProperty dependent in keyword.Value.EnumerateObject())
+                                AddConditional(objects, dependent.Value);
+                            break;
                     }
-                    if (s.ValueKind != JsonValueKind.Object) return null;
-                    if (s.TryGetProperty("properties", out JsonElement props) &&
-                        props.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (JsonProperty p in props.EnumerateObject())
-                            m.Properties.Add((p.Name, p.Value));
-                    }
-                    if (s.TryGetProperty("required", out JsonElement req) &&
-                        req.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (JsonElement e in req.EnumerateArray())
-                            if (e.ValueKind == JsonValueKind.String) m.Required.Add(e.GetString()!);
-                    }
-                    if (s.TryGetProperty("additionalProperties", out JsonElement ap) &&
-                        ap.ValueKind == JsonValueKind.False)
-                        m.AllowAdditional = false;
-                }
-                return m.Properties.Count > 0 ? m : null;
-            }
-
-            private string VisitMergedObject(MergedObject m, string name)
-            {
-                var props = m.Properties
-                    .Select(p => (p.Name, p.Schema, Required: m.Required.Contains(p.Name)))
-                    .ToList();
-                return BuildObjectRule(props, m.AllowAdditional, name);
-            }
-
-            private string VisitRef(string reference, string name)
-            {
-                if (_refCache.TryGetValue(reference, out string? cached))
-                    return cached;
-
-                if (!TryResolveRef(reference, out JsonElement target))
-                    return Primitive("value");
-
-                // Reserve the rule name BEFORE recursing so a self-referential
-                // schema ($defs/node with a child of the same type) terminates:
-                // the nested $ref hits _refCache and emits this name instead of
-                // descending forever.
-                string ruleName = Sanitize(reference.Substring(reference.LastIndexOf('/') + 1));
-                if (ruleName == "root" || _rules.ContainsKey(ruleName))
-                    ruleName = $"{ruleName}-{_counter++}";
-                _refCache[reference] = ruleName;
-                _rules[ruleName] = Primitive("value");     // placeholder, replaced below
-
-                // The definition compiles to its own rule and this one aliases
-                // it, so the name stays a stable target for recursive references.
-                string body = Visit(target, ruleName + "-def");
-                _rules[ruleName] = body == ruleName ? Primitive("value") : body;
-                return ruleName;
-            }
-
-            private bool TryResolveRef(string reference, out JsonElement target)
-            {
-                target = default;
-                if (!reference.StartsWith("#", StringComparison.Ordinal)) return false;
-                JsonElement cur = _documentRoot;
-                foreach (string rawPart in reference.TrimStart('#').Split('/', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string part = rawPart.Replace("~1", "/").Replace("~0", "~");
-                    if (cur.ValueKind != JsonValueKind.Object || !cur.TryGetProperty(part, out cur))
-                        return false;
-                }
-                target = cur;
                 return true;
             }
 
-            private static string? ReadType(JsonElement schema, out string[]? union)
+            /// <summary>The names of the properties of which a schema speaks that holds for some objects only. When it does is not modelled, so an
+            /// object may have them, with any value.</summary>
+            private void AddConditional(List<ObjectParts> objects, JsonElement schema)
             {
-                union = null;
-                if (!schema.TryGetProperty("type", out JsonElement t)) return null;
-                if (t.ValueKind == JsonValueKind.String) return t.GetString();
-                if (t.ValueKind == JsonValueKind.Array)
-                {
-                    var list = t.EnumerateArray()
-                        .Where(e => e.ValueKind == JsonValueKind.String)
-                        .Select(e => e.GetString()!)
-                        .ToArray();
-                    if (list.Length == 1) return list[0];
-                    if (list.Length > 1) { union = list; return null; }
-                }
-                return null;
+                if (!TryDescribed(schema, out schema) || schema.ValueKind != JsonValueKind.Object) return;
+                IEnumerable<string> names = Members(schema, "required").Where(name => name.ValueKind == JsonValueKind.String).Select(name => name.GetString()!);
+                if (HasProperties(schema)) names = names.Concat(schema.GetProperty("properties").EnumerateObject().Select(property => property.Name));
+                foreach (string name in names)
+                    foreach (ObjectParts parts in objects)
+                    {
+                        Spend(1);
+                        parts.Conditional.Add(name);
+                    }
             }
 
-            private string VisitTyped(JsonElement schema, string type, string name)
+            private static string? ReferenceOf(JsonElement schema) =>
+                schema.ValueKind == JsonValueKind.Object && schema.TryGetProperty("$ref", out JsonElement reference) && reference.ValueKind == JsonValueKind.String
+                    ? reference.GetString() : null;
+
+            /// <summary>What a schema that is a reference refers to, however many times over; false where that is nothing.</summary>
+            private bool TryDescribed(JsonElement schema, out JsonElement described)
             {
+                described = schema;
+                for (int hops = 0; ReferenceOf(described) is string reference; hops++)
+                    if (hops == 32 || !_references.TryResolve(reference, out described)) return false;
+                return true;
+            }
+
+            private string VisitRef(string reference, string[]? around, string name)
+            {
+                if (!_references.TryResolve(reference, out JsonElement target))
+                    return OfTypes(around, name, (type, name) => VisitTyped([], type, name));
+                // The types around a reference hold for the definition, too. One that allows no others has one rule for all.
+                bool narrower = around != null && !(AllTypesOf(target, infer: false) is { } own && InBoth(own, around).SequenceEqual(own));
+                // (Under a name of its own: a definition may be called "String" or "Value", as rules here are.)
+                return VisitOnce(narrower ? $"{reference} {string.Join(' ', around!)}" : reference, "def-" + Sanitize(reference.Substring(reference.LastIndexOf('/') + 1)),
+                    name => Visit(target, name, narrower ? around : null));
+            }
+
+            /// <summary>The rule of a schema that may lie in itself, by what stands for that schema: a reference, or its text.</summary>
+            private string VisitOnce(string key, string name, Func<string, string> visit)
+            {
+                Spend(key.Length);
+                if (_visited.TryGetValue(key, out string? known))
+                    return known;
+
+                // Reserve the rule name BEFORE recursing so a self-referential
+                // schema ($defs/node with a child of the same type) terminates:
+                // the nested $ref hits _visited and emits this name instead of
+                // descending forever.
+                while (_rules.ContainsKey(name))
+                    name = $"{name}-{_counter++}";
+                _visited[key] = name;
+                _rules[name] = Primitive("value");     // placeholder, replaced below
+                _begun.Add(name);
+
+                // The definition compiles to its own rule and this one aliases
+                // it, so the name stays a stable target for recursive references.
+                string body = visit(name + "-def");
+                _rules[name] = body == name ? Primitive("value") : body;
+                _begun.Remove(name);
+                return name;
+            }
+
+            private static bool IsOf(JsonElement value, string[]? types)
+            {
+                return types == null || types.Any(type => type switch
+                {
+                    "string" => value.ValueKind == JsonValueKind.String,
+                    "number" => value.ValueKind == JsonValueKind.Number,
+                    "integer" => value.ValueKind == JsonValueKind.Number && JsonText.IsWhole(value),
+                    "boolean" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+                    "null" => value.ValueKind == JsonValueKind.Null,
+                    "object" => value.ValueKind == JsonValueKind.Object,
+                    "array" => value.ValueKind == JsonValueKind.Array,
+                    _ => true,
+                });
+            }
+
+            /// <summary>The types of a schema's values: those that it names, of them the ones that the schema around it allows too, or
+            /// where it names none those of that one. Null for any.</summary>
+            private static string[]? TypesOf(JsonElement schema, string[]? around) => Within(OwnTypesOf(schema), around);
+
+            private static string[]? Within(string[]? own, string[]? around) =>
+                own is null or [] ? around : InBoth(own, around) is { Length: > 0 } both ? both : own;
+
+            /// <summary>The types that a schema names; none where one of them is no type of JSON.</summary>
+            private static string[] OwnTypesOf(JsonElement schema)
+            {
+                if (!schema.TryGetProperty("type", out JsonElement type)) return [];
+                List<JsonElement> named = type.ValueKind == JsonValueKind.String ? new() { type } : Members(schema, "type");
+                return named.TrueForAll(one => one.ValueKind == JsonValueKind.String &&
+                    one.GetString() is "object" or "array" or "string" or "integer" or "number" or "boolean" or "null")
+                    ? named.Select(one => one.GetString()!).Distinct().ToArray() : [];
+            }
+
+            /// <summary>The types that a schema which names none speaks of; null for any.</summary>
+            private static string[]? InferredTypesOf(JsonElement schema)
+            {
+                if (Has("properties", "required", "additionalProperties")) return ["object"];
+                if (Has("items", "prefixItems")) return ["array"];
+                return ListedTypesOf(schema);
+
+                bool Has(params string[] keywords) => keywords.Any(keyword => schema.TryGetProperty(keyword, out _));
+            }
+
+            /// <summary>The types of the values that a schema lists; null where it lists none.</summary>
+            private static string[]? ListedTypesOf(JsonElement schema)
+            {
+                List<JsonElement> listed = Members(schema, "enum");
+                if (schema.TryGetProperty("const", out JsonElement only)) listed.Add(only);
+                return listed.Count == 0 ? null : listed.Select(value => value.ValueKind switch
+                {
+                    JsonValueKind.String => "string",
+                    JsonValueKind.Number => "number",
+                    JsonValueKind.True or JsonValueKind.False => "boolean",
+                    JsonValueKind.Object => "object",
+                    JsonValueKind.Array => "array",
+                    _ => "null",
+                }).Distinct().ToArray();
+            }
+
+            /// <summary>
+            /// The types that a value of this schema may have by all that it says: its lists, its parts, and at least one of its alternatives.
+            /// Null for any, which includes a schema that names none unless what it speaks of counts (<paramref name="infer"/>).
+            /// </summary>
+            private string[]? AllTypesOf(JsonElement schema, bool infer)
+            {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
+                Spend(32);
+                if (ReferenceOf(schema) is string reference)
+                {
+                    if (_types.TryGetValue((reference, infer), out string[]? known)) return known;
+                    _types[(reference, infer)] = null;   // (of what leads back to itself nothing is known)
+                    return _types[(reference, infer)] = _references.TryResolve(reference, out JsonElement target) ? AllTypesOf(target, infer) : null;
+                }
+                if (schema.ValueKind != JsonValueKind.Object) return null;
+                string[]? types = Both(TypesOf(schema, null) ?? (infer ? InferredTypesOf(schema) : null), ListedTypesOf(schema));
+                if (IsClosed(schema)) return types;
+                foreach (JsonElement part in Members(schema, "allOf"))
+                    types = Both(types, AllTypesOf(part, infer));
+                foreach (string union in new[] { "anyOf", "oneOf" })
+                    if (Members(schema, union) is { Count: > 0 } variants)
+                    {
+                        List<string[]?> each = variants.ConvertAll(variant => AllTypesOf(variant, infer));
+                        if (!each.Contains(null)) types = Both(types, each.SelectMany(some => some!).Distinct().ToArray());
+                    }
+                return types;
+            }
+
+            /// <summary>The types that two schemas allow together; null for any.</summary>
+            private static string[]? Both(string[]? one, string[]? other) => one == null ? other : InBoth(one, other);
+
+            /// <summary>Those of <paramref name="own"/> that <paramref name="around"/> allows. (An integer is a number, too.)</summary>
+            private static string[] InBoth(string[] own, string[]? around) =>
+                around == null ? own : own.Select(one => around.Contains(one) ? one
+                    : (one == "integer" && around.Contains("number")) || (one == "number" && around.Contains("integer")) ? "integer" : null).OfType<string>().Distinct().ToArray();
+
+            /// <summary>The rule of a value of one type, of which every one of <paramref name="schemas"/> says something (none does where nothing more is known).</summary>
+            private string VisitTyped(List<JsonElement> schemas, string type, string name)
+            {
+                // What the alternatives of one of them say of a text or a number is the most that a rule can be made of.
+                JsonElement union = type is "string" or "integer" or "number" ? schemas.Find(schema => VariantsOf(schema).Count > 0) : default;
+                if (union.ValueKind == JsonValueKind.Object) return VisitVariants(union, name, [type]);
                 switch (type)
                 {
-                    case "object": return VisitObject(schema, name);
-                    case "array": return VisitArray(schema, name);
-                    case "string": return VisitString(schema, name);
-                    case "integer": return VisitNumeric(schema, name, integer: true);
-                    case "number": return VisitNumeric(schema, name, integer: false);
+                    case "object": return schemas is [JsonElement schema] ? VisitObject(schema, name) : Primitive("object-any");
+                    case "array": return VisitArray(schemas, name);
+                    case "string": return VisitString(schemas, name);
+                    case "integer": return VisitNumeric(schemas, integer: true);
+                    case "number": return VisitNumeric(schemas, integer: false);
                     case "boolean": return Primitive("boolean");
                     case "null": return Primitive("null");
                     default: return Primitive("value");
@@ -448,7 +778,7 @@ ws     ::= [ \t\n]{0,20}
 
             private string VisitObject(JsonElement schema, string name)
             {
-                var props = new List<(string Name, JsonElement Schema, bool Required)>();
+                var props = new List<(string Name, string Rule, bool Required)>();
                 var required = new HashSet<string>(StringComparer.Ordinal);
                 if (schema.TryGetProperty("required", out JsonElement req) &&
                     req.ValueKind == JsonValueKind.Array)
@@ -460,106 +790,77 @@ ws     ::= [ \t\n]{0,20}
                     propsEl.ValueKind == JsonValueKind.Object)
                 {
                     foreach (JsonProperty p in propsEl.EnumerateObject())
-                        props.Add((p.Name, p.Value, required.Contains(p.Name)));
+                        props.Add((p.Name, Visit(p.Value, $"{Sanitize(name)}-{Sanitize(p.Name)}"), required.Contains(p.Name)));
+                }
+                if (props.Count > 0)
+                {
+                    if (!IsClosed(schema))   // (one that it has to have, though nothing says what it is)
+                        props.AddRange(required.Except(props.Select(p => p.Name)).Select(p => (p, Primitive("value"), true)));
+                    return BuildObjectRule(props, name);
                 }
 
-                bool allowAdditional = true;
-                if (schema.TryGetProperty("additionalProperties", out JsonElement ap))
-                    allowAdditional = ap.ValueKind != JsonValueKind.False;
-
-                if (props.Count == 0)
-                    return allowAdditional ? Primitive("object-any") : AddRule(Sanitize(name), "\"{\" ws \"}\" ws");
-
-                return BuildObjectRule(props, allowAdditional, name);
+                return AnyObject(schema.TryGetProperty("additionalProperties", out JsonElement others) && others.ValueKind == JsonValueKind.False, name);
             }
+
+            /// <summary>The rule of an object of whose properties nothing is known, but whether it may have any.</summary>
+            private string AnyObject(bool closed, string name) => closed ? AddRule(Sanitize(name), "\"{\" ws \"}\" ws") : Primitive("object-any");
 
             /// <summary>
-            /// Emit an object rule. Properties are generated in schema order;
-            /// optional ones become a nested optional tail so that any prefix of
-            /// the declared order is accepted but the order itself is fixed.
-            /// Fixing the order is what makes the grammar a clean CFG — permuting
-            /// n optional keys would need n! alternates.
+            /// Emit an object rule: the required properties and then any of the
+            /// optional ones, each in the order of the schema. Fixing the order is
+            /// what makes the grammar a clean CFG — permuting n keys would need n!
+            /// alternates. Additional ones are not generated.
             /// </summary>
-            private string BuildObjectRule(
-                List<(string Name, JsonElement Schema, bool Required)> props,
-                bool allowAdditional,
-                string name)
+            private string BuildObjectRule(List<(string Name, string Rule, bool Required)> props, string name)
             {
                 Primitive("ws");
-                string baseName = Sanitize(name);
-
-                var valueRules = new List<string>(props.Count);
-                foreach (var p in props)
-                    valueRules.Add(Visit(p.Schema, $"{baseName}-{Sanitize(p.Name)}"));
-
-                var required = new List<int>();
-                var optional = new List<int>();
-                for (int i = 0; i < props.Count; i++)
-                    (props[i].Required ? required : optional).Add(i);
-
                 // The key terminal must include its JSON quotes, so serialize the
                 // name to JSON first and *then* quote it as a GBNF literal.
-                string KeyValue(int i) =>
-                    $"{GbnfPropertyName(props[i].Name)} ws \":\" ws {valueRules[i]}";
+                static string KeyValue((string Name, string Rule, bool Required) property) =>
+                    $"{GbnfPropertyName(property.Name)} ws \":\" ws {property.Rule}";
 
-                // Optional tail: opt_k ::= ("," ws kv_k opt_{k+1})?  — nested so a
-                // trailing comma can never be emitted without a following pair.
-                string BuildOptionalTail(int from, bool needsLeadingComma)
+                // more_k ::= ("," ws kv_k)? more_k+1: a comma never comes without the pair behind it, and before the first pair
+                // of all, whichever optional one that is, there is none.
+                string more = "";
+                var first = new List<string>();
+                foreach (string pair in props.Where(p => !p.Required).Select(KeyValue).Reverse())
                 {
-                    if (from >= optional.Count) return string.Empty;
-                    string inner = BuildOptionalTail(from + 1, true);
-                    string comma = needsLeadingComma ? "\",\" ws " : string.Empty;
-                    string body = $"{comma}{KeyValue(optional[from])}{(inner.Length > 0 ? " " + inner : string.Empty)}";
-                    return $"({body})?";
+                    first.Add($"{pair} {more}");
+                    more = AddRule(Sanitize(name) + "-more", $"(\",\" ws {pair})? {more}");
                 }
-
-                var sb = new StringBuilder();
-                sb.Append("\"{\" ws ");
-                if (required.Count > 0)
-                {
-                    for (int i = 0; i < required.Count; i++)
-                    {
-                        if (i > 0) sb.Append(" \",\" ws ");
-                        sb.Append(KeyValue(required[i]));
-                    }
-                    string tail = BuildOptionalTail(0, true);
-                    if (tail.Length > 0) sb.Append(' ').Append(tail);
-                }
-                else
-                {
-                    // Everything optional: the first emitted pair must not be
-                    // preceded by a comma, so the head is its own alternation.
-                    string tail = BuildOptionalTail(0, false);
-                    if (tail.Length > 0) sb.Append(tail);
-                }
-                sb.Append(" \"}\" ws");
-
-                _ = allowAdditional;    // additional keys are simply not generated
-                return AddRule(baseName, sb.ToString());
+                string pairs = props.Exists(p => p.Required) ? $"{string.Join(" \",\" ws ", props.Where(p => p.Required).Select(KeyValue))} {more}"
+                    : $"({string.Join(" | ", first)})?";
+                return AddRule(Sanitize(name), $"\"{{\" ws {pairs} \"}}\" ws");
             }
 
-            private string VisitArray(JsonElement schema, string name)
+            private string VisitArray(List<JsonElement> schemas, string name)
             {
                 Primitive("ws");
                 string baseName = Sanitize(name);
+                (int least, int most) = CountsOf(schemas, "minItems", "maxItems");
 
-                if (schema.TryGetProperty("prefixItems", out JsonElement prefix) &&
-                    prefix.ValueKind == JsonValueKind.Array && prefix.GetArrayLength() > 0)
-                {
-                    var parts = new List<string>();
-                    int i = 0;
-                    foreach (JsonElement sub in prefix.EnumerateArray())
-                        parts.Add(Visit(sub, $"{baseName}-{i++}"));
-                    string tuple = string.Join(" \",\" ws ", parts);
-                    return AddRule(baseName, $"\"[\" ws {tuple} \"]\" ws");
-                }
+                // What the items are is said once for all of them, by one schema or by several, or else by one of them only.
+                List<JsonElement> unions = schemas.FindAll(schema => VariantsOf(schema).Exists(variant => DescribesItems(variant, 0)));
+                List<JsonElement> tuples = schemas.FindAll(schema => Members(schema, "prefixItems").Count > 0);
+                if (unions.Count + tuples.Count > 0 && schemas.Count(schema => unions.Contains(schema) || DescribesItems(schema, 0)) > 1)
+                    return Primitive("array-any");
+                if (unions is [JsonElement union])
+                    return VisitVariants(union, name, ["array"]);
+                if (tuples is [JsonElement tuple])
+                    return VisitTuple(tuple, baseName, schemas.Exists(schema => schema.TryGetProperty("minItems", out _)) ? least : -1, most);
 
-                string itemRule = schema.TryGetProperty("items", out JsonElement items)
-                    ? Visit(items, baseName + "-item")
-                    : Primitive("value");
+                var items = new OrderedDictionary<string, JsonElement>(StringComparer.Ordinal);
+                foreach (JsonElement schema in schemas)
+                    if (schema.TryGetProperty("items", out JsonElement item))
+                    {
+                        string text = item.GetRawText();
+                        Spend(text.Length);
+                        items[text] = item;
+                    }
+                string itemRule = items.Count == 0 ? Primitive("value")
+                    : items.Count == 1 ? Visit(items.GetAt(0).Value, baseName + "-item") : VisitAll(items, baseName + "-item");
 
-                int min = ReadInt(schema, "minItems", 0);
-                int max = ReadInt(schema, "maxItems", -1);
+                (int min, int max) = Counted(least, most);
 
                 string body;
                 if (min <= 0 && max < 0)
@@ -580,44 +881,59 @@ ws     ::= [ \t\n]{0,20}
                 return AddRule(baseName, body);
             }
 
-            private string VisitString(JsonElement schema, string name)
+            /// <summary>
+            /// The rule of a list whose first items have schemas of their own (<c>prefixItems</c>); <c>items</c> describes what follows them. It has
+            /// all of them unless a <c>minItems</c> says otherwise (<paramref name="least"/> is negative where nothing does): by the letter it may
+            /// have fewer, which few writers of a schema think of.
+            /// </summary>
+            private string VisitTuple(JsonElement schema, string name, int least, int most)
+            {
+                List<JsonElement> first = Members(schema, "prefixItems");
+                int count = most < 0 ? first.Count : Math.Min(first.Count, most);
+                string rest = "";
+                if (most < 0 || most > count)
+                {
+                    (int few, int many) = Counted(least - count, most < 0 ? -1 : most - count);
+                    string? further = !schema.TryGetProperty("items", out JsonElement items) ? few > 0 ? Primitive("value") : null
+                        : items.ValueKind == JsonValueKind.False ? null : Visit(items, name + "-item");
+                    if (further != null) rest = $"(\",\" ws {further}){{{few},{(many < 0 ? "" : many)}}}";
+                }
+                for (int i = count - 1; i >= 0; i--)
+                {
+                    string item = $"{(i > 0 ? "\",\" ws " : "")}{Visit(first[i], $"{name}-{i}")} {rest}";
+                    rest = least < 0 || i < least ? item : $"({item})?";
+                }
+                return AddRule(name, $"\"[\" ws {rest} \"]\" ws");
+            }
+
+            /// <summary>Whether a schema, a part of it or one of its alternatives says what the items of a list are.</summary>
+            private bool DescribesItems(JsonElement schema, int depth)
+            {
+                Spend(32);
+                if (depth > MostParts) return true;
+                return TryDescribed(schema, out schema) && schema.ValueKind == JsonValueKind.Object &&
+                    (schema.TryGetProperty("items", out _) || schema.TryGetProperty("prefixItems", out _) ||
+                        new[] { "allOf", "anyOf", "oneOf" }.Any(keyword => Members(schema, keyword).Exists(part => DescribesItems(part, depth + 1))));
+            }
+
+            private string VisitString(List<JsonElement> schemas, string name)
             {
                 Primitive("ws");
                 Primitive("char");
                 string baseName = Sanitize(name);
 
-                if (schema.TryGetProperty("format", out JsonElement fmt) &&
-                    fmt.ValueKind == JsonValueKind.String)
-                {
-                    string? pattern = fmt.GetString() switch
-                    {
-                        "date" => "[0-9]{4} \"-\" [0-9]{2} \"-\" [0-9]{2}",
-                        "time" => "[0-9]{2} \":\" [0-9]{2} \":\" [0-9]{2} (\".\" [0-9]{1,6})? " +
-                                  "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})",
-                        "date-time" => "[0-9]{4} \"-\" [0-9]{2} \"-\" [0-9]{2} \"T\" " +
-                                       "[0-9]{2} \":\" [0-9]{2} \":\" [0-9]{2} (\".\" [0-9]{1,6})? " +
-                                       "(\"Z\" | [+\\-] [0-9]{2} \":\" [0-9]{2})",
-                        "uuid" => "[0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" " +
-                                  "[0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12}",
-                        _ => null,
-                    };
-                    if (pattern != null)
-                        return AddRule(baseName, $"\"\\\"\" {pattern} \"\\\"\" ws");
-                }
+                (int min, int max) = CountsOf(schemas, "minLength", "maxLength");
 
-                if (schema.TryGetProperty("pattern", out JsonElement pat) &&
-                    pat.ValueKind == JsonValueKind.String)
-                {
-                    string patternText = pat.GetString()!;
-                    if (RegexToGbnf.TryConvert(patternText, out string regexBody, out string? why))
-                        return AddRule(baseName, $"\"\\\"\" {regexBody} \"\\\"\" ws");
-                    if (patternText.Length > 0)
-                        WarnPatternNotEnforced(patternText, why);
-                    // fall through: the string is still bounded by min/maxLength.
-                }
+                // A pattern before a format: every validator checks the one, not every one the other.
+                if (VisitPatterns(schemas, min, max) is string matching)
+                    return AddRule(baseName, $"\"\\\"\" {matching} \"\\\"\" ws");
 
-                int min = ReadInt(schema, "minLength", 0);
-                int max = ReadInt(schema, "maxLength", -1);
+                foreach (JsonElement schema in schemas)
+                    if (schema.TryGetProperty("format", out JsonElement format) && format.ValueKind == JsonValueKind.String &&
+                        format.GetString() is "date" or "time" or "date-time" or "uuid")
+                        return Primitive(format.GetString()!);
+
+                (min, max) = Counted(min, max);
                 if (min <= 0 && max < 0)
                     return Primitive("string");
 
@@ -625,124 +941,164 @@ ws     ::= [ \t\n]{0,20}
                 return AddRule(baseName, $"\"\\\"\" char{rep} \"\\\"\" ws");
             }
 
-            private string VisitNumeric(JsonElement schema, string name, bool integer)
+            /// <summary>
+            /// The rule of the text that the patterns of all <paramref name="schemas"/> match, within its length (zod writes several patterns
+            /// of one string as an <c>allOf</c>). Null for a string without one, or without one that has a grammar.
+            /// </summary>
+            private string? VisitPatterns(List<JsonElement> schemas, int min, int max)
             {
-                Primitive("ws");
-                string baseName = Sanitize(name);
+                List<string> texts = schemas.Where(schema => schema.TryGetProperty("pattern", out JsonElement pattern) && pattern.ValueKind == JsonValueKind.String)
+                    .Select(schema => schema.GetProperty("pattern").GetString()!).Distinct(StringComparer.Ordinal).ToList();
+                if (texts.Count == 0) return null;
 
-                double? min = ReadDouble(schema, "minimum");
-                double? max = ReadDouble(schema, "maximum");
-                if (min == null && ReadDouble(schema, "exclusiveMinimum") is double exMin)
-                    min = integer ? exMin + 1 : (double?)null;
-                if (max == null && ReadDouble(schema, "exclusiveMaximum") is double exMax)
-                    max = integer ? exMax - 1 : (double?)null;
-
-                if (integer && min.HasValue && max.HasValue &&
-                    min.Value >= long.MinValue && max.Value <= long.MaxValue &&
-                    min.Value <= max.Value && max.Value - min.Value <= 1_000_000)
+                string key = $"{min} {max} {JsonSerializer.Serialize(texts)}";
+                if (_patternRules.TryGetValue(key, out string? known)) return known;
+                var patterns = new List<RegexToGbnf.Node>();
+                foreach (string text in texts)
                 {
-                    string digits = IntegerRangeGrammar.Build((long)min.Value, (long)max.Value);
-                    return AddRule(baseName, $"{digits} ws");
+                    if (RegexToGbnf.Parse(text, out string? why) is { } pattern) patterns.Add(pattern);
+                    else WarnPatternNotEnforced(text, why);
                 }
+                string? rule = null;
+                if (patterns.Count > 0)
+                {
+                    string name = $"pattern_{_patternRules.Count}";   // (no name of the schema's has an underscore here)
+                    int most = Math.Min(MostPatternAlternatives, CopiesLeft);
+                    // Lengths beside a pattern multiply its states: where that is too many the pattern stands alone.
+                    List<(string Name, string Body)>? rules = RegexToGbnf.Rules(patterns, min, max, name, most, _patternEffort, out string? reason);
+                    if (rules == null && (min > 0 || max >= 0))
+                        rules = RegexToGbnf.Rules(patterns, 0, -1, name, most, _patternEffort, out reason);
+                    if (rules == null)
+                    {
+                        foreach (string text in texts) WarnPatternNotEnforced(text, reason);
+                    }
+                    else
+                    {
+                        foreach ((string part, string body) in rules) _rules[part] = body;
+                        _copies += rules.Count;
+                        rule = name + "_0";
+                    }
+                }
+                return _patternRules[key] = rule;
+            }
 
-                // Only the sign is expressible without a full range grammar.
-                bool nonNegative = min.HasValue && min.Value >= 0;
-                if (!nonNegative)
-                    return Primitive(integer ? "integer" : "number");
+            /// <summary>
+            /// A count as the grammar enforces it. Every copy is a rule, and a schema may ask for two billion
+            /// (<c>"maxLength": 2147483647</c>): a maximum that no reply comes near is none, and a minimum ends there.
+            /// </summary>
+            private (int Min, int Max) Counted(int min, int max)
+            {
+                int most = Math.Min(MostCopiesOfOne, CopiesLeft);
+                if (max > most) max = -1;
+                min = Math.Clamp(min, 0, most);
+                _copies += Math.Max(Math.Max(min, max), 0);
+                return (min, max);
+            }
 
-                return integer
-                    ? AddRule(baseName, "([0-9] | [1-9] [0-9]{0,15}) ws")
-                    : AddRule(baseName,
-                        "([0-9] | [1-9] [0-9]{0,15}) (\".\" [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})? ws");
+            /// <summary>The bounds of a count that keeps those of all <paramref name="schemas"/>; none where nothing does.</summary>
+            private static (int Min, int Max) CountsOf(List<JsonElement> schemas, string least, string most)
+            {
+                int min = 0, max = -1;
+                foreach (JsonElement schema in schemas)
+                {
+                    min = Math.Max(min, ReadInt(schema, least, 0));
+                    int one = ReadInt(schema, most, -1);
+                    if (one >= 0 && (max < 0 || one < max)) max = one;
+                }
+                return max >= 0 && min > max ? (0, -1) : (min, max);
+            }
+
+            /// <summary>The rule of a number that keeps the bounds of all <paramref name="schemas"/>: an integer exactly, another its sign.</summary>
+            private string VisitNumeric(List<JsonElement> schemas, bool integer)
+            {
+                Int128? least = null, most = null;
+                foreach (JsonElement schema in schemas)
+                {
+                    if (ReadDecimal(schema, "minimum") is decimal minimum) AtLeast((Int128)(integer ? Math.Ceiling(minimum) : Math.Floor(minimum)));
+                    if (ReadDecimal(schema, "exclusiveMinimum") is decimal above) AtLeast((Int128)Math.Floor(above) + (integer ? 1 : 0));
+                    if (ReadDecimal(schema, "maximum") is decimal maximum) AtMost((Int128)Math.Floor(maximum));
+                    if (ReadDecimal(schema, "exclusiveMaximum") is decimal below) AtMost((Int128)Math.Ceiling(below) - 1);
+                }
+                // Only the sign of what is no integer is expressible without a full range grammar.
+                if (!integer || least > most || (least ?? 0) == 0 && most == null)
+                    return Primitive((integer ? "integer" : "number") + (least >= 0 ? "-from-0" : ""));
+
+                string name = $"integer_{least}_{most}";   // (no name of the schema's has an underscore here)
+                if (!_rules.ContainsKey(name))
+                {
+                    string body = $"{IntegerRangeGrammar.Build(least, most)} {Primitive("ws")}";
+                    Spend(body.Length);
+                    _rules[name] = body;
+                }
+                return name;
+
+                void AtLeast(Int128 bound) => least = least > bound ? least : bound;
+                void AtMost(Int128 bound) => most = most < bound ? most : bound;
             }
 
             private static int ReadInt(JsonElement schema, string key, int fallback) =>
                 schema.TryGetProperty(key, out JsonElement e) &&
                 e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out int v) ? v : fallback;
 
-            private static double? ReadDouble(JsonElement schema, string key) =>
+            private static decimal? ReadDecimal(JsonElement schema, string key) =>
                 schema.TryGetProperty(key, out JsonElement e) &&
-                e.ValueKind == JsonValueKind.Number && e.TryGetDouble(out double v) ? v : (double?)null;
+                e.ValueKind == JsonValueKind.Number && e.TryGetDecimal(out decimal v) ? v : null;
 
-            /// <summary>Render a JSON value as a GBNF literal matching exactly it.</summary>
-            private string LiteralOf(JsonElement value)
-            {
-                switch (value.ValueKind)
-                {
-                    case JsonValueKind.String:
-                        return GbnfString(JsonSerializer.Serialize(value.GetString()));
-                    case JsonValueKind.Number:
-                        return GbnfString(value.GetRawText());
-                    case JsonValueKind.True: return GbnfString("true");
-                    case JsonValueKind.False: return GbnfString("false");
-                    case JsonValueKind.Null: return GbnfString("null");
-                    default:
-                        // Structured const/enum members are compared literally
-                        // against their compact JSON encoding.
-                        return GbnfString(JsonSerializer.Serialize(value));
-                }
-            }
-
-            /// <summary>Quote a raw string as a GBNF terminal, escaping as GBNF requires.</summary>
-            private static string GbnfString(string raw)
-            {
-                var sb = new StringBuilder(raw.Length + 8);
-                sb.Append('"');
-                foreach (char c in raw)
-                {
-                    switch (c)
-                    {
-                        case '"': sb.Append("\\\""); break;
-                        case '\\': sb.Append("\\\\"); break;
-                        case '\n': sb.Append("\\n"); break;
-                        case '\r': sb.Append("\\r"); break;
-                        case '\t': sb.Append("\\t"); break;
-                        default:
-                            if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("X4"));
-                            else sb.Append(c);
-                            break;
-                    }
-                }
-                sb.Append('"');
-                return sb.ToString();
-            }
+            /// <summary>Render a JSON value as a GBNF literal matching exactly it: objects and arrays in their compact form.</summary>
+            private static string LiteralOf(JsonElement value) => Grammar.Literal(JsonText.Of(value));
 
             /// <summary>Quote a property name as a JSON string terminal.</summary>
             private static string GbnfPropertyName(string propertyName) =>
-                GbnfString(JsonSerializer.Serialize(propertyName));
+                Grammar.Literal(JsonText.Of(propertyName));
         }
-
     }
 
     /// <summary>
-    /// Emits a GBNF alternation matching exactly the integers in
-    /// <c>[min, max]</c>. Used for bounded <c>integer</c> schemas, where a plain
-    /// digit rule would let the model emit an out-of-range value.
+    /// Emits a GBNF alternation matching exactly the integers within bounds,
+    /// where a plain digit rule would let the model emit an out-of-range value
+    /// that nothing checks afterwards. An open end has the digits that any
+    /// integer has here.
     /// </summary>
     internal static class IntegerRangeGrammar
     {
-        public static string Build(long min, long max)
-        {
-            // Small ranges are cheapest and clearest as a literal alternation;
-            // this is also the only form that is exactly right at the boundaries.
-            const int MaxEnumerated = 512;
-            if (max - min + 1 <= MaxEnumerated)
-            {
-                var parts = new List<string>();
-                for (long v = min; v <= max; v++)
-                    parts.Add("\"" + v.ToString(CultureInfo.InvariantCulture) + "\"");
-                return "(" + string.Join(" | ", parts) + ")";
-            }
+        private const int MostDigits = 39;
 
-            // Wider ranges: constrain the digit count and sign, which bounds the
-            // magnitude without enumerating. Deliberately a superset at the
-            // extremes rather than a subset -- see the compiler's contract.
-            long absMax = Math.Max(Math.Abs(min), Math.Abs(max));
-            int digits = absMax.ToString(CultureInfo.InvariantCulture).Length;
-            string sign = min < 0 ? "\"-\"? " : string.Empty;
-            return digits <= 1
-                ? $"({sign}[0-9])"
-                : $"({sign}([0-9] | [1-9] [0-9]{{0,{digits - 1}}}))";
+        public static string Build(Int128? least, Int128? most)
+        {
+            var ways = new List<string>();
+            if (least == null || least < 0)
+                Add("\"-\" ", most < 0 ? -most.Value : 1, least == null ? null : -least.Value);
+            if (most == null || most >= 0)
+                Add("", least > 0 ? least.Value : 0, most);
+            return $"({string.Join(" | ", ways)})";
+
+            // Those with as many digits as the lowest, those with as many as the highest, and all between.
+            void Add(string sign, Int128 low, Int128? high)
+            {
+                string from = low.ToString(CultureInfo.InvariantCulture), to = high?.ToString(CultureInfo.InvariantCulture) ?? new string('9', MostDigits);
+                if (from.Length == to.Length)
+                {
+                    ways.Add(sign + Digits(from, to));
+                    return;
+                }
+                ways.Add(sign + Digits(from, new string('9', from.Length)));
+                if (to.Length - from.Length > 1) ways.Add($"{sign}[1-9] [0-9]{{{from.Length},{to.Length - 2}}}");
+                ways.Add(sign + Digits("1" + new string('0', to.Length - 1), to));
+            }
+        }
+
+        /// <summary>The numbers from <paramref name="low"/> to <paramref name="high"/>, which have the same number of digits.</summary>
+        private static string Digits(string low, string high)
+        {
+            if (low.Length == 0) return "";
+            string zeros = new('0', low.Length - 1), nines = new('9', low.Length - 1);
+            if (low[1..] == zeros && high[1..] == nines)
+                return $"[{low[0]}-{high[0]}]" + (nines.Length > 0 ? $" [0-9]{{{nines.Length}}}" : "");
+            if (low[0] == high[0]) return $"\"{low[0]}\" {Digits(low[1..], high[1..])}";
+            // Those that begin as the lowest does, those that begin as the highest does, and all between.
+            var ways = new List<string> { $"\"{low[0]}\" {Digits(low[1..], nines)}", $"\"{high[0]}\" {Digits(zeros, high[1..])}" };
+            if (high[0] - low[0] > 1) ways.Add(Digits((char)(low[0] + 1) + zeros, (char)(high[0] - 1) + nines));
+            return $"({string.Join(" | ", ways)})";
         }
     }
 }

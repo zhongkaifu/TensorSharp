@@ -476,7 +476,7 @@ Qwen-Image-2.1-Turbo: 1024x1024, 8 steps, its own fixed sigmas, cfg 1, seed 42, 
 ### LoRA plug-ins on Turbo
 
 Turbo is step-distilled already. A plug-in that brings a sampling recipe (Viggle Turbo,
-Pruna 8-step and 5-step, Fun-Acc's PDD bundle, or any config with `"sampling"`) is refused
+Pruna's 6-, 8- and 5-step ones, Fun-Acc's PDD bundle, or any config with `"sampling"`) is refused
 before its tensors are read: `LoRA plug-in refused: LoRA '...' carries a sampling recipe
 (...): it is a step-distillation plug-in, and this transformer is Qwen-Image-2.1-Turbo
 (declared), which is step-distilled already and samples on its own 8-step schedule.`
@@ -937,7 +937,7 @@ dotnet run --project TensorSharp.Cli -c Release --no-build -- \
   --width 1024 --height 1024 --diffusion-seed 42 --output turbo.png
 ```
 
-The flag reference, the plug-in config format and the table of the fourteen shipped
+The flag reference, the plug-in config format and the table of the sixteen shipped
 Qwen-Image-2.1 plug-ins are in [USAGE.md](../../USAGE.md#qwen-image-21-lora-plug-ins).
 
 ### Sampling recipes
@@ -950,7 +950,12 @@ schedule. The shipped recipes follow the adapters' model cards:
   checkpoint's resolution-dependent exponential shift (the 256/0.5 and 8192/0.9
   anchors) but not through the base scheduler's terminal stretch, followed by a
   final 0 (`"shift": "dynamic"`).
-- **Pruna 8-step and 5-step** (CFG 1). The card's sigmas are used verbatim, with no
+- **Pruna 6-step v0.2**, two adapters (CFG 1). The raw nodes
+  `[1, 0.925, 0.85, 0.625, 0.375, 0.125]` take the same shift as Viggle Turbo's. The plain
+  adapter keeps to the pictures the base model makes at 40 steps, and its card recommends it
+  for edits. The `upsampled` one also distills the model's prompt upsampler: a short prompt
+  gives a richer scene, with details, small text among them, that nobody asked for.
+- **Pruna 8-step and 5-step v0.1** (CFG 1). The card's sigmas are used verbatim, with no
   shift, followed by a final 0 (`"shift": "none"`).
 - **Fun-Acc 4-step** (CFG 1). The PDD bundle's trained grid from `pdd_config.json`
   is used verbatim at every resolution. The timestep is rounded through bf16, as the
@@ -981,8 +986,9 @@ line names the resolved recipe, and each step's line gives its sigmas.
   in ComfyUI and diffusers (a converter that dropped the per-module `.alpha` tensors
   folded alpha into the factors). An explicit config wins over the file's own
   metadata, and a PEFT folder's `adapter_config.json` still supplies alpha beside a
-  recipe-only config. The Pruna files record alpha 128 at rank 64, so their
-  applied scale is 2; a loader that assumes alpha = rank applies half the adapter.
+  recipe-only config. The Pruna v0.1 files record alpha 128 at rank 64, so their
+  applied scale is 2; a loader that assumes alpha = rank applies half the adapter. The v0.2
+  files have it folded into their `B` factors.
 - **DoRA** `dora_scale` magnitudes, with ComfyUI's semantics on the output axis:
   the magnitude is divided by the row norms of the checkpoint's own weight,
   dequantized from the GGUF.
@@ -1118,6 +1124,31 @@ with `--lora`, `--lora-config` and `--sigma-nodes`/`--sigma-shift` for the recip
 schedules. sd.cpp was given Pruna at multiplier 2 (`--sd-lora-multiplier 2`)
 because it ignores the alpha stored in `lora_adapter_metadata`.
 
+The few-step plug-ins side by side on 2026-12-26, with the present runtime: the same Mac and
+backend, `qwen_image_2.1_Q4_K_M.gguf`, 1024×1024, CFG 1, seed 42, one fresh process a picture.
+Times are the engine's own totals (text, denoise and decode; the medians of the pictures where
+there are several), without loading the model:
+
+| Plug-in | Steps | s/step | From words | Edit, one picture | Edit, two pictures |
+|---|---:|---:|---:|---:|---:|
+| none (the model's default) | 40 | 4.8 | 195 s | 269 s | not run |
+| Pruna 8-step v0.1 | 8 | 5.2 | 45 s | 67 s | 92 s |
+| Pruna 6-step v0.2 | 6 | 5.2 | 35 s | 54 s | 75 s |
+| Pruna 6-step upsampled v0.2 | 6 | 5.2 | 35 s | 54 s | 74 s |
+| Viggle Turbo r128 | 6 | 5.3 | 35 s | 53 s | 75 s |
+
+All four made both edits as asked: one recolored a teapot and kept the rest of the picture, the
+other set the teapot of a second picture on a rock in the first. With the same noise and sigmas,
+stable-diffusion.cpp's picture of Pruna 6-step v0.2 agrees with TensorSharp's to 47.7 dB PSNR.
+From words, the plain v0.2 adapter was the cleanest of the four on a bar chart, where the 8-step
+one drew translucent bars and Viggle Turbo bars with stepped tops; all of them, like the base
+model at 40 steps, made up the small text of the axis or the legend. At seed 42 the plain adapter
+and the 8-step one swapped the two middle characters of a shop sign of four Chinese characters,
+which the other arms got right (the base model and Viggle Turbo from right to left, as on old
+signs); at seed 7 the plain adapter had it right too. The upsampled adapter added small text by
+itself. This was one look at 13 prompts, not a score. Take the plain adapter for edits, charts and
+prompts that say what they want, the upsampled one for a prompt of a few words.
+
 ### Server and C# API
 
 The server loads its `--lora` set at startup and applies it to every generation and
@@ -1132,7 +1163,7 @@ A host that chooses plug-ins per picture passes them to `WebUiChatService`'s
 The set is swapped in under the same lock as the run, so a picture that waited behind
 another is made with the set it asked for. An unchanged set costs nothing; pass
 absolute paths, which is how the model records the set. The TensorAgent Mac app works this
-way: its pinned catalog contains the fourteen Qwen-Image-2.1 plug-ins of [USAGE.md's table](../../USAGE.md#qwen-image-21-lora-plug-ins)
+way: its pinned catalog contains the sixteen Qwen-Image-2.1 plug-ins of [USAGE.md's table](../../USAGE.md#qwen-image-21-lora-plug-ins)
 (and two MiniMax-H3 Turbo plug-ins for that model's keyframes checkpoint),
 offers those compatible with the loaded model, and applies the user's choice to each picture, its edit routes
 included (see [TensorAgent's README](../../TensorAgent/README.md)).
@@ -1150,7 +1181,8 @@ included (see [TensorAgent's README](../../TensorAgent/README.md)).
 - The Qwen-Image-2.1-Fix author's workflow also uses APG, FreSca and the `seeds_2`
   sampler at CFG 3, which TensorSharp does not implement; the DoRA itself is
   applied exactly.
-- The Pruna adapters were trained at 1K. Fun-Acc was trained at 2048×2048, and its
+- The Pruna adapters were trained at 1K, so pass a size of about that area; without one an edit is
+  made at about 2048×2048 too. Fun-Acc was trained at 2048×2048, and its
   card notes that small dense text and some edits are weaker than the 40-step
   teacher.
 

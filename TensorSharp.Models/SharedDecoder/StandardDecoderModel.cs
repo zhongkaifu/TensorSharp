@@ -464,19 +464,21 @@ namespace TensorSharp.Models
         /// A new cache tensor's allocation-time zero (<see cref="ModelBase.InitializeCacheTensor"/>: a padded window reads cells
         /// no row has written, which must be finite), from row <paramref name="from"/> of each head on: the rows before it are
         /// the ones a copy into the tensor writes next (a grown slot's, a copied one's). Filled whole, a 47K-token slot's growth
-        /// or copy zeroed gigabytes it then overwrote. Nothing where the allocation is zero already, or on MLX.
+        /// or copy zeroed gigabytes it then overwrote. Nothing where the allocation is zero already, on MLX, or where the copy
+        /// writes every row. A block-quantized cache is filled whole except on direct CUDA, the one backend whose fill takes a range
+        /// of its rows.
         /// </summary>
         private void ZeroCacheRows(Tensor t, int from)
         {
             if (t == null || _backend == BackendType.Mlx || t.Storage.TakeAllocationZeroGuarantee()) return;
             long heads = t.Sizes[0], cells = t.Sizes[1];
-            if (from <= 0)
+            if (from >= cells) return;
+            if (from <= 0 || (_backend != BackendType.Cuda && t.ElementType is not (DType.Float32 or DType.Float16)))
             {
                 Ops.Fill(t, 0f);
                 CacheZeroFillBytes += t.Storage.ByteLength;
                 return;
             }
-            if (from >= cells) return;
             // A head's rows past `from` are contiguous: one fill each (a block-quantized row is whole blocks).
             for (long h = 0; h < heads; h++)
             {
@@ -1166,7 +1168,7 @@ namespace TensorSharp.Models
             DropReplaysOf(_cacheK, _recurrentPrimary);
             _draftStart = 0;
             _draftFollowed = -1;
-            _ropeDelta = 0;
+            _ropeOffsets = [];
             _pendingPositionTable = null;
             _replaySkipped.Clear();
             _cacheSeqLen = 0;
@@ -1213,6 +1215,7 @@ namespace TensorSharp.Models
                 throw new NotSupportedException(
                     $"{Config.Architecture}: a {tokenCount}-token history's window reaches positions its row replay skipped.");
             TrimReplaySkipped(_replaySkipped, tokenCount);
+            _ropeOffsets = OffsetsUpTo(_ropeOffsets, tokenCount);
             NoteActiveRewind(tokenCount);
             base.TruncateKVCacheCore(tokenCount);
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
@@ -1384,7 +1387,7 @@ namespace TensorSharp.Models
             EnsureCacheCapacity(checked(start + seqLen));
             PrepareWrite(_cacheK, start);
             _forwardSw.Start();
-            int ropeDelta = _ropeDelta;
+            RopeOffset[] ropeOffsets = _ropeOffsets;
             Tensor hidden = null;
             try
             {
@@ -1461,7 +1464,7 @@ namespace TensorSharp.Models
             catch
             {
                 hidden?.Dispose();
-                _ropeDelta = ropeDelta;   // none of these rows ran: the next forward continues where the last one ended
+                _ropeOffsets = ropeOffsets;   // none of these rows ran: the next forward continues where the last one ended
                 throw;
             }
             finally
@@ -2330,6 +2333,28 @@ namespace TensorSharp.Models
             ReleaseRankStackCopies();
             foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
+            // A cache takes its device copy along, which on ggml_metal may first wait for queued work: not beside another model's
+            // step, which submits to the same backend (ggml_ops_host_read_gate.h).
+            if (_backend == BackendType.GgmlMetal) RunWhileOtherGgmlModelsAreIdle(ReleaseCachesAndStates);
+            else ReleaseCachesAndStates();
+            // The executors' own resources (a CUDA executor's doorbell, staging arena, page-locked ranges of the mappings and
+            // its last route counts) go before the routing profile is saved and the tiers and mappings are released.
+            foreach (TensorSharp.Graph.IGraphExecutor executor in _graphExecutors.Values)
+                (executor as IDisposable)?.Dispose();
+            _graphExecutors.Clear();
+            // The routing profile is saved and the accelerator tiers freed with the graphs gone and before the stacked experts
+            // are: a tier outliving its model served the next model mapped at the same addresses (and leaked its buffers).
+            DetachRoutingProfile();
+            ReleaseExpertTiers();
+            // The host experts' packed copies once nothing reads them (the executors' tables and doorbells are gone).
+            FreeHostExpertCopies();
+            // The stage subgroups' events and scratch buffers once no executor or recording can reduce through them, and
+            // before base.Dispose releases the device group whose contexts they live in. The device group stays the model's.
+            _mesh?.Dispose();
+        }
+
+        private void ReleaseCachesAndStates()
+        {
             foreach (Tensor t in AllCacheTensors(_cacheK)) t.Dispose();
             foreach (Tensor t in AllCacheTensors(_cacheV)) t.Dispose();
             _cacheK = _cacheV = null;
@@ -2347,20 +2372,6 @@ namespace TensorSharp.Models
             DropPendingMedia();
             _nodeRowsLanding?.Dispose();
             _nodeRowsLanding = null;
-            // The executors' own resources (a CUDA executor's doorbell, staging arena, page-locked ranges of the mappings and
-            // its last route counts) go before the routing profile is saved and the tiers and mappings are released.
-            foreach (TensorSharp.Graph.IGraphExecutor executor in _graphExecutors.Values)
-                (executor as IDisposable)?.Dispose();
-            _graphExecutors.Clear();
-            // The routing profile is saved and the accelerator tiers freed with the graphs gone and before the stacked experts
-            // are: a tier outliving its model served the next model mapped at the same addresses (and leaked its buffers).
-            DetachRoutingProfile();
-            ReleaseExpertTiers();
-            // The host experts' packed copies once nothing reads them (the executors' tables and doorbells are gone).
-            FreeHostExpertCopies();
-            // The stage subgroups' events and scratch buffers once no executor or recording can reduce through them, and
-            // before base.Dispose releases the device group whose contexts they live in. The device group stays the model's.
-            _mesh?.Dispose();
         }
     }
 }

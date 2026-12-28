@@ -26,6 +26,9 @@ internal sealed record OracleTraits
     public bool CanCaptureCopy { get; init; }
     /// <summary>Per-request caches are native slots with a hard count (class N).</summary>
     public int NativeSlotLimit { get; init; }
+    /// <summary>With every slot in use a request gets the idle primary cache's (SlotRetention.TakeIdlePrimary: GLM-5.2, MiniMax-M3.1 and
+    /// Muse Spark on their native executors). Selecting the primary cache then needs a slot again, and there may be none.</summary>
+    public bool PrimaryGivesItsSlot { get; init; }
     public bool PrimaryResident { get; init; } = true;
     public bool AdoptPrimaryOnDisplacement { get; init; }
     public bool DeferPrimaryConversion { get; init; }
@@ -92,6 +95,7 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     private readonly Dictionary<string, (ulong State, int Tokens)> _keptSlots = new(StringComparer.Ordinal);
     private readonly HashSet<string> _faults = new(StringComparer.Ordinal);
     private OracleCache _primary = new();
+    private bool _primaryHasSlot = true;
     private string? _activeKey;
     private long _serial;
 
@@ -110,6 +114,8 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     internal long SpareBytes { get; set; } = -1;
     /// <summary>What <see cref="QueryHostMemoryDeficitBytes"/> reports (0: the machine is not short).</summary>
     internal long HostMemoryDeficitBytes { get; set; }
+    /// <summary>What <see cref="ToleratedMemoryDeficitBytes"/> reports (0: only the next turn's state survives a deficit).</summary>
+    internal long ToleratedDeficitBytes { get; set; }
     internal long ReclaimableIdleScratchBytes { get; set; }
     internal int IdleScratchReclaimAttempts { get; private set; }
     internal int PrimaryConversionCalls { get; private set; }
@@ -120,6 +126,15 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     /// <summary>Makes the next call of <paramref name="operation"/> fail: clone, capture, donate,
     /// return, convert, convert-throw, forward, export, import, truncate, copy-paged.</summary>
     internal void FailNext(string operation) => _faults.Add(operation);
+
+    /// <summary>Runs on the engine's thread before each forward.</summary>
+    internal Action? BeforeForward { get; set; }
+
+    /// <summary>Drops the active cache's tokens past <paramref name="length"/>, whatever the family's rewind rule.</summary>
+    internal void RewindActive(int length) => Active.TruncateTo(length, corrupt: false);
+
+    /// <summary>Requests the device had no slot for.</summary>
+    internal int SlotRefusals { get; private set; }
 
     private bool Fault(string operation) => _faults.Remove(operation);
 
@@ -137,6 +152,7 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     public float[] Forward(int[] tokens)
     {
         if (tokens == null || tokens.Length == 0) throw new ArgumentException("tokens required", nameof(tokens));
+        BeforeForward?.Invoke();
         ForwardLengths.Add(tokens.Length);
         OracleCache cache = Active;
         foreach (int t in tokens)
@@ -314,11 +330,20 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     private void EnsureNativeSlotFor(string requestId)
     {
         if (!IsNative) return;
-        int used = 1 + _holders.Count + _retained.Count;   // the primary always owns a slot
+        int used = (_primaryHasSlot ? 1 : 0) + _holders.Count + _retained.Count;
         if (used < Traits.NativeSlotLimit) return;
+        if (Traits.PrimaryGivesItsSlot && _primaryHasSlot)
+        {
+            _primary = new OracleCache { Serial = ++_serial };
+            _primaryHasSlot = false;
+            return;
+        }
         var victim = _retained.OrderBy(kv => kv.Value.Serial).Select(kv => kv.Key).FirstOrDefault();
         if (victim == null)
+        {
+            SlotRefusals++;
             throw new SequenceSlotUnavailableException($"{Traits.Name}: no native slot for {requestId} ({used} of {Traits.NativeSlotLimit} in use)");
+        }
         _retained.Remove(victim);
         ReportedInvalidations.Add((victim, InvalidationReason.NativeSlotReclaimed));
         Sink?.OnPayloadInvalidated(victim, InvalidationReason.NativeSlotReclaimed);
@@ -332,16 +357,30 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
         _holders[requestId] = _primary;
         _activeKey = requestId;
         _primary = new OracleCache { Serial = ++_serial };
+        if (Traits.PrimaryGivesItsSlot) _primaryHasSlot = false;   // its slot is the request's; a new one when it is selected next
     }
 
-    public void RestorePrimaryCache() => _activeKey = null;
+    public void RestorePrimaryCache()
+    {
+        if (_activeKey == null) return;
+        if (!_primaryHasSlot)
+        {
+            EnsureNativeSlotFor("the primary cache");
+            _primaryHasSlot = true;
+        }
+        _activeKey = null;
+    }
 
     public bool HasFusedSequenceCache(string requestId) => requestId != null && _holders.ContainsKey(requestId);
 
     public void OnSequenceReleased(string requestId)
     {
         if (string.IsNullOrEmpty(requestId)) return;
-        if (string.Equals(_activeKey, requestId, StringComparison.Ordinal)) _activeKey = null;
+        if (string.Equals(_activeKey, requestId, StringComparison.Ordinal))
+        {
+            _activeKey = null;
+            _primaryHasSlot = true;   // (where a request had it, the released slot is the primary cache's now, emptied)
+        }
         if (_holders.Remove(requestId, out OracleCache? holder)) holder.Retired = true;
         _slots.Remove(requestId);
     }
@@ -735,7 +774,16 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
         return cls == ResourceClass.PoolPages ? -1 : SpareBytes;
     }
 
-    public long QueryHostMemoryDeficitBytes() => HostMemoryDeficitBytes;
+    /// <summary>Runs on the engine's thread before the machine's shortage of memory is read.</summary>
+    internal Action? BeforeDeficitQuery { get; set; }
+
+    public long QueryHostMemoryDeficitBytes()
+    {
+        BeforeDeficitQuery?.Invoke();
+        return HostMemoryDeficitBytes;
+    }
+
+    public long ToleratedMemoryDeficitBytes() => ToleratedDeficitBytes;
 
     public bool TryReleaseIdleScratchForPrefixCache()
     {

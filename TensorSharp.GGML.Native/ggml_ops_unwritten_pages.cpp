@@ -7,11 +7,13 @@
 // those zeros copied up from pageable memory after every page had been faulted in to be read: 552 MiB for Gemma 4 E4B's slot of
 // 32,768 cells, on the thread that runs the first step, and as much again for every slot a request adds. The kernel knows a
 // page that was never written: in a private anonymous mapping, one that has been is present or in swap
-// (/proc/self/pagemap). A state no page of which is either is zeroed on the device instead (ggml_ops_graph_builder.cpp): the
-// same bytes, and its host pages stay away.
+// (/proc/self/pagemap); on macOS, in core or paged out (mincore; the compressor counts as paged out). A state no page of which
+// is either is zeroed on the device instead (ggml_ops_graph_builder.cpp): the same bytes, and its host pages stay away. On
+// ggml_metal, whose states have device copies too, each new request of Qwen4-35B-A3B copied 87 MB of zeros so, 7 ms on an
+// M5 Pro, and left as much host memory behind it.
 //
 // Only the mappings the managed allocator made and still holds count (TSGgml_NoteAnonymousMapping): a page of a file mapping
-// that nobody read is not present either, and holds the file's bytes. Linux only; elsewhere every state is copied.
+// that nobody read is not present either, and holds the file's bytes. Linux and macOS; elsewhere every state is copied.
 #include "ggml_ops_internal.h"
 
 #include <algorithm>
@@ -22,6 +24,9 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -40,7 +45,7 @@ namespace
         return *mappings;
     }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     bool inside_one_mapping(std::uintptr_t begin, std::size_t bytes)
     {
         AnonymousMappings& mappings = anonymous_mappings();
@@ -77,6 +82,24 @@ namespace tsg
                 return false;
             for (std::size_t i = 0; i < n; i++)
                 if ((entries[i] & kWritten) != 0) return false;
+            at += n;
+        }
+        return true;
+#elif defined(__APPLE__)
+        const auto begin = reinterpret_cast<std::uintptr_t>(data);
+        if (data == nullptr || bytes == 0 || !inside_one_mapping(begin, bytes)) return false;
+        static const long size = sysconf(_SC_PAGESIZE);
+        if (size <= 0) return false;
+        const auto page = static_cast<std::uintptr_t>(size);
+        const std::uintptr_t last = (begin + bytes - 1) / page;
+        std::uintptr_t at = begin / page;
+        std::vector<char> entries(static_cast<std::size_t>(std::min<std::uintptr_t>(last - at + 1, 4096)));
+        while (at <= last)
+        {
+            const std::size_t n = static_cast<std::size_t>(std::min<std::uintptr_t>(last - at + 1, entries.size()));
+            if (mincore(reinterpret_cast<void*>(at * page), n * page, entries.data()) != 0) return false;
+            for (std::size_t i = 0; i < n; i++)
+                if ((entries[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) != 0) return false;
             at += n;
         }
         return true;

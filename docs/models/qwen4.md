@@ -22,16 +22,20 @@ TensorAgent now defaults to a **1,048,576-token logical window**, with at most
 **2,048** KV cells initially and growth on demand. Loading with that limit is not
 a benchmark of a request at the full 1M window.
 
-The primary recipe uses [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)
-at revision `85a51187d937d87d799be9a10fa30732ee31432c`. Download both
+The primary recipe uses [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad)
+at revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad`. Download both
 `UD-Q4_K_XL` shards, keep them together, and pass the first to `--model`.
 This package includes the NextN MTP block: its GGUF declares 41 blocks and
 `nextn_predict_layers = 1`, leaving 40 decoder blocks. Enable the embedded
-head with `--spec`; no separate `--draft-model` is needed.
+head with `--spec`; no separate `--draft-model` is needed. This revision
+(December 9, 2026) retrained that head: the publisher measured 3.07 accepted
+drafts a step, against 2.51 for the first release. The rest of the model did not
+change (the headers, the sampled tensors and the second shard are equal), so
+files from the first release keep working and need no new download.
 
 ```bash
 hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad \
   --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*.gguf" \
   --local-dir models/qwen4-35b-a3b
 ```
@@ -135,10 +139,6 @@ the kernel and stream organization used by SGLang for Qwen4.
   for the table. If registration is unavailable, the runtime uses host lookup.
 - `TS_Q4E_CUDA_PLE_UVA_PREFILL=1` extends the mapped lookup to batches of prompts
   with at most 1,024 total rows when the table is registered.
-- `TS_GGML_CUDA_FAST_SLOT_RESET=1` clears the cached CUDA copies of a recycled
-  slot's GDN and PLE states in place on a single GPU.
-- `TS_GGML_CUDA_LAZY_REC_STATE=1` resets reused anonymous CUDA host pages on
-  Linux when allocating a new recurrent state. The pages read as zero on demand.
 - `TS_UNIFIED_GREEDY_PREFILL=1` returns the selected first token from the
   final multi-token prompt chunk for eligible single-GPU greedy requests.
   The option applies with prefix caching and speculative decoding disabled.
@@ -252,12 +252,14 @@ the previous large-selection and mask paths. Real Qwen4 64K diagnostics produced
 the same 128 output token IDs as the previous host-selection path. These
 diagnostics do not change the public MLX loader policy.
 
-For GGML Metal prefill, the shared graph executor can expand a compatible
-`TopKMask` selection directly into sorted, deduplicated key lists. This skips
-materializing and scanning the selected mask, while retaining the original
-attention kernel and its accumulation order. `TS_METAL_QSA_COMPACT_PICKS=0`
-restores the mask-based compaction. All native code lives in TensorSharp; the
-fetched ggml dependency is unchanged.
+For GGML Metal prefill, the shared graph executor expands a compatible
+`TopKMask` selection directly into key lists. This skips materializing and
+scanning the selected mask. An M5-class GPU does so for
+[every prompt's attention](#a-prompts-attention-on-ggml_metal); on GPUs without
+the Metal 4 tensor API it keeps the original attention kernel and its
+accumulation order, and `TS_METAL_QSA_COMPACT_PICKS=0` restores the mask-based
+compaction. All native code lives in TensorSharp; the fetched ggml dependency is
+unchanged.
 
 The MLX executor also reuses the exact F32 scoring kernel across growing matrix
 dimensions with the same argument layout, instead of compiling a new specialization at each context width.
@@ -398,9 +400,12 @@ passed a request with 16,407 input tokens followed by two active requests at
 once with the vision projector and DFlash2 both available.
 
 The causal DFlash2 runtime compares drafting and anchor-only decode for each
-eligible concurrent batch size. With the default verify budget, three or more
-simultaneous Qwen4 decode streams can each verify one draft token per step.
-The cost governor can temporarily pause drafting for a batch size when its
+eligible concurrent batch size. The verify budget is six rows for all requests
+together, so three or more simultaneous Qwen4 decode streams can each verify one
+draft token per step. On a Mac with an M5-class GPU and the experts in GPU
+memory it is 64 rows: up to four streams verify up to 16 rows each, eight
+streams 8 and sixteen 4, and the measured step costs choose the width within
+that. The cost governor can temporarily pause drafting for a batch size when its
 measurements favor anchor-only decode.
 
 On Metal, the selected-cell attention used in long prompts keeps each concurrent
@@ -571,7 +576,10 @@ TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
 preset's pinned files, optional image projector and optional DFlash2 companion.
 For an already installed model, download the draft from the Models list and
 load it there. The app uses DFlash2 when the companion attaches and speculative
-decoding is enabled. It can use n-gram drafting without the companion. See the
+decoding is enabled. It can use n-gram drafting without the companion. Like the Mac preset,
+the app keeps the cache at F16 (whatever its KV cache setting says) and leaves the draft
+limit to the engine. A draft model that an earlier version of the app installed keeps
+working, and the Models list offers the newer one. See the
 [app guide](../../TensorAgent/README.md).
 
 For concurrent text serving on a 48 GB Apple Silicon Mac, add
@@ -737,19 +745,130 @@ The repository's [Qwen4 chat protocol tests](../../InferenceWeb.Tests/Qwen4ChatP
 compare the GGUF template with Hugging Face reference renders and check this
 deliberate default difference.
 
+### Speed on an M5-class Mac (`ggml_metal`)
+
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), with the F16
+cache and the experts in GPU memory, nearly all of a step runs on kernels of
+TensorSharp's own ([design](../design/unified-execution.md)). The shared
+runtime places them, so other models take the ones that fit them.
+
+- **Decode and verify steps of up to 16 rows.** An expert layer with its shared
+  expert, a hyper-connection read or write, a delta-net layer, a layer's
+  attention with its cell selection, and the drafter's attention, convolutions
+  and candidate walk are one node each. A node serves every request of the step. A
+  verify step of 8 rows takes 26 ms (35 before), one of 16 rows 34 ms (56), and one
+  of four requests with 8 rows each 49 ms (149).
+- **Between two steps.** The delta-net states move past the kept rows behind the
+  next draft, the drafter scores
+  [the part of the vocabulary the text is in](../speculative_decoding.md#the-part-of-the-vocabulary-a-block-is-drafted-from),
+  and a step's n-gram rows are read while its first layer runs.
+- **Prompt steps.** The routed experts run in tiles with the shared one beside
+  them, the delta-net recurrence in blocks of 16 rows, the hyper-connection
+  streams in blocks that stay in the GPU's cache, and the attention as described
+  [below](#a-prompts-attention-on-ggml_metal). A sparse layer's choice of its
+  cells is one node, and so is the n-gram layer. The step that ends a prompt runs
+  its last layer's experts for the one row that the head reads, and the steps
+  before it leave them out. A lone request's first tokens run ahead while the
+  n-gram rows of the others are read from the file.
+- **Requests that start together** compute the text they share once.
+
+`TS_METAL_STEP_KERNELS` switches the parts
+([switches](../env_var_feature_matrix.md)). A `q8_0` or `q4_0` cache keeps
+ggml's attention kernels: decoding was 4–11% slower with `q8_0`.
+
+`UD-Q4_K_XL` on the 48 GB M5 Pro, medians, temperature 0, thinking off, December 26 and 27, 2026. Each engine ran
+alone. TensorSharp ran the [Metal preset](../../config/qwen4-35b-a3b.json) of each version, whose drafters
+differ ([below](#speculative-decoding-and-validation-limits)); Splash ran in its exact mode with the same
+GGUF file and incoai's drafter:
+
+|  | `0e0c7deee` | This version | Splash 1.9.1 |
+| --- | ---: | ---: | ---: |
+| Prompts of 0.5K / 2K / 8K tokens (tok/s) | 1,472 / 1,913 / 2,014 | 2,626 / 3,265 / 3,331 | 2,805 / 3,378 / 3,453 |
+| First token of a short prompt: code / prose / Chinese (ms) | 141 / 134 / 165 | 85 / 71 / 65 | 63 / 61 / 54 |
+| Decode: code / prose / Chinese (tok/s) | 96 / 67 / 61 | 152 / 95 / 85 | 180 / 111 / 100 |
+| Decode: an edit that repeats its input (tok/s) | 189 | 345 | 293 |
+| Decode behind an 8K document (tok/s) | 74 | 117 | 152 |
+| 4 / 8 / 16 requests at once, all together (tok/s) | 133 / 199 / 239 | 181 / 263 / 364 | 212 / 301 / 424 |
+| Four 16K prompts at once: median first token (s) | 37.6 | 12.9 | 12.5 |
+| 16 mixed requests at once: median time of one (s) | 20.2 | 5.11 | 5.03 |
+| 31 agent tasks: median time of one (s) | 7.64 | 3.01 | 3.04 |
+
+Seconds to the first token of one prompt of new English prose, December 27, 2026, one run of each:
+
+| Prompt tokens | `0e0c7deee` | This version | Splash 1.9.1 |
+| ---: | ---: | ---: | ---: |
+| 3,952 | 2.91 | 1.27 | 1.23 |
+| 14,119 | 7.51 | 4.24 | 4.14 |
+| 29,534 | 15.6 | 8.87 | 8.88 |
+| 67,751 | 40.4 | 20.9 | 21.1 |
+| 121,004 | 81.7 | 39.0 | 39.4 |
+
+These kernels also follow the file's weights more closely: ggml-metal's matrix kernels decode its Q4_K experts
+0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore take another wording than those of earlier
+builds. Of 99 tasks (50 of them from GSM8K) 96 were solved one at a time and 94 with four at once (`0e0c7deee`:
+95 and 95, Splash: 94 and 95), and the perplexity over 73,728 tokens of real text is 6.164 (6.166 before).
+
+### A prompt's attention on `ggml_metal`
+
+On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), with the F16
+cache, a prompt's rows attend on a node of TensorSharp's own (`tsg_prompt_attn`).
+It takes a QSA layer over all of its cells and over the ones that the layer
+chose, at any window. Thirty-two rows of (token, query head) share a threadgroup
+and the cells that any of them sees, so a key or a value is read once for all of
+them; a cell that a row does not see has no weight in it. Neighbouring tokens
+choose much the same blocks: four of them chose 1.1 to 1.7 times one token's
+cells between them in an 11,000-token prompt. The node makes its lists from the
+selection itself, and the selected mask is never written out.
+
+Time to the first token of `UD-Q4_K_XL` with the
+[Metal preset](../../config/qwen4-35b-a3b.json) on the 48 GB M5 Pro, one request
+at a time, the attention's change alone:
+
+| Prompt tokens | ggml's flash attention, or the kernel before | This node |
+| ---: | ---: | ---: |
+| 2,489 | 878 ms | 847 ms |
+| 4,281 | 1,553 ms | 1,456 ms |
+| 6,743 | 2,405 ms | 2,147 ms |
+| 11,375 | 4,301 ms | 3,649 ms |
+
+It keeps the softmax weights as halves, so a row is within about 1e-3 of the
+exact one's typical size (5e-3 in a test with very sharp scores). Over 73,728 scored tokens of English and Chinese
+documents and of code, in windows of 4K and 12K, perplexity was 6.1620 with it
+and 6.1661 without; ggml's kernels alone gave 6.1655. The other models of the
+shared runtime take it for their causal and sliding masks too: on the same Mac
+their prompts became 0–5% faster. A `q8_0` or `q4_0` cache keeps ggml's flash
+attention, and so does `TS_METAL_STEP_KERNELS` without its part `128`.
+
 ## Speculative decoding and validation limits
 
 The Unsloth target contains an embedded NextN MTP draft block. When loading the
 target directly, select it with `--spec --spec-type draft-head`. Use
-`--spec --spec-type block --draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` for the
-[DFlash2 companion](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)
+`--spec --spec-type block --draft-model /path/to/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` for the
+[DFlash2 companion](https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/tree/7be07e1b0043b6de7365249638ff8444041f6c9c)
 that the presets use. Pass `--no-spec` to disable speculative decoding and skip
 the preset's draft download. The DFlash2
 graph uses causal attention within the block and reads the prepared mixer
 inputs at zero-based target layers 20, 24, 28, 32 and 36. The shared
-runtime verifies the draft tokens against the target. This companion defaults
-to four proposals per verify step and a cumulative confidence threshold of 0.35.
-Use `--spec-draft N` to set the proposal limit for a workload.
+runtime verifies the draft tokens against the target. The companion proposes up
+to seven tokens a step, and the runtime chooses each step's length from
+[costs that it measures once](../speculative_decoding.md#windows-and-drafts-from-measured-cost)
+on the machine. Use `--spec-draft N` to set the proposal limit for a workload.
+`--spec-pmin` turns that choice off: the drafter then proposes up to four tokens
+behind the given confidence threshold.
+
+The companion is [incoai's drafter](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2),
+trained on from [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+with long contexts. The presets used
+[RadixArk's](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) until
+December 25, 2026, and its file still loads. On an M5 Pro (`ggml_metal`, UD-Q4_K_XL),
+218 recorded turns of agent conversations were replayed with equal contexts: a
+verify step made 5.62 tokens with the new drafter and 5.12 with the old one, and
+decoding ran at 216 and 202 tokens a second. On short prompts the two were
+equally fast.
+Files that llama.cpp's converter writes for these drafters say which state of a
+layer the drafter reads (`dflash.target_feature_tap`). TensorSharp reads the key,
+and refuses a drafter whose state the target does not give.
+
 Single-device loading skips the target's embedded MTP block when this companion
 is selected. With `ggml_cuda` on one GPU of at most 24 GiB, the default
 single-request prefill step is capped at 2,048 tokens with this drafter.
@@ -792,33 +911,13 @@ model and one quantization; they are not a default change.
 
 With the DFlash2 companion, paired greedy text tests matched the plain-decoding
 grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
-4000 Blackwell (80 of 80). On the M5 Pro the code fixture increased from 39.2 to
-61.5 decoded tokens/s. The speedup varied with the prompt.
-
-On a Mac whose GPU has the Metal 4 tensor API (M5 and newer), `ggml_metal` runs a prompt step's routed experts on
-TensorSharp's own kernels and reads the packed attention projection without copying its blocks, and the
-hyper-connection streams in blocks that stay in the GPU's cache ([design](../design/unified-execution.md)). Prompt
-speed of `UD-Q4_K_XL` on the 48 GB M5 Pro, one request at a time, F16 cache, no drafter, medians of 4 requests over two
-prompts a row (2 requests in the last):
-
-| Prompt tokens | Before (tok/s) | After (tok/s) | Gain |
-| ---: | ---: | ---: | ---: |
-| 500 | 1,329 | 1,465 | 1.10x |
-| 2,139 | 1,796 | 2,012 | 1.12x |
-| 8,288 | 1,668 | 1,944 | 1.17x |
-| 31,944 | 1,555 | 1,775 | 1.14x |
-
-Decode speed (58 tok/s) and memory did not change. The prompt step also follows the file's weights more closely: ggml-metal's
-matrix kernels decode its Q4_K experts 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore differ from those of
-earlier builds: over two 4,096-token windows of prose another token came out on top at 5.2% of the positions (reading the same
-windows one token at a time instead of in a prompt step differs from the build before at 9.0% and from this one at 8.5%). The
-mean negative log-likelihood stayed within its error: 2.2531 before, 2.2520 after, 2.2572 one token at a time.
+4000 Blackwell (80 of 80).
 
 Earlier full-model checks on December 4, 2026 used plain decoding or embedded MTP:
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json), M5 Pro with 48 GB: text and MTP measurements with 512-, 4K- and 16K-token prompts; the projector answered three of four image questions correctly.
 - [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json), RTX A5000 with 24 GB: text, concurrent serving and single-stream MTP measurements; GSM8K scored 49 of the first 50 test questions.
-- [TensorAgent catalog entry](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs): seven chat scenarios passed in the Debug Mac app on an M5 Pro, using the app's `q4_0` cache setting and the projector. This does not establish Windows or physical-iOS coverage.
+- [TensorAgent catalog entry](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs): seven chat scenarios passed in the Debug Mac app on an M5 Pro, using the `q4_0` cache the app had then and the projector. This does not establish Windows or physical-iOS coverage.
 
 The [validation harness](../../eng/validation/qwen4/README.md) provides repeatable
 throughput, quality, multi-turn cache and tool-loop probes. The recorded checks

@@ -597,6 +597,7 @@ namespace TensorSharp.Chat
             try
             {
                 _svc.LoadModel(modelPath, _options.StartupMmProjPath, backend);
+                _svc.EngineHost.PrepareSpeculation();
                 return Task.FromResult<object>(new
                 {
                     ok = true,

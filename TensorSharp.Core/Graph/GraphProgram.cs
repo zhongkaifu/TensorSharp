@@ -545,7 +545,10 @@ namespace TensorSharp.Graph
         /// <summary>One raw QSA indexer key and its last complete pooled block per sequence. Inputs: raw keys
         /// [128, sequences], F32 norm weight, then each sequence's F16 [256, capacity] cache, scalar I64 write row
         /// and I32 rotary position of its last complete block. Ip: NeoX rotary width. Fp: RMS epsilon, frequency base,
-        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect.</summary>
+        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect. Where the executor
+        /// takes steps of more rows (<see cref="GraphCapabilities.StepAttentionRows"/>): the raw keys of every sequence's rows, one
+        /// sequence after another, each with its I64 write rows and the rotary positions of its last complete blocks (its write rows
+        /// again where it has none); Ip goes on with the cells of a block and then the blocks of each sequence.</summary>
         BatchedQsaKeys = 55,
         /// <summary>Store one prepared K/V row into each sequence's own F16 caches. Inputs: F32 K and V rows
         /// [d, kvHeads, sequences], followed by each sequence's F16 K and V caches and scalar I64 write row.
@@ -623,6 +626,74 @@ namespace TensorSharp.Graph
         /// I32 cells [rows]. Ip: the columns read, from the first on. Result: F32 [columns, rows * sequences]. The ops are a
         /// GetRows a sequence and their join.</summary>
         SequenceRowReads = 75,
+        /// <summary>A gated delta-net layer's whole mixer in a step of few rows, from its input projections to the gated output:
+        /// the gates, the causal convolution and its SiLU, the norms of Q and K, the delta rule and the gated norm. Its ops are
+        /// what the layer emits without it, the regions among them nested in it. Inputs: qkv [channels, rows], z [dv * vHeads,
+        /// rows], alpha and beta [vHeads, rows] (each at any stride from one row to the next: blocks of one packed projection),
+        /// the conv kernel [width, channels], dt and a [vHeads] and the norm weight [dv]. Then, in the rows form (no windows), the
+        /// conv window [width - 1, channels] and the state [dk, dv, vHeads] of a sequence for each row, both moved on past it
+        /// inside the region. In the window form (the rows are the sequences' verify windows, one after another) each sequence's
+        /// conv window and state, which stay as they are, the planes its scan inputs are saved in ([saved rows] of q, k, v, the
+        /// gates' logs and the betas, one after another) and its conv history [width - 1 + its rows, channels], both written: what
+        /// the windows' commit reads (<see cref="IHostStateGraphExecutor.TryCommitDeltaNetWindows"/>, <see cref="DeltaNetCommit"/>).
+        /// Ip: dk, kHeads, dv, vHeads, the output gate (0 silu, 1 sigmoid), the conv width, the windows (0: the rows form), then
+        /// each window's rows and saved rows. Fp: eps. Result: the gated output [dv, vHeads, rows].</summary>
+        DeltaNetStep = 76,
+
+        /// <summary>The greedy walk through a DFlash2 drafter's candidates, over the blocks of one or more requests: at every position
+        /// the score of candidate c is unary[c] + &lt;p * h, successor[c]&gt;, p being the predecessor row of the candidate that the
+        /// position before chose (the anchor's at the first), and the highest score is chosen. Inputs, a position's rows its requests' in
+        /// order: the unary scores and the candidates' token ids as F32 values [k, positions * requests], their successor and their
+        /// predecessor rows [rank, k * positions * requests] (the successors again where there is one position), the projected rows
+        /// [rank, positions * requests] and the anchors' predecessor rows [rank, requests]. Ip: k, rank, positions, requests. Results:
+        /// every position's token ids [requests], then the probability of every position's choice [requests].</summary>
+        DFlashSelectorWalk = 77,
+
+        /// <summary>A layer's attention in a step of few rows a sequence, from its projections to the gated output: the norms and the
+        /// rotary of Q and K, the writes into each sequence's F16 caches, every row's attention over its own sequence's cells up to its
+        /// own, and the output times the sigmoid of the gate. Its ops are what the layer emits without it, the regions among them nested
+        /// in it. Inputs: q [d, heads, rows], k and v [d, kvHeads, rows] (blocks of the projections, at any stride from one row to the
+        /// next), the F32 norm weights of q and k [d], the I32 positions [rows], the gate like q where there is one; then each sequence's
+        /// K and V caches [d, capacity, kvHeads] and the I64 cells of its rows. Ip: whether there is a gate, the NeoX rotary's width, the
+        /// cells of the longest window, the sequences. Fp: the norms' eps, the rotary's base, frequency scale and attention factor, the
+        /// scores' scale. Result: [d * heads, rows].</summary>
+        StepAttention = 78,
+
+        /// <summary>A block drafter's attention over its rings, of one layer and every request's block of the step, from its projections
+        /// on: the norms and the rotary of Q and K, the writes into each request's F32 rings, and every row's attention over the cells of
+        /// its request's ring that the block's mask leaves open to it. Its ops are what the layer emits without it, the regions among them
+        /// nested in it. Inputs: q [d, heads, rows], k and v [d, kvHeads, rows], the F32 norm weights of q and k [d], the I32 positions
+        /// [rows], a pair a row [2 * rows] (I32: the first open cell, and how many are open from there on, round the ring's end); then each
+        /// request's K and V rings [d, capacity, kvHeads], all of one capacity, and the I64 cells of its rows. Ip: the NeoX rotary's width,
+        /// the requests. Fp: the norms' eps, the rotary's base, frequency scale and attention factor, the scores' scale. Result:
+        /// [d * heads, rows].</summary>
+        RingStepAttention = 79,
+
+        /// <summary>Rows' keys and values of one drafter layer into each request's rings (a verify step's rows, the context of the next
+        /// draft): the norm and the rotary of K and the writes. Inputs: k and v [d, kvHeads, rows], the F32 norm weight [d], the I32
+        /// positions [rows], then each request's K and V rings [d, capacity, kvHeads] and the I64 cells of its rows. Ip: the NeoX rotary's
+        /// width, the requests. Fp: the norm's eps, the rotary's base, frequency scale and attention factor. Result: the last write, to be
+        /// taken as an effect.</summary>
+        RingKeys = 80,
+
+        /// <summary><see cref="StepAttention"/> of a layer whose rows select the cells they see by an index of their sequence's blocks
+        /// (a block: consecutive cells, one key in the row of its last cell): of the blocks complete at its own cell a row sees those that
+        /// its index queries score highest (the sum over the queries of the positive products with the block's key), and the cells behind
+        /// the last of them up to its own. A row with no more such blocks than it keeps sees all its cells, whatever the scores. Inputs:
+        /// those of <see cref="StepAttention"/> up to the gate, then the rows' index queries as projected [i, queries, rows] and the F32
+        /// weight of their norm [i] (they turn as Q does); then each sequence's K and V caches, the I64 cells of its rows and its index
+        /// [2 * i, capacity] (F16: a cell's own key, then its block's). Ip: whether there is a gate, the rotary's width, the cells of the
+        /// longest window, the cells of a block, the blocks a row keeps, the sequences. Fp and result: those of <see cref="StepAttention"/>.</summary>
+        SelectedStepAttention = 81,
+
+        /// <summary>Qwen4's n-gram layer in a step of a prompt's rows, behind the products of the rows' n-gram embeddings: the norms of
+        /// their keys and of the streams, each stream's gate out of the product of the two, the gated values, their causal convolution over
+        /// the rows <c>distance</c> apart and its SiLU, and the sum of all with the streams; each sequence's history moves on past its rows
+        /// inside the region. Its ops are what the layer emits without it. Inputs: the streams [n * hc, rows], the keys [n * hc, rows], the
+        /// values [n, rows], the F32 gammas [n * hc] of the keys', the streams' and the gated values' norms, the taps [n * hc, taps]; then
+        /// each sequence's history [n * hc, (taps - 1) * distance], the last normed gated values. Ip: n, hc, taps, distance, then each
+        /// sequence's rows. Fp: the norms' eps, the scores' floor. Result: the streams [n * hc, rows].</summary>
+        NgramLayer = 82,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);
@@ -750,7 +821,7 @@ namespace TensorSharp.Graph
     /// </summary>
     public sealed class GraphProgramBuilder : IGraphOpEmitter
     {
-        private readonly List<GraphNode>? _entries;
+        private List<GraphNode>? _entries;
         private readonly List<long> _outputs = new();
         private ulong _h1 = 14695981039346656037UL, _h2 = 0x9E3779B97F4A7C15UL;
         private ulong _s1 = 14695981039346656037UL, _s2 = 0x9E3779B97F4A7C15UL;
@@ -912,6 +983,8 @@ namespace TensorSharp.Graph
             {
                 _signatureOnly = role is GraphLeafRole.State or GraphLeafRole.OverwrittenState;
                 Mix(data.ToInt64());
+                // The address of a state freed since may be another's: its plan is not this one's.
+                if (_signatureOnly && handle is Tensor state) Mix(GraphIdentity.Of(state.Storage, state.StorageOffset).ToInt64());
                 _signatureOnly = false;
                 Mix(bytes);
             }
@@ -1017,6 +1090,9 @@ namespace TensorSharp.Graph
         }
 
         private bool _floatProducts;
+
+        /// <summary>Keep the signature and the counts alone of what was recorded: a plan of an equal program was found.</summary>
+        public void DropEntries() => _entries = null;
 
         public GraphProgram ToProgram(bool replayable, bool reorder)
         {

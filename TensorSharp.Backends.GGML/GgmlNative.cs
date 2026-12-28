@@ -27,6 +27,16 @@ public enum GgmlBackendType
     Vulkan = 4,
 }
 
+/// <summary>One tensor of a request slot copied into another slot's (<see cref="GgmlBasicOps.CopySlotTensors"/>): the first
+/// <paramref name="HeadBytes"/> of each of its <paramref name="Heads"/> equal parts, which may lie further apart in one tensor than
+/// in the other (a cache of more cells). <paramref name="Group"/>: device copies made for one group share buffers, which are freed
+/// with the group's last tensor.</summary>
+/// <param name="From">The source tensor's host address, by which its device copy is known.</param>
+/// <param name="To">The target tensor's.</param>
+[StructLayout(LayoutKind.Sequential)]
+public readonly record struct SlotTensorCopy(IntPtr From, IntPtr To, long FromBytes, long ToBytes, long Heads, long HeadBytes, int Group,
+    int Reserved = 0);
+
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct GgmlTensorView2D
     {
@@ -1757,11 +1767,6 @@ internal enum GgmlIndexReductionOp
             IntPtr down, int rows, int nUsed, IntPtr ids, IntPtr weights, IntPtr x, float swigluLimit, int passes, int repeats,
             IntPtr output, out double milliseconds);
         [LibraryImport(DllName)]
-        internal static partial int TSGgml_TsmHcReadProbe(int nEmbd, int hc, int lr, int downType, IntPtr wDown, int injectType,
-            IntPtr wInject, int upType, IntPtr wUp, IntPtr gamma, int rows, IntPtr res, float eps, IntPtr mixed, IntPtr inject);
-        [LibraryImport(DllName)]
-        internal static partial long TSGgml_TsmHcReadCount();
-        [LibraryImport(DllName)]
         internal static partial int TSGgml_TsmDfTailProbe(int hidden, int vocab, int rank, int gamma, IntPtr head, IntPtr pred,
             IntPtr succ, IntPtr h, IntPtr ph, int anchor, float headScale, float predScale, float succScale, float logitScale,
             float softcap, IntPtr cand, IntPtr scores, IntPtr logits, int repeat);
@@ -1770,19 +1775,9 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial long TSGgml_TsmGdnPromptCount();
         [LibraryImport(DllName)]
-        internal static partial long TSGgml_TsmHcPromptCount();
-        [LibraryImport(DllName)]
-        internal static partial long TSGgml_TsmQsaSelectCount();
-        [LibraryImport(DllName)]
         internal static partial long TSGgml_TsmQsaAttnCount();
         [LibraryImport(DllName)]
         internal static partial void TSGgml_TsmQsaAttnSetMinCells(int cells);
-        [LibraryImport(DllName)]
-        internal static partial int TSGgml_TsmQsaSelectProbe(int T, int nCells, int nBlocks, int heads, int width,
-            IntPtr scores, IntPtr bias, IntPtr cellBlocks, IntPtr maskIn, IntPtr maskOut);
-        [LibraryImport(DllName)]
-        internal static partial int TSGgml_TsmQsaAttnProbe(int T, int nHead, int nHeadKv, int nCells, int width, float scale,
-            IntPtr q, IntPtr k, IntPtr v, IntPtr idx, IntPtr cnt, IntPtr mask, IntPtr output, int iterations, IntPtr msPerPass);
         [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeStagePrefetchHits();
         [LibraryImport(DllName)]
@@ -1818,13 +1813,19 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostTableRows(IntPtr table, long rowBytes, int type, int dim, int* ids, int count, float* rows);
         [LibraryImport(DllName)]
-        internal static unsafe partial IntPtr TSGgml_HostTableRowsBegin(IntPtr table, long rowBytes, int type, int dim, int* ids, int count);
+        internal static unsafe partial IntPtr TSGgml_HostTableRowsBegin(IntPtr table, long rowBytes, int type, int dim, int* ids, int count, IntPtr after);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostTableRowsTake(IntPtr read, float* rows, long count);
         [LibraryImport(DllName)]
         internal static partial void TSGgml_HostTableRowsFree(IntPtr read);
         [LibraryImport(DllName)]
+        internal static unsafe partial void TSGgml_HostTableRowCounters(long* counters2);
+        [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_HostTableRowsHeld(IntPtr table, long rowBytes, int* ids, int count);
+        [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_GraphLateInputCounters(long* counters2);
+        [LibraryImport(DllName)]
+        internal static partial int TSGgml_GraphLateInputNodesAhead();
         [LibraryImport(DllName)]
         internal static unsafe partial long TSGgml_MoeHostPlacesPack(IntPtr gate, IntPtr up, IntPtr down, long gateBytes,
             long upBytes, long downBytes, int numExperts, int* experts, int count, int packed, int profiled, int dropSource);
@@ -1847,7 +1848,7 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_MoeRoutingCount(IntPtr gate, int numExperts, int* ids, long count);
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
-        internal static partial int TSGgml_HostExpertIoRegister(IntPtr baseAddress, long length, string path);
+        internal static partial int TSGgml_HostExpertIoRegister(IntPtr baseAddress, long length, string path, int experts);
         [LibraryImport(DllName)]
         internal static partial void TSGgml_HostExpertIoSetBudget(long bytes);
         [LibraryImport(DllName)]
@@ -2127,6 +2128,12 @@ internal enum GgmlIndexReductionOp
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ReleaseHostRanges(IntPtr* bases, ulong* lengths, int nranges, IntPtr* keys, int nkeys);
 
+        /// <summary>Drops what is kept for a block of host memory that goes back to the system: the device copies and zero-copy wraps keyed
+        /// inside it, on every rank. Returns how many there were.</summary>
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_ForgetHostBlock(IntPtr start, ulong bytes);
+
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_SyncHostBuffer(IntPtr ptr, long byteCount);
@@ -2171,10 +2178,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static unsafe partial int TSGgml_ZeroCachedCudaCopies(IntPtr* keys, long* lengths, int count);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ZeroExistingDeviceCopies(IntPtr* keys, long* lengths, int count);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -2191,6 +2194,27 @@ internal enum GgmlIndexReductionOp
             fixed (ResidentF32Copy* p = copies)
                 result = TSGgml_CopyResidentF32State(p, copies.Length);
             if (result < 0) throw new InvalidOperationException("GGML resident state copy failed: " + GgmlBasicOps.LastNativeError());
+            return result == 1;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal readonly record struct DeltaNetWindow(IntPtr Window, IntPtr State, IntPtr Saved, IntPtr History, long StateOffset,
+            int Rows, int SavedRows, int Kept, int Reserved = 0);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CommitDeltaNetWindows(int keyDim, int keyHeads, int valueDim, int valueHeads, int convWidth,
+            DeltaNetWindow* windows, int count, ResidentF32Copy* copies, int copyCount, int wait);
+
+        internal static unsafe bool TryCommitDeltaNetWindows(in TensorSharp.Graph.DeltaNetShape shape, ReadOnlySpan<DeltaNetWindow> windows,
+            ReadOnlySpan<ResidentF32Copy> copies, bool wait)
+        {
+            int result;
+            fixed (DeltaNetWindow* w = windows)
+            fixed (ResidentF32Copy* c = copies)
+                result = TSGgml_CommitDeltaNetWindows(shape.KeyDim, shape.KeyHeads, shape.ValueDim, shape.ValueHeads, shape.ConvWidth,
+                    w, windows.Length, c, copies.Length, wait ? 1 : 0);
+            if (result < 0) throw new InvalidOperationException("GGML delta-net commit failed: " + GgmlBasicOps.LastNativeError());
             return result == 1;
         }
 
@@ -2213,6 +2237,10 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ZeroDeviceCopies(IntPtr* keys, long* bytes, int count, byte* skipped);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CopySlotTensors(SlotTensorCopy* copies, int count, int toHost, long hostBytes);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2254,6 +2282,10 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_HostReadBarrier();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_HostReadBarrierFor(IntPtr data, long bytes);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -3199,31 +3231,28 @@ internal enum GgmlIndexReductionOp
         }
 
         /// <summary>Zero the existing device copies of <paramref name="keys"/> (host buffers of <paramref name="lengths"/> bytes) on
-        /// their own devices, any device count (TSGgml_ZeroExistingDeviceCopies); keys without a copy are skipped. False: nothing zeroed
-        /// (an older bridge, a key that is not a whole device copy, a buffer without memset).</summary>
-        public static unsafe bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+        /// their own devices, any device count (TSGgml_ZeroExistingDeviceCopies); keys without a copy are skipped, copies beside each
+        /// other are cleared as one of <paramref name="ranges"/>. False: every copy is to be written again (an older bridge, a key
+        /// that is not a whole device copy).</summary>
+        public static unsafe bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths, out int ranges)
         {
+            ranges = 0;
             if (keys.Length != lengths.Length)
                 throw new ArgumentException("keys and lengths must have the same length.");
             try
             {
                 fixed (IntPtr* k = keys)
                 fixed (long* l = lengths)
-                    return TSGgml_ZeroExistingDeviceCopies(k, l, keys.Length) == 1;
+                {
+                    int cleared = TSGgml_ZeroExistingDeviceCopies(k, l, keys.Length);
+                    ranges = Math.Max(0, cleared - 1);
+                    return cleared > 0;
+                }
             }
             catch (EntryPointNotFoundException)
             {
                 return false;
             }
-        }
-
-        public static unsafe bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-        {
-            if (keys.Length != lengths.Length)
-                throw new ArgumentException("keys and lengths must have the same length.");
-            fixed (IntPtr* k = keys)
-            fixed (long* l = lengths)
-                return TSGgml_ZeroCachedCudaCopies(k, l, keys.Length) == 1;
         }
 
         /// <summary>
@@ -3281,6 +3310,17 @@ internal enum GgmlIndexReductionOp
                 placed = TSGgml_ZeroDeviceCopies(k, b, keys.Length, f);
             for (int i = 0; i < flags.Length; i++) skipped[i] = flags[i] != 0;
             return placed;
+        }
+
+        /// <summary>
+        /// ggml_metal: a slot's tensors copied into another slot's by the device in one go (<see cref="SlotTensorCopy"/>), each read
+        /// where its newest bytes are and written where they will be read: into the targets' device copies (made here for the ones
+        /// that have none), or into their host bytes with <paramref name="toHost"/>. False where the caller copies through the host.
+        /// </summary>
+        public static unsafe bool CopySlotTensors(ReadOnlySpan<SlotTensorCopy> copies, bool toHost, long hostBytes)
+        {
+            fixed (SlotTensorCopy* c = copies)
+                return TSGgml_CopySlotTensors(c, copies.Length, toHost ? 1 : 0, hostBytes) == 1;
         }
 
         /// <summary>Upload all host bytes of <paramref name="key"/> into its device copy,
@@ -3382,6 +3422,8 @@ internal enum GgmlIndexReductionOp
         {
             TSGgml_HostReadBarrier();
         }
+
+        public static void HostReadBarrier(IntPtr data, long bytes) => TSGgml_HostReadBarrierFor(data, bytes);
 
         /// <summary>
         /// Preload a quantized weight into a device-resident buffer keyed by

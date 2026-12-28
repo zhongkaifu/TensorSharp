@@ -480,7 +480,11 @@ namespace TensorSharp.Models
             if (held > 0 && DeviceRoomReading() is { } left && left.Free < bytes && left.Free + held >= bytes)
                 GiveBackIdleDeviceMemory(() => long.MaxValue, ConversationLoss.Conversations, what);
             if (PrimeDeviceCopies(slot, overwritten: false)) return;
-            if (DeviceRoomReading() is not { } room || room.Free >= bytes - DeviceCopyBytes(slot)) return;   // not for want of memory: the first graph binds them
+            if (DeviceRoomReading() is not { } room || room.Free >= bytes - DeviceCopyBytes(slot))
+            {
+                ZeroHostRowsPast(slot, 0);
+                return;   // not for want of memory: the first graph binds them, and uploads the host's
+            }
             int cells = slot.Capacity;
             held = KeptDeviceBytes();
             if (_slots?.Remove(requestId) == true) NoteSlotLeft();

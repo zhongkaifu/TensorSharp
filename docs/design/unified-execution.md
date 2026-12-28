@@ -587,8 +587,22 @@ A request with pending media still runs its chunk through the model's media path
 
 A slot copy (a shared-prefix checkpoint, or a clone of one) stays on the device where the executor keeps
 separate device copies (`GraphCapabilities.SeparateDeviceCopies`, CUDA). There, syncing the source
-read every cache back at its whole capacity: 134 ms for a 55-token checkpoint. On Metal and the CPU the
-host copy is cheaper, because the device reads the host bytes themselves.
+read every cache back at its whole capacity: 134 ms for a 55-token checkpoint. On the CPU the host copies,
+because graphs compute on the host bytes themselves.
+
+On `ggml_metal` a state's device copy is host memory too, but not the tensor's own, and the device copies all
+of a slot's caches and states in one go (`TSGgml_CopySlotTensors`). Each is read where its newest bytes are: a
+device copy, or the host memory of a checkpoint no request ran on. Each is written where it will be read: into
+the device copies of a request's slot, or into the host memory of a slot kept for later, and the running slot
+is not brought to the host for it. Through the host, a request's clone was written twice, into the new caches
+and into their device copies when the first graph bound them, and held twice while the request ran. For a
+13,035-token prefix of Qwen4-35B-A3B (480 MB) on an M5 Pro that took 24 to 40 and 37 to 53 ms; the copy takes
+about 9 ms.
+
+A clone is made at its request's size (`IPrefixCacheModel.ResolveCloneReservationTokens`: the request's context
+and a verify window), so its first step does not copy the rows again into a longer slot. Direct CUDA sizes slots
+to the device's room instead. Where the device, or the prefix cache's budget, has no room for the whole
+reservation, the clone is only as long as its rows and the first step decides.
 
 Pooled slots keep their device copies. Their states are reset and copied in place (`ResetInPlace`,
 `CopyFromInPlace`: write the host bytes, then upload them into the existing copy), so the graphs cached
@@ -670,7 +684,16 @@ Greedy text is byte-identical to the per-op path on all three; Qwen3.5-0.8B perp
 (ops, parameters, extents, bound host pointers); per-run inputs (activations, positions, masks,
 KV write indices) are outside it. A decode step writes K/V by index (`set_rows`) and attends to
 a window padded to 64 rows on Metal (256 elsewhere) under a mask, so every token of a bucket has
-the same signature: it traces in hash-only mode and replays the cached graph. Copies are emitted
+the same signature. One recording trace serves a step: its signature finds the cached graph, which is
+replayed, or its program is built. A cached graph lives as
+long as the buffers of the states it binds: a request's window buffers growing, or a conversation's
+caches given back, drop the graphs over those buffers and no others. Where a backend can move a graph
+(`GraphCapabilities.RelocatesPlans`: ggml_metal, ggml_cpu) it is kept instead, and a step whose program was
+built for another slot's caches takes it: the state leaves, the results aliased into them and the views of
+both are pointed at the new memory (`IRelocatableGraphPlan.TryRelocate`), nodes, order and compute memory
+stay, and the results are the same bits. The next turn of a conversation, in another slot or in its own
+grown one, used to build every width of window its drafts reached again: two cycles in five of
+Qwen4-35B-A3B's agent tasks, 3 to 4.5 ms each on an M5 Pro. Copies are emitted
 only for strided inputs, and where the backend reads row-contiguous strided views (Metal, CUDA,
 as the fused Qwen graphs already rely on) the Gated DeltaNet's Q/K/V feed the norms and the
 recurrence directly. Qwen3.5-0.8B, `ggml_metal`, after replay: 9,076 / 196.7 tok/s against
@@ -792,11 +815,14 @@ for quantized blocks, `IGraphExpertWeights` for stacked experts); the ops have g
 The shared decoder offers ragged prefill joins, batched FP32 GDN scans, and prompt greedy IDs through
 executor capabilities. Indexed KV writes and dense decode attention have separate shape checks, so a
 four-query-head decoder can use the former with two KV heads. An executor that implements
-`IHostStateGraphExecutor` may clear the cached device copies for a recycled slot. Each recurrent state
-enumerates its own buffers and alias keys and resets its own metadata. The graph's ordinary operations
-and the state's ordinary reset supply the fallback when the executor declines a request. A state class
-that enumerates nothing takes that fallback for every request, unnoticed: its states are cleared on the
-host one after the other and uploaded whole. `PooledSlotHandOverTests` therefore knows every class of
+`IHostStateGraphExecutor` clears the device copies of a recycled slot's states where they live, those that
+lie beside each other as one range, and gives the host pages under them back to the system (they read as
+zero when somebody asks) instead of writing zeros into memory that no step reads: for every layer, stage
+and rank of the slot. Each recurrent state enumerates its own buffers and alias keys and resets its own
+metadata. The graph's ordinary operations and the state's ordinary reset supply the fallback when the
+executor declines a request. A state class that enumerates nothing takes that fallback for every request,
+unnoticed: its states are cleared on the host one after the other and uploaded whole.
+`PooledSlotHandOverTests` therefore knows every class of
 state, whether it enumerates its buffers, and the families whose slots it hands over: the next request
 finds an unused slot's states in host and device memory, and its logits.
 
@@ -1000,23 +1026,82 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   projections IQ3_S / IQ2_S) on an M5 Pro, runtime / `Qwen35Model`: decode 35.4-36.9 / 28.7-33.2 tok/s
   (22.7 before), 55-token TTFT 339-367 / 413-452 ms, 1,825-token prompt 1.70 / 16.07 s (same text),
   perplexity 14.7301 / 14.7150.
-* **Device operations on GGML (Metal):** the native builder serves two kinds at prompt width (64 rows,
-  `TS_METAL_PROMPT_OPS_MIN_ROWS`) with TensorSharp's Metal kernels, encoded on ggml-metal's queue between
-  graph segments as `Qwen4ExpModel` runs them (`HostMoeSegment::device_op`): `DeltaNetPrompt`, a delta-net
-  layer's whole mixer from its input projections to the gated output, conv window and state written in
-  place (`tsm_gdn_prompt`; sigmoid output gate only), and `HcRead`, a hyper-connection read
-  (`tsm_hc_read`, in blocks of 1,024 rows whose scratch stays in the GPU's cache). A flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every
-  mask row's finite cells) runs, at prompt width over a window of 8K cells or more, as a device operation that
-  compacts the mask into cell lists and attends only those (`tsm_qsa_compact`, `tsm_qsa_attn`); decode and
-  verify rows pass the bound to ggml (`ggml_flash_attn_ext_set_n_kv_max`). The region's ops are numbered but not built; the operands the kernel reads and its
-  results live in an IO buffer outside the graph allocator (one region per role, reused by every layer,
-  kept for the next prompt chunk and released by `TSGgml_Shutdown`). Prompt chunks on Metal over an F16
-  or block-quantized cache also write K/V by index and attend its window padded to 64 rows
+* **A prompt's own nodes on ggml_metal:** from 17 rows on, the native builder serves `DeltaNetPrompt`, a delta-net layer's
+  whole mixer from its input projections to the gated output, conv window and state written in place (sigmoid output gate
+  only), and lowers `HcRead` and `HcScatter`, the hyper-connection read and write, and the dense
+  products to kernels on the tensor API (`tsg_step_rows`: products of halves in tiles of 32 rows, whose one conversion the
+  products of the same rows share; a Q6_K matrix, as a rule the output head, from 9 rows on, so that the rows several
+  requests verify at once take it too: 16 requests' 64 rows went from 94 to 89 ms). A write whose streams only the next read takes norms them for it in the same pass, and a
+  read whose mix only dense products and routed experts take leaves it as their half rows. `NgramLayer`, Qwen4's n-gram layer behind
+  its two products, is one node: a gate a stream, the convolution over the sequence's rows before, the new streams and, in the same
+  pass, what the next read norms of them (3 ms of a 4,096-row step on an M5 Pro, 23 as ggml's operators). The mixer is two nodes on the tensor API (`tsg_gdn_blocks`), which take the
+  projections as halves and leave the gated output as the half rows its projection reads: the recurrence over blocks of 16
+  rows, each block's 16 x 16 system solved and its rank-16 update of the state a product of halves, then the gated norm.
+  Elsewhere it is one node that scans row by row (`tsm_gdn_prompt`). A masked flash attention over F16 caches is a node on the tensor
+  API too (`tsg_metal_prompt_attn.h`), whatever the mask: 32 rows of (step row, query head) share a threadgroup and the cells that any
+  of them sees. A causal mask that comes as its pattern is not read; of a `TopKMask` the node takes the operands, lists each
+  threadgroup's cells from the picks, and the mask is never computed; another mask's values join the scores. Picks that come from an
+  index of 128 columns a head are a node in front of it (`tsg_metal_prompt_picks.h`): the index's scores in tiles of 64 rows and 64
+  blocks, and of each row the best ones from one reading of its scores, which a sample of them has cut down before; the scores are
+  not kept, where ggml's take 480 MB of a 4,096-row step behind 60K cells. Without the tensor
+  API, a flash attention that carries a selection's width (`FlashAttnExt` ip[1], a bound on every mask row's finite cells) becomes,
+  over a window of 12K cells or more, a node that compacts the mask into cell lists and attends only those (`tsm_qsa_compact`,
+  `tsm_qsa_attn`); decode and verify rows that the step's own attention does not take pass the bound to ggml
+  (`ggml_flash_attn_ext_set_n_kv_max`). All of them are nodes of the graph (`owned_node`), encoded in the command buffers of
+  ggml's nodes, their operands and results in the graph's memory. The region's ops are numbered but not built.
+  Prompt chunks on Metal over an F16 or block-quantized cache also write K/V by index and attend its window padded to 64 rows
   (`PaddedCacheAttention`): ggml-metal's tensor-API flash attention takes F16 K/V in windows of 64 only. An
   F32 cache keeps the fresh F32 rows (exact, and no faster the other way). Flash Next UD-Q2_K_XL, 3,608-token
   prompt, M5 Pro: 7.3-7.5 s before, 5.79-5.85 s after, `Qwen4ExpModel` 5.69-5.83 s (same text as before);
   Qwen3.5-0.8B perplexity 19.8009 for both paths, Qwen3.6-35B-A3B Q4_K_M 1,825 tokens 1.03 s against
   1.05 s.
+* **Rows that nothing reads:** a prompt's step that ends it computes its last layer's feed-forward, experts too, for the row the
+  head reads (`PrunesLastLayerRows`), and one whose stream nothing reads leaves it out: the last mixer then only writes its cache.
+  Experts on the host keep every row (a few rows run as a decode step's there, without the low-ranked routes to experts that the
+  tier misses), and so does a layer whose routes are counted for a later load's tiers.
+* **A few-row step's own nodes on ggml_metal:** a decode or verify step takes a few rows through many small kernels, each behind a
+  barrier of its own, and on the shader cores a second row costs as much as the first. The native builder serves whole regions of such
+  a step as nodes of TensorSharp's own (`TS_METAL_STEP_KERNELS` has a bit for each), whose products run on the neural accelerators of
+  an M5-class GPU: a routed expert layer from its router to the weighted sum, a hyper-connection read and write, a dense Q8_0
+  product (`tsg_metal_step.h`; `eng/metal-step-bench` times it without a model), and a layer's attention (`StepAttention`, `tsg_metal_step_attn.h`). Two more need no tensor API:
+  a delta-net layer (`DeltaNetStep`, `tsg_metal_gdn_step.h`: a window reads the state once and saves its scan inputs, from which the
+  commit moves the state past the rows kept, for all sequences at once and without a graph) and a DFlash2 drafter's convolutions and
+  walk. One node serves every sequence of the step: it finds their caches and states through a table of device addresses, so several
+  requests' windows are as many nodes as one's.
+  `StepAttention` runs from the projections to the gated output: the norms and the rotary of Q and K, the writes into each sequence's
+  F16 caches, the attention, the gate. Its tiles are 16 or 32 rows of (step row, query head) by 32 cells; a row attends the cells up to
+  its own by the cells' order, so no mask is read; the exponentials follow each row's largest score so far, which spares a pass over the
+  scores; and a long window goes in shares of cells that run side by side and join weighted. It takes heads of 128 or 256 columns
+  and up to 16 rows of up to 64 sequences. In a layer that selects cells (`SelectedStepAttention`) the same node scores the blocks by
+  the row's index queries, keeps the best of them (of equal scores the earlier block) and attends those and the cells behind them;
+  `BatchedQsaKeys` keeps the index in one node. A verify of 16 requests' 4-row windows of Qwen4-35B-A3B takes 81 ms with the node
+  and 89 ms with the ops, one of 16 requests' single rows 46.5 and 49.9 ms (M5 Pro). Over long windows the node is level with
+  ggml-metal's flash attention: Qwen3.5-9B decodes 32.7-32.9 tok/s against 32.4-32.5 behind 1.7K tokens, and 25.7-26.7 against
+  25.9-26.6 behind 34.7K. Since a row ends at its own cell, one window covers every sequence of the step and grows by 256 cells. With
+  a bucket of 64 cells for each sequence, 16 requests verifying four rows left one of theirs at four steps in ten, and each such step
+  was traced and built anew, about 20 ms: the steps now take 76 ms on average, 85-90 before.
+  A block drafter's layers run on the same kernels over their rings (`RingStepAttention`): caches of floats, and for each row a span,
+  the first cell that it sees and how many from there on, round the ring's end. `DFlashBlockWindow` fills a block's mask and its spans
+  by one rule. `RingKeys` stores the keys and values that a verify step projects for the drafter, every sequence's at once. Drafting
+  seven tokens for each of 16 requests takes 7.3 ms instead of 10.1, for 8 requests 4.4 instead of 5.6, for one the same 2.6.
+* **Attention without a mask, and what surrounds a wide product, on ggml_metal:** a picture or sound tower's flash attention over
+  every row was more than half of an encode, because ggml-metal's tensor kernels serve a few head widths alone. `tsg_full_attn`
+  takes heads of 64, 72, 80, 96 or 128 columns from 17 rows on: it rounds the keys and values to halves itself, and each simdgroup
+  carries 16 rows of one head past all keys. In steps of more than 16 rows the kernels of the dense products also take in what each
+  used to cost a pass over the rows: the norm in front (a layer norm or an RMS norm whose half rows the product reads), and the bias, the
+  residual and the GELU behind (`tsg_rows_normed`, `TSG_ROWS_THEN` in `tsg_step_rows.metal`). An op whose result something else reads
+  too is still computed for that reader. A float matrix of 64 tiles of 64 x 64 or more is multiplied where it lies, at 31 TFLOP/s
+  against 24-28 on an M5 Pro. There an encode of 768 x 768 pixels by Qwen4's tower takes 104 ms instead of 284, and one of
+  1024 x 1024 by Qwen3.5-9B's 216 instead of 715, by Gemma 4 E4B's 70 instead of 96 and by Muse Glimmer 1.5's 1,301 instead of
+  2,017. Graphs of several ranks and diffusion graphs keep ggml-metal's attention.
+* **Work nobody waits for, on ggml_metal:** the commit that moves the delta-net states past a verify's kept rows hands the host
+  nothing, so it is only queued and the next graph runs behind it, ordered by an `MTLEvent` (`IGraphPlan.RunQueued`,
+  `TSGgml_CommitDeltaNetWindows`). It gives way, too: a graph that neither reads nor writes what the queued commits touch, as a rule
+  the next draft, goes ahead of them. The commit is encoded and held back, the draft is submitted with the reads of its results, then
+  the commit, which runs while the host takes in the proposals (`StreamPlace` in `tsg_metal_stream.h`). Only the first graph after a
+  commit decides, every other one submits what is held and follows it, and a host read of a state waits for the commit that writes it
+  (`host_read_barrier`). Verifying eight rows for each of four requests of Qwen4-35B-A3B, a
+  cycle takes 59.5 ms instead of 61.6, for one request 27.1 instead of 27.4 (M5 Pro).
 * **Products of experts on GGML (Metal):** ggml-metal's matrix-matrix `mul_mat_id`, which it takes from 32 rows over
   experts of 64 columns or more, has kernels for 1, 2, 4, 5, 6, 8, 9, 10, 16 and 22 routes a row only. Its
   `supports_op` does not check, and a product of another count aborts the process when it is encoded (Inkling 2's
@@ -1052,14 +1137,20 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   80 -> 68; Qwen3-VL 8B (4 heads a key/value head) prefills 12K tokens 3.4% faster. `TS_METAL_GQA_ATTENTION=0` turns it off.
 * **A prompt step's routed experts on GGML (Metal):** ggml-metal's expert products stage both operands in threadgroup memory for
   four simdgroups that wait for one another, and reach 10-12 TFLOP/s on an M5 Pro whose matrix units give a plain product 23-25. On
-  a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 32 rows (the gate and up products, a
+  a GPU with the Metal 4 tensor API the builder takes a `MoeWeightedReduce` over at least 17 rows (the gate and up products, a
   SwiGLU, clamped SwiGLU or GeGLU, the down product, the route weights and their sum) as one node of TensorSharp's own
   (`tsg_metal_prompt_experts.h`): it sorts the (row, route) pairs by expert and computes tiles of 32 pairs by 32 columns, one
-  simdgroup each. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
-  and other devices keep the region's ops. The results are ggml-metal's bits with two exceptions. In Q4_K, ggml-metal's matrix
-  kernels divide the scale of every other group of 32 weights by 16 as a half, a subnormal that loses bits: Qwen4-35B-A3B's Q4_K
-  experts come out 0.30% off (rms), here 0.02%. And rows or products past a half's range, which there become infinities or zeros,
-  the node divides by a power of two. Qwen4-35B-A3B's prompts of 0.5K to 32K tokens gain 10 to 17 per cent with it, the next item
+  simdgroup each. A dense Q8_0 shared expert behind a gate of its own (`SharedExpertGate`) runs in the same passes: its gate and up
+  products beside the routed ones, its down product beside theirs, its rows in their sum. The tiles run in the experts' order, so that one read of an expert's weights serves all of its tiles, and while they
+  wait for the memory (up to 32 pairs an expert) they read whole 128-byte lines before they decode them: the two took 5 to 14 per cent
+  off an expert layer of Qwen4-35B-A3B at 33 to 2,400 rows. It reads stacks of Q8_0, Q4_0, Q4_K, Q5_K and Q6_K. Other formats, shorter steps, layers of three or seven routes
+  and other devices keep the region's ops. (ggml-metal multiplies fewer than 32 rows one by one: a chat turn that adds 20 to 28
+  tokens to a cached Qwen4-35B-A3B conversation has its first token after 60 ms instead of 90.) The results are as
+  far from sums in F64 as ggml-metal's (0.050 to 0.058% against 0.047 to 0.053%): the arithmetic is the same, but the routes' down
+  products stay halves until their weighted sum, 32 columns under a power of two of their own. Two things are better. In Q4_K,
+  ggml-metal's matrix kernels divide the scale of every other group of 32 weights by 16 as a half, a subnormal that loses bits:
+  Qwen4-35B-A3B's Q4_K experts come out 0.30% off (rms), here 0.02%. And rows or products past a half's range, which there become
+  infinities or zeros, the node divides by a power of two. Qwen4-35B-A3B's prompts of 0.5K to 32K tokens gain 10 to 17 per cent with it, the next item
   and `HcRead`'s blocks, Gemma 4 26B-A4B's of 0.5K to 8K tokens 5 to 8 per cent (M5 Pro, [qwen4.md](../models/qwen4.md),
   [gemma4.md](../models/gemma4.md)). `eng/metal-prompt-bench` times and checks the kernels without a model.
 * **Packed attention blocks in place (GGML Metal):** a prompt chunk's queries, keys, values and output gate are blocks of one
@@ -1162,9 +1253,8 @@ expert weights are the program's, the products are the host's. An executor with
 effects in program order (a pause's boundary tensors must precede every node that reads its result, since
 `moe_out` has no producer), runs the graph with `host_moe_execute_segments`, and never binds the expert stacks
 to the device. A pause whose result nothing reads (a step's last MoE layer in a prompt chunk that runs no head, or in
-a piece before a row replay's start) is dropped before the graph is expanded (`drop_unread_host_moe`), and so is a
-ggml_metal prompt-width device operation that writes nothing but outputs no one reads: ggml leaves that layer's
-device nodes out by itself, but every pause had been expanded, so the host computed the layer for nothing. An
+a piece before a row replay's start) is dropped before the graph is expanded (`drop_unread_host_moe`): ggml leaves that layer's device nodes out by
+itself, but every pause had been expanded, so the host computed the layer for nothing. An
 accelerator tier registered for the gate stack (`MoeHotTierRegister`) runs the routes it
 holds in the next segment, as in the fused graphs. Qwen 3.5 MoE (`Qwen35RuntimeTests`): the host experts
 answer as the accelerator's (BF16 within 1e-2) and keep the runtime as close to `Qwen35Model`'s offloaded

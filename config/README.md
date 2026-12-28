@@ -305,7 +305,7 @@ be reported separately from the ordinary text/image-to-video path.
 | [`auto-download.json`](auto-download.json) | Qwen3.5-9B (~8.9 GB) | Auto-download demo using a public GGUF |
 | [`qwen-image-2.1.json`](qwen-image-2.1.json) | Qwen-Image-2.1 Q4_K_M + dedicated VAE + Qwen3-VL-8B + projector | Text-to-image and editing; pinned, checksum-verified downloads |
 | [`qwen-image-2.1-turbo.json`](qwen-image-2.1-turbo.json) | Qwen-Image-2.1-Turbo Q5_K_S + the same VAE, Qwen3-VL-8B and projector | Text-to-image and editing in 8 steps; declares `"qwen-image-variant": "turbo"`; the companions keep their publishers' file names, so a base-model config pointed at the same folder and names downloads them once for both |
-| [`lora/qwen-image-2.1-*.json`](lora/) | Fourteen Qwen-Image-2.1 LoRA plug-ins (each downloads its weights; Fun-Acc also its `pdd_config.json`) | `--lora` plug-ins for Qwen-Image-2.1; Film Stills, Grainscape, Casual Phone Photo and Voxel Style also work with the official 8-step Turbo checkpoint; see [below](#qwen-image-21-lora-plug-ins-lora) |
+| [`lora/qwen-image-2.1-*.json`](lora/) | Sixteen Qwen-Image-2.1 LoRA plug-ins (each downloads its weights; Fun-Acc also its `pdd_config.json`) | `--lora` plug-ins for Qwen-Image-2.1; Film Stills, Grainscape, Casual Phone Photo and Voxel Style also work with the official 8-step Turbo checkpoint; see [below](#qwen-image-21-lora-plug-ins-lora) |
 | [`lora/minimax-h3-fl2v-turbo-*.json`](lora/) | Two MiniMax-H3 FL2VA LoRA plug-ins (each downloads its 1.38 GB of weights) | `--lora` step-distillation plug-ins for the FL2VA checkpoint: LightX2V Turbo, 8 or 4 steps on a locked recipe; see [below](#minimax-h3-turbo-plug-ins) |
 | [`lora/minimax-h3-image-*.json`](lora/) | Three MiniMax-H3-Image LoRA plug-ins: two pDMD 2-step speed adapters, one style adapter | `--lora` plug-ins for `minimax-h3-image.json`; see [below](#minimax-h3-image-lora-plug-ins) |
 | [`lora/wan-*.json`](lora/) | Three Wan LoRA plug-ins: the TI2V-5B Turbo distillation and the A14B Lightning pair (one per expert) | `--lora` step-distillation plug-ins for `wan-video-ti2v-5b.json` and the base Wan2.2-I2V-A14B experts (`wan-video-i2v-a14b.json` loads a distilled pair already); see [below](#wan-lora-plug-ins) |
@@ -354,10 +354,10 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.6-35b-a3b.json`](qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B (MoE) + vision | Multimodal MoE LLM |
 | [`qwen3.8-flash-next.json`](qwen3.8-flash-next.json) | Qwen3.8 Flash Next (ISTA-DASLab GSQ-RCO Q2_0, two shards) + vision + DFlash2 Q4_K_M drafter | Multimodal MoE LLM; the fastest setup on Apple Silicon (`ggml_metal`): 50-51 tok/s long-generation decode, 4K-token prompt TTFT 4.4-4.6 s, 55.5-56.3 tok/s for four requests at once on an M5 Pro (48 GB) |
 | [`qwen3.8-flash-next-cuda.json`](qwen3.8-flash-next-cuda.json) | Qwen3.8 Flash Next (ISTA-DASLab GSQ-RCO Q2_0) + shared MTP head | MoE LLM on NVIDIA (`--backend cuda`, the shared runtime on the CUDA graph executor); ~45 GB of host RAM. Not re-measured since the direct `cuda` engine was removed; that engine measured 141-250 tok/s decode (247-250 on a long generation) and 4K-token prompt TTFT 0.65-0.67 s on an RTX 5090 |
-| [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, three shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
+| [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, four shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
 | [`qwen3.8-27b-metal-dflash2.json`](qwen3.8-27b-metal-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on Apple Silicon (`ggml_metal`), speculative decoding: 34.5 tok/s long-generation decode (21 plain), 49.7 after a 4K-token prompt, 39-52 on code and lists on an M5 Pro |
-| [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: 155-178 tok/s long-generation decode (89-96 plain), 168-192 for four requests at once on an RTX 5090 |
-| [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. Plain decode measured 54-56 tok/s after a 512-token prompt, with 2.4-2.5 s TTFT at 4K on an M5 Pro. The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
+| [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: on an RTX A40 99-101 tok/s on code, 64-65 on prose, 233-244 for 16 requests at once; with 7 drafts a step on an RTX 5090 155-178 tok/s long-generation decode (89-96 plain) |
+| [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. On an M5 Pro prompts run at up to 3,331 tok/s and replies at 85-152 tok/s by the text, 345 where they repeat their input ([measurements](../docs/models/qwen4.md#speed-on-an-m5-class-mac-ggml_metal)). The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
 | [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`). Plain decode on one RTX A5000 (24 GB) measured 104 tok/s after a 512-token prompt and 465 tok/s for 16 streams. Add [`local/qwen4-35b-a3b-cuda-dflash2.json`](local/qwen4-35b-a3b-cuda-dflash2.json) as a second config for concurrent DFlash2 text generation |
 | [`muse-glimmer-1.5-30b.json`](muse-glimmer-1.5-30b.json) | Muse-Glimmer 1.5 30B (the publisher's INT4 weights as Q4_K) + image and video projector + DFlash 2 drafter | Multimodal LLM on NVIDIA (`ggml_cuda`) and, with `--backend ggml_metal`, on Apple Silicon. Server decode over six kinds of prompt: 114 tok/s on an RTX A5000 (44 plain), 45 tok/s on an M5 Pro (19 plain). [Comparison with muse-inference and llama.cpp](../docs/perf/muse-glimmer-1.5-comparison.md) |
 | [`muse-glimmer-30b.json`](muse-glimmer-30b.json) | Muse-Glimmer 30B (UD-Q4_K_XL) + vision + DFlash drafter | Multimodal LLM (`ggml_cuda`) |
@@ -381,16 +381,11 @@ Notes:
 
 - **Multimodal** configs load a vision projector, so add `--image photo.png` to ask
   about a picture.
-- **Qwen3.8 Flash Next** downloads about 78.9 GB of weights across three shards
-  and a 0.9 GB BF16 projector. It defaults to `ggml_cuda` with F16 KV; pass
-  `--backend ggml_metal` on Apple Silicon. Expert and PLE paging can keep the
-  resident working set below the download size, with device- and SSD-dependent
-  performance. Pass `--mmproj none` to skip vision. The commented `draft-model`
-  entry enables the separate 2.8 GB shared Q8_0 MTP head on GGML backends;
-  uncomment it to download and use that head. Speculation applies to solo
-  requests prefilling from position zero; retained-prefix and concurrent
-  requests decode plainly. See the [model guide](../docs/models/qwen38-flash-next.md)
-  for supported execution paths and measured limits.
+- **Qwen3.8 Flash Next** downloads 66 to 80 GB of weights, by preset, and a 0.9 GB BF16 projector (`--mmproj none`
+  skips it). Expert and PLE paging can keep the resident working set below the download size, with device- and
+  SSD-dependent performance. The presets name a drafter (DFlash2 on Apple silicon, the shared MTP head elsewhere);
+  `--no-spec` decodes without it. See the [model guide](../docs/models/qwen38-flash-next.md) for supported execution
+  paths and measured limits.
 - **Speculative decoding** verifies drafts with the target on **both** hosts. A key here
   becomes the matching flag, and `TensorSharp.Cli` honours every one of them.
   There is one spelling per option: `"spec"`, `"spec-type"`, `"spec-draft"`,
@@ -510,7 +505,7 @@ interchangeable with the dedicated LTX text encoder, which embeds its tokenizer.
 ## LoRA plug-ins (`lora/`)
 
 The files in [`lora/`](lora/) are **not** host configs: they are LoRA plug-ins that
-you add to a run with `--lora`, on either host. The fourteen `qwen-image-2.1-*` files
+you add to a run with `--lora`, on either host. The sixteen `qwen-image-2.1-*` files
 are for Qwen-Image-2.1, the two `minimax-h3-fl2v-turbo-*` files are for the
 MiniMax-H3 FL2VA checkpoint ([below](#minimax-h3-turbo-plug-ins)), and the three
 `minimax-h3-image-*` files for MiniMax-H3-Image ([below](#minimax-h3-image-lora-plug-ins)), and the three
@@ -529,12 +524,14 @@ sampling recipe:
 TensorSharp.Cli --config config/qwen-image-2.1.json \
   --lora config/lora/qwen-image-2.1-viggle-turbo.json --prompt "…" --width 1024 --height 1024
 
-TensorSharp.Server.Host --config config/qwen-image-2.1.json --lora config/lora/qwen-image-2.1-pruna-8step.json
+TensorSharp.Server.Host --config config/qwen-image-2.1.json --lora config/lora/qwen-image-2.1-pruna-6step.json
 ```
 
 | File | Plug-in |
 |------|---------|
 | [`qwen-image-2.1-viggle-turbo.json`](lora/qwen-image-2.1-viggle-turbo.json) | Viggle Turbo step distillation: 6 steps by default (4–8 supported), CFG 1 |
+| [`qwen-image-2.1-pruna-6step.json`](lora/qwen-image-2.1-pruna-6step.json) | Pruna v0.2 step distillation: 6 steps on shifted sigmas, CFG 1; keeps to the base model's own pictures, the one for edits |
+| [`qwen-image-2.1-pruna-6step-upsampled.json`](lora/qwen-image-2.1-pruna-6step-upsampled.json) | The same with the prompt upsampler distilled in: richer scenes from short prompts, with details that were not asked for |
 | [`qwen-image-2.1-pruna-8step.json`](lora/qwen-image-2.1-pruna-8step.json) | Pruna DMD step distillation: 8 steps on fixed sigmas, CFG 1 |
 | [`qwen-image-2.1-pruna-5step.json`](lora/qwen-image-2.1-pruna-5step.json) | Pruna DMD step distillation: 5 steps on fixed sigmas, CFG 1; faster, lower quality than 8 |
 | [`qwen-image-2.1-fun-acc-4step.json`](lora/qwen-image-2.1-fun-acc-4step.json) | Alibaba PAI Fun-Acc PDD bundle: 4 steps with per-step output heads; forwards its `pdd_config.json` |
@@ -708,7 +705,7 @@ TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
 |------|-------|----------------------|
 | [`agent-qwen3.8-27b.json`](agent-qwen3.8-27b.json) | Qwen3.8-27B (UD-Q4_K_XL, 16.4 GB) | Off — the embedded NextN head measured only ~1.04× |
 | [`agent-qwen3.6-35b-a3b.json`](agent-qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B MoE (UD-IQ2_XXS, 11 GB) | Off — MTP measured **2× slower** on this MoE |
-| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | Optional DFlash2 Q8_0 download, shared with the service presets. The runtime uses up to four proposals with a 0.35 cumulative confidence gate. Pass `--no-spec` to skip the configured draft |
+| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | **On** — the optional DFlash2 Q8_0 drafter (0.43 GB), shared with the service presets: up to seven proposals a step, the number chosen from step costs measured once on the machine. Pass `--no-spec` to skip it |
 | [`agent-muse-glimmer-1.5-30b.json`](agent-muse-glimmer-1.5-30b.json) | Muse-Glimmer 1.5 30B (INT4 as Q4_K, 15.7 GB) + vision | **On** — the DFlash 2 drafter with the engine's own window; the engine parks it where it does not pay |
 | [`agent-gemma-4-12b.json`](agent-gemma-4-12b.json) | Gemma-4 12B (QAT UD-Q4_K_XL, 6.3 GB) | **On** — MTP draft head, auto window 7 |
 | [`agent-gemma-4-26b-a4b.json`](agent-gemma-4-26b-a4b.json) | Gemma-4 26B-A4B MoE (QAT UD-Q4_K_XL, 13.3 GB) | Off — no Metal MoE measurement exists yet |

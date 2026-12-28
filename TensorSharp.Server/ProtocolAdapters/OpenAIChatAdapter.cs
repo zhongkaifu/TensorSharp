@@ -613,8 +613,9 @@ public sealed partial class OpenAIChatAdapter
     /// are simply not available to sample.
     /// <para>
     /// Falls back to the first-token constraint if a grammar cannot be built
-    /// (an exotic schema, say): a request that degrades to that is far better
-    /// than one that 500s.
+    /// (an exotic schema, say), or for a reply that does not begin with the
+    /// document (thinking is on, say) to the check of the complete reply: a
+    /// request that degrades to that is far better than one that 500s.
     /// </para>
     /// </remarks>
     private SamplingConfig? WithStructuredOutputConstraint(
@@ -657,13 +658,13 @@ public sealed partial class OpenAIChatAdapter
         }
         catch (Exception ex)
         {
-            if (enableThinking && !string.IsNullOrEmpty(
-                ChatProtocolRegistry.For(_svc.Architecture)?.ThinkingGrammarActivationTrigger))
-                throw new InvalidOperationException("Cannot construct the delayed JSON grammar required for thinking output.", ex);
+            // A reply that reasons first has no first token to hold to the document. It is checked at its end, as every such reply is.
+            // (Some models write a header before every reply, with thinking off too.)
+            bool reasonsFirst = OutputParserFactory.GrammarActivationTrigger(_svc.Architecture, enableThinking) != null;
             _loggerFactory.CreateLogger("TensorSharp.Server.OpenAI.StructuredOutput")
-                .LogWarning(ex,
-                    "Could not build a grammar for {Kind}; falling back to the " +
-                    "first-token constraint.", responseFormat.Kind);
+                .LogWarning(ex, "Could not build a grammar for {Kind}; falling back to {Fallback}.", responseFormat.Kind,
+                    reasonsFirst ? "the check of the complete reply" : "the first-token constraint");
+            if (reasonsFirst) return samplingConfig;
         }
 
         return WithJsonFirstTokenConstraint(samplingConfig, responseFormat);
@@ -728,21 +729,19 @@ public sealed partial class OpenAIChatAdapter
         SpokenCompletion? spoken = null,
         bool timingsPerToken = false)
     {
-        // Only the strict json_schema path must buffer the whole response so it
-        // can be schema-normalized before anything is sent to the client. Plain
-        // json_object streams incrementally like a normal completion (this is
-        // what OpenAI does too) so its time-to-first-token reflects prefill
-        // latency instead of the full decode.
-        bool bufferForStructured = responseFormat != null
-            && responseFormat.Kind == StructuredOutputKind.JsonSchema;
-
-        if (!bufferForStructured)
+        // Structured replies stream as they are generated, like any other (this is what
+        // OpenAI does too), so their first token arrives when the prompt is done. Only a
+        // json_schema reply that nothing shapes from its first token is collected and
+        // checked before anything is sent (StreamsSchemaReply), which is known once the
+        // constraint is made: until then no header is sent for it.
+        bool strict = responseFormat?.Kind == StructuredOutputKind.JsonSchema;
+        if (!strict)
             SseWriter.ApplyHeaders(ctx.Response);
 
         if (!HostedModelGuard.TryEnsureHostedModelLoaded(_svc, modelName,
                 _options.StartupModelPath, _options.StartupMmProjPath, _options.DefaultBackend, out string loadError))
         {
-            if (bufferForStructured)
+            if (strict)
             {
                 ctx.Response.StatusCode = 404;
                 await ctx.Response.WriteAsJsonAsync(new { error = new { message = loadError, type = "invalid_request_error" } }).ConfigureAwait(false);
@@ -759,15 +758,21 @@ public sealed partial class OpenAIChatAdapter
 
         samplingConfig = WithStructuredOutputConstraint(samplingConfig, responseFormat, openaiThink);
         samplingConfig = WithToolCallGrammar(samplingConfig, toolGrammar, openaiThink);
+        bool bufferForStructured = strict && !StreamsSchemaReply(responseFormat!, samplingConfig, knowledge);
+        if (strict && !bufferForStructured)
+            SseWriter.ApplyHeaders(ctx.Response);
 
         // With the constraint in place and before it has seen a token: a reply it shapes
         // from token 0 needs no parser for stray reasoning, and the pipeline primes none.
         bool useStreamParser = openaiThink || (openaiTools != null && openaiTools.Count > 0)
             || OutputParserFactory.IsAlwaysRequired(_svc.Architecture, _svc.ChatTemplate, samplingConfig);
         var buffer = bufferForStructured ? new StringBuilder() : null;
+        // What was sent of a json_schema reply that streams, to be held against its schema at the end.
+        var sentDocument = strict && !bufferForStructured ? new StringBuilder() : null;
         var knowledgeAnswer = knowledge.Enabled ? new StringBuilder() : null;
         Task EmitContentAsync(string content)
         {
+            sentDocument?.Append(content);
             if (knowledgeAnswer != null) { knowledgeAnswer.Append(content); return Task.CompletedTask; }
             // A spoken reply's content is its transcript, spoken as it streams.
             if (spoken != null) return spoken.SayAsync(content);
@@ -793,12 +798,10 @@ public sealed partial class OpenAIChatAdapter
             parser.StreamWithoutHolding();
         }
 
-        // json_object streams incrementally: strip code fences / leading prose /
-        // stray tags and keep only the balanced JSON object, matching the clean
-        // shape the buffered non-streaming path emits. (json_schema still buffers
-        // and schema-normalizes via bufferForStructured.)
-        var jsonObjectFilter = (!bufferForStructured && responseFormat != null
-            && responseFormat.Kind == StructuredOutputKind.JsonObject)
+        // A structured reply that streams: strip code fences / leading prose / stray
+        // tags and keep only the balanced JSON object, matching the clean shape the
+        // buffered and non-streaming paths emit.
+        var jsonObjectFilter = responseFormat != null && !bufferForStructured
             ? new StreamingJsonObjectFilter() : null;
 
         // Pulled by hand: a spoken reply streams its speech while the next update is on its way (a tool's run).
@@ -944,6 +947,9 @@ public sealed partial class OpenAIChatAdapter
                         await EmitContentAsync(finalContent).ConfigureAwait(false);
                 }
             }
+            if (sentDocument != null && !FinishReasonMapper.IsTruncated(update.FinishReason)
+                && !await EndsAsItsSchemaAsync(ctx, responseFormat!, sentDocument.ToString()).ConfigureAwait(false))
+                return;
             if (knowledgeAnswer != null && knowledgeAnswer.Length > 0)
             {
                 string answer = knowledge.Normalize(knowledgeAnswer.ToString(), structured: responseFormat != null);
@@ -991,6 +997,44 @@ public sealed partial class OpenAIChatAdapter
         return spoken.WholeAudio(entry);
     }
 
+    /// <summary>
+    /// Whether a <c>json_schema</c> reply can be sent as it is generated: its grammar applies from the first token, so every
+    /// piece already belongs to a document of the schema and the end has nothing to correct (<c>max_tokens</c> can still cut
+    /// it short, which the finish reason says; for what no grammar holds a document to, see
+    /// <see cref="EndsAsItsSchemaAsync"/>). The others are collected, checked, normalized and sent at once: where the
+    /// grammar waits for the end of the reasoning, which a model may never write; where none could be built; from a
+    /// block-diffusion model, which does not sample token by token; an answer that is held for its sources anyway; where a stop
+    /// string may cut the document, which its finish reason would not say; and where the schema also allows something else than
+    /// an object, of which a stream (<see cref="StreamingJsonObjectFilter"/>) sends nothing.
+    /// </summary>
+    private bool StreamsSchemaReply(StructuredOutputFormat format, SamplingConfig? samplingConfig, KnowledgeProtocolRequest knowledge)
+        => samplingConfig?.Grammar?.IsActive == true && samplingConfig.StopSequences is not { Count: > 0 }
+            && !knowledge.Enabled && !_svc.IsDiffusionModel && StructuredOutputValidator.AllowsOnlyObjects(format);
+
+    /// <summary>
+    /// Whether the <c>json_schema</c> reply that was streamed is a document of its schema. A grammar does not hold a reply to
+    /// everything it is checked for (it lets one of a recursive schema nest without end), and an engine that failed ends a document
+    /// anywhere. Such a reply is ended with an error in place of its finish reason, which would call it complete; a collected one is
+    /// answered with the same error as HTTP 422.
+    /// </summary>
+    private async Task<bool> EndsAsItsSchemaAsync(HttpContext ctx, StructuredOutputFormat format, string document)
+    {
+        var result = StructuredOutputValidator.NormalizeOutput(document, format);
+        if (result.IsValid)
+            return true;
+        _loggerFactory.CreateLogger("TensorSharp.Server.OpenAI.StructuredOutput")
+            .LogWarning("A streamed json_schema reply of {Characters} characters is not a document of its schema and ends with an error: {Reason}",
+                document.Length, result.ErrorMessage);
+        await SseWriter.WriteEventAsync(ctx.Response, InvalidResponse(result), ctx.RequestAborted).ConfigureAwait(false);
+        await SseWriter.WriteDoneSentinelAsync(ctx.Response, ctx.RequestAborted).ConfigureAwait(false);
+        await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>The error of a reply that is not what its <c>response_format</c> asks for.</summary>
+    private static object InvalidResponse(StructuredOutputNormalizationResult result)
+        => new { error = new { message = result.ErrorMessage, type = "invalid_response_error", details = result.Errors } };
+
     private async Task<bool> FlushStructuredCompletionAsync(
         HttpContext ctx,
         string requestId,
@@ -1016,15 +1060,7 @@ public sealed partial class OpenAIChatAdapter
         if (!normalized.IsValid)
         {
             ctx.Response.StatusCode = 422;
-            await ctx.Response.WriteAsJsonAsync(new
-            {
-                error = new
-                {
-                    message = normalized.ErrorMessage,
-                    type = "invalid_response_error",
-                    details = normalized.Errors,
-                },
-            }).ConfigureAwait(false);
+            await ctx.Response.WriteAsJsonAsync(InvalidResponse(normalized)).ConfigureAwait(false);
             return false;
         }
 
@@ -1122,15 +1158,7 @@ public sealed partial class OpenAIChatAdapter
             if (!normalized.IsValid)
             {
                 ctx.Response.StatusCode = 422;
-                await ctx.Response.WriteAsJsonAsync(new
-                {
-                    error = new
-                    {
-                        message = normalized.ErrorMessage,
-                        type = "invalid_response_error",
-                        details = normalized.Errors,
-                    },
-                }).ConfigureAwait(false);
+                await ctx.Response.WriteAsJsonAsync(InvalidResponse(normalized)).ConfigureAwait(false);
                 return;
             }
 

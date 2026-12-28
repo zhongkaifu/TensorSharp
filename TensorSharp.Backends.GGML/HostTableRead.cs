@@ -11,8 +11,9 @@ namespace TensorSharp.GGML
     /// <summary>
     /// Rows of a table that stays in its file, being read in the background (<see cref="GgmlBasicOps.HostTableRows"/>'s read on a
     /// thread of its own). As a graph input's handle (<see cref="GgmlGraph.SetLateInputs"/>) its rows are the input's values: a
-    /// graph that pauses for host experts on ggml_cuda starts while they are read and takes them right before the first node that
-    /// reads them. The table must stay mapped until <see cref="Dispose"/>, which waits for the read.
+    /// graph that pauses for host experts on ggml_cuda, and one with nodes of TensorSharp's own on ggml_metal, starts while they
+    /// are read and takes them right before the first node that reads them. The table must stay mapped until
+    /// <see cref="Dispose"/>, which waits for the read.
     /// </summary>
     public sealed class HostTableRead : IDisposable
     {
@@ -20,13 +21,22 @@ namespace TensorSharp.GGML
 
         private readonly long _values;
 
-        public unsafe HostTableRead(IntPtr table, long rowBytes, int ggmlType, int dim, ReadOnlySpan<int> ids)
+        /// <param name="after">Rows that are needed before these: their read ends first.</param>
+        public unsafe HostTableRead(IntPtr table, long rowBytes, int ggmlType, int dim, ReadOnlySpan<int> ids, HostTableRead after = null)
         {
             _values = (long)ids.Length * dim;
             fixed (int* i = ids)
-                Handle = GgmlNative.TSGgml_HostTableRowsBegin(table, rowBytes, ggmlType, dim, i, ids.Length);
+                Handle = GgmlNative.TSGgml_HostTableRowsBegin(table, rowBytes, ggmlType, dim, i, ids.Length, after?.Handle ?? IntPtr.Zero);
+            GC.KeepAlive(after);
             if (Handle == IntPtr.Zero)
                 throw new InvalidOperationException($"Reading a host table's rows failed: {GgmlBasicOps.LastNativeError()}");
+        }
+
+        /// <summary>How many of the table's rows <paramref name="ids"/> an earlier read left in memory; 0 on a system where none stay.</summary>
+        public static unsafe int RowsInMemory(IntPtr table, long rowBytes, ReadOnlySpan<int> ids)
+        {
+            fixed (int* i = ids)
+                return GgmlNative.TSGgml_HostTableRowsHeld(table, rowBytes, i, ids.Length);
         }
 
         /// <summary>Wait for the rows and copy them out.</summary>

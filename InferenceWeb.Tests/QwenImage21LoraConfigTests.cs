@@ -548,6 +548,22 @@ public sealed class QwenImage21LoraConfigTests : IDisposable
         AssertClose(ViggleSix2048, recipe.Sigmas(6, 16384), 1e-4f);
     }
 
+    /// <summary>The card's scheduler (diffusers' FlowMatchEuler with dynamic shifting and without shift_terminal) on its six raw nodes.</summary>
+    [Theory]
+    [InlineData("qwen-image-2.1-pruna-6step.json")]
+    [InlineData("qwen-image-2.1-pruna-6step-upsampled.json")]
+    public void ShippedPrunaSixStep_ReproducesTheCardSchedule(string name)
+    {
+        var config = QwenImage21LoraConfig.Load(ShippedPlugins().Single(f => Path.GetFileName(f) == name));
+
+        Assert.Equal(6, config.Recipe.DefaultSteps);
+        Assert.Equal(QwenImage21SigmaShift.Dynamic, config.Recipe.Shift);
+        Assert.Equal(new[] { 6 }, config.Recipe.Nodes.Keys);
+        Assert.Equal(new[] { 1f, 0.925f, 0.85f, 0.625f, 0.375f, 0.125f }, config.Recipe.Nodes[6]);
+        AssertClose(new[] { 1f, 0.96105f, 0.91895f, 0.7693f, 0.54555f, 0.22229f, 0f }, config.Recipe.Sigmas(6, 4096), 1e-4f);
+        AssertClose(new[] { 1f, 0.97865f, 0.95467f, 0.86101f, 0.69042f, 0.34683f, 0f }, config.Recipe.Sigmas(6, 16384), 1e-4f);
+    }
+
     [Fact]
     public void ShippedPddPlugin_ForwardsItsPddConfigInsteadOfARecipe()
     {

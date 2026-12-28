@@ -17,7 +17,8 @@ internal static class CheckpointChecks
 {
     /// <param name="deviceCopies">The model runs on a GGML backend: the checks run once as loaded, once with every
     /// slot copy made by the device copy program, which must then have been used, and once with slots that served a
-    /// request waiting in the pool (the checkpoint is copied into one on the device, its buffers already bound).</param>
+    /// request waiting in the pool (the checkpoint is copied into one on the device, its buffers already bound). On ggml_metal, whose
+    /// device copies slots without a program, also through the host, and with the device copying the small tensors too.</param>
     /// <param name="prefix">The checkpoint's tokens (default: 23 of them).</param>
     public static void AssertCheckpointsContinueExactly(Func<ModelBase> create, double tolerance, string label, bool deviceCopies = false,
         int[] prefix = null)
@@ -33,7 +34,10 @@ internal static class CheckpointChecks
             foreach (int t in tail) expected.Add((float[])reference.Forward(new[] { t }).Clone());
         }
 
-        foreach (string mode in deviceCopies ? new[] { "", "device copies", "pooled slots" } : new[] { "" })
+        string[] modes = !deviceCopies ? new[] { "" }
+            : TestGates.PinnedGgmlBackend == BackendType.GgmlMetal ? new[] { "", "device copies", "pooled slots", "through the host", "whole on the device" }
+            : new[] { "", "device copies", "pooled slots" };
+        foreach (string mode in modes)
         {
             string run = mode.Length > 0 ? $"{label} {mode}" : label;
             byte[] file;
@@ -43,6 +47,8 @@ internal static class CheckpointChecks
                 Assert.True(slots.SupportsPrefixCheckpoints, $"{run}: no checkpoints");
                 var runtime = model as StandardDecoderModel;
                 if (mode == "device copies") runtime!.ForceDeviceSlotCopies = true;
+                if (mode == "through the host") runtime!.DirectSlotCopiesDisabledForTests = true;
+                if (mode is "pooled slots" or "whole on the device" && runtime != null) runtime.HostCopiedTensorBytes = 0;
                 int copiesBefore = runtime?.DeviceSlotCopies ?? 0;
                 if (mode == "pooled slots")
                 {
@@ -71,6 +77,20 @@ internal static class CheckpointChecks
                     Assert.True(runtime.DeviceSlotCopies >= 2, $"{run}: {runtime.DeviceSlotCopies} slot copies on the device");
                 if (mode == "pooled slots" && runtime != null && runtime.GraphRuns > 0)
                     Assert.True(runtime.DeviceSlotCopies > copiesBefore, $"{run}: the checkpoint into a bound pooled slot went through the host");
+                if (runtime is { CopiesSlotsDirectly: true })
+                    Assert.True(runtime.DirectSlotCopies >= 2, $"{run}: {runtime.DirectSlotCopies} slot copies without the host");
+
+                // A clone whose request reserves more than it holds grows before its first step: the rows go along.
+                if (model is IUnifiedBatchModel reserving)
+                {
+                    Assert.True(slots.TryCloneRetainedCache("shared", "g"));
+                    int direct = runtime?.DirectSlotCopies ?? 0, cells = runtime?.SlotCapacityForTests("g") ?? 0;
+                    Assert.Equal(prefix.Length, reserving.EnsureSequenceSlot("g", prefix.Length + 1500));
+                    if (runtime is { CopiesSlotsDirectly: true } && runtime.SlotCapacityForTests("g") > cells)
+                        Assert.True(runtime.DirectSlotCopies > direct, $"{run}: the clone grew through the host");
+                    slots.BindSequenceCache("g");
+                    Compare(model, tail, expected, tolerance, $"{run} grown clone");
+                }
 
                 using var stream = new MemoryStream();
                 Assert.True(slots.TryExportRetainedCache("shared", stream));

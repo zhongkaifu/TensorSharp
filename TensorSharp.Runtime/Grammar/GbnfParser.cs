@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -43,15 +44,22 @@ namespace TensorSharp.Runtime.Grammar
         {
             if (source == null) throw new ArgumentNullException(nameof(source));
 
-            var state = new ParserState(source);
-            state.ParseAll();
+            try
+            {
+                var state = new ParserState(source);
+                state.ParseAll();
 
-            if (!state.SymbolIds.TryGetValue("root", out int rootId))
-                throw new GrammarParseException("grammar must define a 'root' rule");
+                if (!state.SymbolIds.TryGetValue("root", out int rootId))
+                    throw new GrammarParseException("grammar must define a 'root' rule");
 
-            Grammar grammar = state.Builder.Build(rootId);
-            DetectLeftRecursion(grammar);
-            return grammar;
+                Grammar grammar = state.Builder.Build(rootId);
+                DetectLeftRecursion(grammar);
+                return grammar;
+            }
+            catch (InsufficientExecutionStackException)
+            {
+                throw new GrammarParseException("grammar nests its groups, or chains its rules, too deep");
+            }
         }
 
         /// <summary>
@@ -77,6 +85,7 @@ namespace TensorSharp.Runtime.Grammar
         {
             if (inProgress[ruleId]) return true;
             if (visited[ruleId]) return false;
+            RuntimeHelpers.EnsureSufficientExecutionStack();
             visited[ruleId] = true;
             inProgress[ruleId] = true;
 
@@ -123,10 +132,14 @@ namespace TensorSharp.Runtime.Grammar
             return false;
         }
 
+        /// <summary>The most copies that a grammar's counts may write out in all; each is a rule or a part of one.</summary>
+        private const int MostCopies = 1_000_000;
+
         private sealed class ParserState
         {
             private readonly string _src;
             private int _i;
+            private int _copies;
 
             public readonly Grammar.Builder Builder = new();
             public readonly Dictionary<string, int> SymbolIds = new(StringComparer.Ordinal);
@@ -261,6 +274,7 @@ namespace TensorSharp.Runtime.Grammar
 
             private List<GrammarElement> ParseSequence(string ruleName, int ruleId, bool isNested)
             {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
                 var seq = new List<GrammarElement>();
 
                 while (true)
@@ -381,6 +395,10 @@ namespace TensorSharp.Runtime.Grammar
             {
                 if (min < 0 || (max >= 0 && max < min))
                     throw new GrammarParseException($"invalid repetition bounds {{{min},{max}}}");
+                int copies = Math.Max(min, max);
+                if (copies > MostCopies - _copies)
+                    throw new GrammarParseException($"grammar repeats its parts more than {MostCopies} times");
+                _copies += copies;
 
                 var body = seq.GetRange(from, seq.Count - from);
                 seq.RemoveRange(from, seq.Count - from);
@@ -447,7 +465,9 @@ namespace TensorSharp.Runtime.Grammar
                 while (!Eof && char.IsDigit(Cur)) _i++;
                 if (_i == start)
                     throw new GrammarParseException($"expecting integer at offset {_i}");
-                return int.Parse(_src.AsSpan(start, _i - start), CultureInfo.InvariantCulture);
+                return int.TryParse(_src.AsSpan(start, _i - start), NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+                    ? value
+                    : throw new GrammarParseException($"number too large at offset {start}");
             }
 
             /// <summary>Parse one (possibly escaped) character, returning its code point.</summary>
@@ -468,6 +488,8 @@ namespace TensorSharp.Runtime.Grammar
                         case '"':
                         case '[':
                         case ']':
+                        case '-':   // (inside a character class, no range)
+                        case '^':   // (nor a negation)
                             _i += 2;
                             return e;
                         default:

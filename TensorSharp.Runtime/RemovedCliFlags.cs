@@ -573,6 +573,17 @@ namespace TensorSharp.Runtime
             ("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS",
                 "prompt steps on ggml_cuda always take their causal masks as patterns the device fills, with the bits the host had "
                 + "filled and uploaded; the switch was removed."),
+            // (2026-12-27: the prompt kernels of ggml_metal had a switch each.)
+            ("TS_METAL_HC_PROMPT", PartOfMetalStepKernels("a prompt's hyper-connections are", 4)),
+            ("TS_METAL_HC_READ", PartOfMetalStepKernels("a prompt's hyper-connections are", 4)),
+            ("TS_METAL_QSA_ATTN_MM", PartOfMetalStepKernels("a prompt's attention on the Metal 4 tensor API is", 128)),
+            ("TS_METAL_QSA_SELECT", PartOfMetalStepKernels("the choice of a QSA layer's cells is", 256)),
+            ("TS_METAL_PROMPT_OPS_MIN_ROWS",
+                "every step of more than 16 rows takes the prompt kernels of ggml_metal; the number of rows is no setting any more."),
+            ("TS_TOKEN_SAMPLER_SIMD",
+                "the sampler always reads a row of logits in blocks with vector instructions; there is nothing to turn on."),
+            ("TS_SCHED_PREFILL_FCFS", PromptOrderSwitchRemoved),
+            ("TS_SCHED_MIXED_PREFILL_FCFS", PromptOrderSwitchRemoved),
             ("TS_SCHED_MIXED_STEP",
                 "no model carries a prompt chunk inside its batched verify any more (the direct-CUDA Qwen engine that did was "
                 + "removed); TS_SCHED_MIXED_PREFILL_TOKENS still bounds a step's prompt tokens beside its decodes."),
@@ -884,6 +895,11 @@ namespace TensorSharp.Runtime
             ("TS_MPS_CONV_STAGED",
                 "MPSGraph convolutions always read their operands where ggml-metal holds them, and stage host copies only "
                 + "for what that declines; the switch back to staging every one was removed."),
+            // (2026-12-27: what they turned on is the only way.)
+            ("TS_GGML_CUDA_FAST_SLOT_RESET", StatesZeroedOnTheirDevices),
+            ("TS_GGML_CUDA_LAZY_REC_STATE", StatesZeroedOnTheirDevices),
+            ("TS_Q4E_CUDA_FAST_SLOT_RESET", StatesZeroedOnTheirDevices),
+            ("TS_Q4E_CUDA_LAZY_REC_STATE", StatesZeroedOnTheirDevices),
             // Second spellings: one name per switch.
             ("TS_GGML_CUDA_BATCHED_DECODE_ATTN", SecondSpellingOf("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION")),
             ("TS_GGML_CUDA_BATCHED_KV_STORES", SecondSpellingOf("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES")),
@@ -898,11 +914,13 @@ namespace TensorSharp.Runtime
             ("TS_Q4E_CUDA_HC_READ", SecondSpellingOf("TS_GGML_CUDA_HC_READ")),
             ("TS_Q4E_CUDA_HC_PIPELINE", SecondSpellingOf("TS_GGML_CUDA_HC_PIPELINE")),
             ("TS_Q4E_CUDA_HC_ASYNC_TILES", SecondSpellingOf("TS_GGML_CUDA_HC_ASYNC_TILES")),
-            ("TS_Q4E_CUDA_FAST_SLOT_RESET", SecondSpellingOf("TS_GGML_CUDA_FAST_SLOT_RESET")),
-            ("TS_Q4E_CUDA_LAZY_REC_STATE", SecondSpellingOf("TS_GGML_CUDA_LAZY_REC_STATE")),
             ("TS_Q4E_CUDA_GREEDY_PREFILL", SecondSpellingOf("TS_UNIFIED_GREEDY_PREFILL")),
             ("TS_WAN_VAE_CUDNN_CONV", SecondSpellingOf("TS_VAE_CUDNN_CONV")),
         };
+
+        private const string StatesZeroedOnTheirDevices =
+            "a request's recurrent states are always zeroed where they live on the device and their host pages given back "
+            + "to the system (ggml_cuda and ggml_vulkan, any number of devices); there is nothing to turn on.";
 
         private static string SecondSpellingOf(string survivor)
             => $"it was a second spelling of {survivor}, which is the name to set.";
@@ -1026,6 +1044,10 @@ namespace TensorSharp.Runtime
             "the opt-in CUDA expert cache served only the removed Qwen4ExpModel's token span; host-served experts keep "
             + "their hot tier on the accelerator (TS_MOE_HOT_TIER_GB) and the routing profile.";
 
+        private const string PromptOrderSwitchRemoved =
+            "the scheduler has one order for the prompts in flight, beside running answers and without them: the one with the least "
+            + "left goes first, and one that others have passed over for long enough goes before them; the switch was removed.";
+
         private const string ExperimentRemoved =
             "the experimental path it selected (never the default) was removed.";
 
@@ -1059,6 +1081,9 @@ namespace TensorSharp.Runtime
         private const string MuseGlimmerTraceRemoved =
             "the legacy Muse-Glimmer graph that wrote the layer trace was removed; eng/validation/MuseGlimmerKvGrowProbe "
             + "compares logits (--logits-ref) and TS_GGML_NODE_PROFILE profiles the runtime's GGML programs.";
+
+        private static string PartOfMetalStepKernels(string what, int part)
+            => $"{what} part {part} of TS_METAL_STEP_KERNELS (a mask; {511 - part} leaves this part to ggml-metal's kernels, 0 every one).";
 
         private const string PerModelBatchedRemoved =
             "--no-continuous-batching (TS_SCHED_DISABLE_BATCHED=1) forces the per-sequence path for every model.";

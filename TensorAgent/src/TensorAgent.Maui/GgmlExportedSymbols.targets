@@ -42,12 +42,32 @@
     <ReferenceNativeSymbol Include="TSGgml_CanInitializeBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClampF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClearHostBufferCache" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CommitDeltaNetWindows" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GetMetalStepKernels" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphDelayQueuedRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphLateInputNodesAhead" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphQueuedRunCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphRebindStates" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphRunQueued" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostReadBarrierFor" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetBlocksRun" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetStepRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalFullAttentionRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalKernelsLeftOut" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalPromptAttentionNodes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalPromptAttentionRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepAttentionRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepAttentionTakes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepKernelsRun" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalStepNodes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ResetSharedGraphCaches" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClearOffloadableState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Conv2dF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyDeviceCopyRanges" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyResidentF32State" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CopySlotTensors" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuPoolThreads" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuRepacksWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DFlashDraftBlock" SymbolType="Function" />
@@ -81,6 +101,7 @@
     <ReferenceNativeSymbol Include="TSGgml_FastConvQueuedOverride" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FlashAttnFallbackCount" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FlashAttnSupported" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ForgetHostBlock" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulSplitF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedFFNActProjectQuantF32" SymbolType="Function" />
@@ -156,6 +177,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphShape" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphSupportsOverwrittenState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphTokenInt8Activations" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SetMetalStepKernels" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TokenInt8Products" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PackedInt4Copies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalPromptExperts" SymbolType="Function" />
@@ -326,6 +348,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphLateInputs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsBegin" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsFree" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowsHeld" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowsTake" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RecreateBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReduceLastDimF32" SymbolType="Function" />
@@ -370,7 +393,6 @@
     <ReferenceNativeSymbol Include="TSGgml_WanVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroDeviceCopies" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_ZeroCachedCudaCopies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroExistingDeviceCopies" SymbolType="Function" />
   </ItemGroup>
 </Project>

@@ -35,7 +35,8 @@ namespace TensorSharp.Runtime.Scheduling
             int sharedPrefixTokens = 0,
             string? cacheScope = null,
             IReadOnlyList<int>? publicCheckpointBoundaries = null,
-            IRequestAdapter? adapter = null)
+            IRequestAdapter? adapter = null,
+            int relatedPrefixTokens = 0)
         {
             if (promptTokens == null) throw new ArgumentNullException(nameof(promptTokens));
             if (promptTokens.Count == 0) throw new ArgumentException("Prompt must be non-empty.", nameof(promptTokens));
@@ -55,6 +56,7 @@ namespace TensorSharp.Runtime.Scheduling
                 cacheBreakpoints = Array.Empty<int>();
                 sharedPrefixTokens = 0;
                 publicCheckpointBoundaries = null;
+                relatedPrefixTokens = 0;
             }
             // Snapshot rather than alias, exactly as PromptTokens does above. The
             // caller builds this as a mutable List and edits it in place while
@@ -95,6 +97,8 @@ namespace TensorSharp.Runtime.Scheduling
             if (publicCheckpointBoundaries is not null)
                 foreach (int boundary in publicCheckpointBoundaries)
                     if (boundary > 0 && boundary <= SharedPrefixTokens) boundaries.Add(boundary);
+            if (relatedPrefixTokens > 0 && relatedPrefixTokens < SharedPrefixTokens && boundaries.Add(relatedPrefixTokens))
+                RelatedPrefixTokens = relatedPrefixTokens;
             if (SharedPrefixTokens > 0) boundaries.Add(SharedPrefixTokens);
             var boundaryCopy = new int[boundaries.Count];
             boundaries.CopyTo(boundaryCopy);
@@ -123,7 +127,45 @@ namespace TensorSharp.Runtime.Scheduling
         /// common ancestor of prompts whose later system instructions or tools differ.
         /// These hints never expand <see cref="SharedPrefixTokens"/> or override an
         /// explicit <see cref="CacheBreakpoints"/> policy.</summary>
-        public IReadOnlyList<int> PublicCheckpointBoundaries { get; }
+        public IReadOnlyList<int> PublicCheckpointBoundaries { get; private set; }
+
+        /// <summary>Below this many tokens in common with another request's public prefix a checkpoint there is not worth cutting
+        /// the prompt in two.</summary>
+        public const int MinRelatedPrefixTokens = 256;
+
+        /// <summary>That checkpoint's length is a multiple of this. Texts that part at the same place seldom part at the same
+        /// token ("You fix", "You are", "Your"), and one checkpoint is to serve them all: each such pair had left its own, a token
+        /// or two apart, and four conversations starting at once had shared none of them.</summary>
+        public const int RelatedPrefixStep = 32;
+
+        /// <summary>The one of <see cref="PublicCheckpointBoundaries"/> that only this process knows: how many leading tokens of
+        /// the public prefix another recent request's public prefix has too (0: none). Its checkpoint serves the next such
+        /// request, not one after a restart, which has nothing to compare its prefix with, so it gets no file.</summary>
+        public int RelatedPrefixTokens { get; }
+
+        // The ones the scheduler added of that kind (LearnPublicBoundary).
+        private List<int>? _learnedRelated;
+
+        /// <summary>Whether <paramref name="length"/> is a boundary that only this process knows (<see cref="RelatedPrefixTokens"/>).</summary>
+        internal bool IsRelatedPrefix(int length)
+            => (length > 0 && length == RelatedPrefixTokens) || _learnedRelated?.Contains(length) == true;
+
+        /// <summary>
+        /// Adds a boundary for requests that wait beside this one and have the public prefix up to there in common with it: the
+        /// first conversation of a kind had none before it to find that out from. False, and nothing added, where the boundary is
+        /// declared already or the request has an explicit cache policy.
+        /// </summary>
+        /// <param name="related">No request declares it as its whole public prefix: it gets no file.</param>
+        internal bool LearnPublicBoundary(int length, bool related)
+        {
+            if (CacheBreakpoints is not null || length <= 0 || length >= SharedPrefixTokens || IsPublicCheckpointBoundary(length))
+                return false;
+            var boundaries = new List<int>(PublicCheckpointBoundaries) { length };
+            boundaries.Sort();
+            PublicCheckpointBoundaries = boundaries.AsReadOnly();
+            if (related) (_learnedRelated ??= []).Add(length);
+            return true;
+        }
 
         internal bool IsPublicCheckpointBoundary(int length)
         {
@@ -429,9 +471,18 @@ namespace TensorSharp.Runtime.Scheduling
         /// which for a request continuing an adopted cache is not at token zero.</summary>
         internal bool PrefillReservationTaken { get; set; }
 
+        /// <summary>The tokens a lone prompt's step after the planned one has: the scheduler's own, though the planned one ends at a
+        /// checkpoint's boundary or is a first part (<see cref="ISoloPrefillBudgetModel.PromptHeadTokens"/>). 0 for a prompt beside
+        /// others: about as many as the planned one's.</summary>
+        internal int NextPromptStep { get; set; }
+
         /// <summary>The slot this request adopted at admission is its conversation's kept state itself, donated by the prefix
         /// cache, not a copy of it (until the executor hands it back, BatchExecutor.HandBackAdoptedState, or preempts it).</summary>
         internal bool HoldsDonatedState { get; set; }
+
+        /// <summary>The running request this waiting one gave its slot back for, and how many tokens that one has to have computed before
+        /// this one is looked at again (<see cref="ContinuousBatchScheduler.TakeBackWhatWaitersHold"/>).</summary>
+        internal (SequenceState Request, int Tokens)? GaveRoomTo { get; set; }
 
         /// <summary>Cumulative NextN/MTP speculative-decoding counters for this
         /// request, attached by the executor when speculation arms. Null when

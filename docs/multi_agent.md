@@ -87,9 +87,11 @@ Children with the same role, governing instructions, and offered tools share a
 stable system/tool prefix. Their unique agent IDs and assignments follow it in
 the first task message; each child keeps its own conversation and cache scope.
 When an identical public prefix is still being computed, the radix scheduler
-defers a cold sibling until the producer can publish its checkpoint. Other
-requests and active decoders can continue running. If capture fails or the
-producer stops, the sibling can prefill normally.
+defers a cold sibling until the producer can publish its checkpoint. The producer
+gets the step's whole prompt budget meanwhile. A sibling whose instructions differ
+waits for the part that it shares, as a rule its tools, when that is 256 tokens or
+more. Other requests and active decoders can continue running. If capture fails or
+the producer stops, the sibling can prefill normally.
 
 For Qwen 3.5-family recurrent models, reuse requires a checkpoint at the exact
 shared boundary, including both attention KV and recurrent state. Before parent

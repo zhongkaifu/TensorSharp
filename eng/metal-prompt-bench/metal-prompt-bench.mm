@@ -12,7 +12,7 @@
 // `time` runs a chain of layers, each on the rows of the one before, long enough (0.2 s) for the GPU to reach the clock it has in a
 // model's step, and prints one layer's share: the median of three chains after a first one, alone on the machine. Single launches of
 // a few ms run at a lower clock and flatter the kernel that waits for memory less. `check` runs one layer on normal rows and
-// prints how many of the results have ggml-metal's bits.
+// prints how far its results are from ggml-metal's, as a share of their size.
 //
 // Build, from the repository root, after TensorSharp.GGML.Native has been built:
 //   B=TensorSharp.GGML.Native/build; clang++ -std=c++17 -O2 -fobjc-arc -IExternalProjects/ggml/include \
@@ -104,17 +104,18 @@ namespace
         std::int64_t gate_expert, down_expert;
         std::int32_t H, F, T, routes, experts, gate_row, down_row, ids_ld, activation;
         float limit;
-        std::int32_t again, pad;
+        std::int32_t again, shared;
     };
 
     id<MTLDevice> g_device;
     id<MTLCommandQueue> g_queue;
 
-    id<MTLComputePipelineState> pipeline(int format, const char* name)
+    // `lines`: the kernels that read their weights a line at a time first (TSG_PE_LINES).
+    id<MTLComputePipelineState> pipeline(int format, const char* name, bool lines)
     {
         static std::map<int, id<MTLLibrary>> libraries;
         static std::map<std::string, id<MTLComputePipelineState>> pipelines;
-        const std::string key = std::to_string(format) + name;
+        const std::string key = std::to_string(format) + name + (lines ? " lines" : "");
         if (pipelines.count(key)) return pipelines[key];
         NSError* error = nil;
         if (!libraries.count(format))
@@ -132,7 +133,10 @@ namespace
             if (library == nil) { std::printf("format %d: %.2000s\n", format, error.localizedDescription.UTF8String); std::exit(1); }
             libraries[format] = library;
         }
-        id<MTLComputePipelineState> p = [g_device newComputePipelineStateWithFunction:[libraries[format] newFunctionWithName:@(name)] error:&error];
+        MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+        [constants setConstantValue:&lines type:MTLDataTypeBool atIndex:0];
+        id<MTLFunction> f = [libraries[format] newFunctionWithName:@(name) constantValues:constants error:&error];
+        id<MTLComputePipelineState> p = f != nil ? [g_device newComputePipelineStateWithFunction:f error:&error] : nil;
         if (p == nil) { std::printf("%s: %s\n", name, error.localizedDescription.UTF8String); std::exit(1); }
         return pipelines[key] = p;
     }
@@ -143,14 +147,17 @@ namespace
                                : [g_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     }
 
-    // One command buffer of kernel launches, each behind the one before.
+    using Buffers = std::vector<id<MTLBuffer>>;
+
+    // One command buffer of kernel launches, those past a barrier behind those before it.
     struct Pass
     {
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        void set(int format, const char* name, const Args& a, std::vector<id<MTLBuffer>> buffers)
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        void barrier() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+        void set(int format, const char* name, const Args& a, const Buffers& buffers, bool lines = false)
         {
-            [enc setComputePipelineState:pipeline(format, name)];
+            [enc setComputePipelineState:pipeline(format, name, lines)];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             for (std::size_t i = 0; i < buffers.size(); i++) [enc setBuffer:buffers[i] offset:0 atIndex:i + 1];
         }
@@ -158,10 +165,10 @@ namespace
         {
             [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         }
-        void tiled(id<MTLBuffer> grids, NSUInteger at)
+        void tiled(id<MTLBuffer> grids, int grid)
         {
-            [enc setThreadgroupMemoryLength:4096 atIndex:0];
-            [enc dispatchThreadgroupsWithIndirectBuffer:grids indirectBufferOffset:at threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc setThreadgroupMemoryLength:8192 atIndex:0];
+            [enc dispatchThreadgroupsWithIndirectBuffer:grids indirectBufferOffset:12 * grid threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
         void run()
         {
@@ -272,7 +279,7 @@ namespace
         id<MTLBuffer> wg = buffer(gate.data(), gate.size()), wu = buffer(up.data(), up.size()), wd = buffer(down.data(), down.size());
         for (int T : row_counts)
         {
-            const std::int64_t entries = std::int64_t(T) * kRoutes, blocks = (entries + 1023) / 1024;
+            const std::int64_t entries = std::int64_t(T) * kRoutes, blocks = (entries + 255) / 256;
             const double flop = 6.0 * entries * H * F;
             const int chain = chained(check, flop);
             const std::vector<float> x = normals(std::int64_t(H) * T, 4.0f, rng);
@@ -312,13 +319,16 @@ namespace
             }
             id<MTLBuffer> in = buffer(x.data(), x.size() * sizeof(float)), h = buffer(nullptr, std::int64_t(T) * H * 2), scale = buffer(nullptr, T * 4),
                           id = buffer(ids.data(), ids.size() * sizeof(std::int32_t)), w = buffer(share.data(), share.size() * sizeof(float)),
-                          counts = buffer(nullptr, blocks * E * 4), tiles = buffer(nullptr, (entries / 32 + E + 1) * 12), grids = buffer(nullptr, 36),
-                          order = buffer(nullptr, entries * 4), peak = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 4),
+                          counts = buffer(nullptr, blocks * E * 4), tiles = buffer(nullptr, std::min<std::int64_t>(entries, entries / 32 + E) * 12), grids = buffer(nullptr, 36),
+                          order = buffer(nullptr, entries * 4), peak = buffer(nullptr, entries * 4), inner = buffer(nullptr, entries * F * 2), products = buffer(nullptr, entries * H * 2),
+                          powers = buffer(nullptr, entries * (H / 32)),
                           y = buffer(nullptr, theirs.size() * sizeof(float));
             const Args a{ (std::int64_t) ggml_row_size(gate_type, H) * F, (std::int64_t) ggml_row_size(down_type, F) * H, H, F, T, kRoutes, E,
                           (std::int32_t) ggml_row_size(gate_type, H), (std::int32_t) ggml_row_size(down_type, F), kRoutes, 0, 0.0f, 0, 0 };
             Args again = a;
             again.again = 1;
+            const auto lines = [&](int inputs) { return inputs >= 1024 && entries <= 32 * std::int64_t(E); };   // tsg_metal_prompt_experts.mm: reads_lines
+            const bool wide = lines(H), narrow = lines(F);
             const double ms = timed(check, ^{
                 Pass p;
                 for (int i = 0; i < chain; i++)
@@ -326,19 +336,27 @@ namespace
                     p.set(0, "tsg_pe_half_rows", a, { i % 2 != 0 ? y : in, h, scale });
                     p.groups(T, 256);
                     p.set(0, "tsg_pe_count", a, { id, counts });
-                    p.groups(blocks, 1024);
+                    p.groups(blocks, 256);
+                    p.barrier();
                     p.set(0, "tsg_pe_tiles", a, { counts, tiles, grids });
                     p.groups(1, 1024);
+                    p.barrier();
                     p.set(0, "tsg_pe_sort", a, { id, counts, order, peak });
-                    p.groups(blocks, 1024);
-                    p.set(gate_type, "tsg_pe_gated", a, { h, scale, wg, wu, tiles, order, inner, peak, grids });
-                    p.tiled(grids, 0);
-                    p.set(gate_type, "tsg_pe_gated", again, { h, scale, wg, wu, tiles, order, inner, peak, grids });
-                    p.tiled(grids, 24);
-                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, peak, products });
-                    p.tiled(grids, 12);
-                    p.set(0, "tsg_pe_sum", a, { products, w, i % 2 != 0 ? in : y });
+                    p.groups(blocks, 256);
+                    p.barrier();
+                    for (const Args& args : { a, again })
+                    {
+                        p.set(gate_type, "tsg_pe_gated", args, { h, scale, wg, wu, tiles, order, inner, peak, grids }, wide);
+                        p.tiled(grids, args.again != 0 ? 2 : 0);
+                        p.barrier();
+                    }
+                    p.set(down_type, "tsg_pe_down", a, { inner, wd, tiles, order, peak, products, powers }, narrow);
+                    p.tiled(grids, 1);
+                    p.barrier();
+                    const auto out = i % 2 != 0 ? in : y;
+                    p.set(0, "tsg_pe_sum", a, { products, w, out, powers, products, w });   // the last two: a shared expert's, which this layer lacks
                     [p.enc dispatchThreads:MTLSizeMake(H / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, H / 4), 1, 1)];
+                    p.barrier();
                 }
                 p.run();
             }) / chain;
@@ -347,15 +365,13 @@ namespace
             if (check)
             {
                 const float* ours = static_cast<const float*>(y.contents);
-                std::size_t same = 0;
                 double error = 0, mass = 0;
                 for (std::size_t i = 0; i < theirs.size(); i++)
                 {
-                    same += ours[i] == theirs[i];
                     error += (double(ours[i]) - theirs[i]) * (double(ours[i]) - theirs[i]);
                     mass += double(theirs[i]) * theirs[i];
                 }
-                std::printf("; %.2f%% of the results have ggml-metal's bits, relative difference %.2g", 100.0 * same / theirs.size(), std::sqrt(error / mass));
+                std::printf("; relative difference %.2g", std::sqrt(error / mass));
             }
             std::printf("\n");
         }

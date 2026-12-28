@@ -41,16 +41,18 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
     }
 
     [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CalibrationTimesTheTrunksWindowsAndItsDrafter_AndARequestAnswersAsWithoutIt_OnCpu(bool blockDraft)
-        => CalibratesAndLeavesNoTrace(BackendType.GgmlCpu, blockDraft);
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void CalibrationTimesTheTrunksWindowsAndItsDrafter_AndARequestAnswersAsWithoutIt_OnCpu(bool blockDraft, bool pools)
+        => CalibratesAndLeavesNoTrace(BackendType.GgmlCpu, blockDraft, pools);
 
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CalibrationTimesTheTrunksWindowsAndItsDrafter_AndARequestAnswersAsWithoutIt_OnMetal(bool blockDraft)
-        => CalibratesAndLeavesNoTrace(BackendType.GgmlMetal, blockDraft);
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void CalibrationTimesTheTrunksWindowsAndItsDrafter_AndARequestAnswersAsWithoutIt_OnMetal(bool blockDraft, bool pools)
+        => CalibratesAndLeavesNoTrace(BackendType.GgmlMetal, blockDraft, pools);
 
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData(false)]
@@ -138,7 +140,10 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         Assert.All(served, seq => Assert.True(seq.SpecStats?.SizedFromCostTable == true, $"{seq.RequestId} was not sized from the cost table"));
     }
 
-    private void CalibratesAndLeavesNoTrace(BackendType backend, bool blockDraft)
+    /// <param name="pools">Whether the host keeps ended requests' slots for the next ones. One that does not (TensorAgent, on a Mac short of
+    /// memory) gets a table as well, and keeps nothing of the timing: no slot, no ring of the drafter's but the first request's, and no plan
+    /// over them with the memory it computes in.</param>
+    private void CalibratesAndLeavesNoTrace(BackendType backend, bool blockDraft, bool pools = true)
     {
         using var scope = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
         string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), indexerTopK: 8);
@@ -153,8 +158,17 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         (int[] Output, SpeculationCostTable? Table, bool Measured) Run(bool calibrate)
         {
             using var model = new Qwen4ExpRuntimeModel(target, backend, draftModelPath: draft);
+            if (!pools) model.HolderPoolMaxForTests = 0;
             var verifier = (IBatchedSpeculativeTarget)model;
             bool measured = calibrate && model.LoadOrCalibrateSpeculationCosts(options, costs);
+            if (measured)
+            {
+                Assert.Equal(pools, model.SlotPoolForTests.Pooled > 0);
+                Assert.Equal(pools && blockDraft, model.DFlashRingCountForTests > 1);
+                Assert.Equal(0, pools ? 0 : model.EndedGraphCountForTests);
+                Assert.True(pools ? model.CachedGraphCountForTests > 10 : model.CachedGraphCountForTests <= (blockDraft ? 5 : 0),
+                    $"{model.CachedGraphCountForTests} plans kept");
+            }
             if (calibrate)
             {
                 Assert.NotNull(model.SpecCostTable);

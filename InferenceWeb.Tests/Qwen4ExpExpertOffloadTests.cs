@@ -95,6 +95,47 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlCuda)]
     public void OffloadedExperts_AnswerAsTheAccelerator_Cuda() => OffloadedExperts(BackendType.GgmlCuda);
 
+    /// <summary>The step that ends a prompt computes its last layer's experts for the row the head reads where the device holds them.
+    /// A host's take every row of the prompt: a few run as a decode step's there, without the low-ranked routes to experts the tier
+    /// misses. So do those whose routes are being counted for a later load's tiers, in the steps before that one too, whose stream
+    /// nobody reads.</summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Cpu() => PromptsLastExperts(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Metal() => PromptsLastExperts(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Cuda() => PromptsLastExperts(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void PromptsLastExperts_AreCutOnTheDeviceAlone_Vulkan() => PromptsLastExperts(BackendType.GgmlVulkan);
+
+    private void PromptsLastExperts(BackendType backend)
+    {
+        (int Cut, long Routes) Last(Action configure, bool counted, int steps = 1)
+        {
+            int cut = 0;
+            long routes = 0;
+            Run(backend, configure, LongPrompt, [], model =>
+            {
+                if (steps > 1) ((StandardDecoderModel)model).PromptChunkTokensForTests = LongPrompt.Length / steps;
+                if (counted) model.RecordDeviceRoutesForTests(true);
+            }, model =>
+            {
+                cut = ((StandardDecoderModel)model).LastLayerPrunedSteps;
+                routes = model.RoutingCountsForTests(model.Config.NumLayers - 1) is ulong[] counts ? (long)counts.Aggregate(0UL, (a, c) => a + c) : 0;
+            });
+            return (cut, routes);
+        }
+        long every = Qwen4ExpSyntheticModelBuilder.ExpertsUsed * LongPrompt.Length;
+        Assert.Equal((1, 0), Last(() => { }, counted: false));
+        Assert.Equal((1, 0), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: false));   // the last four stay on the device
+        Assert.Equal((0, every), Last(MoeCpuOffloadConfig.SetAllLayers, counted: false));
+        Assert.Equal((0, every), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: true));
+        Assert.Equal((0, every), Last(() => MoeCpuOffloadConfig.SetLayers(4), counted: true, steps: 4));
+    }
+
     private void OffloadedExperts(BackendType backend)
     {
         float[][] device = Run(backend, () => { });
@@ -144,7 +185,8 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.Equal(8, model.RegisterExpertTiersForTests(experts / 2, 0)));
         float[][] narrow = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, Prompt, model =>
             Assert.Equal(8, model.RegisterExpertTiersForTests(1, 2)));
-        AssertClose("tier, window covers every route", wide, device, 1e-4);
+        // The slots' experts round unlike the span's, and the delta net's input rows, as halves, amplify that: 1.2e-4 at worst.
+        AssertClose("tier, window covers every route", wide, device, 2e-4);
         AssertClose("tier, fixed slots only", fixedOnly, device, Bound(BackendType.GgmlMetal));
         AssertClose("tier, narrow window", narrow, device, Bound(BackendType.GgmlMetal));
     }
@@ -496,72 +538,71 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.True(heldSkip[i].AsSpan().SequenceEqual(heldExact[i]), $"row {i}: a tier holding every expert skipped routes");
     }
 
-    /// <summary>A prompt-width span runs its GDN layers' recurrence (conv, L2 norms, gates, the state scan, the gated
-    /// norm) and its hyper-connection passes (the gated stream mean after the up projection, the scatter) on
-    /// TensorSharp's Metal kernels (tsm/kernels/tsm_gdn_prompt.metal after Strata's gdn_prompt, tsm_hc_prompt.metal)
-    /// between graph segments, instead of ggml's ops. The decode steps run ggml's gated delta net on the state the
-    /// kernels left, so they also prove the conv history and the state are written in ggml's layout. Only the rounding
-    /// differs (this fixture amplifies it): measured on an M5 Pro, at most 6.4e-5 relative error with the GDN kernels,
-    /// every argmax equal. With every expert on the host the kernels share the pass with the host seams, whose Q8_K
-    /// activations amplify the difference to 3.0e-4. With the QSA selection kernels (tsm_qsa_prompt.metal) the cells a
-    /// row keeps can differ where a block's cells tie at the cutoff: ggml's top_k fills ties in atomic order, the
-    /// kernels lowest index first (QsaSelection_KeepsTheBestCells_TiesLowestFirst proves the contract), so the bound
-    /// is a valid choice's, not rounding's: measured 8.5e-3 at the first decode step, every argmax equal. The
-    /// hyper-connection read runs fused on fp16 operands (tsm_hc_read.metal, HcRead_AnswersAsTheDoublePrecisionReference):
-    /// with it alone 9.5e-4 at the prefill and 1.06e-3 at the first decode step, every argmax equal. The counters
-    /// prove the kernels ran. The shared runtime selects QSA blocks with ggml's lightning indexer and top-k mask (llama.cpp's
-    /// whole-block selection over pooled block scores, not Qwen4ExpModel's per-cell select), so the selection kernels
-    /// never run (TS_METAL_QSA_SELECT has nothing to replace); its selected attention still runs on tsm_qsa_attn.</summary>
+    /// <summary>A prompt-width span runs its GDN layers' whole mixer (conv, L2 norms, gates, the state scan, the gated norm:
+    /// tsg_gdn_blocks.metal on the tensor API, tsm_gdn_prompt.metal after Strata's gdn_prompt elsewhere), its hyper-connection
+    /// reads and writes (tsg_step_rows.metal on the tensor API) and its attention over the QSA selection's cells (tsm_qsa_attn)
+    /// as nodes of TensorSharp's own, instead of
+    /// ggml's ops. The decode steps run ggml's gated delta net on the state the kernels left, so they also prove the conv
+    /// history and the state are written in ggml's layout. Only the rounding differs (this fixture amplifies it, the read's
+    /// halves most of all), with every expert on the accelerator and with every expert at a host seam, whose Q8_K activations
+    /// amplify it again. Rounding can also settle a near-tie of the QSA selection the other way (1.3e-2 on one prompt here, the
+    /// managed runtime on the kernels' side), which is no kernel's error: the mixers and hyper-connections run with a budget of
+    /// every cell, and the attention over a selection is compared with ggml's over the same one, on a prompt without such a tie
+    /// (of 40 prompts, one has it behind the mixers' row scan, two behind their blocks). The counters prove the kernels ran, and
+    /// that they did not in the run they are compared with.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("gdn", false)]
+    [InlineData("gdn blocks", false)]
     [InlineData("hc", false)]
-    [InlineData("hcmix", false)]
     [InlineData("gdn,hc", false)]
+    [InlineData("gdn blocks,hc", false)]
     [InlineData("gdn,hc", true)]
-    [InlineData("qsa", false)]
-    [InlineData("gdn,hc,qsa", false)]
-    [InlineData("gdn,hc,qsa", true)]
-    [InlineData("qsa,attn", false)]
-    [InlineData("gdn,hc,qsa,attn", true)]
-    public void PromptKernels_OnTsm_AnswerAsGgml_Metal(string kernels, bool hostExperts)
+    [InlineData("gdn blocks,hc", true)]
+    [InlineData("attn", false)]
+    [InlineData("gdn,hc,attn", false)]
+    [InlineData("gdn blocks,hc,attn", false)]
+    [InlineData("gdn,hc,attn", true)]
+    [InlineData("gdn blocks,hc,attn", true)]
+    public void PromptKernels_AnswerAsGgmlsOps_Metal(string kernels, bool hostExperts)
     {
-        bool gdn = kernels.Contains("gdn"), hc = kernels.Contains("hc"), qsa = kernels.Contains("qsa");
-        bool attn = kernels.Contains("attn"), fusedRead = hc && !kernels.Contains("hcmix");
-        // tsm's QSA attention reads only F16 caches: the cache type the run had says why no attention pass ran, if none did.
+        bool gdn = kernels.Contains("gdn"), blocks = kernels.Contains("blocks"), hc = kernels.Contains("hc"), attn = kernels.Contains("attn");
+        // The attention kernels read only F16 caches: the cache type the run had says why no attention pass ran, if none did.
         KvCacheDtype cache = default;
-        float[][] Answer(bool useGdn, bool useHc, bool useQsa, bool useAttn)
+        int parts = GgmlMetalStepKernels.Parts;
+        string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-prompt.gguf"), attn ? 16 : 512);
+        int[] prompt = attn ? Enumerable.Range(0, 160).Select(i => (i * 55 + 8) % 250).ToArray() : LongPrompt;
+        (float[][] Rows, long Gdn, long Nodes, long Attn) Answer(bool useGdn, bool useHc, bool useAttn)
         {
             using var env = new NativeEnvScope();
             env.Set("TS_METAL_GDN_PROMPT", useGdn ? "1" : "0");
-            env.Set("TS_METAL_HC_PROMPT", useHc ? "1" : "0");
-            env.Set("TS_METAL_HC_READ", fusedRead ? "1" : "0");   // hcmix: the read's mix pass after ggml's matmuls
-            env.Set("TS_METAL_QSA_SELECT", useQsa ? "1" : "0");
             env.Set("TS_METAL_QSA_ATTN", useAttn ? "1" : "0");
             env.Set("TS_METAL_QSA_ATTN_MIN_CELLS", "1");   // the fixture's window is a few hundred cells
-            return Run(BackendType.GgmlMetal, hostExperts ? MoeCpuOffloadConfig.SetAllLayers : () => { }, LongPrompt,
-                model => cache = model.KvCacheDtype);
+            GgmlMetalStepKernels.Parts = (useHc ? GgmlMetalStepKernels.HyperConnections : 0) | (useGdn && blocks ? GgmlMetalStepKernels.DeltaNets : 0);
+            try
+            {
+                long layers = GgmlBasicOps.TsmGdnPromptCount(), nodes = GgmlMetalStepKernels.Nodes, passes = GgmlBasicOps.TsmQsaAttnCount();
+                float[][] rows = Run(BackendType.GgmlMetal, hostExperts ? MoeCpuOffloadConfig.SetAllLayers : () => { }, prompt, Steps,
+                    model => cache = model.KvCacheDtype, null, fixture);
+                return (rows, GgmlBasicOps.TsmGdnPromptCount() - layers, GgmlMetalStepKernels.Nodes - nodes, GgmlBasicOps.TsmQsaAttnCount() - passes);
+            }
+            finally
+            {
+                GgmlMetalStepKernels.Parts = parts;
+            }
         }
-        // The attention over the chosen cells is compared with ggml's flash attention over the same (deterministic)
-        // selection, so the tie freedom of the selection drops out of that comparison.
-        float[][] ggml = Answer(attn && gdn, attn && hc, attn, false);
-        long gdnBefore = GgmlBasicOps.TsmGdnPromptCount(), hcBefore = GgmlBasicOps.TsmHcPromptCount();
-        long readBefore = GgmlBasicOps.TsmHcReadCount();
-        long qsaBefore = GgmlBasicOps.TsmQsaSelectCount(), attnBefore = GgmlBasicOps.TsmQsaAttnCount();
-        float[][] tsm = Answer(gdn, hc, qsa, attn);
-        long gdnLayers = GgmlBasicOps.TsmGdnPromptCount() - gdnBefore, hcPasses = GgmlBasicOps.TsmHcPromptCount() - hcBefore;
-        long qsaLayers = GgmlBasicOps.TsmQsaSelectCount() - qsaBefore, attnLayers = GgmlBasicOps.TsmQsaAttnCount() - attnBefore;
-        _output.WriteLine($"tsm kernels: {gdnLayers} GDN layers, {hcPasses} hyper-connection passes, {qsaLayers} QSA selections, "
-            + $"{attnLayers} QSA attention passes ({cache} cache)");
-        // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read (fused, tsm::hc_read_encode) and a scatter each.
-        // Without the fused read ("hcmix") the read's mix is ggml's ggml_dsv4_hc_pre_gated node (the grouped norm's
-        // [n, hc] view is no operand the mix kernel binds): the 16 scatters are the hyper-connection passes.
-        Assert.Equal(gdn ? 6 : 0, gdnLayers);
-        Assert.Equal(hc ? (fusedRead ? 32 : 16) : 0, hcPasses);
-        Assert.Equal(fusedRead ? 16 : 0, GgmlBasicOps.TsmHcReadCount() - readBefore);
-        Assert.Equal(0, qsaLayers);
-        Assert.Equal(attn ? 2 : 0, attnLayers);
-        double bound = attn ? (hostExperts ? 1e-3 : 2e-4) : qsa ? 2e-2 : fusedRead ? 2e-3 : hostExperts ? 1e-3 : 2e-4;
-        AssertClose($"tsm {kernels}", tsm, ggml, bound);
+        var ggml = Answer(attn && gdn, attn && hc, false);
+        var own = Answer(gdn, hc, attn);
+        _output.WriteLine($"{own.Gdn} GDN layers, {own.Nodes} nodes, {own.Attn} attention passes ({cache} cache)");
+        Assert.Equal((attn ? own.Gdn : 0, attn ? own.Nodes : 0, 0L), (ggml.Gdn, ggml.Nodes, ggml.Attn));
+        // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read and a write each, and an n-gram layer. A step of one row
+        // leaves the reads to ggml, whose weights here are not the Q8_0 the kernels of few rows take; so does the prompt's for its
+        // last one, which only the row that the head reads needs where the experts behind it are the device's. In blocks a GDN
+        // layer's prompt is two nodes, and the part that has them makes one node of its decode step too.
+        Assert.Equal(gdn ? 6 : 0, own.Gdn);
+        Assert.Equal((hc && GgmlMetalStepKernels.Available ? (hostExperts ? 33 : 32) + 16 * Steps.Length : 0)
+            + (blocks ? (GgmlMetalStepKernels.PromptBlocksAvailable ? 2 * 6 : 0) + (GgmlMetalStepKernels.DeltaNetsAvailable ? 6 * Steps.Length : 0) : 0), own.Nodes);
+        Assert.Equal(attn ? 2 : 0, own.Attn);
+        AssertClose($"own {kernels}", own.Rows, ggml.Rows, hostExperts ? 2e-3 : hc && !attn ? 1e-3 : 2e-4);
     }
 
     /// <summary>A prompt the scheduler feeds in chunks hints each next chunk (IModelArchitecture.PrepareNextPrefillChunk):
@@ -614,7 +655,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// and weights, the FFN input, moe_out) instead of downloading the input, streaming it through a graph of its own and
     /// uploading the result. Same kernels on the same bytes, so the prompt answers bit for bit as the round trip; decode
     /// keeps the host kernels either way.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void PromptExperts_GemmAtTheSeam_AnswerAsTheRoundTrip_Metal()
     {
         string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-q2.gguf"), 16,
@@ -670,7 +711,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>). The conveyor takes such a span by default (Q2_0 experts, from 128 rows;
     /// <c>TS_HOST_MOE_PROMPT_COLD=device</c> is the same default); <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> keeps the 160-token prompt
     /// past the window's split.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     public void TieredExperts_PromptConveyor_AnswersAsTheStream_Metal()
     {
         string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-q2.gguf"), 16,
@@ -749,7 +790,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         float[][] streamed = Tiered("64", out long streamedStaged);
         Assert.Equal(0, splitStaged);
         Assert.True(streamedStaged >= 2, $"the narrowed split did not stream the {LongPrompt.Length}-token prompt");
-        AssertClose("windowed tier, prompt split", split, device, 1e-4);
+        AssertClose("windowed tier, prompt split", split, device, 2e-4);   // 1.0e-4 at worst (TieredExperts_AnswerAsTheAccelerator_Metal)
         // Streaming stages the layer and computes its experts on other kernels, so the two prompts differ in
         // rounding (4.3e-5 at the prefill on an M5 Pro), which this fixture amplifies; with the router on ggml-metal's
         // fused top-k chain (q4e_metal_fusions) one decode step measured 1.4e-4, every argmax equal.
@@ -765,12 +806,8 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void TieredExperts_PromptOverflow_RunsOnTheAccelerator_Metal()
     {
-        // The seamed pass reads its hyper connections fused on fp16 operands (TS_METAL_HC_READ, ~1e-3 on this fixture:
-        // PromptKernels_OnTsm_AnswerAsGgml_Metal), which the all-accelerator span does not; the bound here is the
-        // expert placement's, so both read as ggml does.
-        using var env = new NativeEnvScope();
-        env.Set("TS_METAL_HC_READ", "0");
-        float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt);
+        // (Every row of the prompt goes through the last layer's experts, as with a tier: one row alone takes other kernels.)
+        float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt, model => ((StandardDecoderModel)model).LastLayerPruningDisabledForTests = true);
         // (2, 2) leaves rows with three overflow routes, which ggml-metal's MUL_MAT_ID has no kernel for: they are
         // padded to four (an abort before the padding).
         foreach (var (fixedSlots, window) in new[] { (1, 3), (2, 2) })
@@ -782,7 +819,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             _output.WriteLine($"{fixedSlots} fixed + {window} window slots: staging borrows {borrows}");
             Assert.True(borrows >= 8,
                 $"the {LongPrompt.Length}-token prompt's overflow did not run on the accelerator ({borrows} borrows)");
-            AssertClose($"{fixedSlots}+{window} slots, prompt overflow on the accelerator", new[] { narrow[0] }, new[] { device[0] }, 1e-4);
+            AssertClose($"{fixedSlots}+{window} slots, prompt overflow on the accelerator", new[] { narrow[0] }, new[] { device[0] }, 2e-4);   // 1.1e-4 at worst
             AssertClose($"{fixedSlots}+{window} slots, decode overflow on the host", narrow, device,
                 Bound(BackendType.GgmlMetal));
         }
@@ -844,6 +881,41 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         Assert.True(explicitBytes > mappingBytes, $"no PLE rows were read explicitly ({explicitBytes} vs {mappingBytes} bytes)");
         for (int i = 0; i < explicitRows.Length; i++)
             Assert.True(explicitRows[i].AsSpan().SequenceEqual(mapping[i]), $"row {i}: explicitly read PLE rows changed the logits");
+    }
+
+    /// <summary>A file registered for the rows of its n-gram table alone (a load on a Mac whose experts are not read explicitly:
+    /// ModelBase.EnableExplicitTableReads) has its experts read through the mapping, those of a tier's window too, although the
+    /// budget of an expert cache stands: an earlier model's stays. Registered for its experts as well, later, it serves them.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFileReadForItsTableAlone_ServesNoExperts_Metal(bool tiers)
+    {
+        (long Bytes, long Slices, float[][] Rows) Reads(params bool[] experts)
+        {
+            var before = GgmlBasicOps.HostExpertIoStats();
+            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, Prompt, model =>
+            {
+                var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                Assert.True(q.EnableHostExpertIoForTests(256L << 20), "the mapping could not be registered for explicit reads");
+                foreach ((IntPtr at, long length, string path) in q.MappedRegionsForTests)
+                {
+                    GgmlBasicOps.HostExpertIoUnregister(at);
+                    foreach (bool own in experts) Assert.True(GgmlBasicOps.HostExpertIoRegister(at, length, path, own), GgmlBasicOps.LastNativeError());
+                }
+                if (tiers) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 8, q.ExpertCountForTests / 2));
+            });
+            var after = GgmlBasicOps.HostExpertIoStats();
+            return (after.ReadBytes - before.ReadBytes, after.Hits + after.Misses - before.Hits - before.Misses, rows);
+        }
+        (long table, long none, float[][] mapped) = Reads(false);
+        Assert.True(table > 0 && none == 0, $"{table} bytes of the table's rows read explicitly, {none} slices of experts");
+        foreach (bool[] registered in new[] { new[] { true }, new[] { false, true }, new[] { true, false } })
+        {
+            (long both, long served, float[][] read) = Reads(registered);
+            Assert.True(both > table && (tiers || served > 0), $"{both} bytes read explicitly, {served} slices of experts asked of the cache");
+            for (int i = 0; i < mapped.Length; i++) Assert.True(mapped[i].AsSpan().SequenceEqual(read[i]), $"row {i} differs");
+        }
     }
 
     /// <summary>A model that releases what the backend keeps for some of its file's bytes while it serves (GLM-5.3 Flash
@@ -993,11 +1065,11 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// those steps, as ggml leaves that layer's device nodes out. It had run anyway, every route of the chunk on the host,
     /// the tier part being unreached too ("the tier part is not in the step's graph": Qwen3.8 Flash Next's layer 47 over
     /// the first 4,096 rows of a longer prompt); on ggml_metal a chunk of 8 rows or fewer, whose tier routes tsm computes at
-    /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part), and in wider chunks the
-    /// last layer's hyper-connection scatter, a device operation there, kept the seam it reads. A 134-token prompt in
+    /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part). A 134-token prompt in
     /// 64-row chunks (the last of 5 rows) with every layer at a host seam, tiered and not: the last layer's seams route the
     /// prompt's last token and the decode steps only, the first layer's every token; no layer is computed untiered; and the
-    /// answers are the accelerator's within the host bound.
+    /// answers are the accelerator's within the host bound. The walk leaves such a layer's experts out before a graph is built,
+    /// so it does so with that switched off (<see cref="StandardDecoderModel.UnreadStreamPruningDisabledForTests"/>) as well.
     /// </summary>
     [GgmlFact(BackendType.GgmlCpu)]
     public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Cpu() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlCpu);
@@ -1013,8 +1085,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
 
     private void ChunkedPromptRunsNoUnreadSeam(BackendType backend)
     {
-        // Two 64-row chunks (ggml_metal serves their hyper-connections as device operations, the last layer's scatter reading
-        // its FFN result) and a 5-row one (tsm's seam width), then the last token.
+        // Two 64-row chunks and a 5-row one (tsm's seam width), then the last token.
         const int chunk = 64;
         int[] prompt = LongPrompt[..(2 * chunk + 6)];
         static void Chunked(ModelBase model) => ((StandardDecoderModel)model).PromptChunkTokensForTests = chunk;
@@ -1023,20 +1094,21 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         float[][] device = Run(backend, () => { }, prompt, Chunked);
         long used = Qwen4ExpSyntheticModelBuilder.ExpertsUsed;
         var failures = new List<string>();
-        foreach (bool tiered in new[] { false, true })
+        foreach (var (tiered, emitted) in new[] { (false, false), (true, false), (false, true), (true, true) })
         {
             long[] before = null, routes = null;
             long[] guards = GgmlBasicOps.HostMoeSeamGuards();
             float[][] rows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, prompt, model =>
             {
                 Chunked(model);
+                ((StandardDecoderModel)model).UnreadStreamPruningDisabledForTests = emitted;
                 var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
                 if (tiered) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
                 before = Routes(model);
             }, model => routes = Routes(model).Zip(before, (after, at) => after - at).ToArray());
             long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guards[0], dropped = GgmlBasicOps.HostMoeSeamGuards()[1] - guards[1];
             int last = routes.Length - 1;
-            string run = tiered ? "tiered" : "untiered";
+            string run = (tiered ? "tiered" : "untiered") + (emitted ? ", the last layer emitted" : "");
             _output.WriteLine($"{run} on {backend}: routes by layer {string.Join(", ", routes)}; {dropped} pause(s) dropped, " +
                 $"{untiered} seam(s) computed untiered");
             // Every layer but the last routes every token (no pause whose result a later layer reads is dropped); the last, the
@@ -1046,7 +1118,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                     failures.Add($"{run}: layer {l} routed {routes[l]}, not {used * (prompt.Length + Steps.Length)}");
             if (routes[last] != used * (1 + Steps.Length))
                 failures.Add($"{run}: layer {last} routed {routes[last]}, not {used * (1 + Steps.Length)} (the last token and the steps)");
-            if (dropped <= 0) failures.Add($"{run}: no pause was dropped");
+            if (dropped > 0 != emitted) failures.Add($"{run}: {dropped} pause(s) dropped");
             if (untiered != 0) failures.Add($"{run}: {untiered} seam(s) computed a layer untiered");
             if (failures.Count == 0) AssertClose($"{run}, chunked prompt", rows, device, Bound(backend));
         }
@@ -1184,7 +1256,9 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                 else
                     into.Add(0);
         }
-        float[][] plain = Run(backend, () => MoeCpuOffloadConfig.SetLayers(4), Prompt, done: m => Collect(m, plainTotals));
+        float[][] plain = Run(backend, () => MoeCpuOffloadConfig.SetLayers(4), Prompt,
+            model => ((StandardDecoderModel)model).LastLayerPruningDisabledForTests = true,   // as recording does
+            m => Collect(m, plainTotals));
         float[][] recorded = Run(backend, () => MoeCpuOffloadConfig.SetLayers(4), Prompt,
             model => model.RecordDeviceRoutesForTests(true),
             model => Collect(model, totals));
@@ -1196,6 +1270,55 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         Assert.Equal(plainTotals.Max(), totals[0]);
         for (int i = 0; i < plain.Length; i++)
             Assert.Equal(plain[i], recorded[i]);
+    }
+
+    /// <summary>
+    /// The warm-up of the kernels, and the timing of the steps that a speculation takes, run tokens of no text. A routing profile leaves
+    /// their routes out and keeps those of the requests before and behind them. On Qwen3.8-Flash-Next the timing alone routed enough for the
+    /// next load to take the profile for a complete one: it read 19 GB of the experts that no text had asked for.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MadeUpTokens_StayOutOfTheRoutingProfile_Metal(bool timing)
+    {
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), 16);
+        string? draft = timing ? Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5, dflash2: true) : null;
+        int layers = 0;
+        MoeRoutingProfile Profile(string name, bool madeUp)
+        {
+            MoeCpuOffloadConfig.Reset();
+            MoeCpuOffloadConfig.SetAllLayers();
+            string file = Path.Combine(_dir, name);
+            _env.Set("TENSORSHARP_MOE_PROFILE", file);
+            using (var model = new Qwen4ExpRuntimeModel(target, BackendType.GgmlMetal, draftModelPath: draft))
+            {
+                layers = model.Config.NumLayers;
+                model.ForwardRefill(Prompt);
+                model.ResetKVCache();
+                if (madeUp)
+                {
+                    if (timing) Assert.True(TimeSpeculation(model));
+                    else model.WarmUpKernels();
+                    for (int l = 0; l < layers; l++) Assert.DoesNotContain(model.RoutingCountsForTests(l) ?? [], count => count > 0);
+                }
+                model.ForwardRefill(LongPrompt);
+            }
+            MoeRoutingProfile? profile = MoeRoutingProfile.TryLoad(file, "qwen4exp-fixture", layers, Qwen4ExpSyntheticModelBuilder.Experts);
+            _env.Set("TENSORSHARP_MOE_PROFILE", null);
+            return Assert.IsType<MoeRoutingProfile>(profile);
+        }
+        bool TimeSpeculation(ModelBase model)
+        {
+            model.PrepareSpeculation(new TensorSharp.Runtime.Speculative.SpeculationOptions { Enabled = true }, Path.Combine(_dir, "costs"));
+            return ((StandardDecoderModel)model).SpecCostTable != null;
+        }
+        MoeRoutingProfile plain = Profile("plain.json", madeUp: false), with = Profile("with.json", madeUp: true);
+        for (int l = 0; l < layers; l++)
+        {
+            Assert.Contains(plain.Counts(l).ToArray(), count => count > 0);
+            Assert.Equal(plain.Counts(l).ToArray(), with.Counts(l).ToArray());
+        }
     }
 
     /// <summary>A 160-token prefill streams each offloaded layer's experts to the accelerator. The

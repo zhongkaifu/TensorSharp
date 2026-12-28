@@ -32,6 +32,9 @@ namespace TensorSharp.Models
 
         protected override int StreamWidth => _streamSlots * Config.HiddenSize;
 
+        /// <summary>A convolution over the feed-forward's output joins it to the stream, and keeps its last rows.</summary>
+        protected override bool FeedForwardWritesState => true;
+
         private const float MixEps = 1e-6f;
         private const int Cur = 0;
         private static int BlockSlot(int k) => 1 + k;

@@ -162,8 +162,9 @@ namespace TensorSharp.Models
                     FloatProductsAsF32 = runs is ManagedGraphExecutor || backend is BackendType.GgmlCpu or BackendType.GgmlVulkan or BackendType.Cuda,
                     // The blocks' down projection reads 4304 values a row (not whole 32-value groups): held F16 on the CUDA
                     // backends, where it runs on the tensor cores like the other three (as an F32 copy it took a quarter of a
-                    // direct-CUDA encode on SGEMM, and on ggml_cuda it missed TensorSharp's tensor-core linear).
-                    FloatProductWidthMultiple = backend is BackendType.Cuda or BackendType.GgmlCuda ? 8 : 32,
+                    // direct-CUDA encode on SGEMM, and on ggml_cuda it missed TensorSharp's tensor-core linear), and on ggml_metal,
+                    // whose matrix units read half the bytes so and round the activations alone.
+                    FloatProductWidthMultiple = backend is BackendType.Cuda or BackendType.GgmlCuda ? 8 : backend is BackendType.GgmlMetal ? 16 : 32,
                     // A BF16 projector (Qwen3.8's) as F16 on ggml_cuda, where its BF16 products missed TensorSharp's F16 linear
                     // (Qwen3.8-27B's tower 370 ms on a 1792 x 1344 image where the per-op tower took 293; 280 as F16, the same rows),
                     // and on MLX, at its BF16 speed and nearer the F32 tower (Qwen3.8 Flash Next's on that image: 4.1e-3 relative
@@ -216,11 +217,12 @@ namespace TensorSharp.Models
                 _packsViews = Graph.Executor is TensorGraphExecutor;
                 // Each GGML backend's precision (the tensor executors compute their own way; their products and attention keep
                 // F32 activations):
-                //  - ggml_metal: F16 keys and values in the flash attention (as llama.cpp's mtmd), the products as ggml runs
-                //    them. 4096-patch encodes on an M5 Pro: Qwen3.5-9B's tower 756 ms where the per-op tower took 965, the
-                //    0.8B's 128 ms where it took 236, at its distance from the F32 tower (5.4e-2 and 4.8e-2 relative L2).
-                //    F32 activations in every block product cut that distance 4x but cost more than the attention saves at
-                //    4096 patches (1,133 ms for the 9B tower).
+                //  - ggml_metal: F16 keys and values in the flash attention (as llama.cpp's mtmd). With the tensor API
+                //    TensorSharp's kernels run it (tsg_metal_full_attn.h) and the products, which take the norms before them and
+                //    the biases, residuals and GELUs after them along (tsg_metal_step.h). 4096-patch encodes on an M5 Pro:
+                //    Qwen3.5-9B's tower 216 ms at 8.8e-3 relative L2 from the F32 tower on ggml_cpu, the 0.8B's 52 ms at 1.5e-2,
+                //    where ggml-metal's kernels took 715 ms at 1.3e-2 and 117 ms at 1.6e-2. F32 activations in every block
+                //    product had cut the distance 4x and cost more than ggml-metal's attention saved.
                 //  - ggml_cuda: F16 operands accumulated in F32 (TensorSharp's tensor-core linear) and TensorSharp's tensor-core
                 //    attention, the per-op tower's kernels: ggml-cuda accumulates an F16 weight's GEMM in F16 (cuBLAS 16F), and
                 //    has only an F16-accumulating flash attention for 72-wide heads.

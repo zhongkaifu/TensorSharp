@@ -27,7 +27,13 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     private string? _primaryKey;
     private IPrefixCheckpointStore? _checkpointStore;
 
-    private sealed record RequestKey(KeyRope Key, int Scope, MediaSpanRecord[] Spans);
+    private sealed record RequestKey(KeyRope Key, int Scope, MediaSpanRecord[] Spans)
+    {
+        /// <summary>The last <see cref="EstimateReusablePrefix"/>, and the tree and the primary cache's state it was made for.</summary>
+        public int Estimate { get; init; }
+        public long EstimateVersion { get; init; }
+        public bool EstimatePrimary { get; init; }
+    }
 
     internal PrefixCacheCoordinator(IModelArchitecture model, BlockPool pool,
         ContinuousBatchScheduler scheduler, PrefixCacheCapabilities capabilities, ILogger logger,
@@ -126,6 +132,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         var key = RadixKeyBuilder.BuildPrompt(sequence.PromptTokens, spans, _tree.KeyPool);
         _requests.Add(sequence, new RequestKey(key, scopeIx, spans));
         _tree.NoteRequests(scopeIx, 1, 0);
+        NoteInFlight(_requests.Count);
     }
 
     internal KeyRope GetKey(SequenceState sequence)
@@ -228,11 +235,19 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     internal int ComputeReusablePrefix(SequenceState sequence)
     {
         Drain();
-        RelieveHostMemoryDeficit();
+        int length = PlanReusablePrefix(sequence);
+        // A request is planned before the machine's shortage of memory is relieved, and again after something went: what it
+        // continues from stays. Relieved first, the oldest states went, and among conversations that take turns the oldest is the
+        // next one's.
+        return RelieveHostMemoryDeficit(_plan) ? PlanReusablePrefix(sequence) : length;
+    }
+
+    private int PlanReusablePrefix(SequenceState sequence)
+    {
         RequiresSoleAdmission = false;
         LastSource = null;
         TryRestoreCheckpoint(sequence);
-        if (TryPlanPromptEnd(sequence))
+        if (TryPlanPromptEnd(sequence, _plan))
         {
             LastBlockedByScope = _plan.BlockedByScope;
             LastDeclineReason = null;
@@ -299,18 +314,18 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// first token drawn from those logits (<see cref="TryAdopt"/> hands them to the sequence). False,
     /// with the plan reset, when there is none to use; the prompt is then planned as any other.
     /// </summary>
-    private bool TryPlanPromptEnd(SequenceState sequence)
+    private bool TryPlanPromptEnd(SequenceState sequence, MatchPlan plan)
     {
         // A driven request (speech output) may need the prompt's last final hidden row, which no checkpoint keeps.
         if (!CheckpointsSupported || sequence.CacheScope is null || sequence.OutputTokens.Count != 0
             || !PromptEndKeepsLogits(sequence) || sequence.StepDriver != null)
             return false;
-        _tree.Plan(BuildRequest(sequence, ExpectedRoute.PerSequenceFused, promptEnd: true), _plan);
-        if (_plan.Kind == CandidateKind.EndState && _plan.Length == sequence.PromptTokens.Count
-            && _plan.Mode is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState
-            && _plan.PayloadNode?.EndState?.PromptLogits is not null && !IsPagedEndState(_plan))
+        _tree.Plan(BuildRequest(sequence, ExpectedRoute.PerSequenceFused, promptEnd: true), plan);
+        if (plan.Kind == CandidateKind.EndState && plan.Length == sequence.PromptTokens.Count
+            && plan.Mode is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState
+            && plan.PayloadNode?.EndState?.PromptLogits is not null && !IsPagedEndState(plan))
             return true;
-        _plan.Reset();
+        plan.Reset();
         return false;
     }
 
@@ -392,6 +407,80 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             if (MatchesPublicPrefix(sequence, producer, length)) return true;
         }
         return false;
+    }
+
+    /// <summary>Whether a request can start from the checkpoint of a public prefix that another one is still computing.</summary>
+    internal bool SharesPendingPrefixes => PublicCheckpointsEnabled && CheckpointsSupported && PredictRoute() == ExpectedRoute.PerSequenceFused;
+
+    private readonly MatchPlan _estimatePlan = new();
+
+    /// <summary>How many leading tokens of a waiting request's prompt the tree could serve now, on the route it would take. Only a
+    /// look, for the order prompts are taken in: no file is read, no memory relieved, and the plan admission acts on
+    /// (<see cref="ComputeReusablePrefix"/>) stays. <paramref name="primaryAvailable"/>: the model's primary cache is on offer.
+    /// Matched again only once the tree has changed.</summary>
+    internal int EstimateReusablePrefix(SequenceState sequence, bool primaryAvailable)
+    {
+        Drain();
+        EnsureRequest(sequence);
+        RequestKey known = _requests[sequence];
+        if (known.EstimateVersion == _tree.Version && known.EstimatePrimary == primaryAvailable) return known.Estimate;
+        bool primary = PrimaryAvailable;
+        PrimaryAvailable = primaryAvailable;
+        int length;
+        try
+        {
+            // (In PlanReusablePrefix's order. The same prompt sent again resumes at its very end: looked for only before its last
+            // token, it counted for the whole prompt, and shorter ones went before it.)
+            if (TryPlanPromptEnd(sequence, _estimatePlan)) length = _estimatePlan.Length;
+            else
+            {
+                ExpectedRoute route = PredictRoute();
+                _tree.Plan(BuildRequest(sequence, route), _estimatePlan);
+                // (The primary route reads no retained state, as there.)
+                length = !_estimatePlan.HasReuse || (route == ExpectedRoute.Primary && _estimatePlan.Mode
+                    is MaterializeMode.CloneEndState or MaterializeMode.DonateEndState or MaterializeMode.ConvertPrimaryThenClone)
+                    ? 0 : _estimatePlan.Length;
+            }
+        }
+        finally
+        {
+            PrimaryAvailable = primary;
+            _estimatePlan.Reset();
+        }
+        _requests[sequence] = _requests[sequence] with { Estimate = length, EstimateVersion = _tree.Version, EstimatePrimary = primaryAvailable };
+        return length;
+    }
+
+    /// <summary>
+    /// The public prefix that <paramref name="producer"/>, which runs or is admitted ahead of <paramref name="sequence"/>, computes
+    /// for both of them in time for the second to start from its checkpoint (<see cref="SharesPendingPrefixes"/>); 0 where there is
+    /// none. Either the longest boundary of the producer's that both prompts have in common or, where they agree for at least
+    /// <see cref="SequenceState.MinRelatedPrefixTokens"/> tokens more, a boundary there, which the producer has yet to learn
+    /// (<see cref="SequenceState.LearnPublicBoundary"/>): <paramref name="sequence"/>'s whole public prefix, or a multiple of
+    /// <see cref="SequenceState.RelatedPrefixStep"/>.
+    /// </summary>
+    /// <param name="start">How many leading tokens the producer has computed or finds in the cache.</param>
+    /// <param name="reusable">How many leading tokens of <paramref name="sequence"/> the cache serves.</param>
+    internal int PendingSharedPrefix(SequenceState sequence, SequenceState producer, Func<SequenceState, int> start, Func<SequenceState, int> reusable)
+    {
+        if (sequence.FirstScheduledAt is not null || sequence.NumComputedTokens != 0 || sequence.PrefixCacheReusedTokens != 0)
+            return 0;
+        int common = Math.Min(sequence.SharedPrefixTokens, producer.SharedPrefixTokens);
+        // (No boundary past a picture is looked for: MatchesPublicPrefix says when one there is the same.)
+        foreach (MediaSpanRecord span in GetSpans(sequence)) common = Math.Min(common, span.Start);
+        if (common <= producer.NumComputedTokens) return 0;
+        common = KeyCompare.CommonPrefixLength(GetKey(sequence), GetKey(producer), common);
+
+        int declared = 0;
+        foreach (int length in producer.PublicCheckpointBoundaries)
+            if (length <= common && producer.IsPublicCheckpointBoundary(length)) declared = length;
+        int further = producer.CacheBreakpoints is not null ? 0
+            : common == sequence.SharedPrefixTokens ? common : common - common % SequenceState.RelatedPrefixStep;
+        if (Math.Max(declared, further) <= producer.NumComputedTokens) return 0;
+
+        int from = start(producer), have = reusable(sequence);
+        int pending = further - Math.Max(declared, have) >= SequenceState.MinRelatedPrefixTokens && have <= from ? further : declared;
+        return pending > Math.Max(from, have) && MatchesPublicPrefix(sequence, producer, pending) ? pending : 0;
     }
 
     private bool MatchesPublicPrefix(SequenceState sequence, SequenceState producer, int length)
@@ -745,7 +834,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         {
             _tree.Release(ref guard);
         }
-        if (published && publicBoundary)
+        if (published && publicBoundary && !sequence.IsRelatedPrefix(length))
             SaveCheckpoint(sequence, key, length, footprint);
         Trim();
     }
@@ -1079,45 +1168,125 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         return total;
     }
 
-    /// <summary>Before a request is admitted and after a payload is kept: when the machine is short of
-    /// memory (<see cref="IPrefixCacheModel.QueryHostMemoryDeficitBytes"/>), evict that many cached bytes,
-    /// oldest first, short of the public prefixes and of the most recently used conversation's newest state
-    /// (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical pressure keeps too). The memory is the
-    /// machine's, so every byte class counts: host K/V first, then recurrent state, device K/V and native slots.</summary>
-    /// <remarks>That state was evicted too, as soon as each turn kept it: Qwen4-35B-A3B on a 48 GB Mac (31 GB wired,
-    /// the machine 0.3-4 GB under the reserve all the time) reused only the 7-22K-token shared system prompt on every
-    /// agent round, prefilling up to 44K tokens again (TTFT 25-32 s at 52-66K-token prompts), and the deficit stood
-    /// unchanged at the next round: the round's own prefill took the evicted bytes straight back.</remarks>
-    private void RelieveHostMemoryDeficit()
+    /// <summary>Before a request is admitted (<paramref name="next"/>: what it continues from) and after a payload is kept: when
+    /// the machine is short of memory (<see cref="IPrefixCacheModel.QueryHostMemoryDeficitBytes"/>), evict that many cached
+    /// bytes, oldest first, short of the public prefixes and of what runs again within moments: what <paramref name="next"/>
+    /// reads and, while the shortage is one the machine can stand
+    /// (<see cref="IPrefixCacheModel.ToleratedMemoryDeficitBytes"/>), what the <see cref="LiveConversations"/> most recently
+    /// used conversations continue from; past that, what <paramref name="next"/> goes on with, or where it starts a new
+    /// conversation, what the most recently used one does (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical
+    /// pressure keeps too). The memory is the machine's, so every byte class counts: host K/V first, then recurrent state, device
+    /// K/V and native slots. True when the tree changed.</summary>
+    /// <remarks>Such a state frees nothing for long: its conversation's next turn computes it again, into memory of the same
+    /// size. The last one was evicted too, as soon as each turn kept it: Qwen4-35B-A3B on a 48 GB Mac (31 GB wired, the machine
+    /// 0.3-4 GB under the reserve all the time) reused only the 7-22K-token shared system prompt on every agent round,
+    /// prefilling up to 44K tokens again (TTFT 25-32 s at 52-66K-token prompts), and the deficit stood unchanged at the next
+    /// round. With that one kept, four agents at once still lost theirs in turn: 4-480 MiB short, 8 of their 32 later turns
+    /// started over from the prefix they share.</remarks>
+    private bool RelieveHostMemoryDeficit(MatchPlan? next = null, bool idle = false)
     {
+        HoldsOverShortage = false;
         long deficit = _cacheModel.QueryHostMemoryDeficitBytes();
-        if (deficit <= 0) return;
+        if (deficit <= 0) return false;
         long start = CachedDeficitBytes();
-        if (start <= 0) return;
-        if (_cacheModel.TryReleaseIdleScratchForPrefixCache())
+        if (start <= 0) return false;
+        long version = _tree.Version;
+        long tolerated = idle ? 0 : _cacheModel.ToleratedMemoryDeficitBytes();
+        if (tolerated > 0)
         {
-            long remaining = _cacheModel.QueryHostMemoryDeficitBytes();
-            if (remaining < deficit)
-                _logger.LogInformation("Prefix cache: releasing idle compute scratch reduced the memory deficit from {Before} MiB to {After} MiB.",
-                    deficit >> 20, remaining >> 20);
-            deficit = remaining;
-            if (deficit <= 0) return;
+            _keep.Clear();
+            if (next is not null) PrefixTree.AddPlanned(next, _keep);
+            _tree.CollectConversations(LiveConversations(), _keep);
         }
-        RadixNode? live = _tree.MostRecentScopeNewestLeaf();
-        foreach (ResourceClass cls in s_deficitClasses)
+        // Where everything cached is about to be read again, idle scratch stays too: the next step would allocate it again.
+        if (deficit > tolerated || _tree.HoldsBeyond(EvictionTier.ScopeNewest, _keep))
         {
-            // A payload or page evicted for one class frees its bytes of the others too.
-            long remaining = deficit - (start - CachedDeficitBytes());
-            if (remaining <= 0) break;
-            if (_tree.Cached[cls] > 0)
-                _tree.Evict(cls, remaining, ReleaseReason.Pressure, EvictionTier.ScopeNewest, keep: live);
+            if (_cacheModel.TryReleaseIdleScratchForPrefixCache())
+            {
+                long remaining = _cacheModel.QueryHostMemoryDeficitBytes();
+                if (remaining < deficit)
+                    _logger.LogInformation("Prefix cache: releasing idle compute scratch reduced the memory deficit from {Before} MiB to {After} MiB.",
+                        deficit >> 20, remaining >> 20);
+                deficit = remaining;
+                if (deficit <= 0) return false;
+            }
+            if (tolerated > 0) EvictForDeficit(deficit, start);
+            if (deficit - (start - CachedDeficitBytes()) > tolerated)
+            {
+                _keep.Clear();
+                if (next is not null) PrefixTree.AddPlanned(next, _keep);
+                // (A new chat reads a public prefix, which stays in any case: that keeps no conversation.)
+                if (!_keep.Exists(n => n.ScopeIx != 0) && _tree.MostRecentScopeNewestLeaf() is { } live) PrefixTree.AddConversation(live, _keep);
+                EvictForDeficit(deficit - tolerated, start);
+            }
+            Drain();
         }
-        Drain();
         long kept = CachedDeficitBytes();
+        HoldsOverShortage = tolerated > 0 && kept > 0 && deficit > start - kept;
         if (kept != start)
             _logger.LogInformation("Prefix cache: the machine is {Deficit} MiB short of memory; evicted {Evicted} MiB of cached state, kept {Kept} MiB.",
                 deficit >> 20, (start - kept) >> 20, kept >> 20);
+        else if (ReleaseDebug)
+            _logger.LogInformation("[prefix-short] {Deficit} MiB short; kept {Kept} MiB for {Live} conversations, {Leaves} states kept in all.",
+                deficit >> 20, kept >> 20, LiveConversations(), _tree.PayloadKeys.Count);
+        return _tree.Version != version;
     }
+
+    /// <summary>Evicts cached state outside <see cref="_keep"/> until <paramref name="need"/> bytes of the <paramref name="start"/>
+    /// there were are gone.</summary>
+    private void EvictForDeficit(long need, long start)
+    {
+        foreach (ResourceClass cls in s_deficitClasses)
+        {
+            // A payload or page evicted for one class frees its bytes of the others too.
+            long remaining = need - (start - CachedDeficitBytes());
+            if (remaining <= 0) break;
+            if (_tree.Cached[cls] > 0)
+                _tree.Evict(cls, remaining, ReleaseReason.Pressure, EvictionTier.ScopeNewest, _keep);
+        }
+    }
+
+    private readonly List<RadixNode> _keep = new();
+
+    /// <summary>Whether the last request left more cached than the machine has room for, for turns expected within moments
+    /// (<see cref="IPrefixCacheModel.ToleratedMemoryDeficitBytes"/>): the engine gives it back
+    /// (<see cref="ReleaseHeldOverShortage"/>) once none came for <see cref="LiveConversationMs"/>.</summary>
+    internal bool HoldsOverShortage { get; private set; }
+
+    /// <summary>Relieves the machine's shortage of memory with no more turns expected: the most recently used conversation alone
+    /// keeps its state.</summary>
+    internal void ReleaseHeldOverShortage()
+    {
+        Drain();
+        RelieveHostMemoryDeficit(idle: true);
+    }
+
+    /// <summary>How many conversations are likely to go on within moments: as many as requests were in flight at once over the
+    /// last one to two <see cref="LiveConversationMs"/>, and one that waits for them (an agent for its sub-agents).</summary>
+    private int LiveConversations()
+    {
+        NoteInFlight(1);
+        return Math.Max(_mostInFlight, _mostInFlightBefore) + 1;
+    }
+
+    private void NoteInFlight(int requests)
+    {
+        long now = Environment.TickCount64;
+        long since = now - _inFlightSince;
+        if (since >= LiveConversationMs)
+        {
+            _mostInFlightBefore = since < 2L * LiveConversationMs ? _mostInFlight : 0;
+            _mostInFlight = 0;
+            _inFlightSince = now;
+        }
+        _mostInFlight = Math.Max(_mostInFlight, requests);
+    }
+
+    private int _mostInFlight, _mostInFlightBefore;
+    private long _inFlightSince;
+
+    /// <summary>How long a conversation is expected to go on after a turn of it (tests set their own).</summary>
+    internal int LiveConversationMs { get; set; } = 120_000;
 
     internal string TrimIdleMemory()
     {
@@ -1181,7 +1350,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // request with any media, so an image sent as the first message after a
             // restart (or after the in-memory checkpoint was evicted) prefilled the whole
             // shared prompt again.
-            if (boundary > residentLength && !HasMediaBefore(sequence, boundary)
+            if (boundary > residentLength && !sequence.IsRelatedPrefix(boundary) && !HasMediaBefore(sequence, boundary)
                 && TryRestoreCheckpoint(sequence, store, boundary)) return;
         }
     }

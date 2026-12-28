@@ -28,7 +28,7 @@
   "settings.generation.context.unknown": "入力と出力のコンテキストウィンドウは、読み込まれているモデルによって決まります。",
   "settings.generation.kvCache.title": "KV キャッシュの精度",
   "settings.generation.kvCache.detail": "会話のキーと値のキャッシュを保存する精度です。スマートフォンでは、読み込んだモデルのメモリ使用量の半分以上を占めることが多く、ここでは Q4 が最も多くのメモリを節約できます。",
-  "settings.generation.kvCache.note": "KV キャッシュの精度は、次にモデルを読み込む際に適用されます。キャッシュはモデルと同時に確保されます。一部のモデルは量子化したキャッシュを注意機構で読めないため、この設定にかかわらず常に FP16 を使います。その場合、エンジンはエラーにせず、対応する精度に置き換えます。",
+  "settings.generation.kvCache.note": "KV キャッシュの精度は、次にモデルを読み込む際に適用されます。キャッシュはモデルと同時に確保されます。一部のモデルは、この設定にかかわらず常に FP16 を使います。注意機構が量子化したキャッシュを読めないか、Qwen4 のように量子化しない方が速いためです。",
   "settings.generation.toolTimeout.title": "ツールのタイムアウト",
   "settings.generation.toolTimeout.detail": "コマンドを停止するまでの秒数です。",
   "settings.generation.reasoning.title": "既定で推論を表示",

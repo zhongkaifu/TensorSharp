@@ -211,7 +211,7 @@
       <tr><td><code>TS_SCHED_MAX_BATCHED_TOKENS</code></td><td>每步 token 预算（4096）。</td></tr>
       <tr><td><code>TS_SCHED_MAX_RUNNING_SEQS</code></td><td>最大在飞序列数（16）。</td></tr>
       <tr><td><code>TS_SCHED_PREFILL_CHUNK</code></td><td>混合步骤中每请求的 prefill 上限（256）；仅 prefill 时用满批预算。</td></tr>
-      <tr><td><code>TS_SCHED_SOLO_PREFILL_CHUNK</code></td><td>独占 / 无竞争请求的 prefill 分块（8192），受 <code>TS_SCHED_MAX_BATCHED_TOKENS</code> 约束。不设置时，能自行决定单独提示步长的模型会自己决定——开启流水线 prefill 的 Muse Spark 使用 8192 token 的步长，可能超过该预算；设置它则关闭模型自定的步长。</td></tr>
+      <tr><td><code>TS_SCHED_SOLO_PREFILL_CHUNK</code></td><td>独占 / 无竞争请求的 prefill 分块（8192），受 <code>TS_SCHED_MAX_BATCHED_TOKENS</code> 约束。不设置时，能自行决定单独提示步长的模型会自己决定——开启流水线 prefill 的 Muse Spark 使用 8192 token 的步长，可能超过该预算；设置它则关闭模型自定的步长。在 M5 级 Mac 上，Qwen4 沿用这里的步长，只是先计算其中八分之一，同时从文件读取其余 token 的 n-gram 行；设置该变量则不再有这一步。</td></tr>
       <tr><td><code>TS_SCHED_DECODE_QUANTUM</code></td><td>切换序列前的 decode token 数（256 = 块大小）。</td></tr>
       <tr><td><code>TS_SCHED_NUM_BLOCKS / TS_SCHED_BLOCK_SIZE</code></td><td>引擎块池大小（256） / 每块 token 数（只靠整页复用的家族为 16，其余为 256）。</td></tr>
       <tr><td><code>TS_SCHED_PREFIX_CACHE</code></td><td><code>0</code> 禁用全部前缀复用（<code>--no-prefix-cache</code> 会设置它）。</td></tr>

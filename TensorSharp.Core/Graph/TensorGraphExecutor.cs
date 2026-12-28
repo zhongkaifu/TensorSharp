@@ -135,6 +135,10 @@ namespace TensorSharp.Graph
         /// the work so far to completion before the next unit is built. By default <see cref="AtBoundary"/>.</summary>
         protected virtual void AtWaitingBoundary(Tensor value, int index) => AtBoundary(value, index, -1);
 
+        /// <summary>Direct CUDA's kernels are queued on its stream and MLX's evaluations run beside the worker: both are waited for
+        /// (what an MLX run left unevaluated runs with the next one).</summary>
+        public virtual void FinishQueuedWork() => DeviceResidency.Synchronize(Allocator);
+
         public virtual void SyncToHost(IntPtr data, long bytes) { }
 
         public virtual void Invalidate(IntPtr data) { }

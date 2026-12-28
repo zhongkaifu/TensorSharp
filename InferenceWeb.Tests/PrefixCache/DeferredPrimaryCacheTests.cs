@@ -49,6 +49,31 @@ public class DeferredPrimaryCacheTests
         Assert.Equal(reference.OutputTokens, actual.OutputTokens);
     }
 
+    /// <summary>What the primary cache holds is on offer while no request runs. Beside one it does not count for the order the waiting
+    /// prompts are taken in: a conversation's next turn whose state is there has all of its prompt to compute.</summary>
+    [Fact]
+    public async Task WhatThePrimaryCacheHolds_DoesNotCountBesideARunningRequest()
+    {
+        var model = new OracleModel(Traits with { Pages = PageSupport.None }, 8) { SpareBytes = 1 };
+        using var engine = new InferenceEngine(model, Configuration());
+        var first = Request("first", Enumerable.Range(1, 32).ToList(), "conversation");
+        await Run(engine, first);
+        SequenceState next = Request("next", Extend(first, 101, 102), "conversation"), other = Request("other", Enumerable.Range(150, 20).ToList(), "other");
+        PrefixCacheCoordinator cache = engine.RadixCache!;
+        Assert.Equal(first.NumComputedTokens, cache.EstimateReusablePrefix(next, primaryAvailable: true));
+        Assert.Equal(0, cache.EstimateReusablePrefix(next, primaryAvailable: false));
+        Assert.Equal(first.NumComputedTokens, cache.EstimateReusablePrefix(next, primaryAvailable: true));
+
+        // (The engine has nothing to do, and leaves its scheduler alone.)
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        var running = Request("running", Enumerable.Range(200, 40).ToList(), "running");
+        scheduler.Submit(running);
+        Assert.Same(running, Assert.Single(scheduler.Schedule().ScheduledWork).Sequence);
+        scheduler.Submit(next);
+        scheduler.Submit(other);
+        Assert.Equal(new[] { other, next }, scheduler.Schedule().ScheduledWork.Select(work => work.Sequence).Where(sequence => sequence != running));
+    }
+
     [Fact]
     public async Task ExactContinuation_WithNoRetentionHeadroom_NeverConvertsTheLivePrimary()
     {

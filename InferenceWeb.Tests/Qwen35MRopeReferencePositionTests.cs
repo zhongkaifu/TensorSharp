@@ -230,13 +230,48 @@ public class Qwen35MRopeReferencePositionTests
 
         // Swapping a sequence out captures its delta with its rows (the slot carries it).
         object slot = typeof(StandardDecoderModel).GetMethod("SnapshotActive", Hidden)!.Invoke(model, null)!;
-        Assert.Equal(s.Delta, (int)slot.GetType().GetField("RopeDelta")!.GetValue(slot)!);
+        Assert.Equal(s.Delta, (int)slot.GetType().GetProperty("RopeDelta")!.GetValue(slot)!);
 
         // A decode continues the delta; a text forward from index 0 starts a new history.
         Begin(model, table.Length / 3, 1, out _);
         Assert.Equal(s.Delta, model.ActiveRopeDelta);
         Begin(model, 0, 4, out _);
         Assert.Equal(0, model.ActiveRopeDelta);
+    }
+
+    /// <summary>A history cut back to any of its text rows goes on with the delta those rows had, whether its table came whole or
+    /// in steps that ended anywhere: the first row behind the cut rotates where the reference put it.</summary>
+    [Theory]
+    [MemberData(nameof(ScenarioNames))]
+    public void AHistoryCutBack_GoesOnWithTheDeltaOfItsRows(string name)
+    {
+        Scenario s = Get(name);
+        var (_, table) = Layout(s.PromptTokens, s.Spans);
+        int rows = table.Length / 3;
+        HashSet<int> pads = PadIds();
+        foreach (int step in new[] { rows, rows / 2 + 1, 7 })
+        {
+            var model = NewModel();
+            for (int start = 0; start < rows; start += step)
+            {
+                int count = Math.Min(step, rows - start);
+                Stage(model, table.AsSpan(3 * start, 3 * count).ToArray());
+                Begin(model, start, count, out _);
+            }
+            Assert.Equal(s.Delta, model.ActiveRopeDelta);
+            FieldInfo field = typeof(StandardDecoderModel).GetField("_ropeOffsets", Hidden)!;
+            object offsets = field.GetValue(model)!;
+            MethodInfo cut = typeof(StandardDecoderModel).GetMethod("OffsetsUpTo", BindingFlags.Static | BindingFlags.NonPublic)!;
+            int inSpans = 0;
+            for (int kept = rows; kept >= 1; kept--)
+            {
+                // (No cut falls inside a media span: the prefix cache keeps spans whole.)
+                if (kept < rows && pads.Contains(s.PromptTokens[kept]) && s.PromptTokens[kept - 1] == s.PromptTokens[kept]) { inSpans++; continue; }
+                field.SetValue(model, cut.Invoke(null, new[] { offsets, kept }));
+                Assert.Equal(kept < rows ? table[3 * kept] : rows + s.Delta, kept + model.ActiveRopeDelta);
+            }
+            Assert.InRange(inSpans, s.Spans.Length, rows);
+        }
     }
 
     [Fact]

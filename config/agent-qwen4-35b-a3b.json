@@ -21,8 +21,8 @@
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-/Users/zhongkaifu/work/models}",
     "root": "${modelRoot}/qwen4-35b-a3b/UD-Q4_K_XL",
-    "repo": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c",
-    "draftRepo": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d",
+    "repo": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "draftRepo": "https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF/resolve/7be07e1b0043b6de7365249638ff8444041f6c9c",
     "skillsRoot": "${TENSORSHARP_SKILLS:-/Users/zhongkaifu/work/TensorSharp/TensorAgent/skills}"
   },
 
@@ -35,7 +35,8 @@
 
   // f16: only ten layers keep K/V (two 256-wide heads), about 20 KiB a token,
   // so a long agent context stays small without a block-quantized cache (the
-  // runtime reads q8_0 and q4_0 in every layer too).
+  // runtime reads q8_0 and q4_0 in every layer too, but q8_0 decoded 4 to 11%
+  // slower on an M5 Pro).
   "kv-cache-dtype": "f16",
   "continuous-batching": true,
 
@@ -55,7 +56,7 @@
   "model": {
     "path": "${root}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
     "urls": ["${repo}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"],
-    "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
     "files": [
       {
         "path": "${root}/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
@@ -65,12 +66,15 @@
     ]
   },
 
-  // This companion enables DFlash2. The runtime defaults to four proposals and a 0.35 cumulative confidence gate.
+  // This companion enables DFlash2: incoai's drafter, trained on from RadixArk's with long contexts. On an M5 Pro 218
+  // turns of recorded agent conversations decoded 7% faster with it than with RadixArk's; short texts ran at the same speed.
+  // It proposes up to seven tokens a step. The first load measures what a step costs on this machine (kept on disk), and
+  // each step's length is chosen from that. "spec-pmin" turns the choice off, so leave it unset.
   // Pass --no-spec to skip the configured draft. Startup falls back to plain decoding if the draft is unavailable.
   "draft-model": {
-    "path": "${modelRoot}/qwen4-35b-a3b/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-    "urls": ["${draftRepo}/dflash2-Qwen4-35B-A3B-Q8_0.gguf"],
-    "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+    "path": "${modelRoot}/qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+    "urls": ["${draftRepo}/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"],
+    "sha256": "17c84eccc8a932aa29a80d9b7458d47d186b2ce22a796a35155a4701a9ad0d62",
     "optional": true
   },
 

@@ -1676,8 +1676,9 @@ public sealed class AgentAppHost : IDisposable
     ///
     /// <para>
     /// Not one pair, which is what this started as. <c>&lt;tool_call&gt;</c> is Qwen's
-    /// and the ChatML parsers'; Harmony (gpt-oss) writes channels, GLM writes its own
-    /// bracketed form, and Gemma writes <c>&lt;function=</c>. Handing a model back half
+    /// and the ChatML parsers', and Qwen4 now and then writes its calls as a
+    /// <c>&lt;function_calls&gt;</c> block instead; Harmony (gpt-oss) writes channels, GLM
+    /// writes its own bracketed form, and Gemma writes <c>&lt;function=</c>. Handing a model back half
     /// of any of those and asking it to carry on is asking it to finish a structure it
     /// cannot see the beginning of. The list is pinned by a test against
     /// <c>TensorSharp.Runtime/OutputParser.cs</c> so a new syntax cannot be added there
@@ -1689,6 +1690,7 @@ public sealed class AgentAppHost : IDisposable
         ("<tool_call>", "</tool_call>"),
         ("<|tool_call>", "</tool_call>"),
         ("<tool_call|>", "</tool_call>"),
+        ("<function_calls>", "</function_calls>"),
         ("<function=", "</function>"),
         ("<parameter=", "</parameter>"),
         ("<arg_key>", "</arg_key>"),
@@ -2526,6 +2528,12 @@ public sealed class AgentAppHost : IDisposable
     public bool CatalogDraftHeadAttached => _loadedCatalogDraftPath is not null && DraftHeadAttached
         && ModelService.DraftHeadActivationError is null;
 
+    /// <summary>Whether the attached draft is the file a load would attach now. False when none is attached, and
+    /// after a newer release of it was downloaded: the engine keeps the one it loaded until the next load.</summary>
+    public bool InstalledDraftHeadAttached => CatalogDraftHeadAttached && LoadedCatalogModel() is { } model
+        && string.Equals(_loadedCatalogDraftPath,
+            InstalledDraftPath(model, Path.GetDirectoryName(ModelService.LoadedModelPath)!), StringComparison.Ordinal);
+
     /// <summary>
     /// Switch speculation on or off for the running engine without touching the saved
     /// settings - what the on-device benchmark does between its passes. Returns a
@@ -2549,10 +2557,9 @@ public sealed class AgentAppHost : IDisposable
             ? InstalledDraftPath(loadedModel, Path.GetDirectoryName(ModelService.LoadedModelPath)!)
             : model is null ? null : Models.CompanionPath(model, CatalogFileRole.Draft);
         string note = SpeculationPolicy.PrepareLoad(settings, draftHead);
-        bool draftAttached = CatalogDraftHeadAttached
-            && string.Equals(_loadedCatalogDraftPath, draftHead, StringComparison.Ordinal);
+        bool draftAttached = CatalogDraftHeadAttached && IsLoadedDraftOf(model, _loadedCatalogDraftPath, draftHead);
         string algorithm = SpeculationPolicy.ChooseAlgorithm(draftAttached);
-        string tuning = SpeculationPolicy.ApplyDraftTuning(model?.DraftTuning,
+        string tuning = SpeculationPolicy.ApplyDraftTuning(model?.DraftTuning, ModelService.LoadedBackend,
             draftAttached && string.Equals(algorithm, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase));
         bool live = ModelService.EngineHost.UpdateSpeculation(SpeculationOptions.FromEnvironment());
         string account = $"{note}; algorithm {algorithm}, {tuning}; {(live ? "applied to the running engine" : "no engine standing, applies at the next load")}";
@@ -2560,13 +2567,20 @@ public sealed class AgentAppHost : IDisposable
         return account;
     }
 
+    /// <summary>
+    /// Whether the draft the engine loaded is the one the entry has on disk, in whatever release: a download of a
+    /// newer release replaces the file under the running engine, which goes on with the draft it loaded.
+    /// </summary>
+    internal static bool IsLoadedDraftOf(CatalogModel? model, string? loadedPath, string? installedPath) =>
+        loadedPath is not null && installedPath is not null
+        && string.Equals(Path.GetDirectoryName(loadedPath), Path.GetDirectoryName(installedPath), StringComparison.Ordinal)
+        && model?.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft) is { } draft
+        && draft.IsNamed(Path.GetFileName(loadedPath));
+
     private static string? InstalledDraftPath(CatalogModel model, string directory)
     {
         CatalogFile? draft = model.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft);
-        if (draft is null)
-            return null;
-        string path = Path.Combine(directory, draft.FileName);
-        return File.Exists(path) && new FileInfo(path).Length == draft.Bytes ? path : null;
+        return draft is null ? null : ModelStore.InstalledPath(directory, draft);
     }
 
     private int _speculationBenchStarted;
@@ -3092,9 +3106,7 @@ public sealed class AgentAppHost : IDisposable
                     // Every shard is part of the identity: a re-downloaded later shard of a split
                     // GGUF must not restore a checkpoint made from the old bytes. A single-file
                     // entry's identity is unchanged (no shards to add).
-                    string?[] identityFiles = new[] { weights }
-                        .Concat(model.WeightFiles.Where(f => f.Role == CatalogFileRole.WeightsShard)
-                            .Select(f => Path.Combine(Models.DirectoryFor(model), f.FileName)))
+                    string?[] identityFiles = (ModelStore.InstalledWeights(model, Models.DirectoryFor(model)) ?? new[] { weights })
                         .Append(projector)
                         .ToArray();
                     ModelService.EngineHost.PrefixCheckpointStore = new PrefixCheckpointFileStore(
@@ -3121,12 +3133,17 @@ public sealed class AgentAppHost : IDisposable
                                 draftHead, ModelService.Model is IDraftHead { HasDraftHead: true })
                                 && ModelService.DraftHeadActivationError is null;
                             string algorithm = SpeculationPolicy.ChooseAlgorithm(draftAttached);
-                            string tuning = SpeculationPolicy.ApplyDraftTuning(model.DraftTuning,
+                            string tuning = SpeculationPolicy.ApplyDraftTuning(model.DraftTuning, backend.Value,
                                 draftAttached && string.Equals(algorithm, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase));
                             // Also hand it to the engine host: a settings switch flipped while this
                             // model was loading was remembered with the algorithm chosen before the
                             // draft head was known, and must not outlive this decision.
                             ModelService.EngineHost.UpdateSpeculation(SpeculationOptions.FromEnvironment());
+                            // The drafter's windows, and prompt lookup beside it, are sized from what a step costs on this
+                            // machine: measured by the first load of a model with a build (some seconds), read by the
+                            // others. Not on a phone, where it would take GPU time and memory from the first message.
+                            if (draftAttached && Paths.DeviceClass == DeviceClass.Desktop)
+                                ModelService.EngineHost.PrepareSpeculation(directory: Paths.SpeculationCostsDirectory);
                             if (draftHead is not null && !draftAttached)
                                 HostLog.LogWarning("{Model}: the draft head {File} did not attach ({Reason}); speculating with {Algorithm} instead",
                                     model.Id, Path.GetFileName(draftHead), ModelService.DraftHeadActivationError ?? "no reason given", algorithm);
@@ -3424,7 +3441,7 @@ public sealed class AgentAppHost : IDisposable
             ? null
             : ModelCatalog.BuiltIn.FirstOrDefault(m =>
                 string.Equals(Path.GetFileName(Path.GetDirectoryName(loaded)), m.Id, StringComparison.Ordinal)
-                && string.Equals(Path.GetFileName(loaded), m.Weights.FileName, StringComparison.Ordinal));
+                && m.IsWeightsName(Path.GetFileName(loaded)));
     }
 
     /// <summary>
@@ -3737,6 +3754,10 @@ public sealed record AgentPaths(string DataRoot, string CacheRoot)
     /// inside a model's own directory, which the store's completeness check walks.</summary>
     public string PrefixCheckpointDirectoryFor(CatalogModel model)
         => Path.Combine(CacheRoot, "prefix-cache", model.Id);
+
+    /// <summary>What a speculative step costs with each model here (a cache: a table that is not there is measured again).</summary>
+    public string SpeculationCostsDirectory => Path.Combine(CacheRoot, "speculation-costs");
+
     public string InstalledSkillsDirectory => Path.Combine(DataRoot, "skills");
     /// <summary>The directory the catalog's file servers (filesystem, git) are given: the user's own
     /// files, so durable data rather than cache.</summary>
@@ -3785,9 +3806,10 @@ public sealed record AgentPaths(string DataRoot, string CacheRoot)
         CatalogModel? model = settings.SelectedModelId is { Length: > 0 } id
             ? ModelCatalog.Find(id)
             : null;
-        return model is null
-            ? Path.Combine(ResolveModelsDirectory(settings), "no-model-selected.gguf")
-            : Path.Combine(ResolveModelsDirectory(settings), model.Id, model.Weights.FileName);
+        if (model is null)
+            return Path.Combine(ResolveModelsDirectory(settings), "no-model-selected.gguf");
+        string directory = Path.Combine(ResolveModelsDirectory(settings), model.Id);
+        return ModelStore.InstalledWeights(model, directory)?[0] ?? Path.Combine(directory, model.Weights.FileName);
     }
 
     /// <summary>The multimodal projector beside the selected model, or null when it has none.</summary>

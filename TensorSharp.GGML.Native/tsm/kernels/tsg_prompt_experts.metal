@@ -6,18 +6,31 @@
 // simdgroup's work each. Its lanes decode the expert's block-quantized weights straight into matmul2d's cooperative right operand
 // and load the entries' rows into its left one: nothing goes through threadgroup memory but the scales of eight groups of inputs at
 // a time, and no simdgroup waits for another. (Staged in threadgroup memory, as ggml-metal stages both operands for its four
-// simdgroups, the same products took 1.4 to 1.6 times as long on an M5 Pro; tiles of 64 entries spilled the registers.) Tiles of one
-// simdgroup, weights decoded into a cooperative operand with their codes in the low bits of halves, and experts tiled by expert
-// follow Splash (tsm/NOTICE.md; none of its code was taken). The kernels are TensorSharp's own and read the GGUF's blocks as they lie.
+// simdgroups, the same products took 1.4 to 1.6 times as long on an M5 Pro; tiles of 64 entries spilled the registers.)
+//
+// A tile's rows are one or two fragments of 16. Tiles of one fragment, most of a short prompt's, have a walk over the inputs of their
+// own: the compiler flattens a condition around matmul2d's run inside the loop, and every tile pays for two. And the walk stays a
+// rolled loop: unrolled over the eight groups of a block it took two-fragment tiles twice as long.
+//
+// The tiles are listed in their experts' order, whatever their size, and run in that order: the tiles of one expert share one read of
+// its weights. In two lists by size, where they were read again, steps of 160 to 1,340 rows took 4 to 8 % longer on an M5 Pro.
+//
+// Tiles of one simdgroup, weights decoded into a cooperative operand with their codes in the low bits of halves, and experts tiled by
+// expert follow Splash (tsm/NOTICE.md; none of its code was taken). The kernels are TensorSharp's own and read the GGUF's blocks as they lie.
 //
 // The arithmetic is that of the ggml-metal kernels they replace (kernels/mul_mm_tensor.metal's expert product, the GLU,
-// kernel_moe_reduce_f32's weighted sum): each weight is ggml's dequantized F32 value rounded once to half, a row's values are
-// rounded to halves, the sums are F32 over 32 inputs at a time in the inputs' order, and every step after them rounds as ggml's
-// does. The results are the same bits, with two exceptions. ggml-metal decodes Q4_K with a scale it rounds to half first, which
-// loses bits (relative error 4e-3 to 7e-3 of a layer's output; 3e-4 to 5e-4 here). And values that a half does not hold with all
-// its bits are divided by a power of two before they are rounded, and their products multiplied back: a row x whose largest value lies
-// outside [2^-4, 2^15], and a route's activation(gate x) * (up x) where it passes 2^15 or its row lies below 2^-4 (its size is about the
-// square of the row's). ggml-metal's halves become infinities there, or lose their bits.
+// kernel_moe_reduce_f32's weighted sum), with one more rounding: each weight is ggml's dequantized F32 value rounded once to half, a
+// row's values are rounded to halves, the sums are F32 over 32 inputs at a time in the inputs' order, and the routes' down products
+// stay halves until their weighted sum, which reads half the bytes so. Against sums in F64 a layer's result is off by 5.0e-4 to
+// 5.8e-4 of its size, ggml-metal's by 4.7e-4 to 5.3e-4, or by 2e-3 to 7e-3 with Q4_K, whose scale ggml-metal rounds to half first.
+//
+// Values that a half does not hold with all its bits are divided by a power of two before they are rounded, and what comes of them is
+// multiplied back: a row x whose largest value lies outside [2^-4, 2^15], a route's activation(gate x) * (up x) where it passes 2^15
+// or its row lies below 2^-4 (its size is about the square of the row's), and 32 columns of a down product outside [2^-10, 2^15].
+// ggml-metal's halves become infinities there, or lose their bits.
+//
+// A dense Q8_0 shared expert joins the same passes (tsg_step_rows.metal's kernels), as in Splash: its gate and up products beside the
+// routed ones, its down product beside theirs, and its rows in the sum. Apart it is five dispatches more, two of them behind barriers.
 //
 // Compiled once a weight format (TSG_PE_FMT: the ggml type's number; 0: the kernels that read no weights), with the tensor-API
 // prelude (tsm/tsm_embed.cmake -DMPP=1).
@@ -37,7 +50,7 @@ struct TsgPeArgs
     int activation;                  // 0 silu(gate) * up, 1 gelu(gate) * up (ggml's tanh form)
     float limit;                     // a clamped SwiGLU's (0: none)
     int again;                       // tsg_pe_gated's second pass
-    int pad;
+    int shared;                      // the shared expert's inner width, 0: none (its products: tsg_step_rows.metal)
 };
 
 // A tile: up to 32 entries of one expert, `first` its first place in the sorted entries.
@@ -52,7 +65,8 @@ static inline int tsg_pe_shift(float m)
 
 #if TSG_PE_FMT == 0
 
-constant constexpr int TSG_PE_ROWS = 32, TSG_PE_BLOCK = 1024;   // entries a tile, and those a threadgroup of the plan counts
+constant constexpr int TSG_PE_ROWS = 32;                            // the entries of a tile
+constant constexpr int TSG_PE_BLOCK = 256, TSG_PE_EXPERTS = 1024;   // the entries a threadgroup counts, and the experts at most
 
 // Row t of x as halves, and what its products are multiplied by (1, or the power of two it was divided by). One threadgroup of 256 a row.
 kernel void tsg_pe_half_rows(constant TsgPeArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device half* h [[buffer(2)]],
@@ -80,7 +94,7 @@ kernel void tsg_pe_half_rows(constant TsgPeArgs& a [[buffer(0)]], device const f
 kernel void tsg_pe_count(constant TsgPeArgs& a [[buffer(0)]], device const int* ids [[buffer(1)]], device uint* counts [[buffer(2)]],
                          uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]])
 {
-    threadgroup atomic_uint n[TSG_PE_BLOCK];
+    threadgroup atomic_uint n[TSG_PE_EXPERTS];
     for (int e = tid; e < a.experts; e += TSG_PE_BLOCK) atomic_store_explicit(&n[e], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int i = int(tg) * TSG_PE_BLOCK + tid;
@@ -90,33 +104,35 @@ kernel void tsg_pe_count(constant TsgPeArgs& a [[buffer(0)]], device const int* 
 }
 
 // One threadgroup of 1,024 threads, a thread an expert: counts[block][e] becomes the place of the block's first entry of e, and the
-// tiles are listed with the grids of the passes over them.
+// tiles are listed in the experts' order, with the grids of the passes over them.
 kernel void tsg_pe_tiles(constant TsgPeArgs& a [[buffer(0)]], device uint* counts [[buffer(1)]], device TsgPeTile* tiles [[buffer(2)]],
                          device uint* grids [[buffer(3)]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
-    threadgroup uint2 before[32];
+    threadgroup uint2 before[TSG_PE_EXPERTS / 32];
     const int blocks = (a.T * a.routes + TSG_PE_BLOCK - 1) / TSG_PE_BLOCK, e = tid;
     uint rows = 0;
     if (e < a.experts) for (int b = 0; b < blocks; ++b) rows += counts[long(b) * a.experts + e];
-    const uint n = (rows + TSG_PE_ROWS - 1) / TSG_PE_ROWS;
-    uint first = simd_prefix_exclusive_sum(rows), tile = simd_prefix_exclusive_sum(n);
-    if (lane == 31) before[sg] = uint2(first + rows, tile + n);
+    const uint2 n = uint2(rows, (rows + TSG_PE_ROWS - 1) / TSG_PE_ROWS);
+    uint2 at = simd_prefix_exclusive_sum(n);   // entries, tiles
+    if (lane == 31) before[sg] = at + n;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < int(sg); ++i) { first += before[i].x; tile += before[i].y; }
+    for (int i = 0; i < int(sg); ++i) at += before[i];
     if (e < a.experts)
     {
-        for (uint k = 0; k < n; ++k) tiles[tile + k] = TsgPeTile{ e, int(first) + int(k) * TSG_PE_ROWS, min(TSG_PE_ROWS, int(rows) - int(k) * TSG_PE_ROWS) };
-        uint at = first;
-        for (int b = 0; b < blocks; ++b) { const uint c = counts[long(b) * a.experts + e]; counts[long(b) * a.experts + e] = at; at += c; }
+        for (uint k = 0; k < n.y; ++k) tiles[at.y + k] = TsgPeTile{ e, int(at.x + k * TSG_PE_ROWS), min(TSG_PE_ROWS, int(rows - k * TSG_PE_ROWS)) };
+        uint first = at.x;
+        for (int b = 0; b < blocks; ++b) { const uint c = counts[long(b) * a.experts + e]; counts[long(b) * a.experts + e] = first; first += c; }
     }
-    if (tid == 1023)
+    if (tid == TSG_PE_EXPERTS - 1)
     {
-        // indirect grids: (tiles, columns of the gate and up / 32), (tiles, columns of the down product / 64), and the first again for
-        // tsg_pe_gated's second pass, empty until the first one asks for it
-        grids[0] = tile + n; grids[1] = uint(a.F + 31) / 32; grids[2] = 1;
-        grids[3] = tile + n; grids[4] = uint(a.H + 63) / 64; grids[5] = 1;
-        grids[6] = 0; grids[7] = grids[1]; grids[8] = 1;
+        // The passes' indirect grids: (columns of the gate and up / 32, tiles), (tiles, columns of the down product / 64), and the first
+        // again for tsg_pe_gated's second pass, empty until the first one asks for it. (Each pass took less time in its own order.)
+        at += n;
+        grids[0] = uint(a.F + 31) / 32; grids[1] = at.y; grids[2] = 1;
+        grids[3] = at.y; grids[4] = uint(a.H + 63) / 64; grids[5] = 1;
+        grids[6] = grids[0]; grids[7] = 0; grids[8] = 1;
+        grids[9] = uint(a.T + 31) / 32; grids[10] = 0; grids[11] = 1;   // the same for the shared expert's (rows / 32, columns / 32)
     }
 }
 
@@ -137,29 +153,50 @@ kernel void tsg_pe_sort(constant TsgPeArgs& a [[buffer(0)]], device const int* i
     peak[place] = 0;
 }
 
-// A row's routes, each times its weight, added in their order with one rounding a route: ggml-metal's kernel_moe_reduce_f32.
-kernel void tsg_pe_sum(constant TsgPeArgs& a [[buffer(0)]], device const float4* y [[buffer(1)]], device const float* weight [[buffer(2)]],
-                       device float4* out [[buffer(3)]], uint2 at [[thread_position_in_grid]])
+// Each row's share of the shared expert, sigmoid(x . w), with its rows' peaks and scales as tsg_rows_gated_q8 wants to find them.
+// One simdgroup a row.
+kernel void tsg_pe_share(constant TsgPeArgs& a [[buffer(0)]], device const half* x [[buffer(1)]], device const float* scale [[buffer(2)]],
+                         device const float* w [[buffer(3)]], device float* share [[buffer(4)]], device uint* peak [[buffer(5)]],
+                         device float* unit [[buffer(6)]], uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]])
+{
+    device const half* row = x + long(t) * a.H;
+    float s = 0.0f;
+    for (int e = 4 * lane; e < a.H; e += 128) s += dot(float4(*(device const half4*) (row + e)), float4(*(device const packed_float4*) (w + e)));
+    s = simd_sum(s) * scale[t];
+    if (lane == 0) { share[t] = 1.0f / (1.0f + exp(-s)); peak[t] = 0; unit[t] = 1.0f; }
+}
+
+// A row's routes, each times its weight, added in their order with one rounding a route, as ggml-metal's kernel_moe_reduce_f32 does, and
+// the shared expert last. powers: the powers of two that 32 columns of a product were divided by.
+kernel void tsg_pe_sum(constant TsgPeArgs& a [[buffer(0)]], device const half4* y [[buffer(1)]], device const float* weight [[buffer(2)]],
+                       device float4* out [[buffer(3)]], device const char* powers [[buffer(4)]], device const float4* shared [[buffer(5)]],
+                       device const float* share [[buffer(6)]], uint2 at [[thread_position_in_grid]])
 {
     const long width = a.H / 4, entry = long(at.y) * a.routes;
     float4 s = 0.0f;
-    for (int k = 0; k < a.routes; ++k) s = fma(y[(entry + k) * width + at.x], float4(weight[entry + k]), s);
+    for (int k = 0; k < a.routes; ++k)
+    {
+        const float4 v = float4(y[(entry + k) * width + at.x]) * ldexp(1.0f, int(powers[(entry + k) * (a.H / 32) + at.x / 8]));
+        s = fma(v, float4(weight[entry + k]), s);
+    }
+    if (a.shared > 0) s = fma(shared[long(at.y) * width + at.x], float4(share[at.y]), s);
     out[long(at.y) * width + at.x] = s;
 }
 
 #else
 
 constant constexpr int TSG_PE_KS = 32, TSG_PE_C = 32, TSG_PE_FR = 16;   // inputs a step, columns a simdgroup, rows a fragment of a tile
+constant bool TSG_PE_LINES [[function_constant(0)]];                    // the tiles read their weights a line at a time first: tsg_pe_lines
 
-// 4 bytes at an even address, where a Q8_0, Q4_0 or Q6_K block may start.
-static inline uint tsg_pe_load4(device const uchar* p)
-{
+// The 4 bytes at p + TSG_PE_UNIT * i. (Loads by a pointer and a short index took 1 to 2 % less of a tile's time than by pointers of
+// their own.)
 #if TSG_PE_FMT == 12 || TSG_PE_FMT == 13
-    return *(device const uint*) p;   // blocks of 144 and 176 bytes
+constant constexpr uint TSG_PE_UNIT = 4;   // blocks of 144 and 176 bytes
+static inline uint tsg_pe_load4(device const uchar* p, uint i) { return ((device const uint*) p)[i]; }
 #else
-    return as_type<uint>(ushort2(*(device const packed_ushort2*) p));
+constant constexpr uint TSG_PE_UNIT = 2;   // a Q8_0, Q4_0 or Q6_K block may start at any even address
+static inline uint tsg_pe_load4(device const uchar* p, uint i) { return as_type<uint>(ushort2(*(device const packed_ushort2*) ((device const ushort*) p + i))); }
 #endif
-}
 
 // Four unsigned byte codes as ggml's values s * code + m, rounded once to half. A code in the low bits of a half is code * 2^-24
 // exactly, so two masks make four halves of the four codes, and s holds the scale times 2^24. The product and the sum are exact
@@ -201,15 +238,17 @@ constexpr constant auto tsg_pe_tile_mm = matmul2d_descriptor(TSG_PE_FR, TSG_PE_C
 typedef float TsgPeSums[2][16];
 
 // What a lane holds of its four columns' codes: words of four inputs, [column][0: inputs x0.., 1: inputs 16 + x0..].
+// col: the first of a column's words from rows0 on, in units of TSG_PE_UNIT bytes; at: the bytes from there on.
 struct TsgPeWords { uint w[8]; };
-static inline TsgPeWords tsg_pe_words(thread device const uchar* (&col)[4], int at)
+static inline TsgPeWords tsg_pe_words(device const uchar* rows0, thread const uint (&col)[4], int at)
 {
     TsgPeWords r;
+    const uint o = uint(at) / TSG_PE_UNIT;
 #pragma unroll
     for (ushort c = 0; c < 4; ++c)
     {
-        r.w[2 * c] = tsg_pe_load4(col[c] + at);
-        r.w[2 * c + 1] = TSG_PE_FMT == 2 ? r.w[2 * c] : tsg_pe_load4(col[c] + at + 16);   // a Q4_0 byte holds inputs i and 16 + i
+        r.w[2 * c] = tsg_pe_load4(rows0, col[c] + o);
+        r.w[2 * c + 1] = TSG_PE_FMT == 2 ? r.w[2 * c] : tsg_pe_load4(rows0, col[c] + o + 16 / TSG_PE_UNIT);   // a Q4_0 byte holds inputs i and 16 + i
     }
     return r;
 }
@@ -252,12 +291,32 @@ static inline float2 tsg_pe_scales(thread const TsgPeHeader& h, ushort j)   // o
 }
 #endif
 
-// The sums over K of a tile's live entries by the 32 weight rows from rows0; lane l's elements as matmul2d lays the destination out.
-// src: the lane's four inputs of each quad of the left operand at step 0, the first fragment's then the second's.
-static inline void tsg_pe_tile_sums(thread device const half* (&src)[8], int K, bool two, device const uchar* rows0, int row_bytes,
-                                    threadgroup float2* scales, ushort lane, thread TsgPeSums& out)
+// A word of both halves of every 128-byte line that a tile's 32 weight rows have in the unit from byte `at` of a row on. The memory
+// moves such a line in one piece where one load instruction asks for both of its halves, and in two where it does not, which a tile's
+// own loads (16 bytes a lane, of every eighth row) never do. Read this way first, a gate and up stack of K-quants took 7 to 11 % less
+// time for steps of 32 to 360 rows on an M5 Pro. Loads of whole lines, a lane a row, read as fast and lose it again in handing the
+// codes to the lanes that decode them.
+static inline uint tsg_pe_lines(device const uchar* rows0, int row_bytes, int at, ushort lane)
 {
-    constexpr int KS = TSG_PE_KS, UB = TSG_PE_UB;
+    uint seen = 0;
+#pragma unroll
+    for (ushort i = 0; i < 2; ++i)
+    {
+        device const uchar* row = rows0 + long((lane >> 1) + 16 * i) * row_bytes;
+        const int skew = int(ulong(row) & 127), first = ((skew + at) & ~127) - skew + 64 * (lane & 1);
+#pragma unroll
+        for (int n = 0; n < TSG_PE_UB / 128 + 1; ++n) seen |= *(device const uint*) (row + (clamp(first + 128 * n, 0, row_bytes - 4) & ~3));
+    }
+    return seen;
+}
+
+// The sums over K of a tile's entries, of its two fragments or its one, by the 32 weight rows from rows0; lane l's elements as matmul2d
+// lays the destination out. src: where the lane's four inputs of each quad of the left operand lie at step 0, in units of four values
+// from x on, the first fragment's then the second's.
+template <bool TWO>
+static inline void tsg_pe_walk(device const half* x, thread const uint (&src)[8], int K, device const uchar* rows0, int row_bytes,
+                               threadgroup float2* scales, ushort lane, thread TsgPeSums& out)
+{
     matmul2d<tsg_pe_tile_mm, execution_simdgroup> op;
     auto l = op.template get_left_input_cooperative_tensor<half, half, float>();
     auto r = op.template get_right_input_cooperative_tensor<half, half, float>();
@@ -267,102 +326,86 @@ static inline void tsg_pe_tile_sums(thread device const half* (&src)[8], int K, 
     // Element 16 b + 4 c + e of the right operand is input 16 b + x0 + e of column c0 + 8 c.
     const auto r0 = r.get_multidimensional_index(ushort(0));
     const ushort x0 = r0[0], c0 = r0[1];
-    device const uchar* col[4];
+    uint col[4];
 #pragma unroll
-    for (ushort c = 0; c < 4; ++c) col[c] = rows0 + long(c0 + 8 * c) * row_bytes + x0;
+    for (ushort c = 0; c < 4; ++c) col[c] = (uint(c0 + 8 * c) * uint(row_bytes) + x0) / TSG_PE_UNIT;
     device const uchar* own = rows0 + long(lane) * row_bytes;
-    const int groups = K / KS, units = (groups + 7) / 8;
-    TsgPeHeader head = tsg_pe_header(own, groups);
-#if TSG_PE_FMT == 8 || TSG_PE_FMT == 2
-    TsgPeWords next = tsg_pe_words(col, 2);
-#elif TSG_PE_FMT == 12 || TSG_PE_FMT == 13
-    TsgPeWords next = tsg_pe_words(col, TSG_PE_CODES), codes;
-#if TSG_PE_FMT == 13
-    TsgPeWords high = tsg_pe_words(col, 16);
-#endif
-#else
-    TsgPeWords even = tsg_pe_words(col, 0), odd = tsg_pe_words(col, 32), high = tsg_pe_words(col, 128);
-#endif
-    for (int u = 0; u < units; ++u)
+    TsgPeWords codes = { }, odd = { }, high = { };   // a K-quant's words hold the codes of two groups or more: loaded once
+    const int groups = K / TSG_PE_KS;
+    uint seen = 0;
+    for (int g = 0; g < groups; ++g)                 // (rolled: see above)
     {
-        simdgroup_barrier(mem_flags::mem_threadgroup);   // the last groups have read what this overwrites
-#pragma unroll
-        for (ushort j = 0; j < 8; ++j) scales[32 * j + lane] = tsg_pe_scales(head, j);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-        for (ushort j = 0; j < 8; ++j)
+        const ushort j = g & 7;
+        const int at = (g >> 3) * TSG_PE_UB;
+        if (j == 0)
         {
-            const int at = u * UB;   // the lanes' codes are loaded a group or more ahead of their use
+            if (TSG_PE_LINES) seen |= tsg_pe_lines(rows0, row_bytes, at, lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);   // the last groups have read what this overwrites
+            const TsgPeHeader head = tsg_pe_header(own + at, groups - g);
+#pragma unroll
+            for (ushort i = 0; i < 8; ++i) scales[32 * i + lane] = tsg_pe_scales(head, i);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
 #if TSG_PE_FMT == 8 || TSG_PE_FMT == 2
-            if (u * 8 + j >= groups) break;
-            const TsgPeWords codes = next;
-            if (u * 8 + j + 1 < groups) next = tsg_pe_words(col, at + TSG_PE_BLOCK32 * (j + 1) + 2);
+        codes = tsg_pe_words(rows0, col, TSG_PE_BLOCK32 * g + 2);
 #elif TSG_PE_FMT == 12 || TSG_PE_FMT == 13
-            if ((j & 1) == 0)
-            {
-                codes = next;
-                if (j < 6) next = tsg_pe_words(col, at + TSG_PE_CODES + 16 * j + 32);
-                else if (u + 1 < units) next = tsg_pe_words(col, at + UB + TSG_PE_CODES);
-            }
-#endif
-            if (j == 4 && u + 1 < units) head = tsg_pe_header(own + at + UB, groups - 8 * (u + 1));
-#pragma unroll
-            for (ushort c = 0; c < 4; ++c)
-            {
-                const float2 k = scales[32 * j + c0 + 8 * c];
-#pragma unroll
-                for (ushort b = 0; b < 2; ++b)
-                {
-                    const ushort q = 2 * c + b;
-#if TSG_PE_FMT == 8
-                    const half4 v = tsg_pe_four(codes.w[q] ^ 0x80808080u, k.x, k.y);
-#elif TSG_PE_FMT == 2
-                    const half4 v = tsg_pe_four((b ? codes.w[q] >> 4 : codes.w[q]) & 0x0F0F0F0Fu, k.x, k.y);
-#elif TSG_PE_FMT == 12
-                    const half4 v = tsg_pe_four((j & 1 ? codes.w[q] >> 4 : codes.w[q]) & 0x0F0F0F0Fu, k.x, k.y);
-#elif TSG_PE_FMT == 13
-                    const half4 v = tsg_pe_four(((j & 1 ? codes.w[q] >> 4 : codes.w[q]) & 0x0F0F0F0Fu)
-                                                | (((high.w[q] >> j) & 0x01010101u) << 4), k.x, k.y);
-#else
-                    const ushort part = j & 3;
-                    const uint low = part & 1 ? odd.w[q] : even.w[q];
-                    const uint up = part == 0 ? high.w[q] << 4 : part == 1 ? high.w[q] << 2 : part == 2 ? high.w[q] : high.w[q] >> 2;
-                    const float s = b ? k.y : k.x;
-                    const half4 v = tsg_pe_four(((part & 2 ? low >> 4 : low) & 0x0F0F0F0Fu) | (up & 0x30303030u), s, s * (-32.0f * 0x1p-24f));
-#endif
-#pragma unroll
-                    for (ushort e = 0; e < 4; ++e) r[ushort(16 * b + 4 * c + e)] = v[e];
-                }
-            }
+        if ((j & 1) == 0) codes = tsg_pe_words(rows0, col, at + TSG_PE_CODES + 16 * j);
 #if TSG_PE_FMT == 13
-            if (j == 7 && u + 1 < units) high = tsg_pe_words(col, at + UB + 16);
-#elif TSG_PE_FMT == 14
-            // each set of words is loaded again as soon as it is used up
-            const int half_block = j < 4 ? at + 64 : at + UB, half_high = j < 4 ? at + 160 : at + UB + 128;
-            if (j < 4 || u + 1 < units)
-            {
-                if ((j & 3) == 2) even = tsg_pe_words(col, half_block);
-                if ((j & 3) == 3) { odd = tsg_pe_words(col, half_block + 32); high = tsg_pe_words(col, half_high); }
-            }
+        if (j == 0) high = tsg_pe_words(rows0, col, at + 16);
 #endif
-            // Both fragments' rows are loaded before the first product, which hides the second's wait (a quarter of the pass).
-            const int step = (u * 8 + j) * KS;
-            half4 rows[8];
+#else
+        if ((j & 3) == 0)
+        {
+            codes = tsg_pe_words(rows0, col, at + 16 * j);
+            odd = tsg_pe_words(rows0, col, at + 16 * j + 32);
+            high = tsg_pe_words(rows0, col, at + 128 + 8 * j);
+        }
+#endif
 #pragma unroll
-            for (ushort i = 0; i < 8; ++i) rows[i] = *(device const half4*) (src[i] + step);
+        for (ushort q = 0; q < 8; ++q)
+        {
+            const ushort c = q & 3, b = q >> 2;
+            const float2 k = scales[32 * j + c0 + 8 * c];
+            const uint w = codes.w[2 * c + b];
+#if TSG_PE_FMT == 8
+            const half4 v = tsg_pe_four(w ^ 0x80808080u, k.x, k.y);
+#elif TSG_PE_FMT == 2
+            const half4 v = tsg_pe_four((b ? w >> 4 : w) & 0x0F0F0F0Fu, k.x, k.y);
+#elif TSG_PE_FMT == 12
+            const half4 v = tsg_pe_four((w >> (4 * (j & 1))) & 0x0F0F0F0Fu, k.x, k.y);
+#elif TSG_PE_FMT == 13
+            const half4 v = tsg_pe_four(((w >> (4 * (j & 1))) & 0x0F0F0F0Fu) | (((high.w[2 * c + b] >> j) & 0x01010101u) << 4), k.x, k.y);
+#else
+            const uint low = ((j & 1 ? odd.w[2 * c + b] : w) >> (2 * (j & 2))) & 0x0F0F0F0Fu;
+            const float s = b ? k.y : k.x;
+            const half4 v = tsg_pe_four(low | (((high.w[2 * c + b] >> (2 * (j & 3))) & 0x03030303u) << 4), s, s * (-32.0f * 0x1p-24f));
+#endif
 #pragma unroll
-            for (ushort i = 0; i < 16; ++i) l[i] = rows[i >> 2][i & 3];
-            op.run(l, r, s0);
-            if (two)
-            {
+            for (ushort e = 0; e < 4; ++e) r[ushort(4 * q + e)] = v[e];
+        }
+        // Both fragments' rows are loaded before the first product, which hides the second's wait.
+        half4 rows[8];
 #pragma unroll
-                for (ushort i = 0; i < 16; ++i) l[i] = rows[4 + (i >> 2)][i & 3];
-                op.run(l, r, s1);
-            }
+        for (ushort i = 0; i < (TWO ? 8 : 4); ++i) rows[i] = ((device const half4*) x)[src[i] + uint(g) * (TSG_PE_KS / 4)];
+#pragma unroll
+        for (ushort i = 0; i < 16; ++i) l[i] = rows[i >> 2][i & 3];
+        op.run(l, r, s0);
+        if (TWO)
+        {
+#pragma unroll
+            for (ushort i = 0; i < 16; ++i) l[i] = rows[4 + (i >> 2)][i & 3];
+            op.run(l, r, s1);
         }
     }
 #pragma unroll
     for (ushort i = 0; i < 16; ++i) { out[0][i] = s0[i]; out[1][i] = s1[i]; }
+    if (TSG_PE_LINES) out[0][0] += float(seen & uint(K >> 30));   // zero, which the compiler cannot know: the words stay read
+}
+static inline void tsg_pe_tile_sums(int rows, device const half* x, thread const uint (&src)[8], int K, device const uchar* rows0, int row_bytes,
+                                    threadgroup float2* scales, ushort lane, thread TsgPeSums& out)
+{
+    if (rows > TSG_PE_FR) tsg_pe_walk<true>(x, src, K, rows0, row_bytes, scales, lane, out);
+    else tsg_pe_walk<false>(x, src, K, rows0, row_bytes, scales, lane, out);
 }
 
 // Element i of a lane's sums: its column and its row within the fragment; quad i of a lane's left operand: its first input and row.
@@ -390,7 +433,7 @@ static inline ushort2 tsg_pe_quad_at(ushort lane, ushort i)
 
 // The experts' gate and up products and the activation between them for every entry, kept as the half rows the down products read:
 // h[p, n] for the entry at place p of the sorted entries. Simdgroup 0 the gate and simdgroup 1 the up product of the same 32
-// columns. Grid (tiles, F / 32), 64 threads.
+// columns. Grid (F / 32, tiles), 64 threads.
 // Where an entry's values pass 2^15, or come from a row that was scaled up, the pass leaves the largest of them in peak[p] and a grid
 // for a second pass over the tiles, which rounds these entries' values again, divided as tsg_pe_shift(peak[p]) has it.
 kernel void tsg_pe_gated(constant TsgPeArgs& a [[buffer(0)]], device const half* x [[buffer(1)]], device const float* scale [[buffer(2)]],
@@ -400,18 +443,18 @@ kernel void tsg_pe_gated(constant TsgPeArgs& a [[buffer(0)]], device const half*
                          uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    const TsgPeTile t = tiles[tg.x];
-    const int col0 = int(tg.y) * TSG_PE_C;
+    const TsgPeTile t = tiles[tg.y];
+    const int col0 = int(tg.x) * TSG_PE_C;
     if (a.again && !simd_any(int(lane) < t.rows && atomic_load_explicit(&peak[t.first + min(int(lane), t.rows - 1)], memory_order_relaxed) != 0)) return;
-    device const half* src[8];
+    uint src[8];
 #pragma unroll
     for (ushort i = 0; i < 8; ++i)
     {
         const ushort2 at = tsg_pe_quad_at(lane, i & 3);
-        src[i] = x + long(entry[t.first + min((i >> 2) * TSG_PE_FR + at.y, t.rows - 1)] / a.routes) * a.H + at.x;
+        src[i] = (uint(entry[t.first + min((i >> 2) * TSG_PE_FR + at.y, t.rows - 1)] / a.routes) * uint(a.H) + at.x) / 4;
     }
     TsgPeSums sums;
-    tsg_pe_tile_sums(src, a.H, t.rows > TSG_PE_FR, (sg == 0 ? gate : up) + t.expert * a.gate_expert + long(col0) * a.gate_row, a.gate_row,
+    tsg_pe_tile_sums(t.rows, x, src, a.H, (sg == 0 ? gate : up) + t.expert * a.gate_expert + long(col0) * a.gate_row, a.gate_row,
                      scales + sg * 256, lane, sums);
     threadgroup float4* gates = (threadgroup float4*) scales;   // [32][32 / 4]: the scales are done with
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -448,39 +491,90 @@ kernel void tsg_pe_gated(constant TsgPeArgs& a [[buffer(0)]], device const half*
         if (largest > 32768.0f || k < 1.0f)
         {
             atomic_fetch_max_explicit(&peak[p], as_type<uint>(largest), memory_order_relaxed);
-            atomic_store_explicit(&grids[6], atomic_load_explicit(&grids[0], memory_order_relaxed), memory_order_relaxed);
+            atomic_store_explicit(&grids[7], atomic_load_explicit(&grids[1], memory_order_relaxed), memory_order_relaxed);
         }
     }
 }
 
-// The down products of every entry: y[entry, n]. Grid (tiles, H / 64), 64 threads.
+// Whether quad i of a fragment's sums is four columns from x + 16 (i / 2) on of row y + 8 (i % 2), and which lanes hold the rest of its row: the
+// two that differ from this one in bit 0 and in bit 3, and the one that differs in both.
+static inline ushort2 tsg_pe_lane(ushort lane) { return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3)); }
+kernel void tsg_pe_layout(device atomic_uint* wrong [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]])
+{
+    matmul2d<tsg_pe_tile_mm, execution_simdgroup> op;
+    auto l = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto r = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto s = op.template get_destination_cooperative_tensor<decltype(l), decltype(r), float>();
+    const ushort2 at = tsg_pe_lane(lane);
+    bool ok = s.get_capacity() == 16;
+    for (ushort i = 0; ok && i < 16; ++i)
+    {
+        const auto e = s.get_multidimensional_index(i);
+        ok = s.is_valid_element(i) && ushort(e[0]) == at.x + 16 * (i >> 3) + (i & 3) && ushort(e[1]) == at.y + 8 * ((i >> 2) & 1);
+    }
+    // What tsg_pe_walk takes of the operands: the right one's elements by its first, and quads of four inputs of one row in the left one.
+    const auto r0 = r.get_multidimensional_index(ushort(0));
+    ok = ok && l.get_capacity() == 16 && r.get_capacity() == 32;
+    for (ushort i = 0; ok && i < 32; ++i)
+    {
+        const auto e = r.get_multidimensional_index(i);
+        ok = r.is_valid_element(i) && e[0] == r0[0] + 16 * (i >> 4) + (i & 3) && e[1] == r0[1] + 8 * ((i >> 2) & 3);
+    }
+    for (ushort i = 0; ok && i < 16; ++i)
+    {
+        const auto e = l.get_multidimensional_index(i), quad = l.get_multidimensional_index(ushort(i & 12));
+        ok = l.is_valid_element(i) && quad[0] % 4 == 0 && e[0] == quad[0] + (i & 3) && e[1] == quad[1];
+    }
+    if (!ok) atomic_fetch_add_explicit(wrong, 1, memory_order_relaxed);
+}
+
+// The power of two that 32 columns of a down product are divided by, by the largest of them. (Down to 2^-10 what a half loses of the small
+// ones, 2^-25, is an eighth of what it loses of that one.)
+static inline int tsg_pe_product_shift(float m) { return m >= 0x1p-10f && m <= 32768.0f ? 0 : tsg_pe_shift(m); }
+
+// The down products of every entry, y[entry, n], as halves, with those powers of two (and the entry's own, tsg_pe_gated's) in powers. (As
+// floats these rows, a step's largest by far, took a prompt's sums twice the time.) Grid (tiles, H / 64), 64 threads.
 kernel void tsg_pe_down(constant TsgPeArgs& a [[buffer(0)]], device const half* h [[buffer(1)]], device const uchar* down [[buffer(2)]],
                         device const TsgPeTile* tiles [[buffer(3)]], device const int* entry [[buffer(4)]], device const uint* peak [[buffer(5)]],
-                        device float* y [[buffer(6)]], threadgroup float2* scales [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                        device half* y [[buffer(6)]], device char* powers [[buffer(7)]], threadgroup float2* scales [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                         ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]])
 {
     const TsgPeTile t = tiles[tg.x];
     const int col0 = int(tg.y) * 2 * TSG_PE_C + sg * TSG_PE_C;
-    device const half* src[8];
+    uint src[8];
 #pragma unroll
     for (ushort i = 0; i < 8; ++i)
     {
         const ushort2 at = tsg_pe_quad_at(lane, i & 3);
-        src[i] = h + long(t.first + min((i >> 2) * TSG_PE_FR + at.y, t.rows - 1)) * a.F + at.x;
+        src[i] = (uint(t.first + min((i >> 2) * TSG_PE_FR + at.y, t.rows - 1)) * uint(a.F) + at.x) / 4;
     }
     TsgPeSums sums;
-    tsg_pe_tile_sums(src, a.F, t.rows > TSG_PE_FR, down + t.expert * a.down_expert + long(col0) * a.down_row, a.down_row,
-                     scales + sg * 256, lane, sums);
+    tsg_pe_tile_sums(t.rows, h, src, a.F, down + t.expert * a.down_expert + long(col0) * a.down_row, a.down_row, scales + sg * 256, lane, sums);
+    const ushort2 at = tsg_pe_lane(lane);   // (tsg_pe_layout)
+    float4 most;                            // of the lane's four rows
 #pragma unroll
-    for (ushort i = 0; i < 8; ++i)
+    for (ushort j = 0; j < 4; ++j)
     {
-        const ushort2 at = tsg_pe_sum_at(lane, 4 * (i & 3));
-        const int row = (i >> 2) * TSG_PE_FR + at.y;
+        const ushort i = 2 * j - (j & 1);   // 0, 1, 4, 5: the row's first quad; its second is the next but one
+        const float4 m = fmax(fabs(tsg_pe_quad(sums, i)), fabs(tsg_pe_quad(sums, i + 2)));
+        most[j] = fmax(fmax(m.x, m.y), fmax(m.z, m.w));
+    }
+    most = fmax(most, simd_shuffle_xor(most, ushort(1)));
+    most = fmax(most, simd_shuffle_xor(most, ushort(8)));
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j)
+    {
+        const int row = (j >> 1) * TSG_PE_FR + at.y + 8 * (j & 1);
         if (row >= t.rows) continue;
+        const ushort i = 2 * j - (j & 1);
         const uint largest = peak[t.first + row];
-        float4 v = tsg_pe_quad(sums, i);
-        if (largest != 0) v *= ldexp(1.0f, tsg_pe_shift(as_type<float>(largest)));
-        *(device float4*) (y + long(entry[t.first + row]) * a.H + col0 + at.x) = v;
+        const int shift = tsg_pe_product_shift(most[j]), power = shift + (largest != 0 ? tsg_pe_shift(as_type<float>(largest)) : 0);
+        const float by = shift != 0 ? ldexp(1.0f, -shift) : 1.0f;
+        const long to = entry[t.first + row];
+        device half* o = y + to * a.H + col0 + at.x;
+        *(device half4*) o = half4(tsg_pe_quad(sums, i) * by);
+        *(device half4*) (o + 16) = half4(tsg_pe_quad(sums, i + 2) * by);
+        if ((lane & 9) == 0) powers[to * (a.H / TSG_PE_C) + col0 / TSG_PE_C] = char(clamp(power, -127, 127));
     }
 }
 #endif

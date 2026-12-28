@@ -144,7 +144,7 @@ public sealed class GgmlZeroDeviceCopiesTests
             GgmlBasicOps.SyncHostBufferRanges(keys[2], new[] { 0L }, new[] { sizes[2] });
             AssertBytes(keys[1], sizes[1], _ => 0, "key 1 zero-filled again");
             AssertBytes(keys[2], sizes[2], _ => 0x5A, "key 2 beside a zero fill");
-            if (backend == GgmlBackendType.Cuda) VerifyCachedCudaReset(keys, sizes);
+            VerifyZeroingWhereTheCopiesLive(keys, sizes);
 
             // Released one at a time, the other slices stay readable until their own release.
             GgmlBasicOps.InvalidateHostBuffer(keys[0]);
@@ -165,34 +165,61 @@ public sealed class GgmlZeroDeviceCopiesTests
         }
     }
 
-    private static void VerifyCachedCudaReset(IntPtr[] keys, long[] sizes)
+    /// <summary>The copies that keys have, zeroed on the device (<see cref="GgmlBasicOps.TryZeroExistingDeviceCopies"/>): only those
+    /// named and only the bytes named, neighbours as one range, a key without a copy left without one, and nothing at all where a
+    /// key names more than its copy holds. The host's bytes stay as they are.</summary>
+    private static void VerifyZeroingWhereTheCopiesLive(IntPtr[] keys, long[] sizes)
     {
-        Fill(keys[0], sizes[0], 0xC7);
-        GgmlBasicOps.UploadHostBufferRanges(keys[0], [0L], [sizes[0]]);
-        Assert.False(GgmlBasicOps.TryZeroCachedCudaCopies([keys[0], keys[2]], [sizes[0], sizes[2] + 1]));
-        GgmlBasicOps.SyncHostBufferRanges(keys[0], [0L], [sizes[0]]);
-        AssertBytes(keys[0], sizes[0], _ => 0xC7, "bad range leaves the earlier slice unchanged");
+        void Upload(int i, byte value)
+        {
+            Fill(keys[i], sizes[i], value);
+            GgmlBasicOps.UploadHostBufferRanges(keys[i], [0L], [sizes[i]]);
+        }
+        void Holds(int i, Func<long, byte> expected, string what)
+        {
+            Fill(keys[i], sizes[i], 0xEE);
+            GgmlBasicOps.SyncHostBufferRanges(keys[i], [0L], [sizes[i]]);
+            AssertBytes(keys[i], sizes[i], expected, $"{what}: key {i}");
+        }
+
+        Upload(0, 0xC7);
+        Assert.False(GgmlBasicOps.TryZeroExistingDeviceCopies([keys[0], keys[2]], [sizes[0], sizes[2] + 1], out _));
+        Holds(0, _ => 0xC7, "a key that names more than its copy holds");
 
         IntPtr absent = Marshal.AllocHGlobal(4);
         try
         {
-            Fill(keys[3], sizes[3], 0x6E);
-            GgmlBasicOps.UploadHostBufferRanges(keys[3], [0L], [sizes[3]]);
-            Assert.True(GgmlBasicOps.TryZeroCachedCudaCopies([keys[0], absent, keys[3]], [sizes[0], 4L, sizes[3]]));
+            Upload(1, 0x31);
+            Upload(3, 0x6E);
+            Assert.True(GgmlBasicOps.TryZeroExistingDeviceCopies([keys[3], absent, keys[0]], [sizes[3], 4L, sizes[0]], out int apart));
+            Assert.Equal(2, apart);
             Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(absent));
-            AssertBytes(keys[0], sizes[0], _ => 0xC7, "clearing a device copy does not rewrite the host");
-            GgmlBasicOps.SyncHostBufferRanges(keys[0], [0L], [sizes[0]]);
-            GgmlBasicOps.SyncHostBufferRanges(keys[2], [0L], [sizes[2]]);
-            GgmlBasicOps.SyncHostBufferRanges(keys[3], [0L], [sizes[3]]);
-            AssertBytes(keys[0], sizes[0], _ => 0, "first cleared slice");
-            AssertBytes(keys[2], sizes[2], _ => 0x5A, "unrelated slice survives the reset");
-            AssertBytes(keys[3], sizes[3], _ => 0, "last cleared slice");
+            AssertBytes(keys[3], sizes[3], _ => 0x6E, "clearing a device copy does not rewrite the host");
+            Holds(0, _ => 0, "named");
+            Holds(1, _ => 0x31, "between those named");
+            Holds(2, _ => 0x5A, "between those named");
+            Holds(3, _ => 0, "named");
         }
         finally
         {
             GgmlBasicOps.InvalidateHostBuffer(absent);
             Marshal.FreeHGlobal(absent);
         }
+
+        for (int i = 0; i < keys.Length; i++) Upload(i, (byte)(0x41 + i));
+        Assert.True(GgmlBasicOps.TryZeroExistingDeviceCopies([keys[2], keys[0], keys[3], keys[1]], [sizes[2], sizes[0], sizes[3], sizes[1]], out int beside));
+        Assert.Equal(1, beside);
+        for (int i = 0; i < keys.Length; i++) Holds(i, _ => 0, "beside each other");
+
+        for (int i = 0; i < keys.Length; i++) Upload(i, (byte)(0x51 + i));
+        Assert.True(GgmlBasicOps.TryZeroExistingDeviceCopies([keys[0], keys[1], keys[2]], [sizes[0], 400L, sizes[2]], out int parted));
+        Assert.Equal(2, parted);
+        Holds(0, _ => 0, "a part of the next copy");
+        Holds(1, o => o < 400 ? (byte)0 : (byte)0x52, "a part of a copy");
+        Holds(2, _ => 0, "behind a part of a copy");
+        Holds(3, _ => 0x54, "not named");
+
+        Upload(2, 0x5A);
     }
 
     private static bool PerKeyFillServed()

@@ -104,6 +104,124 @@ public sealed class EnginePreparationTests
         Assert.Equal(5, model.IdleCalls);
     }
 
+    /// <summary>What a step leaves queued for the device (a commit held back for the next step's draft) has run when the loop parks
+    /// at a closed gate, and when it has nothing left to run.</summary>
+    [Fact]
+    public async Task NothingStaysQueuedWhereNoStepFollows()
+    {
+        using var model = new UnifiedSlotModel { ForwardDelay = TimeSpan.FromMilliseconds(5) };
+        var gate = new ComputeGate();
+        using var engine = new InferenceEngine(model, Config()) { ComputeGate = gate };
+        var request = engine.SubmitRequest(Sequence("a", output: 64));
+        Assert.True(await request.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        gate.Close();
+        await Until(() => engine.StepsHeldByGate > 0);
+        Assert.False(model.Queued, "a step's work was still queued when the loop had parked");
+        int steps = model.UnifiedForwards;
+        await Task.Delay(50);
+        Assert.Equal(steps, model.UnifiedForwards);
+        gate.Open();
+        Assert.Equal(64, (await request.Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+        await Until(() => !model.Queued);
+
+        static async Task Until(Func<bool> done)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!done()) { Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10)); await Task.Delay(5); }
+        }
+    }
+
+    /// <summary>What an engine does between requests can fail: the device ends the work a step had left queued with an error, or an idle
+    /// slice throws. The log says so, and the next request is served. The exception had ended the worker thread, and the process
+    /// with it.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhatFailsBetweenRequestsEndsNothing(bool queued)
+    {
+        using var model = new UnifiedSlotModel { IdleSlices = 1 };
+        var log = new ErrorLog();
+        using var engine = new InferenceEngine(model, Config(), log);
+        await Until(() => model.IdleCalls > model.IdleSlices);   // (the engine waits for its first request)
+        (queued ? ref model.QueuedWorkFails : ref model.IdleSliceFails) = true;
+        for (int request = 1; request <= 2; request++)
+        {
+            Assert.Equal(4, (await engine.SubmitRequest(Sequence("r" + request)).Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+            await Until(() => log.Errors.Count >= request);
+        }
+        Assert.Equal(2, log.Errors.Count);
+        Assert.All(log.Errors, error => Assert.IsType<InvalidOperationException>(error));
+
+        static async Task Until(Func<bool> done)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!done()) { Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10)); await Task.Delay(5); }
+        }
+    }
+
+    private sealed class ErrorLog : Microsoft.Extensions.Logging.ILogger
+    {
+        public ConcurrentQueue<Exception> Errors { get; } = new();
+        public IDisposable BeginScope<TState>(TState state) => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel level) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception exception,
+            Func<TState, Exception, string> formatter)
+        {
+            if (level == Microsoft.Extensions.Logging.LogLevel.Error) Errors.Enqueue(exception);
+        }
+    }
+
+    /// <summary>What a step of prompts left queued has run before the answers that waited for it go on, though none of it was read:
+    /// their own time begins then. No other step is waited for.</summary>
+    [Fact]
+    public async Task AStepThatAnswersWaitForHasRunWhenTheyGoOn()
+    {
+        const int prompt = 20_000;
+        using var model = new UnifiedSlotModel { ForwardDelay = TimeSpan.FromMilliseconds(1), MaxContextLength = 1 << 16 };
+        using var engine = new InferenceEngine(model, new SchedulerConfig { NumBlocks = 8192, BlockSize = 8, EnablePrefixCaching = false, StopRepetition = false });
+        var answer = engine.SubmitRequest(Sequence("answer", output: 400));
+        Assert.True(await answer.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        var late = engine.SubmitRequest(Sequence("late", prompt, output: 1));
+        await Task.WhenAll(answer.Completion, late.Completion).WaitAsync(TimeSpan.FromSeconds(30));
+
+        var forwards = model.Forwards.ToArray();
+        int computed = 0, waitedFor = 0;
+        for (int i = 0; i + 1 < forwards.Length; i++)
+        {
+            bool alone = forwards[i].Who == "late";
+            if (alone) computed += forwards[i].Rows;
+            else if (forwards[i].Who.Contains("late")) computed += forwards[i].Rows - 1;
+            bool waited = alone && computed < prompt;   // (the answers' next token waits for one that ends a prompt anyway)
+            if (waited) waitedFor++;
+            Assert.True(forwards[i + 1].Queued != waited, $"forward {i} ({forwards[i].Who}, {forwards[i].Rows} rows; {computed} of the prompt)");
+        }
+        Assert.True(waitedFor >= 3, $"{waitedFor} steps of the prompt alone");
+    }
+
+    /// <summary>The model says how many prompt rows a step of several requests may carry, for each step anew (what a GPU has free
+    /// changes).</summary>
+    [Fact]
+    public async Task AStepOfSeveralRequestsCarriesWhatTheModelTakesThen()
+    {
+        const int before = 16;
+        UnifiedSlotModel model = null;
+        model = new UnifiedSlotModel
+        {
+            ForwardDelay = TimeSpan.FromMilliseconds(1), MaxContextLength = 1 << 16, PromptRows = () => model.Forwards.Count < before ? 1024 : 512,
+        };
+        using var _ = model;
+        using var engine = new InferenceEngine(model, new SchedulerConfig { NumBlocks = 8192, BlockSize = 8, EnablePrefixCaching = false, StopRepetition = false });
+        var answer = engine.SubmitRequest(Sequence("answer", output: 400));
+        Assert.True(await answer.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        var late = engine.SubmitRequest(Sequence("late", 16_000, output: 1));
+        await Task.WhenAll(answer.Completion, late.Completion).WaitAsync(TimeSpan.FromSeconds(30));
+
+        var alone = model.Forwards.Select((forward, i) => (forward.Who, forward.Rows, Most: i < before ? 1024 : 512))
+            .Where(forward => forward.Who == "late").ToArray();
+        Assert.Equal(new[] { 1024, 512 }, alone.Select(forward => forward.Most).Distinct());
+        Assert.All(alone.SkipLast(1), forward => Assert.Equal(forward.Most, forward.Rows));
+    }
+
     private static string Describe(SchedulerOutput output)
         => string.Join(" ", output.ScheduledWork.Select(work => work.Sequence.RequestId + (work.IsPrefill ? ":P" : ":D")));
 
@@ -165,6 +283,15 @@ public sealed class EnginePreparationTests
         public int IdleSlices { get; init; }
         public int IdleCalls;
         public int UnifiedForwards;
+        public TimeSpan ForwardDelay { get; init; }
+        /// <summary>The last step's work waits for a next one.</summary>
+        public volatile bool Queued;
+        /// <summary>The device ends that work with an error; an idle slice throws.</summary>
+        public bool QueuedWorkFails, IdleSliceFails;
+        public Func<int> PromptRows { get; init; } = () => int.MaxValue;
+        public int SharedPromptStepRows => PromptRows();
+        /// <summary>Whose rows each forward computed, how many, and whether the work of the one before was still queued.</summary>
+        public ConcurrentQueue<(string Who, int Rows, bool Queued)> Forwards { get; } = new();
         public ModelConfig Config { get; } = new() { Architecture = "qwen35", VocabSize = 16 };
         public ITokenizer Tokenizer { get; } = new StubTokenizer();
         public IMultimodalInjector MultimodalInjector => null;
@@ -172,7 +299,7 @@ public sealed class EnginePreparationTests
         public bool SupportsKVCacheTruncation => false;
         public bool SupportsKVStateSnapshot => false;
         public bool SupportsCrossSequenceKvReuse => false;
-        public int MaxContextLength => 256;
+        public int MaxContextLength { get; init; } = 256;
         public bool SupportsUnifiedBatching => true;
         public float[] Forward(int[] tokens) => Logits();
         public bool HasSequenceState(string id) => _lengths.ContainsKey(id);
@@ -191,18 +318,30 @@ public sealed class EnginePreparationTests
         public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
             float[][] features = null)
         {
+            Forwards.Enqueue((string.Join(" ", requestIds), tokens.Sum(row => row.Length), Queued));
             for (int s = 0; s < requestIds.Count; s++)
             {
                 _lengths[requestIds[s]] = starts[s] + tokens[s].Length;
                 lastRowLogits[s] = Logits();
             }
+            if (ForwardDelay > TimeSpan.Zero) Thread.Sleep(ForwardDelay);
             UnifiedForwards++;
+            Queued = true;
             return true;
+        }
+
+        public void FinishQueuedWork()
+        {
+            Assert.True(Monitor.IsEntered(((IModelArchitecture)this).GpuComputeLock));
+            bool failed = Queued && QueuedWorkFails;
+            Queued = false;
+            if (failed) throw new InvalidOperationException("a command buffer left queued failed (fixture)");
         }
 
         public float[] ForwardUnifiedMedia(string requestId, int[] tokens, int start) => Logits();
 
-        public bool RunIdleSlice() => ++IdleCalls <= IdleSlices;
+        public bool RunIdleSlice()
+            => IdleSliceFails ? throw new InvalidOperationException("no memory for a spare slot (fixture)") : ++IdleCalls <= IdleSlices;
 
         private static float[] Logits()
         {

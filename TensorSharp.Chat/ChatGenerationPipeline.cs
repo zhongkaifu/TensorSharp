@@ -878,6 +878,9 @@ namespace TensorSharp.Server
             cfg = WithThinkingBudget(cfg, model.Tokenizer, arch, channelBudget, out bool samplingEndsThinking,
                 budgetThinking, inputTokens, recordedSuffix, tools?.Count > 0);
             cfg = WithToolCallGrammar(cfg, model.Tokenizer, arch, model.Config.ChatTemplate, tools, enableThinking, _logger);
+            // A reply held to a form from its first token has no reasoning to budget, whatever block its prompt opens. Read
+            // before anything is generated: a delayed grammar turns active with its trigger.
+            bool startsInForm = OutputParserFactory.ConstrainsReplyStart(cfg);
 
             // Where the prompt every conversation on this host shares ends, so the
             // engine can checkpoint its state there once and start the next new chat
@@ -887,7 +890,11 @@ namespace TensorSharp.Server
             IReadOnlyList<int> publicCheckpointBoundaries = ComputePublicCheckpointBoundaries(
                 model, inputTokens, sharedPrefixTokens, turnContext.PublicPrefixCandidates,
                 arch, enableThinking, reasoningEffort);
-            LogSharedPrefix(turnContext, session, requestId, inputTokens, sharedPrefixTokens, publicCheckpointBoundaries);
+            // With no agent tree to plan for: where this prefix leaves another conversation's.
+            int relatedPrefixTokens = publicCheckpointBoundaries.Count > 0 ? 0
+                : ComputeRelatedPrefixTokens(model, inputTokens, sharedPrefixTokens);
+            LogSharedPrefix(turnContext, session, requestId, inputTokens, sharedPrefixTokens,
+                relatedPrefixTokens > 0 ? [relatedPrefixTokens] : publicCheckpointBoundaries);
 
             seq = new SequenceState(
                 requestId: requestId,
@@ -901,7 +908,8 @@ namespace TensorSharp.Server
                 sharedPrefixTokens: sharedPrefixTokens,
                 cacheScope: cacheScope,
                 publicCheckpointBoundaries: publicCheckpointBoundaries,
-                adapter: turnContext.Adapter)
+                adapter: turnContext.Adapter,
+                relatedPrefixTokens: relatedPrefixTokens)
             {
                 StepDriver = speechDriver,
                 // Without reasoning the reply is rendered back verbatim, so the next turn
@@ -968,7 +976,7 @@ namespace TensorSharp.Server
             ThinkingBudgetChannelCounter thinkingChannels = parsedThinkingBudget > 0 && !samplingEndsThinking
                 && ChatProtocolRegistry.For(arch)?.ThinkingBudgetUsesOutputParser == true
                 ? new ThinkingBudgetChannelCounter(arch, enableThinking, tools, recordedSuffix) : null;
-            StringBuilder thinkingScan = thinkingBudget > 0 && !samplingEndsThinking && thinkingChannels == null
+            StringBuilder thinkingScan = thinkingBudget > 0 && !samplingEndsThinking && thinkingChannels == null && !startsInForm
                 ? new StringBuilder() : null;
             bool thinkingClosed = false;
             int thinkingTokens = 0;
@@ -2498,6 +2506,35 @@ namespace TensorSharp.Server
                 if (common < MinSharedPrefixTokens) return Array.Empty<int>();
             }
             return common < sharedPrefixTokens ? new[] { common } : Array.Empty<int>();
+        }
+
+        /// <summary>
+        /// How many leading tokens of this request's shared prefix the shared prefix of another recent request has too, where
+        /// the two part before their ends: conversations whose system texts differ (a date, a working directory, another task)
+        /// behind the same tool declarations, or a template that puts the tools first. A recurrent model resumes only where a
+        /// checkpoint of its state is, so the request that finds such a point takes one there and the next conversation of the
+        /// kind starts from it. The longest one, down to a multiple of <see cref="SequenceState.RelatedPrefixStep"/>; 0 where
+        /// there is none of <see cref="SequenceState.MinRelatedPrefixTokens"/> tokens. Both runs hold governing messages and tool
+        /// declarations only, and what is shared is a prefix of each. (The first of several such requests that arrive at once has
+        /// nothing to compare its prefix with: the scheduler finds it, SequenceState.LearnPublicBoundary.)
+        /// </summary>
+        internal int ComputeRelatedPrefixTokens(ModelBase model, List<int> promptTokens, int sharedPrefixTokens)
+        {
+            if (sharedPrefixTokens <= SequenceState.MinRelatedPrefixTokens || model?.Tokenizer == null
+                || !_sharedPrefixRenders.TryGetValue(model.Tokenizer, out SharedPrefixRenderCache cache))
+                return 0;
+            List<int>[] recent;
+            lock (cache.Gate)
+                recent = cache.Renders.Values.ToArray();
+            int longest = 0;
+            foreach (List<int> other in recent)
+            {
+                int same = 0, limit = Math.Min(other.Count, sharedPrefixTokens);
+                while (same < limit && other[same] == promptTokens[same]) same++;
+                if (same < sharedPrefixTokens) longest = Math.Max(longest, same);
+            }
+            longest -= longest % SequenceState.RelatedPrefixStep;
+            return longest >= SequenceState.MinRelatedPrefixTokens ? longest : 0;
         }
 
         /// <summary>

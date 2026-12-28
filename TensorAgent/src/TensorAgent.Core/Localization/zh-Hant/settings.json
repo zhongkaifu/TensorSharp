@@ -28,7 +28,7 @@
   "settings.generation.context.unknown": "輸入和輸出上下文視窗由載入的模型決定。",
   "settings.generation.kvCache.title": "KV 快取精度",
   "settings.generation.kvCache.detail": "對話的鍵值快取的儲存方式。在手機上，它通常佔已載入模型記憶體用量的一大半，因此選擇 Q4 比這裡其他選項節省的記憶體更多。",
-  "settings.generation.kvCache.note": "KV 快取精度在下次載入模型時生效，因為快取會隨模型一起分配。有些模型的注意力機制無法讀取量化快取，因此會忽略此設定並始終使用 FP16；引擎會自動替換，不會因此失敗。",
+  "settings.generation.kvCache.note": "KV 快取精度在下次載入模型時生效，因為快取會隨模型一起分配。有些模型會忽略此設定並始終使用 FP16：它們的注意力機制無法讀取量化快取，或者像 Qwen4 那樣，不量化時更快。",
   "settings.generation.toolTimeout.title": "工具逾時",
   "settings.generation.toolTimeout.detail": "指令在被停止前可執行的秒數。",
   "settings.generation.reasoning.title": "預設顯示推理過程",

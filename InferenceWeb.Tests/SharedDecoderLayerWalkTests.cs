@@ -45,6 +45,15 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
         "gemma4" => new Gemma4DenseSyntheticModelBuilder().Write(Path.Combine(_dir, "gemma4.gguf")),
         "qwen35" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "qwen35.gguf")),
         "lfm3" => new Lfm3SyntheticModelBuilder().Write(Path.Combine(_dir, "lfm3.gguf")),
+        // Routed experts in every layer (Qwen4's between hyper-connections, the last mixer sparse attention), or in the last one.
+        "qwen4exp" => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp.gguf"), indexerTopK: 8),
+        "gptoss" => new GptOssSyntheticModelBuilder { SinkCenter = 2f, SinkSpread = 1f }.Write(Path.Combine(_dir, "gptoss.gguf")),
+        "nemotron" => new NemotronSyntheticModelBuilder().Write(Path.Combine(_dir, "nemotron.gguf")),
+        "raon" => new RaonSyntheticModelBuilder().Write(Path.Combine(_dir, "raon.gguf")),
+        "glm5next" => GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture(Path.Combine(_dir, "glm5next.gguf")),
+        "deepseek41" => Dsv41SyntheticModelBuilder.Write(_dir),
+        // Its feed-forward ends in a convolution that keeps its last rows.
+        "inkling2" => new Inkling2SyntheticModelBuilder().Write(Path.Combine(_dir, "inkling2.gguf")),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -57,6 +66,13 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
             "gemma4" => new Gemma4RuntimeModel(path, backend, tp, group),
             "qwen35" => new Qwen35RuntimeModel(path, backend, tp, group),
             "lfm3" => new Lfm3RuntimeModel(path, backend, tp, group),
+            "qwen4exp" => new Qwen4ExpRuntimeModel(path, backend, tpDegree: tp, tpGroup: group),
+            "gptoss" => new GptOssRuntimeModel(path, backend, tp, group),
+            "nemotron" => new NemotronRuntimeModel(path, backend, tp, group),
+            "raon" => new RaonRuntimeModel(path, backend),
+            "glm5next" => new Glm5NextRuntimeModel(path, backend),
+            "deepseek41" => new DeepSeek41RuntimeModel(path, backend),
+            "inkling2" => new Inkling2RuntimeModel(path, backend),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
@@ -323,9 +339,9 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
     /// (Gemma 4's KV-shared tail, the last layer's feed-forward) in the rounds of a chunk that end no request's chunk and in a
     /// chunk the scheduler asks no logits of, and those rounds overlap on the discrete GPUs. The last chunk's logits and the
     /// decode steps' after it are, bit for bit, those of the same steps with every layer and the head emitted one after
-    /// another. The rings hold 32 rows a step, a prompt chunk's shape, or 8, a decode step's (Gemma 4's and LFM3's windows
-    /// wrap in the first prompt), so their chunks take several rounds; the other families prune nothing and leave the unread
-    /// work to the executor.
+    /// another (where the backend joins ops by their memory, within that rounding). The rings hold 32 rows a step, a prompt chunk's shape, or 8, a decode step's (Gemma 4's and LFM3's windows
+    /// wrap in the first prompt), so their chunks take several rounds, the other families' one. A family whose feed-forward
+    /// writes a state (Inkling 2) runs every layer.
     /// </summary>
     [Theory]
     [InlineData("gemma4", "managed")]
@@ -336,6 +352,18 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
     [InlineData("mistral3", "ggml")]
     [InlineData("qwen35", "managed")]
     [InlineData("qwen35", "ggml")]
+    [InlineData("qwen4exp", "managed")]
+    [InlineData("qwen4exp", "ggml")]
+    [InlineData("gptoss", "managed")]
+    [InlineData("gptoss", "ggml")]
+    [InlineData("nemotron", "managed")]
+    [InlineData("nemotron", "ggml")]
+    [InlineData("raon", "managed")]
+    [InlineData("raon", "ggml")]
+    [InlineData("glm5next", "ggml")]
+    [InlineData("deepseek41", "ggml")]
+    [InlineData("inkling2", "managed")]
+    [InlineData("inkling2", "ggml")]
     public void PromptStepsBeforeTheLastRunNothingUnread(string family, string executor)
         => AssertUnreadStepsMatch(family, executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu);
 
@@ -352,15 +380,19 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
 
     private void AssertUnreadStepsMatch(string family, BackendType backend)
     {
-        foreach (int stepRows in new[] { 32, 8 }) AssertUnreadStepsMatch(family, backend, stepRows);
+        // (DeepSeek V4.1 replays a call's last rows at its end, which rounds of a decode step's rows cannot hold.)
+        foreach (int stepRows in family == "deepseek41" ? new[] { 32 } : new[] { 32, 8 }) AssertUnreadStepsMatch(family, backend, stepRows);
     }
 
     private void AssertUnreadStepsMatch(string family, BackendType backend, int stepRows)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string path = Fixture(family);
-        int[][] prompts = { Tokens(230, 1), Tokens(41, 2) };
-        int[] cut = { 150, 30 };
+        // The last steps have two and three rows, fewer than a short convolution looks back (Inkling 2's three rows before each):
+        // the rows the head reads take what a step nothing read left in the last layer's window. The long prompt is alone in the
+        // round of eight rows before that, the short one beside it in every step of its own.
+        int[][] prompts = { Tokens(232, 1), Tokens(41, 2) };
+        int[] cut = { 150, 38 };
         List<float[]> Run(bool everyLayer, out int unread)
         {
             StandardDecoderModel.RingGeometryForTests.Value = (stepRows, stepRows);
@@ -373,10 +405,12 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
             model.PromptOverlapDisabledForTests = everyLayer;
             var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
             int vocab = model.Config.VocabSize;
+            // Ids of the fixture's own vocabulary (Inkling 2's has 61 rows: an id past them reads whatever lies behind the table).
+            int[][] mine = Array.ConvertAll(prompts, prompt => Array.ConvertAll(prompt, token => token % vocab));
             string[] ids = { "a", "b" };
             foreach (string id in ids) unified.EnsureSequenceSlot(id, 320);
             var logits = new float[ids.Length][];
-            int[][] first = { prompts[0][..cut[0]], prompts[1][..cut[1]] }, rest = { prompts[0][cut[0]..], prompts[1][cut[1]..] };
+            int[][] first = { mine[0][..cut[0]], mine[1][..cut[1]] }, rest = { mine[0][cut[0]..], mine[1][cut[1]..] };
             if (everyLayer) Assert.True(unified.TryForwardUnified(ids, first, new[] { 0, 0 }, logits));
             else
             {
@@ -398,15 +432,108 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
         }
         List<float[]> every = Run(everyLayer: true, out int none), pruned = Run(everyLayer: false, out int steps);
         Assert.Equal(0, none);
-        // (Steps traced: a decode-shaped round may run on the graph of the one before it.) The other families prune nothing,
-        // and leave the work nothing reads to the executor.
-        if (family is "gemma4" or "lfm3") Assert.True(steps >= 5, $"{family} {backend}: {steps} steps left out what nothing reads");
-        else Assert.Equal(0, steps);
+        // (Steps traced: a decode-shaped round may run on the graph of the one before it.)
+        int least = family is "gemma4" or "lfm3" ? 5 : family == "inkling2" ? 0 : 1;
+        Assert.True(steps >= least && (least > 0 || steps == 0), $"{family} {backend}: {steps} steps left out what nothing reads");
         Assert.Equal(every.Count, pruned.Count);
+        // ggml-cuda and ggml-vulkan join some runs of ops into one kernel or do not, by where the allocator put their tensors, and a joined
+        // run rounds otherwise. The two graphs are laid out differently, so now and then a cache entry of theirs differs in its last bit
+        // (Raon on an A40: 5 of 40,960 halves, 2e-7 of a row's logits; with GGML_CUDA_DISABLE_FUSION=1 every bit is the same). A state that a
+        // step left unwritten shows at 1e-3.
+        double bound = backend is BackendType.GgmlCuda or BackendType.GgmlVulkan ? 1e-5 : 0;
+        int apart = 0;
         for (int i = 0; i < every.Count; i++)
-            Assert.True(every[i].AsSpan().SequenceEqual(pruned[i]),
-                $"{family} {backend} {stepRows}-row rounds, row {i}: relL2 {RelL2(pruned[i], every[i]):E2} from the steps that emit every layer");
-        _output.WriteLine($"{family} {backend} {stepRows}-row rounds: {steps} steps left out what nothing reads; {every.Count} rows bit-identical");
+        {
+            if (every[i].AsSpan().SequenceEqual(pruned[i])) continue;
+            double rel = RelL2(pruned[i], every[i]);
+            Assert.True(rel <= bound, $"{family} {backend} {stepRows}-row rounds, row {i}: relL2 {rel:E2} from the steps that emit every layer");
+            apart++;
+        }
+        _output.WriteLine($"{family} {backend} {stepRows}-row rounds: {steps} steps left out what nothing reads; {every.Count - apart} of {every.Count} rows bit-identical");
+    }
+
+    /// <summary>
+    /// The step that ends a prompt runs its last layer's routed experts, and what follows them, on the rows the head reads only.
+    /// The runtime's own experts take the step's rows (Qwen4), so the step itself is cut there, for one prompt and for three of
+    /// different lengths in one step. Their logits are every row's within the rounding of products of fewer rows; the decode
+    /// steps after them read the caches alone, so theirs are the same bits, and so are a drafter's rings, whose target layers'
+    /// rows leave the stream before the cut. A drafter that reads the stream leaving the stack keeps every row.
+    /// </summary>
+    [Theory]
+    [InlineData("managed", null)]
+    [InlineData("managed", 7)]
+    [InlineData("managed", 8)]
+    [InlineData("ggml", null)]
+    [InlineData("ggml", 7)]
+    [InlineData("ggml", 8)]
+    public void TheStepThatEndsAPromptRunsItsLastExpertsForTheHeadOnly(string executor, int? drafterReads)
+        => AssertLastExpertsCut(executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu, drafterReads);
+
+    [MlxTheory]
+    [InlineData(null)]
+    [InlineData(7)]
+    public void TheStepThatEndsAPromptRunsItsLastExpertsForTheHeadOnlyOnMlx(int? drafterReads) => AssertLastExpertsCut(BackendType.Mlx, drafterReads);
+
+    [CudaTheory]
+    [InlineData(null)]
+    [InlineData(7)]
+    public void TheStepThatEndsAPromptRunsItsLastExpertsForTheHeadOnlyOnDirectCuda(int? drafterReads) => AssertLastExpertsCut(BackendType.Cuda, drafterReads);
+
+    private void AssertLastExpertsCut(BackendType backend, int? drafterReads)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture("qwen4exp");
+        string draft = drafterReads is int last ? Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "draft.gguf"), blockSize: 5,
+            layers: 2, slidingWindow: 64, causal: true, targetLayers: new[] { 2, 5, last }) : null;
+        int[][] prompts = { Tokens(41, 1), Tokens(6, 2), Tokens(23, 3) };
+        (List<float[]> Ends, List<float[]> After) Run(bool cut, out int steps)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, backend, draft);
+            model.LastLayerPruningDisabledForTests = !cut;
+            var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
+            int vocab = model.Config.VocabSize;
+            List<float[]> ends = new(), after = new();
+            foreach (int[][] together in new[] { prompts[..1], prompts })
+            {
+                string[] ids = together.Select((_, i) => $"{together.Length} at once, {i}").ToArray();
+                foreach (string id in ids) unified.EnsureSequenceSlot(id, 96);
+                if (draft != null)
+                    for (int s = 0; s < ids.Length; s++) model.FollowPlainPrompt(ids[s], together[s].Length);
+                var logits = new float[ids.Length][];
+                Assert.True(unified.TryForwardUnified(ids, together, new int[ids.Length], logits), "the unified step declined");
+                ends.AddRange(logits.Select(l => l.AsSpan(0, vocab).ToArray()));
+                if (draft != null)
+                    foreach (string id in ids)
+                        for (int layer = 0; layer < model.DFlashSettings.NumLayers; layer++)
+                        {
+                            var (k, v) = model.DFlashRingContextForTests(id, layer, out int first);
+                            Assert.NotEmpty(k);
+                            after.Add(new float[] { first });
+                            after.Add(k);
+                            after.Add(v);
+                        }
+                int[] at = together.Select(p => p.Length).ToArray();
+                for (int token = 61; token < 64; token++)
+                {
+                    Assert.True(unified.TryForwardUnified(ids, ids.Select(_ => new[] { token }).ToArray(), (int[])at.Clone(), logits));
+                    after.AddRange(logits.Select(l => l.AsSpan(0, vocab).ToArray()));
+                    for (int s = 0; s < at.Length; s++) at[s]++;
+                }
+            }
+            steps = model.LastLayerPrunedSteps;
+            return (ends, after);
+        }
+        var every = Run(cut: false, out int none);
+        var pruned = Run(cut: true, out int cuts);
+        Assert.Equal(0, none);
+        Assert.Equal(drafterReads == 8 ? 0 : 2, cuts);
+        double worst = 0;
+        for (int i = 0; i < every.Ends.Count; i++) worst = Math.Max(worst, RelL2(pruned.Ends[i], every.Ends[i]));
+        _output.WriteLine($"{backend}, drafter reads {drafterReads?.ToString() ?? "nothing"}: {cuts} steps cut; worst relL2 {worst:E2}");
+        Assert.True(cuts > 0 ? worst <= (backend == BackendType.Cpu ? 1e-5 : 2.5e-2) : worst == 0, $"{backend}: worst relL2 {worst:E2} from the steps that run every row");
+        Assert.Equal(every.After.Count, pruned.After.Count);
+        for (int i = 0; i < every.After.Count; i++)
+            Assert.True(every.After[i].AsSpan().SequenceEqual(pruned.After[i]), $"{backend}: result {i} after the prompts is not the same bits");
     }
 
     private static int Argmax(float[] x, int count)

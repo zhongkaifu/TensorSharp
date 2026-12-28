@@ -49,10 +49,17 @@ namespace TensorSharp.Models
             /// <summary>Reinitialize model metadata after the device copies and their host buffers have been cleared.</summary>
             protected internal virtual void ResetHostMetadata() { }
 
-            /// <summary>Zero reset target <paramref name="index"/>'s host bytes (one it clears, <see cref="CachedResetTarget"/>) by giving
-            /// their pages back to the system rather than writing zeros: true where it did (its device copies were zeroed where they
-            /// live, so the host bytes are never read before they are written again). Default: false (the caller writes zeros).</summary>
-            protected internal virtual bool TryGiveBackHostBytes(int index) => false;
+            /// <summary>Zero the host bytes of <paramref name="t"/>, a state's tensor whose device copy is the one that counts, by giving
+            /// their pages back to the system (<see cref="IHostStateGraphExecutor.TryZeroOwnedHostStorage"/>: ggml_cuda and
+            /// ggml_vulkan on Linux). Nothing is written, and pages that nothing reads again hold no memory: 16 Qwen4-35B-A3B
+            /// requests that came together on an A40 spent 0.22 s of their first step writing 63 MB of zeros a slot. False where
+            /// the tensor is a part of its allocation or the executor keeps the pages: the caller writes the zeros.</summary>
+            internal static bool TryGiveBackHostPages(IGraphExecutor executor, Tensor t)
+                => !HostPagesKeptForTests.Value && t.StorageOffset == 0 && t.ElementCount() * t.ElementType.Size() == t.Storage.ByteLength
+                   && executor is IHostStateGraphExecutor hostState && hostState.TryZeroOwnedHostStorage(t.Storage);
+
+            /// <summary>Tests: zeros are written into the host bytes of the states that this flow resets.</summary>
+            internal static readonly System.Threading.AsyncLocal<bool> HostPagesKeptForTests = new();
 
             /// <summary>Host tensors holding the state, which a whole-forward graph may update on
             /// the device; synced back before any host code reads them.</summary>
@@ -109,25 +116,16 @@ namespace TensorSharp.Models
             /// <summary>Bytes of the buffers only a verify window needs, which <see cref="ReleaseSpecBuffers"/> frees.</summary>
             protected internal virtual long SpecBufferBytes => 0;
 
-            /// <summary>Counts every change of any state's graph-bound buffers (a verify buffer grown, or freed when its slot
-            /// was retained or pooled). A decode step kept to advance binds the buffers it was traced with, so it is never
-            /// advanced or replayed across a change: a recorded verify window had written a freed verify buffer of the
-            /// pooled slot the next request took (CUDA error 700). Where recorded steps bind a slot's buffers a kept step
-            /// compares the versions of its own states instead (<see cref="BindingVersion"/>).</summary>
-            internal static long BindingChanges;
-
-            /// <summary>Changes of this state's graph-bound buffers. Where recorded steps bind a slot's buffers (the CUDA
-            /// executor) a kept step is checked against the versions of the states it binds alone: compared with
-            /// <see cref="BindingChanges"/>, a new conversation's first verify window (its states' buffers allocated) dropped
-            /// every other running request's kept steps and their recordings, which then recorded again (issue #376).</summary>
+            /// <summary>Changes of this state's graph-bound buffers (a verify buffer grown, or freed when its slot was retained or
+            /// pooled). A decode step kept to advance binds the buffers it was traced with, so it is never advanced or replayed
+            /// across a change: a recorded verify window had written a freed verify buffer of the pooled slot the next request
+            /// took (CUDA error 700). It is checked against the versions of the states it binds alone: held to one count of every
+            /// state's changes, a new conversation's first verify window (its states' buffers allocated) dropped every other
+            /// running request's kept steps, and their recordings with them (issue #376).</summary>
             internal long BindingVersion { get; private set; }
 
-            /// <summary>This state's graph-bound buffers changed (<see cref="BindingVersion"/>, <see cref="BindingChanges"/>).</summary>
-            protected void NoteBindingsChanged()
-            {
-                BindingVersion++;
-                System.Threading.Interlocked.Increment(ref BindingChanges);
-            }
+            /// <summary>This state's graph-bound buffers changed (<see cref="BindingVersion"/>).</summary>
+            protected void NoteBindingsChanged() => BindingVersion++;
 
             /// <summary>Bytes of the state's tensors (a retained slot's footprint counts them with its caches).</summary>
             protected internal virtual long StateBytes => 0;
@@ -247,67 +245,50 @@ namespace TensorSharp.Models
                     foreach (RecurrentState s in layer) s?.Reset();
         }
 
-        /// <summary>An additional model opt-in to batched clears of cached recurrent state.</summary>
-        protected virtual bool EnableCachedStateReset => false;
-
-        internal static bool TryResetCachedHostStates(IHostStateGraphExecutor executor, RecurrentState[][] states)
-            => TryResetCachedHostStates(states, executor.TryZeroCachedHostState);
-
         /// <summary>A zeroing of device copies keyed by host address (<see cref="IHostStateGraphExecutor"/>).</summary>
         internal delegate bool DeviceCopyZero(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths);
 
-        /// <summary>Every state's reset targets zeroed by <paramref name="zero"/> on their devices, then their host values cleared
-        /// (the owners', in parallel) and the states' metadata reset; false (nothing changed) where a state has no targets or the
-        /// zeroing declined.</summary>
-        internal static unsafe bool TryResetCachedHostStates(RecurrentState[][] states, DeviceCopyZero zero)
+        /// <summary>Every state's reset targets (each layer's, each rank's) zeroed by <paramref name="zero"/> on their devices, then
+        /// their host values cleared (the owners', in parallel: their pages given back where <paramref name="executor"/> does that,
+        /// <see cref="RecurrentState.TryGiveBackHostPages"/>, else written) and the states' metadata reset; false, with no host value
+        /// changed, where a state has no targets or the zeroing declined.</summary>
+        internal static unsafe bool TryResetCachedHostStates(RecurrentState[][] states, DeviceCopyZero zero, IGraphExecutor executor = null)
         {
-            int count = 0;
+            var targets = new List<(Tensor Tensor, bool ClearHost)>();
             foreach (RecurrentState[] layer in states)
             {
                 if (layer == null) continue;
-                if (layer is not [RecurrentState state] || state.CachedResetTargetCount == 0) return false;
-                count += state.CachedResetTargetCount;
-            }
-            if (count == 0) return false;
-
-            var keys = new IntPtr[count];
-            var lengths = new long[count];
-            int index = 0;
-            foreach (RecurrentState[] layer in states)
-            {
-                if (layer == null) continue;
-                RecurrentState state = layer[0];
-                for (int i = 0; i < state.CachedResetTargetCount; i++)
+                foreach (RecurrentState state in layer)
                 {
-                    var (tensor, _) = state.CachedResetTarget(i);
-                    long elements = tensor.ElementCount();
-                    if (tensor.ElementType != DType.Float32 || !tensor.IsContiguous() || elements is <= 0 or > int.MaxValue)
-                        return false;
-                    keys[index] = TensorComputePrimitives.GetStoragePointer(tensor);
-                    lengths[index++] = elements * sizeof(float);
+                    if (state == null) continue;
+                    int count = state.CachedResetTargetCount;
+                    if (count == 0) return false;
+                    for (int i = 0; i < count; i++) targets.Add(state.CachedResetTarget(i));
                 }
+            }
+            if (targets.Count == 0) return false;
+
+            var keys = new IntPtr[targets.Count];
+            var lengths = new long[targets.Count];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                Tensor tensor = targets[i].Tensor;
+                long elements = tensor.ElementCount();
+                if (tensor.ElementType != DType.Float32 || !tensor.IsContiguous() || elements is <= 0 or > int.MaxValue)
+                    return false;
+                keys[i] = TensorComputePrimitives.GetStoragePointer(tensor);
+                lengths[i] = elements * sizeof(float);
             }
             if (!zero(keys, lengths)) return false;
 
-            var clear = new List<(int At, RecurrentState State, int Target)>(count);
-            index = 0;
-            foreach (RecurrentState[] layer in states)
+            System.Threading.Tasks.Parallel.For(0, keys.Length, i =>
             {
-                if (layer == null) continue;
-                RecurrentState state = layer[0];
-                for (int i = 0; i < state.CachedResetTargetCount; i++, index++)
-                    if (state.CachedResetTarget(i).ClearHost) clear.Add((index, state, i));
-            }
-            // The host values in parallel (GLM-5.3 Flash's 34 KDA layers hold ~150 MB): given back to the system where the state
-            // resets lazily (its pages then hold no memory of the process; decision D54), else written as zeros.
-            System.Threading.Tasks.Parallel.For(0, clear.Count, c =>
-            {
-                (int at, RecurrentState state, int target) = clear[c];
-                if (!state.TryGiveBackHostBytes(target))
-                    new Span<float>((void*)keys[at], (int)(lengths[at] / sizeof(float))).Clear();
+                if (targets[i].ClearHost && !RecurrentState.TryGiveBackHostPages(executor, targets[i].Tensor))
+                    new Span<float>((void*)keys[i], (int)(lengths[i] / sizeof(float))).Clear();
             });
             foreach (RecurrentState[] layer in states)
-                if (layer != null) layer[0].ResetHostMetadata();
+                if (layer != null)
+                    foreach (RecurrentState state in layer) state?.ResetHostMetadata();
             return true;
         }
 
@@ -322,17 +303,15 @@ namespace TensorSharp.Models
         {
             bool kept = true;
             if (states == null) return kept;
-            if (Mesh.IsSingleDevice && LayerSplitGroup == null && GraphExecutor is IHostStateGraphExecutor executor
-                && executor.CanZeroCachedHostState(EnableCachedStateReset) && TryResetCachedHostStates(executor, states))
-                return true;
-            // Each device's copies zeroed where they live (a layer split's stages too: the backend's own memset), the host values
-            // cleared beside them: nothing uploaded. A ggml layer split had cleared and uploaded every state whole for each new
-            // request, ~25 ms of GLM-5.3 Flash's prompt step on ggml_cuda over four A40s and 60-88 ms on ggml_vulkan (design §7.9).
+            // Each device's copies zeroed where they live (a layer split's stages' and a tensor-parallel rank's too: the backend's own
+            // memset), the host values cleared beside them: nothing uploaded. A ggml layer split had cleared and uploaded every state
+            // whole for each new request, ~25 ms of GLM-5.3 Flash's prompt step on ggml_cuda over four A40s and 60-88 ms on
+            // ggml_vulkan (design §7.9), and Qwen4-35B-A3B's ranks on two A40s did, 15-30 ms a request.
             // A node of a multi-node pipeline as graphs keeps its local stages' copies in its own process's caches as a local
             // layer split does: its states too (S10b D94: GLM-5.3 Flash over two nodes of two A40s, 24-60 ms of every request's
             // slot on each node, the driver waiting for the slower).
             if (!DeviceStateZeroDisabledForTests && (LayerSplitGroup == null || RunsNodeGraphs) && GraphExecutor is IHostStateGraphExecutor zeroing
-                && TryResetCachedHostStates(states, zeroing.TryZeroDeviceCopies))
+                && TryResetCachedHostStates(states, zeroing.TryZeroDeviceCopies, zeroing))
             {
                 DeviceStateZeroResets++;
                 return true;

@@ -21,9 +21,9 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
 
 | 硬件 | 预设 | 文件 | 实测（2026-11-08） |
 | --- | --- | --- | --- |
-| Apple Silicon，48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0`（两个分片，66.4 GB）+ DFlash2 Q4_K_M 草稿模型，`ggml_metal` | M5 Pro：解码 43-48 tok/s，4K / 16K 提示首 token 5.8-6.0 / 22.7-24.3 秒，四个请求并发合计 43.4 tok/s，Strata 的 12 项正确性检查全部通过 |
+| Apple Silicon，48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0`（两个分片，66.4 GB）+ DFlash2 Q4_K_M 草稿模型，`ggml_metal` | M5 Pro：解码 51-94 tok/s，2K-8K token 的提示 1,170-1,200 tok/s，四个请求并发合计 86 tok/s（2026 年 12 月 26 日），Strata 的 12 项正确性检查全部通过 |
 | NVIDIA，32 GB 显存 + 约 45 GB 内存 | `config/qwen3.8-flash-next-cuda.json` | 同一 `Q2_0` + 共享 MTP 头，`--backend cuda`（共享运行时运行在 CUDA 图执行器上） | 尚未在运行时上重新测量；已移除的直连 CUDA 引擎在 RTX 5090 上实测：解码 131-250 tok/s，4K / 16K / 100K 提示首 token 1.0 / 4.2 / 30.4 秒 |
-| Apple Silicon，UD-Q2_K_XL 文件 | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL（三个分片）+ 共享 MTP 头 | M5 Pro：解码约 31 tok/s（之前的预设） |
+| Apple Silicon，UD-Q2_K_XL 文件 | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL（四个分片）+ 共享 MTP 头 | M5 Pro：解码约 31 tok/s（之前的预设，用 2026-10-06 上传的文件测得） |
 
 `Q2_0` 文件来自 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)（固定在 `ed59f920`），草稿模型来自 [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF)（固定在 `4f5a39be`）；预设会自动下载并校验（sha256）。
 
@@ -38,11 +38,10 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
   - QSA：在 indexer 预算内（发布 checkpoint 为 2,051 个 cell）为稠密注意力，超出后按整块选择。
 - `--backend mlx` 会被拒绝。
 
-每一步运行为一张图。Metal 的 prompt kernel 作为图分段之间的设备操作运行：
+每一步运行为一张图。在 Metal 上，超过 16 行的步骤含有 TensorSharp 自己的节点，与 ggml 的节点共用命令缓冲区：
 
-- GDN 递归；
-- 融合的 hyper-connection read；
-- hyper-connection scatter；
+- GDN 层的整个递推；
+- 超连接的读取与写入，以及稠密乘积（具有 Metal 4 tensor API 的 GPU：M5 及更新）；
 - 宽窗口上的 QSA 选择注意力。
 
 每个请求各有 slot，因此连续批处理、前缀缓存与张量并行都由共享运行时提供，不是模型族代码。下列能力同样如此：
@@ -103,6 +102,7 @@ Apple Silicon 预设（`config/qwen3.8-flash-next.json`：GSQ-RCO `Q2_0` 加 DFl
 - **`--benchmark`**（512 token 提示，128 个固定 token，无草稿模型）：794 / 38.4 tok/s。llama.cpp master `77783978` 在相同文件上 `llama-bench --n-cpu-moe 32`（随机 token，路由不同）：318 / 26.8。
 - **经符号链接访问的模型**（Hugging Face 快照、由链接组成的目录）曾按链接本身计算大小：路由档案的标识把两个分片记为 262 字节，加载因而只用窗口专家槽（decode 29 对 33 tok/s，needle 提示 4.8 对 3.2 s）。模型文件现在穿过链接计算大小（`ModelFileLength`）。
 - `--backend mlx` 仍然拒绝：66 GB 文件放在 48 GB 的 Mac 上，且索引器、超连接与 n-gram 表都没有 MLX kernel。
+- **2026 年 12 月 26 日**，同一预设、同一台 Mac，`0e0c7deee` -> 本版本，经服务端取 3 次的中位数，每次启动都有完整的路由档案（16,220 个专家，22.4 GB）：0.5K / 2K / 8K token 的提示 744 / 974 / 1,001 -> 903 / 1,174 / 1,201 tok/s；decode 代码 / 散文 / 中文 / 改写 80 / 50 / 45 / 67 -> 94 / 54 / 51 / 91 tok/s；1 / 2 / 4 路并发合计 75 / 66 / 49 -> 92 / 78 / 86 tok/s。没有档案、所有槽按需填充时，本版本早 3.6 秒就绪，在这些提示上一样快。
 - **长请求之后的并发（已修复）。** 刚启动的服务端 4 路并发合计 66-69 tok/s，同一进程跑过 4K token 提示和长回答之后降到 49-51（2 路：57 -> 42）。2026-11-09 的代码（已移除的引擎）两种情况都是 63。二分查找定位到引起它的提交：Qwen-VL 视觉塔加载时的预热（0abb5235，2026-11-23）让投影器权重一直绑定在 GPU 上，这 1.4 GB 常驻（wired）内存是纯文本服务端从未用过的，它占用了主机专家读取所用的内存。现在当语言模型从主机内存提供专家时，视觉塔跳过预热，并在每个请求的图片编码完成后释放设备副本：4 路并发刚启动时 66.0，跑过图片、4K token 提示和长回答之后 67.3（2 路 56.8 与 55.6）；第一张图片的首 token 0.87 s，有预热时为 1.06-1.16 s。`--mmproj none` 测得相同结果（65.8 / 68.6）。之后多个序列共用 6 行 verify，而不是 8 行（`Qwen4ExpRuntimeModel.ExpertVerifyRowBudget`；四个及以上一起普通解码）：4 路刚启动 82.0、之后 81.6（2 路 57.3 与 55.1）；预设基准 2 路合计 43-50 tok/s，4 路 63-64（上文为 36-39 与 43-47）。
 
 ### 在 A40 上的验证，2026-11-30
@@ -333,8 +333,8 @@ CUDA 上不承诺 prefill 形状的宽度不变性。
 
 ## 超出内存运行
 
-UD-Q2_K_XL 文件共 78.9 GB，分三个分片：28.8 GB 的 n-gram（PLE）表、46.1 GB 的路由专家，以及约
-4 GB 的其余部分。每个 token 只读这张表的 16 行，以及每层 512 个专家中的 10 个，因此 TensorSharp
+UD-Q2_K_XL 文件共 79.6 GB，分四个分片：28.8 GB 的 n-gram（PLE）表、46.0 GB 的路由专家，以及约
+5 GB 的其余部分（下文的实测用的是发布方 2026-10-06 上传的文件，三个分片共 78.9 GB）。每个 token 只读这张表的 16 行，以及每层 512 个专家中的 10 个，因此 TensorSharp
 能在放不下这个文件的机器上运行它，按 token 的需要从 SSD 读取这两部分。
 
 - **n-gram 表从不上传，也从不拷贝。** 在 GGML 后端上，它留在 GGUF 内存映射里，带随机访问提示
@@ -354,7 +354,8 @@ UD-Q2_K_XL 文件共 78.9 GB，分三个分片：28.8 GB 的 n-gram（PLE）表�
   落到统一内存上）：
   - *固定槽位* 在整次加载期间保存每层被路由最多的专家，依据 **路由画像** 选出：每个主机接缝统计它路由到的
     专家 id，模型释放时把计数合并进每个模型一个的文件（`~/.cache/tensorsharp/moe-routing/`，
-    `TENSORSHARP_MOE_PROFILE_DIR` / `TENSORSHARP_MOE_PROFILE`）。预算按"每字节覆盖最多路由"在各层之间分配，
+    `TENSORSHARP_MOE_PROFILE_DIR` / `TENSORSHARP_MOE_PROFILE`）。启动时自己运行的部分（内核预热、推测步骤的计时）
+    不计入，因为那些词元不来自任何文本。预算按"每字节覆盖最多路由"在各层之间分配，
     默认等于旧方案按整层常驻的 14.4 GB（`TS_MOE_HOT_TIER_GB`）。
   - *窗口槽位*（显式 I/O 预算 `TS_HOST_MOE_IO_CACHE_GB` 的 7/8）按需填充：没有槽位的专家被路由到时，用 `pread`
     直接读进最久未用的槽位（Metal 共享内存，文件以 `F_NOCACHE` 打开）。在 M5 Pro 的 SSD 上，8-16 路并发读取
@@ -785,26 +786,22 @@ M5 Pro、ISTA `Q2_0`、DFlash2，两组交替的关/开：每次解码的窗口�
 
 #### 提示内核：GDN 递推与 hyper-connection 逐元素步骤，2026-11-08
 
-`ggml_metal` 上提示规模的 span（64 行以上，`TS_METAL_PROMPT_OPS_MIN_ROWS`）把两类工作交给 TensorSharp 自有的 Metal 内核（`tsm/`），
-在图分段之间编码到 ggml-metal 的队列上：
+提示的两类工作从 ggml 的算子移到了 TensorSharp 自有的 Metal 内核（`tsm/`）：
 
 - GDN 递推（`tsm_gdn_prompt.metal`，移植自 Strata 的 `gdn_prompt.metal`）：conv + SiLU + q/k L2 归一化 + 门控一遍完成，按列并行的状态扫描
   （一个线程组在寄存器中保存一个头的 32 列状态），以及门控 RMS 归一化。它替代 ggml 的 `[T, conv_dim]` 转置、conv 输入拼接、`ssm_conv`、
   q/k/v 拷贝、q/k 头重复、gated delta net 与归一化。conv 历史与状态按 ggml 的布局原地更新，因此运行 ggml 算子的解码可以直接接着用
   （`TS_METAL_GDN_PROMPT`）。
-- hyper-connection 步骤（`tsm_hc_prompt.metal`，参照 Strata 的 `gr_epi_up`）：每个半层在 up 投影之后的门控流均值，以及其散射
-  `res + b * 2 sigmoid(inject / hc)`，各一遍完成。ggml 原来在 `[hc * n, T]` 上运行算子链：sigmoid、乘积、一次拷贝和三次加法、缩放；
-  然后是缩放、sigmoid、一次 repeat、乘积、加法（`TS_METAL_HC_PROMPT`）。
+- hyper-connection 步骤：每个半层在 up 投影之后的门控流均值，以及其散射 `res + b * 2 sigmoid(inject / hc)`，各一遍完成。ggml 原来在
+  `[hc * n, T]` 上运行算子链：sigmoid、乘积、一次拷贝和三次加法、缩放；然后是缩放、sigmoid、一次 repeat、乘积、加法。
 
-span 在每个内核处切分图，作为 host-MoE 分段执行器的设备操作。内核的操作数放在每个槽位的 IO 缓冲区中：图分配器在张量的最后一个图消费者之后释放它，
-没有消费者时则永不释放，所以留在图中要么把它们的内存交给后面的节点，要么让每一层的副本一直存活。残差在整个 span 期间留在该缓冲区里，由每次散射
-原地更新。如果某个节点在内核运行之前读取其输出，构建检查会让该 span 失败。
+（当时图在每个内核处切分。自 2026-12-25 起，这些内核从 17 行起就是图中的节点，超连接的读取与写入运行在 `TS_METAL_STEP_KERNELS` 的内核上；
+它们各自的开关已删除。在 M5 级 GPU 上，递推也运行在这些内核上，以 16 行为一块。）
 
 span 的图 arena 也在提示的各块重建之间保留。新建 Metal 缓冲区映射并驻留约每 GB 75 ms，而窗口每块都在增长（16K 时 3.1 -> 3.5 -> 4.2 GB），
 所以每次重建要付出 100-400 ms。
 
-一致性（`PromptKernels_OnTsm_AnswerAsGgml_Metal`：合成夹具上 160 token 的提示和六步解码）：GDN 6.4e-5、HC 5.3e-5、两者同时 6.9e-5 相对误差，
-argmax 全部相同；所有专家都在主机上时为 3.0e-4，Q8_K 激活放大了差异。
+一致性（`PromptKernels_AnswerAsGgmlsOps_Metal`：合成夹具上 160 token 的提示和六步解码）：使用 GDN 内核时相对误差 4.3e-5，argmax 全部相同。
 
 | 16K 提示，按阶段计时（M5 Pro） | 每个 4096 token 块的计算 | 提示 + 50-70 token |
 | --- | --- | --- |
@@ -821,12 +818,9 @@ argmax 全部相同；所有专家都在主机上时为 3.0e-4，Q8_K 激活放�
 4K 提示的读取速度现在与 Strata 相当。16K 时，每块仍比前一块多出约每 4K 窗口 0.55 s：QSA 层把每个 cell 的块分数收集到 `[cells, T]`，
 对每一行排序取前 2051 个 cell，并对整个窗口做稠密注意力。
 
-选择现在也由 TensorSharp 内核完成（`tsm_qsa_prompt.metal`，`TS_METAL_QSA_SELECT`）：每块的各头 relu 分数之和加 bias，然后逐 token 基数选择
-允许的最佳 2051 个 cell，直接写入注意力掩码。cell 的比较方式与 ggml 的计算完全相同，所以保留的 cell 相同，只有截断处同一块内并列的 cell 可能不同
-（窗口保留 2048 + 3 个 cell，所以大多数行会切开一个块）：ggml 的 top-k 按原子操作的顺序填入并列项，内核按最小下标优先，这也让选择可复现
-（`QsaSelection_KeepsTheBestCells_TiesLowestFirst` 逐 cell 检查约定）。span 的 arena 不再随窗口增长（16K 提示的每一块都是 3.4 GB）。
-16K，按阶段计时：块计算 5.2 / 5.7 / 6.3 / 6.9 s -> 5.1 / 5.3 / 5.8 / 6.3 s，提示 + 约 50 token 32.3 -> 30.4 s。现在随窗口增长的是
-注意力本身，它会读取窗口中的每个 cell。
+选择改由 TensorSharp 内核完成（逐 token 基数选择允许的最佳 2051 个 cell，直接写入注意力掩码）之后，span 的 arena 不再随窗口增长（16K 提示的
+每一块都是 3.4 GB），每块减少 0.1-0.6 s。（共享运行时改用 ggml 的 indexer 按整块选择，这些内核已删除。）此后随窗口增长的是注意力本身，它会
+读取窗口中的每个 cell。
 
 从 12K 窗口起，注意力也只读取每个 token 所选的 cell（`TS_METAL_QSA_ATTN`）：选择内核把它们写成升序列表，每个（token，kv 头）一个线程组每次收集
 32 个，以该 kv 头的 12 个查询头作为矩阵乘的行（Strata `qsa_attn_mm` 的排布，用于 F16 缓存）。与 ggml 在相同 cell 上的 flash attention 相比仅有舍入
@@ -834,12 +828,16 @@ argmax 全部相同；所有专家都在主机上时为 3.0e-4，Q8_K 激活放�
 （`TS_METAL_QSA_ATTN_MIN_CELLS`）。
 
 第一版内核用 simdgroup 矩阵计算，单位工作量比 ggml 的 flash attention 慢约 3 倍：在 M5 上，ggml 的注意力运行在 Metal 4 tensor API（矩阵单元）上。
-该内核也改写到了这个 API 上（`tsm_qsa_attn_mm.metal`，`TS_METAL_QSA_ATTN_MM`）：采用 ggml tensor flash attention 的结构（四个 simdgroup 上
+该内核也改写到了这个 API 上：采用 ggml tensor flash attention 的结构（四个 simdgroup 上
 用 `matmul2d` 计算 Q.K^T 与 P.V，惰性重缩放，O 存于 cooperative tensor），所选 cell 的 key 与 value 收集到线程组内存。它以 Metal 语言 4.0 编译为
-独立的库，只在 M5 级设备上使用（ggml 的规则），因此没有该 API 的设备或 SDK 不影响其他内核，并回退到 simdgroup 内核。按 Flash Next 形状的探针
-（`QsaAttention_FlashNextShape_Timing`：4096 token、24 个查询头对 2 个 kv 头、16K 窗口）每层 42 ms，此前 79 ms；与双精度参考相比误差 1.9e-4。
+独立的库，只在 M5 级设备上使用（ggml 的规则），因此没有该 API 的设备或 SDK 不影响其他内核，并回退到 simdgroup 内核。按 Flash Next 的形状
+（4096 token、24 个查询头对 2 个 kv 头、16K 窗口）每层 42 ms，此前 79 ms；与双精度参考相比误差 1.9e-4。
 相对 ggml 的 flash attention，每块：4K 窗口 +0.18 s，8K -0.20 s，12K -0.57 s，16K -0.97 s，因此这里的阈值为 8K。16K 冒烟测试：各块
 5.06 / 5.24 / 5.29 / 5.34 s，用 ggml 的注意力时为 5.06 / 5.44 / 5.86 / 6.31 s。
+
+（自 2026-12-25 起，M5 级 GPU 上提示的注意力是单独的一个节点 `tsg_prompt_attn`，因果掩码与所选 cell 都由它处理，窗口宽度不限：
+32 行（token，查询头）共用一个线程组，读取它们所选 cell 的并集。它取代了第二版内核；第一版仍用于没有 tensor API 的 GPU。见
+[qwen4_zh-cn.md](qwen4_zh-cn.md#ggml_metal-上提示的注意力)。）
 
 | 配置（同一客户端，DFlash2 Q4_K_M，3 次） | 短对话 | 长生成解码 | 4K TTFT | 16K TTFT | 多轮首轮 |
 | --- | --- | --- | --- | --- | --- |

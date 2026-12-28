@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace TensorSharp.Runtime.Grammar;
@@ -33,7 +32,6 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
     private const string Ns = ChatTemplate.MiniMaxM3Namespace;
     public const string CallsOpen = Ns + "<tool_call>";
     private const string CallsClose = Ns + "</tool_call>";
-    private static readonly JsonSerializerOptions JsonOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public string Source { get; }
     public MiniMaxM3ToolChoice Choice { get; }
@@ -123,7 +121,7 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
             throw Unsupported($"{kind} names must be nonempty and contain no quotes, angle brackets or control characters");
     }
 
-    private static string Literal(string value) => JsonSerializer.Serialize(value, JsonOptions);
+    private static string Literal(string value) => Grammar.Literal(value);
 
     private sealed class Rules
     {
@@ -198,9 +196,9 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
                 return rule;
             }
             if (s.TryGetProperty("enum", out JsonElement values) && values.ValueKind == JsonValueKind.Array && values.GetArrayLength() > 0)
-                return "(" + string.Join(" | ", values.EnumerateArray().Select(v => Literal(v.GetRawText()))) + ")";
+                return "(" + string.Join(" | ", values.EnumerateArray().Select(Listed)) + ")";
             if (s.TryGetProperty("const", out JsonElement constant))
-                return Literal(constant.GetRawText());
+                return Listed(constant);
             string type = Type(s);
             if (type.Contains('|'))
                 return "ws (" + type.Replace("|", " | ", StringComparison.Ordinal) + ") ws";
@@ -227,6 +225,11 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
                     return "ws value";
             }
         }
+
+        /// <summary>A value of a schema's list. The parser ends a parameter at the marker of its close tag, wherever that stands: within
+        /// a JSON text it is written with an escape.</summary>
+        private static string Listed(JsonElement value) =>
+            Literal(JsonText.Of(value).Replace(Ns, Ns.Replace("<", "\\u003c", StringComparison.Ordinal), StringComparison.Ordinal));
 
         private string StringValue(JsonElement s, string close)
         {

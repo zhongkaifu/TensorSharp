@@ -105,6 +105,49 @@ public partial class QwenXmlToolGrammarTests
         Assert.Equal(acceptedPrefix, Tokens.Decode(Tokens.Encode(reply).Take(rejected).ToList()));
     }
 
+    /// <summary>JSON has an escape for half of a surrogate pair, and no text can hold one: a string of a call goes on to the whole.</summary>
+    [Fact]
+    public void AStringInTheJsonOfACall_HoldsWholeCharacters()
+    {
+        var plan = QwenXmlToolGrammar.Compile(Tools, QwenXmlToolChoice.Required);
+        AssertAccepted(plan, Call("create_event", Param("title", "Tea") + Param("attendees", "[\"a\\ud83d\\ude00\\u00fc\"]")));
+        AssertRejected(plan, Call("create_event", Param("title", "Tea") + Param("attendees", "[\"a\\ud83d\"]")),
+            "<tool_call>\n<function=create_event>\n" + Param("title", "Tea") + "<parameter=attendees>\n[\"a\\ud83d");
+        // (The grammar of a call that the model opens itself has rules of its own, and begins behind the tag.)
+        var matcher = new GrammarMatcher(Grammar.Parse(QwenXmlToolGrammar.Compile(Tools, QwenXmlToolChoice.Auto).Source));
+        foreach ((string attendees, bool taken) in new[] { ("[\"a\\ud83d\\ude00\\u00fc\"]", true), ("[\"a\\ud83d\"]", false), ("[\"a\\ude00\"]", false) })
+            Assert.Equal(taken, Call("create_event", Param("title", "Tea") + Param("attendees", attendees))["<tool_call>".Length..]
+                .Aggregate(matcher.InitialState, (state, c) => matcher.AcceptCodePoint(state, c)).CanTerminate);
+    }
+
+    /// <summary>
+    /// The parser ends a parameter at the first close tag behind it. An object of an <c>enum</c> that holds one is offered with an escape in it,
+    /// and the call reads back as the value of the list; as it was, the call ended within it.
+    /// </summary>
+    [Fact]
+    public void AListedObjectWithTheCloseTag_ReadsBackAsItself()
+    {
+        const string Text = "a</parameter>b";
+        List<ToolFunction> tools = ToolFunction.ParseList("[{\"name\":\"rate\",\"parameters\":{\"type\":\"object\",\"properties\":{\"how\":{\"type\":\"object\",\"enum\":[{\"rule\":\"r\"},{\"rule\":\""
+            + Text + "\"}]}},\"required\":[\"how\"]}}]");
+        static string Reply(string rule) => Call("rate", Param("how", "{\"rule\":\"" + rule + "\"}"));
+        string escaped = Text.Replace("<", "\\u003c");
+        var plan = QwenXmlToolGrammar.Compile(tools, QwenXmlToolChoice.Required);
+        AssertAccepted(plan, Reply("r"));
+        AssertAccepted(plan, Reply(escaped));
+        AssertRejected(plan, Reply(Text), "<tool_call>\n<function=rate>\n<parameter=how>\n{\"rule\":\"a");
+        // (The grammar of a call that the model opens itself, which begins behind the tag.)
+        var matcher = new GrammarMatcher(Grammar.Parse(QwenXmlToolGrammar.Compile(tools, QwenXmlToolChoice.Auto).Source));
+        Assert.True(Reply(escaped)["<tool_call>".Length..].Aggregate(matcher.InitialState, (state, c) => matcher.AcceptCodePoint(state, c)).CanTerminate);
+        foreach (string architecture in new[] { "lfm3", "qwen4exp" })
+        {
+            var parser = ChatProtocolRegistry.For(architecture)!.CreateOutputParser!();
+            parser.Init(false, tools);
+            ToolCall call = Assert.Single(parser.Add(Reply(escaped), true).ToolCalls!);
+            Assert.Equal(Text, JsonSerializer.SerializeToElement(call.Arguments["how"]).GetProperty("rule").GetString());
+        }
+    }
+
     public static IEnumerable<object[]> Replies() =>
     [
         [Call("get_weather", Param("city", "Paris"))],

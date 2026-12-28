@@ -24,6 +24,7 @@ namespace InferenceWeb.Tests;
 /// have no YOCO). The runtime's own chunking spread is printed; a rewind within the compressors' reach equals a fresh prefill; a
 /// rewind into positions YOCO skipped is refused; the host-gathered Engram rows equal the device-gathered ones bit for bit.
 /// </summary>
+[Collection(MetalStepKernelTests.Serial)]
 public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv41-runtime-" + Guid.NewGuid().ToString("N"));
@@ -85,9 +86,9 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
         }
     }
 
-    private void Verify(BackendType backend, string caseName, bool yoco)
+    private void Verify(BackendType backend, string caseName, bool yoco, bool otherKernels = false)
         => DeepSeek4RuntimeGoldensTests.VerifyCase(output, backend, caseName, yoco ? caseName + DeepSeekGoldens.YocoSuffix : caseName,
-            (fixture, b, script) => RunRuntime(fixture, b, _dir, script, yoco));
+            (fixture, b, script) => RunRuntime(fixture, b, _dir, script, yoco), otherKernels: otherKernels);
 
     // ---------------------------------------------------------------- the lanes
 
@@ -101,7 +102,43 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
 
     [GgmlTheory(BackendType.GgmlMetal)]
     [MemberData(nameof(GgmlMetalCases))]
-    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlMetal, caseName, yoco);
+    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName, bool yoco)
+    {
+        using (new MetalStepParts(0)) Verify(BackendType.GgmlMetal, caseName, yoco);
+        Verify(BackendType.GgmlMetal, caseName, yoco, otherKernels: true);
+    }
+
+    /// <summary>TensorSharp's kernels on ggml_metal round a prompt's products another way than ggml-metal's, and the caches' trained rounding
+    /// makes a step function of every value, so one prompt says little: over many, their logits are no farther from the exact arithmetic
+    /// (dequantized weights times F32 rows) than ggml-metal's. (An M5 Pro over 200 prompts: 0.95 times as far, one standard error 1.04x.)</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void TensorSharpsMetalKernelsAreAsExactAsGgmls()
+    {
+        const int Prompts = 60;
+        float[][] Logits(BackendType backend, bool exact)
+        {
+            var rows = new List<float[]>();
+            RunRuntime("v41", backend, _dir, model =>
+            {
+                ((StandardDecoderModel)model).FloatProductsForTests = exact;
+                for (int p = 0; p < Prompts; p++)
+                {
+                    model.ResetKVCache();
+                    rows.Add((float[])model.Forward(DeepSeekGoldens.Tokens(24 + 7 * p, (uint)(100 + p))).Clone());
+                }
+                return new DeepSeekGoldens.Result(rows);
+            }, yoco: false);
+            return rows.ToArray();
+        }
+
+        float[][] exact = Logits(BackendType.Cpu, exact: true), ggml, ours;
+        using (new MetalStepParts(0)) ggml = Logits(BackendType.GgmlMetal, exact: false);
+        ours = Logits(BackendType.GgmlMetal, exact: false);
+        double Off(float[][] rows) => Math.Exp(rows.Select((row, p) => Math.Log(MuseGlimmerGoldens.Distance(exact[p], row).RelL2)).Average());
+        double off = Off(ours), ggmls = Off(ggml);
+        output.WriteLine($"{Prompts} prompts, geometric mean relL2 from the exact arithmetic: TensorSharp's kernels {off:E3}, ggml-metal's {ggmls:E3} ({off / ggmls:F2}x)");
+        Assert.True(off < 1.3 * ggmls, $"{off:E3} from the exact arithmetic, ggml-metal's kernels {ggmls:E3}");
+    }
 
     /// <summary>MLX is a new lane (legacy had none): held to the managed lane's frozen outputs with the recorded cross-backend
     /// expectation (exact cases only: the managed lane has no YOCO).</summary>

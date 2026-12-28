@@ -324,8 +324,23 @@ namespace TensorSharp.Models
         /// the same.</summary>
         public int VocabSize { get; private set; }
 
-        /// <summary>The admitted causal DFlash2 companion reads the target's prepared mixer inputs.</summary>
+        /// <summary>The drafter reads the target's prepared mixer inputs (what llama.cpp's converter calls the attention input)
+        /// instead of the streams entering the tapped layers: its header says so (<see cref="FeatureTap"/>), or it is the causal
+        /// DFlash2 companion that the target recognizes.</summary>
         internal bool MixerInputTaps { get; private set; }
+
+        /// <summary>dflash.target_feature_tap, the state of a tapped layer that the drafter was trained on: "layer_input" (the
+        /// stream entering the layer), "attn_input" (what the layer's mixer reads, normed), or null where the file does not say
+        /// (llama.cpp's converter writes the key since the Qwen4-35B-A3B drafters, whose configurations do not record it). Another
+        /// value is refused.</summary>
+        internal static string FeatureTap(GgufFile gguf)
+        {
+            string tap = gguf.Metadata.TryGetValue($"{ArchName}.target_feature_tap", out object value) ? value as string : null;
+            return tap is null or LayerInputTap or MixerInputTap ? tap : throw new NotSupportedException(
+                $"{ArchName}.target_feature_tap '{tap}' is neither {LayerInputTap} nor {MixerInputTap}.");
+        }
+
+        internal const string LayerInputTap = "layer_input", MixerInputTap = "attn_input";
 
         /// <summary>dflash.dspine.version: the layout of a DSpine export (eng/dspine-to-gguf.py
         /// writes 1). 0 = not a DSpine drafter. DSpine (Tencent) is a DFlash block drafter with
@@ -793,6 +808,9 @@ namespace TensorSharp.Models
             }
 
             cfg.MixerInputTaps = cfg.CausalBlock && allowCausalDFlash2;
+            if (FeatureTap(gguf) == MixerInputTap && !cfg.MixerInputTaps)
+                throw new NotSupportedException($"{ArchName}.target_feature_tap = {MixerInputTap} is implemented for drafters whose block is " +
+                    "causal, on targets that give their mixers' inputs.");
             cfg.ApplyDiagnosticOverrides();
             cfg.ValidateSelfConsistent(allowCausalDFlash2);
             return cfg;
@@ -955,7 +973,7 @@ namespace TensorSharp.Models
             ["rope.scaling.original_context_length"] = HeaderKind.Count, ["rope.scaling.yarn_ext_factor"] = HeaderKind.Number,
             ["rope.scaling.attn_factor"] = HeaderKind.Number, ["rope.scaling.yarn_beta_fast"] = HeaderKind.Number,
             ["rope.scaling.yarn_beta_slow"] = HeaderKind.Number,
-            ["target_layers"] = HeaderKind.Counts, ["embedding_scale"] = HeaderKind.Number,
+            ["target_layers"] = HeaderKind.Counts, ["target_feature_tap"] = HeaderKind.Text, ["embedding_scale"] = HeaderKind.Number,
             ["conv_kernel_size"] = HeaderKind.Count, ["conv_group_size"] = HeaderKind.Count,
             ["selector_rank"] = HeaderKind.Count, ["selector_top_k"] = HeaderKind.Count, ["selector_softcap_mode"] = HeaderKind.Text,
             ["logit_scale"] = HeaderKind.Number, ["final_logit_softcapping"] = HeaderKind.Number,

@@ -37,6 +37,22 @@ namespace TensorSharp.Graph
         /// with destination leaf 6), the live state read and left as it was: the commit steps the kept rows on it again, in
         /// place (the direct engines' verify scan and replay). Elsewhere the window keeps a state after every row.</summary>
         public bool WindowStateInPlace { get; init; }
+        /// <summary>The widest verify window that runs so (<see cref="WindowStateInPlace"/>), which is also the room a slot keeps for
+        /// the saved inputs: a wider one keeps a state after every row.</summary>
+        public int WindowStateRows { get; init; } = 8;
+        /// <summary>The widest verify window for which it serves <see cref="GraphFusion.DeltaNetStep"/>, a gated delta-net layer's
+        /// whole mixer as one operation, for the windows of one sequence or of several at once, as it does for the rows of decoding
+        /// sequences; 0 where it has no such operation. A family emits the region, and the windows' in-projection as one packed
+        /// product, only up to it.</summary>
+        public int DeltaNetStepRows { get; init; }
+        /// <summary>The most rows a sequence may have in a step for which it serves <see cref="GraphFusion.StepAttention"/>, a layer's
+        /// attention over dense F16 caches as one operation for every sequence of the step, and <see cref="GraphFusion.BatchedQsaKeys"/>,
+        /// <see cref="GraphFusion.RingStepAttention"/> and <see cref="GraphFusion.RingKeys"/> for as many rows; 0 where it has no such
+        /// operation.</summary>
+        public int StepAttentionRows { get; init; }
+        /// <summary>The most rows a step may have, all sequences' together, for which the experts of a layer with their routing are one
+        /// operation of kernels made for few rows; 0 where it has no such operation, and a step's cost then follows its rows.</summary>
+        public int StepExpertRows { get; init; }
         /// <summary>A verify window's delta-net regions (prep, gated norm) read their inputs where a packed in-projection put
         /// them, a packed row apart: the window takes the projection as one product, as decode rows do, instead of a product
         /// per row block.</summary>
@@ -49,6 +65,8 @@ namespace TensorSharp.Graph
         /// <summary>Its recorded steps bind a slot's buffers: a request that runs in a new slot relocates or records them again
         /// (tens of milliseconds a step shape), so a finished request is retained as a copy and its slot serves the next.</summary>
         public bool SlotBoundRecordings { get; init; }
+        /// <summary>Its plans move from one request's caches and states to another's (<see cref="IRelocatableGraphPlan"/>).</summary>
+        public bool RelocatesPlans { get; init; }
         /// <summary>Reordering independent work pays off (and is safe) on this device.</summary>
         public bool ConcurrencyReorder { get; init; }
         /// <summary>The bucket a decode step's padded attention window grows by (a window's programs replay).</summary>
@@ -92,9 +110,9 @@ namespace TensorSharp.Graph
         /// address); otherwise by the leaf's object (<see cref="GraphNode.Handle"/>), and a leaf's
         /// <see cref="GraphNode.Data"/> is only an identity.</summary>
         public bool BindsHostPointers { get; init; }
-        /// <summary>A leaf bound by its host bytes is computed on through a separate device copy, moved to and from
-        /// the host by syncs; false where the device reads the host bytes themselves (Metal's shared buffers, the
-        /// CPU), so a host copy of them moves nothing across.</summary>
+        /// <summary>A leaf bound by its host bytes is computed on through a copy in the device's own memory, moved to and from
+        /// the host by syncs; false where the device computes in memory the host reads too: the host bytes themselves (the CPU;
+        /// weights on Metal), or for a state on Metal a copy of them in a shared buffer.</summary>
         public bool SeparateDeviceCopies { get; init; }
         /// <summary><see cref="GraphOp.ByteLookup"/> expands packed bytes on the device in an ordinary single-device graph.</summary>
         public bool DeviceByteLookup { get; init; }
@@ -127,9 +145,10 @@ namespace TensorSharp.Graph
         /// <summary>Serves <see cref="GraphFusion.InklingAttention"/> regions (a relative-bias attention whose keys are
         /// found from the positions: no mask, no distance index) as one kernel.</summary>
         public bool RelativeBiasAttention { get; init; }
-        /// <summary>Serves <see cref="GraphFusion.DeltaNetDecodeConvs"/> and <see cref="GraphFusion.DeltaNetDecodeScans"/>
-        /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
-        /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
+        /// <summary>Runs a gated delta-net layer's decode step over several sequences, each on its own window and state, as one
+        /// dispatch (<see cref="GraphFusion.DeltaNetStep"/>, <see cref="DeltaNetStepRows"/>) or two
+        /// (<see cref="GraphFusion.DeltaNetDecodeConvs"/> and <see cref="GraphFusion.DeltaNetDecodeScans"/>). A family emits the
+        /// batched form only where this holds: as ops it costs more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
         /// <summary>The batched decode attention and K/V stores (<see cref="IGraphExecutor.TakesBatchedDenseDecodeAttention"/>,
         /// <see cref="IGraphExecutor.TakesBatchedDecodeKvStores"/>) also take sliding windows, rings past their first lap, and
@@ -199,6 +218,9 @@ namespace TensorSharp.Graph
         /// <summary>The newest bytes of a state leaf at <paramref name="data"/> are copied back to the host.</summary>
         void SyncToHost(IntPtr data, long bytes);
 
+        /// <summary>What runs and commits left queued for the device has run when this returns (nothing to do where they wait).</summary>
+        void FinishQueuedWork() { }
+
         /// <summary>The host bytes at <paramref name="data"/> changed (or are being freed): drop device copies.</summary>
         /// <remarks>An executor that <see cref="GraphCapabilities.BindsHostPointers"/> keys the device copy of a weight or
         /// state leaf by the address and size of its host bytes alone, and keeps it after the plan is gone. A caller that
@@ -240,6 +262,10 @@ namespace TensorSharp.Graph
         /// results discarded, so whatever a product of that many rows loads at its first launch (a library's kernels the driver
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>
         bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
+
+        /// <summary>Which of its own kernels the executor found, as a step asked for them, that the device does not run, a bit for each
+        /// kind: that step fails, and the programs compiled after it are without them. 0 while there are none.</summary>
+        int KernelsLeftOut => 0;
 
         /// <summary>Load, on the calling thread, the kernel code this executor's first steps would otherwise load on their way
         /// (modules it loads at first use): a model's load runs it on a thread of each device's own while its weights go resident.
@@ -298,6 +324,14 @@ namespace TensorSharp.Graph
 
         /// <summary>Batch plain masked flash attention for one query row per sequence, without an attention sink.</summary>
         bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat) => false;
+
+        /// <summary>Whether it runs <see cref="GraphFusion.StepAttention"/> (<see cref="GraphCapabilities.StepAttentionRows"/>) over heads of
+        /// this shape. Each row then ends at its own cell, and the region's window may be the whole cache at no cost.</summary>
+        bool TakesStepAttention(int headDim, int heads, int kvHeads) => false;
+
+        /// <summary>Whether such a region may also select the cells its rows see (<see cref="GraphFusion.SelectedStepAttention"/>), by index
+        /// keys of this width, so many queries a row and blocks of so many cells.</summary>
+        bool TakesStepSelection(int indexDim, int queries, int block) => false;
 
         /// <summary>Host work to run while the device runs the next recorded step: after its launch, before anything waits for
         /// its outputs (a recorded step leaves the host idle for its whole run). False where the executor runs no recorded
@@ -377,6 +411,12 @@ namespace TensorSharp.Graph
         /// optional object per input (a <see cref="Tensor"/> an executor binding objects reads directly).</summary>
         bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes, ReadOnlySpan<object> handles)
             => Run(inputs, data, bytes);
+
+        /// <summary>Run a program without inputs or outputs, on state that lives on the device (a recurrent state's commit): an
+        /// executor may return with its work queued, and the next plan then runs behind it without a wait (ggml_metal). Host code
+        /// that reads or writes such state asks its storage first (<see cref="Storage.EnsureHostReadable"/>), as after any run. A
+        /// failure on the device may only surface with the next run.</summary>
+        bool RunQueued() => Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty);
 
         /// <summary>Leaf <paramref name="node"/> is bound to device memory that outlives a run.</summary>
         bool IsLeafResident(int node);
@@ -595,6 +635,21 @@ namespace TensorSharp.Graph
     {
         /// <summary>One run's census, or null where the plan does not know it yet (a graph built on its first run).</summary>
         GraphPlanCensus? Census { get; }
+    }
+
+    /// <summary>
+    /// A compiled plan that can move to other states: the caches and recurrent states of a program that is the same but for them
+    /// (<see cref="GraphProgramBuilder.StructuralSignature"/>), another request's, without being recorded and compiled again.
+    /// </summary>
+    public interface IRelocatableGraphPlan : IGraphPlan
+    {
+        /// <summary>
+        /// Bind the plan's state leaves to <paramref name="states"/>: those of the other program in the order it declares them, each
+        /// the size and at the offset of its counterpart. The next runs compute what a plan compiled from that program would.
+        /// False, with the plan as it was, where the executor or a state refuses. The states it was bound to may be gone by then
+        /// (it does not read them), as long as it does not run before it has moved.
+        /// </summary>
+        bool TryRelocate(IReadOnlyList<Tensor> states);
     }
 
     /// <summary>Executor plugins, by the allocator type of the backend they serve.</summary>

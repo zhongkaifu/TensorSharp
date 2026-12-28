@@ -166,9 +166,9 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   model. No default path changed. These environment variables were removed with what they selected and now stop the
   server or CLI at startup with advice (`RemovedEnvironmentVariables`): `TS_SPEC_TURNS`, `TS_MLX_GDN_ROWS_FUSED`,
   `TS_HOST_MOE_VERIFY`, `TS_SWA_DECODE_FLAT`, `TS_PREFILL_LEARNED_STEP_CAP`, `TS_INKLING_SPLIT_ROWS`,
-  `TS_INKLING_CAPTURE_ALL`, `TS_MPS_CONV_STAGED`, and seventeen second spellings whose surviving name the message gives:
+  `TS_INKLING_CAPTURE_ALL`, `TS_MPS_CONV_STAGED`, and fifteen second spellings whose surviving name the message gives:
   `TS_GGML_CUDA_BATCHED_DECODE_ATTN`, `TS_GGML_CUDA_BATCHED_KV_STORES`, `TS_Q4E_CUDA_HC_READ` / `_HC_PIPELINE` /
-  `_HC_ASYNC_TILES` / `_FAST_SLOT_RESET` / `_LAZY_REC_STATE` / `_GREEDY_PREFILL`, the `TS_Q4E_CUDA_` forms of eight
+  `_HC_ASYNC_TILES` / `_GREEDY_PREFILL`, the `TS_Q4E_CUDA_` forms of eight
   prefill features (`GDN_PREFILL`, `GDN_PREFILL_NORM`, `PREFILL_CAUSAL_CONV`, `PREFILL_CONV_L2_NORM`,
   `GDN_PACKED_PREFILL`, `GDN_PACKED_RAGGED_PREFILL`, `SPARSE_PREFILL`, `PREFILL_JOIN`: use `TS_GGML_CUDA_<feature>`) and
   `TS_WAN_VAE_CUDNN_CONV` (use `TS_VAE_CUDNN_CONV`). `TENSOR_PARALLELISM_PLAN.md` and the model cards' sections about the
@@ -584,8 +584,9 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
     and `TS_GEMMA4_FORCE_UNFUSED` (the fused layer prefill always runs where the
     backend supports it), `TS_PAGED_ATTN_KERNEL` (Mistral 3 and Hunyuan Dense run the
     native paged attention on the GGML backends and the managed one elsewhere) and
-    `TS_STRUCTURED_STREAM_BUFFER` (`json_object` streams; only `json_schema` buffers
-    the whole response);
+    `TS_STRUCTURED_STREAM_BUFFER` (a structured reply streams; only a `json_schema`
+    reply that no grammar shapes from its first token, or that may end as something
+    else than a whole object, is buffered whole);
   - `TS_RETAINED_FUSED_CACHE` and `TS_PREFIX_CHECKPOINTS`, second spellings of
     `TS_RETAINED_FUSED_CACHE_MAX=0` and `TS_PREFIX_CHECKPOINTS_MAX=0`, which turn
     end-state retention and shared-prefix checkpoints off;

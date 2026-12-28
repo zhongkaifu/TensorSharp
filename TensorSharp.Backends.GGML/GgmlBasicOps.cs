@@ -1175,11 +1175,11 @@ namespace TensorSharp.GGML
         public static void UploadHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.UploadHostBufferRanges(ptr, offsets, lengths);
 
-        /// <summary>Clears existing single-device CUDA mirrors in place, without allocating mirrors for absent keys.</summary>
-        public static bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-            => GgmlNative.TryZeroCachedCudaCopies(keys, lengths);
-        public static bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-            => GgmlNative.TryZeroExistingDeviceCopies(keys, lengths);
+        /// <summary>Zero the device copies that the host buffers <paramref name="keys"/> have (whole buffers of <paramref name="lengths"/>
+        /// bytes) on their own devices, uploading nothing; a key without one is skipped. <paramref name="ranges"/>: how many
+        /// clears it took, copies beside each other being one.</summary>
+        public static bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths, out int ranges)
+            => GgmlNative.TryZeroExistingDeviceCopies(keys, lengths, out ranges);
         public static bool CopyDeviceCopyRanges(IntPtr srcKey, long srcBytes, IntPtr dstKey, long dstBytes,
             ReadOnlySpan<long> srcOffsets, ReadOnlySpan<long> dstOffsets, ReadOnlySpan<long> lengths, bool zeroDestination)
             => GgmlNative.CopyDeviceCopyRanges(srcKey, srcBytes, dstKey, dstBytes, srcOffsets, dstOffsets, lengths, zeroDestination);
@@ -1215,6 +1215,23 @@ namespace TensorSharp.GGML
             return all;
         }
 
+        /// <summary>
+        /// ggml_metal: a slot's caches and recurrent states copied into another slot's by the device in one go, each read where its
+        /// newest bytes are (its device copy, else the host's) and written where they will be read: into the targets' device copies,
+        /// made here for the tensors that have none, or into their own bytes with <paramref name="toHost"/>, for a slot kept for
+        /// later. What a new device copy holds past the bytes copied is zeros. False (nothing changed but targets written in place)
+        /// on another backend and wherever the caller has to copy through the host.
+        /// </summary>
+        /// <param name="hostBytes">Tensors of which at most this many bytes move are copied by the host, between the same places: making
+        /// a buffer over a small tensor's memory costs more than its copy.</param>
+        public static bool CopySlotTensors(ReadOnlySpan<SlotTensorCopy> copies, bool toHost, long hostBytes = 256 << 10)
+            => GgmlNative.CopySlotTensors(copies, toHost, hostBytes);
+
+        /// <summary>A cache or a recurrent state of fewer bytes than this has no device copy that graphs read: they take it from the
+        /// host's memory and write it back there with every run (the native <c>kLeastStateDeviceCopyBytes</c>). Its newest bytes are
+        /// the host's, and a device copy made for it all the same would be brought over them.</summary>
+        public const long LeastStateDeviceCopyBytes = 4096;
+
         /// <summary>A source the zero-filling copy names but never reads (it copies no range).</summary>
         private static readonly IntPtr ZeroCopySource = Marshal.AllocHGlobal(1);
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
@@ -1239,6 +1256,11 @@ namespace TensorSharp.GGML
         public static void SetHostMoeThreads(int threads) => GgmlNative.SetHostMoeThreads(threads);
 
         public static void HostReadBarrier() => GgmlNative.HostReadBarrier();
+
+        /// <summary><see cref="HostReadBarrier()"/> for host code that takes these bytes alone: a recurrent state's commit still
+        /// queued on the device (<see cref="GgmlGraph.RunQueued"/>) is waited for only where that state is among them.</summary>
+        public static void HostReadBarrier(IntPtr data, long bytes) => GgmlNative.HostReadBarrier(data, bytes);
+
         public static bool CanInitializeBackend(GgmlBackendType backendType) => GgmlNative.CanInitialize(backendType);
 
         /// <summary>The upstream ggml release and commit the native library was built from (TSGgml_GgmlRevision).</summary>
@@ -1618,20 +1640,6 @@ namespace TensorSharp.GGML
                     nUsed, (IntPtr)i, (IntPtr)w, (IntPtr)xp, swigluLimit, passes, repeats, (IntPtr)o, out milliseconds) != 0;
         }
 
-        /// <summary>Test probe of the fused hyper-connection read on the Metal tensor API (tsm::hc_read_encode): rows of the
-        /// residual [rows, nEmbd * hc] through the norm, the down / injection GEMM and the up GEMM with the stream mix, on
-        /// weights in ggml's layout and types (<see cref="GgmlType"/> values F32, F16, BF16, Q8_0), into
-        /// <paramref name="mixed"/> [rows, nEmbd] and <paramref name="inject"/> [rows, hc]. False where the kernels do not
-        /// run (no tensor API) or fail.</summary>
-        public static unsafe bool TsmHcReadProbe(int nEmbd, int hc, int lr, int downType, byte[] wDown, int injectType,
-            byte[] wInject, int upType, byte[] wUp, float[] gamma, int rows, float[] res, float eps, float[] mixed, float[] inject)
-        {
-            fixed (byte* d = wDown) fixed (byte* i = wInject) fixed (byte* u = wUp) fixed (float* g = gamma)
-            fixed (float* r = res) fixed (float* m = mixed) fixed (float* j = inject)
-                return GgmlNative.TSGgml_TsmHcReadProbe(nEmbd, hc, lr, downType, (IntPtr)d, injectType, (IntPtr)i, upType,
-                    (IntPtr)u, (IntPtr)g, rows, (IntPtr)r, eps, (IntPtr)m, (IntPtr)j) != 0;
-        }
-
         /// <summary>Test probe of a DFlash2 draft's tail on TensorSharp's Metal kernels (tsm::df_tail_run): the q5_K head
         /// <paramref name="head"/> [vocab rows of hidden] over rows 1..gamma of <paramref name="h"/> [(gamma + 1) * hidden],
         /// the top-16 of each row, and the selector lattice over the q4_K codebooks [vocab rows of rank] with
@@ -1655,14 +1663,6 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
-        /// <summary>Test hook: the prompt hyper-connection reads that ran fused (tsm::hc_read_encode) in this process. 0 off
-        /// Apple's Metal builds.</summary>
-        public static long TsmHcReadCount()
-        {
-            try { return GgmlNative.TSGgml_TsmHcReadCount(); }
-            catch (EntryPointNotFoundException) { return 0; }
-        }
-
         /// <summary>Test hook: the prompt expert layers that ran on Strata's grouped GEMM (tsm::moe_mm_encode) in this
         /// process. 0 off Apple's Metal builds.</summary>
         public static long TsmMoeMmCount()
@@ -1680,59 +1680,15 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>Test hook: the prompt-width GDN layers that ran on TensorSharp's Metal kernels
-        /// (tsm::gdn_prompt_encode) in this process. 0 off Apple's Metal builds.</summary>
+        /// (tsm::gdn_prompt_run) in this process. 0 off Apple's Metal builds.</summary>
         public static long TsmGdnPromptCount()
         {
             try { return GgmlNative.TSGgml_TsmGdnPromptCount(); }
             catch (EntryPointNotFoundException) { return 0; }
         }
 
-        /// <summary>Test hook: the prompt-width hyper-connection passes (mix, scatter) that ran on TensorSharp's Metal
-        /// kernels (tsm::hc_mix_encode, tsm::hc_scatter_encode) in this process. 0 off Apple's Metal builds.</summary>
-        public static long TsmHcPromptCount()
-        {
-            try { return GgmlNative.TSGgml_TsmHcPromptCount(); }
-            catch (EntryPointNotFoundException) { return 0; }
-        }
-
-        /// <summary>Test probe of the QSA selection kernels (tsm::qsa_select_encode): scores [T, H, B], bias [T, B],
-        /// cell_blocks [cells] and the mask [T, cells] (F16 bits) in; the selected mask (F16 bits) out.</summary>
-        public static unsafe bool TsmQsaSelectProbe(int rows, int cells, int blocks, int heads, int width, float[] scores,
-            float[] bias, int[] cellBlocks, ushort[] maskIn, ushort[] maskOut)
-        {
-            fixed (float* s = scores) fixed (float* b = bias) fixed (int* c = cellBlocks)
-            fixed (ushort* mi = maskIn) fixed (ushort* mo = maskOut)
-                return GgmlNative.TSGgml_TsmQsaSelectProbe(rows, cells, blocks, heads, width, (IntPtr)s, (IntPtr)b, (IntPtr)c,
-                    (IntPtr)mi, (IntPtr)mo) != 0;
-        }
-
-        /// <summary>Test probe of the QSA attention over the chosen cells (tsm::qsa_attn_encode): q [H, T, 256] F32, k and
-        /// v [kv heads, cells, 256] F16 bits, idx [T, width], cnt [T], mask [T, cells] F16 bits in; out [T, H, 256]. With
-        /// <paramref name="iterations"/> > 0 also the time of one pass over that many (<paramref name="msPerPass"/>).</summary>
-        public static unsafe bool TsmQsaAttnProbe(int rows, int heads, int kvHeads, int cells, int width, float scale,
-            float[] q, ushort[] k, ushort[] v, int[] idx, int[] cnt, ushort[] mask, float[] output, int iterations,
-            out double msPerPass)
-        {
-            double ms = 0;
-            bool ok;
-            fixed (float* qp = q) fixed (ushort* kp = k) fixed (ushort* vp = v) fixed (int* ip = idx) fixed (int* cp = cnt)
-            fixed (ushort* mp = mask) fixed (float* op = output)
-                ok = GgmlNative.TSGgml_TsmQsaAttnProbe(rows, heads, kvHeads, cells, width, scale, (IntPtr)qp, (IntPtr)kp,
-                    (IntPtr)vp, (IntPtr)ip, (IntPtr)cp, (IntPtr)mp, (IntPtr)op, iterations, (IntPtr)(&ms)) != 0;
-            msPerPass = ms;
-            return ok;
-        }
-
-        /// <summary>Test hook: the prompt-width QSA selections that ran on TensorSharp's Metal kernels
-        /// (tsm::qsa_select_encode) in this process. 0 off Apple's Metal builds.</summary>
-        public static long TsmQsaSelectCount()
-        {
-            try { return GgmlNative.TSGgml_TsmQsaSelectCount(); }
-            catch (EntryPointNotFoundException) { return 0; }
-        }
-
         /// <summary>Test hook: the prompt-width QSA attention passes over the chosen cells that ran on TensorSharp's Metal
-        /// kernel (tsm::qsa_attn_encode) in this process. 0 off Apple's Metal builds.</summary>
+        /// kernel (tsm::selected_attention_run) in this process. 0 off Apple's Metal builds.</summary>
         public static long TsmQsaAttnCount()
         {
             try { return GgmlNative.TSGgml_TsmQsaAttnCount(); }
@@ -1864,6 +1820,28 @@ namespace TensorSharp.GGML
                     throw new InvalidOperationException($"Reading a host table's rows failed: {LastNativeError()}");
         }
 
+        /// <summary>Tests: graph runs that returned with their work queued (<see cref="GgmlGraph.RunQueued"/>), runs that started
+        /// behind such work without waiting for it, and runs that needed none of it and went ahead.</summary>
+        public static unsafe (long Queued, long Behind, long Ahead) QueuedRunCounters()
+        {
+            long* c = stackalloc long[3];
+            GgmlNative.TSGgml_GraphQueuedRunCounters(c);
+            return (c[0], c[1], c[2]);
+        }
+
+        /// <summary>Tests: the device waits <paramref name="milliseconds"/> before each queued run's work (0: as submitted), so host
+        /// code that misses the wait for it sees the state as it was.</summary>
+        public static void DelayQueuedRunsForTests(int milliseconds) => GgmlNative.TSGgml_GraphDelayQueuedRuns(milliseconds);
+
+        /// <summary>Tests: rows of tables registered for explicit reads (<see cref="HostExpertIoRegister"/>, macOS) that were kept
+        /// from an earlier read, and those read from their file.</summary>
+        public static unsafe (long Kept, long Read) HostTableRowCounters()
+        {
+            long* c = stackalloc long[2];
+            GgmlNative.TSGgml_HostTableRowCounters(c);
+            return (c[0], c[1]);
+        }
+
         /// <summary>Tests: the graph inputs still being read when their graph started (<see cref="HostTableRead"/>) that were sent while
         /// it ran, and those it waited for first.</summary>
         public static unsafe (long Landed, long Waited) LateInputCounters()
@@ -1872,6 +1850,10 @@ namespace TensorSharp.GGML
             GgmlNative.TSGgml_GraphLateInputCounters(c);
             return (c[0], c[1]);
         }
+
+        /// <summary>Tests: the fewest nodes a graph had ahead of the first reader of an input that was sent while it ran, since the last
+        /// call: the work the device has until the input is there (<see cref="int.MaxValue"/>: no such input).</summary>
+        public static int LateInputNodesAhead() => GgmlNative.TSGgml_GraphLateInputNodesAhead();
 
         /// <summary>Pack the first <paramref name="packed"/> of <paramref name="experts"/> (most-routed first, every one the tier's
         /// fixed slots will not hold) of one host-offloaded layer into page-locked host memory, which then caches the others' reads
@@ -1961,11 +1943,11 @@ namespace TensorSharp.GGML
                 GgmlNative.TSGgml_MoeRoutingCount(gate, numExperts, p, ids.Length);
         }
 
-        /// <summary>Serve host-offloaded experts mapped inside [<paramref name="baseAddress"/>,
-        /// +<paramref name="length"/>) - a read-only mapping of <paramref name="path"/> from
-        /// offset 0 - from the explicitly read host expert cache.</summary>
-        public static bool HostExpertIoRegister(IntPtr baseAddress, long length, string path)
-            => GgmlNative.TSGgml_HostExpertIoRegister(baseAddress, length, path) != 0;
+        /// <summary>Read what is mapped inside [<paramref name="baseAddress"/>, +<paramref name="length"/>) - a read-only
+        /// mapping of <paramref name="path"/> from offset 0 - from the file: the rows of its tables, and with
+        /// <paramref name="experts"/> its host-offloaded experts, from the explicitly read host expert cache.</summary>
+        public static bool HostExpertIoRegister(IntPtr baseAddress, long length, string path, bool experts = true)
+            => GgmlNative.TSGgml_HostExpertIoRegister(baseAddress, length, path, experts ? 1 : 0) != 0;
 
         /// <summary>Byte budget of the host expert cache; 0 turns it off.</summary>
         public static void HostExpertIoSetBudget(long bytes) => GgmlNative.TSGgml_HostExpertIoSetBudget(bytes);

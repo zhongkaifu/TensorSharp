@@ -38,6 +38,59 @@ public sealed class ModelDisposeDeviceCopyTests
     [GgmlFact(BackendType.GgmlVulkan)]
     public void VulkanADisposedModelTakesOnlyItsOwnDeviceCopies() => OnlyItsOwn(BackendType.GgmlVulkan, GgmlBackendType.Vulkan);
 
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void MetalABlockThatGoesBackTakesItsDeviceCopiesAlong() => GoesBackWithItsCopies(BackendType.GgmlMetal, GgmlBackendType.Metal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void CudaABlockThatGoesBackTakesItsDeviceCopiesAlong() => GoesBackWithItsCopies(BackendType.GgmlCuda, GgmlBackendType.Cuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void VulkanABlockThatGoesBackTakesItsDeviceCopiesAlong() => GoesBackWithItsCopies(BackendType.GgmlVulkan, GgmlBackendType.Vulkan);
+
+    /// <summary>More freed blocks than a pool keeps, each with a device copy under its first byte and one under a byte inside it: those the
+    /// pool gives back to the system lose both as they are freed, before anything else is mapped where they were; those it keeps for its
+    /// owner have theirs until it gives them back too.</summary>
+    private static void GoesBackWithItsCopies(BackendType backend, GgmlBackendType ggml)
+    {
+        const long block = 1 << 20, inner = 1 << 18, copy = 1 << 16;
+        string path = Path.Combine(Path.GetTempPath(), $"dispose-blocks-{Guid.NewGuid():N}.gguf");
+        SyntheticGguf.Write(path, [new SyntheticGguf.Str { Key = "general.architecture", V = "probe" }], []);
+        try
+        {
+            using var alive = new WeightModel(path, backend, new float[In * Out]);   // (the backend stays up)
+            using var pool = new MuseSparkHostPoolTests.Pool(ggml);
+            long before = GgmlBasicOps.DeviceCopyCacheResidentBytes();
+            IntPtr[] blocks = Enumerable.Range(0, 80).Select(_ => pool.Allocate(block)).ToArray();
+            foreach (IntPtr b in blocks)
+            {
+                Assert.True(GgmlBasicOps.EnsureDeviceCopyFromHost(b, copy));
+                Assert.True(GgmlBasicOps.EnsureDeviceCopyFromHost(b + (nint)inner, copy));
+            }
+            foreach (IntPtr b in blocks) pool.Free(b, block);
+            int kept = (int)(pool.Stats.RetainedBytes / block), withBoth = 0;
+            Assert.InRange(kept, 1, blocks.Length - 1);
+            foreach (IntPtr b in blocks)
+            {
+                long first = GgmlBasicOps.CachedBufferBytes(b);
+                Assert.Equal(first, GgmlBasicOps.CachedBufferBytes(b + (nint)inner));
+                if (first == copy) withBoth++;
+                else Assert.Equal(0, first);
+            }
+            Assert.Equal(kept, withBoth);
+            pool.Trim();
+            foreach (IntPtr b in blocks)
+            {
+                Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(b));
+                Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(b + (nint)inner));
+            }
+            Assert.Equal(before, GgmlBasicOps.DeviceCopyCacheResidentBytes());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     /// <summary>Two live models, each with a weight bound through the graph executor: disposing one drops its device copy and
     /// leaves the other's (the whole-process wipe it replaced dropped both, under the live model's plans), whose product is
     /// then still its own, bit for bit.</summary>

@@ -77,6 +77,7 @@
   "models.action.retry": "Réessayer",
   "models.action.addVision": "Ajouter la vision",
   "models.action.addDraft": "Ajouter un brouillon · {size} Go",
+  "models.action.updateDraft": "Mettre à jour le brouillon · {size} Go",
   "models.action.addIngredients": "Ajouter Ingredients · {size} Go",
   "models.action.delete": "Supprimer",
   "models.alert.cellular.title": "En attente du Wi-Fi",

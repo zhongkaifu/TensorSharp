@@ -192,7 +192,10 @@ namespace TensorSharp.Runtime
         /// <para>A missing sibling is a hard error: a partially loaded model would
         /// otherwise fail much later as a missing-tensor exception inside a model
         /// constructor, which reads as an unsupported architecture rather than as an
-        /// incomplete download.</para>
+        /// incomplete download. So are files that do not belong together: a publisher
+        /// replaces the files of a model under the names they had, and a download that
+        /// stopped before that goes on with the new ones. <c>split.tensors.count</c>
+        /// tells, which every file of a set carries.</para>
         /// </summary>
         private void OpenSiblingShards()
         {
@@ -247,17 +250,24 @@ namespace TensorSharp.Runtime
                 selfNo = 1;
             }
 
+            long held = Tensors.Count;
             for (int i = 2; i <= splitCount; i++)
             {
                 string shardPath = RequireShardPath(i);
                 var shard = new GgufFile(shardPath, isShard: true);
                 _shards.Add(shard);
+                held += shard.Tensors.Count;
                 foreach (var kv in shard.Tensors)
                 {
                     Tensors[kv.Key] = kv.Value;
                     _tensorOwner[kv.Key] = shard;
                 }
             }
+            uint declared = GetUint32("split.tensors.count", 0);
+            if (declared != 0 && held != declared)
+                throw new InvalidDataException(
+                    $"The {splitCount} files of {Path.Combine(dir, prefix)} hold {held} tensors, not the {declared} that the model has: " +
+                    "they come from different uploads of it. Delete all of them and download the model again.");
         }
 
         /// <summary>The file a tensor's bytes live in: a sibling shard, or this file.</summary>
@@ -455,6 +465,7 @@ namespace TensorSharp.Runtime
                 info.Offset = reader.ReadUInt64();
                 Tensors[info.Name] = info;
             }
+            DropPaddedDimensions();
 
             long pos = reader.Position;
             // The reader ran ahead of what it handed out: the stream is left where the table ends, as a reader a value did.
@@ -467,6 +478,25 @@ namespace TensorSharp.Runtime
                 throw new InvalidDataException($"GGUF general.alignment {alignment} is not a power of 2");
             _tableEnd = pos;
             DataOffset = pos + (alignment - pos % alignment) % alignment;
+        }
+
+        /// <summary>
+        /// Since version 1.3.0 ggml writes four dimensions for every tensor (a matrix as [2048, 256, 1, 1]), where it left out the ones
+        /// at the end before; llama.cpp's quantizer and splitter write through it. In such a file they say nothing about a tensor, so they are
+        /// dropped: a model's tensors have the shapes its architecture is written for whichever version quantized it. In any other
+        /// file a 1 at the end was written on purpose and stays (gguf-py keeps a tensor's own shape: Wan's modulation tables are [dim, 6, 1]).
+        /// </summary>
+        private void DropPaddedDimensions()
+        {
+            const int written = 4;   // GGML_MAX_DIMS
+            foreach (GgufTensorInfo info in Tensors.Values)
+                if (info.Shape.Length != written) return;
+            foreach (GgufTensorInfo info in Tensors.Values)
+            {
+                int used = written;
+                while (used > 1 && info.Shape[used - 1] == 1) used--;
+                if (used < written) info.Shape = info.Shape[..used];
+            }
         }
 
         /// <summary>

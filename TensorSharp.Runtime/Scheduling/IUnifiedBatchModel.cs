@@ -66,6 +66,21 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         int PromptStepsAloneChunk => 0;
 
+        /// <summary>
+        /// The most rows of one request a round of a forward takes, for a model that splits a longer prompt chunk into rounds and
+        /// computes several prompts faster in rounds they share than one after the other: the scheduler hands a step's tokens out
+        /// by it. int.MaxValue (the default) elsewhere: one prompt after the other.
+        /// </summary>
+        int SequenceRoundRows => int.MaxValue;
+
+        /// <summary>
+        /// The most prompt rows a step takes while several requests are in flight, all of theirs together, for a model whose steps
+        /// are bounded by the memory they hold until they end. The scheduler reads it where it deals a step's prompt tokens,
+        /// beside answers or not. int.MaxValue (the default): the scheduler's own budget. (A lone request's prompt:
+        /// <see cref="ISoloPrefillBudgetModel"/>.)
+        /// </summary>
+        int SharedPromptStepRows => int.MaxValue;
+
         /// <summary>Whether <see cref="TryForwardUnifiedGreedy"/> picks the tokens on the device (else it is not offered).</summary>
         bool SupportsUnifiedGreedyIds => false;
 
@@ -135,6 +150,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// (<see cref="SupportsUnifiedRowIO"/>).</summary>
         float[] ForwardUnifiedMediaRows(string requestId, int[] tokens, int start, float[] lastHidden)
             => throw new NotSupportedException("This model's media prompts do not return the final hidden row.");
+
+        /// <summary>What the last step left queued for the device (a recurrent state's commit, held back for the next draft to go
+        /// ahead of it) runs now, and has run when this returns: no step follows soon.</summary>
+        void FinishQueuedWork() { }
 
         /// <summary>One short slice of work the model does while the engine has nothing to run (it prepares what the next
         /// requests would otherwise wait for); the engine calls again while it stays idle and this returns true.</summary>

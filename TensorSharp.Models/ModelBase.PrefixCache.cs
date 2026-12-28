@@ -97,6 +97,13 @@ namespace TensorSharp.Models
             return Math.Max(host, DeviceMemoryDeficitBytes());
         }
 
+        /// <summary><see cref="IPrefixCacheModel.ToleratedMemoryDeficitBytes"/>: half of what a Mac's reserve holds
+        /// (<see cref="UnifiedMemoryReserveBytes"/>), while the device itself has room. The reserve is where macOS is left
+        /// alone, not where it starts to compress: with Qwen4-35B-A3B's 30 GB wired a 48 GB Mac is 0-4 GB below it all day.
+        /// 0 where the device is what is short: that room is needed now.</summary>
+        public long ToleratedMemoryDeficitBytes()
+            => HostMemorySpare() is long spare && spare < 0 && DeviceMemoryDeficitBytes() <= 0 ? UnifiedMemoryReserveBytes() / 2 : 0;
+
         /// <summary>Tests stand in for the host's spare memory (<see cref="UnifiedMemorySpareBytes"/>; null: not measured), so
         /// what a test's prefix cache keeps does not depend on what else the machine runs.</summary>
         internal Func<long?> HostMemorySpareForTests { get; set; }
@@ -142,6 +149,9 @@ namespace TensorSharp.Models
         /// macOS and other programs.</summary>
         protected const long UnifiedMemoryMinReserveBytes = 7_000_000_000L;
 
+        private static long UnifiedMemoryReserveBytes()
+            => Math.Max(UnifiedMemoryMinReserveBytes, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 100 * 15);
+
         /// <summary>
         /// Apple silicon has one memory for the GPU and everything else, and what the GPU reads is
         /// wired, so retained K/V there comes out of the machine itself; past what macOS can give, it
@@ -160,7 +170,7 @@ namespace TensorSharp.Models
                 long available = GgmlBasicOps.HostAvailableMemoryBytes();
                 long ram = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
                 if (available < 0 || ram <= 0) return null;
-                return available - Math.Max(UnifiedMemoryMinReserveBytes, ram / 100 * 15);
+                return available - UnifiedMemoryReserveBytes();
             }
             catch (DllNotFoundException) { return null; }
             catch (EntryPointNotFoundException) { return null; }

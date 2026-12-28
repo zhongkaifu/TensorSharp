@@ -148,6 +148,82 @@ public class RecurrentPromptCheckpointTests
         Assert.Equal(reference.OutputTokens, repeated.OutputTokens);
     }
 
+    // The prompt every retry here has, with a long reply; a request that shares nothing with it.
+    private static SequenceState Again(string id) => new(id, Tokens(), 4096, 8, SamplingConfig.Greedy, cacheScope: "chat", sharedPrefixTokens: 16);
+    private static SequenceState Other(string id, int tokens)
+        => new(id, Enumerable.Range(0, tokens).Select(i => 70 + i % 40).ToList(), 4096, 8, SamplingConfig.Greedy, cacheScope: id);
+
+    private static SchedulerConfig TakingTurns() => new()
+    {
+        BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, StopRepetition = false, PromptTailCheckpointMinTokens = 0,
+    };
+
+    /// <summary>A step computed as the executor does, and its time noted: <paramref name="promptMilliseconds"/>, or 20 ms where it computes
+    /// no prompt.</summary>
+    private static (string Id, int Tokens, bool Prompt)[] Step(ContinuousBatchScheduler scheduler, double promptMilliseconds)
+    {
+        SchedulerOutput output = scheduler.Schedule();
+        Assert.NotEmpty(output.ScheduledWork);
+        foreach (ScheduledSequenceWork work in output.ScheduledWork)
+        {
+            if (work.Sequence.ResumedAtPromptEnd) work.Sequence.AppendOutputToken(1);   // (drawn from the kept logits, and forwarded by this step)
+            work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+            if (work.Sequence.NumComputedTokens >= work.Sequence.NumTotalTokens) work.Sequence.AppendOutputToken(1);
+        }
+        scheduler.NoteStepTime(output, output.ScheduledWork.Exists(work => work.IsPrefill) ? promptMilliseconds : 20);
+        return output.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens, work.IsPrefill)).ToArray();
+    }
+
+    /// <summary>The scheduler takes the prompt with the least left to compute first, and of one sent again nothing is left: it goes before
+    /// a shorter prompt that came earlier. The estimate had looked for a state before the prompt's last token only, found none, and
+    /// counted all 64.</summary>
+    [Fact]
+    public async Task APromptSentAgain_GoesBeforeAShorterOne()
+    {
+        using var engine = new InferenceEngine(new OracleModel(Traits(), 8), TakingTurns());
+        await Run(engine, Request("first"));
+        Assert.Equal(64, engine.RadixCache!.EstimateReusablePrefix(Again("again"), primaryAvailable: false));
+
+        // (The engine has nothing to do, and leaves its scheduler alone.)
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        scheduler.Submit(Other("short", 40));
+        scheduler.Submit(Again("again"));
+        Assert.Equal(new[] { ("again", 1, false), ("short", 40, true) }, Step(scheduler, 20));
+    }
+
+    /// <summary>A prompt sent again has its first token forwarded in a step of prompts that the running answers wait for. They have
+    /// their time after that step as after any other: it had passed for one of theirs, and the next one was the prompts' again.</summary>
+    [Fact]
+    public async Task APromptSentAgain_LeavesTheAnswersTheirTurn()
+    {
+        using var engine = new InferenceEngine(new OracleModel(Traits(), 8), TakingTurns());
+        await Run(engine, Request("first"));
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        scheduler.Submit(Other("answer", 40));
+        Step(scheduler, 20);
+        scheduler.Submit(Other("long", 20_000));
+        Assert.Equal(new[] { ("answer", 1, false) }, Step(scheduler, 350));   // (a twentieth of its own prompt's step is owed to it)
+        PromptsTurn("long");
+        AnswersTurn();
+        PromptsTurn("long");
+        SequenceState again = Again("again");
+        for (int i = 0; i < 9; i++) Assert.Equal(new[] { ("answer", 1, false) }, Step(scheduler, 350));
+        scheduler.Submit(again);
+        PromptsTurn("again", "long");
+        Assert.Equal(64, again.PrefixCacheReusedTokens);
+        AnswersTurn("again");
+        PromptsTurn("long");
+
+        void PromptsTurn(params string[] ids) => Assert.Equal(ids, Step(scheduler, 350).Select(work => work.Id));
+
+        // (Half of the 350 ms, in steps of 20.)
+        void AnswersTurn(params string[] others)
+        {
+            for (int i = 0; i < 9; i++)
+                Assert.Equal(others.Prepend("answer").Select(id => (id, 1, false)), Step(scheduler, 350));
+        }
+    }
+
     /// <summary>A sampled request draws its first token from the kept logits exactly as from the row a
     /// prefill computes: with the same seed a resumed retry, the request that computed the row and a cold
     /// engine all draw the same tokens (and the draws do depend on the seed).</summary>

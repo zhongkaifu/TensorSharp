@@ -1249,7 +1249,7 @@ bool wan_vae_encode(const TSGgmlWanVaeEncodeDesc* d)
     for (ggml_tensor* c : b.cache)
         if (c != nullptr) ggml_build_forward_expand(graph, c);
 
-    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+    ggml_gallocr_t galloc = new_graph_allocator(g_backend);
     if (galloc == nullptr) { set_last_error("WanVaeEncode: gallocr alloc failed."); return false; }
     struct GallocGuard { ggml_gallocr_t g; ~GallocGuard() { if (g) ggml_gallocr_free(g); } } guard{galloc};
     if (!ggml_gallocr_alloc_graph(galloc, graph))
@@ -1422,7 +1422,7 @@ bool wan_vae_decode(const TSGgmlWanVaeDecodeDesc* d)
     // The VAE working set is huge (hundreds of MB per tensor at full resolution);
     // keep it in a dedicated gallocr freed at the end of the call rather than
     // growing the shared reuse gallocr to VAE size permanently.
-    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
+    ggml_gallocr_t galloc = new_graph_allocator(g_backend);
     if (galloc == nullptr) { set_last_error("WanVaeDecode: gallocr alloc failed."); return false; }
     struct GallocGuard { ggml_gallocr_t g; ~GallocGuard() { if (g) ggml_gallocr_free(g); } } guard{galloc};
     if (!ggml_gallocr_alloc_graph(galloc, graph))

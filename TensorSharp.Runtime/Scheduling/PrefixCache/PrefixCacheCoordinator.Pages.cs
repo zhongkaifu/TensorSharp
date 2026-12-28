@@ -162,6 +162,9 @@ internal sealed partial class PrefixCacheCoordinator
         return true;
     }
 
+    /// <summary>The pool's pages that only the cache holds: free for whoever needs them (<see cref="EnsureFreePages"/>).</summary>
+    internal long CachedPages => _tree.Cached.PoolPages;
+
     internal void EnsureFreePages(int needed)
     {
         // Tree references keep cached blocks out of the pool's free queue. Evict

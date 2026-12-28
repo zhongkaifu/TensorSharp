@@ -32,8 +32,8 @@ What the port needed in the runtime: `EmitLayerPrologue` (a layer's addition to 
 per-op layers do not implement), `FamilySpeculationRefusal`, a state factory (`CreateDeviceGdnState`; the PLE
 layer's state adds the conv history and the n-gram history, the latter as floats in a tensor so copies and
 prefix checkpoints carry it), `attention.recurrent_layers`, and `Sqr`/`Sqrt`/`Clamp` in the tensor executors.
-One trap: a replayable step is emitted twice when its signature misses the cache (the signature pass, then the
-recording), so hashing a step must use the history as of its start (the state keeps one level of undo).
+One trap: a step can be emitted more than once (a retry, or a ranked step whose signature misses the cache: the signature
+pass, then the recording), so hashing a step must use the history as of its start (the state keeps one level of undo).
 
 **Host experts (§2.5, first half).** `GraphOp.MoeHostExperts` runs a layer's routed experts from host memory at a
 pause in the program (GGML: the native `HostMoeSegment` seam, with a registered accelerator tier running the
@@ -217,13 +217,13 @@ first lines, 2 runs each, 2026-11-11):
 Both answer the retrieval questions correctly, and the first 64 tokens match one of `Qwen4ExpModel`'s two runs
 (its runs differ from each other). The selection costs 0.2-0.5 s of a 3.6K prompt and about 4% of decode at that
 length. The rest of the prompt gap is not QSA: the runtime emits the GDN layers and the hyper connections as ggml
-ops, where `Qwen4ExpModel` encodes TensorSharp's Metal prompt kernels between graph segments (`tsm_gdn_prompt`,
-`tsm_hc_read`, `tsm_hc_prompt`). At 1.8K tokens, where expert reads dominate, the two are even (4.6-5.1 s against
+ops, where `Qwen4ExpModel` encodes TensorSharp's Metal prompt kernels between graph segments (the delta-net recurrence, the
+hyper-connection read, the scatter and the stream mix). At 1.8K tokens, where expert reads dominate, the two are even (4.6-5.1 s against
 5.1-5.2 s).
 
-The runtime now runs them too, as fused regions the GGML executor serves on Metal (unified-execution.md, "Device
-operations on GGML"): the delta-net mixer (`GraphFusion.DeltaNetPrompt`, `tsm_gdn_prompt`) and every half-layer's
-hyper-connection read (`GraphFusion.HcRead`, `tsm_hc_read`), and its prompt attention reads the F16 cache over a window
+The runtime now runs them too, as fused regions the GGML executor serves on Metal (unified-execution.md, "A prompt's own
+nodes on ggml_metal"): the delta-net mixer (`GraphFusion.DeltaNetPrompt`, `tsm_gdn_prompt`) and every half-layer's
+hyper-connection read (`GraphFusion.HcRead`), and its prompt attention reads the F16 cache over a window
 padded to 64 rows, as `Qwen4ExpModel`'s does (ggml-metal's tensor-API flash attention). Same prompt, interleaved runs:
 
 | step | runtime prompt | `Qwen4ExpModel` |
@@ -233,8 +233,9 @@ padded to 64 rows, as `Qwen4ExpModel`'s does (ggml-metal's tensor-API flash atte
 | + hyper-connection read | 6.07-6.40 s | 5.71-6.24 s |
 | + padded F16 attention | 5.79-5.85 s | 5.69-5.83 s |
 
-Decode at that length is 24.2 against 24.6 tok/s. Left: the scatter and the stream mix (`tsm_hc_prompt`), which
-`Qwen4ExpModel` runs in place in its span's residual region.
+Decode at that length is 24.2 against 24.6 tok/s. (Since 2026-12-25 the reads and writes of a prompt's hyper-connections and
+its dense products run on the tensor API as nodes of the graph, `tsg_step_rows`, and the delta-net recurrence there in
+blocks of 16 rows, `tsg_gdn_blocks`.)
 
 Decode and verify rows past the budget pass the selection's width to the attention (`AttentionKvMax`, ggml's
 `ggml_flash_attn_ext_set_n_kv_max`), so ggml-metal attends only the selected cells: at 14,769 tokens decode went
@@ -246,12 +247,13 @@ selection's mask (919 ms of a 2,480-row chunk's synchronized node time at 14.8K 
 
 A prompt chunk's attention past the budget now does too: the GGML builder lowers a flash attention that carries the
 selection's width, at prompt width and over a window `tsm::qsa_attn_supported` takes (8K cells on the tensor API),
-to one device operation that compacts the mask into each row's cell list (`tsm_qsa_compact`) and runs `tsm_qsa_attn`
+to one node that compacts the mask into each row's cell list (`tsm_qsa_compact`) and runs `tsm_qsa_attn`
 over those cells. On the synthetic checkpoint it answers within 4.8e-5 of ggml's flash attention under the same mask
 (`SelectedAttentionAnswersAsTheMaskedFlashAttention`, the window threshold lowered by a test hook). At 14,769 tokens
 the prompt takes 24.7-24.8 s against `Qwen4ExpModel`'s 23.5-24.3 s (two interleaved runs each). Decode at that
 length was 22.9-23.0 against 23.7-24.2 tok/s: the runtime pooled every block's indexer key again each step, where
-`Qwen4ExpModel` keeps the pooled keys.
+`Qwen4ExpModel` keeps the pooled keys. (Since 2026-12-25 an M5-class GPU runs a prompt chunk's attention on a node on the
+tensor API at any window, `tsg_metal_prompt_attn.h`; `tsm_qsa_attn` serves the other GPUs, over 12K cells or more.)
 
 The runtime keeps them too now (§2.3): a QSA cache row is [raw key | pooled key], each step pools only the blocks it
 completes (a decode or verify step its last ceil(count / ratio) complete blocks, the same values again, so its graph
@@ -271,6 +273,13 @@ protected virtual int EmitLayerExtras(GraphStep step, int layer, int x);    // P
 ```
 
 The n-gram history (the last `ngram − 1` tokens per request) is slot state. It is snapshot, restored, checkpointed and prefix-cached like the recurrent states, so prefix reuse and speculation rewind it.
+
+On ggml_metal a step's graph starts without its rows, which are read from the table's file while the layers before the one that owns
+PLE run, and those of a prompt's next step are read behind them. Nothing can be read ahead of a prompt's first step: an M5 Pro waited
+176 ms for the rows of 4,096 tokens of new text. A lone prompt therefore computes a first part while the others' rows are read
+(`PromptHeadTokens`, asked by the scheduler): an eighth of its first step, or the tokens that would have a short step of their own at
+its end (up to three eighths). None where a checkpoint's boundary ends the first step before half its size, or where the rows are
+still in memory from an earlier text.
 
 ### 2.5 MoE with host seams and tiers in a program
 

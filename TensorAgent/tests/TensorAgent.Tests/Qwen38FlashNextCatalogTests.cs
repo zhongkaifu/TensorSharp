@@ -14,7 +14,7 @@ using TensorAgent.Core.Settings;
 namespace TensorAgent.Tests;
 
 /// <summary>
-/// Qwen3.8 Flash Next: the catalog's first split GGUF (three shards) and its first entry whose
+/// Qwen3.8 Flash Next: the catalog's first split GGUF (four shards) and its first entry whose
 /// file is larger than the memory of the tier it is offered from, because the engine reads its
 /// n-gram table and most of its experts from the SSD as tokens need them.
 /// </summary>
@@ -22,7 +22,7 @@ namespace TensorAgent.Tests;
 public sealed class Qwen38FlashNextCatalogTests : IDisposable
 {
     private const string Id = "qwen3.8-flash-next-q2kxl";
-    private const string Repo = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-Q2_K_XL/";
+    private const string Repo = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-Q2_K_XL/";
 
     private readonly string _root = Path.Combine(
         Path.GetTempPath(), "tensoragent-q4e-" + Guid.NewGuid().ToString("N"));
@@ -36,7 +36,7 @@ public sealed class Qwen38FlashNextCatalogTests : IDisposable
     private static CatalogModel Model => ModelCatalog.Find(Id)!;
 
     [Fact]
-    public void CatalogPinsTheThreeShardsOfThePublishedFile()
+    public void CatalogPinsTheFourShardsOfThePublishedFile()
     {
         CatalogModel model = Assert.Single(ModelCatalog.BuiltIn, m => m.Id == Id);
         Assert.Equal(CatalogFamily.Qwen38FlashNext, model.Family);
@@ -47,12 +47,14 @@ public sealed class Qwen38FlashNextCatalogTests : IDisposable
 
         (string Name, long Bytes, string Sha)[] expected =
         {
-            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf", 10_946_624,
-                "a4f3b21e77353999829f2f767e9ac21ce9c71d29a74f2cc9eda48c9bf23c8b86"),
-            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf", 49_979_779_296,
-                "2e3bf1ee7d2a04e261e9f342a2d968f696cce5941d082b0e434deb9b1edc12c6"),
-            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf", 28_878_402_944,
-                "ec8c106759fdf4f463039c34c0707718d7d8908d53d892bd4f002e71620803f9"),
+            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf", 10_946_618,
+                "297e174dc185f2bf3ab1856461059cb8a05aa741bc27edf42461cde87e5420af"),
+            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00004.gguf", 49_732_486_272,
+                "a4782511810bb61bd6b3236607a0aad05b1bfa04b90356defd202bb17e7db16d"),
+            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00004.gguf", 1_037_181_344,
+                "4dffc4a1cea7ad484f2d5c711b747840e459b040b636cc8ddaa524d01e60662e"),
+            ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00004-of-00004.gguf", 28_800_138_432,
+                "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"),
         };
         CatalogFile[] weights = model.WeightFiles.ToArray();
         Assert.Equal(expected.Length, weights.Length);
@@ -72,7 +74,7 @@ public sealed class Qwen38FlashNextCatalogTests : IDisposable
         Assert.Equal("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", draft.FileName);
         Assert.Equal(2_786_568_256, draft.Bytes);
         Assert.Equal("5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6", draft.Sha256);
-        Assert.Equal(78_869_128_864, model.TotalBytes);
+        Assert.Equal(79_580_752_666, model.TotalBytes);
         Assert.Equal(model.TotalBytes, model.WeightsBytes);
         Assert.Equal(CatalogModalities.Image | CatalogModalities.Video, model.Modalities);
     }
@@ -85,8 +87,8 @@ public sealed class Qwen38FlashNextCatalogTests : IDisposable
         Assert.DoesNotContain(ModelCatalog.ForDevice(32), m => m.Id == Id);
         Assert.Contains(ModelCatalog.ForDevice(48), m => m.Id == Id);
         // The n-gram table plus the 33 layers' experts the engine offloads on a 48 GiB Mac.
-        Assert.Equal(28_800_138_240 + 31_732_531_200, model.WeightsPagedFromDiskBytes);
-        Assert.Equal(18_336_459_424, model.ResidentWeightsBytes);
+        Assert.Equal(28_800_138_240 + 32_047_104_000, model.WeightsPagedFromDiskBytes);
+        Assert.Equal(18_733_510_426, model.ResidentWeightsBytes);
     }
 
     [Fact]
@@ -108,8 +110,22 @@ public sealed class Qwen38FlashNextCatalogTests : IDisposable
         var paths = new AgentPaths(Path.Combine(_root, "data"), Path.Combine(_root, "cache"));
         var settings = new AppSettings { SelectedModelId = Id };
         Assert.Equal(
-            Path.Combine(paths.ModelsDirectory, Id, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf"),
+            Path.Combine(paths.ModelsDirectory, Id, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf"),
             paths.SelectedModelPath(settings));
+    }
+
+    /// <summary>What an earlier build installed is the three shards of the upload before, in whole; its first shard alone is not the selected model.</summary>
+    [Fact]
+    public void AnEarlierUploadIsSelectedOnlyInWhole()
+    {
+        var paths = new AgentPaths(Path.Combine(_root, "data"), Path.Combine(_root, "cache"));
+        string directory = Path.Combine(paths.ModelsDirectory, Id);
+        Directory.CreateDirectory(directory);
+        CatalogEarlierRelease[] shards = Assert.Single(Model.EarlierWeights);
+        Assert.Equal(78_869_128_864, shards.Sum(shard => shard.Bytes));
+        using (FileStream s = File.Create(Path.Combine(directory, shards[0].FileName))) s.SetLength(shards[0].Bytes);
+        Assert.Equal(Path.Combine(directory, Model.Weights.FileName), paths.SelectedModelPath(new AppSettings { SelectedModelId = Id }));
+        Assert.True(Model.IsWeightsName(shards[0].FileName));
     }
 
     /// <summary>The store counts every shard: the first file alone is not an installed model, and a
@@ -117,9 +133,9 @@ public sealed class Qwen38FlashNextCatalogTests : IDisposable
     [Fact]
     public void TheStoreCallsItInstalledOnlyWithEveryShardComplete()
     {
-        // CatalogPinsTheThreeShardsOfThePublishedFile checks the actual byte counts.
+        // CatalogPinsTheFourShardsOfThePublishedFile checks the actual byte counts.
         // Exercise installation states with small files; SetLength allocates the full
-        // published 79 GB on file systems that do not create sparse files automatically.
+        // published 80 GB on file systems that do not create sparse files automatically.
         CatalogModel model = Model with
         {
             Files = Model.Files.Select((file, index) => file with { Bytes = 64 + index * 16 }).ToArray()

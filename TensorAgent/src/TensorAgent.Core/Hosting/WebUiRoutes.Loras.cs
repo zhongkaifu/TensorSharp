@@ -125,7 +125,7 @@ public static partial class WebUiRoutes
         string? loaded = host.ModelService.LoadedModelPath;
         CatalogModel? loadedModel = host.Catalog.FirstOrDefault(m =>
             string.Equals(Path.GetFileName(Path.GetDirectoryName(loaded)), m.Id, StringComparison.Ordinal)
-            && string.Equals(Path.GetFileName(loaded), m.Weights.FileName, StringComparison.Ordinal));
+            && m.IsWeightsName(Path.GetFileName(loaded)));
         IReadOnlyList<CatalogLora> offered = LoraCatalog.Offered(loadedModel, host.Catalog);
         return new
         {

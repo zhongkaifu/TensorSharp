@@ -26,9 +26,8 @@ namespace TensorSharp.GGML
 
         // The module initializer only registers factories. Read serving options when the host creates the CUDA
         // executor, after the CLI or server has applied its configuration defaults.
-        private readonly bool _fastSlotReset;
-        private readonly bool _lazyRecurrentState;
         private bool _residentStateCopy;
+        private readonly bool _deltaNetSteps;
         private readonly bool _batchDecodeKvStores;
         private readonly bool _batchDenseDecodeAttention;
         private readonly bool _sharedExpertOverlap;
@@ -97,11 +96,12 @@ namespace TensorSharp.GGML
         {
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
-            bool metalGreedyIds = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
+            // On a Mac, whichever way the process runs there: TensorAgent's app is a Mac Catalyst one, which .NET reports as iOS.
+            bool macMetal = metal && (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst());
+            bool metalGreedyIds = macMetal && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
+            bool deltaNetSteps = _deltaNetSteps = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalDeltaNetStepRuns(0));
             if (backend == GgmlBackendType.Cuda)
             {
-                _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
-                _lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
                 _residentStateCopy = Environment.GetEnvironmentVariable("TS_GGML_CUDA_RESIDENT_STATE_COMMIT") != "0";
                 _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1";
                 _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1";
@@ -112,7 +112,7 @@ namespace TensorSharp.GGML
                 _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0";
                 _captureBatchedDecode = Environment.GetEnvironmentVariable("TS_GGML_CUDA_CAPTURE_BATCHED_DECODE") == "1";
             }
-            else if (metal && OperatingSystem.IsMacOS())
+            else if (macMetal)
             {
                 // tsg_metal_decode_attn.mm: the per-sequence ops' values bit for bit, in three kernels a layer.
                 _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0";
@@ -140,6 +140,16 @@ namespace TensorSharp.GGML
                 FreshRowViews = backend == GgmlBackendType.Cpu,
                 // ggml-metal finishes reading a head's recurrent state before writing it.
                 InPlaceStateAlias = metal,
+                // A delta-net layer's step as one kernel (tsg_metal_gdn_step.h), after which a verify window reads the recurrent state
+                // once and saves its scan inputs; a state after each row had been 507 MB a request of Qwen4-35B-A3B at 8 rows.
+                WindowStateInPlace = deltaNetSteps,
+                WindowStateRows = 16,
+                DeltaNetStepRows = deltaNetSteps ? 16 : 0,
+                // The same of the attention (tsg_metal_step_attn.h): a verify of 16 requests' 4-row windows of Qwen4-35B-A3B took 81 ms with
+                // the node and 89 ms with the ops, an 8-row window of one request about 0.8 ms less (M5 Pro).
+                StepAttentionRows = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalStepAttentionRuns(0)) ? 16 : 0,
+                StepExpertRows = macMetal && (GgmlMetalStepKernels.Parts & GgmlMetalStepKernels.Experts) != 0
+                    && MetalStepKernels(GgmlNative.TSGgml_MetalStepKernelsRun) ? 16 : 0,
                 // Metal's concurrency reorder (+8% decode on Qwen 3.5 A3B).
                 ConcurrencyReorder = metal,
                 DecodeWindowRows = metal ? 64 : 256,
@@ -154,6 +164,8 @@ namespace TensorSharp.GGML
                 // (ggml-vulkan: a family opts in, StandardDecoderModel.PadsPromptWindowsOnVulkan.)
                 PaddedCacheAttention = metal || backend == GgmlBackendType.Cuda,
                 BindsHostPointers = true,
+                // (ggml-cuda keeps recordings of a graph's launches; ggml-vulkan's graphs are untested.)
+                RelocatesPlans = metal || backend == GgmlBackendType.Cpu,
                 SeparateDeviceCopies = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // ggml-vulkan's matrix-matrix kernels read F32 operands as F16 on every device with F16 arithmetic (their
                 // F32 shaders are built for devices without it) and refuse an F32 operand request (supports_op); its
@@ -183,19 +195,19 @@ namespace TensorSharp.GGML
                 StructuralCausalMasks = backend switch
                 {
                     GgmlBackendType.Cuda => true,
-                    GgmlBackendType.Metal => OperatingSystem.IsMacOS()
+                    GgmlBackendType.Metal => macMetal
                         && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0"
                         && MetalCausalMasksSupported(),
                     _ => false,
                 },
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
-                // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu,
-                // tsg_metal_gdn.mm): Qwen4-35B-A3B's 16-stream step ran 10,800 kernels on CUDA, most of them each sequence's
-                // own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
-                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || (backend == GgmlBackendType.Metal && OperatingSystem.IsMacOS()),
+                // A delta-net layer's decode step over several sequences as two TensorSharp kernels on CUDA (tsg_cuda_gdn_batch.cu),
+                // as one on Metal (DeltaNetStepRows): Qwen4-35B-A3B's 16-stream step ran 10,800 kernels on CUDA, most of them each
+                // sequence's own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
+                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || deltaNetSteps,
                 BatchedDecodeSlidingWindows = metal,
-                SequenceCacheRows = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0",
+                SequenceCacheRows = macMetal && Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0",
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
                 FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
                 PrefillCausalConvSilu = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CAUSAL_CONV"),
@@ -217,6 +229,23 @@ namespace TensorSharp.GGML
         private static bool CudaFeatureEnabled(string feature)
             => Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}") == "1";
 
+        /// <summary>Whether some of TensorSharp's step kernels run on this Metal device and TS_METAL_STEP_KERNELS takes them, by the
+        /// native library's own answer.</summary>
+        private static bool MetalStepKernels(Func<int> answer)
+        {
+            try
+            {
+                // An executor may be made for a backend this process does not run (its capabilities read beside another's).
+                GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+                return answer() != 0;
+            }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or InvalidOperationException or EntryPointNotFoundException
+                or DllNotFoundException or BadImageFormatException)
+            {
+                return false;
+            }
+        }
+
         private static bool MetalCausalMasksSupported()
         {
             try { return GgmlNative.TSGgml_GraphMetalCausalMasksSupported() != 0; }
@@ -229,20 +258,12 @@ namespace TensorSharp.GGML
 
         public GgmlBackendType Backend { get; }
 
-        public bool CanZeroCachedHostState(bool enabledForModel)
-            => Backend == GgmlBackendType.Cuda && (_fastSlotReset || enabledForModel);
-
-        public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-            => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
-
         /// <summary>ggml-cuda and ggml-vulkan memset a device copy on its own device (ggml_backend_tensor_memset), however many
         /// devices the model spans (a layer split's stages).</summary>
         public bool TryZeroDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-            => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && GgmlBasicOps.TryZeroExistingDeviceCopies(keys, lengths);
+            => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && GgmlBasicOps.TryZeroExistingDeviceCopies(keys, lengths, out _);
 
-        public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
-            => (_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
-                && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
+        public bool TryZeroOwnedHostStorage(Storage storage) => storage is GgmlStorage ggml && ggml.TryZeroHostPages();
 
         public bool CanCopyResidentF32State => _residentStateCopy;
 
@@ -251,6 +272,42 @@ namespace TensorSharp.GGML
             if (!CanCopyResidentF32State || copies.IsEmpty) return false;
             Span<GgmlNative.ResidentF32Copy> native = copies.Length <= 128
                 ? stackalloc GgmlNative.ResidentF32Copy[copies.Length] : new GgmlNative.ResidentF32Copy[copies.Length];
+            if (!TakeResidentCopies(copies, native)) return false;
+            try { return GgmlNative.TryCopyResidentF32State(native); }
+            catch (EntryPointNotFoundException)
+            {
+                _residentStateCopy = false;
+                return false;
+            }
+        }
+
+        private long _deltaNetCommits;
+
+        /// <summary>The commits that <see cref="TryCommitDeltaNetWindows"/> ran, each of any number of windows.</summary>
+        public long DeltaNetCommits => Interlocked.Read(ref _deltaNetCommits);
+
+        public bool CanCommitDeltaNetWindows => _deltaNetSteps;
+
+        /// <summary>On Metal, behind the kernels that ran the windows (tsg_metal_gdn_step.h). A program for them is compiled for every
+        /// sequence, width and kept count: 16 requests' commits were 16 graphs and 4.8 ms of the host's time a cycle.</summary>
+        public bool TryCommitDeltaNetWindows(in DeltaNetShape shape, ReadOnlySpan<DeltaNetWindowCommit> windows,
+            ReadOnlySpan<ResidentF32StateCopy> copies, bool wait)
+        {
+            if (!CanCommitDeltaNetWindows || windows.IsEmpty) return false;
+            var native = new GgmlNative.DeltaNetWindow[windows.Length];
+            for (int i = 0; i < windows.Length; i++)
+            {
+                ref readonly DeltaNetWindowCommit w = ref windows[i];
+                native[i] = new(w.Window, w.State, w.SavedInputs, w.History, w.StateOffset, w.Rows, w.SavedRows, w.Kept);
+            }
+            var moves = new GgmlNative.ResidentF32Copy[copies.Length];
+            if (!TakeResidentCopies(copies, moves) || !GgmlNative.TryCommitDeltaNetWindows(shape, native, moves, wait)) return false;
+            Interlocked.Increment(ref _deltaNetCommits);
+            return true;
+        }
+
+        private static bool TakeResidentCopies(ReadOnlySpan<ResidentF32StateCopy> copies, Span<GgmlNative.ResidentF32Copy> native)
+        {
             for (int i = 0; i < copies.Length; i++)
             {
                 ref readonly ResidentF32StateCopy copy = ref copies[i];
@@ -260,16 +317,18 @@ namespace TensorSharp.GGML
                 native[i] = new(TensorComputePrimitives.GetStoragePointer(copy.Source), TensorComputePrimitives.GetStoragePointer(copy.Target),
                     copy.SourceOffset, copy.TargetOffset, copy.RowBytes, copy.Rows, copy.SourceStride, copy.TargetStride);
             }
-            try { return GgmlNative.TryCopyResidentF32State(native); }
-            catch (EntryPointNotFoundException)
-            {
-                _residentStateCopy = false;
-                return false;
-            }
+            return true;
         }
 
         public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
             => _batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+
+        public bool TakesStepAttention(int headDim, int heads, int kvHeads)
+            => Capabilities.StepAttentionRows > 0 && GgmlNative.TSGgml_MetalStepAttentionTakes(headDim, heads, kvHeads) != 0;
+
+        // The one shape that tsg_step_attn.metal's kernels are written for.
+        public bool TakesStepSelection(int indexDim, int queries, int block)
+            => Capabilities.StepAttentionRows > 0 && (indexDim, queries, block) == (128, 4, 4);
 
         public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
             => _batchDenseDecodeAttention && (Backend == GgmlBackendType.Metal ? heads % kvHeads == 0 : heads == 16)
@@ -349,6 +408,8 @@ namespace TensorSharp.GGML
                 _ => false,
             });
 
+        public int KernelsLeftOut => Backend == GgmlBackendType.Metal ? GgmlNative.TSGgml_MetalKernelsLeftOut() : 0;
+
         public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
             => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);
 
@@ -417,9 +478,9 @@ namespace TensorSharp.GGML
                             break;
                         case GraphNodeKind.Effect: g.Effect(n.Node); break;
                         case GraphNodeKind.Alias: g.Alias(n.Node, n.Srcs[0], n.Bytes, n.Srcs[1]); break;
-                        // A region the backend has a kernel for (Metal's prompt-width delta-net layers) runs as one
-                        // device operation between graph segments, a diffusion-transformer region of a wide program on
-                        // CUDA as the DiT offload's nodes inside the graph; any other builds its ops.
+                        // A region the backend has a kernel for (Metal's prompt-width delta-net layers) is one node of
+                        // the graph, a diffusion-transformer region of a wide program on CUDA the DiT offload's nodes;
+                        // any other builds its ops.
                         case GraphNodeKind.Fused:
                             if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low))
                             {
@@ -643,9 +704,11 @@ namespace TensorSharp.GGML
 
         public void SyncToHost(IntPtr data, long bytes) => GgmlBasicOps.SyncHostBuffer(data, bytes);
 
+        public void FinishQueuedWork() => GgmlBasicOps.HostReadBarrier();
+
         public void Invalidate(IntPtr data) => GgmlBasicOps.InvalidateHostBuffer(data);
 
-        private sealed class Plan : IGraphPlan, IGraphPlanCensus, IGraphStageOutputs
+        private sealed class Plan : IRelocatableGraphPlan, IGraphPlanCensus, IGraphStageOutputs
         {
             private readonly GgmlGraph _graph;
             private readonly GCHandle[] _pins;
@@ -702,6 +765,30 @@ namespace TensorSharp.GGML
                 if (!ran) LastError = GgmlBasicOps.LastNativeError();
                 foreach (object handle in handles) GC.KeepAlive(handle);   // the reads outlive the run
                 return ran;
+            }
+
+            /// <inheritdoc/>
+            public bool RunQueued()
+            {
+                PrepareRun();
+                bool ran = _graph.RunQueued();
+                if (!ran) LastError = GgmlBasicOps.LastNativeError();
+                return ran;
+            }
+
+            /// <inheritdoc/>
+            public bool TryRelocate(IReadOnlyList<Tensor> states)
+            {
+                var data = new IntPtr[states.Count];
+                var bytes = new long[states.Count];
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] = TensorComputePrimitives.GetStoragePointer(states[i]);
+                    bytes[i] = states[i].Storage.ByteLength;
+                }
+                if (_graph.TryRebindStates(data, bytes)) return true;
+                LastError = GgmlBasicOps.LastNativeError();
+                return false;
             }
 
             private int[] _deviceOutputs, _lastKept, _nativeKept = Array.Empty<int>();

@@ -38,6 +38,7 @@ internal sealed class RadixNode
     internal int PinRef;                     // lane pins (M7c) on this node's EndState
     internal long LastAccess, CreatedTick;   // monotonic engine tick (no clock)
     internal int HitCount;
+    internal int Served;                     // requests admitted on this node's end state
     internal EndStatePayload? EndState;      // state after token Depth−1; null = state tombstone
     internal PageRef[]? Pages; internal int PageCount;   // pages whose LAST token lies in this edge (§4.4)
     internal MediaSpanRecord[]? MediaSpans;  // spans whose Start lies in this edge
@@ -109,7 +110,7 @@ internal sealed class RadixNode
     internal void ResetForPool()
     {
         Parent = null; Edge = default; Depth = 0; ScopeIx = 0; Children = default; Flags = NodeFlags.None;
-        LockRef = 0; StateLockRef = 0; PinRef = 0; LastAccess = 0; CreatedTick = 0; HitCount = 0; EndState = null;
+        LockRef = 0; StateLockRef = 0; PinRef = 0; LastAccess = 0; CreatedTick = 0; HitCount = 0; Served = 0; EndState = null;
         if (Pages is not null) Array.Clear(Pages, 0, PageCount);
         PageCount = 0;
         MediaSpanCount = 0;
