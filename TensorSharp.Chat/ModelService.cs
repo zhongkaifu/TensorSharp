@@ -957,6 +957,16 @@ namespace TensorSharp.Server
         /// <summary>The loaded model speaks through the engine now (an LLM with its speech decoder loaded).</summary>
         public bool HasSpeechOutput => SpeechOutputModel is { HasSpeechOutput: true };
 
+        /// <summary>The loaded model when it can judge whether its user has finished speaking, else null.</summary>
+        public virtual TensorSharp.Models.Audio.ISpokenTurnModel SpokenTurnModel
+            => _lifecycle.Model is TensorSharp.Models.Audio.ISpokenTurnModel { JudgesSpokenTurns: true } judge ? judge : null;
+
+        /// <summary>What the loaded model (<see cref="SpokenTurnModel"/>) makes of the user's turn, having heard
+        /// <paramref name="clipPath"/> after it said <paramref name="lastReply"/>.</summary>
+        internal virtual System.Threading.Tasks.Task<TensorSharp.Models.Audio.SpokenTurnState>
+            JudgeSpokenTurnAsync(string clipPath, string language, string lastReply, CancellationToken cancellationToken)
+            => _generation.JudgeSpokenTurnAsync(clipPath, language, lastReply, cancellationToken);
+
         /// <summary>True when the loaded model is a DiffusionGemma block-diffusion model, which is
         /// generated via an iterative denoising sampler instead of the autoregressive engine.</summary>
         public virtual bool IsDiffusionModel => _lifecycle.Model is DiffusionGemmaModel;

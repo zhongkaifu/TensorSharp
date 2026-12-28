@@ -24,6 +24,11 @@
 //                                        time (each must be the same), the text whole or a token every MS milliseconds;
 //                                        with the time to the first samples and the speed. --out writes NAME.wav and the
 //                                        manifest eng/lfm3/speech-whisper.py scores. CASES: [{"name", "text", "lang", "voice"}]
+//   turns  THINKER EAR BACKEND REF.json WAVDIR [--reps N]
+//                                        whether the user has finished speaking, asked on the engine as a live conversation asks it,
+//                                        over the clips WAVDIR/NAME.wav cut where REF.json says, against the project's own answers
+//                                        there: [{"name", "lang", "samples", "said", "p": [finished, unfinished, back-channel,
+//                                        hesitating]}]; how many decisions differ at each threshold it is used with, and the times
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
@@ -36,6 +41,7 @@ using TensorSharp.Models.Lfm3;
 using TensorSharp.Models.Sophon;
 using TensorSharp.Models.Video;
 using TensorSharp.Runtime;
+using TensorSharp.Server;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length < 1) return Usage();
@@ -51,6 +57,8 @@ switch (args[0])
         return Talker(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
     case "speak" when args.Length >= 5:
         return Speak(args[1], args[2], Backend(args[3]), args[4], args.Skip(5).ToArray());
+    case "turns" when args.Length >= 6:
+        return Turns(args[1], args[2], args[3], args[4], args[5], args.Skip(6).ToArray());
     default:
         return Usage();
 }
@@ -67,7 +75,8 @@ static int Usage()
     Console.Error.WriteLine("usage: SophonProbe ear EAR BACKEND OUTDIR WAV... [--reps N]\n       SophonProbe codec EAR BACKEND REFDIR NAME... [--chunk N] [--f16] [--reps N]\n" +
         "       SophonProbe predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]\n" +
         "       SophonProbe talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]\n" +
-        "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]");
+        "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]\n" +
+        "       SophonProbe turns THINKER EAR BACKEND REF.json WAVDIR [--reps N]");
     return 2;
 }
 
@@ -441,4 +450,62 @@ static int Speak(string thinker, string earPath, BackendType backend, string cas
     lock (gpu) speaker.Dispose();
     session.Release();
     return reference == null || good ? 0 : 1;
+}
+
+static int Turns(string thinkerPath, string earPath, string backend, string referencePath, string clips, string[] options)
+{
+    int reps = Option(ref options, "--reps", 1);
+    if (options.Length > 0) return Usage();
+    string work = Directory.CreateTempSubdirectory("sophon-turns-").FullName;
+    try
+    {
+        using var service = new ModelService();
+        service.LoadModel(thinkerPath, earPath, backend);
+        using var reference = System.Text.Json.JsonDocument.Parse(File.ReadAllText(referencePath));
+        var samples = new Dictionary<string, float[]>();
+        var times = new List<double>();
+        var answers = new List<(string Name, double Ours, double Theirs, double OursBack, double TheirsBack)>();
+        double worst = 0, total = 0;
+        foreach (System.Text.Json.JsonElement row in reference.RootElement.EnumerateArray())
+        {
+            string name = row.GetProperty("name").GetString()!, language = row.GetProperty("lang").GetString()!, said = row.GetProperty("said").GetString()!;
+            int count = row.GetProperty("samples").GetInt32();
+            if (!samples.TryGetValue(name, out float[]? all))
+                samples[name] = all = Lfm3AudioPreprocessor.LoadAudio(Path.Combine(clips, name + ".wav"));
+            // The project's server is sent 16-bit samples, cut off rather than rounded, with 0.2 s of silence after the speech.
+            var clip = new float[count + 3200];
+            for (int i = 0; i < count; i++) clip[i] = (int)(Math.Clamp(all[i], -1f, 1f) * 32767f) / 32767f;
+            double[] theirs = row.GetProperty("p").EnumerateArray().Select(p => p.GetDouble()).ToArray();
+            SpokenTurnState state = default;
+            int before = times.Count;
+            for (int rep = 0; rep < reps; rep++)
+            {
+                string path = Path.Combine(work, $"{answers.Count}-{rep}.wav");
+                File.WriteAllBytes(path, Lfm3SpeechAudio.Wav(clip, SophonEar.SampleRate));
+                long start = Stopwatch.GetTimestamp();
+                state = service.JudgeSpokenTurnAsync(path, language, said, default).GetAwaiter().GetResult();
+                times.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            }
+            double[] ours = { state.Finished, state.Unfinished, state.Backchannel, state.Hesitating };
+            double difference = Enumerable.Range(0, 4).Max(i => Math.Abs(ours[i] - theirs[i]));
+            worst = Math.Max(worst, difference);
+            total += difference;
+            answers.Add((name, ours[0], theirs[0], ours[2], theirs[2]));
+            Console.WriteLine($"{name,-12} {count / 16000.0,5:F2}s said={(said.Length > 0 ? 1 : 0)} finished {ours[0]:F3} ({theirs[0]:F3}) back-channel {ours[2]:F3} ({theirs[2]:F3}) " +
+                $"{string.Join("/", times.Skip(before).Select(t => t.ToString("F0")))} ms{(difference > 0.1 ? $"  differs by {difference:F2}" : "")}");
+        }
+        times.Sort();
+        Console.WriteLine($"{answers.Count} questions: largest difference {worst:F3}, mean {total / answers.Count:F4}; " +
+            $"{times[times.Count / 2]:F0} ms median, {times[(int)(times.Count * 0.9)]:F0} ms p90, {times[0]:F0} ms least");
+        foreach (SpokenTurnCheck check in TensorSharp.Models.Sophon.SophonTurns.Policy.Checks)
+            Console.WriteLine($"finished >= {check.Finished:F2}: ours {answers.Count(a => a.Ours >= check.Finished)}, theirs {answers.Count(a => a.Theirs >= check.Finished)}, " +
+                $"different {answers.Count(a => a.Ours >= check.Finished != a.Theirs >= check.Finished)}");
+        Console.WriteLine($"back-channel >= 0.50: ours {answers.Count(a => a.OursBack >= 0.5)}, theirs {answers.Count(a => a.TheirsBack >= 0.5)}, " +
+            $"different {answers.Count(a => a.OursBack >= 0.5 != a.TheirsBack >= 0.5)}");
+        return 0;
+    }
+    finally
+    {
+        Directory.Delete(work, recursive: true);
+    }
 }

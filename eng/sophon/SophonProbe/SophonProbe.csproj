@@ -16,8 +16,8 @@
     <SophonProbeRequireGgmlNative Condition="'$(SophonProbeRequireGgmlNative)' == ''">false</SophonProbeRequireGgmlNative>
   </PropertyGroup>
   <ItemGroup>
-    
     <ProjectReference Include="../../../TensorSharp.Models/TensorSharp.Models.csproj" />
+    <ProjectReference Include="../../../TensorSharp.Chat/TensorSharp.Chat.csproj" />
   </ItemGroup>
   <Target Name="CopyGgmlNativeBinary" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
