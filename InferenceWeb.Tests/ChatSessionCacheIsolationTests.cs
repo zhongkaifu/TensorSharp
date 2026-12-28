@@ -19,8 +19,10 @@ public class ChatSessionCacheIsolationTests
         Assert.NotEqual(shared.ResolveCacheScope(null), shared.ResolveCacheScope(null));
     }
 
+    /// <summary>Conversations that share their states are still conversations: each owns what it computed (who may start from it is the
+    /// engine's matter, RadixHolderEngineTests), named ones and those of the stateless routes.</summary>
     [Fact]
-    public void TrustedShared_IsExplicitAndDoesNotMergeNamedSessions()
+    public void Shared_IsExplicitAndKeepsEachConversationItsScope()
     {
         using var env = new EnvScope();
         env.Set("TS_PREFIX_CACHE_ISOLATION", "shared");
@@ -28,11 +30,8 @@ public class ChatSessionCacheIsolationTests
         using var anotherApi = new ChatSession("other-api", sharedAcrossConversations: true);
         using var namedA = new ChatSession("a");
         using var namedB = new ChatSession("b");
-        string scope = api.ResolveCacheScope(null);
-        Assert.Equal(scope, api.ResolveCacheScope("previous-lineage"));
-        Assert.Equal(scope, api.ResolveCacheScope(null));
-        Assert.NotEqual(scope, anotherApi.ResolveCacheScope(null));
-        Assert.NotEqual(scope, namedA.ResolveCacheScope(null));
+        Assert.Equal("proven-scope", api.ResolveCacheScope("proven-scope"));
+        Assert.Equal(4, new[] { api, api, anotherApi, namedA }.Select(session => session.ResolveCacheScope(null)).Distinct().Count());
         Assert.NotEqual(namedA.ResolveCacheScope(null), namedB.ResolveCacheScope(null));
         Assert.Equal(namedA.ResolveCacheScope(null), namedA.ResolveCacheScope("unrelated"));
         Assert.Contains("TS_PREFIX_CACHE_ISOLATION=shared", ExecutionOptions.FromEnvironment().DescribeOverrides());

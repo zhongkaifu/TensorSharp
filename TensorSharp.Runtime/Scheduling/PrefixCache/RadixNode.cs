@@ -20,6 +20,8 @@ internal enum NodeFlags : byte
     DonationPending = 8,     // EndState moved to an admitting request; invisible to Evaluate; open txn only (I18)
     Retired = 16,            // scope retired while the node was locked: delete on last unlock
     PreemptHold = 32,        // inserted by OnPreempted while its request waits (tier ScopeNewest, §5.11)
+    ServesOthers = 64,       // another conversation started from its end state (tier ScopeNewest)
+    ForOthers = 128,         // its end state was saved for other prompts: before a question, where prompts part (tier Breakpoint)
 }
 
 /// <summary>One radix node: an edge of key elements plus the payloads that end inside or at it.</summary>

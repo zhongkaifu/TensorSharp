@@ -87,6 +87,11 @@ namespace TensorSharp.Runtime.Scheduling
         internal static bool ScopeAllows(string? owner, string? requester)
             => owner == null || requester == null || string.Equals(owner, requester, StringComparison.Ordinal);
 
+        /// <summary>Whether a request may read past the public prefix what another left behind (<see cref="ScopeAllows"/>), or conversations
+        /// share it (<see cref="ExecutionOptions.PrefixCacheIsolation"/>).</summary>
+        private bool MayReadStateOf(string? owner, string? requester)
+            => ScopeAllows(owner, requester) || StepOptions.PrefixCacheIsolation == PrefixCache.IsolationMode.Shared;
+
         /// <summary>The media check of every reuse path: <paramref name="lcp"/> matching
         /// tokens of <paramref name="seq"/> against a cache whose media is
         /// <paramref name="cachedSpans"/>, clamped to the first media span that differs,
@@ -3709,7 +3714,7 @@ namespace TensorSharp.Runtime.Scheduling
             int prefix = DraftContextRegistry.CommonPrefix(kept, seq.TokenAt, known);
             prefix = PromptMediaSpans.ClampReusablePrefix(prefix, seq.MediaSpans, kept.Media, _model.SupportsReuseAcrossMediaSpan,
                 _model.MediaStepPolicy);
-            if (!ScopeAllows(kept.Scope, seq.CacheScope))
+            if (!MayReadStateOf(kept.Scope, seq.CacheScope))
                 prefix = Math.Min(prefix, seq.SharedPrefixTokens);
             prefix = Math.Min(prefix, reused);
             return window == int.MaxValue || prefix > kept.Tokens.Length - window ? prefix : 0;
@@ -4895,7 +4900,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (!_liveCacheValid || _liveCacheSeq == null) return "another sequence took the cache";
             if (_liveCacheSeq.CacheBreakpoints != null || seq.CacheBreakpoints != null)
                 return "a request with explicit cache breakpoints does not continue the live cache";
-            if (!ScopeAllows(_liveCacheSeq.CacheScope, seq.CacheScope) && seq.NumComputedTokens > seq.SharedPrefixTokens)
+            if (!MayReadStateOf(_liveCacheSeq.CacheScope, seq.CacheScope) && seq.NumComputedTokens > seq.SharedPrefixTokens)
                 return "the live cache belongs to another conversation";
             if (seq.NumComputedTokens <= 0) return "nothing was claimed";
             if (_liveCacheLen < seq.NumComputedTokens)
@@ -5094,7 +5099,7 @@ namespace TensorSharp.Runtime.Scheduling
                     && _liveCacheSeq != null
                     && _liveCacheSeq.CacheBreakpoints == null
                     && seq.CacheBreakpoints == null
-                    && (ScopeAllows(_liveCacheSeq.CacheScope, seq.CacheScope)
+                    && (MayReadStateOf(_liveCacheSeq.CacheScope, seq.CacheScope)
                         || seq.NumComputedTokens <= seq.SharedPrefixTokens)
                     && seq.NumComputedTokens > 0
                     && ClampReuseToMedia(seq.NumComputedTokens, seq, _liveCacheSeq.MediaSpans) == seq.NumComputedTokens

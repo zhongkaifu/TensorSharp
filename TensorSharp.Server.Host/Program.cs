@@ -226,6 +226,9 @@ TensorSharp.Runtime.Speculative.SpeculationOptions speculationOptions;
 try
 {
     ServerOptionsBuilder.ApplyPrefixCacheCliFlag(args);
+    // Translate --prefix-cache-isolation into TS_PREFIX_CACHE_ISOLATION, which the engine and the chat sessions read
+    // (and refuse an unknown inherited value now, before a model loads).
+    ServerOptionsBuilder.ApplyPrefixCacheIsolationCliFlag(args);
     // Translate --redis-url into TS_RESPONSES_STORE_REDIS_URL, which backs the Responses
     // API store with Redis.
     redisFlagsApplied = ServerOptionsBuilder.ApplyRedisCliFlags(args);

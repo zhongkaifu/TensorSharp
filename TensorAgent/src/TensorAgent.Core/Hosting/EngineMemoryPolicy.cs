@@ -1,6 +1,7 @@
 using System;
 using TensorAgent.Core.Catalog;
 using TensorAgent.Core.Settings;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace TensorAgent.Core.Hosting;
 
@@ -56,10 +57,36 @@ public static class EngineMemoryPolicy
     public const string KvHolderPoolMaxVariable = "TS_KV_HOLDER_POOL_MAX";
     public const string RetainedFusedCacheMaxVariable = "TS_RETAINED_FUSED_CACHE_MAX";
 
+    /// <summary>Who starts from what a chat computed. Everybody, unless the variable says otherwise: the app has one user, so a
+    /// document read in one chat need not be read again in the next. (A server keeps its conversations apart by default, where
+    /// how soon an answer starts would tell one user what another has sent.)</summary>
+    public const string PrefixCacheIsolationVariable = PrefixCacheIsolationOption.EnvironmentVariable;
+
     public const int KvInitialTokens = 2048;
     public const int KvGenerationReserveMax = 1024;
     public const int KvHolderPoolMax = 0;
     public const int RetainedFusedCacheMax = 1;
+
+    /// <summary>
+    /// How many states of finished turns the engine keeps for later ones (<see cref="RetainedFusedCacheMaxVariable"/>) under the lean
+    /// budget: a phone one; a desktop as many as a sixteenth of its memory holds of a <see cref="KeptStateTokens"/>-token
+    /// conversation, at most <see cref="KeptStatesMax"/>. A chat leaves two or three, so with one, a chat gone back to was read
+    /// again from its start and a document read in one chat was of no use to the next. A model that needs gigabytes a
+    /// conversation (Qwen3.8 27B) still keeps one. Where macOS has no memory to spare the engine drops the oldest whatever this
+    /// says (<c>PrefixCacheCoordinator.RelieveHostMemoryDeficit</c>).
+    /// </summary>
+    /// <param name="deviceMemoryGB">The machine's memory; 0: the least the entry is offered on.</param>
+    public static int KeptStates(CatalogModel model, DeviceClass device, int deviceMemoryGB = 0)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        if (device != DeviceClass.Desktop || model.KvBytesPerToken <= 0) return RetainedFusedCacheMax;
+        double budget = Math.Max(deviceMemoryGB, model.MinDeviceMemoryGB) * 1e9 / 16;
+        return (int)Math.Clamp(budget / ((double)model.KvBytesPerToken * KeptStateTokens), RetainedFusedCacheMax, KeptStatesMax);
+    }
+
+    public const int KeptStatesMax = 8;
+    /// <summary>The agent's shared prompt (7.2K tokens) and somewhat more of a conversation or a document.</summary>
+    public const int KeptStateTokens = 16_384;
 
     /// <summary>
     /// The K/V cache precisions the Settings screen offers, widest first.
@@ -135,7 +162,8 @@ public static class EngineMemoryPolicy
             or CatalogFamily.Lfm3;
 
     /// <summary>Apply the context and the independent KV memory policy before model construction.</summary>
-    public static int Apply(CatalogModel model, AppSettings? settings, DeviceClass device = DeviceClass.Phone)
+    /// <param name="deviceMemoryGB">See <see cref="KeptStates"/>.</param>
+    public static int Apply(CatalogModel model, AppSettings? settings, DeviceClass device = DeviceClass.Phone, int deviceMemoryGB = 0)
     {
         ArgumentNullException.ThrowIfNull(model);
 
@@ -170,7 +198,10 @@ public static class EngineMemoryPolicy
         Environment.SetEnvironmentVariable(KvInitialTokensVariable, lean ? KvInitialTokens.ToString() : null);
         Environment.SetEnvironmentVariable(KvGenerationReserveMaxVariable, lean ? KvGenerationReserveMax.ToString() : null);
         Environment.SetEnvironmentVariable(KvHolderPoolMaxVariable, lean ? KvHolderPoolMax.ToString() : null);
-        Environment.SetEnvironmentVariable(RetainedFusedCacheMaxVariable, lean ? RetainedFusedCacheMax.ToString() : null);
+        int kept = KeptStates(model, device, deviceMemoryGB);
+        Environment.SetEnvironmentVariable(RetainedFusedCacheMaxVariable, lean ? kept.ToString() : null);
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(PrefixCacheIsolationVariable)))
+            Environment.SetEnvironmentVariable(PrefixCacheIsolationVariable, PrefixCacheIsolationOption.Name(IsolationMode.Shared));
 
         Console.WriteLine(
             $"TensorAgent: engine budget for {model.Id} -- context {(context > 0 ? context.ToString() : "from GGUF")}, " +
@@ -180,7 +211,7 @@ public static class EngineMemoryPolicy
                 : $" (setting; this entry asks for {model.KvCacheDtype})")
             + (lean
                 ? $"; caches start at {KvInitialTokens} tokens, pre-reserve at most {KvGenerationReserveMax} of reply, "
-                  + $"{RetainedFusedCacheMax} finished conversation kept, {KvHolderPoolMax} parked"
+                  + $"at most {kept} state(s) of finished turns kept, {KvHolderPoolMax} parked"
                 : "; desktop budget: the engine's defaults size the caches and what is kept for reuse"));
 
         return context;

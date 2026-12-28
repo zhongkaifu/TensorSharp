@@ -61,7 +61,7 @@ internal sealed class PrefixTreeOptions
     public int ScopedEndStateLeavesMax { get; init; } = 4;             // TS_RETAINED_FUSED_CACHE_MAX; 0 = unlimited
     public bool BatchedPagedEnabled { get; init; }
     public int MinCloneTokens { get; init; }                           // DEC-13; 0 = always clone
-    public bool BranchSnapshots { get; init; }                         // M7d
+    public bool BranchSnapshots { get; init; }                         // tell where a prompt leaves what was computed before (BranchPosition)
     public bool ComputeBlockedByScope { get; init; }                   // O2 sampling decided by the caller
     public bool TrackReceipts { get; init; }                           // ReceiptLedger (Debug and tests)
 #if DEBUG
@@ -116,7 +116,8 @@ internal sealed class PrefixTree
     private ResourceVector _optionCap;
     private long _scopeQuota = long.MaxValue;
     private int _scopedEndStates, _publicEndStates, _nativeSlots, _primaryResidents;
-    private readonly int[] _matchStack = new int[MatchPlan.MaxTrailEnds + 1];
+    private readonly int[] _matchStack = new int[MatchPlan.MaxSharedTrailEnds + 1];
+    private readonly List<(RadixNode Node, int Length)> _branches = new();
     private int[] _order = new int[256];                 // pre-sized: probes stay allocation-free (BG-15)
     private RadixNode[] _bfs;
     private RadixNode[] _scratch = new RadixNode[64];
@@ -230,7 +231,8 @@ internal sealed class PrefixTree
     /// <summary>
     /// Pure match (§5.2): walks public and own-scope children from the root. Where both a public and
     /// an own-scope child match, both paths are followed (up to <see cref="MatchPlan.MaxTrailEnds"/>),
-    /// so a shared public branch never hides a longer own-scope branch. No mutation, no allocation.
+    /// so a shared public branch never hides a longer own-scope branch. Where conversations share their
+    /// states, those of every scope are followed (<see cref="ExpandEveryScope"/>). No mutation, no allocation.
     /// </summary>
     internal void Match(in MatchRequest r, MatchPlan plan)
     {
@@ -254,6 +256,11 @@ internal sealed class PrefixTree
     /// <see cref="AddTrail"/> pushes an entry only when <c>d + len &lt; limit</c>.</remarks>
     private void ExpandInto(in MatchRequest r, MatchPlan plan, RadixNode node, int d, int prev, int limit, ref int stackCount)
     {
+        if (r.AnyScope)
+        {
+            ExpandEveryScope(r, plan, node, d, prev, limit, ref stackCount);
+            return;
+        }
         long e = r.Key[d];
         RadixNode? pub = node.Children.Find(0, e);
         RadixNode? own = r.ScopeIx != 0 ? node.Children.Find(r.ScopeIx, e) : null;
@@ -272,6 +279,38 @@ internal sealed class PrefixTree
         }
         if (lenPub > 0) AddTrail(plan, pub!, d, lenPub, prev, limit, ref stackCount);
         if (lenOwn > 0) AddTrail(plan, own!, d, lenOwn, prev, limit, ref stackCount);
+    }
+
+    /// <summary><see cref="ExpandInto"/> where every conversation's states may serve the request. Each conversation keeps what it
+    /// computed under its own scope, so a text several have read is there several times: all of those paths are followed, or, past the
+    /// search budget, the longest (of one length the last used) and among them the longest that ends in a state. (Behind a text the
+    /// one with its state is a little shorter than those of the conversations whose questions begin with the same word.)</summary>
+    private void ExpandEveryScope(in MatchRequest r, MatchPlan plan, RadixNode node, int d, int prev, int limit, ref int stackCount)
+    {
+        long e = r.Key[d];
+        _branches.Clear();
+        foreach (RadixNode child in node.Children)
+        {
+            if (child.Edge[0] != e) continue;
+            int len = MediaVerify(child, d, KeyCompare.CommonPrefixLength(child.Edge, 0, r.Key, d, limit - d), r.Spans);
+            if (len > 0) _branches.Add((child, len));
+        }
+        if (_branches.Count == 0)
+        {
+            if (prev >= 0) plan.TrailEnds.Add(prev);
+            return;
+        }
+        int room = Math.Max(1, MatchPlan.MaxSharedTrailEnds - plan.TrailEnds.Count - stackCount);
+        if (_branches.Count > room)
+        {
+            plan.SearchCapped = true;
+            _branches.Sort(static (x, y) => x.Length != y.Length ? y.Length.CompareTo(x.Length) : y.Node.LastAccess.CompareTo(x.Node.LastAccess));
+            int state = _branches.FindIndex(static branch => branch.Length == branch.Node.Edge.Length && branch.Node.EndState is not null);
+            if (state >= room) _branches[room - 1] = _branches[state];
+            _branches.RemoveRange(room, _branches.Count - room);
+        }
+        foreach ((RadixNode child, int len) in _branches) AddTrail(plan, child, d, len, prev, limit, ref stackCount);
+        _branches.Clear();
     }
 
     private void AddTrail(MatchPlan plan, RadixNode c, int d, int len, int prev, int limit, ref int stackCount)
@@ -445,11 +484,11 @@ internal sealed class PrefixTree
             MarkShorter(plan, b, best);
             MarkShorter(plan, c, best);
         }
-        if (_options.BranchSnapshots && Caps.Truncation == TruncationKind.None && structural - plan.Length >= 256)
+        if (_options.BranchSnapshots && structural - plan.Length >= SequenceState.MinRelatedPrefixTokens)
         {
             ClampReasons ignored = ClampReasons.None;
-            int bp = Rules.ClampAligned(structural, r, _options.BlockSize, ref ignored);
-            plan.BranchPosition = bp > plan.Length ? bp : 0;
+            int branch = Rules.ClampAligned(structural, r, SequenceState.RelatedPrefixStep, ref ignored);
+            plan.BranchPosition = branch - plan.Length >= SequenceState.MinRelatedPrefixTokens ? branch : 0;
         }
         if (_options.ComputeBlockedByScope)
             plan.BlockedByScope = ComputeBlockedByScope(r, plan);
@@ -544,7 +583,7 @@ internal sealed class PrefixTree
             if (best.IsValid && length < best.Length) break;
             bool primary = c.EndState!.Kind == EndStateKind.PrimaryResident;
             plan.CandidateCount++;
-            if (!ResumabilityRules.Permitted(c.ScopeIx, length, r.ScopeIx, publicCap))
+            if (!ResumabilityRules.Permitted(c.ScopeIx, length, r.ScopeIx, publicCap, r.AnyScope))
             {
                 SetDeclineIfNone(plan, primary ? CandidateKind.PrimaryResident : CandidateKind.EndState, SourceDecline.NotPermitted);
                 continue;
@@ -574,7 +613,7 @@ internal sealed class PrefixTree
                 continue;
             }
             CandidateKind kind = primary ? CandidateKind.PrimaryResident : CandidateKind.EndState;
-            MaterializeMode mode = DonationDecision(c, length, primary, waiting);
+            MaterializeMode mode = DonationDecision(c, length, primary, waiting, r.ScopeIx);
             if (mode == MaterializeMode.None)
             {
                 SetDeclineIfNone(plan, kind, SourceDecline.DonateOnlyShared);
@@ -622,7 +661,7 @@ internal sealed class PrefixTree
                         if (pi >= pages.Length || pages[pi].PageIndex != p) { stop = true; break; }   // absent
                         sawPage = true;
                         PageRef page = pages[pi];
-                        if (pageEnd > structural || !ResumabilityRules.Permitted(node.ScopeIx, pageEnd, r.ScopeIx, publicCap)
+                        if (pageEnd > structural || !ResumabilityRules.Permitted(node.ScopeIx, pageEnd, r.ScopeIx, publicCap, r.AnyScope)
                             || !Rules.RouteCanRead(page.Store, mode, r.Route))
                         { stop = true; break; }
                         sawReadable = true;
@@ -709,7 +748,7 @@ internal sealed class PrefixTree
                 }
                 foreach (RadixNode child in d.Children)
                 {
-                    if (child.ScopeIx != 0 && child.ScopeIx != r.ScopeIx) continue;
+                    if (child.ScopeIx != 0 && child.ScopeIx != r.ScopeIx && !r.AnyScope) continue;
                     if (tail > budget) break;          // never visited: the loop caps at budget (no queue growth)
                     EnsureBfs(tail + 1);
                     _bfs[tail++] = child;
@@ -729,7 +768,7 @@ internal sealed class PrefixTree
 
     private Candidate QualifyTruncation(in MatchRequest r, MatchPlan plan, RadixNode d, int target, int publicCap, IWaitingPlanView? waiting, ref ClampReasons clamps)
     {
-        if (!ResumabilityRules.Permitted(d.ScopeIx, target, r.ScopeIx, publicCap))
+        if (!ResumabilityRules.Permitted(d.ScopeIx, target, r.ScopeIx, publicCap, r.AnyScope))
         {
             SetDeclineIfNone(plan, CandidateKind.TruncatedEndState, SourceDecline.NotPermitted);
             return default;
@@ -832,13 +871,15 @@ internal sealed class PrefixTree
             ? !PrimarySurvivesDecline
             : Caps.EndState == EndStateSupport.DonateOnly && requestScope == x.ScopeIx;
 
-    /// <summary>Conditions (a)-(f). For a PrimaryResident, (e) reads <c>Caps.PrimaryResident</c>. (f) is waived
-    /// where holding to it keeps nothing worth keeping (<see cref="SlackWaived"/>).</summary>
+    /// <summary>Conditions (a)-(g). For a PrimaryResident, (e) reads <c>Caps.PrimaryResident</c>. (f) is waived
+    /// where holding to it keeps nothing worth keeping (<see cref="SlackWaived"/>), and (g), that a conversation's state is taken by
+    /// its own next turn alone and only copied for another's, where the primary goes at the next step whoever has it.</summary>
     internal bool DonationConditionsHold(RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1)
     {
         if (x.Children.Count != 0) return false;                                              // (a)
         if (x.LockRef != 0 || x.StateLockRef != 0 || x.PinRef != 0) return false;             // (b)
         if (x.ScopeIx == 0) return false;                                                     // (c)
+        if (requestScope >= 0 && x.ScopeIx != requestScope && !(primary && !PrimarySurvivesDecline)) return false;   // (g)
         if (primary ? !Caps.PrimaryResident                                                   // (e)
                     : Caps.EndState != EndStateSupport.DonateOnly && Caps.EndState != EndStateSupport.CopyAndDonate)
             return false;
@@ -889,6 +930,7 @@ internal sealed class PrefixTree
 
     private int ComputeBlockedByScope(in MatchRequest r, MatchPlan plan)
     {
+        if (r.AnyScope) return 0;
         int best = 0;
         for (int t = 0; t < plan.TrailEnds.Count; t++)
         {
@@ -939,6 +981,16 @@ internal sealed class PrefixTree
         if (x is not null && !ReferenceEquals(x, anchor)) Touch(x);
         Version++;
         return IssueReceipt(anchor, x);
+    }
+
+    /// <summary>Another conversation started from <paramref name="n"/>'s end state: a text several of them read. By last use it now
+    /// competes with the states conversations go on from. Among those that a conversation left on its way it went first, however often
+    /// it was read, once as many conversations as the cache keeps states for had asked one question each.</summary>
+    internal void NoteServesOthers(RadixNode n)
+    {
+        if ((n.Flags & NodeFlags.ServesOthers) != 0) return;
+        n.Flags |= NodeFlags.ServesOthers;
+        Relink(n);
     }
 
     /// <summary>Path lock only, anchored at <paramref name="anchor"/> (publication and durable lock moves).</summary>
@@ -1813,6 +1865,22 @@ internal sealed class PrefixTree
         Array.Clear(_newestEnd);
     }
 
+    /// <summary>Adds the <paramref name="count"/> most recently used states that prompts other than their conversation's next one start
+    /// from (<see cref="NodeFlags.ForOthers"/>, <see cref="NodeFlags.ServesOthers"/>) to <paramref name="into"/>.</summary>
+    internal void CollectForOthers(int count, List<RadixNode> into)
+    {
+        for (; count > 0; count--)
+        {
+            RadixNode? newest = null;
+            foreach (RadixNode n in _keyIndex.Values)
+                if (n.ScopeIx != 0 && (n.Flags & (NodeFlags.ForOthers | NodeFlags.ServesOthers)) != 0 && !Scopes[n.ScopeIx].Retired
+                    && (newest is null || n.LastAccess > newest.LastAccess) && !into.Contains(n))
+                    newest = n;
+            if (newest is null) return;
+            into.Add(newest);
+        }
+    }
+
     /// <summary>Adds what the conversation that ends at <paramref name="leaf"/> continues from to <paramref name="into"/>: the
     /// leaf's state, which the next turn extends, and the nearest one before it that is the conversation's own (the end of the
     /// last prompt), which the next turn goes back to where the chat template drops the last answer's reasoning.</summary>
@@ -2406,10 +2474,10 @@ internal sealed class PrefixTree
         {
             ScopeRecord rec = Scopes[n.ScopeIx];
             if ((ReferenceEquals(rec.NewestLeaf, n) && rec.Active && rec.Bytes.TotalBytes <= _scopeQuota)
-                || (n.Flags & NodeFlags.PreemptHold) != 0)
+                || (n.Flags & (NodeFlags.PreemptHold | NodeFlags.ServesOthers)) != 0)
                 return EvictionTier.ScopeNewest;
         }
-        if ((n.Flags & NodeFlags.EndsAtBreakpoint) != 0) return EvictionTier.Breakpoint;
+        if ((n.Flags & (NodeFlags.EndsAtBreakpoint | NodeFlags.ForOthers)) != 0) return EvictionTier.Breakpoint;
         return EvictionTier.Ordinary;
     }
 

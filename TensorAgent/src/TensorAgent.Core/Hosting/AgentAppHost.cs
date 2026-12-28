@@ -3075,7 +3075,7 @@ public sealed class AgentAppHost : IDisposable
                     }
                     WaitForTheEngineToStop();
 
-                    EngineMemoryPolicy.Apply(model, settings, Paths.DeviceClass);
+                    EngineMemoryPolicy.Apply(model, settings, Paths.DeviceClass, Paths.DeviceMemoryGB);
 
                     // Every load, not only the one at startup: a diffusion model reads where its
                     // companions are when it is constructed, and switching from one to another at

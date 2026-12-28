@@ -53,10 +53,11 @@ internal sealed class ResumabilityRules
             throw new ArgumentException("Deferred primary conversion requires a live primary and convertible holder end states.", nameof(caps));
     }
 
-    /// <summary><c>Permitted(node, L) := node.ScopeIx == r.ScopeIx or (node.ScopeIx == 0 and L ≤ publicCap)</c>.</summary>
+    /// <summary><c>Permitted(node, L) := node.ScopeIx == r.ScopeIx or (node.ScopeIx == 0 and L ≤ publicCap)</c>, or any node where
+    /// conversations share their states (<see cref="MatchRequest.AnyScope"/>).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool Permitted(int nodeScopeIx, int length, int requestScopeIx, int publicCap) =>
-        nodeScopeIx == 0 ? length <= publicCap : nodeScopeIx == requestScopeIx;
+    internal static bool Permitted(int nodeScopeIx, int length, int requestScopeIx, int publicCap, bool anyScope = false) =>
+        anyScope || (nodeScopeIx == 0 ? length <= publicCap : nodeScopeIx == requestScopeIx);
 
     /// <summary>
     /// Clamp(x): the match limit (K6/K7), spans are atomic (M4), and no reuse past the first span

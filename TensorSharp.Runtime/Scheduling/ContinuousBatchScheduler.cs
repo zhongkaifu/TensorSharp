@@ -206,10 +206,8 @@ namespace TensorSharp.Runtime.Scheduling
                         Boundary(boundary);
             }
             if (_radixCache != null)
-            {
-                Boundary(_radixCache.AutomaticCheckpointBoundary(seq));
-                Boundary(_radixCache.PromptTailCheckpointBoundary(seq));
-            }
+                foreach (int boundary in _radixCache.PrivateCheckpointBoundaries(seq))
+                    Boundary(boundary);
             int extended = stop - start;
             return !cutIsBoundary && extended - want <= Math.Min(TinyPrefillRemainder, want / 8) && extended <= tokenBudget
                 ? extended : want;
@@ -238,7 +236,7 @@ namespace TensorSharp.Runtime.Scheduling
             }
             if (_radixCache != null)
             {
-                foreach (int boundary in new[] { _radixCache.AutomaticCheckpointBoundary(seq), _radixCache.PromptTailCheckpointBoundary(seq) })
+                foreach (int boundary in _radixCache.PrivateCheckpointBoundaries(seq))
                     if (boundary > start && boundary < start + want)
                         want = boundary - start;
             }
@@ -740,11 +738,11 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>
         /// Requests that arrive together often have a long public prefix in common (sub-agents behind one set of tools, a burst of
-        /// chats behind one system prompt), and one of them is to compute it: a running prompt that has yet to, or the first of
-        /// them in the order. The waiters among <paramref name="prompts"/> that start from what such a one computes are taken out
-        /// until it has, and it learns the boundary where it did not declare it. Without this, four requests cut the step in four
-        /// and computed the same thousand tokens twice, and sixteen would read a system prompt 256 tokens at a time. A running
-        /// prompt others wait for goes where the first of them would (then true: the order has changed).
+        /// chats behind one system prompt) or, where conversations share their states, a document, and one of them is to compute it: a
+        /// running prompt that has yet to, or the first of them in the order. The waiters among <paramref name="prompts"/> that start
+        /// from what such a one computes are taken out until it has, and it learns the boundary where it did not declare it. Without
+        /// this, four requests cut the step in four and computed the same thousand tokens twice, and sixteen would read a system prompt
+        /// 256 tokens at a time. A running prompt others wait for goes where the first of them would (then true: the order has changed).
         /// </summary>
         private bool HoldBackSharedPrefixes(List<PromptWork> prompts)
         {
@@ -762,13 +760,12 @@ namespace TensorSharp.Runtime.Scheduling
                 if (prompts[i].Waiter == null) continue;
                 SequenceState? producer = null;
                 int length = 0;
-                if (seq.SharedPrefixTokens > 0)
-                    foreach (SequenceState candidate in producers)
-                    {
-                        int pending = related ? _radixCache!.PendingSharedPrefix(seq, candidate, Start, Peek)
-                            : _running.ContainsKey(candidate.RequestId) && _radixCache!.CanSharePendingPublicCheckpoint(seq, candidate, Peek(seq)) ? 1 : 0;
-                        if (pending > length) (producer, length) = (candidate, pending);
-                    }
+                foreach (SequenceState candidate in producers)
+                {
+                    int pending = related ? _radixCache!.PendingSharedPrefix(seq, candidate, Start, Peek)
+                        : _running.ContainsKey(candidate.RequestId) && _radixCache!.CanSharePendingPublicCheckpoint(seq, candidate, Peek(seq)) ? 1 : 0;
+                    if (pending > length) (producer, length) = (candidate, pending);
+                }
                 if (producer == null)
                 {
                     producers.Add(seq);
@@ -784,7 +781,8 @@ namespace TensorSharp.Runtime.Scheduling
                     moved = true;
                 }
                 prompts.RemoveAt(i--);
-                if (related && producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens))
+                if (related && (length > producer.SharedPrefixTokens ? producer.LearnPrivateBoundary(length)
+                        : producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens)))
                     _logger.LogInformation(
                         "{EngineRequestId} takes a checkpoint after the {Length} prompt tokens it has in common with {Waiting}, which waits for it.",
                         producer.RequestId, length, seq.RequestId);

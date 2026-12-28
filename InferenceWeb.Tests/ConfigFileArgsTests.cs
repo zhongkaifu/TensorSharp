@@ -111,6 +111,8 @@ public class ConfigFileArgsTests : IDisposable
         "model", "mmproj", "backend", "max-tokens", "max-context", "host", "port", "urls", "no-webui",
         "embeddings", "embedding-threads", "embedding-context-size",
         "no-prefix-cache",
+        // PrefixCacheIsolationOption.Flag: server-only.
+        "prefix-cache-isolation",
         // Consumed by TelemetryCliFlags in Program.cs before ServerOptionsBuilder runs.
         "otel-endpoint",
         "temperature", "top-k", "top-p", "min-p", "seed", "stop", "sampling-precedence",

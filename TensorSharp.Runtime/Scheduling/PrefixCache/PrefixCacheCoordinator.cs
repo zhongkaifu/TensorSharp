@@ -2,6 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -77,13 +78,21 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // with another. (A family that cannot cut one back has a state that short only where a caller asked for it.)
             MinCloneTokens = capabilities.Truncation == TruncationKind.None ? 0 : capabilities.MinRetainTokens,
             BatchedPagedEnabled = !options.BatchedPathDisabled,
+            BranchSnapshots = true,
             PayloadValidator = this,
             QuerySpareBytes = _cacheModel.QuerySpareBytes,
             QueryAllSpareBytes = _cacheModel.QuerySpareBytes,
             HostRamBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
         });
         _cacheModel.AttachPrefixCache(this);
+        if (ConversationsShare && capabilities is { EndState: EndStateSupport.DonateOnly, Pages: PageSupport.None })
+            _logger.LogWarning("Prefix cache: {Model} keeps no copies of a conversation's state, so conversations share nothing although TS_PREFIX_CACHE_ISOLATION=shared.",
+                model.GetType().Name);
     }
+
+    /// <summary>Whether a request may start from what any conversation computed (<see cref="IsolationMode.Shared"/>). A state stays its
+    /// conversation's all the same: its own next turn takes it, another's request copies it.</summary>
+    internal bool ConversationsShare => _options().PrefixCacheIsolation == IsolationMode.Shared;
 
     internal PrefixTree Tree => _tree;
     internal int RequestCount => _requests.Count;
@@ -130,8 +139,11 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             var span = media[i];
             spans[i] = MediaSpanRecord.FromContentId(span.Start, span.End, span.ContentId);
         }
-        ScopeId scope = sequence.CacheScope is null ? ScopeId.NewFresh() : ScopeOf(sequence.CacheScope);
-        int scopeIx = _tree.InternScope(scope, sequence.CacheScope is null ? ScopeKind.Unscoped : ScopeKind.Session);
+        // Pages stay with the conversation that computed them, and one that goes on from them adds its own to its own path, where the
+        // ones before are missing. Where pages are all there is and conversations share them, they are on one path for all.
+        bool everyones = sequence.CacheScope is not null && _tree.Caps.EndState == EndStateSupport.None && ConversationsShare;
+        ScopeId scope = sequence.CacheScope is null ? ScopeId.NewFresh() : everyones ? s_everyone : ScopeOf(sequence.CacheScope);
+        int scopeIx = _tree.InternScope(scope, sequence.CacheScope is null ? ScopeKind.Unscoped : everyones ? ScopeKind.Shared : ScopeKind.Session);
         var key = RadixKeyBuilder.BuildPrompt(sequence.PromptTokens, spans, _tree.KeyPool);
         _requests.Add(sequence, new RequestKey(key, scopeIx, spans));
         _tree.NoteRequests(scopeIx, 1, 0);
@@ -217,7 +229,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         if (!_model.CanPrefillMediaAfterReusedPrefix(sequence.PromptTokens.Count) && sequence.MediaSpans.Count > 0)
             limit = Math.Min(limit, CheckpointsSupported ? sequence.SharedPrefixTokens : 0);
         return new MatchRequest(key, sequence.PromptTokens.Count, GetScope(sequence), sequence.SharedPrefixTokens,
-            Math.Max(0, limit), GetSpans(sequence), route, PrimaryAvailable, promptEnd);
+            Math.Max(0, limit), GetSpans(sequence), route, PrimaryAvailable, promptEnd, ConversationsShare);
     }
 
     /// <summary>The admission plan of the model's requests under <paramref name="options"/> (the executor's step plans run
@@ -249,6 +261,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     {
         RequiresSoleAdmission = false;
         LastSource = null;
+        sequence.BranchBoundary = 0;
         TryRestoreCheckpoint(sequence);
         if (TryPlanPromptEnd(sequence, _plan))
         {
@@ -292,8 +305,27 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             _plan.Reset();
             LastDeclineReason = "the live cache is not continued for a request with explicit cache breakpoints";
         }
+        sequence.BranchBoundary = BranchToKeep(sequence, _plan);
         return _plan.Length;
     }
+
+    /// <summary>
+    /// Where <paramref name="sequence"/>, looked up as <paramref name="plan"/>, keeps a state because its prompt leaves what was computed
+    /// before it there. A state that resumes only where it was saved is of no use to a text two prompts have in common (a document with
+    /// another question, a conversation whose last message was edited) unless one was saved at the end of that text: the first two
+    /// compute it, those after them start behind it. 0 where <paramref name="sequence"/> starts nearly there, and inside its public
+    /// prefix, where <see cref="SequenceState.LearnPublicBoundary"/> does the same.
+    /// </summary>
+    private int BranchToKeep(SequenceState sequence, MatchPlan plan)
+        => plan.BranchPosition > sequence.SharedPrefixTokens && plan.BranchPosition >= _tree.Caps.MinRetainTokens
+            && plan.BranchPosition - Math.Max(plan.Length, sequence.SharedPrefixTokens)
+                >= Math.Max(SequenceState.MinRelatedPrefixTokens, _promptTailCheckpointMinTokens)
+            && KeepsPrivateCheckpoints(sequence) && KeepsMoreThanAConversationLeaves
+            ? plan.BranchPosition : 0;
+
+    /// <summary>A conversation leaves up to three states behind (where its prompt parted from others, at its prompt's end and at its
+    /// reply's). With room for no more in the whole cache, the first of them would be gone before anyone could read it.</summary>
+    private bool KeepsMoreThanAConversationLeaves => _tree.Options.ScopedEndStateLeavesMax is 0 or > 3;
 
     /// <summary>
     /// Whether a checkpoint at the very end of <paramref name="sequence"/>'s prompt keeps the prompt's
@@ -396,21 +428,31 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// subsequently match and materialize the published payload through the tree.</summary>
     internal bool CanSharePendingPublicCheckpoint(SequenceState sequence, SequenceState producer, int reusableLength = 0)
     {
-        if (!PublicCheckpointsEnabled || !CheckpointsSupported
-            || PredictRoute() != ExpectedRoute.PerSequenceFused
-            || sequence.SharedPrefixTokens <= 0 || sequence.FirstScheduledAt is not null || sequence.NumComputedTokens != 0
+        if (!CheckpointsSupported || PredictRoute() != ExpectedRoute.PerSequenceFused
+            || sequence.FirstScheduledAt is not null || sequence.NumComputedTokens != 0
             || sequence.PrefixCacheReusedTokens != 0 || ReferenceEquals(sequence, producer)
             || producer.Status != SequenceStatus.Running)
             return false;
 
-        foreach (int length in producer.PublicCheckpointBoundaries)
-        {
-            if (length <= reusableLength || length <= producer.NumComputedTokens
-                || length > sequence.SharedPrefixTokens || !producer.IsPublicCheckpointBoundary(length)) continue;
-            if (MatchesPublicPrefix(sequence, producer, length)) return true;
-        }
+        if (PublicCheckpointsEnabled && sequence.SharedPrefixTokens > 0)
+            foreach (int length in producer.PublicCheckpointBoundaries)
+            {
+                if (length <= reusableLength || length <= producer.NumComputedTokens
+                    || length > sequence.SharedPrefixTokens || !producer.IsPublicCheckpointBoundary(length)) continue;
+                if (HaveInCommon(sequence, producer, length)) return true;
+            }
+        if (MayReadPrivateStatesOf(sequence, producer))
+            foreach (int length in PrivateCheckpointBoundaries(producer))
+                if (length > reusableLength && length > producer.NumComputedTokens && length < sequence.PromptTokens.Count
+                    && HaveInCommon(sequence, producer, length)) return true;
         return false;
     }
+
+    /// <summary>Whether <paramref name="sequence"/> could start from a state <paramref name="producer"/> keeps past its public prefix:
+    /// both belong to one conversation (two branches of an agent's), or conversations share.</summary>
+    private bool MayReadPrivateStatesOf(SequenceState sequence, SequenceState producer)
+        => sequence.CacheScope is not null && sequence.CacheBreakpoints is null && KeepsPrivateCheckpoints(producer)
+           && (ConversationsShare || string.Equals(sequence.CacheScope, producer.CacheScope, StringComparison.Ordinal));
 
     /// <summary>Whether a request can start from the checkpoint of a public prefix that another one is still computing.</summary>
     internal bool SharesPendingPrefixes => PublicCheckpointsEnabled && CheckpointsSupported && PredictRoute() == ExpectedRoute.PerSequenceFused;
@@ -455,12 +497,13 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     }
 
     /// <summary>
-    /// The public prefix that <paramref name="producer"/>, which runs or is admitted ahead of <paramref name="sequence"/>, computes
+    /// The prefix that <paramref name="producer"/>, which runs or is admitted ahead of <paramref name="sequence"/>, computes
     /// for both of them in time for the second to start from its checkpoint (<see cref="SharesPendingPrefixes"/>); 0 where there is
     /// none. Either the longest boundary of the producer's that both prompts have in common or, where they agree for at least
     /// <see cref="SequenceState.MinRelatedPrefixTokens"/> tokens more, a boundary there, which the producer has yet to learn
-    /// (<see cref="SequenceState.LearnPublicBoundary"/>): <paramref name="sequence"/>'s whole public prefix, or a multiple of
-    /// <see cref="SequenceState.RelatedPrefixStep"/>.
+    /// (<see cref="SequenceState.LearnPublicBoundary"/>, <see cref="SequenceState.LearnPrivateBoundary"/>):
+    /// <paramref name="sequence"/>'s whole public prefix, or a multiple of <see cref="SequenceState.RelatedPrefixStep"/>. Of their
+    /// public prefixes, or of the whole prompts where the second may read the first's own states.
     /// </summary>
     /// <param name="start">How many leading tokens the producer has computed or finds in the cache.</param>
     /// <param name="reusable">How many leading tokens of <paramref name="sequence"/> the cache serves.</param>
@@ -468,8 +511,10 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     {
         if (sequence.FirstScheduledAt is not null || sequence.NumComputedTokens != 0 || sequence.PrefixCacheReusedTokens != 0)
             return 0;
-        int common = Math.Min(sequence.SharedPrefixTokens, producer.SharedPrefixTokens);
-        // (No boundary past a picture is looked for: MatchesPublicPrefix says when one there is the same.)
+        bool whole = MayReadPrivateStatesOf(sequence, producer);
+        int common = whole ? Math.Min(sequence.PromptTokens.Count, producer.PromptTokens.Count) - Math.Max(1, _tree.Caps.MinTailPrefillTokens)
+            : Math.Min(sequence.SharedPrefixTokens, producer.SharedPrefixTokens);
+        // (No boundary past a picture is looked for: HaveInCommon says when one there is the same.)
         foreach (MediaSpanRecord span in GetSpans(sequence)) common = Math.Min(common, span.Start);
         if (common <= producer.NumComputedTokens) return 0;
         common = KeyCompare.CommonPrefixLength(GetKey(sequence), GetKey(producer), common);
@@ -477,16 +522,23 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         int declared = 0;
         foreach (int length in producer.PublicCheckpointBoundaries)
             if (length <= common && producer.IsPublicCheckpointBoundary(length)) declared = length;
+        if (whole)
+            foreach (int length in PrivateCheckpointBoundaries(producer))
+                if (length <= common) declared = Math.Max(declared, length);
         int further = producer.CacheBreakpoints is not null ? 0
             : common == sequence.SharedPrefixTokens ? common : common - common % SequenceState.RelatedPrefixStep;
         if (Math.Max(declared, further) <= producer.NumComputedTokens) return 0;
 
         int from = start(producer), have = reusable(sequence);
         int pending = further - Math.Max(declared, have) >= SequenceState.MinRelatedPrefixTokens && have <= from ? further : declared;
-        return pending > Math.Max(from, have) && MatchesPublicPrefix(sequence, producer, pending) ? pending : 0;
+        // (What the producer keeps as public serves a request of another conversation only as far as that one's own public prefix goes.)
+        if (pending <= producer.SharedPrefixTokens && !ConversationsShare) pending = Math.Min(pending, sequence.SharedPrefixTokens);
+        return pending > Math.Max(from, have) && HaveInCommon(sequence, producer, pending) ? pending : 0;
     }
 
-    private bool MatchesPublicPrefix(SequenceState sequence, SequenceState producer, int length)
+    /// <summary>Whether the two prompts are the same up to <paramref name="length"/>, their pictures and sounds too, and
+    /// <paramref name="sequence"/> could start there.</summary>
+    private bool HaveInCommon(SequenceState sequence, SequenceState producer, int length)
     {
         var request = BuildRequest(sequence, ExpectedRoute.PerSequenceFused);
         if (_tree.Rules.ClampLength(length, request) != length) return false;
@@ -520,6 +572,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         LockReceipt receipt = _tree.Acquire(_plan);
         try
         {
+            if (_plan.PayloadNode is { ScopeIx: not 0 } source && source.ScopeIx != GetScope(sequence)) _tree.NoteServesOthers(source);
             if (_plan.Kind == CandidateKind.Pages)
             {
                 if (!TryAdoptPages(sequence, _plan, receipt)) return false;
@@ -656,8 +709,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// their existing meaning.</summary>
     internal int AutomaticCheckpointBoundary(SequenceState sequence)
     {
-        if (!CheckpointsSupported || !RetentionEnabled || sequence.CacheScope is null
-            || sequence.CacheBreakpoints is not null)
+        if (!KeepsPrivateCheckpoints(sequence))
             return 0;
         int length = sequence.PromptTokens.Count;
         if (_tree.Caps.Truncation == TruncationKind.None && !PromptEndKeepsLogits(sequence))
@@ -722,6 +774,61 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         return length > first ? length : 0;
     }
 
+    /// <summary>Whether <paramref name="sequence"/> leaves states of its own past its public prefix.</summary>
+    private bool KeepsPrivateCheckpoints(SequenceState sequence)
+        => CheckpointsSupported && RetentionEnabled && sequence.CacheScope is not null && sequence.CacheBreakpoints is null;
+
+    /// <summary>
+    /// The checkpoint before a prompt's question (<see cref="SequenceState.QuestionTokens"/>), where conversations share their states and
+    /// the one at the prompt's end does not go back that far (a recurrence goes back nowhere, a sliding window as far as its ring has
+    /// rows to spare): the next one to ask about the same document starts there. Kept behind <see cref="MinSharedTextTokens"/> tokens
+    /// nothing else covers; it costs a step of its own and a copy of the state. 0 for none. (Without it the second question computes the
+    /// document once more and leaves a state for the third: <see cref="BranchToKeep"/>.)
+    /// </summary>
+    internal int QuestionCheckpointBoundary(SequenceState sequence)
+    {
+        if (sequence.QuestionTokens == 0 || !ConversationsShare || !KeepsPrivateCheckpoints(sequence) || !KeepsMoreThanAConversationLeaves)
+            return 0;
+        int length = sequence.PromptTokens.Count - (sequence.QuestionTokens is { } question ? question + QuestionJoinTokens : UnknownQuestionTokens);
+        length -= length % SequenceState.RelatedPrefixStep;
+        int covered = Math.Max(Math.Max(sequence.SharedPrefixTokens, sequence.PrefixCacheReusedTokens), sequence.BranchBoundary);
+        if (sequence.AwaitedBoundaries is { Count: > 0 } awaited) covered = Math.Max(covered, awaited[^1]);
+        if (length - covered < MinSharedTextTokens) return 0;
+        if (_tree.Caps.Truncation != TruncationKind.None && _model.CanTruncateKVCache(sequence.PromptTokens.Count, length)) return 0;
+        if (sequence.MediaSpans.Count == 0) return length;
+        if (!_tree.Caps.ReuseAcrossMediaSpan || !_model.CanPrefillMediaAfterReusedPrefix(sequence.PromptTokens.Count)) return 0;
+        foreach (PromptMediaSpan span in sequence.MediaSpans)
+            if (span.Start < length && length < span.End) return 0;
+        return length;
+    }
+
+    /// <summary>What a text must have to be kept for other conversations. Qwen4-35B-A3B computes so much in 0.65 s on an M5 Pro, where the
+    /// step of its own that a state behind it takes adds 0.05 s to the first prompt.</summary>
+    internal const int MinSharedTextTokens = 2048;
+
+    /// <summary>A question's length where the caller cannot tell: most are shorter, and computing so much of a document again takes less
+    /// than 0.1 s there.</summary>
+    internal const int UnknownQuestionTokens = 256;
+
+    /// <summary>The words around the place where a text and a question meet become other tokens with another question.</summary>
+    private const int QuestionJoinTokens = 4;
+
+    /// <summary>Where past its public prefix <paramref name="sequence"/> leaves states of its own while its prompt is computed, in no
+    /// order: a step has to end at each of them.</summary>
+    internal IEnumerable<int> PrivateCheckpointBoundaries(SequenceState sequence)
+    {
+        if (AutomaticCheckpointBoundary(sequence) is > 0 and var end) yield return end;
+        if (PromptTailCheckpointBoundary(sequence) is > 0 and var tail) yield return tail;
+        if (QuestionCheckpointBoundary(sequence) is > 0 and var question) yield return question;
+        if (sequence.BranchBoundary > 0) yield return sequence.BranchBoundary;
+        foreach (int awaited in sequence.AwaitedBoundaries) yield return awaited;
+    }
+
+    /// <summary>Whether the state <paramref name="sequence"/> keeps at <paramref name="length"/> is there for other prompts than its
+    /// conversation's next one.</summary>
+    private bool IsForOthers(SequenceState sequence, int length)
+        => length == sequence.BranchBoundary || sequence.AwaitedBoundaries.Contains(length) || length == QuestionCheckpointBoundary(sequence);
+
     /// <summary>Prompt-end checkpoints waiting for the step after their prompt's (<see cref="CapturePending"/>): the
     /// sequence, its length then and its prompt's last logits as they were.</summary>
     private readonly List<(SequenceState Sequence, int Length, float[]? Logits)> _pendingPromptEnds = new();
@@ -778,8 +885,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         if (!CheckpointsSupported) return;
         int length = sequence.NumComputedTokens;
         bool publicBoundary = sequence.IsPublicCheckpointBoundary(length);
-        bool automaticBoundary = length == AutomaticCheckpointBoundary(sequence) || length == PromptTailCheckpointBoundary(sequence);
-        bool explicitBoundary = false;
+        bool automaticBoundary = false, explicitBoundary = false;
+        foreach (int boundary in PrivateCheckpointBoundaries(sequence)) automaticBoundary |= boundary == length;
         if (sequence.CacheBreakpoints is not null)
         {
             foreach (int boundary in sequence.CacheBreakpoints)
@@ -811,7 +918,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         RadixNode node = _tree.Insert(captureKey, length, GetScope(sequence),
             publicBoundary ? length : sequence.SharedPrefixTokens,
             explicitBoundary ? NodeFlags.EndsAtBreakpoint
-                : length == sequence.PromptTokens.Count ? NodeFlags.PromptEnd : NodeFlags.None,
+                : length == sequence.PromptTokens.Count ? NodeFlags.PromptEnd
+                : IsForOthers(sequence, length) ? NodeFlags.ForOthers : NodeFlags.None,
             GetSpans(sequence));
         if (node.EndState is not null) return;
         string key = _tree.MintKey();
@@ -1131,6 +1239,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     private static ScopeId ScopeOf(string cacheScope)
         => ScopeId.FromHex(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheScope)).AsSpan(0, 16)));
 
+    private static readonly ScopeId s_everyone = ScopeOf("every conversation");
+
     internal void Drain()
     {
         bool hadInvalidations = _invalidated.Count > 0;
@@ -1176,7 +1286,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// bytes, oldest first, short of the public prefixes and of what runs again within moments: what <paramref name="next"/>
     /// reads and, while the shortage is one the machine can stand
     /// (<see cref="IPrefixCacheModel.ToleratedMemoryDeficitBytes"/>), what the <see cref="LiveConversations"/> most recently
-    /// used conversations continue from; past that, what <paramref name="next"/> goes on with, or where it starts a new
+    /// used conversations continue from and as many states that others start from (<see cref="PrefixTree.CollectForOthers"/>: the
+    /// document people ask about); past that, what <paramref name="next"/> goes on with, or where it starts a new
     /// conversation, what the most recently used one does (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical
     /// pressure keeps too). The memory is the machine's, so every byte class counts: host K/V first, then recurrent state, device
     /// K/V and native slots. True when the tree changed.</summary>
@@ -1199,7 +1310,9 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         {
             _keep.Clear();
             if (next is not null) PrefixTree.AddPlanned(next, _keep);
-            _tree.CollectConversations(LiveConversations(), _keep);
+            int live = LiveConversations();
+            _tree.CollectConversations(live, _keep);
+            _tree.CollectForOthers(live, _keep);
         }
         // Where everything cached is about to be read again, idle scratch stays too: the next step would allocate it again.
         if (deficit > tolerated || _tree.HoldsBeyond(EvictionTier.ScopeNewest, _keep))
@@ -1219,7 +1332,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                 _keep.Clear();
                 if (next is not null) PrefixTree.AddPlanned(next, _keep);
                 // (A new chat reads a public prefix, which stays in any case: that keeps no conversation.)
-                if (!_keep.Exists(n => n.ScopeIx != 0) && _tree.MostRecentScopeNewestLeaf() is { } live) PrefixTree.AddConversation(live, _keep);
+                if (!_keep.Exists(n => n.ScopeIx != 0) && _tree.MostRecentScopeNewestLeaf() is { } last) PrefixTree.AddConversation(last, _keep);
                 EvictForDeficit(deficit - tolerated, start);
             }
             Drain();

@@ -9,7 +9,7 @@ using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace InferenceWeb.Tests.PrefixCache;
 
-/// <summary>§5.3.4: each of the conditions (a)-(f) failing alone.</summary>
+/// <summary>§5.3.4: each of the conditions (a)-(g) failing alone.</summary>
 public class DonationDecisionTests
 {
     private static (PrefixTree Tree, int Scope, RadixNode X, KeyRope Key) Setup(EndStateSupport support = EndStateSupport.CopyAndDonate)
@@ -180,6 +180,36 @@ public class DonationDecisionTests
         RadixNode z = Tk.Put(c, Tk.Key(c, Tk.Seq(1, 80)), 60, sc);
         Assert.False(c.DonationConditionsHold(z, 23, primary: false, waiting: null, requestScope: sc));
         Assert.Equal(MaterializeMode.CloneEndState, c.DonationDecision(z, 23, primary: false, waiting: null, requestScope: sc));
+    }
+
+    /// <summary>Where conversations share their states each keeps its own all the same: another's request copies it.</summary>
+    [Fact]
+    public void G_AnotherConversationsRequest_Clones()
+    {
+        (PrefixTree t, int s, RadixNode x, _) = Setup();
+        int other = Tk.Scope(t);
+        KeyRope key = Tk.Key(t, Tk.Cat(Tk.Seq(1, 40), Tk.Seq(900, 5)));
+        MatchPlan plan = Tk.Plan(t, Tk.Req(key, other, p: 8, anyScope: true));
+        Assert.Same(x, plan.PayloadNode);
+        Assert.Equal(MaterializeMode.CloneEndState, plan.Mode);
+        Assert.False(t.DonationConditionsHold(x, 40, primary: false, waiting: null, requestScope: other));
+        Assert.Equal(MaterializeMode.DonateEndState, Tk.Plan(t, Tk.Req(key, s, p: 8, anyScope: true)).Mode);
+    }
+
+    /// <summary>A primary that would be converted for the one that waits is another conversation's too. One that the next step replaces
+    /// whoever has it goes to the request that can use it.</summary>
+    [Theory]
+    [InlineData(true, nameof(MaterializeMode.ConvertPrimaryThenClone))]
+    [InlineData(false, nameof(MaterializeMode.KeepPrimary))]
+    public void G_LeavesAPrimaryThatNothingKeeps(bool kept, string expected)
+    {
+        PrefixTree t = Tk.Tree(Tk.Caps(endState: kept ? EndStateSupport.CopyAndDonate : EndStateSupport.None,
+                                       truncation: TruncationKind.None, pages: PageSupport.None, adoptPrimary: kept));
+        int s = Tk.Scope(t);
+        KeyRope key = Tk.Key(t, Tk.Seq(1, 50));
+        Tk.Put(t, key, 40, s, payload: Tk.Primary(t));
+        Assert.Equal(expected, Tk.Plan(t, Tk.Req(key, Tk.Scope(t), anyScope: true)).Mode.ToString());
+        Assert.Equal(MaterializeMode.KeepPrimary, Tk.Plan(t, Tk.Req(key, s, anyScope: true)).Mode);
     }
 
     [Fact]

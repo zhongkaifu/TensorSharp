@@ -64,7 +64,8 @@ internal readonly record struct MatchRequest(
     MediaSpanRecord[] Spans,
     ExpectedRoute Route,                     // from ExecutionPlanner.PredictAdmissionRoute (§7.3)
     bool PrimaryAvailable,                   // running == 0 && no scheduled work this step
-    bool PromptEnd = false);                 // an end state that kept the prompt's last logits may end AT len (K6 waived)
+    bool PromptEnd = false,                  // an end state that kept the prompt's last logits may end AT len (K6 waived)
+    bool AnyScope = false);                  // every conversation's states may serve it, by copy (IsolationMode.Shared)
 
 /// <summary>One matched node on a trail: <c>Matched</c> elements of its edge, starting at <c>StartDepth</c>.</summary>
 internal readonly record struct TrailEntry(RadixNode Node, int StartDepth, int Matched, int Prev)
@@ -123,6 +124,9 @@ internal sealed class MatchPlan
 {
     internal const int MaxTrailEnds = 16;
 
+    /// <summary>The same for a request every conversation's states may serve: a text many of them hold is on a path of each.</summary>
+    internal const int MaxSharedTrailEnds = 64;
+
     public long Version;
     public CandidateKind Kind; public MaterializeMode Mode; public int Length;
     public RadixNode? AnchorParent; public int AnchorOffset;  // where Acquire splits (node + offset in its edge)
@@ -131,7 +135,7 @@ internal sealed class MatchPlan
     public int PageCount;                                    // pages [0, PageCount) on the trail
     public int Structural;                                   // LCP over permitted nodes
     public int PublicCap, PublicTokens;
-    public int BranchPosition;                               // P13 hint (0 = none)
+    public int BranchPosition;                               // where the prompt leaves what was computed before, well past the reuse (0 = not)
     public int BlockedByScope;                               // O2 (sampled; never influences the plan)
     public ClampReasons Clamps;
     public SourceDecline EndStateDecline, PageDecline, PrimaryDecline, TruncationDecline;   // real reasons for O1

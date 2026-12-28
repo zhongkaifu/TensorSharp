@@ -9,6 +9,7 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
 using TensorSharp.AgentHost.Skills;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 using TensorSharp.Server.Hosting;
 
 namespace TensorSharp.Server.Host.Hosting
@@ -145,6 +146,14 @@ namespace TensorSharp.Server.Host.Hosting
                     "startup latency matters more than first-token latency, or to rule a restored state out while " +
                     "diagnosing a wrong answer.",
                     "--no-prefix-cache"),
+                new OptionHelp(PrefixCacheIsolationOption.Flag + " <mode>",
+                    "Who starts from what a conversation computed past the shared system prompt and tools. lineage: only " +
+                    "that conversation's own later requests. strict: on the stateless API routes nobody at all. shared: " +
+                    "every request whose prompt begins the same, so a document asked about in another conversation is not " +
+                    "computed again. How soon an answer starts then tells whether someone sent the same text before: use " +
+                    "shared where everyone may know that, such as a server of your own. Default: lineage " +
+                    "(TS_PREFIX_CACHE_ISOLATION env var overrides).",
+                    PrefixCacheIsolationOption.Flag + " shared"),
             }),
             ("Compute backend", new[]
             {

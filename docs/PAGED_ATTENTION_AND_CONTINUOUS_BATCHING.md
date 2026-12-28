@@ -714,7 +714,9 @@ messages plus tool declarations). State produced by another scope is reused only
 to that public prefix: through the shared-prefix checkpoint, which is cloned, or by
 rewinding the live cache to exactly that prefix (the only public reuse a model without
 checkpoints has, e.g. GLM-5.2 / GLM-5.3 (`glm-dsa`) on the native executor; the new request's prefill would overwrite that cache
-anyway, and a checkpoint is preferred where one exists). Another conversation's retained
+anyway, and a checkpoint is preferred where one exists). That is the default; a server may let
+its conversations share what they compute (see
+[Conversations that share](#conversations-that-share)). Another conversation's retained
 holder is never adopted, rewound into or moved away from its owner, its live cache is
 never continued past the public prefix, and pages past the public prefix belong to
 their scope (the Radix tree keeps the scope on its nodes). A scoped request never clones a
@@ -746,7 +748,8 @@ reuses only tokens it sent itself, but `cached_tokens` then reflects how far its
 prompt matches that conversation's later turns: whole pages on a page family, the
 last few tokens of a holder on Gemma 4, further on models whose states
 rewind by position (DeepSeek V4.1). Clients that need strict isolation use a Web UI / TensorAgent
-`sessionId`; the stateless APIs have no per-request cache key yet.
+`sessionId`; the stateless APIs have no per-request cache key yet. (`--prefix-cache-isolation strict`
+gives each of their requests a scope of its own.)
 
 **Media identity.** Each image, video frame (pair) and audio clip is identified by the
 SHA-256 of its bytes. Base64 attachments (OpenAI `image_url`, Responses
@@ -794,6 +797,50 @@ sliding window) tokens or fewer too. Rewinds on a wrapped ring are still refused
 The admission log names what served each request - `radix pages`, `radix end state`,
 `radix batched end state` or `radix primary cache` - with token counts, and when a
 request reused nothing, the first specific reason a source declined.
+
+#### Conversations that share
+
+`--prefix-cache-isolation` (`TS_PREFIX_CACHE_ISOLATION`) says who starts from what a conversation
+computed past the public prefix:
+
+| Mode | Who |
+|---|---|
+| `lineage` (default) | the conversation's own later requests |
+| `strict` | a named chat session's own next turn; on the stateless API routes nobody |
+| `shared` | every request whose prompt begins with the same tokens |
+
+How soon an answer starts, and `cached_tokens`, tell whether the text before a question was sent to
+this server earlier. Under `shared` everyone who may send it requests can find that out about
+everyone else's. It is for a server whose users may know, such as one person's own. TensorAgent has
+one user and sets it.
+
+Each conversation still owns what it computes. What another one starts from is copied, never
+handed over, and the states of a conversation that has ended leave the cache in the same order as
+before. Requests with LoRA adapters or explicit cache breakpoints neither read nor leave a state.
+
+**A state has to be there where the texts part.** A model that rewinds (attention only; a sliding
+window as far as its ring has rows to spare) goes back from the state at a prompt's end, and pages
+serve at every block. A recurrent state resumes only where it was saved (Qwen 3.5 / 3.6 / 3.8,
+Qwen4, Qwen 3.8 Flash Next, Nemotron-H). So where conversations share and the last state cannot go
+back that far, a prompt also leaves one where its question begins, if at least 2,048 tokens that
+nothing else covers lie before it: after the last file attached to the message, or 256 tokens before
+the prompt's end where none is marked (a text pasted into the message). That takes a step of its own
+and one more copy of the state.
+
+In every mode, a prompt that parts from an earlier one it may read 1,024 tokens or more behind what
+it reuses leaves a state there. A message edited several times is computed from the edit on, the
+third time and after; a long question about a shared document costs the document twice, not every
+time. And requests that arrive together compute what they have in common once: the others wait for
+the first one's state, as they do for a public prefix (`HoldBackSharedPrefixes`).
+
+States that others have started from outlast a conversation's older ones and count, like all of them,
+against `TS_RETAINED_FUSED_CACHE_MAX`. Where that allows three or fewer none is made for others: a
+conversation leaves that many itself.
+
+Qwen4-35B-A3B on an M5 Pro with a prompt of 8,237 tokens, a document and a question, first token of a
+new conversation: the same prompt again 0.01 to 0.02 s, another question about the document 0.13 to
+0.14 s, against 2.4 s where conversations keep to themselves. The first request takes as long as
+there (2.5 s).
 
 ## Test Coverage
 

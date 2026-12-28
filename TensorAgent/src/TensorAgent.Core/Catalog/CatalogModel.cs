@@ -275,7 +275,8 @@ public sealed record CatalogModel
     /// <summary>
     /// Keep the phone's cache budget on the desktop as well (see
     /// <see cref="Hosting.EngineMemoryPolicy"/>): caches that start small and grow, at most a
-    /// little of the reply reserved ahead, one finished conversation kept, nothing parked.
+    /// little of the reply reserved ahead, few states of finished turns kept
+    /// (<see cref="Hosting.EngineMemoryPolicy.KeptStates"/>), nothing parked.
     /// The engine's desktop defaults are written for a machine with memory to spare; for a
     /// model whose weights take most of a device's memory there is none, and they are what
     /// fills it.

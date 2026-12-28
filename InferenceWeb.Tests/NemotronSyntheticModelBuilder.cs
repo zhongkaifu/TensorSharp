@@ -47,6 +47,9 @@ internal sealed class NemotronSyntheticModelBuilder
     /// <summary>ssm_in's output width: z, x, B, C and dt.</summary>
     public const int SsmInProj = 2 * SsmInner + 2 * SsmGroups * SsmState + SsmHeads;
 
+    /// <summary>The context the file declares.</summary>
+    public uint ContextLength { get; init; } = 256;
+
     /// <summary>Per-expert up scales, cycled over the experts. Expert 5 (-1) flips
     /// the sign of its up projection, which ReLU^2 only survives if the scale is
     /// applied BEFORE the activation.</summary>
@@ -191,7 +194,7 @@ internal sealed class NemotronSyntheticModelBuilder
         kv.Add(new SyntheticGguf.Str { Key = "general.architecture", V = a });
         kv.Add(new SyntheticGguf.U32 { Key = $"{a}.block_count", V = (uint)blocks });
         if (NextN) kv.Add(new SyntheticGguf.U32 { Key = $"{a}.nextn_predict_layers", V = 1 });
-        kv.Add(new SyntheticGguf.U32 { Key = $"{a}.context_length", V = 256 });
+        kv.Add(new SyntheticGguf.U32 { Key = $"{a}.context_length", V = ContextLength });
         kv.Add(new SyntheticGguf.U32 { Key = $"{a}.embedding_length", V = (uint)Width });
         kv.Add(new SyntheticGguf.U32 { Key = $"{a}.attention.head_count", V = (uint)AttentionHeads });
         kv.Add(new SyntheticGguf.U32Arr { Key = $"{a}.attention.head_count_kv", V = headCountKv });

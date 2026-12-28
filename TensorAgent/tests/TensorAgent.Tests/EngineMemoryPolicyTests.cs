@@ -26,6 +26,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
     private readonly string? _savedReserve = Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvGenerationReserveMaxVariable);
     private readonly string? _savedPool = Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvHolderPoolMaxVariable);
     private readonly string? _savedRetained = Environment.GetEnvironmentVariable(EngineMemoryPolicy.RetainedFusedCacheMaxVariable);
+    private readonly string? _savedIsolation = Environment.GetEnvironmentVariable(EngineMemoryPolicy.PrefixCacheIsolationVariable);
 
     public void Dispose()
     {
@@ -35,6 +36,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         Environment.SetEnvironmentVariable(EngineMemoryPolicy.KvGenerationReserveMaxVariable, _savedReserve);
         Environment.SetEnvironmentVariable(EngineMemoryPolicy.KvHolderPoolMaxVariable, _savedPool);
         Environment.SetEnvironmentVariable(EngineMemoryPolicy.RetainedFusedCacheMaxVariable, _savedRetained);
+        Environment.SetEnvironmentVariable(EngineMemoryPolicy.PrefixCacheIsolationVariable, _savedIsolation);
     }
 
     private static CatalogModel Entry(string id) =>
@@ -82,6 +84,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
     /// the engine's desktop defaults Qwen3.8 27B grew the Mac app to 18.8 GB beside its
     /// 17.6 GB of weights over seven conversations; the phone's budget held it at 8.8 GB
     /// with the same prompt reuse. Every other entry still leaves the knobs to the engine.
+    /// (How many conversations' states stay is the Mac's own: <see cref="ADesktopKeepsTheStatesASixteenthOfItsMemoryHolds"/>.)
     /// </summary>
     [Fact]
     public void AnEntryThatAsksForLeanCachesKeepsThePhonesBudgetOnTheDesktop()
@@ -95,7 +98,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
             Assert.Equal(EngineMemoryPolicy.KvInitialTokens, options.KvInitialTokens);
             Assert.Equal(EngineMemoryPolicy.KvGenerationReserveMax, options.KvGenerationReserveMax);
             Assert.Equal(EngineMemoryPolicy.KvHolderPoolMax, options.KvHolderPoolMax);
-            Assert.Equal(EngineMemoryPolicy.RetainedFusedCacheMax, options.RetainedFusedCacheBudget);
+            Assert.Equal(EngineMemoryPolicy.KeptStates(model, DeviceClass.Desktop), options.RetainedFusedCacheBudget);
         }
 
         // A short explicit load of an ordinary entry clears them again.
@@ -139,6 +142,47 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         CatalogModel model = Entry(id);
         Assert.Equal(model.ContextLength, EngineMemoryPolicy.Apply(model, new AppSettings(), DeviceClass.Phone));
         Assert.Equal(model.DesktopContextLength, EngineMemoryPolicy.Apply(model, new AppSettings(), DeviceClass.Desktop));
+    }
+
+    /// <summary>
+    /// With one state kept, a chat gone back to was read again from its start, and a document read in one chat was of no use to the
+    /// next. A Mac keeps as many as fit in a sixteenth of its memory, eight at most, the phone one.
+    /// </summary>
+    [Fact]
+    public void ADesktopKeepsTheStatesASixteenthOfItsMemoryHolds()
+    {
+        CatalogModel qwen4 = Entry("qwen4-35b-a3b-q4kxl");
+        int KeptOf(long bytesPerToken, int memory) => EngineMemoryPolicy.KeptStates(qwen4 with { KvBytesPerToken = bytesPerToken, MinDeviceMemoryGB = 16 },
+            DeviceClass.Desktop, memory);
+        Assert.Equal(EngineMemoryPolicy.KeptStatesMax, EngineMemoryPolicy.KeptStates(qwen4, DeviceClass.Desktop, 48));
+        Assert.Equal(5, KeptOf(35_000, 48));                 // 3 GB of states of 573 MB
+        Assert.Equal(2, KeptOf(35_000, 24));
+        Assert.Equal(1, KeptOf(35_000, 0));                  // (the least memory the entry is offered on)
+        Assert.Equal(1, KeptOf(1_000_000, 64));
+        Assert.Equal(1, KeptOf(0, 64));                      // nobody measured what a token takes
+        foreach (CatalogModel model in ModelCatalog.BuiltIn)
+        {
+            Assert.Equal(1, EngineMemoryPolicy.KeptStates(model, DeviceClass.Phone, 12));
+            Assert.InRange(EngineMemoryPolicy.KeptStates(model, DeviceClass.Desktop, 128), 1, EngineMemoryPolicy.KeptStatesMax);
+        }
+        EngineMemoryPolicy.Apply(qwen4, AppSettings.DesktopDefaults(), DeviceClass.Desktop, 48);
+        Assert.Equal(EngineMemoryPolicy.KeptStatesMax, TensorSharp.Runtime.Scheduling.ExecutionOptions.FromEnvironment().RetainedFusedCacheBudget);
+    }
+
+    /// <summary>The app has one user: what one chat has read serves the next. Someone who set the engine's own variable is not
+    /// overruled.</summary>
+    [Theory]
+    [InlineData(null, "shared")]
+    [InlineData("", "shared")]
+    [InlineData("lineage", "lineage")]
+    public void ChatsShareWhatTheyRead_UnlessTheVariableSaysOtherwise(string? set, string expected)
+    {
+        Environment.SetEnvironmentVariable(EngineMemoryPolicy.PrefixCacheIsolationVariable, set);
+        foreach (DeviceClass device in new[] { DeviceClass.Desktop, DeviceClass.Phone })
+        {
+            EngineMemoryPolicy.Apply(Entry("qwen4-35b-a3b-q4kxl"), AppSettings.DesktopDefaults(), device);
+            Assert.Equal(expected, Environment.GetEnvironmentVariable(EngineMemoryPolicy.PrefixCacheIsolationVariable));
+        }
     }
 
     [Fact]
