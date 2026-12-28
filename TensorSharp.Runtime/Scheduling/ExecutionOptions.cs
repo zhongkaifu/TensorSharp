@@ -88,8 +88,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// named chat session's next turn or, on the stateless routes, one whose history holds a reply this host generated.
         /// Strict: on the stateless routes nobody. Shared: every request whose prompt begins with the same tokens, a document
         /// asked about in another chat for one. It is for hosts whose users may know of one another's texts, as how soon
-        /// the first token comes tells whether a text was sent before. Server flag <c>--prefix-cache-isolation</c>; env:
-        /// <c>TS_PREFIX_CACHE_ISOLATION</c> = lineage | strict | shared.</summary>
+        /// the first token comes tells whether a text was sent before. TensorSharp.Server and TensorAgent choose Shared where
+        /// nothing else is set (server flag <c>--prefix-cache-isolation</c>); env: <c>TS_PREFIX_CACHE_ISOLATION</c> = lineage |
+        /// strict | shared.</summary>
         public PrefixCache.IsolationMode PrefixCacheIsolation { get; init; } = PrefixCache.IsolationMode.Lineage;
 
         /// <summary>Tokens of K/V a cache is given when it is CREATED — the model's

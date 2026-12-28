@@ -1124,9 +1124,8 @@ def _reset_and_cache(http, payload, result, context):
         else:
             _require(result, "disposed session no longer exists", False, 404, 200)
     prefix = "The following is a synthetic cache fixture, with no private information. " * 40
-    # Shared prefix extraction admits leading system/developer messages. A user-
-    # only request without assistant history gets a new private lineage and is
-    # deliberately ineligible for cross-request public-prefix reuse.
+    # A system message is public: the second request starts from it under every
+    # prefix-cache isolation. (A user's text is shared only under `shared`.)
     repeated = dict(payload, messages=[{"role": "system", "content": prefix}, {"role": "user", "content": _PROMPT}])
     first_response = http.json("/v1/chat/completions", repeated)
     first = validate_chat(first_response, expected_model=payload["model"], max_tokens=payload["max_tokens"])

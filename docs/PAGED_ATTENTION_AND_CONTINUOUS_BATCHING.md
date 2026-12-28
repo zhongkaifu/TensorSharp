@@ -712,13 +712,14 @@ shared-prefix checkpoint and pages - honours two rules.
 
 **Conversation scope.** Each `SequenceState` carries a `CacheScope` (an opaque
 hash) and its public boundary `SharedPrefixTokens` (the leading system/developer
-messages plus tool declarations). State produced by another scope is reused only up
-to that public prefix: through the shared-prefix checkpoint, which is cloned, or by
+messages plus tool declarations). Who starts from what a scope computed past that boundary is a
+setting: on the server, by default, every request that sends the same text (see
+[Conversations that share](#conversations-that-share)). The rest of this section describes
+`--prefix-cache-isolation lineage`, which keeps conversations apart. There, state produced by another
+scope is reused only up to the public prefix: through the shared-prefix checkpoint, which is cloned, or by
 rewinding the live cache to exactly that prefix (the only public reuse a model without
 checkpoints has, e.g. GLM-5.2 / GLM-5.3 (`glm-dsa`) on the native executor; the new request's prefill would overwrite that cache
-anyway, and a checkpoint is preferred where one exists). That is the default; a server may let
-its conversations share what they compute (see
-[Conversations that share](#conversations-that-share)). Another conversation's retained
+anyway, and a checkpoint is preferred where one exists). Another conversation's retained
 holder is never adopted, rewound into or moved away from its owner, its live cache is
 never continued past the public prefix, and pages past the public prefix belong to
 their scope (the Radix tree keeps the scope on its nodes). A scoped request never clones a
@@ -749,9 +750,9 @@ a deterministic (greedy) reply can be reproduced outside this server. Such a req
 reuses only tokens it sent itself, but `cached_tokens` then reflects how far its
 prompt matches that conversation's later turns: whole pages on a page family, the
 last few tokens of a holder on Gemma 4, further on models whose states
-rewind by position (DeepSeek V4.1). Clients that need strict isolation use a Web UI / TensorAgent
-`sessionId`; the stateless APIs have no per-request cache key yet. (`--prefix-cache-isolation strict`
-gives each of their requests a scope of its own.)
+rewind by position (DeepSeek V4.1). The stateless APIs have no per-request cache key yet: clients that
+must not learn even that use a Web UI / TensorAgent `sessionId` with `lineage`, or a server started with
+`--prefix-cache-isolation strict`, which gives each stateless request a scope of its own.
 
 **Media identity.** Each image, video frame (pair) and audio clip is identified by the
 SHA-256 of its bytes. Base64 attachments (OpenAI `image_url`, Responses
@@ -807,14 +808,17 @@ computed past the public prefix:
 
 | Mode | Who |
 |---|---|
-| `lineage` (default) | the conversation's own later requests |
+| `shared` (default) | every request whose prompt begins with the same tokens |
+| `lineage` | the conversation's own later requests |
 | `strict` | a named chat session's own next turn; on the stateless API routes nobody |
-| `shared` | every request whose prompt begins with the same tokens |
 
-How soon an answer starts, and `cached_tokens`, tell whether the text before a question was sent to
-this server earlier. Under `shared` everyone who may send it requests can find that out about
-everyone else's. It is for a server whose users may know, such as one person's own. TensorAgent has
-one user and sets it.
+An answer never holds another conversation's text: a state serves a request only as far as the
+request sent the same tokens itself. But how soon an answer starts, and `cached_tokens`, tell whether
+the text before a question was sent to this server earlier, and under `shared` everyone who may send
+it requests can find that out about everyone else's. **Choose `lineage` for a server whose users must
+not learn that of one another.** The server and TensorAgent share by default; an engine that another
+program embeds (`ExecutionOptions.PrefixCacheIsolation`) keeps conversations apart until that program
+chooses.
 
 Each conversation still owns what it computes. What another one starts from is copied, never
 handed over, and the states of a conversation that has ended leave the cache in the same order as

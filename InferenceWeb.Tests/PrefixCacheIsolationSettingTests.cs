@@ -56,8 +56,11 @@ public sealed class PrefixCacheIsolationSettingTests : IDisposable
     [InlineData(null)]
     [InlineData("")]
     [InlineData("  ")]
-    public void NothingChosen_KeepsConversationsApart(string? value)
+    public void NothingChosen_TheServerSharesAndAnEngineInAnotherProgramKeepsConversationsApart(string? value)
     {
+        Assert.Equal(IsolationMode.Shared, ServerOptionsBuilder.ReadPrefixCacheIsolation(new[] { "--port", "5000" }, inherited: value));
+        Assert.Equal(IsolationMode.Shared, ServerOptionsBuilder.ReadPrefixCacheIsolation(null, inherited: value));
+        // A program that embeds the engine has not said that its users may learn of one another's texts.
         Assert.Equal(IsolationMode.Lineage, PrefixCacheIsolationOption.FromValue(value));
         Assert.Equal(IsolationMode.Lineage, new ExecutionOptions().PrefixCacheIsolation);
     }
@@ -65,10 +68,10 @@ public sealed class PrefixCacheIsolationSettingTests : IDisposable
     [Fact]
     public void TheServerReadsTheFlagLastOneWinning_AndTheFlagBeatsTheVariable()
     {
-        static IsolationMode? Read(string? inherited, params string[] args) => ServerOptionsBuilder.ReadPrefixCacheIsolationCliFlag(args, inherited);
-        Assert.Null(Read(null, "--port", "5000"));
-        Assert.Null(Read("shared"));
-        Assert.Equal(IsolationMode.Shared, Read(null, "--prefix-cache-isolation", "shared"));
+        static IsolationMode Read(string? inherited, params string[] args) => ServerOptionsBuilder.ReadPrefixCacheIsolation(args, inherited);
+        Assert.Equal(IsolationMode.Lineage, Read("lineage", "--port", "5000"));
+        Assert.Equal(IsolationMode.Strict, Read(" Strict "));
+        Assert.Equal(IsolationMode.Shared, Read("strict", "--prefix-cache-isolation", "shared"));
         Assert.Equal(IsolationMode.Strict, Read(null, "--prefix-cache-isolation=strict"));
         Assert.Equal(IsolationMode.Lineage, Read("shared", "--prefix-cache-isolation", "shared", "--prefix-cache-isolation", "lineage"));
         // The flag wins over the variable, even one that names no mode.
@@ -79,13 +82,13 @@ public sealed class PrefixCacheIsolationSettingTests : IDisposable
     public void TheServerRefusesAnUnknownValueOfTheFlagOrOfAnInheritedVariable()
     {
         var flag = Assert.Throws<ArgumentException>(() =>
-            ServerOptionsBuilder.ReadPrefixCacheIsolationCliFlag(new[] { "--prefix-cache-isolation", "yes" }, inherited: null));
+            ServerOptionsBuilder.ReadPrefixCacheIsolation(new[] { "--prefix-cache-isolation", "yes" }, inherited: null));
         Assert.Contains("--prefix-cache-isolation", flag.Message);
         Assert.Contains("'yes'", flag.Message);
         var inherited = Assert.Throws<ArgumentException>(() =>
-            ServerOptionsBuilder.ReadPrefixCacheIsolationCliFlag(new[] { "--port", "5000" }, inherited: "shraed"));
+            ServerOptionsBuilder.ReadPrefixCacheIsolation(new[] { "--port", "5000" }, inherited: "shraed"));
         Assert.Contains(PrefixCacheIsolationOption.EnvironmentVariable, inherited.Message);
-        Assert.Throws<ArgumentException>(() => ServerOptionsBuilder.ReadPrefixCacheIsolationCliFlag(new[] { "--prefix-cache-isolation" }, inherited: null));
+        Assert.Throws<ArgumentException>(() => ServerOptionsBuilder.ReadPrefixCacheIsolation(new[] { "--prefix-cache-isolation" }, inherited: null));
     }
 
     [Fact]
@@ -104,9 +107,9 @@ public sealed class PrefixCacheIsolationSettingTests : IDisposable
     public void AConfigFileCarriesTheFlag()
     {
         string path = Path.Combine(_dir, "preset.json");
-        File.WriteAllText(path, "{ \"prefix-cache-isolation\": \"shared\" }");
+        File.WriteAllText(path, "{ \"prefix-cache-isolation\": \"strict\" }");
         string[] expanded = ConfigFileArgs.Expand(new[] { "--config", path });
-        Assert.Equal(IsolationMode.Shared, ServerOptionsBuilder.ReadPrefixCacheIsolationCliFlag(expanded, inherited: null));
+        Assert.Equal(IsolationMode.Strict, ServerOptionsBuilder.ReadPrefixCacheIsolation(expanded, inherited: null));
     }
 
     // ---- where the question begins ----

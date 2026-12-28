@@ -147,13 +147,14 @@ namespace TensorSharp.Server.Host.Hosting
                     "diagnosing a wrong answer.",
                     "--no-prefix-cache"),
                 new OptionHelp(PrefixCacheIsolationOption.Flag + " <mode>",
-                    "Who starts from what a conversation computed past the shared system prompt and tools. lineage: only " +
-                    "that conversation's own later requests. strict: on the stateless API routes nobody at all. shared: " +
-                    "every request whose prompt begins the same, so a document asked about in another conversation is not " +
-                    "computed again. How soon an answer starts then tells whether someone sent the same text before: use " +
-                    "shared where everyone may know that, such as a server of your own. Default: lineage " +
-                    "(TS_PREFIX_CACHE_ISOLATION env var overrides).",
-                    PrefixCacheIsolationOption.Flag + " shared"),
+                    "Who starts from what a conversation computed past the shared system prompt and tools. shared: every " +
+                    "request whose prompt begins the same, so a document asked about in another conversation is not " +
+                    "computed again. lineage: only that conversation's own later requests. strict: on the stateless API " +
+                    "routes nobody at all. Answers never hold another conversation's text, but under shared how soon one " +
+                    "starts tells whether someone sent the same text before: choose lineage where the people who use " +
+                    "the server must not learn that of one another. Default: shared (TS_PREFIX_CACHE_ISOLATION env var " +
+                    "is read where the flag is absent).",
+                    PrefixCacheIsolationOption.Flag + " lineage"),
             }),
             ("Compute backend", new[]
             {

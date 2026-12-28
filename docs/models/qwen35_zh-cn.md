@@ -314,7 +314,8 @@ rope 位置 = KV 下标 + delta，   delta = 位置表最后一行的最大分�
     `This image features an anime-style illustration of a young woman...`
   - Web UI，第 1 轮带图：96 token 内没有变化。
 - **复用。** 保存逐序列 rotary delta 后，后续回合可从精确的缓存端点越过相同图像或视频 span 续接。
-  radix 键同时校验媒体身份、span 边界与 token；改变媒体或会话 scope 后，不能使用该会话状态。
+  radix 键同时校验媒体身份、span 边界与 token，因此改变媒体后不能使用该会话状态。只有在会话之间共享
+  prompt 时（`--prefix-cache-isolation shared`，服务端的默认值），其他会话才会复制它。
   GDN 状态仍无法回退，因此较短的部分匹配需要重新 prefill。
 
 **验证。**

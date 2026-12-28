@@ -86,7 +86,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         });
         _cacheModel.AttachPrefixCache(this);
         if (ConversationsShare && capabilities is { EndState: EndStateSupport.DonateOnly, Pages: PageSupport.None })
-            _logger.LogWarning("Prefix cache: {Model} keeps no copies of a conversation's state, so conversations share nothing although TS_PREFIX_CACHE_ISOLATION=shared.",
+            _logger.LogInformation("Prefix cache: {Model} keeps no copies of a conversation's state, so each conversation starts from its own only.",
                 model.GetType().Name);
     }
 

@@ -112,21 +112,22 @@ python -m unittest discover -s eng/validation/tests -p test_qwen_chat_cache_benc
 
 ## Stateless replay and changing screenshots
 
-Stateless APIs default to `TS_PREFIX_CACHE_ISOLATION=lineage`: private continuation
-state is used only when the client history matches a previously emitted turn.
-Named Web UI sessions always keep their own conversation scope. A replay from
-another engine can have different assistant tokens, and a computer-use client
-can replace an earlier screenshot. Neither necessarily proves the original
-lineage, so default reuse may stop at the public system/tools prefix.
+The server shares private token prefixes between requests by default
+(`TS_PREFIX_CACHE_ISOLATION=shared`): a request whose prompt begins like an
+earlier one starts from it, whichever conversation that was. It does not have to
+reproduce TensorSharp's own prior assistant response, and token and image
+content must still match.
 
-For a **trusted single-tenant server**, `TS_PREFIX_CACHE_ISOLATION=shared`
-explicitly allows requests using the same stateless API session to share matching
-private token prefixes. This removes the requirement to reproduce TensorSharp's
-own prior assistant response; it does not bypass token or image-content matching.
-It does not merge named Web UI sessions. Do not enable it for mutually untrusted
-users: private-prefix hit timing and cache retention are shared. Record this
-setting for both sides of any engine comparison. `strict` instead assigns every
-stateless request a fresh private scope even if its lineage matches.
+`--prefix-cache-isolation lineage` keeps conversations apart: private
+continuation state is used only when the client history matches a previously
+emitted turn, or by a named Web UI session for its own later requests. A replay
+from another engine can have different assistant tokens, and a computer-use
+client can replace an earlier screenshot. Neither necessarily proves the
+original lineage, so reuse may then stop at the public system/tools prefix.
+Choose it for mutually untrusted users: with `shared`, private-prefix hit timing
+and cache retention are shared. `strict` instead assigns every stateless request
+a fresh private scope even if its lineage matches. Record this setting for both
+sides of any engine comparison.
 
 For non-rewindable recurrent holders such as Qwen3.8-27B, automatic private
 checkpoints leave the model's required logits-producing prompt tail uncomputed.

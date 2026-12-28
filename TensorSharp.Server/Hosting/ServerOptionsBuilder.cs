@@ -990,24 +990,26 @@ public static class ServerOptionsBuilder
         return true;
     }
 
+    /// <summary>What the server does where nothing says otherwise: conversations share what they computed. (An engine inside
+    /// another program keeps them apart until that program chooses, <see cref="ExecutionOptions.PrefixCacheIsolation"/>.)</summary>
+    internal const IsolationMode DefaultPrefixCacheIsolation = IsolationMode.Shared;
+
     /// <summary>
-    /// Translate <c>--prefix-cache-isolation &lt;lineage|strict|shared&gt;</c> into <c>TS_PREFIX_CACHE_ISOLATION</c>, which the engine
-    /// and the chat sessions read. The flag wins over the variable; a variable already set to an unknown value is refused here,
-    /// before a model loads. Returns true when the flag was present.
+    /// Settles who starts from what a conversation computed (<see cref="ReadPrefixCacheIsolation"/>) and leaves it in
+    /// <c>TS_PREFIX_CACHE_ISOLATION</c>, which the engine and the chat sessions read. Returns the mode.
     /// </summary>
-    public static bool ApplyPrefixCacheIsolationCliFlag(string[] args)
+    public static IsolationMode ApplyPrefixCacheIsolation(string[] args)
     {
-        if (ReadPrefixCacheIsolationCliFlag(args,
-                Environment.GetEnvironmentVariable(PrefixCacheIsolationOption.EnvironmentVariable)) is not { } mode)
-            return false;
+        IsolationMode mode = ReadPrefixCacheIsolation(args,
+            Environment.GetEnvironmentVariable(PrefixCacheIsolationOption.EnvironmentVariable));
         Environment.SetEnvironmentVariable(PrefixCacheIsolationOption.EnvironmentVariable, PrefixCacheIsolationOption.Name(mode));
-        return true;
+        return mode;
     }
 
-    /// <summary>The mode <c>--prefix-cache-isolation</c> chooses in <paramref name="args"/> (the last occurrence), or null when the
-    /// flag is absent, checking <paramref name="inherited"/> (the variable's value) then. Throws
+    /// <summary>The mode <c>--prefix-cache-isolation</c> chooses in <paramref name="args"/> (the last occurrence), else the one
+    /// <paramref name="inherited"/> names (the variable's value), else <see cref="DefaultPrefixCacheIsolation"/>. Throws
     /// <see cref="ArgumentException"/> for an unknown value of either.</summary>
-    internal static IsolationMode? ReadPrefixCacheIsolationCliFlag(string[]? args, string? inherited)
+    internal static IsolationMode ReadPrefixCacheIsolation(string[]? args, string? inherited)
     {
         IsolationMode? chosen = null;
         // Last one wins (see ApplyKvCacheDtypeCliFlag).
@@ -1020,9 +1022,8 @@ public static class ServerOptionsBuilder
                 chosen = mode;
             }
         }
-        if (chosen == null)
-            PrefixCacheIsolationOption.FromValue(inherited);   // throws for an unknown inherited value
-        return chosen;
+        return chosen
+            ?? (string.IsNullOrWhiteSpace(inherited) ? DefaultPrefixCacheIsolation : PrefixCacheIsolationOption.FromValue(inherited));
     }
 
     /// <summary>
@@ -1741,7 +1742,7 @@ public static class ServerOptionsBuilder
             {
                 continue;
             }
-            // --prefix-cache-isolation is consumed by ApplyPrefixCacheIsolationCliFlag(args) in an earlier pass.
+            // --prefix-cache-isolation is consumed by ApplyPrefixCacheIsolation(args) in an earlier pass.
             if (TryReadOption(args, ref i, PrefixCacheIsolationOption.Flag, out _))
             {
                 continue;

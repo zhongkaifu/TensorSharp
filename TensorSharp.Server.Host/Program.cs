@@ -220,15 +220,16 @@ string? configuredBackendInput = ServerOptionsBuilder.ReadConfiguredBackendInput
 bool redisFlagsApplied, continuousBatchingFlagApplied, specFlagsApplied, qwenImageFlagsApplied,
     kvCacheDtypeFlagApplied, maxContextFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
     promptAttentionFlagApplied, diffusionProductsFlagApplied;
+TensorSharp.Runtime.Scheduling.PrefixCache.IsolationMode prefixCacheIsolation;
 TensorSharp.Distributed.ModelParallelismOptions parallelism;
 TensorSharp.Models.DiffusionLoadOptions diffusionOptions;
 TensorSharp.Runtime.Speculative.SpeculationOptions speculationOptions;
 try
 {
     ServerOptionsBuilder.ApplyPrefixCacheCliFlag(args);
-    // Translate --prefix-cache-isolation into TS_PREFIX_CACHE_ISOLATION, which the engine and the chat sessions read
-    // (and refuse an unknown inherited value now, before a model loads).
-    ServerOptionsBuilder.ApplyPrefixCacheIsolationCliFlag(args);
+    // Settle who starts from what a conversation computed (--prefix-cache-isolation, else TS_PREFIX_CACHE_ISOLATION, else
+    // everyone) in the variable, which the engine and the chat sessions read. An unknown value stops the server here.
+    prefixCacheIsolation = ServerOptionsBuilder.ApplyPrefixCacheIsolation(args);
     // Translate --redis-url into TS_RESPONSES_STORE_REDIS_URL, which backs the Responses
     // API store with Redis.
     redisFlagsApplied = ServerOptionsBuilder.ApplyRedisCliFlags(args);
@@ -554,6 +555,15 @@ if (codeExecOptions.Enabled)
             "(Linux: install/update bubblewrap/bwrap 0.12.0 or newer; macOS: sandbox-exec ships with the OS).",
             startupCodeRunner.UnavailableReason);
     }
+}
+
+if (prefixCacheIsolation == TensorSharp.Runtime.Scheduling.PrefixCache.IsolationMode.Shared
+    && TensorSharp.Runtime.Scheduling.SchedulerConfig.FromEnvironment().EnablePrefixCaching)
+{
+    startupLogger.LogInformation(LogEventIds.HostConfiguration,
+        "Prefix cache: conversations share what they computed, so a document asked about in another one is not computed " +
+        "again. How soon an answer starts tells whether its text was sent here before; {Flag} lineage keeps conversations apart.",
+        TensorSharp.Runtime.Scheduling.PrefixCache.PrefixCacheIsolationOption.Flag);
 }
 
 if (redisFlagsApplied)
