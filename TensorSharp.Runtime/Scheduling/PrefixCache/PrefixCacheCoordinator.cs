@@ -936,10 +936,10 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         {
             // An automatic checkpoint may share the request's rows (states only); a public or explicit one is exported
             // to a file or kept past its request whole, so it keeps its own.
-            bool shareRows = !publicBoundary && !explicitBoundary;
-            bool captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
+            bool shareRows = !publicBoundary && !explicitBoundary, servesOthers = shareRows && IsForOthers(sequence, length);
+            bool captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint, servesOthers);
             if (!captured && !_cacheModel.MakesRoomForCaptures && ReleaseOldestScopedPayload())
-                captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
+                captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint, servesOthers);
             if (!captured) return;
             published = Publish(node, key, footprint, length, PayloadOrigin.CaptureCopy, promptLogits);
         }

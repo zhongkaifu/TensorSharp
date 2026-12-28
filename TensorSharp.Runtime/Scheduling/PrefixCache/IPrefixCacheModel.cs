@@ -96,8 +96,10 @@ public interface IPrefixCacheModel
     /// <paramref name="mayShareRows"/> (an automatic checkpoint, never exported to a file) the model may keep only what the
     /// request's later steps change (its recurrent states) and share the cache rows below the length with the request,
     /// which never writes them again while the checkpoint lasts; a write below them invalidates the checkpoint
-    /// (reported through the sink), never changes it. A copy by default.</summary>
-    bool TryCaptureCheckpoint(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint)
+    /// (reported through the sink), never changes it. The model may bound how many of a conversation's own share one request's
+    /// rows, dropping the oldest; those that <paramref name="servesOthers"/>, kept for other prompts than the conversation's next
+    /// one, are the cache's alone to drop. A copy by default.</summary>
+    bool TryCaptureCheckpoint(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint, bool servesOthers = false)
         => TryCaptureCopy(requestId, payloadKey, out footprint);
 
     /// <summary><see cref="TryCaptureCheckpoint"/> with <c>mayShareRows</c> keeps only a request's recurrent states and shares

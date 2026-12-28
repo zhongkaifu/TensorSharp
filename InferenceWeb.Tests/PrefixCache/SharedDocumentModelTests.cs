@@ -64,6 +64,12 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
         => new($"about-{who}", [.. Text(1, DocumentTokens, vocabulary), 3 + who, .. Text(500 + who, 11 + 3 * who, vocabulary)], 8, 16, SamplingConfig.Greedy,
             cacheScope: "conversation-" + who) { QuestionTokens = 12 + 3 * who };
 
+    private static InferenceEngine Engine(StandardDecoderModel model, int? states = null) => new(model, new SchedulerConfig
+    {
+        BlockSize = 16, NumBlocks = 2048, MaxNumRunningSequences = 4, EnablePrefixCaching = true, StopRepetition = false,
+        ExecutionOptions = new ExecutionOptions { PrefixCacheIsolation = IsolationMode.Shared, RetainedFusedCacheBudget = states },
+    }, NullLogger.Instance);
+
     private static async Task<int[]> Serve(InferenceEngine engine, params SequenceState[] sequences)
     {
         InferenceRequestHandle[] handles = [.. sequences.Select(sequence => engine.SubmitRequest(sequence))];
@@ -103,11 +109,7 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
         {
             StandardDecoderModel model = Create(family, backend);
             vocabulary = model.Config.VocabSize;
-            return new InferenceEngine(model, new SchedulerConfig
-            {
-                BlockSize = 16, NumBlocks = 2048, MaxNumRunningSequences = 4, EnablePrefixCaching = true, StopRepetition = false,
-                ExecutionOptions = new ExecutionOptions { PrefixCacheIsolation = IsolationMode.Shared },
-            }, NullLogger.Instance);
+            return SharedDocumentModelTests.Engine(model);
         }
 
         // One after the other, and three at once.
@@ -132,5 +134,46 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
             Assert.Equal(0, Assert.Single(await Serve(alone, again)));
             Assert.Equal(again.OutputTokens, asked[who].OutputTokens);
         }
+    }
+
+    /// <summary>Where a request's checkpoints share its rows (the direct CUDA executor's policies, here over the managed one too), a slot keeps
+    /// at most four of its conversation's own, and the cache as many as there is room for. The state behind the document is not one of
+    /// the four: it serves the next conversation however many turns the first has gone on.</summary>
+    [Theory]
+    [InlineData("qwen4exp")]
+    [InlineData("qwen35")]
+    public Task TheStateBehindADocumentOutlastsItsConversationsTurns(string family) => OutlastsTheTurns(family, BackendType.Cpu);
+
+    [CudaTheory]
+    [InlineData("qwen4exp")]
+    [InlineData("qwen35")]
+    public Task TheStateBehindADocumentOutlastsItsConversationsTurns_DirectCuda(string family) => OutlastsTheTurns(family, BackendType.Cuda);
+
+    private async Task OutlastsTheTurns(string family, BackendType backend)
+    {
+        StandardDecoderModel model = Create(family, backend);
+        if (backend == BackendType.Cpu) model.SlotBoundPoliciesForTests = true;
+        int vocabulary = model.Config.VocabSize;
+        SequenceState other = About(1, vocabulary);
+        using (InferenceEngine engine = Engine(model, states: backend == BackendType.Cpu ? 16 : null))
+        {
+            SequenceState talk = About(0, vocabulary);
+            Assert.Equal(0, Assert.Single(await Serve(engine, talk)));
+            for (int turn = 1; turn <= 6; turn++)
+            {
+                int before = talk.PromptTokens.Count;
+                talk = new SequenceState($"about-0-{turn}", [.. talk.PromptTokens, .. talk.OutputTokens, .. Text(900 + turn, 20, vocabulary)], 8, 16,
+                    SamplingConfig.Greedy, cacheScope: "conversation-0") { QuestionTokens = 20 };
+                Assert.InRange(Assert.Single(await Serve(engine, talk)), before, talk.PromptTokens.Count);
+            }
+            int shared = model.SharedCheckpoints, reused = Assert.Single(await Serve(engine, other));
+            output.WriteLine($"{family} {backend}: {shared} checkpoints shared their conversation's rows; the other conversation reused {reused}");
+            Assert.True(shared >= 6, $"{shared} checkpoints shared their conversation's rows");
+            Assert.InRange(reused, BehindTheDocument, DocumentTokens);
+        }
+        using InferenceEngine alone = Engine(Create(family, backend));
+        SequenceState again = About(1, vocabulary);
+        Assert.Equal(0, Assert.Single(await Serve(alone, again)));
+        Assert.Equal(again.OutputTokens, other.OutputTokens);
     }
 }

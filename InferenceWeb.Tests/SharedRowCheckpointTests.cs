@@ -283,7 +283,8 @@ public sealed class SharedRowCheckpointTests : IDisposable
     }
 
     /// <summary>A shared checkpoint is charged its states only, a copy where it may not share (a public or explicit boundary,
-    /// or executors whose steps do not bind slots), and at most four share one slot's rows (the oldest goes, reported).</summary>
+    /// or executors whose steps do not bind slots), and at most four of a conversation's own share one slot's rows (the oldest goes,
+    /// reported); one kept for other prompts is neither counted nor dropped.</summary>
     [Fact]
     public void ACheckpointSharesItsRowsOnlyWhereItMayAndAtMostFourShareASlot()
     {
@@ -300,6 +301,8 @@ public sealed class SharedRowCheckpointTests : IDisposable
         Assert.True(shared.Bytes.HostKv < copied.Bytes.HostKv / 2, $"a shared checkpoint charged {shared.Bytes.HostKv} B against a copy's {copied.Bytes.HostKv}");
 
         int length = Prompt.Length;
+        Forward(model, "a", new[] { 5 }, length++);
+        Assert.True(cache.TryCaptureCheckpoint("a", "others", mayShareRows: true, out _, servesOthers: true));
         for (int i = 1; i <= 4; i++)
         {
             Forward(model, "a", new[] { 7 + i }, length++);
@@ -308,6 +311,7 @@ public sealed class SharedRowCheckpointTests : IDisposable
         Assert.Equal(new[] { ("cp0", InvalidationReason.ModelBudgetEviction) }, sink.Reports);
         Assert.Null(model.RetainedSharesRowsForTests("cp0"));
         for (int i = 1; i <= 4; i++) Assert.True(model.RetainedSharesRowsForTests($"cp{i}"));
+        Assert.True(model.RetainedSharesRowsForTests("others"));
 
         using StandardDecoderModel elsewhere = Create("qwen35", slotBound: false);
         RunPrompt(elsewhere, "a");

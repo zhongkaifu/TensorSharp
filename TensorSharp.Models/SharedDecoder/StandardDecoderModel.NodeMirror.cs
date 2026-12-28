@@ -208,9 +208,9 @@ namespace TensorSharp.Models
                 }
                 case SlotOpCaptureCheckpoint:
                 {
-                    bool share = r.Int() != 0;
+                    int how = r.Int();   // 1: may share rows, 2: serves others
                     string id = r.Str(), key = r.Str();
-                    RunSlotOp(vote, () => TryCaptureCheckpointHere(id, key, share, out _), op);
+                    RunSlotOp(vote, () => TryCaptureCheckpointHere(id, key, (how & 1) != 0, (how & 2) != 0, out _), op);
                     break;
                 }
                 case SlotOpCaptureDonate:
