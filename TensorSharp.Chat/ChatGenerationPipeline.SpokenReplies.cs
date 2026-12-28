@@ -80,7 +80,7 @@ namespace TensorSharp.Server
 
         /// <summary>A conversation whose replies are spoken from their text, with the system prompt the model speaks with where it
         /// has none of its own (<see cref="ISpeechOutputModel.SpokenReplySystemPrompt"/>). The caller's list is not changed.</summary>
-        internal static List<ChatMessage> WithSpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel speaker, string language)
+        internal static List<ChatMessage> WithSpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel? speaker, string? language)
         {
             if (history == null || history.Exists(m => m?.Role is "system" or "developer")) return history;
             string prompt = speaker?.SpokenReplySystemPrompt(language);

@@ -311,7 +311,8 @@ namespace TensorSharp.Cli
                     "to 16) calls them <Picture 1>, <Picture 2>, ... Default: none.",
                     "--image photo.jpg"),
                 new OptionHelp("--audio <file>",
-                    "Audio input for an audio-capable model (Gemma 4, LFM3-Omni, Sophon-Realtime, ...). Default: none.",
+                    "Audio input for an audio-capable model (Gemma 4, LFM3-Omni, Sophon-Realtime, ...). Without --input " +
+                    "the clip is described; Sophon-Realtime answers what is said in it. Default: none.",
                     "--audio speech.wav"),
                 new OptionHelp("--video <file>",
                     "Video input: frames are extracted and fed to the vision encoder. Default: none.",

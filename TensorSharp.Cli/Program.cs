@@ -1348,8 +1348,8 @@ namespace TensorSharp.Cli
 
             // Audio models: Whisper (--audio in, transcript out), Kokoro (--prompt in, speech
             // out) and ACE-Step (--prompt style tags and --lyrics in, a song out).
-            // --tts with a chat model that speaks (LFM3-Omni, Sophon-Realtime): its speech decoder comes with the projector, which the chat
-            // routes below load; the TTS route returns before them, so it is loaded here.
+            // --tts with a chat model that speaks (LFM3-Omni, Sophon-Realtime): its speech decoder comes with the projector,
+            // which the chat routes below load; the TTS route returns before them, so it is loaded here.
             if (audioCli.Tts && mmProjPath != null && model is TensorSharp.Models.Audio.ISpeechOutputLoader)
             {
                 try
@@ -1851,8 +1851,10 @@ namespace TensorSharp.Cli
                     return;
                 }
                 audioPaths = new List<string> { audioPath };
+                // To a model of spoken conversations (Sophon-Realtime) a clip alone is what the user says.
                 if (!hasUserInput)
-                    rawText = "Listen to this audio and describe what you hear.";
+                    rawText = model is TensorSharp.Models.Audio.ISpokenTurnModel { JudgesSpokenTurns: true }
+                        ? string.Empty : "Listen to this audio and describe what you hear.";
                 _log.LogInformation(LogEventIds.UploadReceived,
                     "Audio input: {AudioPath} ({Bytes})",
                     LogContent.Of(audioPath), LoggingExtensions.FormatBytes(new FileInfo(audioPath).Length));

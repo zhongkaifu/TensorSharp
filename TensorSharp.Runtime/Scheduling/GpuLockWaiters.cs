@@ -117,7 +117,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// than <paramref name="within"/> ago. A thread with rounds of its own asks before it does work that can wait.</summary>
         public static bool IsStepping(object gpuLock, TimeSpan within)
         {
-            if (gpuLock == null || !s_waiters.TryGetValue(gpuLock, out Counts counts)) return false;
+            if (gpuLock == null || !s_waiters.TryGetValue(gpuLock, out var counts)) return false;
             long begun = Volatile.Read(ref counts.StepBegunAt);
             return Volatile.Read(ref counts.StepDue) != 0 || begun != 0 && Stopwatch.GetElapsedTime(begun) < within;
         }
