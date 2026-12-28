@@ -235,7 +235,8 @@ namespace InferenceWeb.Tests
         /// <summary>
         /// The GGML backend <see cref="GgmlBackendTestInitializer"/> pins for this
         /// process, from <c>TS_TEST_GGML_BACKEND</c> (default cpu). One place, so the
-        /// initializer, the gates below and tests that follow the pin agree.
+        /// initializer, the gates below and tests that follow the pin agree. A name it does not know ends the run at its
+        /// start: <c>ggml_cuda</c> had pinned ggml_cpu, and a machine's CUDA suite had run on its CPU.
         /// </summary>
         public static TensorSharp.GGML.GgmlBackendType PinnedGgmlBackendType =>
             (Environment.GetEnvironmentVariable("TS_TEST_GGML_BACKEND") ?? "cpu").Trim().ToLowerInvariant() switch
@@ -243,7 +244,8 @@ namespace InferenceWeb.Tests
                 "metal" => TensorSharp.GGML.GgmlBackendType.Metal,
                 "cuda" => TensorSharp.GGML.GgmlBackendType.Cuda,
                 "vulkan" => TensorSharp.GGML.GgmlBackendType.Vulkan,
-                _ => TensorSharp.GGML.GgmlBackendType.Cpu,
+                "cpu" or "" => TensorSharp.GGML.GgmlBackendType.Cpu,
+                var other => throw new InvalidOperationException($"TS_TEST_GGML_BACKEND={other}: the tests know cpu, metal, cuda and vulkan."),
             };
 
         /// <summary>The pinned GGML backend as the model-level <see cref="BackendType"/>.</summary>
