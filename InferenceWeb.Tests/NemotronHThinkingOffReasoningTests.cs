@@ -139,6 +139,59 @@ public sealed class NemotronHThinkingOffReasoningTests
         Assert.StartsWith("The file 'notes.txt' has", content.ToString());
     }
 
+    [Theory]
+    // An answer streams from its first word, whatever comes later, a close included.
+    [InlineData("Paris is the capital.", "Paris is the capital.", "", 6)]
+    [InlineData("**Paris** is the capital.", "**Paris** is the capital.", "", 1)]
+    [InlineData("2 + 2 = 4.", "2 + 2 = 4.", "", 1)]
+    [InlineData("巴黎是法国的首都。", "巴黎是法国的首都。", "", 1)]
+    [InlineData("好的餐厅有很多。", "好的餐厅有很多。", "", 3)]
+    [InlineData("Okayama is a city in Japan.", "Okayama is a city in Japan.", "", 8)]
+    [InlineData("Counterrevolutionaries lost.", "Counterrevolutionaries lost.", "", 16)]
+    [InlineData("Paris.\n</think>\n\nParis it is.", "Paris.\n</think>\n\nParis it is.", "", 6)]
+    // A reply that opens like reasoning waits for its close or its end.
+    [InlineData("Okay, the user asks.\n</think>\n\nParis.", "Paris.", "Okay, the user asks.", 32)]
+    [InlineData("OK\n</think>\nParis.", "Paris.", "OK", 13)]
+    [InlineData("Hmm. Paris?\n</think>\nParis.", "Paris.", "Hmm. Paris?", 22)]
+    [InlineData("好的，用户问首都。\n</think>\n巴黎。", "巴黎。", "好的，用户问首都。", 20)]
+    [InlineData("zerothink>\n好的，用户问首都。\n</think>\n巴黎。", "巴黎。", "zerothink>\n好的，用户问首都。", 31)]
+    [InlineData("</think>\n\nParis.", "Paris.", "", 11)]
+    [InlineData("</b> closes bold text.", "</b> closes bold text.", "", 3)]
+    [InlineData("Okay, here it is: Paris.", "Okay, here it is: Paris.", "", 24)]
+    [InlineData("Okay", "Okay", "", 4)]
+    [InlineData("Par", "Par", "", 3)]
+    public void AStreamThatCannotTakeTextBack_WaitsOnlyForAReplyThatOpensLikeReasoning(
+        string reply, string content, string thinking, int firstContentAt)
+    {
+        IOutputParser parser = Registry();
+        parser.StreamWithoutHolding();
+        Run run = Drive(parser, reply, chunk: 1, suffix: Closed);
+        Assert.Equal((content, thinking, firstContentAt), (run.Content, run.Thinking, run.FirstContentAt));
+        // However the reply is cut, the same comes out.
+        foreach (int chunk in new[] { 2, 3, 7, 0 })
+        {
+            parser = Registry();
+            parser.StreamWithoutHolding();
+            run = Drive(parser, reply, chunk, suffix: Closed);
+            Assert.Equal((content, thinking), (run.Content, run.Thinking));
+        }
+    }
+
+    [Fact]
+    public void ACallInAStreamedAnswer_IsStillACall()
+    {
+        const string reply = "I will read it.\n<TOOLCALL>[read_file(path=\"notes.txt\")]</TOOLCALL>";
+        foreach (string text in new[] { reply, reply[(reply.IndexOf('\n') + 1)..] })
+        {
+            IOutputParser parser = Registry();
+            parser.StreamWithoutHolding();
+            Run run = Drive(parser, text, chunk: 1, suffix: Closed);
+            Assert.Contains("read_file", run.Calls);
+            Assert.DoesNotContain("TOOLCALL", run.Content);
+            if (text == reply) Assert.Equal(2, run.FirstContentAt);   // "I" and the blank behind it
+        }
+    }
+
     [Fact]
     public void Retraction_IsExactlyTheTextEarlierResultsShowed()
     {

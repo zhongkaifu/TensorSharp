@@ -37,12 +37,13 @@ namespace TensorSharp.Runtime
         // and the tag into held streams; the longest came deep in a tool loop, where each
         // round reasons about the rounds before it. Known gap: behind TensorAgent's
         // 12-tool system prompt tool rounds reason longer, and 4 of 39 closes logged there
-        // came at 2212-3064 characters, past this window, so they still leak. The price is paid by clients that
-        // cannot take text back (the OpenAI, Ollama and Responses streams, the CLI): an
-        // ordinary answer longer than this shows its first character only once this much
-        // has been generated, about 500 tokens or 30 s at the 8B's 16 tok/s and 100 s at
-        // 5 tok/s; their streams send keep-alives meanwhile (StreamKeepAlive), or a proxy's
-        // idle timeout closes them. Clients that can take text back are not held.
+        // came at 2212-3064 characters, past this window, so they still leak. Clients that
+        // cannot take text back (the OpenAI, Ollama, Anthropic and Responses streams, the CLI) wait
+        // for a reply that opens like reasoning only (NemotronOutputParser.OpensLikeReasoning): it
+        // shows its first character once it is decided, at the latest after this much, about 500
+        // tokens or 30 s at the 8B's 16 tok/s and 100 s at 5 tok/s; the streams send keep-alives
+        // meanwhile (StreamKeepAlive), or a proxy's idle timeout closes them. Every other reply
+        // streams from its first word. Clients that can take text back are not held.
         internal const int NemotronHStrayReasoningWindow = 2048;
 
         // The same for LFM3 (ChatTemplate.IsLfm3ThinkingOffTemplate). With thinking off,

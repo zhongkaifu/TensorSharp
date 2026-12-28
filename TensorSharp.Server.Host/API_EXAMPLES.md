@@ -687,7 +687,8 @@ The final chunk's `usage` block carries `prompt_tokens_details.cached_tokens`
 just like the non-streaming response.
 
 While a parser holds text it cannot classify yet (a Nemotron-H Reasoning-128K
-thinking-off reply until it proves to be reasoning or the answer), the stream
+thinking-off reply that opens like reasoning, until it proves to be that or the
+answer), the stream
 sends an SSE comment line every 15 s instead of falling silent, so a proxy's
 idle timeout does not cut it. SSE clients skip it:
 

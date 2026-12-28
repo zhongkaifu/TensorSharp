@@ -166,17 +166,17 @@ public sealed class Lfm3ThinkingOffReasoningTests
         Assert.Equal("Checking.", run.Content.Trim());
     }
 
-    /// <summary>Nemotron-H keeps holding append-only streams (its policy is its own; ChatProtocolRegistry).</summary>
+    /// <summary>Nemotron-H's policy is its own (ChatProtocolRegistry): a reply that opens like reasoning is still held.</summary>
     [Fact]
-    public void NemotronHStillHoldsAnAppendOnlyStream()
+    public void NemotronHStillHoldsAnAppendOnlyStreamThatOpensLikeReasoning()
     {
-        const string reply = "Reasoning about it.</think>The answer.";
+        const string reply = "Okay, reasoning about it.</think>The answer.";
         var pieces = new List<string>();
         var run = Drive(reply, 4, retract: false, suffix: "<think></think>", appendOnlyStream: true, contentPieces: pieces,
             arch: "nemotron_h");
         Assert.Equal("The answer.", run.Content.Trim());
-        Assert.Equal("Reasoning about it.", run.Thinking.Trim());
-        Assert.DoesNotContain(pieces.Take(4), p => p.Length > 0);
+        Assert.Equal("Okay, reasoning about it.", run.Thinking.Trim());
+        Assert.DoesNotContain(pieces.Take(6), p => p.Length > 0);
     }
 
     [Fact]
@@ -299,10 +299,10 @@ public sealed class Lfm3ThinkingOffReasoningTests
         Assert.Equal(onWhole.Thinking, onStreamed.Thinking);
         Assert.Equal("Reasoning about it.", onStreamed.Thinking.Trim());
 
-        const string nemotron = "Reasoning about it.</think>The answ";
+        const string nemotron = "Okay, reasoning about it.</think>The answ";
         ParsedOutput held = ChatStreamCollector.ParseWhole("nemotron_h", nemotron, false, null, Closed, asStreamed: true);
         Assert.Equal("The answ", held.Content.Trim());
-        Assert.Equal("Reasoning about it.", held.Thinking.Trim());
+        Assert.Equal("Okay, reasoning about it.", held.Thinking.Trim());
     }
 
     /// <summary>

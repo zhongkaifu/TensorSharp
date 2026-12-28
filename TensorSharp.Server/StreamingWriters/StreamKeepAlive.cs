@@ -20,9 +20,10 @@ namespace TensorSharp.Server.StreamingWriters;
 ///
 /// <para>
 /// A stream can go quiet while the model is still writing: an output parser holds text it
-/// cannot classify yet. Nemotron-H Reasoning-128K's thinking-off replies are held until a
-/// <c>&lt;/think&gt;</c> within their first 2048 characters, a complete call or the end of
-/// the reply says whether they were reasoning, which is about 30 s on the 8B on Metal and
+/// cannot classify yet. Nemotron-H Reasoning-128K's thinking-off replies that open like
+/// reasoning ("Okay, ...") are held until a <c>&lt;/think&gt;</c> within their first 2048
+/// characters, a complete call or the end of the reply says whether they were, which is
+/// about 30 s on the 8B on Metal and
 /// well past nginx's default 60 s <c>proxy_read_timeout</c> on a slower model or backend.
 /// Without a byte in between, the proxy closed the connection and the client got a 504 or a
 /// truncated stream where it used to get the answer from the first token.
