@@ -797,6 +797,16 @@ GGUF file and incoai's drafter:
 | 16 mixed requests at once: median time of one (s) | 20.2 | 4.90 | 5.03 |
 | 31 agent tasks: median time of one (s) | 7.64 | 3.26 | 3.04 |
 
+Seconds to the first token of one prompt of new English prose, December 27, 2026, one run of each:
+
+| Prompt tokens | `0e0c7deee` | This version | Splash 1.9.1 |
+| ---: | ---: | ---: | ---: |
+| 3,952 | 2.91 | 1.27 | 1.23 |
+| 14,119 | 7.51 | 4.24 | 4.14 |
+| 29,534 | 15.6 | 8.87 | 8.88 |
+| 67,751 | 40.4 | 20.9 | 21.1 |
+| 121,004 | 81.7 | 39.0 | 39.4 |
+
 These kernels also follow the file's weights more closely: ggml-metal's matrix kernels decode its Q4_K experts
 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore take another wording than those of earlier
 builds. Of 99 tasks (50 of them from GSM8K) 94 were solved, 95 by `0e0c7deee`
