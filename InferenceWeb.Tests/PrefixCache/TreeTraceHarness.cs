@@ -1157,6 +1157,9 @@ internal sealed class TreeTraceHarness
                 }
             }
         }
+        int Serves(Cand x) => !x.Valid || (ResumabilityRules.IsClone(x.Mode) && x.Length < t.Options.MinCloneTokens) ? 0 : x.Length;
+        if (c.Valid && ResumabilityRules.IsClone(c.Mode) && c.Length < Math.Max(Serves(a), Serves(b)) + t.Options.MinCloneTokens)
+            c = default;
         Cand chosen = Pick(Pick(a, b), c);
         if (chosen.Valid && ResumabilityRules.IsClone(chosen.Mode) && chosen.Length < t.Options.MinCloneTokens)
         {

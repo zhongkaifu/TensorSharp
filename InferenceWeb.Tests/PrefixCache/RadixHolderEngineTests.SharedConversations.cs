@@ -100,6 +100,38 @@ public partial class RadixHolderEngineTests
         Assert.Equal(BehindTheDocument, (await Run(engine, About(3, hint: 9))).PrefixCacheReusedTokens);
     }
 
+    /// <summary>One with cache breakpoints leaves states there and nowhere else, which the others read like any, and it reads theirs as far
+    /// as its last one.</summary>
+    [Fact]
+    public async Task ARequestWithCacheBreakpoints_ReadsUpToThemAndLeavesItsStatesThere()
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), Sharing());
+        await Run(engine, About(0, hint: 9, breaks: new[] { 500 }));
+        Assert.Equal(500, (await Run(engine, About(1, hint: 9))).PrefixCacheReusedTokens);
+        Assert.Equal(500, (await Run(engine, About(2, hint: 9, breaks: new[] { 500 }))).PrefixCacheReusedTokens);
+        Assert.Equal(BehindTheDocument, (await Run(engine, About(3, hint: 9, breaks: new[] { 500, DocumentTokens }))).PrefixCacheReusedTokens);
+        Assert.Equal(DocumentTokens, (await Run(engine, About(4, hint: 9))).PrefixCacheReusedTokens);
+    }
+
+    /// <summary>A model that keeps neither states nor pages (DeepSeek V4.1 with its drafter) has its live cache alone. That goes on for the
+    /// conversation it belongs to where others wait, too, whether conversations share or not: one scope for all of them had made each
+    /// waiting request a reason not to take it.</summary>
+    [Theory]
+    [InlineData(IsolationMode.Lineage)]
+    [InlineData(IsolationMode.Shared)]
+    public async Task ALiveCache_GoesOnWhileOtherConversationsWait(IsolationMode mode)
+    {
+        using OracleModel model = Family("NLive");
+        using var engine = new InferenceEngine(model, Sharing(mode));
+        SequenceState first = About(0);
+        await Run(engine, first);
+        List<int> next = first.PromptTokens.Concat(first.OutputTokens).Concat(Text(900, 20)).ToList();
+        var second = new SequenceState("second", next, 3, 8, SamplingConfig.Greedy, cacheScope: first.CacheScope);
+        await FirstStep(engine, second, About(1, document: 2), About(2, document: 3));
+        Assert.InRange(second.PrefixCacheReusedTokens, first.PromptTokens.Count, next.Count);
+        Assert.Equal(await Alone(next), second.OutputTokens);
+    }
+
     /// <summary>Several who ask about one document at once: the first computes it and the others wait for that, whether it was going to
     /// leave a state there or not.</summary>
     [Theory]

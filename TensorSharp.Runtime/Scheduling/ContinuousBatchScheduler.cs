@@ -548,6 +548,9 @@ namespace TensorSharp.Runtime.Scheduling
             public long Served { get; set; }
 
             public long Left => Math.Max(0, Work - Served);
+
+            /// <summary>The milliseconds that steps which ended before this prompt have put it off by (<see cref="EndedEarly"/>).</summary>
+            public double PutOff { get; set; }
         }
 
         // The requests with a prompt in flight, and those whose prompt has ended here but not yet in an even share, in the order
@@ -807,12 +810,15 @@ namespace TensorSharp.Runtime.Scheduling
         /// tokens (Qwen4-35B-A3B on an M5 Pro). Steps count by one over their time, which is about how exact they are.</para>
         /// <para>One is left out while another of no fewer rows took at most two thirds of its time: something else held it up (a
         /// kernel's first use, pages read back). A server's first request, 17 tokens in 2.5 seconds, had passed for a fixed part no
-        /// step gets below, and the steps after it took 4,096 rows, 1.3 seconds each, where 350 ms were asked for.</para></summary>
+        /// step gets below, and the steps after it took 4,096 rows, 1.3 seconds each, where 350 ms were asked for. So is one that a
+        /// step of fewer rows says so of, by its time a row, until another of its size has taken as long (behind a long context rows
+        /// do cost more): a first prompt of 10,000 tokens that waited 2.4 seconds for the disk had made 50 ms and 0.27 a row 8 and
+        /// 0.51, for as long as no other of its length came.</para></summary>
         private sealed class PromptStepCost
         {
             private const int Sizes = 8;
             private const double SameSize = 0.8, HeldUp = 1.5;
-            private readonly List<(double Rows, double Time)> _steps = new(Sizes);
+            private readonly List<(double Rows, double Time, bool Confirmed)> _steps = new(Sizes);
 
             public double Fixed { get; private set; }
 
@@ -826,17 +832,19 @@ namespace TensorSharp.Runtime.Scheduling
             public void Note(double rows, double milliseconds)
             {
                 int same = _steps.FindIndex(step => Math.Min(step.Rows, rows) >= SameSize * Math.Max(step.Rows, rows));
+                bool confirmed = false;
                 if (same >= 0)
                 {
-                    var (r, t) = _steps[same];
+                    var (r, t, _) = _steps[same];
+                    confirmed = t < HeldUp * milliseconds && milliseconds < HeldUp * t;
                     if (t < HeldUp * milliseconds) (rows, milliseconds) = ((r + rows) / 2, (t + milliseconds) / 2);
                 }
                 if (same >= 0 || _steps.Count == Sizes) _steps.RemoveAt(Math.Max(same, 0));
-                _steps.Add((rows, milliseconds));
+                _steps.Add((rows, milliseconds, confirmed));
                 double sum = 0, sumRows = 0, sumTime = 0, rowsRows = 0, rowsTime = 0;
-                foreach (var (r, t) in _steps)
+                foreach (var (r, t, known) in _steps)
                 {
-                    if (_steps.Exists(other => other.Rows >= r && t >= HeldUp * other.Time)) continue;
+                    if (_steps.Exists(other => other.Rows >= r ? t >= HeldUp * other.Time : !known && t >= HeldUp * other.Time * r / other.Rows)) continue;
                     double weight = 1 / t;
                     sum += weight;
                     sumRows += weight * r;
@@ -1022,24 +1030,40 @@ namespace TensorSharp.Runtime.Scheduling
         /// more than all of that, if they do anywhere. Of sixteen requests that arrived together the ten with at most 475 tokens had
         /// waited for all 2,200 of another in their step: 1.1 s for a first token instead of 0.4 (Qwen4-35B-A3B on an M5 Pro). Of
         /// eight with 31 tokens behind a cached text, six could have theirs 32 ms earlier, and all eight would end 50 to 75 ms later.
+        /// <para>That holds for each step alone. Where short prompts keep coming, every step could end with one of them, and a long
+        /// prompt would pay the fixed part of a step more for each. So steps end before a prompt once, and again as long as that has
+        /// put it off by no more than a tenth of what its own tokens take (<see cref="PutOffPart"/>).</para>
         /// </summary>
         private int[] EndedEarly(List<PromptWork> prompts, int[] dealt)
         {
             _wholeStep = dealt.Sum(tokens => (long)tokens);
-            if (!_promptStepCost.PartsAreKnown) return dealt;
+            if (!_promptStepCost.PartsAreKnown || !StepsEndEarlyForTests) return dealt;
             double further = _promptStepCost.Fixed + _answersStepTime, most = (prompts.Count + _answersRunning) * _promptStepCost.Fixed;
             long rest = _wholeStep;
-            int end = dealt.Length;
+            int end = dealt.Length, first = prompts.FindLastIndex(prompt => !MayBePutOff(prompt.Share));
             for (int i = 0, waited = 0; i < dealt.Length && dealt[i] >= prompts[i].Tokens; i++)
             {
                 rest -= dealt[i];
                 if (!prompts[i].Answered) waited++;
                 double gain = waited * _promptStepCost.PerRow * rest - (dealt.Length - i - 1) * further;
-                if (gain > most) (most, end) = (gain, i + 1);
+                if (i >= first && gain > most) (most, end) = (gain, i + 1);
             }
-            Array.Clear(dealt, end, dealt.Length - end);
+            for (int i = end; i < dealt.Length; i++)
+            {
+                dealt[i] = 0;
+                prompts[i].Share.PutOff += further;
+            }
             return dealt;
+
+            bool MayBePutOff(EvenShare share)
+                => share.PutOff == 0 || share.PutOff + further <= PutOffPart * (_promptStepCost.Fixed + _promptStepCost.PerRow * share.Work);
         }
+
+        // The part of a prompt's own time that steps which end before it may put it off by (EndedEarly).
+        private const double PutOffPart = 0.1;
+
+        /// <summary>Tests: false leaves every step whole.</summary>
+        internal bool StepsEndEarlyForTests { get; set; } = true;
 
         /// <summary>A part of every prompt: beside answers a chunk (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) of each, else equal
         /// parts of the whole step. Where a step runs one of its sequences alone (<see cref="AdmissionRoute.Primary"/>), it stays

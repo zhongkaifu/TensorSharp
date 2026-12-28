@@ -9,6 +9,7 @@ using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 using TensorSharp.Runtime.Speculative;
 
 namespace InferenceWeb.Tests;
@@ -484,6 +485,27 @@ public sealed class DraftContextContinuationTests : IDisposable
             Assert.True(ring[l].AsSpan().SequenceEqual(alone.Ring[l]), $"layer {l / 2}'s ring rows differ from the conversation's run alone");
     }
 
+    /// <summary>Where conversations share their caches, one that starts from a copy of another's (its prompt begins with the same text) leaves
+    /// it its drafter's context: there is one of it, and the other's next turn drafts over it.</summary>
+    [Fact]
+    public async Task AConversationThatStartsFromAnothersCacheLeavesItItsContext()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        var (target, draft) = Fixtures();
+        int[][] conversation = Conversation(0);
+        int[] other = conversation[0].Concat(Enumerable.Range(0, 20).Select(i => 50 + (i * 3) % 11)).ToArray();
+        using var model = new Qwen35RuntimeModel(target, BackendType.Cpu, 1, null, 1, draft);
+        model.HostMemorySpareForTests = () => null;   // the machine's other programs do not evict its conversations
+        ManagesItsDevice(model);
+        using var engine = new InferenceEngine(model, Config(speculate: true, IsolationMode.Shared), NullLogger.Instance);
+        await Serve(engine, "c0t0", conversation[0], 1).WaitAsync(TimeSpan.FromMinutes(3));
+        var served = await Serve(engine, "c1t0", other, 1).WaitAsync(TimeSpan.FromMinutes(3));
+        Assert.Equal((conversation[0].Length, 0), (served.Completion.PrefixCacheReusedTokens, engine.ExecutorForTests.DraftContextsContinued));
+        served = await Serve(engine, "c0t1", conversation[1], 1).WaitAsync(TimeSpan.FromMinutes(3));
+        Assert.InRange(served.Completion.PrefixCacheReusedTokens, conversation[0].Length, conversation[1].Length);
+        Assert.Equal(1, engine.ExecutorForTests.DraftContextsContinued);
+    }
+
     /// <summary>
     /// Two conversations' turns interleaved (A0, A1, B0, B1, C1, C0), each turn continuing its conversation with the token
     /// the turn before drew (as a chat's history holds the answer): both keep their contexts in rings of their own, each C
@@ -617,8 +639,9 @@ public sealed class DraftContextContinuationTests : IDisposable
 
     // Eight running sequences: the prefix cache keeps as many end states, enough for two conversations' turns and their
     // prompt-end checkpoints (at four, the first conversation's last state goes before its third turn).
-    private static SchedulerConfig Config(bool speculate) => new()
+    private static SchedulerConfig Config(bool speculate, IsolationMode? isolation = null) => new()
     {
+        ExecutionOptions = isolation is { } mode ? new ExecutionOptions { PrefixCacheIsolation = mode } : null,
         MaxNumBatchedTokens = 256,
         MaxNumRunningSequences = 8,
         MaxPrefillChunkSize = 16,

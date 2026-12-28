@@ -263,12 +263,13 @@ public class HunyuanDenseServingTests : IDisposable
     /// blocks only in the model's paged arrays, and the scope salt past the public prefix
     /// decides which of them another conversation may adopt: the public prefix, and that
     /// only where it is long enough to be worth the copy of a slot it takes (32 tokens).
+    /// The owner's own state is worth it where it saves as many more than that.
     /// Both conversations must still produce the first run's greedy tokens.
     /// </summary>
     [Theory]
-    [InlineData(32, true)]
-    [InlineData(16, false)]
-    public async Task RepeatedLongPrompt_InAnotherConversation_AdoptsOnlyThePublicPrefix(int publicPrefix, bool worthACopy)
+    [InlineData(75, 32, true)]
+    [InlineData(43, 16, false)]
+    public async Task RepeatedLongPrompt_InAnotherConversation_AdoptsOnlyThePublicPrefix(int promptTokens, int publicPrefix, bool worthACopy)
     {
         string previous = Environment.GetEnvironmentVariable("TS_SCHED_DISABLE_BATCHED");
         Environment.SetEnvironmentVariable("TS_SCHED_DISABLE_BATCHED", null);
@@ -285,7 +286,7 @@ public class HunyuanDenseServingTests : IDisposable
                 EnablePrefixCaching = true,
             };
             using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
-            int[] prompt = Enumerable.Range(0, 43).Select(i => 65 + (i * 11) % 57).ToArray();
+            int[] prompt = Enumerable.Range(0, promptTokens).Select(i => 65 + (i * 11) % 57).ToArray();
 
             async Task<(int[] Tokens, int Reused)> Serve(string id, string scope)
             {

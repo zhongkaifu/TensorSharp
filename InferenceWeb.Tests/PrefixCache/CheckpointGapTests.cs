@@ -23,7 +23,8 @@ public sealed class CheckpointGapTests
     {
         private readonly int _gap;
 
-        internal GapOracle(int gap) : base(OracleFakes.P(8).Traits with { Pages = PageSupport.A1HostSlab }, 8) => _gap = gap;
+        // (A state cut back to six tokens past the last whole page counts as worth its copy here.)
+        internal GapOracle(int gap) : base(OracleFakes.P(8).Traits with { Pages = PageSupport.A1HostSlab, MinRetainTokens = 4 }, 8) => _gap = gap;
 
         public int PreferredSoloPrefillTokens(int start, int remaining) => 0;
 

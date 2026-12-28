@@ -431,6 +431,16 @@ internal sealed class PrefixTree
         Candidate a = EvaluateEndStates(r, plan, publicCap, waiting, ref clamps);
         Candidate b = EvaluatePages(r, plan, publicCap, ref clamps);
         Candidate c = EvaluateTruncation(r, plan, publicCap, Math.Max(a.Length, b.Length), waiting, ref clamps);
+        // A state cut back is copied whole, whatever part of it is reused: not for a few tokens more than what serves without it.
+        // (Every chat's turn begins with the same ones behind the system prompt, so where conversations share their states each
+        // new chat had copied the last one's.) A copy too short to be made, below, does not serve.
+        if (c.IsValid && ResumabilityRules.IsClone(c.Mode) && c.Length - Math.Max(Serving(a), Serving(b)) < _options.MinCloneTokens)
+        {
+            clamps |= ClampReasons.CloneCost;
+            plan.TruncationClamps |= ClampReasons.CloneCost;
+            plan.TruncationDecline = SourceDecline.CloneCost;
+            c = default;
+        }
 
         Candidate best = Better(Better(a, b), c);
         if (best.IsValid && ResumabilityRules.IsClone(best.Mode) && best.Length < _options.MinCloneTokens)
@@ -438,8 +448,8 @@ internal sealed class PrefixTree
             clamps |= ClampReasons.CloneCost;
             ClampSlot(plan, best.Kind) |= ClampReasons.CloneCost;
             SetDecline(plan, best.Kind, SourceDecline.CloneCost);
-            // The next candidate that is not a clone. C is never it: C exists only when longer than A and B,
-            // so a valid C is always the best, and a best that is a clone is excluded.
+            // The next candidate that is not a clone. C is never it: one that is a clone adds MinCloneTokens at least, and so
+            // is not the best here, and one that is not would be the best, being longer than A and B.
             Candidate next = default;
             if (!IsCloneOrNone(a)) next = a;
             if (!IsCloneOrNone(b)) next = Better(next, b);
@@ -705,6 +715,10 @@ internal sealed class PrefixTree
     }
 
     /// <summary>(C) Truncated end states in the subtree below each path's stop node.</summary>
+    /// <summary>The tokens a request starts with where <paramref name="candidate"/> is its best: none where it is a copy of too few.</summary>
+    private int Serving(in Candidate candidate)
+        => !candidate.IsValid || (ResumabilityRules.IsClone(candidate.Mode) && candidate.Length < _options.MinCloneTokens) ? 0 : candidate.Length;
+
     private Candidate EvaluateTruncation(in MatchRequest r, MatchPlan plan, int publicCap, int bestSoFar, IWaitingPlanView? waiting, ref ClampReasons clamps)
     {
         if (Caps.Truncation == TruncationKind.None)

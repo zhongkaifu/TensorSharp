@@ -3708,13 +3708,15 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>The positions of <paramref name="kept"/> that <paramref name="seq"/> may continue: their tokens are its own
         /// (clamped to the first media span that differs, and to the shared prefix across cache scopes, as prefix reuse is),
-        /// it reuses them (its first <paramref name="reused"/>), and the context holds rows among them; 0 when none.</summary>
+        /// it reuses them (its first <paramref name="reused"/>), and the context holds rows among them; 0 when none. Conversations
+        /// that share their caches keep these to themselves: one is handed on and cut, not copied, so the conversation it came
+        /// from would draft its next turn without.</summary>
         private int UsableDraftContext(KeptDraftContext kept, SequenceState seq, int known, int reused, int window)
         {
             int prefix = DraftContextRegistry.CommonPrefix(kept, seq.TokenAt, known);
             prefix = PromptMediaSpans.ClampReusablePrefix(prefix, seq.MediaSpans, kept.Media, _model.SupportsReuseAcrossMediaSpan,
                 _model.MediaStepPolicy);
-            if (!MayReadStateOf(kept.Scope, seq.CacheScope))
+            if (!ScopeAllows(kept.Scope, seq.CacheScope))
                 prefix = Math.Min(prefix, seq.SharedPrefixTokens);
             prefix = Math.Min(prefix, reused);
             return window == int.MaxValue || prefix > kept.Tokens.Length - window ? prefix : 0;

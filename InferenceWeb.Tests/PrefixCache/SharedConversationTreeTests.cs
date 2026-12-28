@@ -87,6 +87,45 @@ public sealed class SharedConversationTreeTests
         Assert.Equal(MaterializeMode.DonateEndState, Ask(t, x.ScopeIx, With(2)).Mode);
     }
 
+    /// <summary>Every chat's turn begins with the same few tokens behind the system prompt. For those no other chat's state is copied, all
+    /// of it, where the one at the system prompt's end serves; for a text it is. The chat's own state is taken, not copied, for one
+    /// token already.</summary>
+    [Theory]
+    [InlineData(1, 200)]
+    [InlineData(31, 200)]
+    [InlineData(32, 232)]
+    public void AFewTokensMore_AreNotWorthACopyOfAnothersState(int more, int reused)
+    {
+        CandidateKind kind = reused == 200 ? CandidateKind.EndState : CandidateKind.TruncatedEndState;
+        PrefixTree t = Tk.Tree(Tk.Caps(pages: PageSupport.None, rewindCap: int.MaxValue), minClone: 32);
+        int[] turn = Tk.Cat(Tk.Seq(1, 200), Tk.Seq(700, more));
+        KeyRope chat = Tk.Key(t, Tk.Cat(turn, Tk.Seq(1000, 10)));
+        Tk.Put(t, chat, 200, 0, p: 200);
+        RadixNode last = Tk.Put(t, chat, 210 + more, Tk.Scope(t), p: 200);
+        KeyRope next = Tk.Key(t, Tk.Cat(turn, Tk.Seq(2000, 50)));
+        MatchPlan plan = Tk.Plan(t, Tk.Req(next, Tk.Scope(t), p: 200, anyScope: true));
+        Assert.Equal((reused, kind, MaterializeMode.CloneEndState), (plan.Length, plan.Kind, plan.Mode));
+        Assert.Equal(kind == CandidateKind.EndState ? SourceDecline.CloneCost : SourceDecline.None, plan.TruncationDecline);
+        plan = Tk.Plan(t, Tk.Req(next, last.ScopeIx, p: 200, anyScope: true));
+        Assert.Equal((200 + more, MaterializeMode.DonateEndState), (plan.Length, plan.Mode));
+        Tk.Valid(t);
+    }
+
+    /// <summary>What a longer copy is weighed against is what the request would start with, not a state too short to be copied: a repeated
+    /// prompt of 42 tokens takes its conversation's state, cut back, though the one behind its system prompt of 16 tokens is there.</summary>
+    [Fact]
+    public void AStateTooShortToCopy_DoesNotStandAgainstALongerOne()
+    {
+        PrefixTree t = Tk.Tree(Tk.Caps(pages: PageSupport.None, rewindCap: int.MaxValue), minClone: 32);
+        KeyRope chat = Tk.Key(t, Tk.Seq(1, 60));
+        Tk.Put(t, chat, 16, 0, p: 16);
+        RadixNode last = Tk.Put(t, chat, 60, Tk.Scope(t), p: 16);
+        MatchPlan plan = Tk.Plan(t, Tk.Req(Tk.Key(t, Tk.Cat(Tk.Seq(1, 42), Tk.Seq(2000, 5))), last.ScopeIx, p: 16));
+        Assert.Equal((42, CandidateKind.TruncatedEndState, MaterializeMode.CloneEndState), (plan.Length, plan.Kind, plan.Mode));
+        Assert.Equal(0, Tk.Plan(t, Tk.Req(Tk.Key(t, Tk.Cat(Tk.Seq(1, 31), Tk.Seq(2000, 5))), last.ScopeIx, p: 16)).Length);
+        Tk.Valid(t);
+    }
+
     /// <summary>Where a prompt leaves what another conversation computed is a place for a state only if the next one may read it.</summary>
     [Theory]
     [InlineData(false, 0)]

@@ -165,7 +165,9 @@ over. One that carries prompts alone therefore stops behind one of those it ends
 rows left out than the others lose by a further step: its fixed part for every request, and for the prompts left over also the
 answers' turn in between. Of 16 mixed requests at once (chats of 75 tokens to documents of 8K) the median first token came after
 0.43 s instead of 1.09, and the last answer was over no later (12.0 s, 12.1; Qwen4-35B-A3B on an M5 Pro). The engine knows the
-fixed part once it has timed steps of different sizes, and cuts none before.
+fixed part once it has timed steps of different sizes, and cuts none before. Steps end before a prompt once, and again as long as
+that has put it off by at most a tenth of the time its own tokens take, so short prompts that keep coming do not hold a long
+one off.
 
 A prompt that others pass over counts for what an even share of the steps would have left of it by now. No stream of short
 prompts therefore keeps a long one from being answered about when it would have been with even shares.
@@ -816,7 +818,8 @@ one user and sets it.
 
 Each conversation still owns what it computes. What another one starts from is copied, never
 handed over, and the states of a conversation that has ended leave the cache in the same order as
-before. Requests with LoRA adapters or explicit cache breakpoints neither read nor leave a state.
+before. A request with a LoRA adapter neither reads nor leaves a state. One with explicit cache breakpoints reads as far as its
+last one and leaves states at them only, which the others read like any.
 
 **A state has to be there where the texts part.** A model that rewinds (attention only; a sliding
 window as far as its ring has rows to spare) goes back from the state at a prompt's end, and pages

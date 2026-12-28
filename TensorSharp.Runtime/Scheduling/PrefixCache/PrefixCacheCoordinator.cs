@@ -140,8 +140,10 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             spans[i] = MediaSpanRecord.FromContentId(span.Start, span.End, span.ContentId);
         }
         // Pages stay with the conversation that computed them, and one that goes on from them adds its own to its own path, where the
-        // ones before are missing. Where pages are all there is and conversations share them, they are on one path for all.
-        bool everyones = sequence.CacheScope is not null && _tree.Caps.EndState == EndStateSupport.None && ConversationsShare;
+        // ones before are missing. Where pages are all there is and conversations share them, they are on one path for all. (A model
+        // without either has its live cache, which goes on for a conversation only while no other request of its scope waits.)
+        bool everyones = sequence.CacheScope is not null && _tree.Caps.EndState == EndStateSupport.None && _tree.Caps.Pages != PageSupport.None
+            && ConversationsShare;
         ScopeId scope = sequence.CacheScope is null ? ScopeId.NewFresh() : everyones ? s_everyone : ScopeOf(sequence.CacheScope);
         int scopeIx = _tree.InternScope(scope, sequence.CacheScope is null ? ScopeKind.Unscoped : everyones ? ScopeKind.Shared : ScopeKind.Session);
         var key = RadixKeyBuilder.BuildPrompt(sequence.PromptTokens, spans, _tree.KeyPool);

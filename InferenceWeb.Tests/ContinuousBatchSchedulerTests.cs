@@ -678,6 +678,47 @@ public class ContinuousBatchSchedulerTests
         Assert.InRange(passed, 12_000, 3 * 12_000 + 12_000 + 1024);
     }
 
+    /// <summary>
+    /// Four clients that each send a question of 300 tokens, read 15 tokens and send the next one, beside a running answer: every
+    /// step of prompts could end with one of theirs. A long prompt among them has the rest of nearly every step all the same, and
+    /// ends about when it would if no step ended early (before two sizes of steps were timed none does).
+    /// </summary>
+    [Theory]
+    [InlineData(12_000)]
+    [InlineData(3_000)]
+    public void Scheduler_StepsThatEndEarlyDoNotHoldALongPromptOff(int length)
+    {
+        double whole = TimeOf(cuts: false), early = TimeOf(cuts: true);
+        Assert.True(early <= 1.25 * whole, $"the long prompt ends after {early:F0} ms, and after {whole:F0} with whole steps");
+
+        double TimeOf(bool cuts)
+        {
+            var sched = Timed(38, 0.305, 200, 3000);
+            sched.StepsEndEarlyForTests = cuts;
+            sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+            TimedStep(sched, 38, 0.305, 20);
+            var longPrompt = NewSequence("long", length, maxNew: 4);
+            sched.Submit(longPrompt);
+            var questions = new SequenceState?[4];
+            double time = 0;
+            for (int asked = 0; longPrompt.NumComputedTokens < length;)
+            {
+                for (int i = 0; i < questions.Length; i++)
+                    if (questions[i] is null) sched.Submit(questions[i] = NewSequence($"question-{asked++}", promptLen: 300, maxNew: 64));
+                var (step, milliseconds) = TimedStep(sched, 38, 0.305, 20);
+                time += milliseconds;
+                Assert.True(time < 600_000, $"{longPrompt.NumComputedTokens} of {length} tokens after ten minutes");
+                for (int i = 0; i < questions.Length; i++)
+                    if (questions[i] is { OutputTokens.Count: >= 15 } read)
+                    {
+                        sched.NotifyStop(read, SequenceStatus.FinishedStopped, "stop", step);
+                        questions[i] = null;
+                    }
+            }
+            return time;
+        }
+    }
+
     /// <summary>A prompt of at most one chunk does not wait for the turn of the prompts: it goes beside the answers.</summary>
     [Fact]
     public void Scheduler_AShortPromptGoesBesideTheAnswers()
@@ -761,6 +802,27 @@ public class ContinuousBatchSchedulerTests
         sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
         sched.Submit(NewSequence("b", promptLen: 250, maxNew: 4));
         Assert.Equal(new[] { ("a", 40), ("b", 250) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>A first long prompt that waits for the disk says nothing of what a row costs: 3,000 rows in 3.3 seconds where they take 0.9. No
+    /// step of as many was faster, but one of 1,000 rows took less than a third of it. A second one that takes as long is believed (rows
+    /// behind a long context cost more): 50 ms and 0.3 a row would leave the 250 rows after the first prompt in the step, 1.1 a row do
+    /// not.</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    public void Scheduler_ALongStepThatWaitedTellsNothingOfTheRows(int times, bool together)
+    {
+        var sched = Timed(50, 0.3, 40, 300, 1000);
+        for (int i = 0; i < times; i++)
+        {
+            var slow = NewSequence($"slow-{i}", promptLen: 3000, maxNew: 4);
+            sched.Submit(slow);
+            sched.NotifyStop(slow, SequenceStatus.FinishedStopped, "stop", TimedStep(sched, 50, 1.1, 20).Step);
+        }
+        sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 250, maxNew: 4));
+        Assert.Equal(together ? new[] { ("a", 40), ("b", 250) } : new[] { ("a", 40) }, PromptWorkOf(sched.Schedule()));
     }
 
     /// <summary>A step's time is about as exact as it is short, so short ones say more of the fixed part: after one of 3,000 rows that took
