@@ -382,6 +382,21 @@ public sealed class RealtimeSessionTests
         Assert.Equal("assistant <2.0s>", (await talk.Model.NextReply()).Heard[1]);
     }
 
+    /// <summary>A user who speaks within two seconds of a reply's start was usually still in their turn - unless the reply was short
+    /// and they have heard it: then they answer it.</summary>
+    [Fact]
+    public async Task AShortReplyHeardToItsEndIsAnsweredByTheNextTurn()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange("Yes?", spoken: 0.5);
+        await talk.Pause(0.8);
+        await talk.Speak(0.8);
+        await talk.Pause(0.6);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        Assert.Equal(3, heard.Length);
+        Assert.Equal("assistant: Yes?", heard[1]);
+    }
+
     [Fact]
     public async Task AUserWhoGoesOnBeforeTheReplyIsHeardIsStillInTheirTurn()
     {

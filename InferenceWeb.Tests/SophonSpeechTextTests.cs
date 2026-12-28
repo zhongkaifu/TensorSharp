@@ -1,0 +1,240 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using TensorSharp.Models.Sophon;
+using Xunit;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// What Sophon-Realtime's talker reads of a reply (<see cref="SophonSpeechText"/>): the text it speaks, with the project's own
+/// results for the same texts; where a long text is cut; and that neither depends on how the text comes.
+/// </summary>
+public sealed class SophonSpeechTextTests
+{
+    /// <summary>A text; what may be spoken of it while more can follow; and once it is whole. The results are those of the
+    /// project's <c>tag_clean</c>.</summary>
+    public static TheoryData<string, string, string> Spoken => new()
+    {
+        { "[laughter]好的，我知道了。", "[laughter]好的，我知道了。", "[laughter]好的，我知道了。" },
+        { "他<strong>真的</strong>来了。", "他<strong>真的</strong>来了。", "他<strong>真的</strong>来了。" },
+        { "这个<strong>非常重要，一定要记住", "这个<strong>非常重要</strong>，一定要记住", "这个<strong>非常重要</strong>，一定要记住" },
+        { "<laughter>哈哈哈</laughter>，太好笑了", "<laughter>哈哈哈</laughter>，太好笑了", "<laughter>哈哈哈</laughter>，太好笑了" },
+        { "[smiles] Sure (quietly), let's go.", " Sure , let's go.", " Sure , let's go." },
+        { "（小声地）你好【注】吗？", "你好吗？", "你好吗？" },
+        { "**重点**：`x`#1", "重点：x1", "重点：x1" },
+        { "三个数 [1, 2, 3 都在", "三个数 ", "三个数 " },
+        { "a < b and c > d", "a  d", "a  d" },
+        { "把温度调到≥26度，不要≤20", "把温度调到 at least 26度，不要 at most 20", "把温度调到 at least 26度，不要 at most 20" },
+        { "A→B", "A, so B", "A, so B" },
+        { "an open (aside that goes on for much longer than forty characters) here", "an open aside that goes on for much longer than forty characters) here", "an open aside that goes on for much longer than forty characters) here" },
+        { "an open [bracket that never closes and goes on for a long while without an end", "an open bracket that never closes and goes on for a long while without an end", "an open bracket that never closes and goes on for a long while without an end" },
+        { "[breath", "", "" },
+        { "你好 [laug", "你好 ", "你好 " },
+        { "</strong>没有开头", "没有开头", "没有开头" },
+        { "<strong><strong>两次</strong></strong>完", "<strong>两次</strong>完", "<strong>两次</strong>完" },
+        { "一<laughter>二<strong>三，四", "一<laughter>二<strong>三</strong>，四", "一<laughter>二<strong>三</strong>，四</laughter>" },
+        { "[sigh][cough][quick_breath]嗯", "[sigh][cough][quick_breath]嗯", "[sigh][cough][quick_breath]嗯" },
+        { "x<b>粗</b>y", "x粗y", "x粗y" },
+        { "数学：f(x)=2x+1", "数学：f=2x+1", "数学：f=2x+1" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Spoken))]
+    public void SoundsStayAndMarksGo(string text, string soFar, string whole)
+    {
+        Assert.Equal(soFar, SophonSpeechText.Speakable(text, final: false));
+        Assert.Equal(whole, SophonSpeechText.Speakable(text, final: true));
+    }
+
+    /// <summary>Ours: nobody wants to hear code or a table read out.</summary>
+    [Theory]
+    [InlineData("Run this:\n```sh\nls -l\n```\nThen look.", "Run this:\nThen look.")]
+    [InlineData("看表：\n| a | b |\n|---|---|\n| 1 | 2 |\n就这些。", "看表：\n就这些。")]
+    [InlineData("```\nonly code", "")]
+    public void CodeAndTablesAreNotSpoken(string text, string spoken)
+    {
+        Assert.Equal(spoken, SophonSpeechText.Speakable(text, final: true));
+        for (int n = 0; n <= text.Length; n++) Assert.StartsWith(SophonSpeechText.Speakable(text[..n], final: false), spoken, StringComparison.Ordinal);
+    }
+
+    /// <summary>What was given out while a text came is the beginning of what is spoken of the whole.</summary>
+    [Fact]
+    public void WhatIsSpokenOnlyGrows()
+    {
+        string[] bits =
+        {
+            "[laughter]", "<strong>", "</strong>", "<laughter>", "</laughter>", "[smiles]", "(aside)", "（旁白）", "**", "`", "```", "\n", "| x |\n", "→", "(", "[", "<", ")", "]", ">",
+            "你好", "，", "。", "hello", " world", "3.5", ".", new string('x', 45),
+        };
+        var rng = new Random(3);
+        for (int i = 0; i < 400; i++)
+        {
+            string text = string.Concat(Enumerable.Range(0, rng.Next(1, 14)).Select(_ => bits[rng.Next(bits.Length)])), last = "";
+            for (int n = 1; n <= text.Length; n++)
+            {
+                string now = SophonSpeechText.Speakable(text[..n], final: false);
+                Assert.True(now.StartsWith(last, StringComparison.Ordinal), $"'{text}' at {n}: '{last}' then '{now}'");
+                last = now;
+            }
+            Assert.StartsWith(last, SophonSpeechText.Speakable(text, final: true), StringComparison.Ordinal);
+        }
+    }
+
+    // ================================================================ segments
+
+    /// <summary>A sentence of 11 characters: ten take 2.2 s by the estimate.</summary>
+    private const string Sentence = "今天的天气真是太好了。";
+
+    [Fact]
+    public void ALongTextIsCutAtItsSentences()
+    {
+        // 25 s of speech are past in the twelfth sentence.
+        string[] segments = Segments(string.Concat(Enumerable.Repeat(Sentence, 30)));
+        Assert.Equal(new[] { 12 * 11, 12 * 11, 6 * 11 }, segments.Select(s => s.Length));
+        // English words take 0.4 s: the 63rd is at 25.2 s. "3.5" ends no sentence.
+        string words = string.Join(' ', Enumerable.Repeat("word", 64)) + " is 3.5 now. And this follows.";
+        Assert.Equal(new[] { words[..(words.IndexOf("now.", StringComparison.Ordinal) + 4)], "And this follows." }, Segments(words));
+    }
+
+    [Fact]
+    public void ATextWithoutSentencesIsCutAtAClause()
+    {
+        // 40 s are 182 characters; the comma five after them is within reach.
+        string clause = new string('天', 187) + "，" + new string('地', 20);
+        Assert.Equal(new[] { 188, 20 }, Segments(clause).Select(s => s.Length));
+        // No clause ends near: right there.
+        Assert.Equal(new[] { 182, 118 }, Segments(new string('天', 300)).Select(s => s.Length));
+        // Marks alone take no time, but a context has its limit.
+        Assert.All(Segments(string.Concat(Enumerable.Repeat("- ", 700)) + "好。"), s => Assert.InRange(s.Length, 1, 600));
+    }
+
+    [Fact]
+    public void ACutLeavesNoEmptySegment()
+    {
+        string text = string.Concat(Enumerable.Repeat(Sentence, 12));
+        Assert.Equal(new[] { text }, Segments(text));
+        Assert.Equal(new[] { text }, Segments(text + "\n\n"));
+        Assert.Empty(Segments(""));
+        Assert.Empty(Segments(" \n** **"));
+    }
+
+    [Fact]
+    public void HowTheTextComesChangesNothing()
+    {
+        string[] bits = { Sentence, "你好，", "The rest. ", "hello world, ", "early clearly ", "[laughter]", "<strong>很好</strong>", "3.5 ", "\n", "```\ncode\n```\n", "天地玄黄宇宙洪荒", "(aside) " };
+        var rng = new Random(9);
+        for (int i = 0; i < 60; i++)
+        {
+            string text = string.Concat(Enumerable.Range(0, rng.Next(1, 60)).Select(_ => bits[rng.Next(bits.Length)]));
+            string[] whole = Segments(text);
+            Assert.Equal(whole, Segments(text, () => rng.Next(1, 9)));
+            Assert.Equal(whole, Segments(text, () => 1));
+        }
+    }
+
+    [Fact]
+    public void APassageEndsItsSegment()
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("我查一下");
+        speech.Update();
+        // The last token waits for what follows it.
+        Assert.Equal("我查一", Decode(speech.Tokens.ToList()));
+        Assert.False(speech.SegmentEnded);
+        speech.EndPassage();
+        speech.Update();
+        Assert.Equal("我查一下", Decode(speech.Tokens.ToList()));
+        Assert.True(speech.SegmentEnded);
+        Assert.False(speech.Finished);
+        speech.Append("  晴天。");
+        speech.NextSegment();
+        Assert.Equal("晴天", Decode(speech.Tokens.ToList()));
+        speech.Complete();
+        speech.Update();
+        Assert.Equal("晴天。", Decode(speech.Tokens.ToList()));
+        Assert.True(speech.Finished);
+    }
+
+    [Fact]
+    public void TextTakenBackIsNotSpoken()
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("好的。");
+        speech.Append("我想想");
+        speech.Retract("我想想");
+        speech.Append("晴天。");
+        speech.Complete();
+        speech.Update();
+        Assert.Equal("好的。晴天。", Decode(speech.Tokens.ToList()));
+
+        // What the talker already took stands; the rest of the passage goes, and what follows is a segment of its own.
+        speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("我想一想再说");
+        speech.Update();
+        Assert.Equal(5, speech.Tokens.Count);
+        speech.Retract("我想一想再说");
+        Assert.True(speech.SegmentEnded);
+        Assert.Equal(5, speech.Tokens.Count);
+        speech.Append("晴天。");
+        speech.Complete();
+        speech.NextSegment();
+        Assert.Equal("晴天。", Decode(speech.Tokens.ToList()));
+    }
+
+    /// <summary>The segments a text is spoken in, given out whole, or in pieces of the lengths <paramref name="piece"/> says while
+    /// the talker takes what is ready.</summary>
+    private static string[] Segments(string text, Func<int> piece = null)
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        var segments = new List<string>();
+        void Take()
+        {
+            speech.Update();
+            while (speech.SegmentEnded && speech.Tokens.Count > 0)
+            {
+                segments.Add(Decode(speech.Tokens.ToList()));
+                speech.NextSegment();
+            }
+        }
+        for (int at = 0; at < text.Length;)
+        {
+            int take = Math.Min(text.Length - at, piece?.Invoke() ?? text.Length);
+            speech.Append(text[at..(at += take)]);
+            int had = speech.Tokens.Count;
+            string before = Decode(speech.Tokens.ToList());
+            Take();
+            if (speech.Tokens.Count >= had && !speech.SegmentEnded && segments.Count == 0) Assert.StartsWith(before, Decode(speech.Tokens.ToList()), StringComparison.Ordinal);
+        }
+        speech.Complete();
+        Take();
+        Assert.True(speech.Finished);
+        return segments.ToArray();
+    }
+
+    // ================================================================ a tokenizer: characters, and a few longer pieces
+
+    private static readonly string[] s_pieces = { "hello", " world", " the", "word", " word", "cl", "early", "clear", "ly", " ea", "今天", "天气", "```" };
+
+    private static List<int> Encode(string text)
+    {
+        var ids = new List<int>();
+        for (int at = 0; at < text.Length;)
+        {
+            int best = -1;
+            for (int p = 0; p < s_pieces.Length; p++)
+                if (string.CompareOrdinal(text, at, s_pieces[p], 0, s_pieces[p].Length) == 0 && (best < 0 || s_pieces[p].Length > s_pieces[best].Length)) best = p;
+            ids.Add(best >= 0 ? 0x10000 + best : text[at]);
+            at += best >= 0 ? s_pieces[best].Length : 1;
+        }
+        return ids;
+    }
+
+    private static string Decode(List<int> ids) => string.Concat(ids.Select(id => id >= 0x10000 ? s_pieces[id - 0x10000] : ((char)id).ToString()));
+}
