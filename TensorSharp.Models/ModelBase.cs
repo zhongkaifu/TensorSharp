@@ -3342,6 +3342,10 @@ namespace TensorSharp.Models
         /// </summary>
         public object GpuComputeLock { get; } = t_sharedGpuLock ?? new object();
 
+        /// <summary>The host's gate over the device (<see cref="TensorSharp.Runtime.Scheduling.InferenceEngine.ComputeGate"/>), for what
+        /// the model runs on a thread of its own rather than in an engine step; null: the device is always there.</summary>
+        public ComputeGate ComputeGate { get; set; }
+
         /// <summary>The lock a model being constructed beside another on its devices takes as its own
         /// (<see cref="ConstructOnSession"/>).</summary>
         [ThreadStatic]

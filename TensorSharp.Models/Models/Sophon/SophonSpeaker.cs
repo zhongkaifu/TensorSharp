@@ -1,0 +1,615 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Threading.Channels;
+
+using TensorSharp.Models.Audio;
+using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
+
+namespace TensorSharp.Models.Sophon
+{
+    /// <summary>
+    /// Sophon-Realtime's voice: speaks texts while they are written, all of them together. A thread of its own works in rounds; a
+    /// round takes one frame (80 ms) further every reply that has text for it, each network once for all of them:
+    /// <list type="number">
+    /// <item>the talker (<see cref="SophonTalkerModel"/>), a slot a reply, reads the last frame's codes and the next text token;</item>
+    /// <item>the frame's first code is drawn from its logits, and the predictor (<see cref="SophonCodePredictor"/>) makes the
+    /// other 15;</item>
+    /// <item>the reply's codec stream (<see cref="SophonCodecStream"/>) makes the samples.</item>
+    /// </list>
+    /// <para>
+    /// A round holds the thinker's GPU lock and takes turns with the engine's steps (<see cref="GpuLockWaiters.EnterInTurn"/>), so
+    /// the text goes on while it is spoken. A reply that has spoken all the text it has waits for more; what it says does not
+    /// depend on when the text came, nor on the replies beside it.
+    /// </para>
+    /// </summary>
+    internal sealed class SophonSpeaker : IDisposable
+    {
+        /// <summary>Replies a round takes further, at most.</summary>
+        private const int MostInRound = 16;
+
+        /// <summary>Tokens a reply has in hand when it starts (the project's headroom).</summary>
+        private const int Headroom = 3;
+
+        /// <summary>A segment ends by itself this many frames a token (and some) after its start, at the latest.</summary>
+        private const int FramesPerToken = 12, SpareFrames = 60;
+
+        /// <summary>Text rows made ahead of the one a reply needs (one program makes eight).</summary>
+        private const int RowsAhead = 8;
+
+        /// <summary>K/V rows a segment starts with; a longer one grows.</summary>
+        private const int SlotRows = 256;
+
+        /// <summary>Frames a codec call takes once a reply's speech is this far ahead of its playback: four cost less than two
+        /// calls of one, and nobody waits for them.</summary>
+        private const int CodecGroup = 4;
+
+        private const double CodecSlackSeconds = 0.6;
+
+        private const int Codebooks = SophonCodecDecoder.Codebooks;
+
+        private readonly SophonTalkerModel _talker;
+        private readonly SophonTextRows _text;
+        private readonly SophonCodePredictor _predictor;
+        private readonly SophonCodecDecoder _codec;
+        private readonly ITokenizer _tokenizer;
+        private readonly object _gpuLock;
+        private readonly Func<ComputeGate> _computeGate;
+        private readonly object _gate = new();
+        private readonly List<Reply> _replies = new();
+        private readonly CancellationTokenSource _stop = new();
+        private Thread _worker;
+        private bool _changed, _disposed;
+        private long _segments;
+
+        /// <param name="gpuLock">The thinker's (<see cref="ModelBase.GpuComputeLock"/>), which the talker shares.</param>
+        /// <param name="computeGate">The host's gate over the device, asked before every round (null: none).</param>
+        internal SophonSpeaker(SophonTalkerModel talker, SophonTextRows text, SophonCodePredictor predictor, SophonCodecDecoder codec,
+            ITokenizer tokenizer, object gpuLock, Func<ComputeGate> computeGate = null)
+        {
+            _talker = talker;
+            _text = text;
+            _predictor = predictor;
+            _codec = codec;
+            _tokenizer = tokenizer;
+            _gpuLock = gpuLock;
+            _computeGate = computeGate;
+        }
+
+        /// <summary>How one text is spoken.</summary>
+        internal sealed class Style
+        {
+            /// <summary>The voice's speaker vector for a language.</summary>
+            public Func<string, float[]> Voice { get; init; }
+
+            /// <summary>The language asked for, or null (the text's).</summary>
+            public string Language { get; init; }
+
+            public float Temperature { get; init; } = SophonCodes.DefaultTemperature;
+
+            public int Seed { get; init; }
+
+            public double? MaxLeadSeconds { get; init; }
+
+            public int MaxFrames { get; init; } = int.MaxValue;
+        }
+
+        /// <summary>Rounds run, and the frames they made (tests, a benchmark).</summary>
+        internal long Rounds { get; private set; }
+
+        internal long FramesMade { get; private set; }
+
+        /// <summary>Start speaking a text.</summary>
+        internal ISpokenText Speak(Style style)
+        {
+            var reply = new Reply(this, style);
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _replies.Add(reply);
+                if (_worker == null)
+                {
+                    _worker = new Thread(Run) { IsBackground = true, Name = "sophon speaker" };
+                    _worker.UnsafeStart();
+                }
+            }
+            return reply;
+        }
+
+        // ================================================================ a reply
+
+        private enum Edit { Append, Retract, EndPassage, Complete }
+
+        private sealed class Reply : ISpokenText
+        {
+            private readonly SophonSpeaker _speaker;
+            private readonly Channel<float[]> _audio = Channel.CreateUnbounded<float[]>(new UnboundedChannelOptions { SingleWriter = true });
+
+            // Under the speaker's gate.
+            private List<(Edit Kind, string Text)> _edits = new();
+            private readonly List<int[]> _frames = new();
+            private bool _stopped;
+
+            // The worker's own.
+            public readonly Style Style;
+            public readonly SophonSpeechText Text;
+            public readonly TokenSampler Sampler;
+            public readonly Random Noise;
+            public readonly List<float[]> Rows = new();
+            public readonly List<int> First = new();
+            public readonly int[] Codes = new int[Codebooks];
+            public readonly List<int> Undecoded = new();
+            public readonly List<float> Pcm = new();
+            public readonly float[] Hidden;
+            public string Slot;
+            public float[] Logits;
+            public int Frame, FramesInAll;
+            public SophonCodecStream Codec;
+            public Exception Error;
+            public bool Cancelled, Done;
+            private List<(Edit Kind, string Text)> _taken = new();
+            private long _samples, _firstAudioAt;
+
+            public Reply(SophonSpeaker speaker, Style style)
+            {
+                _speaker = speaker;
+                Style = style;
+                Text = new SophonSpeechText(t => speaker._tokenizer.Encode(t, addSpecial: false), speaker._tokenizer.Decode);
+                Sampler = new TokenSampler(SophonCodes.Sampling(style.Temperature, style.Seed));
+                Noise = new Random(style.Seed);
+                Hidden = new float[speaker._talker.Config.HiddenSize];
+            }
+
+            public int SampleRate => SophonCodecDecoder.SampleRate;
+
+            public ChannelReader<float[]> Audio => _audio.Reader;
+
+            public IReadOnlyList<int[]> Frames { get { lock (_speaker._gate) return _frames.ToArray(); } }
+
+            public void Append(string text)
+            {
+                if (!string.IsNullOrEmpty(text)) Write(Edit.Append, text);
+            }
+
+            public void Retract(string text)
+            {
+                if (!string.IsNullOrEmpty(text)) Write(Edit.Retract, text);
+            }
+
+            public void EndPassage() => Write(Edit.EndPassage, null);
+
+            public void Complete() => Write(Edit.Complete, null);
+
+            private void Write(Edit kind, string text)
+            {
+                lock (_speaker._gate)
+                {
+                    if (_stopped) return;
+                    _edits.Add((kind, text));
+                    _speaker.Wake();
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (_speaker._gate)
+                {
+                    if (_stopped) return;
+                    _stopped = true;
+                    _speaker.Wake();
+                }
+            }
+
+            /// <summary>Take what the writer wrote (under the gate); <see cref="ReadEdits"/> works through it outside.</summary>
+            public void TakeEdits()
+            {
+                Cancelled |= _stopped;
+                if (_edits.Count > 0) (_edits, _taken) = (_taken, _edits);
+            }
+
+            /// <summary>The reply ends with <paramref name="error"/> once the next round has given back what it holds.</summary>
+            public void Fail(Exception error)
+            {
+                Error ??= error;
+                Cancelled = true;
+            }
+
+            /// <summary>The segment is spoken: on to the next one.</summary>
+            public void NextSegment()
+            {
+                Slot = null;
+                Frame = 0;
+                Rows.Clear();
+                First.Clear();
+                Text.NextSegment();
+            }
+
+            public void ReadEdits()
+            {
+                foreach ((Edit kind, string text) in _taken)
+                {
+                    switch (kind)
+                    {
+                        case Edit.Append: Text.Append(text); break;
+                        case Edit.Retract: Text.Retract(text); break;
+                        case Edit.EndPassage: Text.EndPassage(); break;
+                        default: Text.Complete(); break;
+                    }
+                }
+                _taken.Clear();
+                Text.Update();
+            }
+
+            /// <summary>
+            /// The text for the next frame is here: its token, and the one after it or the segment's end, which says whether the
+            /// frame may be the last. (A frame made without knowing would depend on how fast the text comes.)
+            /// </summary>
+            public bool CanGoOn => AtEnd || Text.SegmentEnded || Text.Tokens.Count >= (Slot == null ? Headroom : Frame + 2);
+
+            /// <summary>Nothing is left to say, or the reply has the frames it may have.</summary>
+            public bool AtEnd => Slot == null && Text.SegmentEnded && Text.Tokens.Count == 0 || FramesInAll >= Style.MaxFrames;
+
+            /// <summary>How far the speech is ahead of its playback, had that begun with the first samples.</summary>
+            public double Lead => _samples == 0 ? 0 : _samples / (double)SophonCodecDecoder.SampleRate - Stopwatch.GetElapsedTime(_firstAudioAt).TotalSeconds;
+
+            public bool HasSpoken => _samples > 0;
+
+            /// <summary>The frame whose codes are in <see cref="Codes"/> is made.</summary>
+            public void Record()
+            {
+                Frame++;
+                FramesInAll++;
+                Undecoded.AddRange(Codes);
+                lock (_speaker._gate) _frames.Add((int[])Codes.Clone());
+            }
+
+            /// <summary>Hand the round's samples to the listener.</summary>
+            public void Deliver()
+            {
+                if (Pcm.Count > 0)
+                {
+                    if (_samples == 0) _firstAudioAt = Stopwatch.GetTimestamp();
+                    _samples += Pcm.Count;
+                    _audio.Writer.TryWrite(Pcm.ToArray());
+                    Pcm.Clear();
+                }
+                if (Done) End();
+            }
+
+            public void End()
+            {
+                Done = true;
+                lock (_speaker._gate) _stopped = true;
+                _audio.Writer.TryComplete(Error);
+            }
+        }
+
+        /// <summary>Say a word to nobody, so that the first listener does not wait for the networks' programs. The caller holds the
+        /// GPU lock.</summary>
+        internal void WarmUp(Func<string, float[]> voice)
+        {
+            var reply = new Reply(this, new Style { Voice = voice, Language = "zh", Temperature = SophonCodes.DefaultTemperature });
+            reply.Append("你好。");
+            reply.Complete();
+            reply.TakeEdits();
+            reply.ReadEdits();
+            var round = new List<Reply> { reply };
+            try
+            {
+                while (!reply.Done) Round(round);
+            }
+            finally { Release(reply); }
+        }
+
+        /// <summary>The worker has something new to look at. The caller holds the gate.</summary>
+        private void Wake()
+        {
+            _changed = true;
+            Monitor.PulseAll(_gate);
+        }
+
+        // ================================================================ the worker
+
+        private void Run()
+        {
+            var active = new List<Reply>();
+            while (true)
+            {
+                lock (_gate)
+                {
+                    _changed = false;
+                    if (_disposed) return;
+                    active.Clear();
+                    active.AddRange(_replies);
+                    foreach (Reply r in active) r.TakeEdits();
+                }
+                foreach (Reply r in active)
+                {
+                    try { r.ReadEdits(); }
+                    catch (Exception e) { r.Fail(e); }
+                }
+
+                List<Reply> round = Choose(active, GpuLockWaiters.IsStepping(_gpuLock, s_engineAtWork), out bool held);
+                if (round.Count == 0)
+                {
+                    lock (_gate)
+                        if (!_changed && !_disposed) Monitor.Wait(_gate, held ? HeldMs : Timeout.Infinite);
+                    continue;
+                }
+                try { _computeGate?.Invoke()?.Wait(_stop.Token); }
+                catch (OperationCanceledException) { return; }
+
+                GpuLockWaiters.EnterInTurn(_gpuLock);
+                try
+                {
+                    if (_disposed) return;
+                    Round(round);
+                }
+                catch (Exception e)
+                {
+                    // The replies it was making fail; the thread goes on for the others.
+                    foreach (Reply r in round)
+                    {
+                        r.Fail(e);
+                        try { Release(r); }
+                        catch (Exception again) { Console.Error.WriteLine($"Sophon-Realtime: a failed reply's state was not freed: {again.Message}"); }
+                        r.Done = true;
+                    }
+                }
+                finally { Monitor.Exit(_gpuLock); }
+                foreach (Reply r in round) r.Deliver();
+                lock (_gate) _replies.RemoveAll(r => r.Done);
+            }
+        }
+
+        /// <summary>How long replies held back for the engine wait before they look again.</summary>
+        private const int HeldMs = 20;
+
+        /// <summary>The engine is at work while its steps begin less than this apart.</summary>
+        private static readonly TimeSpan s_engineAtWork = TimeSpan.FromMilliseconds(100);
+
+        /// <summary>The replies of the next round: those with something to do, the ones whose playback is closest behind first. One
+        /// far enough ahead of its playback waits while the engine steps.</summary>
+        private static List<Reply> Choose(List<Reply> active, bool engineSteps, out bool held)
+        {
+            var round = new List<(Reply Reply, double Lead)>();
+            held = false;
+            foreach (Reply r in active)
+            {
+                if (r.Done || !(r.Cancelled || r.CanGoOn)) continue;
+                double lead = r.Cancelled ? double.NegativeInfinity : r.Lead;
+                if (engineSteps && lead > r.Style.MaxLeadSeconds)
+                {
+                    held = true;
+                    continue;
+                }
+                round.Add((r, lead));
+            }
+            return round.OrderBy(r => r.Lead).Take(MostInRound).Select(r => r.Reply).ToList();
+        }
+
+        /// <summary>One frame of each of <paramref name="round"/>. The caller holds the GPU lock.</summary>
+        private void Round(List<Reply> round)
+        {
+            Rounds++;
+            foreach (Reply r in round)
+            {
+                if (r.Cancelled || r.AtEnd)
+                {
+                    Release(r);
+                    r.Done = true;
+                }
+            }
+            List<Reply> going = round.Where(r => !r.Done).ToList();
+            if (going.Count == 0) return;
+            MakeTextRows(going);
+            Step(going.Where(r => r.Slot != null).ToList());
+            foreach (Reply r in going)
+                if (r.Slot == null) Open(r);
+
+            var framed = new List<Reply>();
+            foreach (Reply r in going)
+            {
+                int end = Math.Min(SophonTalkerModel.MaxFrames, FramesPerToken * Math.Max(1, r.Text.Tokens.Count) + SpareFrames);
+                SophonCodes.Allow(r.Logits, r.Frame, mayEnd: r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count - 1);
+                int code = r.Text.SegmentEnded && r.Frame > end ? SophonCodes.Eos : r.Sampler.Sample(r.Logits, r.First);
+                r.Logits = null;
+                if (code == SophonCodes.Eos)
+                {
+                    _talker.OnSequenceReleased(r.Slot);
+                    r.NextSegment();
+                    Decode(r, all: true);
+                    if (!r.AtEnd) continue;
+                    Release(r);
+                    r.Done = true;
+                    continue;
+                }
+                r.First.Add(code);
+                r.Codes[0] = code;
+                framed.Add(r);
+            }
+            for (int at = 0; at < framed.Count; at += MostInRound) Predict(framed.GetRange(at, Math.Min(MostInRound, framed.Count - at)));
+            foreach (Reply r in framed)
+            {
+                r.Record();
+                FramesMade++;
+                Decode(r, all: !r.HasSpoken || !r.CanGoOn || r.AtEnd || r.Lead < CodecSlackSeconds);
+            }
+        }
+
+        /// <summary>The rows of the tokens the replies read next, and of the few after them that are here.</summary>
+        private void MakeTextRows(List<Reply> replies)
+        {
+            var wanted = new List<int>();
+            foreach (Reply r in replies)
+                if (r.Rows.Count <= r.Frame)
+                    for (int i = r.Rows.Count; i < Math.Min(r.Text.Tokens.Count, r.Frame + RowsAhead); i++) wanted.Add(r.Text.Tokens[i]);
+            if (wanted.Count == 0) return;
+            float[][] made = _text.Rows(wanted);
+            int next = 0;
+            foreach (Reply r in replies)
+                if (r.Rows.Count <= r.Frame)
+                    for (int i = r.Rows.Count, end = Math.Min(r.Text.Tokens.Count, r.Frame + RowsAhead); i < end; i++) r.Rows.Add(made[next++]);
+        }
+
+        /// <summary>The talker over each reply's last frame and next text token.</summary>
+        private void Step(List<Reply> replies)
+        {
+            if (replies.Count == 0) return;
+            int count = replies.Count;
+            var ids = new string[count];
+            var tokens = new int[count][];
+            var starts = new int[count];
+            var rows = new float[count][];
+            var wanted = new bool[count];
+            var logits = new float[count][];
+            var hidden = new float[count][];
+            for (int i = 0; i < count; i++)
+            {
+                Reply r = replies[i];
+                float[] text = r.Frame < r.Text.Tokens.Count ? r.Rows[r.Frame]
+                    : _text.Rows(new[] { r.Frame == r.Text.Tokens.Count ? SophonCodes.TextEos : SophonCodes.TextPad })[0];
+                rows[i] = (float[])text.Clone();
+                _predictor.AddFrame(r.Codes, rows[i]);
+                ids[i] = r.Slot;
+                tokens[i] = new[] { 0 };
+                starts[i] = SophonCodes.PromptRows + r.Frame - 1;
+                wanted[i] = true;
+                hidden[i] = r.Hidden;
+            }
+            if (!_talker.TryForwardUnifiedRows(ids, tokens, starts, rows, wanted, logits, hidden))
+                throw new InvalidOperationException("Sophon-Realtime's talker declined a step.");
+            for (int i = 0; i < count; i++) replies[i].Logits = (float[])logits[i].Clone();
+        }
+
+        /// <summary>A new context of the talker for a segment: its prompt.</summary>
+        private void Open(Reply r)
+        {
+            string slot = $"speech-{++_segments}";
+            float[] prompt = Prompt(r.Rows[0], r.Style.Voice, LanguageOf(r));
+            r.Slot = slot;
+            _talker.EnsureSequenceSlot(slot, SlotRows);
+            r.Logits = (float[])_talker.Prefill(slot, prompt, r.Hidden).Clone();
+        }
+
+        /// <summary>The language a segment is spoken in: the one asked for where the text's script suits it, else the text's.</summary>
+        private string LanguageOf(Reply r)
+        {
+            string text = _tokenizer.Decode(r.Text.Tokens.Take(Headroom).ToList());
+            return Lfm3.Lfm3SpeechPrompt.SpeechLanguageOf(text, SophonCodes.LanguageCode(r.Style.Language)) ?? (text.Any(char.IsLetter) ? "en" : "zh");
+        }
+
+        /// <summary>
+        /// A segment's prompt: <c>&lt;|im_start|&gt;assistant\n</c> in text rows; then text pads (the last one the text's start)
+        /// over the control ids, the language and the voice; then the first text token over the codes' start.
+        /// </summary>
+        internal float[] Prompt(float[] firstToken, Func<string, float[]> voice, string language)
+        {
+            int width = _talker.Config.HiddenSize;
+            var prompt = new float[SophonCodes.PromptRows * width];
+            float[][] role = _text.Rows(SophonCodes.Role.ToArray()), controls = _text.Rows(new[] { SophonCodes.TextPad, SophonCodes.TextBos });
+            int at = 0;
+            foreach (float[] row in role) row.CopyTo(prompt, width * at++);
+            int spoken = SophonCodes.Languages.TryGetValue(language, out int id) ? id : SophonCodes.Languages["en"];
+            foreach (int code in new[] { SophonCodes.Think, SophonCodes.ThinkBos, spoken, SophonCodes.ThinkEos, -1, SophonCodes.Pad, SophonCodes.Bos })
+            {
+                Span<float> row = prompt.AsSpan(width * at++, width);
+                (code == SophonCodes.Bos ? firstToken : controls[code == SophonCodes.Pad ? 1 : 0]).CopyTo(row);
+                if (code >= 0) _predictor.AddFirst(code, row);
+                else System.Numerics.Tensors.TensorPrimitives.Add(row, voice(language), row);
+            }
+            return prompt;
+        }
+
+        /// <summary>The other codes of the replies' frames.</summary>
+        private void Predict(List<Reply> replies)
+        {
+            const int Steps = SophonCodePredictor.Steps, Candidates = SophonCodePredictor.Candidates;
+            int width = _predictor.HiddenSize, size = 1;
+            // Few sizes, so that a reply that ends or joins finds its program compiled; the rows past the replies repeat the first.
+            while (size < replies.Count) size *= 2;
+            var hidden = new float[size * width];
+            var first = new int[size];
+            float[] noise = replies.Exists(r => r.Style.Temperature > 0) ? new float[size * SophonCodePredictor.NoisePerFrame] : null;
+            for (int i = 0; i < size; i++)
+            {
+                Reply r = replies[i < replies.Count ? i : 0];
+                r.Hidden.CopyTo(hidden, i * width);
+                first[i] = r.Codes[0];
+                if (i >= replies.Count || !(r.Style.Temperature > 0)) continue;
+                for (int s = 0; s < Steps; s++)
+                    for (int c = 0; c < Candidates; c++)
+                        noise[(s * size + i) * Candidates + c] = r.Style.Temperature * Gumbel(r.Noise);
+            }
+            var codes = new int[size * Steps];
+            _predictor.Predict(hidden, first, size, noise, codes);
+            for (int i = 0; i < replies.Count; i++) Array.Copy(codes, i * Steps, replies[i].Codes, 1, Steps);
+        }
+
+        /// <summary>A standard Gumbel value: the largest of logits plus such noise is a draw from their softmax.</summary>
+        private static float Gumbel(Random random)
+        {
+            double u = random.NextDouble();
+            return (float)-Math.Log(-Math.Log(u > 0 ? u : double.Epsilon));
+        }
+
+        /// <summary>The samples of the frames waiting: whole groups of them, or <paramref name="all"/>.</summary>
+        private void Decode(Reply r, bool all)
+        {
+            Span<int> waiting = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(r.Undecoded);
+            int done = 0;
+            while (true)
+            {
+                int frames = (waiting.Length - done) / Codebooks, take = frames >= CodecGroup ? CodecGroup : all && frames > 0 ? 1 : 0;
+                if (take == 0) break;
+                r.Codec ??= _codec.Rent();
+                r.Codec.Decode(waiting.Slice(done, take * Codebooks), r.Pcm);
+                done += take * Codebooks;
+            }
+            r.Undecoded.RemoveRange(0, done);
+        }
+
+        /// <summary>Give back what a reply holds of the device.</summary>
+        private void Release(Reply r)
+        {
+            if (r.Slot != null) _talker.OnSequenceReleased(r.Slot);
+            r.Slot = null;
+            _codec.Return(r.Codec);
+            r.Codec = null;
+        }
+
+        /// <summary>Stop every reply and free the networks. The caller holds the GPU lock, or nothing runs.</summary>
+        public void Dispose()
+        {
+            List<Reply> left;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                left = new List<Reply>(_replies);
+                _replies.Clear();
+                Wake();
+            }
+            _stop.Cancel();
+            foreach (Reply r in left)
+            {
+                r.Codec?.Dispose();
+                r.Fail(new ModelUnloadedException());
+                r.End();
+            }
+            _codec.Dispose();
+            _predictor.Dispose();
+            _text.Dispose();
+            _talker.Dispose();
+        }
+    }
+}

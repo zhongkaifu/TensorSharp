@@ -1364,6 +1364,13 @@ namespace TensorSharp.Server
             if (model is not TensorSharp.Models.Audio.ISpeechOutputModel { HasSpeechOutput: true } speaker)
                 throw new NotSupportedException((model as TensorSharp.Models.Audio.ISpeechOutputModel)?.SpeechOutputUnavailableReason
                     ?? $"The loaded model ({model.Config.Architecture}) has no speech output.");
+            if (options.MaxFrames < 1) throw new ArgumentOutOfRangeException(nameof(options), "max_frames must be at least 1.");
+            if (speaker.SpeechReplyPathFor(options.Language) == TensorSharp.Models.Audio.SpeechReplyPath.Streamed)
+            {
+                await foreach (ChatStreamUpdate update in SpeakTextAsync(speaker, text, options, cancellationToken).ConfigureAwait(false))
+                    yield return update;
+                yield break;
+            }
             var engine = _engineHost.TryGetEngine();
             if (engine == null)
             {
@@ -1371,7 +1378,6 @@ namespace TensorSharp.Server
                 throw new InvalidOperationException("The continuous-batching engine is unavailable for this model.");
             }
             int maxFrames = options.MaxFrames ?? 512;
-            if (maxFrames < 1) throw new ArgumentOutOfRangeException(nameof(options), "max_frames must be at least 1.");
             var totalSw = Stopwatch.StartNew();
             List<int> prompt = speaker.SpeechSynthesisPrompt(text, options.Language, options.Voice);
             using TensorSharp.Models.Audio.SpeechReplyDriver driver = speaker.CreateSpeechDriver(prompt, new TensorSharp.Models.Audio.SpeechReplyOptions
@@ -1438,6 +1444,41 @@ namespace TensorSharp.Server
             {
                 SpeechFrames = driver.FrameCodes,
                 AudioSampleRate = driver.SampleRate,
+            };
+        }
+
+        /// <summary>Speech synthesis by a model with a speech decoder beside it
+        /// (<see cref="TensorSharp.Models.Audio.SpeechReplyPath.Streamed"/>): the whole text at once, to its end (or
+        /// <see cref="TensorSharp.Models.Audio.SpeechSynthesisOptions.MaxFrames"/>). No engine request, so no prompt.</summary>
+        private async IAsyncEnumerable<ChatStreamUpdate> SpeakTextAsync(TensorSharp.Models.Audio.ISpeechOutputModel speaker, string text,
+            TensorSharp.Models.Audio.SpeechSynthesisOptions options, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var clock = Stopwatch.StartNew();
+            double firstAudioMs = -1;
+            long samples = 0;
+            using TensorSharp.Models.Audio.ISpokenText speech = speaker.SpeakText(new TensorSharp.Models.Audio.SpeechReplyOptions
+            {
+                Voice = options.Voice, Language = options.Language, Seed = options.Seed, Temperature = options.Temperature,
+                MaxFrames = options.MaxFrames, Synthesis = true,
+            });
+            speech.Append(text);
+            speech.Complete();
+            await foreach (float[] chunk in speech.Audio.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (firstAudioMs < 0) firstAudioMs = clock.Elapsed.TotalMilliseconds;
+                samples += chunk.Length;
+                yield return ChatStreamUpdate.AudioChunk(chunk, speech.SampleRate);
+            }
+            IReadOnlyList<int[]> frames = speech.Frames;
+            string finish = frames.Count >= options.MaxFrames ? "max_tokens" : "eos";
+            _logger.LogInformation(LogEventIds.ChatCompleted,
+                "speech.synthesis frames={Frames} audioSeconds={Seconds:F2} firstAudioMs={FirstAudioMs:F0} totalMs={TotalMs:F0} finish={Finish}",
+                frames.Count, samples / (double)speech.SampleRate, firstAudioMs, clock.Elapsed.TotalMilliseconds, finish);
+            yield return new ChatStreamUpdate("", true, 0, frames.Count, 0, InferenceTelemetry.ToNanos(clock.ElapsedTicks), 0,
+                InferenceTelemetry.ToNanos(clock.ElapsedTicks), finish)
+            {
+                SpeechFrames = frames,
+                AudioSampleRate = speech.SampleRate,
             };
         }
 

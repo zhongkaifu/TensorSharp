@@ -35,6 +35,21 @@ namespace TensorSharp.Models.Sophon
             ["zh"] = 2055, ["en"] = 2050, ["de"] = 2053, ["es"] = 2054, ["ja"] = 2058, ["fr"] = 2061, ["ko"] = 2064, ["ru"] = 2069, ["it"] = 2070, ["pt"] = 2071,
         };
 
+        private static readonly Dictionary<string, string> s_languageNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["chinese"] = "zh", ["english"] = "en", ["german"] = "de", ["spanish"] = "es", ["japanese"] = "ja", ["french"] = "fr", ["korean"] = "ko", ["russian"] = "ru",
+            ["italian"] = "it", ["portuguese"] = "pt",
+        };
+
+        /// <summary>The two-letter code of a language given by its code, a regional one (<c>zh-CN</c>) or its English name, or
+        /// null for none.</summary>
+        public static string LanguageCode(string language)
+        {
+            if (string.IsNullOrWhiteSpace(language)) return null;
+            string name = language.Trim();
+            return s_languageNames.TryGetValue(name, out string code) ? code : name.Split('-', '_')[0].ToLowerInvariant();
+        }
+
         /// <summary>Codes that sound as silence. The first frames of a reply take none: with only a speaker vector to start
         /// from, the decoder otherwise now and then falls silent instead of speaking.</summary>
         private static readonly int[] s_silence = { 212, 215, 462, 619, 690, 763, 951, 1181, 1318, 1657, 1879, 1995 };

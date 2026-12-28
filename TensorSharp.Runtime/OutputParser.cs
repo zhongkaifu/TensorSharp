@@ -445,6 +445,12 @@ namespace TensorSharp.Runtime
         protected virtual IReadOnlyList<(string Open, string Close)> ToolCallTags => HermesTags;
 
         /// <summary>
+        /// True where the prompt of a thinking-on turn leaves it to the model to open the block (<c>&lt;think&gt;</c>): a reply
+        /// that begins with anything else did not reason, and is the answer. False where the prompt opened it.
+        /// </summary>
+        protected virtual bool ModelOpensThinking => false;
+
+        /// <summary>
         /// True when an open tag starts a call only if the call's body follows it: a JSON
         /// object or list, or a Python call list. A reasoning model that plans in prose
         /// ("I will answer in the &lt;TOOLCALL&gt; format") otherwise had the rest of its
@@ -585,6 +591,12 @@ namespace TensorSharp.Runtime
                             if ("<think>".StartsWith(trimmed) && !done)
                                 break;
                             _stripLeadingThinkTag = false;
+                            if (ModelOpensThinking && trimmed.Length > 0)
+                            {
+                                _state = State.CollectingContent;
+                                keepParsing = true;
+                                break;
+                            }
                         }
 
                         int closeIdx = buf.IndexOf("</think>", StringComparison.Ordinal);
@@ -1872,6 +1884,13 @@ namespace TensorSharp.Runtime
             : base(strayReasoningWindow, holdsAppendOnlyStreams)
         {
         }
+    }
+
+    /// <summary>Qwen3 (dense): the same body, but the model opens the reasoning block itself. Sophon-Realtime, built on it,
+    /// never does.</summary>
+    public sealed class Qwen3OutputParser : Qwen35OutputParser
+    {
+        protected override bool ModelOpensThinking => true;
     }
 
     // ========================================================================

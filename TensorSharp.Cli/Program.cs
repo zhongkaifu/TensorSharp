@@ -3348,7 +3348,8 @@ namespace TensorSharp.Cli
         {
             // A spoken reply: the system prompt says how (voice, interleaving), as the server's pipeline adds it. A language
             // the model's speech modes do not speak (LFM3-Omni's speak English only) is spoken from the text reply instead,
-            // sentence by sentence, by its TTS prompt (the server's SpeechReplyPath.Synthesized).
+            // sentence by sentence, by its TTS prompt, and so is every reply of a model whose speech decoder reads text
+            // (the server's SpeechReplyPath.Synthesized and Streamed).
             var speaker = speech != null ? (TensorSharp.Models.Audio.ISpeechOutputModel)model : null;
             string speechLanguage = null;
             CliSpeechRequest synthesized = null;
@@ -3356,8 +3357,9 @@ namespace TensorSharp.Cli
             {
                 speechLanguage = string.IsNullOrWhiteSpace(speech.Options.Language)
                     ? speaker.SpeechLanguageOf(rawText, null) : speech.Options.Language.Trim();
-                if (speaker.SpeechReplyPathFor(speechLanguage) == TensorSharp.Models.Audio.SpeechReplyPath.Synthesized)
+                if (speaker.SpeechReplyPathFor(speechLanguage) != TensorSharp.Models.Audio.SpeechReplyPath.Direct)
                 {
+                    if (string.IsNullOrWhiteSpace(systemPrompt)) systemPrompt = speaker.SpokenReplySystemPrompt(speechLanguage);
                     synthesized = speech;
                     speech = null;
                     speaker = null;
@@ -3492,15 +3494,24 @@ namespace TensorSharp.Cli
         /// <summary>
         /// A reply spoken from its text (<see cref="TensorSharp.Models.Audio.SpeechReplyPath.Synthesized"/>): each sentence of
         /// the reply's speakable text (<see cref="TensorSharp.Models.Audio.SpeechTextSegmenter"/>) by the model's TTS prompt, in
-        /// the sentence's language, written as one WAV to the request's path.
+        /// the sentence's language, written as one WAV to the request's path. A speech decoder that reads the text itself
+        /// (<see cref="TensorSharp.Models.Audio.SpeechReplyPath.Streamed"/>) gets it whole.
         /// </summary>
         static void SpeakReply(ModelBase model, string text, string language, CliSpeechRequest speech)
         {
             var tts = (TensorSharp.Models.Audio.ISpeechSynthesisModel)model;
             var speaker = (TensorSharp.Models.Audio.ISpeechOutputModel)model;
-            var segmenter = new TensorSharp.Models.Audio.SpeechTextSegmenter();
-            var pieces = new List<string>(segmenter.Append(text ?? string.Empty));
-            pieces.AddRange(segmenter.Flush());
+            var pieces = new List<string>();
+            if (speaker.SpeechReplyPathFor(language) == TensorSharp.Models.Audio.SpeechReplyPath.Streamed)
+            {
+                if (!string.IsNullOrWhiteSpace(text)) pieces.Add(text);
+            }
+            else
+            {
+                var segmenter = new TensorSharp.Models.Audio.SpeechTextSegmenter();
+                pieces.AddRange(segmenter.Append(text ?? string.Empty));
+                pieces.AddRange(segmenter.Flush());
+            }
             var clock = Stopwatch.StartNew();
             double firstAudioMs = -1;
             var pcm = new List<float>();
@@ -3524,11 +3535,11 @@ namespace TensorSharp.Cli
             double seconds = pcm.Count / (double)rate;
             double rtf = seconds / Math.Max(1e-9, clock.Elapsed.TotalSeconds);
             _log.LogInformation(LogEventIds.ChatCompleted,
-                "cli.speech wrote {Seconds:F2}s of speech ({Pieces} sentences spoken by the TTS prompt, language {Language}) to {Path}; " +
+                "cli.speech wrote {Seconds:F2}s of speech (from the reply's text in {Pieces} pieces, language {Language}) to {Path}; " +
                 "first audio after {FirstAudioMs:F0} ms of synthesis, {Rtf:F1}x real time", seconds, pieces.Count, language, speech.OutputPath,
                 firstAudioMs, rtf);
-            Console.WriteLine($"Wrote {seconds:F2}s of speech to {speech.OutputPath} ({pieces.Count} sentences spoken in " +
-                $"{language}; {rtf:F1}x real time)");
+            Console.WriteLine($"Wrote {seconds:F2}s of speech to {speech.OutputPath} ({(language == null ? "spoken from its text" : $"{pieces.Count} sentences spoken in {language}")}; " +
+                $"first audio after {firstAudioMs:F0} ms, {rtf:F1}x real time)");
         }
 
         /// <summary>Why the speech flags cannot apply to this run (null: they can, or none is set): --speech-out needs a

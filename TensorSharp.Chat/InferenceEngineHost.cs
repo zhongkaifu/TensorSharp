@@ -72,6 +72,8 @@ namespace TensorSharp.Server
                     _computeGate = value;
                     if (_engine != null)
                         _engine.ComputeGate = value;
+                    if (_engineModel is ModelBase standing)
+                        standing.ComputeGate = value;
                 }
             }
         }
@@ -142,6 +144,7 @@ namespace TensorSharp.Server
                 };
                 _fingerprint = fp;
                 _engineModel = model;
+                model.ComputeGate = _computeGate;
                 // The most recent switch, in case it was written after this engine's
                 // configuration was read from the environment.
                 if (_pendingSpeculation is { } pending)

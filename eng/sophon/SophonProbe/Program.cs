@@ -16,13 +16,23 @@
 //                                        the talker's decoder over the captured prompts and codes (teacher forced), N copies of the
 //                                        reply a step: its hidden rows and logits against NAME.hidden.npy and NAME.logits.npy, how
 //                                        often its greedy choice of the first code is the captured one's, and the times
+//   speak  THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered]
+//          [--dribble MS] [--bf16] [--out DIR]
+//                                        texts spoken by the talker, the code predictor and the codec together, as a reply is
+//                                        (SophonSpeaker; THINKER gives the tokenizer): greedily (T 0, the default) against the
+//                                        project's codes in REFDIR/NAME.codes.npy and samples in DIR/NAME.wav.npy, N copies at a
+//                                        time (each must be the same), the text whole or a token every MS milliseconds;
+//                                        with the time to the first samples and the speed. --out writes NAME.wav and the
+//                                        manifest eng/lfm3/speech-whisper.py scores. CASES: [{"name", "text", "lang", "voice"}]
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Models.Audio;
 using TensorSharp.Models.Backends;
+using TensorSharp.Models.Lfm3;
 using TensorSharp.Models.Sophon;
 using TensorSharp.Models.Video;
 using TensorSharp.Runtime;
@@ -39,6 +49,8 @@ switch (args[0])
         return Predictor(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
     case "talker" when args.Length >= 5:
         return Talker(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
+    case "speak" when args.Length >= 5:
+        return Speak(args[1], args[2], Backend(args[3]), args[4], args.Skip(5).ToArray());
     default:
         return Usage();
 }
@@ -54,15 +66,18 @@ static int Usage()
 {
     Console.Error.WriteLine("usage: SophonProbe ear EAR BACKEND OUTDIR WAV... [--reps N]\n       SophonProbe codec EAR BACKEND REFDIR NAME... [--chunk N] [--f16] [--reps N]\n" +
         "       SophonProbe predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]\n" +
-        "       SophonProbe talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]");
+        "       SophonProbe talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]\n" +
+        "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]");
     return 2;
 }
 
-static int Option(ref string[] args, string name, int fallback)
+static int Option(ref string[] args, string name, int fallback) => Text(ref args, name) is { } value ? int.Parse(value) : fallback;
+
+static string? Text(ref string[] args, string name)
 {
     int at = Array.IndexOf(args, name);
-    if (at < 0) return fallback;
-    int value = int.Parse(args[at + 1]);
+    if (at < 0) return null;
+    string value = args[at + 1];
     args = args.Where((_, i) => i != at && i != at + 1).ToArray();
     return value;
 }
@@ -214,7 +229,7 @@ static int Predictor(string earPath, BackendType backend, string reference, stri
         {
             var made = new int[Steps];
             var logits = new float[Steps][];
-            predictor.Predict(hidden.AsSpan(f * width, width).ToArray(), new[] { codes[f * 16] }, 1, 0.7f, null, made, logits);
+            predictor.Predict(hidden.AsSpan(f * width, width).ToArray(), new[] { codes[f * 16] }, 1, null, made, logits);
             for (int s = 0; s < Steps && (s == 0 || made[s - 1] == codes[f * 16 + s]); s++)
             {
                 double most = 0;
@@ -231,10 +246,10 @@ static int Predictor(string earPath, BackendType backend, string reference, stri
             var first = new int[batch];
             for (int i = 0; i < batch; i++) first[i] = codes[(at + i) * 16];
             float[]? noise = random == null ? null : new float[batch * SophonCodePredictor.NoisePerFrame];
-            if (noise != null) for (int i = 0; i < noise.Length; i++) noise[i] = (float)-Math.Log(-Math.Log(1 - random!.NextDouble() * (1 - 1e-12)));
+            if (noise != null) for (int i = 0; i < noise.Length; i++) noise[i] = 0.7f * (float)-Math.Log(-Math.Log(1 - random!.NextDouble() * (1 - 1e-12)));
             var made = new int[batch * Steps];
             var sw = Stopwatch.StartNew();
-            predictor.Predict(hidden.AsSpan(at * width, batch * width).ToArray(), first, batch, 0.7f, noise, made);
+            predictor.Predict(hidden.AsSpan(at * width, batch * width).ToArray(), first, batch, noise, made);
             times.Add(sw.Elapsed.TotalMilliseconds);
             for (int i = 0; i < batch; i++)
             {
@@ -275,10 +290,9 @@ static int Talker(string earPath, BackendType backend, string reference, string[
         float[] prompt = ReadNpy<float>(Path.Combine(reference, name + ".prompt.npy"), "<f4"), expectedHidden = ReadNpy<float>(Path.Combine(reference, name + ".hidden.npy"), "<f4"),
             expectedLogits = ReadNpy<float>(Path.Combine(reference, name + ".logits.npy"), "<f4");
         float[][] rows = text.Rows(ids.Append(SophonCodes.TextEos).Append(SophonCodes.TextPad).ToArray());
-        // The prompt's last row is the first text token's and the codec bos.
-        float[] last = (float[])rows[0].Clone();
-        predictor.AddFirst(SophonCodes.Bos, last);
-        Console.WriteLine($"{name}: the prompt's last row, the first text token's: {Against(prompt.AsSpan(prompt.Length - width), last)}");
+        string voice = info.RootElement.TryGetProperty("voice", out var v) ? v.GetString()! : "chelsie", language = info.RootElement.GetProperty("lang").GetString()!;
+        var speaker = new SophonSpeaker(talker, text, predictor, null, null, new object());
+        Console.WriteLine($"{name}: the prompt: {Against(prompt, speaker.Prompt(rows[0], l => companion.ReadVoice($"{voice}_{l}"), language))}");
         string[] requests = Enumerable.Range(0, batch).Select(i => $"{name}-{i}").ToArray();
         var hidden = requests.Select(_ => new float[width]).ToArray();
         var logits = new float[batch][];
@@ -330,4 +344,101 @@ static int Talker(string earPath, BackendType backend, string reference, string[
     talker.Dispose();
     session.Release();
     return 0;
+}
+
+static int Speak(string thinker, string earPath, BackendType backend, string casesPath, string[] options)
+{
+    string? reference = Text(ref options, "--ref"), wavs = Text(ref options, "--wavs"), outDir = Text(ref options, "--out");
+    float temperature = float.Parse(Text(ref options, "--temperature") ?? "0");
+    int batch = Option(ref options, "--batch", 1), seed = Option(ref options, "--seed", 1), dribble = Option(ref options, "--dribble", 0);
+    bool staggered = Flag(ref options, "--staggered"), bf16 = Flag(ref options, "--bf16");
+    if (options.Length > 0) return Usage();
+    if (outDir != null) Directory.CreateDirectory(outDir);
+    BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
+    SophonCompanion companion = SophonCompanion.Locate(earPath);
+    ITokenizer tokenizer;
+    using (var gguf = new GgufFile(thinker)) tokenizer = ModelBase.CreateTokenizerFromGguf(gguf);
+    var gpu = new object();
+    var load = Stopwatch.StartNew();
+    using GgufFile file = companion.OpenTalker();
+    SophonTalkerModel talker = ModelBase.ConstructOnSession(session, () => new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), backend, asQ8: !bf16), gpu);
+    SophonCodecDecoder codec;
+    using (GgufFile codecFile = companion.OpenCodec()) codec = SophonCodecDecoder.Load(codecFile, session.Allocator, backend, asF16: backend != BackendType.Cpu);
+    var speaker = new SophonSpeaker(talker, SophonTextRows.Load(file, session.Allocator, backend), SophonCodePredictor.Load(file, session.Allocator, backend, asQ8: false),
+        codec, tokenizer, gpu);
+    double loaded = load.Elapsed.TotalMilliseconds;
+    load.Restart();
+    lock (gpu) speaker.WarmUp(l => companion.ReadVoice($"chelsie_{l}"));
+    Console.WriteLine($"speaker: loaded in {loaded:F0} ms, warmed up in {load.Elapsed.TotalMilliseconds:F0} ms");
+    bool good = true;
+    var manifest = new List<string>();
+    using var cases = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(casesPath));
+    foreach (var c in cases.RootElement.EnumerateArray())
+    {
+        string name = c.GetProperty("name").GetString()!, text = c.GetProperty("text").GetString()!, language = c.GetProperty("lang").GetString()!;
+        string voice = c.TryGetProperty("voice", out var v) ? v.GetString()! : "chelsie";
+        var clock = Stopwatch.StartNew();
+        long rounds = speaker.Rounds;
+        var replies = Enumerable.Range(0, batch).Select(i => Task.Factory.StartNew(() =>
+        {
+            if (staggered) Thread.Sleep(170 * i);
+            double began = clock.Elapsed.TotalMilliseconds, first = 0;
+            using ISpokenText reply = speaker.Speak(new SophonSpeaker.Style
+            {
+                Voice = l => companion.ReadVoice($"{voice}_{l}"), Language = language, Temperature = temperature, Seed = seed,
+            });
+            if (dribble == 0) reply.Append(text);
+            else
+                _ = Task.Run(() =>
+                {
+                    List<int> ids = tokenizer.Encode(text, addSpecial: false);
+                    for (int n = 1, given = 0; n <= ids.Count; n++)
+                    {
+                        Thread.Sleep(dribble);
+                        string whole = tokenizer.Decode(ids.GetRange(0, n));
+                        if (whole.EndsWith('\uFFFD')) continue;
+                        reply.Append(whole[given..]);
+                        given = whole.Length;
+                    }
+                    reply.Complete();
+                });
+            if (dribble == 0) reply.Complete();
+            var samples = new List<float>();
+            while (reply.Audio.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+                while (reply.Audio.TryRead(out float[]? chunk))
+                {
+                    if (samples.Count == 0) first = clock.Elapsed.TotalMilliseconds - began;
+                    samples.AddRange(chunk);
+                }
+            return (Frames: reply.Frames, Samples: samples.ToArray(), First: first, Total: clock.Elapsed.TotalMilliseconds - began);
+        }, TaskCreationOptions.LongRunning)).ToArray();
+        Task.WaitAll(replies);
+        double wall = clock.Elapsed.TotalSeconds;
+        var made = replies[0].Result;
+        double seconds = made.Samples.Length / (double)SophonCodecDecoder.SampleRate;
+        string line = $"{name}: {made.Frames.Count} frames, {seconds:F2} s of speech, first samples after {string.Join("/", replies.Select(r => r.Result.First.ToString("F0")))} ms, " +
+            $"{batch * seconds / wall:F1}x real time, {speaker.Rounds - rounds} rounds";
+        int alike = replies.Count(r => r.Result.Frames.Count == made.Frames.Count && r.Result.Frames.Zip(made.Frames).All(f => f.First.AsSpan().SequenceEqual(f.Second)));
+        if (batch > 1) line += $"; {alike}/{batch} alike";
+        if (reference != null)
+        {
+            int[] codes = ReadNpy<int>(Path.Combine(reference, name + ".codes.npy"), "<i4");
+            int[] mine = made.Frames.SelectMany(f => f).ToArray();
+            int prefix = 0, frames = Math.Min(mine.Length, codes.Length) / 16;
+            while (prefix < frames && mine.AsSpan(prefix * 16, 16).SequenceEqual(codes.AsSpan(prefix * 16, 16))) prefix++;
+            bool same = mine.AsSpan().SequenceEqual(codes);
+            line += same ? "; the project's codes" : $"; DIFFERS from the project's codes at frame {prefix} (it has {codes.Length / 16})";
+            good &= same;
+            if (same && wavs != null) line += ", samples " + Against(ReadNpy<float>(Path.Combine(wavs, name + ".wav.npy"), "<f4"), made.Samples);
+        }
+        good &= alike == batch;
+        Console.WriteLine(line);
+        if (outDir == null) continue;
+        File.WriteAllBytes(Path.Combine(outDir, name + ".wav"), Lfm3SpeechAudio.Wav(made.Samples, SophonCodecDecoder.SampleRate));
+        manifest.Add($"{name}\t{language}\t{name}.wav\t{text}");
+    }
+    if (outDir != null) File.WriteAllLines(Path.Combine(outDir, "manifest.tsv"), manifest);
+    lock (gpu) speaker.Dispose();
+    session.Release();
+    return reference == null || good ? 0 : 1;
 }

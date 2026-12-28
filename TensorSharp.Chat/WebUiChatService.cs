@@ -3994,13 +3994,7 @@ namespace TensorSharp.Chat
             webUiLogger.LogInformation(LogEventIds.ChatStarted,
                 "/api/chat spoken turn from its text: session={SessionId} voice={Voice} language={Language}",
                 chatSession.Id, options.Voice ?? "(default)", language ?? "(default)");
-            var replySpeaker = new ReplySpeaker(
-                (piece, index, ct) => _svc.SpeechSynthesisStreamAsync(piece, new TensorSharp.Models.Audio.SpeechSynthesisOptions
-                {
-                    Voice = options.Voice,
-                    Language = speaker.SpeechLanguageOf(piece, language),
-                }, ct),
-                new TensorSharp.Models.Audio.SpeechTextSegmenter(), cancellationToken, SpeechMaxLeadSeconds);
+            ReplySpeaker replySpeaker = ReplySpeaker.For(speaker, options, language, _svc.SpeechSynthesisStreamAsync, cancellationToken, SpeechMaxLeadSeconds);
             return new WebUiSpokenTurn(replySpeaker, language);
         }
 

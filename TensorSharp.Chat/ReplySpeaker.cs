@@ -5,12 +5,14 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// The speech layer of a spoken turn that is a text turn: the text the user reads is spoken, piece by piece, by the model's
-// TTS prompt while the turn goes on (its rounds, its tool calls, its reasoning, none of which is spoken).
+// The speech layer of a spoken turn that is a text turn: the text the user reads is spoken while the turn goes on (its
+// rounds, its tool calls, its reasoning, none of which is spoken), piece by piece by the model's TTS prompt, or as it comes
+// by a speech decoder beside the model.
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -28,11 +30,40 @@ namespace TensorSharp.Server
     /// out on <see cref="Audio"/> as it is made; <see cref="Completion"/> ends when every piece has been spoken
     /// (<see cref="Complete"/>), faults with the speech's error, or is cancelled (<see cref="Cancel"/>, the turn's token).
     /// One feeder at a time (the turn's consumer); the speech side is this class's own.
+    /// <para>
+    /// A model whose speech decoder reads the text as it comes (<see cref="SpeechReplyPath.Streamed"/>) speaks it as one piece:
+    /// what the feeder says goes to its <see cref="ISpokenText"/> as it is said.
+    /// </para>
     /// </summary>
     internal sealed class ReplySpeaker : IDisposable
     {
+        /// <summary>
+        /// What speaks a reply of <paramref name="model"/> in <paramref name="language"/> (null: the model's default) from its
+        /// text: the model's speech decoder where that reads the text as it comes, else its TTS prompt, sentence by sentence, each
+        /// in the language it is written in (<paramref name="synthesize"/>, on the engine).
+        /// </summary>
+        public static ReplySpeaker For(ISpeechOutputModel model, SpeechReplyOptions speech, string language,
+            Func<string, SpeechSynthesisOptions, CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> synthesize,
+            CancellationToken cancellationToken, double? maxLeadSeconds = null)
+        {
+            if (model.SpeechReplyPathFor(language) == SpeechReplyPath.Streamed)
+                return new ReplySpeaker(model.SpeakText(new SpeechReplyOptions
+                {
+                    Voice = speech.Voice, Language = language, Seed = speech.Seed, Temperature = speech.Temperature, MaxLeadSeconds = maxLeadSeconds,
+                }), cancellationToken);
+            return new ReplySpeaker((piece, index, ct) => synthesize(piece, new SpeechSynthesisOptions
+            {
+                Voice = speech.Voice,
+                Language = model.SpeechLanguageOf(piece, language),
+                Seed = speech.Seed is uint seed ? unchecked(seed + (uint)index) : null,
+                Temperature = speech.Temperature,
+            }, ct), new SpeechTextSegmenter(), cancellationToken, maxLeadSeconds);
+        }
+
         private readonly Func<string, int, CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> _speak;
         private readonly SpeechTextSegmenter _segmenter;
+        private readonly ISpokenText _speech;
+        private readonly StringBuilder _said;
         private readonly Channel<(string Text, double QueuedMs)> _pieces = Channel.CreateUnbounded<(string, double)>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         private readonly Channel<ChatStreamUpdate> _audio = Channel.CreateUnbounded<ChatStreamUpdate>(
@@ -72,6 +103,16 @@ namespace TensorSharp.Server
             if (maxLeadSeconds is double cap && !(cap > 0)) throw new ArgumentOutOfRangeException(nameof(maxLeadSeconds), "more than 0");
             MaxLeadSeconds = maxLeadSeconds;
             Completion = Task.Run(SpeakAsync, CancellationToken.None);
+        }
+
+        /// <param name="speech">A speech decoder's, which reads the text as it comes. It is disposed with this speaker.</param>
+        public ReplySpeaker(ISpokenText speech, CancellationToken cancellationToken)
+        {
+            _speech = speech ?? throw new ArgumentNullException(nameof(speech));
+            _said = new StringBuilder();
+            _now = () => _clock.Elapsed.TotalMilliseconds;
+            _cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Completion = Task.Run(ListenAsync, CancellationToken.None);
         }
 
         /// <summary>See the constructor: how far ahead of its playback the speech may run while the text is written.</summary>
@@ -141,6 +182,12 @@ namespace TensorSharp.Server
             lock (_gate)
             {
                 if (_closed) return;
+                if (_speech != null)
+                {
+                    _said.Append(text);
+                    _speech.Append(text);
+                    return;
+                }
                 foreach (string piece in _segmenter.Append(text)) _pieces.Writer.TryWrite((piece, _now()));
             }
         }
@@ -151,7 +198,9 @@ namespace TensorSharp.Server
             if (string.IsNullOrEmpty(text)) return;
             lock (_gate)
             {
-                if (!_closed) _segmenter.Retract(text);
+                if (_closed) return;
+                _segmenter?.Retract(text);
+                _speech?.Retract(text);
             }
         }
 
@@ -161,7 +210,8 @@ namespace TensorSharp.Server
             lock (_gate)
             {
                 if (_closed) return;
-                foreach (string piece in _segmenter.Flush()) _pieces.Writer.TryWrite((piece, _now()));
+                Flush();
+                _speech?.EndPassage();
             }
         }
 
@@ -173,9 +223,16 @@ namespace TensorSharp.Server
                 if (_closed) return;
                 _closed = true;
                 _textDone = true;
-                foreach (string piece in _segmenter.Flush()) _pieces.Writer.TryWrite((piece, _now()));
+                Flush();
                 _pieces.Writer.TryComplete();
+                _speech?.Complete();
             }
+        }
+
+        private void Flush()
+        {
+            if (_segmenter == null) return;
+            foreach (string piece in _segmenter.Flush()) _pieces.Writer.TryWrite((piece, _now()));
         }
 
         /// <summary>Stop speaking (a stopped turn, a failed one, a consumer gone): what is waiting is dropped and the
@@ -197,6 +254,36 @@ namespace TensorSharp.Server
             if (_audioWait == null || _audioWait.IsCompleted)
                 _audioWait = _audio.Reader.WaitToReadAsync().AsTask();
             return _audioWait;
+        }
+
+        /// <summary>The speech decoder's samples, as they come.</summary>
+        private async Task ListenAsync()
+        {
+            try
+            {
+                double lastMs = -1;
+                await foreach (float[] samples in _speech.Audio.ReadAllAsync(_cancel.Token).ConfigureAwait(false))
+                {
+                    lastMs = _now();
+                    if (FirstAudioMs < 0) FirstAudioMs = lastMs;
+                    SampleRate = _speech.SampleRate;
+                    Samples += samples.Length;
+                    _audio.Writer.TryWrite(ChatStreamUpdate.AudioChunk(samples, SampleRate));
+                }
+                Frames.AddRange(_speech.Frames);
+                if (Samples == 0) return;
+                string said;
+                lock (_gate) said = _said.ToString();
+                lock (_timings)
+                    _timings.Add(new PieceTiming(0, said.Length, 0, 0, FirstAudioMs, lastMs, _now(), Samples / (double)SampleRate));
+                lock (_spoken) _spoken.Add(said);
+                Pieces = 1;
+            }
+            finally
+            {
+                _speech.Dispose();
+                _audio.Writer.TryComplete();
+            }
         }
 
         private async Task SpeakAsync()

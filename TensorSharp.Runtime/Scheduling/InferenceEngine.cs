@@ -771,13 +771,17 @@ namespace TensorSharp.Runtime.Scheduling
 
                 // A thread waiting for the GPU lock (media preparation) takes it now, between
                 // steps, before this step's admission and forward: the step below holds the lock
-                // throughout, so nobody gets in until it ends.
+                // throughout, so nobody gets in until it ends. (A thread that works in rounds
+                // beside this one, a speech decoder's, gets one round in and then waits for the step.)
+                GpuLockWaiters.StepDue(_model.GpuComputeLock);
                 YieldToGpuLockWaiters();
 
                 // Admission materializes model payloads, and completion captures them.
                 // They share the same compute gate as forwarding and media encoders.
                 lock (_model.GpuComputeLock)
                 {
+                    GpuLockWaiters.StepBegun(_model.GpuComputeLock);
+
                     // Run one scheduler step.
                     sw.Restart();
                     SchedulerOutput? output = null;

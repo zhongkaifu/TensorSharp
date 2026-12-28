@@ -305,7 +305,7 @@ namespace TensorSharp.Runtime
                 Id = "qwen3",
                 Architectures = new[] { "qwen3" },
                 Render = r => ChatTemplate.RenderChatMl(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking),
-                CreateOutputParser = () => new Qwen35OutputParser(),
+                CreateOutputParser = () => new Qwen3OutputParser(),
                 AssistantGenerationSuffix = thinking => thinking ? null : "<think>\n\n</think>\n\n",
                 KeepsGenerationPromptWhitespace = true,
                 // role=tool renders independently of the assistant tool_calls field.

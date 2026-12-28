@@ -5,10 +5,11 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// Spoken replies in a language the model's own speech modes do not speak (LFM3-Omni's interleaved and audio modes speak
-// English only; its TTS prompt speaks 19 languages): the reply is generated as an ordinary text reply, and each sentence
-// is spoken by the model's TTS prompt as soon as it is complete, on the engine beside the text that is still being
-// generated. The text is the speech's transcript, as an interleaved reply's is.
+// Spoken replies whose text is generated as an ordinary text reply and spoken while it is written; the text is the speech's
+// transcript, as an interleaved reply's is. Two cases: a language the model's own speech modes do not speak (LFM3-Omni's
+// interleaved and audio modes speak English only; its TTS prompt speaks 19 languages), each sentence spoken by the TTS prompt
+// as soon as it is complete, on the engine beside the text that is still being generated; and a model with a speech decoder
+// beside it that reads the text as it comes (Sophon-Realtime's talker).
 
 using System;
 using System.Collections.Generic;
@@ -30,7 +31,8 @@ namespace TensorSharp.Server
         /// audio). Its language is the request's, else the one the user's last message is written in
         /// (<see cref="ISpeechOutputModel.SpeechLanguageOf"/>); where the model speaks that language in the reply itself
         /// (<see cref="SpeechReplyPath.Direct"/>) it is one driven request (text slots and speech frames), else the reply is
-        /// generated as text and spoken sentence by sentence by the TTS prompt (<see cref="SpeechReplyPath.Synthesized"/>).
+        /// generated as text and spoken from it, sentence by sentence by the TTS prompt
+        /// (<see cref="SpeechReplyPath.Synthesized"/>) or as it comes by a speech decoder (<see cref="SpeechReplyPath.Streamed"/>).
         /// </summary>
         internal IAsyncEnumerable<ChatStreamUpdate> SpokenReplyStreamAsync(ChatSession session, List<ChatMessage> history, int maxTokens,
             CancellationToken cancellationToken, SamplingConfig samplingConfig, bool enableThinking, SpeechReplyOptions speech,
@@ -38,9 +40,9 @@ namespace TensorSharp.Server
         {
             ArgumentNullException.ThrowIfNull(speech);
             var speaker = _lifecycle.Model as ISpeechOutputModel;
-            if (SpokenReplyRoute(speaker, speech, history, out string language) == SpeechReplyPath.Synthesized)
-                return SynthesizedSpokenReplyAsync(session, history, maxTokens, cancellationToken, samplingConfig, enableThinking,
-                    speaker, speech, language, lora);
+            if (SpokenReplyRoute(speaker, speech, history, out string language) != SpeechReplyPath.Direct)
+                return SpokenTextReplyAsync(session, WithSpokenSystemPrompt(history, speaker, language), maxTokens, cancellationToken,
+                    samplingConfig, enableThinking, speaker, speech, language, lora);
             return ChatStreamWithMetricsAsync(session, history, maxTokens, cancellationToken, samplingConfig, null, enableThinking,
                 new ChatTurnContext { Speech = speech, Adapter = lora });
         }
@@ -76,7 +78,19 @@ namespace TensorSharp.Server
             return null;
         }
 
-        private async IAsyncEnumerable<ChatStreamUpdate> SynthesizedSpokenReplyAsync(ChatSession session, List<ChatMessage> history,
+        /// <summary>A conversation whose replies are spoken from their text, with the system prompt the model speaks with where it
+        /// has none of its own (<see cref="ISpeechOutputModel.SpokenReplySystemPrompt"/>). The caller's list is not changed.</summary>
+        internal static List<ChatMessage> WithSpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel speaker, string language)
+        {
+            if (history == null || history.Exists(m => m?.Role is "system" or "developer")) return history;
+            string prompt = speaker?.SpokenReplySystemPrompt(language);
+            if (string.IsNullOrEmpty(prompt)) return history;
+            var result = new List<ChatMessage>(history.Count + 1) { new() { Role = "system", Content = prompt } };
+            result.AddRange(history);
+            return result;
+        }
+
+        private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(ChatSession session, List<ChatMessage> history,
             int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken, SamplingConfig samplingConfig, bool enableThinking,
             ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, TextLoraAdapter lora)
         {
@@ -91,19 +105,13 @@ namespace TensorSharp.Server
             await foreach (ChatStreamUpdate update in SpeakTextReplyAsync(
                 ct => ChatStreamWithMetricsAsync(session, history, maxTokens, ct, samplingConfig, null, enableThinking,
                     new ChatTurnContext { Adapter = lora }),
-                (piece, index, ct) => SpeechSynthesisStreamAsync(piece, new SpeechSynthesisOptions
-                {
-                    Voice = speech.Voice,
-                    Language = speaker.SpeechLanguageOf(piece, language),
-                    Seed = speech.Seed is uint seed ? unchecked(seed + (uint)index) : null,
-                    Temperature = speech.Temperature,
-                }, ct),
-                new SpeechTextSegmenter(), stats, cancellationToken).ConfigureAwait(false))
+                ct => ReplySpeaker.For(speaker, speech, language, SpeechSynthesisStreamAsync, ct),
+                stats, cancellationToken).ConfigureAwait(false))
             {
                 if (update.Done)
                 {
                     _logger.LogInformation(LogEventIds.ChatCompleted,
-                        "speech.reply synthesized language={Language} pieces={Pieces} frames={Frames} audioSeconds={Seconds:F2} " +
+                        "speech.reply from its text language={Language} pieces={Pieces} frames={Frames} audioSeconds={Seconds:F2} " +
                         "firstAudioMs={FirstAudioMs:F0} totalMs={TotalMs:F0} finish={Finish}",
                         language, stats.Pieces, stats.Frames.Count, stats.Samples / (double)Math.Max(1, stats.SampleRate),
                         stats.FirstAudioMs, clock.Elapsed.TotalMilliseconds, update.FinishReason);
@@ -124,8 +132,7 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// A text reply spoken as it is generated: <paramref name="textReply"/>'s updates pass through as they come; its text
-        /// goes through <paramref name="segmenter"/>, and each piece it completes is spoken by <paramref name="speak"/> (one
-        /// piece at a time, in order, while the text goes on), whose audio updates are passed through between the text ones.
+        /// goes to the speaker <paramref name="newSpeaker"/> makes, whose audio updates are passed through between the text ones.
         /// The terminal update is the text reply's, with the speech's frames (every piece's, in order) and sample rate and
         /// the whole request's time; it carries no <see cref="ChatStreamUpdate.SpokenTurn"/>: the reply is a text turn, which a
         /// later request renders (and reuses) as its text. An error of either side ends the stream with it (the text's
@@ -133,8 +140,7 @@ namespace TensorSharp.Server
         /// </summary>
         internal static async IAsyncEnumerable<ChatStreamUpdate> SpeakTextReplyAsync(
             Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
-            Func<string, int, CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> speak,
-            SpeechTextSegmenter segmenter, SynthesizedReplyStats stats,
+            Func<CancellationToken, ReplySpeaker> newSpeaker, SynthesizedReplyStats stats,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             stats ??= new SynthesizedReplyStats();
@@ -142,7 +148,7 @@ namespace TensorSharp.Server
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             CancellationToken token = linked.Token;
             var output = Channel.CreateUnbounded<ChatStreamUpdate>(new UnboundedChannelOptions { SingleReader = true });
-            using var speaker = new ReplySpeaker(speak, segmenter, token);
+            using ReplySpeaker speaker = newSpeaker(token);
             ChatStreamUpdate terminal = default;
             bool sawTerminal = false;
 

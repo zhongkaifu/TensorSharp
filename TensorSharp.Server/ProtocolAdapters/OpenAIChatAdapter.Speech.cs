@@ -278,7 +278,7 @@ public sealed partial class OpenAIChatAdapter
 
     /// <summary>
     /// The speech of a spoken chat completion that is the request's text completion (its reasoning, tool calls, skills,
-    /// every round of the host's loop): the content is spoken by the model's TTS prompt as it is written
+    /// every round of the host's loop): the content is spoken by the model's TTS prompt or speech decoder as it is written
     /// (<see cref="ReplySpeaker"/>), never the reasoning or a tool call. Streamed, the content goes out as
     /// <c>delta.audio.transcript</c> and the speech as <c>delta.audio.data</c> (pcm16) between it, as a driven spoken
     /// reply's does, and tool calls and reasoning as a text completion's; whole, <c>message.audio</c> holds the speech of
@@ -302,14 +302,7 @@ public sealed partial class OpenAIChatAdapter
             _stream = stream;
             ISpeechOutputModel speaker = adapter._svc.SpeechOutputModel;
             Language = ChatGenerationPipeline.SpokenReplyLanguage(speaker, speech.Options, messages);
-            string language = Language;
-            Speaker = new ReplySpeaker((piece, index, ct) => adapter._svc.SpeechSynthesisStreamAsync(piece, new SpeechSynthesisOptions
-            {
-                Voice = speech.Voice,
-                Language = speaker.SpeechLanguageOf(piece, language),
-                Seed = speech.Seed is uint seed ? unchecked(seed + (uint)index) : null,
-                Temperature = speech.Temperature,
-            }, ct), new SpeechTextSegmenter(), ctx.RequestAborted);
+            Speaker = ReplySpeaker.For(speaker, speech.Options, Language, adapter._svc.SpeechSynthesisStreamAsync, ctx.RequestAborted);
         }
 
         public ReplySpeaker Speaker { get; }

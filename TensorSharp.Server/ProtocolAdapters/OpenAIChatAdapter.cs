@@ -20,6 +20,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Knowledge;
+using TensorSharp.Models.Audio;
 using TensorSharp.Server.Knowledge;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.RequestParsers;
@@ -285,6 +286,9 @@ public sealed partial class OpenAIChatAdapter
                 await ctx.Response.WriteAsJsonAsync(new { error = new { message, type = "invalid_request_error" } }).ConfigureAwait(false);
                 return;
             }
+            ISpeechOutputModel? speaker = _svc.SpeechOutputModel;
+            messages = ChatGenerationPipeline.WithSpokenSystemPrompt(messages, speaker,
+                speaker == null ? null : ChatGenerationPipeline.SpokenReplyLanguage(speaker, speech.Options, messages));
         }
 
         // A block-diffusion model has no tool-call loop: nothing could feed a result

@@ -21,9 +21,9 @@ namespace TensorSharp.Models.Sophon
     /// frame now.
     /// <para>
     /// A frame is one graph program: the 15 steps unrolled, each step's keys and values joined to those before it, and each
-    /// code picked on the device - the 50 best logits over the temperature plus the caller's Gumbel noise, whose largest is a
-    /// draw from their distribution (without noise, the best) - so its embedding feeds the next step with no trip to the host.
-    /// The replies of a batch are rows side by side, kept apart by the attention mask.
+    /// code picked on the device - the 50 best logits plus the caller's Gumbel noise times the reply's temperature, whose
+    /// largest is a draw from their distribution at that temperature (without noise, the best) - so its embedding feeds the next
+    /// step with no trip to the host. The replies of a batch are rows side by side, kept apart by the attention mask.
     /// </para>
     /// </summary>
     internal sealed class SophonCodePredictor : IDisposable
@@ -57,7 +57,13 @@ namespace TensorSharp.Models.Sophon
             _kvHeads = kvHeads;
             // The project's note on this network: rounding differences compound over a frame's codes into audible damage. Its
             // attention is 1 row over at most 17 keys, in F32 products.
-            _graph = new NetworkGraph(weights, executor, "sophon code predictor") { AttentionHalfKv = false, AttentionByProducts = true };
+            _graph = new NetworkGraph(weights, executor, "sophon code predictor")
+            {
+                AttentionHalfKv = false,
+                AttentionByProducts = true,
+                // One a batch size (SophonSpeaker rounds them up to powers of two).
+                MaxCachedPlans = 6,
+            };
         }
 
         /// <summary>The talker's hidden size: the width of its input rows.</summary>
@@ -151,24 +157,24 @@ namespace TensorSharp.Models.Sophon
         /// <summary>
         /// The other 15 codes of <paramref name="replies"/> frames. <paramref name="hidden"/> [replies][<see cref="HiddenSize"/>]
         /// the talker's hidden rows, <paramref name="first"/> their first codes, <paramref name="noise"/>
-        /// [15][replies][<see cref="Candidates"/>] standard Gumbel values (null: the best code each time). Writes
-        /// [replies][15] to <paramref name="codes"/>. <paramref name="logits"/> (tests, a comparison with another
-        /// implementation) receives each step's, [15][replies][2048].
+        /// [15][replies][<see cref="Candidates"/>] standard Gumbel values times the reply's temperature (null: the best code
+        /// each time). Writes [replies][15] to <paramref name="codes"/>. <paramref name="logits"/> (tests, a comparison with
+        /// another implementation) receives each step's, [15][replies][2048].
         /// </summary>
-        public void Predict(float[] hidden, int[] first, int replies, float temperature, float[] noise, Span<int> codes, float[][] logits = null)
+        public void Predict(float[] hidden, int[] first, int replies, float[] noise, Span<int> codes, float[][] logits = null)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (replies < 1 || hidden.Length != replies * HiddenSize || first.Length != replies || codes.Length < replies * Steps
                 || (noise != null && noise.Length != replies * NoisePerFrame))
                 throw new ArgumentException($"{hidden.Length} hidden values and {first.Length} codes for {replies} replies");
-            float[][] outputs = _graph.Run(b => Emit(b, hidden, first, replies, 1f / temperature, noise, logits != null));
+            float[][] outputs = _graph.Run(b => Emit(b, hidden, first, replies, noise, logits != null));
             float[] picked = outputs[^1];
             for (int s = 0; logits != null && s < Steps; s++) logits[s] = (float[])outputs[s].Clone();
             for (int s = 0; s < Steps; s++)
                 for (int r = 0; r < replies; r++) codes[r * Steps + s] = (int)picked[s * replies + r];
         }
 
-        private void Emit(NetworkBuilder b, float[] hidden, int[] first, int replies, float inverseTemperature, float[] noise, bool withLogits)
+        private void Emit(NetworkBuilder b, float[] hidden, int[] first, int replies, float[] noise, bool withLogits)
         {
             var keys = new NetValue[_layers];
             var values = new NetValue[_layers];
@@ -187,7 +193,7 @@ namespace TensorSharp.Models.Sophon
                 if (noise != null)
                 {
                     NetValue best = b.Reshape(b.GetRows(b.Reshape(logits, 1, CodebookSize, replies), ids), Candidates, replies);
-                    rank = Largest(b, b.Add(b.Scale(best, inverseTemperature), b.Reshape(b.Slice(noises, 2, s, 1), Candidates, replies)), 1);
+                    rank = Largest(b, b.Add(best, b.Reshape(b.Slice(noises, 2, s, 1), Candidates, replies)), 1);
                 }
                 NetValue code = Picked(b, b.Weight(Identity), ids, rank, replies);
                 all = all.Valid ? b.Concat(all, code, 1) : code;
