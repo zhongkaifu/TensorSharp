@@ -339,7 +339,7 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
     /// (Gemma 4's KV-shared tail, the last layer's feed-forward) in the rounds of a chunk that end no request's chunk and in a
     /// chunk the scheduler asks no logits of, and those rounds overlap on the discrete GPUs. The last chunk's logits and the
     /// decode steps' after it are, bit for bit, those of the same steps with every layer and the head emitted one after
-    /// another. The rings hold 32 rows a step, a prompt chunk's shape, or 8, a decode step's (Gemma 4's and LFM3's windows
+    /// another (where the backend joins ops by their memory, within that rounding). The rings hold 32 rows a step, a prompt chunk's shape, or 8, a decode step's (Gemma 4's and LFM3's windows
     /// wrap in the first prompt), so their chunks take several rounds, the other families' one. A family whose feed-forward
     /// writes a state (Inkling 2) runs every layer.
     /// </summary>
@@ -436,10 +436,20 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
         int least = family is "gemma4" or "lfm3" ? 5 : family == "inkling2" ? 0 : 1;
         Assert.True(steps >= least && (least > 0 || steps == 0), $"{family} {backend}: {steps} steps left out what nothing reads");
         Assert.Equal(every.Count, pruned.Count);
+        // ggml-cuda and ggml-vulkan join some runs of ops into one kernel or do not, by where the allocator put their tensors, and a joined
+        // run rounds otherwise. The two graphs are laid out differently, so now and then a cache entry of theirs differs in its last bit
+        // (Raon on an A40: 5 of 40,960 halves, 2e-7 of a row's logits; with GGML_CUDA_DISABLE_FUSION=1 every bit is the same). A state that a
+        // step left unwritten shows at 1e-3.
+        double bound = backend is BackendType.GgmlCuda or BackendType.GgmlVulkan ? 1e-5 : 0;
+        int apart = 0;
         for (int i = 0; i < every.Count; i++)
-            Assert.True(every[i].AsSpan().SequenceEqual(pruned[i]),
-                $"{family} {backend} {stepRows}-row rounds, row {i}: relL2 {RelL2(pruned[i], every[i]):E2} from the steps that emit every layer");
-        _output.WriteLine($"{family} {backend} {stepRows}-row rounds: {steps} steps left out what nothing reads; {every.Count} rows bit-identical");
+        {
+            if (every[i].AsSpan().SequenceEqual(pruned[i])) continue;
+            double rel = RelL2(pruned[i], every[i]);
+            Assert.True(rel <= bound, $"{family} {backend} {stepRows}-row rounds, row {i}: relL2 {rel:E2} from the steps that emit every layer");
+            apart++;
+        }
+        _output.WriteLine($"{family} {backend} {stepRows}-row rounds: {steps} steps left out what nothing reads; {every.Count - apart} of {every.Count} rows bit-identical");
     }
 
     /// <summary>
