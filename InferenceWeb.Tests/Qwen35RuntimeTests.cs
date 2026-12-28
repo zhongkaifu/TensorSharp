@@ -1414,6 +1414,30 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(first, again);
     }
 
+    /// <summary>At zero again on a device as well: what another text left in the states there goes with the host's.</summary>
+    [Theory]
+    [InlineData("dense")]
+    [InlineData("moe")]
+    public void ARecurrentStackStartsFromZeroAgainOnItsDevice(string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture(variant);
+        float[] Answer(int before)
+        {
+            using var model = Create(path, backend: TestGates.PinnedGgmlBackend);
+            for (int text = 0; text < before; text++)
+            {
+                model.ForwardRefill(Enumerable.Range(0, 24).Select(i => 90 - i + text).ToArray());
+                for (int i = 0; i < 3; i++) model.ForwardRefill(new[] { 40 + i });
+                Assert.True(model.TryTruncateKVCache(0));
+            }
+            return (float[])model.ForwardRefill(Enumerable.Range(0, 12).Select(i => 50 + i).ToArray()).Clone();
+        }
+        float[] expected = Answer(0);
+        Assert.Equal(expected, Answer(1));
+        Assert.Equal(expected, Answer(2));
+    }
+
     /// <summary>Slots carry the Gated DeltaNet state with the attention rows: batched steps over
     /// several requests reproduce each request alone, in every placement and on the device backends
     /// (device recurrence on GGML).</summary>

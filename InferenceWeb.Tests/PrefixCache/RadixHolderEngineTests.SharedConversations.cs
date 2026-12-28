@@ -255,6 +255,96 @@ public partial class RadixHolderEngineTests
         Assert.Equal(boundary, engine.RadixCache!.QuestionCheckpointBoundary(About(0, question, question)));
     }
 
+    /// <summary>The last tokens of a text may be others with another question behind them: the state is kept before them.</summary>
+    [Theory]
+    [InlineData(BehindTheDocument + 3, BehindTheDocument - 32)]
+    [InlineData(BehindTheDocument + 4, BehindTheDocument)]
+    public void TheStateBehindADocument_LeavesOutWhatMayJoinTheQuestion(int document, int boundary)
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), Sharing());
+        Assert.Equal(boundary, engine.RadixCache!.QuestionCheckpointBoundary(About(0, hint: 9, tokens: document)));
+    }
+
+    /// <summary>The model is told which states are for others, so that they outlast their conversation's own: also where one finds room
+    /// only after an older conversation's went.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheModelIsTold_WhichStatesAreForOthers(bool secondAttempt)
+    {
+        var model = new ToldOracle();
+        using var engine = new InferenceEngine(model, Sharing());
+        await Run(engine, Request("else", Text(7, 60), "else"));
+        model.ForOthers.Clear();
+        if (secondAttempt) model.FailNext("capture");
+        await Run(engine, About(0, hint: 9));
+        Assert.Equal(secondAttempt ? new[] { true, true, false } : new[] { true, false }, model.ForOthers);
+        Assert.Equal(BehindTheDocument, (await Run(engine, About(1, hint: 9))).PrefixCacheReusedTokens);
+    }
+
+    private sealed class ToldOracle() : OracleModel(OracleFakes.R().Traits, 8), IPrefixCacheModel
+    {
+        public List<bool> ForOthers { get; } = new();
+
+        bool IPrefixCacheModel.TryCaptureCheckpoint(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint, bool servesOthers)
+        {
+            ForOthers.Add(servesOthers);
+            return TryCaptureCopy(requestId, payloadKey, out footprint);
+        }
+    }
+
+    /// <summary>A lookup forgets the state the one before it wanted: a request that waited while the same prompt was answered starts from
+    /// that one's end and has nothing left to keep on the way.</summary>
+    [Fact]
+    public async Task ALaterLookup_ForgetsWhereTheEarlierOneKeptAState()
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), Sharing());
+        await Run(engine, About(0, question: 300));
+        SequenceState waiting = About(1, question: 300);
+        PrefixCacheCoordinator cache = engine.RadixCache!;
+        cache.EnsureRequest(waiting);
+        cache.ComputeReusablePrefix(waiting);
+        Assert.Equal(BehindTheDocument, waiting.BranchBoundary);
+        await Run(engine, About(1, question: 300));
+        Assert.InRange(cache.ComputeReusablePrefix(waiting), waiting.PromptTokens.Count - 1, waiting.PromptTokens.Count);
+        Assert.Equal(0, waiting.BranchBoundary);
+    }
+
+    /// <summary>A branch of an agent waits for what the first one keeps of its public prefix as far as its own goes (it may read no more
+    /// of it), and where conversations share for all they have in common.</summary>
+    [Theory]
+    [InlineData(IsolationMode.Lineage, 320)]
+    [InlineData(IsolationMode.Shared, 896)]
+    public void AShorterPublicPrefix_LimitsWhatIsAwaited(IsolationMode mode, int awaited)
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), Sharing(mode));
+        SequenceState first = Request("first", Text(1, 1500), "agent", shared: 1000);
+        SequenceState second = Request("second", Text(1, 900).Append(first.PromptTokens[900] + 1).Concat(Text(2, 300)).ToList(), "agent", shared: 320);
+        PrefixCacheCoordinator cache = engine.RadixCache!;
+        cache.EnsureRequest(first);
+        cache.EnsureRequest(second);
+        Assert.Equal(awaited, cache.PendingSharedPrefix(second, first, _ => 0, _ => 0));
+    }
+
+    /// <summary>Pages lie on one path for everyone: a conversation that reads further in a text starts from the first one's and adds its
+    /// own, and the third finds all of them. On a path of its own the second one's had the beginning missing.</summary>
+    [Theory]
+    [InlineData("P2", 1296, BehindTheDocument - 16)]
+    [InlineData("S2", 1272, BehindTheDocument - 16)]
+    [InlineData("R2", 1024, 2048)]
+    public async Task PagesOfATextThatGrows_LieOnOnePath(string family, int second, int third)
+    {
+        using OracleModel model = Family(family);
+        using var engine = new InferenceEngine(model, Sharing());
+        await Run(engine, About(0, tokens: 1300));
+        foreach (var (who, least, most) in new[] { (1, second, 1300), (2, third, DocumentTokens) })
+        {
+            SequenceState request = About(who);
+            Assert.InRange((await Run(engine, request)).PrefixCacheReusedTokens, least, most);
+            Assert.Equal(await Alone(request.PromptTokens), request.OutputTokens);
+        }
+    }
+
     /// <summary>Every family shares what it has: states, pages, or both. (A recurrence's pages serve from where a step ended.) One whose
     /// states cannot be copied shares nothing.</summary>
     [Theory]

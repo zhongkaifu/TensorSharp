@@ -156,6 +156,21 @@ public sealed class SharedConversationTreeTests
         Tk.Valid(t);
     }
 
+    /// <summary>A model that rewinds goes on from the conversation that has most of the request, however long ago that was, though more of
+    /// them hold the text than the search follows.</summary>
+    [Fact]
+    public void AmongManyConversationsAboutOneText_TheOneWithMostOfTheRequestServes()
+    {
+        PrefixTree t = Tk.Tree(Tk.Caps(pages: PageSupport.None, rewindCap: int.MaxValue));
+        int[] question = Tk.Seq(500, 40);
+        RadixNode most = Tk.Put(t, Tk.Key(t, Tk.Cat(s_document, question, Tk.Seq(600, 20))), 360, Tk.Scope(t));
+        for (int i = 1; i <= MatchPlan.MaxSharedTrailEnds + 6; i++) Tk.Put(t, Tk.Key(t, With(i, 10)), 310, Tk.Scope(t));
+        MatchPlan plan = Ask(t, Tk.Scope(t), Tk.Cat(s_document, question, Tk.Seq(700, 30)));
+        Assert.True(plan.SearchCapped);
+        Assert.Equal((340, most), (plan.Length, plan.PayloadNode));
+        Tk.Valid(t);
+    }
+
     /// <summary>What goes first when the cache is full: the prompts the conversation has gone on from, then the state saved for other
     /// questions about its text, then what conversations go on from. Once another started from the text's state it counts among
     /// these, by its last use.</summary>
