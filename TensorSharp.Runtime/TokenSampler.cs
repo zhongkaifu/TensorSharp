@@ -233,8 +233,13 @@ namespace TensorSharp.Runtime
             // particular, top-p must normalize the already top-k-truncated set;
             // normalizing the full vocabulary first changes the nucleus and does
             // a needless vocab-sized exp/softmax on every generated token.
-            int[] candidates = ApplyTopK(scores);
-            candidates = ApplyTopP(scores, candidates);
+            int[]? candidates = null;
+            if (_config.TopK <= 0 || _config.TopK >= vocabSize)
+            {
+                if (_config.TopP >= 1.0f && _config.MinP <= 0f) return DrawFromWholeRow(scores);
+                candidates = BestOfWholeRow(scores);
+            }
+            candidates ??= ApplyTopP(scores, ApplyTopK(scores));
             candidates = ApplyMinP(scores, candidates);
             ApplyTemperature(scores, candidates, _config.Temperature);
 
@@ -621,16 +626,129 @@ namespace TensorSharp.Runtime
 
         #endregion
 
-        #region Top-K
+        #region No top-k
+
+        /// <summary>The best ids a draw without a top-k looks at first, and how many times more it takes when they do not do.</summary>
+        private const int FirstBest = 64, MoreBest = 16;
 
         /// <summary>
-        /// Returns indices of top-K tokens sorted by probability (descending).
-        /// If topK is 0, returns all indices sorted by probability.
+        /// What top-p, or min-p without it, keeps of the whole row, best first. That is a few dozen of the 100 to 250 thousand
+        /// ids at most steps, so the best are selected and more of them only while the kept mass lies further down: ordering
+        /// every id took 12 ms a token of Qwen3's 151,936 on an M5 Pro, beside a decode step of 18 ms. Null where the row has to
+        /// be ordered whole: the mass lies over much of it, or it holds values that are not numbers.
         /// </summary>
+        private int[]? BestOfWholeRow(float[] scores)
+        {
+            float max = scores[FirstLargest(scores)];
+            double sum = SumOfExp(scores, max);
+            if (!(sum > 0d)) return null;
+            for (int k = FirstBest; k <= scores.Length / 4; k *= MoreBest)
+            {
+                int[] best = Best(scores, k);
+                double cumulative = 0d;
+                for (int i = 0; i < k; i++)
+                {
+                    double p = Math.Exp(scores[best[i]] - max);
+                    if (_config.TopP < 1.0f)
+                    {
+                        cumulative += p / sum;
+                        if (cumulative >= _config.TopP) return best.AsSpan(0, i + 1).ToArray();
+                    }
+                    else if (p < _config.MinP) return best.AsSpan(0, Math.Max(i, 1)).ToArray();
+                }
+            }
+            return null;
+        }
+
+        /// <summary>A draw from the whole row at the temperature, nothing cut off: the row is read from its best token down, as
+        /// far as the draw falls.</summary>
+        private int DrawFromWholeRow(float[] scores)
+        {
+            Scale(scores, 1.0f / _config.Temperature);
+            float max = scores[FirstLargest(scores)];
+            double sum = SumOfExp(scores, max);
+            if (!(sum > 0d)) return Best(scores, scores.Length)[0];
+            double r = _rng.NextDouble() * sum;
+            for (int k = FirstBest; ; k *= MoreBest)
+            {
+                if (k > scores.Length / 4) k = scores.Length;
+                int[] best = Best(scores, k);
+                double cumulative = 0d;
+                foreach (int id in best)
+                {
+                    cumulative += Math.Exp(scores[id] - max);
+                    if (r <= cumulative) return id;
+                }
+                if (k == scores.Length) return best[^1];
+            }
+        }
+
+        /// <summary>The sum of exp(score - <paramref name="max"/>) over the row, whose largest that is; NaN where a score is.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal static double SumOfExp(ReadOnlySpan<float> scores, float max)
+        {
+            double sum = 0d;
+            int i = 0;
+            if (Vector.IsHardwareAccelerated)
+            {
+                var top = new Vector<float>(max);
+                Vector<double> sums = Vector<double>.Zero;
+                for (; i <= scores.Length - Vector<float>.Count; i += Vector<float>.Count)
+                {
+                    Vector.Widen(new Vector<float>(scores.Slice(i)) - top, out Vector<double> low, out Vector<double> high);
+                    sums += ExpOfNegative(low) + ExpOfNegative(high);
+                }
+                sum = Vector.Sum(sums);
+            }
+            for (; i < scores.Length; i++) sum += Math.Exp(scores[i] - max);
+            return sum;
+        }
+
         /// <summary>
-        /// Select the <c>top_k</c> highest-scoring token ids, ordered by score
-        /// descending.
+        /// exp(<paramref name="x"/>) for x up to 0, within 1e-14 of it: 2^n exp(r) with r the rest of ln 2, its series, and n put
+        /// into the exponent's bits. For the 151,936 scores of a row it takes 0.12 ms on an M5 Pro and 0.19 on an EPYC, where
+        /// Math.Exp takes 0.3 and 0.85, and Vector.Exp 4 and 7 until the runtime has compiled it anew, some 40 tokens on.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector<double> ExpOfNegative(Vector<double> x)
+        {
+            // Adding 1.5 * 2^52 rounds to a whole number and leaves it, here with the exponent's bias, in the low bits.
+            var whole = new Vector<double>(6755399441055744.0 + 1023);
+            x = Vector.Max(x, new Vector<double>(-700.0));
+            Vector<double> bits = Vector.MultiplyAddEstimate(x, new Vector<double>(1.4426950408889634), whole), n = bits - whole;
+            Vector<double> r = Vector.MultiplyAddEstimate(n, new Vector<double>(-0.693145751953125), x);          // ln 2, its upper bits
+            r = Vector.MultiplyAddEstimate(n, new Vector<double>(-1.42860682030941723212e-6), r);                // and the rest
+            Vector<double> p = Vector.MultiplyAddEstimate(r, new Vector<double>(1.0 / 39916800), new Vector<double>(1.0 / 3628800));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 362880));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 40320));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 5040));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 720));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 120));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 24));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 6));
+            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(0.5));
+            p = Vector.MultiplyAddEstimate(p, r, Vector<double>.One);
+            p = Vector.MultiplyAddEstimate(p, r, Vector<double>.One);
+            return p * Vector.AsVectorDouble(Vector.ShiftLeft(Vector.AsVectorInt64(bits), 52));
+        }
+
+        private static void Scale(Span<float> scores, float by)
+        {
+            int i = 0;
+            if (Vector.IsHardwareAccelerated)
+                for (; i <= scores.Length - Vector<float>.Count; i += Vector<float>.Count)
+                    (new Vector<float>(scores.Slice(i)) * by).CopyTo(scores.Slice(i));
+            for (; i < scores.Length; i++) scores[i] *= by;
+        }
+
+        #endregion
+
+        #region Top-K
+
+        /// <summary>The <c>top_k</c> best token ids, or with no <c>top_k</c> every id, best first.</summary>
+        private int[] ApplyTopK(float[] scores) => Best(scores, _config.TopK > 0 ? _config.TopK : scores.Length);
+
+        /// <summary>The <paramref name="k"/> best token ids, or every id where the row has no more, best first.</summary>
         /// <remarks>
         /// Uses a bounded min-heap (O(n log k), one pass) rather than a
         /// quickselect. The quickselect this replaced picked the last element as
@@ -646,14 +764,12 @@ namespace TensorSharp.Runtime
         /// (quickselect left it dependent on the input permutation).
         /// </para>
         /// </remarks>
-        private int[] ApplyTopK(float[] scores)
+        private int[] Best(float[] scores, int k)
         {
             int n = scores.Length;
-            int k = _config.TopK > 0 ? Math.Min(_config.TopK, n) : n;
-
             if (k >= n)
             {
-                // Only the no-top-k branch needs the identity permutation. Filling it
+                // Only ordering the whole row needs the identity permutation. Filling it
                 // unconditionally wrote a vocab-sized array (hundreds of thousands of ints) on
                 // every sampled token and then discarded it whenever top_k was set,
                 // which is the common case (the model's own recommendation is 20).
