@@ -213,7 +213,7 @@ Every native variable is also read for glm-dsa (one executor). Test/tool variabl
 Generic variables the Flash path reads and that stay: `TS_PREFILL_CHUNK` (managed path), `TS_CPU_MOE_THREADS`, `TS_SPEC_DRAFT`,
 `TS_SPEC`, `MAX_CONTEXT` (direct CUDA caps at 65,536 when unset), `TS_N_CPU_MOE`/`TS_CPU_MOE`, `TS_PER_SEQ_FUSED`,
 `TS_BATCHED_FUSED_DECODE`, `TS_RETAINED_FUSED_CACHE_MAX`, `TS_LOAD_THREADS/CHUNK_MB/STATS` (`CudaWeightArena`), `TS_DENSE_FAST`,
-`TS_MOE_Q80_LANES`, `TS_MOE_GATEUP_Q80_PAIR`, `TS_CUDA_PDL`, `TS_Q80_PAIR_SWAP`, `GGML_CUDA_ALLREDUCE`/`NCCL_P2P_DISABLE` (read and
+`TS_MOE_Q80_LANES`, `TS_MOE_GATEUP_Q80_PAIR`, `TS_CUDA_PDL`, `GGML_CUDA_ALLREDUCE`/`NCCL_P2P_DISABLE` (read and
 defaulted by the native TP setup). Already removed (`TensorSharp.Runtime/RemovedCliFlags.cs`): `TS_GLM_HC_NATIVE` (510),
 `TS_GLM_BATCHED_DECODE` (513), `TS_GLM_MTP` (515), `TS_GLM_NGPU` (582), `TS_GLM_FA` (652), `TS_GLM_FUSED_LID` (654),
 `TS_GLM_TOPK` (656), `TS_GLM_TP_FUSED` (658), `TS_GLM_VENC_FUSED` (659). The guard
