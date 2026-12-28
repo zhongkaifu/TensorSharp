@@ -163,11 +163,11 @@ no answer is running carries those alone.
 **A step ends early where that serves more than it costs.** All prompts of a step have their first tokens when the whole step is
 over. One that carries prompts alone therefore stops behind one of those it ends, if the prompts up to there gain more by the
 rows left out than the others lose by a further step: its fixed part for every request, and for the prompts left over also the
-answers' turn in between. Of 16 mixed requests at once (chats of 75 tokens to documents of 8K) the median first token came after
-0.43 s instead of 1.09, and the last answer was over no later (12.0 s, 12.1; Qwen4-35B-A3B on an M5 Pro). The engine knows the
-fixed part once it has timed steps of different sizes, and cuts none before. Steps end before a prompt once, and again as long as
-that has put it off by at most a tenth of the time its own tokens take, so short prompts that keep coming do not hold a long
-one off. No step ends early for a reply that opens with a header its client does not see (GPT-OSS, Inkling 2 and Muse, and Gemma 4
+answers' turn in between, which puts off both their first token and their end. Of 16 mixed requests at once (chats of 75 tokens
+to documents of 8K) the median first token came after 0.43 s instead of 1.09, and the last answer was over no later (12.0 s, 12.1;
+Qwen4-35B-A3B on an M5 Pro). The engine knows the fixed part once it has timed steps of different sizes, and cuts none before.
+Steps end before a prompt once, and again as long as that has put it off by at most a tenth of the time its own tokens take, so
+short prompts that keep coming do not hold a long one off. No step ends early for a reply that opens with a header its client does not see (GPT-OSS, Inkling 2 and Muse, and Gemma 4
 and LFM3 when they reason): its first token is not its first text, which would only come behind the next step of prompts.
 
 A prompt that others pass over counts for what an even share of the steps would have left of it by now. No stream of short

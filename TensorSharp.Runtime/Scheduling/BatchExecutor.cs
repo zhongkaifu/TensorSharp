@@ -2203,9 +2203,12 @@ namespace TensorSharp.Runtime.Scheduling
             // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages), and what the last one was told.
             List<SequenceState>? growthBlocked = null;
             Exception? growthShortage = null;
-            // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
+            // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream. (A copy's wider
+            // window, IBatchedSpeculativeTarget.BatchedCopyWindow, needs no more: it has no padding, and ends with the reply at the
+            // latest. With its 64 rows for the slack, slots of 768 cells became ones of 1,024, which held seven running answers up for
+            // 0.1 s each: Gemma 4 12B on an A40.)
             int verifySlack = _model is IBatchedSpeculativeTarget verifier
-                && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedCopyWindow(1) : 0;
+                && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
             foreach (var work in output.ScheduledWork)
             {
                 var seq = work.Sequence;

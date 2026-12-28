@@ -559,7 +559,10 @@ namespace TensorSharp.Runtime.Scheduling
 
             public long Left => Math.Max(0, Work - Served);
 
-            /// <summary>The milliseconds that steps which ended before this prompt have put it off by (<see cref="EndedEarly"/>).</summary>
+            /// <summary>The steps that ended before this prompt, and the milliseconds they have put it off by (<see cref="EndedEarly"/>).</summary>
+            public int TimesPutOff { get; set; }
+
+            /// <inheritdoc cref="TimesPutOff"/>
             public double PutOff { get; set; }
         }
 
@@ -1036,40 +1039,44 @@ namespace TensorSharp.Runtime.Scheduling
         /// The step that computes the tokens <paramref name="dealt"/> to <paramref name="prompts"/>, or only the first part of it,
         /// up to one of the prompts it ends. Those up to that one have their first tokens earlier by the time of the rows left out,
         /// every other prompt later by what a further step costs: its fixed part, and the answers' turn before it. Every request,
-        /// the ones that answer already too, also ends later by that fixed part. The step ends where the first ones gain the most
-        /// more than all of that, if they do anywhere. Of sixteen requests that arrived together the ten with at most 475 tokens had
-        /// waited for all 2,200 of another in their step: 1.1 s for a first token instead of 0.4 (Qwen4-35B-A3B on an M5 Pro). Of
-        /// eight with 31 tokens behind a cached text, six could have theirs 32 ms earlier, and all eight would end 50 to 75 ms later.
+        /// the ones that answer already too, also ends later by that fixed part, and those other prompts' by the answers' turn as well,
+        /// in which they had no token. The step ends where the first ones gain the most more than all of that, if they do anywhere.
+        /// Of sixteen requests that arrived together the ten with at most 475 tokens had waited for all 2,200 of another in their
+        /// step: 1.1 s for a first token instead of 0.4 (Qwen4-35B-A3B on an M5 Pro). Of eight with 31 tokens behind a cached text,
+        /// six could have theirs 32 ms earlier, and all eight would end 50 to 75 ms later.
         /// A first token that is part of a header gains nothing (<see cref="SequenceState.AnswerOpensUnseen"/>): the first text comes some
         /// steps of the answers later, behind the step of the prompts left over. Every one of sixteen requests had it later, by 0.12 s
         /// of 0.93 (Muse Glimmer 1.5 on an A40).
         /// <para>That holds for each step alone. Where short prompts keep coming, every step could end with one of them, and a long
         /// prompt would pay the fixed part of a step more for each. So steps end before a prompt once, and again as long as that has
-        /// put it off by no more than a tenth of what its own tokens take (<see cref="PutOffPart"/>).</para>
+        /// put it off by no more than a tenth of what its own tokens take (<see cref="PutOffPart"/>). (Once whatever it cost: on an A40
+        /// Gemma 4 12B's steps have next to no fixed part, and a burst's last prompts of 365 tokens had gone one by one, a turn of the
+        /// answers between them, for no earlier first token on average.)</para>
         /// </summary>
         private int[] EndedEarly(List<PromptWork> prompts, int[] dealt)
         {
             _wholeStep = dealt.Sum(tokens => (long)tokens);
             if (!_promptStepCost.PartsAreKnown || !StepsEndEarlyForTests) return dealt;
-            double further = _promptStepCost.Fixed + _answersStepTime, most = (prompts.Count + _answersRunning) * _promptStepCost.Fixed;
+            double further = _promptStepCost.Fixed + _answersStepTime, everyone = (prompts.Count + _answersRunning) * _promptStepCost.Fixed, most = 0;
             long rest = _wholeStep;
             int end = dealt.Length, first = prompts.FindLastIndex(prompt => !MayBePutOff(prompt.Share));
             for (int i = 0, waited = 0; i < dealt.Length && dealt[i] >= prompts[i].Tokens; i++)
             {
                 rest -= dealt[i];
                 if (!prompts[i].Answered && !prompts[i].Sequence.AnswerOpensUnseen) waited++;
-                double gain = waited * _promptStepCost.PerRow * rest - (dealt.Length - i - 1) * further;
+                double gain = waited * _promptStepCost.PerRow * rest - (dealt.Length - i - 1) * (further + _answersStepTime) - everyone;
                 if (i >= first && gain > most) (most, end) = (gain, i + 1);
             }
             for (int i = end; i < dealt.Length; i++)
             {
                 dealt[i] = 0;
+                prompts[i].Share.TimesPutOff++;
                 prompts[i].Share.PutOff += further;
             }
             return dealt;
 
             bool MayBePutOff(EvenShare share)
-                => share.PutOff == 0 || share.PutOff + further <= PutOffPart * (_promptStepCost.Fixed + _promptStepCost.PerRow * share.Work);
+                => share.TimesPutOff == 0 || share.PutOff + further <= PutOffPart * (_promptStepCost.Fixed + _promptStepCost.PerRow * share.Work);
         }
 
         // The part of a prompt's own time that steps which end before it may put it off by (EndedEarly).

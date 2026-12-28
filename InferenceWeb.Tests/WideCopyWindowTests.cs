@@ -296,6 +296,82 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(16, ((IBatchedSpeculativeTarget)model).BatchedCopyWindow(1));
     }
 
+    /// <summary>So does MLX, whose executor does not say that it computes more rows as a decode step's.</summary>
+    [MlxFact]
+    public void TheMlxExecutorKeepsToTheDraftersWindow()
+    {
+        using StandardDecoderModel model = Create(Muse, BackendType.Mlx, drafter: false);
+        Assert.Equal(16, ((IBatchedSpeculativeTarget)model).BatchedCopyWindow(1));
+    }
+
+    /// <summary>A window is one step: no wider than the step a sliding window's ring has room for.</summary>
+    [Fact]
+    public void AWindowIsNoWiderThanARingsStep()
+    {
+        StandardDecoderModel.RingGeometryForTests.Value = (32, 16);
+        using StandardDecoderModel model = Create(Muse, BackendType.Cpu, drafter: false);
+        Assert.Equal(32, ((IBatchedSpeculativeTarget)model).BatchedCopyWindow(1));
+    }
+
+    /// <summary>
+    /// Two requests at once keep to the drafters' windows: a wider one of theirs would be refused, and the step decode plainly. (Gemma 4's
+    /// small model goes round in loops, so both copy from soon on; the blocks here have room for wide windows.)
+    /// </summary>
+    [Fact]
+    public async Task TwoRequestsKeepToTheDraftersWindow()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        StandardDecoderModel.RingGeometryForTests.Value = (64, 16);
+        using StandardDecoderModel model = Create(Gemma, BackendType.Cpu, drafter: true);
+        model.SpecCostTableForTests = CheapRows();
+        var together = new List<int>();
+        int steps = 0;
+        using var engine = new InferenceEngine(model, new SchedulerConfig
+        {
+            MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 16, BlockSize = 256,
+            EnablePrefixCaching = false, Speculation = new SpeculationOptions { Enabled = true },
+        }, NullLogger.Instance);
+        engine.SpecVerifyObserverForTests = record => { if (record.Ids.Length == 2) together.Add(record.Window); };
+        engine.ScheduledForTests = step => { if (step.ScheduledWork.Count(work => !work.IsPrefill) == 2) steps++; };
+        SamplingConfig sampling = SamplingConfig.Greedy;
+        sampling.IgnoreEos = true;
+        sampling.StopRepetition = false;
+        InferenceRequestHandle[] requests = [.. new[] { "a", "b" }.Select(id => engine.SubmitRequest(new SequenceState(id, MuseGlimmerRuntimeSpeculationTests.LongPrompt, 200, 256, sampling)))];
+        await Task.WhenAll(requests.Select(async request => { await foreach (int _ in request.Tokens.ReadAllAsync()) { } }));
+        output.WriteLine($"{steps} steps of two, {together.Count} of them verified: {string.Join(' ', together)}");
+        Assert.True(together.Count(window => window == 16) >= 5 && together.Max() == 16, string.Join(' ', together));
+        Assert.True(steps - together.Count <= steps / 4, $"{together.Count} of {steps} steps verified");
+    }
+
+    /// <summary>A copy's window ends with the reply at the latest, so a slot that holds the reply and a drafter's padded window has room
+    /// for every one: wide windows make no slot larger.</summary>
+    [Fact]
+    public async Task ASlotIsNoLargerForWideWindows()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using StandardDecoderModel model = Create(Gemma, BackendType.Cpu, drafter: true);
+        model.SpecCostTableForTests = CheapRows();
+        var cells = new List<int?>();
+        var windows = new List<int>();
+        using var engine = new InferenceEngine(model, new SchedulerConfig
+        {
+            MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 256, NumBlocks = 16, BlockSize = 256,
+            EnablePrefixCaching = false, Speculation = new SpeculationOptions { Enabled = true },
+        }, NullLogger.Instance);
+        engine.ScheduledForTests = step => { if (step.ScheduledWork.Any(work => !work.IsPrefill)) cells.Add(model.SlotCapacityForTests("a")); };
+        engine.SpecVerifyObserverForTests = record => windows.Add(record.Window);
+        SamplingConfig sampling = SamplingConfig.Greedy;
+        sampling.IgnoreEos = true;
+        sampling.StopRepetition = false;
+        // (Slots come in steps of 256 cells: the prompt, the reply and a drafter's window fit into the first two, with a copy's they do not.)
+        int[] prompt = MuseGlimmerRuntimeSpeculationTests.LongPrompt;
+        InferenceRequestHandle request = engine.SubmitRequest(new SequenceState("a", prompt, 512 - 16 - prompt.Length, 256, sampling));
+        await foreach (int _ in request.Tokens.ReadAllAsync()) { }
+        await request.Completion.WaitAsync(TimeSpan.FromMinutes(3));
+        Assert.Equal(64, windows.Max());
+        Assert.All(cells, held => Assert.Equal(512, held));
+    }
+
     /// <summary>A client's stop string is searched for once a step is done, and the tokens the step kept past it stay in the conversation: the
     /// copies of such a request keep to the drafters' window.</summary>
     [Theory]
@@ -310,7 +386,8 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
         var windows = new List<int>();
         using var engine = new InferenceEngine(model, new SchedulerConfig
         {
-            MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 64, BlockSize = 16,
+            // (Blocks of 256 tokens: with small ones the blocks a request takes ahead would hold it to its window all the same.)
+            MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 16, BlockSize = 256,
             EnablePrefixCaching = false, Speculation = new SpeculationOptions { Enabled = true },
         }, NullLogger.Instance);
         engine.SpecVerifyObserverForTests = record => windows.Add(record.Window);
@@ -318,7 +395,7 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
         sampling.IgnoreEos = true;
         sampling.StopRepetition = false;
         if (stops) sampling.StopSequences = ["never written"];
-        InferenceRequestHandle request = engine.SubmitRequest(new SequenceState("a", MuseGlimmerRuntimeSpeculationTests.LongPrompt, 200, 16, sampling));
+        InferenceRequestHandle request = engine.SubmitRequest(new SequenceState("a", MuseGlimmerRuntimeSpeculationTests.LongPrompt, 200, 256, sampling));
         await foreach (int _ in request.Tokens.ReadAllAsync()) { }
         await request.Completion.WaitAsync(TimeSpan.FromMinutes(3));
         Assert.Equal(widest, windows.Max());
@@ -327,16 +404,16 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
     /// <summary>The copy of a prefix is made with room for the widest window that its request's first step asks for: a smaller one grew in that
     /// step, all its rows copied a second time.</summary>
     [Fact]
-    public void ACopiedPrefixHasRoomForAWideWindow()
+    public void ACopiedPrefixIsNoLargerForWideWindows()
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         using StandardDecoderModel model = Create(Muse, BackendType.Cpu, drafter: false);
         Assert.Equal(0, model.EnsureSequenceSlot("done", 64));
         Assert.True(model.TryForwardUnified(["done"], [Text(20)], [0], new float[1][]));
         Assert.True(model.RetainSequenceCacheAs("done", "prefix"));
-        // (1,000 tokens and a drafter's window fit into 1,024 cells, with a copy's window they do not.)
-        int cells = ((IPrefixCacheModel)model).ResolveCloneReservationTokens("prefix", 1000);
-        Assert.InRange(cells, 1000 + ((IBatchedSpeculativeTarget)model).BatchedCopyWindow(1), 2048);
+        // (1,000 tokens and a drafter's window fit into 1,024 cells, as the first step asks for: ASlotIsNoLargerForWideWindows.)
+        Assert.Equal(64, ((IBatchedSpeculativeTarget)model).BatchedCopyWindow(1));
+        Assert.Equal(1024, ((IPrefixCacheModel)model).ResolveCloneReservationTokens("prefix", 1000));
     }
 
     /// <summary>The load times the wide windows with the others: 32 and 64 rows, the table reading 48 between them.</summary>
@@ -394,5 +471,20 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(1, plan.ScheduledWork[0].NumScheduledTokens);
         if (atLeast > 0) Assert.InRange(seq.BlockTable.FreeSlotsInCurrentBlocks, atLeast, atLeast + cfg.BlockSize - 1);
         else Assert.Equal(2, seq.BlockTable.NumBlocks);
+    }
+
+    /// <summary>While another request waits, a window takes no blocks ahead of its tokens.</summary>
+    [Fact]
+    public void ADecodeStepTakesNoBlocksAheadWhileARequestWaits()
+    {
+        var cfg = new SchedulerConfig { MaxNumBatchedTokens = 256, MaxNumRunningSequences = 1, MaxPrefillChunkSize = 64, NumBlocks = 64, BlockSize = 16, EnablePrefixCaching = false };
+        var scheduler = new ContinuousBatchScheduler(cfg, new BlockPool(64, cfg.BlockSize, blockByteSize: 64));
+        scheduler.SetVerifyRowsPolicy(_ => 64);
+        SequenceState seq = Running(scheduler, "a", 16, 200, cfg.BlockSize);
+        Step(scheduler);
+        SequenceState waits = Running(scheduler, "b", 16, 200, cfg.BlockSize);
+        Assert.Same(seq, Assert.Single(scheduler.Schedule().ScheduledWork).Sequence);
+        Assert.Equal(0, waits.BlockTable.NumBlocks);
+        Assert.Equal(2, seq.BlockTable.NumBlocks);
     }
 }
