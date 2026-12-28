@@ -380,6 +380,8 @@ namespace
     {
         int kind = 0;
         std::vector<ggml_tensor*> results;
+        bool placed = false;   // a node of it is an effect of the graph: the one that stores the states, if any does
+        bool writes = false;   // the program stores a state in it (a Cpy, a SetRows, an alias), which its nodes then do (visit_state_writers)
     };
 
     // A segment table a served DiT region reads on the host (the fused kernels take the segments by value): the I32 [3, n]
@@ -4782,6 +4784,11 @@ namespace
                 b.history[s2] = h;
             }
             if (at != rows) return false;
+            // The node reads the sequences' leaves through its object, so the graph has to hold them itself: one too small for a device
+            // copy (bind_leaf) lives in compute memory, and only what is in the graph is given any.
+            for (int s2 = 0; s2 < n; s2++)
+                for (ggml_tensor* leaf : { b.window[s2], b.history[s2] })
+                    if (leaf != nullptr) keep_indirect_graph_leaf(g, leaf);
             ggml_tensor* node = inkling_node(g, TSG_INKLING_CONV_BATCH, GGML_TYPE_F32, channels, rows, 1, 1, { x, kern, dyn },
                                              heads, verify, 0, 0, fp[0]);
             g->inkling_descs.back().object = &b;
@@ -7098,10 +7105,14 @@ namespace
 #endif
     }
 
-    // A region that `results` compute opens: until it ends its own ops are numbered, not built.
-    void open_served(TsgGraph* g, int kind, std::vector<ggml_tensor*>&& results)
+    // A region that `results` compute opens: until it ends its own ops are numbered, not built. `effects`: how many the graph had before
+    // the region's nodes were made. (The leaves that a node reads through its object are effects too, keep_indirect_graph_leaf; they
+    // run nothing: Inkling 2's convolution over several sequences stayed out of a prompt step that nobody reads.)
+    void open_served(TsgGraph* g, int kind, std::vector<ggml_tensor*>&& results, std::size_t effects)
     {
-        g->regions.push_back({ kind, std::move(results) });
+        const bool placed = std::any_of(g->effects.begin() + static_cast<std::ptrdiff_t>(effects), g->effects.end(),
+                                        [](const ggml_tensor* effect) { return !ggml_op_is_empty(effect->op); });
+        g->regions.push_back({ kind, std::move(results), placed });
         g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
         g->serving = g->open_regions.back();
     }
@@ -7264,6 +7275,18 @@ namespace
     }
 #endif
 
+    // The results of the served regions whose nodes write a state: they run whoever reads what they compute, as an effect of the
+    // program's does. A prompt step that hands the host nothing reads no output of its last layer: Inkling 2's short convolution there
+    // stayed out of the graph on ggml_cuda and kept the window of the step before. A region with an effect of its own needs none of
+    // this, and its results may well be unread: a prompt's delta-net outputs on ggml_metal are, where a product takes their halves.
+    template <typename Visit>
+    void visit_state_writers(const TsgGraph* g, const Visit& visit)
+    {
+        for (const ServedRegion& region : g->regions)
+            if (region.writes && !region.placed)
+                for (ggml_tensor* result : region.results) visit(result);
+    }
+
     // Host-expert pauses whose result nothing reads: a step's last MoE layer when no output reads the stream past it (a prompt
     // piece that is not its request's last, whose head the program leaves out; a piece before a row replay's start, which runs
     // the later layers over one kept row for their caches). ggml leaves the device nodes only such a layer's result reaches out
@@ -7302,6 +7325,7 @@ namespace
         for (const auto& step : g->metal_gdn_steps) visit_gdn_step(step, [&](ggml_tensor* t) { reach(t); });
 #endif
         for (ggml_tensor* t : g->effects) reach(t);
+        visit_state_writers(g, reach);
         for (const Output& o : g->outputs) reach(o.tensor);
         for (const GreedyHead& h : g->greedy) { reach(h.values); reach(h.sums); }
         for (const auto& a : g->aliases) { reach(a.node); reach(a.fallback); }
@@ -7782,6 +7806,12 @@ namespace
         // head never reads its last block's sum, yet the other ranks' reduce needs its partial (and the ranks must cut
         // their graphs at the same boundaries).
         for (ggml_tensor* t : g->tp_partials) ggml_build_forward_expand(g->graph, t);
+        // A state writer that nothing above reached. One that something reads is in the graph where its reader put it, without
+        // its results' views, which would hold its memory to the end of the graph.
+        visit_state_writers(g, [&](ggml_tensor* result) {
+            const ggml_tensor* node = result->view_src != nullptr ? result->view_src : result;
+            if (!ggml_hash_contains(&g->graph->visited_hash_set, const_cast<ggml_tensor*>(node))) ggml_build_forward_expand(g->graph, result);
+        });
 #if defined(TSG_GGML_USE_METAL)
         drop_unread_floats(g);
 #endif
@@ -8145,7 +8175,11 @@ TSG_EXPORT int TSGgml_GraphOp(void* handle, int op, const int* srcs, int nsrc,
         // managed side built from another schema).
         const std::string malformed = tsg::graph_schema::check(op, nsrc, nip, nfp);
         if (!malformed.empty()) throw std::runtime_error(malformed);
-        if (g->serving >= 0) return push_skipped(g);   // one kernel computes the region
+        if (g->serving >= 0)   // one kernel computes the region
+        {
+            if (op == OP_CPY || op == OP_SET_ROWS) g->regions[static_cast<std::size_t>(g->serving)].writes = true;   // its state writes too
+            return push_skipped(g);
+        }
         return push(g, build_op(g, op, srcs, nsrc, ip, nip, fp, nfp));
     }
     catch (const std::exception& ex)
@@ -8396,7 +8430,7 @@ TSG_EXPORT int TSGgml_GraphEffect(void* handle, int node)
     try
     {
         if (g == nullptr || g->built) throw std::runtime_error("graph builder: no graph, or graph already built");
-        if (g->serving >= 0) return 1;   // the region's state writes are its kernel's
+        if (g->serving >= 0) return 1;   // (a store of the region is its kernel's, TSGgml_GraphOp; other effects only place ops)
         ggml_tensor* effect = node_at(g, node);
         // A store through a flat view (copy_into) enters the graph without the reshape nothing reads: ggml-cuda takes the
         // store into the kernel before it only where no other node reads the copy.
@@ -10112,6 +10146,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             g->open_regions.push_back(-1);
             return 0;
         }
+        const std::size_t effects = g->effects.size();
 #if defined(TSG_GGML_USE_METAL)
         {
             std::vector<ggml_tensor*> in_graph;
@@ -10121,7 +10156,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
                 || try_serve_step_attention_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
                 || try_serve_index_keys_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
             {
-                open_served(g, kind, std::move(in_graph));
+                open_served(g, kind, std::move(in_graph), effects);
                 return 1;
             }
         }
@@ -10152,7 +10187,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_gdn_prefill_scans(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
-            open_served(g, kind, std::move(in_graph));
+            open_served(g, kind, std::move(in_graph), effects);
             return 1;
         }
         if (kind == FUSED_INKLING_ATTENTION)
@@ -10160,7 +10195,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
                                      + "); its ops are a placeholder");
         if (try_serve_in_graph(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
-            open_served(g, kind, std::move(in_graph));
+            open_served(g, kind, std::move(in_graph), effects);
             g->dit_regions++;
             return 1;
         }
@@ -10177,17 +10212,17 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_lower_step_hc(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered) || try_lower_ngram(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered)
             || try_lower_draft(g, kind, srcs, nsrc, ip, nip, lowered))
         {
-            open_served(g, kind, std::move(lowered));
+            open_served(g, kind, std::move(lowered), effects);
             return 2;
         }
         if (try_serve_gdn_prompt_metal(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
         {
-            open_served(g, kind, std::move(lowered));
+            open_served(g, kind, std::move(lowered), effects);
             return 1;
         }
         if (try_lower_hc(g, kind, srcs, nsrc, ip, nip, lowered))
         {
-            open_served(g, kind, std::move(lowered));
+            open_served(g, kind, std::move(lowered), effects);
             return 2;
         }
         g->open_regions.push_back(-1);
@@ -10300,7 +10335,11 @@ TSG_EXPORT int TSGgml_GraphAlias(void* handle, int node, int base, std::int64_t 
     try
     {
         if (g == nullptr || g->built) throw std::runtime_error("graph builder: no graph, or graph already built");
-        if (g->serving >= 0) return 1;
+        if (g->serving >= 0)
+        {
+            g->regions[static_cast<std::size_t>(g->serving)].writes = true;
+            return 1;
+        }
         g->aliases.push_back({ node_at(g, node), node_at(g, base), static_cast<std::size_t>(offset), node_at(g, fallback) });
         return 1;
     }

@@ -388,8 +388,11 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string path = Fixture(family);
-        int[][] prompts = { Tokens(230, 1), Tokens(41, 2) };
-        int[] cut = { 150, 30 };
+        // The last steps have two and three rows, fewer than a short convolution looks back (Inkling 2's three rows before each):
+        // the rows the head reads take what a step nothing read left in the last layer's window. The long prompt is alone in the
+        // round of eight rows before that, the short one beside it in every step of its own.
+        int[][] prompts = { Tokens(232, 1), Tokens(41, 2) };
+        int[] cut = { 150, 38 };
         List<float[]> Run(bool everyLayer, out int unread)
         {
             StandardDecoderModel.RingGeometryForTests.Value = (stepRows, stepRows);

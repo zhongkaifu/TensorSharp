@@ -283,8 +283,9 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
         }
     }
 
-    /// <summary>Runs a prompt's rows through the layer as one region (GraphFusion.DeltaNetPrompt), whose own ops return NaN. With
-    /// <paramref name="products"/> its projections are products and its outputs a product's rows, as in a model.</summary>
+    /// <summary>Runs a prompt's rows through the layer as one region (GraphFusion.DeltaNetPrompt), whose own ops return NaN and, as a
+    /// model's do, hand the window and the state on. With <paramref name="products"/> its projections are products and its outputs a
+    /// product's rows, as in a model.</summary>
     private static float[][] Prompt(Layer layer, Weights weights, Sequence sequence, float[][] rows, Identities products = null)
     {
         int n = rows.Length, w = layer.HeadWidth;
@@ -299,9 +300,11 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
             values[b] = rows.SelectMany(r => r[from..(from + width)]).ToArray();
         }
         int Projected(int b) => products == null || b > 1 ? blocks[b] : g.Op(GraphOp.MulMat, [products.Leaf(g, widths[b]), blocks[b]]);
-        int[] mixed = [Projected(0), Projected(1), blocks[2], blocks[3]];
-        g.BeginFused(GraphFusion.DeltaNetPrompt, [.. mixed, .. weights.Leaves(g), sequence.WindowLeaf(g), sequence.StateView(g)],
+        int[] mixed = [Projected(0), Projected(1), blocks[2], blocks[3]], carried = [sequence.WindowLeaf(g), sequence.StateView(g)];
+        g.BeginFused(GraphFusion.DeltaNetPrompt, [.. mixed, .. weights.Leaves(g), .. carried],
             [w, layer.KeyHeads, w, layer.ValueHeads, layer.Sigmoid ? 1 : 0, layer.Taps], [Eps]);
+        foreach (int target in carried)
+            g.Effect(g.Op(GraphOp.Cpy, g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, target)], [], [float.NaN]), target));
         int result = g.Op(GraphOp.Reshape, [g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, mixed[1])], [], [float.NaN])], [w, layer.ValueHeads, n]);
         g.EndFused([result]);
         int y = g.Op(GraphOp.Reshape, [result], [layer.V, n]);

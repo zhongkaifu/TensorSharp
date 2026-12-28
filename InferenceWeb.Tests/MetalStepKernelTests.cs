@@ -588,7 +588,10 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
             return this;
         }
 
-        /// <summary>The layer as the shared decoder emits it, its rows of x (or of x and the router's logits) the inputs.</summary>
+        /// <summary>The layer as the shared decoder emits it, its rows of x (or of x and the router's logits) the inputs: with the
+        /// effects by which it places the routes before the experts and each view of the sum before its additions (ggml-metal's order of
+        /// fusion). Those store nothing: a node that takes the region, or the region and the shared expert behind it, is the only one
+        /// that runs.</summary>
         public float[] Run(float[] x, float[] logits = null)
         {
             const int f32 = GraphFormat.F32, q8 = 8;
@@ -615,14 +618,19 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
                     int sum = g.Op(GraphOp.Clamp, [g.Op(GraphOp.SumRows, flat)], default, [6.103515625e-5f, float.PositiveInfinity]);
                     weight = Reshape(g, g.Op(GraphOp.Div, flat, sum), 1, Routes, rows);
                 }
+                g.Effect(weight);
                 int input = Reshape(g, a, Hidden, 1, rows);
                 int act = g.Op(GraphOp.SwigluSplit, g.Op(GraphOp.MulMatId, [w[0], input, picked]), g.Op(GraphOp.MulMatId, [w[1], input, picked]));
                 int down = g.Op(GraphOp.Mul, g.Op(GraphOp.MulMatId, [w[2], act, picked]), weight), output = -1;
+                var slices = new int[Routes];
                 for (int j = 0; j < Routes; j++)
                 {
-                    int slice = View2(g, down, Hidden, rows, Hidden * F * Routes, j * Hidden * F);
-                    output = j == 0 ? g.Op(GraphOp.Cont, slice) : g.Op(GraphOp.Add, output, slice);
+                    slices[j] = View2(g, down, Hidden, rows, Hidden * F * Routes, j * Hidden * F);
+                    if (Routes is >= 2 and <= 8) g.Effect(slices[j]);
                 }
+                output = Routes == 1 ? g.Op(GraphOp.Cont, slices[0]) : slices[0];
+                for (int j = 1; j < Routes; j++) output = g.Op(GraphOp.Add, output, slices[j]);
+                if (Routes is >= 2 and <= 8) g.Effect(output);
                 g.EndFused([output]);
                 if (shared >= 0)
                 {
