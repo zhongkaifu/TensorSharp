@@ -603,6 +603,18 @@ namespace TensorSharp.Runtime.Speculative
         /// serve that many now.</summary>
         int BatchedSpecWindow(int sequences);
 
+        /// <summary>
+        /// Tokens per sequence one verify forwards where the proposals are a copy of the sequence's own context
+        /// (<see cref="ContextLookup"/>): never fewer than <see cref="BatchedSpecWindow"/>. Once a reply repeats a long
+        /// stretch of its context the trunk keeps nearly every token of the copy, and what a step then costs beside its rows
+        /// (one pass over the weights, the hand-over between CPU and GPU) is paid once for as many tokens as the window holds.
+        /// A window wider than <see cref="BatchedSpecWindow"/> is a multiple of <see cref="CopyWindowStep"/> rows.
+        /// </summary>
+        int BatchedCopyWindow(int sequences) => BatchedSpecWindow(sequences);
+
+        /// <summary>The rows by which a copy's window grows past <see cref="BatchedSpecWindow"/>.</summary>
+        const int CopyWindowStep = 16;
+
         /// <summary>Tokens committed to <paramref name="requestId"/>'s per-request
         /// cache, or -1 when it has none.</summary>
         int FusedCacheSeqLen(string requestId);

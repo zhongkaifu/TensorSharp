@@ -221,8 +221,9 @@ namespace TensorSharp.Models
 
         /// <summary>A graph on the device wrote rows <paramref name="startPos"/> .. + <paramref name="n"/> of
         /// <paramref name="requestId"/>'s ring (null: the bound ring): its frontier and valid run, as the injects record
-        /// theirs (<see cref="NoteDFlashRingWrite"/>), and its host copy behind; the bound ring is left as it was.</summary>
-        private protected void NoteDFlashRingWriteOf(string requestId, int startPos, int n, bool carried = false, bool holdsCarry = false)
+        /// theirs (<see cref="NoteDFlashRingWrite"/>, with the rows a verify has <paramref name="written"/> past the n it kept), and
+        /// its host copy behind; the bound ring is left as it was.</summary>
+        private protected void NoteDFlashRingWriteOf(string requestId, int startPos, int n, bool carried = false, bool holdsCarry = false, int written = 0)
         {
             DFlashRing previous = null;
             if (requestId != null && _hasDFlash && _dflashRingK != null)
@@ -231,7 +232,7 @@ namespace TensorSharp.Models
                 previous = _dflashActiveRing;
                 BindDFlashRing(requestId);
             }
-            NoteDFlashRingWrite(startPos, n);
+            NoteDFlashRingWrite(startPos, n, written);
             // The write also left its last row's features in the ring's carry (a followed prompt's step).
             if (carried)
                 _dflashRingCarryEnd = startPos + n;

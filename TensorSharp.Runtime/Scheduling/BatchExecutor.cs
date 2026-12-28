@@ -1169,6 +1169,22 @@ namespace TensorSharp.Runtime.Scheduling
 
         private SchedulerConfig PlanConfig => _planConfig ?? _scheduler.Config;
 
+        /// <summary>The rows the next decode step of <paramref name="seq"/> may verify: its token alone (1) where nothing drafts for
+        /// it, else the widest window of its drafts or of a copy of its context (<see cref="ContinuousBatchScheduler.SetVerifyRowsPolicy"/>).</summary>
+        internal int VerifyRowsOf(SequenceState seq)
+        {
+            if (!Speculation.Enabled || seq.Adapter != null || !CanSpeculate(seq) || _model is not ISpeculativeTarget
+                || (seq.SpecStats == null && seq.SpeculationDeclined != null))
+                return 1;
+            int together = _model is not IBatchedSpeculativeTarget target ? 0
+                : _scheduler.RunningCount == 1 && TakesWideCopies(seq) ? target.BatchedCopyWindow(1) : target.BatchedSpecWindow(1);
+            return Math.Max(together, 1 + Speculation.MaxDraftTokens);
+        }
+
+        /// <summary>Whether a copy of the request's context may take a wider window than its drafts. Not where its client named strings to
+        /// stop at: the text is searched for them once the step is done, and what it kept past one stays in the conversation.</summary>
+        private static bool TakesWideCopies(SequenceState seq) => seq.SamplingConfig.StopSequences is not { Count: > 0 };
+
         /// <summary>
         /// Replace the speculation policy for every step from now on. Engine thread
         /// only, between steps: every armed context is dropped (the next step re-arms
@@ -2189,7 +2205,7 @@ namespace TensorSharp.Runtime.Scheduling
             Exception? growthShortage = null;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
             int verifySlack = _model is IBatchedSpeculativeTarget verifier
-                && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
+                && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedCopyWindow(1) : 0;
             foreach (var work in output.ScheduledWork)
             {
                 var seq = work.Sequence;
@@ -4151,11 +4167,13 @@ namespace TensorSharp.Runtime.Scheduling
                 blocked[i] |= kMax <= 0;
             }
 
-            // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class.
+            // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class; past the
+            // drafters' window (a copy of the context alone, below) the whole steps of it that the rows fill.
             int windowCap = window;
             bool exactWindow = batched.BatchedSpecExactWindow;
             int WindowFor(int rows)
-                => exactWindow
+                => rows > windowCap ? Math.Max(windowCap, rows - rows % IBatchedSpeculativeTarget.CopyWindowStep)
+                    : exactWindow
                     ? rows <= 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(rows, windowCap, positions), Math.Min(rows, windowCap), windowCap)
                     : windowCap > NarrowBatchedWindow && rows <= NarrowBatchedWindow ? NarrowBatchedWindow : windowCap;
 
@@ -4171,6 +4189,9 @@ namespace TensorSharp.Runtime.Scheduling
             // its proposal, without a drafter pass, when it is expected to be worth more than one (a parked drafter's
             // sequences take it whenever it pays for its rows).
             bool anyLookup = false;
+            // (A lone greedy request's copy may take a wider window than any drafter's: IBatchedSpeculativeTarget.BatchedCopyWindow.)
+            int copyWindow = lookups && n == 1 && !sampledVerify && exactWindow && windowCap == fullWindow && TakesWideCopies(decodeWork[0].Sequence)
+                ? Math.Max(windowCap, batched.BatchedCopyWindow(1)) : windowCap;
             if (lookups)
                 for (int i = 0; i < n; i++)
                 {
@@ -4178,7 +4199,7 @@ namespace TensorSharp.Runtime.Scheduling
                     var ctx = ctxs[i];
                     if (blocked[i] || seq.MediaSpans.Count > 0 || ctx.Exec.Speculator is NGramSpeculator)
                         continue;
-                    int cap = Math.Min(Math.Min(windowCap - 1, spec.MaxContextLength - positions[i] - 2), Math.Min(
+                    int cap = Math.Min(Math.Min(copyWindow - 1, spec.MaxContextLength - positions[i] - 2), Math.Min(
                         seq.MaxNewTokens - seq.OutputTokens.Count - 1, seq.BlockTable.FreeSlotsInCurrentBlocks - 1));
                     if (cap < 1)
                         continue;
@@ -4418,8 +4439,9 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 int requiredRows = 1 + longest;
                 // Anchor-only probes still measure the ordinary one-row graph. Padded rows can be executed but never accepted.
-                window = requiredRows == 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(requiredRows, window, positions),
-                    requiredRows, window);
+                // (A copy wider than the drafters' window is cut to the rows it runs.)
+                window = requiredRows == 1 ? 1 : requiredRows > window ? requiredRows
+                    : Math.Clamp(batched.SelectBatchedVerifyWindow(requiredRows, window, positions), requiredRows, window);
             }
             else if (window > NarrowBatchedWindow && 1 + longest <= NarrowBatchedWindow)
                 window = NarrowBatchedWindow;

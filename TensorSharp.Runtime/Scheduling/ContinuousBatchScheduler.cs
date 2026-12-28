@@ -107,6 +107,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Let <paramref name="policy"/> size a lone prompt's prefill steps.</summary>
         public void SetSoloPrefillPolicy(ISoloPrefillBudgetModel? policy) => _soloPrefillPolicy = policy;
 
+        // The rows a decode step of a sequence may verify (its token and its drafts), asked at every plan; null: its token alone.
+        private Func<SequenceState, int>? _verifyRows;
+
+        /// <summary>
+        /// Let <paramref name="rows"/> say how many rows a decode step of a sequence may verify: 1 for its token alone, more where
+        /// drafts follow it. The scheduler takes the blocks of such a window ahead of time where some are free
+        /// (<see cref="TakeVerifyBlocks"/>).
+        /// </summary>
+        public void SetVerifyRowsPolicy(Func<SequenceState, int>? rows) => _verifyRows = rows;
+
         // The model's media step policy (IModelArchitecture.MediaStepPolicy), read at every plan; null for a model that
         // was never asked (no group: a prompt is cut anywhere).
         private Func<MediaStepPolicy>? _mediaStepPolicy;
@@ -1350,6 +1360,8 @@ namespace TensorSharp.Runtime.Scheduling
                 return false;
             }
 
+            if (!isPrefill) TakeVerifyBlocks(seq);
+
             bool isFresh = seq.FirstScheduledAt == null;
             if (isFresh) seq.FirstScheduledAt = DateTime.UtcNow;
             output.ScheduledWork.Add(
@@ -1567,6 +1579,24 @@ namespace TensorSharp.Runtime.Scheduling
             for (int i = 0; i < newBlocks.Length; i++)
                 seq.BlockTable.AppendBlock(newBlocks[i]);
             return true;
+        }
+
+        /// <summary>
+        /// The blocks a decode step's verify window may reach into, ahead of time: the ones the sequence would take next anyway, so
+        /// only from what is free beside a block for every running sequence, and while no request waits for any. The executor
+        /// ends a window where the sequence's blocks end: a copy of 64 rows was cut in one step of eight by blocks of 256
+        /// tokens, and every window of 16 by a pool of 16-token blocks.
+        /// </summary>
+        private void TakeVerifyBlocks(SequenceState seq)
+        {
+            if (_verifyRows == null || _waiting.Count > 0) return;
+            int rows = Math.Min(_verifyRows(seq), seq.MaxNewTokens - seq.OutputTokens.Count);
+            int missing = BlocksFor(seq.NumComputedTokens + rows, _cfg.BlockSize) - seq.BlockTable.NumBlocks;
+            if (missing <= 0 || _pool.NumFreeBlocks - missing < _running.Count) return;
+            var blocks = _pool.AllocateNew(missing);
+            if (blocks == null) return;
+            foreach (var block in blocks)
+                seq.BlockTable.AppendBlock(block);
         }
 
         /// <summary>

@@ -156,6 +156,8 @@ namespace TensorSharp.GGML
                 // CUDA capture starts on the second call with identical graph properties.
                 VerifyCaptureWarmupPasses = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_SPEC_VERIFY_WARMUP_PASSES") == "2" ? 2 : 1,
+                // (ggml-cuda's NVFP4 products keep eight-bit activations in a verify of any width: the model asks for them.)
+                VerifyWindowRows = 64,
                 // ggml-metal's tensor-API flash attention takes F16 K/V in windows of 64 only: a 1.8K prompt's
                 // attention took 110 ms over F32 fresh rows of exact length, 51 ms over the padded cache window (M5 Pro).
                 // ggml-cuda groups a KV head's queries only over K whose length is a multiple of 256: over exact-length

@@ -140,6 +140,8 @@ namespace TensorSharp.Runtime.Scheduling
             else
                 AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);
             _executor = new BatchExecutor(model, _pool, _scheduler, logger);
+            // A verify window ends where the sequence's blocks do: the scheduler takes its blocks ahead of time where some are free.
+            _scheduler.SetVerifyRowsPolicy(_executor.VerifyRowsOf);
             if (cfg.ExecutionOptions is { } explicitOptions)
                 _executor.OptionsSource = ExecutionOptionsSource.Fixed(explicitOptions);
             _executor.InitializeRadixCache(cfg);

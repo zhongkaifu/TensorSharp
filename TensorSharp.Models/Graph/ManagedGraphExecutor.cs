@@ -115,7 +115,7 @@ namespace TensorSharp.Models.Graph
             : StructuralMasksForTests ? s_structuralMaskCapabilities : s_capabilities;
 
         private static readonly GraphCapabilities s_capabilities =
-            new() { StridedViews = true, DecodeWindowRows = DecodeWindowRows, Replays = true, IndexedCacheWrites = true, InPlaceStateAlias = true, HostExperts = true };
+            new() { StridedViews = true, DecodeWindowRows = DecodeWindowRows, VerifyWindowRows = 64, Replays = true, IndexedCacheWrites = true, InPlaceStateAlias = true, HostExperts = true };
 
         private static readonly GraphCapabilities s_structuralMaskCapabilities = s_capabilities with { StructuralCausalMasks = true };
 

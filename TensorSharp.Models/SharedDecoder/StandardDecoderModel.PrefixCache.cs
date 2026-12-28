@@ -182,7 +182,7 @@ namespace TensorSharp.Models
         public int ResolveCloneReservationTokens(string payloadKey, int requiredContextTokens)
         {
             if (requiredContextTokens <= 0 || SizesSlotsToRoom || !TryGetRetained(payloadKey, out Slot slot)) return 0;
-            int cells = ReservationCapacity(Math.Max(slot.Length, requiredContextTokens) + (long)BatchedSpecWindow(1));
+            int cells = ReservationCapacity(Math.Max(slot.Length, requiredContextTokens) + (long)BatchedCopyWindow(1));
             // (A pooled slot that holds them has its memory on the device; the cache's budget counts the clone like any other.)
             bool pooled = _slotPool?.Exists(p => p.Capacity >= cells && !p.DeviceCopiesDropped) == true;
             if (!pooled && AdmitsSlotsByDeviceMemory && SlotShortage(cells) > 0) return 0;

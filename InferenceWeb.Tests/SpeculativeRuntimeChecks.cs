@@ -105,18 +105,20 @@ internal static class SpeculativeRuntimeChecks
     /// <param name="governed">The cost governor stays on (a trunk with a cost table: its verdicts and the windows follow
     /// the table and the requests, not the machine's timing).</param>
     /// <param name="inTurn">One run of all prompts through one engine, each submitted when the reply before it has ended.</param>
+    /// <param name="throughLengthLimit">The replies go on to <paramref name="maxNew"/> tokens, past a stop token and through a loop.</param>
     public static async Task AssertEngineSpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation,
         string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null, bool governed = false,
-        Action<BatchedVerifyRecord> verifyObserver = null, List<SequenceState> served = null, bool inTurn = false)
+        Action<BatchedVerifyRecord> verifyObserver = null, List<SequenceState> served = null, bool inTurn = false, bool throughLengthLimit = false)
     {
+        Func<SamplingConfig> sampling = throughLengthLimit ? GreedyThroughLengthLimit : null;
         prompts ??= EnginePrompts;
         foreach (int concurrent in inTurn ? [prompts.Length] : new[] { 1, prompts.Length })
         {
             int[][] chosen = prompts.Take(concurrent).ToArray();
-            int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null, inTurn: inTurn);
+            int[][] plain = await ServeAsync(create, chosen, null, maxNew, verifySteps: null, inTurn: inTurn, sampling: sampling);
             int verified = 0;
             int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps, served, governed: governed,
-                verifyObserver: verifyObserver, inTurn: inTurn);
+                verifyObserver: verifyObserver, inTurn: inTurn, sampling: sampling);
             for (int r = 0; r < chosen.Length; r++)
                 AssertPartsOnlyAtANearTie(create, chosen[r], plain[r], drafted[r], maxNew, nearTie,
                     $"{label} x{concurrent}: request {r}", log);
@@ -480,13 +482,14 @@ internal static class SpeculativeRuntimeChecks
                 + $"{b.TokensDrafted} ({b.TokensAccepted}) alone");
         }
 
-        static SamplingConfig GreedyThroughLengthLimit()
-        {
-            SamplingConfig config = SamplingConfig.Greedy;
-            config.IgnoreEos = true;
-            config.StopRepetition = false;
-            return config;
-        }
+    }
+
+    private static SamplingConfig GreedyThroughLengthLimit()
+    {
+        SamplingConfig config = SamplingConfig.Greedy;
+        config.IgnoreEos = true;
+        config.StopRepetition = false;
+        return config;
     }
 
     /// <summary>How a batched step's commits reach the drafters' rings in <see cref="AssertBatchedBlockDraftsDraftAsEachRequest"/>.</summary>

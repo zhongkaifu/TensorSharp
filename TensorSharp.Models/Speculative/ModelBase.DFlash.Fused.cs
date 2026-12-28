@@ -474,8 +474,12 @@ namespace TensorSharp.Models
         /// row its carry inject wrote and the block a draft writes ahead of the frontier is never context (the ring holds a
         /// window and a block), so moving back by no more than a block keeps the run as it was.
         /// </para>
+        /// <para>
+        /// A verify writes its whole window, <paramref name="written"/> rows of which the first <paramref name="n"/> are kept: the
+        /// others took their slots from rows a ring length before them, as such later positions did.
+        /// </para>
         /// </summary>
-        private protected void NoteDFlashRingWrite(int startPos, int n)
+        private protected void NoteDFlashRingWrite(int startPos, int n, int written = 0)
         {
             int end = startPos + n;
             if (startPos > _dflashRingFilled || startPos < _dflashRingValidFrom)
@@ -489,6 +493,11 @@ namespace TensorSharp.Models
             }
             _dflashRingFilled = end;
             _dflashRingHigh = Math.Max(_dflashRingHigh, end + DFlashRingLookahead);
+            if (written > n)
+            {
+                _dflashRingHigh = Math.Max(_dflashRingHigh, startPos + written);
+                MoveDFlashRunBack(end, end);
+            }
             _dflashRingCarryEnd = -1;   // the carry no longer sits at the frontier (a followed step sets it again)
             _dflashRingHeldTo = -1;     // nor the ring's own carry row (a batched verify's commit sets it again)
         }

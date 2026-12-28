@@ -234,8 +234,14 @@ public abstract partial class StandardDecoderModel
                 widths.Add(Math.Clamp(target.SelectBatchedVerifyWindow(rows, slotWindow, position), rows, slotWindow));
         widths.Add(slotWindow);
         widths.Add(1);
+        // A copy's wider windows after every other (one that finds no room must not cost the table the rest): the widest, and one
+        // half as wide, the table reading the widths between off these.
+        int copyWindow = Math.Min(target.BatchedCopyWindow(1), SpeculationCostTable.MaxRows);
+        var timed = new List<int>(widths);
+        if (copyWindow / 2 > slotWindow) timed.Add(copyWindow / 2);
+        if (copyWindow > slotWindow) timed.Add(copyWindow);
         int draftCap = Math.Max(1, Math.Min(speculator.ScoredDraftCapacity, slotWindow - 1));
-        int reserve = promptTokens + (widths.Count + 1) * CalibrationPasses + 2 * slotWindow + draftCap + 8;
+        int reserve = promptTokens + (timed.Count + 1) * CalibrationPasses + 2 * Math.Max(slotWindow, copyWindow) + draftCap + 8;
         if (reserve > MaxContextLength)
             return null;
         // The steps of several sequences advance every slot a row a pass: their plain step and each of their windows.
@@ -257,19 +263,19 @@ public abstract partial class StandardDecoderModel
             if (!PrefillVerifyWarmup(ids, promptTokens, safeToken)) return null;
             table.PlainMicros = TimePlainSteps(ids, position, safeToken, CalibrationPasses);
 
-            var drawn = new int[slotWindow];
+            var drawn = new int[Math.Max(slotWindow, copyWindow)];
             // Rows of different tokens: a window of one repeated token would route every row to the same experts and
             // cost less than a request's window does.
-            var tokens = new int[slotWindow];
+            var tokens = new int[drawn.Length];
             for (int i = 0; i < tokens.Length; i++)
                 tokens[i] = (int)((1 + (long)i * 7919) % Math.Max(1, Config.VocabSize));
-            float[] features = target.BatchedSpecVerifyKeepsDrafter ? null : new float[(long)slotWindow * SpecFeatureSize];
+            float[] features = target.BatchedSpecVerifyKeepsDrafter ? null : new float[(long)drawn.Length * SpecFeatureSize];
             // (A per-token head's serving reserves its window at first use: the same here, so no width grows it.)
             int reservedRows = speculator is DraftHeadSpeculator ? slotWindow : 0;
             using var scope = target.BeginBatchedSpeculation();
             target.BindDraftState(key);
             var samples = new List<long>(CalibrationPasses);
-            foreach (int width in widths)
+            foreach (int width in timed)
             {
                 samples.Clear();
                 bool ran = true;

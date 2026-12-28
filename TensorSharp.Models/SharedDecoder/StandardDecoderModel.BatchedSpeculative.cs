@@ -47,6 +47,30 @@ namespace TensorSharp.Models
             return perSequence < 2 ? 0 : perSequence;
         }
 
+        /// <summary>The rows of the widest window a copy of the context is verified in.</summary>
+        internal const int CopyWindowRows = 64;
+
+        /// <summary>Tests: a copy's window is no wider than a drafter's.</summary>
+        internal bool WideCopiesDisabledForTests { get; set; }
+
+        /// <summary>
+        /// A lone sequence's copies are verified up to <see cref="CopyWindowRows"/> rows at a time, where a wide window is nothing
+        /// but more rows: on one device, whose executor computes so many as a decode step's
+        /// (<see cref="TensorSharp.Graph.GraphCapabilities.VerifyWindowRows"/>), on a stack that takes back the rows it did not keep by
+        /// its length alone (a recurrence would need its state after every row), and not under the row-invariant steps, which compute
+        /// each row on its own.
+        /// </summary>
+        public int BatchedCopyWindow(int sequences)
+        {
+            int window = BatchedSpecWindow(sequences);
+            if (window != SmallChunkRows || sequences != 1 || !TakesWideCopies) return window;
+            // (A ring keeps the window's rows before a step beside the step's own: MaxSequenceStepRows.)
+            int rows = Math.Min(Math.Min(CopyWindowRows, GraphExecutor?.Capabilities.VerifyWindowRows ?? 0), Math.Min(VerifyRowsWithRoom(1), MaxSequenceStepRows));
+            return Math.Max(window, rows - rows % IBatchedSpeculativeTarget.CopyWindowStep);
+        }
+
+        private bool TakesWideCopies => !WideCopiesDisabledForTests && _mesh.IsSingleDevice && !IsMultiNodePipeline && !_anyRecurrent && !RowInvariantSteps;
+
         /// <summary>The rows, every sequence's together, that verifies keep to while a request of <see cref="_verifyRoomRequests"/>
         /// runs: half of those a verify last found no device memory for.</summary>
         private int _verifyRowsWithRoom;
@@ -328,7 +352,8 @@ namespace TensorSharp.Models
         {
             held = null;
             int n = requestIds.Count;
-            if (n == 0 || window < 1 || window > SmallChunkRows || tokens.Length < n * window || positions.Length != n
+            if (n == 0 || window < 1 || window > (n == 1 && TakesWideCopies ? Math.Min(CopyWindowRows, MaxSequenceStepRows) : SmallChunkRows)
+                || tokens.Length < n * window || positions.Length != n
                 || _slots == null || HasPendingMedia || _pendingPositionTable != null || GraphUnsupportedReason() != null)
                 return false;
             RestorePrimaryCache();
@@ -380,6 +405,7 @@ namespace TensorSharp.Models
                 RecurrentSnapshots = VerifyKeepsStateWindows && window > 1,
                 InitialVerifySnapshotCapacity = capacity,
                 RowSteps = RowInvariantSteps,
+                WideVerify = window > SmallChunkRows,
                 FollowDraft = follow,
                 DraftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], flat, media: false) : null,
             };

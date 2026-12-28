@@ -65,11 +65,11 @@ namespace TensorSharp.Models
         private float[] _keptVerifyFeatures;
 
         /// <summary>The follow of a batched verify over <paramref name="requestIds"/>' windows: every sequence's whole window into
-        /// its ring. Null when some sequence has no ring of its own (more speculating requests than rings): the verify then
-        /// returns its features to the model.</summary>
+        /// its ring. Null when some sequence has no ring of its own (more speculating requests than rings) or the window is longer
+        /// than a ring, two of its rows then sharing a slot: the verify then returns its features to the model.</summary>
         private DFlashFollowPlan PlanDFlashVerifyFollow(IReadOnlyList<string> requestIds, int window)
         {
-            if (VerifyFollowWritesFromFeaturesForTests) return null;
+            if (VerifyFollowWritesFromFeaturesForTests || window > DFlashRingRows) return null;
             int n = requestIds.Count;
             var requests = new string[n];
             var keep = new int[n];
@@ -153,7 +153,7 @@ namespace TensorSharp.Models
             {
                 if (held.Followed)
                 {
-                    NoteDFlashRingWriteOf(requestIds[s], positions[s], kept[s], holdsCarry: true);
+                    NoteDFlashRingWriteOf(requestIds[s], positions[s], kept[s], holdsCarry: true, written: held.Window);
                     continue;
                 }
                 if (held.Features == null) continue;
