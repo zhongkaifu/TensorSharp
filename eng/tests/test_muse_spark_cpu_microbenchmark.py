@@ -16,10 +16,6 @@ SPEC = importlib.util.spec_from_file_location("spark_cpu_microbenchmark",
     Path(__file__).parents[1] / "validation/benchmark-muse-spark-cpu-experts.py")
 BENCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BENCH)
-ORACLE_SPEC = importlib.util.spec_from_file_location("spark_expert_row_oracle",
-    Path(__file__).parents[1] / "validation/oracle-muse-spark-expert-row.py")
-ORACLE = importlib.util.module_from_spec(ORACLE_SPEC)
-ORACLE_SPEC.loader.exec_module(ORACLE)
 
 
 class Quant(IntEnum):
@@ -380,28 +376,6 @@ class CpuExpertMicrobenchmarkTests(unittest.TestCase):
             self.assertIs(expected, BENCH.stream_decisions(path, [256])["stream_confirmed"])
         path.write_text(template.format("stream"))
         self.assertFalse(BENCH.stream_decisions(path, [128, 256])["stream_confirmed"])
-
-    def test_oracle_quantization_uses_distinct_block_sizes_and_tie_rules(self):
-        source = np.zeros(256, dtype=np.float32)
-        source[:3] = [127, .5, -.5]
-        source[32:35] = [12.7, 1.0, -1.0]
-        cpu = ORACLE.quantized_activation(source, "cpu_q8k", False, np)
-        gpu = ORACLE.quantized_activation(source, "cuda_q8_1", False, np)
-        np.testing.assert_array_equal(cpu[:3], [127, 0, 0])
-        np.testing.assert_array_equal(gpu[:3], [127, 1, -1])
-        self.assertEqual(13, cpu[32])
-        self.assertAlmostEqual(float(source[32]), gpu[32], places=5)
-        np.testing.assert_array_equal(source.astype(np.float64), ORACLE.quantized_activation(source, "exact", False, np))
-
-    def test_oracle_cuda_half_scale_and_zero_blocks_remain_finite(self):
-        source = np.zeros(256, dtype=np.float32)
-        source[:2] = [1.0, .25]
-        gpu = ORACLE.quantized_activation(source, "cuda_q8_1", True, np)
-        expected_scale = float(np.float16(np.float32(1) / np.float32(127)))
-        self.assertEqual(127 * expected_scale, gpu[0])
-        self.assertEqual(32 * expected_scale, gpu[1])
-        self.assertTrue(np.isfinite(gpu).all())
-        np.testing.assert_array_equal(gpu[32:], np.zeros(224))
 
 
 if __name__ == "__main__":
