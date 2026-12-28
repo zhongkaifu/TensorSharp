@@ -316,11 +316,12 @@ reloading the shared model. **LTX 2.5 Distilled** adds text/image-to-video with
 48 GB entry includes the custom Gemma 4 prompt encoder and two-stage upscale recipe.
 Qwen3.8 Flash Next, a 125B mixture of experts (about 6B
 active per token), has two catalog quantizations. UD-Q2_K_XL starts at the
-48 GB system RAM tier; in the recorded Mac run the engine kept 18.3 GB of its 78.9 GB
+48 GB system RAM tier; in the recorded Mac run, with the upload of October, the engine kept 18.3 GB of its 78.9 GB
 package resident and read the rest from SSD as tokens needed it. UD-IQ1_M starts at an
 experimental 32 GB system RAM tier. Both variants offer an optional BF16 vision
-projector for images/video frames and a shared Q8_0 MTP draft head. Its three weight shards need 74,538,755,776 bytes of storage (74.54 GB), or
-75,446,298,720 bytes (75.45 GB) with the projector. SSD paging allows these packages to
+projector for images/video frames and a shared Q8_0 MTP draft head. Its three weight shards need 68,007,094,938 bytes of storage (68.01 GB), or
+68,914,637,882 bytes (68.91 GB) with the projector. Both entries download the publisher's upload of 2026-11-13; a complete
+installation of the one before it stays in use and is not fetched again (delete the model and download it to change). SSD paging allows these packages to
 exceed RAM; the engine plans expert placement for the available accelerator memory.
 See [The desktop's larger models](#the-desktops-larger-models) for the historical Mac measurements.
 
@@ -336,8 +337,8 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | Muse-Glimmer 1.5 30B (INT4 as Q4_K) | text; image and video with optional projector | download: 15,686,273,440-byte main GGUF; 1,664,293,760-byte projector and 1,883,980,192-byte DFlash 2 drafter optional (the files of [`muse-glimmer-1.5-30b.json`](../config/muse-glimmer-1.5-30b.json)) | 32 GB | `meta-models/Muse-Glimmer-1.5-30B-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
 | Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector and 431,126,016-byte DFlash2 Q8_0 drafter optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` + `maternion/Qwen4-35B-A3B-DFlash2-GGUF` |
-| Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: three shards of 10,946,624, 49,979,779,296 and 28,878,402,944 bytes (78.9 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
-| Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,624, 49,988,981,792 and 24,538,827,360 bytes (74.54 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
+| Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: four shards of 10,946,618, 49,732,486,272, 1,037,181,344 and 28,800,138,432 bytes (79.6 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
+| Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,618, 39,196,009,888 and 28,800,138,432 bytes (68.01 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen-Image 2.1 (Q4_K_M) | text or a photo in, a picture out | download: 4,189,343,904-byte DiT + 5,027,784,800-byte Qwen3-VL-8B text encoder + 675,509,688-byte VAE + 1,159,029,824-byte vision projector | 24 GB | `Abiray/Qwen-Image-2.1-GGUF` + `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `Comfy-Org/Qwen-Image-2.1` |
 | Qwen-Image 2.1 Turbo (Q5_K_S) | text or a photo in, a picture out, in 8 steps | download: 4,501,948,224-byte DiT, plus the same three companions as Qwen-Image 2.1 (6.9 GB), linked from it when installed | 24 GB | `unsloth/Qwen-Image-2.1-Turbo-GGUF` + the Qwen-Image 2.1 companions |
 | Qwen-Image 2.1 Turbo (Q8_0) | text or a photo in, a picture out, in 8 steps | download: 7,640,860,480-byte DiT, plus the same three companions | 32 GB | `unsloth/Qwen-Image-2.1-Turbo-GGUF` + the Qwen-Image 2.1 companions |
@@ -2541,10 +2542,10 @@ checked and these were not:
 - **Qwen3.8 Flash Next beyond the recorded configurations.** UD-Q2_K_XL was measured
   in the Debug app on one 48 GB M5 Pro. A Mac with more memory gets a different expert
   placement plan, which nothing here has measured; the Q2 entry retains its 48 GB tier.
-  UD-IQ1_M has Windows server validation at 32 GB system RAM and 16 GB CUDA VRAM,
+  UD-IQ1_M's upload of October has Windows server validation at 32 GB system RAM and 16 GB CUDA VRAM,
   but no recorded Mac/Metal or TensorAgent app end-to-end validation. Its 32 GB tier
-  remains experimental. Nor has the app's own downloader fetched the Q2 package's
-  78.9 GB: the three shards were downloaded
+  remains experimental. Nor has the app's own downloader fetched the Q2 package:
+  the 78.9 GB of October's three shards were downloaded
   with `curl` and hard-linked into the app's store. How the store counts a split's shards
   is covered by `Qwen38FlashNextCatalogTests`.
 - **Clips on a phone.** The MiniMax-H3 entry needs the 32 GB memory tier and

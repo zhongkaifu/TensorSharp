@@ -163,9 +163,27 @@ public sealed class ModelStore
     public string? WeightsPath(CatalogModel model)
     {
         string directory = DirectoryFor(model);
-        return StateOf(model, directory) == InstallState.Installed
-            ? Path.Combine(directory, model.Weights.FileName) : null;
+        return StateOf(model, directory) == InstallState.Installed ? InstalledWeights(model, directory)![0] : null;
     }
+
+    /// <summary>
+    /// The weight files on disk that make the entry's model, the one the engine is pointed at first: the current release's, else
+    /// the first earlier set that is there in whole (<see cref="CatalogModel.EarlierWeights"/>), else null.
+    /// </summary>
+    public static IReadOnlyList<string>? InstalledWeights(CatalogModel model, string directory)
+    {
+        string?[] current = model.WeightFiles.Select(file => InstalledPath(directory, file)).ToArray();
+        if (Array.IndexOf(current, null) < 0)
+            return current!;
+        foreach (CatalogEarlierRelease[] shards in model.EarlierWeights)
+        {
+            if (shards.All(shard => IsComplete(Path.Combine(directory, shard.FileName), shard.Bytes)))
+                return shards.Select(shard => Path.Combine(directory, shard.FileName)).ToArray();
+        }
+        return null;
+    }
+
+    private static bool IsWeights(CatalogFile file) => file.Role is CatalogFileRole.Weights or CatalogFileRole.WeightsShard;
 
     /// <summary>Path of an installed optional/required companion by role, or null.</summary>
     public string? CompanionPath(CatalogModel model, CatalogFileRole role) =>
@@ -195,10 +213,10 @@ public sealed class ModelStore
 
     private static InstallState StateOf(CatalogModel model, string directory)
     {
-        bool any = false, all = true;
+        bool weights = InstalledWeights(model, directory) is not null, any = weights, all = true;
         foreach (CatalogFile file in model.Files)
         {
-            if (file.Optional)
+            if (file.Optional || weights && IsWeights(file))
                 continue;
             bool present = InstalledPath(directory, file) is not null;
             any |= present;
@@ -218,9 +236,9 @@ public sealed class ModelStore
     /// release stays as it is, because the download may be for a companion alone; an optional file is part of a
     /// download because it was asked for, so it is brought to the current release.
     /// </summary>
-    private static bool NeedsTransfer(string directory, CatalogFile file) => file.Optional
+    private static bool NeedsTransfer(CatalogModel model, string directory, CatalogFile file) => file.Optional
         ? !IsComplete(Path.Combine(directory, file.FileName), file)
-        : InstalledPath(directory, file) is null;
+        : InstalledPath(directory, file) is null && !(IsWeights(file) && InstalledWeights(model, directory) is not null);
 
     /// <summary>Bytes on disk for the entry, including partial files.</summary>
     public long InstalledBytes(CatalogModel model)
@@ -257,9 +275,9 @@ public sealed class ModelStore
         {
             if (!include(file))
                 continue;
-            if (!NeedsTransfer(directory, file) || SharedCopy(model, file, root) is not null)
+            if (!NeedsTransfer(model, directory, file) || SharedCopy(model, file, root) is not null)
                 continue;
-            long have = ResumableDownloader.ResumableBytes(Path.Combine(directory, file.FileName), file.Sha256, file.ReplacesSameName);
+            long have = ResumableDownloader.ResumableBytes(Path.Combine(directory, file.FileName), file.Sha256, model.ReplacesSameName(file));
             remaining += Math.Max(0, file.Bytes - have);
         }
         return remaining;
@@ -302,7 +320,7 @@ public sealed class ModelStore
             var pending = new List<CatalogFile>();
             foreach (CatalogFile file in wanted)
             {
-                if (NeedsTransfer(directory, file))
+                if (NeedsTransfer(model, directory, file))
                     pending.Add(file);
                 else
                     doneBefore += file.Bytes;
@@ -340,12 +358,13 @@ public sealed class ModelStore
                 var fileProgress = new Progress<DownloadProgress>(p =>
                     progress?.Report(new ModelDownloadProgress(
                         file.FileName, index, pending.Count, baseBytes + p.BytesReceived, total, p.BytesPerSecond, p.Phase)));
-                await _downloader.DownloadAsync(file.Url, path, file.Bytes, file.Sha256, fileProgress, ct, file.ReplacesSameName)
+                await _downloader.DownloadAsync(file.Url, path, file.Bytes, file.Sha256, fileProgress, ct, model.ReplacesSameName(file))
                     .ConfigureAwait(false);
                 doneBefore += file.Bytes;
                 Notify(path);
                 RemoveReplacedReleases(directory, file);
             }
+            RemoveReplacedWeights(model, directory);
             progress?.Report(new ModelDownloadProgress(string.Empty, pending.Count, pending.Count, total, total, 0, "downloading"));
         }
         finally
@@ -370,22 +389,41 @@ public sealed class ModelStore
         {
             if (string.Equals(earlier.FileName, file.FileName, StringComparison.OrdinalIgnoreCase))
                 continue;
-            string replaced = Path.Combine(directory, earlier.FileName);
-            foreach (string path in new[] { replaced, ResumableDownloader.PartPath(replaced), ResumableDownloader.PartNotePath(replaced) })
+            freed += RemoveReplaced(Path.Combine(directory, earlier.FileName), file.FileName);
+        }
+        return freed;
+    }
+
+    /// <summary>The same for the shards of an earlier set (<see cref="CatalogModel.EarlierWeights"/>), once every shard of the
+    /// current release is complete: until then the earlier ones, or what is left of them, stay.</summary>
+    /// <returns>Bytes freed.</returns>
+    private static long RemoveReplacedWeights(CatalogModel model, string directory)
+    {
+        if (model.EarlierWeights.Count == 0 || !model.WeightFiles.All(file => IsComplete(Path.Combine(directory, file.FileName), file)))
+            return 0;
+        var current = new HashSet<string>(model.Files.Select(file => file.FileName), StringComparer.OrdinalIgnoreCase);
+        return model.EarlierWeights.SelectMany(shards => shards).Select(shard => shard.FileName).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(name => !current.Contains(name))
+            .Sum(name => RemoveReplaced(Path.Combine(directory, name), model.Weights.FileName));
+    }
+
+    private static long RemoveReplaced(string replaced, string by)
+    {
+        long freed = 0;
+        foreach (string path in new[] { replaced, ResumableDownloader.PartPath(replaced), ResumableDownloader.PartNotePath(replaced) })
+        {
+            try
             {
-                try
-                {
-                    if (!File.Exists(path))
-                        continue;
-                    long bytes = new FileInfo(path).Length;
-                    File.Delete(path);
-                    freed += bytes;
-                    Console.WriteLine($"TensorAgent: removed {Path.GetFileName(path)}, which {file.FileName} replaced");
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    Console.WriteLine($"TensorAgent: could not remove the replaced {path}: {ex.Message}");
-                }
+                if (!File.Exists(path))
+                    continue;
+                long bytes = new FileInfo(path).Length;
+                File.Delete(path);
+                freed += bytes;
+                Console.WriteLine($"TensorAgent: removed {Path.GetFileName(path)}, which {by} replaced");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"TensorAgent: could not remove the replaced {path}: {ex.Message}");
             }
         }
         return freed;
@@ -561,8 +599,10 @@ public sealed class ModelStore
             if (known.Contains(id))
             {
                 if (!IsLink(directory))
-                    freed += entries.First(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase))
-                        .Files.Sum(file => RemoveReplacedReleases(directory, file));
+                {
+                    CatalogModel entry = entries.First(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
+                    freed += entry.Files.Sum(file => RemoveReplacedReleases(directory, file)) + RemoveReplacedWeights(entry, directory);
+                }
                 continue;
             }
             if (!reclaimable.Contains(id))

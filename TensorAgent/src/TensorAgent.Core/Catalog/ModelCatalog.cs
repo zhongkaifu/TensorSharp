@@ -34,9 +34,9 @@ namespace TensorAgent.Core.Catalog;
 /// to 16 GB iPads.
 /// </para>
 /// <para>
-/// Qwen3.8 Flash Next's Q2_K_XL shards were read on 2026-10-01 and IQ1_M shards/projector
-/// on 2026-10-03 at unsloth/Qwen3.8-Flash-Next-GGUF main = 38bb39ee97821de2c9009abb7e93950eec396e66,
-/// and are downloaded from 766911a6, the configs' revision, which serves the same bytes.
+/// Qwen3.8 Flash Next's Q2_K_XL and IQ1_M shards were read on 2026-12-27 at
+/// unsloth/Qwen3.8-Flash-Next-GGUF main = f5d175de, the configs' revision. Its projector and shared MTP head have not
+/// changed since 2026-10-03.
 /// </para>
 /// <para>
 /// The 24 and 32 GB tiers are desktop tiers, including Windows and macOS. Their dense
@@ -80,9 +80,9 @@ public static partial class ModelCatalog
     private static string Hf(string repo, string commit, string file) => $"https://huggingface.co/{repo}/resolve/{commit}/{file}";
 
     // Unsloth's Flash Next files for the three Flash Next entries, at the revision config/qwen3.8-flash-next*.json
-    // download them from. The repository replaced its UD-Q2_K_XL and UD-IQ1_M files on 2026-11-04, so main no
-    // longer serves these shards.
-    private const string FlashNextCommit = "766911a6b7369840a91dbcd95f9f997acaab6cd6";
+    // download them from: the upload of 2026-11-13. Earlier builds installed the one before it (766911a6), which the
+    // entries still accept as a whole (CatalogModel.EarlierWeights).
+    private const string FlashNextCommit = "f5d175de2cf7f720d45d6064019a81fcf056e986";
     private const string Gemma4E2bCommit = "2a8538c2e2d4687953a86c422c7c623cfd022880";
 
     public static IReadOnlyList<CatalogModel> BuiltIn { get; } = new[]
@@ -438,34 +438,37 @@ public static partial class ModelCatalog
             Kind = CatalogArchitectureKind.MixtureOfExperts,
             Parameters = "catalog.model.qwen38FlashNext.parameters",
             Quantization = "UD-Q2_K_XL",
-            // Published as three gguf-split shards in the repo's UD-Q2_K_XL folder; the engine is
-            // pointed at the first and opens the others beside it by name.
+            // Published as four gguf-split shards in the repo's UD-Q2_K_XL folder (the last is the n-gram table); the
+            // engine is pointed at the first and opens the others beside it by name.
             Files = new[]
             {
-                new CatalogFile(CatalogFileRole.Weights, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf",
-                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf"),
-                    10_946_624, "a4f3b21e77353999829f2f767e9ac21ce9c71d29a74f2cc9eda48c9bf23c8b86"),
-                new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf",
-                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf"),
-                    49_979_779_296, "2e3bf1ee7d2a04e261e9f342a2d968f696cce5941d082b0e434deb9b1edc12c6"),
-                new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf",
-                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf"),
-                    28_878_402_944, "ec8c106759fdf4f463039c34c0707718d7d8908d53d892bd4f002e71620803f9"),
+                new CatalogFile(CatalogFileRole.Weights, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf",
+                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf"),
+                    10_946_618, "297e174dc185f2bf3ab1856461059cb8a05aa741bc27edf42461cde87e5420af"),
+                new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00004.gguf",
+                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00004.gguf"),
+                    49_732_486_272, "a4782511810bb61bd6b3236607a0aad05b1bfa04b90356defd202bb17e7db16d"),
+                new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00004.gguf",
+                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00004.gguf"),
+                    1_037_181_344, "4dffc4a1cea7ad484f2d5c711b747840e459b040b636cc8ddaa524d01e60662e"),
+                new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-Q2_K_XL-00004-of-00004.gguf",
+                    Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00004-of-00004.gguf"),
+                    28_800_138_432, "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"),
                 FlashNextProjector(),
                 FlashNextDraft(),
             },
             Modalities = CatalogModalities.Image | CatalogModalities.Video,
-            // 78.9 GB of weights on a 48 GB Mac, by design: a token reads 16 rows of the 28.8 GB
+            // 79.6 GB of weights on a 48 GB Mac, by design: a token reads 16 rows of the 28.8 GB
             // n-gram table and 10 of each layer's 512 experts, and the engine reads exactly those
             // from the SSD. On a 48 GiB Mac its planner keeps every layer's most-routed experts in
             // fixed GPU slots (14.4 GB, ranked by the routing profile it records) and reads the
             // others with parallel pread into GPU window slots sized from the RAM left (about 14 GB),
             // so the GPU computes every route (see docs/models/qwen38-flash-next.md).
             MinDeviceMemoryGB = 48,
-            // The n-gram table (28,800,138,240 bytes) plus the routed experts outside the fixed
-            // slots (46.1 GB less the 14.4 GB the slots hold: the same 31.7 GB the old whole-layer
-            // plan left on the host). The window slots hold a working set of those, not all of them.
-            WeightsPagedFromDiskBytes = 28_800_138_240 + 31_732_531_200,
+            // The n-gram table (28,800,138,240 bytes) plus the routed experts outside the fixed slots: 46.0 GB less the
+            // 14 GB the slots hold, which is what the old whole-layer plan left on the host, the first 33 layers' experts.
+            // The window slots hold a working set of those, not all of them.
+            WeightsPagedFromDiskBytes = 28_800_138_240 + 32_047_104_000,
             // 12 of the 48 layers hold K/V (two 256-wide heads) plus a 128-wide sparse-attention
             // index key: about 27 KiB a token in f16.
             ContextLength = 32768,
@@ -484,6 +487,15 @@ public static partial class ModelCatalog
             SupportsThinking = true,
             Experimental = true,
             License = "Qwen Community License 1.0",
+            EarlierWeights = new[]
+            {
+                new[]
+                {
+                    new CatalogEarlierRelease("Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf", 10_946_624),
+                    new CatalogEarlierRelease("Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf", 49_979_779_296),
+                    new CatalogEarlierRelease("Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf", 28_878_402_944),
+                },
+            },
             Notes = "catalog.model.qwen38FlashNext.notes",
         },
         new CatalogModel
@@ -500,25 +512,25 @@ public static partial class ModelCatalog
             {
                 new CatalogFile(CatalogFileRole.Weights, "Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf",
                     Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-IQ1_M/Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf"),
-                    10_946_624, "6584f289c808a486ac33aef20906774bcf6616785535c03b842072951e5112d2"),
+                    10_946_618, "b0d883bb9464021f31074145af74bfc2aa2d4bf0cf506f26f6f5107f4ca6ce17"),
                 new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf",
                     Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-IQ1_M/Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf"),
-                    49_988_981_792, "a7cbafba2cbc1ccde484ed05e1bbeaef4d67e0924ef51cc8b8de18e62edb5586"),
+                    39_196_009_888, "bddcd79634ccddbb2e0951345c73c6ae8bd7b12594f55a2a529474701757391e"),
                 new CatalogFile(CatalogFileRole.WeightsShard, "Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf",
                     Hf("unsloth/Qwen3.8-Flash-Next-GGUF", FlashNextCommit, "UD-IQ1_M/Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf"),
-                    24_538_827_360, "ae757ff9347651adacc7746f137d8c29b51f25cf6bb27cd49086ef45bd8cc203"),
+                    28_800_138_432, "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6"),
                 FlashNextProjector(),
                 FlashNextDraft(),
             },
             Modalities = CatalogModalities.Image | CatalogModalities.Video,
-            // Validated with 32 GB system RAM and 16 GB CUDA VRAM. These are mixed
-            // quantizations; 74.5 GB is storage, not a requirement to keep every byte in RAM.
-            // On that device 40/48 expert layers (34,668,544,000 bytes, summed from GGUF
+            // The upload before this one, 6.5 GB larger, was validated with 32 GB system RAM and 16 GB CUDA VRAM. These are
+            // mixed quantizations; 68.0 GB is storage, not a requirement to keep every byte in RAM.
+            // On that device 40/48 expert layers (28,993,126,400 bytes of this upload, summed from GGUF
             // tensor headers) and the 28.8 GB n-gram table are read from the mapping on demand.
             // The automatic planner adjusts expert placement to accelerator memory;
             // throughput and page-cache headroom vary with the device and SSD.
             MinDeviceMemoryGB = 32,
-            WeightsPagedFromDiskBytes = 28_800_138_240 + 34_668_544_000,
+            WeightsPagedFromDiskBytes = 28_800_138_240 + 28_993_126_400,
             ContextLength = 32768,
             DeclaredContextLength = 262_144,
             KvCacheDtype = "f16",
@@ -528,6 +540,15 @@ public static partial class ModelCatalog
             SupportsThinking = true,
             Experimental = true,
             License = "Qwen Community License 1.0",
+            EarlierWeights = new[]
+            {
+                new[]
+                {
+                    new CatalogEarlierRelease("Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf", 10_946_624),
+                    new CatalogEarlierRelease("Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf", 49_988_981_792),
+                    new CatalogEarlierRelease("Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf", 24_538_827_360),
+                },
+            },
             Notes = "catalog.model.qwen38FlashNextIq1m.notes",
         },
         new CatalogModel
@@ -682,9 +703,9 @@ public static partial class ModelCatalog
         907_542_944, "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355", Optional: true);
 
     // The shared-vocabulary head is supported; the repository's other MTP exports are not interchangeable.
-    // Verified against upstream revision 766911a6b7369840a91dbcd95f9f997acaab6cd6 on 2026-10-07.
+    // Validated on 2026-10-07; the same bytes at upstream revision f5d175de2cf7f720d45d6064019a81fcf056e986 (2026-12-27).
     private static CatalogFile FlashNextDraft() => new(CatalogFileRole.Draft, "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
-        "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/f5d175de2cf7f720d45d6064019a81fcf056e986/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
         2_786_568_256, "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6", Optional: true);
 
     // The DFlash2 drafter for Flash Next (the GGUF's architecture is dflash, which routes it to the block drafter).

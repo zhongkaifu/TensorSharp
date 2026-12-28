@@ -24,7 +24,7 @@ image input needs its matching vision projector, such as `mmproj-BF16.gguf` or
 | --- | --- | --- | --- |
 | Apple Silicon, 48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0` (two shards, 66.4 GB) + DFlash2 Q4_K_M drafter, `ggml_metal` | M5 Pro: decode 51-94 tok/s, prompts of 2K-8K tokens 1,170-1,200 tok/s, four requests at once 86 tok/s (December 26, 2026), Strata's sanity checks 12/12 |
 | NVIDIA, 32 GB VRAM + ~45 GB RAM | `config/qwen3.8-flash-next-cuda.json` | the same `Q2_0` + the shared MTP head, `--backend cuda` (the shared runtime on the CUDA graph executor) | not re-measured on the runtime; the removed direct-CUDA engine measured, on an RTX 5090: decode 131-250 tok/s, 4K / 16K / 100K prompt TTFT 1.0 / 4.2 / 30.4 s |
-| Apple Silicon, UD-Q2_K_XL files | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL (three shards) + shared MTP head | M5 Pro: ~31 tok/s decode (the previous preset) |
+| Apple Silicon, UD-Q2_K_XL files | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL (four shards) + shared MTP head | M5 Pro: ~31 tok/s decode (the previous preset, with the upload of 2026-10-06) |
 
 The `Q2_0` files are [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
 (pinned at `ed59f920`) and the drafter is [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF)
@@ -594,8 +594,9 @@ runner-up.
 
 ## Larger than memory
 
-The UD-Q2_K_XL file is 78.9 GB in three shards: a 28.8 GB n-gram (PLE) table, 46.1 GB of
-routed experts and about 4 GB of everything else. A token reads 16 rows of the table and
+The UD-Q2_K_XL file is 79.6 GB in four shards: a 28.8 GB n-gram (PLE) table, 46.0 GB of
+routed experts and about 5 GB of everything else (the measurements below used the publisher's
+upload of 2026-10-06, 78.9 GB in three shards). A token reads 16 rows of the table and
 10 of each layer's 512 experts, so TensorSharp runs the file on machines that cannot hold
 it and reads those parts from the SSD as tokens need them.
 

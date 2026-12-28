@@ -983,12 +983,12 @@ public sealed class ModelRow : BindableObject
             && IsInstalled
             && model.Modalities.HasFlag(CatalogModalities.Image)
             && store.CompanionPath(model, CatalogFileRole.Projector) is not null
-            && string.Equals(model.Weights.FileName, loadedModelName, StringComparison.OrdinalIgnoreCase)
+            && model.IsWeightsName(loadedModelName, StringComparison.OrdinalIgnoreCase)
             && !loadedVisionReady;
         DraftActivationRequired = IsSelected
             && IsInstalled
             && store.CompanionPath(model, CatalogFileRole.Draft) is not null
-            && string.Equals(model.Weights.FileName, loadedModelName, StringComparison.OrdinalIgnoreCase)
+            && model.IsWeightsName(loadedModelName, StringComparison.OrdinalIgnoreCase)
             && !loadedDraftReady;
         _status = DescribeState(store);
         _actionLabel = !model.IsAvailable ? Loc.T("models.action.unavailable")

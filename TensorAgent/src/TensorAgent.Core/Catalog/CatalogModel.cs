@@ -329,6 +329,22 @@ public sealed record CatalogModel
     /// <summary>The weights GGUF and its later shards, in shard order.</summary>
     public IEnumerable<CatalogFile> WeightFiles =>
         Files.Where(f => f.Role is CatalogFileRole.Weights or CatalogFileRole.WeightsShard);
+    /// <summary>
+    /// The sets of weight shards that earlier builds of the app installed and that still make this model, each in shard order, for
+    /// an entry whose publisher cut its files anew. A set counts as a whole: shards of two releases never make one model, even
+    /// under the same names. One that is complete on disk is the entry's weights (<see cref="ModelStore.InstalledWeights"/>) and
+    /// nothing asks for its gigabytes again; deleting the model and downloading it brings the current release. The earlier
+    /// releases of a file that does not depend on the others are <see cref="CatalogFile.Earlier"/>.
+    /// </summary>
+    public IReadOnlyList<CatalogEarlierRelease[]> EarlierWeights { get; init; } = Array.Empty<CatalogEarlierRelease[]>();
+    /// <summary>Whether <paramref name="fileName"/> is the file the engine is pointed at for this entry, in the current release or
+    /// an earlier set.</summary>
+    public bool IsWeightsName(string? fileName, StringComparison comparison = StringComparison.Ordinal) =>
+        string.Equals(Weights.FileName, fileName, comparison)
+        || EarlierWeights.Any(shards => string.Equals(shards[0].FileName, fileName, comparison));
+    /// <summary>Whether an earlier release had <paramref name="file"/>'s own name, so that a partial file under it may be that one's.</summary>
+    public bool ReplacesSameName(CatalogFile file) => file.ReplacesSameName
+        || EarlierWeights.Any(shards => shards.Any(shard => string.Equals(shard.FileName, file.FileName, StringComparison.Ordinal)));
     /// <summary>Every byte of the weights, all shards.</summary>
     public long WeightsBytes => WeightFiles.Sum(f => f.Bytes);
     /// <summary>The weights a token reads in full: everything not paged from disk on demand.</summary>

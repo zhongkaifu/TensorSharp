@@ -165,9 +165,9 @@ public sealed class ConfigDownloadGroupTests : IDisposable
             var options = ServerOptionsBuilder.Build(expanded, _directory);
             Assert.Equal(1.0f, options.DefaultSamplingConfig.Temperature);
 
-            // The UD-Q2_K_XL preset is the previous one: three shards and the shared MTP head, three drafts.
+            // The UD-Q2_K_XL preset is the previous one: four shards and the shared MTP head, three drafts.
             var udq2 = parse("qwen3.8-flash-next-ud-q2_k_xl.json");
-            Assert.Equal(2, udq2["model"]!["files"]!.AsArray().Count);
+            Assert.Equal(3, udq2["model"]!["files"]!.AsArray().Count);
             Assert.EndsWith("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", udq2["draft-model"]!["path"]!.GetValue<string>());
             Assert.Equal(3, udq2["spec-draft"]!.GetValue<int>());
         }

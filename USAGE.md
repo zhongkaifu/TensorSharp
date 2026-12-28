@@ -1910,7 +1910,7 @@ Notes:
   resident. Offload buys the fit here, not the speed — it frees enough VRAM to
   raise the sized context from 342,272 to 646,400 tokens.
 * **Qwen 3.8 Flash Next plans the offload itself on Apple silicon.** Its
-  UD-Q2_K_XL file is 78.9 GB: 46.1 GB of routed experts and a 28.8 GB n-gram
+  UD-Q2_K_XL file is 79.6 GB: 46.0 GB of routed experts and a 28.8 GB n-gram
   table. Unset, `ggml_metal` keeps whole layers' experts on the GPU while they
   fit both the Metal working set and the RAM the offloaded layers need for their
   page cache, offloads the first layers and logs the plan (`[moe-offload]

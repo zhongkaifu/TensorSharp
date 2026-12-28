@@ -202,7 +202,7 @@ public sealed class CatalogTests
     [Theory]
     [InlineData("https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/6938c58e698502037401a5f19f6905f2fb2f7dee/gemma-4-E2B-it-Q8_0.gguf", true)]
     [InlineData("https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/6938c58e6985/gemma-4-E2B-it-Q8_0.gguf", true)]
-    [InlineData("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-IQ1_M/x.gguf", true)]
+    [InlineData("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-IQ1_M/x.gguf", true)]
     [InlineData("https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/8ced60068623def5b74b4d10558117cb61d6482d/LICENSE", true)]
     [InlineData("https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q8_0.gguf", false)]
     [InlineData("https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE", false)]
@@ -431,7 +431,7 @@ public sealed class CatalogTests
     {
         CatalogModel paged = ModelCatalog.Find("qwen3.8-flash-next-q2kxl")!;
         CatalogModel undeclared = paged with { WeightsPagedFromDiskBytes = 0 };
-        Assert.Equal(78_869_128_864, undeclared.ResidentWeightsBytes);
+        Assert.Equal(79_580_752_666, undeclared.ResidentWeightsBytes);
         Assert.True(undeclared.ResidentWeightsBytes > WeightsResidencyCeiling(undeclared.MinDeviceMemoryGB));
         Assert.True(paged.ResidentWeightsBytes < WeightsResidencyCeiling(paged.MinDeviceMemoryGB));
     }
@@ -489,8 +489,9 @@ public sealed class CatalogTests
         // Measured 2026-10-01 in the Debug Mac app: the files are what stays resident (the dense
         // half and the 15 layers' experts the engine keeps on the GPU); the rest is read from the
         // SSD (CatalogModel.WeightsPagedFromDiskBytes). The footprint is phys_footprint_peak over
-        // the warm-up of the 7.2k-token agent prompt and chat-e2e.py's six text scenarios.
-        ["qwen3.8-flash-next-q2kxl"] = (18.34, 7.31, "chat-e2e.py's text scenarios in the Mac app, phys_footprint_peak"),
+        // the warm-up of the 7.2k-token agent prompt and chat-e2e.py's six text scenarios, with the publisher's
+        // upload of October; the present one keeps 0.4 GB more resident.
+        ["qwen3.8-flash-next-q2kxl"] = (18.73, 7.31, "chat-e2e.py's text scenarios in the Mac app, phys_footprint_peak"),
         // Measured 2026-11-08 in the Debug Mac app with the DFlash2 drafter: phys_footprint_peak 31-33 GB over
         // chat-e2e.py's text scenarios (fact, follow, newchat, long, think, tool) in three runs, less the 24.1-26.0 GB
         // of expert slots the engine copies into Metal memory, which are counted as resident weights with the dense ones.

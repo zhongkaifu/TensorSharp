@@ -3106,9 +3106,7 @@ public sealed class AgentAppHost : IDisposable
                     // Every shard is part of the identity: a re-downloaded later shard of a split
                     // GGUF must not restore a checkpoint made from the old bytes. A single-file
                     // entry's identity is unchanged (no shards to add).
-                    string?[] identityFiles = new[] { weights }
-                        .Concat(model.WeightFiles.Where(f => f.Role == CatalogFileRole.WeightsShard)
-                            .Select(f => Path.Combine(Models.DirectoryFor(model), f.FileName)))
+                    string?[] identityFiles = (ModelStore.InstalledWeights(model, Models.DirectoryFor(model)) ?? new[] { weights })
                         .Append(projector)
                         .ToArray();
                     ModelService.EngineHost.PrefixCheckpointStore = new PrefixCheckpointFileStore(
@@ -3443,7 +3441,7 @@ public sealed class AgentAppHost : IDisposable
             ? null
             : ModelCatalog.BuiltIn.FirstOrDefault(m =>
                 string.Equals(Path.GetFileName(Path.GetDirectoryName(loaded)), m.Id, StringComparison.Ordinal)
-                && string.Equals(Path.GetFileName(loaded), m.Weights.FileName, StringComparison.Ordinal));
+                && m.IsWeightsName(Path.GetFileName(loaded)));
     }
 
     /// <summary>
@@ -3808,9 +3806,10 @@ public sealed record AgentPaths(string DataRoot, string CacheRoot)
         CatalogModel? model = settings.SelectedModelId is { Length: > 0 } id
             ? ModelCatalog.Find(id)
             : null;
-        return model is null
-            ? Path.Combine(ResolveModelsDirectory(settings), "no-model-selected.gguf")
-            : Path.Combine(ResolveModelsDirectory(settings), model.Id, model.Weights.FileName);
+        if (model is null)
+            return Path.Combine(ResolveModelsDirectory(settings), "no-model-selected.gguf");
+        string directory = Path.Combine(ResolveModelsDirectory(settings), model.Id);
+        return ModelStore.InstalledWeights(model, directory)?[0] ?? Path.Combine(directory, model.Weights.FileName);
     }
 
     /// <summary>The multimodal projector beside the selected model, or null when it has none.</summary>

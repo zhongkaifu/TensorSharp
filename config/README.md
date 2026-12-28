@@ -354,7 +354,7 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.6-35b-a3b.json`](qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B (MoE) + vision | Multimodal MoE LLM |
 | [`qwen3.8-flash-next.json`](qwen3.8-flash-next.json) | Qwen3.8 Flash Next (ISTA-DASLab GSQ-RCO Q2_0, two shards) + vision + DFlash2 Q4_K_M drafter | Multimodal MoE LLM; the fastest setup on Apple Silicon (`ggml_metal`): 50-51 tok/s long-generation decode, 4K-token prompt TTFT 4.4-4.6 s, 55.5-56.3 tok/s for four requests at once on an M5 Pro (48 GB) |
 | [`qwen3.8-flash-next-cuda.json`](qwen3.8-flash-next-cuda.json) | Qwen3.8 Flash Next (ISTA-DASLab GSQ-RCO Q2_0) + shared MTP head | MoE LLM on NVIDIA (`--backend cuda`, the shared runtime on the CUDA graph executor); ~45 GB of host RAM. Not re-measured since the direct `cuda` engine was removed; that engine measured 141-250 tok/s decode (247-250 on a long generation) and 4K-token prompt TTFT 0.65-0.67 s on an RTX 5090 |
-| [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, three shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
+| [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, four shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
 | [`qwen3.8-27b-metal-dflash2.json`](qwen3.8-27b-metal-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on Apple Silicon (`ggml_metal`), speculative decoding: 34.5 tok/s long-generation decode (21 plain), 49.7 after a 4K-token prompt, 39-52 on code and lists on an M5 Pro |
 | [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: on an RTX A40 99-101 tok/s on code, 64-65 on prose, 233-244 for 16 requests at once; with 7 drafts a step on an RTX 5090 155-178 tok/s long-generation decode (89-96 plain) |
 | [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. On an M5 Pro prompts run at up to 3,331 tok/s and replies at 85-152 tok/s by the text, 345 where they repeat their input ([measurements](../docs/models/qwen4.md#speed-on-an-m5-class-mac-ggml_metal)). The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
@@ -381,16 +381,11 @@ Notes:
 
 - **Multimodal** configs load a vision projector, so add `--image photo.png` to ask
   about a picture.
-- **Qwen3.8 Flash Next** downloads about 78.9 GB of weights across three shards
-  and a 0.9 GB BF16 projector. It defaults to `ggml_cuda` with F16 KV; pass
-  `--backend ggml_metal` on Apple Silicon. Expert and PLE paging can keep the
-  resident working set below the download size, with device- and SSD-dependent
-  performance. Pass `--mmproj none` to skip vision. The commented `draft-model`
-  entry enables the separate 2.8 GB shared Q8_0 MTP head on GGML backends;
-  uncomment it to download and use that head. Speculation applies to solo
-  requests prefilling from position zero; retained-prefix and concurrent
-  requests decode plainly. See the [model guide](../docs/models/qwen38-flash-next.md)
-  for supported execution paths and measured limits.
+- **Qwen3.8 Flash Next** downloads 66 to 80 GB of weights, by preset, and a 0.9 GB BF16 projector (`--mmproj none`
+  skips it). Expert and PLE paging can keep the resident working set below the download size, with device- and
+  SSD-dependent performance. The presets name a drafter (DFlash2 on Apple silicon, the shared MTP head elsewhere);
+  `--no-spec` decodes without it. See the [model guide](../docs/models/qwen38-flash-next.md) for supported execution
+  paths and measured limits.
 - **Speculative decoding** verifies drafts with the target on **both** hosts. A key here
   becomes the matching flag, and `TensorSharp.Cli` honours every one of them.
   There is one spelling per option: `"spec"`, `"spec-type"`, `"spec-draft"`,

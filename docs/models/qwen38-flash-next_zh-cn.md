@@ -23,7 +23,7 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
 | --- | --- | --- | --- |
 | Apple Silicon，48 GB | `config/qwen3.8-flash-next.json` | ISTA-DASLab GSQ-RCO `Q2_0`（两个分片，66.4 GB）+ DFlash2 Q4_K_M 草稿模型，`ggml_metal` | M5 Pro：解码 51-94 tok/s，2K-8K token 的提示 1,170-1,200 tok/s，四个请求并发合计 86 tok/s（2026 年 12 月 26 日），Strata 的 12 项正确性检查全部通过 |
 | NVIDIA，32 GB 显存 + 约 45 GB 内存 | `config/qwen3.8-flash-next-cuda.json` | 同一 `Q2_0` + 共享 MTP 头，`--backend cuda`（共享运行时运行在 CUDA 图执行器上） | 尚未在运行时上重新测量；已移除的直连 CUDA 引擎在 RTX 5090 上实测：解码 131-250 tok/s，4K / 16K / 100K 提示首 token 1.0 / 4.2 / 30.4 秒 |
-| Apple Silicon，UD-Q2_K_XL 文件 | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL（三个分片）+ 共享 MTP 头 | M5 Pro：解码约 31 tok/s（之前的预设） |
+| Apple Silicon，UD-Q2_K_XL 文件 | `config/qwen3.8-flash-next-ud-q2_k_xl.json` | UD-Q2_K_XL（四个分片）+ 共享 MTP 头 | M5 Pro：解码约 31 tok/s（之前的预设，用 2026-10-06 上传的文件测得） |
 
 `Q2_0` 文件来自 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)（固定在 `ed59f920`），草稿模型来自 [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF)（固定在 `4f5a39be`）；预设会自动下载并校验（sha256）。
 
@@ -333,8 +333,8 @@ CUDA 上不承诺 prefill 形状的宽度不变性。
 
 ## 超出内存运行
 
-UD-Q2_K_XL 文件共 78.9 GB，分三个分片：28.8 GB 的 n-gram（PLE）表、46.1 GB 的路由专家，以及约
-4 GB 的其余部分。每个 token 只读这张表的 16 行，以及每层 512 个专家中的 10 个，因此 TensorSharp
+UD-Q2_K_XL 文件共 79.6 GB，分四个分片：28.8 GB 的 n-gram（PLE）表、46.0 GB 的路由专家，以及约
+5 GB 的其余部分（下文的实测用的是发布方 2026-10-06 上传的文件，三个分片共 78.9 GB）。每个 token 只读这张表的 16 行，以及每层 512 个专家中的 10 个，因此 TensorSharp
 能在放不下这个文件的机器上运行它，按 token 的需要从 SSD 读取这两部分。
 
 - **n-gram 表从不上传，也从不拷贝。** 在 GGML 后端上，它留在 GGUF 内存映射里，带随机访问提示

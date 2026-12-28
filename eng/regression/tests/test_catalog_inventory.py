@@ -149,16 +149,16 @@ class CatalogInventoryTests(unittest.TestCase):
         resolved = read_config(REPO / preset["config"], root, environ={})
         models = [file for file in resolved.files if file.option == "model"]
         self.assertEqual(3, len(models))
-        expected = [(10946624, "6584f289c808a486ac33aef20906774bcf6616785535c03b842072951e5112d2"),
-                    (49988981792, "a7cbafba2cbc1ccde484ed05e1bbeaef4d67e0924ef51cc8b8de18e62edb5586"),
-                    (24538827360, "ae757ff9347651adacc7746f137d8c29b51f25cf6bb27cd49086ef45bd8cc203")]
+        expected = [(10946618, "b0d883bb9464021f31074145af74bfc2aa2d4bf0cf506f26f6f5107f4ca6ce17"),
+                    (39196009888, "bddcd79634ccddbb2e0951345c73c6ae8bd7b12594f55a2a529474701757391e"),
+                    (28800138432, "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6")]
         for number, (file, (size, digest)) in enumerate(zip(models, expected), 1):
             self.assertEqual(f"Qwen3.8-Flash-Next-UD-IQ1_M-{number:05}-of-00003.gguf", file.path.name)
             self.assertEqual(root / "Qwen3.8-Flash-Next-GGUF", file.path.parent)
             self.assertEqual(size, preset["file_sizes"][file.path.name])
             self.assertEqual(digest, file.sha256)
             self.assertFalse(file.optional)
-        self.assertEqual(74538755776, sum(preset["file_sizes"][file.path.name] for file in models))
+        self.assertEqual(68007094938, sum(preset["file_sizes"][file.path.name] for file in models))
         projector, = [file for file in resolved.files if file.option == "mmproj"]
         self.assertTrue(projector.optional)
         self.assertEqual(907542944, preset["file_sizes"][projector.path.name])

@@ -200,6 +200,106 @@ public sealed class EarlierReleaseTests : IDisposable
         Assert.False(AgentAppHost.IsLoadedDraftOf(null, old, current));
     }
 
+    private static readonly CatalogEarlierRelease[] OldShards = { new("m-00001-of-00002.gguf", 700), new("m-00002-of-00002.gguf", 900) };
+
+    /// <summary>An entry of three shards, the last one under its old name, whose publisher cut two before.</summary>
+    private CatalogModel Sharded(params RangeServer[] servers)
+    {
+        string[] names = { "m-00001-of-00003.gguf", "m-00003-of-00003.gguf", OldShards[1].FileName };
+        CatalogModel model = _model with
+        {
+            Id = "sharded",
+            Files = names.Select((name, i) => new CatalogFile(i == 0 ? CatalogFileRole.Weights : CatalogFileRole.WeightsShard, name,
+                servers.Length == 0 ? "https://example.invalid/" + name : servers[i].Url, servers.Length == 0 ? 100 + i : servers[i].Body.Length,
+                servers.Length == 0 ? new string('0', 64) : Convert.ToHexStringLower(SHA256.HashData(servers[i].Body)))).ToArray(),
+            EarlierWeights = new[] { OldShards },
+        };
+        Directory.CreateDirectory(_store.DirectoryFor(model));
+        return model;
+    }
+
+    private string Put(CatalogModel model, string name, long bytes)
+    {
+        string path = Path.Combine(_store.DirectoryFor(model), name);
+        System.IO.File.WriteAllBytes(path, new byte[bytes]);
+        return path;
+    }
+
+    /// <summary>A set of shards counts as a whole: what is there of the earlier one never stands in for a shard of the current.</summary>
+    [Fact]
+    public void AnEarlierSetOfShardsServesInWholeAndIsNeverMixedWithTheCurrentOne()
+    {
+        CatalogModel model = Sharded();
+        Assert.Equal((InstallState.NotInstalled, model.TotalBytes), (_store.StateOf(model), _store.RemainingBytes(model)));
+
+        // The second old shard, under a name the current release uses too: neither the model nor any part of it.
+        string second = Put(model, OldShards[1].FileName, OldShards[1].Bytes);
+        Assert.Equal((InstallState.Partial, model.TotalBytes), (_store.StateOf(model), _store.RemainingBytes(model)));
+        Assert.Null(_store.WeightsPath(model));
+
+        string first = Put(model, OldShards[0].FileName, OldShards[0].Bytes);
+        Assert.Equal((InstallState.Installed, 0L), (_store.StateOf(model), _store.RemainingBytes(model)));
+        Assert.Equal(first, _store.WeightsPath(model));
+        Assert.Equal(new[] { first, second }, ModelStore.InstalledWeights(model, _store.DirectoryFor(model)));
+        Assert.True(model.IsWeightsName(Path.GetFileName(first)));
+        Assert.True(model.IsWeightsName(model.Weights.FileName));
+        Assert.False(model.IsWeightsName(Path.GetFileName(second)));
+
+        // A shard of the current release beside a complete earlier set changes nothing, and is not a reason to load it.
+        Put(model, model.Weights.FileName, model.Weights.Bytes);
+        Assert.Equal(first, _store.WeightsPath(model));
+        Put(model, OldShards[0].FileName, OldShards[0].Bytes - 1);
+        Assert.Equal(InstallState.Partial, _store.StateOf(model));
+        Assert.Equal(model.TotalBytes - model.Weights.Bytes, _store.RemainingBytes(model));
+    }
+
+    [Fact]
+    public async Task ADownloadOverAnIncompleteEarlierSetFetchesEveryShardAndThenRemovesTheOldOnes()
+    {
+        RangeServer[] servers = { new(Body(300, 3)), new(Body(400, 4)), new(Body(500, 5)) };
+        try
+        {
+            CatalogModel model = Sharded(servers);
+            string first = Put(model, OldShards[0].FileName, OldShards[0].Bytes);
+            // A partial file under the name both releases use may be the earlier one's: started over.
+            string shared = _store.PathFor(model, model.Files[2]);
+            await System.IO.File.WriteAllBytesAsync(ResumableDownloader.PartPath(shared), new byte[200]);
+            Assert.Equal(new[] { false, false, true }, model.Files.Select(model.ReplacesSameName));
+            Assert.Equal(1200, _store.RemainingBytes(model));
+            Assert.Equal(0, _store.SweepOrphanedModels(new[] { model }, Array.Empty<string>()));
+            Assert.True(System.IO.File.Exists(first));
+
+            await _store.DownloadAsync(model, null, CancellationToken.None);
+
+            Assert.Equal(_store.PathFor(model, model.Weights), _store.WeightsPath(model));
+            Assert.Equal("", Assert.Single(servers[2].RangeHeaders));
+            Assert.Equal(model.Files.Select(f => f.FileName).Order(StringComparer.Ordinal),
+                Directory.EnumerateFiles(_store.DirectoryFor(model)).Select(path => Path.GetFileName(path)!).Order(StringComparer.Ordinal));
+            for (int i = 0; i < servers.Length; i++)
+                Assert.Equal(servers[i].Body, await System.IO.File.ReadAllBytesAsync(_store.PathFor(model, model.Files[i])));
+        }
+        finally
+        {
+            foreach (RangeServer server in servers) server.Dispose();
+        }
+    }
+
+    /// <summary>The launch sweep takes an earlier set only once the current release is whole.</summary>
+    [Fact]
+    public void TheLaunchSweepTakesAnEarlierSetOnceTheCurrentOneIsWhole()
+    {
+        CatalogModel model = Sharded();
+        string first = Put(model, OldShards[0].FileName, OldShards[0].Bytes);
+        Put(model, OldShards[1].FileName, OldShards[1].Bytes);
+        Assert.Equal(0, _store.SweepOrphanedModels(new[] { model }, Array.Empty<string>()));
+        Assert.Equal(first, _store.WeightsPath(model));
+
+        foreach (CatalogFile file in model.Files) Put(model, file.FileName, file.Bytes);
+        Assert.Equal(OldShards[0].Bytes, _store.SweepOrphanedModels(new[] { model }, Array.Empty<string>()));
+        Assert.False(System.IO.File.Exists(first));
+        Assert.Equal(_store.PathFor(model, model.Weights), _store.WeightsPath(model));
+    }
+
     /// <summary>The names and sizes the catalog lists: a required file keeps its name, by which the engine and
     /// <see cref="ModelStore.WeightsPath"/> find it. An earlier release that has the current one's size too serves as it does
     /// (Qwen4's weights), and is listed for its partial files.</summary>
@@ -223,5 +323,22 @@ public sealed class EarlierReleaseTests : IDisposable
         }
         // Gemma 4 E2B's weights and projector, and Qwen4's trunk and draft.
         Assert.Equal(4, listed);
+    }
+
+    /// <summary>The sets the catalog lists are whole gguf-split sets, and none could be taken for the current release.</summary>
+    [Fact]
+    public void TheCatalogListsWholeEarlierSetsOfShards()
+    {
+        CatalogModel[] recut = ModelCatalog.BuiltIn.Where(model => model.EarlierWeights.Count > 0).ToArray();
+        Assert.Equal(new[] { "qwen3.8-flash-next-iq1m", "qwen3.8-flash-next-q2kxl" }, recut.Select(model => model.Id).Order());
+        foreach (CatalogModel model in recut)
+        {
+            foreach (CatalogEarlierRelease[] shards in model.EarlierWeights)
+            {
+                for (int i = 0; i < shards.Length; i++)
+                    Assert.EndsWith($"-{i + 1:D5}-of-{shards.Length:D5}.gguf", shards[i].FileName);
+                Assert.DoesNotContain(model.WeightFiles, file => shards.Any(shard => shard.FileName == file.FileName && shard.Bytes == file.Bytes));
+            }
+        }
     }
 }

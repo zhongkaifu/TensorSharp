@@ -19,7 +19,7 @@
     "root": "${modelRoot}/qwen3.8-flash-next-ista-q2_0",
     "headRoot": "${modelRoot}/qwen3.8-flash-next",
     "ista": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09",
-    "unsloth": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6"
+    "unsloth": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/f5d175de2cf7f720d45d6064019a81fcf056e986"
   },
 
   "backend": "cuda",

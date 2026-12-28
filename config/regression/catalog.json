@@ -4286,9 +4286,10 @@
       ],
       "layout": "moe",
       "file_sizes": {
-        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf": 10946624,
-        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf": 49979779296,
-        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf": 28878402944,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf": 10946618,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00004.gguf": 49732486272,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00004.gguf": 1037181344,
+        "Qwen3.8-Flash-Next-UD-Q2_K_XL-00004-of-00004.gguf": 28800138432,
         "mmproj-BF16.gguf": 907542944,
         "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf": 2786568256
       },
@@ -4387,16 +4388,16 @@
       ],
       "layout": "moe",
       "file_sizes": {
-        "Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf": 10946624,
-        "Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf": 49988981792,
-        "Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf": 24538827360,
+        "Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf": 10946618,
+        "Qwen3.8-Flash-Next-UD-IQ1_M-00002-of-00003.gguf": 39196009888,
+        "Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf": 28800138432,
         "mmproj-BF16.gguf": 907542944
       },
       "status": "configured",
       "notes": [
-        "Distinct UD-IQ1_M quantization: all three shard SHA256 values and exact sizes match the supplied local inventory identities at the pinned publisher revision. It is not an alias for UD-Q2_K_XL.",
-        "Trunk size is 74538755776 bytes; on-disk size does not establish residency or throughput. Full-resident planning remains conservative; explicit CPU MoE needs independent RAM/VRAM peak requirements.",
-        "MLX is refused by this architecture. Direct cuda is not automatically qualified for this quant: CudaMoe does not decode IQ1_M expert tensors and metadata-only verification does not reveal this mixed checkpoint's tensor layouts. Qualify those layouts before expanding this preset's backend matrix.",
+        "Distinct UD-IQ1_M quantization: all three shard SHA256 values and exact sizes are the publisher's metadata at the pinned revision. It is not an alias for UD-Q2_K_XL.",
+        "Trunk size is 68007094938 bytes; on-disk size does not establish residency or throughput. Full-resident planning remains conservative; explicit CPU MoE needs independent RAM/VRAM peak requirements.",
+        "MLX is refused by this architecture. Direct cuda is not automatically qualified for this quant: this upload's experts are Q2_0, IQ2_XXS, IQ2_S, IQ2_XS and IQ4_NL by its file headers, and no run on that backend has qualified the mixture. Qualify it before expanding this preset's backend matrix.",
         "Optional matching BF16 projector is required for image/video fixtures. No learned draft or offload policy is enabled by this config."
       ]
     },
