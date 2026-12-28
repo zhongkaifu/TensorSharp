@@ -2,7 +2,7 @@
 // Publisher revision, all shard sizes/hashes and optional projector verified from
 // metadata only; receipt: config/regression/source-pins.json. Trunk: 68,007,094,938 bytes.
 // This is the publisher's upload of 2026-11-13. The one before it has the same file names and other bytes: a complete
-// set of it keeps working here, but shards of the two must never stand together.
+// set of it keeps working here; a mixture of the two is refused at the load.
 // Set TENSORSHARP_MODELS to the parent of Qwen3.8-Flash-Next-GGUF to reuse that layout.
 // Full-resident planning will reject small machines. Explicit --cpu-moe requires
 // independently supplied RAM/VRAM peak budgets; paging throughput is not guaranteed.

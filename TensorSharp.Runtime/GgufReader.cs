@@ -192,7 +192,10 @@ namespace TensorSharp.Runtime
         /// <para>A missing sibling is a hard error: a partially loaded model would
         /// otherwise fail much later as a missing-tensor exception inside a model
         /// constructor, which reads as an unsupported architecture rather than as an
-        /// incomplete download.</para>
+        /// incomplete download. So are files that do not belong together: a publisher
+        /// replaces the files of a model under the names they had, and a download that
+        /// stopped before that goes on with the new ones. <c>split.tensors.count</c>
+        /// tells, which every file of a set carries.</para>
         /// </summary>
         private void OpenSiblingShards()
         {
@@ -247,17 +250,24 @@ namespace TensorSharp.Runtime
                 selfNo = 1;
             }
 
+            long held = Tensors.Count;
             for (int i = 2; i <= splitCount; i++)
             {
                 string shardPath = RequireShardPath(i);
                 var shard = new GgufFile(shardPath, isShard: true);
                 _shards.Add(shard);
+                held += shard.Tensors.Count;
                 foreach (var kv in shard.Tensors)
                 {
                     Tensors[kv.Key] = kv.Value;
                     _tensorOwner[kv.Key] = shard;
                 }
             }
+            uint declared = GetUint32("split.tensors.count", 0);
+            if (declared != 0 && held != declared)
+                throw new InvalidDataException(
+                    $"The {splitCount} files of {Path.Combine(dir, prefix)} hold {held} tensors, not the {declared} that the model has: " +
+                    "they come from different uploads of it. Delete all of them and download the model again.");
         }
 
         /// <summary>The file a tensor's bytes live in: a sibling shard, or this file.</summary>

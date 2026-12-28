@@ -118,6 +118,30 @@ public sealed class GgufSplitShardTests : IDisposable
         Assert.Contains("missing", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>The files of two uploads under the same names, as a download leaves them that stopped between the two: weights missing
+    /// (the second upload has more of them in its second file), or some twice. The count that every file carries tells.</summary>
+    [Theory]
+    [InlineData(1, 6, null)]
+    [InlineData(3, 6, null)]
+    [InlineData(1, 7, "hold 6 tensors, not the 7")]
+    [InlineData(2, 7, "hold 6 tensors, not the 7")]
+    [InlineData(3, 5, "hold 6 tensors, not the 5")]
+    public void FilesOfTwoUploadsAreRefused(int entry, int declared, string? refusal)
+    {
+        var fixture = WriteSplit(firstHasWeights: true, declared);
+        if (refusal == null)
+        {
+            using var file = new GgufFile(fixture.Paths[entry - 1]);
+            Assert.Equal(declared, file.Tensors.Count);
+            return;
+        }
+        var exception = Assert.Throws<InvalidDataException>(() => new GgufFile(fixture.Paths[entry - 1]));
+        Assert.Contains(refusal, exception.Message);
+        Assert.Contains("different uploads", exception.Message);
+        // (Nothing holds the files: what the message asks for works, on Windows too.)
+        Array.ForEach(fixture.Paths, File.Delete);
+    }
+
     [Fact]
     public void ShardLookingStandaloneFileDoesNotRedirectOrReadNeighbors()
     {
@@ -151,7 +175,7 @@ public sealed class GgufSplitShardTests : IDisposable
         Assert.Equal(path, Assert.Single(raw.FilePaths));
     }
 
-    private (string[] Paths, List<SyntheticGguf.Tensor>[] Tensors) WriteSplit(bool firstHasWeights)
+    private (string[] Paths, List<SyntheticGguf.Tensor>[] Tensors) WriteSplit(bool firstHasWeights, int declared = 0)
     {
         string[] paths = Enumerable.Range(1, 3)
             .Select(i => Path.Combine(_directory, $"checkpoint-{i:D5}-of-00003.gguf")).ToArray();
@@ -164,6 +188,7 @@ public sealed class GgufSplitShardTests : IDisposable
                 new U16 { Key = "split.no", V = (ushort)shard },
                 new SyntheticGguf.Str { Key = "fixture.header_padding", V = new string('x', 37 + shard * 193) },
             };
+            if (declared != 0) metadata.Add(new SyntheticGguf.U32 { Key = "split.tensors.count", V = (uint)declared });
             if (shard == 0)
             {
                 metadata.Add(new SyntheticGguf.Str { Key = "general.architecture", V = "muse-spark" });
