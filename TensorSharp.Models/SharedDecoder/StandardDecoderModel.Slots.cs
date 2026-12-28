@@ -56,7 +56,8 @@ namespace TensorSharp.Models
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
             public int DraftStart;                 // the draft layers attend to rows from here on
-            public int RopeDelta;                  // rotary position = KV index + this past a position table
+            public RopeOffset[] RopeOffsets = [];  // rotary position = KV index + the last one's delta past a position table (never written in place)
+            public int RopeDelta => DeltaOf(RopeOffsets);
             public int VerifyRows;                 // a batched verify's window, its recurrent states awaiting the commit
             public int DraftFollowed = -1;         // the draft layer holds the trunk's own rows through here (see DraftFollowReady)
             public bool Spare;                     // made ahead of a request (no recordings bind it yet), see ReplenishSpareSlot
@@ -393,7 +394,7 @@ namespace TensorSharp.Models
             Recurrent = _recurrentPrimary,
             DeviceDirty = _cacheDeviceDirty,
             DraftStart = _draftStart,
-            RopeDelta = _ropeDelta,
+            RopeOffsets = _ropeOffsets,
             DraftFollowed = _draftFollowed,
             DraftCarry = _draftCarry,
             ReplayCallStart = _replayCallStart,
@@ -412,7 +413,7 @@ namespace TensorSharp.Models
             _recurrentPrimary = slot.Recurrent;
             _cacheDeviceDirty = slot.DeviceDirty;
             _draftStart = slot.DraftStart;
-            _ropeDelta = slot.RopeDelta;
+            _ropeOffsets = slot.RopeOffsets;
             _draftFollowed = slot.DraftFollowed;
             _draftCarry = slot.DraftCarry;
             _replayCallStart = slot.ReplayCallStart;
@@ -888,7 +889,7 @@ namespace TensorSharp.Models
             pooled.Length = 0;
             pooled.DraftStart = 0;
             pooled.DraftFollowed = -1;
-            pooled.RopeDelta = 0;
+            pooled.RopeOffsets = [];
             pooled.VerifyRows = 0;
             pooled.StatesAhead = false;
             pooled.ReplaySkipped = null;

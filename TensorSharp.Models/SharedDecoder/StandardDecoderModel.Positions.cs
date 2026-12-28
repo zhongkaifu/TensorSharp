@@ -5,6 +5,8 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace TensorSharp.Models
 {
@@ -13,7 +15,8 @@ namespace TensorSharp.Models
     /// multi-axis rotary (Qwen-VL's interleaved M-RoPE), the (T, H, W) rows of a position table the
     /// prompt expander stages for the next forward. A media span occupies more KV rows than rotary
     /// positions, so past a table every row of the sequence rotates at KV index + a per-sequence
-    /// delta, which the slot carries (and checkpoints keep).
+    /// delta, which the slot carries (and checkpoints keep), with the rows from which each delta held:
+    /// a sequence cut back to before a span goes on with the delta from before it.
     /// </summary>
     public abstract partial class StandardDecoderModel
     {
@@ -21,9 +24,38 @@ namespace TensorSharp.Models
         /// M-RoPE), or null for scalar positions.</summary>
         protected virtual int[] RotarySections => null;
 
-        // The active sequence's rotary delta (see Slot.RopeDelta) and the table staged for the next forward.
-        private int _ropeDelta;
+        /// <summary>From KV index <paramref name="Row"/> on, text rotates at KV index + <paramref name="Delta"/>.</summary>
+        internal readonly record struct RopeOffset(int Row, int Delta);
+
+        // The active sequence's rotary deltas in row order (see Slot.RopeOffsets) and the table staged for the next forward.
+        private RopeOffset[] _ropeOffsets = [];
         private int[] _pendingPositionTable;
+
+        /// <summary>The delta of the rows to come; null (a model without its fields, in tests) and empty: 0.</summary>
+        private static int DeltaOf(RopeOffset[] offsets) => offsets is [.., var last] ? last.Delta : 0;
+
+        private int _ropeDelta => DeltaOf(_ropeOffsets);
+
+        /// <summary>The deltas that hold for the first <paramref name="rows"/> rows of a sequence with these.</summary>
+        private static RopeOffset[] OffsetsUpTo(RopeOffset[] offsets, int rows)
+            => offsets is [.., var last] && last.Row > rows ? offsets.Where(o => o.Row <= rows).ToArray() : offsets ?? [];
+
+        /// <summary>The deltas of a sequence that goes on from row <paramref name="start"/> with the <paramref name="rows"/> rows of a
+        /// position table: a new one from every text row (T = H = W) that no longer continues the last, and the one that holds
+        /// after the table's last row. (A cut never falls inside a media span: what a span's own rows say of it is not used.)</summary>
+        private static RopeOffset[] OffsetsAfter(RopeOffset[] offsets, ReadOnlySpan<int> table, int rows, int start)
+        {
+            var result = new List<RopeOffset>(OffsetsUpTo(offsets, start));
+            void Note(int row, int delta)
+            {
+                if (delta != (result.Count == 0 ? 0 : result[^1].Delta)) result.Add(new(row, delta));
+            }
+            for (int i = 0; i < rows; i++)
+                if (table[3 * i] == table[3 * i + 1] && table[3 * i] == table[3 * i + 2])
+                    Note(start + i, table[3 * i] - (start + i));
+            Note(start + rows, Qwen35RopePositions.DeltaAfterRows(table, rows, start + rows));
+            return result.ToArray();
+        }
 
         /// <summary>The active sequence's rotary delta (tests, diagnostics).</summary>
         internal int ActiveRopeDelta => _ropeDelta;
@@ -49,7 +81,7 @@ namespace TensorSharp.Models
             _pendingPositionTable = null;
             if (table != null && rows > 0 && table.Length >= 3 * rows)
             {
-                _ropeDelta = Qwen35RopePositions.DeltaAfterRows(table, rows, start + rows);
+                _ropeOffsets = OffsetsAfter(start == 0 ? [] : _ropeOffsets, table, rows, start);
                 if (table.Length > 3 * rows)
                     _pendingPositionTable = table[(3 * rows)..];   // the rest of a chunked prompt
                 if (!Qwen35RopePositions.IsScalarContinuation(table, rows, start, _ropeDelta))
@@ -57,7 +89,7 @@ namespace TensorSharp.Models
             }
             else if (start == 0)
             {
-                _ropeDelta = 0;
+                _ropeOffsets = [];
             }
             return TokenPositions.Contiguous(start, rows).WithRotary(_ropeDelta, null);
         }

@@ -864,7 +864,7 @@ namespace TensorSharp.Models
             oldest.Length = 0;
             oldest.DraftStart = 0;
             oldest.DraftFollowed = -1;
-            oldest.RopeDelta = 0;
+            oldest.RopeOffsets = [];
             oldest.VerifyRows = 0;
             oldest.StatesAhead = false;
             oldest.ReplaySkipped = null;

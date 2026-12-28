@@ -303,7 +303,7 @@ namespace TensorSharp.Models
             slot.Reached = source.Reached;   // (a ring is copied whole, cells in place)
             slot.DraftStart = source.DraftStart;
             slot.DraftFollowed = -1;   // the copy has no carry
-            slot.RopeDelta = source.RopeDelta;
+            slot.RopeOffsets = source.RopeOffsets;
             slot.ReplaySkipped = source.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
             if (direct)
             {
@@ -701,7 +701,7 @@ namespace TensorSharp.Models
                 writer.Write(slot.Reached);
             }
             else writer.Write(slot.Length);
-            writer.Write(slot.RopeDelta);
+            writer.Write(slot.RopeDelta);   // (of the last picture: a file holds none, only a public prefix goes to disk)
             if (HasRingCaches)
             {
                 foreach (Tensor t in FlatCaches(slot.K).Concat(FlatCaches(slot.V)))
@@ -884,7 +884,7 @@ namespace TensorSharp.Models
                             foreach (RecurrentState state in layer) state?.OnHostWritten();
                 slot.Length = length;
                 slot.Reached = Math.Max(length, reached);
-                slot.RopeDelta = ropeDelta;
+                slot.RopeOffsets = ropeDelta == 0 ? [] : [new(0, ropeDelta)];
                 slot.ReplaySkipped = skipped;
                 slot.DraftStart = length;   // the file holds no draft-layer rows
                 slot.DraftFollowed = -1;

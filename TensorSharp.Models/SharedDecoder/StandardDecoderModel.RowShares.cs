@@ -136,7 +136,7 @@ namespace TensorSharp.Models
                 var checkpoint = new Slot
                 {
                     K = slot.K, V = slot.V, Capacity = slot.Capacity, Length = slot.Length, Reached = slot.Reached, DraftStart = slot.DraftStart,
-                    DraftFollowed = -1, RopeDelta = slot.RopeDelta, SharesRows = true,
+                    DraftFollowed = -1, RopeOffsets = slot.RopeOffsets, SharesRows = true,
                     ReplaySkipped = slot.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null,
                     Recurrent = _anyRecurrent ? TakeCheckpointStates() : null,
                 };
@@ -579,7 +579,7 @@ namespace TensorSharp.Models
                 owner.Length = checkpoint.Length;
                 owner.Reached = checkpoint.Reached;   // (its states are the checkpoint's; no ring shares rows)
                 owner.DraftStart = checkpoint.DraftStart;
-                owner.RopeDelta = checkpoint.RopeDelta;
+                owner.RopeOffsets = checkpoint.RopeOffsets;
                 owner.ReplaySkipped = checkpoint.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
                 owner.DraftFollowed = -1;
                 owner.DraftCarry?.Dispose();

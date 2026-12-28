@@ -1168,7 +1168,7 @@ namespace TensorSharp.Models
             DropReplaysOf(_cacheK, _recurrentPrimary);
             _draftStart = 0;
             _draftFollowed = -1;
-            _ropeDelta = 0;
+            _ropeOffsets = [];
             _pendingPositionTable = null;
             _replaySkipped.Clear();
             _cacheSeqLen = 0;
@@ -1215,6 +1215,7 @@ namespace TensorSharp.Models
                 throw new NotSupportedException(
                     $"{Config.Architecture}: a {tokenCount}-token history's window reaches positions its row replay skipped.");
             TrimReplaySkipped(_replaySkipped, tokenCount);
+            _ropeOffsets = OffsetsUpTo(_ropeOffsets, tokenCount);
             NoteActiveRewind(tokenCount);
             base.TruncateKVCacheCore(tokenCount);
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
@@ -1386,7 +1387,7 @@ namespace TensorSharp.Models
             EnsureCacheCapacity(checked(start + seqLen));
             PrepareWrite(_cacheK, start);
             _forwardSw.Start();
-            int ropeDelta = _ropeDelta;
+            RopeOffset[] ropeOffsets = _ropeOffsets;
             Tensor hidden = null;
             try
             {
@@ -1463,7 +1464,7 @@ namespace TensorSharp.Models
             catch
             {
                 hidden?.Dispose();
-                _ropeDelta = ropeDelta;   // none of these rows ran: the next forward continues where the last one ended
+                _ropeOffsets = ropeOffsets;   // none of these rows ran: the next forward continues where the last one ended
                 throw;
             }
             finally
