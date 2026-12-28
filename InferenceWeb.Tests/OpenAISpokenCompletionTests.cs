@@ -72,6 +72,8 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
         public int DirectCalls;
         public override string Architecture => "lfm3";
         public override ISpeechOutputModel SpeechOutputModel { get; } = new OmniSpeaker();
+        public bool Hears;
+        public override bool IsAudioEncoderLoaded => Hears;
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> ChatStreamWithSkillsAsync(ChatSession session,
             List<ChatMessage> history, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken,
@@ -125,6 +127,28 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
         await new OpenAIChatAdapter(service, options, new UploadStoragePolicy(Path.Combine(_root, "uploads")), registry,
             null, new SessionWorkspaceManager(Path.Combine(_root, "workspaces")), NullLoggerFactory.Instance).ChatCompletionsAsync(context);
         return (service, context);
+    }
+
+    /// <summary>The listing names the routes a speaking model answers on: live conversations only where it hears too.</summary>
+    [Theory]
+    [InlineData(true, "/v1/realtime", "chat", "audio_output", "realtime")]
+    [InlineData(false, null, "chat", "audio_output")]
+    public void TheListingOfASpeakingModelNamesItsRoutes(bool hears, string realtime, params string[] capabilities)
+    {
+        string model = Path.Combine(_root, "hosted.gguf");
+        if (!File.Exists(model)) BackendFailureWarmupTests.WriteProbeGguf(model);
+        using var service = new ToolCallingService { Hears = hears };
+        service.LoadModel(model, null, "cpu");
+        var adapter = new OpenAIChatAdapter(service, ServerOptionsBuilder.Build(new[] { "--model", model, "--no-skills" }, _root),
+            new UploadStoragePolicy(Path.Combine(_root, "uploads")), new SkillRegistry(new SkillRegistryOptions { Roots = Array.Empty<string>() }),
+            null, new SessionWorkspaceManager(Path.Combine(_root, "workspaces")), NullLoggerFactory.Instance);
+
+        JsonElement listed = JsonSerializer.SerializeToElement(((IValueHttpResult)adapter.ListModels()).Value).GetProperty("data")[0];
+
+        Assert.Equal(capabilities, listed.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()));
+        JsonElement audio = listed.GetProperty("audio");
+        Assert.Equal(("/v1/audio/speech", realtime), (audio.GetProperty("speech_route").GetString(), audio.GetProperty("realtime_route").GetString()));
+        Assert.Equal(service.SpeechOutputModel.SpeechVoices, audio.GetProperty("voices").EnumerateArray().Select(v => v.GetString()));
     }
 
     private static string Body(DefaultHttpContext context) => Encoding.UTF8.GetString(((MemoryStream)context.Response.Body).ToArray());

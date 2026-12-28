@@ -116,10 +116,12 @@ public sealed partial class OpenAIChatAdapter
                     })
                     .ToList(),
             }];
-        // A model that speaks (its speech decoder loaded) says so: the chat modalities it serves and its voices.
+        // A model that speaks (its speech decoder loaded) says so: the chat modalities it serves, its voices, and whether it
+        // hears too, which is what a live conversation takes.
         if (data.Count > 0 && _svc.SpeechOutputModel is { HasSpeechOutput: true } speaker)
         {
-            data[0]["capabilities"] = new[] { "chat", "audio_output" };
+            bool converses = _svc.IsAudioEncoderLoaded;
+            data[0]["capabilities"] = converses ? new[] { "chat", "audio_output", "realtime" } : new[] { "chat", "audio_output" };
             data[0]["audio"] = new
             {
                 voices = speaker.SpeechVoices,
@@ -127,6 +129,7 @@ public sealed partial class OpenAIChatAdapter
                 modalities = new[] { new[] { "text" }, new[] { "text", "audio" }, new[] { "audio" } },
                 formats = new[] { "wav", "pcm16" },
                 speech_route = "/v1/audio/speech",
+                realtime_route = converses ? "/v1/realtime" : null,
             };
         }
         return Results.Json(new { @object = "list", data });
