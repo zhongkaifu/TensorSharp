@@ -780,22 +780,22 @@ runtime places them, so other models take the ones that fit them.
 ([switches](../env_var_feature_matrix.md)). A `q8_0` or `q4_0` cache keeps
 ggml's attention kernels: decoding was 4–11% slower with `q8_0`.
 
-`UD-Q4_K_XL` on the 48 GB M5 Pro, medians, temperature 0, thinking off, December 26, 2026. Each engine ran
+`UD-Q4_K_XL` on the 48 GB M5 Pro, medians, temperature 0, thinking off, December 26 and 27, 2026. Each engine ran
 alone. TensorSharp ran the [Metal preset](../../config/qwen4-35b-a3b.json) of each version, whose drafters
 differ ([below](#speculative-decoding-and-validation-limits)); Splash ran in its exact mode with the same
 GGUF file and incoai's drafter:
 
 |  | `0e0c7deee` | This version | Splash 1.9.1 |
 | --- | ---: | ---: | ---: |
-| Prompts of 0.5K / 2K / 8K tokens (tok/s) | 1,472 / 1,913 / 2,014 | 2,563 / 3,163 / 3,211 | 2,805 / 3,378 / 3,453 |
-| First token of a short prompt (ms) | 141 | 73 | 63 |
-| Decode: code / prose / Chinese (tok/s) | 96 / 67 / 61 | 150 / 95 / 85 | 180 / 111 / 100 |
-| Decode: an edit that repeats its input (tok/s) | 189 | 343 | 293 |
-| Decode behind an 8K document (tok/s) | 74 | 113 | 152 |
-| 4 / 8 / 16 requests at once, all together (tok/s) | 133 / 199 / 239 | 181 / 260 / 369 | 212 / 301 / 424 |
-| Four 16K prompts at once: median first token (s) | 37.6 | 13.7 | 12.5 |
-| 16 mixed requests at once: median time of one (s) | 20.2 | 4.90 | 5.03 |
-| 31 agent tasks: median time of one (s) | 7.64 | 3.26 | 3.04 |
+| Prompts of 0.5K / 2K / 8K tokens (tok/s) | 1,472 / 1,913 / 2,014 | 2,626 / 3,265 / 3,331 | 2,805 / 3,378 / 3,453 |
+| First token of a short prompt: code / prose / Chinese (ms) | 141 / 134 / 165 | 85 / 71 / 65 | 63 / 61 / 54 |
+| Decode: code / prose / Chinese (tok/s) | 96 / 67 / 61 | 152 / 95 / 85 | 180 / 111 / 100 |
+| Decode: an edit that repeats its input (tok/s) | 189 | 345 | 293 |
+| Decode behind an 8K document (tok/s) | 74 | 117 | 152 |
+| 4 / 8 / 16 requests at once, all together (tok/s) | 133 / 199 / 239 | 181 / 263 / 364 | 212 / 301 / 424 |
+| Four 16K prompts at once: median first token (s) | 37.6 | 12.9 | 12.5 |
+| 16 mixed requests at once: median time of one (s) | 20.2 | 5.11 | 5.03 |
+| 31 agent tasks: median time of one (s) | 7.64 | 3.01 | 3.04 |
 
 Seconds to the first token of one prompt of new English prose, December 27, 2026, one run of each:
 
@@ -809,8 +809,8 @@ Seconds to the first token of one prompt of new English prose, December 27, 2026
 
 These kernels also follow the file's weights more closely: ggml-metal's matrix kernels decode its Q4_K experts
 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore take another wording than those of earlier
-builds. Of 99 tasks (50 of them from GSM8K) 94 were solved, 95 by `0e0c7deee`
-and 94 by Splash, and the perplexity over 73,728 tokens of real text is 6.155 (6.166 before).
+builds. Of 99 tasks (50 of them from GSM8K) 96 were solved one at a time and 94 with four at once (`0e0c7deee`:
+95 and 95, Splash: 94 and 95), and the perplexity over 73,728 tokens of real text is 6.164 (6.166 before).
 
 ### A prompt's attention on `ggml_metal`
 

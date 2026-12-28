@@ -272,6 +272,8 @@ public partial class SpeculativeExecutionTests
             => requiredRows + VerifyPadding;
         public bool SupportsBatchedSpecLogits { get; set; }
         public bool DeclineSampledVerify { get; set; }
+        /// <summary>The token a sampled verify's rows all prefer; none by default.</summary>
+        public int? SampledWinner { get; set; }
         public bool SpecTrunkFollowsBoundCache => true;
         public void Start(string requestId, int length) => _lengths[requestId] = length;
         public int Length(string requestId) => _lengths[requestId];
@@ -315,6 +317,8 @@ public partial class SpeculativeExecutionTests
             if (DeclineSampledVerify) return false;
             // Every token is equally likely, making skipped RNG draws observable.
             Array.Clear(logits);
+            if (SampledWinner is { } winner)
+                for (int row = 0; row < tokens.Length; row++) logits[row * VocabSize + winner] = 9f;
             return TryBatchedSpecVerify(requestIds, positions, window, tokens, new int[tokens.Length], features);
         }
 
@@ -469,6 +473,54 @@ public partial class SpeculativeExecutionTests
         else
             Assert.Equal(1, model.BlockDraftCalls);
         Assert.Empty(model.ProtocolViolations);
+    }
+
+    /// <summary>A sampled row is drawn over its whole vocabulary, its last token too, and over no other row's: of two requests whose rows
+    /// all prefer one token, each goes on with it.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(VocabSize - 1)]
+    public void ASampledRowIsDrawnOverItsWholeVocabulary(int winner)
+    {
+        const int width = 4, promptLen = 6;
+        var model = new FakeBatchedSpeculativeModel
+        {
+            BlockDraftSize = width, SupportsBatchedSpecLogits = true, SampledWinner = winner, ResumesAfterGap = true, PrefillSelfCatchUp = true,
+            CarryOnDevice = true,
+        };
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = width, MaxDraftTokensExplicit = true,
+            GovernorDisabledForTests = true,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var work = new List<ScheduledSequenceWork>();
+        foreach (string id in new[] { "a", "b" })
+        {
+            var seq = new SequenceState(id, Enumerable.Range(1, promptLen).ToList(), 64, BlockSize,
+                new SamplingConfig { Temperature = 1f, TopK = 1, RepetitionPenalty = 1f, StopRepetition = false, Seed = 11 });
+            foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+            seq.AdvanceComputedTokens(promptLen);
+            seq.Status = SequenceStatus.Running;
+            seq.PendingDeviceToken = model.ExpectedNext(promptLen - 1);
+            seq.PendingDevicePosition = promptLen;
+            model.Start(id, promptLen);
+            work.Add(new(seq, 1, isNewAdmission: false, isPrefill: false));
+        }
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < 2; i++)
+        {
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.All(results, result => Assert.Null(result.Error));
+        }
+        Assert.Equal(2, verifies.Count);
+        int window = verifies[1].Window;
+        Assert.Equal([winner, winner], [verifies[1].Tokens[0], verifies[1].Tokens[window]]);   // the tokens each request's second step goes on from
     }
 
     /// <summary>

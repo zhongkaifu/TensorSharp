@@ -92,6 +92,7 @@ public sealed class PromptHeadTests : IDisposable
     [Theory]
     [InlineData(0, 100, new[] { 64, 36 })]      // the model asks for none
     [InlineData(64, 100, new[] { 64, 36 })]     // no less than a step
+    [InlineData(90, 100, new[] { 64, 36 })]     // more than the step has room for
     [InlineData(24, 24, new[] { 24 })]          // the whole prompt
     [InlineData(24, 25, new[] { 24, 1 })]
     public void APartThatIsNoneLeavesTheSchedulersSteps(int head, int prompt, int[] steps)
@@ -191,6 +192,7 @@ public sealed class PromptHeadTests : IDisposable
     /// part of its own.</summary>
     [Theory]
     [InlineData(20, new[] { 20, 64, 64, 52 }, new[] { 24, 64, 64, 28 })]
+    [InlineData(28, new[] { 28, 64, 64, 44 }, new[] { 24, 64, 64, 20 })]
     [InlineData(40, new[] { 24, 16, 64, 64, 32 }, new[] { 24, 64, 64, 8 })]
     public async Task ACheckpointsBoundaryAndTheFirstPart(int shared, int[] first, int[] behindIt)
     {
@@ -231,6 +233,7 @@ public sealed class PromptHeadTests : IDisposable
     [InlineData(500, 0, new[] { 500 })]
     [InlineData(1500, 300, new[] { 300, 1024, 176 })]        // a checkpoint at 300 tokens
     [InlineData(1500, 700, new[] { 64, 636, 800 })]
+    [InlineData(1174, 700, new[] { 64, 636, 474 })]          // (150 tokens past a whole step: the steps begin anew behind the checkpoint)
     public async Task Qwen4ReadsTheRowsBehindTheFirstPart(int prompt, int shared, int[] steps)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
