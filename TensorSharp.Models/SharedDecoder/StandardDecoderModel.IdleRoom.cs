@@ -374,7 +374,7 @@ namespace TensorSharp.Models
         /// <summary>
         /// Room for a copy of a kept state sized for <paramref name="capacityTokens"/> that a request is about to run on (a clone of
         /// <paramref name="keepKey"/>). The copy is tried whatever comes of it: one that finds no memory is declined
-        /// (<see cref="TryCloneRetainedCache(string, string, int)"/>).
+        /// (<see cref="TryCloneRetainedCache(string, string, int, int)"/>).
         /// </summary>
         private void MakeRoomForClone(int capacityTokens, string keepKey)
         {

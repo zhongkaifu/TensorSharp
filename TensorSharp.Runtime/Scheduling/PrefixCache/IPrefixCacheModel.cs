@@ -138,7 +138,8 @@ public interface IPrefixCacheModel
     }
 
     /// <summary>Clone: copy the payload into the request's private holder, settling a
-    /// device-dirty payload first. Donate: re-key payload → request. Neither binds.</summary>
+    /// device-dirty payload first (the rows behind the target are the model's to leave out). Donate: re-key payload → request.
+    /// Neither binds.</summary>
     bool TryMaterialize(in MaterializeRequest request);
 
     /// <summary>Admission rollback of a Donate: re-key request → payload (the holder was never bound).</summary>
@@ -166,11 +167,12 @@ public interface IPrefixCacheModel
     /// <paramref name="targetTokens"/> would allocate (the pre-clone budget check).</summary>
     ResourceVector EstimateCloneBytes(string payloadKey, int targetTokens);
 
-    /// <summary>Fit a request's prefill reservation before estimating and allocating a clone.
+    /// <summary>Fit a request's prefill reservation before estimating and allocating a clone that goes on from
+    /// <paramref name="targetTokens"/>.
     /// The returned hint is frozen for both operations; zero preserves the compact-clone policy.
     /// A positive result promises that materialization takes this reservation, so the caller
     /// skips its later PrepareForPrefill. This method is side-effect free and must not allocate cache storage.</summary>
-    int ResolveCloneReservationTokens(string payloadKey, int requiredContextTokens) => 0;
+    int ResolveCloneReservationTokens(string payloadKey, int targetTokens, int requiredContextTokens) => 0;
 
     /// <summary>Estimate the clone with the same fitted reservation passed to materialization.
     /// Families without reservation-aware clones keep their existing allocation policy.</summary>

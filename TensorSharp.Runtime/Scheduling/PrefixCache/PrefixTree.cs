@@ -431,7 +431,7 @@ internal sealed class PrefixTree
         Candidate a = EvaluateEndStates(r, plan, publicCap, waiting, ref clamps);
         Candidate b = EvaluatePages(r, plan, publicCap, ref clamps);
         Candidate c = EvaluateTruncation(r, plan, publicCap, Math.Max(a.Length, b.Length), waiting, ref clamps);
-        // A state cut back is copied whole, whatever part of it is reused: not for a few tokens more than what serves without it.
+        // A copy takes every token it serves, not only those it adds: not for a few more than what serves without it.
         // (Every chat's turn begins with the same ones behind the system prompt, so where conversations share their states each
         // new chat had copied the last one's.) A copy too short to be made, below, does not serve.
         if (c.IsValid && ResumabilityRules.IsClone(c.Mode) && c.Length - Math.Max(Serving(a), Serving(b)) < _options.MinCloneTokens)

@@ -41,6 +41,7 @@ public class CloneReservationTests
             Assert.Equal(!refuse, adopted);
             Assert.Equal(!refuse, request.PrefillReservationTaken);
             Assert.Equal(BatchExecutor.ResolvePrefillReservation(64, 100, model.MaxContextLength, generationCap), model.Requested);
+            Assert.Equal(16, model.Target);
             Assert.Equal(model.Requested - 1, model.Estimated);
             Assert.Equal(1, model.FitCalls);
             if (refuse)
@@ -72,11 +73,12 @@ public class CloneReservationTests
     }, 8), IPrefixCacheModel
     {
         internal bool RefuseClone;
-        internal int Requested, Estimated, FitCalls;
+        internal int Target, Requested, Estimated, FitCalls;
         internal List<MaterializeRequest> Materializations = new();
-        public int ResolveCloneReservationTokens(string key, int requiredContextTokens)
+        public int ResolveCloneReservationTokens(string key, int targetTokens, int requiredContextTokens)
         {
             FitCalls++;
+            Target = targetTokens;
             Requested = requiredContextTokens;
             return requiredContextTokens - 1;
         }

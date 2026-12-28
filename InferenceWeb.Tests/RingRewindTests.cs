@@ -153,6 +153,30 @@ public sealed class RingRewindTests : IDisposable
         Assert.True(actual.AsSpan().SequenceEqual(expected), $"{family} {route}: back to {right}: relL2 {RelL2(actual, expected):E2}");
     }
 
+    /// <summary>A copy that holds only the rows its request goes on from (<see cref="CloneOfAPartTests"/>) has them in the cells of the
+    /// state's ring, some of which later rows wrote over: it goes back no further than the state itself.</summary>
+    [Theory]
+    [InlineData("gemma4")]
+    [InlineData("gpt-oss")]
+    [InlineData("muse-glimmer")]
+    public void ACopyOfAPartGoesBackNoFurtherThanItsState(string family)
+    {
+        int[] told = Tokens(73, 1), edited = Tokens(4, 3);
+        const int right = 73 - Spare;
+        using StandardDecoderModel model = Open(family);
+        Run(model, "a", told, 0);
+        Assert.True(model.RetainSequenceCacheAs("a", "k"));
+        // (Asked for a part the state cannot go back to, it is a whole copy, which says so where it is cut back.)
+        Assert.False(((IPrefixCacheModel)model).TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "k", "none", 73, right - 1)));
+        Assert.True(model.TryCloneRetainedCache("k", "none", right - 1, 0));
+        Assert.False(model.TryRewindSequenceState("none", right - 1));
+        Assert.True(((IPrefixCacheModel)model).TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "k", "b", 73, right + 8)));
+        Assert.False(model.TryRewindSequenceState("b", right - 1));
+        Assert.True(model.TryRewindSequenceState("b", right));
+        Run(model, "fresh", told[..right], 0);
+        Assert.Equal(Run(model, "fresh", edited, right), Run(model, "b", edited, right));
+    }
+
     /// <summary>The model's own cache (a conversation outside the scheduler) keeps the same rule.</summary>
     [Theory]
     [InlineData("gemma4")]

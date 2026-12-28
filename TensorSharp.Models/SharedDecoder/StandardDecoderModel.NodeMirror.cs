@@ -32,7 +32,7 @@ namespace TensorSharp.Models
         private const int SlotOpRewind = TpControlModelFirst + 63;            // [vote, tokens, id]
         private const int SlotOpRetain = TpControlModelFirst + 64;            // [vote, id, key]
         private const int SlotOpDiscard = TpControlModelFirst + 65;           // [vote, reason, n, keys]
-        private const int SlotOpClone = TpControlModelFirst + 66;             // [vote, required, key, id]
+        private const int SlotOpClone = TpControlModelFirst + 66;             // [vote, target, required, key, id]
         private const int SlotOpRebind = TpControlModelFirst + 67;            // [vote, key, id]
         private const int SlotOpCaptureCopy = TpControlModelFirst + 68;       // [vote, id, key]
         private const int SlotOpCaptureCheckpoint = TpControlModelFirst + 69; // [vote, mayShare, id, key]
@@ -189,9 +189,9 @@ namespace TensorSharp.Models
                 }
                 case SlotOpClone:
                 {
-                    int required = r.Int();
+                    int target = r.Int(), required = r.Int();
                     string key = r.Str(), id = r.Str();
-                    RunSlotOp(vote, () => TryCloneRetainedCacheHere(key, id, required), op);
+                    RunSlotOp(vote, () => TryCloneRetainedCacheHere(key, id, target, required), op);
                     break;
                 }
                 case SlotOpRebind:

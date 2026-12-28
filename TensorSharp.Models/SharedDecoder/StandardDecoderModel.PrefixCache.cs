@@ -163,7 +163,8 @@ namespace TensorSharp.Models
         public ResourceVector EstimateCloneBytes(string payloadKey, int targetTokens, int requiredContextTokens)
         {
             if (!TryGetRetained(payloadKey, out Slot slot)) return default;
-            long bytes = CloneBytes(slot, Math.Max(targetTokens, requiredContextTokens));
+            // The cells of the slot it is made with (CopySlotCore), not its rows alone.
+            long bytes = CloneBytes(slot, AlignedSlotCapacity(Math.Max(FreshSlotTokens, Math.Max(CopiedRows(slot, targetTokens), requiredContextTokens))));
             bool host = SlotBytesAreHostMemory;
             return new ResourceVector { HostKv = host ? bytes : 0, DeviceKv = host ? 0 : bytes };
         }
@@ -179,14 +180,14 @@ namespace TensorSharp.Models
         /// the slot or the request waits with its prefix (<see cref="EnsureRoomForGrowth"/>), where a clone that found no room
         /// would be declined and the prompt read again.</para>
         /// </summary>
-        public int ResolveCloneReservationTokens(string payloadKey, int requiredContextTokens)
+        public int ResolveCloneReservationTokens(string payloadKey, int targetTokens, int requiredContextTokens)
         {
             if (requiredContextTokens <= 0 || SizesSlotsToRoom || !TryGetRetained(payloadKey, out Slot slot)) return 0;
-            int cells = ReservationCapacity(Math.Max(slot.Length, requiredContextTokens) + (long)BatchedSpecWindow(1));
+            int cells = ReservationCapacity(Math.Max(CopiedRows(slot, targetTokens), requiredContextTokens) + (long)BatchedSpecWindow(1));
             // (A pooled slot that holds them has its memory on the device; the cache's budget counts the clone like any other.)
             bool pooled = _slotPool?.Exists(p => p.Capacity >= cells && !p.DeviceCopiesDropped) == true;
             if (!pooled && AdmitsSlotsByDeviceMemory && SlotShortage(cells) > 0) return 0;
-            ResourceVector bytes = EstimateCloneBytes(payloadKey, slot.Length, cells);
+            ResourceVector bytes = EstimateCloneBytes(payloadKey, targetTokens, cells);
             foreach (ResourceClass cls in new[] { ResourceClass.HostKv, ResourceClass.DeviceKv })
                 if (bytes[cls] > 0 && QuerySpareBytes(cls) is >= 0 and var spare && bytes[cls] > spare) return 0;
             return cells;

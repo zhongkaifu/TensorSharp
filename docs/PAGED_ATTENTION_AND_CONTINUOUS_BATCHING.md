@@ -825,8 +825,10 @@ chooses.
 
 Each conversation still owns what it computes. What another one starts from is copied, never
 handed over, and the states of a conversation that has ended leave the cache in the same order as
-before. A request with a LoRA adapter neither reads nor leaves a state. One with explicit cache breakpoints reads as far as its
-last one and leaves states at them only, which the others read like any.
+before. The copy holds only the tokens that both have in common, however long the other conversation
+is. A request with a LoRA adapter neither reads nor leaves a state. One with explicit cache
+breakpoints reads as far as its last one and leaves states at them only, which the others read like
+any.
 
 **A state has to be there where the texts part.** A model that rewinds (attention only; a sliding
 window as far as its ring has rows to spare) goes back from the state at a prompt's end, and pages

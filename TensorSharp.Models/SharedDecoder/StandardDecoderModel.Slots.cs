@@ -1334,7 +1334,7 @@ namespace TensorSharp.Models
             if (_retainedSlots == null || string.IsNullOrEmpty(retainedKey) || string.IsNullOrEmpty(newRequestId)) return false;
             if (!_retainedSlots.TryGetValue(retainedKey, out Slot slot) || slot.K == null) return false;
             // A checkpoint over another slot's rows is never rebound: it is copied (nothing here may use up its rows' holder).
-            if (slot.SharesRows) return MaterializeShared(retainedKey, slot, newRequestId, donate: true, consumable: null, 0);
+            if (slot.SharesRows) return MaterializeShared(retainedKey, slot, newRequestId, donate: true, consumable: null, targetTokens: int.MaxValue, requiredContextTokens: 0);
             _slots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
             if (_slots.ContainsKey(newRequestId) || string.Equals(_activeKey, newRequestId, StringComparison.Ordinal)) return false;
             _slots.Add(newRequestId, slot);

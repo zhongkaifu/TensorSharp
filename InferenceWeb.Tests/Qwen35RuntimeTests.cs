@@ -3269,7 +3269,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.True(unified.TryForwardUnified(new[] { "done" }, new[] { prefix }, new[] { 0 }, new float[1][]));
         Assert.True(model.RetainSequenceCacheAs("done", "prefix"));
 
-        int cells = cache.ResolveCloneReservationTokens("prefix", wanted);
+        int cells = cache.ResolveCloneReservationTokens("prefix", prefix.Length, wanted);
         Assert.InRange(cells, asked, asked + 1024);
 
         // A slot made for the request, of the clones' size (its memory is theirs next): what they must answer. And another: the
@@ -3327,12 +3327,12 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.True(expected.AsSpan().SequenceEqual(Answer("grown")), "the grown slot answers as the slot made for the request");
 
         // No request, no reservation; nor for a state that is not kept.
-        Assert.Equal(0, cache.ResolveCloneReservationTokens("prefix", 0));
-        Assert.Equal(0, cache.ResolveCloneReservationTokens("gone", wanted));
+        Assert.Equal(0, cache.ResolveCloneReservationTokens("prefix", prefix.Length, 0));
+        Assert.Equal(0, cache.ResolveCloneReservationTokens("gone", prefix.Length, wanted));
 
         // The verify window past a reservation is part of it where that ends on a whole step too.
         Assert.True(asked > wanted);
-        Assert.True(cache.ResolveCloneReservationTokens("prefix", 1024) > 1024);
+        Assert.True(cache.ResolveCloneReservationTokens("prefix", prefix.Length, 1024) > 1024);
 
         // A device without the room, or a cache budget without it: as long as its rows. A pooled slot that holds them has the
         // device's room already; the budget counts the clone all the same (it was made at its whole size past the budget, which
@@ -3348,11 +3348,11 @@ public sealed class Qwen35RuntimeTests : IDisposable
         void AssertRoomDecides(bool withoutDeviceRoom)
         {
             memory = (1, 64 * gb);
-            Assert.Equal(withoutDeviceRoom ? cells : 0, cache.ResolveCloneReservationTokens("prefix", wanted));
+            Assert.Equal(withoutDeviceRoom ? cells : 0, cache.ResolveCloneReservationTokens("prefix", prefix.Length, wanted));
             memory = (64 * gb, 64 * gb);
             if (cache.EstimateCloneBytes("prefix", prefix.Length)[ResourceClass.HostKv] <= 0) return;
             model.HostMemorySpareForTests = () => 1;
-            Assert.Equal(0, cache.ResolveCloneReservationTokens("prefix", wanted));
+            Assert.Equal(0, cache.ResolveCloneReservationTokens("prefix", prefix.Length, wanted));
             model.HostMemorySpareForTests = () => 64 * gb;
         }
     }

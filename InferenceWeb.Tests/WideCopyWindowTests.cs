@@ -413,7 +413,7 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
         Assert.True(model.RetainSequenceCacheAs("done", "prefix"));
         // (1,000 tokens and a drafter's window fit into 1,024 cells, as the first step asks for: ASlotIsNoLargerForWideWindows.)
         Assert.Equal(64, ((IBatchedSpeculativeTarget)model).BatchedCopyWindow(1));
-        Assert.Equal(1024, ((IPrefixCacheModel)model).ResolveCloneReservationTokens("prefix", 1000));
+        Assert.Equal(1024, ((IPrefixCacheModel)model).ResolveCloneReservationTokens("prefix", 20, 1000));
     }
 
     /// <summary>The load times the wide windows with the others: 32 and 64 rows, the table reading 48 between them.</summary>
