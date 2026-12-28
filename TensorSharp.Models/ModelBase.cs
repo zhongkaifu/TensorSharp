@@ -800,9 +800,13 @@ namespace TensorSharp.Models
             Config.RecommendedSampling = RecommendedSampling.FromGgufMetadata(_gguf.Metadata);
         }
 
+        /// <summary>The operator's context length (MAX_CONTEXT, --max-context) is this model's. A decoder a family runs beside its
+        /// main one (Sophon-Realtime's talker) has a window of its own, which the option does not name.</summary>
+        protected virtual bool TakesConfiguredContext => true;
+
         protected int ResolveConfiguredContextLength(int fallback = 4096)
         {
-            int? explicitOverride = ReadConfiguredContextOverride();
+            int? explicitOverride = TakesConfiguredContext ? ReadConfiguredContextOverride() : null;
 
             string architecture = MetadataArchitecture
                 ?? Config?.Architecture
@@ -3336,7 +3340,12 @@ namespace TensorSharp.Models
         /// arriving while the engine is mid-batch races the engine's
         /// command buffer and aborts the process.
         /// </summary>
-        public object GpuComputeLock { get; } = new object();
+        public object GpuComputeLock { get; } = t_sharedGpuLock ?? new object();
+
+        /// <summary>The lock a model being constructed beside another on its devices takes as its own
+        /// (<see cref="ConstructOnSession"/>).</summary>
+        [ThreadStatic]
+        private static object t_sharedGpuLock;
 
         /// <summary>
         /// The lock a request's media preparation (image / audio decoding and the encoder forward)
@@ -4185,15 +4194,16 @@ namespace TensorSharp.Models
         /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
         /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/> does for the
         /// factory's families: a decoder a family builds itself beside its main one (Sophon-Realtime's talker) shares the
-        /// main one's allocator and devices.</summary>
-        internal static T ConstructOnSession<T>(BackendSession session, Func<T> construct) where T : ModelBase
+        /// main one's allocator and devices, and, given <paramref name="gpuLock"/>, its <see cref="GpuComputeLock"/>, so the
+        /// two never drive a device at once.</summary>
+        internal static T ConstructOnSession<T>(BackendSession session, Func<T> construct, object gpuLock = null) where T : ModelBase
         {
             ArgumentNullException.ThrowIfNull(session);
             ArgumentNullException.ThrowIfNull(construct);
-            BackendSession previous = t_creatingSession;
-            t_creatingSession = session;
+            (BackendSession previous, object previousLock) = (t_creatingSession, t_sharedGpuLock);
+            (t_creatingSession, t_sharedGpuLock) = (session, gpuLock);
             try { return construct(); }
-            finally { t_creatingSession = previous; }
+            finally { (t_creatingSession, t_sharedGpuLock) = (previous, previousLock); }
         }
 
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,

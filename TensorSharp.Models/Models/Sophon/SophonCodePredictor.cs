@@ -71,7 +71,7 @@ namespace TensorSharp.Models.Sophon
 
         /// <summary>The predictor in <paramref name="file"/> (<see cref="SophonCompanion.OpenTalker"/>) on
         /// <paramref name="allocator"/>'s executor (or <paramref name="executor"/>, a reference one in a test).</summary>
-        /// <param name="asQ8">Hold the layers' and heads' matrices as Q8_0 (else as F16, which holds the file's BF16 exactly).</param>
+        /// <param name="asQ8">Hold the layers' and heads' matrices as Q8_0 (else as F16, which keeps every bit of the file's BF16 above 6e-5).</param>
         internal static SophonCodePredictor Load(GgufFile file, IAllocator allocator, BackendType backend, bool asQ8, IGraphExecutor executor = null)
         {
             ArgumentNullException.ThrowIfNull(file);

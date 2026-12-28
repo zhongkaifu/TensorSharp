@@ -23,9 +23,13 @@ namespace TensorSharp.Models.Sophon
     {
         public const string ArchitectureId = "qwen3tts";
 
-        /// <summary>Positions a reply can take: the project's cap of 2000 frames (160 s) and the prompt. A longer reply is
-        /// spoken in segments, each a new context.</summary>
+        /// <summary>Frames a context can take: the project's cap (160 s). A longer reply is spoken in segments, each a new
+        /// context (<see cref="SophonSpeechText"/>).</summary>
         public const int MaxFrames = 2000;
+
+        /// <summary>The window the runtime serves: <see cref="MaxFrames"/> after the prompt, not the 32,768 positions the
+        /// decoder declares.</summary>
+        internal const int ContextLength = MaxFrames + 48;
 
         private readonly bool _asQ8;
 
@@ -40,6 +44,14 @@ namespace TensorSharp.Models.Sophon
             Config.VocabSize = (int)_gguf.GetUint32(ArchitectureId + ".vocab_size");
             InitializeQwen3(ArchitectureId);
         }
+
+        protected override bool TakesConfiguredContext => false;
+
+        /// <summary>The talker's file also holds its code predictor, its text embedding and projection and the voice encoder,
+        /// which other parts read (or nothing does): only the decoder is loaded here.</summary>
+        protected override bool ShouldLoadWeight(GgufTensorInfo info)
+            => (info.Name.StartsWith("blk.", StringComparison.Ordinal) || info.Name is "token_embd.weight" or "output.weight" or "output_norm.weight")
+                && base.ShouldLoadWeight(info);
 
         protected override string FingerprintExtras => $"|qwen3tts|rope={HeadWidth}";
 

@@ -280,7 +280,7 @@ namespace TensorSharp.Models.Sophon
             {
                 ["general.architecture"] = TalkerArchitecture,
                 [p + "block_count"] = Count("num_hidden_layers", 28),
-                [p + "context_length"] = Count("max_position_embeddings", 32768),
+                [p + "context_length"] = Math.Min(Count("max_position_embeddings", 32768), SophonTalkerModel.ContextLength),
                 [p + "embedding_length"] = Count("hidden_size", 2048),
                 [p + "feed_forward_length"] = Count("intermediate_size", 6144),
                 [p + "attention.head_count"] = Count("num_attention_heads", 16),

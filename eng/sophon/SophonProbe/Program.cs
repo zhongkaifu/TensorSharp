@@ -12,6 +12,10 @@
 //   predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]
 //                                        the talker's code predictor over REFDIR/NAME.hidden.npy and the captured first codes, N
 //                                        frames a call: how many greedy codes are the project's (NAME.codes.npy), and the times
+//   talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]
+//                                        the talker's decoder over the captured prompts and codes (teacher forced), N copies of the
+//                                        reply a step: its hidden rows and logits against NAME.hidden.npy and NAME.logits.npy, how
+//                                        often its greedy choice of the first code is the captured one's, and the times
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
@@ -33,6 +37,8 @@ switch (args[0])
         return Codec(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
     case "predictor" when args.Length >= 5:
         return Predictor(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
+    case "talker" when args.Length >= 5:
+        return Talker(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
     default:
         return Usage();
 }
@@ -47,7 +53,8 @@ static BackendType Backend(string name) => name switch
 static int Usage()
 {
     Console.Error.WriteLine("usage: SophonProbe ear EAR BACKEND OUTDIR WAV... [--reps N]\n       SophonProbe codec EAR BACKEND REFDIR NAME... [--chunk N] [--f16] [--reps N]\n" +
-        "       SophonProbe predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]");
+        "       SophonProbe predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]\n" +
+        "       SophonProbe talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]");
     return 2;
 }
 
@@ -243,6 +250,84 @@ static int Predictor(string earPath, BackendType backend, string reference, stri
             $"{Median(times)} a call, {predictor.Graph.LastNodeCount} nodes, {predictor.Graph.Builds} builds");
     }
     predictor.Dispose();
+    session.Release();
+    return 0;
+}
+
+static int Talker(string earPath, BackendType backend, string reference, string[] names)
+{
+    int batch = Option(ref names, "--batch", 1);
+    bool q8 = Flag(ref names, "--q8");
+    BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
+    SophonCompanion companion = SophonCompanion.Locate(earPath);
+    var load = Stopwatch.StartNew();
+    SophonTalkerModel talker = ModelBase.ConstructOnSession(session, () => new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), backend, q8), new object());
+    using GgufFile file = companion.OpenTalker();
+    using SophonTextRows text = SophonTextRows.Load(file, session.Allocator, backend);
+    using SophonCodePredictor predictor = SophonCodePredictor.Load(file, session.Allocator, backend, q8);
+    Console.WriteLine($"talker: loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
+    int width = talker.Config.HiddenSize, vocab = talker.Config.VocabSize;
+    foreach (string name in names)
+    {
+        using var info = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(reference, name + ".json")));
+        int[] ids = info.RootElement.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        int[] codes = ReadNpy<int>(Path.Combine(reference, name + ".codes.npy"), "<i4");
+        float[] prompt = ReadNpy<float>(Path.Combine(reference, name + ".prompt.npy"), "<f4"), expectedHidden = ReadNpy<float>(Path.Combine(reference, name + ".hidden.npy"), "<f4"),
+            expectedLogits = ReadNpy<float>(Path.Combine(reference, name + ".logits.npy"), "<f4");
+        float[][] rows = text.Rows(ids.Append(SophonCodes.TextEos).Append(SophonCodes.TextPad).ToArray());
+        // The prompt's last row is the first text token's and the codec bos.
+        float[] last = (float[])rows[0].Clone();
+        predictor.AddFirst(SophonCodes.Bos, last);
+        Console.WriteLine($"{name}: the prompt's last row, the first text token's: {Against(prompt.AsSpan(prompt.Length - width), last)}");
+        string[] requests = Enumerable.Range(0, batch).Select(i => $"{name}-{i}").ToArray();
+        var hidden = requests.Select(_ => new float[width]).ToArray();
+        var logits = new float[batch][];
+        int frames = codes.Length / 16, position = prompt.Length / width;
+        var prefill = new List<double>();
+        for (int r = 0; r < batch; r++)
+        {
+            var sw = Stopwatch.StartNew();
+            talker.EnsureSequenceSlot(requests[r], position + frames);
+            logits[r] = talker.Prefill(requests[r], prompt, hidden[r]);
+            prefill.Add(sw.Elapsed.TotalMilliseconds);
+        }
+        var times = new List<double>();
+        double worstHidden = 1, worstLogits = 0, sumHidden = 0;
+        int same = 0, compared = 0;
+        var seen = new List<int>();
+        var greedy = new TokenSampler(SophonCodes.Sampling(0f, 0));
+        for (int f = 0; f < frames; f++)
+        {
+            for (int r = 0; r < batch; r++)
+            {
+                double dot = 0, a = 0, b = 0;
+                for (int i = 0; i < width; i++) { double x = hidden[r][i], y = expectedHidden[f * width + i]; dot += x * y; a += x * x; b += y * y; }
+                double cosine = dot / Math.Sqrt(a * b);
+                worstHidden = Math.Min(worstHidden, cosine);
+                sumHidden += cosine;
+                if (f < expectedLogits.Length / vocab)
+                    for (int i = 1; i < 2048; i++) worstLogits = Math.Max(worstLogits, Math.Abs(logits[r][i] - expectedLogits[f * vocab + i]));
+                compared++;
+                SophonCodes.Allow(logits[r], f, mayEnd: f >= ids.Length - 1);
+                same += greedy.Sample(logits[r], seen) == codes[f * 16] ? 1 : 0;
+            }
+            seen.Add(codes[f * 16]);
+            var row = (float[])rows[Math.Min(f + 1, ids.Length + 1)].Clone();
+            predictor.AddFrame(codes.AsSpan(f * 16, 16), row);
+            var made = new float[batch][];
+            var sw = Stopwatch.StartNew();
+            if (!talker.TryForwardUnifiedRows(requests, requests.Select(_ => new[] { 0 }).ToArray(), requests.Select(_ => position + f).ToArray(),
+                    requests.Select(_ => row).ToArray(), requests.Select(_ => true).ToArray(), made, hidden))
+                throw new InvalidOperationException("the talker declined a step");
+            times.Add(sw.Elapsed.TotalMilliseconds);
+            logits = made;
+        }
+        foreach (string request in requests) talker.OnSequenceReleased(request);
+        times.RemoveRange(0, Math.Min(2, times.Count));
+        Console.WriteLine($"{name}: {frames} frames x {batch}: hidden rows' cosine {sumHidden / compared:F6} (least {worstHidden:F6}), logits within {worstLogits:E2}, " +
+            $"{same}/{compared} first codes as the project's; prompt {Median(prefill)}, {Median(times)} a step");
+    }
+    talker.Dispose();
     session.Release();
     return 0;
 }
