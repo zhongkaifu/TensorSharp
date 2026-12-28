@@ -23,6 +23,7 @@ namespace
     constexpr std::int64_t kLines = 64;               // the query heads of a tile, over one key/value head
     constexpr std::int64_t kShares = 32;              // the most shares of a row's cells (tsg_step_attn_merge)
     constexpr std::int64_t kShareCells = 128, kWideShareCells = 512, kWideThreadgroups = 40;
+    constexpr std::int64_t kListShare = 192;          // cells of a share of a row's list of blocks, or twice as many, and so on
     constexpr std::int64_t kWordCells = 32 * kBlock, kScoreBlocks = 64;   // of a word of a row's marks, and of a threadgroup's scores
     constexpr std::int64_t kWindow = std::int64_t(1) << 20;   // the most cells of a cache that rows see
     constexpr std::size_t kLanes = tsg::kMetalStepAttnLanes, kRows = kLanes * tsg::kMetalStepAttnRows;
@@ -33,28 +34,29 @@ namespace
     {
         std::uint32_t rows, heads, kv_heads, ld_q, ld_k, ld_v, ld_g, head, gated, turned;
         float eps, base, freq, amp, scale;
-        std::uint32_t share, ld_a, ask, kept, words;
+        std::uint32_t share, ld_a, ask, kept, words, listed_from, list_share;
     };
     struct Lane { std::uint64_t k, v, cells, index; std::uint32_t first, rows, capacity, pad; };
     struct Tile { std::uint16_t lane, first, rows, pad; };
     struct IndexArgs { std::uint32_t ratio, turned; float eps, base, freq, amp; };
     struct IndexLane { std::uint64_t cache, cells, positions; std::uint32_t first, rows, blocks, pad; };
-    static_assert(sizeof(Args) == 80 && sizeof(Lane) == 48 && sizeof(Tile) == 8 && sizeof(IndexArgs) == 24 && sizeof(IndexLane) == 40, "tsg_step_attn.metal");
+    static_assert(sizeof(Args) == 88 && sizeof(Lane) == 48 && sizeof(Tile) == 8 && sizeof(IndexArgs) == 24 && sizeof(IndexLane) == 40, "tsg_step_attn.metal");
     static_assert(kLanes * sizeof(Lane) <= 4096 && kLanes * sizeof(IndexLane) <= 4096 && kRows <= 4096, "a table goes in the encoder's own bytes");
 
-    // The first three for heads of 128, then for heads of 256, then both over rings, then both of a selection.
-    enum Kernel { PREP, TILES, MERGE, WIDE, RING = 2 * WIDE, SELECTED = 4 * WIDE, INDEX = 6 * WIDE, ASK, SCORE, MARK };
+    // In pairs, for heads of 128 and of 256: what every attention has, its tiles and their merge by what its rows see; then an index's own.
+    enum Kernel { PREP = 0, TILES = 2, RING_TILES = 4, SELECTED_TILES = 6, LISTED_TILES = 8, MERGE = 10, RING_MERGE = 12, INDEX = 14, ASK, SCORE, MARK };
 
     struct State
     {
         std::mutex mu;
         tsg::metal::Pipelines pipelines{ kWho, kTsgStepAttnSource,
-                                         { "tsg_step_attn_prep_128", "tsg_step_attn_tiles_128", "tsg_step_attn_merge_128",
-                                           "tsg_step_attn_prep_256", "tsg_step_attn_tiles_256", "tsg_step_attn_merge_256",
-                                           "tsg_step_attn_prep_128_ring", "tsg_step_attn_tiles_128_ring", "tsg_step_attn_merge_128_ring",
-                                           "tsg_step_attn_prep_256_ring", "tsg_step_attn_tiles_256_ring", "tsg_step_attn_merge_256_ring",
-                                           "tsg_step_attn_prep_128_selected", "tsg_step_attn_tiles_128_selected", "tsg_step_attn_merge_128_selected",
-                                           "tsg_step_attn_prep_256_selected", "tsg_step_attn_tiles_256_selected", "tsg_step_attn_merge_256_selected",
+                                         { "tsg_step_attn_prep_128", "tsg_step_attn_prep_256",
+                                           "tsg_step_attn_tiles_128", "tsg_step_attn_tiles_256",
+                                           "tsg_step_attn_tiles_128_ring", "tsg_step_attn_tiles_256_ring",
+                                           "tsg_step_attn_tiles_128_selected", "tsg_step_attn_tiles_256_selected",
+                                           "tsg_step_attn_tiles_128_listed", "tsg_step_attn_tiles_256_listed",
+                                           "tsg_step_attn_merge_128", "tsg_step_attn_merge_256",
+                                           "tsg_step_attn_merge_128_ring", "tsg_step_attn_merge_256_ring",
                                            "tsg_step_index_keys", "tsg_step_attn_ask", "tsg_step_attn_score", "tsg_step_attn_mark" },
                                          256, kSimd, "a step's attention runs as ggml's ops" };
         std::atomic<std::int64_t> nodes{0};
@@ -67,6 +69,16 @@ namespace
     // The cells of a share for a row that ends at `end`, from `share` on (tsg_step_attn_share), and the shares it then has.
     std::int64_t share_to(std::int64_t share, std::int64_t end) { while (share * kShares < end) share *= 2; return share; }
     std::int64_t shares_to(std::int64_t share, std::int64_t end) { share = share_to(share, end); return (end + share - 1) / share; }
+
+    // Where a selecting row ends that goes over the list of its own blocks instead of its sequence's cells: far enough that those cost more. In a
+    // product of sixteen lines a list has the query heads of its row alone, the sequence's cells those of as many rows as fit. The rule knows only
+    // the layer's shape and the row's own cell, so that a row's sums are the same beside any others.
+    std::int64_t listed_from(const tsg_metal_step_attn& a)
+    {
+        const std::int64_t group = a.heads / a.kv_heads, lines = (group + 15) / 16 * 16;
+        return a.kept > 0 ? a.kept * kBlock * lines / group * 5 / 4 + 1 : std::int64_t(UINT32_MAX);
+    }
+    std::int64_t list_cells(const tsg_metal_step_attn& a) { return (a.kept + 1) * kBlock; }
 
     // One past the last cell that each of the step's rows sees in this run, by its inputs, which are in place when it is encoded; empty
     // where the host cannot read them.
@@ -97,13 +109,15 @@ namespace
     struct Plan
     {
         std::int64_t rows = 0, group, tile_rows, share = kShareCells, shares = 0, cells = 1;   // shares: the most of a row; cells: up to the last that a row sees
-        std::vector<Tile> tiles;
+        std::int64_t listed = UINT32_MAX;   // where a row ends that goes by its list: none where the host does not know the rows' ends
+        std::vector<Tile> tiles, lists;     // lists: of one row each
 
         explicit Plan(const tsg_metal_step_attn& a, const std::vector<std::int64_t>& ends) : group(a.heads / a.kv_heads), tile_rows(kLines / group)
         {
             for (const auto& l : a.lanes) rows += l.cells->ne[0];
             for (const std::int64_t end : ends) cells = std::max(cells, end);
             if (ends.empty()) cells = a.window;
+            else listed = listed_from(a);
             if (wide(a))
                 while (share < kWideShareCells && uncut(a) * a.kv_heads * cells > kWideThreadgroups * share) share *= 2;
             if (ends.empty()) share = share_to(share, cells);   // whatever the rows' ends, their shares are of this size
@@ -112,8 +126,14 @@ namespace
                 for (const std::int64_t past = first + a.lanes[i].cells->ne[0]; first < past;)
                 {
                     const auto end = [&](std::int64_t row) { return ends.empty() ? cells : ends[static_cast<std::size_t>(row)]; };
+                    if (!ends.empty() && end(first) >= listed)
+                    {
+                        lists.push_back({ static_cast<std::uint16_t>(i), static_cast<std::uint16_t>(first++), 1, 0 });
+                        continue;
+                    }
                     std::int64_t n = 1;
-                    while (n < tile_rows && first + n < past && share_to(share, end(first + n)) == share_to(share, end(first))) n++;
+                    while (n < tile_rows && first + n < past && (ends.empty() || end(first + n) < listed)
+                           && share_to(share, end(first + n)) == share_to(share, end(first))) n++;
                     for (std::int64_t r = 0; r < n; r++) shares = std::max(shares, shares_to(share, end(first + r)));
                     tiles.push_back({ static_cast<std::uint16_t>(i), static_cast<std::uint16_t>(first), static_cast<std::uint16_t>(n), 0 });
                     first += n;
@@ -131,10 +151,11 @@ namespace
     };
 
     // The node's rows behind the output's, of heads * D floats each, with room for the rows wherever in the window they end: the queries as
-    // halves, the shares' sums and their tails of two floats, and for a selection the index queries as halves, the blocks' scores and marks.
+    // halves, the shares' sums and their tails of two floats, and for a selection the index queries as halves, the blocks' scores and marks and,
+    // where rows may end far enough, the lists.
     struct Room
     {
-        std::int64_t rows = 0, shares, words, queries, sums, tails, asks, scores, marks;
+        std::int64_t rows = 0, shares, words, queries, sums, tails, asks, scores, marks, lists;
         explicit Room(const tsg_metal_step_attn& a)
         {
             for (const auto& l : a.lanes) rows += l.cells->ne[0];
@@ -142,6 +163,8 @@ namespace
             const auto of = [&](std::int64_t share) { return std::min(kShares, (a.window + share - 1) / share); };
             const auto floats_in = [&](std::int64_t n) { return (n + width - 1) / width; };
             shares = !Plan::wide(a) ? of(kShareCells) : std::max(of(kWideShareCells), std::min(of(kShareCells), kWideThreadgroups / (Plan::uncut(a) * a.kv_heads) + 1));
+            const bool listed = a.kept > 0 && a.window >= listed_from(a);
+            if (listed) shares = std::max(shares, shares_to(kListShare, list_cells(a)));
             words = a.kept > 0 ? (a.window + kWordCells - 1) / kWordCells : 0;
             queries = (rows + 1) / 2;
             sums = shares * rows;
@@ -149,8 +172,9 @@ namespace
             asks = a.kept > 0 ? floats_in(rows * kIndexHeads * kIndexWidth / 2) : 0;
             scores = floats_in(rows * words * 32);
             marks = floats_in(rows * words);
+            lists = listed ? floats_in(rows * (a.kept + 1)) : 0;
         }
-        std::int64_t behind() const { return queries + sums + tails + asks + scores + marks; }
+        std::int64_t behind() const { return queries + sums + tails + asks + scores + marks + lists; }
     };
 
     void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
@@ -219,13 +243,15 @@ namespace
             if (a.ring && a.heads > 0) spans = bytes_of(a.spans, kWho);
         }
 
-        Args args(std::int64_t share, std::int64_t words = 0) const
+        Args args(std::int64_t share, std::int64_t words = 0, std::int64_t listed = UINT32_MAX) const
         {
             return { static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(a.heads), static_cast<std::uint32_t>(a.kv_heads), ld[Q], ld[K], ld[V], ld[GATES], head,
                      a.gated ? 1u : 0u, static_cast<std::uint32_t>(a.turned), a.eps, a.base, a.freq, a.amp, a.scale, static_cast<std::uint32_t>(share),
-                     ld[ASKS], ask, static_cast<std::uint32_t>(a.kept), static_cast<std::uint32_t>(words) };
+                     ld[ASKS], ask, static_cast<std::uint32_t>(a.kept), static_cast<std::uint32_t>(words), static_cast<std::uint32_t>(listed),
+                     static_cast<std::uint32_t>(share_to(kListShare, list_cells(a))) };
         }
-        int kernels() const { return (a.head_dim == 256 ? WIDE : 0) + (a.ring ? RING : a.kept > 0 ? SELECTED : 0); }
+        // A kernel for the node's heads.
+        int of(Kernel kernel) const { return kernel + (a.head_dim == 256 ? 1 : 0); }
 
         API_AVAILABLE(macos(13.0), ios(16.0))
         void bind_lanes(id<MTLComputeCommandEncoder> enc, NSUInteger at) const
@@ -248,7 +274,7 @@ namespace
         {
             using namespace tsg::metal;
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-            [enc setComputePipelineState:s.pipelines[kernels() + PREP]];
+            [enc setComputePipelineState:s.pipelines[of(PREP)]];
             for (int i = Q; i <= POSITIONS; i++) bind(enc, a.heads == 0 && i == Q ? in[K] : a.heads == 0 && i == Q_NORM ? in[K_NORM] : in[i], i);
             bind(enc, queries, 6);
             [enc setBytes:&args length:sizeof(args) atIndex:7];
@@ -257,9 +283,10 @@ namespace
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(a.heads + a.kv_heads), static_cast<NSUInteger>(rows), 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
         }
 
-        // The marks of the blocks that each row sees, over the first `last` cells: its index queries, the blocks' scores, the best of them.
+        // The marks of the blocks that each row sees, over the first `last` cells, or their list: its index queries, the blocks' scores, the best of them.
         API_AVAILABLE(macos(13.0), ios(16.0))
-        void select(State& s, ggml_metal_device_t dev, const Args& args, ggml_metal_buffer_id asks, ggml_metal_buffer_id scores, ggml_metal_buffer_id marks, std::int64_t last) const
+        void select(State& s, ggml_metal_device_t dev, const Args& args, ggml_metal_buffer_id asks, ggml_metal_buffer_id scores, ggml_metal_buffer_id marks,
+                    const ggml_metal_buffer_id* lists, std::int64_t last) const
         {
             using namespace tsg::metal;
             const Range asks_range = range_of(asks, halves(rows * kIndexHeads * kIndexWidth)), scores_range = range_of(scores, floats(rows * args.words * 32));
@@ -286,13 +313,16 @@ namespace
             [enc dispatchThreadgroups:MTLSizeMake(a.lanes.size(), static_cast<NSUInteger>(std::max<std::int64_t>(1, (last / kBlock + kScoreBlocks - 1) / kScoreBlocks)), 1)
                 threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>((most * kIndexHeads + 15) / 16) * kSimd, 1, 1)];
 
-            enc = node_encoder().next(dev, { scores_range }, { range_of(marks, floats(rows * args.words)) });
+            std::vector<Range> chosen{ range_of(marks, floats(rows * args.words)) };
+            if (lists != nullptr) chosen.push_back(range_of(*lists, floats(rows * (a.kept + 1))));
+            enc = node_encoder().next(dev, { scores_range }, chosen);
             [enc setComputePipelineState:s.pipelines[MARK]];
             bind(enc, scores, 0);
             bind(enc, marks, 1);
             [enc setBytes:&args length:sizeof(args) atIndex:2];
             bind_lanes(enc, 3);
             [enc setBytes:lane_of.data() length:lane_of.size() atIndex:4];
+            bind(enc, lists != nullptr ? *lists : marks, 5);   // written for the rows that go by them alone
             [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(4 * kSimd, 1, 1)];
         }
     };
@@ -305,17 +335,18 @@ namespace
         const Plan plan(a, row_ends(a));
         const Room room(a);
         const std::int64_t D = a.head_dim, width = a.heads * D, rows = plan.rows, words = a.kept > 0 ? (plan.cells + kWordCells - 1) / kWordCells : 0;
-        require(node->ne[0] == width && node->ne[1] == rows + room.behind() && plan.shares <= room.shares, "a step of other rows");
+        const std::int64_t by_list = plan.lists.empty() ? 0 : shares_to(kListShare, list_cells(a)), shares = std::max(plan.shares, by_list);
+        require(node->ne[0] == width && node->ne[1] == rows + room.behind() && shares <= room.shares, "a step of other rows");
         const Operands with(node, a);
-        const Args args = with.args(plan.share, words);
+        const Args args = with.args(plan.share, words, plan.listed);
 
         const ggml_metal_buffer_id out = bytes_of(node, kWho);
         std::int64_t next_row = rows;
         const auto behind = [&](std::int64_t n) { ggml_metal_buffer_id r = out; r.offs += floats(next_row * width); next_row += n; return r; };
         const ggml_metal_buffer_id queries = behind(room.queries), sums = behind(room.sums), tails = behind(room.tails), asks = behind(room.asks), scores = behind(room.scores),
-                                   marks = behind(room.marks);
+                                   marks = behind(room.marks), lists = behind(room.lists);
         const Range held = range_of(queries, halves(rows * width));
-        const std::vector<Range> parts{ range_of(sums, floats(plan.shares * rows * width)), range_of(tails, floats(plan.shares * rows * a.heads * 2)) };
+        const std::vector<Range> parts{ range_of(sums, floats(shares * rows * width)), range_of(tails, floats(shares * rows * a.heads * 2)) };
 
         std::vector<Range> writes = with.caches;
         writes.push_back(held);
@@ -323,38 +354,46 @@ namespace
 
         // Which cells a row sees: its own say it, or a ring's spans.
         const ggml_metal_buffer_id seen = a.ring ? with.spans : with.cells[0];
-        const Range seen_range = range_of(seen, ggml_nbytes(a.ring ? a.spans : a.lanes[0].cells)), marked = range_of(marks, floats(rows * words));
-        if (a.kept > 0) with.select(s, dev, args, asks, scores, marks, plan.cells);
+        const Range seen_range = range_of(seen, ggml_nbytes(a.ring ? a.spans : a.lanes[0].cells));
+        if (a.kept > 0) with.select(s, dev, args, asks, scores, marks, by_list > 0 ? &lists : nullptr, plan.cells);
         std::vector<Range> reads = with.caches;
         reads.push_back(held);
         reads.push_back(seen_range);
-        if (a.kept > 0) reads.push_back(marked);
+        if (a.kept > 0) reads.push_back(range_of(marks, floats(rows * words)));
+        if (by_list > 0) reads.push_back(range_of(lists, floats(rows * (a.kept + 1))));
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, parts);
-        [enc setComputePipelineState:s.pipelines[with.kernels() + TILES]];
         bind(enc, queries, 0);
         bind(enc, sums, 1);
         bind(enc, tails, 2);
         [enc setBytes:&args length:sizeof(args) atIndex:3];
         with.bind_lanes(enc, 4);
         bind(enc, seen, 6);
-        bind(enc, a.kept > 0 ? marks : queries, 7);   // read by a selection alone
-        // A tile's simdgroups: D / 128 for every 16 lines. As many tiles at a time as the encoder's own bytes hold.
-        std::int64_t most = 0;
-        for (const Tile& t : plan.tiles) most = std::max<std::int64_t>(most, t.rows);
-        const NSUInteger simdgroups = static_cast<NSUInteger>((most * plan.group + 15) / 16 * (D / 128));
-        [enc setThreadgroupMemoryLength:simdgroups * 2 * kSimd * 64 atIndex:0];
-        for (std::size_t from = 0; from < plan.tiles.size(); from += 512)
+        // Tiles over their cells in so many shares: a tile's simdgroups are D / 128 for every 16 lines, and as many tiles go at a time as the
+        // encoder's own bytes hold.
+        const auto over = [&](int kernel, const std::vector<Tile>& tiles, std::int64_t in, ggml_metal_buffer_id chosen)
         {
-            const std::size_t count = std::min<std::size_t>(512, plan.tiles.size() - from);
-            [enc setBytes:plan.tiles.data() + from length:count * sizeof(Tile) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(count, static_cast<NSUInteger>(a.kv_heads), static_cast<NSUInteger>(plan.shares)) threadsPerThreadgroup:MTLSizeMake(simdgroups * kSimd, 1, 1)];
-        }
+            if (tiles.empty()) return;
+            std::int64_t most = 0;
+            for (const Tile& t : tiles) most = std::max<std::int64_t>(most, t.rows);
+            const NSUInteger simdgroups = static_cast<NSUInteger>((most * plan.group + 15) / 16 * (D / 128));
+            [enc setComputePipelineState:s.pipelines[kernel]];
+            [enc setThreadgroupMemoryLength:simdgroups * 2 * kSimd * 64 atIndex:0];
+            bind(enc, chosen, 7);
+            for (std::size_t from = 0; from < tiles.size(); from += 512)
+            {
+                const std::size_t count = std::min<std::size_t>(512, tiles.size() - from);
+                [enc setBytes:tiles.data() + from length:count * sizeof(Tile) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(count, static_cast<NSUInteger>(a.kv_heads), static_cast<NSUInteger>(in)) threadsPerThreadgroup:MTLSizeMake(simdgroups * kSimd, 1, 1)];
+            }
+        };
+        over(with.of(a.ring ? RING_TILES : a.kept > 0 ? SELECTED_TILES : TILES), plan.tiles, plan.shares, a.kept > 0 ? marks : queries);   // what is chosen: read by a selection alone
+        over(with.of(LISTED_TILES), plan.lists, by_list, lists);
 
         reads = parts;
         reads.push_back(seen_range);
         if (a.gated) reads.push_back(range_of(with.in[Operands::GATES], ggml_nbytes(node->src[Operands::GATES])));
         enc = node_encoder().next(dev, reads, { range_of(out, floats(rows * width)) });
-        [enc setComputePipelineState:s.pipelines[with.kernels() + MERGE]];
+        [enc setComputePipelineState:s.pipelines[with.of(a.ring ? RING_MERGE : MERGE)]];
         bind(enc, sums, 0);
         bind(enc, tails, 1);
         bind(enc, with.in[a.gated ? Operands::GATES : Operands::Q], 2);
@@ -451,7 +490,7 @@ bool metal_step_attn_takes(const tsg_metal_step_attn& a)
     {
         if (!cells_of(l.cells)) return false;
         for (const ggml_tensor* c : { l.k, l.v })
-            if (c == nullptr || c->type != (a.ring ? GGML_TYPE_F32 : GGML_TYPE_F16) || !ggml_is_contiguous(c) || c->ne[0] != a.head_dim || c->ne[1] != l.k->ne[1]
+            if (c == nullptr || c->type != GGML_TYPE_F16 || !ggml_is_contiguous(c) || c->ne[0] != a.head_dim || c->ne[1] != l.k->ne[1]
                 || c->ne[2] != a.kv_heads || c->ne[3] != 1)
                 return false;
         if (l.k->ne[1] < l.cells->ne[0] || (a.ring && l.k->ne[1] != a.window)) return false;

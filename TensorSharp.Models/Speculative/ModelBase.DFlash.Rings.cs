@@ -221,8 +221,9 @@ namespace TensorSharp.Models
 
         /// <summary>A graph on the device wrote rows <paramref name="startPos"/> .. + <paramref name="n"/> of
         /// <paramref name="requestId"/>'s ring (null: the bound ring): its frontier and valid run, as the injects record
-        /// theirs (<see cref="NoteDFlashRingWrite"/>), and its host copy behind; the bound ring is left as it was.</summary>
-        private protected void NoteDFlashRingWriteOf(string requestId, int startPos, int n, bool carried = false, bool holdsCarry = false)
+        /// theirs (<see cref="NoteDFlashRingWrite"/>, with the rows a verify has <paramref name="written"/> past the n it kept), and
+        /// its host copy behind; the bound ring is left as it was.</summary>
+        private protected void NoteDFlashRingWriteOf(string requestId, int startPos, int n, bool carried = false, bool holdsCarry = false, int written = 0)
         {
             DFlashRing previous = null;
             if (requestId != null && _hasDFlash && _dflashRingK != null)
@@ -231,7 +232,7 @@ namespace TensorSharp.Models
                 previous = _dflashActiveRing;
                 BindDFlashRing(requestId);
             }
-            NoteDFlashRingWrite(startPos, n);
+            NoteDFlashRingWrite(startPos, n, written);
             // The write also left its last row's features in the ring's carry (a followed prompt's step).
             if (carried)
                 _dflashRingCarryEnd = startPos + n;
@@ -470,8 +471,7 @@ namespace TensorSharp.Models
         private protected virtual void OnDFlashRingDisposing(Tensor[] ringK) { }
 
         /// <summary>The device bytes of one ring (each draft layer's K and V) and its carry.</summary>
-        private long DFlashRingBytes => _dflash == null ? 0
-            : 2L * _dflash.NumLayers * _dflash.NumKVHeads * _dflashRingRows * _dflash.HeadDim * sizeof(float) + (long)_dflash.FeatureSize * sizeof(float);
+        private long DFlashRingBytes => _dflash == null ? 0 : DFlashRingTensorBytes + (long)_dflash.FeatureSize * sizeof(float);
 
         /// <summary>The drafter rings on the device (the model's own and the pooled ones) and their bytes (diagnostics).</summary>
         private protected (int Rings, long Bytes) DFlashRingHoldings
@@ -538,17 +538,20 @@ namespace TensorSharp.Models
 
         private DFlashRing AllocateDFlashRing()
         {
-            var cfg = _dflash;
-            var ring = new DFlashRing { K = new Tensor[cfg.NumLayers], V = new Tensor[cfg.NumLayers] };
-            for (int il = 0; il < cfg.NumLayers; il++)
+            (Tensor[] k, Tensor[] v) = NewDFlashRingTensors();
+            return new DFlashRing { K = k, V = v };
+        }
+
+        /// <summary>Tests: what a ring keeps its rows as, the bytes it is counted as, and those of its tensors and its carry.</summary>
+        internal (DType Type, long Counted, long Held) DFlashRingBytesForTests
+        {
+            get
             {
-                ring.K[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
-                ring.V[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
-                // Finite bytes for the same reason as the model's ring (see LoadDFlashDraftWeights).
-                Ops.Fill(ring.K[il], 0f);
-                Ops.Fill(ring.V[il], 0f);
+                long held = (long)_dflash.FeatureSize * sizeof(float);
+                foreach (Tensor[] tensors in new[] { _dflashRingK, _dflashRingV })
+                    foreach (Tensor t in tensors) held += t.ElementCount() * t.ElementType.Size();
+                return (_dflashRingK[0].ElementType, DFlashRingBytes, held);
             }
-            return ring;
         }
 
         /// <summary>Tests: the rows of the drafter's KV ring.</summary>
@@ -569,7 +572,9 @@ namespace TensorSharp.Models
 
             float[] Gather(Tensor ring)
             {
-                float[] all = ring.GetElementsAsFloat(kvHeads * rows * hd);
+                float[] all = new float[kvHeads * rows * hd];
+                if (ring.ElementType == DType.Float32) all = ring.GetElementsAsFloat(all.Length);
+                else unsafe { fixed (float* to = all) TensorComputePrimitives.F16ToF32(to, GetHalfPtrForRead(ring), all.Length); }
                 var context = new float[(long)count * kvHeads * hd];
                 for (int i = 0; i < count; i++)
                     for (int h = 0; h < kvHeads; h++)

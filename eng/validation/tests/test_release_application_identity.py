@@ -4,7 +4,6 @@ import importlib.util
 import io
 import json
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import unittest
@@ -23,7 +22,6 @@ def load(name):
 
 
 runner = load('run-release-profile')
-prepare = load('prepare-release-application-manifest')
 
 
 class ApplicationIdentityTests(unittest.TestCase):
@@ -117,26 +115,6 @@ class ApplicationIdentityTests(unittest.TestCase):
         self.assertEqual(reads, [self.build])
         with self.assertRaisesRegex(ValueError, 'Managed build manifest SHA256 mismatch'):
             self.check()
-
-    def test_peer_mismatch_cannot_publish_manifest(self):
-        peer = self.root / 'peer'
-        shutil.copytree(self.app, peer)
-        (peer / 'libGgmlOps.so').write_bytes(b'candidate')
-        output = self.root / 'paired.json'
-        args = ['prepare-release-application-manifest.py', '--application', str(self.app),
-                '--peer', str(peer), '--managed-build', str(self.build),
-                '--managed-build-sha256', self.build_sha, '--output', str(output)]
-        with mock.patch.object(sys, 'argv', args):
-            prepare.main()
-        original = output.read_bytes()
-        with mock.patch.object(sys, 'argv', args), self.assertRaises(FileExistsError):
-            prepare.main()
-        self.assertEqual(output.read_bytes(), original)
-        (peer / 'Dependency.dll').write_bytes(b'changed dependency')
-        args[-1] = str(self.root / 'rejected.json')
-        with mock.patch.object(sys, 'argv', args), self.assertRaisesRegex(ValueError, 'Comparison peer differs'):
-            prepare.main()
-        self.assertFalse((self.root / 'rejected.json').exists())
 
     def test_prelaunch_drift_stops_before_starting_any_process(self):
         args = self.args()

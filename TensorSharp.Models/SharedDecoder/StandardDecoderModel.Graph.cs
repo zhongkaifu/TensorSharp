@@ -667,6 +667,9 @@ namespace TensorSharp.Models
             /// sequence's rows are decode rows or drafted tokens, none a prompt's. Its program carries
             /// <see cref="GraphProgram.RowSteps"/>.</summary>
             public bool RowSteps { get; init; }
+            /// <summary>A verify window of more than <see cref="SmallChunkRows"/> rows (a long copy of the context): its rows are decode
+            /// rows, as a narrower window's are, not a prompt chunk's (<see cref="DecodeRowsTakeQ8Fp4Activations"/>).</summary>
+            public bool WideVerify { get; init; }
 
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
@@ -677,7 +680,7 @@ namespace TensorSharp.Models
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
                 + (PromptChunks ? ":p" : "")
                 + (PackedEmbedding != null ? ":e" : "")
-                + (RowSteps ? ":r" : "");
+                + (RowSteps ? ":r" : "") + (WideVerify ? ":w" : "");
 
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
             public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => this with { FollowDFlash = plan };
@@ -705,6 +708,10 @@ namespace TensorSharp.Models
         /// <summary>The program being traced is a decode step or verify window (<see cref="GraphRequest.RowSteps"/>), for
         /// <see cref="GraphStep"/>'s constructor: set by <see cref="TryRunGraphStepCore"/> around its step.</summary>
         private bool _tracingRowSteps;
+
+        /// <summary>The program being traced is a verify window of more than <see cref="SmallChunkRows"/> rows
+        /// (<see cref="GraphRequest.WideVerify"/>), set like <see cref="_tracingRowSteps"/>.</summary>
+        private bool _tracingWideVerify;
 
         /// <summary>Tests: no step marks its attention as a prompt chunk's (the programs as they were before the mark).</summary>
         internal bool PromptChunkMarksDisabledForTests { get; set; }
@@ -768,7 +775,7 @@ namespace TensorSharp.Models
         /// Whether a step of <paramref name="counts"/> rows a sequence asks ggml for 8-bit activations on its FP4 (NVFP4 and
         /// MXFP4) products whatever <c>--nvfp4-prompt-activations</c> says: on ggml_cuda, a step whose every sequence has at
         /// most <see cref="SmallChunkRows"/> rows (decode rows, verify windows up to a block drafter's 16, a prompt's short last
-        /// chunk).
+        /// chunk), and a verify window of more (<paramref name="wideVerify"/>, <see cref="GraphRequest.WideVerify"/>).
         /// <para>
         /// ggml-cuda quantizes a product of up to 8 rows to 8 bits (its matvec, MMVQ) and, on GPUs with FP4 tensor cores, one
         /// of more rows to the weight's own FP4 format (its MMQ: NVFP4, or MXFP4 for gpt-oss's experts) unless asked otherwise.
@@ -784,8 +791,8 @@ namespace TensorSharp.Models
         /// unchanged (within 1%).
         /// </para>
         /// </summary>
-        internal static bool DecodeRowsTakeQ8Fp4Activations(BackendType backend, int[] counts)
-            => backend == BackendType.GgmlCuda && counts is { Length: > 0 } && Array.TrueForAll(counts, c => c <= SmallChunkRows);
+        internal static bool DecodeRowsTakeQ8Fp4Activations(BackendType backend, int[] counts, bool wideVerify = false)
+            => backend == BackendType.GgmlCuda && counts is { Length: > 0 } && (wideVerify || Array.TrueForAll(counts, c => c <= SmallChunkRows));
 
         /// <summary>Drop replayable graphs: a bound cache or state was reallocated, freed, or
         /// rewritten on the host, so their device bindings may be stale.</summary>
@@ -1981,10 +1988,10 @@ namespace TensorSharp.Models
         private bool TryRunGraphStepCore(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
-            bool outer = _tracingRowSteps;
-            _tracingRowSteps = request.RowSteps;
+            (bool outer, bool outerWide) = (_tracingRowSteps, _tracingWideVerify);
+            (_tracingRowSteps, _tracingWideVerify) = (request.RowSteps, request.WideVerify);
             try { return TryRunGraphStepTraced(hidden, slots, first, counts, starts, request, out result); }
-            finally { _tracingRowSteps = outer; }
+            finally { (_tracingRowSteps, _tracingWideVerify) = (outer, outerWide); }
         }
 
         private bool TryRunGraphStepTraced(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
@@ -6315,7 +6322,7 @@ namespace TensorSharp.Models
                 bool nativeFp4Batch = model.UseNativeFp4BatchedDecode && !model._rankGraphs && model._mesh.Stages == 1 &&
                     decode && !snapshots && rows == counts.Length && rows is >= 9 and <= 16;
                 if (model.Q8Fp4ActivationsOnGgml || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml &&
-                    DecodeRowsTakeQ8Fp4Activations(model._backend, counts)))
+                    DecodeRowsTakeQ8Fp4Activations(model._backend, counts, model._tracingWideVerify)))
                 {
                     MarkQ8Nvfp4Activations();
                     MarkQ8Mxfp4Activations();

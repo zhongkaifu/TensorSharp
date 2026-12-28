@@ -37,12 +37,13 @@ namespace TensorSharp.Runtime
         // and the tag into held streams; the longest came deep in a tool loop, where each
         // round reasons about the rounds before it. Known gap: behind TensorAgent's
         // 12-tool system prompt tool rounds reason longer, and 4 of 39 closes logged there
-        // came at 2212-3064 characters, past this window, so they still leak. The price is paid by clients that
-        // cannot take text back (the OpenAI, Ollama and Responses streams, the CLI): an
-        // ordinary answer longer than this shows its first character only once this much
-        // has been generated, about 500 tokens or 30 s at the 8B's 16 tok/s and 100 s at
-        // 5 tok/s; their streams send keep-alives meanwhile (StreamKeepAlive), or a proxy's
-        // idle timeout closes them. Clients that can take text back are not held.
+        // came at 2212-3064 characters, past this window, so they still leak. Clients that
+        // cannot take text back (the OpenAI, Ollama, Anthropic and Responses streams, the CLI) wait
+        // for a reply that opens like reasoning only (NemotronOutputParser.OpensLikeReasoning): it
+        // shows its first character once it is decided, at the latest after this much, about 500
+        // tokens or 30 s at the 8B's 16 tok/s and 100 s at 5 tok/s; the streams send keep-alives
+        // meanwhile (StreamKeepAlive), or a proxy's idle timeout closes them. Every other reply
+        // streams from its first word. Clients that can take text back are not held.
         internal const int NemotronHStrayReasoningWindow = 2048;
 
         // The same for LFM3 (ChatTemplate.IsLfm3ThinkingOffTemplate). With thinking off,
@@ -398,6 +399,7 @@ namespace TensorSharp.Runtime
                 PreferOwnRenderer = _ => true,
                 CreateOutputParser = () => new HarmonyOutputParser(),
                 OutputParserAlwaysRequired = true,
+                RepliesOpenWithHeader = true,
                 GrammarActivationTrigger = "final<|message|>",
                 // GPT-OSS reasons in the analysis channel first whether or not the
                 // request asked for thinking, and the final channel opens with exactly
@@ -474,6 +476,7 @@ namespace TensorSharp.Runtime
                 RendersAssistantReasoning = true,
                 CreateOutputParser = () => new Inkling2OutputParser(),
                 OutputParserAlwaysRequired = true,
+                RepliesOpenWithHeader = true,
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = ChatTemplate.Inkling2EndMessage + ChatTemplate.Inkling2MessageModel + ChatTemplate.Inkling2ContentText,
                 ThinkingBudgetToolTransitionText = ChatTemplate.Inkling2EndMessage + ChatTemplate.Inkling2MessageModel,
@@ -493,6 +496,7 @@ namespace TensorSharp.Runtime
                     "Muse Spark requires a compatible embedded GGUF chat template; refusing a generic chat-format fallback."),
                 TemplateEscapesControlTokens = true,
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                RepliesOpenWithHeader = true,
                 DirectAnswerGenerationSuffix = " to=user<|message|>",
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = "<|eom|><|start|>assistant to=user<|message|>",
@@ -516,6 +520,7 @@ namespace TensorSharp.Runtime
                 Id = "muse-glimmer",
                 Architectures = new[] { "muse-glimmer", "muse_glimmer" },
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                RepliesOpenWithHeader = true,
                 DirectAnswerGenerationSuffix = " to=user<|message|>",
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = "<|eom|><|start|>assistant to=user<|message|>",
@@ -562,6 +567,7 @@ namespace TensorSharp.Runtime
                 TypedMediaParts = MuseVideoFrames.TypedParts,
                 CapsVideoFrames = true,
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                RepliesOpenWithHeader = true,
                 // A reasoning message, opened and closed, before the answer's header. Opened at the answer alone, the released
                 // INT4 checkpoint often repeats one sentence to the end, or only echoes the question, under greedy sampling
                 // (5 of 6 essays, in llama.cpp 4 to 5 of 6; also ordinary chat turns). None of these does with this prompt,

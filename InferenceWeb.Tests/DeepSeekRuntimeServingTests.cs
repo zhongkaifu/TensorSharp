@@ -1003,13 +1003,44 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         foreach (int cells in new[] { 1024, 4096 })
         {
             long filled = model.CacheZeroFillBytes;
-            Assert.True(model.TryCloneRetainedCache("shared", $"clone-{cells}", cells));
+            Assert.True(model.TryCloneRetainedCache("shared", $"clone-{cells}", prompt.Length, cells));
             filled = model.CacheZeroFillBytes - filled;
             Assert.Equal(cells, model.SlotCapacityForTests($"clone-{cells}"));
             kept.Add(model.SlotCacheTensorsForTests($"clone-{cells}").Sum(t => t.Storage.ByteLength) - filled);
         }
         Assert.True(kept[0] > 0);
         Assert.Equal(kept[0], kept[1]);
+    }
+
+    /// <summary>A copy that is to go on from a part of a state holds the rows of that part alone, and the compressors' and the token history's
+    /// rings whole, where the part's positions have cells of their own: it answers as the whole copy that was cut back. It computes the rows
+    /// behind the part itself, so it goes back among them, though YOCO skipped those positions in the state it was taken from.</summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void ACopyOfAPartAnswersAsTheWholeOneCutBack(string executor)
+    {
+        using var _ = KvF16();
+        int[] told = Tokens(900, 0x3C6EF372u), tail = Tokens(240, 0x510E527Fu);
+        using StandardDecoderModel model = Create("v41", BackendOf(executor), yoco: true);
+        float[] Run(string id, int[] tokens, int start)
+        {
+            var logits = new float[1][];
+            Assert.True(model.TryForwardUnified(new[] { id }, new[] { tokens }, new[] { start }, logits));
+            return (float[])logits[0].Clone();
+        }
+        Assert.Equal(0, model.EnsureSequenceSlot("told", told.Length));
+        Run("told", told[..600], 0);
+        Run("told", told[600..], 600);   // YOCO skips [0, 460) and [600, 760)
+        Assert.True(model.RetainSequenceCacheAs("told", "kept"));
+        Assert.True(model.TryCloneRetainedCache("kept", "whole", int.MaxValue, 0));
+        Assert.True(model.TryRewindSequenceState("whole", 595));
+        Assert.True(model.TryCloneRetainedCache("kept", "part", 595, 0));
+        Assert.True(model.SlotCapacityForTests("part") < model.SlotCapacityForTests("whole"));
+        foreach (int from in new[] { 0, 120 })
+            Assert.Equal(Run("whole", tail[from..(from + 120)], 595 + from), Run("part", tail[from..(from + 120)], 595 + from));
+        foreach (string id in new[] { "whole", "part" }) Assert.True(model.TryRewindSequenceState(id, 820), $"{id}: did not go back");
+        Assert.Equal(Run("whole", tail[..9], 820), Run("part", tail[..9], 820));
     }
 
     /// <summary>

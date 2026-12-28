@@ -499,6 +499,8 @@ namespace TensorSharp.Runtime
             ("TS_CUDA_MOE_ONDEVICE", CudaKernelSwitchRemoved),
             ("TS_CUDA_MOE_PREFILL_GROUPED", CudaKernelSwitchRemoved),
             ("TS_CUDA_QWEN35_GDN_NATIVE", CudaKernelSwitchRemoved),
+            ("TS_Q80_PAIR_SWAP",
+                "it chose among the direct CUDA backend's Q8_0 pair kernels, which nothing launched any more; they were removed."),
             ("TS_TP_MOE_PREFILL_ONDEVICE", CudaKernelSwitchRemoved),
             ("TS_DSV4_MMA_EXPERTS", CudaKernelSwitchRemoved),
             ("TS_DSV4_STAGED_EXPERTS", CudaKernelSwitchRemoved),

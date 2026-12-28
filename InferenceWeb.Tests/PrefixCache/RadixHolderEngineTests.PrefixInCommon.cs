@@ -154,6 +154,7 @@ public partial class RadixHolderEngineTests
     {
         OracleModel model = OracleFakes.R(8);
         using var engine = new InferenceEngine(model, Wide());
+        engine.StepTimeForTests = _ => 1;   // (by the clock rows may seem to be all that costs, and the step of the two would end with the first)
         await Run(engine, Conversation(5, PublicPrefix));
         model.FailNext("clone");
         var steps = new List<string[]>();
@@ -227,19 +228,23 @@ public partial class RadixHolderEngineTests
     /// <summary>
     /// The prompt that goes first, for the little that is left of it behind its cached prefix, finds no room for a clone of that. The
     /// step is the next prompt's: a whole one while no answer runs (an empty one would fail the request that runs), and no longer
-    /// than it would have been where the answers wait for it. The steps after that carry nothing for the one that waits for room.
+    /// than it would have been where the answers wait for it, whether it was to end with the first one or not. The steps after that
+    /// carry nothing for the one that waits for room.
     /// </summary>
     [Theory]
-    [InlineData(false, 17, 0)]
-    [InlineData(true, 300, 300)]
-    [InlineData(true, 2000, 0)]
-    public async Task AStepWhoseFirstPromptFindsNoRoom_IsTheNextOnes(bool answering, int afterThePrefix, int less)
+    [InlineData(false, 17, 38, 0)]
+    [InlineData(true, 300, 4, 0)]       // (the step was to end with it)
+    [InlineData(true, 300, 38, 300)]    // (a step more costs too much for that)
+    [InlineData(true, 900, 38, 900)]
+    [InlineData(true, 2000, 38, 0)]
+    public async Task AStepWhoseFirstPromptFindsNoRoom_IsTheNextOnes(bool answering, int afterThePrefix, double fixedPart, int less)
     {
         OracleModel model = OracleFakes.R(8);
         using var engine = new InferenceEngine(model, new SchedulerConfig
         {
             BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
         });
+        engine.StepTimeForTests = step => StepTime(step, fixedPart);
         await Run(engine, Conversation(5, PublicPrefix));
         // (The engine has nothing to do, and leaves its scheduler alone.)
         ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
@@ -257,8 +262,7 @@ public partial class RadixHolderEngineTests
             Assert.True(steps < 14, "the steps keep changing");
             (last, whole) = (whole, PromptStep());
         }
-        if (answering) Assert.InRange(whole, 1024, 1280);
-        else Assert.Equal(4096, whole);
+        Assert.Equal(answering ? 1024 : 4096, whole);
         model.FailNext("clone");
         scheduler.Submit(waiter);
         Assert.Equal(whole - less, PromptStep());
@@ -279,21 +283,43 @@ public partial class RadixHolderEngineTests
             throw new Xunit.Sdk.XunitException("no step computes a prompt");
         }
 
-        // A step of 38 ms and 0.305 ms a row, or of 20 ms for the answer.
         List<ScheduledSequenceWork> Step()
         {
             SchedulerOutput step = scheduler.Schedule();
             Assert.NotEmpty(step.ScheduledWork);
-            int rows = 0;
             foreach (ScheduledSequenceWork work in step.ScheduledWork)
             {
                 work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
-                if (work.IsPrefill) rows += work.NumScheduledTokens;
                 if (work.Sequence.NumComputedTokens >= work.Sequence.PrefillTarget) work.Sequence.AppendOutputToken(1);
             }
-            scheduler.NoteStepTime(step, rows == 0 ? 20 : 38 + 0.305 * rows);
+            scheduler.NoteStepTime(step, StepTime(step, fixedPart));
             return step.ScheduledWork;
         }
+    }
+
+    /// <summary>38 ms and 0.305 a row for a step of prompts, 20 for one of answers.</summary>
+    private static double StepTime(SchedulerOutput step) => StepTime(step, fixedPart: 38);
+
+    private static double StepTime(SchedulerOutput step, double fixedPart)
+        => step.ScheduledWork.Where(work => work.IsPrefill).Sum(work => work.NumScheduledTokens) is > 0 and int rows ? fixedPart + 0.305 * rows : 20;
+
+    /// <summary>A prompt that the cache holds whole has its first token before the step, so none ends early for it: another one's 1,000
+    /// rows (305 ms) stay beside it.</summary>
+    [Fact]
+    public async Task APromptTheCacheHoldsWhole_EndsNoStepEarly()
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), new SchedulerConfig
+        {
+            BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
+        });
+        engine.StepTimeForTests = StepTime;
+        await Run(engine, Conversation(5, PublicPrefix));
+        await Run(engine, Request("sized", Text(8, 3000), "sized"));
+        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;   // (the engine has nothing to do, and leaves it alone)
+        SequenceState again = Conversation(5, PublicPrefix, id: "again"), other = Request("other", Text(9, 1000), "other");
+        scheduler.Submit(again);
+        scheduler.Submit(other);
+        Assert.Equal(new[] { (again, 1), (other, 1000) }, scheduler.Schedule().ScheduledWork.Select(work => (work.Sequence, work.NumScheduledTokens)));
     }
 
     /// <summary>A model that computes its prompts in canonical chunks gets whole ones. The tokens a step deals to a prompt count on the

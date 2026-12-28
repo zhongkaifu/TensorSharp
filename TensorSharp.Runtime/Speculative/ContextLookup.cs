@@ -85,9 +85,9 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>
         /// The proposal for what follows <paramref name="anchor"/>, the token about to be appended at <see cref="Count"/>:
-        /// up to <paramref name="maxTokens"/> tokens that followed the longest earlier occurrence of the tokens ending with
-        /// it, appended to <paramref name="proposal"/>. Returns the match length (0: no match of <see cref="MinMatch"/>
-        /// tokens, nothing proposed).
+        /// the <paramref name="maxTokens"/> tokens that followed the longest earlier occurrence of the tokens ending with
+        /// it, appended to <paramref name="proposal"/> (where they reach the end of the text, the anchor and the proposal's own
+        /// first tokens follow). Returns the match length (0: no match of <see cref="MinMatch"/> tokens, nothing proposed).
         /// </summary>
         public int Propose(int anchor, int maxTokens, List<int> proposal)
         {
@@ -108,8 +108,8 @@ namespace TensorSharp.Runtime.Speculative
                 int m = 1;
                 while (m < MaxMatch && after - 1 - m >= 0 && count - m >= 0 && _tokens[after - 1 - m] == _tokens[count - m])
                     m++;
-                // Something must follow the occurrence, and it must lie before the tokens being matched.
-                if (m >= MinMatch && m > best && after < count)
+                // (An occurrence that ends with the last token is followed by the anchor: one token over and over.)
+                if (m >= MinMatch && m > best)
                 {
                     best = m;
                     bestAfter = after;
@@ -118,10 +118,15 @@ namespace TensorSharp.Runtime.Speculative
             }
             if (bestAfter < 0)
                 return 0;
-            int take = Math.Min(maxTokens, count - bestAfter);
-            for (int i = 0; i < take; i++)
-                proposal.Add(_tokens[bestAfter + i]);
-            return take > 0 ? best : 0;
+            // A copy that reaches the end of the text goes on with the anchor and with itself, as a dictionary coder's does: a line
+            // that repeats lies one line back, and only that line would be proposed at a time.
+            int from = proposal.Count;
+            for (int i = 0; i < maxTokens; i++)
+            {
+                int at = bestAfter + i;
+                proposal.Add(at < count ? _tokens[at] : at == count ? anchor : proposal[from + at - count - 1]);
+            }
+            return best;
         }
 
         /// <summary>The class of a match of <paramref name="length"/> tokens: 0 for <see cref="MinMatch"/>, then one class

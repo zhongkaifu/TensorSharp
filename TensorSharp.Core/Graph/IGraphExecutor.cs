@@ -73,6 +73,10 @@ namespace TensorSharp.Graph
         public int DecodeWindowRows { get; init; } = 256;
         /// <summary>Consecutive runs of a verify plan needed to warm its native capture, when prewarming is requested.</summary>
         public int VerifyCaptureWarmupPasses { get; init; } = 1;
+        /// <summary>The widest verify window of one sequence whose rows it computes as closely as a decode step's: a copy of the
+        /// sequence's context may take one that wide. Past the drafters' windows a step may count as a prompt chunk, whose products
+        /// are coarser (the direct CUDA executor's NVFP4 products quantize a chunk's activations to four bits, not eight).</summary>
+        public int VerifyWindowRows { get; init; } = 16;
         /// <summary>Prompt chunks write K/V by row index (no copy into a strided cache view).</summary>
         public bool IndexedCacheWrites { get; init; }
         /// <summary>A prompt chunk that attends its own fresh K/V rows takes them as the permuted views of its projections: it

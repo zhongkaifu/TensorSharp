@@ -33,8 +33,11 @@ public class TreeTraceHarnessTests
 
     public TreeTraceHarnessTests(ITestOutputHelper output) { _output = output; }
 
-    [Fact]
-    public void TreeTraceHarness_AllSeedsClean()
+    /// <param name="anyScope">Conversations share their states (<see cref="IsolationMode.Shared"/>).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TreeTraceHarness_AllSeedsClean(bool anyScope)
     {
         int start = ReadInt("PREFIX_CACHE_TREE_SEED_START", 0);
         int count = ReadInt("PREFIX_CACHE_TREE_SEEDS", DefaultSeeds);
@@ -42,11 +45,11 @@ public class TreeTraceHarnessTests
         int[] seeds = int.TryParse(single, out int one) ? new[] { one } : Enumerable.Range(start, count).ToArray();
 
         var failures = new ConcurrentBag<(int Seed, string Message)>();
-        long plans = 0, comparisons = 0, acquires = 0, finishes = 0;
+        long plans = 0, comparisons = 0, acquires = 0, finishes = 0, fromOthers = 0;
         var sw = Stopwatch.StartNew();
         Parallel.ForEach(seeds, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, seed =>
         {
-            var h = new TreeTraceHarness(seed);
+            var h = new TreeTraceHarness(seed, anyScope);
             try
             {
                 h.Run();
@@ -59,6 +62,7 @@ public class TreeTraceHarnessTests
             Interlocked.Add(ref comparisons, h.Comparisons);
             Interlocked.Add(ref acquires, h.Acquires);
             Interlocked.Add(ref finishes, h.Finishes);
+            Interlocked.Add(ref fromOthers, h.FromOthers);
         });
         _output.WriteLine($"{seeds.Length} seeds in {sw.Elapsed.TotalSeconds:F1} s: {plans} plans, {comparisons} brute-force comparisons, {acquires} acquires, {finishes} finishes, {failures.Count} failing seeds");
         if (!failures.IsEmpty)
@@ -67,6 +71,7 @@ public class TreeTraceHarnessTests
             Assert.Fail($"{failures.Count} of {seeds.Length} seeds failed (replay with PREFIX_CACHE_SEED={seed}). First failure:\n{message}");
         }
         Assert.True(comparisons > seeds.Length, "the harness compared almost no plans");
+        if (seeds.Length > 100) Assert.Equal(anyScope, fromOthers > 0);
     }
 
     private static int ReadInt(string name, int fallback) =>

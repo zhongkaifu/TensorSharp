@@ -134,7 +134,8 @@ namespace TensorSharp.Models
         private long? HostMemorySpare()
         {
             Func<long?> stand = HostMemorySpareForTests ?? HostMemorySpareOnFlowForTests.Value ?? HostMemorySpareDefaultForTests;
-            return stand != null ? stand() : OperatingSystem.IsMacOS() ? UnifiedMemorySpareBytes() : null;
+            return stand != null ? stand()
+                : OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst() ? UnifiedMemorySpareBytes() : null;
         }
 
         /// <summary>

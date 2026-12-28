@@ -1,4 +1,4 @@
-"""Resource limits and shard manifests must reflect the selected checkpoint."""
+"""Resource limits must reflect the selected checkpoint."""
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -16,7 +16,6 @@ def module(name):
     return result
 
 
-artifacts = module('muse_spark_artifacts')
 resources = module('inference_resource_limits')
 sys.path.insert(0, str(ROOT))
 try:
@@ -26,25 +25,6 @@ finally:
 
 
 class MuseSparkResourceTests(unittest.TestCase):
-    def manifest(self, quantization, count):
-        return {'siblings': [{'rfilename': f'{quantization}/Muse-Spark-Open-816B-A42B-'
-                              f'{quantization}-{index:05d}-of-{count:05d}.gguf'}
-                             for index in range(1, count + 1)]}
-
-    def test_quantization_selects_its_complete_variable_shard_set(self):
-        q3, q4 = self.manifest('UD-Q3_K_XL', 10), self.manifest('UD-Q4_K_XL', 12)
-        together = {'siblings': q3['siblings'] + q4['siblings']}
-        self.assertEqual(q3['siblings'], artifacts.shard_entries(together, 'UD-Q3_K_XL'))
-        self.assertEqual(q4['siblings'], artifacts.shard_entries(together, 'UD-Q4_K_XL'))
-
-    def test_missing_duplicate_or_mixed_count_shards_are_rejected(self):
-        rows = self.manifest('UD-Q3_K_XL', 10)['siblings']
-        for invalid in (rows[1:], rows + [rows[0]],
-                        rows[:-1] + [{'rfilename': rows[-1]['rfilename'].replace('of-00010', 'of-00011')}]):
-            with self.subTest(invalid=invalid):
-                with self.assertRaises(ValueError):
-                    artifacts.shard_entries({'siblings': invalid}, 'UD-Q3_K_XL')
-
     def files(self, root, values):
         for name, value in values.items():
             path = root / name

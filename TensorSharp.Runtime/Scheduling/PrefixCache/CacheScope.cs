@@ -11,8 +11,40 @@ using System.Security.Cryptography;
 
 namespace TensorSharp.Runtime.Scheduling.PrefixCache;
 
-/// <summary>Isolation modes for stateless requests (DEC-08).</summary>
+/// <summary>Who starts from what a conversation computed past the prefix that is public (DEC-08): <see cref="Lineage"/>, the requests
+/// that go on with it; <see cref="Strict"/>, nobody but a named chat session's own next turn; <see cref="Shared"/>, everybody.</summary>
 public enum IsolationMode : byte { Lineage, Strict, Shared }
+
+/// <summary>How a host is told its <see cref="IsolationMode"/>.</summary>
+public static class PrefixCacheIsolationOption
+{
+    public const string Flag = "--prefix-cache-isolation";
+    public const string EnvironmentVariable = "TS_PREFIX_CACHE_ISOLATION";
+
+    public static string Name(IsolationMode mode) => mode.ToString().ToLowerInvariant();
+
+    public static bool TryParse(string? value, out IsolationMode mode)
+    {
+        mode = value?.Trim().ToLowerInvariant() switch
+        {
+            "lineage" => IsolationMode.Lineage,
+            "strict" => IsolationMode.Strict,
+            "shared" => IsolationMode.Shared,
+            _ => (IsolationMode)byte.MaxValue,
+        };
+        return mode != (IsolationMode)byte.MaxValue;
+    }
+
+    /// <summary>The variable's value, or the default where it is unset. Throws <see cref="ArgumentException"/> for any other word: a
+    /// typing error must neither share conversations nor keep them apart in silence.</summary>
+    public static IsolationMode FromValue(string? value)
+        => string.IsNullOrWhiteSpace(value) ? IsolationMode.Lineage
+            : TryParse(value, out IsolationMode mode) ? mode
+            : throw new ArgumentException(InvalidValueMessage(EnvironmentVariable, value));
+
+    public static string InvalidValueMessage(string source, string? value)
+        => $"Unknown {source} value '{value}'. Valid: lineage, strict, shared.";
+}
 
 /// <summary>How a request's scope was derived (DESIGN §4.2).</summary>
 public enum ScopeKind : byte { Public, ClientKey, Session, Lineage, Fresh, Shared, Warmup, Unscoped }

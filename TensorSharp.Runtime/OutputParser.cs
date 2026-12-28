@@ -528,6 +528,14 @@ namespace TensorSharp.Runtime
 
         public void StreamWithoutHolding() => _appendOnlyStream = true;
 
+        /// <summary>
+        /// Whether a reply after a closed block that begins with <paramref name="lead"/> may be stray reasoning, which is what an
+        /// append-only stream of a family that holds one waits for: true to hold it until it is decided, false to stream it from
+        /// its first word, null while too little has arrived to say. By default every such reply is held.
+        /// </summary>
+        /// <param name="lead">The reply so far, without white space in front; not empty.</param>
+        protected virtual bool? OpensLikeReasoning(string lead) => true;
+
         /// <summary>An append-only stream of a family that does not hold one: undecided text is content as generated.</summary>
         private bool StreamsUndecidedAsContent => _appendOnlyStream && !_holdsAppendOnlyStreams && !_retractable;
 
@@ -654,7 +662,11 @@ namespace TensorSharp.Runtime
                             }
                             if (!done && "<think>".StartsWith(lead, StringComparison.Ordinal))
                                 break;   // nothing yet, or a partial opener
-                            if (StreamsUndecidedAsContent)
+                            bool? reasons = StreamsUndecidedAsContent ? false
+                                : _appendOnlyStream && !_retractable ? OpensLikeReasoning(lead) : true;
+                            if (reasons == null && !done)
+                                break;   // the opening goes on
+                            if (reasons != true)
                             {
                                 // Not held: the reply streams as the answer, a later close included.
                                 _state = State.CollectingContent;
@@ -1809,6 +1821,30 @@ namespace TensorSharp.Runtime
 
         protected override IReadOnlyList<(string Open, string Close)> ToolCallTags => Tags;
         protected override bool OpenTagNeedsCallBody => true;
+
+        // The words Reasoning-128K's reasoning opens with, and the longest first word that is waited for.
+        private static readonly string[] ReasoningOpenings = { "okay", "ok", "alright", "hmm", "好的", "嗯" };
+        private const int LongestFirstWord = 16;
+
+        /// <summary>Reasoning-128K talks to itself in a voice of its own ("Okay, the user wants ..."), its answers rarely do: a
+        /// stream waits for a reply that opens so, with the end of a tag the model made up (<c>zerothink&gt;</c>) or with the
+        /// close itself, and shows every other one as it is written (docs/models/nemotron.md has the counts).</summary>
+        protected override bool? OpensLikeReasoning(string lead)
+        {
+            const string close = "</think>";
+            if (lead.Length < close.Length && close.StartsWith(lead, StringComparison.Ordinal))
+                return null;
+            if (lead.StartsWith(close, StringComparison.Ordinal))
+                return true;
+            int word = 0;
+            while (word < lead.Length && char.IsLetter(lead[word])) word++;
+            string first = lead.Substring(0, word);
+            if (word == lead.Length)   // the word may go on
+                return word < LongestFirstWord && (char.IsAscii(lead[0])
+                    || Array.Exists(ReasoningOpenings, o => o.StartsWith(first, StringComparison.Ordinal))) ? null : false;
+            return Array.Exists(ReasoningOpenings, o => o.Equals(first, StringComparison.OrdinalIgnoreCase))
+                || (lead[word] == '>' && first.EndsWith("think", StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     // ========================================================================

@@ -50,6 +50,7 @@ GPT-OSS 的提示步遵循 `TS_PREFILL_CHUNK`，其滑动窗口环把一步限�
 | `TS_KV_HOLDER_POOL_MAX` | 具有 per-request fused holder 的模型（共享运行时上的 Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next 与 GPT-OSS，以及 Gemma 4） | 已释放的 holder 最多可停放多少个以待复用而不是释放；每个停放的 holder 都占用其完整 K/V 分配。共享运行时无论取值如何最多停放 4 个 slot；`0` 不停放 | `64` | 不适用 | 否 |
 | `TS_SCHED_DISABLE_BATCHED` | 走按序列执行器的模型（共享解码运行时除外：其请求始终在各自的 slot 上运行统一步骤） | `1` 强制走按序列 KV-swap 路径，投机解码也一样（`--no-continuous-batching`） | 关闭 | `0`, `1` | 是 |
 | `TS_SCHED_PREFIX_CACHE` | 全部自回归模型 | `0` 关闭准入时的全部提示复用（Radix 前缀缓存：页面、保留的终态与公共检查点在同一个索引里）。`--no-prefix-cache`（CLI 与服务端）会设置它，并同时跳过共享提示的启动预热，以及服务端的检查点文件 | 启用（`1`） | 未注册 | 否 |
+| `TS_PREFIX_CACHE_ISOLATION` | 全部自回归模型 | 一个会话在公开前缀之后算过的内容可以给谁用：`lineage`，它自己后面的请求；`strict`，命名聊天会话自己的下一轮，在无状态 API 上不给任何请求；`shared`，提示以相同内容开头的所有请求。服务端的 `--prefix-cache-isolation` 会设置它；未知的值会被拒绝 | 服务端和 TensorAgent 中为 `shared`，嵌入其他程序的引擎中为 `lineage` | 未注册 | 否 |
 | `TS_SCHED_MAX_BATCHED_TOKENS` / `TS_SCHED_MAX_RUNNING_SEQS` / `TS_SCHED_PREFILL_CHUNK` / `TS_SCHED_SOLO_PREFILL_CHUNK` / `TS_SCHED_NUM_BLOCKS` / `TS_SCHED_BLOCK_SIZE` / `TS_SCHED_DECODE_QUANTUM` | 全部 | 调度器预算：每步 token 数、同时运行的序列数、与运行中的回复同步计算时每个请求的 prompt token 数（服务端 `--prefill-chunk-size`；未设置时 prompt 与回复[轮流执行](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#一步计算哪些-prompt)）、solo prefill 分块、块池块数、每块 token 数（只靠页面做跨请求复用的家族为 16，其余为 256）、decode 时间片。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark、共享解码运行时流水化的 `--layer-split` 分段：8192——在未设置 `TS_SCHED_SOLO_PREFILL_CHUNK` 时自行决定步长；设置了该变量则按文档生效并关闭模型自己的步长，只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。见[配置表](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#配置) | `4096` / `16` / 未设置 / `8192` / `256` / `16` 或 `256` / `256` | 未注册 | 否 |
 | `TS_SCHED_STOP_REPETITION` | 全部 | `0` 时陷入循环的生成会一直跑到 token 上限，而不是以 `repetition` 结束原因停止；重复模板行的思考也不再被闭合 | 启用（`1`） | 未注册 | 否 |
 
@@ -61,8 +62,8 @@ MoE 开关由模型或其原生内核读取。
 
 TensorAgent 在每次加载模型之前写入自己的取值（`EngineMemoryPolicy`）：
 `TS_KV_INITIAL_TOKENS=2048`、`TS_KV_GENERATION_RESERVE_MAX=1024`、
-`TS_KV_HOLDER_POOL_MAX=0`、`TS_RETAINED_FUSED_CACHE_MAX=1`，以及来自目录条目或用户
-设置的 `MAX_CONTEXT` / `KV_CACHE_DTYPE`。iOS 应用（`TensorAgent.Maui`）在未设置时还会
+`TS_KV_HOLDER_POOL_MAX=0`、`TS_RETAINED_FUSED_CACHE_MAX`（手机上为 1，电脑上按内存最多为 8），以及来自目录条目
+或用户设置的 `MAX_CONTEXT` / `KV_CACHE_DTYPE`；`TS_PREFIX_CACHE_ISOLATION` 未设置时设为 `shared`。iOS 应用（`TensorAgent.Maui`）在未设置时还会
 默认 `TS_SCHED_SOLO_PREFILL_CHUNK=1024`、`TS_PREFIX_CHECKPOINTS_MAX=1` 与
 `GGML_METAL_NO_RESIDENCY=1`。
 
@@ -438,7 +439,6 @@ DeepSeek V4.1 在每个后端上都运行于共享解码运行时，读取共享
 | `TS_GGML_F32_RESIDENT` | GGML 后端 | `0` 表示每次调用重新绑定 F32 线性层权重，而不是常驻设备（诊断用） | 开启（常驻设备） | 未注册 | 否 |
 | `TS_GLM_TP_SHARD` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`） | 切分哪一半：`1` 注意力头，`2` 路由专家，`3` 两者都切。路由专家是在每个专家内部按行切分，而不是按专家 id 分配，因为 `ggml_mul_mat_id` 要求同一 token 选中的专家 id 互不相同 | `3`（两者） | `1`, `2`, `3` | 否 |
 | `TS_GLM_TP_OVERSUBSCRIBE` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`） | `1` 允许多个 rank 共享一张 GPU，用于在单卡机器上验证切分的正确性 | `0`（一 rank 一卡） | `0`, `1` | 否 |
-| `TS_Q80_PAIR_SWAP` | 直连 `cuda` 后端的 Q8_0 成对矩阵向量乘（`CudaKernels`），sm_80 及以上 | `0` 不做打包，成对矩阵向量乘保留基于 GGUF 布局的三个核。开启时，成对核处理的每个稠密 Q8_0 权重在加载时得到一份打包副本（再占一份权重大小），调优可以为其选用交换操作数的张量核，结果逐位相同：在 H100 NVL 上 8 行时比其他核快 1.1-2.0 倍。这些数字测于调用该成对核的、已移除的 Qwen 3.8 Flash Next 直连 CUDA 引擎（两块 H100 NVL 中最后一块上约 2.4 GB 打包副本）。 |
 | `TS_CUDA_PDL` | sm_90 及以上并加载 sm_90 代码时的直连 CUDA 核（`tensorsharp_kernels`、`dsv4` 模块） | `0` 普通启动所有核。开启时使用可编程依赖启动（每个核在第一条指令处等待前一个网格完成），输出不变。两块 H100 NVL 上 Flash Next 单流快 21%，测于已移除的 Flash Next 直连 CUDA 引擎（其 `q4e` 模块已删除）。 |
 | `TS_PROMPT_ATTENTION` | `--backend cuda`（CUDA 执行器）上的 prompt 分块 | `int8`、`f16` 或 `f32acc`：prompt 分块注意力的算术，在模型加载时读取；CLI 与服务端的 `--prompt-attention` 会设置它并优先。未设置时，能运行处（`sm_120a` / `sm_121a` 构建、256 宽的注意力头、F16 缓存）默认为 `int8`，其他情况静默为 `f16`；显式的 `int8` 无法运行时警告一次并改用 `f16`。`f16` 与之前的默认内核逐位一致。`int8` 与 `f32acc` 会改变 issue #376 质量门槛中少数长代码窗口的结果。未知取值在启动时被拒绝。见 `USAGE_zh-cn.md`（`--prompt-attention`）。 |
 | `TS_MOE_Q80_LANES` | 直连 CUDA 专家内核的 Q8_0 解码专家（`Dsv4Kernels`；为已移除的 Qwen 3.8 Flash Next 直连 CUDA 引擎编写，下列 H100 NVL 数字测于该引擎） | `0` 让每个权重行在任何 slot 数下都由一个 warp 计算。开启时，一行由八个 lane 计算（一个 warp 四行），每个 lane 把整个 34 字节的块按对齐的 64 位字读取：down 投影在任何 slot 数下都如此，gate/up 从 40 个 slot 起（十个专家的四个解码行），且一个 slot 的 gate 行和 up 行在同一组 lane 中。求和及其顺序与每行一个 warp 的内核相同，因此结果不变。H100 NVL，2560 <-> 640，10 / 40 / 160 个 slot 每层 us：down 20.2 / 46.7 / 188.0 -> 13.4 / 30.4 / 111.6，gate/up 17.4 / 56.1 / 232.7 -> 17.4 / 52.0 / 186.3 | 开 | 未注册 | 否 |

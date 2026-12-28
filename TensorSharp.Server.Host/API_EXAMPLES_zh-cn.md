@@ -635,8 +635,8 @@ data: [DONE]
 末尾 chunk 的 `usage` 块同样会携带 `prompt_tokens_details.cached_tokens`，与
 非流式响应保持一致。
 
-当解析器暂扣尚无法归类的文本时（Nemotron-H Reasoning-128K 关闭思考的回复，
-在证实是推理还是答案之前），流每 15 秒发送一行 SSE 注释而不是保持静默，
+当解析器暂扣尚无法归类的文本时（Nemotron-H Reasoning-128K 关闭思考、开头像推理的
+回复，在证实是推理还是答案之前），流每 15 秒发送一行 SSE 注释而不是保持静默，
 以免被代理的空闲超时切断。SSE 客户端会跳过它：
 
 ```

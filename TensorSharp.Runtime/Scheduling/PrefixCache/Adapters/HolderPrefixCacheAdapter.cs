@@ -41,8 +41,9 @@ public interface IHolderPrefixCacheModel : IPrefixCacheModel, IBatchedPagedModel
     bool SettleForCopy(string payloadKey);
 
     /// <summary>Clone directly into a request-sized allocation when supported. The hint was
-    /// fitted and budgeted by the coordinator; ordinary retained-cache callers keep compact copies.</summary>
-    bool TryCloneRetainedCache(string retainedKey, string newRequestId, int requiredContextTokens)
+    /// fitted and budgeted by the coordinator; ordinary retained-cache callers keep compact copies. The request goes on from the
+    /// holder's first <paramref name="targetTokens"/>: the copy may leave the rows behind them out.</summary>
+    bool TryCloneRetainedCache(string retainedKey, string newRequestId, int targetTokens, int requiredContextTokens)
         => TryCloneRetainedCache(retainedKey, newRequestId);
 
     bool IPrefixCacheModel.TryCaptureCopy(string requestId, string payloadKey, out PayloadFootprint footprint)
@@ -140,7 +141,7 @@ public static class HolderPrefixCacheAdapter
 
     /// <summary>
     /// <c>TryMaterialize</c>: revalidated with <c>CanMaterialize</c> (P21); Clone =
-    /// <c>SettleForCopy(key)</c> then <c>TryCloneRetainedCache(key, id)</c>; Donate =
+    /// <c>SettleForCopy(key)</c> then <c>TryCloneRetainedCache(key, id, target, cells)</c>; Donate =
     /// <c>TryRebindRetainedCache(key, id)</c>. A target below the payload's length is applied by the
     /// caller at the first bind (the payload itself is never truncated, P7).
     /// </summary>
@@ -151,7 +152,7 @@ public static class HolderPrefixCacheAdapter
         return request.Op switch
         {
             MaterializeOp.Clone => model.SettleForCopy(request.PayloadKey)
-                                   && model.TryCloneRetainedCache(request.PayloadKey, request.TargetRequestId, request.RequiredContextTokens),
+                                   && model.TryCloneRetainedCache(request.PayloadKey, request.TargetRequestId, request.TargetTokens, request.RequiredContextTokens),
             MaterializeOp.Donate => model.TryRebindRetainedCache(request.PayloadKey, request.TargetRequestId),
             _ => false,
         };

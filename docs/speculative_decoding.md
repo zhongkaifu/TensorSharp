@@ -1181,8 +1181,9 @@ Under the cost governor the unified step now sizes both from a **cost table** an
 - **The cost table** (`SpeculationCostTable`) holds what a verify step takes by its rows, what a draft pass takes by
   the tokens it is asked for, and what a plain decode step takes. It is measured once, when a model is first loaded
   with its drafter on a device (`StandardDecoderModel.SpecCosts.cs`, part of the load warm-up: a throwaway pooled slot,
-  a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows, five passes each of which the first
-  two build and record the plan, the drafter's passes through the speculator itself, each width until two passes past
+  a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows and, where a copy of the context may
+  take them, 32 and 64, five passes each of which the first two build and record the plan, the drafter's passes
+  through the speculator itself, each width until two passes past
   those two agree within 2%, six at most), and written to
   `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`
   ([What measuring them costs a start](#what-measuring-them-costs-a-start)). Its key holds the model files, the
@@ -1239,7 +1240,20 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   occurrence (3 to 64 tokens) of the tokens the request ends with: up to the trunk's widest window, for every request
   of a step, sampled or greedy, without a drafter pass. It replaces the pass when it is expected to be worth more than
   one has been lately, and serves a request whose drafter is parked. Its acceptance is learned per class of match
-  length. `TS_SPEC_LOOKUP=0` turns it off.
+  length. A copy that reaches the end of the text goes on with its own first tokens, so a line that repeats is proposed
+  as often as the window holds it. `TS_SPEC_LOOKUP=0` turns it off.
+- **Longer copies.** A lone greedy request's copy may take 32, 48 or 64 rows a step
+  (`IBatchedSpeculativeTarget.BatchedCopyWindow`), where the table says that they pay: in a reply that repeats a file
+  with a few changes nearly all of them are kept, and what a step costs beside its rows is then paid once for four times
+  as many tokens. It holds on a single device for models whose layers keep nothing but K/V, since a rejected tail is
+  taken back by the length of the cache alone: Gemma 4, Muse Glimmer and other attention-only models, not Qwen4,
+  Qwen 3.5 or Nemotron-H, whose recurrent layers would need their state after every row (they keep to 16 rows). It
+  holds on the ggml backends and the managed CPU executor. The direct CUDA and MLX executors keep to 16 rows too: a
+  wider step is a prompt chunk to direct CUDA, whose NVFP4 products then quantize the activations to four bits
+  (`GraphCapabilities.VerifyWindowRows`). So does a request with stop strings: its text is searched for them once a
+  step is done, and the tokens kept past one would stay in the conversation. A sliding-window model's ring bounds the
+  window by its step rows. The scheduler takes the cache blocks of such a window ahead of time while blocks are free,
+  because a window ends where its sequence's blocks do.
 - **The governor** judges each step at the table's time for its window and its draft pass, and prices plain decoding
   at the table's plain step. A lone request's rounds therefore take no baseline steps (the three or four plain steps
   a round ran to measure plain decoding): the table already holds the price, and each of them gave up the tokens a

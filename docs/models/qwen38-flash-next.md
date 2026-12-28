@@ -488,8 +488,9 @@ and the state cannot rewind:
   running the same weights starts there too. An identical prompt sent again
   resumes at its end, with nothing prefilled.
 - Reuse is **exact-prefix only**: a partial match re-prefills. It can continue
-  past an identical image or video span; changed media, span boundaries or
-  conversation scope cannot claim another conversation's state.
+  past an identical image or video span; changed media or span boundaries cannot
+  claim a state. Another conversation's state is copied only where conversations
+  share their prompts (`--prefix-cache-isolation shared`, the server's default).
 - Retained slots and checkpoints use the memory the running slots leave; the
   cache evicts them before a new request needs their room. A multi-node
   pipeline keeps no retained slots.

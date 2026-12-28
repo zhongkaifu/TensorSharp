@@ -160,6 +160,17 @@ long conversation's next turn is a short prompt; `priority` goes before all of t
 answered one after another, instead of all at the end as with an even share for each. A step that can end prompts while
 no answer is running carries those alone.
 
+**A step ends early where that serves more than it costs.** All prompts of a step have their first tokens when the whole step is
+over. One that carries prompts alone therefore stops behind one of those it ends, if the prompts up to there gain more by the
+rows left out than the others lose by a further step: its fixed part for every request, and for the prompts left over also the
+answers' turn in between, which puts off both their first token and their end. They must gain more even if the step takes a
+fifth longer than expected. Of 16 mixed requests at once (chats of 75 tokens to documents of 8K) the median first token came after
+0.63 s instead of 1.30 and the median answer was over after 4.2 s instead of 5.0, the last one as before (12.0 s, 11.9;
+Qwen4-35B-A3B on an M5 Pro). The engine knows the fixed part once it has timed steps of different sizes, and cuts none before.
+Steps end before a prompt once, and again as long as that has put it off by at most a tenth of the time its own tokens take, so
+short prompts that keep coming do not hold a long one off. No step ends early for a reply that opens with a header its client does not see (GPT-OSS, Inkling 2 and Muse, and Gemma 4
+and LFM3 when they reason): its first token is not its first text, which would only come behind the next step of prompts.
+
 A prompt that others pass over counts for what an even share of the steps would have left of it by now. No stream of short
 prompts therefore keeps a long one from being answered about when it would have been with even shares.
 
@@ -175,7 +186,8 @@ alone for half that time. The engine derives the number of tokens from what its 
 per token. Where the fixed part is most of it (experts streamed from host memory: seconds, whatever the tokens), a step
 takes as many tokens as cost that much again. A prompt of at most 256 tokens is computed beside the answers and waits for no
 turn. While an even share would have no answer running yet, the prompts keep their whole steps, and the answers that began
-early run for a twentieth of the time of each: a short answer ends there, and the other prompts hardly wait for it.
+early run for a twentieth of the time of each: a short answer ends there, and the other prompts hardly wait for it. Where they
+began because a step ended early, they take turns with the prompts it left out.
 
 An answer has a third of the time this way, however many prompts are in flight. Several long prompts that arrive beside one
 end later than they would in steps that carry 256 tokens of each, and the answer goes on several times as fast.
@@ -703,8 +715,11 @@ shared-prefix checkpoint and pages - honours two rules.
 
 **Conversation scope.** Each `SequenceState` carries a `CacheScope` (an opaque
 hash) and its public boundary `SharedPrefixTokens` (the leading system/developer
-messages plus tool declarations). State produced by another scope is reused only up
-to that public prefix: through the shared-prefix checkpoint, which is cloned, or by
+messages plus tool declarations). Who starts from what a scope computed past that boundary is a
+setting: on the server, by default, every request that sends the same text (see
+[Conversations that share](#conversations-that-share)). The rest of this section describes
+`--prefix-cache-isolation lineage`, which keeps conversations apart. There, state produced by another
+scope is reused only up to the public prefix: through the shared-prefix checkpoint, which is cloned, or by
 rewinding the live cache to exactly that prefix (the only public reuse a model without
 checkpoints has, e.g. GLM-5.2 / GLM-5.3 (`glm-dsa`) on the native executor; the new request's prefill would overwrite that cache
 anyway, and a checkpoint is preferred where one exists). Another conversation's retained
@@ -738,8 +753,9 @@ a deterministic (greedy) reply can be reproduced outside this server. Such a req
 reuses only tokens it sent itself, but `cached_tokens` then reflects how far its
 prompt matches that conversation's later turns: whole pages on a page family, the
 last few tokens of a holder on Gemma 4, further on models whose states
-rewind by position (DeepSeek V4.1). Clients that need strict isolation use a Web UI / TensorAgent
-`sessionId`; the stateless APIs have no per-request cache key yet.
+rewind by position (DeepSeek V4.1). The stateless APIs have no per-request cache key yet: clients that
+must not learn even that use a Web UI / TensorAgent `sessionId` with `lineage`, or a server started with
+`--prefix-cache-isolation strict`, which gives each stateless request a scope of its own.
 
 **Media identity.** Each image, video frame (pair) and audio clip is identified by the
 SHA-256 of its bytes. Base64 attachments (OpenAI `image_url`, Responses
@@ -787,6 +803,56 @@ sliding window) tokens or fewer too. Rewinds on a wrapped ring are still refused
 The admission log names what served each request - `radix pages`, `radix end state`,
 `radix batched end state` or `radix primary cache` - with token counts, and when a
 request reused nothing, the first specific reason a source declined.
+
+#### Conversations that share
+
+`--prefix-cache-isolation` (`TS_PREFIX_CACHE_ISOLATION`) says who starts from what a conversation
+computed past the public prefix:
+
+| Mode | Who |
+|---|---|
+| `shared` (default) | every request whose prompt begins with the same tokens |
+| `lineage` | the conversation's own later requests |
+| `strict` | a named chat session's own next turn; on the stateless API routes nobody |
+
+An answer never holds another conversation's text: a state serves a request only as far as the
+request sent the same tokens itself. But how soon an answer starts, and `cached_tokens`, tell whether
+the text before a question was sent to this server earlier, and under `shared` everyone who may send
+it requests can find that out about everyone else's. **Choose `lineage` for a server whose users must
+not learn that of one another.** The server and TensorAgent share by default; an engine that another
+program embeds (`ExecutionOptions.PrefixCacheIsolation`) keeps conversations apart until that program
+chooses.
+
+Each conversation still owns what it computes. What another one starts from is copied, never
+handed over, and the states of a conversation that has ended leave the cache in the same order as
+before. The copy holds only the tokens that both have in common, however long the other conversation
+is. A request with a LoRA adapter neither reads nor leaves a state. One with explicit cache
+breakpoints reads as far as its last one and leaves states at them only, which the others read like
+any.
+
+**A state has to be there where the texts part.** A model that rewinds (attention only; a sliding
+window as far as its ring has rows to spare) goes back from the state at a prompt's end, and pages
+serve at every block. A recurrent state resumes only where it was saved (Qwen 3.5 / 3.6 / 3.8,
+Qwen4, Qwen 3.8 Flash Next, Nemotron-H). So where conversations share and the last state cannot go
+back that far, a prompt also leaves one where its question begins, if at least 2,048 tokens that
+nothing else covers lie before it: after the last file attached to the message, or 256 tokens before
+the prompt's end where none is marked (a text pasted into the message). That takes a step of its own
+and one more copy of the state.
+
+In every mode, a prompt that parts from an earlier one it may read 1,024 tokens or more behind what
+it reuses leaves a state there. A message edited several times is computed from the edit on, the
+third time and after; a long question about a shared document costs the document twice, not every
+time. And requests that arrive together compute what they have in common once: the others wait for
+the first one's state, as they do for a public prefix (`HoldBackSharedPrefixes`).
+
+States that others have started from outlast a conversation's older ones and count, like all of them,
+against `TS_RETAINED_FUSED_CACHE_MAX`. Where that allows three or fewer none is made for others: a
+conversation leaves that many itself.
+
+Qwen4-35B-A3B on an M5 Pro with a prompt of 8,237 tokens, a document and a question, first token of a
+new conversation: the same prompt again 0.01 to 0.02 s, another question about the document 0.13 to
+0.14 s, against 2.4 s where conversations keep to themselves. The first request takes as long as
+there (2.5 s).
 
 ## Test Coverage
 

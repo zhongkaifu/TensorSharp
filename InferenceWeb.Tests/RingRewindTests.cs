@@ -50,22 +50,22 @@ public sealed class RingRewindTests : IDisposable
 
     private static readonly string[] Families = { "gemma4", "gpt-oss", "muse-glimmer" };
 
-    private StandardDecoderModel Open(string family, int stages = 1)
+    private StandardDecoderModel Open(string family, int stages = 1, BackendType backend = BackendType.Cpu)
     {
         string path = Path.Combine(_dir, family + ".gguf");
         bool written = File.Exists(path);
         StandardDecoderModel model = family switch
         {
             "gemma4" => new Gemma4RuntimeModel(written ? path : new Gemma4DenseSyntheticModelBuilder { Window = Window }.Write(path),
-                BackendType.Cpu, 1, null, stages),
+                backend, 1, null, stages),
             "gpt-oss" => new GptOssRuntimeModel(written ? path
                     : new GptOssSyntheticModelBuilder { SinkCenter = 2f, SinkSpread = 1f, SlidingWindow = Window }.Write(path),
-                BackendType.Cpu, 1, null, stages, null),
+                backend, 1, null, stages, null),
             "muse-glimmer" => (StandardDecoderModel)MuseGlimmerArchitecture.CreateRuntimeModel(written ? path
                     : new MuseGlimmerSyntheticModelBuilder
                     {
                         BlockCount = 8, SlidingWindow = Window, LogitScale = 0.19612f, Softcap = 20f, HeadScale = 3f, BlockOutputScale = 0.004f,
-                    }.Write(path), BackendType.Cpu, 1, null, stages),
+                    }.Write(path), backend, 1, null, stages),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
         Assert.Equal(Ring, model.RingCellsForTests(0));
@@ -151,6 +151,30 @@ public sealed class RingRewindTests : IDisposable
         Assert.True(Back("c", right), $"{family} {route}: every row the window reads at {right} is still there");
         (float[] actual, float[] expected) = Answers("c", right);
         Assert.True(actual.AsSpan().SequenceEqual(expected), $"{family} {route}: back to {right}: relL2 {RelL2(actual, expected):E2}");
+    }
+
+    /// <summary>A copy that holds only the rows its request goes on from (<see cref="CloneOfAPartTests"/>) has them in the cells of the
+    /// state's ring, some of which later rows wrote over: it goes back no further than the state itself.</summary>
+    [Theory]
+    [InlineData("gemma4")]
+    [InlineData("gpt-oss")]
+    [InlineData("muse-glimmer")]
+    public void ACopyOfAPartGoesBackNoFurtherThanItsState(string family)
+    {
+        int[] told = Tokens(73, 1), edited = Tokens(4, 3);
+        const int right = 73 - Spare;
+        using StandardDecoderModel model = Open(family);
+        Run(model, "a", told, 0);
+        Assert.True(model.RetainSequenceCacheAs("a", "k"));
+        // (Asked for a part the state cannot go back to, it is a whole copy, which says so where it is cut back.)
+        Assert.False(((IPrefixCacheModel)model).TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "k", "none", 73, right - 1)));
+        Assert.True(model.TryCloneRetainedCache("k", "none", right - 1, 0));
+        Assert.False(model.TryRewindSequenceState("none", right - 1));
+        Assert.True(((IPrefixCacheModel)model).TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "k", "b", 73, right + 8)));
+        Assert.False(model.TryRewindSequenceState("b", right - 1));
+        Assert.True(model.TryRewindSequenceState("b", right));
+        Run(model, "fresh", told[..right], 0);
+        Assert.Equal(Run(model, "fresh", edited, right), Run(model, "b", edited, right));
     }
 
     /// <summary>The model's own cache (a conversation outside the scheduler) keeps the same rule.</summary>
@@ -247,6 +271,39 @@ public sealed class RingRewindTests : IDisposable
         Run(model, "fresh", told[..right], 0);
         float[] expected = Run(model, "fresh", edited, right);
         Assert.True(actual.AsSpan().SequenceEqual(expected), $"back to {right}: relL2 {RelL2(actual, expected):E2}");
+    }
+
+    /// <summary>A conversation that goes back leaves its caches where their newest bytes are: an accelerator's copies stay, and so do
+    /// the graphs cached over them and over every other request's; the steps kept to go on from where it was go, and no other request's.
+    /// (The caches had come to the host and gone back whole with the next step, and every cached graph had been dropped.) From there it
+    /// answers as one that never held more.</summary>
+    [Theory]
+    [InlineData("gemma4")]
+    [InlineData("gpt-oss")]
+    [InlineData("muse-glimmer")]
+    public void GoingBackLeavesTheCachesWhereTheyAre(string family)
+    {
+        int[] told = Tokens(60, 1), edited = Tokens(4, 3);
+        using StandardDecoderModel model = Open(family, backend: TestGates.PinnedGgmlBackend);
+        Run(model, "third", told[..8], 0);
+        Run(model, "third", told[8..9], 8);
+        Run(model, "other", told[..40], 0);
+        Run(model, "a", told[..40], 0);
+        Run(model, "a", told[40..], 40);
+        Run(model, "a", edited[..1], 60);
+        int others = model.KeptStepsForTests("third");
+        Assert.True(others > 0 && model.KeptStepsForTests("a") > 0, "no step was kept");
+        long[] Copies() => model.SlotCacheTensorsForTests("a")
+            .Select(t => TensorSharp.GGML.GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(t))).ToArray();
+        long[] copies = Copies();
+        if (TestGates.PinnedGgmlBackend != BackendType.GgmlCpu) Assert.All(copies, bytes => Assert.True(bytes > 0));
+        int dropped = model.GraphCacheClears, graphs = model.CachedGraphCountForTests;
+        Assert.True(model.TryRewindSequenceState("a", 40));
+        Assert.Equal(copies, Copies());
+        Assert.Equal((dropped, graphs), (model.GraphCacheClears, model.CachedGraphCountForTests));
+        Assert.Equal((0, others), (model.KeptStepsForTests("a"), model.KeptStepsForTests("third")));
+        float[] actual = Run(model, "a", edited, 40), expected = Run(model, "other", edited, 40);
+        Assert.True(actual.AsSpan().SequenceEqual(expected), $"{family}: relL2 {RelL2(actual, expected):E2}");
     }
 
     // ---------------------------------------------------------------- through the engine and its prefix cache

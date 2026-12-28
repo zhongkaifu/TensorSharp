@@ -2337,7 +2337,10 @@ What the engine holds beyond the cache a turn is using is set in `EngineMemoryPo
 on every load, and each value is measured: caches start at 2,048 tokens and grow
 (`TS_KV_INITIAL_TOKENS`); a request pre-reserves at most 1,024 tokens of reply beyond
 its prompt, in 2,048-token steps (`TS_KV_GENERATION_RESERVE_MAX`); one finished
-conversation stays resident (`TS_RETAINED_FUSED_CACHE_MAX=1`), plus the shared-prefix
+conversation stays resident on a phone (`TS_RETAINED_FUSED_CACHE_MAX=1`; a computer keeps
+up to eight states, as many as a sixteenth of its memory holds, so that a chat gone back
+to, or a document asked about in a new chat, is not read again:
+`TS_PREFIX_CACHE_ISOLATION=shared`), plus the shared-prefix
 checkpoint (`TS_PREFIX_CHECKPOINTS_MAX=1`, set at launch; the engine's default is two);
 nothing is parked (`TS_KV_HOLDER_POOL_MAX=0`). The same call sets `MAX_CONTEXT` and
 `KV_CACHE_DTYPE` from the catalog entry or the user's settings. (The reply length

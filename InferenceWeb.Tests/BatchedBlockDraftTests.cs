@@ -74,6 +74,8 @@ public sealed class BatchedBlockDraftTests : IDisposable
     [InlineData("dflash")]
     [InlineData("dflash2")]
     [InlineData("dflash2-q8")]
+    // Heads that the step attention takes: rings of halves.
+    [InlineData("dflash2@128")]
     public void LanesDraftAsEachRequestAloneOnMetal(string variant) => LanesDraftAsAlone(BackendType.GgmlMetal, variant);
 
     [MlxTheory]
@@ -141,6 +143,7 @@ public sealed class BatchedBlockDraftTests : IDisposable
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("dflash")]
     [InlineData("dflash2")]
+    [InlineData("dflash2@128")]
     public void ALaneDraftsTheSameBesideCopiesOfItselfOnMetal(string variant) => CopiesDraftAsOthers(BackendType.GgmlMetal, variant);
 
     [MlxTheory]
@@ -574,10 +577,13 @@ public sealed class BatchedBlockDraftTests : IDisposable
         string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "q35-dense.gguf"));
         int hidden = Qwen35DenseSyntheticModelBuilder.Hidden;
         string path = Path.Combine(_dir, variant + ".gguf");
+        // {variant}@{heads' width}
+        int headDim = 64;
+        if (variant.IndexOf('@') is int split and > 0) (variant, headDim) = (variant[..split], int.Parse(variant[(split + 1)..]));
         string draft = variant switch
         {
-            "dflash" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16),
-            "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true),
+            "dflash" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16, headDim: headDim),
+            "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true, headDim: headDim),
             "dflash2-q8" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, slidingWindow: 16, dflash2: true,
                 codebookType: SyntheticGguf.GgmlType.Q8_0),
             // dflash2-k{taps}b{block}: DFlash2 with a convolution of that many taps over blocks of that width.

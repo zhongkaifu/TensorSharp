@@ -228,10 +228,11 @@ internal static class Tk
     }
 
     internal static MatchRequest Req(KeyRope key, int scopeIx, int p = 0, int? limit = null, MediaSpanRecord[]? spans = null,
-                                     ExpectedRoute route = ExpectedRoute.PerSequenceFused, bool primaryAvailable = true, int? keyLength = null)
+                                     ExpectedRoute route = ExpectedRoute.PerSequenceFused, bool primaryAvailable = true, int? keyLength = null,
+                                     bool anyScope = false)
     {
         int len = keyLength ?? key.Length;
-        return new MatchRequest(key, len, scopeIx, p, limit ?? len - 1, spans ?? Array.Empty<MediaSpanRecord>(), route, primaryAvailable);
+        return new MatchRequest(key, len, scopeIx, p, limit ?? len - 1, spans ?? Array.Empty<MediaSpanRecord>(), route, primaryAvailable, AnyScope: anyScope);
     }
 
     internal static MatchPlan Plan(PrefixTree t, in MatchRequest r, IWaitingPlanView? waiting = null)

@@ -322,7 +322,7 @@ namespace TensorSharp.Models
         {
             DFlashConfig cfg = DFlashSettings;
             int hd = cfg.HeadDim, kvHeads = cfg.NumKVHeads, rows = DFlashRingRows;
-            int ck = step.State(ringKTensor ?? _dflashRingK[layer], GraphFormat.F32, hd, rows, kvHeads);
+            int ck = step.State(ringKTensor ?? _dflashRingK[layer], DFlashRingFormat, hd, rows, kvHeads);
             // [head_dim, kv_heads, n] -> [head_dim, n, kv_heads], the ring's layout; one row is the same bytes either way.
             int kRows = n == 1 ? step.Reshape(k, hd, 1, kvHeads) : step.Cont(step.Permute(k, 0, 2, 1, 3));
             ringK = step.Op(GraphOp.SetRows, ck, kRows, ringRows);
@@ -330,7 +330,7 @@ namespace TensorSharp.Models
             // A key that is its own value (v < 0: a family-block drafter's K=V head) leaves the V ring alone.
             ringV = -1;
             if (v < 0) return;
-            int cv = step.State(ringVTensor ?? _dflashRingV[layer], GraphFormat.F32, hd, rows, kvHeads);
+            int cv = step.State(ringVTensor ?? _dflashRingV[layer], DFlashRingFormat, hd, rows, kvHeads);
             int vRows = n == 1 ? step.Reshape(v, hd, 1, kvHeads) : step.Cont(step.Permute(v, 0, 2, 1, 3));
             ringV = step.Op(GraphOp.SetRows, cv, vRows, ringRows);
             if (effect) step.Effect(ringV);
@@ -715,7 +715,7 @@ namespace TensorSharp.Models
                 EmitDFlashRingWrite(step, il, k, v, b, ringRows, out int ringK, out int ringV);
                 if (slots < DFlashRingRows)
                 {
-                    long rowBytes = hd * (long)sizeof(float);
+                    long rowBytes = hd * (long)DFlashRingType.Size();
                     ringK = step.View3(ringK, hd, slots, kvHeads, rowBytes, rowBytes * DFlashRingRows, 0);
                     ringV = step.View3(ringV, hd, slots, kvHeads, rowBytes, rowBytes * DFlashRingRows, 0);
                 }
@@ -836,8 +836,20 @@ namespace TensorSharp.Models
         /// values, as one operation (<see cref="GraphCapabilities.StepAttentionRows"/>).</summary>
         private bool TakesDFlashRingRegions(GraphStep step, int rows)
             => rows <= GraphExecutor.Capabilities.StepAttentionRows && !DFlashRingRegionsDisabledForTests && step.Degree == 1 && step.Sequences <= 64
-                && !DFlashSettings.FamilyBlocks && !DFlashSettings.HasAttentionSinks
-                && DFlashRotary is { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null };
+                && DFlashRingRegionsFit;
+
+        /// <summary>Whether the drafter's attention is one of those that <see cref="GraphFusion.RingStepAttention"/> and
+        /// <see cref="GraphFusion.RingKeys"/> describe.</summary>
+        private bool DFlashRingRegionsFit => DFlashSettings is { FamilyBlocks: false, IsDSpine: false, HasAttentionSinks: false }
+            && DFlashRotary is { NeoX: true, ExtFactor: 0f, FreqFactorsWeight: null };
+
+        /// <summary>Halves where the executor runs those regions over this drafter's heads: its kernels go over halves, as over an
+        /// attention's caches.</summary>
+        private protected override DType ChooseDFlashRingType()
+            => _backend == BackendType.GgmlMetal && GraphExecutor is { } executor && DFlashRingRegionsFit
+                && executor.TakesStepAttention(DFlashSettings.HeadDim, DFlashSettings.NumHeads, DFlashSettings.NumKVHeads) ? DType.Float16 : DType.Float32;
+
+        private int DFlashRingFormat => DFlashRingType == DType.Float16 ? GraphFormat.F16 : GraphFormat.F32;
 
         /// <summary>What every row of the step's blocks sees of its request's ring (<see cref="DFlashBlockWindow.TryFillSpans"/>, I32
         /// [2 * rows]), one input for each kind of layer, in layer order, refilled when the step advances. Null where the executor has no
@@ -933,8 +945,8 @@ namespace TensorSharp.Models
         private void AddDFlashRing(GraphStep step, List<int> inputs, int layer, (Tensor[] K, Tensor[] V) ring, int ringRows)
         {
             DFlashConfig cfg = DFlashSettings;
-            inputs.Add(step.State(ring.K[layer], GraphFormat.F32, cfg.HeadDim, DFlashRingRows, cfg.NumKVHeads));
-            inputs.Add(step.State(ring.V[layer], GraphFormat.F32, cfg.HeadDim, DFlashRingRows, cfg.NumKVHeads));
+            inputs.Add(step.State(ring.K[layer], DFlashRingFormat, cfg.HeadDim, DFlashRingRows, cfg.NumKVHeads));
+            inputs.Add(step.State(ring.V[layer], DFlashRingFormat, cfg.HeadDim, DFlashRingRows, cfg.NumKVHeads));
             inputs.Add(ringRows);
         }
 

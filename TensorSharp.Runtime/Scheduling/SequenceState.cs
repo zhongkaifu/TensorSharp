@@ -167,6 +167,38 @@ namespace TensorSharp.Runtime.Scheduling
             return true;
         }
 
+        /// <summary>
+        /// How many tokens at the prompt's end ask about the text before them: the user's words after an attached file and what the
+        /// template puts after the message. Another request may bring the same text with other words there, so where conversations
+        /// share their states one is kept before them (<see cref="PrefixCache.PrefixCacheCoordinator.QuestionCheckpointBoundary"/>).
+        /// Null where the caller cannot tell; 0 where the prompt does not end with the user's words (a tool's result does).
+        /// </summary>
+        public int? QuestionTokens { get; init; }
+
+        /// <summary>The answer begins with tokens its client does not see (<see cref="ChatProtocol.ReplyOpensUnseen"/>): the prompt's end
+        /// shows nothing yet, and the scheduler ends no step early for it.</summary>
+        public bool AnswerOpensUnseen { get; init; }
+
+        /// <summary>Where the prompt leaves what was computed before it, well past what it could start from: a state is kept there, and
+        /// the next prompt that leaves at the same place starts from it. 0 for none. Set whenever admission looks the prompt up.</summary>
+        internal int BranchBoundary { get; set; }
+
+        private List<int>? _awaited;
+
+        /// <summary>Where past the public prefix requests that wait beside this one start from its state, ascending
+        /// (<see cref="LearnPrivateBoundary"/>).</summary>
+        internal IReadOnlyList<int> AwaitedBoundaries => _awaited ?? (IReadOnlyList<int>)Array.Empty<int>();
+
+        /// <summary><see cref="LearnPublicBoundary"/> past the public prefix, for requests that may read this one's own state there.</summary>
+        internal bool LearnPrivateBoundary(int length)
+        {
+            if (CacheBreakpoints is not null || length <= SharedPrefixTokens || length >= PromptTokens.Count || _awaited?.Contains(length) == true)
+                return false;
+            (_awaited ??= []).Add(length);
+            _awaited.Sort();
+            return true;
+        }
+
         internal bool IsPublicCheckpointBoundary(int length)
         {
             bool declared = false;

@@ -70,6 +70,26 @@ public class ContextLookupTests
     }
 
     [Fact]
+    public void ACopyThatReachesTheEndOfTheTextGoesOnWithItself()
+    {
+        // A line of three tokens, repeated: the last occurrence lies one line back, and only two tokens follow it.
+        var lookup = Of(9, 1, 2, 3, 1, 2, 3, 1, 2);
+        var proposal = new List<int>();
+        Assert.Equal(6, lookup.Propose(3, 10, proposal));
+        Assert.Equal(new[] { 1, 2, 3, 1, 2, 3, 1, 2, 3, 1 }, proposal);
+        // One token over and over: the occurrence before the last holds nothing but the anchor's.
+        lookup = Of(8, 5, 5, 5, 5);
+        proposal.Clear();
+        Assert.Equal(4, lookup.Propose(5, 6, proposal));
+        Assert.Equal(Enumerable.Repeat(5, 6), proposal);
+        // What the list held before the proposal is not part of it.
+        proposal.Clear();
+        proposal.Add(77);
+        Assert.Equal(4, lookup.Propose(5, 3, proposal));
+        Assert.Equal(new[] { 77, 5, 5, 5 }, proposal);
+    }
+
+    [Fact]
     public void SyncAppendsWhatIsNewAndStartsOverWhenTheRequestWasRewound()
     {
         int[] tokens = { 1, 2, 3, 4, 5, 1, 2 };

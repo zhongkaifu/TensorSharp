@@ -261,11 +261,15 @@ public class HunyuanDenseServingTests : IDisposable
     /// <summary>
     /// The same repeat through conversation scopes: a batched paged step leaves its
     /// blocks only in the model's paged arrays, and the scope salt past the public prefix
-    /// decides which of them another conversation may adopt. Both conversations must
-    /// still produce the first run's greedy tokens.
+    /// decides which of them another conversation may adopt: the public prefix, and that
+    /// only where it is long enough to be worth the copy of a slot it takes (32 tokens).
+    /// The owner's own state is worth it where it saves as many more than that.
+    /// Both conversations must still produce the first run's greedy tokens.
     /// </summary>
-    [Fact]
-    public async Task RepeatedLongPrompt_InAnotherConversation_AdoptsOnlyThePublicPrefix()
+    [Theory]
+    [InlineData(75, 32, true)]
+    [InlineData(43, 16, false)]
+    public async Task RepeatedLongPrompt_InAnotherConversation_AdoptsOnlyThePublicPrefix(int promptTokens, int publicPrefix, bool worthACopy)
     {
         string previous = Environment.GetEnvironmentVariable("TS_SCHED_DISABLE_BATCHED");
         Environment.SetEnvironmentVariable("TS_SCHED_DISABLE_BATCHED", null);
@@ -282,8 +286,7 @@ public class HunyuanDenseServingTests : IDisposable
                 EnablePrefixCaching = true,
             };
             using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
-            int[] prompt = Enumerable.Range(0, 43).Select(i => 65 + (i * 11) % 57).ToArray();
-            const int publicPrefix = 16;
+            int[] prompt = Enumerable.Range(0, promptTokens).Select(i => 65 + (i * 11) % 57).ToArray();
 
             async Task<(int[] Tokens, int Reused)> Serve(string id, string scope)
             {
@@ -300,7 +303,10 @@ public class HunyuanDenseServingTests : IDisposable
             var b1 = await Serve("B1", "scope-b");
             var a2 = await Serve("A2", "scope-a");
             Assert.Equal(0, a1.Reused);
-            Assert.InRange(b1.Reused, 1, publicPrefix);
+            if (worthACopy)
+                Assert.InRange(b1.Reused, 1, publicPrefix);
+            else
+                Assert.Equal(0, b1.Reused);
             Assert.True(a2.Reused > publicPrefix, $"the owner should adopt past the public prefix, reused {a2.Reused}");
             Assert.Equal(a1.Tokens, b1.Tokens);
             Assert.Equal(a1.Tokens, a2.Tokens);

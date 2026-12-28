@@ -55,8 +55,10 @@ public sealed class GraphBlockDraftTests : IDisposable
     [Fact]
     public void VerifyFollowRetracesItsReassignedRingOnCpu() => VerifyFollowRetracesItsReassignedRing(BackendType.Cpu);
 
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void VerifyFollowRetracesItsReassignedRingOnMetal() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlMetal);
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dflash2")]
+    [InlineData("dflash2@128")]
+    public void VerifyFollowRetracesItsReassignedRingOnMetal(string variant) => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlMetal, variant);
 
     [GgmlFact(BackendType.GgmlCuda)]
     public void VerifyFollowRetracesItsReassignedRingOnGgmlCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlCuda);
@@ -64,10 +66,10 @@ public sealed class GraphBlockDraftTests : IDisposable
     [CudaFact]
     public void VerifyFollowRetracesItsReassignedRingOnDirectCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.Cuda);
 
-    private void VerifyFollowRetracesItsReassignedRing(BackendType backend)
+    private void VerifyFollowRetracesItsReassignedRing(BackendType backend, string variant = "dflash2")
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
-        var files = Files("qwen35", "dflash2");
+        var files = Files("qwen35", variant);
         string[] ids = ["a", "b"];
         int[][] prompts = [[40, 41, 42, 43, 44, 45, 46, 47], [49, 48, 47, 46, 45, 44, 43, 42]];
         const int window = 3;
@@ -165,6 +167,10 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash@128")]
     [InlineData("dflash2@128")]
     [InlineData("dflash-perlayer@128")]
+    [InlineData("dflash-wide@128")]
+    // Where the graph is refused, the drafter that ggml_metal keeps for these is its fused one: over rings of floats, and of halves.
+    [InlineData("dflash2-fused")]
+    [InlineData("dflash2-fused@128")]
     public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant)
     {
         GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
@@ -172,7 +178,9 @@ public sealed class GraphBlockDraftTests : IDisposable
         // By default the graph's dense products run on TensorSharp's kernels and the per-op drafter's on ggml's: past 16 rows both
         // round their operands to halves, but not to the same ones.
         DraftsMatch(BackendType.GgmlMetal, variant, ringTolerance: 1e-3);
-        Assert.Equal(variant.EndsWith("@128", StringComparison.Ordinal) && GgmlMetalStepKernels.AttentionAvailable, executor.RegionsServed(GraphFusion.RingStepAttention) > attentions);
+        // (A window on a part of the ring is a view of it, which the node does not take.)
+        Assert.Equal(variant.EndsWith("@128", StringComparison.Ordinal) && variant != "dflash-wide@128" && GgmlMetalStepKernels.AttentionAvailable,
+            executor.RegionsServed(GraphFusion.RingStepAttention) > attentions);
         int parts = GgmlMetalStepKernels.Parts;
         try
         {
@@ -259,6 +267,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("dflash")]
     [InlineData("dflash2")]
+    [InlineData("dflash2@128")]
     public void RingStepsMoveBehindForALaterRequestOnMetal(string variant) => RingStepsMoveBehind(BackendType.GgmlMetal, variant);
 
     [GgmlTheory(BackendType.GgmlCuda)]
@@ -586,6 +595,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("qwen35", "dflash", BackendType.GgmlMetal)]
     [InlineData("qwen35", "dflash2", BackendType.GgmlMetal)]
+    [InlineData("qwen35", "dflash2@128", BackendType.GgmlMetal)]
     public void SelfCatchUpSpeculationMatchesPlainGreedyOnMetal(string family, string variant, BackendType backend)
         => SelfCatchUpMatchesPlainGreedy(family, variant, backend);
 
@@ -603,6 +613,21 @@ public sealed class GraphBlockDraftTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void FusedMetalSelectorKeepsTheContextPath()
         => RefusedGraphDrafterKeepsTheContext(BackendType.GgmlMetal, "ggml_metal fused selector", "dflash2-fused");
+
+    /// <summary>ggml_metal keeps a drafter's rings as halves where its step attention goes over them, whichever way the drafter runs, and
+    /// as floats for other heads. A ring is counted as what it holds.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dflash2", false)]
+    [InlineData("dflash2@128", true)]
+    [InlineData("dflash2-fused@128", true)]
+    public void RingsAreHalvesWhereTheStepAttentionTakesThem(string variant, bool taken)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        using StandardDecoderModel model = Create(Files("qwen35", variant), BackendType.GgmlMetal, graphOnMetal: false);
+        (DType type, long counted, long held) = model.DFlashRingBytesForTests;
+        Assert.Equal(taken && GgmlMetalStepKernels.AttentionAvailable ? DType.Float16 : DType.Float32, type);
+        Assert.Equal(held, counted);
+    }
 
     /// <summary>A drafter with a matrix the fused selector cannot bind (Muse-Glimmer 1.5's BF16 projections and tables; F32
     /// here) drafts on the graph, not per op.</summary>
@@ -969,6 +994,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash", "21", true, 1)]
     [InlineData("dflash2", "17,18,20", true, 1)]
     [InlineData("dflash", "17,18,20", true, 2)]
+    [InlineData("dflash2@128", "17,18,20", true, 1)]
+    [InlineData("dflash@128", "17,18,20", true, 2)]
     public void FollowedPromptRingMatchesTheContextsCatchUpOnMetal(string variant, string chunks, bool knownEnd, int requests)
         => FollowedRingMatches(BackendType.GgmlMetal, variant, chunks, knownEnd, requests);
 
@@ -1346,7 +1373,7 @@ public sealed class GraphBlockDraftTests : IDisposable
                 codebookType: SyntheticGguf.GgmlType.Q8_0),
             // Every matrix in a block format, as ggml_metal's fused selector binds them.
             "dflash2-fused" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16,
-                dflash2: true, codebookType: SyntheticGguf.GgmlType.Q8_0, edit: (_, tensors) =>
+                dflash2: true, codebookType: SyntheticGguf.GgmlType.Q8_0, headDim: headDim, edit: (_, tensors) =>
                 {
                     foreach (var t in tensors.Where(t => t.Dims.Length == 2 && t.Name.EndsWith(".weight", StringComparison.Ordinal)))
                         t.Type = SyntheticGguf.GgmlType.Q8_0;
@@ -1370,7 +1397,7 @@ public sealed class GraphBlockDraftTests : IDisposable
             // A 128-row ring the test's positions never wrap, its lone blocks attending only the slots written so far
             // (StandardDecoderModel.DFlashRingAttentionSlots, with a 16-position granule: DraftsMatch), against the per-op drafter's
             // whole ring.
-            "dflash-wide" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 96),
+            "dflash-wide" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 96, headDim: headDim),
             // The Nemotron-3.5-Bolt-E4B drafter's dflash.embedding_scale (its trunk's sqrt(hidden)).
             "dflash-scaled" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16,
                 perLayer: new Qwen4ExpSyntheticModelBuilder.DFlashLayout { EmbeddingScale = 2.5f }),
@@ -1390,8 +1417,9 @@ public sealed class GraphBlockDraftTests : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
+        bool wide = variant.StartsWith("dflash-wide", StringComparison.Ordinal);
         using var graph = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft)
-            { GraphBlockDraftOnMetalForTests = true, DFlashRingWindowStepForTests = variant == "dflash-wide" ? 16 : 0 };
+            { GraphBlockDraftOnMetalForTests = true, DFlashRingWindowStepForTests = wide ? 16 : 0 };
         if (!ringKernel && graph.GraphExecutorForTests is TensorSharp.Cuda.CudaGraphExecutor cuda) cuda.RingAttentionDisabledForTests = true;
         using var perOp = new Qwen35RuntimeModel(target, reference ?? backend, 1, null, 1, draft) { GraphBlockDraftDisabledForTests = true };
         // Each block's slots as the two drafters decided them, to tell a near-tie from a real difference.
@@ -1399,7 +1427,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         string label = $"{backend} {variant}";
         Assert.True(graph.HasDFlash && perOp.HasDFlash, $"{label}: the drafter did not attach");
         // A full-attention drafter's ring holds the trunk's context (no wrap in these cycles); the others' 32 rows wrap.
-        Assert.Equal(graph.DFlashSettings.HasFullLayers || variant == "dflash-wide" ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
+        Assert.Equal(graph.DFlashSettings.HasFullLayers || wide ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
 
         var trunk = (ISpeculativeModel)graph;
         var drafters = new IDraftHead[] { graph, perOp };
@@ -1486,6 +1514,10 @@ public sealed class GraphBlockDraftTests : IDisposable
             Assert.True(graph.DraftAdvances > 0, $"{label}: no draft step advanced");
         Assert.Equal(0, perOp.GraphBlockDrafts);
         Assert.Equal(0, perOp.GraphDFlashInjects);
+        if (!variant.StartsWith("dflash2-fused", StringComparison.Ordinal)) return;
+        // The reference is the fused drafter: none of its graphs failed and left its work to the per-op one.
+        (long blocks, long injects) = perOp.FusedDFlashRunsForTests;
+        Assert.True(blocks == Cycles && injects > Cycles / 2, $"{label}: the fused drafter ran {blocks} of {Cycles} blocks and {injects} injects");
     }
 
     /// <summary>
@@ -1509,7 +1541,9 @@ public sealed class GraphBlockDraftTests : IDisposable
             Assert.True(window > 0, $"{label} {when}: the ring holds no context");
             foreach ((float[] a, float[] b, string what) in new[] { (gk, pk, "K"), (gv, pv, "V") })
             {
-                Assert.Contains(b[((held - window) * row)..], value => value != 0);
+                for (int i = held - window; i < held; i++)
+                    for (int h = 0; h < cfg.NumKVHeads; h++)
+                        Assert.True(b.AsSpan((i * cfg.NumKVHeads + h) * cfg.HeadDim, cfg.HeadDim).ContainsAnyExcept(0f), $"{label} {when}: row {i} of head {h} holds nothing");
                 double rel = RelativeL2(a[((held - window) * row)..], b[((held - window) * row)..]);
                 worst = Math.Max(worst, rel);
                 if (rel > tolerance) mismatches.Add($"{when}: layer {layer} {what} relative L2 {rel:E2}");

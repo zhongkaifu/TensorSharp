@@ -102,16 +102,16 @@ namespace TensorSharp.Models
         bool IPrefixCacheModel.CheckpointsShareRows => _slots != null && SlotBoundPolicies && CheckpointRowsAppendOnly
             && !SharedRowsDisabledForTests && SupportsPrefixCheckpoints;
 
-        bool IPrefixCacheModel.TryCaptureCheckpoint(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint)
+        bool IPrefixCacheModel.TryCaptureCheckpoint(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint, bool servesOthers)
         {
             PayloadFootprint measured = default;
-            bool done = MirrorSlotOp(SlotOpCaptureCheckpoint, w => w.Int(mayShareRows ? 1 : 0).Str(requestId).Str(payloadKey), true,
-                () => TryCaptureCheckpointHere(requestId, payloadKey, mayShareRows, out measured));
+            bool done = MirrorSlotOp(SlotOpCaptureCheckpoint, w => w.Int((mayShareRows ? 1 : 0) | (servesOthers ? 2 : 0)).Str(requestId).Str(payloadKey), true,
+                () => TryCaptureCheckpointHere(requestId, payloadKey, mayShareRows, servesOthers, out measured));
             footprint = measured;
             return done;
         }
 
-        private bool TryCaptureCheckpointHere(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint)
+        private bool TryCaptureCheckpointHere(string requestId, string payloadKey, bool mayShareRows, bool servesOthers, out PayloadFootprint footprint)
         {
             if (!mayShareRows || !SlotBoundPolicies || !CheckpointRowsAppendOnly || SharedRowsDisabledForTests || !SupportsPrefixCheckpoints
                 || string.IsNullOrEmpty(requestId) || string.IsNullOrEmpty(payloadKey)
@@ -136,7 +136,7 @@ namespace TensorSharp.Models
                 var checkpoint = new Slot
                 {
                     K = slot.K, V = slot.V, Capacity = slot.Capacity, Length = slot.Length, Reached = slot.Reached, DraftStart = slot.DraftStart,
-                    DraftFollowed = -1, RopeOffsets = slot.RopeOffsets, SharesRows = true,
+                    DraftFollowed = -1, RopeOffsets = slot.RopeOffsets, SharesRows = true, ServesOthers = servesOthers,
                     ReplaySkipped = slot.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null,
                     Recurrent = _anyRecurrent ? TakeCheckpointStates() : null,
                 };
@@ -165,9 +165,11 @@ namespace TensorSharp.Models
                 footprint = MeasureEndState(payloadKey);
                 ShareDebug($"{payloadKey}: a checkpoint of {slot.Length:N0} rows shares {requestId}'s slot of {slot.Capacity:N0} cells " +
                     $"(its states only; {dependents.Count} over the slot; host ms: room {Ms(t1 - t0):F2}, states {Ms(t2 - t1):F2}, copy {Ms(t3 - t2):F2})");
-                // Past the cap the oldest goes (it serves only a retry of an older turn).
-                while (dependents.Count > MaxCheckpointsPerShare)
-                    InvalidateDependent(dependents.OrderBy(d => d.RetainedAt).First(), InvalidationReason.ModelBudgetEviction);
+                // Past the cap the conversation's oldest goes (it serves only a retry of an older turn). One kept for others, behind a
+                // document say, serves every conversation that asks about it, however many turns this one has gone on: the prefix
+                // cache counts and drops those.
+                while (dependents.Count(d => !d.ServesOthers) > MaxCheckpointsPerShare)
+                    InvalidateDependent(dependents.Where(d => !d.ServesOthers).OrderBy(d => d.RetainedAt).First(), InvalidationReason.ModelBudgetEviction);
                 return true;
             }
             finally
@@ -403,7 +405,7 @@ namespace TensorSharp.Models
             try
             {
                 ForgetGraphsOf(leaving);
-                heir.SharesRows = false;
+                heir.SharesRows = heir.ServesOthers = false;
                 heir.Capacity = leaving.Capacity;
                 DisposeStates(leaving.Recurrent);
                 leaving.Recurrent = null;
@@ -500,7 +502,7 @@ namespace TensorSharp.Models
                     || !CanMaterialize(request.PayloadKey, request.PayloadTokens, request.TargetTokens))
                     return false;
                 return MaterializeShared(request.PayloadKey, slot, request.TargetRequestId, request.Op == MaterializeOp.Donate,
-                    request.TargetTokens == slot.Length ? request.Consumable : null, request.RequiredContextTokens, request.EndsPrompt);
+                    request.TargetTokens == slot.Length ? request.Consumable : null, request.TargetTokens, request.RequiredContextTokens, request.EndsPrompt);
             }
             if (!HolderPrefixCacheAdapter.TryMaterialize(this, request)) return false;
             // An end state donated to its conversation's next turn: the rows past its checkpoints are that turn's from now on,
@@ -528,7 +530,7 @@ namespace TensorSharp.Models
         /// A donated checkpoint is used up; a cloned one stays over the rows.
         /// </summary>
         private bool MaterializeShared(string payloadKey, Slot checkpoint, string requestId, bool donate,
-            IReadOnlyList<string> consumable, int requiredContextTokens, bool endsPrompt = false)
+            IReadOnlyList<string> consumable, int targetTokens, int requiredContextTokens, bool endsPrompt = false)
         {
             _slots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
             if (_slots.ContainsKey(requestId) || string.Equals(_activeKey, requestId, StringComparison.Ordinal)) return false;
@@ -540,8 +542,8 @@ namespace TensorSharp.Models
                 if (donate) ConsumeCheckpoint(payloadKey, checkpoint);
                 return true;
             }
-            int capacity = Math.Max(checkpoint.Length, requiredContextTokens);
-            ShareDebug($"{requestId} copies checkpoint {payloadKey} of {checkpoint.Length:N0} rows (" +
+            int rows = CopiedRows(checkpoint, targetTokens), capacity = Math.Max(rows, requiredContextTokens);
+            ShareDebug($"{requestId} copies {rows:N0} rows of checkpoint {payloadKey} of {checkpoint.Length:N0} (" +
                 (owner == null ? "a request runs on its rows"
                     : checkpoint.RowsPastTaken ? "another branch of its conversation wrote the rows past it"
                     : $"{stolen.Count - (consumable?.Count(stolen.Contains) ?? 0)} of {stolen.Count} payloads not its to use up") + ")");
@@ -550,7 +552,7 @@ namespace TensorSharp.Models
                 _lastMaterializeWantedRoom = true;
                 return false;
             }
-            _slots.Add(requestId, CopySlot(checkpoint, copyCapacity, toRun: true));
+            _slots.Add(requestId, CopySlot(checkpoint, copyCapacity, toRun: true, rows: rows));
             if (donate) ConsumeCheckpoint(payloadKey, checkpoint);
             return true;
         }

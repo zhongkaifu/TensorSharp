@@ -660,7 +660,7 @@ namespace TensorSharp.Graph
         StepAttention = 78,
 
         /// <summary>A block drafter's attention over its rings, of one layer and every request's block of the step, from its projections
-        /// on: the norms and the rotary of Q and K, the writes into each request's F32 rings, and every row's attention over the cells of
+        /// on: the norms and the rotary of Q and K, the writes into each request's F16 rings, and every row's attention over the cells of
         /// its request's ring that the block's mask leaves open to it. Its ops are what the layer emits without it, the regions among them
         /// nested in it. Inputs: q [d, heads, rows], k and v [d, kvHeads, rows], the F32 norm weights of q and k [d], the I32 positions
         /// [rows], a pair a row [2 * rows] (I32: the first open cell, and how many are open from there on, round the ring's end); then each

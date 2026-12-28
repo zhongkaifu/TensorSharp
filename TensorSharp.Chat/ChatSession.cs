@@ -105,16 +105,16 @@ namespace TensorSharp.Server
         /// The engine cache scope for a request of this session, as an opaque hash (never
         /// the session id itself, which reaches logs). A dedicated session is one
         /// conversation per epoch. A shared session uses the scope the request's history
-        /// proved it continues (<paramref name="inheritedScope"/>), or a fresh one.
+        /// proved it continues (<paramref name="inheritedScope"/>), or a fresh one. Whether
+        /// a request may also start from what other scopes computed is the engine's matter
+        /// (<see cref="TensorSharp.Runtime.Scheduling.ExecutionOptions.PrefixCacheIsolation"/>).
         /// </summary>
         internal string ResolveCacheScope(string inheritedScope)
         {
             if (SharedAcrossConversations)
             {
                 var isolation = TensorSharp.Runtime.Scheduling.ExecutionOptions.FromEnvironment().PrefixCacheIsolation;
-                if (isolation == TensorSharp.Runtime.Scheduling.PrefixCache.IsolationMode.Shared)
-                    return HashScope("trusted-shared|" + Id);
-                if (isolation == TensorSharp.Runtime.Scheduling.PrefixCache.IsolationMode.Lineage && inheritedScope != null)
+                if (isolation != TensorSharp.Runtime.Scheduling.PrefixCache.IsolationMode.Strict && inheritedScope != null)
                     return inheritedScope;
                 return HashScope("lineage|" + Guid.NewGuid().ToString("N"));
             }

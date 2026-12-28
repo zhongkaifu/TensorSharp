@@ -917,6 +917,8 @@ namespace TensorSharp.Server
                 PromptTailCheckpointOptional = !budgetThinking,
                 // No limit of its own and none on the host: its K/V is reserved as it generates.
                 OpenEndedGeneration = openEnded,
+                QuestionTokens = QuestionTokensOf(model.Tokenizer, renderHistory, inputTokens),
+                AnswerOpensUnseen = ChatProtocolRegistry.For(arch)?.ReplyOpensUnseen(enableThinking, recordedSuffix) == true,
             };
             RecordPromptRender(requestTelemetry, renderStartUtc, seq.SubmittedAt, mediaPreparation);
             // Lets the engine link its optional per-step spans to this request. Never a parent
@@ -2610,6 +2612,41 @@ namespace TensorSharp.Server
                 // A tokenizer that cannot decode a lone control token: fall back to the
                 // family's declared suffix, which is what was recorded before.
                 return suffix;
+            }
+        }
+
+        private const string EndOfAttachedFile = "[End of file]";
+
+        /// <summary>
+        /// <see cref="SequenceState.QuestionTokens"/> of a prompt: the fewest tokens at its end that hold the end of the last file
+        /// attached to the last message, so the user's words about it and what the template writes after them. Null where no file is
+        /// marked, as in a text a client pastes into its message; 0 where the prompt does not end with the user's words.
+        /// </summary>
+        internal static int? QuestionTokensOf(ITokenizer tokenizer, IReadOnlyList<ChatMessage> history, List<int> promptTokens)
+        {
+            if (history is not { Count: > 0 } || !string.Equals(history[^1]?.Role, "user", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (history[^1].Content?.Contains(EndOfAttachedFile, StringComparison.Ordinal) != true) return null;
+            bool Holds(int tokens) => tokenizer.Decode(promptTokens.GetRange(promptTokens.Count - tokens, tokens))
+                .Contains(EndOfAttachedFile, StringComparison.Ordinal);
+            try
+            {
+                int without = 0, with = Math.Min(64, promptTokens.Count);
+                while (!Holds(with))
+                {
+                    if (with == promptTokens.Count) return null;
+                    (without, with) = (with, Math.Min(promptTokens.Count, 2 * with));
+                }
+                while (with - without > 1)
+                {
+                    int middle = (without + with) / 2;
+                    if (Holds(middle)) with = middle; else without = middle;
+                }
+                return with;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or KeyNotFoundException)
+            {
+                // A stand-in for a picture that this tokenizer cannot write. The cache then assumes a question's usual length.
+                return null;
             }
         }
 

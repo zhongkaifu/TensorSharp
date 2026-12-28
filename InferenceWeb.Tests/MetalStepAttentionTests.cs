@@ -31,6 +31,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     private const int Floats = sizeof(float), Longs = sizeof(long), Ints = sizeof(int);
     private const float Eps = 1e-6f, Base = 1e7f;
 
+    /// <summary>How far a key that the kernels norm and turn may be from the exact one, relative to it or to 1.</summary>
+    private const double KeyRounding = 2e-3;
+
     private const int OtherParts = GgmlMetalStepKernels.Dense | GgmlMetalStepKernels.Experts | GgmlMetalStepKernels.HyperConnections | GgmlMetalStepKernels.DeltaNets
         | GgmlMetalStepKernels.Draft;
 
@@ -103,8 +106,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
     }
 
-    /// <summary>Values that a sequence keeps on the device: a K or V cache [width, capacity, heads] or an index's [width, capacity] of
-    /// halves, or a drafter's ring of floats.</summary>
+    /// <summary>Values that a sequence keeps on the device, a K or V cache [width, capacity, heads] or an index's [width, capacity]: halves,
+    /// or floats, which the kernels do not take.</summary>
     private sealed class Cache : IDisposable
     {
         private readonly bool _floats;
@@ -122,10 +125,6 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
 
         public float[] Start { get; }
-
-        /// <summary>How far a key that the kernels norm and turn is from the exact one, relative to it or to 1: in floats what a position of
-        /// some thousands leaves of its angle.</summary>
-        public double Rounding => _floats ? 1e-3 : 2e-3;
 
         /// <summary>A value as the cache keeps it.</summary>
         public float Kept(double value) => _floats ? (float)value : (float)(Half)value;
@@ -233,9 +232,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         }
     }
 
-    private sealed class Sequence(Layer layer, int capacity, int seed, bool ring = false, bool indexed = false) : IDisposable
+    private sealed class Sequence(Layer layer, int capacity, int seed, bool ring = false, bool indexed = false, bool floats = false) : IDisposable
     {
-        public readonly Cache K = new(ring, seed, layer.Width, capacity, layer.KvHeads), V = new(ring, seed + 1000, layer.Width, capacity, layer.KvHeads);
+        public readonly Cache K = new(floats, seed, layer.Width, capacity, layer.KvHeads), V = new(floats, seed + 1000, layer.Width, capacity, layer.KvHeads);
         public readonly Cache Index = indexed ? new(false, seed + 2000, 2 * Selection.Width, capacity) : null;
         public int Capacity => capacity;
         public bool IsRing => ring;
@@ -476,7 +475,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             {
                 int cell = i / layer.Width % p.Of.Capacity;
                 bool own = (cell - p.Cell(0) + p.Of.Capacity) % p.Of.Capacity < p.Count;
-                double allowed = own && rounded ? cache.Rounding * Math.Max(1, Math.Abs(expected[i])) : 0;
+                double allowed = own && rounded ? KeyRounding * Math.Max(1, Math.Abs(expected[i])) : 0;
                 if (!(Math.Abs(now[i] - expected[i]) <= allowed)) Assert.Fail($"{what}: cell {cell}, value {i % layer.Width} is {now[i]:G9}, not {expected[i]:G9}");
             }
         }
@@ -627,18 +626,25 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
 
     /// <summary>Rows that select see the blocks that their queries score highest, each its own choice, and the cells behind the last complete
     /// one, whatever stands in the others and whichever rows of theirs or of other sequences are beside them; a row with no more blocks than
-    /// it keeps sees all its cells.</summary>
+    /// it keeps sees all its cells. The kernels find them among the sequence's cells or, far enough behind its start (here from ten cells a
+    /// block kept on, for 16 heads over 2), in the row's own list.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 256, true, 64, 384, 16, new[] { 1 }, new[] { 300 }, 0)]
     [InlineData(16, 2, 256, true, 64, 384, 16, new[] { 8 }, new[] { 297 }, 0)]
+    [InlineData(16, 2, 256, true, 64, 384, 16, new[] { 8 }, new[] { 150 }, 0)]
+    [InlineData(16, 2, 256, true, 64, 384, 16, new[] { 12, 3, 1 }, new[] { 154, 300, 159 }, 0)]
+    [InlineData(24, 2, 128, true, 64, 384, 16, new[] { 9 }, new[] { 101 }, 0)]
     [InlineData(16, 2, 256, true, 64, 384, 1, new[] { 8 }, new[] { 200 }, 0)]
     [InlineData(16, 2, 256, true, 64, 384, 40, new[] { 16, 3, 8 }, new[] { 150, 2, 372 }, 5)]
     [InlineData(16, 2, 256, true, 64, 640, 9, new[] { 1, 9, 16, 3, 2, 1 }, new[] { 639, 31, 500, 32, 0, 36 }, 0)]
     [InlineData(32, 8, 128, true, 128, 256, 12, new[] { 1, 1, 5, 1 }, new[] { 10, 255, 126, 128 }, 3)]
     [InlineData(6, 6, 128, false, 64, 128, 7, new[] { 2, 6 }, new[] { 126, 40 }, 0)]
     [InlineData(64, 1, 128, false, 0, 128, 3, new[] { 3 }, new[] { 61 }, 0)]
-    [InlineData(16, 2, 256, true, 64, 4400, 512, new[] { 8, 2 }, new[] { 4090, 4390 }, 0)]
+    [InlineData(16, 2, 256, true, 64, 5500, 512, new[] { 8, 2, 3 }, new[] { 5117, 5390, 4094 }, 0)]
+    [InlineData(64, 1, 128, false, 128, 10240, 2000, new[] { 2 }, new[] { 10101 }, 0)]
+    [InlineData(64, 1, 128, false, 128, 2816, 512, new[] { 4, 4 }, new[] { 2750, 2760 }, 0)]
     [InlineData(16, 2, 256, true, 64, 9000, 60, new[] { 12 }, new[] { 8186 }, 0)]
+    [InlineData(16, 2, 256, true, 64, 17000, 60, new[] { 3 }, new[] { 16900 }, 0)]
     public void EveryRowSelectsItsBlocks(int heads, int kvHeads, int width, bool gated, int turned, int capacity, int kept, int[] counts, int[] firsts, int ahead)
     {
         using var layer = new Layer(heads, kvHeads, width, gated, turned);
@@ -706,18 +712,20 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     }
 
     /// <summary>Alone in its step, a row that selects has the same bits in a window of any rows, before and past the cells from which its
-    /// shares are larger; and one whose selection keeps all its blocks has those it has without one.</summary>
+    /// shares are larger or it goes by its own list; and one whose selection keeps all its blocks has those it has without one.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     [InlineData(16, 2, 256, 64, 24, 3)]
     [InlineData(16, 2, 256, 64, 1000, 100)]
     [InlineData(32, 8, 128, 128, 120, 9)]
+    [InlineData(16, 2, 256, 64, 150, 16)]
     [InlineData(16, 2, 256, 64, 4088, 512)]
+    [InlineData(16, 2, 256, 64, 5113, 512)]
     [InlineData(16, 2, 256, 64, 4088, 2000)]
     public void ASelectingRowIsTheSameInEveryWindow(int heads, int kvHeads, int width, int turned, int first, int kept)
     {
         using var layer = new Layer(heads, kvHeads, width, true, turned);
         using var selection = new Selection(kept, turned);
-        using var sequence = new Sequence(layer, 4200, 4, indexed: true);
+        using var sequence = new Sequence(layer, 5200, 4, indexed: true);
         float[][] rows = layer.Rows(16, 21), asks = Enumerable.Range(0, 16).Select(r => Normal(new Random(100 + r), 512, 1.4)).ToArray(), whole = null;
         foreach (int count in new[] { 16, 1, 2, 3, 5, 8, 13 })
             for (int plain = 0; plain < (kept >= 1050 ? 2 : 1); plain++)
@@ -727,7 +735,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
                 for (int at = 0; at < 16; at += count)
                 {
                     int n = Math.Min(count, 16 - at);
-                    using var step = new Step(layer, [sequence], [n], 4200, packed: true, plain == 0 ? selection : null);
+                    using var step = new Step(layer, [sequence], [n], 5200, packed: true, plain == 0 ? selection : null);
                     y.AddRange(step.Run(rows[at..(at + n)], [first + at], asks: asks[at..(at + n)]));
                 }
                 whole ??= y.ToArray();
@@ -735,12 +743,13 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
             }
     }
 
-    /// <summary>A selecting step's graph runs again further on, whichever of its rows then have more blocks than they keep.</summary>
+    /// <summary>A selecting step's graph runs again further on, whichever of its rows then have more blocks than they keep or go by their own
+    /// lists.</summary>
     [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Attention)]
     public void ASelectingStepRunsAgainAtOtherCells()
     {
         using var layer = new Layer(16, 2, 256, true, 64);
-        using var selection = new Selection(20, 64);
+        using var selection = new Selection(12, 64);
         using var a = new Sequence(layer, 256, 1, indexed: true);
         using var b = new Sequence(layer, 192, 2, indexed: true);
         float[][] rows = layer.Rows(6 * 3, 33), asks = Enumerable.Range(0, 18).Select(r => Normal(new Random(200 + r), 512, 1.4)).ToArray();
@@ -996,6 +1005,8 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(layer, [one, one], [1, 1], 64, "one sequence twice");
         Declined(narrow, [other], [1], 64, "heads of 64");
         Declined(odd, [one], [1], 64, "a rotary over 124 columns");
+        using var floats = new Sequence(layer, 64, 1, floats: true);
+        Declined(layer, [floats], [1], 64, "caches of floats");
         using (new MetalStepParts(OtherParts)) Declined(layer, [one], [1], 64, "the part switched off");
         using var plain = new Layer(4, 2, 128, false, 128);
         using var narrowPlain = new Layer(4, 2, 64, false, 64);
@@ -1005,7 +1016,9 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
         Declined(plain, [ring], [17], 64, "17 rows of a ring");
         Declined(plain, [ring, ring], [1, 1], 64, "one ring twice");
         Declined(plain, [ring, longer], [1, 1], 64, "rings of two lengths");
-        Declined(plain, [ring, one], [1, 1], 64, "a ring beside a cache of halves");
+        using var floatRing = new Sequence(plain, 64, 1, ring: true, floats: true);
+        Declined(plain, [floatRing], [1], 64, "a ring of floats");
+        Declined(plain, [ring, floatRing], [1, 1], 64, "a ring of floats beside one of halves");
         Declined(narrowPlain, [narrowRing], [1], 64, "a ring of heads of 64");
         using (new MetalStepParts(OtherParts)) Declined(plain, [ring], [1], 64, "a ring, the part switched off");
         Assert.Equal(1, Served(GraphFusion.StepAttention, () =>

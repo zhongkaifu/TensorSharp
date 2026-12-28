@@ -103,6 +103,9 @@ public sealed class Nvfp4PromptActivationsTests : IDisposable
         // A prompt chunk, alone or beside other requests' decode rows, keeps --nvfp4-prompt-activations.
         foreach (int[] counts in new[] { new[] { 17 }, new[] { 512 }, new[] { 1, 2048 }, new[] { 8, 64 } })
             Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, counts));
+        // A copy of the context verified in a window of up to 64 rows: decode rows, whatever their count; a prompt chunk of as many is not.
+        Assert.True(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, new[] { 64 }, wideVerify: true));
+        Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, new[] { 64 }));
         Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, Array.Empty<int>()));
         // Direct CUDA keeps its own rule (CudaAllocator.Nvfp4MatvecRows); the other backends have no 4-bit activation route.
         foreach (BackendType other in new[] { BackendType.Cuda, BackendType.GgmlMetal, BackendType.GgmlVulkan, BackendType.GgmlCpu, BackendType.Cpu })

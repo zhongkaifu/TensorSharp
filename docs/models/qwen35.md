@@ -379,9 +379,11 @@ itself. Two things followed:
   - Web UI, image on turn 1: unchanged over 96 tokens.
 - **Reuse.** Preserving the per-sequence rotary delta lets a follow-up continue an
   exact cached endpoint past an identical image or video span. Radix keys check
-  media identity and span boundaries as well as tokens; changed media or another
-  conversation scope cannot claim that conversation's state. GDN state still
-  cannot rewind, so a shorter partial match must prefill.
+  media identity and span boundaries as well as tokens, so changed media cannot
+  claim that conversation's state. Another conversation copies it only where
+  conversations share their prompts (`--prefix-cache-isolation shared`, the
+  server's default). GDN state still cannot rewind, so a shorter partial match
+  must prefill.
 
 **Validation.**
 

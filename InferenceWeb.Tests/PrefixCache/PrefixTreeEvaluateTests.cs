@@ -482,7 +482,9 @@ public class PrefixTreeEvaluateTests
         LockReceipt hold = t.AcquirePath(tomb);   // keep the payload-less structure alive
         MatchPlan plan = Tk.Plan(t, Tk.Req(Tk.Key(t, Tk.Cat(Tk.Seq(1, 500), Tk.Seq(9000, 5))), s));
         Assert.Equal(16, plan.Length);
-        Assert.Equal(496, plan.BranchPosition);
+        Assert.Equal(480, plan.BranchPosition);       // (500 tokens in common, in steps of 32)
+        // Too near to what it reuses for a state of its own.
+        Assert.Equal(0, Tk.Plan(t, Tk.Req(Tk.Key(t, Tk.Cat(Tk.Seq(1, 280), Tk.Seq(9000, 5))), s)).BranchPosition);
         t.Release(ref hold);
         Tk.Valid(t);
     }

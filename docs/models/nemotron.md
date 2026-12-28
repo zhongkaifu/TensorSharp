@@ -947,16 +947,28 @@ scales against folded twins, and LoRA.
   - The Web UI and TensorAgent pages stream undecided text as it arrives. When
     the close comes, the host sends the reasoning as a `thinking` frame and
     then the remaining answer as a `replace` frame. Clients that cannot take
-    text back (the OpenAI, Ollama and Responses APIs, and the CLI) receive the
-    undecided text only once it is decided. For an ordinary thinking-off
-    answer, the first character therefore arrives up to 2,048 characters
-    later. Over 104 logged ordinary replies this was a median of 229
-    characters (about 3 s), 90th percentile 1,401 (about 22 s) and at most
-    2,047 (about 37 s at the logged decode rate). Streamed from
-    `/v1/chat/completions` on Metal, a one-sentence answer (190 characters)
-    arrived whole 2.6 s after its first token, a 1,402-character answer 17 s
-    after it, and a 3,362-character answer sent its first 2,053 characters
-    after 27 s and streamed the rest. Thinking-on
+    text back (the OpenAI, Ollama, Anthropic and Responses APIs, and the CLI)
+    wait only for a reply that opens the way this model's reasoning does: with
+    "Okay", "OK", "Alright", "Hmm", "好的" or "嗯" as its first word, with the
+    end of a tag it made up (`zerothink>`), or with the close itself
+    (`NemotronOutputParser.OpensLikeReasoning`). Every other reply streams from
+    its first word. If one of those does close a block later, its reasoning and
+    the literal `</think>` are in the answer, as behind the window. Counted over
+    2,180 thinking-off replies of the 8B Q4_K_M (`ggml_cuda`, an A40; greedy and
+    sampled, 447 different prompts):
+
+    | Replies | Began with stray reasoning | Held | Streamed although they were reasoning |
+    |---|---:|---:|---:|
+    | 1,860 to chat questions | 7.9% | 9.9% | 0.4% (95% interval 0.2-0.8%) |
+    | 320 with tools or tool results | 18.4% | 19.7% | 0.6% (0.2-2.2%) |
+
+    Every reply used to be held. The median answer has 457 characters, so 94% of
+    the answers came whole at their end.
+  - A held reply arrives up to 2,048 characters late, whether it proves to be
+    reasoning or not. On Metal through `/v1/chat/completions`, a 190-character
+    one came whole 2.6 s after its first token, one of 1,402 characters 17 s
+    after it, and one of 3,362 characters sent its first 2,053 after 27 s and
+    streamed the rest. Thinking-on
     replies and Nemotron 3 Nano / Omni (ChatML) are never held or taken back.
   - The window is counted in characters, so the wait grows as decoding slows:
     2,048 characters are about 500 tokens, which is 100 s at 5 tokens a second

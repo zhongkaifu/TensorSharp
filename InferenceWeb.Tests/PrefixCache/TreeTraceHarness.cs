@@ -20,6 +20,7 @@ namespace InferenceWeb.Tests.PrefixCache;
 /// against one <see cref="PrefixTree"/>. After every operation it checks the invariants, compares every
 /// plan with a brute-force evaluation over all nodes, bounds reuse by what the scope could have computed
 /// (isolation), and checks media-span atomicity, receipt balance and byte-accounting conservation.
+/// Where conversations share (<c>anyScope</c>), every scope's states serve every request, by copy.
 /// </summary>
 internal sealed class TreeTraceHarness
 {
@@ -114,6 +115,7 @@ internal sealed class TreeTraceHarness
     private readonly Profile _profile;
     private readonly bool _tiny;
     private readonly bool _faults;
+    private readonly bool _anyScope;
     private readonly PrefixTree _tree;
     private readonly RecordingHost _host = new();
     private readonly FakeValidator _validator = new();
@@ -131,10 +133,13 @@ internal sealed class TreeTraceHarness
     private int _admittingReceipts;
     private string _op = "";
     internal int Plans, Comparisons, Acquires, Finishes, Evictions;
+    /// <summary>How many requests started from a state (or pages) that another conversation computed.</summary>
+    internal int FromOthers;
 
-    internal TreeTraceHarness(int seed)
+    internal TreeTraceHarness(int seed, bool anyScope = false)
     {
         _seed = seed;
+        _anyScope = anyScope;
         _rng = new Random(seed);
         _profile = Profiles()[_rng.Next(Profiles().Length)];
         _tiny = _rng.Next(2) == 0;
@@ -222,7 +227,7 @@ internal sealed class TreeTraceHarness
         MaxRetainedNativeSlots = nativeSlots,
     };
 
-    internal string Describe() => $"seed {_seed} profile {_profile.Name} tiny={_tiny} faults={_faults}";
+    internal string Describe() => $"seed {_seed} profile {_profile.Name} tiny={_tiny} faults={_faults} anyScope={_anyScope}";
 
     // ------------------------------------------------------------------ driver
 
@@ -505,7 +510,7 @@ internal sealed class TreeTraceHarness
     private void PlanChecked(Request r)
     {
         _waiting.Current = r;
-        var mr = new MatchRequest(r.Key, r.Tokens.Length, r.ScopeIx, r.P, r.Limit, r.Spans, r.Route, _running.Count == 0);
+        var mr = new MatchRequest(r.Key, r.Tokens.Length, r.ScopeIx, r.P, r.Limit, r.Spans, r.Route, _running.Count == 0, AnyScope: _anyScope);
         long version = _tree.Version;
         int nodes = _tree.NodeCount;
         _tree.Plan(mr, r.Plan, _waiting);
@@ -549,8 +554,17 @@ internal sealed class TreeTraceHarness
         bool anyOwn = false;
         for (RadixNode? n = anchor; n is not null && !n.IsRoot; n = n.Parent)
         {
-            Expect(n.ScopeIx == 0 || n.ScopeIx == r.ScopeIx, $"plan path crosses scope {n.ScopeIx} (request scope {r.ScopeIx})");
+            Expect(_anyScope || n.ScopeIx == 0 || n.ScopeIx == r.ScopeIx, $"plan path crosses scope {n.ScopeIx} (request scope {r.ScopeIx})");
             anyOwn |= n.ScopeIx != 0;
+        }
+        Expect(plan.PublicTokens <= plan.Length && plan.PublicTokens <= plan.PublicCap, "PublicTokens out of range");
+        if (_anyScope)
+        {
+            // Another conversation's state is copied. (A primary that a decline cannot keep goes at the next step, whoever has it.)
+            if (plan.PayloadNode is { } other && other.ScopeIx != r.ScopeIx)
+                Expect(plan.Mode is MaterializeMode.CloneEndState or MaterializeMode.ConvertPrimaryThenClone
+                       || (plan.Mode == MaterializeMode.KeepPrimary && !RefPrimarySurvivesDecline(_profile.Caps)), $"another conversation's state was taken ({plan})");
+            return;
         }
         if (plan.PayloadNode is { } x)
         {
@@ -559,7 +573,6 @@ internal sealed class TreeTraceHarness
         }
         if (plan.Kind == CandidateKind.Pages && anchor.ScopeIx == 0 && !anyOwn)
             Expect(plan.Length <= plan.PublicCap, "public pages used past the public cap");
-        Expect(plan.PublicTokens <= plan.Length && plan.PublicTokens <= plan.PublicCap, "PublicTokens out of range");
     }
 
     private void AdmitPlanned(Request r, int fault)
@@ -576,6 +589,12 @@ internal sealed class TreeTraceHarness
             for (int i = 0; i < path.Length; i++)
                 Expect(path[i] == r.Key[i], $"acquired path differs from the key at {i}");
             if (plan.PayloadNode is not null) Expect(ReferenceEquals(receipt.StateAnchor, plan.PayloadNode), "state lock is not on the payload");
+            RadixNode source = plan.PayloadNode ?? anchor;
+            if (source.ScopeIx != 0 && source.ScopeIx != r.ScopeIx)
+            {
+                FromOthers++;
+                if (plan.PayloadNode is not null) _tree.NoteServesOthers(source);   // (as PrefixCacheCoordinator.TryAdopt does)
+            }
         }
         _admittingReceipts = receipt.IsEmpty ? 0 : 1;
         CheckAll(afterTrigger: false, transactionOpen: false);
@@ -725,6 +744,7 @@ internal sealed class TreeTraceHarness
         bool primary = caps.PrimaryResident && _tree.PrimaryResidentCount == 0 && (forcePrimary || _rng.Next(4) == 0);
         if (caps.EndState != EndStateSupport.None || primary)
         {
+            if (_anyScope && flags == NodeFlags.None && _rng.Next(5) == 0) flags = NodeFlags.ForOthers;
             RadixNode n = _tree.Insert(r.Key, computed, r.ScopeIx, r.P, flags, r.Spans);
             if (n.Depth == computed)
             {
@@ -784,11 +804,11 @@ internal sealed class TreeTraceHarness
         probeKey.Append(tokens.ToArray(), _tree.KeyPool);
         probeKey.Append(7, _tree.KeyPool);
         var mr = new MatchRequest(probeKey, computed + 1, r.ScopeIx, r.P, computed, r.Spans.Where(s => s.End <= computed).ToArray(),
-                                  ExpectedRoute.PerSequenceFused, PrimaryAvailable: true);
+                                  ExpectedRoute.PerSequenceFused, PrimaryAvailable: true, AnyScope: _anyScope);
         if (_tree.Rules.ClampLength(computed, mr) != computed || r.Spans.Any(s => s.Start < computed && computed < s.End)) { probeKey.ReturnChunks(_tree.KeyPool); return; }
         var plan = new MatchPlan();
         _tree.Plan(mr, plan);
-        Expect(plan.Length >= computed, $"liveness: a same-scope follow-up reused {plan.Length} < stored {computed} ({plan})");
+        Expect(plan.Length >= computed || plan.SearchCapped, $"liveness: a same-scope follow-up reused {plan.Length} < stored {computed} ({plan})");
         probeKey.ReturnChunks(_tree.KeyPool);
     }
 
@@ -911,7 +931,7 @@ internal sealed class TreeTraceHarness
     {
         int own = 0;
         foreach ((ScopeId scope, long[] seq, MediaSpanRecord[] spans) in _computed)
-            if (scope == r.ScopeId) own = Math.Max(own, MediaLcp(key, r.Spans, seq, spans));
+            if (scope == r.ScopeId || _anyScope) own = Math.Max(own, MediaLcp(key, r.Spans, seq, spans));
         int publicLcp = 0, boundary = 0;
         foreach ((long[] prefix, MediaSpanRecord[] spans, int b) in _publicPrefixes)
         {
@@ -1004,7 +1024,7 @@ internal sealed class TreeTraceHarness
             if (lcp[parent] != parent.Depth || parent.Depth >= limit) continue;   // children unreachable
             foreach (RadixNode child in parent.Children)
             {
-                if (child.ScopeIx != 0 && child.ScopeIx != r.ScopeIx) continue;
+                if (child.ScopeIx != 0 && child.ScopeIx != r.ScopeIx && !r.AnyScope) continue;
                 int start = child.EdgeStartDepth;
                 int m = start;
                 int max = Math.Min(child.Depth, Math.Min(limit, r.Key.Length));
@@ -1039,11 +1059,11 @@ internal sealed class TreeTraceHarness
             if (lcp[n] != n.Depth || n.EndState is null || n.IsDonationPending) continue;
             int len = n.Depth;
             bool primary = n.EndState.Kind == EndStateKind.PrimaryResident;
-            if (!(n.ScopeIx == r.ScopeIx || (n.ScopeIx == 0 && len <= cap))) continue;
+            if (!(r.AnyScope || n.ScopeIx == r.ScopeIx || (n.ScopeIx == 0 && len <= cap))) continue;
             if (rules.ClampLength(len, r) != len) continue;
             if (primary && (!r.PrimaryAvailable || n.StateLockRef > 0)) continue;
             if (!primary && validator is not null && !validator.CanMaterialize(n.EndState.Key, len, len)) continue;
-            MaterializeMode mode = RefDonation(t, n, len, primary, waiting);
+            MaterializeMode mode = RefDonation(t, n, len, primary, waiting, r.ScopeIx);
             if (mode == MaterializeMode.None) continue;
             a = Pick(a, new Cand { Kind = primary ? CandidateKind.PrimaryResident : CandidateKind.EndState, Mode = mode, Length = len, Payload = n, Tie = n.Id });
         }
@@ -1070,7 +1090,7 @@ internal sealed class TreeTraceHarness
                             PageRef? page = null;
                             foreach (PageRef pr in n.PageSpan) if (pr.PageIndex == p) page = pr;
                             if (page is null) { stop = true; break; }
-                            if (pageEnd > structuralT || !(n.ScopeIx == r.ScopeIx || (n.ScopeIx == 0 && pageEnd <= cap))
+                            if (pageEnd > structuralT || !(r.AnyScope || n.ScopeIx == r.ScopeIx || (n.ScopeIx == 0 && pageEnd <= cap))
                                 || !rules.RouteCanRead(page.Value.Store, mode, r.Route)) { stop = true; break; }
                             if (caps.PageWindowTokens > 0 && pageEnd > caps.PageWindowTokens) { stop = true; break; }
                             if ((!caps.PagesNeedStateAtEnd || page.Value.StateAtEnd) && rules.ClampLength(pageEnd, r) == pageEnd) usable = pageEnd;
@@ -1117,9 +1137,9 @@ internal sealed class TreeTraceHarness
                 {
                     RadixNode d = queue.Dequeue();
                     foreach (RadixNode child in d.Children)
-                        if (child.ScopeIx == 0 || child.ScopeIx == r.ScopeIx) queue.Enqueue(child);
+                        if (r.AnyScope || child.ScopeIx == 0 || child.ScopeIx == r.ScopeIx) queue.Enqueue(child);
                     if (d.EndState is null || d.IsDonationPending || d.Depth <= target) continue;
-                    if (!(d.ScopeIx == r.ScopeIx || (d.ScopeIx == 0 && target <= cap))) continue;
+                    if (!(r.AnyScope || d.ScopeIx == r.ScopeIx || (d.ScopeIx == 0 && target <= cap))) continue;
                     if (!rules.RewindWithinCap(d.Depth, target) || !rules.TruncationAllows(d.Depth, target)) continue;
                     bool primary = d.EndState.Kind == EndStateKind.PrimaryResident;
                     if (primary && (!r.PrimaryAvailable || d.StateLockRef > 0)) continue;
@@ -1137,6 +1157,9 @@ internal sealed class TreeTraceHarness
                 }
             }
         }
+        int Serves(Cand x) => !x.Valid || (ResumabilityRules.IsClone(x.Mode) && x.Length < t.Options.MinCloneTokens) ? 0 : x.Length;
+        if (c.Valid && ResumabilityRules.IsClone(c.Mode) && c.Length < Math.Max(Serves(a), Serves(b)) + t.Options.MinCloneTokens)
+            c = default;
         Cand chosen = Pick(Pick(a, b), c);
         if (chosen.Valid && ResumabilityRules.IsClone(chosen.Mode) && chosen.Length < t.Options.MinCloneTokens)
         {
@@ -1168,8 +1191,9 @@ internal sealed class TreeTraceHarness
     }
 
     /// <summary>§5.3.4, re-derived: (a) leaf, (b) unlocked, (c) scoped, (d) no other waiter, (e) support,
-    /// (f) slack - which binds a primary only when a decline would keep it (it converts, then clones).</summary>
-    private static MaterializeMode RefDonation(PrefixTree t, RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1)
+    /// (f) slack - which binds a primary only when a decline would keep it (it converts, then clones) - (g) the request's own
+    /// conversation's, unless it is a primary that a decline would not keep.</summary>
+    private static MaterializeMode RefDonation(PrefixTree t, RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope)
     {
         PrefixCacheCapabilities caps = t.Caps;
         ScopeRecord rec = t.Scopes[x.ScopeIx];
@@ -1181,6 +1205,7 @@ internal sealed class TreeTraceHarness
         bool ok = x.Children.Count == 0
                   && x.LockRef == 0 && x.StateLockRef == 0 && x.PinRef == 0
                   && x.ScopeIx != 0
+                  && (x.ScopeIx == requestScope || (primary && !survives))
                   && (primary ? caps.PrimaryResident : caps.EndState is EndStateSupport.DonateOnly or EndStateSupport.CopyAndDonate)
                   && (x.Depth - length <= t.Options.DonateTruncateSlackTokens || waived)
                   && (rec.WaitingRequests <= 1 || (waiting is not null && rec.WaitingRequests - 1 <= 128 && waiting.NoOtherWaiterTargets(x.ScopeIx, x, t.Version)));

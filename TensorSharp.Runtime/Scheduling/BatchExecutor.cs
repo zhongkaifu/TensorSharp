@@ -87,6 +87,11 @@ namespace TensorSharp.Runtime.Scheduling
         internal static bool ScopeAllows(string? owner, string? requester)
             => owner == null || requester == null || string.Equals(owner, requester, StringComparison.Ordinal);
 
+        /// <summary>Whether a request may read past the public prefix what another left behind (<see cref="ScopeAllows"/>), or conversations
+        /// share it (<see cref="ExecutionOptions.PrefixCacheIsolation"/>).</summary>
+        private bool MayReadStateOf(string? owner, string? requester)
+            => ScopeAllows(owner, requester) || StepOptions.PrefixCacheIsolation == PrefixCache.IsolationMode.Shared;
+
         /// <summary>The media check of every reuse path: <paramref name="lcp"/> matching
         /// tokens of <paramref name="seq"/> against a cache whose media is
         /// <paramref name="cachedSpans"/>, clamped to the first media span that differs,
@@ -1164,6 +1169,22 @@ namespace TensorSharp.Runtime.Scheduling
 
         private SchedulerConfig PlanConfig => _planConfig ?? _scheduler.Config;
 
+        /// <summary>The rows the next decode step of <paramref name="seq"/> may verify: its token alone (1) where nothing drafts for
+        /// it, else the widest window of its drafts or of a copy of its context (<see cref="ContinuousBatchScheduler.SetVerifyRowsPolicy"/>).</summary>
+        internal int VerifyRowsOf(SequenceState seq)
+        {
+            if (!Speculation.Enabled || seq.Adapter != null || !CanSpeculate(seq) || _model is not ISpeculativeTarget
+                || (seq.SpecStats == null && seq.SpeculationDeclined != null))
+                return 1;
+            int together = _model is not IBatchedSpeculativeTarget target ? 0
+                : _scheduler.RunningCount == 1 && TakesWideCopies(seq) ? target.BatchedCopyWindow(1) : target.BatchedSpecWindow(1);
+            return Math.Max(together, 1 + Speculation.MaxDraftTokens);
+        }
+
+        /// <summary>Whether a copy of the request's context may take a wider window than its drafts. Not where its client named strings to
+        /// stop at: the text is searched for them once the step is done, and what it kept past one stays in the conversation.</summary>
+        private static bool TakesWideCopies(SequenceState seq) => seq.SamplingConfig.StopSequences is not { Count: > 0 };
+
         /// <summary>
         /// Replace the speculation policy for every step from now on. Engine thread
         /// only, between steps: every armed context is dropped (the next step re-arms
@@ -2182,7 +2203,10 @@ namespace TensorSharp.Runtime.Scheduling
             // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages), and what the last one was told.
             List<SequenceState>? growthBlocked = null;
             Exception? growthShortage = null;
-            // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
+            // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream. (A copy's wider
+            // window, IBatchedSpeculativeTarget.BatchedCopyWindow, needs no more: it has no padding, and ends with the reply at the
+            // latest. With its 64 rows for the slack, slots of 768 cells became ones of 1,024, which held seven running answers up for
+            // 0.1 s each: Gemma 4 12B on an A40.)
             int verifySlack = _model is IBatchedSpeculativeTarget verifier
                 && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
             foreach (var work in output.ScheduledWork)
@@ -3703,7 +3727,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>The positions of <paramref name="kept"/> that <paramref name="seq"/> may continue: their tokens are its own
         /// (clamped to the first media span that differs, and to the shared prefix across cache scopes, as prefix reuse is),
-        /// it reuses them (its first <paramref name="reused"/>), and the context holds rows among them; 0 when none.</summary>
+        /// it reuses them (its first <paramref name="reused"/>), and the context holds rows among them; 0 when none. Conversations
+        /// that share their caches keep these to themselves: one is handed on and cut, not copied, so the conversation it came
+        /// from would draft its next turn without.</summary>
         private int UsableDraftContext(KeptDraftContext kept, SequenceState seq, int known, int reused, int window)
         {
             int prefix = DraftContextRegistry.CommonPrefix(kept, seq.TokenAt, known);
@@ -4144,11 +4170,13 @@ namespace TensorSharp.Runtime.Scheduling
                 blocked[i] |= kMax <= 0;
             }
 
-            // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class.
+            // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class; past the
+            // drafters' window (a copy of the context alone, below) the whole steps of it that the rows fill.
             int windowCap = window;
             bool exactWindow = batched.BatchedSpecExactWindow;
             int WindowFor(int rows)
-                => exactWindow
+                => rows > windowCap ? Math.Max(windowCap, rows - rows % IBatchedSpeculativeTarget.CopyWindowStep)
+                    : exactWindow
                     ? rows <= 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(rows, windowCap, positions), Math.Min(rows, windowCap), windowCap)
                     : windowCap > NarrowBatchedWindow && rows <= NarrowBatchedWindow ? NarrowBatchedWindow : windowCap;
 
@@ -4164,6 +4192,9 @@ namespace TensorSharp.Runtime.Scheduling
             // its proposal, without a drafter pass, when it is expected to be worth more than one (a parked drafter's
             // sequences take it whenever it pays for its rows).
             bool anyLookup = false;
+            // (A lone greedy request's copy may take a wider window than any drafter's: IBatchedSpeculativeTarget.BatchedCopyWindow.)
+            int copyWindow = lookups && n == 1 && !sampledVerify && exactWindow && windowCap == fullWindow && TakesWideCopies(decodeWork[0].Sequence)
+                ? Math.Max(windowCap, batched.BatchedCopyWindow(1)) : windowCap;
             if (lookups)
                 for (int i = 0; i < n; i++)
                 {
@@ -4171,7 +4202,7 @@ namespace TensorSharp.Runtime.Scheduling
                     var ctx = ctxs[i];
                     if (blocked[i] || seq.MediaSpans.Count > 0 || ctx.Exec.Speculator is NGramSpeculator)
                         continue;
-                    int cap = Math.Min(Math.Min(windowCap - 1, spec.MaxContextLength - positions[i] - 2), Math.Min(
+                    int cap = Math.Min(Math.Min(copyWindow - 1, spec.MaxContextLength - positions[i] - 2), Math.Min(
                         seq.MaxNewTokens - seq.OutputTokens.Count - 1, seq.BlockTable.FreeSlotsInCurrentBlocks - 1));
                     if (cap < 1)
                         continue;
@@ -4411,8 +4442,9 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 int requiredRows = 1 + longest;
                 // Anchor-only probes still measure the ordinary one-row graph. Padded rows can be executed but never accepted.
-                window = requiredRows == 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(requiredRows, window, positions),
-                    requiredRows, window);
+                // (A copy wider than the drafters' window is cut to the rows it runs.)
+                window = requiredRows == 1 ? 1 : requiredRows > window ? requiredRows
+                    : Math.Clamp(batched.SelectBatchedVerifyWindow(requiredRows, window, positions), requiredRows, window);
             }
             else if (window > NarrowBatchedWindow && 1 + longest <= NarrowBatchedWindow)
                 window = NarrowBatchedWindow;
@@ -4895,7 +4927,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (!_liveCacheValid || _liveCacheSeq == null) return "another sequence took the cache";
             if (_liveCacheSeq.CacheBreakpoints != null || seq.CacheBreakpoints != null)
                 return "a request with explicit cache breakpoints does not continue the live cache";
-            if (!ScopeAllows(_liveCacheSeq.CacheScope, seq.CacheScope) && seq.NumComputedTokens > seq.SharedPrefixTokens)
+            if (!MayReadStateOf(_liveCacheSeq.CacheScope, seq.CacheScope) && seq.NumComputedTokens > seq.SharedPrefixTokens)
                 return "the live cache belongs to another conversation";
             if (seq.NumComputedTokens <= 0) return "nothing was claimed";
             if (_liveCacheLen < seq.NumComputedTokens)
@@ -5094,7 +5126,7 @@ namespace TensorSharp.Runtime.Scheduling
                     && _liveCacheSeq != null
                     && _liveCacheSeq.CacheBreakpoints == null
                     && seq.CacheBreakpoints == null
-                    && (ScopeAllows(_liveCacheSeq.CacheScope, seq.CacheScope)
+                    && (MayReadStateOf(_liveCacheSeq.CacheScope, seq.CacheScope)
                         || seq.NumComputedTokens <= seq.SharedPrefixTokens)
                     && seq.NumComputedTokens > 0
                     && ClampReuseToMedia(seq.NumComputedTokens, seq, _liveCacheSeq.MediaSpans) == seq.NumComputedTokens

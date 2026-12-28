@@ -76,6 +76,9 @@ namespace TensorSharp.Models
             /// slot's arrays, whose rows below <see cref="Length"/> that slot never writes again while this lasts; its
             /// <see cref="Recurrent"/> states are its own. Retained only: it never runs a request, and is never pooled.</summary>
             public bool SharesRows;
+            /// <summary>A shared-row checkpoint kept for other prompts than its conversation's next one: the cap on a slot's
+            /// checkpoints neither counts nor drops it.</summary>
+            public bool ServesOthers;
             /// <summary>A shared-row checkpoint whose rows past it another request has written since it was captured: one that
             /// took them over with a prompt of its own past the checkpoint (a branch), or continued the end state over them (its
             /// conversation's next turn). Those rows may still be continued, so an adopter of the checkpoint copies it instead
@@ -313,6 +316,11 @@ namespace TensorSharp.Models
         /// <summary>Tests: a request's slot's caches, every entry's K and V on every rank.</summary>
         internal Tensor[] SlotCacheTensorsForTests(string requestId)
             => TryGetSlot(requestId, out Slot slot) ? AllCacheTensors(slot.K).Concat(AllCacheTensors(slot.V)).ToArray() : Array.Empty<Tensor>();
+
+        /// <summary>Tests: the steps kept to advance on a request's caches (<see cref="DecodeReplay"/>).</summary>
+        internal int KeptStepsForTests(string requestId)
+            => TryGetSlot(requestId, out Slot slot)
+                ? _decodeReplays.Values.Sum(kept => kept.Count(step => Array.Exists(step.K, k => ReferenceEquals(k, slot.K)))) : 0;
 
         /// <summary>Tests: a request's slot's recurrent states, each host allocation once (the whole tensors, not their views).</summary>
         internal IEnumerable<Tensor> SlotRecurrentHostTensorsForTests(string requestId)
@@ -1326,7 +1334,7 @@ namespace TensorSharp.Models
             if (_retainedSlots == null || string.IsNullOrEmpty(retainedKey) || string.IsNullOrEmpty(newRequestId)) return false;
             if (!_retainedSlots.TryGetValue(retainedKey, out Slot slot) || slot.K == null) return false;
             // A checkpoint over another slot's rows is never rebound: it is copied (nothing here may use up its rows' holder).
-            if (slot.SharesRows) return MaterializeShared(retainedKey, slot, newRequestId, donate: true, consumable: null, 0);
+            if (slot.SharesRows) return MaterializeShared(retainedKey, slot, newRequestId, donate: true, consumable: null, targetTokens: int.MaxValue, requiredContextTokens: 0);
             _slots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
             if (_slots.ContainsKey(newRequestId) || string.Equals(_activeKey, newRequestId, StringComparison.Ordinal)) return false;
             _slots.Add(newRequestId, slot);

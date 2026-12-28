@@ -107,6 +107,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Let <paramref name="policy"/> size a lone prompt's prefill steps.</summary>
         public void SetSoloPrefillPolicy(ISoloPrefillBudgetModel? policy) => _soloPrefillPolicy = policy;
 
+        // The rows a decode step of a sequence may verify (its token and its drafts), asked at every plan; null: its token alone.
+        private Func<SequenceState, int>? _verifyRows;
+
+        /// <summary>
+        /// Let <paramref name="rows"/> say how many rows a decode step of a sequence may verify: 1 for its token alone, more where
+        /// drafts follow it. The scheduler takes the blocks of such a window ahead of time where some are free
+        /// (<see cref="TakeVerifyBlocks"/>).
+        /// </summary>
+        public void SetVerifyRowsPolicy(Func<SequenceState, int>? rows) => _verifyRows = rows;
+
         // The model's media step policy (IModelArchitecture.MediaStepPolicy), read at every plan; null for a model that
         // was never asked (no group: a prompt is cut anywhere).
         private Func<MediaStepPolicy>? _mediaStepPolicy;
@@ -206,10 +216,8 @@ namespace TensorSharp.Runtime.Scheduling
                         Boundary(boundary);
             }
             if (_radixCache != null)
-            {
-                Boundary(_radixCache.AutomaticCheckpointBoundary(seq));
-                Boundary(_radixCache.PromptTailCheckpointBoundary(seq));
-            }
+                foreach (int boundary in _radixCache.PrivateCheckpointBoundaries(seq))
+                    Boundary(boundary);
             int extended = stop - start;
             return !cutIsBoundary && extended - want <= Math.Min(TinyPrefillRemainder, want / 8) && extended <= tokenBudget
                 ? extended : want;
@@ -238,7 +246,7 @@ namespace TensorSharp.Runtime.Scheduling
             }
             if (_radixCache != null)
             {
-                foreach (int boundary in new[] { _radixCache.AutomaticCheckpointBoundary(seq), _radixCache.PromptTailCheckpointBoundary(seq) })
+                foreach (int boundary in _radixCache.PrivateCheckpointBoundaries(seq))
                     if (boundary > start && boundary < start + want)
                         want = boundary - start;
             }
@@ -550,6 +558,12 @@ namespace TensorSharp.Runtime.Scheduling
             public long Served { get; set; }
 
             public long Left => Math.Max(0, Work - Served);
+
+            /// <summary>The steps that ended before this prompt, and the milliseconds they have put it off by (<see cref="EndedEarly"/>).</summary>
+            public int TimesPutOff { get; set; }
+
+            /// <inheritdoc cref="TimesPutOff"/>
+            public double PutOff { get; set; }
         }
 
         // The requests with a prompt in flight, and those whose prompt has ended here but not yet in an even share, in the order
@@ -602,8 +616,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// <param name="Counted">What it counts for in the order (<see cref="OrderPrompts"/>): the tokens left of it, or left of it
         /// in an even share where that is ahead, because other prompts have passed it over.</param>
         /// <param name="Priority">Its request's, or that of one that waits for it (<see cref="HoldBackSharedPrefixes"/>).</param>
+        /// <param name="Answered">The cache holds all of it: its first token is drawn before the step, which forwards that token.</param>
         private readonly record struct PromptWork(SequenceState Sequence, LinkedListNode<SequenceState>? Waiter, int Tokens, EvenShare Share,
-            long Counted, int Priority);
+            long Counted, int Priority, bool Answered);
 
         // How many requests ran when the device, or the pool, last had no room for another (int.MaxValue: none was refused since the
         // queue was last empty), whether a step had to be run to find that out, and whether one of them has ended or given its place
@@ -712,9 +727,9 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 EvenShare? share = _evenShares.Find(known => ReferenceEquals(known.Sequence, seq));
                 if (share == null) _evenShares.Add(share = new EvenShare(seq));
-                int tokens = Math.Max(1, seq.PrefillTarget - Math.Max(seq.NumComputedTokens, reusable));
+                int left = seq.PrefillTarget - Math.Max(seq.NumComputedTokens, reusable), tokens = Math.Max(1, left);
                 share.Work = tokens + (long)Math.Max(0, seq.NumComputedTokens - seq.PrefixCacheReusedTokens);
-                prompts.Add(new PromptWork(seq, waiter, tokens, share, first ? 0 : Math.Min(tokens, share.Left), seq.Priority));
+                prompts.Add(new PromptWork(seq, waiter, tokens, share, first ? 0 : Math.Min(tokens, share.Left), seq.Priority, Answered: left <= 0));
             }
 
             // (Stable: equals stay as they came, the running ones first.)
@@ -739,11 +754,11 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>
         /// Requests that arrive together often have a long public prefix in common (sub-agents behind one set of tools, a burst of
-        /// chats behind one system prompt), and one of them is to compute it: a running prompt that has yet to, or the first of
-        /// them in the order. The waiters among <paramref name="prompts"/> that start from what such a one computes are taken out
-        /// until it has, and it learns the boundary where it did not declare it. Without this, four requests cut the step in four
-        /// and computed the same thousand tokens twice, and sixteen would read a system prompt 256 tokens at a time. A running
-        /// prompt others wait for goes where the first of them would (then true: the order has changed).
+        /// chats behind one system prompt) or, where conversations share their states, a document, and one of them is to compute it: a
+        /// running prompt that has yet to, or the first of them in the order. The waiters among <paramref name="prompts"/> that start
+        /// from what such a one computes are taken out until it has, and it learns the boundary where it did not declare it. Without
+        /// this, four requests cut the step in four and computed the same thousand tokens twice, and sixteen would read a system prompt
+        /// 256 tokens at a time. A running prompt others wait for goes where the first of them would (then true: the order has changed).
         /// </summary>
         private bool HoldBackSharedPrefixes(List<PromptWork> prompts)
         {
@@ -761,13 +776,12 @@ namespace TensorSharp.Runtime.Scheduling
                 if (prompts[i].Waiter == null) continue;
                 SequenceState? producer = null;
                 int length = 0;
-                if (seq.SharedPrefixTokens > 0)
-                    foreach (SequenceState candidate in producers)
-                    {
-                        int pending = related ? _radixCache!.PendingSharedPrefix(seq, candidate, Start, Peek)
-                            : _running.ContainsKey(candidate.RequestId) && _radixCache!.CanSharePendingPublicCheckpoint(seq, candidate, Peek(seq)) ? 1 : 0;
-                        if (pending > length) (producer, length) = (candidate, pending);
-                    }
+                foreach (SequenceState candidate in producers)
+                {
+                    int pending = related ? _radixCache!.PendingSharedPrefix(seq, candidate, Start, Peek)
+                        : _running.ContainsKey(candidate.RequestId) && _radixCache!.CanSharePendingPublicCheckpoint(seq, candidate, Peek(seq)) ? 1 : 0;
+                    if (pending > length) (producer, length) = (candidate, pending);
+                }
                 if (producer == null)
                 {
                     producers.Add(seq);
@@ -783,7 +797,8 @@ namespace TensorSharp.Runtime.Scheduling
                     moved = true;
                 }
                 prompts.RemoveAt(i--);
-                if (related && producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens))
+                if (related && (length > producer.SharedPrefixTokens ? producer.LearnPrivateBoundary(length)
+                        : producer.LearnPublicBoundary(length, related: length < seq.SharedPrefixTokens)))
                     _logger.LogInformation(
                         "{EngineRequestId} takes a checkpoint after the {Length} prompt tokens it has in common with {Waiting}, which waits for it.",
                         producer.RequestId, length, seq.RequestId);
@@ -801,41 +816,61 @@ namespace TensorSharp.Runtime.Scheduling
         // 16K-token prompts on that machine had six tokens to answer at 5.4 s and ended at 10.5.
         internal const double EarlyAnswersPart = 0.05;
 
-        /// <summary>What a step of prompts costs on this device: a fixed part and one a row, least squares over the latest steps. Steps of
-        /// about one size say nothing of the two parts, which then keep their proportion.
-        /// <para>A step is left out while another of no fewer rows took at most two thirds of its time: something else held it up (a
+        /// <summary>What a step of prompts costs on this device: a fixed part and one a row, least squares over steps of the sizes seen
+        /// last. Steps of about one size say nothing of the two parts, which then keep their proportion.
+        /// <para>A step is averaged with the one of its size, whose place it takes. Of the latest eight steps, whatever their sizes, a
+        /// long prompt's soon were all, with no short one left to tell the fixed part: it went from 50 ms to 0 over 26 steps of 1,024
+        /// tokens (Qwen4-35B-A3B on an M5 Pro). Steps count by one over their time, which is about how exact they are.</para>
+        /// <para>One is left out while another of no fewer rows took at most two thirds of its time: something else held it up (a
         /// kernel's first use, pages read back). A server's first request, 17 tokens in 2.5 seconds, had passed for a fixed part no
-        /// step gets below, and the steps after it took 4,096 rows, 1.3 seconds each, where 350 ms were asked for.</para></summary>
+        /// step gets below, and the steps after it took 4,096 rows, 1.3 seconds each, where 350 ms were asked for. So is one that a
+        /// step of fewer rows says so of, by its time a row, until another of its size has taken as long (behind a long context rows
+        /// do cost more): a first prompt of 10,000 tokens that waited 2.4 seconds for the disk had made 50 ms and 0.27 a row 8 and
+        /// 0.51, for as long as no other of its length came.</para></summary>
         private sealed class PromptStepCost
         {
-            private const int Latest = 8;
-            private const double HeldUp = 1.5;
-            private readonly List<(double Rows, double Time)> _steps = new(Latest);
+            private const int Sizes = 8;
+            private const double SameSize = 0.8, HeldUp = 1.5;
+            private readonly List<(double Rows, double Time, bool Confirmed)> _steps = new(Sizes);
 
             public double Fixed { get; private set; }
 
             /// <summary>0 before the first step.</summary>
             public double PerRow { get; private set; }
 
+            /// <summary>Whether steps of different sizes have told the two parts from each other. (All of the time counts for the rows
+            /// until then.)</summary>
+            public bool PartsAreKnown { get; private set; }
+
             public void Note(double rows, double milliseconds)
             {
-                if (_steps.Count == Latest) _steps.RemoveAt(0);
-                _steps.Add((rows, milliseconds));
-                double steps = 0, sumRows = 0, sumTime = 0, rowsRows = 0, rowsTime = 0;
-                foreach (var (r, t) in _steps)
+                int same = _steps.FindIndex(step => Math.Min(step.Rows, rows) >= SameSize * Math.Max(step.Rows, rows));
+                bool confirmed = false;
+                if (same >= 0)
                 {
-                    if (_steps.Exists(other => other.Rows >= r && t >= HeldUp * other.Time)) continue;
-                    steps++;
-                    sumRows += r;
-                    sumTime += t;
-                    rowsRows += r * r;
-                    rowsTime += r * t;
+                    var (r, t, _) = _steps[same];
+                    confirmed = t < HeldUp * milliseconds && milliseconds < HeldUp * t;
+                    if (t < HeldUp * milliseconds) (rows, milliseconds) = ((r + rows) / 2, (t + milliseconds) / 2);
                 }
-                double meanRows = sumRows / steps, meanTime = sumTime / steps, spread = rowsRows / steps - meanRows * meanRows;
+                if (same >= 0 || _steps.Count == Sizes) _steps.RemoveAt(Math.Max(same, 0));
+                _steps.Add((rows, milliseconds, confirmed));
+                double sum = 0, sumRows = 0, sumTime = 0, rowsRows = 0, rowsTime = 0;
+                foreach (var (r, t, known) in _steps)
+                {
+                    if (_steps.Exists(other => other.Rows >= r ? t >= HeldUp * other.Time : !known && t >= HeldUp * other.Time * r / other.Rows)) continue;
+                    double weight = 1 / t;
+                    sum += weight;
+                    sumRows += weight * r;
+                    sumTime += weight * t;
+                    rowsRows += weight * r * r;
+                    rowsTime += weight * r * t;
+                }
+                double meanRows = sumRows / sum, meanTime = sumTime / sum, spread = rowsRows / sum - meanRows * meanRows;
                 if (spread > 0.04 * meanRows * meanRows)
                 {
-                    PerRow = Math.Clamp((rowsTime / steps - meanRows * meanTime) / spread, 0.02 * meanTime / meanRows, meanTime / meanRows);
+                    PerRow = Math.Clamp((rowsTime / sum - meanRows * meanTime) / spread, 0.02 * meanTime / meanRows, meanTime / meanRows);
                     Fixed = meanTime - PerRow * meanRows;
+                    PartsAreKnown = true;
                     return;
                 }
                 if (PerRow == 0) PerRow = 1;
@@ -858,6 +893,13 @@ namespace TensorSharp.Runtime.Scheduling
         private double _owedToAnswers;
         private bool _answersWaited;
         private double _answersPart;
+
+        // How many answers run, and what the last step of them alone took.
+        private int _answersRunning;
+        private double _answersStepTime;
+
+        // The tokens of the step dealt last before it was ended early (EndedEarly); 0 where no step may be.
+        private long _wholeStep;
 
         // The steps before the last one that nothing waited for (NoteStepTime), and a prompt that went on after them.
         private int _openSteps;
@@ -896,6 +938,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (answersRan)
             {
                 _owedToAnswers = Math.Max(0, _owedToAnswers - milliseconds);
+                if (!output.ScheduledWork.Exists(work => work.IsPrefill)) _answersStepTime = milliseconds;
                 return;
             }
             int tokens = LastPromptTokens();
@@ -940,12 +983,14 @@ namespace TensorSharp.Runtime.Scheduling
         /// <item>While an even share would have no answer to run yet, its whole step too: only the tokens' owner changes, so nothing
         /// ends later than it would have there but for the little time (<see cref="EarlyAnswersPart"/>) the answers that began
         /// here before have after each. Four 12K-token prompts with answers of 128 tokens took 19.6 s on an A40 when the first to
-        /// end held the others to small steps, and 14.4 s with an even share.</item>
+        /// end held the others to small steps, and 14.4 s with an even share. (A step that ended early for them is not made up for:
+        /// they go on in turns with the prompts it left out.)</item>
         /// <item>With answers an even share would have, too, prompts and answers take turns (<see cref="PromptStepTokens"/>).</item>
         /// <item>In either case the answers have their time alone: a step beside a decode costs what the decode costs or a prompt
         /// step's fixed part (Qwen4-35B-A3B on an A40: 131 ms for 256 tokens, 918 for 4,096). A prompt of one chunk
         /// (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) goes beside them instead of waiting for its turn. Where the sizes
         /// are chosen, every step carries the answers, and a chunk for each prompt an even share would still be computing.</item>
+        /// <item>A step of prompts alone may end before the last of those it could end (<see cref="EndedEarly"/>).</item>
         /// </list>
         /// A model that may run one sequence of a step alone gets a part of every prompt in every step (<see cref="InEqualParts"/>).
         /// </summary>
@@ -955,7 +1000,9 @@ namespace TensorSharp.Runtime.Scheduling
             answersRun = true;
             _answersWaited = false;
             _answersPart = EarlyAnswersPart;
-            if (answers.Count == 0) _owedToAnswers = 0;
+            _wholeStep = 0;
+            _answersRunning = answers.Count;
+            if (answers.Count == 0) _owedToAnswers = _answersStepTime = 0;
             if (prompts.Count == 0) return [];
             if (alone)
             {
@@ -977,17 +1024,78 @@ namespace TensorSharp.Runtime.Scheduling
             if (CanonicalPrefillChunk > 0)
                 return InOrder(prompts, answers.Count > 0 && _cfg.MixedStepPrefillBudget > 0 ? _cfg.MixedStepPrefillBudget : _cfg.MaxNumBatchedTokens);
             if (answers.Count == 0)
-                return ToTheirEnds(prompts, SequenceRoundRows) is { } ending && ending[0] > 0 ? ending : InOrder(prompts, MostPromptTokens);
+                return EndedEarly(prompts, ToTheirEnds(prompts, SequenceRoundRows) is { } ending && ending[0] > 0 ? ending : InOrder(prompts, MostPromptTokens));
             long evenStep = Math.Min(Math.Max(_evenStepLeft, besideAnswers), MostPromptTokens);
             if (!PromptsTakeTurns)
                 return InOrder(prompts, _cfg.MixedStepPrefillBudget > 0 ? Math.Min(evenStep, _cfg.MixedStepPrefillBudget) : evenStep);
             if (_owedToAnswers > 0) return ToTheirEnds(prompts, _cfg.MaxPrefillChunkSize);
             answersRun = false;
             _answersWaited = true;
-            if (_evenStepLeft > 0) return InOrder(prompts, evenStep);
+            if (_evenStepLeft > 0) return EndedEarly(prompts, InOrder(prompts, evenStep));
             _answersPart = AnswersPart;
-            return InOrder(prompts, PromptStepTokens());
+            return EndedEarly(prompts, InOrder(prompts, PromptStepTokens()));
         }
+
+        /// <summary>
+        /// The step that computes the tokens <paramref name="dealt"/> to <paramref name="prompts"/>, or only the first part of it,
+        /// up to one of the prompts it ends. Those up to that one have their first tokens earlier by the time of the rows left out,
+        /// every other prompt later by what a further step costs: its fixed part, and the answers' turn before it. Every request,
+        /// the ones that answer already too, also ends later by that fixed part, and those other prompts' by the answers' turn as well,
+        /// in which they had no token. The step ends where the first ones gain the most more than all of that, if they do anywhere, and
+        /// would also if it took a part longer than foretold (<see cref="Unforeseen"/>): a prompt more in it costs something, too, and
+        /// the first rows of a mixture's step more than its later ones. (Four requests, a rewrite of 343 tokens behind three of 60 to 80,
+        /// had their first tokens 17 ms earlier on average for ends 180 ms later: Qwen4-35B-A3B on an A40.)
+        /// Of sixteen requests that arrived together the ten with at most 475 tokens had waited for all 2,200 of another in their
+        /// step: 1.1 s for a first token instead of 0.4 (Qwen4-35B-A3B on an M5 Pro). Of eight with 31 tokens behind a cached text,
+        /// six could have theirs 32 ms earlier, and all eight would end 50 to 75 ms later.
+        /// The answers that begin with it take turns with the prompts it left out, unless an even share would have none of them yet.
+        /// Sixteen mixed requests on that A40 ended 5% later where the rest came in one step, for which the eight that had begun waited
+        /// 0.9 s behind their first tokens.
+        /// A first token that is part of a header gains nothing (<see cref="SequenceState.AnswerOpensUnseen"/>): the first text comes some
+        /// steps of the answers later, behind the step of the prompts left over. Every one of sixteen requests had it later, by 0.12 s
+        /// of 0.93 (Muse Glimmer 1.5 on an A40).
+        /// <para>That holds for each step alone. Where short prompts keep coming, every step could end with one of them, and a long
+        /// prompt would pay the fixed part of a step more for each. So steps end before a prompt once, and again as long as that has
+        /// put it off by no more than a tenth of what its own tokens take (<see cref="PutOffPart"/>). (Once whatever it cost: on an A40
+        /// Gemma 4 12B's steps have next to no fixed part, and a burst's last prompts of 365 tokens had gone one by one, a turn of the
+        /// answers between them, for no earlier first token on average.)</para>
+        /// </summary>
+        private int[] EndedEarly(List<PromptWork> prompts, int[] dealt)
+        {
+            _wholeStep = dealt.Sum(tokens => (long)tokens);
+            if (!_promptStepCost.PartsAreKnown || !StepsEndEarlyForTests) return dealt;
+            double further = _promptStepCost.Fixed + _answersStepTime, most = 0;
+            long rest = _wholeStep;
+            int end = dealt.Length, first = prompts.FindLastIndex(prompt => !MayBePutOff(prompt.Share));
+            for (int i = 0, waited = 0; i < dealt.Length && dealt[i] >= prompts[i].Tokens; i++)
+            {
+                rest -= dealt[i];
+                if (!prompts[i].Answered && !prompts[i].Sequence.AnswerOpensUnseen) waited++;
+                double unforeseen = Unforeseen * (_promptStepCost.Fixed + _promptStepCost.PerRow * (_wholeStep - rest));
+                double gain = waited * (_promptStepCost.PerRow * rest - unforeseen)
+                    - (dealt.Length - i - 1) * (further + _answersStepTime + unforeseen)
+                    - (prompts.Count + _answersRunning) * (_promptStepCost.Fixed + unforeseen);
+                if (i >= first && gain > most) (most, end) = (gain, i + 1);
+            }
+            if (end < dealt.Length) _evenStepLeft = 0;
+            for (int i = end; i < dealt.Length; i++)
+            {
+                dealt[i] = 0;
+                prompts[i].Share.TimesPutOff++;
+                prompts[i].Share.PutOff += further;
+            }
+            return dealt;
+
+            bool MayBePutOff(EvenShare share)
+                => share.TimesPutOff == 0 || share.PutOff + further <= PutOffPart * (_promptStepCost.Fixed + _promptStepCost.PerRow * share.Work);
+        }
+
+        // The part of a prompt's own time that steps which end before it may put it off by, and the part of a step's time by which it may
+        // take longer than foretold (EndedEarly).
+        private const double PutOffPart = 0.1, Unforeseen = 0.2;
+
+        /// <summary>Tests: false leaves every step whole.</summary>
+        internal bool StepsEndEarlyForTests { get; set; } = true;
 
         /// <summary>A part of every prompt: beside answers a chunk (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) of each, else equal
         /// parts of the whole step. Where a step runs one of its sequences alone (<see cref="AdmissionRoute.Primary"/>), it stays
@@ -1055,13 +1163,13 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>Plans the tokens dealt to <paramref name="prompts"/> (<see cref="DealPromptTokens"/>). Where none of those that got any
         /// can take them now (the pool has no blocks for one, the model no room for another), the ones after them do: a whole step's if
-        /// no answer waits for it.</summary>
+        /// no answer waits for it, else as many as there were before it was ended early.</summary>
         /// <returns>Whether the step carries any prompt's.</returns>
         private bool PlanPrompts(List<PromptWork> prompts, int[] dealt, bool alone, int soloPrefillCap, SchedulerOutput output, ref int tokenBudget)
         {
             int planned = output.ScheduledWork.Count;
             bool admitting = true;
-            for (long tokens = dealt.Sum(); ; dealt = InOrder(prompts, tokens))
+            for (long tokens = dealt.Sum(); ;)
             {
                 int room = alone ? int.MaxValue : (int)tokens;
                 var rest = new List<PromptWork>();
@@ -1090,9 +1198,11 @@ namespace TensorSharp.Runtime.Scheduling
                 }
                 if (output.ScheduledWork.Count > planned) return true;
                 if (!admitting) rest.RemoveAll(prompt => prompt.Waiter != null);
+                tokens = Math.Max(tokens, _wholeStep);
                 if (output.ScheduledWork.Count == 0 && (tokens == 0 || !_answersWaited)) tokens = MostPromptTokens;
                 if (tokens == 0 || tokenBudget <= 0 || rest.Count == 0) return false;
                 prompts = rest;
+                dealt = InOrder(prompts, tokens);
             }
         }
 
@@ -1271,6 +1381,8 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 return false;
             }
+
+            if (!isPrefill) TakeVerifyBlocks(seq);
 
             bool isFresh = seq.FirstScheduledAt == null;
             if (isFresh) seq.FirstScheduledAt = DateTime.UtcNow;
@@ -1489,6 +1601,24 @@ namespace TensorSharp.Runtime.Scheduling
             for (int i = 0; i < newBlocks.Length; i++)
                 seq.BlockTable.AppendBlock(newBlocks[i]);
             return true;
+        }
+
+        /// <summary>
+        /// The blocks a decode step's verify window may reach into, ahead of time: the ones the sequence would take next anyway, so
+        /// only from what is free beside a block for every running sequence, and while no request waits for any. The executor
+        /// ends a window where the sequence's blocks end: a copy of 64 rows was cut in one step of eight by blocks of 256
+        /// tokens, and every window of 16 by a pool of 16-token blocks.
+        /// </summary>
+        private void TakeVerifyBlocks(SequenceState seq)
+        {
+            if (_verifyRows == null || _waiting.Count > 0) return;
+            int rows = Math.Min(_verifyRows(seq), seq.MaxNewTokens - seq.OutputTokens.Count);
+            int missing = BlocksFor(seq.NumComputedTokens + rows, _cfg.BlockSize) - seq.BlockTable.NumBlocks;
+            if (missing <= 0 || _pool.NumFreeBlocks - missing < _running.Count) return;
+            var blocks = _pool.AllocateNew(missing);
+            if (blocks == null) return;
+            foreach (var block in blocks)
+                seq.BlockTable.AppendBlock(block);
         }
 
         /// <summary>

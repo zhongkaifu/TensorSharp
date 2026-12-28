@@ -18,6 +18,7 @@ using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Models.Architecture;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 using Xunit;
 
 namespace InferenceWeb.Tests;
@@ -230,9 +231,30 @@ public class Qwen3VLRuntimeTests : IDisposable
         model.TruncateKVCache(kept);
         Assert.Equal(picture ? -4 : 0, model.ActiveRopeDelta);
         float[] actual = model.Forward(more);
-        // (The managed products of up to 8 rows round otherwise than those of the 24: 1.6e-4 measured. With the picture's offset the
-        // rows before it gave 0.29.)
-        Assert.True(RelL2(actual, expected) <= 1e-3, $"{kept} rows kept: relL2 {RelL2(actual, expected):E2}");
+        // (The managed products of up to 8 rows round otherwise than those of the 24: 1.6e-4 measured. On ggml_vulkan the rows alone
+        // and the same ones of a longer prompt are 1.3e-3 apart without any picture. With the picture's offset the rows before it
+        // gave 0.29.)
+        Assert.True(RelL2(actual, expected) <= (Backend == BackendType.Cpu ? 1e-3 : 1e-2), $"{kept} rows kept: relL2 {RelL2(actual, expected):E2}");
+    }
+
+    /// <summary>A copy of a history's first rows (a request that goes on from them) has the offset those rows ended with.</summary>
+    [Theory]
+    [InlineData(4, 0)]
+    [InlineData(MediaAt, 0)]
+    [InlineData(MediaAt + MediaRows + 3, -4)]
+    public void ACopyOfAHistorysFirstRowsRotatesAsTheyDid(int copied, int offset)
+    {
+        using var kv = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        using var model = Assert.IsType<Qwen3VLModel>(ModelBase.Create(Fixture(), Backend));
+        model.BindSequenceCache("told");
+        ((IMRoPEPositionSink)model).SetMRoPEPositions(Table());
+        model.SetVisionEmbeddings(Rows(model, Random(MediaRows * Hidden, 1), taps: null), MediaAt);
+        model.Forward(Prompt);
+        Assert.True(model.RetainSequenceCacheAs("told", "kept"));
+        Assert.True(((IPrefixCacheModel)model).TryMaterialize(new MaterializeRequest(MaterializeOp.Clone, "kept", "part", Prompt.Length, copied)));
+        Assert.False(model.BindSequenceCache("part"));
+        Assert.Equal(offset, model.ActiveRopeDelta);
+        model.RestorePrimaryCache();
     }
 
     /// <summary>Routed experts on the host (--cpu-moe), on one device and on whole-layer stages, answer as the experts on

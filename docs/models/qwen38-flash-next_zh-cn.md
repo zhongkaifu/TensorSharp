@@ -294,8 +294,9 @@ CUDA 上不承诺 prefill 形状的宽度不变性。
   M-RoPE delta。
 - **前缀检查点**在所有会话共享的边界处复制 slot 的行与状态，并克隆进每个从那里开始的新请求；检查点还能写入和读取
   文件，因此之后运行相同权重的进程也能从那里开始。再次发送完全相同的 prompt 时会在其末尾恢复，无需任何 prefill。
-- 复用**仅限精确前缀**：部分匹配会重新 prefill。复用可以越过相同的图像或视频 span；媒体内容、span 边界或会话
-  scope 改变时不能使用其他会话的状态。
+- 复用**仅限精确前缀**：部分匹配会重新 prefill。复用可以越过相同的图像或视频 span；媒体内容或 span 边界改变时
+  不能使用已有的状态。只有在会话之间共享 prompt 时（`--prefix-cache-isolation shared`，服务端的默认值），才会
+  复制其他会话的状态。
 - 保留 slot 与检查点使用运行中 slot 剩下的内存；新请求需要空间之前缓存会先驱逐它们。多节点流水线不保留 slot。
 
 证据（合成 fixture，不代表训练模型的验收或性能）：`InferenceWeb.Tests/Qwen4ExpRuntimeTests.cs` 在托管 CPU 与

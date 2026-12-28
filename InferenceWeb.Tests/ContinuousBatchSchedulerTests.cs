@@ -610,6 +610,25 @@ public class ContinuousBatchSchedulerTests
         Assert.Equal((!chosen, chosen), (alone > 1, beside > 0));   // (turns, unless a chunk was chosen)
     }
 
+    /// <summary>What short steps told of a step's fixed part (50 ms) stays known while longer ones follow, whose times are too long to
+    /// tell it: the 300 rows after the first prompt take 90 ms, and another step costs three times 50. Of the eight latest steps,
+    /// whatever their sizes, one that took 8 % longer made it 11 ms, and the first prompt had gone alone.</summary>
+    [Fact]
+    public void Scheduler_LongStepsLeaveWhatShortOnesToldOfTheFixedPart()
+    {
+        var sched = Timed(50, 0.3, 40, 100);
+        foreach (int length in Enumerable.Repeat(1024, 8).Append(3000).Concat(Enumerable.Repeat(1024, 6)))
+        {
+            var request = NewSequence("long", length, maxNew: 4);
+            sched.Submit(request);
+            double slower = length == 3000 ? 1.08 : 1;
+            sched.NotifyStop(request, SequenceStatus.FinishedStopped, "stop", TimedStep(sched, 50 * slower, 0.3 * slower, 20).Step);
+        }
+        sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 300, maxNew: 4));
+        Assert.Equal(new[] { ("a", 40), ("b", 300) }, PromptWorkOf(sched.Schedule()));
+    }
+
     /// <summary>A server's first request waits for kernels to be compiled and pages to be read: its few tokens in seconds are no measure
     /// of a step. Taken for a fixed part, they had made every step after it a whole one, four times as long as asked for.</summary>
     [Fact]
@@ -659,6 +678,52 @@ public class ContinuousBatchSchedulerTests
         Assert.InRange(passed, 12_000, 3 * 12_000 + 12_000 + 1024);
     }
 
+    /// <summary>
+    /// Clients that each send a question, read its answer and send the next one: four with 300 tokens that read 15 beside a running
+    /// answer, or six with 40 that want one token (a label for a short text). Every step of prompts could end with theirs. A long
+    /// prompt among them has the rest of nearly every step all the same, and ends about when it would if no step ended early (before
+    /// two sizes of steps were timed none does). Were each to end with the labels, that prompt would end after 22 s instead of 1.
+    /// </summary>
+    [Theory]
+    [InlineData(12_000, 4, 300, 15)]
+    [InlineData(3_000, 4, 300, 15)]
+    [InlineData(3_000, 6, 40, 1)]
+    public void Scheduler_StepsThatEndEarlyDoNotHoldALongPromptOff(int length, int clients, int question, int read)
+    {
+        double whole = TimeOf(cuts: false), early = TimeOf(cuts: true);
+        Assert.True(early <= 1.3 * whole, $"the long prompt ends after {early:F0} ms, and after {whole:F0} with whole steps");
+
+        double TimeOf(bool cuts)
+        {
+            var sched = Timed(38, 0.305, 200, 3000);
+            sched.StepsEndEarlyForTests = cuts;
+            if (read > 1)
+            {
+                sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+                TimedStep(sched, 38, 0.305, 20);
+            }
+            var longPrompt = NewSequence("long", length, maxNew: 4);
+            sched.Submit(longPrompt);
+            var questions = new SequenceState?[clients];
+            double time = 0;
+            for (int asked = 0; longPrompt.NumComputedTokens < length;)
+            {
+                for (int i = 0; i < questions.Length; i++)
+                    if (questions[i] is null) sched.Submit(questions[i] = NewSequence($"question-{asked++}", promptLen: question, maxNew: 64));
+                var (step, milliseconds) = TimedStep(sched, 38, 0.305, 20);
+                time += milliseconds;
+                Assert.True(time < 600_000, $"{longPrompt.NumComputedTokens} of {length} tokens after ten minutes");
+                for (int i = 0; i < questions.Length; i++)
+                    if (questions[i] is { } asker && asker.OutputTokens.Count >= read)
+                    {
+                        sched.NotifyStop(asker, SequenceStatus.FinishedStopped, "stop", step);
+                        questions[i] = null;
+                    }
+            }
+            return time;
+        }
+    }
+
     /// <summary>A prompt of at most one chunk does not wait for the turn of the prompts: it goes beside the answers.</summary>
     [Fact]
     public void Scheduler_AShortPromptGoesBesideTheAnswers()
@@ -674,10 +739,259 @@ public class ContinuousBatchSchedulerTests
         var step = TimedStep(sched, 38, 0.305, 20).Step;
         Assert.Equal(new[] { ("running", 1, false), ("chat", 200, true) },
             step.ScheduledWork.Select(work => (work.Sequence.RequestId, work.NumScheduledTokens, work.IsPrefill)));
-        // Then the prompts' turn comes: the shorter one first.
+        // Then the prompts' turn comes: the shorter one first. (724 tokens of the other after it take 221 ms: a step that ended before
+        // them would cost the four requests as much.)
         for (int steps = 0; PromptWorkOf(step = TimedStep(sched, 38, 0.305, 20).Step).Length == 0; steps++) Assert.True(steps < 10, "no turn");
         Assert.Equal(new[] { ("page", 300), ("long", 724) }, PromptWorkOf(step));
         Assert.All(step.ScheduledWork, work => Assert.True(work.IsPrefill));
+        Assert.Equal(new[] { ("long", 1024) }, NextPrompts(sched));
+    }
+
+    /// <summary>A scheduler that has timed steps of prompts of these <paramref name="sizes"/> on such a device, and has nothing to
+    /// do.</summary>
+    private static ContinuousBatchScheduler Timed(double fixedMs, double rowMs, params int[] sizes)
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance);
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            var request = NewSequence($"timed-{i}", sizes[i], maxNew: 4);
+            sched.Submit(request);
+            sched.NotifyStop(request, SequenceStatus.FinishedStopped, "stop", TimedStep(sched, fixedMs, rowMs, 20).Step);
+        }
+        Assert.Equal((0, 0), (sched.RunningCount, sched.WaitingCount));
+        return sched;
+    }
+
+    /// <summary>
+    /// The prompts of a step have their first tokens together, when all of it is computed. It ends where those up to there gain more
+    /// by the rows left out than the others lose by a further step: with the ten short ones here (1,500 rows, 0.45 s, for each of
+    /// them), not with the first (nor with all it could hold). A step costs too much for that where the experts come from host memory,
+    /// and before steps of two sizes were timed nobody knows.
+    /// </summary>
+    [Theory]
+    [InlineData(38, 0.305, true, 10)]
+    [InlineData(4000, 0.4, true, 11)]
+    [InlineData(38, 0.305, false, 11)]
+    public void Scheduler_AStepEndsWithTheFirstOfThePromptsItCouldEnd(double fixedMs, double rowMs, bool twoSizes, int ends)
+    {
+        var sched = Timed(fixedMs, rowMs, twoSizes ? new[] { 200, 3000 } : new[] { 200, 210 });
+        for (int i = 0; i < 10; i++) sched.Submit(NewSequence($"short-{i}", promptLen: 80 + i, maxNew: 64));
+        foreach (int length in new[] { 1500, 2200, 9000 }) sched.Submit(NewSequence($"p{length}", length, maxNew: 64));
+        var first = PromptWorkOf(TimedStep(sched, fixedMs, rowMs, 60).Step);
+        Assert.Equal(Enumerable.Range(0, 10).Select(i => ($"short-{i}", 80 + i)).Append(("p1500", 1500)).Take(ends), first);
+    }
+
+    /// <summary>An answer that opens with a header shows nothing at its prompt's end: no step ends early for it. Its client would have
+    /// its first text behind the next step of prompts all the same, and everybody's end would be a step's fixed part later.</summary>
+    [Theory]
+    [InlineData(10, 11)]
+    [InlineData(9, 11)]
+    [InlineData(3, 10)]
+    public void Scheduler_NoStepEndsEarlyForAnswersThatOpenUnseen(int unseen, int ends)
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        for (int i = 0; i < 10; i++)
+            sched.Submit(new SequenceState($"short-{i}", Enumerable.Range(1, 80 + i).ToList(), 64, BlockSize, SamplingConfig.Default) { AnswerOpensUnseen = i < unseen });
+        foreach (int length in new[] { 1500, 2200, 9000 }) sched.Submit(NewSequence($"p{length}", length, maxNew: 64));
+        Assert.Equal(Enumerable.Range(0, 10).Select(i => ($"short-{i}", 80 + i)).Append(("p1500", 1500)).Take(ends), PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>A further step also puts off the end of every answer: eight short prompts behind a text the cache holds go in one step.
+    /// Six of them would have their first tokens 60 rows (19 ms) earlier in one that ends there, which is more than a further step's
+    /// 50 ms cost the other two, but all eight would end that much later. (For a long prompt of the same step they still do not
+    /// wait.)</summary>
+    [Theory]
+    [InlineData(0, 8)]
+    [InlineData(2400, 8)]
+    public void Scheduler_PromptsThatNearlyEndTogetherAreNotTakenApart(int longOne, int together)
+    {
+        var sched = Timed(50, 0.32, 200, 3000);
+        for (int i = 0; i < 8; i++) sched.Submit(NewSequence($"short-{i}", promptLen: 30, maxNew: 6));
+        if (longOne > 0) sched.Submit(NewSequence("long", longOne, maxNew: 6));
+        Assert.Equal(Enumerable.Range(0, together).Select(i => ($"short-{i}", 30)), PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>One step that took a quarter longer counts half beside the one of its size before it: a further step still costs three
+    /// times 38 ms, 49 with a fifth of the first part's time, and the 340 rows after the first prompt take 128. Taken for itself it says
+    /// 27 ms, 36 with that fifth, and 148 for the rows.</summary>
+    [Fact]
+    public void Scheduler_OneSlowStepCountsHalf()
+    {
+        var sched = Timed(50, 0.32, 200, 1000);
+        var slow = NewSequence("slow", promptLen: 1000, maxNew: 4);
+        sched.Submit(slow);
+        sched.NotifyStop(slow, SequenceStatus.FinishedStopped, "stop", TimedStep(sched, 1.25 * 50, 1.25 * 0.32, 20).Step);
+        sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 340, maxNew: 4));
+        Assert.Equal(new[] { ("a", 40), ("b", 340) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>A first long prompt that waits for the disk says nothing of what a row costs: 3,000 rows in 3.3 seconds where they take 0.9. No
+    /// step of as many was faster, but one of 1,000 rows took less than a third of it. A second one that takes as long is believed (rows
+    /// behind a long context cost more): 50 ms and 0.3 a row would leave the 250 rows after the first prompt in the step, 1.1 a row do
+    /// not.</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    public void Scheduler_ALongStepThatWaitedTellsNothingOfTheRows(int times, bool together)
+    {
+        var sched = Timed(50, 0.3, 40, 300, 1000);
+        for (int i = 0; i < times; i++)
+        {
+            var slow = NewSequence($"slow-{i}", promptLen: 3000, maxNew: 4);
+            sched.Submit(slow);
+            sched.NotifyStop(slow, SequenceStatus.FinishedStopped, "stop", TimedStep(sched, 50, 1.1, 20).Step);
+        }
+        sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 250, maxNew: 4));
+        Assert.Equal(together ? new[] { ("a", 40), ("b", 250) } : new[] { ("a", 40) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>A step's time is about as exact as it is short, so short ones say more of the fixed part: after one of 3,000 rows that took
+    /// a tenth longer it is 45 ms, and the 470 rows after the first prompt, 164 ms, are not worth a further step to each of the two and
+    /// to the one that waits (nor a fifth of the first part's time to each). Were all steps of one weight, it would be 36.</summary>
+    [Fact]
+    public void Scheduler_ShortStepsSayMoreOfTheFixedPart()
+    {
+        var sched = Timed(50, 0.32, 40, 300, 1000);
+        var slow = NewSequence("slow", promptLen: 3000, maxNew: 4);
+        sched.Submit(slow);
+        sched.NotifyStop(slow, SequenceStatus.FinishedStopped, "stop", TimedStep(sched, 1.1 * 50, 1.1 * 0.32, 20).Step);
+        sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 470, maxNew: 4));
+        Assert.Equal(new[] { ("a", 40), ("b", 470) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>The whole steps that a burst's other prompts have while its first answers run already
+    /// (<see cref="Scheduler_TheFirstAnswersOfABurstTakeNoTurnsWithItsOtherPrompts"/>) end with a prompt as well where that one gains by
+    /// it: 853 ms here, for the 2,796 rows that another of 12,000 would have had. That one has its first token 58 ms later by it and ends
+    /// 20 later still, and each of the three requests ends 38 later; each of these times may be a fifth of the first part's 435 ms
+    /// longer.</summary>
+    [Fact]
+    public void Scheduler_AStepOfABurstWithAnswersEndsEarly()
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        foreach (var (id, length) in new[] { ("a", 100), ("b", 1300), ("c", 12_000) })
+            sched.Submit(NewSequence(id, promptLen: length, maxNew: 4096));
+        Assert.Equal(new[] { ("a", 100) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(new[] { ("b", 1300) }, NextPrompts(sched));
+    }
+
+    /// <summary>What a step takes is foretold from others, and not exactly. Four requests that arrive together, three of them short, have
+    /// one step: the three would have their first tokens 86 ms earlier in one of their own, and the four end 43 later. On an A40
+    /// those three alone took 118 ms and not 96, and the rest 130 of the 63 it had added to theirs.</summary>
+    [Theory]
+    [InlineData(343, 4)]
+    [InlineData(1000, 3)]
+    public void Scheduler_AStepEndsEarlyOnlyWhereItsTimeMayBeLonger(int last, int together)
+    {
+        var sched = Timed(43, 0.25, 40, 300, 1000);
+        foreach (int length in new[] { 60, 69, 83, last }) sched.Submit(NewSequence($"p{length}", length, maxNew: 384));
+        Assert.Equal(new[] { ("p60", 60), ("p69", 69), ("p83", 83), ($"p{last}", last) }.Take(together), PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>Where a step ended early the rest of it is not made up for at once: the answers that began would wait for it, 2,700 rows or
+    /// 0.9 s here, behind their first tokens. They take turns with the other prompts as with any that arrive beside answers. Only where an
+    /// even share would have none of them yet (each prompt would have had 36 rows of the 180) does the rest come whole: nothing ends
+    /// later than it would have there.</summary>
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(40, true)]
+    public void Scheduler_AnswersThatBeganEarlyTakeTurnsWithTheOtherPrompts(int shortest, bool whole)
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        foreach (int length in new[] { shortest, 60, 80, 1300, 1400 }) sched.Submit(NewSequence($"p{length}", length, maxNew: 4096));
+        Assert.Equal(new[] { ($"p{shortest}", shortest), ("p60", 60), ("p80", 80) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(whole ? new[] { ("p1300", 1300), ("p1400", 1400) } : new[] { ("p1300", 1024) }, NextPrompts(sched));
+    }
+
+    /// <summary>Where a step has no fixed part (four in five milliseconds here are its rows', and a longer one takes a little more a row)
+    /// the last prompts of a burst are put off by its first ones all the same, and that was their one time: they end together. One by
+    /// one the first of them had its first token 119 ms earlier, the other its own 31 later, and end, and every answer had
+    /// waited for two steps.</summary>
+    [Fact]
+    public void Scheduler_PromptsPutOffAtNoCostArePutOffOnce()
+    {
+        var sched = Timed(0, 0.325, 200, 200, 400);
+        for (int i = 0; i < 6; i++) sched.Submit(NewSequence($"short-{i}", promptLen: 60, maxNew: 4096));
+        for (int i = 0; i < 2; i++) sched.Submit(NewSequence($"text-{i}", promptLen: 365, maxNew: 4096));
+        Assert.Equal(Enumerable.Range(0, 6).Select(i => ($"short-{i}", 60)), PromptWorkOf(TimedStep(sched, 0, 0.325, 31).Step));
+        (string, int)[] work;
+        for (int steps = 0; (work = PromptWorkOf(TimedStep(sched, 0, 0.325, 31).Step)).Length == 0; steps++) Assert.True(steps < 10, "no turn");
+        Assert.Equal(new[] { ("text-0", 365), ("text-1", 365) }, work);
+    }
+
+    /// <summary>A second time a prompt is put off by no more than a tenth of what its own tokens take. The 31 ms of the answers' turn are
+    /// more than that for one of 700 tokens, which goes with the page before it though the page would gain by going alone, and less for
+    /// one of 1,000. (The first time took nothing from either: that it was put off counts all the same.)</summary>
+    [Theory]
+    [InlineData(700, true)]
+    [InlineData(1000, false)]
+    public void Scheduler_APromptIsPutOffAgainOnlyByATenthOfItsTime(int length, bool together)
+    {
+        var sched = Timed(0, 0.325, 200, 200, 400);
+        foreach (var (id, tokens) in new[] { ("a", 60), ("b", 60), ("page", 300), ("last", length) }) sched.Submit(NewSequence(id, tokens, maxNew: 4096));
+        Assert.Equal(new[] { ("a", 60), ("b", 60) }, PromptWorkOf(TimedStep(sched, 0, 0.325, 31).Step));
+        (string, int)[] work;
+        for (int steps = 0; (work = PromptWorkOf(TimedStep(sched, 0, 0.325, 31).Step)).Length == 0; steps++) Assert.True(steps < 10, "no turn");
+        Assert.Equal(together ? new[] { ("page", 300), ("last", length) } : new[] { ("page", 300) }, work);
+    }
+
+    /// <summary>Only a prompt that ends in a step can end it: of prompts that each get a part of the step's rounds none does.</summary>
+    [Fact]
+    public void Scheduler_AStepThatEndsNoPromptIsNotCut()
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        sched.SetSequenceRoundRows(() => 512);
+        foreach (string id in new[] { "a", "b", "c", "d" }) sched.Submit(NewSequence(id, promptLen: 6000, maxNew: 4));
+        Assert.Equal(new[] { ("a", 1024), ("b", 1024), ("c", 1024), ("d", 1024) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>What the answers' steps took is forgotten with the last answer: the prompts after them wait for nobody's turn.</summary>
+    [Fact]
+    public void Scheduler_AnswersThatAreOverPutNoPromptOff()
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        var answer = NewSequence("answer", promptLen: 40, maxNew: 4096);
+        sched.Submit(answer);
+        for (int steps = 0; steps < 3; steps++) TimedStep(sched, 38, 0.305, 400);
+        sched.NotifyStop(answer, SequenceStatus.FinishedStopped, "stop", new SchedulerOutput());
+        sched.Submit(NewSequence("a", promptLen: 40, maxNew: 4));
+        sched.Submit(NewSequence("b", promptLen: 1000, maxNew: 4));
+        Assert.Equal(new[] { ("a", 40) }, PromptWorkOf(sched.Schedule()));
+    }
+
+    /// <summary>What a further step costs the others is also the turn of the answers before it: where that is long the prompt that ends
+    /// waits for the rest of the step. (A third of a second is 1,024 rows; the 724 after the first prompt take 232 ms. A further step
+    /// gives the other its first token 10 ms and the answers' turn later, each of the three requests ends 10 later, and the other one by
+    /// that turn too; each of these times may be a fifth of the first part's 106 ms longer.)</summary>
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(40, false)]
+    [InlineData(47, true)]
+    [InlineData(100, true)]
+    public void Scheduler_AStepBetweenAnswersEndsEarlyWhereTheirTurnIsShort(double answersMs, bool whole)
+    {
+        var sched = Timed(10, 0.32, 200, 3000);
+        sched.Submit(NewSequence("running", promptLen: 40, maxNew: 4096));
+        TimedStep(sched, 10, 0.32, answersMs);
+        TimedStep(sched, 10, 0.32, answersMs);
+        sched.Submit(NewSequence("page", promptLen: 300, maxNew: 4096));
+        sched.Submit(NewSequence("long", promptLen: 12_000, maxNew: 4));
+        (string, int)[] work;
+        for (int steps = 0; (work = PromptWorkOf(TimedStep(sched, 10, 0.32, answersMs).Step)).Length == 0; steps++) Assert.True(steps < 10, "no turn");
+        Assert.Equal(whole ? new[] { ("page", 300), ("long", 724) } : new[] { ("page", 300) }, work);
+    }
+
+    /// <summary>Where a model takes its prompts in rounds, too: those that end in the step go without the rounds of the longer one
+    /// between and after theirs.</summary>
+    [Fact]
+    public void Scheduler_AStepOfRoundsEndsEarly()
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        sched.SetSequenceRoundRows(() => 512);
+        foreach (var (id, length) in new[] { ("long", 6000), ("a", 600), ("b", 700) }) sched.Submit(NewSequence(id, promptLen: length, maxNew: 4));
+        Assert.Equal(new[] { ("a", 600), ("b", 700) }, PromptWorkOf(sched.Schedule()));
     }
 
     /// <summary>The device had no memory for any of a step: the next one is the others', the answers' for as long as after a step of

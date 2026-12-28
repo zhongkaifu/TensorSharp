@@ -20,6 +20,7 @@ using TensorSharp.AgentHost.Agents;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Scheduling.PrefixCache;
 using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Server.Hosting;
@@ -989,6 +990,42 @@ public static class ServerOptionsBuilder
         return true;
     }
 
+    /// <summary>What the server does where nothing says otherwise: conversations share what they computed. (An engine inside
+    /// another program keeps them apart until that program chooses, <see cref="ExecutionOptions.PrefixCacheIsolation"/>.)</summary>
+    internal const IsolationMode DefaultPrefixCacheIsolation = IsolationMode.Shared;
+
+    /// <summary>
+    /// Settles who starts from what a conversation computed (<see cref="ReadPrefixCacheIsolation"/>) and leaves it in
+    /// <c>TS_PREFIX_CACHE_ISOLATION</c>, which the engine and the chat sessions read. Returns the mode.
+    /// </summary>
+    public static IsolationMode ApplyPrefixCacheIsolation(string[] args)
+    {
+        IsolationMode mode = ReadPrefixCacheIsolation(args,
+            Environment.GetEnvironmentVariable(PrefixCacheIsolationOption.EnvironmentVariable));
+        Environment.SetEnvironmentVariable(PrefixCacheIsolationOption.EnvironmentVariable, PrefixCacheIsolationOption.Name(mode));
+        return mode;
+    }
+
+    /// <summary>The mode <c>--prefix-cache-isolation</c> chooses in <paramref name="args"/> (the last occurrence), else the one
+    /// <paramref name="inherited"/> names (the variable's value), else <see cref="DefaultPrefixCacheIsolation"/>. Throws
+    /// <see cref="ArgumentException"/> for an unknown value of either.</summary>
+    internal static IsolationMode ReadPrefixCacheIsolation(string[]? args, string? inherited)
+    {
+        IsolationMode? chosen = null;
+        // Last one wins (see ApplyKvCacheDtypeCliFlag).
+        for (int i = 0; args != null && i < args.Length; i++)
+        {
+            if (TryReadOption(args, ref i, PrefixCacheIsolationOption.Flag, out string? value))
+            {
+                if (!PrefixCacheIsolationOption.TryParse(value, out IsolationMode mode))
+                    throw new ArgumentException(PrefixCacheIsolationOption.InvalidValueMessage(PrefixCacheIsolationOption.Flag, value));
+                chosen = mode;
+            }
+        }
+        return chosen
+            ?? (string.IsNullOrWhiteSpace(inherited) ? DefaultPrefixCacheIsolation : PrefixCacheIsolationOption.FromValue(inherited));
+    }
+
     /// <summary>
     /// Translate <c>--redis-url &lt;url&gt;</c> into
     /// <c>TS_RESPONSES_STORE_REDIS_URL</c>, which backs the Responses API store with
@@ -1705,6 +1742,11 @@ public static class ServerOptionsBuilder
             {
                 continue;
             }
+            // --prefix-cache-isolation is consumed by ApplyPrefixCacheIsolation(args) in an earlier pass.
+            if (TryReadOption(args, ref i, PrefixCacheIsolationOption.Flag, out _))
+            {
+                continue;
+            }
             // --diffusion-products is consumed by ApplyDiffusionProductsCliFlag(args) in an earlier pass.
             if (TryReadOption(args, ref i, TensorSharp.Graph.DiffusionProductsConfig.Flag, out _))
             {
@@ -1837,7 +1879,7 @@ public static class ServerOptionsBuilder
         {
             "--model", "--mmproj", "--backend", "--max-tokens", "--video-frames", "--fps",
             "--embeddings", "--embedding-threads", "--embedding-context-size",
-            "--port", "--host", "--urls", "--no-webui", "--no-prefix-cache",
+            "--port", "--host", "--urls", "--no-webui", "--no-prefix-cache", PrefixCacheIsolationOption.Flag,
             "--temperature", "--top-k", "--top-p", "--min-p",
             "--repeat-penalty", "--repeat-last-n", "--presence-penalty", "--frequency-penalty",
             "--seed", "--stop", "--sampling-precedence",

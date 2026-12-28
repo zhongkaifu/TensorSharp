@@ -276,6 +276,44 @@ public sealed class IdleDeviceRoomTests : IDisposable
         Assert.Empty(model.RetainedPayloadKeys);
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AStateThatLentItsFirstRowsGoesForTheRequestThatTookThemOnCuda() => AssertLenderReleased(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AStateThatLentItsFirstRowsGoesForTheRequestThatTookThemOnVulkan() => AssertLenderReleased(BackendType.GgmlVulkan);
+
+    /// <summary>A request that copied the first rows of another conversation has all it needs of that state. Its own slot's growth
+    /// takes the state's room as any other's, the least recently used first, beside a running request too; only a copy of the better
+    /// part counts as a use. Kept as the state that the request continues, it had made the request wait until a running one
+    /// ended.</summary>
+    private void AssertLenderReleased(BackendType backend)
+    {
+        string path = Path.Combine(_dir, "mistral3.gguf");
+        if (!File.Exists(path)) new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", LayerCount = 4 }.Write(path);
+        foreach ((int common, int fits, string[] released) in new[]
+            { (40, 1, new[] { "lender" }), (40, 0, new[] { "lender", "newer" }), (400, 1, new[] { "newer" }), (400, 0, new[] { "newer", "lender" }) })
+        {
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 50;
+            using var model = new Mistral3Model(path, backend, 1, null, 1);
+            var sink = new RecordingPayloadSink();
+            model.AttachPrefixCache(sink);
+            model.DeviceMemoryProbe = () => (64 * GB, 64 * GB);
+            model.RetainedPayloadBytesForTests = _ => 4 * GB;
+            int[] told = Enumerable.Range(0, 600).Select(i => 5 + (i * 37) % 230).ToArray();
+            foreach (string id in new[] { "lender", "newer", "run" })
+            {
+                Assert.Equal(0, model.EnsureSequenceSlot(id, told.Length));
+                Assert.True(model.TryForwardUnified(new[] { id }, new[] { told }, new[] { 0 }, new float[1][]));
+                if (id != "run") Assert.True(model.RetainSequenceCacheAs(id, id));
+            }
+            Assert.True(model.TryCloneRetainedCache("lender", "next", common, 0));
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 64 * MB;
+            model.DeviceMemoryProbe = () => (model.RetainedPayloadKeys.Count(k => model.RetainedDeviceBytesForTests(k) > 0) <= fits ? 8 * GB : 16 * MB, 16 * GB);
+            Assert.Equal(common, model.EnsureSequenceSlot("next", 4096));
+            Assert.Equal(released, sink.Reports.Select(report => report.Key));
+        }
+    }
+
     /// <summary>Beside a running request, conversations go only where that reaches the room: short of it the new request waits with
     /// every one kept, and the prefix cache is asked for none (a conversation whose rows are on the host gives the device nothing
     /// by going).</summary>

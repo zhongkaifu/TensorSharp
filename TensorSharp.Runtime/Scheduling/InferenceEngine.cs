@@ -140,6 +140,8 @@ namespace TensorSharp.Runtime.Scheduling
             else
                 AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);
             _executor = new BatchExecutor(model, _pool, _scheduler, logger);
+            // A verify window ends where the sequence's blocks do: the scheduler takes its blocks ahead of time where some are free.
+            _scheduler.SetVerifyRowsPolicy(_executor.VerifyRowsOf);
             if (cfg.ExecutionOptions is { } explicitOptions)
                 _executor.OptionsSource = ExecutionOptionsSource.Fixed(explicitOptions);
             _executor.InitializeRadixCache(cfg);
@@ -287,6 +289,10 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>Each step's schedule, on the engine's thread before the step runs (tests).</summary>
         internal Action<SchedulerOutput>? ScheduledForTests { get; set; }
+
+        /// <summary>Tests: what a step is said to have taken, in milliseconds, in place of its measured time: the scheduler sizes and
+        /// ends its steps by it.</summary>
+        internal Func<SchedulerOutput, double>? StepTimeForTests { get; set; }
 
         /// <summary>The engine's step executor (tests).</summary>
         internal BatchExecutor ExecutorForTests => _executor;
@@ -830,7 +836,7 @@ namespace TensorSharp.Runtime.Scheduling
                     long stepTicks = sw.ElapsedTicks;
                     Interlocked.Increment(ref _totalStepsRun);
                     Interlocked.Add(ref _totalForwardTicks, stepTicks);
-                    _scheduler.NoteStepTime(output, stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, BatchExecutor.NothingRan(results),
+                    _scheduler.NoteStepTime(output, StepTimeForTests?.Invoke(output) ?? stepTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, BatchExecutor.NothingRan(results),
                         BatchExecutor.AnAnswerLacksRoom(results));
                     RecordStepMetrics(output, stepTicks);
                     RecordInterTokenLatency(results, output);

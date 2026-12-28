@@ -97,25 +97,36 @@ namespace TensorSharp.Models
         }
 
         public bool TryCloneRetainedCache(string retainedKey, string newRequestId)
-            => TryCloneRetainedCache(retainedKey, newRequestId, 0);
+            => TryCloneRetainedCache(retainedKey, newRequestId, int.MaxValue, 0);
 
-        public bool TryCloneRetainedCache(string retainedKey, string newRequestId, int requiredContextTokens)
-            => MirrorSlotOp(SlotOpClone, w => w.Int(requiredContextTokens).Str(retainedKey).Str(newRequestId), true,
-                () => TryCloneRetainedCacheHere(retainedKey, newRequestId, requiredContextTokens));
+        public bool TryCloneRetainedCache(string retainedKey, string newRequestId, int targetTokens, int requiredContextTokens)
+            => MirrorSlotOp(SlotOpClone, w => w.Int(targetTokens).Int(requiredContextTokens).Str(retainedKey).Str(newRequestId), true,
+                () => TryCloneRetainedCacheHere(retainedKey, newRequestId, targetTokens, requiredContextTokens));
 
-        private bool TryCloneRetainedCacheHere(string retainedKey, string newRequestId, int requiredContextTokens)
+        /// <summary>
+        /// The rows of <paramref name="slot"/> that a request's copy of it holds where the request goes on from the first
+        /// <paramref name="targetTokens"/>: those alone, or all of them where the slot cannot go back there (a recurrence's states hold what
+        /// the later rows left; the cut then refuses). A ring, a sliding window's or a compressor's, has the rows before the target in cells
+        /// of their own, later ones perhaps in those of older rows: the copy knows how far it had come (<see cref="Slot.Reached"/>).
+        /// Where conversations share what they hold, a new chat's first tokens are those of some long one's. Copied whole, the 60K
+        /// tokens of one would take 8.8 GB (Qwen3-VL-8B) for a chat that has 40 of them in common.
+        /// </summary>
+        private int CopiedRows(Slot slot, int targetTokens)
+            => targetTokens > 0 && targetTokens < slot.Length && CanTruncateSlot(slot, slot.Length, targetTokens) ? targetTokens : slot.Length;
+
+        private bool TryCloneRetainedCacheHere(string retainedKey, string newRequestId, int targetTokens, int requiredContextTokens)
         {
             if (_retainedSlots == null || string.IsNullOrEmpty(retainedKey) || string.IsNullOrEmpty(newRequestId)) return false;
             if (!_retainedSlots.TryGetValue(retainedKey, out Slot source) || source.K == null) return false;
             // A checkpoint over another slot's rows: copied, as here, through the shared-row path (which also takes the
             // rows' holder over where the prefix cache lets the request consume it).
             if (source.SharesRows)
-                return MaterializeShared(retainedKey, source, newRequestId, donate: false, consumable: null, requiredContextTokens);
+                return MaterializeShared(retainedKey, source, newRequestId, donate: false, consumable: null, targetTokens, requiredContextTokens);
             _slots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
             if (_slots.ContainsKey(newRequestId) || string.Equals(_activeKey, newRequestId, StringComparison.Ordinal)) return false;
             // On a device this model manages the copy's room is made first (never from the source); declined, the request
             // prefills its prompt instead of running out of memory part way through the copy.
-            int capacity = Math.Max(source.Length, requiredContextTokens);
+            int rows = CopiedRows(source, targetTokens), capacity = Math.Max(rows, requiredContextTokens);
             if (!RoomForSlotCopy(source, capacity, mayEvict: true, needed: true, "a clone of a cached prefix", out int copyCapacity)) return false;
             if (!DeviceRoomManaged) MakeRoomForClone(copyCapacity, retainedKey);
             // A copy that finds no device memory for its program is tried again once the cached graphs, the kept arenas and
@@ -123,11 +134,11 @@ namespace TensorSharp.Models
             // declined where that made no room: the request prefills its prompt. The failure had failed the request: a
             // conversation's next turn after long prompts had filled a ggml_cuda device.
             Slot copy;
-            try { copy = CopySlot(source, copyCapacity, toRun: true); }
+            try { copy = CopySlot(source, copyCapacity, toRun: true, rows: rows); }
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
                 FreeGraphMemory(keepKey: retainedKey);
-                try { copy = CopySlot(source, copyCapacity, toRun: true); }
+                try { copy = CopySlot(source, copyCapacity, toRun: true, rows: rows); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
                 {
                     FreeGraphMemory(keepKey: retainedKey);
@@ -138,9 +149,11 @@ namespace TensorSharp.Models
             _slots.Add(newRequestId, copy);
             if (!DeviceRoomManaged)
             {
-                // Used: the state is the last to go for room, and never for the request that runs on its copy.
-                source.RetainedAt = System.Threading.Interlocked.Increment(ref s_retainSerial);
-                (_clonedFrom ??= new Dictionary<string, string>(StringComparer.Ordinal))[newRequestId] = retainedKey;
+                // Used, for the better part of it at least: the state is the last to go for room. One that a request goes on from whole
+                // never goes for that request. 40 tokens in common with a conversation of 60K do neither: that state would stay on
+                // the device, and the request wait for its room.
+                if (rows >= source.Length / 2) source.RetainedAt = System.Threading.Interlocked.Increment(ref s_retainSerial);
+                if (rows == source.Length) (_clonedFrom ??= new Dictionary<string, string>(StringComparer.Ordinal))[newRequestId] = retainedKey;
             }
             return true;
         }
@@ -249,7 +262,8 @@ namespace TensorSharp.Models
         /// where they are) before a spare.</param>
         /// <param name="toRun">A request will run on the copy (<paramref name="runSlotFirst"/> says so too); otherwise it is kept
         /// for later, in pageable host memory where the copy has the choice.</param>
-        private Slot CopySlot(Slot source, int capacityTokens, bool runSlotFirst = false, bool toRun = false)
+        /// <param name="rows">The copy holds the source's first rows alone (<see cref="CopiedRows"/>); by default all of them.</param>
+        private Slot CopySlot(Slot source, int capacityTokens, bool runSlotFirst = false, bool toRun = false, int rows = int.MaxValue)
         {
             if (InjectedSlotCopyAllocationFailures > 0)
             {
@@ -258,7 +272,7 @@ namespace TensorSharp.Models
             }
             SlotCopies++;
             _slotMutationDepth++;
-            try { return CopySlotCore(source, capacityTokens, runSlotFirst, toRun || runSlotFirst); }
+            try { return CopySlotCore(source, Math.Min(rows, source.Length), capacityTokens, runSlotFirst, toRun || runSlotFirst); }
             finally { _slotMutationDepth--; }
         }
 
@@ -279,46 +293,47 @@ namespace TensorSharp.Models
             }
         }
 
-        private Slot CopySlotCore(Slot source, int capacityTokens, bool runSlotFirst, bool toRun)
+        private Slot CopySlotCore(Slot source, int rows, int capacityTokens, bool runSlotFirst, bool toRun)
         {
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
             // A pooled slot's caches and states are overwritten whole and keep their device copies (cached graphs
             // bind them), so the host route writes them in place.
             Slot slot = TakePooledSlot(capacity, mustFit: true, spare: !runSlotFirst);
-            bool pooled = slot != null, inPlace = pooled, direct = CopiesSlotsDirectly && source.Length > 0, toHost = !pooled && !toRun;
+            bool pooled = slot != null, inPlace = pooled, direct = CopiesSlotsDirectly && rows > 0, toHost = !pooled && !toRun;
             if (slot?.DeviceCopiesRefused == true)
             {
                 slot.DeviceCopiesRefused = false;   // (the copy's own binding finds the room, and uploads the host's memory, or fails)
-                ZeroHostRowsPast(slot, source.Length);
+                ZeroHostRowsPast(slot, rows);
             }
             if (slot == null)
             {
                 slot = new Slot { Capacity = capacity, Recurrent = _anyRecurrent ? NewRecurrentStates() : null };
-                // The copy writes rows [0, length): only the rows past them are zeroed. (One the device makes into the new
+                // The copy writes rows [0, rows): only the rows past them are zeroed. (One the device makes into the new
                 // tensors' device copies leaves the host's bytes of those rows as they were allocated, or of all: the slot's
                 // newest bytes are then the device's, and stay so until all of them are brought to the host.)
-                (slot.K, slot.V) = AllocateCaches(capacity, direct && !toHost ? capacity : source.Length);
+                (slot.K, slot.V) = AllocateCaches(capacity, direct && !toHost ? capacity : rows);
             }
-            slot.Length = source.Length;
-            slot.Reached = source.Reached;   // (a ring is copied whole, cells in place)
+            slot.Length = rows;
+            slot.Reached = source.Reached;   // (a ring's cells are copied in place)
             slot.DraftStart = source.DraftStart;
             slot.DraftFollowed = -1;   // the copy has no carry
-            slot.RopeOffsets = source.RopeOffsets;
+            slot.RopeOffsets = OffsetsUpTo(source.RopeOffsets, rows);
             slot.ReplaySkipped = source.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
+            TrimReplaySkipped(slot.ReplaySkipped, rows);
             if (direct)
             {
-                if (TryCopySlotDirectly(source, slot, states: true, toHost))
+                if (TryCopySlotDirectly(source, slot, rows, states: true, toHost))
                 {
                     AfterDeviceCopies(source, slot);
                     slot.DeviceDirty = !toHost;
                     if (!toHost) DeviceSlotCopies++;
                     return slot;
                 }
-                if (!pooled && !toHost) ZeroHostRowsPast(slot, source.Length);
+                if (!pooled && !toHost) ZeroHostRowsPast(slot, rows);
             }
             try
             {
-                if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
+                if (TryCopySlotOnDevice(source, slot, rows, targetBound: inPlace))
                     return slot;
             }
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
@@ -344,9 +359,9 @@ namespace TensorSharp.Models
             // Past the rows, a pooled slot's device copies hold cells its graphs may read, and its host memory what was there when a
             // copy made on the device left it unwritten: called the newest, a rewind uploaded that.
             bool onDevice = pooled && DeviceCopiesResident(slot);
-            if (pooled && !onDevice && KeepsDeviceCopies && (_mesh.TensorParallel == 1 || RankedSlotCopies)) ZeroHostRowsPast(slot, source.Length);
-            CopyRowsOnHost(source.K, slot.K, source.Length, inPlace);
-            CopyRowsOnHost(source.V, slot.V, source.Length, inPlace);
+            if (pooled && !onDevice && KeepsDeviceCopies && (_mesh.TensorParallel == 1 || RankedSlotCopies)) ZeroHostRowsPast(slot, rows);
+            CopyRowsOnHost(source.K, slot.K, rows, inPlace);
+            CopyRowsOnHost(source.V, slot.V, rows, inPlace);
             bool kept = true;
             if (_anyRecurrent)
                 for (int l = 0; l < source.Recurrent.Length; l++)
@@ -373,7 +388,7 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Copy a slot whose newest bytes a graph left in device memory without bringing them to the host: one small
-        /// program per stage copies each attention layer's rows [0, length) and each state's graph-bound tensors
+        /// program per stage copies each attention layer's rows [0, rows) and each state's graph-bound tensors
         /// between the two slots' device copies, and the target is left device-current. Syncing the source to the
         /// host instead read back every cache at its whole capacity (134 ms for a 55-token prompt's checkpoint on
         /// CUDA). False (nothing copied) where the copy goes through the host: a host-current source, an executor
@@ -384,9 +399,9 @@ namespace TensorSharp.Models
         /// </summary>
         /// <param name="targetBound">The target is a pooled slot whose buffers the device already holds: the copy
         /// program binds nothing new, and costs less than a host copy without separate device copies too.</param>
-        private bool TryCopySlotOnDevice(Slot source, Slot target, bool targetBound)
+        private bool TryCopySlotOnDevice(Slot source, Slot target, int rows, bool targetBound)
         {
-            if (source.Length <= 0 || (_mesh.TensorParallel != 1 && !RankedSlotCopies)
+            if (rows <= 0 || (_mesh.TensorParallel != 1 && !RankedSlotCopies)
                 || GraphExecutor is not { Capabilities.BindsHostPointers: true } executor
                 || !(executor.Capabilities.SeparateDeviceCopies || ForceDeviceSlotCopies || targetBound))
                 return false;
@@ -404,7 +419,7 @@ namespace TensorSharp.Models
             // A fresh target's buffers are written by the copy before anything reads them: no upload of its host bytes.
             if (!targetBound) PrimeDeviceCopies(target, overwritten: true);
 
-            RunSlotCopies(source, target, source.Length, kvType, executor, states: true);
+            RunSlotCopies(source, target, rows, kvType, executor, states: true);
             AfterDeviceCopies(source, target);
             target.DeviceDirty = true;
             DeviceSlotCopies++;
@@ -422,7 +437,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// ggml_metal: rows [0, length) of every cache of <paramref name="source"/>, and with <paramref name="states"/> what graphs
+        /// ggml_metal: rows [0, <paramref name="rows"/>) of every cache of <paramref name="source"/>, and with <paramref name="states"/> what graphs
         /// bind of its recurrent states, copied by the device in one go into <paramref name="target"/>. Each tensor is read where its
         /// newest bytes are, a device copy or the host memory of a checkpoint no request ran on, and written where it will be read:
         /// into the target's device copies, made here for a new slot's, or with <paramref name="toHost"/> into its host memory, for a
@@ -432,9 +447,9 @@ namespace TensorSharp.Models
         /// of 13K tokens (480 MB), 24-40 and 37-53 ms, where the copy takes about 9. A growth brought the whole slot down first.</para>
         /// False where nothing was copied: the caller goes through the host.
         /// </summary>
-        private bool TryCopySlotDirectly(Slot source, Slot target, bool states, bool toHost)
+        private bool TryCopySlotDirectly(Slot source, Slot target, int rows, bool states, bool toHost)
         {
-            if (source.Length <= 0) return false;
+            if (rows <= 0) return false;
             if (InjectedDirectSlotCopyRefusals > 0)
             {
                 InjectedDirectSlotCopyRefusals--;
@@ -472,9 +487,9 @@ namespace TensorSharp.Models
                 {
                     if (from[e]?[0] is not { } f) continue;
                     Tensor t = to[e][0];
-                    long heads = f.Sizes[0], cells = f.Sizes[1], rows = Math.Min(source.Length, Math.Min(cells, t.Sizes[1]));
+                    long heads = f.Sizes[0], cells = f.Sizes[1], both = Math.Min(rows, Math.Min(cells, t.Sizes[1]));
                     copies.Add(new SlotTensorCopy(TensorComputePrimitives.GetStoragePointer(f), TensorComputePrimitives.GetStoragePointer(t),
-                        f.Storage.ByteLength, t.Storage.ByteLength, heads, f.Storage.ByteLength / heads / cells * rows, Group: 0));
+                        f.Storage.ByteLength, t.Storage.ByteLength, heads, f.Storage.ByteLength / heads / cells * both, Group: 0));
                 }
             }
         }
@@ -576,7 +591,7 @@ namespace TensorSharp.Models
             {
                 if (direct)
                 {
-                    copied = TryCopySlotDirectly(slot, grown, states: false, toHost: false);
+                    copied = TryCopySlotDirectly(slot, grown, slot.Length, states: false, toHost: false);
                 }
                 else
                 {
@@ -641,12 +656,11 @@ namespace TensorSharp.Models
             GgmlBasicOps.UploadHostBufferRanges(TensorComputePrimitives.GetStoragePointer(cache), offsets, lengths);
         }
 
-        /// <summary>Bytes a clone of a retained slot takes: KV rows for <paramref name="targetTokens"/>
+        /// <summary>Bytes a clone of a retained slot takes: KV rows for <paramref name="tokens"/>
         /// plus its recurrent states.</summary>
-        private long CloneBytes(Slot slot, int targetTokens)
+        private long CloneBytes(Slot slot, int tokens)
         {
             long bytes = 0;
-            int tokens = Math.Max(targetTokens, slot.Length);
             // Each entry's cells for the clone: a sliding-window ring holds at most its own.
             foreach (Tensor[][] caches in new[] { slot.K, slot.V })
                 for (int e = 0; caches != null && e < caches.Length; e++)
