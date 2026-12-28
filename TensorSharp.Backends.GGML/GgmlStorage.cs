@@ -67,7 +67,8 @@ namespace TensorSharp.GGML
                 //   2) If host code writes to the recycled block via
                 //      TensorComputePrimitives.GetFloatPointer, EnsureHostReadable()
                 //      drains pending work first.
-                Context.MemoryPool.Free(buffer, ByteLength);
+                if (Finalizing) Context.MemoryPool.FreeFromFinalizer(buffer, ByteLength);
+                else Context.MemoryPool.Free(buffer, ByteLength);
                 buffer = IntPtr.Zero;
             }
         }

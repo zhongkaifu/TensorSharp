@@ -33,10 +33,18 @@ namespace TensorSharp
         {
             if (refCount > 0)
             {
-                Destroy();
+                s_finalizing = true;
+                try { Destroy(); }
+                finally { s_finalizing = false; }
                 refCount = 0;
             }
         }
+
+        [ThreadStatic] private static bool s_finalizing;
+
+        /// <summary>Whether <see cref="Destroy"/> runs on the finalizer's thread, for an object that nobody released: beside whatever
+        /// the other threads do, a step on a device among them.</summary>
+        protected static bool Finalizing => s_finalizing;
 
         /// <summary>
         /// This method is called when the reference count reaches zero. It will be called at most once to allow subclasses to release resources.

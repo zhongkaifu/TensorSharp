@@ -168,6 +168,36 @@ public sealed class ModelLoadUnloadCycleTests : IDisposable
         _output.WriteLine($"{backend}: {paths.Count} families, up to {most / 1048576.0:F1} MB of device copies each, none left behind");
     }
 
+    /// <summary>What the device holds of a disposed model's caches goes with their memory, and on ggml_metal that may first wait for work
+    /// queued on the backend all models share: none of it goes while another model runs a step (holds its step lock).</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ADisposedModelsCachesStayUntilTheOthersStepIsOver()
+    {
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        string path = new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", LayerCount = 20 }.Write(Path.Combine(_dir, "deep.gguf"));
+        using ModelBase kept = ModelBase.Create(Fixtures()["lfm3"], backend);
+        ModelBase other = ModelBase.Create(path, backend);
+        ((IBatchedPagedModel)other).BindSequenceCache("r0");
+        other.ForwardRefill(Prompt);
+        // (More blocks than a pool keeps: the others go back to the system one by one as their tensors are disposed.)
+        IntPtr[] caches = ((StandardDecoderModel)other).SlotCacheTensorsForTests("r0").Select(TensorComputePrimitives.GetStoragePointer).ToArray();
+        long[] held = caches.Select(GgmlBasicOps.CachedBufferBytes).ToArray();
+        Assert.True(caches.Length > 32, $"{caches.Length} caches, no more than a pool keeps");
+        Assert.All(held, bytes => Assert.NotEqual(0, bytes));
+
+        var disposer = new Thread(other.Dispose);
+        lock (kept.GpuComputeLock)
+        {
+            disposer.Start();
+            Assert.True(SpinWait.SpinUntil(() => GpuLockWaiters.Count(kept.GpuComputeLock) > 0, TimeSpan.FromMinutes(1)),
+                "the dispose never waited for the other model's step");
+            Thread.Sleep(100);
+            Assert.Equal(held, caches.Select(GgmlBasicOps.CachedBufferBytes).ToArray());
+        }
+        Assert.True(disposer.Join(TimeSpan.FromMinutes(2)), "the dispose did not finish");
+        Assert.All(caches, data => Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(data)));
+    }
+
     /// <summary>
     /// A model decoding on another thread as an engine worker does (each step under its <see cref="ModelBase.GpuComputeLock"/>,
     /// yielding to registered waiters before it takes the lock) while two other models are loaded, run and disposed beside

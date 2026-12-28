@@ -2332,6 +2332,28 @@ namespace TensorSharp.Models
             ReleaseRankStackCopies();
             foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
+            // A cache takes its device copy along, which on ggml_metal may first wait for queued work: not beside another model's
+            // step, which submits to the same backend (ggml_ops_host_read_gate.h).
+            if (_backend == BackendType.GgmlMetal) RunWhileOtherGgmlModelsAreIdle(ReleaseCachesAndStates);
+            else ReleaseCachesAndStates();
+            // The executors' own resources (a CUDA executor's doorbell, staging arena, page-locked ranges of the mappings and
+            // its last route counts) go before the routing profile is saved and the tiers and mappings are released.
+            foreach (TensorSharp.Graph.IGraphExecutor executor in _graphExecutors.Values)
+                (executor as IDisposable)?.Dispose();
+            _graphExecutors.Clear();
+            // The routing profile is saved and the accelerator tiers freed with the graphs gone and before the stacked experts
+            // are: a tier outliving its model served the next model mapped at the same addresses (and leaked its buffers).
+            DetachRoutingProfile();
+            ReleaseExpertTiers();
+            // The host experts' packed copies once nothing reads them (the executors' tables and doorbells are gone).
+            FreeHostExpertCopies();
+            // The stage subgroups' events and scratch buffers once no executor or recording can reduce through them, and
+            // before base.Dispose releases the device group whose contexts they live in. The device group stays the model's.
+            _mesh?.Dispose();
+        }
+
+        private void ReleaseCachesAndStates()
+        {
             foreach (Tensor t in AllCacheTensors(_cacheK)) t.Dispose();
             foreach (Tensor t in AllCacheTensors(_cacheV)) t.Dispose();
             _cacheK = _cacheV = null;
@@ -2349,20 +2371,6 @@ namespace TensorSharp.Models
             DropPendingMedia();
             _nodeRowsLanding?.Dispose();
             _nodeRowsLanding = null;
-            // The executors' own resources (a CUDA executor's doorbell, staging arena, page-locked ranges of the mappings and
-            // its last route counts) go before the routing profile is saved and the tiers and mappings are released.
-            foreach (TensorSharp.Graph.IGraphExecutor executor in _graphExecutors.Values)
-                (executor as IDisposable)?.Dispose();
-            _graphExecutors.Clear();
-            // The routing profile is saved and the accelerator tiers freed with the graphs gone and before the stacked experts
-            // are: a tier outliving its model served the next model mapped at the same addresses (and leaked its buffers).
-            DetachRoutingProfile();
-            ReleaseExpertTiers();
-            // The host experts' packed copies once nothing reads them (the executors' tables and doorbells are gone).
-            FreeHostExpertCopies();
-            // The stage subgroups' events and scratch buffers once no executor or recording can reduce through them, and
-            // before base.Dispose releases the device group whose contexts they live in. The device group stays the model's.
-            _mesh?.Dispose();
         }
     }
 }
