@@ -173,7 +173,7 @@ namespace TensorSharp.Models
             {
                 long bytes = t.ElementCount() * sizeof(float);
                 IntPtr p = _hostPointer(t);
-                new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
+                if (!TryGiveBackHostPages(_executor, t)) new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
                 GgmlBasicOps.UploadHostBufferRanges(p, stackalloc long[] { 0 }, stackalloc long[] { bytes });
             }
 
@@ -205,8 +205,7 @@ namespace TensorSharp.Models
                     Ops.Fill(t, 0);
                     return;
                 }
-                IntPtr p = _hostPointer(t);
-                new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
+                if (!TryGiveBackHostPages(_executor, t)) new Span<float>((float*)_hostPointer(t), checked((int)t.ElementCount())).Clear();
                 Invalidate(t);
             }
 

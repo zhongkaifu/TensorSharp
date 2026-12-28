@@ -503,7 +503,7 @@ namespace TensorSharp.Models
 
             var executor = ExecutorFor(scope.Allocator);
             return new PleGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, Ple,
-                WindowStateRows(executor), EnableLazyHostStateZero, SavesVerifyInputsForReplay);
+                WindowStateRows(executor), SavesVerifyInputsForReplay);
         }
 
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
@@ -1477,8 +1477,8 @@ namespace TensorSharp.Models
             private readonly int[] _ring = new int[4 * PositionRing];
 
             public PleGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool lazyHostZero, bool replaysVerifyPrefix)
-                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero, replaysVerifyPrefix)
+                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool replaysVerifyPrefix)
+                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, replaysVerifyPrefix)
             {
                 _p = p;
                 _tokens = new int[p.Ngram - 1];

@@ -7,22 +7,16 @@ namespace TensorSharp.Graph
     /// <summary>An executor that keeps device copies of mutable state keyed by host address.</summary>
     public interface IHostStateGraphExecutor : IGraphExecutor
     {
-        /// <summary>Whether to batch state resets for this executor. A model can opt in through its own policy.</summary>
-        bool CanZeroCachedHostState(bool enabledForModel);
-
-        /// <summary>Zero the existing device copies at these keys while preserving their bindings. The caller clears the
-        /// host values after success. The next bind creates missing copies from those values. On failure the
-        /// caller resets all state through its ordinary path.</summary>
-        bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths);
-
-        /// <summary>Try to zero a whole model-owned host allocation without touching its pages. The caller invalidates
-        /// any copies keyed by this storage after success.</summary>
-        bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel);
-
         /// <summary>Zero the existing device copies at these keys on their own devices, any device count, through the backend's
-        /// own memset (the reset of a recycled slot's states without an upload); keys without a copy are skipped. The caller
-        /// clears the host values after success; on false nothing was zeroed and the caller resets through its ordinary path.</summary>
+        /// own memset (the reset of a recycled slot's states without an upload), their bindings kept; keys without a copy are
+        /// skipped, and their next bind takes the host's values. The caller clears those after success; on false it resets
+        /// everything through its ordinary path, which writes every copy again.</summary>
         bool TryZeroDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths) => false;
+
+        /// <summary>Zero a whole host allocation without touching its pages, by giving them back to the system: for values whose
+        /// device copy is the one that counts. The caller deals with the copies keyed by this storage. False: its bytes are as
+        /// they were, and the caller writes the zeros.</summary>
+        bool TryZeroOwnedHostStorage(Storage storage) => false;
 
         /// <summary>Whether the executor can copy several already-resident F32 state rectangles as a single operation.</summary>
         bool CanCopyResidentF32State => false;

@@ -815,11 +815,14 @@ for quantized blocks, `IGraphExpertWeights` for stacked experts); the ops have g
 The shared decoder offers ragged prefill joins, batched FP32 GDN scans, and prompt greedy IDs through
 executor capabilities. Indexed KV writes and dense decode attention have separate shape checks, so a
 four-query-head decoder can use the former with two KV heads. An executor that implements
-`IHostStateGraphExecutor` may clear the cached device copies for a recycled slot. Each recurrent state
-enumerates its own buffers and alias keys and resets its own metadata. The graph's ordinary operations
-and the state's ordinary reset supply the fallback when the executor declines a request. A state class
-that enumerates nothing takes that fallback for every request, unnoticed: its states are cleared on the
-host one after the other and uploaded whole. `PooledSlotHandOverTests` therefore knows every class of
+`IHostStateGraphExecutor` clears the device copies of a recycled slot's states where they live, those that
+lie beside each other as one range, and gives the host pages under them back to the system (they read as
+zero when somebody asks) instead of writing zeros into memory that no step reads: for every layer, stage
+and rank of the slot. Each recurrent state enumerates its own buffers and alias keys and resets its own
+metadata. The graph's ordinary operations and the state's ordinary reset supply the fallback when the
+executor declines a request. A state class that enumerates nothing takes that fallback for every request,
+unnoticed: its states are cleared on the host one after the other and uploaded whole.
+`PooledSlotHandOverTests` therefore knows every class of
 state, whether it enumerates its buffers, and the families whose slots it hands over: the next request
 finds an unused slot's states in host and device memory, and its logits.
 

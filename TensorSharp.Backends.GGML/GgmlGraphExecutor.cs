@@ -26,8 +26,6 @@ namespace TensorSharp.GGML
 
         // The module initializer only registers factories. Read serving options when the host creates the CUDA
         // executor, after the CLI or server has applied its configuration defaults.
-        private readonly bool _fastSlotReset;
-        private readonly bool _lazyRecurrentState;
         private bool _residentStateCopy;
         private readonly bool _deltaNetSteps;
         private readonly bool _batchDecodeKvStores;
@@ -104,8 +102,6 @@ namespace TensorSharp.GGML
             bool deltaNetSteps = _deltaNetSteps = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalDeltaNetStepRuns(0));
             if (backend == GgmlBackendType.Cuda)
             {
-                _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
-                _lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
                 _residentStateCopy = Environment.GetEnvironmentVariable("TS_GGML_CUDA_RESIDENT_STATE_COMMIT") != "0";
                 _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1";
                 _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1";
@@ -262,20 +258,12 @@ namespace TensorSharp.GGML
 
         public GgmlBackendType Backend { get; }
 
-        public bool CanZeroCachedHostState(bool enabledForModel)
-            => Backend == GgmlBackendType.Cuda && (_fastSlotReset || enabledForModel);
-
-        public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-            => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
-
         /// <summary>ggml-cuda and ggml-vulkan memset a device copy on its own device (ggml_backend_tensor_memset), however many
         /// devices the model spans (a layer split's stages).</summary>
         public bool TryZeroDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-            => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && GgmlBasicOps.TryZeroExistingDeviceCopies(keys, lengths);
+            => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && GgmlBasicOps.TryZeroExistingDeviceCopies(keys, lengths, out _);
 
-        public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
-            => (_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
-                && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
+        public bool TryZeroOwnedHostStorage(Storage storage) => storage is GgmlStorage ggml && ggml.TryZeroHostPages();
 
         public bool CanCopyResidentF32State => _residentStateCopy;
 

@@ -116,9 +116,18 @@ public sealed class GgmlHostHugePageTests
 
 public sealed class LinuxHostMappingFactAttribute : FactAttribute
 {
+    internal const string Reason = "Linux anonymous mapping/madvise validation requires Linux; no GPU is required.";
+
     public LinuxHostMappingFactAttribute()
     {
-        if (!OperatingSystem.IsLinux())
-            Skip = "Linux anonymous mapping/madvise validation requires Linux; no GPU is required.";
+        if (!OperatingSystem.IsLinux()) Skip = Reason;
+    }
+}
+
+public sealed class LinuxHostMappingTheoryAttribute : TheoryAttribute
+{
+    public LinuxHostMappingTheoryAttribute()
+    {
+        if (!OperatingSystem.IsLinux()) Skip = LinuxHostMappingFactAttribute.Reason;
     }
 }

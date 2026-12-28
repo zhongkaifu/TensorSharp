@@ -895,6 +895,11 @@ namespace TensorSharp.Runtime
             ("TS_MPS_CONV_STAGED",
                 "MPSGraph convolutions always read their operands where ggml-metal holds them, and stage host copies only "
                 + "for what that declines; the switch back to staging every one was removed."),
+            // (2026-12-27: what they turned on is the only way.)
+            ("TS_GGML_CUDA_FAST_SLOT_RESET", StatesZeroedOnTheirDevices),
+            ("TS_GGML_CUDA_LAZY_REC_STATE", StatesZeroedOnTheirDevices),
+            ("TS_Q4E_CUDA_FAST_SLOT_RESET", StatesZeroedOnTheirDevices),
+            ("TS_Q4E_CUDA_LAZY_REC_STATE", StatesZeroedOnTheirDevices),
             // Second spellings: one name per switch.
             ("TS_GGML_CUDA_BATCHED_DECODE_ATTN", SecondSpellingOf("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION")),
             ("TS_GGML_CUDA_BATCHED_KV_STORES", SecondSpellingOf("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES")),
@@ -909,11 +914,13 @@ namespace TensorSharp.Runtime
             ("TS_Q4E_CUDA_HC_READ", SecondSpellingOf("TS_GGML_CUDA_HC_READ")),
             ("TS_Q4E_CUDA_HC_PIPELINE", SecondSpellingOf("TS_GGML_CUDA_HC_PIPELINE")),
             ("TS_Q4E_CUDA_HC_ASYNC_TILES", SecondSpellingOf("TS_GGML_CUDA_HC_ASYNC_TILES")),
-            ("TS_Q4E_CUDA_FAST_SLOT_RESET", SecondSpellingOf("TS_GGML_CUDA_FAST_SLOT_RESET")),
-            ("TS_Q4E_CUDA_LAZY_REC_STATE", SecondSpellingOf("TS_GGML_CUDA_LAZY_REC_STATE")),
             ("TS_Q4E_CUDA_GREEDY_PREFILL", SecondSpellingOf("TS_UNIFIED_GREEDY_PREFILL")),
             ("TS_WAN_VAE_CUDNN_CONV", SecondSpellingOf("TS_VAE_CUDNN_CONV")),
         };
+
+        private const string StatesZeroedOnTheirDevices =
+            "a request's recurrent states are always zeroed where they live on the device and their host pages given back "
+            + "to the system (ggml_cuda and ggml_vulkan, any number of devices); there is nothing to turn on.";
 
         private static string SecondSpellingOf(string survivor)
             => $"it was a second spelling of {survivor}, which is the name to set.";

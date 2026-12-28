@@ -304,7 +304,7 @@ namespace TensorSharp.GGML
         // a cached address alone does not prove provenance (Free also handles unknown pointers).
         internal bool TryZeroAnonymousPages(IntPtr ptr, long byteLength)
         {
-            if (!OperatingSystem.IsLinux() || _backendType != GgmlBackendType.Cuda || byteLength <= 0)
+            if (!OperatingSystem.IsLinux() || _backendType is not (GgmlBackendType.Cuda or GgmlBackendType.Vulkan) || byteLength <= 0)
                 return false;
 
             lock (_lock)

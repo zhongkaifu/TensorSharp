@@ -55,10 +55,12 @@ public sealed class GgmlHostPoolBudgetTests
         pool.Free(smallAgain, 1 * MiB);
     }
 
-    [LinuxHostMappingFact]
-    public void RecycledCudaMappingsCanDiscardOwnedPagesBeforeReuse()
+    [LinuxHostMappingTheory]
+    [InlineData((int)GgmlBackendType.Cuda)]
+    [InlineData((int)GgmlBackendType.Vulkan)]
+    public void RecycledMappingsOfADeviceWithCopiesCanDiscardOwnedPagesBeforeReuse(int backend)
     {
-        using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cuda, retainBudgetBytes: 64 * MiB);
+        using var pool = new MuseSparkHostPoolTests.Pool((GgmlBackendType)backend, retainBudgetBytes: 64 * MiB);
         int page = Environment.SystemPageSize;
         foreach (long bytes in new[] { 3L * page, 12 * MiB })
         {
@@ -85,7 +87,7 @@ public sealed class GgmlHostPoolBudgetTests
     }
 
     [LinuxHostMappingFact]
-    public void NonCudaPoolKeepsItsHostContents()
+    public void APoolWhoseHostMemoryIsTheDevicesKeepsItsContents()
     {
         using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cpu);
         int page = Environment.SystemPageSize;

@@ -2178,10 +2178,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static unsafe partial int TSGgml_ZeroCachedCudaCopies(IntPtr* keys, long* lengths, int count);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ZeroExistingDeviceCopies(IntPtr* keys, long* lengths, int count);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -3235,31 +3231,28 @@ internal enum GgmlIndexReductionOp
         }
 
         /// <summary>Zero the existing device copies of <paramref name="keys"/> (host buffers of <paramref name="lengths"/> bytes) on
-        /// their own devices, any device count (TSGgml_ZeroExistingDeviceCopies); keys without a copy are skipped. False: nothing zeroed
-        /// (an older bridge, a key that is not a whole device copy, a buffer without memset).</summary>
-        public static unsafe bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+        /// their own devices, any device count (TSGgml_ZeroExistingDeviceCopies); keys without a copy are skipped, copies beside each
+        /// other are cleared as one of <paramref name="ranges"/>. False: every copy is to be written again (an older bridge, a key
+        /// that is not a whole device copy).</summary>
+        public static unsafe bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths, out int ranges)
         {
+            ranges = 0;
             if (keys.Length != lengths.Length)
                 throw new ArgumentException("keys and lengths must have the same length.");
             try
             {
                 fixed (IntPtr* k = keys)
                 fixed (long* l = lengths)
-                    return TSGgml_ZeroExistingDeviceCopies(k, l, keys.Length) == 1;
+                {
+                    int cleared = TSGgml_ZeroExistingDeviceCopies(k, l, keys.Length);
+                    ranges = Math.Max(0, cleared - 1);
+                    return cleared > 0;
+                }
             }
             catch (EntryPointNotFoundException)
             {
                 return false;
             }
-        }
-
-        public static unsafe bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
-        {
-            if (keys.Length != lengths.Length)
-                throw new ArgumentException("keys and lengths must have the same length.");
-            fixed (IntPtr* k = keys)
-            fixed (long* l = lengths)
-                return TSGgml_ZeroCachedCudaCopies(k, l, keys.Length) == 1;
         }
 
         /// <summary>
