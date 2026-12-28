@@ -218,6 +218,22 @@ public sealed class SophonSpeechTextTests
         return segments.ToArray();
     }
 
+    /// <summary>The system prompt of a conversation whose language nobody named is the one under which the model answers in the
+    /// user's own; a named language gets the project's prompt in it.</summary>
+    [Fact]
+    public void AConversationIsPromptedInItsLanguageAndInEnglishWhereNoneIsNamed()
+    {
+        Assert.StartsWith("你是智子", SophonPrompts.System("zh"), StringComparison.Ordinal);
+        Assert.StartsWith("你可以调用", SophonPrompts.Tools("zh"), StringComparison.Ordinal);
+        foreach (string language in new[] { null, "en", "de" })
+        {
+            Assert.StartsWith("You are Sophon", SophonPrompts.System(language), StringComparison.Ordinal);
+            Assert.StartsWith("You can call", SophonPrompts.Tools(language), StringComparison.Ordinal);
+        }
+        Assert.Null(SophonCodes.LanguageCode(null));
+        Assert.Equal(("zh", "zh", "en"), (SophonCodes.LanguageCode("zh-CN"), SophonCodes.LanguageCode("Chinese"), SophonCodes.LanguageCode("en-US")));
+    }
+
     // ================================================================ a tokenizer: characters, and a few longer pieces
 
     private static readonly string[] s_pieces = { "hello", " world", " the", "word", " word", "cl", "early", "clear", "ly", " ea", "今天", "天气", "```" };
