@@ -1040,6 +1040,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// more than all of that, if they do anywhere. Of sixteen requests that arrived together the ten with at most 475 tokens had
         /// waited for all 2,200 of another in their step: 1.1 s for a first token instead of 0.4 (Qwen4-35B-A3B on an M5 Pro). Of
         /// eight with 31 tokens behind a cached text, six could have theirs 32 ms earlier, and all eight would end 50 to 75 ms later.
+        /// A first token that is part of a header gains nothing (<see cref="SequenceState.AnswerOpensUnseen"/>): the first text comes some
+        /// steps of the answers later, behind the step of the prompts left over. Every one of sixteen requests had it later, by 0.12 s
+        /// of 0.93 (Muse Glimmer 1.5 on an A40).
         /// <para>That holds for each step alone. Where short prompts keep coming, every step could end with one of them, and a long
         /// prompt would pay the fixed part of a step more for each. So steps end before a prompt once, and again as long as that has
         /// put it off by no more than a tenth of what its own tokens take (<see cref="PutOffPart"/>).</para>
@@ -1054,7 +1057,7 @@ namespace TensorSharp.Runtime.Scheduling
             for (int i = 0, waited = 0; i < dealt.Length && dealt[i] >= prompts[i].Tokens; i++)
             {
                 rest -= dealt[i];
-                if (!prompts[i].Answered) waited++;
+                if (!prompts[i].Answered && !prompts[i].Sequence.AnswerOpensUnseen) waited++;
                 double gain = waited * _promptStepCost.PerRow * rest - (dealt.Length - i - 1) * further;
                 if (i >= first && gain > most) (most, end) = (gain, i + 1);
             }

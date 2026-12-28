@@ -918,6 +918,7 @@ namespace TensorSharp.Server
                 // No limit of its own and none on the host: its K/V is reserved as it generates.
                 OpenEndedGeneration = openEnded,
                 QuestionTokens = QuestionTokensOf(model.Tokenizer, renderHistory, inputTokens),
+                AnswerOpensUnseen = ChatProtocolRegistry.For(arch)?.ReplyOpensUnseen(enableThinking, recordedSuffix) == true,
             };
             RecordPromptRender(requestTelemetry, renderStartUtc, seq.SubmittedAt, mediaPreparation);
             // Lets the engine link its optional per-step spans to this request. Never a parent

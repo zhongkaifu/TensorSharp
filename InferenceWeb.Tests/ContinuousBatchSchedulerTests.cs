@@ -775,6 +775,21 @@ public class ContinuousBatchSchedulerTests
         Assert.Equal(Enumerable.Range(0, 10).Select(i => ($"short-{i}", 80 + i)).Append(("p1500", 1500)).Take(ends), first);
     }
 
+    /// <summary>An answer that opens with a header shows nothing at its prompt's end: no step ends early for it. Its client would have
+    /// its first text behind the next step of prompts all the same, and everybody's end would be a step's fixed part later.</summary>
+    [Theory]
+    [InlineData(10, 11)]
+    [InlineData(9, 11)]
+    [InlineData(3, 10)]
+    public void Scheduler_NoStepEndsEarlyForAnswersThatOpenUnseen(int unseen, int ends)
+    {
+        var sched = Timed(38, 0.305, 200, 3000);
+        for (int i = 0; i < 10; i++)
+            sched.Submit(new SequenceState($"short-{i}", Enumerable.Range(1, 80 + i).ToList(), 64, BlockSize, SamplingConfig.Default) { AnswerOpensUnseen = i < unseen });
+        foreach (int length in new[] { 1500, 2200, 9000 }) sched.Submit(NewSequence($"p{length}", length, maxNew: 64));
+        Assert.Equal(Enumerable.Range(0, 10).Select(i => ($"short-{i}", 80 + i)).Append(("p1500", 1500)).Take(ends), PromptWorkOf(sched.Schedule()));
+    }
+
     /// <summary>A further step also puts off the end of every answer: eight short prompts behind a text the cache holds go in one step.
     /// Six of them would have their first tokens 60 rows (19 ms) earlier in one that ends there, which is more than a further step's
     /// 50 ms cost the other two, but all eight would end that much later. (For a long prompt of the same step they still do not

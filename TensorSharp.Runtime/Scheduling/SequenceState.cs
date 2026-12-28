@@ -175,6 +175,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         public int? QuestionTokens { get; init; }
 
+        /// <summary>The answer begins with tokens its client does not see (<see cref="ChatProtocol.ReplyOpensUnseen"/>): the prompt's end
+        /// shows nothing yet, and the scheduler ends no step early for it.</summary>
+        public bool AnswerOpensUnseen { get; init; }
+
         /// <summary>Where the prompt leaves what was computed before it, well past what it could start from: a state is kept there, and
         /// the next prompt that leaves at the same place starts from it. 0 for none. Set whenever admission looks the prompt up.</summary>
         internal int BranchBoundary { get; set; }

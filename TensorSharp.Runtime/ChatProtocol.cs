@@ -163,6 +163,21 @@ namespace TensorSharp.Runtime
         public bool OutputParserAlwaysRequired { get; init; }
 
         /// <summary>
+        /// The model opens every reply with the header of a message (<c>&lt;|channel|&gt;analysis&lt;|message|&gt;</c>), unless the prompt
+        /// already wrote it.
+        /// </summary>
+        public bool RepliesOpenWithHeader { get; init; }
+
+        /// <summary>
+        /// Whether a reply begins with several tokens that no client sees: the header of its first message, or of its reasoning where
+        /// the model opens that itself (<see cref="ThinkingBudgetOpenToken"/>). Its first token is then not its first text.
+        /// </summary>
+        /// <param name="enableThinking">The request reasons.</param>
+        /// <param name="generationSuffix">What the prompt wrote of the reply (<see cref="DirectAnswerGenerationSuffix"/>).</param>
+        public bool ReplyOpensUnseen(bool enableThinking, string? generationSuffix)
+            => string.IsNullOrEmpty(generationSuffix) && (RepliesOpenWithHeader || (enableThinking && ThinkingBudgetOpenToken != null));
+
+        /// <summary>
         /// Use the protocol parser to identify reasoning for the thinking budget.
         /// Routed formats such as Muse-Glimmer have several self, tool, and user
         /// messages in one reply; counting until a generic reasoning-end tag counts

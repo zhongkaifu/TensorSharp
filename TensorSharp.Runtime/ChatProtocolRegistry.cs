@@ -399,6 +399,7 @@ namespace TensorSharp.Runtime
                 PreferOwnRenderer = _ => true,
                 CreateOutputParser = () => new HarmonyOutputParser(),
                 OutputParserAlwaysRequired = true,
+                RepliesOpenWithHeader = true,
                 GrammarActivationTrigger = "final<|message|>",
                 // GPT-OSS reasons in the analysis channel first whether or not the
                 // request asked for thinking, and the final channel opens with exactly
@@ -475,6 +476,7 @@ namespace TensorSharp.Runtime
                 RendersAssistantReasoning = true,
                 CreateOutputParser = () => new Inkling2OutputParser(),
                 OutputParserAlwaysRequired = true,
+                RepliesOpenWithHeader = true,
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = ChatTemplate.Inkling2EndMessage + ChatTemplate.Inkling2MessageModel + ChatTemplate.Inkling2ContentText,
                 ThinkingBudgetToolTransitionText = ChatTemplate.Inkling2EndMessage + ChatTemplate.Inkling2MessageModel,
@@ -494,6 +496,7 @@ namespace TensorSharp.Runtime
                     "Muse Spark requires a compatible embedded GGUF chat template; refusing a generic chat-format fallback."),
                 TemplateEscapesControlTokens = true,
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                RepliesOpenWithHeader = true,
                 DirectAnswerGenerationSuffix = " to=user<|message|>",
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = "<|eom|><|start|>assistant to=user<|message|>",
@@ -517,6 +520,7 @@ namespace TensorSharp.Runtime
                 Id = "muse-glimmer",
                 Architectures = new[] { "muse-glimmer", "muse_glimmer" },
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                RepliesOpenWithHeader = true,
                 DirectAnswerGenerationSuffix = " to=user<|message|>",
                 ThinkingBudgetUsesOutputParser = true,
                 ThinkingBudgetTransitionText = "<|eom|><|start|>assistant to=user<|message|>",
@@ -563,6 +567,7 @@ namespace TensorSharp.Runtime
                 TypedMediaParts = MuseVideoFrames.TypedParts,
                 CapsVideoFrames = true,
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                RepliesOpenWithHeader = true,
                 // A reasoning message, opened and closed, before the answer's header. Opened at the answer alone, the released
                 // INT4 checkpoint often repeats one sentence to the end, or only echoes the question, under greedy sampling
                 // (5 of 6 essays, in llama.cpp 4 to 5 of 6; also ordinary chat turns). None of these does with this prompt,
