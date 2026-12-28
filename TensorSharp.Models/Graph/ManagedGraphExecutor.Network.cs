@@ -54,6 +54,19 @@ namespace TensorSharp.Models.Graph
             return result;
         }
 
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.Snake"/> in one pass over the tensors' own bytes.</summary>
+        protected override unsafe Tensor Snake(Tensor x, Tensor alpha, Tensor inverseBeta, RunState run)
+        {
+            if (x.ElementType != DType.Float32 || alpha.ElementType != DType.Float32 || inverseBeta.ElementType != DType.Float32)
+                return base.Snake(x, alpha, inverseBeta, run);
+            long[] nx = Ne(x), na = Ne(alpha);
+            CheckSnake(nx, na, Ne(inverseBeta));
+            var result = new Tensor(Allocator, DType.Float32, x.Sizes);
+            SnakeRows(TensorComputePrimitives.GetFloatPointer(x), nx, TensorComputePrimitives.GetFloatPointer(alpha),
+                TensorComputePrimitives.GetFloatPointer(inverseBeta), na, TensorComputePrimitives.GetFloatPointer(result));
+            return result;
+        }
+
         /// <summary>
         /// <see cref="TensorSharp.Graph.GraphOp.DepthwiseConv2d"/> in one host pass: each output row (n, oy) in parallel, every
         /// output pixel's channels summed over the taps in (ky, kx) order (as ggml-cpu sums them), the channels vectorized

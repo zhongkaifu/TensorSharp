@@ -179,6 +179,16 @@ namespace TensorSharp.Models.Graph
         public NetValue Relu(NetValue x) => Unary(GraphOp.Relu, x);
         public NetValue Exp(NetValue x) => Unary(GraphOp.Exp, x);
 
+        /// <summary>The Snake activation, x + <paramref name="inverseBeta"/> * sin(<paramref name="alpha"/> x)^2, the parameters (of one
+        /// shape) repeated over <paramref name="x"/>: [C] for rows of channels [C, T] (GraphOp.Snake).</summary>
+        public NetValue Snake(NetValue x, NetValue alpha, NetValue inverseBeta)
+        {
+            for (int i = 0; i < 4; i++)
+                if ((alpha[i] != 1 && alpha[i] != x[i]) || inverseBeta[i] != alpha[i])
+                    throw new ArgumentException($"snake of {x} with alpha {alpha} and inverse beta {inverseBeta}");
+            return Value(_b.Op(GraphOp.Snake, stackalloc[] { Packed(x).Id, alpha.Id, inverseBeta.Id }), x.Ne, false, x.Format);
+        }
+
         /// <summary>The exact GELU, 0.5 x (1 + erf(x / sqrt 2)) (torch's nn.GELU(), ggml_gelu_erf).</summary>
         public NetValue GeluErf(NetValue x) => Unary(GraphOp.GeluErf, x);
 

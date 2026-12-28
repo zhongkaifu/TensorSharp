@@ -296,6 +296,12 @@ namespace TensorSharp.Graph
         /// pins[row] is +inf; a negative pin, or one past the row, pins nothing. Schema: operands x, [pins]; ip block
         /// (bracketed slots may be left out).</summary>
         PoolMax1d = 81,
+        /// <summary>The Snake activation of audio decoders, y = x + inverseBeta * sin(alpha x)^2 (SnakeBeta with its
+        /// parameters out of their logarithms, beta inverted): srcs x (F32), alpha and inverseBeta (F32, of one shape),
+        /// each repeated over x as ggml's binary ops repeat their second operand: [C] for rows of channels x [C, T],
+        /// [1, C] for channels of samples x [T, C]. Result F32, x's shape. Schema: operands x, alpha,
+        /// inverse_beta.</summary>
+        Snake = 82,
     }
 
     /// <summary>An op's structure as the schema defines it: how many operands, integer and float parameters every
@@ -312,9 +318,9 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "341c508de427cdf9";
+        public const string Hash = "d63e0cc83f9c1a7a";
 
-        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[82];
+        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[83];
 
         static GraphOpSchema()
         {
@@ -389,6 +395,7 @@ namespace TensorSharp.Graph
             s_signatures[79] = new GraphOpSignature(GraphOp.HcPost, 3, 4, 0, 0, 0, 0);
             s_signatures[80] = new GraphOpSignature(GraphOp.QuantRound, 1, 1, 1, 1, 0, 0);
             s_signatures[81] = new GraphOpSignature(GraphOp.PoolMax1d, 1, 2, 1, 1, 0, 0);
+            s_signatures[82] = new GraphOpSignature(GraphOp.Snake, 3, 3, 0, 0, 0, 0);
         }
 
         /// <summary>Every op of the schema, in code order.</summary>
@@ -465,6 +472,7 @@ namespace TensorSharp.Graph
             GraphOp.HcPost,
             GraphOp.QuantRound,
             GraphOp.PoolMax1d,
+            GraphOp.Snake,
         };
 
         /// <summary>Whether <paramref name="op"/> is an op of the schema.</summary>
@@ -610,6 +618,7 @@ namespace TensorSharp.Graph
             (GraphOp.QuantRound, 'i') => "mode",
             (GraphOp.PoolMax1d, 'o') => "x, [pins]",
             (GraphOp.PoolMax1d, 'i') => "block",
+            (GraphOp.Snake, 'o') => "x, alpha, inverseBeta",
             _ => "none",
         };
     }
@@ -1486,6 +1495,18 @@ namespace TensorSharp.Graph
             {
                 public const int Block = 0;
                 public const int MinCount = 1, MaxCount = 1;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.Snake"/>'s slots.</summary>
+        public static class Snake
+        {
+            public static class Srcs
+            {
+                public const int X = 0;
+                public const int Alpha = 1;
+                public const int InverseBeta = 2;
+                public const int MinCount = 3, MaxCount = 3;
             }
         }
     }
@@ -2488,6 +2509,16 @@ namespace TensorSharp.Graph
             Span<long> ip = stackalloc long[1];
             ip[0] = block;
             return e.Op(GraphOp.PoolMax1d, srcs, ip, default);
+        }
+
+        /// <summary>Records <see cref="GraphOp.Snake"/>.</summary>
+        public static int EmitSnake(this IGraphOpEmitter e, int x, int alpha, int inverseBeta)
+        {
+            Span<int> srcs = stackalloc int[3];
+            srcs[0] = x;
+            srcs[1] = alpha;
+            srcs[2] = inverseBeta;
+            return e.Op(GraphOp.Snake, srcs, default, default);
         }
     }
 }

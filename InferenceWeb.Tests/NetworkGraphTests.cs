@@ -167,6 +167,8 @@ public sealed class NetworkGraphTests
         ["rmsnorm"] = RmsNorm,
         ["layernorm"] = LayerNorm,
         ["gelu_erf"] = GeluErf,
+        ["snake_rows_of_channels"] = c => Snake(c, channelsInnermost: true),
+        ["snake_channels_of_samples"] = c => Snake(c, channelsInnermost: false),
         ["silu_sigmoid_swiglu"] = SiluSigmoidSwiglu,
         ["unary_squared"] = UnarySquared,
         ["residual_scale_broadcast"] = ResidualScaleBroadcast,
@@ -325,6 +327,34 @@ public sealed class NetworkGraphTests
         for (int i = 0; i < x.Length; i++)
             Assert.True(Math.Abs(actual[i] - expected[i]) <= 2e-6 + 1e-6 * Math.Abs(expected[i]),
                 $"{c.Lane} gelu_erf({x[i]}) = {actual[i]}, expected {expected[i]}");
+    }
+
+    /// <summary>x + b sin(a x)^2, the two parameters per channel, for rows of channels ([C, T], a and b [C]) and for channels of
+    /// samples ([T, C], a and b [1, C]: the layout ggml's GPU backends fuse), more values than one thread's share and arguments
+    /// past the range the CPU kernel's polynomial covers.</summary>
+    private static void Snake(LaneContext c, bool channelsInnermost)
+    {
+        var rng = new Random(41);
+        const int Channels = 24, Samples = 1500;
+        float[] alpha = Rand(rng, Channels).Select(v => MathF.Exp(v)).ToArray(), inverse = Rand(rng, Channels).Select(v => MathF.Exp(v)).ToArray();
+        long[] ne = channelsInnermost ? [Channels, Samples] : [Samples, Channels];
+        long[] parameters = channelsInnermost ? [Channels] : [1, Channels];
+        c.Weights.AddF32("alpha", alpha, parameters);
+        c.Weights.AddF32("inverse", inverse, parameters);
+        float[] x = Rand(rng, Channels * Samples).Select(v => v * 6).ToArray();
+        x[5] = 900f;
+        x[7] = -2500f;
+        float[] actual = c.Run(b => b.Snake(b.Input(x, ne), b.Weight("alpha"), b.Weight("inverse")));
+        Assert.Equal(x.Length, actual.Length);
+        for (int i = 0; i < x.Length; i++)
+        {
+            int channel = channelsInnermost ? i % Channels : i / Samples;
+            double sine = Math.Sin((double)alpha[channel] * x[i]), expected = x[i] + inverse[channel] * sine * sine;
+            // The product a x is rounded to binary32 before the sine: its half ulp moves sin^2 by as much.
+            double argument = Math.Abs((double)alpha[channel] * x[i]);
+            double tol = 1e-5 + 2e-6 * Math.Abs(expected) + inverse[channel] * argument * 1.2e-6;
+            Assert.True(Math.Abs(actual[i] - expected) <= tol, $"{c.Lane} snake({x[i]}, {alpha[channel]}, {inverse[channel]}) = {actual[i]}, expected {expected}");
+        }
     }
 
     private static void SiluSigmoidSwiglu(LaneContext c)

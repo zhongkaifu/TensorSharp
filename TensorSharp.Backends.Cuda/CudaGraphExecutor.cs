@@ -2593,6 +2593,36 @@ namespace TensorSharp.Cuda
             return result;
         }
 
+        /// <summary>Snake as one kernel (ts_h3_transform_f32's, MiniMax-H3's audio decoder's) over rows of channels; channels of
+        /// samples (x [T, C], the parameters [1, C]) are transposed around it.</summary>
+        protected override Tensor Snake(Tensor x, Tensor alpha, Tensor inverseBeta, RunState run)
+        {
+            const int SnakeOp = 3;
+            long[] nx = Ne(x), na = Ne(alpha);
+            CheckSnake(nx, na, Ne(inverseBeta));
+            if (!AllF32OnDevice(x, alpha, inverseBeta) || nx[0] > int.MaxValue) return base.Snake(x, alpha, inverseBeta, run);
+            if (na[0] == nx[0] && na[1] * na[2] * na[3] == 1)
+            {
+                var result = new Tensor(Allocator, DType.Float32, x.Sizes);
+                if (CudaMiniMaxH3Ops.TryTransform(result, x, alpha, inverseBeta, SnakeOp, (int)nx[0])) return result;
+                result.Dispose();
+            }
+            else if (na[0] == 1 && na[1] == nx[1] && nx[2] * nx[3] == 1)
+            {
+                using Tensor wide = x.View(nx[1], nx[0]);
+                using Tensor turned = wide.Transpose();
+                using Tensor rows = Ops.NewContiguous(turned);
+                using var made = new Tensor(Allocator, DType.Float32, rows.Sizes);
+                if (CudaMiniMaxH3Ops.TryTransform(made, rows, alpha, inverseBeta, SnakeOp, (int)nx[1]))
+                {
+                    using Tensor back = made.Transpose();
+                    using Tensor dense = Ops.NewContiguous(back);
+                    return dense.View(x.Sizes);
+                }
+            }
+            return base.Snake(x, alpha, inverseBeta, run);
+        }
+
         /// <summary>ggml's softplus as one kernel (the generic decomposition's abs/exp/log have no CUDA kernels).</summary>
         protected override Tensor Softplus(Tensor x)
         {

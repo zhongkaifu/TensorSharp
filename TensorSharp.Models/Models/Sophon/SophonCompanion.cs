@@ -141,6 +141,18 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The codec's tensors under their own names.</summary>
         internal GgufFile OpenCodec() => Map(CodecPath, name => name, new Dictionary<string, object> { ["general.architecture"] = "sophon-codec" });
 
+        /// <summary>Tensor <paramref name="name"/> of a mapped part as F32 values, whatever float format it is stored in.</summary>
+        internal static float[] ReadValues(GgufFile file, string name, out long[] ne)
+        {
+            if (!file.Tensors.TryGetValue(name, out GgufTensorInfo info))
+                throw new InvalidDataException($"Sophon-Realtime's files have no tensor '{name}'");
+            ne = Array.ConvertAll(info.Shape, d => checked((long)d));
+            var values = new float[info.NumElements];
+            if (info.Type == GgmlTensorType.F32) file.ReadTensorDataToFloat32(info, values, values.LongLength);
+            else NativeDequant.DequantizeToFloat32((int)info.Type, file.ReadTensorData(info), 0, values, 0, values.LongLength);
+            return values;
+        }
+
         /// <summary>Voice <paramref name="key"/>'s speaker vector.</summary>
         internal float[] ReadVoice(string key)
         {

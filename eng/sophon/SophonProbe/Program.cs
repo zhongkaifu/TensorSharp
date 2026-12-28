@@ -6,6 +6,12 @@
 //   ear    EAR BACKEND OUTDIR WAV... [--reps N]
 //                                        each 16 kHz clip's rows as the thinker takes them, written as OUTDIR/NAME.rows.f32
 //                                        (raw F32, [rows][width]) and its mel as NAME.mel.f32, with the encode's times
+//   codec  EAR BACKEND REFDIR NAME... [--chunk N] [--f16] [--reps N]
+//                                        the codec found from EAR over REFDIR/NAME.codes.npy (I32 [frames][16]): at once and N
+//                                        frames a call, against the project's own samples in NAME.wav.npy
+//   predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]
+//                                        the talker's code predictor over REFDIR/NAME.hidden.npy and the captured first codes, N
+//                                        frames a call: how many greedy codes are the project's (NAME.codes.npy), and the times
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
@@ -23,6 +29,10 @@ switch (args[0])
 {
     case "ear" when args.Length >= 5:
         return Ear(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
+    case "codec" when args.Length >= 5:
+        return Codec(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
+    case "predictor" when args.Length >= 5:
+        return Predictor(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
     default:
         return Usage();
 }
@@ -36,7 +46,8 @@ static BackendType Backend(string name) => name switch
 
 static int Usage()
 {
-    Console.Error.WriteLine("usage: SophonProbe ear EAR BACKEND OUTDIR WAV... [--reps N]");
+    Console.Error.WriteLine("usage: SophonProbe ear EAR BACKEND OUTDIR WAV... [--reps N]\n       SophonProbe codec EAR BACKEND REFDIR NAME... [--chunk N] [--f16] [--reps N]\n" +
+        "       SophonProbe predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]");
     return 2;
 }
 
@@ -47,6 +58,44 @@ static int Option(ref string[] args, string name, int fallback)
     int value = int.Parse(args[at + 1]);
     args = args.Where((_, i) => i != at && i != at + 1).ToArray();
     return value;
+}
+
+static bool Flag(ref string[] args, string name)
+{
+    int at = Array.IndexOf(args, name);
+    if (at >= 0) args = args.Where((_, i) => i != at).ToArray();
+    return at >= 0;
+}
+
+/// The values of a little-endian .npy of T, C order.
+static T[] ReadNpy<T>(string path, string type) where T : struct
+{
+    byte[] file = File.ReadAllBytes(path);
+    int data = file[6] >= 2 ? 12 + BitConverter.ToInt32(file, 8) : 10 + BitConverter.ToUInt16(file, 8);
+    string header = System.Text.Encoding.ASCII.GetString(file, 0, data);
+    if (!header.Contains($"'{type}'") || header.Contains("'fortran_order': True")) throw new InvalidDataException($"{path}: {header}");
+    return MemoryMarshal.Cast<byte, T>(file.AsSpan(data)).ToArray();
+}
+
+/// Signal over difference in decibels, and the largest difference.
+static string Against(ReadOnlySpan<float> reference, ReadOnlySpan<float> values)
+{
+    if (reference.Length != values.Length) return $"LENGTH {values.Length} != {reference.Length}";
+    double signal = 0, noise = 0, most = 0;
+    for (int i = 0; i < reference.Length; i++)
+    {
+        double d = (double)values[i] - reference[i];
+        signal += (double)reference[i] * reference[i];
+        noise += d * d;
+        most = Math.Max(most, Math.Abs(d));
+    }
+    return $"SNR {10 * Math.Log10(signal / Math.Max(noise, 1e-30)):F1} dB, max |d| {most:E2}";
+}
+
+static string Median(List<double> times)
+{
+    times.Sort();
+    return times.Count == 0 ? "-" : $"{times[times.Count / 2]:F2} ms (min {times[0]:F2}, p95 {times[(int)(times.Count * 0.95)]:F2})";
 }
 
 static void WriteFloats(string path, ReadOnlySpan<float> values)
@@ -90,6 +139,110 @@ static int Ear(string earPath, BackendType backend, string outDir, string[] wavs
             (reps > 0 ? $"mel {melTimes[reps / 2]:F1} ms, encode median {times[reps / 2]:F1} ms (min {times[0]:F1}, max {times[^1]:F1})" : ""));
     }
     ear.Dispose();
+    session.Release();
+    return 0;
+}
+
+static int Codec(string earPath, BackendType backend, string reference, string[] names)
+{
+    int chunk = Option(ref names, "--chunk", 1), reps = Option(ref names, "--reps", 2);
+    bool half = Flag(ref names, "--f16");
+    const int Codes = SophonCodecDecoder.Codebooks;
+    BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
+    var load = Stopwatch.StartNew();
+    using GgufFile file = SophonCompanion.Locate(earPath).OpenCodec();
+    SophonCodecDecoder codec = SophonCodecDecoder.Load(file, session.Allocator, backend, half);
+    Console.WriteLine($"codec: {codec.Layers} layers, rates {string.Join("x", codec.Rates)}, {codec.Weights.BoundBytes / 1048576.0:F0} MiB; loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
+    foreach (string name in names)
+    {
+        int[] codes = ReadNpy<int>(Path.Combine(reference, name + ".codes.npy"), "<i4");
+        float[] expected = ReadNpy<float>(Path.Combine(reference, name + ".wav.npy"), "<f4");
+        SophonCodecStream stream = codec.Rent();
+        var whole = new List<float>();
+        stream.Decode(codes, whole);
+        codec.Return(stream);
+        Console.WriteLine($"{name}: {codes.Length / Codes} frames at once: {Against(expected, CollectionsMarshal.AsSpan(whole))}");
+        var times = new List<double>();
+        var pieces = new List<float>();
+        for (int r = 0; r < reps; r++)
+        {
+            stream = codec.Rent();
+            pieces.Clear();
+            for (int at = 0; at < codes.Length; at += chunk * Codes)
+            {
+                var sw = Stopwatch.StartNew();
+                stream.Decode(codes.AsSpan(at, Math.Min(chunk * Codes, codes.Length - at)), pieces);
+                if (r > 0) times.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            if (r == reps - 1)
+                Console.WriteLine($"{name}: {chunk} a call: {Against(expected, CollectionsMarshal.AsSpan(pieces))}; {Median(times)} a call, " +
+                    $"{stream.Graph.LastNodeCount} nodes, {stream.Graph.Builds} builds, {stream.Graph.Replays} replays");
+            codec.Return(stream);
+        }
+    }
+    codec.Dispose();
+    session.Release();
+    return 0;
+}
+
+static int Predictor(string earPath, BackendType backend, string reference, string[] names)
+{
+    int batch = Option(ref names, "--batch", 1), seed = Option(ref names, "--noise", -1);
+    bool q8 = Flag(ref names, "--q8");
+    const int Steps = SophonCodePredictor.Steps;
+    BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
+    var load = Stopwatch.StartNew();
+    using GgufFile file = SophonCompanion.Locate(earPath).OpenTalker();
+    SophonCodePredictor predictor = SophonCodePredictor.Load(file, session.Allocator, backend, q8);
+    Console.WriteLine($"code predictor: {predictor.Weights.BoundBytes / 1048576.0:F0} MiB; loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
+    foreach (string name in names)
+    {
+        int[] codes = ReadNpy<int>(Path.Combine(reference, name + ".codes.npy"), "<i4");
+        float[] hidden = ReadNpy<float>(Path.Combine(reference, name + ".hidden.npy"), "<f4");
+        int frames = codes.Length / 16, width = predictor.HiddenSize, same = 0, whole = 0, total = 0;
+        // The captured logits (the first 16 frames'): each step's error while the frame's codes still agree.
+        float[] expected = ReadNpy<float>(Path.Combine(reference, name + ".plogits.npy"), "<f4");
+        double worst = 0;
+        for (int f = 0; f < Math.Min(16, frames); f++)
+        {
+            var made = new int[Steps];
+            var logits = new float[Steps][];
+            predictor.Predict(hidden.AsSpan(f * width, width).ToArray(), new[] { codes[f * 16] }, 1, 0.7f, null, made, logits);
+            for (int s = 0; s < Steps && (s == 0 || made[s - 1] == codes[f * 16 + s]); s++)
+            {
+                double most = 0;
+                for (int i = 0; i < 2048; i++) most = Math.Max(most, Math.Abs(logits[s][i] - expected[(f * Steps + s) * 2048 + i]));
+                worst = Math.Max(worst, most);
+                if (f == 0 && s < 3) Console.WriteLine($"  frame 0 step {s}: code {made[s]} (the project's {codes[1 + s]}), logits within {most:E2}");
+            }
+        }
+        Console.WriteLine($"{name}: logits within {worst:E2} of the project's");
+        var times = new List<double>();
+        var random = seed >= 0 ? new Random(seed) : null;
+        for (int at = 0; at + batch <= frames; at += batch)
+        {
+            var first = new int[batch];
+            for (int i = 0; i < batch; i++) first[i] = codes[(at + i) * 16];
+            float[]? noise = random == null ? null : new float[batch * SophonCodePredictor.NoisePerFrame];
+            if (noise != null) for (int i = 0; i < noise.Length; i++) noise[i] = (float)-Math.Log(-Math.Log(1 - random!.NextDouble() * (1 - 1e-12)));
+            var made = new int[batch * Steps];
+            var sw = Stopwatch.StartNew();
+            predictor.Predict(hidden.AsSpan(at * width, batch * width).ToArray(), first, batch, 0.7f, noise, made);
+            times.Add(sw.Elapsed.TotalMilliseconds);
+            for (int i = 0; i < batch; i++)
+            {
+                int equal = 0;
+                for (int c = 0; c < Steps; c++) equal += made[i * Steps + c] == codes[(at + i) * 16 + 1 + c] ? 1 : 0;
+                same += equal;
+                whole += equal == Steps ? 1 : 0;
+                total++;
+            }
+        }
+        times.RemoveAt(0);
+        Console.WriteLine($"{name}: {total} frames, {batch} a call: {same}/{total * Steps} codes ({100.0 * same / (total * Steps):F1}%) and {whole} whole frames as the project's; " +
+            $"{Median(times)} a call, {predictor.Graph.LastNodeCount} nodes, {predictor.Graph.Builds} builds");
+    }
+    predictor.Dispose();
     session.Release();
     return 0;
 }
