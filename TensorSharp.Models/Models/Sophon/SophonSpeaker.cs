@@ -28,8 +28,9 @@ namespace TensorSharp.Models.Sophon
     /// </list>
     /// <para>
     /// A round holds the thinker's GPU lock and takes turns with the engine's steps (<see cref="GpuLockWaiters.EnterInTurn"/>), so
-    /// the text goes on while it is spoken. A reply that has spoken all the text it has waits for more; what it says does not
-    /// depend on when the text came, nor on the replies beside it.
+    /// the text goes on while it is spoken. A reply that has spoken all the text it has waits for more: what it says does not
+    /// depend on when the text came. The replies beside it change its values only by what a backend's products round
+    /// differently in a larger batch (the managed CPU's do not).
     /// </para>
     /// </summary>
     internal sealed class SophonSpeaker : IDisposable

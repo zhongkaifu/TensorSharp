@@ -1,0 +1,359 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using TensorSharp.Models;
+using TensorSharp.Models.Audio;
+using TensorSharp.Models.Sophon;
+using TensorSharp.Runtime;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// Sophon-Realtime's voice (<see cref="SophonSpeaker"/>) on toy files: several texts spoken at once on every executor, and on the
+/// managed CPU, whose products do not depend on the batch, that a reply says the same alone and beside others, however its text
+/// comes; that it stops where it should; and that one that stops leaves the others alone.
+/// </summary>
+public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
+{
+    private static readonly string[] Texts =
+    {
+        "Hello there, how are you today?", "你好，今天天气不错。我们出去走走吧。", "One, two, three.", "It rains. Take an umbrella, please!", "好。",
+    };
+
+    private readonly SophonSyntheticCompanion _files;
+    private readonly ITestOutputHelper _output;
+
+    public SophonSpeakerTests(SophonSyntheticCompanion files, ITestOutputHelper output)
+    {
+        _files = files;
+        _output = output;
+    }
+
+    private Qwen3Model Load(BackendType backend)
+    {
+        var model = new Qwen3Model(_files.Thinker, backend);
+        model.LoadAudioEncoder(_files.Ear);
+        model.LoadSpeechOutput(_files.Ear);
+        Assert.True(model.HasSpeechOutput, model.SpeechOutputUnavailableReason);
+        return model;
+    }
+
+    private static ISpokenText Start(Qwen3Model model, int which, float temperature = 0, int frames = 14)
+        => model.SpeakText(new SpeechReplyOptions { Temperature = temperature, Seed = (uint)(100 + which), MaxFrames = frames });
+
+    private static ISpokenText Say(Qwen3Model model, int which, float temperature = 0, int frames = 14)
+    {
+        ISpokenText speech = Start(model, which, temperature, frames);
+        speech.Append(Texts[which]);
+        speech.Complete();
+        return speech;
+    }
+
+    /// <summary>The speech to its end: its codes and samples, which must be a frame's worth each.</summary>
+    private static async Task<(string Codes, float[] Samples)> Listen(ISpokenText speech)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var samples = new List<float>();
+        await foreach (float[] piece in speech.Audio.ReadAllAsync(limit.Token)) samples.AddRange(piece);
+        IReadOnlyList<int[]> frames = speech.Frames;
+        Assert.Equal(frames.Count * SophonCodecDecoder.SamplesPerFrame, samples.Count);
+        Assert.All(frames, f =>
+        {
+            Assert.Equal(SophonCodecDecoder.Codebooks, f.Length);
+            Assert.All(f, code => Assert.InRange(code, 0, SophonCodecDecoder.CodebookSize - 1));
+        });
+        Assert.All(samples, v => Assert.InRange(v, -1f, 1f));
+        return (string.Join('\n', frames.Select(f => string.Join(' ', f))), samples.ToArray());
+    }
+
+    // ================================================================ every executor
+
+    [Fact]
+    public Task SeveralTextsAtOnce_ManagedCpu() => SeveralTextsAtOnce(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public Task SeveralTextsAtOnce_GgmlCpu() => SeveralTextsAtOnce(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public Task SeveralTextsAtOnce_GgmlMetal() => SeveralTextsAtOnce(BackendType.GgmlMetal);
+
+    [MlxFact]
+    public Task SeveralTextsAtOnce_Mlx() => SeveralTextsAtOnce(BackendType.Mlx);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public Task SeveralTextsAtOnce_GgmlCuda() => SeveralTextsAtOnce(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public Task SeveralTextsAtOnce_GgmlVulkan() => SeveralTextsAtOnce(BackendType.GgmlVulkan);
+
+    [CudaFact]
+    public Task SeveralTextsAtOnce_DirectCuda() => SeveralTextsAtOnce(BackendType.Cuda);
+
+    /// <summary>Drawn replies of every size of round up to eight (four live conversations at once had ended a server on
+    /// ggml_metal: several rows of a top-k, picked), and greedy ones after them.</summary>
+    private async Task SeveralTextsAtOnce(BackendType backend)
+    {
+        using Qwen3Model model = Load(backend);
+        foreach (float temperature in new[] { 0.7f, 0f })
+        {
+            ISpokenText[] speeches = Enumerable.Range(0, 7).Select(i => Say(model, i % Texts.Length, temperature, frames: 4 + 2 * i)).ToArray();
+            for (int i = 0; i < speeches.Length; i++)
+            {
+                (_, float[] samples) = await Listen(speeches[i]);
+                Assert.Equal((4 + 2 * i) * SophonCodecDecoder.SamplesPerFrame, samples.Length);
+                Assert.True(samples.Max(Math.Abs) > 0.01f, $"reply {i} is silent");
+            }
+        }
+        _output.WriteLine($"{backend}: {model.Speaker.FramesMade} frames in {model.Speaker.Rounds} rounds");
+    }
+
+    // ================================================================ what a reply says
+
+    [Fact]
+    public async Task AReplySaysTheSameBesideOthers()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        foreach (float temperature in new[] { 0f, 0.7f })
+        {
+            var alone = new List<(string Codes, float[] Samples)>();
+            for (int i = 0; i < Texts.Length; i++) alone.Add(await Listen(Say(model, i, temperature)));
+            ISpokenText[] together = Enumerable.Range(0, Texts.Length).Select(i => Say(model, i, temperature)).ToArray();
+            for (int i = 0; i < Texts.Length; i++)
+            {
+                (string codes, float[] samples) = await Listen(together[i]);
+                Assert.Equal(alone[i].Codes, codes);
+                Assert.Equal(alone[i].Samples.Length, samples.Length);
+                Assert.True(samples.Zip(alone[i].Samples).All(p => Math.Abs(p.First - p.Second) < 1e-4f), $"text {i} sounds different beside others");
+            }
+            Assert.Equal(Texts.Length, alone.Select(a => a.Codes).Distinct().Count());
+        }
+    }
+
+    [Fact]
+    public async Task HowTheTextComesDoesNotMatter()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        string whole = (await Listen(Say(model, 0))).Codes;
+
+        // A letter at a time, with waits in which the speaker catches up.
+        ISpokenText slow = Start(model, 0);
+        for (int i = 0; i < Texts[0].Length; i++)
+        {
+            slow.Append(Texts[0][i..(i + 1)]);
+            if (i % 5 == 0) await Task.Delay(10);
+        }
+        slow.Complete();
+        Assert.Equal(whole, (await Listen(slow)).Codes);
+
+        // Words that are taken back before anybody heard them (a tool call's beginning, read as text at first).
+        ISpokenText corrected = Start(model, 0);
+        corrected.Append(Texts[0][..6]);
+        corrected.Append(Texts[0][6..] + " <tool");
+        corrected.Retract(" <tool");
+        corrected.Complete();
+        Assert.Equal(whole, (await Listen(corrected)).Codes);
+    }
+
+    /// <summary>A passage is spoken to its end while the reply goes on (a tool call follows its first words); what comes after
+    /// opens a new one.</summary>
+    [Fact]
+    public async Task APassageIsSpokenWithoutTheTextAfterIt()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        ISpokenText speech = Start(model, 4, frames: 400);
+        speech.Append(Texts[4]);
+        speech.EndPassage();
+        // The toy talker ends a segment by its limit at the latest: 12 frames a token and 60.
+        int tokens = model.Tokenizer.Encode(Texts[4], addSpecial: false).Count, first = await Still(speech);
+        Assert.InRange(first, tokens, 12 * tokens + 62);
+        speech.Append(Texts[4]);
+        speech.Complete();
+        (string codes, _) = await Listen(speech);
+        Assert.InRange(codes.Split('\n').Length, first + tokens, 400);
+    }
+
+    /// <summary>The frames made once no more come for a while.</summary>
+    private static async Task<int> Still(ISpokenText speech)
+    {
+        int frames = 0;
+        for (int quiet = 0; quiet < 40;)
+        {
+            await Task.Delay(25);
+            int now = speech.Frames.Count;
+            quiet = now == frames ? quiet + 1 : 0;
+            if (now == 0) quiet = 0;
+            frames = now;
+        }
+        return frames;
+    }
+
+    // ================================================================ how a reply ends
+
+    [Fact]
+    public async Task AStoppedReplyLeavesTheOthersAlone()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        string expected = (await Listen(Say(model, 1, frames: 30))).Codes;
+        ISpokenText other = Say(model, 0, frames: 2000), kept = Say(model, 1, frames: 30);
+        await other.Audio.WaitToReadAsync();
+        other.Dispose();
+        Assert.Equal(expected, (await Listen(kept)).Codes);
+        // Its audio ends there, without an error; nothing more is written to it.
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await foreach (float[] _ in other.Audio.ReadAllAsync(limit.Token)) { }
+        int made = other.Frames.Count;
+        other.Append("more");
+        other.Complete();
+        await Listen(Say(model, 2, frames: 3));
+        Assert.Equal(made, other.Frames.Count);
+        Assert.InRange(made, 1, 1999);
+    }
+
+    [Fact]
+    public async Task NothingToSayIsAnEmptySpeech()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        foreach (string text in new[] { "", "  \n", "```\ncode\n```" })
+        {
+            ISpokenText speech = Start(model, 0);
+            speech.Append(text);
+            speech.Complete();
+            Assert.Empty((await Listen(speech)).Samples);
+        }
+    }
+
+    [Fact]
+    public async Task TheModelsEndEndsTheSpeech()
+    {
+        Qwen3Model model = Load(BackendType.Cpu);
+        ISpokenText speaking = Say(model, 0, frames: 2000), waiting = Start(model, 1);
+        await speaking.Audio.WaitToReadAsync();
+        model.Dispose();
+        foreach (ISpokenText speech in new[] { speaking, waiting })
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+            await Assert.ThrowsAsync<ModelUnloadedException>(async () =>
+            {
+                await foreach (float[] _ in speech.Audio.ReadAllAsync(limit.Token)) { }
+            });
+        }
+    }
+
+    // ================================================================ voices
+
+    [Fact]
+    public async Task VoicesAndTheirLanguages()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        Assert.Equal(new[] { "chelsie", "brand" }, model.SpeechVoices);
+        Assert.True(model.IsSpeechVoice("Brand"));
+        Assert.True(model.IsSpeechVoice("chelsie_en"));
+        Assert.False(model.IsSpeechVoice("alloy"));
+        Assert.Contains("alloy", Assert.Throws<ArgumentException>(() => model.SpeakText(new SpeechReplyOptions { Voice = "alloy" })).Message);
+
+        async Task<string> With(string voice, string language)
+        {
+            using ISpokenText speech = model.SpeakText(new SpeechReplyOptions { Voice = voice, Language = language, Temperature = 0, MaxFrames = 6 });
+            speech.Append("Two or three.");
+            speech.Complete();
+            return (await Listen(speech)).Codes;
+        }
+        string standard = await With(null, null);
+        Assert.Equal(standard, await With("chelsie", "en"));
+        Assert.NotEqual(standard, await With("brand", "en"));
+        Assert.NotEqual(standard, await With("chelsie", "de"));
+        // The words are not Chinese, whatever was asked for: they are read as what they are.
+        Assert.Equal(standard, await With("chelsie", "zh"));
+    }
+
+    // ================================================================ the talker
+
+    [Fact]
+    public void Talker_ManagedCpu() => Talker(BackendType.Cpu, 2e-4);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void Talker_GgmlCpu() => Talker(BackendType.GgmlCpu, 2e-3);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void Talker_GgmlMetal() => Talker(BackendType.GgmlMetal, 5e-3);
+
+    [MlxFact]
+    public void Talker_Mlx() => Talker(BackendType.Mlx, 5e-3);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Talker_GgmlCuda() => Talker(BackendType.GgmlCuda, 1.5e-2);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void Talker_GgmlVulkan() => Talker(BackendType.GgmlVulkan, 1.5e-2);
+
+    [CudaFact]
+    public void Talker_DirectCuda() => Talker(BackendType.Cuda, 1.5e-2);
+
+    /// <summary>Two contexts of rows, stepped together and each alone, against the managed CPU.</summary>
+    private void Talker(BackendType backend, double tolerance)
+    {
+        float[][] expected = Rows(BackendType.Cpu, together: false);
+        foreach (bool together in new[] { false, true })
+        {
+            float[][] actual = Rows(backend, together);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                double d = 0, n = 0;
+                for (int k = 0; k < expected[i].Length; k++)
+                {
+                    d += Math.Pow(actual[i][k] - (double)expected[i][k], 2);
+                    n += Math.Pow(expected[i][k], 2);
+                }
+                double rel = Math.Sqrt(d / n);
+                _output.WriteLine($"{backend} {(together ? "together" : "alone")}: rows {i} relative L2 {rel:E2}");
+                Assert.True(rel <= tolerance, $"{backend} {(together ? "together" : "alone")}: rows {i} relative L2 {rel:E2}");
+            }
+        }
+    }
+
+    /// <summary>The logits and hidden rows of two contexts (their prompts, then three rows each).</summary>
+    private float[][] Rows(BackendType backend, bool together)
+    {
+        const int Steps = 3, Prompt = SophonCodes.PromptRows;
+        SophonCompanion companion = SophonCompanion.Locate(_files.Ear);
+        using var talker = new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), backend, asQ8: false);
+        int width = talker.Config.HiddenSize;
+        var rng = new Random(5);
+        float[][] inputs = Enumerable.Range(0, 2).Select(_ => Enumerable.Range(0, (Prompt + Steps) * width).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray()).ToArray();
+        string[] ids = { "a", "b" };
+        var made = new List<float[]>();
+        float[][] hidden = { new float[width], new float[width] };
+        for (int i = 0; i < 2; i++)
+        {
+            talker.EnsureSequenceSlot(ids[i], 64);
+            made.Add((float[])talker.Prefill(ids[i], inputs[i][..(Prompt * width)], hidden[i]).Clone());
+            made.Add((float[])hidden[i].Clone());
+        }
+        for (int s = 0; s < Steps; s++)
+        {
+            foreach (int[] group in together ? new[] { new[] { 0, 1 } } : new[] { new[] { 0 }, new[] { 1 } })
+            {
+                var logits = new float[group.Length][];
+                Assert.True(talker.TryForwardUnifiedRows(group.Select(i => ids[i]).ToArray(), group.Select(_ => new[] { 0 }).ToArray(), group.Select(_ => Prompt + s).ToArray(),
+                    group.Select(i => inputs[i][((Prompt + s) * width)..((Prompt + s + 1) * width)]).ToArray(), group.Select(_ => true).ToArray(), logits, group.Select(i => hidden[i]).ToArray()));
+                for (int g = 0; g < group.Length; g++)
+                {
+                    made.Add((float[])logits[g].Clone());
+                    made.Add((float[])hidden[group[g]].Clone());
+                }
+            }
+        }
+        foreach (string id in ids) talker.OnSequenceReleased(id);
+        return made.ToArray();
+    }
+}

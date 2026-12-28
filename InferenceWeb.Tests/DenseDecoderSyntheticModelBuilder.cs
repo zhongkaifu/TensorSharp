@@ -76,7 +76,12 @@ public sealed class DenseDecoderSyntheticModelBuilder
 
     private static readonly string[] MistralControlTokens = { "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]" };
 
-    public int VocabSize => ByteTokens + (IncludeMistralControlTokens ? MistralControlTokens.Length : 0);
+    /// <summary>The vocabulary's control tokens, after the bytes (null: Mistral's, or none).</summary>
+    public string[] ControlTokens { get; init; }
+
+    private string[] Controls => ControlTokens ?? (IncludeMistralControlTokens ? MistralControlTokens : Array.Empty<string>());
+
+    public int VocabSize => ByteTokens + Controls.Length;
 
     public string Write(string path)
     {
@@ -221,10 +226,7 @@ public sealed class DenseDecoderSyntheticModelBuilder
         foreach (int cp in ByteToUnicode()) tokens.Add(char.ConvertFromUtf32(cp));
         var types = new List<int>();
         for (int i = 0; i < ByteTokens; i++) types.Add(1);
-        if (IncludeMistralControlTokens)
-        {
-            foreach (string c in MistralControlTokens) { tokens.Add(c); types.Add(3); }
-        }
+        foreach (string c in Controls) { tokens.Add(c); types.Add(3); }
 
         kv.Add(("tokenizer.ggml.model", Str("gpt2")));
         kv.Add(("tokenizer.ggml.pre", Str(PreTokenizer)));
