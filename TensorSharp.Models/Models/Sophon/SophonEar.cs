@@ -57,9 +57,10 @@ namespace TensorSharp.Models.Sophon
         private readonly object _sync = new();
         private readonly float[] _positions;
         private readonly int _blockColumns;
+        private readonly int _accumulation, _operands;
         private bool _disposed;
 
-        private SophonEar(NetworkWeights weights, IGraphExecutor executor, int width, int layers, int heads, int outputWidth, int blockWindows)
+        private SophonEar(NetworkWeights weights, BackendType backend, IGraphExecutor executor, int width, int layers, int heads, int outputWidth, int blockWindows)
         {
             _weights = weights;
             Width = width;
@@ -70,6 +71,42 @@ namespace TensorSharp.Models.Sophon
             _positions = Sinusoids(WindowColumns, width);
             // A conversation asks about the same clip several times while it grows, a row (160 ms) at a time.
             _graph = new NetworkGraph(weights, executor, "sophon ear") { MaxCachedPlans = 12 };
+            // Each backend's precision (WeightPrecision has the weights'), as the vision towers have it. Relative L2 of the rows of
+            // six clips (1 to 31 s) from the published encoder's in F32, and the median encode of the first (2 s), on an A40,
+            // against the backend's own products and attention over the file's BF16:
+            //  - ggml_cuda: F16 operands accumulated in F32 and TensorSharp's tensor-core attention, 0.7-1.7e-3 in 6.5 ms
+            //    (4.2-13.7e-3 in 7.1).
+            //  - direct CUDA: its tensor-core attention, 0.6-1.4e-3 in 10.3 ms (up to 6.1e-3 in 10.8); F32 weights gave 2e-6 in 11.9.
+            //  - ggml_vulkan: the attention as F32 products around the softmax, 0.7-1.0e-3 in 14.4 ms (4.0-6.5e-3 in 15.6).
+            switch (backend)
+            {
+                case BackendType.GgmlCuda:
+                    _accumulation = NetworkBuilder.PrecisionF32Value;
+                    _operands = NetworkBuilder.PrecisionF16Value;
+                    _graph.AttentionPrecision = GraphAttentionPrecision.TensorCores;
+                    _graph.AttentionHalfKv = false;
+                    break;
+                case BackendType.Cuda:
+                    _graph.AttentionPrecision = GraphAttentionPrecision.TensorCores;
+                    break;
+                case BackendType.GgmlVulkan:
+                    _graph.AttentionByProducts = true;
+                    _graph.AttentionHalfKv = false;
+                    break;
+                case BackendType.GgmlCpu:
+                    _graph.AttentionHalfKv = false;
+                    break;
+            }
+        }
+
+        /// <summary>How the BF16 file's product weights are held: as they are on ggml_metal and the managed CPU executor (0.6-1.2e-3 and
+        /// 3e-6 from the encoder in F32, on an M5 Pro); F16 on the CUDA backends and on MLX, whose BF16 products round the
+        /// activations to BF16 (MLX 1.4-4.2e-3 in 20 ms where BF16 gave 3.2-5.1e-3 in 25); F32 on ggml-vulkan and on ggml-cpu,
+        /// whose x64 kernels round them too (on ARM64 2e-6 in 99 ms, 3-7e-4 in 90 as BF16).</summary>
+        private static void WeightPrecision(NetworkWeights weights, BackendType backend)
+        {
+            weights.BFloat16ProductsAsF16 = backend is BackendType.GgmlCuda or BackendType.Cuda or BackendType.Mlx;
+            weights.FloatProductsAsF32 = backend is BackendType.GgmlCpu or BackendType.GgmlVulkan;
         }
 
         public int Width { get; }
@@ -101,6 +138,7 @@ namespace TensorSharp.Models.Sophon
             ArgumentNullException.ThrowIfNull(file);
             ArgumentNullException.ThrowIfNull(allocator);
             var weights = new NetworkWeights(allocator, backend);
+            WeightPrecision(weights, backend);
             try
             {
                 weights.LoadGguf(file, n => n.StartsWith("audio_tower.", StringComparison.Ordinal) || n.StartsWith("multi_modal_projector.", StringComparison.Ordinal));
@@ -120,7 +158,7 @@ namespace TensorSharp.Models.Sophon
                 NetworkWeight output = weights.Get("multi_modal_projector.linear_2.weight");
                 if (weights.Get("multi_modal_projector.ln_pre.weight").Elements != (long)width * Stack)
                     throw new System.IO.InvalidDataException("Sophon-Realtime's ear: the projector does not stack two encoder columns");
-                return new SophonEar(weights, executor, width, layers, heads, checked((int)output.Rows), block);
+                return new SophonEar(weights, backend, executor, width, layers, heads, checked((int)output.Rows), block);
             }
             catch
             {
@@ -249,6 +287,14 @@ namespace TensorSharp.Models.Sophon
             return cut;
         }
 
+        /// <summary>A linear layer at the backend's precision.</summary>
+        private NetValue Linear(NetworkBuilder b, NetValue x, string weight, string bias = null)
+        {
+            if (_operands == 0) return b.Linear(x, weight, bias);
+            NetValue w = b.Weight(weight), y = b.Scale(b.MatMul(w, x, _accumulation, _operands), b.WeightScale(weight));
+            return bias == null ? y : b.Add(y, b.Vector(bias, w.Ne1));
+        }
+
         private NetValue Emit(NetworkBuilder b, float[] windows, int windowCount, int columns)
         {
             const string tower = "audio_tower.";
@@ -257,7 +303,7 @@ namespace TensorSharp.Models.Sophon
                 x = b.GeluErf(b.Conv2d(x, $"{tower}conv2d{c}.weight", $"{tower}conv2d{c}.bias", 2, 2, 1, 1));
             // Features channel-major (c * 16 + mel), as the encoder's flatten of (channel, mel).
             long flat = x.Ne0 * x.Ne2;
-            x = b.Linear(b.Reshape(b.Permute(x, 1, 2, 0, 3), flat, WindowColumns * (long)windowCount), tower + "conv_out.weight");
+            x = Linear(b, b.Reshape(b.Permute(x, 1, 2, 0, 3), flat, WindowColumns * (long)windowCount), tower + "conv_out.weight");
             x = b.Add(b.Reshape(x, Width, WindowColumns, windowCount), b.Input(_positions, Width, WindowColumns));
             // Only the last window can be partly filled, so the columns that count come first.
             x = b.Rows(b.Reshape(x, Width, WindowColumns * (long)windowCount), 0, columns);
@@ -267,9 +313,9 @@ namespace TensorSharp.Models.Sophon
             {
                 string p = $"{tower}layers.{l}.";
                 NetValue h = b.LayerNorm(x, p + "self_attn_layer_norm.weight", p + "self_attn_layer_norm.bias", LayerNormEps);
-                NetValue q = b.Reshape(b.Linear(h, p + "self_attn.q_proj.weight", p + "self_attn.q_proj.bias"), headDim, Heads, columns);
-                NetValue k = b.Reshape(b.Linear(h, p + "self_attn.k_proj.weight", p + "self_attn.k_proj.bias"), headDim, Heads, columns);
-                NetValue v = b.Reshape(b.Linear(h, p + "self_attn.v_proj.weight", p + "self_attn.v_proj.bias"), headDim, Heads, columns);
+                NetValue q = b.Reshape(Linear(b, h, p + "self_attn.q_proj.weight", p + "self_attn.q_proj.bias"), headDim, Heads, columns);
+                NetValue k = b.Reshape(Linear(b, h, p + "self_attn.k_proj.weight", p + "self_attn.k_proj.bias"), headDim, Heads, columns);
+                NetValue v = b.Reshape(Linear(b, h, p + "self_attn.v_proj.weight", p + "self_attn.v_proj.bias"), headDim, Heads, columns);
                 NetValue attended = default;
                 for (int first = 0; first < columns; first += _blockColumns)
                 {
@@ -277,19 +323,19 @@ namespace TensorSharp.Models.Sophon
                     NetValue block = b.Attention(b.Slice(q, 2, first, count), b.Slice(k, 2, first, count), b.Slice(v, 2, first, count), scale);
                     attended = attended.Valid ? b.Concat(attended, block, 1) : block;
                 }
-                x = b.Add(x, b.Linear(attended, p + "self_attn.out_proj.weight", p + "self_attn.out_proj.bias"));
+                x = b.Add(x, Linear(b, attended, p + "self_attn.out_proj.weight", p + "self_attn.out_proj.bias"));
                 h = b.LayerNorm(x, p + "final_layer_norm.weight", p + "final_layer_norm.bias", LayerNormEps);
-                x = b.Add(x, b.GeluMlp(h, p + "fc1.weight", p + "fc1.bias", p + "fc2.weight", p + "fc2.bias"));
+                x = b.Add(x, Linear(b, b.GeluErf(Linear(b, h, p + "fc1.weight", p + "fc1.bias")), p + "fc2.weight", p + "fc2.bias"));
             }
             x = b.LayerNorm(x, tower + "ln_post.weight", tower + "ln_post.bias", LayerNormEps);
 
             const string projector = "multi_modal_projector.";
             if (columns % Stack != 0) x = b.Concat(x, b.Zeros(Width, 1), 1);
             x = b.RmsNorm(b.Reshape(x, Width * Stack, (columns + Stack - 1) / Stack), projector + "ln_pre.weight", RmsNormEps);
-            x = b.Linear(x, projector + "linear_1.weight");
+            x = Linear(b, x, projector + "linear_1.weight");
             long half = x.Ne0 / 2;
             x = b.Mul(b.Columns(x, 0, half), b.Silu(b.Columns(x, half, half)));
-            return b.Linear(b.RmsNorm(x, projector + "ln_mid.weight", RmsNormEps), projector + "linear_2.weight");
+            return Linear(b, b.RmsNorm(x, projector + "ln_mid.weight", RmsNormEps), projector + "linear_2.weight");
         }
 
         public void Dispose()
