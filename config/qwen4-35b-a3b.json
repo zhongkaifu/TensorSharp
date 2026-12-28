@@ -9,9 +9,9 @@
   // table. The engine gathers that table's rows on the host from the file mapping and never binds it on the GPU, so a
   // 48 GB Mac holds the model. The engine is pointed at the first shard and opens the second beside it by name.
   //
-  // Measured on an M5 Pro (48 GB), 2026-12-26, greedy, thinking off, with the drafter below: prompts of 0.5K / 2K / 8K tokens
-  // 2,563 / 3,163 / 3,211 tok/s, first token of a short prompt 73 ms, decode 150 tok/s on code, 95 on prose, 85 on Chinese
-  // text and 343 where the reply repeats its input; 16 requests at once 369 tok/s together (docs/models/qwen4.md).
+  // Measured on an M5 Pro (48 GB), 2026-12-27, greedy, thinking off, with the drafter below: prompts of 0.5K / 2K / 8K tokens
+  // 2,626 / 3,265 / 3,331 tok/s, first token of a short prompt 71 ms, decode 152 tok/s on code, 95 on prose, 85 on Chinese
+  // text and 345 where the reply repeats its input; 16 requests at once 364 tok/s together (docs/models/qwen4.md).
   // The projector answered 3 of 4 image questions correctly.
   // NVIDIA: config/qwen4-35b-a3b-cuda.json.
   "variables": {
