@@ -503,7 +503,8 @@ namespace TensorSharp.Cli
             Console.WriteLine("  /backend <name>        Reload the current model on a different backend");
             Console.WriteLine($"                         ({string.Join(" | ", BackendNames)}).");
             Console.WriteLine("  /mmproj <path>         Load a multimodal projector for the current model:");
-            Console.WriteLine("                         an mmproj .gguf, or a Gemma 4 vision .safetensors shard");
+            Console.WriteLine("                         an mmproj .gguf, a Gemma 4 vision .safetensors shard, or");
+            Console.WriteLine("                         Sophon-Realtime's ear.safetensors");
             Console.WriteLine("                         (unloading one takes a reload: /model <path>).");
             Console.WriteLine();
             Console.WriteLine("Sampling:");
@@ -948,7 +949,7 @@ namespace TensorSharp.Cli
                 }
                 else
                 {
-                    Console.WriteLine("Usage: /mmproj <path-to-mmproj.gguf | path-to-vision.safetensors>");
+                    Console.WriteLine("Usage: /mmproj <path-to-mmproj.gguf | path-to-vision-or-ear.safetensors>");
                 }
                 return;
             }

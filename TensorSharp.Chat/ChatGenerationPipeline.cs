@@ -318,6 +318,10 @@ namespace TensorSharp.Server
         /// from its beginning.</summary>
         public string ReplyPrefix { get; set; }
 
+        /// <summary>A reply in a live conversation: it is begun before it is sure that the user has said it all, and stops where they
+        /// speak over it. That one is dropped is no trouble to log as such.</summary>
+        public bool IsLive { get; set; }
+
         /// <summary>The LoRA adapter the request resolved (<c>ModelService.TryResolveLora</c>),
         /// or null for the base model. Every generation of the turn, including skill-loop
         /// rounds and sub-agents, runs with it; it never affects another request.</summary>
@@ -1273,7 +1277,7 @@ namespace TensorSharp.Server
                     true, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                     promptTokenCount > 0 ? 100.0 * kvCacheReusedTokens / promptTokenCount : 0.0,
                     timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds, 0, finishReason, assistantText,
-                    reasoningTokens, seq.Reasoning?.ClosedBy);
+                    reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopped).Throw();
             }
 
@@ -1290,7 +1294,7 @@ namespace TensorSharp.Server
             _telemetry.LogChatFinished(
                 wasCancelled, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                 kvCacheReusePercent, timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds,
-                tokensPerSecond, finishReason, assistantText, reasoningTokens, seq.Reasoning?.ClosedBy);
+                tokensPerSecond, finishReason, assistantText, reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
 
             long totalNs = InferenceTelemetry.ToNanos(totalSw.ElapsedTicks);
             yield return new ChatStreamUpdate("", true, promptTokenCount, generatedTokens.Count,

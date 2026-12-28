@@ -1348,7 +1348,7 @@ namespace TensorSharp.Cli
 
             // Audio models: Whisper (--audio in, transcript out), Kokoro (--prompt in, speech
             // out) and ACE-Step (--prompt style tags and --lyrics in, a song out).
-            // --tts with a chat model that speaks (LFM3-Omni): its speech decoder is in the projector, which the chat
+            // --tts with a chat model that speaks (LFM3-Omni, Sophon-Realtime): its speech decoder comes with the projector, which the chat
             // routes below load; the TTS route returns before them, so it is loaded here.
             if (audioCli.Tts && mmProjPath != null && model is TensorSharp.Models.Audio.ISpeechOutputLoader)
             {
@@ -3556,7 +3556,7 @@ namespace TensorSharp.Cli
                 return null;
             }
             if (model is not TensorSharp.Models.Audio.ISpeechOutputModel speaker)
-                return $"--speech-out needs a chat model that speaks (LFM3-Omni with its mmproj); the loaded model ({model.Config?.Architecture}) does not.";
+                return $"--speech-out needs a chat model that speaks (LFM3-Omni or Sophon-Realtime with its --mmproj); the loaded model ({model.Config?.Architecture}) does not.";
             if (!speaker.HasSpeechOutput)
                 return $"--speech-out: {speaker.SpeechOutputUnavailableReason}";
             if (audio.Voice != null && !speaker.IsSpeechVoice(audio.Voice))

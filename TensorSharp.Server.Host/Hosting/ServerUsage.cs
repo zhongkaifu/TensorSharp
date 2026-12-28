@@ -93,8 +93,9 @@ namespace TensorSharp.Server.Host.Hosting
                 new OptionHelp("--mmproj <path|none>",
                     "Multimodal projector: an mmproj GGUF, or - for the Gemma 4 family - a HuggingFace " +
                     ".safetensors shard holding the vision tower, for checkpoints published without an mmproj " +
-                    "(diffusiongemma-26B-A4B-it). A bare filename is resolved next to the model; 'none' disables " +
-                    "it. Requires --model. Default: none — pass the matching projector explicitly.",
+                    "(diffusiongemma-26B-A4B-it), or Sophon-Realtime's ear (ear/ear.safetensors, which speaks with the " +
+                    "talker/ and voices/ folders beside it). A bare filename is resolved next to the model; 'none' disables " +
+                    "it. An omni model with its projector also holds live spoken conversations on /v1/realtime. Requires --model. Default: none — pass the matching projector explicitly.",
                     "--mmproj mmproj-gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp(TensorSharp.Runtime.ChatTemplateFile.Flag + " <path>",
                     "Jinja chat template file that replaces the model's GGUF template (tokenizer.chat_template), as " +

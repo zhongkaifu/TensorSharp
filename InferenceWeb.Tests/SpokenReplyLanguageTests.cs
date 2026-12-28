@@ -234,6 +234,40 @@ public sealed class SpokenReplyLanguageTests
             => Lfm3SpeechPrompt.SpeaksRepliesIn(language) ? SpeechReplyPath.Direct : SpeechReplyPath.Synthesized;
     }
 
+    /// <summary>The prompt that a model speaks with is for a conversation without one of its own.</summary>
+    [Fact]
+    public void ASpokenConversationHasTheModelsPromptUnlessItHasItsOwn()
+    {
+        var speaker = new PromptedSpeaker();
+        var bare = new List<ChatMessage> { new() { Role = "user", Content = "你好" } };
+        List<ChatMessage> prompted = ChatGenerationPipeline.WithSpokenSystemPrompt(bare, speaker, "zh");
+        Assert.Equal(new[] { "system: Speak zh.", "user: 你好" }, prompted.Select(m => $"{m.Role}: {m.Content}"));
+        Assert.Single(bare);
+
+        foreach (string role in new[] { "system", "developer" })
+        {
+            var own = new List<ChatMessage> { new() { Role = role, Content = "Be brief." }, new() { Role = "user", Content = "Hi" } };
+            Assert.Same(own, ChatGenerationPipeline.WithSpokenSystemPrompt(own, speaker, "en"));
+        }
+        Assert.Same(bare, ChatGenerationPipeline.WithSpokenSystemPrompt(bare, new PlainSpeaker(), "zh"));
+        Assert.Same(bare, ChatGenerationPipeline.WithSpokenSystemPrompt(bare, null, "zh"));
+        Assert.Null(ChatGenerationPipeline.WithSpokenSystemPrompt(null, speaker, "zh"));
+    }
+
+    private sealed class PromptedSpeaker : ISpeechOutputModel
+    {
+        public bool HasSpeechOutput => true;
+        public string SpeechOutputUnavailableReason => null;
+        public IReadOnlyList<string> SpeechVoices => new[] { "a" };
+        public int SpeechSampleRate => 24000;
+        public bool IsSpeechVoice(string voice) => voice == "a";
+        public List<int> SpeechSynthesisPrompt(string text, string language, string voice) => new();
+        public string SpeechReplyInstruction(SpeechReplyOptions options) => "";
+        public int SpeechOpeningToken(SpeechReplyMode mode) => -1;
+        public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
+        public string SpokenReplySystemPrompt(string language) => $"Speak {language}.";
+    }
+
     [Fact]
     public void AModelThatSaysNothingSpeaksEveryLanguageDirectly()
     {

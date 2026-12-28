@@ -9,7 +9,8 @@
 //                        [--output speech.wav]
 //                        --model LFM3-Omni-2B.gguf --mmproj mmproj-LFM3-Omni-2B.gguf --tts --prompt "text"
 //                        [--voice female|male] [--language en] [--seed 1234] [--speech-temperature 0.4]
-//                        [--output speech.wav]   (a chat model that speaks needs --tts to synthesize)
+//                        [--output speech.wav]   (a chat model that speaks - Sophon-Realtime too, with
+//                        --mmproj ear/ear.safetensors - needs --tts to synthesize)
 //   spoken chat reply    --model LFM3-Omni-2B.gguf --mmproj ... --input question.txt --speech-out reply.wav
 //                        [--speech-mode interleaved|audio] [--voice female|male]   (Program.RunInference)
 //   music generation     --model ace-step.gguf --prompt "style tags" [--lyrics lyrics.txt|"[verse] ..."]
@@ -40,7 +41,7 @@ internal sealed class AudioCliOptions
     internal string Phonemes { get; private set; }
     internal bool NoAudioCodes { get; private set; }
 
-    /// <summary>--tts: speak the prompt with the model's TTS (a chat model that speaks, LFM3-Omni, needs it).</summary>
+    /// <summary>--tts: speak the prompt with the model's TTS (a chat model that speaks needs it).</summary>
     internal bool Tts { get; private set; }
 
     /// <summary>--speech-out FILE: a chat reply is spoken and its speech written to FILE (WAV).</summary>
@@ -102,13 +103,13 @@ internal sealed record CliSpeechRequest(string OutputPath, TensorSharp.Models.Au
 internal static class AudioCli
 {
     /// <summary>Run <paramref name="model"/> when it is an audio model; false leaves it to the other routes. A chat model
-    /// that also speaks (LFM3-Omni) synthesizes only with --tts; without it the prompt is a chat turn.
+    /// that also speaks (LFM3-Omni, Sophon-Realtime) synthesizes only with --tts; without it the prompt is a chat turn.
     /// <paramref name="speechSeed"/> is --seed for a model that samples its speech.</summary>
     internal static bool TryRun(ModelBase model, AudioCliOptions o, string prompt, string audioPath, string outputFile,
         int steps, long seed, uint? speechSeed = null)
     {
         if (o.Tts && model is not ISpeechSynthesisModel)
-            throw new ArgumentException($"--tts speaks with a speech synthesis model (Kokoro, or LFM3-Omni with its mmproj); " +
+            throw new ArgumentException($"--tts speaks with a speech synthesis model (Kokoro, or LFM3-Omni or Sophon-Realtime with its --mmproj); " +
                 $"the loaded model ({model.Config?.Architecture}) is not one.");
         if (o.Tts && o.SpeechOut != null)
             throw new ArgumentException("--tts writes its speech to --output; --speech-out is a chat reply's speech. Use one.");
@@ -165,7 +166,7 @@ internal static class AudioCli
         if (!tts.SpeechSynthesisAvailable)
             throw new ArgumentException(tts.SpeechSynthesisUnavailableReason ?? "The loaded model cannot synthesize speech.");
         if (!tts.SamplesSpeech && o.SpeechTemperature.HasValue)
-            throw new ArgumentException("--speech-temperature applies to a model that samples its speech (LFM3-Omni), not this one.");
+            throw new ArgumentException("--speech-temperature applies to a model that samples its speech (LFM3-Omni, Sophon-Realtime), not this one.");
         if (tts is ISpeechOutputModel speaker && o.Voice != null && !speaker.IsSpeechVoice(o.Voice))
             throw new ArgumentException($"--voice '{o.Voice}' is not one of the model's voices ({string.Join(", ", speaker.SpeechVoices)}).");
         var clock = Stopwatch.StartNew();

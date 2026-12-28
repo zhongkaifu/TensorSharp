@@ -13,8 +13,9 @@
 //   POST /v1/audio/translations     the same, translated to English                  -> Whisper
 //   POST /v1/audio/speech           JSON: input, voice, speed, response_format (wav | pcm)
 //                                                                                    -> Kokoro
-//                                   LFM3-Omni (a language model that speaks) on the engine:
-//                                   input, voice (female | male), language, response_format
+//                                   A language model that speaks (LFM3-Omni, Sophon-Realtime),
+//                                   beside its chat requests:
+//                                   input, voice (one of the model's), language, response_format
 //                                   (wav | pcm | pcm16), stream / stream_format (audio | sse),
 //                                   seed, temperature, max_frames; speed only 1
 //   POST /v1/audio/music            JSON: prompt (style tags), lyrics, duration, bpm, key,
@@ -112,11 +113,11 @@ public sealed class AudioAdapter
         {
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return Error(400, "The body must be a JSON object.");
-            // A language model that speaks (LFM3-Omni) runs on the engine, batched with the chat requests.
+            // A language model that speaks (LFM3-Omni, Sophon-Realtime) does so beside the chat requests.
             if (_svc.SpeechOutputModel is { } speaker)
                 return await LlmSpeechAsync(req, root, speaker).ConfigureAwait(false);
             if (_svc.Model is not ISpeechSynthesisModel)
-                return Error(400, "The loaded model is not a speech synthesis model (load a Kokoro GGUF, or LFM3-Omni with its mmproj).");
+                return Error(400, "The loaded model is not a speech synthesis model (load a Kokoro GGUF, or LFM3-Omni or Sophon-Realtime with its --mmproj).");
             string? input = Str(root, "input");
             if (string.IsNullOrWhiteSpace(input))
                 return Error(400, "input is required.");
@@ -124,7 +125,7 @@ public sealed class AudioAdapter
             if (format is not ("wav" or "pcm"))
                 return Error(400, "response_format must be wav or pcm (16-bit little-endian mono at the model's rate).");
             if (FirstPresent(root, "seed", "temperature", "max_frames") is { } sampled)
-                return Error(400, $"{sampled} applies to a model that samples its speech (LFM3-Omni); the loaded model's speech is not sampled.", "invalid_request_error");
+                return Error(400, $"{sampled} applies to a model that samples its speech (LFM3-Omni, Sophon-Realtime); the loaded model's speech is not sampled.", "invalid_request_error");
             var options = new SpeechSynthesisOptions
             {
                 Voice = Str(root, "voice"),
@@ -147,11 +148,11 @@ public sealed class AudioAdapter
     }
 
     /// <summary>
-    /// <c>POST /v1/audio/speech</c> on a language model that speaks (LFM3-Omni): its TTS prompt runs on the engine as a
-    /// driven request. Fields: <c>input</c>; <c>voice</c> (one of the model's, case-insensitive; anything else, OpenAI's
+    /// <c>POST /v1/audio/speech</c> on a language model that speaks: LFM3-Omni's TTS prompt runs on the engine as a driven
+    /// request, Sophon-Realtime's talker reads the text beside it. Fields: <c>input</c>; <c>voice</c> (one of the model's, case-insensitive; anything else, OpenAI's
     /// default <c>alloy</c> included, is a 400 listing them); <c>language</c>; <c>response_format</c> <c>wav</c> (default),
     /// <c>pcm</c> or <c>pcm16</c> (both 16-bit little-endian mono); <c>speed</c> only 1 (no rate control); <c>seed</c>,
-    /// <c>temperature</c> (the speech temperature), <c>max_frames</c> (80 ms each, default 512); <c>stream</c>
+    /// <c>temperature</c> (the speech temperature), <c>max_frames</c> (80 ms each; default 512 for LFM3-Omni, the text's end for Sophon-Realtime); <c>stream</c>
     /// <c>true</c> (or OpenAI's <c>stream_format</c> <c>"audio"</c>) sends the audio chunked as each frame is decoded, a WAV
     /// stream with an unknown-length header (sizes 0xFFFFFFFF, as llama.cpp and ffmpeg write); <c>stream_format</c>
     /// <c>"sse"</c> sends OpenAI's <c>speech.audio.delta</c> / <c>speech.audio.done</c> events (base64 PCM16).

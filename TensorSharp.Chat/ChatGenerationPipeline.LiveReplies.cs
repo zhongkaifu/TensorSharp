@@ -37,7 +37,7 @@ namespace TensorSharp.Server
             IAsyncEnumerable<ChatStreamUpdate> Text(CancellationToken ct)
             {
                 IAsyncEnumerable<ChatStreamUpdate> reply = ChatStreamWithMetricsAsync(session, request.History, maxTokens, ct, sampling, request.Tools,
-                    enableThinking: false, new ChatTurnContext { ReplyPrefix = request.Said });
+                    enableThinking: false, new ChatTurnContext { ReplyPrefix = request.Said, IsLive = true });
                 string architecture = model.Config.Architecture;
                 return calls || OutputParserFactory.IsAlwaysRequired(architecture, model.Config.ChatTemplate, sampling)
                     ? TellCallsApartAsync(reply, architecture, request.Tools, ct) : reply;
@@ -59,7 +59,7 @@ namespace TensorSharp.Server
             if (calls || !string.IsNullOrEmpty(request.Said) || speaker.SpeechReplyPathFor(likely) != SpeechReplyPath.Direct)
                 return Spoken(likely, cancellationToken);
             IAsyncEnumerable<ChatStreamUpdate> own = ChatStreamWithMetricsAsync(session, request.History, maxTokens, cancellationToken, sampling, null,
-                enableThinking: false, new ChatTurnContext { Speech = speech });
+                enableThinking: false, new ChatTurnContext { Speech = speech, IsLive = true });
             return request.Language != null ? own : InSpokenLanguageAsync(own, speaker, Spoken, _logger, cancellationToken);
         }
 
