@@ -34,7 +34,7 @@ public sealed class KvStateFingerprintNonEmptyTests
     {
         typeof(Qwen35RuntimeModel), typeof(Qwen4ExpRuntimeModel), typeof(Gemma4RuntimeModel),
         typeof(GptOssRuntimeModel), typeof(Mistral3Model), typeof(NemotronRuntimeModel), typeof(MuseGlimmerRuntimeModel),
-        typeof(GlmDsaModel), typeof(DeepSeek41RuntimeModel),
+        typeof(GlmDsaModel), typeof(DeepSeek41RuntimeModel), typeof(Qwen3Model),
     };
 
     /// <summary>A family can be served by the engine when it snapshots K/V or runs the
@@ -76,6 +76,7 @@ public sealed class KvStateFingerprintNonEmptyTests
         // the same two properties.
         new object[] { typeof(Qwen4ExpRuntimeModel) },
         new object[] { typeof(HunyuanDenseModel) },
+        new object[] { typeof(Qwen3Model) },
         new object[] { typeof(Qwen35RuntimeModel) },
         new object[] { typeof(Gemma4RuntimeModel) },
         new object[] { typeof(GptOssRuntimeModel) },

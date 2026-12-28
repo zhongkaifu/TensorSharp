@@ -193,6 +193,9 @@ public sealed class NetworkGraphTests
         ["head_gate"] = HeadGate,
         ["get_rows"] = GetRows,
         ["slice_tail_sum_rows"] = SliceTailSumRows,
+        ["top_k_rows_picked"] = c => TopKRows(c, columns: 2048, rows: 3, k: 50),
+        ["top_k_rows_picked_narrow"] = c => TopKRows(c, columns: 96, rows: 4, k: 7),
+        ["top_1_rows_picked"] = c => TopKRows(c, columns: 2048, rows: 3, k: 1),
         ["mini_network"] = MiniNetwork,
     };
 
@@ -654,6 +657,26 @@ public sealed class NetworkGraphTests
         float[] table = c.Weights.ReadF32("table");
         AssertClose(ids.SelectMany(i => table.Skip(i * width).Take(width)).ToArray(), outputs[0], 1e-6, "get_rows q8_0");
         AssertClose(ids.SelectMany(i => dense.Skip(i * width).Take(width)).ToArray(), outputs[1], 0, "get_rows f32");
+    }
+
+    /// <summary>The columns of every row's k largest values, reshaped to one list and gathered through a table - Sophon's
+    /// code predictor picking several replies' codes in one graph. ggml's sort answers with a view as wide as the row: read
+    /// or reshaped as if it were packed, every row past the first would be another row's.</summary>
+    private static void TopKRows(LaneContext c, int columns, int rows, int k)
+    {
+        var rng = new Random(43);
+        // Distinct values (a shuffled ladder), so the order has one answer on every backend.
+        float[] x = Enumerable.Range(0, rows).SelectMany(_ => Enumerable.Range(0, columns).OrderBy(_ => rng.Next()).Select(v => v * 0.01f - 3f)).ToArray();
+        c.Weights.AddF32("identity", Enumerable.Range(0, columns).Select(v => (float)v).ToArray(), 1, columns);
+        float[] actual = c.Run(b =>
+        {
+            NetValue ids = b.Op(GraphOp.TopK, stackalloc[] { b.Input(x, columns, rows) }, stackalloc long[] { k, rows }, stackalloc long[] { k },
+                format: GraphFormat.I32);
+            return b.GetRows(b.Weight("identity"), b.Reshape(ids, (long)k * rows));
+        });
+        float[] expected = Enumerable.Range(0, rows)
+            .SelectMany(r => Enumerable.Range(0, columns).OrderByDescending(i => x[r * columns + i]).Take(k).Select(i => (float)i)).ToArray();
+        Assert.Equal(expected, actual);
     }
 
     private static void SliceTailSumRows(LaneContext c)

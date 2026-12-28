@@ -85,7 +85,7 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 | Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；OpenAI、Anthropic 或 Ollama HTTP 请求只有在要求技能（`"skills"` 或 `"skills_discovery": true`，见下两行）时才获得这些工具，并在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
 | 子智能体 | 对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外），在 Web UI `/api/chat` 上默认开启；`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 上的请求发送 `"multi_agent": true` 时才提供。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个 Web UI 请求关闭。见[子智能体](#子智能体multi_agent)。 |
 | API 上的服务端工具 | `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 或 `/api/chat/ollama` 上的请求，无论是否自带 `tools`，都不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具、MCP 工具，包括 Web UI 开着的服务器），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`，MCP 用 `"mcp_servers": ["fetch"]` 点名服务器，只得到所列服务器的工具。运营者的 `--skill` 选择只作用于要求技能的请求。请求指定的知识库集合仍然生效。Web UI 的 `/api/chat` 保留服务端工具。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
-| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
+| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen3`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
 | Anthropic Messages API | `/v1/messages`（含 Anthropic 事件流）、`/v1/messages/count_tokens`，以及对发送 `anthropic-version` 的请求返回 Anthropic 形状的 `/v1/models`。只支持自定义工具；以最后一条 assistant 消息预填充返回 400。见[兼容 Anthropic 的 API](#3-兼容-anthropic-的-apiv1messages)。 |
 | 结构化输出 | `/v1/chat/completions` 的 `response_format` 支持 `text`、`json_object` 和 `json_schema`。后两者使用 JSON 语法约束，不能同时启用客户端工具。模型协议声明了推理结束标记时，可同时开启思考。见[语法约束](../docs/structured_output_grammar.md#limits-worth-knowing)。 |
 
@@ -1302,7 +1302,7 @@ curl http://127.0.0.1:5000/v1/systemone \
 已加载的文本 LoRA 适配器在 `/v1/chat/completions` 或 `/v1/responses` 上用
 `"lora": "<名称>"` 按请求选择，只作用于该请求；省略、`null` 或 `"none"` 表示基础模型。
 只有单设备、`cpu`/`ggml_cpu`/`ggml_cuda`/`cuda` 后端上的 `nemotron_h`、`mistral3`、
-`hunyuan-dense` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
+`hunyuan-dense`、`qwen3` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
 `ssm_in`/`ssm_out`、注意力 q/k/v/output、dense 的 `ffn_up`/`ffn_down`、共享专家、latent 的
 `ffn_latent_down`/`ffn_latent_up`、路由器和 LM head；Qwen 应用于全注意力层的
 q/k/v/output、dense 的 `ffn_gate`/`ffn_up`/`ffn_down` 与独立（untied）的 LM head，不应用于 Gated DeltaNet 层的投影和专家）。其他模型、后端或多 GPU 模式、未知名称，

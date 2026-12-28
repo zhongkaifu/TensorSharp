@@ -47,6 +47,11 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
                 Architecture = "hunyuan-dense", PreTokenizer = "hunyuan-dense", IncludeMistralControlTokens = false,
                 IncludeQkNorms = true, RopeBase = 10000f, LayerCount = 6,
             }.Write(path),
+            "qwen3" => new DenseDecoderSyntheticModelBuilder
+            {
+                Architecture = "qwen3", PreTokenizer = "qwen2", IncludeMistralControlTokens = false,
+                IncludeQkNorms = true, RopeBase = 10000f, LayerCount = 6,
+            }.Write(path),
             "qwen35-dense" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(path),
             "qwen35-moe" => new Qwen35MoeSyntheticModelBuilder { Layers = 8 }.Write(path),
             "lfm3-dense" => new Lfm3SyntheticModelBuilder { UntiedOutput = true }.Write(path),
@@ -92,6 +97,7 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
     [Theory]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     [InlineData("qwen35-dense")]
     [InlineData("qwen35-moe")]
     [InlineData("lfm3-dense")]

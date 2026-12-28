@@ -32,6 +32,7 @@ public sealed class SharedRuntimeGgmlSlotParityTests : IDisposable
     [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     [InlineData("qwen3vl")]
     public void RealCudaTpSlotsMatchEachSequenceAlone(string family)
     {
@@ -91,6 +92,7 @@ public sealed class SharedRuntimeGgmlSlotParityTests : IDisposable
         {
             "mistral3" => new Mistral3Model(path, BackendType.GgmlCuda, 2, null, 1),
             "hunyuan-dense" => new HunyuanDenseModel(path, BackendType.GgmlCuda, 2, null, 1),
+            "qwen3" => new Qwen3Model(path, BackendType.GgmlCuda, 2, null, 1),
             "qwen3vl" => new Qwen3VLModel(path, BackendType.GgmlCuda, 2, null, 1),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
@@ -122,6 +124,11 @@ public sealed class SharedRuntimeGgmlSlotParityTests : IDisposable
         "hunyuan-dense" => new DenseDecoderSyntheticModelBuilder
         {
             Architecture = "hunyuan-dense", PreTokenizer = "hunyuan-dense", IncludeMistralControlTokens = false,
+            IncludeQkNorms = true, RopeBase = 10000f, LayerCount = 6, KeyLength = 64,
+        },
+        "qwen3" => new DenseDecoderSyntheticModelBuilder
+        {
+            Architecture = "qwen3", PreTokenizer = "qwen2", IncludeMistralControlTokens = false,
             IncludeQkNorms = true, RopeBase = 10000f, LayerCount = 6, KeyLength = 64,
         },
         "qwen3vl" => new DenseDecoderSyntheticModelBuilder

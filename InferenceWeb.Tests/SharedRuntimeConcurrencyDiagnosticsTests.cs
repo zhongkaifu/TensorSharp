@@ -302,6 +302,11 @@ public sealed class SharedRuntimeConcurrencyDiagnosticsTests(ITestOutputHelper o
             Architecture = "hunyuan-dense", PreTokenizer = "hunyuan-dense", IncludeMistralControlTokens = false,
             IncludeQkNorms = true, RopeBase = 10000f, LayerCount = 6,
         },
+        "qwen3" => new DenseDecoderSyntheticModelBuilder
+        {
+            Architecture = "qwen3", PreTokenizer = "qwen2", IncludeMistralControlTokens = false,
+            IncludeQkNorms = true, RopeBase = 10000f, LayerCount = 6,
+        },
         "qwen3vl" => new DenseDecoderSyntheticModelBuilder
         {
             Architecture = "qwen3vlmoe", PreTokenizer = "qwen2", IncludeMistralControlTokens = false,
@@ -317,6 +322,7 @@ public sealed class SharedRuntimeConcurrencyDiagnosticsTests(ITestOutputHelper o
         {
             "mistral3" => new Mistral3Model(path, BackendType.Cpu, tp, group, 1),
             "hunyuan-dense" => new HunyuanDenseModel(path, BackendType.Cpu, tp, group, 1),
+            "qwen3" => new Qwen3Model(path, BackendType.Cpu, tp, group, 1),
             "qwen3vl" => new Qwen3VLModel(path, BackendType.Cpu, tp, group, 1),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };

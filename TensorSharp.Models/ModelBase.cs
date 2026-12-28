@@ -1892,7 +1892,7 @@ namespace TensorSharp.Models
                 return $"text LoRA is not supported on the {backend} backend (supported: cpu, ggml_cpu, ggml_cuda, cuda)";
             if (!supportsFamily)
                 return $"{arch} runs its projections in fused or native graphs that do not apply a LoRA delta " +
-                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe)";
+                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen3, qwen35 and qwen35moe)";
             if (adapterArchitecture != null && !SameArchitecture(adapterArchitecture, arch)
                 && (fileArchitecture == null || !SameArchitecture(adapterArchitecture, fileArchitecture)))
                 return $"it was converted for a '{adapterArchitecture}' model, and the loaded model is '{arch}'"
