@@ -4177,11 +4177,16 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary><see cref="ConstructOnSession"/> as a test seam for a model class built directly (a simulated device group
+        /// on the managed CPU, which the factory's placement check refuses).</summary>
+        internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
+            => ConstructOnSession(session, construct);
+
         /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
         /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/> does for the
-        /// factory's families: a test seam for a model class built directly (a simulated device group on the managed CPU,
-        /// which the factory's placement check refuses).</summary>
-        internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
+        /// factory's families: a decoder a family builds itself beside its main one (Sophon-Realtime's talker) shares the
+        /// main one's allocator and devices.</summary>
+        internal static T ConstructOnSession<T>(BackendSession session, Func<T> construct) where T : ModelBase
         {
             ArgumentNullException.ThrowIfNull(session);
             ArgumentNullException.ThrowIfNull(construct);

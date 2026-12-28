@@ -297,6 +297,27 @@ namespace TensorSharp.Runtime
                 CapsVideoFrames = true,
             });
 
+            // Qwen3 (dense), and the speech model built on it, Sophon-Realtime: ChatML with Hermes <tool_call> JSON. The
+            // GGUF template is used as shipped. Unlike Qwen 3.5's it leaves the generation prompt bare when thinking is on (the
+            // MODEL opens `<think>\n`), closes an empty block there when it is off, and renders neither in front of a past turn.
+            Register(new ChatProtocol
+            {
+                Id = "qwen3",
+                Architectures = new[] { "qwen3" },
+                Render = r => ChatTemplate.RenderChatMl(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking),
+                CreateOutputParser = () => new Qwen35OutputParser(),
+                AssistantGenerationSuffix = thinking => thinking ? null : "<think>\n\n</think>\n\n",
+                KeepsGenerationPromptWhitespace = true,
+                // role=tool renders independently of the assistant tool_calls field.
+                ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                ThinkingGrammarActivationTrigger = "</think>",
+                ThinkingBudgetOpenToken = "<think>",
+                ThinkingBudgetEndToken = "</think>",
+                ThinkingBudgetClosingText = HandOverToAnswer,
+                // Sophon-Realtime hears a clip where its one `<|audio|>` stands; the expander replaces it with the ear's rows.
+                AppendMediaPlaceholders = ChatTemplate.AppendSophonAudioPlaceholders,
+            });
+
             // KRAFTON Raon-1 nano: ChatML with a <think> block on every assistant turn and the Qwen3-Coder XML
             // tool-call body. The GGUF template is used as shipped.
             Register(new ChatProtocol

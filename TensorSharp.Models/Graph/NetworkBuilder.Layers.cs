@@ -401,10 +401,11 @@ namespace TensorSharp.Models.Graph
             => DepthwiseConv2d(x, Weight(kernel), stride, stride, pad, pad);
 
         /// <summary>
-        /// A dense 2-D conv of a feature map <paramref name="x"/> [Cin, W, H] with GGUF weight <paramref name="weight"/>
+        /// A dense 2-D conv of a feature map <paramref name="x"/> [Cin, W, H] (or N of them, [Cin, W, H, N], each padded by
+        /// itself) with GGUF weight <paramref name="weight"/>
         /// [KW, KH, Cin, Cout] (torch's [Cout, Cin, KH, KW]) and optional bias (Cout values): im2col by views (each tap a strided
         /// view of the zero-padded input, the taps concatenated) and one product with the weight re-laid once on the host as
-        /// [KW * KH * Cin (tap-major), Cout] F32 (weight "name#im2col"). Returns [Cout, OW, OH]. For few input channels
+        /// [KW * KH * Cin (tap-major), Cout] F32 (weight "name#im2col"). Returns [Cout, OW, OH(, N)]. For few input channels
         /// (an audio front end's first conv) or small maps; a depthwise conv takes <see cref="DepthwiseConv2d(NetValue, NetValue,
         /// int, int, int, int, int, int)"/>, a pointwise one <see cref="Linear(NetValue, NetValue, NetValue)"/>.
         /// <paramref name="accPrecision"/> / <paramref name="srcPrecision"/>: the product's precision requests
@@ -416,9 +417,9 @@ namespace TensorSharp.Models.Graph
             NetworkWeight w = Weights.Get(weight);
             if (w.Ne.Length != 4 && w.Ne.Length != 3) throw new ArgumentException($"conv2d weight '{weight}' [{string.Join(", ", w.Ne)}]: [KW, KH, Cin, Cout]");
             long kw = w.Ne[0], kh = w.Ne[1], cin = w.Ne[2], cout = w.Ne.Length > 3 ? w.Ne[3] : 1;
-            if (x.Ne0 != cin || x.Ne3 != 1) throw new ArgumentException($"conv2d of {x} with weight [{kw}, {kh}, {cin}, {cout}]");
+            if (x.Ne0 != cin) throw new ArgumentException($"conv2d of {x} with weight [{kw}, {kh}, {cin}, {cout}]");
             NetValue padded = PadMap(Cont(x), padW, padH);
-            long wp = padded.Ne1, hp = padded.Ne2;
+            long wp = padded.Ne1, hp = padded.Ne2, maps = padded.Ne3;
             long ow = (wp - kw) / strideW + 1, oh = (hp - kh) / strideH + 1;
             if (ow < 1 || oh < 1) throw new ArgumentException($"a {kw}x{kh} conv over {x} padded ({padW}, {padH})");
             NetValue columns = default;
@@ -426,7 +427,10 @@ namespace TensorSharp.Models.Graph
             {
                 for (long kx = 0; kx < kw; kx++)
                 {
-                    NetValue tap = View(padded, new[] { cin, ow, oh }, new[] { strideW * cin * 4, strideH * wp * cin * 4 }, (kx * cin + ky * wp * cin) * 4);
+                    long first = (kx * cin + ky * wp * cin) * 4;
+                    NetValue tap = maps == 1
+                        ? View(padded, new[] { cin, ow, oh }, new[] { strideW * cin * 4, strideH * wp * cin * 4 }, first)
+                        : View(padded, new[] { cin, ow, oh, maps }, new[] { strideW * cin * 4, strideH * wp * cin * 4, wp * hp * cin * 4 }, first);
                     columns = columns.Valid ? Concat(columns, tap, 0) : Cont(tap);
                 }
             }
@@ -442,23 +446,23 @@ namespace TensorSharp.Models.Graph
                                 dst[co * taps * cin + (ky * kw + kx) * cin + ci] = src[kx + kw * (ky + kh * (ci + cin * co))];
                 return set.AddF32(weight + "#im2col", dst, taps * cin, cout);
             });
-            NetValue y = MatMul(Weight(laid.Name), Reshape(columns, kw * kh * cin, ow * oh), accPrecision, srcPrecision);
+            NetValue y = MatMul(Weight(laid.Name), Reshape(columns, kw * kh * cin, ow * oh * maps), accPrecision, srcPrecision);
             if (bias != null) y = Add(y, Vector(bias, cout));
-            return Reshape(y, cout, ow, oh);
+            return maps == 1 ? Reshape(y, cout, ow, oh) : Reshape(y, cout, ow, oh, maps);
         }
 
-        /// <summary>A feature map [C, W, H] with <paramref name="padW"/> zero columns on each side and <paramref name="padH"/>
-        /// zero rows above and below.</summary>
+        /// <summary>A feature map [C, W, H(, N)] with <paramref name="padW"/> zero columns on each side and <paramref name="padH"/>
+        /// zero rows above and below (of each map).</summary>
         public NetValue PadMap(NetValue x, int padW, int padH)
         {
             if (padW > 0)
             {
-                NetValue side = Zeros(x.Ne0, padW, x.Ne2);
+                NetValue side = x.Ne3 == 1 ? Zeros(x.Ne0, padW, x.Ne2) : Zeros(x.Ne0, padW, x.Ne2, x.Ne3);
                 x = Concat(Concat(side, x, 1), side, 1);
             }
             if (padH > 0)
             {
-                NetValue band = Zeros(x.Ne0, x.Ne1, padH);
+                NetValue band = x.Ne3 == 1 ? Zeros(x.Ne0, x.Ne1, padH) : Zeros(x.Ne0, x.Ne1, padH, x.Ne3);
                 x = Concat(Concat(band, x, 2), band, 2);
             }
             return x;

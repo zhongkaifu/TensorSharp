@@ -39,6 +39,7 @@ namespace TensorSharp.Models.Architecture
             Qwen35Architecture.Descriptor,
             Qwen4ExpArchitecture.Descriptor,
             Qwen3VLArchitecture.Descriptor,
+            Qwen3Architecture.Descriptor,
             Gemma4Architecture.Descriptor,
             GptOssArchitecture.Descriptor,
             NemotronArchitecture.Descriptor,

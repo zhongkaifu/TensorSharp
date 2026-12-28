@@ -553,6 +553,10 @@ namespace TensorSharp.Models
         /// never runs them opts in. Default: no.</summary>
         protected virtual bool AllowsUnequalKeyValueDims => false;
 
+        /// <summary>Called once after loading, before the projections fuse: the place to hold a stored matrix in another
+        /// format, which the fused ones then have too. Default: nothing.</summary>
+        protected virtual void PrepareStoredWeights() { }
+
         /// <summary>Called once after loading and fusing, before sharding and device residency:
         /// the place to repack or derive weights from their host copies. Default: nothing.</summary>
         protected virtual void PrepareLoadedWeights() { }
@@ -824,6 +828,7 @@ namespace TensorSharp.Models
                 TensorSharp.Runtime.StartupTimeline.Lap("weights: page-cache warm-up joined");
                 LoadWeights();
                 TensorSharp.Runtime.StartupTimeline.Lap("weights: tensors mapped and read");
+                PrepareStoredWeights();
                 FuseProjections();
                 TensorSharp.Runtime.StartupTimeline.Lap("weights: projections fused");
                 DetectMoeLayers();
