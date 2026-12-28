@@ -9,8 +9,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Server.Hosting;
@@ -23,19 +25,27 @@ namespace TensorSharp.Server.Realtime
     {
         private readonly ModelService _service;
         private readonly ServerHostingOptions _hosting;
+        private readonly ILogger _logger;
         private readonly ModelBase _model;
         private readonly ISpeechOutputModel? _speaker;
         private readonly ISpokenTurnModel? _judge;
+        private readonly ISpeechTranscribingModel? _writer;
         private readonly ChatSession _session = new();
+        private readonly CancellationTokenSource _ending = new();
         private string? _promptLanguage;
 
-        public HostedRealtimeModel(ModelService service, ServerHostingOptions hosting)
+        // What was said in the user's clips, and the language the model was told it is in.
+        private readonly Dictionary<string, (string? Language, Task<string> Words)> _said = new();
+
+        public HostedRealtimeModel(ModelService service, ServerHostingOptions hosting, ILogger logger)
         {
             _service = service ?? throw new ArgumentNullException(nameof(service));
             _hosting = hosting ?? throw new ArgumentNullException(nameof(hosting));
+            _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _model = service.Model ?? throw new InvalidOperationException("No model is loaded.");
             _speaker = service.HasSpeechOutput ? service.SpeechOutputModel : null;
             _judge = service.SpokenTurnModel;
+            _writer = _model as ISpeechTranscribingModel;
         }
 
         public string Name => _service.LoadedModelName;
@@ -46,7 +56,7 @@ namespace TensorSharp.Server.Realtime
 
         public SpokenTurnPolicy? TurnPolicy => _judge?.SpokenTurnPolicy;
 
-        public bool Transcribes => _model is ISpeechTranscribingModel;
+        public bool Transcribes => _writer != null;
 
         public bool HearsItsReplies => _judge?.HearsItsOwnReplies ?? false;
 
@@ -65,30 +75,129 @@ namespace TensorSharp.Server.Realtime
         public IAsyncEnumerable<ChatStreamUpdate> ReplyAsync(RealtimeReplyRequest request, CancellationToken cancellationToken)
         {
             RequireModel();
+            return _writer is { LanguagesAnsweredFromWords.Count: > 0 } ? ReplyInItsLanguageAsync(request, cancellationToken) : Reply(request, cancellationToken);
+        }
+
+        private IAsyncEnumerable<ChatStreamUpdate> Reply(RealtimeReplyRequest request, CancellationToken cancellationToken)
+        {
             if (request.Speaks && _speaker != null) request = request with { History = WithSpokenPrompt(request) };
             return _service.LiveReplyStreamAsync(_session, request, _hosting.ResolveMaxTokens(request.MaxTokens),
                 request.Sampling ?? _hosting.SamplingDefaultsFor(_model).Values.Clone(), cancellationToken);
         }
 
+        /// <summary>
+        /// The reply of a model that answers some languages from their words rather than by ear: it is given what was said in those
+        /// as it wrote it down. Which language the user has just spoken nothing tells before that, which takes about as long as a
+        /// reply takes to its first sound; meanwhile the reply by ear is begun, and given if the language was one for it.
+        /// </summary>
+        private async IAsyncEnumerable<ChatStreamUpdate> ReplyInItsLanguageAsync(RealtimeReplyRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var history = new List<ChatMessage>(request.History);
+            int asked = history.FindLastIndex(IsSpoken);
+            for (int i = 0; i < asked; i++)
+                if (IsSpoken(history[i]) && await ReadAsync(history[i], request).WaitAsync(cancellationToken).ConfigureAwait(false) is { } read) history[i] = read;
+            request = request with { History = history };
+            if (asked >= 0)
+            {
+                Task<ChatMessage?> reading = ReadAsync(history[asked], request);
+                if (request.Language == null && !IsAnsweredFromWords(request.LikelyLanguage))
+                {
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    bool given = false;
+                    await foreach (ChatStreamUpdate update in Reply(request, stop.Token).ConfigureAwait(false))
+                    {
+                        if (!given && await reading.WaitAsync(cancellationToken).ConfigureAwait(false) != null)
+                        {
+                            stop.Cancel();
+                            break;
+                        }
+                        given = true;
+                        yield return update;
+                    }
+                    if (given) yield break;
+                }
+                if (await reading.WaitAsync(cancellationToken).ConfigureAwait(false) is { } words)
+                    request = request with { History = new List<ChatMessage>(history) { [asked] = words }, LikelyLanguage = LanguageOf(words.Content) };
+            }
+            await foreach (ChatStreamUpdate update in Reply(request, cancellationToken).ConfigureAwait(false)) yield return update;
+        }
+
+        private static bool IsSpoken(ChatMessage message) => message.Role == "user" && message.AudioPaths is { Count: 1 };
+
+        private bool IsAnsweredFromWords(string? language)
+            => language != null && _writer!.LanguagesAnsweredFromWords.Contains(language.Split('-', '_')[0], StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>A message the user spoke, with what they said in words where the model is to read it, or null: it is to hear it.</summary>
+        private async Task<ChatMessage?> ReadAsync(ChatMessage message, RealtimeReplyRequest request)
+        {
+            if (request.Language != null && !IsAnsweredFromWords(request.Language)) return null;
+            string words;
+            try
+            {
+                // A likely language is a help where the model is to read it, and does no harm if the user speaks another. "English"
+                // would: speech in those it is told to be English it translates.
+                words = await WordsIn(message.AudioPaths[0], request.Language ?? (IsAnsweredFromWords(request.LikelyLanguage) ? request.LikelyLanguage : null))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not ModelUnloadedException)
+            {
+                if (!_ending.IsCancellationRequested) _logger.LogWarning(ex, "realtime: what the user said could not be written down: the model hears it");
+                return null;
+            }
+            if (words.Length == 0 || request.Language == null && !IsAnsweredFromWords(LanguageOf(words))) return null;
+            _logger.LogDebug("realtime: the model reads what the user said: {Words}", words);
+            ChatMessage read = message.WithRole(message.Role);
+            read.AudioPaths = null;
+            read.Content = string.IsNullOrEmpty(message.Content) ? words : message.Content + "\n" + words;
+            return read;
+        }
+
+        /// <summary>What is said in a clip. It is written down once, whatever becomes of the reply it is wanted for, so that every
+        /// later prompt has it the same.</summary>
+        private Task<string> WordsIn(string clip, string? language)
+        {
+            lock (_said)
+            {
+                if (_said.TryGetValue(clip, out var known) && !known.Words.IsFaulted && !known.Words.IsCanceled) return known.Words;
+                Task<string> words = Task.Run(async () =>
+                {
+                    var text = new StringBuilder();
+                    await foreach (string piece in WriteDown(clip, language, _ending.Token).ConfigureAwait(false)) text.Append(piece);
+                    return text.ToString().Trim();
+                });
+                _said[clip] = (language, words);
+                return words;
+            }
+        }
+
+        /// <summary>No one speaks more than some tokens a second.</summary>
+        private IAsyncEnumerable<string> WriteDown(string clip, string? language, CancellationToken cancellationToken)
+            => _service.WriteDownSpeechAsync(clip, language, _hosting.ResolveMaxTokens(64 + (int)(16 * new FileInfo(clip).Length / (2.0 * SpeechDetector.SampleRate))), cancellationToken);
+
         public async IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             RequireModel();
-            if (_model is not ISpeechTranscribingModel writer)
-                throw new NotSupportedException($"{Name} does not write down what it hears.");
-            (string system, string text) = writer.TranscriptionPrompt(options.Language);
-            var asked = new List<ChatMessage>();
-            if (!string.IsNullOrEmpty(system)) asked.Add(new ChatMessage { Role = "system", Content = system });
-            asked.Add(new ChatMessage { Role = "user", Content = text ?? "", AudioPaths = new List<string> { clip } });
-            // No one speaks more than some tokens a second.
-            double seconds = new FileInfo(clip).Length / (2.0 * SpeechDetector.SampleRate);
-            using var session = new ChatSession();
-            await foreach (ChatStreamUpdate update in _service.ChatStreamWithMetricsAsync(session, asked, _hosting.ResolveMaxTokens(64 + (int)(16 * seconds)),
-                cancellationToken, SamplingConfig.Greedy).ConfigureAwait(false))
-                if (!string.IsNullOrEmpty(update.Piece)) yield return update.Piece;
+            if (_writer == null) throw new NotSupportedException($"{Name} does not write down what it hears.");
+            Task<string>? known;
+            lock (_said) known = _said.TryGetValue(clip, out var said) && (options.Language == null || options.Language == said.Language) ? said.Words : null;
+            if (known != null && await Settled(known.WaitAsync(cancellationToken)).ConfigureAwait(false) is { } words)
+            {
+                if (words.Length > 0) yield return words;
+                yield break;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            await foreach (string piece in WriteDown(clip, options.Language, cancellationToken).ConfigureAwait(false)) yield return piece;
+
+            static async Task<string?> Settled(Task<string> words)
+            {
+                try { return await words.ConfigureAwait(false); }
+                catch (Exception) { return null; }
+            }
         }
 
         public ValueTask DisposeAsync()
         {
+            _ending.Cancel();
             _service.DisposeSession(_session);
             return ValueTask.CompletedTask;
         }

@@ -169,12 +169,14 @@ namespace TensorSharp.Server.Realtime
             // Nothing of it has reached the user: they are still in the turn it answers.
             bool unheard = Live && reply.Speaks && heard <= 0 && (!reply.Over || reply.SpeechSeconds > 0);
             bool cut = true;
+            // A reply they heard to its end has answered them: what they say now is a new turn.
+            bool answered = reply.Speaks && reply.Over && reply.Whole && heard >= reply.SpeechSeconds;
             if (!reply.Over) Close(reply, RealtimeResponseStatus.Cancelled, heard, userSpoke: true);
             else if (reply.Speaks && reply.Whole && heard < reply.SpeechSeconds - 0.3) CutShort(reply, heard);
             else cut = false;
             if (cut && _logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("realtime {SessionId}: the user spoke {Heard:F1}s into {Seconds:F1}s of a reply", Id, heard, reply.SpeechSeconds);
-            if (reply.CalledFunction) return;
+            if (reply.CalledFunction || answered) return;
             if (cut) _cut = new Cut(reply, reply.Said, Now);
             if (reply.Question?.Samples == null || !unheard && Since(reply.AcceptedAt) >= MergeWithin) return;
             turn.Merges = reply;

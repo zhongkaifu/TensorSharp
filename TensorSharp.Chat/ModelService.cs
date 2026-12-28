@@ -973,6 +973,11 @@ namespace TensorSharp.Server
             JudgeSpokenTurnAsync(string clipPath, string language, string lastReply, CancellationToken cancellationToken)
             => _generation.JudgeSpokenTurnAsync(clipPath, language, lastReply, cancellationToken);
 
+        /// <summary>What is said in <paramref name="clipPath"/>, as the loaded model writes it down
+        /// (<see cref="TensorSharp.Models.Audio.ISpeechTranscribingModel"/>).</summary>
+        internal virtual IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, CancellationToken cancellationToken)
+            => _generation.WriteDownSpeechAsync(clipPath, language, maxTokens, cancellationToken);
+
         /// <summary>True when the loaded model is a DiffusionGemma block-diffusion model, which is
         /// generated via an iterative denoising sampler instead of the autoregressive engine.</summary>
         public virtual bool IsDiffusionModel => _lifecycle.Model is DiffusionGemmaModel;

@@ -316,10 +316,11 @@ internal sealed partial class OpenAIRealtimeProtocol
         Field type = part.Object().Required("type");
         if (role == "assistant")
         {
-            // What the assistant said is read, not heard: the protocol gives its speech with its transcript.
-            return type.OneOf("output_text", "output_audio") == "output_text"
-                ? new RealtimeContent(RealtimeContentKind.OutputText) { Text = part.Required("text").Text() }
-                : new RealtimeContent(RealtimeContentKind.OutputAudio) { Text = part.Required("transcript").Text() };
+            // What the assistant said is read, not heard: the protocol gives its speech with its transcript. Microsoft.Extensions.AI
+            // sends its text as "input_text", like everyone's.
+            return type.OneOf("output_text", "output_audio", "input_text") == "output_audio"
+                ? new RealtimeContent(RealtimeContentKind.OutputAudio) { Text = part.Required("transcript").Text() }
+                : new RealtimeContent(RealtimeContentKind.OutputText) { Text = part.Required("text").Text() };
         }
         if (role == "system") type.OneOf("input_text");
         else if (type.Text() == "input_image") throw type.NotHere("The session takes speech and text, no pictures.");

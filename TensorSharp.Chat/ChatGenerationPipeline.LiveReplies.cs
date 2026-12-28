@@ -123,6 +123,24 @@ namespace TensorSharp.Server
             }
         }
 
+        /// <summary>What is said in a clip of speech, as the loaded model writes it down.</summary>
+        /// <param name="language">The language it is in (a code), or null: the model finds out.</param>
+        internal async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(clipPath);
+            ModelBase model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
+            if (model is not ISpeechTranscribingModel writer)
+                throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) does not write down what it hears.");
+            (string system, string text) = writer.TranscriptionPrompt(language);
+            var asked = new List<ChatMessage>();
+            if (!string.IsNullOrEmpty(system)) asked.Add(new ChatMessage { Role = "system", Content = system });
+            asked.Add(new ChatMessage { Role = "user", Content = text ?? "", AudioPaths = new List<string> { clipPath } });
+            using var session = new ChatSession();
+            await foreach (ChatStreamUpdate update in ChatStreamWithMetricsAsync(session, asked, maxTokens, cancellationToken, SamplingConfig.Greedy).ConfigureAwait(false))
+                if (!string.IsNullOrEmpty(update.Piece)) yield return update.Piece;
+        }
+
         /// <summary>Hold a reply that must call a function (any, or the one the client names) to that, where the model's calls have a
         /// grammar.</summary>
         private static SamplingConfig WithToolChoice(SamplingConfig sampling, ModelBase model, RealtimeReplyRequest request)

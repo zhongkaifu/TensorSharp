@@ -55,7 +55,7 @@ public sealed class OpenAIRealtimeAdapter
             return;
         }
 
-        var model = new HostedRealtimeModel(_svc, _options);
+        var model = new HostedRealtimeModel(_svc, _options, _logger);
         var protocol = new OpenAIRealtimeProtocol(model, name => HostedModelGuard.MatchesHostedFileRequest(name, _svc.LoadedModelPath, allowBareModelId: true),
             _options.SamplingDefaultsFor(_svc.Model), _logger);
         bool transcribes = ctx.Request.Query["intent"] == "transcription" && model.Transcribes;

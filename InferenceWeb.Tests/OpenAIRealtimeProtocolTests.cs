@@ -198,7 +198,7 @@ public sealed class OpenAIRealtimeProtocolTests
         Assert.Equal(3, written.Length);
         string item = written[0].GetProperty("item_id").GetString();
         Same($$"""{"type":"conversation.item.input_audio_transcription.delta","item_id":"{{item}}","content_index":0,"delta":"Hel"}""", written[0], "event_id");
-        Assert.InRange(written[2].GetProperty("usage").GetProperty("seconds").GetDouble(), 1.4, 1.6);
+        Assert.Equal(2, written[2].GetProperty("usage").GetProperty("seconds").GetInt32());   // 1.5 s: whole seconds are billed
         Same($$"""{"type":"conversation.item.input_audio_transcription.completed","item_id":"{{item}}","content_index":0,"transcript":"Hello."}""", written[2], "event_id", "usage");
 
         await using var listener = new Client(new ScriptedRealtimeModel { Transcribes = false });
@@ -226,7 +226,7 @@ public sealed class OpenAIRealtimeProtocolTests
     [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"message","role":"user"}}""", "missing_required_parameter", "item.content")]
     [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text"}]}}""", "missing_required_parameter", "item.content[0].text")]
     [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_image","image_url":"data:"}]}}""", "unsupported_parameter", "item.content[1].type")]
-    [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"message","role":"assistant","content":[{"type":"input_text","text":"a"}]}}""", "invalid_value", "item.content[0].type")]
+    [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"message","role":"assistant","content":[{"type":"input_audio","audio":"AAA="}]}}""", "invalid_value", "item.content[0].type")]
     [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"function_call","name":"f","call_id":"c","arguments":"[1]"}}""", "invalid_value", "item.arguments")]
     [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"function_call_output","output":"x"}}""", "missing_required_parameter", "item.call_id")]
     [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"function_call_output","call_id":"none","output":"x"}}""", "invalid_tool_call_id", "item.call_id")]
@@ -407,6 +407,10 @@ public sealed class OpenAIRealtimeProtocolTests
         Same("""{"type":"failed","error":{"type":"server_error","code":"server_error","message":"no memory"}}""", client.Received().Last().GetProperty("response").GetProperty("status_details"));
 
         Same("""{"type":"conversation.item.deleted","item_id":"hello"}""", Assert.Single(await client.Ask("""{"type":"conversation.item.delete","item_id":"hello"}""")), "event_id");
+        // Text of the assistant's under the name Microsoft.Extensions.AI gives it.
+        Same("""[{"type":"output_text","text":"Good day."}]""", (await client.Ask("""{"type":"conversation.item.create","item":{"id":"seed","type":"message","role":"assistant","content":[{"type":"input_text","text":"Good day."}]}}"""))[0]
+            .GetProperty("item").GetProperty("content"));
+        await client.Ask("""{"type":"conversation.item.delete","item_id":"seed"}""");
         // A call of the client's own, and the model's answer to it.
         await client.Ask("""{"type":"conversation.item.create","item":{"type":"function_call","call_id":"c1","name":"weather","arguments":"{\"city\":\"Bonn\"}"}}""");
         Same("""{"object":"realtime.item","type":"function_call_output","status":"completed","call_id":"c1","output":"sun"}""",

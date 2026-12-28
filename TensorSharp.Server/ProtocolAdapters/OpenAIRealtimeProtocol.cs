@@ -100,7 +100,8 @@ internal sealed partial class OpenAIRealtimeProtocol
                 yield return new
                 {
                     type = "conversation.item.input_audio_transcription.completed", event_id, item_id = e.ItemId, content_index = 0, transcript = e.Transcript,
-                    usage = new { type = "duration", seconds = Math.Round(e.AudioSeconds, 3) },
+                    // Whole seconds, as OpenAI counts them: its .NET client reads no others.
+                    usage = new { type = "duration", seconds = (int)Math.Ceiling(e.AudioSeconds) },
                 };
                 break;
             case RealtimeTranscriptFailed e:

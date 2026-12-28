@@ -35,6 +35,10 @@ namespace TensorSharp.Models.Audio
         /// <summary>What to ask with a clip of speech in <paramref name="language"/> (a code; null: not known): the system
         /// prompt, and the text of the user's message beside the clip ("" for none).</summary>
         (string System, string Text) TranscriptionPrompt(string language);
+
+        /// <summary>The languages (codes) in which the model understands speech but does not answer it well by ear: in a
+        /// conversation it is given what was said in them as the words it wrote down.</summary>
+        IReadOnlyList<string> LanguagesAnsweredFromWords => Array.Empty<string>();
     }
 
     public sealed class TranscriptionOptions

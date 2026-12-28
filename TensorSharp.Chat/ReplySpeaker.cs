@@ -200,7 +200,9 @@ namespace TensorSharp.Server
             {
                 if (_closed) return;
                 _segmenter?.Retract(text);
-                _speech?.Retract(text);
+                if (_speech == null) return;
+                if (_said.Length >= text.Length && _said.ToString(_said.Length - text.Length, text.Length) == text) _said.Length -= text.Length;
+                _speech.Retract(text);
             }
         }
 
