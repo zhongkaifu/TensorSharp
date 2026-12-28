@@ -613,7 +613,8 @@ public class StructuredOutputTests
     }
 
     /// <summary>A number comes back as the one that was written. Of <c>["integer", "number"]</c> the first refused 1.5 and made 1e300 the
-    /// highest integer of 64 bits, as did an integer with more digits than those hold.</summary>
+    /// highest integer of 64 bits, as did an integer with more digits than those hold. One with a fraction is no integer, however small a
+    /// part of it that is: 9007199254740992.5 went through as one, the fraction with it.</summary>
     [Theory]
     [InlineData("[\"integer\",\"number\"]", "1.5", "1.5")]
     [InlineData("[\"integer\",\"number\"]", "1e300", "1e300")]
@@ -621,7 +622,20 @@ public class StructuredOutputTests
     [InlineData("\"integer\"", "340282366920938463463374607431768211455", "340282366920938463463374607431768211455")]
     [InlineData("\"integer\"", "-1e20", "-1e20")]
     [InlineData("\"integer\"", "7.0", "7")]
+    [InlineData("\"integer\"", "6.9999999999999", "7")]
+    [InlineData("\"integer\"", "70e-1", "7")]
+    [InlineData("\"integer\"", "0.0e5", "0")]
+    [InlineData("\"integer\"", "9007199254740993.0", "9007199254740993")]
+    [InlineData("\"integer\"", "-9223372036854775806.0", "-9223372036854775806")]
+    [InlineData("\"integer\"", "12345678901234567890.0", "12345678901234567890.0")]
+    [InlineData("\"integer\"", "123456789012345678901234567890120e-1", "123456789012345678901234567890120e-1")]
+    [InlineData("\"integer\"", "1e400", "1e400")]
     [InlineData("\"integer\"", "1.5", null)]
+    [InlineData("\"integer\"", "4503599627370497.25", null)]
+    [InlineData("\"integer\"", "9007199254740992.5", null)]
+    [InlineData("\"integer\"", "-9007199254740992.5", null)]
+    [InlineData("\"integer\"", "12345678901234567890123456789012.5", null)]
+    [InlineData("\"integer\"", "123456789012345678901234567890125e-1", null)]
     public void ANumber_StaysTheOneThatWasWritten(string type, string number, string? kept)
     {
         StructuredOutputFormat format = StructuredOutputFormat.JsonSchema("s", "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":" + type

@@ -823,10 +823,11 @@ namespace TensorSharp.Runtime
                 return ctx.Refuse(path, $"expected {string.Join(" or ", types)}, not {TypeOf(value)}.");
             if (value.TryGetInt64(out _))
                 return new Fit(0, value);
-            if (!value.TryGetDouble(out double number) || Math.Abs(number - Math.Round(number)) >= 1e-9)
-                return ctx.Refuse(path, "expected an integer.");
-            // (Beyond 2^53 a double is not the number that was written.)
-            return new Fit(0, Math.Abs(number) < 1L << 53 ? JsonSerializer.SerializeToElement((long)Math.Round(number)) : value);
+            // (What rounding left of one, 6.9999999999999, is that one. A decimal has the digits for that; a double has no room for the fraction
+            // of 9007199254740992.5.)
+            if (value.TryGetDecimal(out decimal number) && Math.Abs(number) < long.MaxValue && Math.Abs(number - Math.Round(number)) < 1e-9m)
+                return new Fit(0, JsonSerializer.SerializeToElement((long)Math.Round(number)));
+            return JsonText.IsWhole(value) ? new Fit(0, value) : ctx.Refuse(path, "expected an integer.");
         }
 
         private static string TypeOf(JsonElement value) => value.ValueKind switch

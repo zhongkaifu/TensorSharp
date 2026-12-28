@@ -10,6 +10,7 @@
 
 using System;
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 
@@ -50,6 +51,31 @@ namespace TensorSharp.Runtime
         private static int EscapedUnit(string json, int at) =>
             at + 6 <= json.Length && json[at] == '\\' && json[at + 1] == 'u'
                 && ushort.TryParse(json.AsSpan(at + 2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit) ? unit : -1;
+
+        /// <summary>A number's value as text, the same for every way to write it (1, 1.0 and 10e-1) and by all its digits: a double keeps
+        /// 15 to 17 of them, so that 9007199254740992.5 reads as a whole number and 9007199254740993 as the one before it.</summary>
+        internal static string ValueOf(JsonElement number)
+        {
+            (string digits, BigInteger power) = DigitsOf(number);
+            return $"{digits}e{power}";
+        }
+
+        /// <summary>Whether a number is whole, by all its digits.</summary>
+        internal static bool IsWhole(JsonElement number) => DigitsOf(number).Power.Sign >= 0;
+
+        /// <summary>The digits of a number between the zeros at either end, with its sign, and the power of ten of the last one.</summary>
+        private static (string Digits, BigInteger Power) DigitsOf(JsonElement number)
+        {
+            string text = number.GetRawText();
+            int exponent = text.AsSpan().IndexOfAny('e', 'E');
+            string mantissa = exponent < 0 ? text : text[..exponent];
+            int point = mantissa.IndexOf('.');
+            string digits = (point < 0 ? mantissa : mantissa.Remove(point, 1)).TrimStart('-', '0'), kept = digits.TrimEnd('0');
+            if (kept.Length == 0) return ("0", 0);
+            BigInteger power = digits.Length - kept.Length - (point < 0 ? 0 : mantissa.Length - point - 1);
+            if (exponent >= 0) power += BigInteger.Parse(text.AsSpan(exponent + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+            return (text[0] == '-' ? "-" + kept : kept, power);
+        }
 
         internal static StringBuilder Write(StringBuilder text, string value)
         {

@@ -408,7 +408,7 @@ ws     ::= [ \t\n]{0,20}
 
                 // (1 and 1.0 are one value.)
                 static string TextOf(JsonElement value) =>
-                    value.ValueKind == JsonValueKind.Number ? value.GetDouble().ToString("R", CultureInfo.InvariantCulture) : JsonText.Of(value);
+                    value.ValueKind == JsonValueKind.Number ? JsonText.ValueOf(value) : JsonText.Of(value);
             }
 
             /// <summary>Adds the schemas that hold together where this one does: what it refers to, and the parts of its <c>allOf</c>. False where
@@ -669,7 +669,7 @@ ws     ::= [ \t\n]{0,20}
                 {
                     "string" => value.ValueKind == JsonValueKind.String,
                     "number" => value.ValueKind == JsonValueKind.Number,
-                    "integer" => value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out double number) && number == Math.Floor(number),
+                    "integer" => value.ValueKind == JsonValueKind.Number && JsonText.IsWhole(value),
                     "boolean" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
                     "null" => value.ValueKind == JsonValueKind.Null,
                     "object" => value.ValueKind == JsonValueKind.Object,
