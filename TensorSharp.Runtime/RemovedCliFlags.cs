@@ -573,6 +573,15 @@ namespace TensorSharp.Runtime
             ("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS",
                 "prompt steps on ggml_cuda always take their causal masks as patterns the device fills, with the bits the host had "
                 + "filled and uploaded; the switch was removed."),
+            // (2026-12-27: the prompt kernels of ggml_metal had a switch each.)
+            ("TS_METAL_HC_PROMPT", PartOfMetalStepKernels("a prompt's hyper-connections are", 4)),
+            ("TS_METAL_HC_READ", PartOfMetalStepKernels("a prompt's hyper-connections are", 4)),
+            ("TS_METAL_QSA_ATTN_MM", PartOfMetalStepKernels("a prompt's attention on the Metal 4 tensor API is", 128)),
+            ("TS_METAL_QSA_SELECT", PartOfMetalStepKernels("the choice of a QSA layer's cells is", 256)),
+            ("TS_METAL_PROMPT_OPS_MIN_ROWS",
+                "every step of more than 16 rows takes the prompt kernels of ggml_metal; the number of rows is no setting any more."),
+            ("TS_TOKEN_SAMPLER_SIMD",
+                "the sampler always reads a row of logits in blocks with vector instructions; there is nothing to turn on."),
             ("TS_SCHED_PREFILL_FCFS", PromptOrderSwitchRemoved),
             ("TS_SCHED_MIXED_PREFILL_FCFS", PromptOrderSwitchRemoved),
             ("TS_SCHED_MIXED_STEP",
@@ -1065,6 +1074,9 @@ namespace TensorSharp.Runtime
         private const string MuseGlimmerTraceRemoved =
             "the legacy Muse-Glimmer graph that wrote the layer trace was removed; eng/validation/MuseGlimmerKvGrowProbe "
             + "compares logits (--logits-ref) and TS_GGML_NODE_PROFILE profiles the runtime's GGML programs.";
+
+        private static string PartOfMetalStepKernels(string what, int part)
+            => $"{what} part {part} of TS_METAL_STEP_KERNELS (a mask; {511 - part} leaves this part to ggml-metal's kernels, 0 every one).";
 
         private const string PerModelBatchedRemoved =
             "--no-continuous-batching (TS_SCHED_DISABLE_BATCHED=1) forces the per-sequence path for every model.";
