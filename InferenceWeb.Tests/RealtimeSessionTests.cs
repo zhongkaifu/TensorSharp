@@ -1,0 +1,944 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Text.Json;
+using TensorSharp.Models;
+using TensorSharp.Models.Audio;
+using TensorSharp.Runtime;
+using TensorSharp.Server.Realtime;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// The engine of a live conversation without a model or a wire: the user's audio comes in as it is recorded, the model's answers
+/// are the test's, and what the client is told is compared. Times are those of the audio; nothing sleeps.
+/// </summary>
+public sealed class RealtimeSessionTests
+{
+    private const string Counting = "One, two, three, four, five, six, seven, eight.";
+
+    // What a turn of the user's is told as, and what a spoken reply is.
+    private static readonly string[] s_turn = { "SpeechStarted", "SpeechStopped", "AudioCommitted", "ItemAdded", "ItemDone" };
+
+    private static readonly string[] s_spoken =
+    {
+        "ResponseCreated", "OutputItemAdded", "ItemAdded", "PartAdded", "TextDelta", "AudioDelta", "AudioDone", "TextDone", "PartDone", "OutputItemDone", "ItemDone",
+        "ResponseDone",
+    };
+
+    private static RealtimeTalk Judged(RealtimeSessionOptions options = null, bool hears = false)
+        => new(options, new ScriptedRealtimeModel { TurnPolicy = ScriptedRealtimeModel.Judge, HearsItsReplies = hears });
+
+    private static RealtimeSessionOptions Manual => new() { TurnDetection = null };
+
+    private static RealtimeItem Typed(string text, string id = null)
+        => new() { Id = id, Role = "user", Content = new[] { new RealtimeContent(RealtimeContentKind.InputText) { Text = text } } };
+
+    private static string TextOf(RealtimeResponse response) => response.Output.Single(item => item.Kind == RealtimeItemKind.Message).Content.Single().Text;
+
+    // ================================================================ a turn and its answer
+
+    [Fact]
+    public async Task ATurnThatSilenceEndsIsAnswered()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Pause(0.5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Hello ").Speak(0.5).Say("there. ").Speak(0.5).End(prompt: 120, reused: 50, tokens: 9, frames: 13);
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+
+        Assert.Equal(new[] { "SessionChanged" }.Concat(s_turn).Concat(new[]
+        {
+            "ResponseCreated", "OutputItemAdded", "ItemAdded", "PartAdded", "TextDelta", "AudioDelta", "TextDelta", "AudioDelta", "AudioDone", "TextDone",
+            "PartDone", "OutputItemDone", "ItemDone", "ResponseDone",
+        }), talk.Kinds());
+
+        // The turn has 0.4 s from before the speech was known for it, and ends with the silence that ended it.
+        var started = talk.Told.OfType<RealtimeSpeechStarted>().Single();
+        var stopped = talk.Told.OfType<RealtimeSpeechStopped>().Single();
+        Assert.InRange(started.AudioStartMs, 180, 240);
+        Assert.InRange(stopped.AudioEndMs, 1980, 2040);
+        Assert.Equal(new[] { "user <1.4s>" }, reply.Heard);
+
+        // One id for the turn from its first sound on, and one for the reply's message.
+        string question = started.ItemId;
+        Assert.Equal(question, stopped.ItemId);
+        Assert.Equal((null, question), Assert.Single(talk.Told.OfType<RealtimeAudioCommitted>().Select(e => (e.PreviousItemId, e.ItemId))));
+        RealtimeItemAdded[] added = talk.Told.OfType<RealtimeItemAdded>().ToArray();
+        Assert.Equal(new[] { (null, question, "user"), (question, added[1].Item.Id, "assistant") }, added.Select(e => (e.PreviousItemId, e.Item.Id, e.Item.Role)));
+        Assert.Equal(RealtimeItemStatus.InProgress, added[1].Item.Status);
+        Assert.Empty(added[1].Item.Content);
+
+        Assert.Equal(new[] { "Hello", " there." }, talk.Told.OfType<RealtimeTextDelta>().Select(e => e.Delta));
+        Assert.All(talk.Told.OfType<RealtimeTextDelta>(), e => Assert.True(e.Speech));
+        Assert.Equal("Hello there.", talk.Told.OfType<RealtimeTextDone>().Single().Text);
+        Assert.Equal(24000 * 2, talk.Told.OfType<RealtimeAudioDelta>().Sum(e => e.Audio.Length));
+        Assert.All(talk.Told.OfType<RealtimeAudioDelta>(), e => Assert.Equal((done.Id, 0, added[1].Item.Id), (e.ResponseId, e.OutputIndex, e.ItemId)));
+
+        Assert.Equal(RealtimeResponseStatus.Completed, done.Status);
+        Assert.Equal(new RealtimeUsage(120, 50, 9, 13), done.Usage);
+        Assert.Equal("one", done.Voice);
+        Assert.NotNull(done.ConversationId);
+        RealtimeItem message = Assert.Single(done.Output);
+        Assert.Equal((RealtimeItemStatus.Completed, "Hello there."), (message.Status, message.Content.Single().Text));
+        Assert.Equal(RealtimeContentKind.OutputAudio, message.Content.Single().Kind);
+        Assert.False(talk.Model.AskedForReply);
+        Assert.False(talk.Model.AskedAboutTurn);
+    }
+
+    [Fact]
+    public async Task TheNextTurnIsAnsweredFromTheWholeConversation()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "Be brief.", Voice = "two", MaxOutputTokens = 50 });
+        RealtimeResponse first = await talk.Exchange("Four seasons.", spoken: 0.5);
+        Assert.Equal(("two", 50), (first.Voice, first.MaxOutputTokens));
+        talk.Wait(5);
+        await talk.Speak(0.6);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        // The microphone was off between the turns: the second turn's audio begins with the end of the pause before.
+        Assert.Equal(new[] { "system: Be brief.", "user <1.1s>", "assistant: Four seasons.", "user <0.9s>" }, reply.Heard);
+        Assert.True(reply.Request.Speaks);
+        Assert.Equal(("two", 50, null, "en", null), (reply.Request.Voice, reply.Request.MaxTokens, reply.Request.Language, reply.Request.LikelyLanguage, reply.Request.Said));
+    }
+
+    [Fact]
+    public async Task AModelThatHearsItsRepliesIsGivenTheirSound()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { HearsItsReplies = true });
+        await talk.Exchange("Four seasons.", spoken: 1.5);
+        talk.Wait(5);
+        await talk.Speak(0.6);
+        await talk.Pause(0.7);
+        Assert.Equal(new[] { "user <1.1s>", "assistant <1.5s>", "user <0.9s>" }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Fact]
+    public async Task ATextSessionIsAnsweredInText()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Speaks = false });
+        RealtimeResponse done = await talk.Exchange("  Four seasons.");
+        Assert.Equal(new[] { "SessionChanged" }.Concat(s_turn).Concat(new[]
+        {
+            "ResponseCreated", "OutputItemAdded", "ItemAdded", "PartAdded", "TextDelta", "TextDone", "PartDone", "OutputItemDone", "ItemDone", "ResponseDone",
+        }), talk.Kinds());
+        Assert.Equal((RealtimeContentKind.OutputText, "Four seasons."), (done.Output.Single().Content.Single().Kind, TextOf(done)));
+        Assert.Null(done.Voice);
+        Assert.All(talk.Told.OfType<RealtimeTextDelta>(), e => Assert.False(e.Speech));
+    }
+
+    [Fact]
+    public async Task AReplyThatTheTokenLimitEndsIsIncomplete()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        (await talk.Model.NextReply()).Say("Once upon a").End("max_tokens");
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal((RealtimeResponseStatus.Incomplete, RealtimeItemStatus.Incomplete), (done.Status, done.Output.Single().Status));
+        Assert.NotNull(done.Usage);
+    }
+
+    [Fact]
+    public async Task AReplyThatBreaksIsToldAsFailedAndTheConversationGoesOn()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        (await talk.Model.NextReply()).Say("Once upon").Break(new InvalidOperationException("no more memory"));
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal((RealtimeResponseStatus.Failed, "no more memory"), (done.Status, done.Error));
+        Assert.Equal("Once upon", TextOf(done));
+        Assert.Null(done.Usage);
+        talk.Wait(5);
+        Assert.Equal(RealtimeResponseStatus.Completed, (await talk.Exchange("Again.")).Status);
+
+        // What an exception of the server's own says is not for the client.
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        (await talk.Model.NextReply()).Break(new IOException("/home/me/secret"));
+        done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal(RealtimeResponseStatus.Failed, done.Status);
+        Assert.DoesNotContain("secret", done.Error);
+    }
+
+    // ================================================================ a reply begun ahead of the end
+
+    [Fact]
+    public async Task AReplyBegunInAPauseThatIsNotTheEndIsNeverTold()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(0.8);
+        await talk.Pause(0.2);
+        ScriptedRealtimeModel.Reply early = await talk.Model.NextReply();
+        early.Say("Too early.").Speak(0.3);
+        await talk.Speak(0.8);
+        Assert.True(early.Stop.IsCancellationRequested);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <1.9s>" }, reply.Heard);
+        reply.Say("Now.").Speak(0.3).End();
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal("Now.", TextOf(done));
+        Assert.Equal(new[] { "SessionChanged" }.Concat(s_turn).Concat(s_spoken), talk.Kinds());
+    }
+
+    [Fact]
+    public async Task WhatWasMadeAheadIsToldOnceTheTurnIsOver()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(0.8);
+        await talk.Pause(0.2);
+        (await talk.Model.NextReply()).Say("All said.").Speak(0.3).End();
+        await talk.Pause(0.2);
+        Assert.Equal(new[] { "SessionChanged", "SpeechStarted" }, talk.Kinds());
+        await talk.Pause(0.3);
+        Assert.Equal("All said.", TextOf((await talk.Next<RealtimeResponseDone>()).Response));
+        Assert.Equal(new[] { "SessionChanged" }.Concat(s_turn).Concat(s_spoken), talk.Kinds());
+        Assert.False(talk.Model.AskedForReply);
+    }
+
+    [Fact]
+    public async Task ABurstOfNoiseIsNoTurnAndAShortWordGetsItsReplyWhenItIsOver()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(0.06);
+        await talk.Pause(1.0);
+        Assert.Equal(new[] { "SessionChanged" }, talk.Kinds());
+        // Too short to begin a reply before the turn is over.
+        await talk.Speak(0.2);
+        await talk.Pause(0.4);
+        Assert.False(talk.Model.AskedForReply);
+        await talk.Pause(0.2);
+        await talk.Next<RealtimeSpeechStopped>();
+        await talk.Model.NextReply();
+    }
+
+    // ================================================================ the model judges the turn
+
+    [Fact]
+    public async Task TheModelSaysWhenTheTurnIsOver()
+    {
+        await using RealtimeTalk talk = Judged();
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Question first = await talk.Model.NextQuestion();
+        Assert.Equal((null, null), (first.LastReply, first.Language));
+        Assert.InRange(first.Seconds, 1.18, 1.24);
+        first.Answer(0.5f);
+        await talk.Noted("is finished with P=0.50");
+        Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
+        await talk.Pause(0.2);
+        ScriptedRealtimeModel.Question second = await talk.Model.NextQuestion();
+        Assert.InRange(second.Seconds, 1.38, 1.44);
+        // Not enough for the first question, but for this one.
+        second.Answer(0.7f);
+        Assert.InRange((await talk.Next<RealtimeSpeechStopped>()).AudioEndMs, 1400, 1480);
+        (await talk.Model.NextReply()).Say("A joke, then.").End();
+        await talk.Next<RealtimeResponseDone>();
+
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Question third = await talk.Model.NextQuestion();
+        Assert.Equal(("A joke, then.", "en"), (third.LastReply, third.Language));
+    }
+
+    [Fact]
+    public async Task SpeakingOnWithdrawsTheQuestion()
+    {
+        await using RealtimeTalk talk = Judged();
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Question first = await talk.Model.NextQuestion();
+        await talk.Speak(0.5);
+        Assert.True(first.Stop.IsCancellationRequested);
+        // The next pause has its own questions, from the first on.
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Question second = await talk.Model.NextQuestion();
+        Assert.InRange(second.Seconds, 1.9, 2.0);
+        second.Answer(0.95f);
+        await talk.Next<RealtimeSpeechStopped>();
+        Assert.Single(talk.Told.OfType<RealtimeSpeechStarted>());
+    }
+
+    [Fact]
+    public async Task SilenceEndsATurnThatTheModelTakesForUnfinishedOrCannotJudge()
+    {
+        await using RealtimeTalk talk = Judged();
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.1f);
+        await talk.Noted("is finished with P=0.10");
+        await talk.Pause(0.2);
+        (await talk.Model.NextQuestion()).Answered.SetException(new InvalidOperationException("the ear is off"));
+        await talk.Noted("could not be asked about the user's turn: the ear is off");
+        await talk.Pause(0.4);
+        (await talk.Model.NextQuestion()).Answer(0.2f);
+        await talk.Noted("is finished with P=0.20");
+        await talk.Pause(0.24);
+        Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
+        await talk.Pause(0.2);
+        Assert.InRange(talk.Told.OfType<RealtimeSpeechStopped>().Single().AudioEndMs, 2180, 2260);
+    }
+
+    [Fact]
+    public async Task AFileSentAtOnceWaitsForTheModelsAnswers()
+    {
+        await using RealtimeTalk talk = Judged();
+        talk.Session.AppendAudio(new[] { (1.0, 0.3f), (0.6, 0f), (1.0, 0.3f), (1.5, 0f) }.SelectMany(part => talk.Encoded(part.Item1, part.Item2)).ToArray());
+        ScriptedRealtimeModel.Question first = await talk.Model.NextQuestion();
+        await talk.Settle();
+        Assert.InRange(first.Seconds, 1.18, 1.22);
+        // The rest has come, and is not listened to before the answer.
+        Assert.Equal(new[] { "SessionChanged", "SpeechStarted" }, talk.Kinds());
+        ScriptedRealtimeModel.Reply early = await talk.Model.NextReply();
+        first.Answer(0.95f);
+        Assert.InRange((await talk.Next<RealtimeSpeechStopped>()).AudioEndMs, 1180, 1220);
+        // The user goes on 0.4 s later in their audio: it was one turn, and the reply to its first part is void.
+        RealtimeResponse void_ = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal((RealtimeResponseStatus.Cancelled, true), (void_.Status, void_.UserSpoke));
+        Assert.True(early.Stop.IsCancellationRequested);
+        ScriptedRealtimeModel.Question second = await talk.Model.NextQuestion();
+        Assert.InRange(second.Seconds, 2.6, 2.8);
+        second.Answer(0.95f);
+        await talk.Next<RealtimeSpeechStopped>();
+        Assert.Equal(new[] { "user <2.6s>" }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Fact]
+    public async Task APlainSilenceIsTheClientsToAskFor()
+    {
+        await using RealtimeTalk talk = Judged(new RealtimeSessionOptions
+        {
+            TurnDetection = new RealtimeTurnDetection { AsksModel = false, Silence = TimeSpan.FromSeconds(0.9), Prefix = TimeSpan.Zero },
+        });
+        await talk.Pause(0.5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.8);
+        Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
+        await talk.Pause(0.2);
+        Assert.InRange(talk.Told.OfType<RealtimeSpeechStopped>().Single().AudioEndMs, 2380, 2440);
+        Assert.InRange(talk.Told.OfType<RealtimeSpeechStarted>().Single().AudioStartMs, 480, 520);
+        Assert.False(talk.Model.AskedAboutTurn);
+    }
+
+    // ================================================================ the user speaks over a reply
+
+    [Fact]
+    public async Task TheUserStopsAReplyAndOnlyWhatTheyHeardWasSaid()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(2.54);
+        await talk.Speak(0.8);
+        Assert.True(reply.Stop.IsCancellationRequested);
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal((RealtimeResponseStatus.Cancelled, true, null), (done.Status, done.UserSpoke, done.Usage));
+        Assert.Equal((RealtimeItemStatus.Incomplete, Counting), (done.Output.Single().Status, TextOf(done)));
+
+        // 2.4 of about 5.4 seconds: up to "four".
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply next = await talk.Model.NextReply();
+        Assert.Equal("assistant: One, two, three, four [cut]", next.Heard[1]);
+        Assert.Equal(3, next.Heard.Length);
+        // The stop is told before the item of the turn that caused it.
+        string[] kinds = talk.Kinds();
+        Assert.True(Array.IndexOf(kinds, "ResponseDone") > Array.LastIndexOf(kinds, "SpeechStarted"));
+    }
+
+    [Fact]
+    public async Task AReplyMadeWholeStillPlaysAndIsCutWhereTheUserSpoke()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { HearsItsReplies = true });
+        await talk.Exchange(Counting, spoken: 4);
+        await talk.Pause(2.54);
+        await talk.Speak(0.8);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply next = await talk.Model.NextReply();
+        Assert.Equal("assistant <2.4s>", next.Heard[1]);
+        // It was told as completed, and stays so: only the model's view of it changes.
+        Assert.Equal(RealtimeResponseStatus.Completed, talk.Told.OfType<RealtimeResponseDone>().Single().Response.Status);
+    }
+
+    [Fact]
+    public async Task AReplyHeardToItsEndStays()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { HearsItsReplies = true });
+        await talk.Exchange(Counting, spoken: 2);
+        await talk.Pause(3);
+        await talk.Speak(0.8);
+        await talk.Pause(0.6);
+        Assert.Equal("assistant <2.0s>", (await talk.Model.NextReply()).Heard[1]);
+    }
+
+    [Fact]
+    public async Task AUserWhoGoesOnBeforeTheReplyIsHeardIsStillInTheirTurn()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply early = await talk.Model.NextReply();
+        early.Say("Well");
+        await talk.Next<RealtimeTextDelta>();
+        await talk.Speak(0.8);
+        Assert.Equal((RealtimeResponseStatus.Cancelled, true), ((await talk.Next<RealtimeResponseDone>()).Response is var r ? (r.Status, r.UserSpoke) : default));
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        // Both parts as one turn, and nothing of the reply to the first.
+        Assert.Equal(new[] { "user <2.1s>" }, reply.Heard);
+        reply.Say("I see.").End();
+        await talk.Next<RealtimeResponseDone>();
+        talk.Wait(5);
+        await talk.Speak(0.6);
+        await talk.Pause(0.6);
+        Assert.Equal(new[] { "user <2.1s>", "assistant: I see.", "user <0.8s>" }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Fact]
+    public async Task AReplyThatMayNotBeInterruptedGoesOnAndTheTurnIsAnsweredAfterIt()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { TurnDetection = new RealtimeTurnDetection { Interrupts = false } });
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(1);
+        await talk.Speak(0.8);
+        await talk.Pause(0.6);
+        Assert.False(reply.Stop.IsCancellationRequested);
+        Assert.False(talk.Model.AskedForReply);
+        reply.End();
+        Assert.Equal(RealtimeResponseStatus.Completed, (await talk.Next<RealtimeResponseDone>()).Response.Status);
+        Assert.Equal("assistant: " + Counting, (await talk.Model.NextReply()).Heard[1]);
+    }
+
+    [Fact]
+    public async Task AHumDoesNotTakeTheTurnAndTheReplyGoesOn()
+    {
+        await using RealtimeTalk talk = Judged();
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(2.54);
+        await talk.Speak(0.3);
+        Assert.True(reply.Stop.IsCancellationRequested);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.1f, backchannel: 0.8f);
+        await talk.Noted("only hummed");
+
+        ScriptedRealtimeModel.Reply rest = await talk.Model.NextReply();
+        while (rest.Request.Said == null) rest = await talk.Model.NextReply();        // the one begun in the pause of the hum
+        Assert.Equal("One, two, three, four", rest.Request.Said);
+        Assert.Equal(new[] { "user <1.1s>" }, rest.Heard);
+        rest.Say(", five.").Speak(1).End();
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>(e => e.Response.Status == RealtimeResponseStatus.Completed)).Response;
+        Assert.Equal(", five.", TextOf(done));
+
+        // To the model it was one reply, and the hum was nothing.
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Question question = await talk.Model.NextQuestion();
+        Assert.Equal("One, two, three, four, five.", question.LastReply);
+        Assert.Equal(new[] { "user <1.1s>", "assistant: One, two, three, four, five." }, (await talk.Model.NextReply()).Heard[..2]);
+    }
+
+    // ================================================================ functions
+
+    [Fact]
+    public async Task AFunctionIsToldAtOnceAndItsResultIsAnsweredWhenTheReplyIsOver()
+    {
+        var weather = new ToolFunction { Name = "weather" };
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Tools = new[] { weather } });
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(("weather", "auto"), (reply.Request.Tools.Single().Name, reply.Request.ToolChoice));
+        reply.Say("One moment.").Speak(0.5).Call("weather", new() { ["city"] = "上海", ["days"] = 2 });
+        RealtimeOutputItemDone called = await talk.Next<RealtimeOutputItemDone>();
+        Assert.Equal((1, RealtimeItemKind.FunctionCall, "weather", RealtimeItemStatus.Completed), (called.OutputIndex, called.Item.Kind, called.Item.Name, called.Item.Status));
+        Assert.Equal("""{"city":"上海","days":2}""", called.Item.Arguments);
+        Assert.Equal(called.Item.CallId, talk.Told.OfType<RealtimeArguments>().Single().Call.CallId);
+
+        // The client answers at once, before the words before the call are spoken: it waits for them.
+        talk.Session.CreateItem(new RealtimeItem { Kind = RealtimeItemKind.FunctionCallOutput, CallId = called.Item.CallId, Output = "rain" });
+        talk.Session.CreateResponse(null);
+        await talk.Settle();
+        Assert.False(talk.Model.AskedForReply);
+        Assert.Empty(talk.Told.OfType<RealtimeError>());
+        reply.Speak(0.5).End();
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal(new[] { RealtimeItemKind.Message, RealtimeItemKind.FunctionCall }, done.Output.Select(item => item.Kind));
+        ScriptedRealtimeModel.Reply answer = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <1.1s>", "assistant: One moment. calls weather(city=上海, days=2)", "tool: rain" }, answer.Heard);
+        answer.Say("It rains.").End();
+        Assert.Equal("It rains.", TextOf((await talk.Next<RealtimeResponseDone>()).Response));
+    }
+
+    [Fact]
+    public async Task AResultThatWaitsWhileTheUserSpeaksIsAnsweredWithTheirTurn()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Tools = new[] { new ToolFunction { Name = "weather" } } });
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        (await talk.Model.NextReply()).Call("weather").End();
+        string call = (await talk.Next<RealtimeOutputItemDone>()).Item.CallId;
+        await talk.Next<RealtimeResponseDone>();
+        talk.Wait(3);
+        await talk.Speak(0.8);
+        talk.Session.CreateItem(new RealtimeItem { Kind = RealtimeItemKind.FunctionCallOutput, CallId = call, Output = "rain" });
+        talk.Session.CreateResponse(null);
+        await talk.Settle();
+        Assert.False(talk.Model.AskedForReply);
+        await talk.Pause(0.6);
+        // One reply, to both.
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <1.1s>", "assistant calls weather()", "tool: rain" }, reply.Heard[..3]);
+        Assert.StartsWith("user <", reply.Heard[3]);
+        reply.Say("Rain.").End();
+        await talk.Next<RealtimeResponseDone>();
+        await talk.Settle();
+        Assert.False(talk.Model.AskedForReply);
+    }
+
+    [Fact]
+    public async Task ACallOfNoFunctionIsNotTold()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Tools = new[] { new ToolFunction { Name = "weather" } } });
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Updates.Writer.TryWrite(TensorSharp.Server.ChatStreamUpdate.Parsed("", "", new[] { new ToolCall { Name = "weather", ParseError = "no JSON" } }));
+        reply.Say("Hm.").End();
+        Assert.Equal(RealtimeItemKind.Message, Assert.Single((await talk.Next<RealtimeResponseDone>()).Response.Output).Kind);
+        // The next request is not one that a function's result asked for.
+        talk.Session.CreateItem(new RealtimeItem { Kind = RealtimeItemKind.FunctionCallOutput, CallId = "call_1", Output = "rain" });
+        Assert.Equal("invalid_tool_call_id", (await talk.Next<RealtimeError>()).Code);
+    }
+
+    // ================================================================ the client says when
+
+    [Fact]
+    public async Task TheClientCommitsTheAudioAndAsksForTheReply()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        talk.Session.CommitAudio("event_1");
+        RealtimeError empty = await talk.Next<RealtimeError>();
+        Assert.Equal(("input_audio_buffer_commit_empty", "event_1", false), (empty.Code, empty.ClientEventId, empty.Server));
+        await talk.Pause(0.2);
+        await talk.Speak(1.0);
+        await talk.Pause(1.0);
+        talk.Session.CommitAudio();
+        await talk.Settle();
+        Assert.False(talk.Model.AskedForReply);
+        Assert.Equal(new[] { "SessionChanged", "Error", "AudioCommitted", "ItemAdded", "ItemDone" }, talk.Kinds());
+        talk.Session.CreateResponse(null);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <2.2s>" }, reply.Heard);
+        reply.Say("Yes.").Speak(0.2).End();
+        await talk.Next<RealtimeResponseDone>();
+        Assert.Equal(s_spoken, talk.Kinds()[5..]);
+    }
+
+    [Fact]
+    public async Task AClearedBufferIsEmpty()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        await talk.Speak(1.0);
+        talk.Session.ClearAudio();
+        talk.Session.CommitAudio();
+        await talk.Settle();
+        Assert.Equal(new[] { "SessionChanged", "AudioCleared", "Error" }, talk.Kinds());
+
+        // An open turn is forgotten with its audio.
+        await using var live = new RealtimeTalk();
+        await live.Speak(1.0);
+        await live.Pause(0.2);
+        ScriptedRealtimeModel.Reply early = await live.Model.NextReply();
+        live.Session.ClearAudio();
+        await live.Pause(1.0);
+        Assert.Equal(new[] { "SessionChanged", "SpeechStarted", "AudioCleared" }, live.Kinds());
+        Assert.True(early.Stop.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ACommitInTheMiddleOfATurnEndsIt()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { TurnDetection = new RealtimeTurnDetection { Responds = false } });
+        await talk.Speak(1.0);
+        talk.Session.CommitAudio();
+        await talk.Pause(1.0);
+        Assert.Equal(new[] { "SessionChanged" }.Concat(s_turn), talk.Kinds());
+        // The session finds the turns, and leaves the replies to the client.
+        await talk.Speak(1.0);
+        await talk.Pause(1.0);
+        Assert.Equal(2, talk.Told.OfType<RealtimeAudioCommitted>().Count());
+        Assert.False(talk.Model.AskedForReply);
+        talk.Session.CreateResponse(null);
+        Assert.Equal(2, (await talk.Model.NextReply()).Heard.Length);
+    }
+
+    [Fact]
+    public async Task OneResponseAtATimeIsMadeInTheConversation()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        talk.Session.CreateResponse(null, "event_0");
+        RealtimeError nothing = await talk.Next<RealtimeError>();
+        Assert.Equal(("invalid_value", "event_0"), (nothing.Code, nothing.ClientEventId));
+
+        talk.Session.CreateItem(Typed("Hello!"));
+        talk.Session.CreateResponse(new RealtimeResponseOptions { Speaks = false, Instructions = "Sing.", Metadata = new Dictionary<string, string> { ["a"] = "b" }, MaxOutputTokens = 9 });
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "system: Sing.", "user: Hello!" }, reply.Heard);
+        Assert.Equal((false, 9), (reply.Request.Speaks, reply.Request.MaxTokens));
+        RealtimeResponse created = (await talk.Next<RealtimeResponseCreated>()).Response;
+        Assert.Equal((RealtimeResponseStatus.InProgress, "b", 9), (created.Status, created.Metadata["a"], created.MaxOutputTokens));
+        talk.Session.CreateResponse(null, "event_1");
+        RealtimeError busy = await talk.Next<RealtimeError>();
+        Assert.Equal(("conversation_already_has_active_response", "event_1"), (busy.Code, busy.ClientEventId));
+        Assert.Contains(created.Id, busy.Message);
+
+        reply.Say("La la");
+        await talk.Next<RealtimeTextDelta>();
+        talk.Session.CancelResponse(created.Id);
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal((RealtimeResponseStatus.Cancelled, false, "La la"), (done.Status, done.UserSpoke, TextOf(done)));
+        Assert.True(reply.Stop.IsCancellationRequested);
+        talk.Session.CancelResponse(null, "event_2");
+        Assert.Equal(("response_cancel_not_active", "event_2"), (await talk.Next<RealtimeError>()) is var e ? (e.Code, e.ClientEventId) : default);
+
+        // A text that was read as it came was read.
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "user: Hello!", "assistant: La la [cut]" }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Fact]
+    public async Task ResponsesOutsideTheConversationAreMadeBesideIt()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        talk.Session.CreateItem(Typed("Hello!", "item_hello"));
+        talk.Session.CreateResponse(null);
+        ScriptedRealtimeModel.Reply answer = await talk.Model.NextReply();
+        talk.Session.CreateResponse(new RealtimeResponseOptions
+        {
+            InConversation = false, Speaks = false, Instructions = "Classify.", Input = new[] { new RealtimeItem { Id = "item_hello", Kind = RealtimeItemKind.Reference }, Typed("Which topic?") },
+        });
+        ScriptedRealtimeModel.Reply beside = await talk.Model.NextReply();
+        Assert.Equal(new[] { "system: Classify.", "user: Hello!", "user: Which topic?" }, beside.Heard);
+        beside.Say("Greeting").End();
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Null(done.ConversationId);
+        Assert.Equal("Greeting", TextOf(done));
+        // Its item is no item of the conversation.
+        Assert.DoesNotContain(talk.Told.OfType<RealtimeItemAdded>(), e => e.Item.Id == done.Output.Single().Id);
+        answer.Say("Hi!").End();
+        Assert.Equal("Hi!", TextOf((await talk.Next<RealtimeResponseDone>()).Response));
+
+        for (int i = 0; i < 5; i++) talk.Session.CreateResponse(new RealtimeResponseOptions { InConversation = false }, $"event_{i}");
+        Assert.Equal(("too_many_responses", "event_4"), (await talk.Next<RealtimeError>()) is var e ? (e.Code, e.ClientEventId) : default);
+        ScriptedRealtimeModel.Reply one = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user: Hello!", "assistant: Hi!" }, one.Heard);
+        talk.Session.CreateResponse(new RealtimeResponseOptions { Input = new[] { new RealtimeItem { Id = "item_none", Kind = RealtimeItemKind.Reference } } });
+        Assert.Equal("item_reference_invalid_item_id", (await talk.Next<RealtimeError>()).Code);
+    }
+
+    // ================================================================ the conversation's items
+
+    [Fact]
+    public async Task ItemsAreInsertedRetrievedAndDeleted()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        talk.Session.CreateItem(Typed("second", "b"));
+        talk.Session.CreateItem(Typed("first", "a"), "root");
+        talk.Session.CreateItem(Typed("fourth", "d"));
+        talk.Session.CreateItem(Typed("third", "c"), "b");
+        talk.Session.CreateItem(new RealtimeItem { Id = "s", Role = "system", Content = new[] { new RealtimeContent(RealtimeContentKind.InputText) { Text = "Note." } } });
+        await talk.Settle();
+        Assert.Equal(new[] { (null, "b"), (null, "a"), ("b", "d"), ("b", "c"), ("d", "s") }, talk.Told.OfType<RealtimeItemAdded>().Select(e => (e.PreviousItemId, e.Item.Id)));
+
+        talk.Session.CreateItem(Typed("again", "a"), eventId: "x1");
+        talk.Session.CreateItem(Typed("where", "e"), "nowhere", "x2");
+        talk.Session.DeleteItem("nowhere", "x3");
+        talk.Session.RetrieveItem("nowhere", "x4");
+        await talk.Settle();
+        Assert.Equal(new[]
+        {
+            ("item_create_invalid_item_id", "x1"), ("item_create_invalid_item_id", "x2"), ("item_delete_invalid_item_id", "x3"), ("item_retrieve_invalid_item_id", "x4"),
+        }, talk.Told.OfType<RealtimeError>().Select(e => (e.Code, e.ClientEventId)));
+
+        talk.Session.DeleteItem("c");
+        talk.Session.RetrieveItem("a");
+        await talk.Settle();
+        Assert.Equal("c", talk.Told.OfType<RealtimeItemDeleted>().Single().ItemId);
+        Assert.Equal("first", talk.Told.OfType<RealtimeItemRetrieved>().Single().Item.Content.Single().Text);
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "user: first", "user: second", "user: fourth", "system: Note." }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Fact]
+    public async Task ASpokenItemComesBackWithItsSound()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        byte[] sound = talk.Encoded(1.0, 0.3f);
+        talk.Session.CreateItem(new RealtimeItem
+        {
+            Id = "heard", Role = "user", Content = new[] { new RealtimeContent(RealtimeContentKind.InputAudio) { Audio = sound }, new RealtimeContent(RealtimeContentKind.InputText) { Text = "What is it?" } },
+        });
+        talk.Session.RetrieveItem("heard");
+        RealtimeItem item = (await talk.Next<RealtimeItemRetrieved>()).Item;
+        Assert.Null(talk.Told.OfType<RealtimeItemAdded>().Single().Item.Content[0].Audio);
+        Assert.Equal(sound.Length, item.Content[0].Audio.Length);
+        // Through the model's rate and back: the same tone, a little filtered.
+        float[] there = RealtimeAudio.Decode(RealtimeAudioEncoding.Pcm16, item.Content[0].Audio), here = RealtimeAudio.Decode(RealtimeAudioEncoding.Pcm16, sound);
+        Assert.All(Enumerable.Range(2000, here.Length - 4000), i => Assert.InRange(there[i] - here[i], -0.01f, 0.01f));
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "user <1.0s>: What is it?" }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Fact]
+    public async Task TheClientSaysHowMuchOfAReplyWasHeard()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { HearsItsReplies = true });
+        RealtimeResponse done = await talk.Exchange(Counting, spoken: 4);
+        string message = done.Output.Single().Id, user = talk.Told.OfType<RealtimeItemAdded>().First().Item.Id;
+        talk.Session.TruncateItem(message, 4500, "x1");
+        talk.Session.TruncateItem(message, -1, "x2");
+        talk.Session.TruncateItem(user, 100, "x3");
+        talk.Session.TruncateItem(message, 1500);
+        talk.Session.RetrieveItem(message);
+        RealtimeItem item = (await talk.Next<RealtimeItemRetrieved>()).Item;
+        Assert.Equal(new[] { ("invalid_value", "x1"), ("invalid_value", "x2"), ("item_truncate_invalid_item_id", "x3") },
+            talk.Told.OfType<RealtimeError>().Select(e => (e.Code, e.ClientEventId)));
+        Assert.Equal((message, 1500), talk.Told.OfType<RealtimeItemTruncated>().Single() is var t ? (t.ItemId, t.AudioEndMs) : default);
+        // 1.5 of 4 seconds, by the length of the words.
+        Assert.Equal("One, two, three,", item.Content.Single().Text);
+        Assert.Equal(1.5 * 48000, item.Content.Single().Audio.Length);
+        talk.Wait(5);
+        await talk.Speak(0.6);
+        await talk.Pause(0.7);
+        Assert.Equal("assistant <1.5s>", (await talk.Model.NextReply()).Heard[1]);
+    }
+
+    [Fact]
+    public async Task OldTurnsLeaveTheModelsView()
+    {
+        await using RealtimeTalk talk = Judged();
+        for (int i = 1; i <= 5; i++)
+        {
+            await talk.Speak(1.0);
+            await talk.Pause(0.26);
+            (await talk.Model.NextQuestion()).Answer(0.95f);
+            ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+            // Three turns before the present one are what the model was tuned with; in the fourth's place two are left.
+            Assert.Equal(new[] { 1, 3, 5, 7, 5 }[i - 1], reply.Heard.Length);
+            if (i == 5) Assert.Equal("assistant: Reply 3.", reply.Heard[1]);
+            reply.Say($"Reply {i}.").End();
+            await talk.Next<RealtimeResponseDone>();
+            talk.Wait(5);
+        }
+
+        await using RealtimeTalk whole = Judged(new RealtimeSessionOptions { ForgetsOldTurns = false });
+        for (int i = 1; i <= 5; i++)
+        {
+            whole.Session.CreateItem(Typed($"Question {i}"));
+            whole.Session.CreateResponse(null);
+            ScriptedRealtimeModel.Reply reply = await whole.Model.NextReply();
+            Assert.Equal(2 * i - 1, reply.Heard.Length);
+            reply.Say("Yes.").End();
+            await whole.Next<RealtimeResponseDone>();
+        }
+    }
+
+    // ================================================================ what the user said, written down
+
+    [Fact]
+    public async Task WhatTheUserSaidIsWrittenDownBesideTheReply()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Transcription = new RealtimeTranscription("zh", "names") });
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal("zh", reply.Request.Language);
+        reply.Say("I hear you.");
+        await talk.Next<RealtimeTextDelta>();
+        // The reply's first sound goes before it.
+        reply.Speak(0.5);
+        ScriptedRealtimeModel.Clip clip = await talk.Model.NextClip();
+        Assert.Equal(("zh", "names"), (clip.Options.Language, clip.Options.Prompt));
+        Assert.InRange(clip.Seconds, 1.05, 1.15);
+        clip.Say(" 你好", "吗？");
+        RealtimeTranscriptDone written = await talk.Next<RealtimeTranscriptDone>();
+        string question = talk.Told.OfType<RealtimeSpeechStarted>().Single().ItemId;
+        Assert.Equal((question, "你好吗？"), (written.ItemId, written.Transcript));
+        Assert.Equal(new[] { " 你好", "吗？" }, talk.Told.OfType<RealtimeTranscriptDelta>().Where(e => e.ItemId == question).Select(e => e.Delta));
+        talk.Session.RetrieveItem(question);
+        Assert.Equal("你好吗？", (await talk.Next<RealtimeItemRetrieved>()).Item.Content.Single().Text);
+        reply.End();
+        await talk.Next<RealtimeResponseDone>();
+        // The transcript is the client's: the model still hears the user.
+        talk.Wait(5);
+        await talk.Speak(0.6);
+        await talk.Pause(0.7);
+        Assert.Equal("user <1.1s>", (await talk.Model.NextReply()).Heard[0]);
+    }
+
+    [Fact]
+    public async Task ATranscriptThatFailsIsToldForItsItem()
+    {
+        await using var talk = new RealtimeTalk(Manual with { Transcription = new RealtimeTranscription() });
+        await talk.Speak(0.5);
+        talk.Session.CommitAudio();
+        (await talk.Model.NextClip()).Pieces.Writer.Complete(new NotSupportedException("it only listens"));
+        RealtimeTranscriptFailed failed = await talk.Next<RealtimeTranscriptFailed>();
+        Assert.Equal(("transcription_not_supported", "it only listens"), (failed.Code, failed.Message));
+        Assert.Equal(talk.Told.OfType<RealtimeItemAdded>().Single().Item.Id, failed.ItemId);
+    }
+
+    [Fact]
+    public async Task ASessionThatOnlyWritesDownGivesNoReplies()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { TranscribesOnly = true, Transcription = new RealtimeTranscription() });
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        (await talk.Model.NextClip()).Say("Hello.");
+        Assert.Equal("Hello.", (await talk.Next<RealtimeTranscriptDone>()).Transcript);
+        Assert.False(talk.Model.AskedForReply);
+        talk.Session.CreateResponse(null);
+        Assert.Equal("invalid_value", (await talk.Next<RealtimeError>()).Code);
+    }
+
+    // ================================================================ the session itself
+
+    [Fact]
+    public async Task AnUpdateHoldsFromTheNextReplyOnAndARefusedOneChangesNothing()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "Be brief." });
+        await talk.Speak(1.0);
+        await talk.Pause(0.2);
+        ScriptedRealtimeModel.Reply early = await talk.Model.NextReply();
+        talk.Session.Update(options => options with { Instructions = "Sing." });
+        talk.Session.Update(_ => throw new RealtimeRequestException("invalid_value", "session.voice", "No such voice."), "x");
+        await talk.Settle();
+        Assert.True(early.Stop.IsCancellationRequested);
+        Assert.Equal(("session.voice", "x"), talk.Told.OfType<RealtimeError>().Single() is var e ? (e.Param, e.ClientEventId) : default);
+        RealtimeSessionChanged[] changed = talk.Told.OfType<RealtimeSessionChanged>().ToArray();
+        Assert.Equal(new[] { (true, "Be brief."), (false, "Sing.") }, changed.Select(c => (c.Created, c.Options.Instructions)));
+        Assert.Single(changed.Select(c => c.SessionId).Distinct());
+        await talk.Pause(0.5);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal("system: Sing.", reply.Heard[0]);
+    }
+
+    [Fact]
+    public async Task ATurnIsNotLostWhenDetectionIsTurnedOff()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        talk.Session.Update(options => options with { TurnDetection = null });
+        await talk.Pause(1.0);
+        Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
+        talk.Session.CommitAudio();
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "user <2.0s>" }, (await talk.Model.NextReply()).Heard);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task EveryEncodingCarriesTheConversation(int which)
+    {
+        var encoding = (RealtimeAudioEncoding)which;
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { InputEncoding = encoding, OutputEncoding = encoding });
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <1.1s>" }, reply.Heard);
+        reply.Say("Yes.").Speak(0.25).Speak(0.25).End();
+        RealtimeResponse done = (await talk.Next<RealtimeResponseDone>()).Response;
+        Assert.Equal(encoding, done.OutputEncoding);
+        byte[] sound = talk.Told.OfType<RealtimeAudioDelta>().SelectMany(e => e.Audio).ToArray();
+        Assert.Equal(encoding == RealtimeAudioEncoding.Pcm16 ? 24000 : 4000, sound.Length);
+        float[] samples = RealtimeAudio.Decode(encoding, sound), tone = RealtimeTalk.Tone(0.5, encoding.SampleRate(), 0.3f);
+        // The two pieces meet where the tone has gone through 50 whole waves.
+        Assert.All(Enumerable.Range(400, samples.Length - 800), i => Assert.InRange(samples[i] - tone[i], -0.03f, 0.03f));
+    }
+
+    [Fact]
+    public async Task ABufferThatIsFullTakesNoMore()
+    {
+        await using var talk = new RealtimeTalk(Manual with { InputEncoding = RealtimeAudioEncoding.MuLaw });
+        byte[] minute = talk.Encoded(60, 0);
+        for (int i = 0; i < 11; i++) talk.Session.AppendAudio(minute, $"x{i}");
+        RealtimeError full = await talk.Next<RealtimeError>();
+        Assert.Equal(("input_audio_buffer_full", "x10"), (full.Code, full.ClientEventId));
+        talk.Session.ClearAudio();
+        talk.Session.AppendAudio(minute);
+        await talk.Settle();
+        Assert.Single(talk.Told.OfType<RealtimeError>());
+    }
+
+    [Fact]
+    public async Task TheSessionEndsWhenItsModelIsGone()
+    {
+        var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        (await talk.Model.NextReply()).Say("Once").Break(new ModelUnloadedException());
+        await talk.Ended();
+        RealtimeError gone = Assert.Single(talk.Told.OfType<RealtimeError>());
+        Assert.Equal(("model_unloaded", true), (gone.Code, gone.Server));
+        await talk.DisposeAsync();
+        Assert.True(talk.Model.Disposed);
+    }
+
+    [Fact]
+    public async Task ASessionLeavesNothingBehind()
+    {
+        var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { HearsItsReplies = true });
+        await talk.Exchange(Counting, spoken: 1);
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply open = await talk.Model.NextReply();
+        string directory = Path.GetDirectoryName(open.Request.History[0].AudioPaths.Single());
+        Assert.StartsWith("tensorsharp-realtime-", Path.GetFileName(directory));
+        Assert.NotEmpty(Directory.GetFiles(directory));
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(directory));
+        await talk.DisposeAsync();
+        Assert.True(open.Stop.IsCancellationRequested);
+        Assert.True(talk.Model.Disposed);
+        Assert.False(Directory.Exists(directory));
+        await talk.Ended();
+        // Nothing can be asked of it any more, and nothing breaks.
+        talk.Session.CreateResponse(null);
+        talk.Session.AppendAudio(new byte[2]);
+    }
+
+    [Fact]
+    public async Task AClientsOwnCallAndItsResultAreTheModelsToRead()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        talk.Session.CreateItem(new RealtimeItem { Id = "f", Kind = RealtimeItemKind.FunctionCall, CallId = "call_1", Name = "weather", Arguments = JsonSerializer.Serialize(new { city = "Bonn" }) });
+        talk.Session.CreateItem(new RealtimeItem { Kind = RealtimeItemKind.FunctionCallOutput, CallId = "call_1", Output = "sun" });
+        talk.Session.CreateItem(Typed("And tomorrow?"));
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "assistant calls weather(city=Bonn)", "tool: sun", "user: And tomorrow?" }, (await talk.Model.NextReply()).Heard);
+    }
+}

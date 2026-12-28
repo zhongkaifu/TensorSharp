@@ -270,6 +270,13 @@ internal sealed partial class OpenAIRealtimeProtocol
 
     private SamplingConfig Sampling(SamplingConfig? before, Field session)
     {
+        foreach (string name in s_sampling)
+        {
+            if (name == "stop" || !session.Has(name, out Field given) || given.IsNull) continue;
+            // What the parser would pass over in silence.
+            bool whole = name is "top_k" or "repeat_last_n" or "seed";
+            if (given.Value.ValueKind != JsonValueKind.Number || whole && !given.Value.TryGetInt32(out _)) throw given.Wrong(whole ? "an integer" : "a number");
+        }
         SamplingDefaults defaults = _sampling;
         if (before != null) defaults = new SamplingDefaults(before, defaults.Pinned, defaults.Precedence);
         return SamplingConfigParser.ParseOpenAI(session.Value, defaults);

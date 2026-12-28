@@ -197,10 +197,10 @@ namespace TensorSharp.Server.Realtime
             double expected = text.Sum(SecondsToSay), left = heard / (whole ? made : Math.Max(made, expected)) * expected;
             int end = 0;
             while (end < text.Length && (left -= SecondsToSay(text[end])) >= 0) end++;
-            // Not within a word.
+            // Not within a word, nor with the space before the next: the model writes that itself where it goes on from here.
             if (end < text.Length && char.IsAsciiLetterOrDigit(text[end]))
                 while (end > 0 && char.IsAsciiLetterOrDigit(text[end - 1])) end--;
-            return text[..end];
+            return text[..end].TrimEnd();
         }
 
         // Fitted to 860 s of Sophon-Realtime's Chinese and English speech, whose length it tells within 10%.

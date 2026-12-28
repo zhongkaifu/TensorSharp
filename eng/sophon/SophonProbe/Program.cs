@@ -29,6 +29,11 @@
 //                                        over the clips WAVDIR/NAME.wav cut where REF.json says, against the project's own answers
 //                                        there: [{"name", "lang", "samples", "said", "p": [finished, unfinished, back-channel,
 //                                        hesitating]}]; how many decisions differ at each threshold it is used with, and the times
+//   context THINKER EAR BACKEND CONTEXTS.json CLIPDIR [--only NAME,...] [--new N] [--force REF.json] [--out OUT.json]
+//                                        whole conversations {NAME: [{"role", "content", "audios": [path]}]} (a clip is looked up
+//                                        by its file name in CLIPDIR) answered greedily by the thinker, with the probabilities of the
+//                                        first token; --force follows the reply tokens of REF.json (what ref_ctx.py wrote for the
+//                                        same contexts) and prints how likely each was here and there, and the largest difference
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
@@ -59,6 +64,8 @@ switch (args[0])
         return Speak(args[1], args[2], Backend(args[3]), args[4], args.Skip(5).ToArray());
     case "turns" when args.Length >= 6:
         return Turns(args[1], args[2], args[3], args[4], args[5], args.Skip(6).ToArray());
+    case "context" when args.Length >= 6:
+        return Context(args[1], args[2], args[3], args[4], args[5], args.Skip(6).ToArray());
     default:
         return Usage();
 }
@@ -452,6 +459,71 @@ static int Speak(string thinker, string earPath, BackendType backend, string cas
     return reference == null || good ? 0 : 1;
 }
 
+static int Context(string thinkerPath, string earPath, string backend, string contextsPath, string clips, string[] options)
+{
+    int limit = Option(ref options, "--new", 48);
+    string? only = Text(ref options, "--only"), force = Text(ref options, "--force"), save = Text(ref options, "--out");
+    if (options.Length > 0) return Usage();
+    using var service = new ModelService();
+    service.LoadModel(thinkerPath, earPath, backend);
+    ModelBase model = service.Model;
+    TensorSharp.Runtime.Scheduling.InferenceEngine engine = service.EngineHost.TryGetEngine();
+    var renderer = new KVCachePromptRenderer(new GgufPromptRenderer());
+    using var contexts = System.Text.Json.JsonDocument.Parse(File.ReadAllText(contextsPath));
+    using var reference = force == null ? null : System.Text.Json.JsonDocument.Parse(File.ReadAllText(force));
+    var saved = new Dictionary<string, object>();
+    int tokens = 0, choices = 0;
+    double surprise = 0, their = 0;
+    foreach (System.Text.Json.JsonProperty context in contexts.RootElement.EnumerateObject())
+    {
+        if (only != null && !only.Split(',').Contains(context.Name)) continue;
+        var messages = new List<ChatMessage>();
+        foreach (System.Text.Json.JsonElement m in context.Value.EnumerateArray())
+        {
+            var message = new ChatMessage { Role = m.GetProperty("role").GetString()!, Content = m.GetProperty("content").GetString() ?? "" };
+            if (m.TryGetProperty("audios", out System.Text.Json.JsonElement audios) && audios.GetArrayLength() > 0)
+                message.AudioPaths = audios.EnumerateArray().Select(a => Path.Combine(clips, Path.GetFileName(a.GetString()!))).ToList();
+            messages.Add(message);
+        }
+        int[]? followed = null;
+        double[]? theirs = null;
+        if (reference != null && reference.RootElement.TryGetProperty(context.Name, out System.Text.Json.JsonElement known))
+        {
+            followed = known.GetProperty("ids").EnumerateArray().Select(i => i.GetInt32()).ToArray();
+            theirs = known.GetProperty("p").EnumerateArray().Select(i => i.GetDouble()).ToArray();
+        }
+        string id = "context-" + context.Name;
+        List<int> prompt = renderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, messages, model.Config.Architecture,
+            addGenerationPrompt: true, tools: null, enableThinking: false);
+        lock (model.GpuComputeLock)
+            prompt = model.MultimodalInjector.ProcessPromptTokens(messages, prompt, id, null, default);
+        using var driver = new FollowingDriver(followed, limit, model.Tokenizer.EosTokenIds);
+        var sequence = new TensorSharp.Runtime.Scheduling.SequenceState(id, prompt, limit + 1, engine.PoolStats.blockSize, SamplingConfig.Greedy,
+            mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(id), cacheBreakpoints: Array.Empty<int>()) { StepDriver = driver };
+        engine.SubmitRequest(sequence, default).Completion.GetAwaiter().GetResult();
+        model.MultimodalInjector.ClearPreparedPromptState(id);
+        string text = model.Tokenizer.Decode(driver.Tokens);
+        Console.WriteLine($"{context.Name}: {prompt.Count} prompt tokens; first token {string.Join("  ", driver.First.Select(t => $"{model.Tokenizer.Decode(new List<int> { t.Token })} {t.P:F4}"))}");
+        Console.WriteLine($"    {(followed == null ? "says" : "follows")} {text}");
+        if (theirs != null)
+        {
+            int count = Math.Min(theirs.Length, driver.P.Count);
+            double worst = Enumerable.Range(0, count).Select(i => Math.Abs(theirs[i] - driver.P[i])).DefaultIfEmpty(0).Max();
+            Console.WriteLine($"    here/there {string.Join("  ", Enumerable.Range(0, count).Select(i => $"{model.Tokenizer.Decode(new List<int> { driver.Tokens[i] })} {driver.P[i]:F3}/{theirs[i]:F3}"))}\n    largest difference {worst:F4}");
+        }
+        saved[context.Name] = new { prompt_tokens = prompt.Count, ids = driver.Tokens, p = driver.P, first_choices = driver.FirstChoices, top = driver.First.Select(t => new object[] { t.Token, t.P }), text };
+        if (theirs == null) continue;
+        tokens += driver.Tokens.Count;
+        choices += driver.FirstChoices;
+        surprise += driver.P.Sum(p => -Math.Log(p));
+        their += theirs.Sum(p => -Math.Log(p));
+    }
+    if (tokens > 0)
+        Console.WriteLine($"{saved.Count} contexts, {tokens} tokens followed: {100.0 * choices / tokens:F1}% are the first choice here; negative log-likelihood {surprise / tokens:F4} a token (there {their / tokens:F4})");
+    if (save != null) File.WriteAllText(save, System.Text.Json.JsonSerializer.Serialize(saved));
+    return 0;
+}
+
 static int Turns(string thinkerPath, string earPath, string backend, string referencePath, string clips, string[] options)
 {
     int reps = Option(ref options, "--reps", 1);
@@ -507,5 +579,38 @@ static int Turns(string thinkerPath, string earPath, string backend, string refe
     finally
     {
         Directory.Delete(work, recursive: true);
+    }
+}
+
+/// <summary>Decodes a prompt's reply greedily, or along known tokens, and keeps how likely each token was.</summary>
+sealed class FollowingDriver(int[]? followed, int limit, int[] ends) : TensorSharp.Runtime.Scheduling.ISequenceStepDriver
+{
+    public List<int> Tokens { get; } = new();
+    public List<double> P { get; } = new();
+
+    /// <summary>How many of the tokens were the likeliest.</summary>
+    public int FirstChoices { get; private set; }
+
+    public (int Token, double P)[] First { get; private set; } = Array.Empty<(int, double)>();
+    public bool NextNeedsLogits => true;
+    public bool NextNeedsHidden => false;
+
+    public TensorSharp.Runtime.Scheduling.DriverSlot Next(float[]? logits, float[]? hidden, Func<int> drawToken)
+    {
+        double most = logits!.Max(), sum = logits!.Sum(v => Math.Exp(v - most));
+        double Likely(int token) => Math.Exp(logits![token] - most) / sum;
+        if (Tokens.Count == 0)
+            First = Enumerable.Range(0, logits!.Length).OrderByDescending(i => logits![i]).Take(8).Select(i => (i, Likely(i))).ToArray();
+        if (Tokens.Count >= (followed?.Length ?? limit)) return TensorSharp.Runtime.Scheduling.DriverSlot.Stop();
+        int likeliest = Array.IndexOf(logits!, logits!.Max()), next = followed != null ? followed[Tokens.Count] : likeliest;
+        if (followed == null && ends.Contains(next)) return TensorSharp.Runtime.Scheduling.DriverSlot.Stop();
+        Tokens.Add(next);
+        if (next == likeliest) FirstChoices++;
+        P.Add(Likely(next));
+        return TensorSharp.Runtime.Scheduling.DriverSlot.Text(next);
+    }
+
+    public void Dispose()
+    {
     }
 }
