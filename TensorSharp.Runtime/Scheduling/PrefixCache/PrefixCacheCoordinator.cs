@@ -73,6 +73,9 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             PageHost = new PageHost(pool),
             PageHostBytes = InferenceEngine.ComputeBlockByteSize(model, pool.BlockSize),
             PoolPagesCap = pool.NumBlocks,
+            // A state cut back to what is too short to keep is not worth its copy: the few template tokens a new chat has in common
+            // with another. (A family that cannot cut one back has a state that short only where a caller asked for it.)
+            MinCloneTokens = capabilities.Truncation == TruncationKind.None ? 0 : capabilities.MinRetainTokens,
             BatchedPagedEnabled = !options.BatchedPathDisabled,
             PayloadValidator = this,
             QuerySpareBytes = _cacheModel.QuerySpareBytes,

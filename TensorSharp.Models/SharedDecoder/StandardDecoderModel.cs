@@ -1192,12 +1192,26 @@ namespace TensorSharp.Models
             if (!kept) ClearGraphCache();
         }
 
+        /// <summary>
+        /// The active cache goes back to its first <paramref name="tokenCount"/> rows. The rows past them are masked out of every
+        /// read and written again before they count, so a cache stays wherever its newest bytes are, its device copies and the
+        /// graphs that bind them with it; only the steps kept to advance on it go, as at its reset. It had gone to the host, every
+        /// cached graph of every request been dropped, and the cache come back whole with the next step: 0.2 s of a new chat's
+        /// 0.5 s first token on Gemma 4 26B-A4B (357 MB of rings, an A40), for the four tokens its prompt had in common with
+        /// another chat's.
+        /// </summary>
         protected override void TruncateKVCacheCore(int tokenCount)
         {
             // The checkpoints past the new length go first: the rows from it on are written again.
             PrepareWrite(_cacheK, tokenCount);
-            SyncActiveToHost();
-            ClearGraphCache();
+            // States that go back to their start are cleared on the host: what binds them goes, the rows come along.
+            bool statesReset = _anyRecurrent && tokenCount == 0 && _cacheSeqLen != 0;
+            if (statesReset)
+            {
+                SyncActiveToHost();
+                ClearGraphCache();
+            }
+            else DropReplaysOf(_cacheK, _recurrentPrimary);
             if (tokenCount < _draftFollowed) _draftFollowed = -1;   // the rows the draft layer followed are rewritten
             if (_anyRecurrent && tokenCount != _cacheSeqLen)
             {
@@ -1218,6 +1232,7 @@ namespace TensorSharp.Models
             _ropeOffsets = OffsetsUpTo(_ropeOffsets, tokenCount);
             NoteActiveRewind(tokenCount);
             base.TruncateKVCacheCore(tokenCount);
+            if (!statesReset) return;
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
             foreach (Tensor t in AllCacheTensors(_cacheV)) InvalidateTensorDeviceCache(t);
         }

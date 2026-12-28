@@ -314,6 +314,11 @@ namespace TensorSharp.Models
         internal Tensor[] SlotCacheTensorsForTests(string requestId)
             => TryGetSlot(requestId, out Slot slot) ? AllCacheTensors(slot.K).Concat(AllCacheTensors(slot.V)).ToArray() : Array.Empty<Tensor>();
 
+        /// <summary>Tests: the steps kept to advance on a request's caches (<see cref="DecodeReplay"/>).</summary>
+        internal int KeptStepsForTests(string requestId)
+            => TryGetSlot(requestId, out Slot slot)
+                ? _decodeReplays.Values.Sum(kept => kept.Count(step => Array.Exists(step.K, k => ReferenceEquals(k, slot.K)))) : 0;
+
         /// <summary>Tests: a request's slot's recurrent states, each host allocation once (the whole tensors, not their views).</summary>
         internal IEnumerable<Tensor> SlotRecurrentHostTensorsForTests(string requestId)
         {
