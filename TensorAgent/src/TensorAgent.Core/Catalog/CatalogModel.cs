@@ -69,6 +69,12 @@ public enum CatalogFileRole
     LatentUpscaler,
     /// <summary>The optional LTX 2.5 Ingredients IC-LoRA for identity/appearance references.</summary>
     IngredientsLora,
+    /// <summary>A part of a chat model's speech decoder that comes in a file of its own (Sophon-Realtime's talker and codec).
+    /// The engine finds it beside the <see cref="Projector"/> by its name.</summary>
+    SpeechDecoder,
+    /// <summary>A voice of such a decoder (a speaker vector of a few kilobytes), found beside the <see cref="Projector"/>
+    /// by its name.</summary>
+    Voice,
 }
 
 /// <summary>One downloadable artifact of a catalog entry.</summary>
@@ -127,6 +133,8 @@ public enum CatalogFamily
     MiniMaxH3Image,
     /// <summary>Qwen4: Qwen4-35B-A3B, on the architecture of <see cref="Qwen38FlashNext"/> (qwen4exp).</summary>
     Qwen4,
+    /// <summary>Sophon-Realtime: spoken conversations, on a Qwen3 thinker with an ear and a talker of its own.</summary>
+    SophonRealtime,
 }
 
 /// <summary>Dense or mixture-of-experts.</summary>

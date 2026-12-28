@@ -260,6 +260,8 @@ public static partial class ModelCatalog
         // The phone-tier LFM3 entries (ModelCatalog.Lfm3.cs).
         Lfm3Text(),
         Lfm3Omni(),
+        // Spoken conversations (ModelCatalog.Sophon.cs).
+        SophonRealtime(),
         new CatalogModel
         {
             Id = "qwen3.8-27b-iq3xxs",
