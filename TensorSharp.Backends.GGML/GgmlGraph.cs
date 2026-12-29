@@ -179,6 +179,24 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph TokenInt8Activations failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The program's dense products of many rows may round them to INT8
+        /// (<see cref="TensorSharp.Graph.GraphProgram.PromptInt8Activations"/>), where the backend has kernels that gain by it. Before the
+        /// first node.</summary>
+        public void MarkPromptInt8Activations()
+        {
+            if (GgmlNative.TSGgml_GraphPromptInt8Activations(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph PromptInt8Activations failed: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>The program's products of a few rows with several quantized matrices may run as one node
+        /// (<see cref="TensorSharp.Graph.GraphProgram.GroupedRowProducts"/>), where the backend has a kernel for it. Before the first
+        /// node.</summary>
+        public void MarkGroupedRowProducts()
+        {
+            if (GgmlNative.TSGgml_GraphGroupedRowProducts(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph GroupedRowProducts failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>Whether <paramref name="backend"/>'s device runs those products on kernels for them (tsg_int4_groups.h).</summary>
         internal static bool TakesTokenInt8Products(GgmlBackendType backend)
         {
@@ -698,6 +716,18 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphTokenInt8Activations(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphPromptInt8Activations(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphGroupedRowProducts(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_CudaStepNodes(int which);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

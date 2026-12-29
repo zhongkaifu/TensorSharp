@@ -2617,7 +2617,7 @@ namespace TensorSharp.Graph
                     values[n.Srcs[4]], values[n.Srcs[5]], (int)Ip(0, 0), run, (int)Ip(1, 0), Ip(2, 0) != 0,
                     Ip(3, 0) != 0 ? values[n.Srcs[6]] : default,
                     Ip(4, 0) != 0 ? new ExpertBiases(T(6), T(7), T(8), Fp(0, 1.702f), Fp(1, 7f)) : null,
-                    Ip(1, 0) == 4 ? Fp(1, 0f) : 0f));
+                    Ip(1, 0) is 4 or 5 ? Fp(1, 0f) : 0f));
                 case GraphOp.Reshape:
                 {
                     // A whole 2-D weight reshaped into groups of its rows ([inputs, rows a group, groups]: DeepSeek's grouped output
@@ -3397,9 +3397,9 @@ namespace TensorSharp.Graph
         /// </summary>
         /// <param name="activation">0: silu(gate) * up; 2: gelu_tanh(gate) * up; 3: relu(up)^2, one projection (Nemotron-H:
         /// the gate source names the up stack, as the up source does); 4: silu(gate) * up after DeepSeek V4.1's clamps at
-        /// <paramref name="clampLimit"/> (the op's ip[1]).</param>
-        /// <param name="clampLimit">Activation 4: the gate is clamped to (-inf, limit], the up product to [-limit, limit] (the
-        /// op's fp[1]).</param>
+        /// <paramref name="clampLimit"/>; 5: relu(limit tanh(up / limit))^2, one projection as at 3 (Mistral 5) (the op's ip[1]).</param>
+        /// <param name="clampLimit">Activation 4: the gate is clamped to (-inf, limit], the up product to [-limit, limit]; activation 5: the
+        /// bound of the up product (the op's fp[1]).</param>
         /// <param name="fusedGateUp">The gate stack is one fused [gate | up] stack, gate the first half of each expert's rows
         /// (the op's ip[2]; its up source names the same stack).</param>
         /// <param name="upScales">Activation 3 with the op's ip[3] set: each route's scale of its up product, applied before the
@@ -3420,6 +3420,9 @@ namespace TensorSharp.Graph
                 throw new NotSupportedException("host experts take the clamped SwiGLU (activation 1) with the experts' biases only");
             if (activation == 4 && (!(clampLimit > 0f) || fusedGateUp))
                 throw new NotSupportedException("host experts take DeepSeek's clamped SwiGLU (activation 4) at a limit > 0 over separate gate and up stacks");
+            if (activation == 5 && !(clampLimit > 0f))
+                throw new NotSupportedException("host experts take relu(limit tanh(up / limit))^2 (activation 5) at a limit > 0");
+            bool one = activation is 3 or 5;   // one projection, squared
             if (gateValue.Weight is not IGraphHostedExperts gate || upValue.Weight is not IGraphExpertWeights up
                 || downValue.Weight is not IGraphExpertWeights down)
                 throw new NotSupportedException("host experts need the model's expert host on their stacks");
@@ -3432,7 +3435,7 @@ namespace TensorSharp.Graph
             Tensor xc = run.Keep(Contig(x, run).View(rows, hidden));
             float[] weights = weightValue.Floats ?? Contig(weightValue.Tensor, run).GetElementsAsFloat(routes);
             float[] scales = upScales.Floats ?? (upScales.Tensor != null ? Contig(upScales.Tensor, run).GetElementsAsFloat(routes) : null);
-            if (scales != null && activation != 3)
+            if (scales != null && !one)
                 throw new NotSupportedException("host experts take per-route up scales with the one-projection relu(up)^2 activation only");
             host.Record(layer, ids, GraphExpertAdapt.Weight(rows));
 
@@ -3447,11 +3450,11 @@ namespace TensorSharp.Graph
             // The host's routes, less those the route-tail skip leaves out (a row's route at the rank or lower, decided for each
             // row alone, so a row's sum never depends on what the other rows route; an expert no row routes higher is not read):
             // decode steps and verify windows only (TailSkipMaxRows, as GGML's tiers apply it; never a prompt chunk), and
-            // not the one-projection relu(up)^2 experts (Nemotron-H's): GGML keeps no tier for them, so it computes every
+            // not the one-projection experts (Nemotron-H's, Mistral 5's): GGML keeps no tier for them, so it computes every
             // route, and Strata's rank 7 of 10 was measured on the gated models' top 8 to 10 (of Super VL's 22 routes a
             // token it had left 15 out: NLL 2.210 on direct CUDA against 2.117 on ggml_cuda and 2.120 on the CPU).
             var skip = (byte[])here.Clone();
-            int tail = stream || rows > TailSkipMaxRows || activation == 3 ? 0 : host.TailSkipRank(layer);
+            int tail = stream || rows > TailSkipMaxRows || one ? 0 : host.TailSkipRank(layer);
             if (tail > 0)
                 for (int i = 0; i < routes; i++)
                     if (skip[i] == 0 && ids[i] >= 0 && i % k >= tail) skip[i] = 1;
@@ -3469,7 +3472,7 @@ namespace TensorSharp.Graph
             }
             float[] xs = xc.GetElementsAsFloat(rows * hidden);
             var output = new float[(long)rows * hidden];
-            if (activation == 3 ? !host.ComputeReluSquared(layer, xs, ids, weights, scales, skip, rows, output)
+            if (one ? !host.ComputeReluSquared(layer, xs, ids, weights, scales, skip, rows, output, activation == 5 ? clampLimit : 0f)
                 : activation == 1 ? !host.ComputeOai(layer, xs, ids, weights, skip, rows, output, biases.Alpha, biases.Limit)
                 : activation == 4 ? !host.ComputeClamped(layer, xs, ids, weights, skip, rows, output, clampLimit)
                 : !host.Compute(layer, xs, ids, weights, skip, rows, output))
@@ -3516,11 +3519,14 @@ namespace TensorSharp.Graph
                 at += list.Count;
                 Tensor xs = run.Keep(Ops.IndexSelect(null, x, IntTensor(sourceRows, new long[] { sourceRows.Length }, run)));
                 Tensor g = null, u, act = null;
-                if (activation == 3)
+                if (activation is 3 or 5)
                 {
-                    // relu(s u)^2 over the one projection (the gate source names the up stack), s the expert's up scale.
+                    // relu(s u)^2 over the one projection (the gate source names the up stack), s the expert's up scale; at activation 5
+                    // of limit tanh(s u / limit).
                     u = run.Keep(ExpertProduct(gate, e, xs));
                     if (upScales != null) u = run.Keep(Ops.Mul(null, u, upScales[list[0]]));
+                    if (activation == 5)
+                        u = run.Keep(Ops.Mul(null, run.Keep(Ops.Tanh(null, run.Keep(Ops.Mul(null, u, 1f / clampLimit)))), clampLimit));
                     Tensor r = run.Keep(Ops.Relu(null, u));
                     act = run.Keep(Ops.Mul(null, r, r));
                 }
@@ -3552,7 +3558,7 @@ namespace TensorSharp.Graph
                 if (stream && !host.IsResident(layer, e))
                 {
                     ReleaseStreamedExpert(gate.Expert(e));
-                    if (!fusedGateUp && activation != 3) ReleaseStreamedExpert(up.Expert(e));
+                    if (!fusedGateUp && activation is not (3 or 5)) ReleaseStreamedExpert(up.Expert(e));
                     ReleaseStreamedExpert(down.Expert(e));
                 }
             }

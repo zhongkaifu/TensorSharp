@@ -562,12 +562,39 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     set(TSG_PROMPT_EXPERTS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_prompt_experts.metal")
     set(TSG_PROMPT_EXPERTS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_prompt_experts_source.inc")
     add_custom_command(OUTPUT "${TSG_PROMPT_EXPERTS_INC}"
-        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_EXPERTS_INC} -DVAR=kTsgPromptExpertsSource -DMPP=1
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_PROMPT_EXPERTS_INC} -DVAR=kTsgPromptExpertsSource -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
                 "-DFILES=${TSG_PROMPT_EXPERTS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
-        DEPENDS ${TSG_PROMPT_EXPERTS_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_PROMPT_EXPERTS_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
-    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_experts.mm "${TSG_PROMPT_EXPERTS_INC}")
-    set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC}")
+    set(TSG_INT8_EXPERTS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_int8_experts.metal")
+    set(TSG_INT8_EXPERTS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_int8_experts_source.inc")
+    add_custom_command(OUTPUT "${TSG_INT8_EXPERTS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_INT8_EXPERTS_INC} -DVAR=kTsgInt8ExpertsSource -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_INT8_EXPERTS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_INT8_EXPERTS_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal int8 expert kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_prompt_experts.mm "${TSG_PROMPT_EXPERTS_INC}" "${TSG_INT8_EXPERTS_INC}")
+    set_source_files_properties(tsg_metal_prompt_experts.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_PROMPT_EXPERTS_INC};${TSG_INT8_EXPERTS_INC}")
+    # Block-quantized weights of a decode or verify step (tsg_metal_few_rows.mm): compiled once a weight format and width on first use.
+    set(TSG_FEW_ROWS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_few_rows.metal")
+    set(TSG_FEW_ROWS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_few_rows_source.inc")
+    add_custom_command(OUTPUT "${TSG_FEW_ROWS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_FEW_ROWS_INC} -DVAR=kTsgFewRowsSource -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_FEW_ROWS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_FEW_ROWS_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal few-row kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_few_rows.mm "${TSG_FEW_ROWS_INC}")
+    set_source_files_properties(tsg_metal_few_rows.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_FEW_ROWS_INC}")
+    # A prompt's dense products in INT8 (tsg_metal_int8_rows.mm): compiled once a weight format on first use.
+    set(TSG_INT8_ROWS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_int8_rows.metal")
+    set(TSG_INT8_ROWS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_int8_rows_source.inc")
+    add_custom_command(OUTPUT "${TSG_INT8_ROWS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_INT8_ROWS_INC} -DVAR=kTsgInt8RowsSource -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_INT8_ROWS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_INT8_ROWS_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal INT8 product kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_int8_rows.mm "${TSG_INT8_ROWS_INC}")
+    set_source_files_properties(tsg_metal_int8_rows.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_INT8_ROWS_INC}")
     # The products of a decode or verify step on the tensor API (tsg_metal_step.mm): a library of its own too.
     set(TSG_STEP_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_tile.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_dense.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_experts.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_hc.metal"
@@ -659,6 +686,26 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal delta-net step kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn_step.mm "${TSG_GDN_STEP_INC}")
     set_source_files_properties(tsg_metal_gdn_step.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_STEP_INC}")
+    # A gated delta-product layer from its projections to its normed output, and a verify window's commit (tsg_metal_delta_product.mm).
+    set(TSG_DELTA_PRODUCT_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_delta_product.metal")
+    set(TSG_DELTA_PRODUCT_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_delta_product_source.inc")
+    add_custom_command(OUTPUT "${TSG_DELTA_PRODUCT_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_DELTA_PRODUCT_INC} -DVAR=kTsgDeltaProductSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_DELTA_PRODUCT_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_DELTA_PRODUCT_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal delta-product kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_delta_product.mm "${TSG_DELTA_PRODUCT_INC}")
+    set_source_files_properties(tsg_metal_delta_product.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DELTA_PRODUCT_INC}")
+    # A residual of three streams with constant weights: a write and the reads behind it (tsg_metal_wide.mm).
+    set(TSG_WIDE_RESIDUAL_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_wide_residual.metal")
+    set(TSG_WIDE_RESIDUAL_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_wide_residual_source.inc")
+    add_custom_command(OUTPUT "${TSG_WIDE_RESIDUAL_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_WIDE_RESIDUAL_INC} -DVAR=kTsgWideResidualSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_WIDE_RESIDUAL_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_WIDE_RESIDUAL_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal wide-residual kernel")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_wide.mm "${TSG_WIDE_RESIDUAL_INC}")
+    set_source_files_properties(tsg_metal_wide.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_WIDE_RESIDUAL_INC}")
     # The attention of a step of few rows, every sequence's at once (tsg_metal_step_attn.mm).
     set(TSG_STEP_ATTN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_step_attn.metal")
     set(TSG_STEP_ATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_step_attn_source.inc")
@@ -713,6 +760,12 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_gdn_prefill.cu tsg_cuda_gdn_shared_projection.cu)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_shared_expert_overlap.cu)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_hc_read.cu)
+    # Mistral 5's recurrent layers and residual streams (tsg_delta_product.h, tsg_wide_residual.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_delta_product.cu tsg_cuda_wide.cu)
+    # Its routed experts, a step's and a prompt's (tsg_routed_experts.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_routed_experts.cu)
+    # A step's products of the same few rows with several matrices (tsg_grouped_products.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_grouped_products.cu)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4_expert_down.cu)
     # Row-invariant products of quantized matrices for verify windows and batched decode (tsg_rowinv.h).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_rowinv.cu)

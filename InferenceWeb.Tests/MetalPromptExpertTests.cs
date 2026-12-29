@@ -34,7 +34,8 @@ public sealed class MetalPromptExpertCollection;
 [Collection(nameof(MetalPromptExpertTests))]
 public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 {
-    private const int Q8 = 8, Q40 = 2, Q4 = 12, Q5 = 13, Q6 = 14;   // ggml_type
+    private const int Q8 = 8, Q40 = 2, Q4 = 12, Q5 = 13, Q6 = 14, Q2 = 10, Q3 = 11, IQ2XXS = 16, IQ2XS = 17, IQ3XXS = 18, IQ1S = 19, IQ3S = 21, IQ2S = 22, IQ4XS = 23, MXFP4 = 39;   // ggml_type
+    private static readonly int[] Formats = [Q8, Q40, Q4, Q5, Q6, Q2, Q3, IQ2XXS, IQ2XS, IQ3XXS, IQ1S, IQ3S, IQ2S, MXFP4];
 
     static MetalPromptExpertTests()
     {
@@ -43,11 +44,12 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     }
 
     /// <summary>What stands between the gate and up products and the down product.</summary>
-    public enum Gate { Swiglu, ClampedSwiglu, Geglu, FusedSwiglu, FusedGeglu }
+    public enum Gate { Swiglu, ClampedSwiglu, Geglu, FusedSwiglu, FusedGeglu, ClampedSquaredRelu }
     private const float Limit = 1.5f;   // a clamped SwiGLU's
+    private const float Bound = 4;      // a clamped squared ReLU's, of experts with one projection: relu(Bound tanh(u / Bound))^2
 
     /// <summary>Weight rows of random valid blocks and the values the blocks hold.</summary>
-    private sealed class Blocks
+    internal sealed class Blocks
     {
         public readonly int Format, Values, Rows;
         public readonly byte[] Raw;
@@ -56,7 +58,10 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         public Blocks(int seed, int format, int values, int rows, double scale = 1)
         {
             (Format, Values, Rows, Shape) = (format, values, rows, [values, rows]);
-            int unit = format is Q8 or Q40 ? 32 : 256, bytes = format switch { Q8 => 34, Q40 => 18, Q4 => 144, Q5 => 176, _ => 210 };
+            int unit = format is Q8 or Q40 or MXFP4 ? 32 : 256, bytes = format switch
+            {
+                Q8 => 34, Q40 => 18, Q4 => 144, Q5 => 176, Q2 => 84, Q3 or IQ3S => 110, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ1S => 50, IQ4XS => 136, MXFP4 => 17, _ => 210,
+            };
             var rng = new Random(seed);
             Raw = new byte[(long)values / unit * rows * bytes];
             rng.NextBytes(Raw);
@@ -67,6 +72,14 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                 if (format == Q8) Put(b, wide / 256 * u);
                 else if (format == Q40) Put(b, wide / 16 * u);
                 else if (format == Q6) { Put(b + 208, wide / 32 / 128 * u); }
+                else if (format == Q2) { Put(b + 80, wide / 45 * u); Put(b + 82, wide / 30 * u); }
+                else if (format == Q3) Put(b + 108, wide / 128 * u);
+                else if (format is IQ2XXS or IQ2XS or IQ2S) Put(b, wide / 166 * u);
+                else if (format == IQ3XXS) Put(b, wide / 480 * u);
+                else if (format == IQ3S) Put(b, wide / 465 * u);
+                else if (format == IQ1S) Put(b, wide / 17 * u);
+                else if (format == IQ4XS) Put(b, wide / 4064 * u);
+                else if (format == MXFP4) Raw[b] = (byte)(127 + Math.ILogB(wide / 6) + rng.Next(3));
                 else
                 {
                     Put(b, wide / (format == Q4 ? 15 : 31) / 63 * u);
@@ -82,6 +95,12 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         public double[] Row(int n)
         {
             var w = new double[Values];
+            if (Format is not (Q8 or Q40 or Q4 or Q5 or Q6))
+            {
+                var row = new float[Values];
+                NativeDequant.DequantizeToFloat32(Format, Raw, (int)((long)n * Raw.Length / Rows), row, 0, Values);
+                return Array.ConvertAll(row, v => (double)v);
+            }
             for (int k = 0; k < Values; k++)
             {
                 if (Format == Q8)
@@ -122,7 +141,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         public double[] At(int n) => _rows.GetOrAdd(n, Row);
     }
 
-    private static float[] Rows(int seed, int values, int rows, double scale = 1)
+    internal static float[] Rows(int seed, int values, int rows, double scale = 1)
     {
         var rng = new Random(seed);
         var x = new float[values * rows];
@@ -132,11 +151,11 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     }
 
     /// <summary>One run of a program over weight leaves and inputs; <paramref name="own"/> false: ggml-metal's kernels, for its dense
-    /// products too.</summary>
+    /// products too. <paramref name="rounds"/>: a program whose prompts are in INT8.</summary>
     private static float[][] Run(bool own, IReadOnlyList<(int Format, long[] Shape, Array Values)> weights, IReadOnlyList<(Array Values, long[] Shape)> inputs,
-        Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit)
+        Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit, bool rounds = false)
     {
-        using var dense = new MetalStepParts(own ? GgmlMetalStepKernels.Dense : 0);
+        using var dense = new MetalStepParts(own ? GgmlMetalStepKernels.Dense | GgmlMetalStepKernels.Experts | (rounds ? GgmlMetalStepKernels.PromptInt8 : 0) : 0);
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
         var pins = new List<GCHandle>();
         IntPtr Pin(Array values)
@@ -150,6 +169,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         try
         {
             var g = new GraphProgramBuilder(record: true);
+            if (rounds) g.MarkPromptInt8Activations();
             int[] x = inputs.Select(i => g.Leaf(GraphLeafRole.Input, i.Values is int[] ? GraphFormat.I32 : GraphFormat.F32, i.Shape, IntPtr.Zero, 4L * i.Values.Length)).ToArray();
             int[] w = weights.Select(m =>
             {
@@ -175,7 +195,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 
     /// <summary>A layer of <paramref name="experts"/> experts [h -> f -> h], one that all rows share beside them ([h -> shared -> h],
     /// Q8_0), and the program of one step over it.</summary>
-    private sealed class Layer
+    internal sealed class Layer
     {
         private readonly Gate _gate;
         private readonly int _h, _f, _experts, _shared;
@@ -205,23 +225,31 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 
         /// <summary>The layer's output [h, rows] as the decoder runtime emits it (GraphFusion.MoeWeightedReduce, the routes' views
         /// before their sum: ggml-metal fuses the two; then GraphFusion.SharedExpertGate).</summary>
-        public float[] Run(bool own, float[] x, int[] ids, float[] weights, int routes)
+        public float[] Run(bool own, float[] x, int[] ids, float[] weights, int routes, bool rounds = false)
         {
             int rows = ids.Length / routes;
-            Blocks[] stacks = Both != null ? [Both, Downs] : [Gates, Ups, Downs], all = _shared > 0 ? [.. stacks, SharedGate, SharedUp, SharedDown] : stacks;
+            Blocks[] stacks = Both != null ? [Both, Downs] : _gate == Gate.ClampedSquaredRelu ? [Ups, Downs] : [Gates, Ups, Downs], all = _shared > 0 ? [.. stacks, SharedGate, SharedUp, SharedDown] : stacks;
             List<(int, long[], Array)> leaves = all.Select(b => (b.Format, b.Shape, (Array)b.Raw)).ToList();
             if (_shared > 0) leaves.Add((GraphFormat.F32, [_h, 1], Share));
-            return MetalPromptExpertTests.Run(own, leaves, [(x, [_h, rows]), (ids, [routes, rows]), (weights, [1, routes, rows])], (g, leaf, input) =>
+            const int rest = 3;   // a router's picks are the first of a longer line of a sort
+            int[] line = Enumerable.Range(0, (routes + rest) * rows).Select(i => i % (routes + rest) is int r && r < routes ? ids[i / (routes + rest) * routes + r] : (i * 7 + 1) % _experts).ToArray();
+            return MetalPromptExpertTests.Run(own, leaves, [(x, [_h, rows]), (line, [routes + rest, rows]), (weights, [1, routes, rows])], (g, leaf, input) =>
             {
+                int picks = g.Op(GraphOp.View, [input[1]], [2, routes, rows, 1, 1, 4L * (routes + rest), 0, 0, 0]);
                 int[] w = leaf[..stacks.Length], s = leaf[stacks.Length..];
                 int shared = _shared == 0 ? -1
                     : g.Op(GraphOp.MulMat, s[2], g.Op(GraphOp.SwigluSplit, g.Op(GraphOp.MulMat, s[0], input[0]), g.Op(GraphOp.MulMat, s[1], input[0])));
                 int b = g.Op(GraphOp.Reshape, [input[0]], [_h, 1, rows]), act;
-                int first = g.Op(GraphOp.MulMatId, [w[0], b, input[1]]);
+                int first = g.Op(GraphOp.MulMatId, [w[0], b, picks]);
                 if (Both != null) act = g.Op(_gate == Gate.FusedGeglu ? GraphOp.Geglu : GraphOp.Swiglu, first);
+                else if (_gate == Gate.ClampedSquaredRelu)
+                {
+                    act = g.Op(GraphOp.Tanh, g.Op(GraphOp.Scale, [first], default, [1 / Bound]));
+                    act = g.Op(GraphOp.Sqr, g.Op(GraphOp.Relu, g.Op(GraphOp.Scale, [act], default, [Bound])));
+                }
                 else
                 {
-                    int second = g.Op(GraphOp.MulMatId, [w[1], b, input[1]]);
+                    int second = g.Op(GraphOp.MulMatId, [w[1], b, picks]);
                     if (_gate == Gate.ClampedSwiglu)
                     {
                         second = g.Op(GraphOp.Clamp, [second], default, [-Limit, Limit]);
@@ -229,7 +257,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     }
                     act = g.Op(_gate == Gate.Geglu ? GraphOp.GegluSplit : GraphOp.SwigluSplit, first, second);
                 }
-                int down = g.Op(GraphOp.MulMatId, [w[^1], act, input[1]]);
+                int down = g.Op(GraphOp.MulMatId, [w[^1], act, picks]);
                 g.BeginFused(GraphFusion.MoeWeightedReduce, [down, input[2]]);
                 int weighted = g.Op(GraphOp.Mul, down, input[2]);
                 var slices = new int[routes];
@@ -251,16 +279,19 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     g.EndFused([sum]);
                 }
                 return [(sum, (long)_h * rows)];
-            })[0];
+            }, rounds)[0];
         }
 
         /// <summary>The root mean square error of the results of rows <paramref name="which"/> over that of the F64 sums: of the values
         /// themselves, or (<paramref name="halves"/>) of what the kernels round them to, the rows, weights, gated products and routes'
         /// products as halves.</summary>
         public double[] Errors(bool halves, float[] x, int[] ids, float[] weights, int routes, int[] which, params float[][] results)
+            => Errors(halves, halves ? v => AsHalves(v) : v => v, x, ids, weights, routes, which, results);
+
+        /// <summary>The same against the sums over rows, and activations, that <paramref name="Values"/> rounds.</summary>
+        public double[] Errors(bool halves, Func<double[], double[]> Values, float[] x, int[] ids, float[] weights, int routes, int[] which, params float[][] results)
         {
             double Weight(double w) => halves ? (double)(Half)(float)w : w;
-            double[] Values(double[] v) => halves ? AsHalves(v) : v;
             // Expert e of f inner values of these stacks, over a row.
             double[] Through(Blocks gate, Blocks up, Blocks down, int e, int f, Gate kind, double[] row)
             {
@@ -271,7 +302,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     double[] rg = gate.At(e * f + n), ru = up.At(e * f + n);
                     for (int i = 0; i < _h; i++) { g += Weight(rg[i]) * row[i]; u += Weight(ru[i]) * row[i]; }
                     if (kind == Gate.ClampedSwiglu) { g = Math.Min(g, Limit); u = Math.Clamp(u, -Limit, Limit); }
-                    inner[n] = u * (kind is Gate.Geglu or Gate.FusedGeglu
+                    inner[n] = kind == Gate.ClampedSquaredRelu ? Math.Pow(Math.Max(Bound * Math.Tanh(u / Bound), 0), 2) : u * (kind is Gate.Geglu or Gate.FusedGeglu
                         ? 0.5 * g * (1 + Math.Tanh(Math.Sqrt(2 / Math.PI) * g * (1 + 0.044715 * g * g))) : g / (1 + Math.Exp(-g)));
                 }
                 inner = Values(inner);
@@ -323,7 +354,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         return v.Select(e => (double)(Half)(float)(e * down) / down).ToArray();
     }
 
-    private static (int[] Ids, float[] Weights) Routes(int seed, int rows, int routes, Func<int, int, Random, int> pick)
+    internal static (int[] Ids, float[] Weights) Routes(int seed, int rows, int routes, Func<int, int, Random, int> pick)
     {
         var rng = new Random(seed);
         var ids = new int[rows * routes];
@@ -346,6 +377,12 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             // Weight rows of 1,024 inputs, which tiles read a line at a time first where an expert has 32 entries or fewer on average.
             (Gate.Swiglu, Q5, Q6, 1024, 256), (Gate.Swiglu, Q6, Q5, 1024, 256), (Gate.Swiglu, Q8, Q40, 1024, 96), (Gate.Swiglu, Q40, Q8, 1024, 96),
             (Gate.Swiglu, Q8, Q5, 128, 1024), (Gate.Swiglu, Q40, Q6, 128, 1024),
+            (Gate.Swiglu, IQ2XXS, IQ1S, 512, 256), (Gate.Swiglu, IQ2XS, IQ2S, 256, 256), (Gate.Swiglu, IQ3XXS, IQ3S, 512, 256), (Gate.Geglu, IQ1S, IQ2XXS, 256, 256),
+            (Gate.Swiglu, Q2, Q3, 512, 256), (Gate.ClampedSwiglu, Q3, Q2, 256, 512), (Gate.Swiglu, MXFP4, MXFP4, 320, 352), (Gate.FusedSwiglu, IQ3S, IQ3XXS, 256, 256),
+            // Mistral 5's: one projection, 768 -> 4,096 -> 768.
+            (Gate.ClampedSquaredRelu, IQ2XXS, IQ1S, 768, 1024), (Gate.ClampedSquaredRelu, IQ2XS, IQ2S, 768, 256), (Gate.ClampedSquaredRelu, MXFP4, MXFP4, 192, 320),
+            (Gate.ClampedSquaredRelu, IQ3XXS, Q2, 1024, 256), (Gate.ClampedSquaredRelu, Q3, IQ3S, 512, 512), (Gate.ClampedSquaredRelu, IQ2S, IQ2XS, 256, 256),
+            (Gate.ClampedSquaredRelu, Q8, Q4, 256, 256),
         })
             foreach ((string name, int experts, int routes, int rows, int beside, Func<int, int, Random, int> pick) in new (string, int, int, int, int, Func<int, int, Random, int>)[]
             {
@@ -382,10 +419,10 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
     public void ARowsResultDoesNotDependOnTheRowsBesideIt()
     {
         const int h = 512, rows = 300, routes = 8;
-        foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
+        foreach (int format in Formats)
         foreach (int shared in new[] { 0, 128 })
         {
-            var layer = new Layer(Gate.Swiglu, format, format, h, 256, 24, shared);
+            var layer = new Layer(format is IQ2XXS or MXFP4 ? Gate.ClampedSquaredRelu : Gate.Swiglu, format, format, h, 256, 24, shared);
             (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
             float[] x = Rows(5, h, rows, 2), whole = layer.Run(true, x, ids, weights, routes);
             foreach ((int first, int count) in new[] { (0, 64), (37, 90), (111, 189), (200, 17), (61, 24), (7, 31) })
@@ -414,8 +451,8 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         float[] x = (float[])plain.Clone();
         foreach ((int t, float factor) in rare) for (int i = 0; i < h; i++) x[t * h + i] *= factor;
         var far = new List<string>();
-        foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
-            foreach ((Gate gate, int shared) in new[] { (Gate.Swiglu, 0), (Gate.Geglu, 0), (Gate.ClampedSwiglu, 0), (Gate.Swiglu, 128) })
+        foreach (int format in Formats)
+            foreach ((Gate gate, int shared) in new[] { (Gate.Swiglu, 0), (Gate.Geglu, 0), (Gate.ClampedSwiglu, 0), (Gate.Swiglu, 128), (Gate.ClampedSquaredRelu, 0) })
             {
                 var layer = new Layer(gate, format, format, h, 256, 24, shared);
                 float[] own = layer.Run(true, x, ids, weights, routes), ggml = layer.Run(false, x, ids, weights, routes),
@@ -434,7 +471,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     // additions' error is of the size of the sums, not of the limit (1.4e-4), and halves of the values may give such a sum
                     // the other sign, a step of the whole limit (8.4e-2 from the values' own sums, with exact additions too): no bound
                     // holds for that distance there.
-                    bool clamped = gate == Gate.ClampedSwiglu && factor > 1;
+                    bool clamped = gate is Gate.ClampedSwiglu or Gate.ClampedSquaredRelu && factor > 1;
                     if (!(rounded < (clamped ? 5e-3 : 2e-4)) || !clamped && !(error[0] < 1.5e-3)) far.Add(what);
                 }
             }
@@ -456,7 +493,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         const int h = 512, rows = 100, routes = 8;
         (int[] ids, float[] weights) = Routes(3, rows, routes, (t, r, rng) => (t * 5 + r * 3 + rng.Next(3)) % 24);
         float[] x = Rows(9, h, rows, 2);
-        foreach (int format in new[] { Q8, Q40, Q4, Q5, Q6 })
+        foreach (int format in Formats)
         {
             var layer = new Layer(Gate.Swiglu, format, format, h, 256, 24, scale: 0.02);
             float[] own = layer.Run(true, x, ids, weights, routes), ggml = layer.Run(false, x, ids, weights, routes);
@@ -518,6 +555,81 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             Assert.InRange(off, 0, 1e-3);
         }
         finally { File.Delete(path); }
+    }
+
+    /// <summary>A step of up to 64 rows over experts of one projection (tsg_metal_few_rows.h): each picked expert is read by the kernel for a
+    /// lone row or in tiles of up to eight, and the result is the exact sums' to F32's precision, whatever the format, the widths, how many rows
+    /// share an expert and how large a row's values are (activations under 1e-6 of a tile of several rows keep 2^-43, not F32's relative precision).</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
+    public void AStepOfAFewRowsIsExactToF32()
+    {
+        var far = new List<string>();
+        foreach ((int up, int down, int h, int f) in new[]
+        {
+            (IQ2XXS, IQ1S, 768, 4096), (IQ2XS, IQ2S, 768, 512), (IQ3XXS, Q2, 512, 1024), (Q3, IQ3S, 1024, 768), (IQ2S, IQ2XS, 512, 512), (MXFP4, MXFP4, 768, 1024),
+            (IQ1S, IQ2XXS, 2048, 512), (IQ3S, IQ3XXS, 512, 2048), (Q2, Q3, 768, 1024),
+        })
+        {
+            const int experts = 40;
+            var layer = new Layer(Gate.ClampedSquaredRelu, up, down, h, f, experts);
+            foreach ((string name, int rows, int routes, Func<int, int, Random, int> pick) in new (string, int, int, Func<int, int, Random, int>)[]
+            {
+                ("a decode step", 1, 10, (_, r, _) => (7 + 3 * r) % experts),
+                ("two rows of the same experts", 2, 10, (_, r, _) => 39 - 2 * r),
+                ("three of their own", 3, 10, (t, r, _) => 10 * t + r),
+                ("a verify step", 8, 10, (t, r, rng) => (t + r * 4 + rng.Next(3)) % experts),
+                ("one expert for all", 16, 1, (_, _, _) => 5),
+                ("sixteen rows", 16, 16, (t, r, rng) => r == 0 ? 0 : rng.Next(experts)),   // expert 0 has two full tiles, others an uneven last one
+                ("the drafts of four sequences", 24, 10, (t, r, rng) => (t / 6 * 11 + r * 4 + rng.Next(4)) % experts),
+                ("sixty-four rows", 64, 10, (t, r, rng) => (3 * t + r * 4 + rng.Next(4)) % experts),
+            })
+            {
+                (int[] ids, float[] weights) = Routes(rows, rows, routes, pick);
+                float[] x = Rows(rows, h, rows, 2);
+                foreach ((int t, float factor) in new[] { (4, 1e-3f), (6, 1e-2f), (9, 40f) }) if (t < rows) for (int i = 0; i < h; i++) x[t * h + i] *= factor;
+                long before = GgmlMetalPromptExperts.Layers;
+                float[] own = layer.Run(true, x, ids, weights, routes);
+                Assert.Equal(before + 1, GgmlMetalPromptExperts.Layers);
+                float[] ggml = layer.Run(false, x, ids, weights, routes);
+                Assert.Equal(before + 1, GgmlMetalPromptExperts.Layers);
+                for (int t = 0; t < rows; t += rows > 16 ? 13 : rows > 8 ? 3 : 1)
+                {
+                    double[] error = layer.Errors(false, x, ids, weights, routes, [t], own, ggml);
+                    string what = $"formats {up}, {down} [{h}, {f}], {name}, row {t}: {error[0]:E2} of the result (ggml-metal {error[1]:E2})";
+                    if (t < 2) output.WriteLine(what);
+                    if (!(error[0] < 3e-6)) far.Add(what);   // where the products' sums nearly cancel, their rounding counts for more
+                }
+            }
+        }
+        Assert.Empty(far);
+    }
+
+    /// <summary>A step has as many pairs of a row and an expert as its plan has threads, which another GPU may give it fewer of: a step of more runs on
+    /// the prompt's kernels, which round to halves, and so does one of more than 64 rows.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
+    public void AStepOfMorePairsThanThreadsRunsOnThePromptsKernels()
+    {
+        const int h = 512, f = 512, routes = 10;
+        var layer = new Layer(Gate.ClampedSquaredRelu, IQ2XXS, IQ2S, h, f, 24);
+        double Error(int rows)
+        {
+            (int[] ids, float[] weights) = Routes(rows, rows, routes, (t, r, rng) => (5 * t + r * 2 + rng.Next(2)) % 24);
+            float[] x = Rows(rows, h, rows, 2);
+            long before = GgmlMetalPromptExperts.Layers;
+            float[] own = layer.Run(true, x, ids, weights, routes);
+            Assert.Equal(before + 1, GgmlMetalPromptExperts.Layers);
+            double error = layer.Errors(false, x, ids, weights, routes, [0, rows / 2, rows - 1], own)[0];
+            output.WriteLine($"{rows} rows: {error:E2} of the result");
+            return error;
+        }
+        Assert.InRange(Error(64), 0, 3e-6);
+        Assert.InRange(Error(65), 1e-5, 1e-2);
+        using (new MetalThreads(256, "tsg_fe_plan"))
+        {
+            Assert.InRange(Error(25), 0, 3e-6);
+            Assert.InRange(Error(26), 1e-5, 1e-2);
+        }
+        Assert.InRange(Error(26), 0, 3e-6);
     }
 
     /// <summary>A decode or verification step keeps ggml-metal's kernels, and so do a layer of three routes a row, whose products the

@@ -49,7 +49,7 @@ namespace
         std::int32_t columns, blocks, k, pad;
     };
     static_assert(sizeof(TopKArgs) == 24, "tsg_top_k_args");
-    constexpr std::int64_t kTopKColumns = 4096;   // TSG_TOPK_COLUMNS
+    constexpr std::int64_t kTopKColumns = 4096, kTopKHeld = 2048;   // TSG_TOPK_COLUMNS, TSG_TOPK_HELD
 
     struct State
     {
@@ -154,7 +154,7 @@ bool metal_graph_ops_available(ggml_backend* backend)
 
 bool metal_top_k_takes(std::int64_t columns, std::int64_t k)
 {
-    return columns > 1024 && columns <= kTopKColumns * 128 && k >= 1 && k <= 16;
+    return columns > 1024 && k >= 1 && k <= 32 && (columns + kTopKColumns - 1) / kTopKColumns * k <= kTopKHeld;
 }
 
 bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)

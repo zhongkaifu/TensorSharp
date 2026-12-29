@@ -420,7 +420,7 @@ namespace
             MOE_ACT_SWIGLU_SPLIT = 0, // silu(gate) * up
             MOE_ACT_SWIGLU_OAI   = 1, // gpt-oss clamped variant
             MOE_ACT_GEGLU_SPLIT  = 2, // gelu(gate) * up   (Gemma 4 MoE)
-            MOE_ACT_RELU_SQUARED = 3, // relu(up)^2        (Nemotron-H MoE)
+            MOE_ACT_RELU_SQUARED = 3, // relu(up)^2        (Nemotron-H MoE); at swiglu_limit L > 0 relu(L tanh(up / L))^2 (Mistral 5)
         };
 
     // Parameter bag for the unified MoE FFN graph builder. The two public
@@ -482,8 +482,8 @@ namespace
         int activation_type = 0;
         float oai_alpha = 1.702f;
         float oai_limit = 7.0f;
-        // MOE_ACT_SWIGLU_SPLIT only: > 0 clamps the gate to (-inf, limit] and the up product to [-limit, limit] before
-        // silu(gate) * up (DeepSeek V4.1's experts; HostMoeSegment::swiglu_limit).
+        // MOE_ACT_SWIGLU_SPLIT: > 0 clamps the gate to (-inf, limit] and the up product to [-limit, limit] before
+        // silu(gate) * up (DeepSeek V4.1's experts); MOE_ACT_RELU_SQUARED: > 0 bounds the up product (HostMoeSegment::swiglu_limit).
         float swiglu_limit = 0.0f;
 
         // Output mode A: write moe_out to a dedicated buffer (no residual fold).
@@ -1706,6 +1706,8 @@ namespace
                 break;
             case MOE_ACT_RELU_SQUARED:
             {
+                if (swiglu_limit > 0.0f)
+                    gate_proj = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate_proj, 1.0f / swiglu_limit)), swiglu_limit);
                 ggml_tensor* relu_out = ggml_relu(ctx, gate_proj);
                 if (relu_out == nullptr)
                 {
@@ -3998,7 +4000,7 @@ namespace tsg
         p.route_up_scales = route_up_scales;
         p.expert_scales = expert_scales;
         p.q8_fp4_activations = q8_fp4_activations;
-        p.swiglu_limit = activation_type == 0 ? swiglu_limit : 0.0f;
+        p.swiglu_limit = activation_type == MOE_ACT_SWIGLU_SPLIT || activation_type == MOE_ACT_RELU_SQUARED ? swiglu_limit : 0.0f;
         // A prompt-width layer whose stacks exceed the staging bound streams them a group of experts at a time.
         if (const int per_group = moe_grouped_experts_per_group(p, 0, false))
             return moe_ffn_stream_grouped_impl(p, per_group) != 0;

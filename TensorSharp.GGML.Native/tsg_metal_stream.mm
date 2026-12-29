@@ -458,8 +458,9 @@ bool metal_stream_ggml(ggml_cgraph* graph, int from, int to)
             ggml_metal_op_free(ops);
             if (stats_level() == 2 && s.label.empty())
             {
-                // One node by itself is named; anything longer is "ggml".
+                // One node by itself is named with its shapes, a few by their operations, anything longer is "ggml".
                 const ggml_tensor* only = nullptr;
+                std::string all = "ggml";
                 int work = 0;
                 for (int i = i0; i < i1; i++)
                 {
@@ -467,6 +468,7 @@ bool metal_stream_ggml(ggml_cgraph* graph, int from, int to)
                     if (is_view(t) || ggml_is_empty(t)) continue;
                     work++;
                     only = t;
+                    all += std::string(" ") + ggml_op_desc(t);
                 }
                 if (work == 1)
                 {
@@ -479,7 +481,7 @@ bool metal_stream_ggml(ggml_cgraph* graph, int from, int to)
                     s.label = text;
                 }
                 else
-                    s.label = work == 0 ? "ggml (views)" : work <= 4 ? "ggml 2-4 nodes" : work <= 16 ? "ggml 5-16 nodes" : "ggml 17+ nodes";
+                    s.label = work == 0 ? "ggml (views)" : work <= 16 ? all : "ggml 17+ nodes";
             }
             count(s, i1 - i0);
             i0 = i1;

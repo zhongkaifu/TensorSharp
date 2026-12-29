@@ -43,6 +43,7 @@
 #include "ggml-cuda.h"
 #include "tsg_cuda_ggml_common.cuh"   // ggml_backend_cuda_context (stream access)
 #include "tsg_cuda_device.cuh"
+#include "tsg_cuda_rows_order.cuh"
 #include "tsg_cuda_int4_groups.h"
 
 #include <algorithm>
@@ -106,12 +107,6 @@ static __global__ void tsg_graph_pool_max_f32(const float * x, const int32_t * p
 // 2l + 64, ... with fmaf, the lanes then by shuffle-down halving; the parts' sums in order (tsg_rows_product_finish). A block
 // is 8 warps, each warp ROWS weight rows, over a tile of COLS columns staged in shared memory 64 inputs at a time: each
 // weight is read once a tile. ROWS and COLS only pick the launch, never the order (the tests compare widths bit for bit).
-static __device__ __forceinline__ float tsg_rows_load(const char * w, int type, int64_t k) {
-    if (type == GGML_TYPE_F32) return reinterpret_cast<const float *>(w)[k];
-    if (type == GGML_TYPE_F16) return __half2float(reinterpret_cast<const half *>(w)[k]);
-    return __uint_as_float(uint32_t(reinterpret_cast<const uint16_t *>(w)[k]) << 16);
-}
-
 template <int ROWS, int COLS>
 static __global__ __launch_bounds__(256) void tsg_rows_product_part(const char * w, size_t w_row, int type, const float * x,
         float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
@@ -165,75 +160,6 @@ static __global__ __launch_bounds__(256) void tsg_rows_product_part(const char *
 // pair is one load where K is even (a float2 of F32 weights, 32 bits of F16/BF16; the columns' pairs as float2); four rows a
 // block, so a product of few rows still spreads over the SMs.
 #define TSG_ROWS_NARROW_ROWS 4
-
-static __device__ __forceinline__ float2 tsg_rows_load_pair(const char * w, int type, int64_t k) {
-    if (type == GGML_TYPE_F32) return *reinterpret_cast<const float2 *>(w + k * 4);
-    const uint32_t bits = *reinterpret_cast<const uint32_t *>(w + k * 2);
-    if (type == GGML_TYPE_F16) {
-        const half2 h = *reinterpret_cast<const half2 *>(&bits);
-        return __half22float2(h);
-    }
-    return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
-}
-
-// A warp's sums over one part [begin, end) of weight row wr (a lane's fmaf chain over its pairs, then the shuffle tree): lane 0
-// holds each column's sum.
-template <int COLS, bool PAIRS>
-static __device__ __forceinline__ void tsg_rows_narrow_part(const char * wr, int type, const float * x, int64_t k, int64_t c,
-        int64_t begin, int64_t end, int lane, float (&acc)[COLS]) {
-#pragma unroll
-    for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
-    if constexpr (PAIRS) {
-        // K even: every pair is whole (begin and the stride are even).
-        if (end - begin == 2048) {
-            // A whole part: the lane's 32 weight pairs loaded before its chain (all in flight at once; a lane's FMAs keep their
-            // order, so the same values). A decode step's 24 hyper-connection mixes over 20,480 inputs had taken 13 us a launch
-            // against the legacy's 7 at the loop's eight loads in flight.
-            float2 wv[32];
-#pragma unroll
-            for (int i = 0; i < 32; ++i) wv[i] = tsg_rows_load_pair(wr, type, begin + 2 * lane + 64 * i);
-#pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                const int64_t at = begin + 2 * lane + 64 * i;
-#pragma unroll
-                for (int j = 0; j < COLS; ++j) {
-                    if (j >= c) break;
-                    const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
-                    acc[j] = fmaf(wv[i].x, xp.x, acc[j]);
-                    acc[j] = fmaf(wv[i].y, xp.y, acc[j]);
-                }
-            }
-        } else {
-#pragma unroll 8
-            for (int64_t at = begin + 2 * lane; at < end; at += 64) {
-                const float2 wp = tsg_rows_load_pair(wr, type, at);
-#pragma unroll
-                for (int j = 0; j < COLS; ++j) {
-                    if (j >= c) break;
-                    const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
-                    acc[j] = fmaf(wp.x, xp.x, acc[j]);
-                    acc[j] = fmaf(wp.y, xp.y, acc[j]);
-                }
-            }
-        }
-    } else {
-#pragma unroll 4
-        for (int64_t at = begin + 2 * lane; at < end; at += 64) {
-            const bool second = at + 1 < end;
-            const float w0 = tsg_rows_load(wr, type, at);
-            const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
-#pragma unroll
-            for (int j = 0; j < COLS; ++j) {
-                if (j >= c) break;
-                acc[j] = fmaf(w0, __ldg(x + j * k + at), acc[j]);
-                if (second) acc[j] = fmaf(w1, __ldg(x + j * k + at + 1), acc[j]);
-            }
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < COLS; ++j)
-        for (int shift = 16; shift > 0; shift /= 2) acc[j] += __shfl_down_sync(0xffffffff, acc[j], shift);
-}
 
 template <int COLS, bool PAIRS>
 static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_product_narrow(const char * w, size_t w_row, int type,
@@ -335,7 +261,7 @@ static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64
     out[i] = total;
 }
 
-// TSG_GRAPH_TOP_K: one block a row. The i0-th largest value's key by a radix select (four 8-bit passes over the row, the keys
+// TSG_GRAPH_TOP_K: one block a row, or a part of a row's columns. The i0-th largest value's key by a radix select (four 8-bit passes over the row, the keys
 // ordered as the floats: sign-flipped bits), then every larger key and the first equal ones in column order, then a bitonic
 // sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone. -0 and +0 are one
 // key: they compare equal as floats, so they tie (the lower column first) as in the stable order and ggml's argsort; with the
@@ -345,14 +271,33 @@ static __device__ __forceinline__ uint32_t tsg_top_k_key(float v) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-static __global__ __launch_bounds__(1024) void tsg_graph_top_k(const float * x, int32_t * dst, int64_t ncols, int k) {
+// Sorts n (a power of two) picks by a bitonic network: ascending in "comes first" (the larger key, then the lower column).
+static __device__ __forceinline__ void tsg_top_k_sort(uint32_t * keys, int32_t * ids, int n, int tid, int nt) {
+    for (int size = 2; size <= n; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < n; i += nt) {
+                const int j = i ^ stride;
+                if (j <= i) continue;
+                const bool first_j = keys[j] > keys[i] || (keys[j] == keys[i] && ids[j] < ids[i]);
+                const bool up = (i & size) == 0;
+                if (up ? first_j : !first_j) {
+                    const uint32_t tk = keys[i]; keys[i] = keys[j]; keys[j] = tk;
+                    const int32_t ti = ids[i]; ids[i] = ids[j]; ids[j] = ti;
+                }
+            }
+            __syncthreads();
+        }
+}
+
+static __global__ __launch_bounds__(1024) void tsg_graph_top_k(const float * x, int32_t * dst, int64_t row_columns, int k, int parts) {
     __shared__ unsigned int hist[256];
     __shared__ unsigned int warp_eq[32];
     __shared__ uint32_t s_prefix, s_remaining;
     __shared__ unsigned int s_count;
     __shared__ uint32_t keys[TSG_TOP_K_MAX];
     __shared__ int32_t ids[TSG_TOP_K_MAX];
-    const float * row = x + int64_t(blockIdx.x) * ncols;
+    const int64_t step = (row_columns + parts - 1) / parts, from = int64_t(blockIdx.x % parts) * step, ncols = step < row_columns - from ? step : row_columns - from;
+    const float * row = x + int64_t(blockIdx.x / parts) * row_columns + from;
     const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5, warps = nt >> 5;
     uint32_t prefix = 0, mask = 0, remaining = uint32_t(k);
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -397,7 +342,7 @@ static __global__ __launch_bounds__(1024) void tsg_graph_top_k(const float * x, 
         if (above || (equal && rank < remaining)) {
             const unsigned int at = atomicAdd(&s_count, 1u);
             keys[at] = key;
-            ids[at] = int32_t(c);
+            ids[at] = int32_t(from + c);
         }
         equal_before += chunk;
         __syncthreads();
@@ -406,21 +351,24 @@ static __global__ __launch_bounds__(1024) void tsg_graph_top_k(const float * x, 
     while (n < k) n <<= 1;
     for (int i = k + tid; i < n; i += nt) { keys[i] = 0u; ids[i] = INT_MAX; }
     __syncthreads();
-    // Bitonic: ascending in "comes first" (the larger key, then the lower column).
-    for (int size = 2; size <= n; size <<= 1)
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            for (int i = tid; i < n; i += nt) {
-                const int j = i ^ stride;
-                if (j <= i) continue;
-                const bool first_j = keys[j] > keys[i] || (keys[j] == keys[i] && ids[j] < ids[i]);
-                const bool up = (i & size) == 0;
-                if (up ? first_j : !first_j) {
-                    const uint32_t tk = keys[i]; keys[i] = keys[j]; keys[j] = tk;
-                    const int32_t ti = ids[i]; ids[i] = ids[j]; ids[j] = ti;
-                }
-            }
-            __syncthreads();
-        }
+    tsg_top_k_sort(keys, ids, n, tid, nt);
+    for (int i = tid; i < k; i += nt) dst[int64_t(blockIdx.x) * k + i] = ids[i];
+}
+
+// The i0 best of each row's parts' picks (parts * k of them, TSG_TOP_K_MAX at most), in the same order.
+static __global__ __launch_bounds__(1024) void tsg_graph_top_k_join(const float * x, const int32_t * picks, int32_t * dst, int64_t ncols, int k, int parts) {
+    __shared__ uint32_t keys[TSG_TOP_K_MAX];
+    __shared__ int32_t ids[TSG_TOP_K_MAX];
+    const int tid = threadIdx.x, nt = blockDim.x, held = parts * k;
+    int n = 1;
+    while (n < held) n <<= 1;
+    for (int i = tid; i < n; i += nt) {
+        const int32_t id = i < held ? picks[int64_t(blockIdx.x) * held + i] : INT_MAX;
+        keys[i] = i < held ? tsg_top_k_key(x[int64_t(blockIdx.x) * ncols + id]) : 0u;
+        ids[i] = id;
+    }
+    __syncthreads();
+    tsg_top_k_sort(keys, ids, n, tid, nt);
     for (int i = tid; i < k; i += nt) dst[int64_t(blockIdx.x) * k + i] = ids[i];
 }
 
@@ -488,11 +436,14 @@ static void tsg_dsv4_fused_launch(const tsg_dsv4_fused_desc * d, ggml_tensor * d
         {
             const ggml_tensor * src = dst->src[0];
             const int64_t ncols = src->ne[0], rows = ggml_nrows(src);
-            const int k = d->i0;
+            const int k = d->i0, parts = d->i1 > 1 ? d->i1 : 1;
             GGML_ASSERT(k >= 1 && k <= TSG_TOP_K_MAX && k <= ncols && src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
-            GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst) && dst->ne[0] == k && ggml_nrows(dst) == rows);
-            if (rows > 0)
-                tsg_graph_top_k<<<(unsigned) rows, 1024, 0, stream>>>((const float *) src->data, (int32_t *) dst->data, ncols, k);
+            GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst) && dst->ne[0] == k && ggml_nrows(dst) == (parts > 1 ? rows * (1 + parts) : rows));
+            GGML_ASSERT(parts == 1 || (parts * k <= TSG_TOP_K_MAX && ncols / parts > parts + k));   // no part shorter than its picks
+            if (rows <= 0) break;
+            int32_t * picks = (int32_t *) dst->data, * found = parts > 1 ? picks + rows * k : picks;
+            tsg_graph_top_k<<<(unsigned) (rows * parts), 1024, 0, stream>>>((const float *) src->data, found, ncols, k, parts);
+            if (parts > 1) tsg_graph_top_k_join<<<(unsigned) rows, 1024, 0, stream>>>((const float *) src->data, found, picks, ncols, k, parts);
         } break;
         case TSG_GRAPH_POOL_MAX_1D:
         {

@@ -92,11 +92,12 @@ namespace TensorSharp.Graph
             ReadOnlySpan<byte> skip, int rows, Span<float> output);
 
         /// <summary>
-        /// <see cref="Compute"/> for one-projection experts (Nemotron-H): relu(s up x)^2, then down, s each route's up scale
-        /// (<paramref name="upScales"/> [rows, K] as the weights; empty for 1). False where the host does not run them.
+        /// <see cref="Compute"/> for one-projection experts: relu(s up x)^2 (Nemotron-H; the op's activation 3), or at a
+        /// <paramref name="limit"/> above zero relu(limit tanh(s up x / limit))^2 (Mistral 5; activation 5), then down, s each
+        /// route's up scale (<paramref name="upScales"/> [rows, K] as the weights; empty for 1). False where the host does not run them.
         /// </summary>
         bool ComputeReluSquared(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
-            ReadOnlySpan<float> upScales, ReadOnlySpan<byte> skip, int rows, Span<float> output) => false;
+            ReadOnlySpan<float> upScales, ReadOnlySpan<byte> skip, int rows, Span<float> output, float limit = 0f) => false;
 
         /// <summary>
         /// <see cref="Compute"/> for GPT-OSS's experts: (gate x + gate bias) and (up x + up bias), the clamped SwiGLU at

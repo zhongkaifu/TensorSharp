@@ -97,7 +97,8 @@ namespace tsg
         struct DecodeJob
         {
             int n_rows = 0, n_used = 0, n_embd = 0, n_ff = 0;
-            int activation = 0;          // 0: silu(gate) * up; 1: GPT-OSS's clamped SwiGLU; 2: gelu_tanh(gate) * up; 3: relu(s up)^2
+            int activation = 0;          // 0: silu(gate) * up; 1: GPT-OSS's clamped SwiGLU; 2: gelu_tanh(gate) * up; 3: relu(s up)^2,
+                                         // at swiglu_limit L > 0 relu(L tanh(s up / L))^2
             int matrices = 2;            // matrices an expert's phase 1 reads: 1 for activation 3 (its up rows, in the gate slot)
             float up_scale[kMaxRows * kMaxUsed] = {};   // activation 3: each route's s
             float gate_scale[kMaxRows * kMaxUsed] = {};
@@ -173,6 +174,15 @@ namespace tsg
                 dot(j.n_embd, dst + r, 0, base + (std::size_t)r * row, 0, xq, 0, 1);
         }
 
+        // tanh(y) for y >= 0, within 1.5e-7, in operations that every compiler vectorizes (std::tanh a value at a time took longer than a
+        // route's products): tanh's [7/6] Pade approximant at half the argument, doubled.
+        inline float tanh_of_positive(float y)
+        {
+            const float a = std::min(y, 10.0f) * 0.5f, s = a * a;
+            const float t = a * (135135.0f + s * (17325.0f + s * (378.0f + s))) / (135135.0f + s * (62370.0f + s * (3150.0f + s * 28.0f)));
+            return 2.0f * t / (1.0f + t * t);
+        }
+
         void phase2_expert(DecodeJob& j, int e)
         {
             if (j.skip[e]) return;
@@ -196,11 +206,21 @@ namespace tsg
             {
                 // The up product (in the gate slot) times the route's up scale, before the square.
                 const float sc = j.up_scale[e];
-                for (int i = 0; i < j.n_ff; ++i)
+                if (const float L = j.swiglu_limit; L > 0.0f)
                 {
-                    const float v = std::max(g[i] * sc, 0.0f);
-                    h[i] = v * v;
+                    const float unit = sc / L;
+                    for (int i = 0; i < j.n_ff; ++i)
+                    {
+                        const float v = L * tanh_of_positive(std::max(g[i] * unit, 0.0f));
+                        h[i] = v * v;
+                    }
                 }
+                else
+                    for (int i = 0; i < j.n_ff; ++i)
+                    {
+                        const float v = std::max(g[i] * sc, 0.0f);
+                        h[i] = v * v;
+                    }
             }
             else if (j.swiglu_limit > 0.0f)
             {
@@ -577,7 +597,7 @@ namespace tsg
                                      const float* weights, float* out, const std::uint8_t* skip,
                                      const HostMoePrefetch* ahead, const float* up_scales)
     {
-        // The one projection (activation 3, Nemotron-H): the up stack in the gate slot, no up stack.
+        // The one projection (activation 3, Nemotron-H and Mistral 5): the up stack in the gate slot, no up stack.
         const bool one = hm.activation == 3;
         // A fused [gate | up] stack (Gemma 4): no up stack, the gate stack's experts 2 n_ff rows each, gate first.
         const bool fused = !one && hm.up_data == nullptr;
@@ -586,7 +606,7 @@ namespace tsg
         if (!decode_kernel_enabled() || hm.seq_len < 1 || hm.seq_len > kMaxRows
             || (hm.activation != 0 && hm.activation != 1 && hm.activation != 2 && hm.activation != 3) || (one && hm.up_data != nullptr)
             || (up_scales != nullptr && !one) || (oai && hm.up_data == nullptr)
-            || (hm.activation != 0 && hm.swiglu_limit > 0.0f) || (!oai && (hm.gate_bias || hm.up_bias || hm.down_bias))
+            || (hm.activation != 0 && !one && hm.swiglu_limit > 0.0f) || (!oai && (hm.gate_bias || hm.up_bias || hm.down_bias))
             || (hm.has_expert_scales() && (hm.activation != 0 || fused || hm.swiglu_limit > 0.0f))
             || hm.n_used <= 0 || hm.n_used > kMaxUsed || hm.num_experts <= 0
             || hm.gate_data == nullptr || hm.down_data == nullptr
@@ -931,12 +951,12 @@ TSG_EXPORT int TSGgml_HostExpertRowsOai(const void* gate, const void* up, const 
     return tsg::host_moe_decode_experts_rows(hm, x, slot_ids.data(), slot_weights.data(), out, skips.data(), nullptr) ? 1 : 0;
 }
 
-// The same for Nemotron-H's one-projection experts: relu(s up)^2, then down; `up` is the up stack (n_ff rows an expert),
-// `up_scales` each route's s ([rows, n_used] as weights; null for 1).
+// The same for one-projection experts: relu(s up)^2 (Nemotron-H), or at a limit L > 0 relu(L tanh(s up / L))^2 (Mistral 5), then
+// down; `up` is the up stack (n_ff rows an expert), `up_scales` each route's s ([rows, n_used] as weights; null for 1).
 TSG_EXPORT int TSGgml_HostExpertRowsReluSquared(const void* up, const void* down, int up_type, int down_type,
                                                 int num_experts, int hidden, int n_ff, int n_used, int rows,
                                                 const float* x, const std::int32_t* ids, const float* weights,
-                                                const float* up_scales, const std::uint8_t* skip, float* out)
+                                                const float* up_scales, const std::uint8_t* skip, float* out, float limit)
 {
     if (up == nullptr || down == nullptr || num_experts <= 0 || hidden <= 0 || n_ff <= 0 || n_used <= 0 || rows <= 0
         || up_type < 0 || up_type >= GGML_TYPE_COUNT || down_type < 0 || down_type >= GGML_TYPE_COUNT)
@@ -953,6 +973,7 @@ TSG_EXPORT int TSGgml_HostExpertRowsReluSquared(const void* up, const void* down
     hm.up_bytes = 0;
     hm.down_bytes = (std::int64_t)(ggml_row_size((ggml_type)down_type, n_ff) * (std::size_t)hidden) * num_experts;
     hm.activation = 3;
+    hm.swiglu_limit = limit > 0.0f ? limit : 0.0f;
     hm.num_experts = num_experts;
     hm.n_used = n_used;
     hm.seq_len = rows;

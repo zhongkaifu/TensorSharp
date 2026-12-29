@@ -22,14 +22,19 @@ namespace
 {
     constexpr const char* kWho = "prompt picks";
     constexpr const char* kOtherwise = "a prompt's index is scored by ggml-metal's kernels";
+    constexpr const char* kStep = "tsg_prompt_picks_step";
     constexpr NSUInteger kLanes = 32, kScoreThreads = 128, kTopThreads = 256, kPackThreads = 256;
     constexpr std::int64_t kTile = 64;              // rows and pools of a threadgroup of the scores
     constexpr std::int64_t kDimensions = 128, kMostHeads = 32;
-    constexpr std::int64_t kMostPicks = 1024;       // half of what the kernel has room for: a sample of a row's scores aims in between
+    constexpr std::int64_t kMostHeld = 1024;        // picks: half of what tsg_prompt_picks_top has room for, as a sample of a row's scores aims in between. From there on tsg_prompt_picks_many
+    constexpr std::int64_t kMostPicks = 65536;
+    constexpr std::int64_t kStepRows = 16;          // up to so many rows are scored one by one, from the operands where they stand
+    constexpr std::int64_t kStepPools = 128;        // of a simdgroup then
+    constexpr std::int64_t kStepVectors = 16;       // heads of its rows together
     // Of scores at a time, those that are picked from beside the next ones: as fast as any size from 6 to 48 MiB on an M5 Pro.
     constexpr std::size_t kPartBytes = std::size_t(12) << 20;
     constexpr std::size_t kLine = 128;
-    constexpr NSUInteger kThreadgroupBytes[] = { 2048 * 4, 2048 * 4, 2048 * 4, 16 * 4, 4 * 4 };
+    constexpr NSUInteger kTopBytes[] = { 2048 * 4, 2048 * 4, 2048 * 4, 16 * 4, 4 * 4 }, kManyBytes[] = { 2048 * 4, 16 * 4, 4 * 4 };
 
     // tsg_prompt_picks.metal's argument block, byte for byte.
     struct Args
@@ -42,17 +47,28 @@ namespace
     std::size_t lines(std::size_t bytes) { return (bytes + kLine - 1) / kLine * kLine; }
     std::int64_t tiles(std::int64_t n) { return (n + kTile - 1) / kTile * kTile; }
     std::int64_t pools_of(const tsg::MetalPromptPicks& p) { return p.rows != nullptr ? p.rows->ne[0] : p.keys->ne[2]; }
+    bool few(const tsg::MetalPromptPicks& p) { return p.q->ne[2] <= kStepRows; }
+    // Rows of a step that share a reading of the keys.
+    std::int64_t together(const tsg::MetalPromptPicks& p) { return few(p) ? std::clamp<std::int64_t>(kStepVectors / p.q->ne[1], 1, p.q->ne[2]) : 1; }
 
     // The node's memory behind its picks, a whole line each.
     struct Layout
     {
-        std::int64_t rows, pools, part;               // whole tiles of the step's rows and pools; rows whose scores are kept at a time
+        std::int64_t rows, pools, part;               // whole tiles of the step's rows (few: just those) and pools; rows whose scores are kept at a time
         std::size_t queries, keys, signs, scores;     // bytes; `scores` those of a part
         int parts;                                    // that take turns
         explicit Layout(const tsg::MetalPromptPicks& p)
-            : rows(tiles(p.q->ne[2])), pools(tiles(pools_of(p)))
+            : rows(few(p) ? p.q->ne[2] : tiles(p.q->ne[2])), pools(tiles(pools_of(p)))
         {
             const std::size_t row = static_cast<std::size_t>(pools) * sizeof(float);
+            if (few(p))
+            {
+                part = rows;
+                queries = keys = signs = 0;
+                scores = static_cast<std::size_t>(rows) * row;
+                parts = 1;
+                return;
+            }
             part = std::clamp(static_cast<std::int64_t>(kPartBytes / row) / kTile * kTile, kTile, rows);
             queries = lines(static_cast<std::size_t>(rows * p.q->ne[1] * p.q->ne[0]) * sizeof(std::uint16_t));
             keys = lines(static_cast<std::size_t>(pools * p.q->ne[0]) * sizeof(std::uint16_t));
@@ -68,7 +84,7 @@ namespace
         std::mutex mu;
         id<MTLDevice> device = nil;
         id<MTLLibrary> library = nil;
-        std::map<std::tuple<std::string, int, bool, bool, bool>, id<MTLComputePipelineState>> pipelines;
+        std::map<std::tuple<std::string, int, bool, bool, bool, int>, id<MTLComputePipelineState>> pipelines;
         int ready = 0;            // 0 untried, 1 the kernels run on `device`, -1 they do not
         bool withdrawn = false;   // one that a node asked for cannot be made there: graphs built from then on have ggml's ops
         std::atomic<std::int64_t> nodes{0};
@@ -78,15 +94,16 @@ namespace
     // Under s.mu.
     id<MTLComputePipelineState> pipeline(State& s, const char* name, const tsg::MetalPromptPicks& p, bool masked, NSUInteger threads)
     {
-        const std::uint16_t heads = static_cast<std::uint16_t>(p.q->ne[1]);
+        const std::uint16_t heads = static_cast<std::uint16_t>(p.q->ne[1]), rows = std::string(name) == kStep ? static_cast<std::uint16_t>(together(p)) : 1;
         const bool listed = p.rows != nullptr, wide = p.keys->type == GGML_TYPE_F32;
-        const auto key = std::make_tuple(std::string(name), static_cast<int>(heads), masked, listed, wide);
+        const auto key = std::make_tuple(std::string(name), static_cast<int>(heads), masked, listed, wide, static_cast<int>(rows));
         if (auto it = s.pipelines.find(key); it != s.pipelines.end()) return it->second;
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
         [constants setConstantValue:&heads type:MTLDataTypeUShort atIndex:0];
         [constants setConstantValue:&masked type:MTLDataTypeBool atIndex:1];
         [constants setConstantValue:&listed type:MTLDataTypeBool atIndex:2];
         [constants setConstantValue:&wide type:MTLDataTypeBool atIndex:3];
+        [constants setConstantValue:&rows type:MTLDataTypeUShort atIndex:4];
         NSError* error = nil;
         id<MTLFunction> f = [s.library newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:constants error:&error];
         id<MTLComputePipelineState> made = f != nil ? [s.device newComputePipelineStateWithFunction:f error:&error] : nil;
@@ -118,6 +135,7 @@ namespace
             // Those of Qwen4's index, made now: a device without room for them keeps ggml's ops from its first graph on.
             ggml_tensor q{}, keys{}, rows{};
             q.ne[1] = 4;
+            q.ne[2] = kStepRows + 1;
             keys.type = GGML_TYPE_F16;
             tsg::MetalPromptPicks usual;
             usual.q = &q;
@@ -175,7 +193,7 @@ namespace
         const std::size_t picked = static_cast<std::size_t>(p.top) * sizeof(std::int32_t);   // a row
         const auto behind = [&](std::size_t bytes) { ggml_metal_buffer_id at = out; at.offs = lines(out.offs + static_cast<std::size_t>(rows) * picked) + bytes; return at; };
         const ggml_metal_buffer_id queries = behind(0), keys = behind(l.queries), signs = behind(l.queries + l.keys);
-        const ggml_metal_buffer_id mask = masked ? bytes_of(p.mask, kWho) : queries;
+        const ggml_metal_buffer_id mask = masked ? bytes_of(p.mask, kWho) : out;
         Args args{ u32(rows), u32(pools), u32(p.top), 0, u32(l.pools), step(p.q, 2), step(p.q, 1), step(p.weights, 1),
                    step(p.keys, p.rows != nullptr ? 1 : 2), masked ? step(p.mask, 1) : 0, d.i0, u32(std::max(d.i2, 1)) };
         const auto dispatch = [&](id<MTLComputeCommandEncoder> enc, const char* name, std::initializer_list<ggml_metal_buffer_id> buffers, NSUInteger threads)
@@ -186,6 +204,36 @@ namespace
             for (const ggml_metal_buffer_id& b : buffers) bind(enc, b, at++);
         };
 
+        // The best of the scores of the rows from args.first on.
+        const auto best = [&](const ggml_metal_buffer_id& scores, const Range& scored, std::int64_t mine)
+        {
+            ggml_metal_buffer_id to = out;
+            to.offs += static_cast<std::size_t>(args.first) * picked;
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { scored }, { range_of(to, static_cast<std::size_t>(mine) * picked) });
+            const bool many = p.top > kMostHeld;
+            dispatch(enc, many ? "tsg_prompt_picks_many" : "tsg_prompt_picks_top", { scores, out }, kTopThreads);
+            NSUInteger at = 0;
+            for (const NSUInteger bytes : many ? std::vector<NSUInteger>(std::begin(kManyBytes), std::end(kManyBytes)) : std::vector<NSUInteger>(std::begin(kTopBytes), std::end(kTopBytes)))
+                [enc setThreadgroupMemoryLength:bytes atIndex:at++];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mine), 1, 1) threadsPerThreadgroup:MTLSizeMake(kTopThreads, 1, 1)];
+        };
+        const ggml_metal_buffer_id listed = p.rows != nullptr ? bytes_of(p.rows, kWho) : out;
+        if (few(p))
+        {
+            const ggml_metal_buffer_id scores = behind(0);
+            const Range scored = range_of(scores, l.scores);
+            std::vector<Range> reads{ all(p.q), all(p.weights), all(p.keys) };
+            if (p.rows != nullptr) reads.push_back(all(p.rows));
+            if (masked) reads.push_back(all(p.mask));
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, { scored });
+            dispatch(enc, kStep, { bytes_of(p.q, kWho), bytes_of(p.weights, kWho), bytes_of(p.keys, kWho), listed, mask, scores }, kLanes);
+            const std::int64_t at_once = together(p);
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((pools + kStepPools - 1) / kStepPools), static_cast<NSUInteger>((rows + at_once - 1) / at_once), 1)
+                threadsPerThreadgroup:MTLSizeMake(kLanes, 1, 1)];
+            best(scores, scored, rows);
+            return;
+        }
+
         // The operands as halves, side by side: 16 values a thread.
         const auto groups = [](std::int64_t across) { const NSUInteger w = static_cast<NSUInteger>(std::min<std::int64_t>(across, 32)); return MTLSizeMake(w, kPackThreads / w, 1); };
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { all(p.q), all(p.weights) }, { range_of(queries, l.queries), range_of(signs, l.signs) });
@@ -194,7 +242,7 @@ namespace
         std::vector<Range> reads{ all(p.keys) };
         if (p.rows != nullptr) reads.push_back(all(p.rows));
         enc = node_encoder().next(dev, reads, { range_of(keys, l.keys) });
-        dispatch(enc, "tsg_prompt_picks_keys", { bytes_of(p.keys, kWho), p.rows != nullptr ? bytes_of(p.rows, kWho) : keys, keys }, kPackThreads);
+        dispatch(enc, "tsg_prompt_picks_keys", { bytes_of(p.keys, kWho), p.rows != nullptr ? listed : keys, keys }, kPackThreads);
         [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(dims / 16), static_cast<NSUInteger>(l.pools), 1) threadsPerThreadgroup:groups(dims / 16)];
 
         // A part's scores beside the picks from those of the part before it.
@@ -209,13 +257,7 @@ namespace
             dispatch(enc, "tsg_prompt_picks_score", { queries, keys, signs, mask, scores }, kScoreThreads);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(l.pools / kTile), static_cast<NSUInteger>(std::min(l.part, l.rows - first) / kTile), 1)
                 threadsPerThreadgroup:MTLSizeMake(kScoreThreads, 1, 1)];
-            const std::int64_t mine = std::min(l.part, rows - first);
-            ggml_metal_buffer_id to = out;
-            to.offs += static_cast<std::size_t>(first) * picked;
-            enc = node_encoder().next(dev, { scored }, { range_of(to, static_cast<std::size_t>(mine) * picked) });
-            dispatch(enc, "tsg_prompt_picks_top", { scores, out }, kTopThreads);
-            for (NSUInteger i = 0; i < std::size(kThreadgroupBytes); i++) [enc setThreadgroupMemoryLength:kThreadgroupBytes[i] atIndex:i];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mine), 1, 1) threadsPerThreadgroup:MTLSizeMake(kTopThreads, 1, 1)];
+            best(scores, scored, std::min(l.part, rows - first));
         }
     }
 }

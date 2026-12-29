@@ -41,7 +41,8 @@ enum MetalStepPart : int
     METAL_STEP_PROMPT_ATTENTION = 128,   // the attention of a prompt's rows over F16 caches, a causal one or over chosen cells: kernels
                                          // of tsg_metal_prompt_attn.h, on the tensor API too
     METAL_STEP_PROMPT_PICKS = 256,       // the cells chosen for those rows by an index of their pools: kernels of tsg_metal_prompt_picks.h
-    METAL_STEP_ALL = 511,
+    METAL_STEP_PROMPT_INT8 = 512,        // a prompt's products with dense K-quants in INT8, in programs that ask for it: tsg_metal_int8_rows.h
+    METAL_STEP_ALL = 1023,
 };
 void metal_step_set_parts(int mask);   // -1: the default
 int metal_step_parts();

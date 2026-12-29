@@ -463,6 +463,8 @@ namespace TensorSharp.GGML
                 if (program.RowSteps) g.MarkRowSteps();
                 if (ranked) g.MarkRanked();
                 if (program.TokenInt8Activations) g.MarkTokenInt8Activations();
+                if (program.PromptInt8Activations) g.MarkPromptInt8Activations();
+                if (program.GroupedRowProducts) g.MarkGroupedRowProducts();
                 foreach (GraphNode n in program.Entries)
                 {
                     switch (n.Kind)

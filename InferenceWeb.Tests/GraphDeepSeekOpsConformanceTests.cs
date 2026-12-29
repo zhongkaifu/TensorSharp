@@ -135,6 +135,83 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
         return scale == 0 ? worst : worst / scale;
     }
 
+    // ------------------------------------------------------------------ padding
+
+    /// <summary><see cref="GraphOp.Pad"/>: zeros after an extent, along axes that the tensor has only one element on too (a node [1, heads, 1, 1], the gated
+    /// delta product's decays, is a 2-dimensional tensor to the managed executor).</summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void Pad(string executor) => CheckPad(executor);
+
+    [MlxFact]
+    public void Pad_Mlx() => CheckPad("mlx");
+
+    [CudaFact]
+    public void Pad_Cuda() => CheckPad("cuda");
+
+    /// <summary>relu(limit tanh(x / limit))^2, the activation of Mistral 5's experts, of rows far past the limit: the bound itself. A tanh made of
+    /// exponentials is infinity over infinity there (Metal's fast one from 44 on). The bounds leave room for CUDA's tanhf under fast math
+    /// (5e-6 of its value at half the limit).</summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void BoundedSquare_OfLargeRowsIsTheBound(string executor) => CheckBoundedSquare(executor);
+
+    [MlxFact]
+    public void BoundedSquare_OfLargeRowsIsTheBound_Mlx() => CheckBoundedSquare("mlx");
+
+    [CudaFact]
+    public void BoundedSquare_OfLargeRowsIsTheBound_Cuda() => CheckBoundedSquare("cuda");
+
+    private static void CheckBoundedSquare(string executor)
+    {
+        const float limit = 16;
+        float[] sizes = [0, 1e-20f, 1e-6f, 1e-3f, 0.1f, 1, 3, 8, 15, 16, 40, 88, 100, 400, 700, 704, 710, 1000, 1420, 1500, 5000, 1e5f, 1e10f, 1e30f, 3e38f];
+        float[] x = [.. sizes, .. sizes.Select(v => -v)];
+        var g = new GraphProgramBuilder(record: true);
+        int row = Input(g, GraphFormat.F32, x.Length);
+        int bounded = g.Op(GraphOp.Scale, [g.Op(GraphOp.Tanh, g.Op(GraphOp.Scale, [row], default, [1 / limit]))], default, [limit]);
+        int above = g.Op(GraphOp.Relu, bounded);
+        g.Output(bounded, x.Length);
+        g.Output(g.Op(GraphOp.Mul, above, above), x.Length);
+        float[][] made = Run(ByName(executor), g, (row, x));
+        for (int i = 0; i < x.Length; i++)
+        {
+            double value = limit * Math.Tanh((double)x[i] / limit), square = Math.Pow(Math.Max(0, value), 2);
+            Assert.True(Math.Abs(made[0][i] - value) <= 1e-5 * (1 + Math.Abs(value)), $"{executor}: limit tanh({x[i]} / limit) = {made[0][i]}, expected {value}");
+            Assert.True(Math.Abs(made[1][i] - square) <= 3e-5 * (1 + square), $"{executor}: its square at {x[i]} = {made[1][i]}, expected {square}");
+        }
+    }
+
+    private static void CheckPad(string executor)
+    {
+        (long[] Ne, long[] Pad)[] cases = [([3, 2, 2, 2], [2, 1, 1, 2]), ([1, 4, 1, 1], [0, 0, 2, 0]), ([5, 1, 1, 1], [0, 2, 0, 3]), ([4, 3, 1, 1], [0, 0, 0, 0]), ([2, 3, 4, 1], [0, 0, 0, 1])];
+        foreach ((long[] ne, long[] pad) in cases)
+        {
+            var g = new GraphProgramBuilder(record: true);
+            int x = Input(g, GraphFormat.F32, ne);
+            long[] wide = ne.Zip(pad, (n, p) => n + p).ToArray();
+            g.Output(g.Op(GraphOp.Scale, [g.Op(GraphOp.Pad, [x], pad)], default, [2f]), wide.Aggregate(1L, (a, b) => a * b));
+            float[] values = Enumerable.Range(1, (int)ne.Aggregate(1L, (a, b) => a * b)).Select(i => (float)i).ToArray();
+            float[] made = Run(ByName(executor), g, (x, values))[0];
+            for (int i = 0; i < made.Length; i++)
+            {
+                long rest = i, at = 0, stride = 1;
+                bool inside = true;
+                for (int d = 0; d < 4; d++)
+                {
+                    long c = rest % wide[d];
+                    rest /= wide[d];
+                    inside &= c < ne[d];
+                    at += c * stride;
+                    stride *= ne[d];
+                }
+                Assert.True(made[i] == (inside ? 2 * values[at] : 0), $"{executor} [{string.Join(", ", ne)}] + [{string.Join(", ", pad)}]: element {i} is {made[i]}");
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ hyper-connections
 
     /// <summary>ggml_dsv4_hc_comb in double: [hc (dst), hc (src), n], index dst + hc src + hc^2 t.</summary>
@@ -721,15 +798,25 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
         return order;
     }
 
+    // Without ties the values of a row are all different (drawn one by one, two of a quarter of a million are often the same).
     private static float[] SortRows(int cols, int rows, bool ties, int seed)
     {
         var rng = new Random(seed);
         var x = new float[(long)cols * rows];
+        if (!ties)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                int[] rank = Enumerable.Range(0, cols).ToArray();
+                rng.Shuffle(rank);
+                for (int c = 0; c < cols; c++) x[(long)r * cols + c] = (float)((rank[c] + 0.5) * 8 / cols - 4);
+            }
+            return x;
+        }
         for (long i = 0; i < x.Length; i++)
         {
-            float v = (float)(rng.NextDouble() * 8 - 4);
-            if (ties) v = MathF.Round(v * 4) / 4;
-            if (ties && i % 9 == 0) v = float.NegativeInfinity;
+            float v = MathF.Round((float)(rng.NextDouble() * 8 - 4) * 4) / 4;
+            if (i % 9 == 0) v = float.NegativeInfinity;
             x[i] = v;
         }
         return x;
@@ -813,6 +900,10 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
                 yield return new object[] { ex, 4100, 2048, 2, ties }; // the indexer's 2,048 picks
                 yield return new object[] { ex, 2049, 512, 3, ties };  // candidate blocks
                 yield return new object[] { ex, 5000, 512, 9, ties };  // a prompt chunk's selection rows (wide, several)
+                yield return new object[] { ex, 202048, 16, 3, ties }; // a block draft's candidates of a vocabulary
+                yield return new object[] { ex, 262144, 32, 7, ties };
+                yield return new object[] { ex, 65539, 64, 2, ties };  // (parts of unequal lengths)
+                yield return new object[] { ex, 700001, 3, 2, ties };
             }
     }
 
@@ -832,8 +923,10 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [MemberData(nameof(TopKCases))]
     public void TopK_IsTheStableOrdersHead(string executor, int cols, int k, int rows, bool ties)
         => CheckTopK(ByName(executor), executor == "ggml" ? GgmlName : executor, cols, k, rows, ties,
-            // ggml_cuda's wide rows, more than one, take TensorSharp's top-k (TSG_GRAPH_TOP_K): the stable order, id for id.
-            exactTies: executor != "ggml" || (TestGates.PinnedGgmlBackendType == GgmlBackendType.Cuda && cols > 1024 && rows > 1));
+            // ggml_cuda's wide rows, more than one, take TensorSharp's top-k (TSG_GRAPH_TOP_K), and ggml_metal's for few picks: the
+            // stable order, id for id.
+            exactTies: executor != "ggml" || (TestGates.PinnedGgmlBackendType == GgmlBackendType.Cuda && cols > 1024 && rows > 1)
+                || (TestGates.PinnedGgmlBackendType == GgmlBackendType.Metal && cols > 1024 && k <= 32));
 
     [MlxTheory]
     [InlineData(384, 6, 4, true)]

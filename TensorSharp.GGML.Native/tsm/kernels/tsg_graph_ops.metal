@@ -8,7 +8,7 @@
 //                         integer rounding, powers of two built from their bits, the one division precise; one thread a block.
 //   tsg_pool_max1d_f32    each row's block maxima (fmax: a NaN is passed over, a block of -inf stays -inf), the block holding
 //                         the row's pin +inf; one thread a (row, block).
-//   tsg_top_k_part/merge  the columns of each row's k <= 16 largest values, largest first, equal ones by column: the best of
+//   tsg_top_k_part/merge  the columns of each row's k <= 32 largest values, largest first, equal ones by column: the best of
 //                         each block of columns, then of those. ggml-metal sorts the whole row for it (a block drafter's 15
 //                         rows of a 202,048-token vocabulary: 6.9 ms on an M5 Pro). The two passes are tsm_df_tail.metal's
 //                         (from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors;
@@ -131,7 +131,7 @@ kernel void tsg_pool_max1d_f32(device const float* x [[buffer(0)]], device const
     y[gid] = pinned ? INFINITY : best;
 }
 
-constant constexpr int TSG_TOPK_COLUMNS = 4096, TSG_TOPK_BLOCKS = 128, TSG_TOPK_K = 16;
+constant constexpr int TSG_TOPK_COLUMNS = 4096, TSG_TOPK_HELD = 2048;   // columns of a block; values the merge holds: blocks * k
 
 struct tsg_top_k_args
 {
@@ -192,8 +192,8 @@ kernel void tsg_top_k_merge(device const float* values [[buffer(0)]], device con
                             ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]])
 {
-    threadgroup float held[TSG_TOPK_BLOCKS * TSG_TOPK_K];
-    threadgroup int column[TSG_TOPK_BLOCKS * TSG_TOPK_K];
+    threadgroup float held[TSG_TOPK_HELD];
+    threadgroup int column[TSG_TOPK_HELD];
     threadgroup float best[8];
     threadgroup int at[8], place[8];
     const int row = int(tg.x), n = a.blocks * a.k;

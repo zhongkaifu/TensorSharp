@@ -168,10 +168,12 @@ namespace TensorSharp.Graph
         /// <summary>ggml_pad: <paramref name="x"/> with Ip[i] zeros after its extent along ne[i] (keys padded to their mask).</summary>
         private Tensor PadNode(Tensor x, GraphNode n, RunState run)
         {
-            int dims = x.DimensionCount;
             long Ip(int i) => n.Ip != null && n.Ip.Length > i ? n.Ip[i] : 0;
-            for (int i = dims; i < 4; i++)
-                if (Ip(i) != 0) throw new NotSupportedException($"padding ne[{i}] of a {dims}-dimensional tensor");
+            // An axis past the tensor's own has one element (a node [1, heads, 1, 1] is a 2-dimensional tensor here).
+            int given = x.DimensionCount, dims = given;
+            for (int i = given; i < 4; i++)
+                if (Ip(i) != 0) dims = i + 1;
+            int extra = dims - given;
             var sizes = new long[dims];
             bool any = false;
             for (int d = 0; d < dims; d++)
@@ -179,7 +181,7 @@ namespace TensorSharp.Graph
                 long pad = Ip(dims - 1 - d);
                 if (pad < 0) throw new NotSupportedException("negative padding");
                 any |= pad > 0;
-                sizes[d] = x.Sizes[d] + pad;
+                sizes[d] = (d < extra ? 1 : x.Sizes[d - extra]) + pad;
             }
             var result = new Tensor(Allocator, x.ElementType, sizes);
             Ops.Fill(result, 0f);
@@ -190,8 +192,13 @@ namespace TensorSharp.Graph
             }
             Tensor inner = result;
             var narrowed = new List<Tensor>();
-            for (int d = 0; d < dims; d++)
-                if (sizes[d] != x.Sizes[d])
+            for (int d = 0; d < extra; d++)
+            {
+                inner = inner.Select(0, 0);
+                narrowed.Add(inner);
+            }
+            for (int d = 0; d < given; d++)
+                if (sizes[extra + d] != x.Sizes[d])
                 {
                     inner = inner.Narrow(d, 0, x.Sizes[d]);
                     narrowed.Add(inner);

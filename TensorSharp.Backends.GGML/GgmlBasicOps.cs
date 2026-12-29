@@ -8,6 +8,7 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 using System;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using TensorSharp.Core;
@@ -1057,6 +1058,33 @@ namespace TensorSharp.GGML
         public static bool IsNativeLibraryLoaded => GgmlNativeLibraryState.IsLoaded;
 
         /// <summary>
+        /// Which build of the GgmlOps library this process has bound: another one after its kernels, or the ggml release it was built with,
+        /// changed (the managed assemblies may well be the same then). Null before the library is bound; empty where it is part of the
+        /// program (iOS) or its file is unknown. Never loads the library.
+        /// </summary>
+        public static string NativeLibraryId => GgmlNativeLibraryState.Id;
+
+        /// <summary>A library file's length and the hash of its first 16 KB (<see cref="NativeLibraryId"/>): what a linker writes of a library's contents is there (Mach-O's
+        /// UUID, ELF's build id, a PE's time stamp and checksum). Empty without a file that can be read.</summary>
+        public static string NativeLibraryIdOf(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            try
+            {
+                using FileStream file = File.OpenRead(path);
+                var head = new byte[16384];
+                int read = file.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+                ulong hash = 14695981039346656037UL;
+                foreach (byte b in head.AsSpan(0, read)) hash = (hash ^ b) * 1099511628211UL;
+                return $"{file.Length:x}-{hash:x16}";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return "";
+            }
+        }
+
+        /// <summary>
         /// Set an environment variable as the NATIVE library sees it. Managed
         /// <c>Environment.SetEnvironmentVariable</c> does not reach native getenv on
         /// every platform, and some ggml tunables are read once at device probe, so
@@ -1240,6 +1268,13 @@ namespace TensorSharp.GGML
         /// <summary>Verify windows and batched decode steps on ggml-cuda compute every row as its one-row step does (opt-in, it
         /// costs verify throughput: <see cref="GgmlNative.SetRowInvariantDecode"/>).</summary>
         public static void SetRowInvariantDecode(bool enabled) => GgmlNative.SetRowInvariantDecode(enabled);
+
+        /// <summary>The products of a few rows that ggml_cuda's graphs run together since the process started
+        /// (<see cref="TensorSharp.Graph.GraphProgram.GroupedRowProducts"/>), counted as a graph is built.</summary>
+        public static long GroupedRowProducts => GgmlNative.TSGgml_CudaStepNodes(0);
+
+        /// <summary>The layers whose routed experts ggml_cuda's graphs run as one node of TensorSharp's (tsg_routed_experts.h), counted as a graph is built.</summary>
+        public static long RoutedExpertNodes => GgmlNative.TSGgml_CudaStepNodes(1);
 
         /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
         public static bool GetRowInvariantDecode() => GgmlNative.GetRowInvariantDecode();
@@ -2208,12 +2243,13 @@ namespace TensorSharp.GGML
             => GgmlNative.TSGgml_HostExpertRowsOai(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
                 x, ids, weights, skip, output, gateBias, upBias, downBias, alpha, limit) != 0;
 
-        /// <summary>The same for one-projection experts (Nemotron-H): relu(s up x)^2, then down, <paramref name="upScales"/>
-        /// each route's s ([rows, nUsed] as the weights; null for 1).</summary>
+        /// <summary>The same for one-projection experts: relu(s up x)^2 (Nemotron-H), or at a <paramref name="limit"/> above zero
+        /// relu(limit tanh(s up x / limit))^2 (Mistral 5), then down, <paramref name="upScales"/> each route's s ([rows, nUsed] as
+        /// the weights; null for 1).</summary>
         public static unsafe bool HostExpertRowsReluSquared(IntPtr up, IntPtr down, int upType, int downType, int numExperts, int hidden,
-            int nFf, int nUsed, int rows, float* x, int* ids, float* weights, float* upScales, byte* skip, float* output)
+            int nFf, int nUsed, int rows, float* x, int* ids, float* weights, float* upScales, byte* skip, float* output, float limit = 0f)
             => GgmlNative.TSGgml_HostExpertRowsReluSquared(up, down, upType, downType, numExperts, hidden, nFf, nUsed, rows,
-                x, ids, weights, upScales, skip, output) != 0;
+                x, ids, weights, upScales, skip, output, limit) != 0;
 
         public static void HostExpertIoUnregister(IntPtr baseAddress) => GgmlNative.TSGgml_HostExpertIoUnregister(baseAddress);
 
