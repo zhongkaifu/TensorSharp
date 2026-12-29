@@ -105,6 +105,7 @@ public sealed class RealtimeSessionTests
         Assert.Equal(new[] { "system: Be brief.", "user <1.1s>", "assistant: Four seasons.", "user <0.9s>" }, reply.Heard);
         Assert.True(reply.Request.Speaks);
         Assert.Equal(("two", 50, null, "en", null), (reply.Request.Voice, reply.Request.MaxTokens, reply.Request.Language, reply.Request.LikelyLanguage, reply.Request.Said));
+        Assert.Equal("Four seasons.", reply.Request.LastReply);
     }
 
     [Fact]
@@ -115,7 +116,10 @@ public sealed class RealtimeSessionTests
         talk.Wait(5);
         await talk.Speak(0.6);
         await talk.Pause(0.7);
-        Assert.Equal(new[] { "user <1.1s>", "assistant <1.5s>", "user <0.9s>" }, (await talk.Model.NextReply()).Heard);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <1.1s>", "assistant <1.5s>", "user <0.9s>" }, reply.Heard);
+        // Its words, which that does not show.
+        Assert.Equal("Four seasons.", reply.Request.LastReply);
     }
 
     [Fact]
@@ -993,6 +997,7 @@ public sealed class RealtimeSessionTests
         Assert.Equal(("too_many_responses", "event_4"), (await talk.Next<RealtimeError>()) is var e ? (e.Code, e.ClientEventId) : default);
         ScriptedRealtimeModel.Reply one = await talk.Model.NextReply();
         Assert.Equal(new[] { "user: Hello!", "assistant: Hi!" }, one.Heard);
+        Assert.Equal("Hi!", one.Request.LastReply);
         talk.Session.CreateResponse(new RealtimeResponseOptions { Input = new[] { new RealtimeItem { Id = "item_none", Kind = RealtimeItemKind.Reference } } });
         Assert.Equal("item_reference_invalid_item_id", (await talk.Next<RealtimeError>()).Code);
     }
@@ -1115,7 +1120,10 @@ public sealed class RealtimeSessionTests
         // They are still there for a client that names them.
         string old = talk.Told.OfType<RealtimeItemAdded>().First().Item.Id;
         talk.Session.CreateResponse(new RealtimeResponseOptions { InConversation = false, Input = new[] { new RealtimeItem { Id = old, Kind = RealtimeItemKind.Reference } } });
-        Assert.Equal(new[] { "user <1.1s>" }, (await talk.Model.NextReply()).Heard);
+        ScriptedRealtimeModel.Reply beside = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user <1.1s>" }, beside.Heard);
+        // What was said last in the conversation is no part of that.
+        Assert.Null(beside.Request.LastReply);
 
         await using RealtimeTalk whole = Judged(new RealtimeSessionOptions { ForgetsOldTurns = false });
         for (int i = 1; i <= 5; i++)

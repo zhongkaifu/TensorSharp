@@ -987,6 +987,11 @@ namespace TensorSharp.Server
             JudgeSpokenTurnAsync(string clipPath, string language, string lastReply, CancellationToken cancellationToken)
             => _generation.JudgeSpokenTurnAsync(clipPath, language, lastReply, cancellationToken);
 
+        /// <summary>The language (a code) that is spoken in <paramref name="clipPath"/>, or null: nothing tells it for certain
+        /// (<see cref="ChatGenerationPipeline.LanguageOfSpeechAsync"/>).</summary>
+        internal virtual System.Threading.Tasks.Task<string> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
+            => _generation.LanguageOfSpeechAsync(clipPath, cancellationToken);
+
         /// <summary>What is said in <paramref name="clipPath"/>, as the loaded model writes it down
         /// (<see cref="TensorSharp.Models.Audio.ISpeechTranscribingModel"/>).</summary>
         internal virtual IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, CancellationToken cancellationToken)

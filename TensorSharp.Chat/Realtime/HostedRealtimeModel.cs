@@ -81,7 +81,11 @@ namespace TensorSharp.Server.Realtime
         public IAsyncEnumerable<ChatStreamUpdate> ReplyAsync(RealtimeReplyRequest request, CancellationToken cancellationToken)
         {
             RequireModel();
-            return _writer is { LanguagesAnsweredFromWords.Count: > 0 } ? ReplyInItsLanguageAsync(request, cancellationToken) : Reply(request, cancellationToken);
+            if (_writer is { LanguagesAnsweredFromWords.Count: > 0 }) return ReplyInItsLanguageAsync(request, cancellationToken);
+            // A reply that goes on from its own words goes on in their language.
+            bool mayHaveChanged = request.Language == null && string.IsNullOrEmpty(request.Said)
+                && ChatGenerationPipeline.SpokenSystemPrompt(request.History, _speaker, language: null) is { Length: > 0 };
+            return mayHaveChanged ? ReplyUnlessChangedAsync(request, stop => NotedAsync(request, stop), cancellationToken) : Reply(request, cancellationToken);
         }
 
         private IAsyncEnumerable<ChatStreamUpdate> Reply(RealtimeReplyRequest request, CancellationToken cancellationToken)
@@ -91,10 +95,49 @@ namespace TensorSharp.Server.Realtime
                 request.Sampling ?? _hosting.SamplingDefaultsFor(_model).Values.Clone(), cancellationToken);
         }
 
+        /// <summary>The request with a note that the user has changed language, or null: they have not.</summary>
+        private async Task<RealtimeReplyRequest?> NotedAsync(RealtimeReplyRequest request, CancellationToken cancellationToken)
+            => await ChatGenerationPipeline.WithLanguageNoteAsync(request.History, request.LastReply, _speaker!, _service.LanguageOfSpeechAsync, _logger,
+                cancellationToken).ConfigureAwait(false) is { } noted ? request with { History = noted } : null;
+
+        /// <summary>
+        /// The reply to a request that may turn out to be another one once the user's turn has been looked into. It is begun at once, for that
+        /// takes about as long as a reply takes to its first sound, and begun again if so, before any of it was given.
+        /// </summary>
+        /// <param name="change">Finds out the other request, or null: it is this one.</param>
+        private async IAsyncEnumerable<ChatStreamUpdate> ReplyUnlessChangedAsync(RealtimeReplyRequest request,
+            Func<CancellationToken, Task<RealtimeReplyRequest?>> change, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            RealtimeReplyRequest? changed = null;
+            try
+            {
+                Task<RealtimeReplyRequest?> changing = change(stop.Token);
+                bool given = false;
+                await foreach (ChatStreamUpdate update in Reply(request, stop.Token).ConfigureAwait(false))
+                {
+                    // It goes on being written and spoken while its first words wait here.
+                    if (!given && (changed = await changing.WaitAsync(cancellationToken).ConfigureAwait(false)) != null)
+                    {
+                        stop.Cancel();
+                        break;
+                    }
+                    given = true;
+                    yield return update;
+                }
+            }
+            finally
+            {
+                stop.Cancel();
+            }
+            if (changed == null) yield break;
+            await foreach (ChatStreamUpdate update in Reply(changed, cancellationToken).ConfigureAwait(false)) yield return update;
+        }
+
         /// <summary>
         /// The reply of a model that answers some languages from their words rather than by ear: it is given what was said in those
-        /// as it wrote it down. Which language the user has just spoken nothing tells before that, which takes about as long as a
-        /// reply takes to its first sound; meanwhile the reply by ear is begun, and given if the language was one for it.
+        /// as it wrote it down. Which language the user has just spoken nothing tells before that; meanwhile the reply by ear is
+        /// begun, and given if the language was one for it.
         /// </summary>
         private async IAsyncEnumerable<ChatStreamUpdate> ReplyInItsLanguageAsync(RealtimeReplyRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
@@ -103,29 +146,13 @@ namespace TensorSharp.Server.Realtime
             for (int i = 0; i < asked; i++)
                 if (IsSpoken(history[i]) && await ReadAsync(history[i], request).WaitAsync(cancellationToken).ConfigureAwait(false) is { } read) history[i] = read;
             request = request with { History = history };
-            if (asked >= 0)
-            {
-                Task<ChatMessage?> reading = ReadAsync(history[asked], request);
-                if (request.Language == null && !IsAnsweredFromWords(request.LikelyLanguage))
-                {
-                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    bool given = false;
-                    await foreach (ChatStreamUpdate update in Reply(request, stop.Token).ConfigureAwait(false))
-                    {
-                        if (!given && await reading.WaitAsync(cancellationToken).ConfigureAwait(false) != null)
-                        {
-                            stop.Cancel();
-                            break;
-                        }
-                        given = true;
-                        yield return update;
-                    }
-                    if (given) yield break;
-                }
-                if (await reading.WaitAsync(cancellationToken).ConfigureAwait(false) is { } words)
-                    request = request with { History = new List<ChatMessage>(history) { [asked] = words }, LikelyLanguage = LanguageOf(words.Content) };
-            }
-            await foreach (ChatStreamUpdate update in Reply(request, cancellationToken).ConfigureAwait(false)) yield return update;
+            async Task<RealtimeReplyRequest?> ReadRequestAsync()
+                => await ReadAsync(history[asked], request).ConfigureAwait(false) is { } words
+                    ? request with { History = new List<ChatMessage>(history) { [asked] = words }, LikelyLanguage = LanguageOf(words.Content) } : null;
+            IAsyncEnumerable<ChatStreamUpdate> reply = asked < 0 ? Reply(request, cancellationToken)
+                : request.Language == null && !IsAnsweredFromWords(request.LikelyLanguage) ? ReplyUnlessChangedAsync(request, _ => ReadRequestAsync(), cancellationToken)
+                : Reply(await ReadRequestAsync().WaitAsync(cancellationToken).ConfigureAwait(false) ?? request, cancellationToken);
+            await foreach (ChatStreamUpdate update in reply.ConfigureAwait(false)) yield return update;
         }
 
         private static bool IsSpoken(ChatMessage message) => message.Role == "user" && message.AudioPaths is { Count: 1 };

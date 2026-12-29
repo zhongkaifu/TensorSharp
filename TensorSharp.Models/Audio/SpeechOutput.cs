@@ -137,8 +137,13 @@ namespace TensorSharp.Models.Audio
         string SpokenReplySystemPrompt(string language) => null;
 
         /// <summary>What the system prompt of a spoken conversation adds, a blank line after it, where its replies may call
-        /// functions, or null.</summary>
+        /// functions, or null. <paramref name="language"/> as there.</summary>
         string SpokenReplyToolsPrompt(string language) => null;
+
+        /// <summary>What a host puts beside the newest spoken turn of a user who has changed to <paramref name="language"/> (a code), in a
+        /// conversation under <see cref="SpokenReplySystemPrompt"/> that names none, or null: the model follows them by itself, or does not
+        /// speak it.</summary>
+        string LanguageChangeNote(string language) => null;
     }
 
     /// <summary>A model that loads its speech decoder from its projector (the mmproj); the host's projector load

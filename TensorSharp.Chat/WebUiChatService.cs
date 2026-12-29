@@ -491,6 +491,9 @@ namespace TensorSharp.Chat
                 // option only when `available`, and `reason` says why not (a model that does not
                 // speak, or LFM3-Omni without the projector that carries its speech decoder).
                 speechOutput = SpeechOutputCapability(),
+                // A model of spoken conversations (Sophon-Realtime): a recording sent without words is what
+                // the user says, and the pages put no question about it beside it.
+                spokenTurns = _svc.IsLoaded && _svc.SpokenTurnModel != null,
                 // The reasoning-effort levels the loaded model offers (ReasoningEffortSupport), for the
                 // pages' effort pickers; null when a level changes nothing on it.
                 reasoningEffort = ReasoningEffortCapability(),
@@ -3355,7 +3358,12 @@ namespace TensorSharp.Chat
                 || codeInputFiles.Any(file => UploadContentPolicy.Classify(Path.GetExtension(file.SourcePath)) is "document" or "image");
             string spokenPrompt = wantsTools ? null
                 : ChatGenerationPipeline.SpokenSystemPrompt(messages, _svc.SpeechOutputModel, language: null);
-            if (spokenPrompt != null) messages.Insert(0, new ChatMessage { Role = "system", Content = spokenPrompt });
+            if (spokenPrompt != null)
+            {
+                messages = await ChatGenerationPipeline.WithLanguageNoteAsync(messages, null, _svc.SpeechOutputModel, _svc.LanguageOfSpeechAsync, webUiLogger,
+                    cancellationToken) ?? messages;
+                messages.Insert(0, new ChatMessage { Role = "system", Content = spokenPrompt });
+            }
             IReadOnlyList<string> unknownSkills = Array.Empty<string>();
             var skillPlan = spokenPrompt != null ? null : SkillRequestPlan.Create(
                 _skills, requestedSkills, requestedDiscovery, uiTools,

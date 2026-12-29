@@ -63,6 +63,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The conversation, the system prompt first where the client gave one.</summary>
         public List<ChatMessage> History { get; init; }
 
+        /// <summary>What the model said last in the conversation, or null. (It may have only the sound of that.)</summary>
+        public string? LastReply { get; init; }
+
         /// <summary>Words the reply has already said: it goes on from them (null: a reply from its beginning).</summary>
         public string? Said { get; init; }
 

@@ -41,8 +41,8 @@ namespace TensorSharp.Server
             ArgumentNullException.ThrowIfNull(speech);
             var speaker = _lifecycle.Model as ISpeechOutputModel;
             if (SpokenReplyRoute(speaker, speech, history, out string language) != SpeechReplyPath.Direct)
-                return SpokenTextReplyAsync(session, WithSpokenSystemPrompt(history, speaker, speech.Language), maxTokens, cancellationToken,
-                    samplingConfig, enableThinking, speaker, speech, language, lora);
+                return SpokenTextReplyAsync(ct => SpokenConversationReplyAsync(session, history, maxTokens, samplingConfig, enableThinking, speaker, speech, lora, ct),
+                    speaker, speech, language, maxLeadSeconds: null, cancellationToken);
             return ChatStreamWithMetricsAsync(session, history, maxTokens, cancellationToken, samplingConfig, null, enableThinking,
                 new ChatTurnContext { Speech = speech, Adapter = lora });
         }
@@ -89,13 +89,19 @@ namespace TensorSharp.Server
             => SpokenSystemPrompt(history, speaker, language) is { Length: > 0 } prompt
                 ? [new() { Role = "system", Content = prompt }, .. history] : history;
 
-        private IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(ChatSession session, List<ChatMessage> history,
-            int maxTokens, CancellationToken cancellationToken, SamplingConfig samplingConfig, bool enableThinking,
-            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, TextLoraAdapter lora)
-            => SpokenTextReplyAsync(
-                ct => ChatStreamWithMetricsAsync(session, history, maxTokens, ct, samplingConfig, null, enableThinking,
-                    new ChatTurnContext { Adapter = lora }),
-                speaker, speech, language, maxLeadSeconds: null, cancellationToken);
+        /// <summary>The text of a spoken reply: under the model's own prompt where the conversation has none, and told of the language the user has
+        /// changed to (<see cref="WithLanguageNoteAsync"/>) where the request names none.</summary>
+        private async IAsyncEnumerable<ChatStreamUpdate> SpokenConversationReplyAsync(ChatSession session, List<ChatMessage> history, int maxTokens,
+            SamplingConfig samplingConfig, bool enableThinking, ISpeechOutputModel speaker, SpeechReplyOptions speech, TextLoraAdapter lora,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(speech.Language) && SpokenSystemPrompt(history, speaker, null) is { Length: > 0 })
+                history = await WithLanguageNoteAsync(history, null, speaker, LanguageOfSpeechOverride ?? LanguageOfSpeechAsync, _logger, cancellationToken)
+                    .ConfigureAwait(false) ?? history;
+            await foreach (ChatStreamUpdate update in ChatStreamWithMetricsAsync(session, WithSpokenSystemPrompt(history, speaker, speech.Language), maxTokens,
+                cancellationToken, samplingConfig, null, enableThinking, new ChatTurnContext { Adapter = lora }).ConfigureAwait(false))
+                yield return update;
+        }
 
         /// <summary>A text reply, spoken as it is written (<see cref="ReplySpeaker.For"/>).</summary>
         private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,

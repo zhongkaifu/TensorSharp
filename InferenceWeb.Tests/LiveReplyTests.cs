@@ -86,6 +86,7 @@ public sealed class LiveReplyTests : IDisposable
         public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
         public SpeechReplyPath SpeechReplyPathFor(string language) => SpeechReplyPath.Streamed;
         public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
+        public string LanguageChangeNote(string language) => $"(now {language})";
         public string SpeechLanguageOf(string text, string preferred) => Prompted ? Lfm3SpeechPrompt.SpeechLanguageOf(text, preferred) : preferred;
 
         public ISpokenText SpeakText(SpeechReplyOptions options)
@@ -146,7 +147,7 @@ public sealed class LiveReplyTests : IDisposable
     }
 
     private async Task<(ScriptedSpeaker Model, List<ChatStreamUpdate> Updates)> Reply(RealtimeReplyRequest request, string script, string architecture = "qwen3", bool speaks = true,
-        string template = null, SpeechReplyOptions spoken = null)
+        string template = null, SpeechReplyOptions spoken = null, Func<string, CancellationToken, Task<string>> languageOf = null, ILogger log = null)
     {
         ScriptedSpeaker model = null;
         using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) =>
@@ -164,7 +165,10 @@ public sealed class LiveReplyTests : IDisposable
                 EnablePrefixCaching = false, Speculation = SpeculationOptions.Disabled,
             },
         };
-        var pipeline = new ChatGenerationPipeline(lifecycle, host, new KVCachePromptRenderer(template == null ? new PlainRenderer() : new GgufPromptRenderer()), new InferenceTelemetry(NullLogger.Instance), NullLogger.Instance);
+        var pipeline = new ChatGenerationPipeline(lifecycle, host, new KVCachePromptRenderer(template == null ? new PlainRenderer() : new GgufPromptRenderer()), new InferenceTelemetry(NullLogger.Instance), log ?? NullLogger.Instance)
+        {
+            LanguageOfSpeechOverride = languageOf,
+        };
         using var session = new ChatSession();
         var updates = new List<ChatStreamUpdate>();
         using var stop = new CancellationTokenSource(Patience);
@@ -278,6 +282,36 @@ public sealed class LiveReplyTests : IDisposable
         Assert.StartsWith($"system:{prompt};user:{text};", Assert.Single(model.Prompts), StringComparison.Ordinal);
     }
 
+    /// <summary>A user who goes on in another language is followed: the model is asked which one it hears, and told. Not where a language is named, or
+    /// the request has instructions of its own; and a model that cannot be asked answers as it will.</summary>
+    [Theory]
+    [InlineData(null, null, true, "(now en)")]
+    [InlineData(null, null, false, "")]
+    [InlineData("zh", null, true, "")]
+    [InlineData(null, "Be brief.", true, "")]
+    public async Task ASpokenReplyIsToldOfAChangeOfLanguage(string named, string instructions, bool answers, string note)
+    {
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "一年有几个季节？" }, new() { Role = "assistant", Content = "四个。" }, Said("a.wav"),
+        };
+        if (instructions != null) history.Insert(0, new() { Role = "system", Content = instructions });
+        var asked = new List<string>();
+        var log = new Warnings();
+        // (A family that needs no ear to be told of a clip, and does not run on the shared runtime, which answers such questions.)
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = history }, "The sky.", architecture: "gemma4", log: log,
+            spoken: new SpeechReplyOptions { Language = named }, languageOf: !answers ? null : (clip, _) =>
+            {
+                asked.Add(clip);
+                return Task.FromResult("en");
+            });
+        Assert.Equal("The sky.", Words(updates));
+        Assert.Equal($"system:{instructions ?? $"Speak {named ?? "as I do"}."};user:一年有几个季节？;assistant:四个。;user:{note};»", Assert.Single(model.Prompts));
+        Assert.Equal(note.Length > 0 ? new[] { "a.wav" } : Array.Empty<string>(), asked);
+        if (answers) Assert.Empty(log.Lines);
+        else Assert.Contains("could not be found out", Assert.Single(log.Lines), StringComparison.Ordinal);
+    }
+
     // ================================================================ in the language it turns out to be in
 
     private sealed class EnglishSpeaker : ISpeechOutputModel
@@ -286,6 +320,7 @@ public sealed class LiveReplyTests : IDisposable
         public bool Prompted { get; init; }
         public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
         public string SpokenReplyToolsPrompt(string language) => Prompted ? $"Call {language ?? "any"}." : null;
+        public string LanguageChangeNote(string language) => $"(now {language})";
 
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
@@ -410,6 +445,30 @@ public sealed class LiveReplyTests : IDisposable
 
         public override ISpeechOutputModel SpeechOutputModel => Speaker;
 
+        /// <summary>The language of what is said in each clip, where the model is asked for that alone.</summary>
+        public ConcurrentDictionary<string, string> Languages { get; } = new();
+
+        /// <summary>Those answers wait for this.</summary>
+        public TaskCompletionSource Telling;
+
+        public ConcurrentQueue<string> Told { get; } = new();
+
+        internal override async Task<string> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
+        {
+            string clip = Path.GetFileNameWithoutExtension(clipPath);
+            Told.Enqueue(clip);
+            try
+            {
+                if (Telling != null) await Telling.Task.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref Withdrawn);
+                throw;
+            }
+            return Languages.TryGetValue(clip, out string language) ? language : throw new IOException("the clip is gone");
+        }
+
         internal override async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             lock (_gate) Written.Add($"{Path.GetFileNameWithoutExtension(clipPath)}/{language ?? "?"}");
@@ -459,7 +518,7 @@ public sealed class LiveReplyTests : IDisposable
             }
             finally
             {
-                if (!whole) lock (_gate) Stopped.Add(asked);
+                if (!whole) lock (_gate) Stopped.Add(cancellationToken.IsCancellationRequested ? asked : asked + " (left, not stopped)");
             }
         }
     }
@@ -514,6 +573,107 @@ public sealed class LiveReplyTests : IDisposable
                 instructed.Insert(0, new() { Role = "system", Content = "Be brief." });
                 Assert.Equal("to s:Be brief.\n\nCall zh. u:Hi", await Answer(model, new RealtimeReplyRequest { History = instructed, Speaks = speaks, Tools = Weather, Language = "zh" }));
             }
+        }
+    }
+
+    /// <summary>Under its own prompt the model is told when the user goes on in another language than it last answered in. Its reply is begun
+    /// without waiting for that, and begun again if so.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AUserWhoChangesTheLanguageIsFollowed(bool speaks)
+    {
+        var log = new Warnings();
+        var (host, model) = Hosted(transcribes: false, log: log, prompted: true);
+        using (host)
+        await using (model)
+        {
+            string clip = Clip(host, "live-q", null);
+            var request = new RealtimeReplyRequest
+            {
+                History = new() { Said("live-1.wav"), new() { Role = "assistant", Content = "", AudioPaths = new() { "live-2.wav" } }, Said(clip) }, LastReply = "四个。", Speaks = speaks,
+            };
+            const string before = "s:Speak as I do. u:(live-1) a:(live-2) u:";
+            host.Languages["live-q"] = "en";
+            host.Telling = new TaskCompletionSource();
+            Task<string> answer = Answer(model, request);
+            await Until(() => host.Asked.Count == 1 && host.Told.Count == 1);
+            await Task.Delay(30);
+            Assert.False(answer.IsCompleted);
+            host.Telling.SetResult();
+            Assert.Equal($"to {before}(now en)(live-q)", await answer.WaitAsync(Patience));
+            Assert.Equal(new[] { before + "(live-q)", before + "(now en)(live-q)" }, host.Asked);
+            Assert.Equal(before + "(live-q)", Assert.Single(host.Stopped));
+            Assert.Equal("", request.History[^1].Content);
+
+            // They have not changed it, or nobody can tell: the reply begun is the one.
+            foreach (string language in new[] { "zh", null })
+            {
+                host.Languages["live-q"] = language;
+                Assert.Equal($"to {before}(live-q)", await Answer(model, request));
+            }
+            Assert.Empty(log.Lines);
+            host.Languages.Clear();
+            Assert.Equal($"to {before}(live-q)", await Answer(model, request));
+            Assert.Contains("could not be found out", Assert.Single(log.Lines), StringComparison.Ordinal);
+            Assert.Equal((5, 1, 4), (host.Asked.Count, host.Stopped.Count, host.Told.Count));
+        }
+    }
+
+    [Fact]
+    public async Task ALanguageThatIsNamedOrSettledIsNotLookedFor()
+    {
+        var (host, model) = Hosted(transcribes: false, prompted: true);
+        using (host)
+        await using (model)
+        {
+            string clip = Clip(host, "live-r", null);
+            host.Languages["live-r"] = "en";
+            var changed = new RealtimeReplyRequest { History = new() { Said(clip) }, LastReply = "四个。" };
+            var instructed = new List<ChatMessage> { new() { Role = "system", Content = "Be brief." }, Said(clip) };
+            foreach (RealtimeReplyRequest request in new[]
+            {
+                changed with { Language = "zh" }, changed with { History = instructed }, changed with { Said = "The sky" }, changed with { LastReply = null }, changed with { LastReply = " " },
+                changed with { History = Ask("Hello") },
+            })
+                await Answer(model, request);
+            Assert.Empty(host.Told);
+            Assert.Empty(host.Stopped);
+            Assert.Equal("to s:Speak as I do. u:(now en)(live-r)", await Answer(model, changed));
+            // A client's own conversation has the words.
+            var own = new RealtimeReplyRequest { History = new() { new() { Role = "assistant", Content = "四个。" }, Said(clip) } };
+            Assert.Equal("to s:Speak as I do. a:四个。 u:(now en)(live-r)", await Answer(model, own));
+        }
+        // A model without such a prompt follows by itself, or not at all.
+        var (other, plain) = Hosted(transcribes: false);
+        using (other)
+        await using (plain)
+        {
+            Assert.Equal("to u:(live-r)", await Answer(plain, new RealtimeReplyRequest { History = new() { Said("live-r.wav") }, LastReply = "四个。" }));
+            Assert.Empty(other.Told);
+        }
+    }
+
+    [Fact]
+    public async Task AReplyThatNobodyWaitsForLooksForNoLanguage()
+    {
+        var log = new Warnings();
+        var (host, model) = Hosted(transcribes: false, log: log, prompted: true);
+        using (host)
+        await using (model)
+        {
+            host.Telling = new TaskCompletionSource();
+            using var stop = new CancellationTokenSource();
+            var request = new RealtimeReplyRequest { History = new() { Said(Clip(host, "live-s", null)) }, LastReply = "四个。" };
+            Task answer = Task.Run(async () =>
+            {
+                await foreach (ChatStreamUpdate _ in model.ReplyAsync(request, stop.Token)) { }
+            });
+            await Until(() => host.Told.Count == 1);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => answer);
+            await Until(() => host.Withdrawn == 1);
+            Assert.Empty(log.Lines);
         }
     }
 

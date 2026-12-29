@@ -61,6 +61,7 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         /// <summary>The prompt of a model made for spoken conversations, or null.</summary>
         public string Prompt { get; init; }
         public string SpokenReplySystemPrompt(string language) => language == null ? Prompt : throw new InvalidOperationException("nobody named a language");
+        public string LanguageChangeNote(string language) => $"(now {language})";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };
@@ -127,6 +128,16 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
 
         public override string Architecture => "lfm3";
         public override ISpeechOutputModel SpeechOutputModel => Speaker;
+        public override bool IsAudioEncoderLoaded => true;
+
+        /// <summary>The clips whose language was asked for, which is English.</summary>
+        public List<string> LanguagesAsked { get; } = new();
+
+        internal override Task<string> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
+        {
+            LanguagesAsked.Add(Path.GetFileName(clipPath));
+            return Task.FromResult("en");
+        }
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> ChatStreamWithSkillsAsync(ChatSession session,
             List<ChatMessage> history, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken,
@@ -481,6 +492,30 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             Assert.DoesNotContain("You are heard.", System(asked), StringComparison.Ordinal);
             Assert.Contains(asked.Tools, tool => tool.Name == SkillToolNames.Shell);
         }
+    }
+
+    /// <summary>Under that prompt a recording in another language than the last reply's says so. (Its text is the name the app gives it.)</summary>
+    [Theory]
+    [InlineData("You are heard.", "四个。", "voice.wav\n(now en)")]
+    [InlineData("You are heard.", "Four of them.", "voice.wav")]
+    [InlineData(null, "四个。", "voice.wav")]
+    public async Task ARecordingInAnotherLanguageSaysSo(string prompt, string lastReply, string asked)
+    {
+        File.WriteAllBytes(Path.Combine(Uploads, "voice.wav"), Lfm3SpeechAudio.Wav(new float[3200], 16000));
+        var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = prompt } };
+        var (chat, session) = Build(model, codeTools: false, delegation: false);
+        await Frames(chat, Body(new Dictionary<string, object>
+        {
+            ["sessionId"] = session.Id,
+            ["messages"] = new object[]
+            {
+                new { role = "user", content = "几个？" }, new { role = "assistant", content = lastReply },
+                new { role = "user", content = "voice.wav", audioPaths = new[] { "voice.wav" } },
+            },
+        }));
+        List<ChatMessage> history = Assert.Single(model.TurnCalls).History;
+        Assert.Equal(asked, history[^1].Content);
+        Assert.Equal(prompt == null ? Array.Empty<string>() : new[] { "voice.wav" }, model.LanguagesAsked);
     }
 
     // ------------------------------------------------------------------------------------------------ what is spoken

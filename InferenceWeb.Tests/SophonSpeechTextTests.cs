@@ -237,20 +237,23 @@ public sealed class SophonSpeechTextTests
         return segments.ToArray();
     }
 
-    /// <summary>A named language gets the project's prompt in it, and a conversation whose language nobody named the one under which
-    /// the model answers in the user's own.</summary>
+    /// <summary>The project's prompts are for a conversation whose language is known. Under the English one the model answers each user in
+    /// their own, so that is the one where nobody named a language; the English words on functions are not, which make it answer in English.</summary>
     [Fact]
-    public void AConversationIsPromptedInItsLanguageOrToldToFollowTheUsers()
+    public void AConversationIsPromptedInItsLanguage()
     {
         Assert.StartsWith("你是智子", SophonPrompts.System("zh"), StringComparison.Ordinal);
         Assert.StartsWith("你可以调用", SophonPrompts.Tools("zh"), StringComparison.Ordinal);
-        Assert.Equal(SophonPrompts.System("zh") + "用户说哪种语言，就用哪种语言回答。If the user speaks English, answer in English.", SophonPrompts.System(null));
-        Assert.Equal(SophonPrompts.Tools("zh"), SophonPrompts.Tools(null));
         foreach (string language in new[] { "en", "de" })
         {
             Assert.StartsWith("You are Sophon", SophonPrompts.System(language), StringComparison.Ordinal);
             Assert.StartsWith("You can call", SophonPrompts.Tools(language), StringComparison.Ordinal);
         }
+        Assert.Equal(SophonPrompts.System("en"), SophonPrompts.System(null));
+        Assert.Null(SophonPrompts.Tools(null));
+        // A change of language is stated in words that name it, and only for one that a text tells for certain.
+        Assert.Equal(new[] { "（用户现在说的是中文。）", "(The user is speaking English now.)", "(The user is speaking Japanese now.)", "(The user is speaking Korean now.)", null, null },
+            new[] { "zh", "en", "ja", "ko", "fr", null }.Select(SophonPrompts.LanguageChange));
         Assert.Null(SophonCodes.LanguageCode(null));
         Assert.Equal(("zh", "zh", "en"), (SophonCodes.LanguageCode("zh-CN"), SophonCodes.LanguageCode("Chinese"), SophonCodes.LanguageCode("en-US")));
     }

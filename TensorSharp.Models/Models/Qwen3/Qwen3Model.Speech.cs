@@ -166,6 +166,8 @@ namespace TensorSharp.Models
 
         public string SpokenReplyToolsPrompt(string language) => Ear == null ? null : SophonPrompts.Tools(SophonCodes.LanguageCode(language));
 
+        public string LanguageChangeNote(string language) => Ear == null ? null : SophonPrompts.LanguageChange(SophonCodes.LanguageCode(language));
+
         /// <summary>Speak a text while it is written. A language it is not in is taken as the text's own. A text that is to be spoken in
         /// a language the talker has not is refused; a conversation's reply in one is read as English.</summary>
         public ISpokenText SpeakText(SpeechReplyOptions options)

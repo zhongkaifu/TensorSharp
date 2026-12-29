@@ -1599,6 +1599,8 @@ let chosenEffort = null;
 // What /api/models says about spoken replies ({ available, voices, reason }), or null.
 // The "Speak replies" toggle is shown only while the loaded model can speak.
 let currentSpeechCaps = null;
+// A recording sent alone is what the user says to this model (/api/models' spokenTurns).
+let takesSpokenTurns = false;
 // Skill names sent with the next chat request.
 let selectedSkills = [];
 // Last /api/mcp payload: every catalog server (on or off) and the host's own. Rows are addressed
@@ -1772,6 +1774,7 @@ async function fetchServerState() {
     loadMcp();
     currentSpeechCaps = (data && data.speechOutput && data.speechOutput.available === true) ? data.speechOutput : null;
     updateSpeechControl();
+    takesSpokenTurns = !!(data && data.spokenTurns);
     currentEffortCaps = (data && data.reasoningEffort && Array.isArray(data.reasoningEffort.levels)
       && data.reasoningEffort.levels.length > 1) ? data.reasoningEffort : null;
     updateEffortControl();
@@ -4788,7 +4791,7 @@ async function submitEdit(historyIdx) {
   const bubble = msgEl.querySelector('.bubble');
   const textarea = bubble.querySelector('.edit-textarea');
   const newText = textarea.value.trim();
-  if (!newText) return;
+  if (!newText && !(takesSpokenTurns && chatHistory[historyIdx].audioPaths)) return;
 
   editOriginalHtml.delete(historyIdx);
 
@@ -4841,7 +4844,7 @@ function setSendButtonState(generating) {
 function describeAttachments() {
   const types = pendingAttachments.map(a => a.mediaType);
   if (types.includes('video')) return 'What is happening in this video?';
-  if (types.includes('audio')) return 'Listen to this audio and describe what you hear.';
+  if (types.includes('audio')) return takesSpokenTurns ? '' : 'Listen to this audio and describe what you hear.';
   if (types.includes('image')) return 'What is in this image?';
   if (types.includes('pdf')) return 'Please analyze the attached PDF document and summarize its content.';
   if (types.includes('text')) return 'Please analyze the attached text file and summarize its content.';

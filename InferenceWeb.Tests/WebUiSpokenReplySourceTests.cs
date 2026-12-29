@@ -60,6 +60,19 @@ public class WebUiSpokenReplySourceTests
         Assert.Contains("{ voice: voice.value } : true", field, StringComparison.Ordinal);
     }
 
+    /// <summary>A question in English beside a Chinese recording had a model of spoken conversations describe it, in English.</summary>
+    [Fact]
+    public void ARecordingAloneIsATurnOfTheConversation()
+    {
+        string html = ReadWebUi();
+        Assert.Contains("takesSpokenTurns = !!(data && data.spokenTurns);", html, StringComparison.Ordinal);
+        Assert.Contains("if (types.includes('audio')) return takesSpokenTurns ? '' : 'Listen to this audio and describe what you hear.';",
+            Between(html, "function describeAttachments()", "function addUserBubble("), StringComparison.Ordinal);
+        // It can be sent again as it was, too.
+        Assert.Contains("if (!newText && !(takesSpokenTurns && chatHistory[historyIdx].audioPaths)) return;",
+            Between(html, "async function submitEdit(historyIdx)", "function abortGeneration()"), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AudioPlaysAsItArrivesThroughAContextPrimedInTheClick()
     {
