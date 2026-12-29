@@ -307,6 +307,55 @@ public sealed class ModelLoadUnloadCycleTests : IDisposable
         _output.WriteLine($"{backend}: a dispose beside a retiring model waited for the encode holding its lock");
     }
 
+    /// <summary>
+    /// A decoder beside a family's main one shares its step lock (Sophon-Realtime's talker): while a thread holds that lock
+    /// and waits for a release of the one, a third model's release waits for neither. It had looked only at the model whose
+    /// lock it wanted, the other of the two, and the threads waited for each other for ever.
+    /// </summary>
+    [Fact]
+    public void AReleaseDoesNotWaitForTheSharedLockOfAThreadWaitingForItsOwn()
+    {
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        string probePath = Path.Combine(_dir, "release-probe.gguf");
+        SyntheticGguf.Write(probePath, [new SyntheticGguf.Str { Key = "general.architecture", V = "probe" }], []);
+        var main = new ReleaseProbe(probePath, backend, null);
+        ReleaseProbe beside = ModelBase.ConstructOnSession(main.BackendSession, () => new ReleaseProbe(probePath, backend, null), main.GpuComputeLock);
+        var third = new ReleaseProbe(probePath, backend, null);
+        try
+        {
+            Assert.Same(main.GpuComputeLock, beside.GpuComputeLock);
+            int released = 0;
+            using var holding = new ManualResetEventSlim();
+            var parks = new Thread(() =>
+            {
+                lock (beside.GpuComputeLock)
+                {
+                    holding.Set();
+                    // The third model's release is under way: it waits for this lock.
+                    SpinWait.SpinUntil(() => GpuLockWaiters.Count(main.GpuComputeLock) > 0, TimeSpan.FromMinutes(1));
+                    beside.RunWhileOtherGgmlModelsAreIdle(() => Interlocked.Increment(ref released));
+                }
+            }) { IsBackground = true };
+            var releases = new Thread(() =>
+            {
+                holding.Wait();
+                third.RunWhileOtherGgmlModelsAreIdle(() => Interlocked.Increment(ref released));
+            }) { IsBackground = true };
+            parks.Start();
+            releases.Start();
+            Assert.True(releases.Join(TimeSpan.FromMinutes(1)), "the third model's release waits for a thread that waits for it");
+            Assert.True(parks.Join(TimeSpan.FromMinutes(1)), "the release beside the main model never had its turn");
+            Assert.Equal(2, released);
+        }
+        finally
+        {
+            // Each on a thread of its own: once their disposals have begun, a release that still waits for them gives up.
+            Thread[] disposals = new[] { main, beside, third }.Select(model => new Thread(model.Dispose)).ToArray();
+            foreach (Thread disposal in disposals) disposal.Start();
+            foreach (Thread disposal in disposals) disposal.Join();
+        }
+    }
+
     /// <summary>A model with no weights whose dispose reports whether its cross-model release held another model's step
     /// lock.</summary>
     private sealed class ReleaseProbe : ModelBase
