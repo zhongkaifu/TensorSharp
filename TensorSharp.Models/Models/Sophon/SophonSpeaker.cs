@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Channels;
 
@@ -43,6 +44,14 @@ namespace TensorSharp.Models.Sophon
 
         /// <summary>A segment ends by itself this many frames a token (and some) after its start, at the latest.</summary>
         private const int FramesPerToken = 12, SpareFrames = 60;
+
+        /// <summary>A segment that has read its text and is silent for this long is over. Now and then the talker does not find
+        /// the end and goes on in silence, for 16 s in one of 72 replies of the project's own server; the longest pause between
+        /// words in 26 minutes of speech was 1.4 s.</summary>
+        internal const double LongestPauseSeconds = 2;
+
+        /// <summary>What is not louder than this (of 1) is silence: -50 dB.</summary>
+        private const float Silence = 3e-3f;
 
         /// <summary>Text rows made ahead of the one a reply needs (one program makes eight).</summary>
         private const int RowsAhead = 8;
@@ -157,6 +166,7 @@ namespace TensorSharp.Models.Sophon
             public SophonCodecStream Codec;
             public Exception Error;
             public bool Cancelled, Done;
+            public Pause Pause;
             private List<(Edit Kind, string Text)> _taken = new();
             private long _samples, _firstAudioAt;
 
@@ -231,6 +241,7 @@ namespace TensorSharp.Models.Sophon
                 Frame = 0;
                 Rows.Clear();
                 First.Clear();
+                Pause = default;
                 Text.NextSegment();
             }
 
@@ -291,6 +302,33 @@ namespace TensorSharp.Models.Sophon
                 Done = true;
                 lock (_speaker._gate) _stopped = true;
                 _audio.Writer.TryComplete(Error);
+            }
+        }
+
+        /// <summary>The silence that a segment's speech has come to.</summary>
+        internal struct Pause
+        {
+            // Samples since the last sound; before the first one, none count.
+            private int _length;
+            private bool _heard;
+
+            /// <summary>It is no pause between words any more: the speech is over.</summary>
+            public bool IsEnd { get; private set; }
+
+            /// <summary>Go through the samples from <paramref name="start"/> on, a frame at a time. The frames after the one that shows
+            /// the end are taken away: how many were made at once does not matter.</summary>
+            /// <param name="read">The talker has read all of the segment's text.</param>
+            public void Follow(List<float> pcm, int start, bool read)
+            {
+                for (int at = start; at < pcm.Count && !IsEnd; at += SophonCodecDecoder.SamplesPerFrame)
+                {
+                    int length = Math.Min(SophonCodecDecoder.SamplesPerFrame, pcm.Count - at);
+                    int last = CollectionsMarshal.AsSpan(pcm).Slice(at, length).LastIndexOfAnyExceptInRange(-Silence, Silence);
+                    _length = last < 0 ? _length + length : length - 1 - last;
+                    _heard |= last >= 0;
+                    IsEnd = read && _heard && _length > LongestPauseSeconds * SophonCodecDecoder.SampleRate;
+                    if (IsEnd) pcm.RemoveRange(at + length, pcm.Count - at - length);
+                }
             }
         }
 
@@ -422,13 +460,13 @@ namespace TensorSharp.Models.Sophon
             {
                 int end = Math.Min(SophonTalkerModel.MaxFrames, FramesPerToken * Math.Max(1, r.Text.Tokens.Count) + SpareFrames);
                 SophonCodes.Allow(r.Logits, r.Frame, mayEnd: r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count - 1);
-                int code = r.Text.SegmentEnded && r.Frame > end ? SophonCodes.Eos : r.Sampler.Sample(r.Logits, r.First);
+                int code = r.Text.SegmentEnded && r.Frame > end || r.Pause.IsEnd ? SophonCodes.Eos : r.Sampler.Sample(r.Logits, r.First);
                 r.Logits = null;
                 if (code == SophonCodes.Eos)
                 {
                     _talker.OnSequenceReleased(r.Slot);
-                    r.NextSegment();
                     Decode(r, all: true);
+                    r.NextSegment();
                     if (!r.AtEnd) continue;
                     Release(r);
                     r.Done = true;
@@ -566,7 +604,9 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The samples of the frames waiting: whole groups of them, or <paramref name="all"/>.</summary>
         private void Decode(Reply r, bool all)
         {
-            Span<int> waiting = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(r.Undecoded);
+            if (r.Pause.IsEnd) r.Undecoded.Clear();
+            int before = r.Pcm.Count;
+            Span<int> waiting = CollectionsMarshal.AsSpan(r.Undecoded);
             int done = 0;
             while (true)
             {
@@ -577,6 +617,7 @@ namespace TensorSharp.Models.Sophon
                 done += take * Codebooks;
             }
             r.Undecoded.RemoveRange(0, done);
+            r.Pause.Follow(r.Pcm, before, read: r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count);
         }
 
         /// <summary>Give back what a reply holds of the device.</summary>

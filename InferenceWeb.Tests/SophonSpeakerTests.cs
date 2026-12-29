@@ -232,6 +232,34 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         }
     }
 
+    /// <summary>The talker can miss the end of its text and go on in silence: that is over two seconds after the last sound,
+    /// however many frames are made at once.</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(4, true)]
+    [InlineData(4, false)]
+    public void SilenceAfterTheTextIsTheEnd(int group, bool read)
+    {
+        const int Frame = SophonCodecDecoder.SamplesPerFrame, Rate = SophonCodecDecoder.SampleRate;
+        // A long silence before the first word, one between words, and one after the last.
+        var speech = new List<float>();
+        void Add(double seconds, float level) => speech.AddRange(Enumerable.Range(0, (int)(seconds * Rate)).Select(i => i % 2 == 0 ? level : -level));
+        foreach ((double seconds, float level) in new[] { (3, 0f), (1, 0.2f), (1.9, 0.002f), (0.5, 0.2f), (12, 0.002f) }) Add(seconds, level);
+        speech.AddRange(new float[(Frame - speech.Count % Frame) % Frame]);
+
+        var pause = new SophonSpeaker.Pause();
+        var heard = new List<float>();
+        for (int at = 0; at < speech.Count && !pause.IsEnd; at += group * Frame)
+        {
+            int before = heard.Count;
+            heard.AddRange(speech.Skip(at).Take(group * Frame));
+            pause.Follow(heard, before, read);
+        }
+        Assert.Equal(read, pause.IsEnd);
+        // To the end of the first frame that is more than two seconds after the last sound.
+        Assert.Equal(read ? ((int)((6.4 + SophonSpeaker.LongestPauseSeconds) * Rate) / Frame + 1) * Frame : speech.Count, heard.Count);
+    }
+
     [Fact]
     public async Task TheModelsEndEndsTheSpeech()
     {
