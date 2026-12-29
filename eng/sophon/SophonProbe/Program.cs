@@ -315,7 +315,7 @@ static int Talker(string earPath, BackendType backend, string reference, string[
         float[][] rows = text.Rows(ids.Append(SophonCodes.TextEos).Append(SophonCodes.TextPad).ToArray());
         string voice = info.RootElement.TryGetProperty("voice", out var v) ? v.GetString()! : "chelsie", language = info.RootElement.GetProperty("lang").GetString()!;
         var speaker = new SophonSpeaker(talker, text, predictor, null, null, new object());
-        Console.WriteLine($"{name}: the prompt: {Against(prompt, speaker.Prompt(rows[0], l => companion.ReadVoice($"{voice}_{l}"), language))}");
+        Console.WriteLine($"{name}: the prompt: {Against(prompt, speaker.Prompt(rows[0], l => companion.ReadVoice($"{voice}_{l}", width), language))}");
         string[] requests = Enumerable.Range(0, batch).Select(i => $"{name}-{i}").ToArray();
         var hidden = requests.Select(_ => new float[width]).ToArray();
         var logits = new float[batch][];
@@ -389,9 +389,10 @@ static int Speak(string thinker, string earPath, BackendType backend, string cas
     using (GgufFile codecFile = companion.OpenCodec()) codec = SophonCodecDecoder.Load(codecFile, session.Allocator, backend, asF16: backend != BackendType.Cpu);
     var speaker = new SophonSpeaker(talker, SophonTextRows.Load(file, session.Allocator, backend), SophonCodePredictor.Load(file, session.Allocator, backend, asQ8: false),
         codec, tokenizer, gpu);
+    int width = talker.Config.HiddenSize;
     double loaded = load.Elapsed.TotalMilliseconds;
     load.Restart();
-    lock (gpu) speaker.WarmUp(l => companion.ReadVoice($"chelsie_{l}"));
+    lock (gpu) speaker.WarmUp(l => companion.ReadVoice($"chelsie_{l}", width));
     Console.WriteLine($"speaker: loaded in {loaded:F0} ms, warmed up in {load.Elapsed.TotalMilliseconds:F0} ms");
     bool good = true;
     var manifest = new List<string>();
@@ -408,7 +409,7 @@ static int Speak(string thinker, string earPath, BackendType backend, string cas
             double began = clock.Elapsed.TotalMilliseconds, first = 0;
             using ISpokenText reply = speaker.Speak(new SophonSpeaker.Style
             {
-                Voice = l => companion.ReadVoice($"{voice}_{l}"), Language = language, Temperature = temperature, Seed = seed,
+                Voice = l => companion.ReadVoice($"{voice}_{l}", width), Language = language, Temperature = temperature, Seed = seed,
             });
             if (dribble == 0) reply.Append(text);
             else
