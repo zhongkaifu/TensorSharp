@@ -28,6 +28,7 @@ public sealed class CatalogTests
         Assert.Equal(1_048_576, ModelCatalog.Find("nemotron-3.5-lightning-30b-a3b-mxfp4")!.DeclaredContextLength);
         Assert.Equal(1_048_576, ModelCatalog.Find("glm-5.3-flash-q2kxl")!.DeclaredContextLength);
         Assert.Equal(128_000, ModelCatalog.Find("lfm3-omni-2b-q4km")!.DeclaredContextLength);
+        Assert.Equal(40_960, ModelCatalog.Find("sophon-realtime-4b-flash-q8-0")!.DeclaredContextLength);
         Assert.Null(ModelCatalog.Find("qwen-image-2.1-q4km")!.DeclaredContextLength);
     }
 
@@ -42,6 +43,7 @@ public sealed class CatalogTests
             "qwen3.5-9b-iq4xs",
             "lfm3-1.7b-q4km",
             "lfm3-omni-2b-q4km",
+            "sophon-realtime-4b-flash-q8-0",
             "qwen3.8-27b-iq3xxs",
             "muse-glimmer-1.5-30b-q4k",
             "muse-glimmer-30b-q4kxl",
@@ -111,8 +113,8 @@ public sealed class CatalogTests
                 }
                 // A size read from a pointer file (~130 bytes) instead of the object is the
                 // mistake this catches. Loose tokenizer files are genuinely small - MiniMax-H3's
-                // tokenizer_config.json is 11 kB - so they are held to a kilobyte instead.
-                Assert.True(f.Bytes > (f.Role == CatalogFileRole.Tokenizer ? 1_000 : 1_000_000),
+                // tokenizer_config.json is 11 kB, a voice 8 kB - so they are held to a kilobyte instead.
+                Assert.True(f.Bytes > (f.Role is CatalogFileRole.Tokenizer or CatalogFileRole.Voice ? 1_000 : 1_000_000),
                     $"{m.Id}/{f.FileName}: size {f.Bytes}");
                 Assert.Matches("^[0-9a-f]{64}$", f.Sha256);
                 Assert.False(f.FileName.Contains('/'), $"{m.Id}: file names are bare ({f.FileName})");
@@ -948,6 +950,7 @@ public sealed class CatalogTests
         "minimax-h3-image-q8-0",
         // Added 2026-12-04.
         "qwen4-35b-a3b-q4kxl",
+        "sophon-realtime-4b-flash-q8-0",
     };
 
     /// <summary>

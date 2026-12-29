@@ -4,6 +4,7 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
 using System.Collections.Generic;
 
 using TensorSharp.Runtime;
@@ -63,6 +64,15 @@ namespace TensorSharp.Models.Architecture
     public interface IAudioEncoderLoader
     {
         void LoadAudioEncoder(string mmProjPath);
+
+        /// <summary>
+        /// Whether the family's audio (and speech) loaders may read <paramref name="mmProjPath"/>. By default an mmproj GGUF
+        /// only: a HuggingFace safetensors projector is a vision shard and nothing else, and a loader that opened it as a
+        /// GGUF failed the whole projector load for a family that merely also knows how to read audio (Gemma 4).
+        /// Sophon-Realtime publishes its ear and talker as safetensors.
+        /// </summary>
+        bool ReadsProjector(string mmProjPath)
+            => mmProjPath == null || !mmProjPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

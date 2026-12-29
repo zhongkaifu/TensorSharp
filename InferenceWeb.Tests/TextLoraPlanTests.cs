@@ -45,7 +45,7 @@ public sealed class TextLoraPlanTests : IDisposable
     // ------------------------------------------------------------------ model-level refusal
 
     [Fact]
-    public void OnlyNemotronMistral3HunyuanDenseAndQwen35_OptIn_EveryOtherFamilyRefuses()
+    public void OnlyNemotronMistral3HunyuanDenseQwen3AndQwen35_OptIn_EveryOtherFamilyRefuses()
     {
         var models = typeof(ModelBase).Assembly.GetTypes()
             .Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModelBase)))
@@ -63,7 +63,7 @@ public sealed class TextLoraPlanTests : IDisposable
 
         var optedIn = models.Where(OptsIn).Select(t => t.Name).OrderBy(n => n).ToArray();
 
-        Assert.Equal(new[] { "HunyuanDenseModel", "Mistral3Model", "NemotronRuntimeModel", "Qwen35RuntimeModel" }, optedIn);
+        Assert.Equal(new[] { "HunyuanDenseModel", "Mistral3Model", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3Model" }, optedIn);
         // Each opted-in family names the weights it applies a delta to; none relies on a default.
         Assert.All(models.Where(OptsIn), t => Assert.True(OverridesMethod(t, "TextLoraWeightRefusal"), t.Name));
         // The families the review tested, by name: they never call the hook on every path. Qwen4Exp derives from Qwen 3.5's
@@ -334,7 +334,7 @@ public sealed class TextLoraPlanTests : IDisposable
         }, plan.UnsupportedModules);
         Assert.Contains(supportsLora
             ? "blk.99999999999.attn_output.weight (not a weight of the loaded model)"
-            : "nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe", plan.RefusalMessage);
+            : "nemotron_h, mistral3, hunyuan-dense, qwen3, qwen35 and qwen35moe", plan.RefusalMessage);
         Assert.False(model.TryBindAdapter(adapter, out string? error));
         Assert.Equal(plan.RefusalMessage, error);
     }

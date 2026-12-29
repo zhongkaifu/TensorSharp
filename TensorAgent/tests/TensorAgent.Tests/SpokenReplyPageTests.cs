@@ -25,6 +25,39 @@ public sealed partial class WebUiPageTests
                              visionReady: true, speechOutput: { available: true, voices: ['female', 'male'], reason: null } };
         """;
 
+    /// <summary>A recording sent alone is what the user says to a model that judges spoken turns: its file's name is none of their words.
+    /// Another model is told the name. The turn shows the recording's player and what was typed, either way.</summary>
+    [WebJavaScriptTheory]
+    [InlineData("true", "", "", "新录音.m4a")]
+    [InlineData("true", "What is said?", "What is said?", "新录音.m4a")]
+    [InlineData("true", "", "新录音.m4a, cat.png", "新录音.m4a", "cat.png")]
+    [InlineData("false", "", "新录音.m4a", "新录音.m4a")]
+    public void ARecordingSentAloneIsWhatTheUserSays(string spokenTurns, string typed, string content, params string[] files)
+    {
+        string attach = string.Join('\n', files.Select((file, i) => $"window.TensorAgent.addAttachment({{ ok: true, file: 'a{i}', fileName: '{file}', " +
+            $"mediaType: '{(file.EndsWith(".png", StringComparison.Ordinal) ? "image" : "audio")}', url: '/uploads/a{i}' }});"));
+        JsonElement result = Run(SpeakingModel.Replace("visionReady: true,", $"visionReady: true, spokenTurns: {spokenTurns},", StringComparison.Ordinal), $$"""
+            {{attach}}
+            __page.byId['text'].value = '{{typed}}';
+            __page.byId['send'].dispatch('click');
+            return settle(10).then(function () {
+              var turn = __page.byId['chat'].querySelector('.me');
+              return { message: __page.requests('/api/chat')[0].body.messages[0],
+                       shown: turn.querySelectorAll('div').map(function (d) { return d.innerHTML || ''; }).join(''),
+                       played: turn.querySelectorAll('audio').map(function (a) { return a.src; }) };
+            });
+            """);
+
+        JsonElement message = result.GetProperty("message");
+        Assert.Equal(content, message.GetProperty("content").GetString());
+        Assert.Equal(new[] { "a0" }, Strings(message, "audioPaths"));
+        Assert.Equal(files, message.GetProperty("attachments").EnumerateArray().Select(file => file.GetProperty("fileName").GetString()));
+        string shown = result.GetProperty("shown").GetString()!;
+        if (typed.Length == 0) Assert.Empty(shown);
+        else Assert.Contains(typed, shown, StringComparison.Ordinal);
+        Assert.Single(Strings(result, "played"));
+    }
+
     /// <summary>An AudioContext that records what the page schedules on it.</summary>
     private const string FakeAudio = """
         var scheduled = [];

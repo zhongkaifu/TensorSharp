@@ -1,0 +1,100 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using TensorSharp.Models.Audio;
+
+namespace TensorSharp.Server.Realtime
+{
+    /// <summary>What a live conversation needs of the model it talks to (<see cref="HostedRealtimeModel"/> on the host's engine;
+    /// tests have their own). Its calls may run at the same time.</summary>
+    internal interface IRealtimeModel : IAsyncDisposable
+    {
+        string Name { get; }
+
+        /// <summary>The voices, the default first; none where the model does not speak.</summary>
+        IReadOnlyList<string> Voices { get; }
+
+        /// <summary>The rate of the speech in a reply's updates.</summary>
+        int SpeechRate { get; }
+
+        /// <summary>The most tokens a conversation and the reply to it have between them, or 0: not known.</summary>
+        int Window { get; }
+
+        /// <summary>When to ask <see cref="JudgeTurnAsync"/> and what the answers mean, or null: the model cannot tell.</summary>
+        SpokenTurnPolicy? TurnPolicy { get; }
+
+        /// <summary>The model can write down what it hears (<see cref="TranscribeAsync"/>).</summary>
+        bool Transcribes { get; }
+
+        /// <summary>In a later turn the model hears its own replies again, as audio, rather than reading them.</summary>
+        bool HearsItsReplies { get; }
+
+        /// <summary>What a reply that was cut short ends with in a later turn.</summary>
+        string InterruptedReplyMark { get; }
+
+        /// <summary>The language (a code) that <paramref name="text"/> shows it is written in, or null.</summary>
+        string? LanguageOf(string? text);
+
+        /// <summary>Whether the user has finished speaking, from their speech so far.</summary>
+        Task<SpokenTurnState> JudgeTurnAsync(string clip, string? language, string? lastReply, CancellationToken cancellationToken);
+
+        /// <summary>A reply as it is made: its text (<see cref="ChatStreamUpdate.Piece"/>), its speech, its function calls
+        /// (<see cref="ChatStreamUpdate.ParsedToolCalls"/>), and last the terminal update.</summary>
+        IAsyncEnumerable<ChatStreamUpdate> ReplyAsync(RealtimeReplyRequest request, CancellationToken cancellationToken);
+
+        /// <summary>What the user says in a clip, as it is written down (<see cref="NotSupportedException"/> where the model does not
+        /// do that).</summary>
+        IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, CancellationToken cancellationToken);
+
+        /// <summary>The clip of a reply that was never given is about to go: nothing more is wanted of it.</summary>
+        void Forget(string clip) { }
+    }
+
+    /// <summary>One reply asked of a model.</summary>
+    internal sealed record RealtimeReplyRequest
+    {
+        /// <summary>The conversation, the system prompt first where the client gave one.</summary>
+        public List<ChatMessage> History { get; init; }
+
+        /// <summary>What the model said last in the conversation whose words tell their language (<see cref="TensorSharp.Models.Audio.SpokenLanguage.Telling"/>),
+        /// or null: nothing yet. (The conversation may have only the sound of that.)</summary>
+        public string? LastReply { get; init; }
+
+        /// <summary>Words the reply has already said: it goes on from them (null: a reply from its beginning).</summary>
+        public string? Said { get; init; }
+
+        /// <summary>The reply is spoken; else it is text.</summary>
+        public bool Speaks { get; init; }
+
+        public string? Voice { get; init; }
+
+        /// <summary>The language the client named, or null.</summary>
+        public string? Language { get; init; }
+
+        /// <summary>The language the conversation has been in so far, or null: a guess where the client named none.</summary>
+        public string? LikelyLanguage { get; init; }
+
+        public List<ToolFunction>? Tools { get; init; }
+
+        /// <summary>"auto", "required" or "function:NAME".</summary>
+        public string? ToolChoice { get; init; }
+
+        public bool CallsInParallel { get; init; } = true;
+
+        /// <summary>The most tokens, or null for the model's default.</summary>
+        public int? MaxTokens { get; init; }
+
+        public SamplingConfig? Sampling { get; init; }
+
+        public float? SpeechTemperature { get; init; }
+
+        public uint? SpeechSeed { get; init; }
+    }
+}

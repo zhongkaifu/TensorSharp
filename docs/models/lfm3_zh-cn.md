@@ -331,17 +331,17 @@ TTS（GGUF 的 `tokenizer.chat_template.tts`，在语音结束帧停止）。对
 
 用法：CLI `--tts` / `--speech-out`（配合 `--speech-mode`、`--speech-temperature`、`--voice`、`--language`、`--seed`）、
 `POST /v1/audio/speech`、带 `modalities` `["text","audio"]` 或 `["audio"]` 的 `/v1/chat/completions` /
-`/v1/responses`，以及网页聊天（带 `speech` 的 `/api/chat`：内置 Web UI 与 TensorAgent 的 **Speak replies** 开关，
+`/v1/responses`、`/v1/realtime` 上的[实时对话](#实时对话)，以及网页聊天（带 `speech` 的 `/api/chat`：内置 Web UI 与 TensorAgent 的 **Speak replies** 开关，
 边生成边播放，并保留播放器与下载链接；朗读回复期间两个页面都向 WebKit 请求 `navigator.audioSession.type = "playback"`，因此处于
 静音模式的 iPhone 也会播放实时语音（否则 WebKit 把它当作环境音播放，静音模式会将其静音），回复的音频播完后交还选择（`"auto"`），
-让用户的音乐或播客可以继续，并在来电、Siri 或应用进入后台打断音频后恢复播放）——见 [USAGE_zh-cn.md → 语音输出](../../USAGE_zh-cn.md#语音输出lfm3-omni)。音色为 `female` 与 `male`
+让用户的音乐或播客可以继续，并在来电、Siri 或应用进入后台打断音频后恢复播放）——见 [USAGE_zh-cn.md → 语音输出](../../USAGE_zh-cn.md#语音输出)。音色为 `female` 与 `male`
 （写在系统提示中，没有说话人嵌入）；未知音色（包括 OpenAI 默认的 `alloy`）返回 400 并列出可用音色。语音对话回复的系统提示
 加上 llama.cpp 的 realtime 句子（“Speak in English using a female voice.”），交错回复再加上模型卡的
 “Respond with interleaved text and audio.”。
 
 **语言。** LFM3-Omni 的交错模式与纯语音模式只会说英语（LFM3-Audio 的模型卡也说其语音对话只支持英语）：无论系统提示
 怎么写，这两种模式下的中文回复都按英语的发音读出，而只用模型卡的交错提示时，模型会用英语回答中文问题（测量见下文）。
-它的 TTS 提示能说全部 19 种语音语言。因此语音回复的语言取请求中的语言（`/api/chat` 的 `speech.language`，chat
+它的 TTS 提示能说全部 18 种语音语言。因此语音回复的语言取请求中的语言（`/api/chat` 的 `speech.language`，chat
 completions 与 Responses 的 `audio.language`，CLI 的 `--language`），否则取用户最近一条消息所用的语言，按文字判断（汉字
 `zh`，假名 `ja`，谚文 `ko`，以及阿拉伯文、希伯来文、希腊文；拉丁字母则用默认的英语）。英文回复如上在回复本身中说出。
 其他语言的回复按普通文本回复生成（系统提示中不加语音句：即文本请求得到的回复），每句话一完成就由 TTS 提示用该句的语言
@@ -418,7 +418,27 @@ token 的采样器不是纯 argmax，因此 LFM3-Omni 的文本回复不使用�
 （或反过来）从系统消息起就不同，需要重新预填。由文本说出的回复（英语以外的语言）不在系统提示中添加任何内容：它作为
 文本回合被保留和复用，下一回合无论是哪一种都能复用。
 
-限制：没有 `/v1/realtime`。在 CUDA 上，语音输出通过 ASR 往返检查（无词错误），而不是与 llama-tts 逐位比对。
+限制：在 CUDA 上，语音输出通过 ASR 往返检查（无词错误），而不是与 llama-tts 逐位比对。
+
+### 实时对话
+
+LFM3-Omni 可以在 `/v1/realtime` 上进行语音对话，使用 OpenAI 的 Realtime 协议
+（[如何从 C# 与 Python 连接](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)）：
+
+- **轮次。** 模型无法判断用户是否说完，因此静音 0.5 秒即结束一轮（可用 `silence_duration_ms` 设置其他时长）。停顿 0.1 秒后就开始生成
+  回复，但到这一轮结束才发出；在 M5 Pro 与 A40 上，用户说完最后一个字后约 0.46 秒都能听到回复。
+- **语音。** 英文回复由模型自己直接说出。其他语言的回复是文本，每写完一句就由 TTS 提示说出，与其他路由相同。使用英语以外的拉丁字母语言
+  对话时请指明语言，仅凭字母无法判断。
+- **中文、日文与韩文根据文字回答。** 直接听这些语言的提问时，模型常常重复、翻译或误解问题；把它自己对同一片段的转写交给它，就能回答。
+  因此这样的片段会先写成文字，所需时间与回复发出第一个声音的时间相当，大部分落在结束这一轮的静音里。英语、德语、法语、西班牙语、
+  意大利语、葡萄牙语、荷兰语、瑞典语、丹麦语、芬兰语、波兰语与希腊语的提问直接听取并回答。土耳其语、阿拉伯语与希伯来语两种方式都答得不好。
+- **说的是哪种语言**，客户端知道时应当指明（`audio.input.transcription.language`）。没有指明时，会同时转写四次（不指定语言、中文、日文、
+  韩文），取可能性最大的文本。只用不指定语言的提示时，140 段中文中有 11 段被写成谚文或拼音；四次取优后，九种语言的 548 段音频中有 547 段
+  写成了原来的语言，每段用时 180 ms，单次转写为 70 ms（ggml_metal；合成语音）。
+- **函数。** 指令为英文或没有指令时，模型会调用函数。指令为中文时不会，文本聊天也是如此，除非 `tool_choice` 要求调用。
+- **转写**：设置 `audio.input.transcription` 即可得到用户所说内容的文字；`"type": "transcription"` 的会话只做转写。
+
+中文实时对话建议使用 [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md)：它直接听中文作答，并自己判断一轮是否结束。
 
 ## 基准测试
 
@@ -543,7 +563,7 @@ pp512 / tg128 为 6,041 / 191，llama.cpp Metal 为 5,871 / 188，MLX 为 6,598 
 
 ## 当前限制
 
-- 语音输出没有实时端点（`/v1/realtime`）。在 `/v1/chat/completions` 与 `/v1/responses` 上，交错语音回合之后的文本回合会
+- 在 `/v1/chat/completions` 与 `/v1/responses` 上，交错语音回合之后的文本回合会
   从系统提示起重新预填，因为只有交错回合的系统提示写明声音；Web 聊天的每个语音轮次都由文本说出，不受此影响（见[语音输出](#语音输出)）。
 - 大量并发请求的解码慢于 vLLM 与 SGLang（A40 上 16 / 64 个请求时 ggml_cuda 每 token 11.0 / 26.6 ms，直连 cuda 21.5 / 40.3 ms，
   vLLM 为 8.1 / 11.0 ms）：批处理步骤中每个序列的注意力、K/V 写入与短卷积窗口都是各自独立的算子，且每当有请求加入或离开都要
@@ -559,7 +579,7 @@ pp512 / tg128 为 6,041 / 191，llama.cpp Metal 为 5,871 / 188，MLX 为 6,598 
   [均已检查](../../eng/validation/README-qwen-native-scales.md#programmatic-dependent-launch-pdl)。
 - 直连 `cuda` 后端在其逐元素主机回退上运行 Omni 视觉与音频编码器的部分算子（abs、exp、neg、一次填充以及编码器的部分矩阵乘
   在那里没有适用于其操作数的内核）：图像或音频提示的首个 token 比 ggml_cuda 晚。
-- 不提供以实时流方式输入语音（实时端点）；音频整段编码（30 秒一块）。
+- 语音按片段编码（30 秒一块），[实时对话](#实时对话)中也是如此：一轮话在停顿时编码，而不是在用户说话的同时编码。
 - 无论客户端顺序如何，一条消息中的静态图都排在视频之前；以 `video_url` 发送的视频在它们之间没有位置。
 - 提示中的嵌套工具 schema 会被展平（工具调用语法读取客户端原始 schema）。
 - QAD-Q4_0 文件尚未列入 TensorAgent 目录，等待与 Q4_K_M 的质量与速度测量。

@@ -115,10 +115,12 @@ public sealed partial class OpenAIChatAdapter
                     })
                     .ToList(),
             }];
-        // A model that speaks (its speech decoder loaded) says so: the chat modalities it serves and its voices.
+        // A model that speaks (its speech decoder loaded) says so, with the chat modalities it serves and its voices; one that
+        // hears can hold a live conversation, in text if it does not speak.
+        string? realtime = _svc.IsAudioEncoderLoaded ? "/v1/realtime" : null;
         if (data.Count > 0 && _svc.SpeechOutputModel is { HasSpeechOutput: true } speaker)
         {
-            data[0]["capabilities"] = new[] { "chat", "audio_output" };
+            data[0]["capabilities"] = realtime != null ? new[] { "chat", "audio_output", "realtime" } : new[] { "chat", "audio_output" };
             data[0]["audio"] = new
             {
                 voices = speaker.SpeechVoices,
@@ -126,7 +128,13 @@ public sealed partial class OpenAIChatAdapter
                 modalities = new[] { new[] { "text" }, new[] { "text", "audio" }, new[] { "audio" } },
                 formats = new[] { "wav", "pcm16" },
                 speech_route = "/v1/audio/speech",
+                realtime_route = realtime,
             };
+        }
+        else if (data.Count > 0 && realtime != null)
+        {
+            data[0]["capabilities"] = new[] { "chat", "realtime" };
+            data[0]["audio"] = new { modalities = new[] { new[] { "text" } }, realtime_route = realtime };
         }
         return Results.Json(new { @object = "list", data });
     }
@@ -480,9 +488,15 @@ public sealed partial class OpenAIChatAdapter
             return;
         }
 
+        // (Not beside the prompt of skills that the request asks for: a model with a prompt of its own calls no tool under it.)
+        List<ChatMessage> sent = inferenceMessages;
+        if (speech != null) inferenceMessages = ChatGenerationPipeline.AsSpokenConversation(sent, _svc.SpeechOutputModel, speech.Language);
         inferenceMessages = await knowledge.PrepareAsync(ctx, inferenceMessages, skillPlan?.ToolsOffered == true,
             completeDocumentFits: candidate => _svc.KnowledgePromptFits(candidate, maxTokens, effectiveTools, openaiThink)).ConfigureAwait(false);
         if (inferenceMessages == null) return;
+        if (speech != null)
+            inferenceMessages = await ChatGenerationPipeline.WithLanguageNoteAsync(inferenceMessages, sent, _svc.SpeechOutputModel, speech.Language,
+                _svc.LanguageOfSpeechAsync, openaiLogger, ctx.RequestAborted).ConfigureAwait(false);
 
         // Every other spoken reply is this text completion with its content spoken as it is written.
         using SpokenCompletion? spoken = speech == null ? null : new SpokenCompletion(this, ctx, requestId, speech, messages, stream);

@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+    <!-- The deployment target copies an existing library only; it never
+         configures or compiles GGML. Callers can select an isolated build. -->
+    <GgmlNativeBuildDir Condition="'$(GgmlNativeBuildDir)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildProjectDirectory)/../../../TensorSharp.GGML.Native/build-windows</GgmlNativeBuildDir>
+    <GgmlNativeBuildDir Condition="'$(GgmlNativeBuildDir)' == ''">$(MSBuildProjectDirectory)/../../../TensorSharp.GGML.Native/build</GgmlNativeBuildDir>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">GgmlOps.dll</GgmlNativeBinaryName>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('Linux'))">libGgmlOps.so</GgmlNativeBinaryName>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">libGgmlOps.dylib</GgmlNativeBinaryName>
+    <SophonProbeRequireGgmlNative Condition="'$(SophonProbeRequireGgmlNative)' == ''">false</SophonProbeRequireGgmlNative>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../TensorSharp.Models/TensorSharp.Models.csproj" />
+    <ProjectReference Include="../../../TensorSharp.Chat/TensorSharp.Chat.csproj" />
+  </ItemGroup>
+  <Target Name="CopyGgmlNativeBinary" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_SophonProbeGgmlSource></_SophonProbeGgmlSource>
+      <!-- Match the hosts' Release output when both layouts are present, but
+           select exactly one source instead of overwriting the destination twice. -->
+      <_SophonProbeGgmlSource Condition="'$(GgmlNativeBinaryName)' != '' And Exists('$(GgmlNativeBuildDir)/Release/$(GgmlNativeBinaryName)')">$(GgmlNativeBuildDir)/Release/$(GgmlNativeBinaryName)</_SophonProbeGgmlSource>
+      <_SophonProbeGgmlSource Condition="'$(_SophonProbeGgmlSource)' == '' And '$(GgmlNativeBinaryName)' != '' And Exists('$(GgmlNativeBuildDir)/$(GgmlNativeBinaryName)')">$(GgmlNativeBuildDir)/$(GgmlNativeBinaryName)</_SophonProbeGgmlSource>
+      <_SophonProbeNativeOutput>$(TargetDir)</_SophonProbeNativeOutput>
+      <_SophonProbeNativeOutput Condition="'$(_SophonProbeNativeOutput)' == ''">$(OutDir)</_SophonProbeNativeOutput>
+      <_SophonProbeNativeOutput Condition="'$(_SophonProbeNativeOutput)' == ''">$(OutputPath)</_SophonProbeNativeOutput>
+    </PropertyGroup>
+    <Error Condition="'$(_SophonProbeGgmlSource)' == '' And '$(SophonProbeRequireGgmlNative)' == 'true'"
+           Text="SophonProbe GGML deployment unavailable: no prebuilt $(GgmlNativeBinaryName) under $(GgmlNativeBuildDir) or its Release directory. Build GGML separately or set -p:GgmlNativeBuildDir to the matching prebuilt directory. No native build was attempted." />
+    <Warning Condition="'$(_SophonProbeGgmlSource)' == '' And '$(SophonProbeRequireGgmlNative)' != 'true'"
+             Text="SophonProbe GGML deployment unavailable: no prebuilt $(GgmlNativeBinaryName) under $(GgmlNativeBuildDir) or its Release directory. Managed build completion does not establish GGML runtime availability; any existing output library is unchanged. No native build was attempted." />
+    <Error Condition="'$(_SophonProbeGgmlSource)' != '' And '$(_SophonProbeNativeOutput)' == ''"
+           Text="SophonProbe cannot deploy its prebuilt GGML library without a resolved output directory." />
+    <MakeDir Directories="$(_SophonProbeNativeOutput)" Condition="'$(_SophonProbeGgmlSource)' != ''" />
+    <Copy SourceFiles="$(_SophonProbeGgmlSource)" DestinationFolder="$(_SophonProbeNativeOutput)"
+          SkipUnchangedFiles="true" Condition="'$(_SophonProbeGgmlSource)' != ''" />
+    <Message Importance="high" Condition="'$(_SophonProbeGgmlSource)' != ''"
+             Text="SophonProbe prebuilt GGML runtime: $(_SophonProbeGgmlSource) -> $(_SophonProbeNativeOutput). Copying a library does not qualify its runtime backend." />
+  </Target>
+</Project>

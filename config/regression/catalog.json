@@ -690,6 +690,40 @@
       ]
     },
     {
+      "id": "qwen3",
+      "aliases": [
+        "qwen3"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "modalities": [
+        "text",
+        "audio"
+      ],
+      "layout": "dense",
+      "notes": "Dense Qwen3 text decoders on the shared runtime (ChatML, reasoning, Hermes tool calls). With Sophon-Realtime's ear as the projector it hears speech, judges the user's turn and, with the talker beside the ear, speaks its replies (/v1/realtime, /v1/audio/speech, chat audio). Sophon-Realtime's thinker is not trained to call tools.",
+      "source_evidence": [
+        "TensorSharp.Models/Models/Qwen3/Qwen3Architecture.cs",
+        "TensorSharp.Models/Models/Sophon/SophonCompanion.cs",
+        "TensorSharp.Models/Models/Sophon/SophonSpeaker.cs",
+        "InferenceWeb.Tests/SophonNetworksTests.cs",
+        "InferenceWeb.Tests/SophonSpeakerTests.cs",
+        "docs/models/sophon-realtime.md"
+      ],
+      "configuration_status": "configured",
+      "presets": [
+        "sophon-realtime-4b-flash",
+        "sophon-realtime-4b-flash-q4"
+      ]
+    },
+    {
       "id": "lfm3",
       "aliases": [
         "lfm3"
@@ -2252,6 +2286,114 @@
         "Not a reasoning model (template default enable_thinking=false), so no cli_thinking scenario.",
         "One mmproj holds the vision tower (lfm3vl), the audio encoder (lfm3a) and the speech generator (lfm3a_gen); media scenarios need the LFM3 encoders, and an absent encoder event is untested, not a pass. Speech output (TTS, chat modalities audio) is not among this entry's scenarios.",
         "The Q8_0 projector is 506842528 bytes on disk; plan for its dequantized copies, not the download size."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "sophon-realtime-4b-flash",
+      "config": "config/sophon-realtime-4b-flash.json",
+      "kind": "text",
+      "family": "qwen3",
+      "modalities": [
+        "text",
+        "audio"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured"
+      ],
+      "source_evidence": [
+        "config/sophon-realtime-4b-flash.json",
+        "docs/models/sophon-realtime.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Sophon.cs"
+      ],
+      "layout": "dense",
+      "file_sizes": {
+        "Sophon-Realtime-4B-Flash-Q8_0.gguf": 4280405184,
+        "ear.safetensors": 394515320,
+        "talker.safetensors": 3857413744,
+        "speech_tokenizer.safetensors": 682293092,
+        "chelsie_zh.npy": 8320,
+        "chelsie_en.npy": 8320,
+        "brand_zh.npy": 8320,
+        "brand_en.npy": 8320
+      },
+      "notes": [
+        "Not a reasoning model and not trained to call tools, so no cli_thinking, cli_tools or server_tools scenario.",
+        "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/validation/MeaiRealtimeProbe holds a live conversation on /v1/realtime."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "sophon-realtime-4b-flash-q4",
+      "config": "config/sophon-realtime-4b-flash-q4.json",
+      "kind": "text",
+      "family": "qwen3",
+      "modalities": [
+        "text",
+        "audio"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured"
+      ],
+      "source_evidence": [
+        "config/sophon-realtime-4b-flash-q4.json",
+        "docs/models/sophon-realtime.md"
+      ],
+      "layout": "dense",
+      "file_sizes": {
+        "Sophon-Realtime-4B-Flash-Q4_K_M.gguf": 2497280704,
+        "ear.safetensors": 394515320,
+        "talker.safetensors": 3857413744,
+        "speech_tokenizer.safetensors": 682293092,
+        "chelsie_zh.npy": 8320,
+        "chelsie_en.npy": 8320,
+        "brand_zh.npy": 8320,
+        "brand_en.npy": 8320
+      },
+      "notes": [
+        "Not a reasoning model and not trained to call tools, so no cli_thinking, cli_tools or server_tools scenario.",
+        "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/validation/MeaiRealtimeProbe holds a live conversation on /v1/realtime.",
+        "The Q8_0 preset's ear, talker, codec and voices, shared on disk."
       ],
       "status": "configured"
     },

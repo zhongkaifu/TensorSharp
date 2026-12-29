@@ -509,14 +509,15 @@ llama.cpp's realtime server do; a TTS reply stops at the end of its speech, as l
 
 Where to use it: CLI `--tts` / `--speech-out` (with `--speech-mode`, `--speech-temperature`,
 `--voice`, `--language`, `--seed`), `POST /v1/audio/speech`, `/v1/chat/completions` /
-`/v1/responses` with `modalities` `["text","audio"]` or `["audio"]`, and the web chat
+`/v1/responses` with `modalities` `["text","audio"]` or `["audio"]`, [live conversations](#live-conversations) on
+`/v1/realtime`, and the web chat
 (`/api/chat` with `speech`: the bundled Web UI's and TensorAgent's **Speak replies** switch, which
 play the reply as it is generated and keep a player and a download; while a reply is spoken both pages ask WebKit
 for `navigator.audioSession.type = "playback"`, so an iPhone in Silent mode plays the live speech, which WebKit
 otherwise plays as ambient sound that Silent mode mutes, give the choice back (`"auto"`) once the reply's audio has
 played so the user's music or podcast can resume, and resume the audio after a call, Siri or the app going to the
 background interrupts it) — see
-[USAGE.md → Speech output](../../USAGE.md#speech-output-lfm3-omni). Voices are `female`
+[USAGE.md → Speech output](../../USAGE.md#speech-output). Voices are `female`
 and `male` (named in the system prompt; there is no speaker embedding); an unknown voice,
 OpenAI's default `alloy` included, is a 400 that lists them. A spoken chat reply's system
 prompt gets llama.cpp's realtime line ("Speak in English using a female voice.") and, for
@@ -525,7 +526,7 @@ interleaved replies, the card's "Respond with interleaved text and audio.".
 **Languages.** LFM3-Omni's interleaved and audio modes speak English only (as LFM3-Audio's
 card says of its voice chat): a Chinese reply in either is read with English sounds whatever
 the system prompt says, and the card's interleaved prompt alone makes the model answer a
-Chinese question in English (measurements below). Its TTS prompt speaks all 19 speech
+Chinese question in English (measurements below). Its TTS prompt speaks all 18 speech
 languages. So a spoken reply's language is the request's (`speech.language` on `/api/chat`,
 `audio.language` on chat completions and Responses, CLI `--language`), else the one the
 user's latest message is written in, by its script (Chinese characters `zh`, kana `ja`, Hangul
@@ -644,8 +645,36 @@ spoken system prompt names the voice and asks for interleaved replies, so a text
 other than English) adds nothing to the system prompt: it is kept and reused as the text turn it is, by either
 kind of next turn.
 
-Limits: no `/v1/realtime`. On CUDA the speech output is checked by an ASR round trip (no word errors),
-not bit for bit against llama-tts.
+Limits: on CUDA the speech output is checked by an ASR round trip (no word errors), not bit for bit against
+llama-tts.
+
+### Live conversations
+
+LFM3-Omni holds spoken conversations on `/v1/realtime`, OpenAI's Realtime protocol
+([how to connect from C# and Python](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime)):
+
+- **Turns.** The model cannot tell whether its user has finished, so 0.5 s of silence ends a turn
+  (`silence_duration_ms` sets another time). The reply is begun 0.1 s into the pause and kept back until then, so it
+  is heard about 0.46 s after the user's last word, on an M5 Pro and on an A40 alike.
+- **Speech.** An English reply is the model's own speech. A reply in another language is text whose sentences the TTS
+  prompt speaks as soon as they are finished, as on the other routes. Name the language of a conversation in a
+  Latin-script language other than English: the letters alone do not tell it.
+- **Chinese, Japanese and Korean are answered from words.** By ear the model echoes, translates or misreads many
+  questions in these languages; given its own transcript of the same clip it answers them. Such a clip is therefore
+  written down first, which takes about as long as a reply takes to its first sound and mostly passes in the silence
+  that ends the turn. Questions in English, German, French, Spanish, Italian, Portuguese, Dutch, Swedish, Danish,
+  Finnish, Polish and Greek are answered by ear. Turkish, Arabic and Hebrew are answered poorly either way.
+- **Which language was spoken** a client should say if it knows (`audio.input.transcription.language`). If it does not,
+  the clip is written down four times at once (naming no language, Chinese, Japanese and Korean), and the likeliest text
+  wins. The prompt without a language alone wrote 11 of 140 Chinese clips in hangul or pinyin; of the four, 547 of 548
+  clips in nine languages came out in their own, in 180 ms a clip instead of 70 (ggml_metal; synthetic voices).
+- **Functions.** The model calls them with instructions in English or with none. With Chinese instructions it does not, in
+  a text chat either, unless `tool_choice` requires a call.
+- **Transcripts** of what the user says come with `audio.input.transcription`; a session of `"type": "transcription"` does
+  nothing else.
+
+For live conversation in Chinese prefer [Sophon-Realtime-4B-Flash](sophon-realtime.md), which answers Chinese by ear and
+judges the end of a turn itself.
 
 ## Benchmarking
 
@@ -802,10 +831,9 @@ results). In the same session ggml_metal ran Q4_K_M pp512 / tg128 at 6,041 / 191
 
 ## Current limits
 
-- Speech output has no realtime endpoint (`/v1/realtime`). On `/v1/chat/completions` and
-  `/v1/responses`, a text turn after an interleaved spoken one re-prefills from the system prompt,
-  which names the voice only on interleaved turns; the web chat speaks every turn from its text and
-  does not (see [Speech output](#speech-output)).
+- On `/v1/chat/completions` and `/v1/responses`, a text turn after an interleaved spoken one re-prefills
+  from the system prompt, which names the voice only on interleaved turns; the web chat speaks every turn
+  from its text and does not (see [Speech output](#speech-output)).
 - Many concurrent requests decode slower than vLLM and SGLang (A40: 11.0 / 26.6 ms a token at 16 / 64
   requests on ggml_cuda, 21.5 / 40.3 on direct cuda, against vLLM's 8.1 / 11.0): a batched step runs each
   sequence's attention, K/V writes and short-convolution window as ops of its own, and is traced again
@@ -828,8 +856,8 @@ results). In the same session ggml_metal ran Q4_K_M pp512 / tg128 at 6,041 / 191
 - The direct `cuda` backend runs parts of the Omni vision and audio towers on its element-by-element
   host fallback (abs, exp, neg, a fill and some of the towers' products have no kernel for their
   operands there): an image or audio prompt's first token comes later than on ggml_cuda.
-- Speech input as a live stream (a realtime endpoint) is not served; clips are encoded
-  whole (30 s chunks).
+- Speech is encoded a clip at a time (30 s chunks), in a [live conversation](#live-conversations) too: a turn
+  is encoded in its pauses, not while the user speaks.
 - A message's still images come before its videos in the prompt whatever the client's
   order; a video sent as `video_url` has no position among them.
 - Nested tool schemas are flattened in the prompt (the tool-call grammar reads the

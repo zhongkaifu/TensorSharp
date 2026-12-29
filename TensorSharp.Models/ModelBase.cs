@@ -800,9 +800,13 @@ namespace TensorSharp.Models
             Config.RecommendedSampling = RecommendedSampling.FromGgufMetadata(_gguf.Metadata);
         }
 
+        /// <summary>The operator's context length (MAX_CONTEXT, --max-context) is this model's. A decoder a family runs beside its
+        /// main one (Sophon-Realtime's talker) has a window of its own, which the option does not name.</summary>
+        protected virtual bool TakesConfiguredContext => true;
+
         protected int ResolveConfiguredContextLength(int fallback = 4096)
         {
-            int? explicitOverride = ReadConfiguredContextOverride();
+            int? explicitOverride = TakesConfiguredContext ? ReadConfiguredContextOverride() : null;
 
             string architecture = MetadataArchitecture
                 ?? Config?.Architecture
@@ -1888,7 +1892,7 @@ namespace TensorSharp.Models
                 return $"text LoRA is not supported on the {backend} backend (supported: cpu, ggml_cpu, ggml_cuda, cuda)";
             if (!supportsFamily)
                 return $"{arch} runs its projections in fused or native graphs that do not apply a LoRA delta " +
-                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe)";
+                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen3, qwen35 and qwen35moe)";
             if (adapterArchitecture != null && !SameArchitecture(adapterArchitecture, arch)
                 && (fileArchitecture == null || !SameArchitecture(adapterArchitecture, fileArchitecture)))
                 return $"it was converted for a '{adapterArchitecture}' model, and the loaded model is '{arch}'"
@@ -3336,7 +3340,16 @@ namespace TensorSharp.Models
         /// arriving while the engine is mid-batch races the engine's
         /// command buffer and aborts the process.
         /// </summary>
-        public object GpuComputeLock { get; } = new object();
+        public object GpuComputeLock { get; } = t_sharedGpuLock ?? new object();
+
+        /// <summary>The host's gate over the device (<see cref="TensorSharp.Runtime.Scheduling.InferenceEngine.ComputeGate"/>), for what
+        /// the model runs on a thread of its own rather than in an engine step; null: the device is always there.</summary>
+        public ComputeGate ComputeGate { get; set; }
+
+        /// <summary>The lock a model being constructed beside another on its devices takes as its own
+        /// (<see cref="ConstructOnSession"/>).</summary>
+        [ThreadStatic]
+        private static object t_sharedGpuLock;
 
         /// <summary>
         /// The lock a request's media preparation (image / audio decoding and the encoder forward)
@@ -3719,8 +3732,9 @@ namespace TensorSharp.Models
         private int _countedLiveGgml;
         // One cross-model release at a time (RunWhileOtherGgmlModelsAreIdle).
         private static readonly object s_crossModelRelease = new();
-        // This model's thread holds its step lock while it waits for a cross-model release of its own: it runs no step.
-        private volatile bool _awaitingCrossModelRelease;
+        // The step locks held by threads that wait for a cross-model release of their own (under s_liveGgml's lock): no step
+        // runs under them meanwhile. By lock, not by model: two models can share one (ConstructOnSession).
+        private static readonly HashSet<object> s_parkedStepLocks = new(ReferenceEqualityComparer.Instance);
         // Dispose has begun: the model runs no step again (its disposer may hold its step lock).
         private volatile bool _disposeBegun;
         private int _disposeState;
@@ -3762,9 +3776,9 @@ namespace TensorSharp.Models
         /// scratch, the graph caches kept by shape or host address) must not run under another model's step: a graph that
         /// step is computing would read freed memory. The other models' plans are bound to their own device copies, which a
         /// release leaves, and the shared caches rebuild on their next call.
-        /// A model whose <see cref="Dispose"/> has begun runs no step, nor does one whose thread is parked here waiting for a
-        /// release of its own: their locks are not waited for (the disposer, or two releases each holding their own model's
-        /// lock, would otherwise wait for each other). A model that is only retiring (<see cref="IsRetiring"/>) may still be
+        /// A model whose <see cref="Dispose"/> has begun runs no step, nor does one whose step lock is held by a thread parked
+        /// here waiting for a release of its own: their locks are not waited for (the disposer, or two releases each holding
+        /// their own model's lock, would otherwise wait for each other). A model that is only retiring (<see cref="IsRetiring"/>) may still be
         /// finishing a media encode under its lock, which is waited for.
         /// </summary>
         internal void RunWhileOtherGgmlModelsAreIdle(Action release) => RunWhileGgmlModelsAreIdle(this, release);
@@ -3775,12 +3789,20 @@ namespace TensorSharp.Models
         internal static void RunWhileGgmlModelsAreIdle(ModelBase self, Action release)
         {
             ArgumentNullException.ThrowIfNull(release);
-            if (self != null) self._awaitingCrossModelRelease = true;
-            Monitor.Enter(s_crossModelRelease);
+            object[] parked;
+            lock (s_liveGgml)
+            {
+                parked = s_liveGgml.SelectMany(m => m.StepLocks()).Where(Monitor.IsEntered).ToArray();
+                s_parkedStepLocks.UnionWith(parked);
+            }
+            try { Monitor.Enter(s_crossModelRelease); }
+            finally
+            {
+                lock (s_liveGgml) s_parkedStepLocks.ExceptWith(parked);
+            }
             var held = new List<object>();
             try
             {
-                if (self != null) self._awaitingCrossModelRelease = false;
                 ModelBase[] others;
                 lock (s_liveGgml) others = s_liveGgml.Where(m => !ReferenceEquals(m, self)).ToArray();
                 foreach (ModelBase other in others)
@@ -3791,9 +3813,9 @@ namespace TensorSharp.Models
                         try
                         {
                             bool taken = false;
-                            // Waits for the step in progress; stops waiting for a model whose dispose began meanwhile, or
-                            // whose thread parked to wait for a release of its own.
-                            while (!(taken = Monitor.TryEnter(stepLock, 20)) && !other._disposeBegun && !other._awaitingCrossModelRelease) { }
+                            // Waits for the step in progress; stops waiting for a model whose dispose began meanwhile, and
+                            // for a lock whose holder parked to wait for a release of its own.
+                            while (!(taken = Monitor.TryEnter(stepLock, 20)) && !other._disposeBegun && !IsParked(stepLock)) { }
                             if (taken) held.Add(stepLock);
                         }
                         finally
@@ -3808,8 +3830,12 @@ namespace TensorSharp.Models
             {
                 for (int i = held.Count - 1; i >= 0; i--) Monitor.Exit(held[i]);
                 Monitor.Exit(s_crossModelRelease);
-                if (self != null) self._awaitingCrossModelRelease = false;
             }
+        }
+
+        private static bool IsParked(object stepLock)
+        {
+            lock (s_liveGgml) return s_parkedStepLocks.Contains(stepLock);
         }
 
         /// <summary>
@@ -4177,18 +4203,24 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary><see cref="ConstructOnSession"/> as a test seam for a model class built directly (a simulated device group
+        /// on the managed CPU, which the factory's placement check refuses).</summary>
+        internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
+            => ConstructOnSession(session, construct);
+
         /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
         /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/> does for the
-        /// factory's families: a test seam for a model class built directly (a simulated device group on the managed CPU,
-        /// which the factory's placement check refuses).</summary>
-        internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
+        /// factory's families: a decoder a family builds itself beside its main one (Sophon-Realtime's talker) shares the
+        /// main one's allocator and devices, and, given <paramref name="gpuLock"/>, its <see cref="GpuComputeLock"/>, so the
+        /// two never drive a device at once.</summary>
+        internal static T ConstructOnSession<T>(BackendSession session, Func<T> construct, object gpuLock = null) where T : ModelBase
         {
             ArgumentNullException.ThrowIfNull(session);
             ArgumentNullException.ThrowIfNull(construct);
-            BackendSession previous = t_creatingSession;
-            t_creatingSession = session;
+            (BackendSession previous, object previousLock) = (t_creatingSession, t_sharedGpuLock);
+            (t_creatingSession, t_sharedGpuLock) = (session, gpuLock);
             try { return construct(); }
-            finally { t_creatingSession = previous; }
+            finally { (t_creatingSession, t_sharedGpuLock) = (previous, previousLock); }
         }
 
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,

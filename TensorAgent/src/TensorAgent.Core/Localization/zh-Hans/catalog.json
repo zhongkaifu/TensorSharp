@@ -67,6 +67,7 @@
   "catalog.extended.hunyuan.notes": "采用 hunyuan-dense 架构的腾讯翻译模型。仅支持文本和单设备运行，不支持思考模式或工具调用。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.lfm3.notes": "Liquid 的短卷积与注意力混合模型，支持思考模式和工具调用，仅支持文本。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.lfm3Omni.notes": "Liquid 的全模态模型：输入图像、视频和音频，输出文本，没有思考模式。必需的投影器还包含语音生成器：打开“朗读回复”即可边生成边收听回复，并可反复回放和保存音频。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
+  "catalog.sophonRealtime.notes": "Sophon-Realtime：用中文或英文和它说话，它也会用语音回答，有两种音色。录下问题并打开“朗读回复”，即可边生成边收听回复。它不读图片，没有思考模式，也没有为调用工具训练过。已在 Mac 上用 TensorSharp 验证，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.deepseek41.notes": "七个 UD-Q2_K_XL 分片，包含 Q5_K Engram。可选的 BF16 mmproj 用于图像理解，可选的 Q8_0 DSpark 草稿模型用于推测解码。TensorAgent 的完整权重推理尚待验证。",
   "catalog.extended.glm.notes": "仅支持文本，必须下载全部分片。内置 NextN，无需另行下载草稿。GLM 5.3 的 NextN 需单设备或分层运行；应用默认使用 n-gram 推测解码。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.glmFlash.notes": "必须下载全部分片。GLM-OCR 视觉投影器可选下载。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",

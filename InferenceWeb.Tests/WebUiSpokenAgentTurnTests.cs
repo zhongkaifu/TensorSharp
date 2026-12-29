@@ -9,12 +9,14 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Chat;
+using TensorSharp.Knowledge;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Lfm3;
@@ -58,6 +60,10 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
     /// <summary>LFM3-Omni's speech: its interleaved reply speaks English only, every other language from the text.</summary>
     private sealed class OmniSpeaker : ISpeechOutputModel
     {
+        /// <summary>The prompt of a model made for spoken conversations, or null.</summary>
+        public string Prompt { get; init; }
+        public string SpokenReplySystemPrompt(string language) => language == null || Prompt == null ? Prompt : $"{Prompt} ({language})";
+        public string LanguageChangeNote(string language) => $"(the {language})";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };
@@ -124,6 +130,18 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
 
         public override string Architecture => "lfm3";
         public override ISpeechOutputModel SpeechOutputModel => Speaker;
+        public override bool IsAudioEncoderLoaded => true;
+
+        /// <summary>The clips whose language was asked for, which is English.</summary>
+        public List<string> LanguagesAsked { get; } = new();
+
+        public Exception LanguageFails { get; init; }
+
+        internal override Task<string> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
+        {
+            LanguagesAsked.Add(Path.GetFileName(clipPath));
+            return LanguageFails == null ? Task.FromResult("en") : Task.FromException<string>(LanguageFails);
+        }
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> ChatStreamWithSkillsAsync(ChatSession session,
             List<ChatMessage> history, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken,
@@ -231,7 +249,8 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             throw new InvalidOperationException("the scripted turn runs no tool");
     }
 
-    private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false)
+    private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false, string skills = null,
+        KnowledgeStore knowledge = null)
     {
         string modelPath = Path.Combine(_root, "probe.gguf");
         if (!File.Exists(modelPath)) BackendFailureWarmupTests.WriteProbeGguf(modelPath);
@@ -243,14 +262,15 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             supportedBackends: new[] { new BackendOption("cpu", "CPU") }, defaultMaxTokens: 100, maxTokensPinned: false,
             defaultVideoFrames: 0, defaultVideoFps: 0, defaultVideoWidth: 0, defaultVideoHeight: 0, defaultVideoSteps: 0,
             defaultVideoMode: null, uploadDirectory: Uploads, logDirectory: Path.Combine(_root, "logs"),
-            fileLoggingEnabled: false, samplingDefaults: null, skillsEnabled: false, skillsAllowScripts: false,
+            fileLoggingEnabled: false, samplingDefaults: null, skillsEnabled: skills != null, skillsAllowScripts: false,
             skillsSandbox: SkillSandboxMode.Required, skillsAllowNetwork: false,
             multiAgent: new TensorSharp.AgentHost.Agents.MultiAgentOptions { Enabled = delegation });
         var chat = new WebUiChatService(model, sessions, options, new UploadStoragePolicy(Uploads),
-            new SkillRegistry(new SkillRegistryOptions { Roots = [] }),
+            new SkillRegistry(new SkillRegistryOptions { Roots = skills == null ? [] : [skills] }),
             codeTools ? new CodeTools() : null,
             codeTools ? new SessionWorkspaceManager(Path.Combine(_root, "workspaces")) : null,
-            codeArtifacts: null, NullLoggerFactory.Instance);
+            codeArtifacts: null, NullLoggerFactory.Instance)
+        { Knowledge = knowledge };
         return (chat, session);
     }
 
@@ -411,6 +431,121 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             previous = prompt;
         }
         Assert.Equal(3, model.TtsCalls.Count);   // the three spoken turns' replies, one sentence each
+    }
+
+    /// <summary>A model made for spoken conversations has a prompt, which the pages do not give it, and calls no tool under it: a chat
+    /// has that prompt in place of the host's skills and tools, typed turns and spoken ones alike. One that asks for a skill or a
+    /// tool, holds a file that only a tool can open, or has a system prompt of its own is like any other model's.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AModelMadeForSpokenConversationsHasItsOwnPromptInPlaceOfTools(bool spoken)
+    {
+        string skills = Path.Combine(_root, "skills"), skill = Path.Combine(skills, "sums");
+        Directory.CreateDirectory(skill);
+        File.WriteAllText(Path.Combine(skill, "SKILL.md"), "---\nname: sums\ndescription: Adds numbers up.\n---\n\n# Sums\n");
+
+        Directory.CreateDirectory(Uploads);
+        async Task<TurnCall> Turn(string prompt, string system = null, string[] named = null, bool? discovery = null, object[] tools = null,
+            string file = null)
+        {
+            var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = prompt } };
+            var (chat, session) = Build(model, codeTools: true, delegation: true, skills: skills);
+            object[] ask = Ask("Hi.");
+            if (file != null)
+            {
+                File.WriteAllText(Path.Combine(Uploads, file), "One line.");
+                ask = [new { role = "user", content = "Hi.", attachments = new[] { new { file, fileName = file } } }];
+            }
+            var body = new Dictionary<string, object>
+            {
+                ["sessionId"] = session.Id,
+                ["messages"] = system == null ? ask : [new { role = "system", content = system }, .. ask],
+            };
+            if (spoken) body["speech"] = true;
+            if (named != null) body["skills"] = named;
+            if (discovery != null) body["skills_discovery"] = discovery;
+            if (tools != null) body["tools"] = tools;
+            List<JsonElement> frames = await Frames(chat, Body(body));
+            Assert.Equal("Hello.", string.Concat(frames.Select(f => Text(f, "token"))));
+            Assert.Equal(spoken ? 1 : 0, model.TtsCalls.Count);
+            TurnCall call = Assert.Single(model.TurnCalls);
+            Assert.StartsWith("Hi.", call.History[^1].Content, StringComparison.Ordinal);
+            return call;
+        }
+
+        static string System(TurnCall call) => Assert.Single(call.History.SkipLast(1), message => message.Role == "system").Content;
+
+        foreach (TurnCall own in new[] { await Turn("You are heard."), await Turn("You are heard.", file: "notes.txt") })
+        {
+            Assert.Equal("You are heard.", System(own));
+            Assert.Null(own.Tools);
+            Assert.Null(own.Plan);
+        }
+
+        // The same chat with another model, whose prompt is the host's text and tools.
+        TurnCall host = await Turn(null);
+        Assert.Contains("Adds numbers up.", System(host), StringComparison.Ordinal);
+        Assert.Contains(host.Tools, tool => tool.Name == SkillToolNames.Shell);
+
+        foreach (TurnCall asked in new[]
+        {
+            await Turn("You are heard.", named: ["sums"]), await Turn("You are heard.", discovery: true),
+            await Turn("You are heard.", tools: WeatherTool), await Turn("You are heard.", system: "Be brief."),
+            await Turn("You are heard.", file: "report.docx"),
+        })
+        {
+            Assert.DoesNotContain("You are heard.", System(asked), StringComparison.Ordinal);
+            Assert.Contains(asked.Tools, tool => tool.Name == SkillToolNames.Shell);
+        }
+    }
+
+    private object[] SpokenAfter(string lastReply)
+    {
+        File.WriteAllBytes(Path.Combine(Uploads, "voice.wav"), Lfm3SpeechAudio.Wav(new float[3200], 16000));
+        return [new { role = "user", content = "几个？" }, new { role = "assistant", content = lastReply }, new { role = "user", content = "", audioPaths = new[] { "voice.wav" } }];
+    }
+
+    /// <summary>Under that prompt a recording in another language than the last reply's says so, unless the client names one. The user's turn is
+    /// saved before that is found out, and answered if it cannot be.</summary>
+    [Theory]
+    [InlineData("You are heard.", "四个。", null, "You are heard.", "(the en)")]
+    [InlineData("You are heard.", "Four of them.", null, "You are heard.", "")]
+    [InlineData("You are heard.", "四个。", "zh", "You are heard. (zh)", "")]
+    [InlineData(null, "四个。", null, null, "")]
+    public async Task ARecordingInAnotherLanguageSaysSo(string prompt, string lastReply, string language, string system, string asked)
+    {
+        foreach (Exception failure in new Exception[] { null, new ModelUnloadedException() })
+        {
+            var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = prompt }, LanguageFails = failure };
+            var (chat, session) = Build(model, codeTools: false, delegation: false);
+            int saved = -1;
+            chat.OnChatRequest = (_, _) => saved = model.LanguagesAsked.Count;
+            var body = new Dictionary<string, object> { ["sessionId"] = session.Id, ["messages"] = SpokenAfter(lastReply) };
+            if (language != null) body["speech"] = new { language };
+            Assert.Equal("Hello.", string.Concat((await Frames(chat, Body(body))).Select(f => Text(f, "token"))));
+            List<ChatMessage> history = Assert.Single(model.TurnCalls).History;
+            Assert.Equal(failure == null ? asked : "", history[^1].Content);
+            Assert.Equal(system, history.Find(message => message.Role == "system")?.Content);
+            Assert.Equal(prompt == null || language != null ? Array.Empty<string>() : new[] { "voice.wav" }, model.LanguagesAsked);
+            Assert.Equal(0, saved);
+        }
+    }
+
+    /// <summary>A library is searched for the user's words, and what it holds is none of theirs.</summary>
+    [Fact]
+    public async Task ALibraryIsNotSearchedForTheNoteOfALanguage()
+    {
+        using var store = new KnowledgeStore(Path.Combine(_root, "library"), new BuiltInKnowledgeExtractor());
+        KnowledgeCollection mine = await store.CreateCollectionAsync("mine");
+        await store.ImportAsync(mine.Id, "staff.txt", new MemoryStream(Encoding.UTF8.GetBytes("At the desk the en office answers.")));
+        var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = "You are heard." } };
+        var (chat, session) = Build(model, codeTools: false, delegation: false, knowledge: store);
+        await Frames(chat, Body(new { sessionId = session.Id, messages = SpokenAfter("四个。"), knowledgeCollections = new[] { mine.Id } }));
+        string turn = Assert.Single(model.TurnCalls).History[^1].Content;
+        Assert.StartsWith("Reference data", turn, StringComparison.Ordinal);
+        Assert.EndsWith("End of reference data.\n\n(the en)", turn, StringComparison.Ordinal);
+        Assert.DoesNotContain("office", turn, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------------------------------------ what is spoken

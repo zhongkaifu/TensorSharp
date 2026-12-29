@@ -33,7 +33,8 @@
 | Hunyuan Dense | 腾讯稠密 Hunyuan 检查点（`hunyuan-dense`） | 任何 `general.architecture` 为 `hunyuan-dense` 的 GGUF 均可加载，例如 Hy-MT2 系列（参考对话模板取自 `tencent/Hy-MT2-1.8B`）。仅文本（多 GPU 由共享解码运行时提供），没有投影器也没有草稿模型。见 [hunyuan-dense](docs/models/hunyuan-dense_zh-cn.md) |
 | Raon-1 nano | KRAFTON Raon-1 nano 3.1B（mHC + PLE + RDA/MLA 混合，`raon1nano`） | [KRAFTON/Raon-1-nano-gguf](https://huggingface.co/KRAFTON/Raon-1-nano-gguf/tree/67d566c2064079b67d0623c5a4acb981e13475cb)（修订 `67d566c2`）— `raon-1-nano-Q8_0.gguf`（3.39 GB，对照测试所用文件）；另有 Q4_K_M、Q6_K、F16。`*_MTP` 文件可加载，但其 NextN 块不运行。仅文本。可使用单设备，或在 `ggml_cuda` 与 `ggml_vulkan` 上按层切分。见 [raon](docs/models/raon_zh-cn.md) |
 | LFM3 | LFM3-1.7B（短卷积 + 注意力混合；推理、工具调用） | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/tree/cd0c74c575b5c416f3011b5b4c298077f26ca8c2)，版本 `cd0c74c5` —— `LFM3-1.7B-Q4_K_M.gguf`（1.10 GB，即 [`config/lfm3-1.7b.json`](config/lfm3-1.7b.json) 的文件）；另有 Q5_K_M、Q6_K、Q8_0、BF16、F16、量化感知的 `QAD-Q4_0` 与 `NVFP4`（仅 FFN 权重，用于 Blackwell：[`config/lfm3-1.7b-nvfp4.json`](config/lfm3-1.7b-nvfp4.json)；其 FP4 张量核路径已在 sm_120 GPU 上运行）。`general.architecture` = `lfm3`；没有投影器，没有草稿模型。见 [lfm3](docs/models/lfm3_zh-cn.md) |
-| LFM3 | LFM3-Omni-2B（图像、视频、音频输入） | [LiquidAI/LFM3-Omni-2B-GGUF](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/tree/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72)，版本 `d508b88f` —— `LFM3-Omni-2B-Q4_K_M.gguf`（1.10 GB）+ `mmproj-LFM3-Omni-2B-Q8_0.gguf`（507 MB），即 [`config/lfm3-omni-2b.json`](config/lfm3-omni-2b.json) 的文件。一个 mmproj 同时包含视觉编码器、音频编码器与语音生成器（语音回复：TTS 与聊天 `modalities` 中的 audio）。没有它也能进行文本对话。`general.architecture` 与 1.7B 相同，为 `lfm3` |
+| LFM3 | LFM3-Omni-2B（图像、视频、音频输入） | [LiquidAI/LFM3-Omni-2B-GGUF](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/tree/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72)，版本 `d508b88f` —— `LFM3-Omni-2B-Q4_K_M.gguf`（1.10 GB）+ `mmproj-LFM3-Omni-2B-Q8_0.gguf`（507 MB），即 [`config/lfm3-omni-2b.json`](config/lfm3-omni-2b.json) 的文件。一个 mmproj 同时包含视觉编码器、音频编码器与语音生成器（语音回复：TTS、聊天 `modalities` 中的 audio，以及 `/v1/realtime` 上的实时对话）。没有它也能进行文本对话。`general.architecture` 与 1.7B 相同，为 `lfm3` |
+| Sophon-Realtime | Sophon-Realtime-4B-Flash（中文与英文语音对话） | [Xylolabs/Sophon-Realtime-4B-Flash-GGUF](https://huggingface.co/Xylolabs/Sophon-Realtime-4B-Flash-GGUF/tree/baf989385031c4fb4d0d7abb0a74465447cd56d7)，版本 `baf98938` —— `Sophon-Realtime-4B-Flash-Q8_0.gguf`（4.28 GB，推荐）或 `-Q4_K_M.gguf`（2.50 GB）；`general.architecture` = `qwen3`。要听和说还需要原项目的文件，按发布的原样读取：[adventists-ai/Sophon-Realtime-4B-Flash-MLX](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash-MLX/tree/42cf281bbb5f5a0869912d64a19771a0e5278394) 中的 `ear/ear.safetensors`（395 MB，用于 `--mmproj`）与 `voices/*.npy`，以及 [adventists-ai/Sophon-Realtime-4B-Flash](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash/tree/052cb79374c1e91450a223f43f33da030a06f9e4) 中的 `talker/model.safetensors`（3.86 GB）与 `talker/speech_tokenizer/model.safetensors`（682 MB）。[`config/sophon-realtime-4b-flash.json`](config/sophon-realtime-4b-flash.json)（9.2 GB）与 [`config/sophon-realtime-4b-flash-q4.json`](config/sophon-realtime-4b-flash-q4.json)（7.4 GB）会下载全部文件。Apache-2.0。见 [sophon-realtime](docs/models/sophon-realtime_zh-cn.md) |
 | Inkling 2 Mini | 循环 MoE，视觉塔可选 | [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) 提供 Q8_0 和 IQ4_NL。图片输入另需 `mmproj-Inkling-2-Mini-BF16.gguf`。后端与投机解码见 [Inkling 2 卡片](docs/models/inkling2_zh-cn.md)。 |
 | Muse-Glimmer | Muse-Glimmer-30B（稠密，支持图像） | [unsloth/Muse-Glimmer-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF)，如 `Muse-Glimmer-30B-UD-Q4_K_XL.gguf` 或 `Muse-Glimmer-30B-Q8_0.gguf`；`general.architecture` 为 `muse-glimmer` / `muse_glimmer`。图像输入需同仓库的 `mmproj-Muse-Glimmer-30B-Q8_0.gguf`：传 `--image` 时 CLI 会在模型旁边找到它，服务端则需用 `--mmproj` 指定。可选提速产物：同仓库的 DFlash 分块 draft `dflash-kquant.gguf`，或更新的 DFlash2 draft [z-lab/Muse-Glimmer-30B-DFlash2-GGUF](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2-GGUF)（16 GB 显卡上优先选 `-Q4_K_M`，见 [speculative_decoding.md](docs/speculative_decoding.md#what-to-expect) 中关于 draft 大小的说明），用 `--draft-model` 加载后支持贪心和采样解码 |
 | Muse-Glimmer 1.5 | Muse-Glimmer-1.5-30B（稠密，支持图像与视频） | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)：INT4 权重 `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`（15.7 GB）、投影器 `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`（1.7 GB，用 `--mmproj`）与 DFlash 2 草稿模型 `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`（1.9 GB，用 `--draft-model`）。[`config/muse-glimmer-1.5-30b.json`](config/muse-glimmer-1.5-30b.json) 会下载并校验这三个文件。在 M5 级 Mac 与 `ggml_cuda` 上，INT4 权重使用 TensorSharp 自有的 INT8 x INT4 乘法：见 [Muse-Glimmer 1.5](docs/models/muse-glimmer_zh-cn.md#muse-glimmer-15) |
@@ -245,6 +246,24 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/l
 ```
 
 配置文件会自行下载同样固定版本的文件。1.7B 需要请求才会推理（`--think`、`"think": true`）；TensorSharp 的请求默认关闭思考。哪些部分已验证见 [lfm3](docs/models/lfm3_zh-cn.md)。
+
+**Sophon-Realtime-4B-Flash**（中文与英文语音对话；[Xylolabs/Sophon-Realtime-4B-Flash-GGUF](https://huggingface.co/Xylolabs/Sophon-Realtime-4B-Flash-GGUF)、[adventists-ai/Sophon-Realtime-4B-Flash](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash)）：
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json
+```
+
+文件来自三个仓库，建议交给配置下载。手动下载时，请保留发布时的文件夹：
+
+```bash
+hf download Xylolabs/Sophon-Realtime-4B-Flash-GGUF Sophon-Realtime-4B-Flash-Q8_0.gguf --revision baf989385031c4fb4d0d7abb0a74465447cd56d7 --local-dir models/sophon
+hf download adventists-ai/Sophon-Realtime-4B-Flash-MLX ear/ear.safetensors voices/chelsie_zh.npy voices/chelsie_en.npy voices/brand_zh.npy voices/brand_en.npy --revision 42cf281bbb5f5a0869912d64a19771a0e5278394 --local-dir models/sophon
+hf download adventists-ai/Sophon-Realtime-4B-Flash talker/model.safetensors talker/speech_tokenizer/model.safetensors --revision 052cb79374c1e91450a223f43f33da030a06f9e4 --local-dir models/sophon
+
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/sophon/Sophon-Realtime-4B-Flash-Q8_0.gguf --mmproj models/sophon/ear/ear.safetensors --backend ggml_cuda
+```
+
+然后即可在 `ws://localhost:5000/v1/realtime` 上开始实时对话：[C# 与 Python 示例](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)。
 
 **Mistral 3**（文本 + 图像）：
 

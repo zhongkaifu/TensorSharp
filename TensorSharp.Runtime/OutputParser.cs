@@ -379,6 +379,7 @@ namespace TensorSharp.Runtime
         private State _state;
         private readonly StringBuilder _buffer = new();
         private bool _stripLeadingThinkTag;
+        private bool _promptOpenedThinking;   // the prompt's tail said so (SetGenerationPromptSuffix)
         private int _callIndex;
         private readonly Dictionary<string, ToolFunction> _tools = new(StringComparer.Ordinal);
         // Types every call's arguments by the request's declared schemas, whichever body
@@ -445,6 +446,12 @@ namespace TensorSharp.Runtime
         protected virtual IReadOnlyList<(string Open, string Close)> ToolCallTags => HermesTags;
 
         /// <summary>
+        /// True where the prompt of a thinking-on turn leaves it to the model to open the block (<c>&lt;think&gt;</c>): a reply
+        /// that begins with anything else did not reason, and is the answer. False where the prompt opens it.
+        /// </summary>
+        protected virtual bool ModelOpensThinking => false;
+
+        /// <summary>
         /// True when an open tag starts a call only if the call's body follows it: a JSON
         /// object or list, or a Python call list. A reasoning model that plans in prose
         /// ("I will answer in the &lt;TOOLCALL&gt; format") otherwise had the rest of its
@@ -492,6 +499,7 @@ namespace TensorSharp.Runtime
                 _stripLeadingThinkTag = false;
             }
             _started = false;
+            _promptOpenedThinking = false;
             _undecided.Clear();
             _undecidedRaw.Clear();
             _answer.Clear();
@@ -503,19 +511,22 @@ namespace TensorSharp.Runtime
         /// can switch the template with <c>{'reasoning': True|False}</c>, and a request with
         /// thinking off whose prompt opened the block was parsed as one long answer. An open
         /// block (<c>&lt;think&gt;\n</c>) starts in reasoning, exactly as thinking on does; a
-        /// closed one (<c>&lt;think&gt;&lt;/think&gt;</c>) starts undecided. Ignored once
-        /// generated text has arrived, and without a window.
+        /// closed one (<c>&lt;think&gt;&lt;/think&gt;</c>) starts undecided. A family whose
+        /// model opens the block (<see cref="ModelOpensThinking"/>) is told of one that a
+        /// checkpoint's prompt opened for it. Ignored once generated text has arrived, and
+        /// for a family with neither.
         /// </summary>
         public void SetGenerationPromptSuffix(string? suffix)
         {
-            if (_strayReasoningWindow <= 0 || _started || string.IsNullOrEmpty(suffix))
+            if ((_strayReasoningWindow <= 0 && !ModelOpensThinking) || _started || string.IsNullOrEmpty(suffix))
                 return;
             if (suffix.EndsWith("<think>\n", StringComparison.Ordinal))
             {
                 _state = State.CollectingThinking;
                 _stripLeadingThinkTag = true;
+                _promptOpenedThinking = true;
             }
-            else if (suffix.TrimEnd().EndsWith("<think></think>", StringComparison.Ordinal))
+            else if (_strayReasoningWindow > 0 && suffix.TrimEnd().EndsWith("<think></think>", StringComparison.Ordinal))
             {
                 _state = State.Undecided;
                 _stripLeadingThinkTag = false;
@@ -585,6 +596,12 @@ namespace TensorSharp.Runtime
                             if ("<think>".StartsWith(trimmed) && !done)
                                 break;
                             _stripLeadingThinkTag = false;
+                            if (ModelOpensThinking && !_promptOpenedThinking && trimmed.Length > 0)
+                            {
+                                _state = State.CollectingContent;
+                                keepParsing = true;
+                                break;
+                            }
                         }
 
                         int closeIdx = buf.IndexOf("</think>", StringComparison.Ordinal);
@@ -1872,6 +1889,13 @@ namespace TensorSharp.Runtime
             : base(strayReasoningWindow, holdsAppendOnlyStreams)
         {
         }
+    }
+
+    /// <summary>Qwen3 (dense): the same body, but the model opens the reasoning block itself. Sophon-Realtime, built on it,
+    /// never does.</summary>
+    public sealed class Qwen3OutputParser : Qwen35OutputParser
+    {
+        protected override bool ModelOpensThinking => true;
     }
 
     // ========================================================================

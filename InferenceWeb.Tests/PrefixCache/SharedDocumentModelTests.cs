@@ -105,18 +105,13 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
 
     private async Task AnswersAsAlone(string family, BackendType backend)
     {
-        InferenceEngine Engine(out int vocabulary)
-        {
-            StandardDecoderModel model = Create(family, backend);
-            vocabulary = model.Config.VocabSize;
-            return SharedDocumentModelTests.Engine(model);
-        }
-
         // One after the other, and three at once.
         var asked = new List<SequenceState>();
         var reused = new List<int>();
-        using (InferenceEngine engine = Engine(out int vocabulary))
+        using (StandardDecoderModel model = Create(family, backend))
+        using (InferenceEngine engine = Engine(model))
         {
+            int vocabulary = model.Config.VocabSize;
             foreach (int[] who in new int[][] { [0], [1], [2], [3, 4, 5] })
             {
                 SequenceState[] now = [.. who.Select(one => About(one, vocabulary))];
@@ -129,8 +124,9 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
         Assert.All(reused.Skip(1), tokens => Assert.InRange(tokens, BehindTheDocument, DocumentTokens));
         for (int who = 0; who < asked.Count; who++)
         {
-            using InferenceEngine alone = Engine(out int vocabulary);
-            SequenceState again = About(who, vocabulary);
+            using StandardDecoderModel model = Create(family, backend);
+            using InferenceEngine alone = Engine(model);
+            SequenceState again = About(who, model.Config.VocabSize);
             Assert.Equal(0, Assert.Single(await Serve(alone, again)));
             Assert.Equal(again.OutputTokens, asked[who].OutputTokens);
         }
@@ -151,7 +147,7 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
 
     private async Task OutlastsTheTurns(string family, BackendType backend)
     {
-        StandardDecoderModel model = Create(family, backend);
+        using StandardDecoderModel model = Create(family, backend);
         if (backend == BackendType.Cpu) model.SlotBoundPoliciesForTests = true;
         int vocabulary = model.Config.VocabSize;
         SequenceState other = About(1, vocabulary);
@@ -171,7 +167,8 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
             Assert.True(shared >= 6, $"{shared} checkpoints shared their conversation's rows");
             Assert.InRange(reused, BehindTheDocument, DocumentTokens);
         }
-        using InferenceEngine alone = Engine(Create(family, backend));
+        using StandardDecoderModel another = Create(family, backend);
+        using InferenceEngine alone = Engine(another);
         SequenceState again = About(1, vocabulary);
         Assert.Equal(0, Assert.Single(await Serve(alone, again)));
         Assert.Equal(again.OutputTokens, other.OutputTokens);

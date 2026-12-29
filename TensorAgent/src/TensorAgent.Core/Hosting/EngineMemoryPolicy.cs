@@ -159,7 +159,7 @@ public static class EngineMemoryPolicy
             or CatalogFamily.Qwen38FlashNext or CatalogFamily.Gemma4 or CatalogFamily.DiffusionGemma
             or CatalogFamily.GptOss or CatalogFamily.Bonsai or CatalogFamily.MuseGlimmer
             or CatalogFamily.Nemotron or CatalogFamily.Mistral3 or CatalogFamily.HunyuanDense
-            or CatalogFamily.Lfm3;
+            or CatalogFamily.Lfm3 or CatalogFamily.SophonRealtime;
 
     /// <summary>Apply the context and the independent KV memory policy before model construction.</summary>
     /// <param name="deviceMemoryGB">See <see cref="KeptStates"/>.</param>

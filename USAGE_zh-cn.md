@@ -174,7 +174,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --video clip
 # 音频推理（Gemma 4）
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --audio speech.wav --backend ggml_metal
 
-# 语音输出（LFM3-Omni 加载其 mmproj；见下文“语音输出（LFM3-Omni）”）。
+# 语音输出（LFM3-Omni 加载其 mmproj，Sophon-Realtime 加载其 ear；见下文“语音输出”）。
 # --tts 用 GGUF 的 "tts" 模板朗读 --prompt（与 llama-tts 相同）并写入 --output；
 # --speech-out 让对话回复也说出来（--speech-mode interleaved|audio、--voice female|male、
 # --language、--seed、--speech-temperature）。
@@ -182,6 +182,9 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf 
     --backend ggml_metal --tts --prompt "你好，很高兴认识你。" --voice male --language zh --output hello.wav
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Omni-2B-Q8_0.gguf \
     --backend ggml_metal --input question.txt --speech-out reply.wav --speech-mode interleaved --voice female
+# 用语音回答一个语音提问：不带 --input 时，音频就是用户说的话。
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-4b-flash.json \
+    --audio question.wav --speech-out reply.wav
 
 # PDF 文档输入：文字型 PDF 会提取文本层并内联进提示词；扫描型 PDF 会转成页面
 # 图像，需要视觉模型（--mmproj 或内置视觉编码器）。--input 提供针对文档的指令。
@@ -812,7 +815,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--width <px>` / `--height <px>` | 图像请求既未指定尺寸也未指定面积时（Web UI 从不指定）Qwen-Image-2.1 的默认输出尺寸；请求自己设置了宽高或目标面积时保留它自己的几何设置。默认尺寸需要两个值都给出。不是 32 倍数的边会向下取整到 32 的倍数（最小 32），并打印一次 `[qwen-image] WARNING`；只给出一边、或值无法解析或为负数时，默认尺寸会被忽略（同样只警告一次），继续使用自动尺寸（2048×2048 面积；`cpu` 后端上为 1024×1024）。Qwen-Image 服务端在这两种情况下都会在启动时警告，但不会拒绝启动。请求本身设置的宽高仍必须是 32 的正整数倍。环境变量：`TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT`。它们同时也是 `--video-width` / `--video-height` 的别名。 LTX 2.5 视频默认输出 1024×1024，宽高必须为 64 的正整数倍；见下文两阶段配方。 |
 | `--lora <path>` / `--lora-scale <f>` / `--lora-config <path>` | 所承载的 Qwen-Image-2.1、MiniMax-H3（FL2VA）、MiniMax-H3-Image 或 Wan 模型的 LoRA 插件，拼写与绑定规则都与 CLI 相同（重复 `--lora` 可叠加 Qwen-Image-2.1 插件；强度与配置绑定到前一个 `--lora`）。文件在启动时检查，启动模型不接受的插件会在启动时、插件下载之前被拒绝（`--config` 仍需下载的模型在该下载完成后立即检查）；之后加载的模型不使用它不接受的插件，并记录一条写明这些插件的警告。启动日志列出这组插件（`LoRA plug-ins (Qwen-Image-2.1 / MiniMax-H3): ...`）。在 Qwen-Image-2.1 上这组插件作用于每个图像请求，请求中的 `steps` / `cfg` 仍会覆盖插件的采样配方。MiniMax-H3 Turbo 插件作用于每段片段，并把 `--video-steps` 以及请求的 `steps`、`flowShift`、`sampler` 锁定为其配方。在 MiniMax-H3-Image 上这组插件作用于每张图片，加速适配器锁定请求的 `steps` 与 `cfg`，请求中的 `loras` 列表会在其图片运行前替换这组插件。见 [Qwen-Image-2.1 LoRA 插件](#qwen-image-21-lora-插件)、[MiniMax-H3 Turbo 插件](#minimax-h3-turbo-插件)与 [MiniMax-H3-Image LoRA 插件](#minimax-h3-image-lora-插件)。 |
 | `--qwen-image-lora` / `--offload-cpu` | **已移除，启动时（包括作为配置文件键时）直接拒绝。** 两者只服务于早期的 Qwen-Image-Edit 流水线。`--qwen-image-lora` 由上面的 `--lora` 取代；`--offload-cpu` 没有替代项，因为 Qwen-Image-2.1 的 DiT 权重始终常驻。 |
-| `--loras-dir <dir>` | 文本模型 LoRA 适配器目录；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（只有单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）会应用；其他情况返回 400）。适配器是 llama.cpp 的 GGUF 适配器（`.gguf`，由 `convert_lora_to_gguf.py` 生成），或张量按基础 GGUF 张量名命名为 `<tensor>.lora_a` / `<tensor>.lora_b` 的 `.safetensors` 文件；训练得到的 PEFT 适配器（`base_model.model...lora_A.weight` 命名）会被拒绝，并提示使用该转换器。顶层的每个适配器都会在启动时、模型加载之后，以去掉扩展名的文件名为名称加载；加载失败的会连同原因记入日志并被跳过。`POST /v1/loras` 可以再加载，但只能是该目录内、以相对路径给出的文件（绝对路径只有位于目录内时才接受），同时最多 32 个适配器（超出返回 409）。**未配置时 `POST /v1/loras` 返回 403**：旧版本会加载服务进程可读的任意路径。该目录应只允许运维者写入。不能与 `--embeddings` 同用。环境变量：`TS_LORAS_DIR`（命令行参数优先）。见 [API_EXAMPLES](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#文本模型-lora-适配器lorav1loras)。 |
+| `--loras-dir <dir>` | 文本模型 LoRA 适配器目录；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（只有单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen3` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）会应用；其他情况返回 400）。适配器是 llama.cpp 的 GGUF 适配器（`.gguf`，由 `convert_lora_to_gguf.py` 生成），或张量按基础 GGUF 张量名命名为 `<tensor>.lora_a` / `<tensor>.lora_b` 的 `.safetensors` 文件；训练得到的 PEFT 适配器（`base_model.model...lora_A.weight` 命名）会被拒绝，并提示使用该转换器。顶层的每个适配器都会在启动时、模型加载之后，以去掉扩展名的文件名为名称加载；加载失败的会连同原因记入日志并被跳过。`POST /v1/loras` 可以再加载，但只能是该目录内、以相对路径给出的文件（绝对路径只有位于目录内时才接受），同时最多 32 个适配器（超出返回 409）。**未配置时 `POST /v1/loras` 返回 403**：旧版本会加载服务进程可读的任意路径。该目录应只允许运维者写入。不能与 `--embeddings` 同用。环境变量：`TS_LORAS_DIR`（命令行参数优先）。见 [API_EXAMPLES](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#文本模型-lora-适配器lorav1loras)。 |
 | `--temperature <f>` | 采样温度（`0` = 贪心） |
 | `--top-k <N>` | Top-K 过滤（`0` = 关闭） |
 | `--top-p <f>` | Nucleus 采样阈值（`1.0` = 关闭） |
@@ -2828,7 +2831,13 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ./models/
   查询该资源直到数据到达（[运行方法](eng/telemetry/README.md)，英文）。两者都把证据写入被 git 忽略的
   `docs/validation/`。
 
-## 语音输出（LFM3-Omni）
+<a id="语音输出lfm3-omni"></a>
+## 语音输出
+
+有两个对话模型会说话：LFM3-Omni 与 [Sophon-Realtime](#sophon-realtime)。两者的路由和选项相同，生成语音的方式不同。两者也都能进行
+[实时语音对话](#实时语音对话)。
+
+### LFM3-Omni
 
 LFM3-Omni 在加载其 mmproj（`--mmproj mmproj-LFM3-Omni-2B-*.gguf`，其中的 `a.gen.*` 即 depthformer 与
 LiquidCodec 解码器）后即可说话。语音回复与文本运行在同一个连续批处理引擎上：每个 80 ms 的语音帧是一次解码步骤，
@@ -2843,8 +2852,8 @@ LiquidCodec 解码器）后即可说话。语音回复与文本运行在同一�
 | CLI `--voice female\|male`、`--language CODE`、`--seed N` | 写入系统提示的音色与语言（语言默认为文本所用的语言，见下文）；语音采样器的种子。 |
 | `POST /v1/audio/speech` | `input`、`voice`（`female`/`male`；其他值，包括 OpenAI 默认的 `alloy`，返回 400 并列出可用音色）、`language`（默认为 `input` 所用的语言）、`response_format` `wav`/`pcm`/`pcm16`、`stream: true`（分块；WAV 流以未知长度头开头）或 `stream_format: "audio"`/`"sse"`、`seed`、`temperature`、`max_frames`。`speed` 不为 1 时返回 400。 |
 | `POST /v1/chat/completions`、`POST /v1/responses` | `"modalities": ["text","audio"]`（交错：文本即转写；对话模式）或 `["audio"]`（纯语音，以 `<|audio_start|>` 开始：LFM3-Omni 会朗读用户的消息而不是回答，与 llama.cpp 相同），配合 `"audio": {"voice": "female", "format": "wav"\|"pcm16"}`（TensorSharp 还读取其中的 `language`、`seed`、`temperature`）。非流式：`message.audio = {id, expires_at, data, transcript}`；流式（仅 pcm16）：`delta.audio` 先发 `id`，再按顺序发 `transcript` 与 `data` 片段，最后是 `expires_at`。一小时内把回复以 `{"role":"assistant","audio":{"id":...}}` 发回，会按其转写渲染。在 chat completions 上，语音请求可以带 `tools`、推理（`think`）、技能和知识库：它就是该请求的文本补全，并把其内容说出来（见下文“语音轮次就是文本轮次”）；带 `tool_calls` 的回复照常返回工具调用，有内容时再附上内容的 `message.audio`。音频与 `response_format` 同用会返回 400。Responses 的音频请求仍拒绝 `tools`、推理、技能与知识库（400）。 |
-| `GET /v1/models` | 会说话的模型列出 `"capabilities": ["chat","audio_output"]` 及其音色。 |
-| `POST /api/chat`（Web UI、TensorAgent） | `"speech": true` 或 `{"voice": ..., "language": ...}`：该请求不带语音时的轮次照常运行（推理、技能、工具、代码执行、知识库、子代理以及每一轮，帧也相同），其回答边写边说，语音在夹于其他帧之间的 `audio` 帧中（base64 PCM16，采样率为 `sampleRate`），`done` 帧带有 `audioId`、`audioUrl`（整个轮次的 WAV，位于 `/uploads/`）和 `audioSeconds`。`GET /api/models` 报告 `speechOutput: {available, voices, reason}`；页面只在其可用时显示 **Speak replies** 开关，边生成边播放，并保留播放器与下载链接。见 [API_EXAMPLES_zh-cn.md → 语音回复](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#语音回复speechlfm3-omni)。 |
+| `GET /v1/models` | 会说话的模型在 `capabilities` 中列出 `"audio_output"`，并列出其音色；能进行实时对话的模型还列出 `"realtime"` 与 `audio.realtime_route`。 |
+| `POST /api/chat`（Web UI、TensorAgent） | `"speech": true` 或 `{"voice": ..., "language": ...}`：该请求不带语音时的轮次照常运行（推理、技能、工具、代码执行、知识库、子代理以及每一轮，帧也相同），其回答边写边说，语音在夹于其他帧之间的 `audio` 帧中（base64 PCM16，采样率为 `sampleRate`），`done` 帧带有 `audioId`、`audioUrl`（整个轮次的 WAV，位于 `/uploads/`）和 `audioSeconds`。`GET /api/models` 报告 `speechOutput: {available, voices, reason}`；页面只在其可用时显示 **Speak replies** 开关，边生成边播放，并保留播放器与下载链接。见 [API_EXAMPLES_zh-cn.md → 语音回复](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#语音回复speech)。 |
 
 **语言。** LFM3-Omni 的交错模式与纯语音模式只会说英语；它的 TTS 能说 ar、da、de、el、en（en-us、en-gb）、es、fi、fr、
 he、it、ja、ko、nl、pl、pt、sv、tr 与 zh。语音回复的语言取请求中的 `language`（`speech.language`、`audio.language`、
@@ -2880,6 +2889,35 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
   -d '{"model":"LFM3-Omni-2B-Q4_K_M","messages":[{"role":"user","content":"法国的首都是哪里？"}],
        "modalities":["text","audio"],"audio":{"voice":"female","format":"wav"}}'
 ```
+
+### Sophon-Realtime
+
+Sophon-Realtime-4B-Flash 在文本模型旁边另有一个语音解码器（*talker*），模型一边写，它一边读出回复的文本。把编码器作为投影器加载
+（`--mmproj ear.safetensors`）；talker、它的编解码器与音色会在旁边自动找到。[配置](config/sophon-realtime-4b-flash.json)会下载全部文件。
+上面的路由与选项同样适用，区别在于：
+
+- 音色为 `chelsie`（默认）与 `brand`，语言为中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或 `temperature` 指定。
+- 每个语音回复都是边写边说的文本回复，因此 `modalities` 为 `["audio"]` 时同样有转写，`--speech-mode` 不起作用。
+- 不带文字的录音就是用户说的话，由模型直接回答：在 CLI 中是不带 `--input`（`--audio question.wav`），在 Web UI 与 TensorAgent 中也是如此。
+- 在 Web UI、TensorAgent 与 CLI 的聊天中，它使用原项目的系统提示，代替技能与工具，除非对话要求使用它们
+  （[原因](docs/models/sophon-realtime_zh-cn.md#运行)）。
+
+文件、质量与速度见 [docs/models/sophon-realtime_zh-cn.md](docs/models/sophon-realtime_zh-cn.md)。
+
+### 实时语音对话
+
+`TensorSharp.Server.Host` 在 WebSocket `/v1/realtime` 上进行语音对话，使用 OpenAI 的 Realtime 协议：客户端持续发送麦克风的声音，
+服务端找出用户的每一轮话，用语音回答，并在用户打断时停下。它不需要任何选项，只需要一个能听语音的模型，并加载其编码器（Gemma 4 也可以，
+它以文字回答）：
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # 中文、英文
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
+```
+
+OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 `IRealtimeClient` 可连接 `ws://localhost:5000/v1/realtime`（SDK 中的地址为
+`http://localhost:5000/v1`）。C# 与 Python 程序、会话的各个字段以及与 OpenAI 服务的不同之处见
+[API_EXAMPLES_zh-cn.md → 实时语音对话](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)。
 
 ## HTTP API
 
@@ -2961,7 +2999,7 @@ curl -X POST http://localhost:5000/v1/responses \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "input": "说出三个质数。", "max_output_tokens": 128}'
 
 # 文本 LoRA 适配器（服务以 --loras-dir /srv/loras 启动；仅 nemotron_h、mistral3、
-# hunyuan-dense 与 qwen35）。POST 从该目录加载一个文件，路径相对于该目录（未配置 --loras-dir 时返回 403）；
+# hunyuan-dense、qwen3 与 qwen35）。POST 从该目录加载一个文件，路径相对于该目录（未配置 --loras-dir 时返回 403）；
 # 随后用 "lora" 为单个请求选择它。
 curl -X POST http://localhost:5000/v1/loras \
   -H "Content-Type: application/json" \

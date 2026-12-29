@@ -2,6 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.Runtime.Scheduling;
@@ -111,6 +112,74 @@ public sealed class GpuLockWaitersTests
             stop.Cancel();
             worker.Join();
         }
+    }
+
+    /// <summary>A thread that works beside the engine in rounds (a speech decoder) lets a step that is due go first, and the engine
+    /// lets it in before the next: they take turns, however fast either comes back.</summary>
+    [Fact]
+    public void RoundsAndStepsTakeTurns()
+    {
+        object gpuLock = new();
+        using var stop = new CancellationTokenSource();
+        var order = new System.Collections.Concurrent.ConcurrentQueue<char>();
+        var rounds = new Thread(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                GpuLockWaiters.EnterInTurn(gpuLock);
+                try
+                {
+                    order.Enqueue('r');
+                    Thread.SpinWait(20000);
+                }
+                finally { Monitor.Exit(gpuLock); }
+            }
+        }) { IsBackground = true };
+        var steps = new Thread(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                // The engine worker's way to a step.
+                GpuLockWaiters.StepDue(gpuLock);
+                GpuLockWaiters.YieldToWaiters(gpuLock, TimeSpan.FromMilliseconds(200));
+                lock (gpuLock)
+                {
+                    GpuLockWaiters.StepBegun(gpuLock);
+                    order.Enqueue('s');
+                    Thread.SpinWait(20000);
+                }
+            }
+        }) { IsBackground = true };
+        rounds.Start();
+        steps.Start();
+        SpinWait.SpinUntil(() => order.Count > 400, TimeSpan.FromSeconds(30));
+        stop.Cancel();
+        Assert.True(rounds.Join(TimeSpan.FromSeconds(10)) && steps.Join(TimeSpan.FromSeconds(10)));
+        string all = new(order.ToArray());
+        int made = all.Count(c => c == 'r'), stepped = all.Length - made;
+        Assert.True(made > all.Length / 5 && stepped > all.Length / 5, $"{made} rounds beside {stepped} steps: {all}");
+    }
+
+    [Fact]
+    public void ARoundWaitsForAStepThatIsDueButNotForever()
+    {
+        object gpuLock = new();
+        Assert.False(GpuLockWaiters.IsStepping(gpuLock, TimeSpan.FromHours(1)));
+        var watch = Stopwatch.StartNew();
+        GpuLockWaiters.EnterInTurn(gpuLock);
+        Monitor.Exit(gpuLock);
+        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(80), $"no step was due, and it waited {watch.Elapsed.TotalMilliseconds:F0} ms");
+
+        GpuLockWaiters.StepDue(gpuLock);
+        Assert.True(GpuLockWaiters.IsStepping(gpuLock, TimeSpan.Zero));
+        watch.Restart();
+        GpuLockWaiters.EnterInTurn(gpuLock);
+        Monitor.Exit(gpuLock);
+        Assert.InRange(watch.Elapsed.TotalMilliseconds, 90, 5000);
+
+        GpuLockWaiters.StepBegun(gpuLock);
+        Assert.True(GpuLockWaiters.IsStepping(gpuLock, TimeSpan.FromHours(1)));
+        Assert.False(GpuLockWaiters.IsStepping(gpuLock, TimeSpan.Zero));
     }
 
     [Fact]

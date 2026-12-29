@@ -313,6 +313,15 @@ namespace TensorSharp.Server
         /// mode, voice and speech sampling. Null for a text reply.</summary>
         public TensorSharp.Models.Audio.SpeechReplyOptions Speech { get; set; }
 
+        /// <summary>Words the reply has said already, from which it goes on (a live conversation's, cut short by a sound that
+        /// turned out to be none of a turn's): they follow the prompt, and the reply is what comes after them. Null for a reply
+        /// from its beginning.</summary>
+        public string ReplyPrefix { get; set; }
+
+        /// <summary>A reply in a live conversation: it is begun before it is sure that the user has said it all, and stops where they
+        /// speak over it. That one is dropped is no trouble to log as such.</summary>
+        public bool IsLive { get; set; }
+
         /// <summary>The LoRA adapter the request resolved (<c>ModelService.TryResolveLora</c>),
         /// or null for the base model. Every generation of the turn, including skill-loop
         /// rounds and sub-agents, runs with it; it never affects another request.</summary>
@@ -849,6 +858,17 @@ namespace TensorSharp.Server
                 speechDriver = speaker.CreateSpeechDriver(inputTokens, speech);
             }
 
+            // What the generation prompt itself ends with is read from the prompt without the words the reply goes on from.
+            string recordedSuffix = RecordedGenerationSuffix(model.Tokenizer, inputTokens, arch, enableThinking,
+                model.Config.ChatTemplate);
+            bool goesOn = !string.IsNullOrEmpty(turnContext.ReplyPrefix);
+            if (goesOn)
+            {
+                inputTokens = new List<int>(inputTokens);
+                inputTokens.AddRange(model.Tokenizer.Encode(turnContext.ReplyPrefix, addSpecial: false));
+                effectiveMaxTokens = ClampGenerationReserve(effectiveMaxTokens, inputTokens.Count, contextLimit);
+            }
+
             promptTokenCount = inputTokens.Count;
             if (requestTelemetry.IsRecording && effectiveMaxTokens != maxTokens)
                 requestTelemetry.SetTag(EffectiveMaxTokensAttribute, effectiveMaxTokens);
@@ -857,7 +877,7 @@ namespace TensorSharp.Server
                 CaptureInputMessages(requestTelemetry, renderHistory);
             var cfg = samplingConfig ?? SamplingConfig.Default;
             // A family whose prompt opens the block with thinking off too is budgeted as if asked.
-            bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking);
+            bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking, model.Config.ChatTemplate);
             // A request with no output limit (none of its own, none on the host) has no thinking budget either: its limit is
             // the context window, and a budget of three quarters of that is no budget a turn should be held to.
             bool openEnded = TensorSharp.Server.Hosting.ServerHostingOptions.IsUnbounded(maxTokens);
@@ -873,8 +893,6 @@ namespace TensorSharp.Server
             // With thinking off only a family whose model opens its channel itself is
             // given a (small) cap; WithThinkingBudget ignores it for every other family.
             int channelBudget = budgetThinking ? thinkingBudget : UnrequestedThinkingBudgetFor(effectiveMaxTokens);
-            string recordedSuffix = RecordedGenerationSuffix(model.Tokenizer, inputTokens, arch, enableThinking,
-                model.Config.ChatTemplate);
             cfg = WithThinkingBudget(cfg, model.Tokenizer, arch, channelBudget, out bool samplingEndsThinking,
                 budgetThinking, inputTokens, recordedSuffix, tools?.Count > 0);
             cfg = WithToolCallGrammar(cfg, model.Tokenizer, arch, model.Config.ChatTemplate, tools, enableThinking, _logger);
@@ -1242,8 +1260,9 @@ namespace TensorSharp.Server
                     Role = "assistant",
                     Content = assistantText,
                     // A spoken reply's output holds a placeholder for each speech frame, whose input was the frame's row,
-                    // not that token's embedding: the next turn re-renders its transcript instead of splicing them.
-                    RawOutputTokens = speechDriver != null ? null : generatedTokens,
+                    // not that token's embedding: the next turn re-renders its transcript instead of splicing them. So it
+                    // does a reply that went on from words, whose tokens are only its second part.
+                    RawOutputTokens = speechDriver != null || goesOn ? null : generatedTokens,
                     RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                     RawGenerationSuffix = recordedSuffix,
                 },
@@ -1258,7 +1277,7 @@ namespace TensorSharp.Server
                     true, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                     promptTokenCount > 0 ? 100.0 * kvCacheReusedTokens / promptTokenCount : 0.0,
                     timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds, 0, finishReason, assistantText,
-                    reasoningTokens, seq.Reasoning?.ClosedBy);
+                    reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopped).Throw();
             }
 
@@ -1275,7 +1294,7 @@ namespace TensorSharp.Server
             _telemetry.LogChatFinished(
                 wasCancelled, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                 kvCacheReusePercent, timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds,
-                tokensPerSecond, finishReason, assistantText, reasoningTokens, seq.Reasoning?.ClosedBy);
+                tokensPerSecond, finishReason, assistantText, reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
 
             long totalNs = InferenceTelemetry.ToNanos(totalSw.ElapsedTicks);
             yield return new ChatStreamUpdate("", true, promptTokenCount, generatedTokens.Count,
@@ -1283,7 +1302,7 @@ namespace TensorSharp.Server
             {
                 // Carried so the skills loop can splice this round back verbatim on its
                 // next render instead of re-tokenizing it. See RawOutputTokens.
-                RawOutputTokens = speechDriver != null ? null : generatedTokens,
+                RawOutputTokens = speechDriver != null || goesOn ? null : generatedTokens,
                 Timings = wasCancelled ? null
                     : GenerationTimings.Of(completion, seq, requestStartUtc, promptTokenCount, kvCacheReusedTokens, generatedTokens.Count),
                 ReasoningTokens = reasoningTokens,
@@ -1364,6 +1383,13 @@ namespace TensorSharp.Server
             if (model is not TensorSharp.Models.Audio.ISpeechOutputModel { HasSpeechOutput: true } speaker)
                 throw new NotSupportedException((model as TensorSharp.Models.Audio.ISpeechOutputModel)?.SpeechOutputUnavailableReason
                     ?? $"The loaded model ({model.Config.Architecture}) has no speech output.");
+            if (options.MaxFrames < 1) throw new ArgumentOutOfRangeException(nameof(options), "max_frames must be at least 1.");
+            if (speaker.SpeechReplyPathFor(options.Language) == TensorSharp.Models.Audio.SpeechReplyPath.Streamed)
+            {
+                await foreach (ChatStreamUpdate update in SpeakTextAsync(speaker, text, options, cancellationToken).ConfigureAwait(false))
+                    yield return update;
+                yield break;
+            }
             var engine = _engineHost.TryGetEngine();
             if (engine == null)
             {
@@ -1371,7 +1397,6 @@ namespace TensorSharp.Server
                 throw new InvalidOperationException("The continuous-batching engine is unavailable for this model.");
             }
             int maxFrames = options.MaxFrames ?? 512;
-            if (maxFrames < 1) throw new ArgumentOutOfRangeException(nameof(options), "max_frames must be at least 1.");
             var totalSw = Stopwatch.StartNew();
             List<int> prompt = speaker.SpeechSynthesisPrompt(text, options.Language, options.Voice);
             using TensorSharp.Models.Audio.SpeechReplyDriver driver = speaker.CreateSpeechDriver(prompt, new TensorSharp.Models.Audio.SpeechReplyOptions
@@ -1438,6 +1463,41 @@ namespace TensorSharp.Server
             {
                 SpeechFrames = driver.FrameCodes,
                 AudioSampleRate = driver.SampleRate,
+            };
+        }
+
+        /// <summary>Speech synthesis by a model with a speech decoder beside it
+        /// (<see cref="TensorSharp.Models.Audio.SpeechReplyPath.Streamed"/>): the whole text at once, to its end (or
+        /// <see cref="TensorSharp.Models.Audio.SpeechSynthesisOptions.MaxFrames"/>). No engine request, so no prompt.</summary>
+        private async IAsyncEnumerable<ChatStreamUpdate> SpeakTextAsync(TensorSharp.Models.Audio.ISpeechOutputModel speaker, string text,
+            TensorSharp.Models.Audio.SpeechSynthesisOptions options, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var clock = Stopwatch.StartNew();
+            double firstAudioMs = -1;
+            long samples = 0;
+            using TensorSharp.Models.Audio.ISpokenText speech = speaker.SpeakText(new TensorSharp.Models.Audio.SpeechReplyOptions
+            {
+                Voice = options.Voice, Language = options.Language, Seed = options.Seed, Temperature = options.Temperature,
+                MaxFrames = options.MaxFrames, Synthesis = true,
+            });
+            speech.Append(text);
+            speech.Complete();
+            await foreach (float[] chunk in speech.Audio.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (firstAudioMs < 0) firstAudioMs = clock.Elapsed.TotalMilliseconds;
+                samples += chunk.Length;
+                yield return ChatStreamUpdate.AudioChunk(chunk, speech.SampleRate);
+            }
+            IReadOnlyList<int[]> frames = speech.Frames;
+            string finish = frames.Count >= options.MaxFrames ? "max_tokens" : "eos";
+            _logger.LogInformation(LogEventIds.ChatCompleted,
+                "speech.synthesis frames={Frames} audioSeconds={Seconds:F2} firstAudioMs={FirstAudioMs:F0} totalMs={TotalMs:F0} finish={Finish}",
+                frames.Count, samples / (double)speech.SampleRate, firstAudioMs, clock.Elapsed.TotalMilliseconds, finish);
+            yield return new ChatStreamUpdate("", true, 0, frames.Count, 0, InferenceTelemetry.ToNanos(clock.ElapsedTicks), 0,
+                InferenceTelemetry.ToNanos(clock.ElapsedTicks), finish)
+            {
+                SpeechFrames = frames,
+                AudioSampleRate = speech.SampleRate,
             };
         }
 
@@ -3686,9 +3746,10 @@ namespace TensorSharp.Server
         }
 
         /// <summary>True when the thinking budget applies to this request: thinking was asked
-        /// for, or the family's prompt opens the block regardless (GLM-5.3-Flash).</summary>
-        internal static bool ReasonsWhetherAsked(string architecture, bool enableThinking)
-            => enableThinking || ChatProtocolRegistry.For(architecture)?.PromptAlwaysOpensThinking == true;
+        /// for, or the family's prompt opens the block regardless (GLM-5.3-Flash), or this
+        /// checkpoint's <paramref name="chatTemplate"/> does (Qwen3's Thinking releases).</summary>
+        internal static bool ReasonsWhetherAsked(string architecture, bool enableThinking, string chatTemplate = null)
+            => enableThinking || ChatProtocolRegistry.For(architecture)?.ReasonsUnasked(chatTemplate) == true;
 
         /// <summary>
         /// Find the length of the longest prefix of the byte buffer that forms valid UTF-8.

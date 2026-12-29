@@ -100,6 +100,8 @@ public class ContentContractTests
         new(null, "inputTokens.Count", null, "token count"),
         new(null, "promptTokensCached[i]", null, "token count per benchmark turn (int[])"),
         new("TensorSharp.Chat/WebUiChatService.cs", "turnPromptTokens", "spoken turn done", "token count (an int)"),
+        new("TensorSharp.Chat/ChatGenerationPipeline.SpokenTurns.cs", "string.Join('/', asked.ConvertAll(sequence => sequence.PromptTokens.Count))",
+            "speech.{Kind} promptTokens=", "token counts of the questions about a clip"),
 
         // ---- Model, draft-model, projector and LoRA file names: operator configuration
         //      (the command line, TS_LORAS, the model directory), not a client's content. ----
@@ -133,6 +135,8 @@ public class ContentContractTests
             "a rejected request: nothing is stored under the id"),
         new("TensorSharp.Server/ProtocolAdapters/OpenAIResponsesAdapter.cs", "requestId", "/v1/responses text.format invalid",
             "a rejected request: nothing is stored under the id"),
+        new("TensorSharp.Chat/Realtime/RealtimeSession.Responses.cs", "reply.Id", "response {ResponseId} failed",
+            "a live conversation's response id: nothing returns a response by it"),
         // ---- Fixed text the CLI itself supplies: no user input is involved. ----
         new("TensorSharp.Cli/Program.cs", "rawText", "using default prompt",
             "the fixed default prompt (\"What is 1+1?\") used when no --input is given"),
@@ -204,6 +208,11 @@ public class ContentContractTests
         { "TensorSharp.AgentHost/CodeExec/ShellRunner.cs", "codeexec.read path=", "Path" },
         { "TensorSharp.AgentHost/CodeExec/ShellRunner.cs", "codeexec.edited path=", "Path" },
         { "TensorSharp.AgentHost/CodeExec/ShellRunner.cs", "codeexec.rewrote path=", "Path" },
+
+        // Live conversations: what the user said, in words, and the model's call that could not be read (its error quotes it).
+        { "TensorSharp.Chat/Realtime/HostedRealtimeModel.cs", "the model reads what the user said:", "Words" },
+        { "TensorSharp.Chat/Realtime/HostedRealtimeModel.cs", "the user may have said", "Words" },
+        { "TensorSharp.Chat/Realtime/RealtimeSession.Responses.cs", "realtime {SessionId}: {Error}", "Error" },
 
         // The CLI's input and output preview lines.
         { "TensorSharp.Cli/Program.cs", "Loaded input from {InputFile}", "InputFile" },

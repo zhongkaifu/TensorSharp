@@ -165,7 +165,7 @@ internal sealed class MiniMaxH3ImageFixture : IDisposable
     }
 
     /// <summary>A safetensors file without metadata: the shapes in torch order (the GGUF's ne order reversed).</summary>
-    private static void WriteSafetensors(string path, IReadOnlyList<T> tensors)
+    internal static void WriteSafetensors(string path, IReadOnlyList<T> tensors)
     {
         var header = new Dictionary<string, object>();
         byte[][] data = tensors.Select(Encode).ToArray();

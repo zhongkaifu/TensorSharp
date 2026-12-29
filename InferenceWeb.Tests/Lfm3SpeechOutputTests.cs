@@ -461,6 +461,20 @@ public sealed class Lfm3SpeechOutputTests
             stream.Flush(pcm);
             whole = pcm.ToArray();
         }
+        // Warmed up: the programs a reply's frames run are there, and nothing else is left of it.
+        using (Lfm3CodecStream stream = speech.CreateCodecStream())
+        {
+            speech.WarmUp(stream);
+            stream.Reset();
+            long made = stream.Graph.Builds;
+            bool device = laneKind is not (Lane.Managed or Lane.Reference or Lane.GgmlCpu);
+            if (stream.Graph.Executor.Capabilities.Replays) Assert.Equal(device ? 2 : 0, made);
+            var pcm = new List<float>();
+            for (int f = 0; f < Frames; f++) stream.Decode(all.AsSpan(f * Cb, Cb), pcm);
+            stream.Flush(pcm);
+            AssertClose(streamed, pcm.ToArray(), 1e-6, $"{laneKind}/{variant} codec after its warm-up");
+            if (device && stream.Graph.Executor.Capabilities.Replays) Assert.Equal(made, stream.Graph.Builds);
+        }
         // Five frames at once are held to the host forward as one frame at a time is.
         AssertClose(expectedPcm, whole, codecTolerance, $"{laneKind}/{variant} codec pcm, frames at once");
         // A frame at a time and five at once carry the decoder's state differently and must agree. Direct CUDA's Q8_0

@@ -5,7 +5,7 @@
 TensorSharp.Server.Host 提供四种 API 风格、一个兼容 Jev 的判定端点以及若干工具型接口：
 
 - **兼容 Ollama**（`/api/generate`、`/api/chat/ollama`、`/api/tags`、`/api/show`、`/api/embed`）
-- **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`GET /v1/models/{id}`、`/v1/embeddings`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
+- **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`GET /v1/models/{id}`、`/v1/embeddings`、`/v1/audio/speech`、`/v1/realtime`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
 - **兼容 Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`，以及带 `anthropic-version` 头的请求得到 Anthropic 形状的 `/v1/models`）
 - **兼容 Jev** 的类型化判定（`/v1/systemone`，仅限 DiffusionGemma）
 - **Web UI**（`/api/chat`、`/api/sessions`、`/api/models`、`/api/models/load`、`/api/upload`、`/api/skills`、`/api/image-edit`、`/api/image-edit/stream`、`/api/image-generate`、`/api/image-generate/stream`、`/api/video-generate`、`/api/video-generate/stream`）
@@ -85,7 +85,7 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 | Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；OpenAI、Anthropic 或 Ollama HTTP 请求只有在要求技能（`"skills"` 或 `"skills_discovery": true`，见下两行）时才获得这些工具，并在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
 | 子智能体 | 对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外），在 Web UI `/api/chat` 上默认开启；`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 上的请求发送 `"multi_agent": true` 时才提供。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个 Web UI 请求关闭。见[子智能体](#子智能体multi_agent)。 |
 | API 上的服务端工具 | `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 或 `/api/chat/ollama` 上的请求，无论是否自带 `tools`，都不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具、MCP 工具，包括 Web UI 开着的服务器），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`，MCP 用 `"mcp_servers": ["fetch"]` 点名服务器，只得到所列服务器的工具。运营者的 `--skill` 选择只作用于要求技能的请求。请求指定的知识库集合仍然生效。Web UI 的 `/api/chat` 保留服务端工具。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
-| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
+| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen3`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
 | Anthropic Messages API | `/v1/messages`（含 Anthropic 事件流）、`/v1/messages/count_tokens`，以及对发送 `anthropic-version` 的请求返回 Anthropic 形状的 `/v1/models`。只支持自定义工具；以最后一条 assistant 消息预填充返回 400。见[兼容 Anthropic 的 API](#3-兼容-anthropic-的-apiv1messages)。 |
 | 结构化输出 | `/v1/chat/completions` 的 `response_format` 支持 `text`、`json_object` 和 `json_schema`。后两者使用 JSON 语法约束，不能同时启用客户端工具。模型协议声明了推理结束标记时，可同时开启思考。见[语法约束](../docs/structured_output_grammar.md#limits-worth-knowing)。 |
 
@@ -1199,6 +1199,201 @@ AIAgent agent = new ChatClientAgent(chat, agentOptions);
 [`eng/validation/OpenAISdkReasoningRepro`](../eng/validation/OpenAISdkReasoningRepro/Program.cs)
 会对服务端逐一运行上述各条路径，并报告每条路径收到的内容。
 
+### 实时语音对话（`/v1/realtime`）
+
+`/v1/realtime?model=...` 是一个使用 OpenAI Realtime 协议的 WebSocket。客户端持续发送用户麦克风的声音；服务端找出用户每一轮话的
+起止，逐一回答，并在用户打断时停下。OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 `IRealtimeClient` / `IRealtimeClientSession`
+只需改用本服务的地址即可连接。
+
+模型必须能听语音，因此要加载它的音频编码器。有两个配置还能说话：
+
+| | [Sophon-Realtime-4B-Flash](../docs/models/sophon-realtime_zh-cn.md) | [LFM3-Omni-2B](../docs/models/lfm3_zh-cn.md#实时对话) |
+|---|---|---|
+| 配置 | [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json) | [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json) |
+| 适合 | 中文与英文的实时对话 | 还要看图、调用函数的小模型场景 |
+| 一轮何时结束 | 由模型根据用户的声音判断 | 静音 0.5 秒 |
+| 能说 | 中文、英文 | 18 种语言 |
+| 转写用户的话 | 否 | 是 |
+| 函数 | 较弱 | 支持（指令用英文，或不给指令） |
+
+`GET /v1/models` 会在这类模型的 `capabilities` 中列出 `"realtime"`。能听但不会说的模型，例如加载了 mmproj 的
+Gemma 4 E4B，以文字回答：其会话的 `output_modalities` 为 `["text"]`。
+
+**C#**，使用 `Microsoft.Extensions.AI.OpenAI`。程序把一段录音当作麦克风发送，并把语音回答写入文件：
+
+```csharp
+// dotnet add package Microsoft.Extensions.AI.OpenAI
+#pragma warning disable MEAI001, OPENAI002 // 实时类型标记为实验性
+using System.ClientModel;
+using Microsoft.Extensions.AI;
+using OpenAI.Realtime;
+using RealtimeAudioFormat = Microsoft.Extensions.AI.RealtimeAudioFormat;
+using RealtimeSessionOptions = Microsoft.Extensions.AI.RealtimeSessionOptions;
+
+const string Model = "Sophon-Realtime-4B-Flash-Q8_0";
+var server = new RealtimeClientOptions { Endpoint = new Uri("http://localhost:5000/v1") };
+using IRealtimeClient client = new OpenAIRealtimeClient(new RealtimeClient(new ApiKeyCredential("not-needed"), server), Model);
+await using IRealtimeClientSession session = await client.CreateSessionAsync(new RealtimeSessionOptions
+{
+    Instructions = "你是一个语音助手，回答要简短。",
+    Voice = "chelsie",
+    OutputModalities = ["audio"],
+    InputAudioFormat = new RealtimeAudioFormat("audio/pcm", 24000),     // 16 位小端单声道，双向相同
+    OutputAudioFormat = new RealtimeAudioFormat("audio/pcm", 24000),
+    VoiceActivityDetection = new VoiceActivityDetectionOptions { Enabled = true, AllowInterruption = true },
+    TranscriptionOptions = new TranscriptionOptions { SpeechLanguage = "zh" },   // 指明对话的语言
+});
+
+// 麦克风：每次 20 ms，包括静音，会话持续多久就发送多久。这里先发送文件，然后是静音。
+using var stop = new CancellationTokenSource();
+Task microphone = Task.Run(async () =>
+{
+    using FileStream recording = File.OpenRead("question.pcm");
+    var piece = new byte[960];
+    while (!stop.IsCancellationRequested)
+    {
+        Array.Clear(piece);
+        recording.ReadAtLeast(piece, piece.Length, throwOnEndOfStream: false);
+        await session.SendAsync(new InputAudioBufferAppendRealtimeClientMessage(new DataContent(piece, "audio/pcm")));
+        await Task.Delay(20);
+    }
+});
+
+using FileStream loudspeaker = File.Create("reply.pcm");
+await foreach (RealtimeServerMessage message in session.GetStreamingResponseAsync())
+{
+    if (message is OutputTextAudioRealtimeServerMessage part)
+    {
+        if (message.Type == RealtimeServerMessageType.OutputAudioDelta) loudspeaker.Write(Convert.FromBase64String(part.Audio!));
+        if (message.Type == RealtimeServerMessageType.OutputAudioTranscriptionDelta) Console.Write(part.Text);
+    }
+    else if (message.RawRepresentation is RealtimeServerUpdateInputAudioBufferSpeechStarted)
+    {
+        // 用户开始说话：停止播放剩余的回复（服务端已经停止生成）。
+    }
+    else if (message is ErrorRealtimeServerMessage error)
+    {
+        Console.WriteLine($"错误：{error.Error?.Message}");
+    }
+    else if (message.Type == RealtimeServerMessageType.ResponseDone)
+    {
+        break;   // 示例只要一个回答；真正的对话会继续下去
+    }
+}
+stop.Cancel();
+await microphone;
+```
+
+录音可以用 `ffmpeg -i question.wav -f s16le -ac 1 -ar 24000 question.pcm` 生成，回答可以用
+`ffplay -f s16le -ar 24000 reply.pcm` 播放。与聊天一样，`client.AsBuilder().UseFunctionInvocation().Build()` 会自动执行函数。
+
+**Python**，使用 OpenAI 的 SDK：
+
+```python
+# pip install "openai[realtime]"
+import asyncio, base64
+from openai import AsyncOpenAI
+
+async def main():
+    client = AsyncOpenAI(base_url="http://localhost:5000/v1", api_key="not-needed")
+    pcm = {"type": "audio/pcm", "rate": 24000}          # 16 位小端单声道
+    async with client.realtime.connect(model="Sophon-Realtime-4B-Flash-Q8_0") as server:
+        await server.session.update(session={
+            "type": "realtime",
+            "instructions": "你是一个语音助手，回答要简短。",
+            "audio": {
+                "input": {"format": pcm, "turn_detection": {"type": "semantic_vad"}},
+                "output": {"format": pcm, "voice": "chelsie", "language": "zh"},
+            },
+        })
+
+        async def microphone():                         # 每次 20 ms，包括静音
+            with open("question.pcm", "rb") as file:
+                while True:
+                    piece = file.read(960)
+                    await server.input_audio_buffer.append(audio=base64.b64encode(piece.ljust(960, b"\0")).decode())
+                    await asyncio.sleep(0.02)
+
+        talking = asyncio.create_task(microphone())
+        with open("reply.pcm", "wb") as loudspeaker:
+            async for event in server:
+                if event.type == "response.output_audio.delta":
+                    loudspeaker.write(base64.b64decode(event.delta))
+                elif event.type == "response.output_audio_transcript.delta":
+                    print(event.delta, end="", flush=True)
+                elif event.type == "input_audio_buffer.speech_started":
+                    pass                                # 停止播放剩余的回复
+                elif event.type == "error":
+                    print("错误：", event.error.message)
+                elif event.type == "response.done":
+                    break                               # 示例只要一个回答
+        talking.cancel()
+
+asyncio.run(main())
+```
+
+客户端需要自己做的事：
+
+- **不要中断发送。** 一轮的结束要靠后面的静音来判断，所以麦克风的静音也要发送。
+- 收到 `input_audio_buffer.speech_started` 时**停止扬声器**。服务端发送语音的速度快于播放，用户开始打断时，客户端手里还有一段没播完的
+  回复。
+- **消除回声。** 扬声器播放的声音不能再从麦克风传回来，否则模型会听到自己。可以戴耳机，或使用系统的回声消除。
+- 知道语言时**指明语言**：`audio.input.transcription.language`，或 `audio.output.language`（TensorSharp 自己的字段，不会要求转写）。
+  没有指明的会话由服务端从语音中判断。
+
+**会话**（`session.update`；每个字段都可以随时修改，从下一个回复起生效）：
+
+| 字段 | 取值 |
+|---|---|
+| `type` | `realtime`，或 `transcription`（只转写不回答；仅限能把听到的内容写下来的模型） |
+| `instructions` | 系统提示。不给时使用模型自己的语音对话提示（如果有） |
+| `output_modalities` | `["audio"]`（语音及其转写；会说话的模型的默认值）或 `["text"]` |
+| `audio.input.format`、`audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`（16 位小端单声道，默认）、`audio/pcmu`、`audio/pcma` |
+| `audio.input.turn_detection` | 见下文 |
+| `audio.input.transcription` | `{"language": ...}`：由已加载的模型把用户的话写下来，与 `model` 写什么无关；`null` 表示不转写 |
+| `audio.output.voice` | 模型的某个音色（见 `GET /v1/models`） |
+| `audio.output.language`、`.temperature`、`.seed` | TensorSharp 自己的字段：对话的语言，以及语音的采样 |
+| `tools`、`tool_choice`、`parallel_tool_calls` | 客户端的函数；`auto`、`none`、`required` 或 `{"type": "function", "name": ...}` |
+| `max_output_tokens` | 一个数字，或 `"inf"` |
+| `truncation` | `auto`（默认）或 `disabled`：较早的轮次是否离开模型的视野。Sophon-Realtime 与原项目的服务一样，保留最近 8 轮或 2 分钟的语音；对任何模型，对话占满上下文窗口的 60% 时，较早的一半都会被移除 |
+| `temperature`、`top_p`、`top_k`、`min_p`、`repeat_penalty`、`seed` …… | TensorSharp 自己的字段：文本的采样，与[采样选项](#5-采样选项)相同 |
+
+**轮次检测：**
+
+| `turn_detection` | 用户的一轮何时结束 |
+|---|---|
+| `{"type": "server_vad"}` | 模型能判断时（Sophon-Realtime），由模型判断用户已经说完；否则静音 0.5 秒 |
+| `{"type": "server_vad", "silence_duration_ms": 700}` | 静音达到该时长 |
+| `{"type": "semantic_vad", "eagerness": "low" \| "medium" \| "high" \| "auto"}` | 由模型判断，最迟在静音 8、4 或 2 秒后（`auto` 为模型自己的上限）。不能判断的模型分别等待 1、0.5、0.3 或 0.5 秒静音 |
+| `null` | 由客户端决定：先 `input_audio_buffer.commit`，再 `response.create` |
+
+`create_response: false` 只找出轮次而不回答；`interrupt_response: false` 让回复在用户说话时继续；`threshold`（0 到 1，用于嘈杂环境）与
+`prefix_padding_ms` 属于 `server_vad`。
+
+**客户端事件：** `session.update`、`input_audio_buffer.append` / `commit` / `clear`、`conversation.item.create` / `retrieve` /
+`truncate` / `delete`、`response.create`（也可以用 `"conversation": "none"` 和自己的 `input` 在对话之外生成回复）以及
+`response.cancel`。**服务端事件**的名称与结构与 OpenAI 相同。
+
+正在生成回复时，`response.create` 会被拒绝；但如果该回复已经调用了函数，请求会等到它结束，一起等待的多个请求合并为一个回答。如果回复调用了
+多个函数，请先发送全部结果，再发送一次 `response.create`：已经开始的回答不知道之后才到的结果。
+
+被用户打断的回复以状态为 `cancelled`、原因为 `turn_detected` 的 `response.done` 结束。对话中保留的是服务端估计用户已经听到的部分，前提是
+客户端收到就立即播放，并且一个回复播完再播下一个。知道得更准确的客户端可以用 `conversation.item.truncate` 说明。
+
+与 OpenAI 服务的不同之处：
+
+- 只有已加载的模型会回答；使用其他名称得到 HTTP 404 `model_not_found`。不检查密钥。
+- 测试版协议（`OpenAI-Beta: realtime=v1`、`modalities`、`input_audio_format` 等）会被拒绝，并给出字段的新名称。不提供 WebRTC、SIP 与
+  `/v1/realtime/client_secrets`。
+- 以 `error` 事件拒绝的内容：已存储的 `prompt`、不为 1 的 `speed`、`idle_timeout_ms`、图片，以及函数以外的工具。接受但不起作用、并在
+  服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning`，以及转写的 `prompt`、
+  `keywords`、`languages`、`delay`。
+- 网页可以从服务自己的源或同一台机器连接；其他来源得到 HTTP 403。
+- 与其他路由一样，配置文件中的采样优先于请求中的采样，除非服务以 `--sampling-precedence request` 启动。
+
+[`eng/validation/MeaiRealtimeProbe`](../eng/validation/MeaiRealtimeProbe/Program.cs) 用 Microsoft.Extensions.AI 的客户端对服务
+进行对话、打断、函数、转写与手动轮次的测试，并报告每个回答用了多长时间。
+
 ### 子智能体（`multi_agent`）
 
 对能渲染工具声明且有工具解析器的模型族（除 Mistral 3、Hunyuan Dense 与 DiffusionGemma 之外的
@@ -1302,7 +1497,7 @@ curl http://127.0.0.1:5000/v1/systemone \
 已加载的文本 LoRA 适配器在 `/v1/chat/completions` 或 `/v1/responses` 上用
 `"lora": "<名称>"` 按请求选择，只作用于该请求；省略、`null` 或 `"none"` 表示基础模型。
 只有单设备、`cpu`/`ggml_cpu`/`ggml_cuda`/`cuda` 后端上的 `nemotron_h`、`mistral3`、
-`hunyuan-dense` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
+`hunyuan-dense`、`qwen3` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
 `ssm_in`/`ssm_out`、注意力 q/k/v/output、dense 的 `ffn_up`/`ffn_down`、共享专家、latent 的
 `ffn_latent_down`/`ffn_latent_up`、路由器和 LM head；Qwen 应用于全注意力层的
 q/k/v/output、dense 的 `ffn_gate`/`ffn_up`/`ffn_down` 与独立（untied）的 LM head，不应用于 Gated DeltaNet 层的投影和专家）。其他模型、后端或多 GPU 模式、未知名称，
@@ -1412,7 +1607,7 @@ curl http://localhost:5000/api/version
 curl http://localhost:5000/api/models
 ```
 
-`/api/models` 返回唯一承载的 GGUF（如有投影器一并返回），加载后的后端名、可用后端列表、解析出的架构、实际生效的上下文窗口（`contextTokens`，模型文件自身的窗口见 `modelContextTokens`）、是否已加载视觉编码器（`visionReady`）、配置好的默认 `max_tokens`、[技能](#技能apiskills)一节介绍的 `skills` 块，以及 `speechOutput`（`available`、`voices`、`reason`：`/api/chat` 能否给出语音回复，见[语音回复](#语音回复speechlfm3-omni)）。当承载模型会生成视频时，它还会返回一个 `video` 对象 —— `family`（`"ltx-2.5"`、`"minimax-h3"`、`"wan"`）、`supportsAudio`、`supportsImageConditioning`、`supportsEndImageConditioning`、`supportsKeyframeConditioning`、`defaultPreviewFrames`、`supportsReferenceConditioning`、`maxReferenceImages` —— 其他模型下该字段为 `null`。客户端正是靠这一块判断该不该提供首帧、尾帧或最多 N 个参考，而不必去匹配架构字符串：同样三张图片，在 MiniMax-H3 的 Ref2VA 检查点上是三个参考，在 FL2VA 上则是一个非法请求。同样，当承载模型生成图片时还会返回一个 `image` 对象 —— `family`（`"qwen_image"`、`"minimax-h3-image"`）、`supportsEdit`、`supportsMask`，以及 `minimumArea`（模型按训练方式出图的最小面积，没有则为 0；MiniMax-H3-Image 为 4,194,304）—— 其他模型下为 `null`；Web UI 与 TensorAgent 的页面据此识别图像模型。`/api/tags`、`/v1/models`、`/api/show` 中的模型条目始终汇报通过 `--model` 实际启动的文件。如果某个 CUDA 后端没有出现在 `supportedBackends` 中，说明服务启动时未检测到可用的 NVIDIA 驱动/设备或 GGML CUDA 初始化路径；Direct `cuda` 后端在实际推理时仍需要能找到 cuBLAS。如果 `ggml_vulkan` 缺失，说明原生 GGML 桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。如果 `mlx` 缺失，说明主机未检测到可用的 Apple Silicon MLX 运行时。
+`/api/models` 返回唯一承载的 GGUF（如有投影器一并返回），加载后的后端名、可用后端列表、解析出的架构、实际生效的上下文窗口（`contextTokens`，模型文件自身的窗口见 `modelContextTokens`）、是否已加载视觉编码器（`visionReady`）、配置好的默认 `max_tokens`、[技能](#技能apiskills)一节介绍的 `skills` 块、`speechOutput`（`available`、`voices`、`reason`：`/api/chat` 能否给出语音回复，见[语音回复](#语音回复speech)），以及 `spokenTurns`（不带文字发送的录音是否就是用户说的话，由模型直接回答；否则它是一个文件，由客户端用文字提问）。当承载模型会生成视频时，它还会返回一个 `video` 对象 —— `family`（`"ltx-2.5"`、`"minimax-h3"`、`"wan"`）、`supportsAudio`、`supportsImageConditioning`、`supportsEndImageConditioning`、`supportsKeyframeConditioning`、`defaultPreviewFrames`、`supportsReferenceConditioning`、`maxReferenceImages` —— 其他模型下该字段为 `null`。客户端正是靠这一块判断该不该提供首帧、尾帧或最多 N 个参考，而不必去匹配架构字符串：同样三张图片，在 MiniMax-H3 的 Ref2VA 检查点上是三个参考，在 FL2VA 上则是一个非法请求。同样，当承载模型生成图片时还会返回一个 `image` 对象 —— `family`（`"qwen_image"`、`"minimax-h3-image"`）、`supportsEdit`、`supportsMask`，以及 `minimumArea`（模型按训练方式出图的最小面积，没有则为 0；MiniMax-H3-Image 为 4,194,304）—— 其他模型下为 `null`；Web UI 与 TensorAgent 的页面据此识别图像模型。`/api/tags`、`/v1/models`、`/api/show` 中的模型条目始终汇报通过 `--model` 实际启动的文件。如果某个 CUDA 后端没有出现在 `supportedBackends` 中，说明服务启动时未检测到可用的 NVIDIA 驱动/设备或 GGML CUDA 初始化路径；Direct `cuda` 后端在实际推理时仍需要能找到 cuBLAS。如果 `ggml_vulkan` 缺失，说明原生 GGML 桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。如果 `mlx` 缺失，说明主机未检测到可用的 Apple Silicon MLX 运行时。
 
 ---
 
@@ -1687,20 +1882,22 @@ OpenAI 的 `usage.prompt_tokens_details.cached_tokens` 含义一致 —— 都�
 少 prompt token 复用了已缓存的 KV 状态（对应会话的上一轮，或多个会话共享的
 system/工具前缀）。
 
-### 语音回复（`speech`，LFM3-Omni）
+<a id="语音回复speechlfm3-omni"></a>
+### 语音回复（`speech`）
 
-能说话的模型（加载了 mmproj 的 LFM3-Omni，语音解码器就在 mmproj 中）可以一边写回复一边把它说出来。
+能说话的模型（加载了 mmproj 的 LFM3-Omni，语音解码器就在 mmproj 中；或带有 talker 的 Sophon-Realtime）可以一边写回复
+一边把它说出来。
 `/api/models` 会报告当前加载的模型是否支持：
 
 ```json
 "speechOutput": { "available": true, "voices": ["female", "male"], "reason": null }
 ```
 
-`voices` 中第一个是默认声音；`available` 为 false 时 `reason` 说明原因（模型没有语音输出，或 LFM3-Omni
-未加载其 mmproj）。用 `speech` 请求语音回复：`true`（默认声音），或 `{"voice": "...", "language": "..."}`
+`voices` 中第一个是默认声音（Sophon-Realtime 为 `chelsie`、`brand`）；`available` 为 false 时 `reason` 说明原因（模型没有语音输出，
+或未加载其语音解码器）。用 `speech` 请求语音回复：`true`（默认声音），或 `{"voice": "...", "language": "..."}`
 （两者均可省略；`language` 是语音的语言代码，如 `en`、`zh`、`fr`；省略时取用户最后一条消息按文字判断出的语言，拉丁字母
-即英语）。语音轮次就是该请求的文本轮次：不带 `speech` 时同一请求运行的一切（`think` 推理、`skills` 与技能目录、主机的
-代码工具、`tools`、知识库、子代理以及工具循环的每一轮），它都照常运行，帧也相同；模型的 TTS 逐句说出每一轮边写边出的回答
+即英语；在 Sophon-Realtime 上它也决定模型自带提示的语言，而且给出它之后，不再像不给时那样告诉模型用户换了语言）。语音轮次就是该请求的文本轮次：不带 `speech` 时同一请求运行的一切（`think` 推理、`skills` 与技能目录、主机的
+代码工具、`tools`、知识库、子代理以及工具循环的每一轮），它都照常运行，帧也相同；模型的 TTS 逐句（Sophon-Realtime 为逐词）说出每一轮边写边出的回答
 文本（工具调用之前的文字在调用开始时说出）。推理、工具调用与工具结果从不朗读，代码块、表格行、表情符号、markdown 标记、
 主机写在回答中的说明（`_(...)_`）以及 40 个字符及以上的行内代码也不朗读；URL 读作其主机名，三段及以上的路径读作最后一段。
 每个语音轮次（任何语言）都这样由文本说出，因此其提示就是文本轮次的提示（系统提示中没有语音说明），在对话中切换语音开关

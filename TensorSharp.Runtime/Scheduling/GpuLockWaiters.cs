@@ -38,6 +38,9 @@ namespace TensorSharp.Runtime.Scheduling
             public int Waiting;
             // Threads inside YieldToWaiters, holding back for those waiters.
             public int Yielding;
+            // The engine worker is on its way to a step (StepDue), and when it began the last one (0: none yet).
+            public int StepDue;
+            public long StepBegunAt;
         }
 
         /// <summary>Registers the calling thread as waiting for <paramref name="gpuLock"/>; pair
@@ -75,6 +78,48 @@ namespace TensorSharp.Runtime.Scheduling
             Enter(gpuLock);
             try { Monitor.Enter(gpuLock); }
             finally { Exit(gpuLock); }
+        }
+
+        /// <summary>
+        /// Take <paramref name="gpuLock"/> for one of a run of rounds: a thread that works beside the engine for as long as
+        /// a reply is spoken (a speech decoder's). A step the engine worker is on its way to (<see cref="StepDue"/>) goes
+        /// first, so steps and rounds take turns. As a waiter that came straight back (<see cref="EnterBetweenSteps"/>) it
+        /// would keep the worker, which holds back while anyone waits, from stepping at all. Release it with
+        /// <see cref="Monitor.Exit(object)"/>.
+        /// </summary>
+        public static void EnterInTurn(object gpuLock)
+        {
+            ArgumentNullException.ThrowIfNull(gpuLock);
+            Counts counts = s_waiters.GetValue(gpuLock, _ => new Counts());
+            // Bounded: the worker may be holding back for another waiter, which this thread then queues behind.
+            long started = Stopwatch.GetTimestamp();
+            var spin = new SpinWait();
+            while (Volatile.Read(ref counts.StepDue) != 0 && Stopwatch.GetElapsedTime(started) < s_longestTurnWait)
+                spin.SpinOnce(sleep1Threshold: 50);
+            EnterBetweenSteps(gpuLock);
+        }
+
+        private static readonly TimeSpan s_longestTurnWait = TimeSpan.FromMilliseconds(100);
+
+        /// <summary>The engine worker is on its way to a step, for which it takes <paramref name="gpuLock"/> next
+        /// (<see cref="StepBegun"/>).</summary>
+        public static void StepDue(object gpuLock) => Volatile.Write(ref s_waiters.GetValue(gpuLock, _ => new Counts()).StepDue, 1);
+
+        /// <summary>The engine worker holds <paramref name="gpuLock"/> for the step it said was due.</summary>
+        public static void StepBegun(object gpuLock)
+        {
+            Counts counts = s_waiters.GetValue(gpuLock, _ => new Counts());
+            Volatile.Write(ref counts.StepBegunAt, Stopwatch.GetTimestamp());
+            Volatile.Write(ref counts.StepDue, 0);
+        }
+
+        /// <summary>Whether the engine worker is at work on <paramref name="gpuLock"/>: a step is due, or the last one began less
+        /// than <paramref name="within"/> ago. A thread with rounds of its own asks before it does work that can wait.</summary>
+        public static bool IsStepping(object gpuLock, TimeSpan within)
+        {
+            if (gpuLock == null || !s_waiters.TryGetValue(gpuLock, out var counts)) return false;
+            long begun = Volatile.Read(ref counts.StepBegunAt);
+            return Volatile.Read(ref counts.StepDue) != 0 || begun != 0 && Stopwatch.GetElapsedTime(begun) < within;
         }
 
         /// <summary>

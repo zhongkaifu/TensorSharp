@@ -168,7 +168,7 @@ namespace TensorSharp.Server
 
             // The prompt ignores the level. A model that reasons and closes its reasoning with one trained token can
             // still honor it, as a cap.
-            bool reasons = protocol?.PromptAlwaysOpensThinking == true
+            bool reasons = protocol?.ReasonsUnasked(template) == true
                 || !string.Equals(Render(template, architecture, thinking: false, level: null), unnamed, StringComparison.Ordinal);
             if (reasons && protocol?.ThinkingBudgetEndToken is string end && tokenizer != null
                 && ChatGenerationPipeline.TrainedSingleToken(tokenizer, end) >= 0)

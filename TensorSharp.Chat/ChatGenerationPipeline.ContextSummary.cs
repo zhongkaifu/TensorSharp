@@ -719,7 +719,7 @@ namespace TensorSharp.Server
                 preparing.Release();
                 outcome = await SummarizeHistoryForContextAsync(
                     history, promptTokens, contextLimit, promptLimit, countPromptTokens, countPlainTokens,
-                    tools, enableThinking, ReasonsWhetherAsked(architecture, false), _contextSummaries,
+                    tools, enableThinking, ReasonsWhetherAsked(architecture, false, model.Config.ChatTemplate), _contextSummaries,
                     (messages, requestTools, thinking, budget, ct) => GenerateContextSummaryAsync(
                         architecture, messages, requestTools, thinking, budget, turnContext.CacheScope, sampling, ct),
                     cancellationToken,

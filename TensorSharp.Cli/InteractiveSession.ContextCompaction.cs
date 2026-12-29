@@ -126,7 +126,7 @@ namespace TensorSharp.Cli
                 string arch = _model.Config.Architecture;
                 outcome = ChatGenerationPipeline.SummarizeHistoryNowAsync(
                     rendered, contextLimit, promptLimit, CountPromptTokens, CountPlainTokens, _tools, _enableThinking,
-                    ChatGenerationPipeline.ReasonsWhetherAsked(arch, false), _contextSummaries, WriteSummary,
+                    ChatGenerationPipeline.ReasonsWhetherAsked(arch, false, _model.Config.ChatTemplate), _contextSummaries, WriteSummary,
                     compaction.Token).GetAwaiter().GetResult();
             }
             catch (OperationCanceledException) when (compaction.IsCancellationRequested)
@@ -166,7 +166,7 @@ namespace TensorSharp.Cli
             string arch = _model.Config.Architecture;
             return ChatGenerationPipeline.SummarizeHistoryForContextAsync(
                 history, promptTokens, contextLimit, promptLimit, CountPromptTokens, CountPlainTokens,
-                _tools, _enableThinking, ChatGenerationPipeline.ReasonsWhetherAsked(arch, false), _contextSummaries,
+                _tools, _enableThinking, ChatGenerationPipeline.ReasonsWhetherAsked(arch, false, _model.Config.ChatTemplate), _contextSummaries,
                 WriteSummary, cancellationToken,
                 candidate => ChatGenerationPipeline.DropCompactionKeepsSummary(candidate, contextLimit, _maxTokens, CountPromptTokens))
                 .GetAwaiter().GetResult();
@@ -191,7 +191,7 @@ namespace TensorSharp.Cli
             string arch = _model.Config.Architecture;
             List<int> prompt = _renderer.RenderToTokens(_model.Tokenizer, _model.Config.ChatTemplate, messages, arch,
                 addGenerationPrompt: true, out _, out _, tools: tools, enableThinking: enableThinking);
-            bool budgetThinking = ChatGenerationPipeline.ReasonsWhetherAsked(arch, enableThinking);
+            bool budgetThinking = ChatGenerationPipeline.ReasonsWhetherAsked(arch, enableThinking, _model.Config.ChatTemplate);
             SamplingConfig sampling = ChatGenerationPipeline.WithThinkingBudget(
                 ChatGenerationPipeline.SummarySampling(_samplingConfig), _model.Tokenizer, arch,
                 budgetThinking

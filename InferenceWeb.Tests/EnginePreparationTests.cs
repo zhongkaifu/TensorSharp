@@ -204,16 +204,21 @@ public sealed class EnginePreparationTests
     public async Task AStepOfSeveralRequestsCarriesWhatTheModelTakesThen()
     {
         const int before = 16;
+        // On a busy machine the answer had run its 16 steps before the late request came, so it goes on once both are there. And
+        // what its own prompt cost a row sizes the late one's first step: of 8 tokens a few slow milliseconds were a lot.
+        using var both = new ManualResetEventSlim();
         UnifiedSlotModel model = null;
         model = new UnifiedSlotModel
         {
             ForwardDelay = TimeSpan.FromMilliseconds(1), MaxContextLength = 1 << 16, PromptRows = () => model.Forwards.Count < before ? 1024 : 512,
+            Forwarding = () => { if (!model.Forwards.IsEmpty) both.Wait(TimeSpan.FromSeconds(10)); },
         };
         using var _ = model;
         using var engine = new InferenceEngine(model, new SchedulerConfig { NumBlocks = 8192, BlockSize = 8, EnablePrefixCaching = false, StopRepetition = false });
-        var answer = engine.SubmitRequest(Sequence("answer", output: 400));
+        var answer = engine.SubmitRequest(Sequence("answer", 800, output: 400));
         Assert.True(await answer.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         var late = engine.SubmitRequest(Sequence("late", 16_000, output: 1));
+        both.Set();
         await Task.WhenAll(answer.Completion, late.Completion).WaitAsync(TimeSpan.FromSeconds(30));
 
         var alone = model.Forwards.Select((forward, i) => (forward.Who, forward.Rows, Most: i < before ? 1024 : 512))
@@ -290,6 +295,8 @@ public sealed class EnginePreparationTests
         public bool QueuedWorkFails, IdleSliceFails;
         public Func<int> PromptRows { get; init; } = () => int.MaxValue;
         public int SharedPromptStepRows => PromptRows();
+        /// <summary>Called as a forward begins, before it is counted.</summary>
+        public Action Forwarding { get; init; }
         /// <summary>Whose rows each forward computed, how many, and whether the work of the one before was still queued.</summary>
         public ConcurrentQueue<(string Who, int Rows, bool Queued)> Forwards { get; } = new();
         public ModelConfig Config { get; } = new() { Architecture = "qwen35", VocabSize = 16 };
@@ -318,6 +325,7 @@ public sealed class EnginePreparationTests
         public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
             float[][] features = null)
         {
+            Forwarding?.Invoke();
             Forwards.Enqueue((string.Join(" ", requestIds), tokens.Sum(row => row.Length), Queued));
             for (int s = 0; s < requestIds.Count; s++)
             {

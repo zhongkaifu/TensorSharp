@@ -90,6 +90,7 @@ public static class ModelBrowser
         CatalogFamily.Wan => ("wan", "Wan"),
         CatalogFamily.Ltx25 => ("ltx", "LTX"),
         CatalogFamily.Lfm3 => ("lfm", "LFM"),
+        CatalogFamily.SophonRealtime => ("sophon", "Sophon"),
         _ => (family.ToString().ToLowerInvariant(), family.ToString()),
     };
 

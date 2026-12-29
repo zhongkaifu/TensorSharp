@@ -236,6 +236,13 @@ namespace TensorSharp.Models
             return EncodeFeatures(features, frames, betweenChunks);
         }
 
+        /// <summary>Encode a second of silence, so that the first thing a user says does not wait for the weights' upload and the
+        /// backend's kernels. Nothing on the CPU backends, which have neither.</summary>
+        internal void WarmUp()
+        {
+            if (_weights.Backend is not (BackendType.Cpu or BackendType.GgmlCpu)) Encode(new float[Lfm3AudioPreprocessor.SampleRate]);
+        }
+
         /// <summary>The LM rows of a clip's features (frame-major [frames][128], <see cref="Lfm3AudioPreprocessor"/>).</summary>
         public float[] EncodeFeatures(float[] features, int frames, Action betweenChunks = null)
             => EncodeFeatures(features, frames, null, betweenChunks);

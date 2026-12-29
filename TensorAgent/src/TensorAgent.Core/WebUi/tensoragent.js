@@ -76,6 +76,8 @@
     // Spoken replies (a model that speaks: LFM3-Omni with its projector). /api/models'
     // speechOutput when it is available, else null; the switch is shown only then.
     speechOutput: null,
+    // A recording sent alone is what the user says to this model (/api/models' spokenTurns).
+    spokenTurns: false,
     speakReplies: false,
     speechVoice: null,
   };
@@ -1272,6 +1274,7 @@
     state.video = d && d.video ? Object.assign({}, d.video) : null;
     state.speechOutput = d && d.speechOutput && d.speechOutput.available === true ? d.speechOutput : null;
     if (!state.speechOutput) state.speakReplies = false;
+    state.spokenTurns = !!(d && d.spokenTurns);
     paintSpeech();
     if (previousModel !== state.model) modelChanged();
     // A foreground capability refresh must not discard an unsent clip's
@@ -2069,7 +2072,9 @@
    * into the working directory of anything the model runs.
    */
   function messageFor(typed, atts) {
-    var msg = { role: 'user', content: typed || describe(atts) };
+    // (Their file's name would be words of the user's.)
+    var said = state.spokenTurns && atts.length && atts.every(function (a) { return a.mediaType === 'audio'; });
+    var msg = { role: 'user', content: typed || (said ? '' : describe(atts)) };
     var imagePaths = [], stillImagePaths = [], videoFilePaths = [], audioPaths = [];
     var textFilePaths = [], textFileNames = [], textParts = [];
     var isVideo = false;

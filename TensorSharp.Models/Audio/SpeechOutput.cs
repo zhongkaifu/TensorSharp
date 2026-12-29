@@ -41,6 +41,10 @@ namespace TensorSharp.Models.Audio
         /// <summary>The reply is generated as text, and each sentence is spoken by the model's TTS prompt as it completes:
         /// the model's speech modes do not speak the language, its TTS does (LFM3-Omni's speak English only).</summary>
         Synthesized,
+
+        /// <summary>The reply is generated as text, and a speech decoder beside the model speaks it while it is written
+        /// (<see cref="ISpeechOutputModel.SpeakText"/>: Sophon-Realtime's talker).</summary>
+        Streamed,
     }
 
     /// <summary>How one reply speaks.</summary>
@@ -65,6 +69,14 @@ namespace TensorSharp.Models.Audio
         /// <summary>Speech synthesis (the prompt is the model's TTS template): the reply ends at the end of its speech. False:
         /// a conversation's reply, which goes on in text after a speech segment until the model ends its turn.</summary>
         public bool Synthesis { get; init; }
+
+        /// <summary>For <see cref="ISpeechOutputModel.SpeakText"/>: how far ahead of its playback the speech may run while other
+        /// work wants the device, in seconds. Null: speech is made as fast as it can be.</summary>
+        public double? MaxLeadSeconds { get; init; }
+
+        /// <summary>For <see cref="ISpeechOutputModel.SpeakText"/>: the most frames the speech has. Null: it goes to the text's
+        /// end.</summary>
+        public int? MaxFrames { get; init; }
     }
 
     /// <summary>
@@ -113,6 +125,25 @@ namespace TensorSharp.Models.Audio
         /// <summary>A driver for one reply whose prompt is <paramref name="promptTokens"/> (its last token picks the starting
         /// mode). The caller disposes it after the request.</summary>
         SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options);
+
+        /// <summary>Speak a text while it is written (a model whose replies are <see cref="SpeechReplyPath.Streamed"/>). The
+        /// caller appends the text and disposes the speech.</summary>
+        ISpokenText SpeakText(SpeechReplyOptions options)
+            => throw new NotSupportedException("The model does not speak a text while it is written.");
+
+        /// <summary>The system prompt of a model made for spoken conversations, for one that has none, or null: a spoken reply's, a live
+        /// conversation's and, in place of the skills and tools and whether the replies are spoken or not, that of the hosts' own
+        /// chats. <paramref name="language"/> is the one named for the conversation (null: nobody named one).</summary>
+        string SpokenReplySystemPrompt(string language) => null;
+
+        /// <summary>What the system prompt of a spoken conversation adds, a blank line after it, where its replies may call
+        /// functions, or null. <paramref name="language"/> as there.</summary>
+        string SpokenReplyToolsPrompt(string language) => null;
+
+        /// <summary>What a host puts beside the spoken turn with which a user changed to <paramref name="language"/> (a code), in a
+        /// conversation under <see cref="SpokenReplySystemPrompt"/> that names none, or null: the model follows them by itself, or does not
+        /// speak it. Its words tell a language themselves (<see cref="SpokenLanguage.Of"/>): a turn that has it is not looked into again.</summary>
+        string LanguageChangeNote(string language) => null;
     }
 
     /// <summary>A model that loads its speech decoder from its projector (the mmproj); the host's projector load

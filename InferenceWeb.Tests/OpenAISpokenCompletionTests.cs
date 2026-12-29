@@ -13,6 +13,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.AgentHost.Skills;
+using TensorSharp.Knowledge;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Lfm3;
@@ -44,6 +45,10 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
 
     private sealed class OmniSpeaker : ISpeechOutputModel
     {
+        /// <summary>Whether it was made for spoken conversations: it has a prompt of its own and says when the language changes.</summary>
+        public bool Converses;
+        public string SpokenReplySystemPrompt(string language) => Converses ? $"You are heard ({language ?? "any"})." : null;
+        public string LanguageChangeNote(string language) => $"(The {language}.)";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };
@@ -69,9 +74,19 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
 
         public readonly List<string> Said = new();
         public List<ToolFunction> Tools;
+        public List<ChatMessage> Asked;
         public int DirectCalls;
         public override string Architecture => "lfm3";
         public override ISpeechOutputModel SpeechOutputModel { get; } = new OmniSpeaker();
+        public bool Hears;
+        public override bool IsAudioEncoderLoaded => Hears;
+        public int Heard;
+
+        internal override Task<string> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
+        {
+            Heard++;
+            return Task.FromResult("en");
+        }
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> ChatStreamWithSkillsAsync(ChatSession session,
             List<ChatMessage> history, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken,
@@ -79,6 +94,7 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
             ILogger logger = null, int? thinkingTokenLimit = null, TextLoraAdapter lora = null)
         {
             Tools = tools;
+            Asked = history;
             await Task.Yield();
             yield return ChatStreamUpdate.Parsed(string.Empty, "The user wants the weather.", null);
             yield return ChatStreamUpdate.Parsed("Let me check the weather", null, null);
@@ -108,23 +124,99 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
         }
     }
 
-    private async Task<(ToolCallingService Service, DefaultHttpContext Context)> Chat(string extra)
+    private Task<(ToolCallingService Service, DefaultHttpContext Context)> Chat(string extra)
+        => Chat(new ToolCallingService(), "{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"}", extra);
+
+    private async Task<(ToolCallingService Service, DefaultHttpContext Context)> Chat(ToolCallingService service, string messages, string extra, KnowledgeStore knowledge = null)
     {
         string model = Path.Combine(_root, "hosted.gguf");
         if (!File.Exists(model)) BackendFailureWarmupTests.WriteProbeGguf(model);
-        var service = new ToolCallingService();
         service.LoadModel(model, null, "cpu");
         var context = new DefaultHttpContext();
-        context.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes("{\"model\":\"hosted.gguf\",\"messages\":[{\"role\":\"user\"," +
-            "\"content\":\"What is the weather in Paris?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"," +
+        context.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes("{\"model\":\"hosted.gguf\",\"messages\":[" + messages +
+            "],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"," +
             "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}],\"modalities\":[\"text\",\"audio\"]" + extra + "}"));
         context.Request.ContentType = "application/json";
         context.Response.Body = new MemoryStream();
         var registry = new SkillRegistry(new SkillRegistryOptions { Roots = Array.Empty<string>() });
         var options = ServerOptionsBuilder.Build(new[] { "--model", model, "--no-skills" }, _root);
         await new OpenAIChatAdapter(service, options, new UploadStoragePolicy(Path.Combine(_root, "uploads")), registry,
-            null, new SessionWorkspaceManager(Path.Combine(_root, "workspaces")), NullLoggerFactory.Instance).ChatCompletionsAsync(context);
+            null, new SessionWorkspaceManager(Path.Combine(_root, "workspaces")), NullLoggerFactory.Instance, knowledge).ChatCompletionsAsync(context);
         return (service, context);
+    }
+
+    /// <summary>A model made for spoken conversations is asked under its own prompt, and told where the user has changed their language if
+    /// the request names none. What the client says itself stays as it is.</summary>
+    [Theory]
+    [InlineData("", null, "明天呢？", "明天也是。", "You are heard (any).", "", "(The en.)")]
+    [InlineData("", null, "", "Sunny as well.", "You are heard (any).", "(The en.)", "")]
+    [InlineData("", "zh", "", "Sunny as well.", "You are heard (zh).", "", "")]
+    [InlineData("{\"role\":\"system\",\"content\":\"Be brief.\"},", null, "", "Sunny as well.", "Be brief.", "", "")]
+    public async Task AModelMadeForSpokenConversationsIsAskedAsSuch(string system, string language, string typed, string reply, string prompt, string second, string third)
+    {
+        using var service = new ToolCallingService { Hears = true };
+        ((OmniSpeaker)service.SpeechOutputModel).Converses = true;
+        string clip = "[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" + Convert.ToBase64String(SpokenClip()) + "\",\"format\":\"wav\"}}]";
+        (_, DefaultHttpContext context) = await Chat(service, system + "{\"role\":\"user\",\"content\":\"巴黎天气怎么样？\"},{\"role\":\"assistant\",\"content\":\"今天是晴天。\"}," +
+            "{\"role\":\"user\",\"content\":" + (typed.Length > 0 ? $"\"{typed}\"" : clip) + "},{\"role\":\"assistant\",\"content\":\"" + reply + "\"},{\"role\":\"user\",\"content\":" + clip + "}",
+            language == null ? "" : $",\"audio\":{{\"language\":\"{language}\"}}");
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal(new[] { ("system", prompt), ("user", "巴黎天气怎么样？"), ("assistant", "今天是晴天。"), ("user", typed + second), ("assistant", reply), ("user", third) },
+            service.Asked.Select(message => (message.Role, message.Content)));
+        Assert.Equal(prompt.EndsWith("(any).", StringComparison.Ordinal) ? 1 : 0, service.Heard);
+    }
+
+    /// <summary>A library is searched for the user's words, and what it holds is none of theirs.</summary>
+    [Fact]
+    public async Task ALibraryIsNotSearchedForTheNoteOfALanguage()
+    {
+        using var store = new KnowledgeStore(Path.Combine(_root, "library"), new BuiltInKnowledgeExtractor());
+        KnowledgeCollection mine = await store.CreateCollectionAsync("mine");
+        await store.ImportAsync(mine.Id, "staff.txt", new MemoryStream(Encoding.UTF8.GetBytes("At the desk the en office answers.")));
+        using var service = new ToolCallingService { Hears = true };
+        ((OmniSpeaker)service.SpeechOutputModel).Converses = true;
+        (_, DefaultHttpContext context) = await Chat(service, "{\"role\":\"user\",\"content\":\"几个？\"},{\"role\":\"assistant\",\"content\":\"四个。\"},{\"role\":\"user\"," +
+            "\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" + Convert.ToBase64String(SpokenClip()) + "\",\"format\":\"wav\"}}]}",
+            $",\"knowledgeCollections\":[\"{mine.Id}\"]", store);
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.StartsWith("You are heard (any).", service.Asked[0].Content, StringComparison.Ordinal);
+        string turn = service.Asked[^1].Content;
+        Assert.StartsWith("Reference data", turn, StringComparison.Ordinal);
+        Assert.EndsWith("End of reference data.\n\n(The en.)", turn, StringComparison.Ordinal);
+        Assert.DoesNotContain("office", turn, StringComparison.Ordinal);
+    }
+
+    private static byte[] SpokenClip()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"ts-spoken-completion-{Guid.NewGuid():N}.wav");
+        try
+        {
+            TensorSharp.Models.Video.WavWriter.Write(path, new[] { SophonSyntheticCompanion.Clip(0.5, 1) }, 16000);
+            return File.ReadAllBytes(path);
+        }
+        finally { File.Delete(path); }
+    }
+
+    /// <summary>The listing names the routes a speaking model answers on: live conversations only where it hears too.</summary>
+    [Theory]
+    [InlineData(true, "/v1/realtime", "chat", "audio_output", "realtime")]
+    [InlineData(false, null, "chat", "audio_output")]
+    public void TheListingOfASpeakingModelNamesItsRoutes(bool hears, string realtime, params string[] capabilities)
+    {
+        string model = Path.Combine(_root, "hosted.gguf");
+        if (!File.Exists(model)) BackendFailureWarmupTests.WriteProbeGguf(model);
+        using var service = new ToolCallingService { Hears = hears };
+        service.LoadModel(model, null, "cpu");
+        var adapter = new OpenAIChatAdapter(service, ServerOptionsBuilder.Build(new[] { "--model", model, "--no-skills" }, _root),
+            new UploadStoragePolicy(Path.Combine(_root, "uploads")), new SkillRegistry(new SkillRegistryOptions { Roots = Array.Empty<string>() }),
+            null, new SessionWorkspaceManager(Path.Combine(_root, "workspaces")), NullLoggerFactory.Instance);
+
+        JsonElement listed = JsonSerializer.SerializeToElement(((IValueHttpResult)adapter.ListModels()).Value).GetProperty("data")[0];
+
+        Assert.Equal(capabilities, listed.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()));
+        JsonElement audio = listed.GetProperty("audio");
+        Assert.Equal(("/v1/audio/speech", realtime), (audio.GetProperty("speech_route").GetString(), audio.GetProperty("realtime_route").GetString()));
+        Assert.Equal(service.SpeechOutputModel.SpeechVoices, audio.GetProperty("voices").EnumerateArray().Select(v => v.GetString()));
     }
 
     private static string Body(DefaultHttpContext context) => Encoding.UTF8.GetString(((MemoryStream)context.Response.Body).ToArray());

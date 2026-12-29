@@ -59,6 +59,56 @@ internal static class Gemma4AudioResampler
         return result;
     }
 
+    /// <summary>
+    /// The same resampling of audio that comes piece by piece: what it returns, one piece after the other, is bit for bit what
+    /// <see cref="Resample"/> makes of the whole. A sample comes out as soon as every input sample that weighs into it is there,
+    /// so the output stays behind the input by the filter's support (4 ms from 24 to 16 kHz).
+    /// </summary>
+    internal sealed class Stream
+    {
+        private readonly Plan _plan;    // null: the rates are equal
+        private float[] _kept = new float[4096];
+        private int _count;
+        private long _start, _next;     // the input sample at _kept[0], the next output sample
+
+        internal Stream(int originalRate, int targetRate)
+        {
+            if (originalRate <= 0 || targetRate <= 0) throw new ArgumentOutOfRangeException(nameof(originalRate));
+            if (originalRate == targetRate) return;
+            _plan = GetPlan(originalRate, targetRate);
+            if (_plan.Kernels == null) throw new NotSupportedException($"no filter is kept for resampling {originalRate} Hz to {targetRate} Hz");
+        }
+
+        /// <summary>The output samples that <paramref name="samples"/> complete; with <paramref name="last"/>, all that remain.</summary>
+        internal float[] Add(ReadOnlySpan<float> samples, bool last = false)
+        {
+            if (_plan == null) return samples.ToArray();
+            if (_count + samples.Length > _kept.Length) Array.Resize(ref _kept, Math.Max(2 * _kept.Length, _count + samples.Length));
+            samples.CopyTo(_kept.AsSpan(_count));
+            _count += samples.Length;
+            long end = _start + _count, length = (end * _plan.Target + _plan.Original - 1) / _plan.Original;
+            var result = new List<float>((int)((long)samples.Length * _plan.Target / _plan.Original) + 2);
+            while (true)
+            {
+                Kernel kernel = _plan.Kernels[(int)(_next % _plan.Target)];
+                long from = _next / _plan.Target * _plan.Original + kernel.First;
+                if (last ? _next >= length : from + kernel.Weights.Length > end)
+                {
+                    int done = (int)(Math.Clamp(from, _start, end) - _start);
+                    _kept.AsSpan(done, _count - done).CopyTo(_kept);
+                    _start += done;
+                    _count -= done;
+                    return result.ToArray();
+                }
+                double sum = 0;
+                int first = (int)Math.Max(0, -from), past = (int)Math.Min(kernel.Weights.Length, end - from);
+                for (int k = first; k < past; ++k) sum += (double)_kept[from - _start + k] * kernel.Weights[k];
+                result.Add((float)sum);
+                ++_next;
+            }
+        }
+    }
+
     private static Plan GetPlan(int originalRate, int targetRate)
     {
         lock (CacheLock) if (Cache.TryGetValue((originalRate, targetRate), out var cached)) return cached;

@@ -480,6 +480,7 @@ builder.Services.AddSingleton<OllamaAdapter>();
 builder.Services.AddSingleton<OpenAIChatAdapter>();
 builder.Services.AddSingleton<AnthropicMessagesAdapter>();
 builder.Services.AddSingleton<AudioAdapter>();
+builder.Services.AddSingleton<OpenAIRealtimeAdapter>();
 // Responses API store: use Redis when TS_RESPONSES_STORE_REDIS_URL is set,
 // otherwise fall back to the bounded in-memory cache.
 string? responsesRedisUrl = Environment.GetEnvironmentVariable("TS_RESPONSES_STORE_REDIS_URL")?.Trim();
@@ -762,6 +763,7 @@ app.UseTensorSharpRequestLogging();
 // every protocol surface.
 app.UsePromptOverflowHandling();
 app.UseEmbeddingModelGuard();
+app.UseRealtimeWebSockets();
 // Serve the bundled static UI. GET / sends index.html too (see
 // HealthEndpoints), so a bare http://host:port/ opens the chat UI; the plain
 // liveness response moved to GET /health and still answers / on headless
@@ -803,6 +805,7 @@ app.MapOllamaEndpoints();
 app.MapOpenAIEndpoints();
 app.MapAnthropicEndpoints();
 app.MapAudioEndpoints();
+app.MapRealtimeEndpoints();
 app.MapLoraEndpoints();
 
 StartupTimeline.Lap("host: endpoints mapped");

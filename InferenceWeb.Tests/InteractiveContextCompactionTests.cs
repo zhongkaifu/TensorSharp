@@ -2,9 +2,12 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp.AgentHost.Skills;
 using TensorSharp;
 using TensorSharp.Cli;
 using TensorSharp.Models;
+using TensorSharp.Models.Architecture;
+using TensorSharp.Models.Audio;
 using TensorSharp.Server;
 
 namespace InferenceWeb.Tests;
@@ -91,6 +94,58 @@ public sealed class InteractiveContextCompactionTests : IDisposable
         Assert.True(Tokens(last) <= Window - MaxTokens, $"the last prompt is {Tokens(last)} tokens");
     }
 
+    /// <summary>A model made for spoken conversations has a prompt of its own in place of the skills, for as long as the user gives none
+    /// and asks for no skill.</summary>
+    [Fact]
+    public void AModelMadeForSpokenConversationsHasItsOwnPromptInPlaceOfSkills()
+    {
+        string skills = Directory.CreateTempSubdirectory("interactive-skills-").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(skills, "sums"));
+            File.WriteAllText(Path.Combine(skills, "sums", "SKILL.md"), "---\nname: sums\ndescription: Adds.\n---\n\n# Sums\n");
+            using var model = new SpokenModel(_path);
+            var renders = new List<List<ChatMessage>>();
+            var toolsOf = new Dictionary<string, int>();
+            Run(Session(model, renders, ContextCompactionMode.Drop, new SkillRegistry(new SkillRegistryOptions { Roots = [skills] }), toolsOf), model,
+                Turn(1), "/system Be brief.", Turn(2), "/system", Turn(3), "/skill sums", Turn(4), "/skill sums", Turn(5));
+
+            string System(int turn) => Assert.Single(TurnPrompt(renders, turn), message => message.Role == "system").Content;
+            foreach (int turn in new[] { 1, 3, 5 })
+            {
+                Assert.Equal("You are heard.", System(turn));
+                Assert.Equal(0, toolsOf[Turn(turn)]);
+            }
+            foreach (int turn in new[] { 2, 4 })
+            {
+                Assert.Contains("## Agent skills", System(turn), StringComparison.Ordinal);
+                Assert.True(toolsOf[Turn(turn)] > 0);
+            }
+            Assert.StartsWith("Be brief.\n\n", System(2), StringComparison.Ordinal);
+            Assert.DoesNotContain("You are heard.", System(4), StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(skills, recursive: true);
+        }
+    }
+
+    /// <summary>The model hears with a projector that <c>/mmproj</c> loads, and has that prompt from the next conversation on.</summary>
+    [Fact]
+    public void AnEarLoadedLaterBringsThatPromptWithIt()
+    {
+        using var early = new SpokenModel(_path) { Deaf = true };
+        var renders = new List<List<ChatMessage>>();
+        Run(Session(early, renders, ContextCompactionMode.Drop), early, $"/mmproj {_path}", Turn(1));
+        Assert.Equal(new[] { "You are heard.", Turn(1) }, TurnPrompt(renders, 1).Select(message => message.Content));
+
+        using var late = new SpokenModel(_path) { Deaf = true };
+        renders.Clear();
+        Run(Session(late, renders, ContextCompactionMode.Drop), late, Turn(1), $"/mmproj {_path}", Turn(2), "/reset", Turn(3));
+        foreach (int turn in new[] { 1, 2 }) Assert.DoesNotContain(TurnPrompt(renders, turn), message => message.Role == "system");
+        Assert.Equal(new[] { "You are heard.", Turn(3) }, TurnPrompt(renders, 3).Select(message => message.Content));
+    }
+
     [Fact]
     public void Drop_RemovesTheOldestTurnsWithoutAskingForASummary()
     {
@@ -136,12 +191,13 @@ public sealed class InteractiveContextCompactionTests : IDisposable
         Assert.Equal(Turn(1), TurnPrompt(renders, 2)[0].Content);
     }
 
-    private static InteractiveSession Session(ReplyModel model, List<List<ChatMessage>> renders, ContextCompactionMode mode)
+    private static InteractiveSession Session(ReplyModel model, List<List<ChatMessage>> renders, ContextCompactionMode mode, SkillRegistry skills = null,
+        Dictionary<string, int> toolsOf = null)
     {
         SamplingConfig sampling = SamplingConfig.Greedy;
         sampling.StopRepetition = false;   // the fake replies in one repeated token
-        return new(model, model.FilePath, BackendType.Cpu, null, new RecordingRenderer(renders), sampling,
-            null, enableThinking: false, maxTokens: MaxTokens, NullLogger.Instance)
+        return new(model, model.FilePath, BackendType.Cpu, null, new RecordingRenderer(renders, toolsOf), sampling,
+            null, enableThinking: false, maxTokens: MaxTokens, NullLogger.Instance, skillRegistry: skills)
         {
             PrefixCacheEnabled = false,
             ContextCompaction = new ContextCompactionOptions { Mode = mode },
@@ -173,8 +229,8 @@ public sealed class InteractiveContextCompactionTests : IDisposable
 
     private static int Tokens(List<ChatMessage> messages) => RecordingRenderer.Text(messages).Length;
 
-    /// <summary>The conversation's text after a fixed header; every render is recorded.</summary>
-    private sealed class RecordingRenderer(List<List<ChatMessage>> renders) : IPromptRenderer
+    /// <summary>The conversation's text after a fixed header; every render is recorded, and by its last message how many tools it had.</summary>
+    private sealed class RecordingRenderer(List<List<ChatMessage>> renders, Dictionary<string, int> toolsOf = null) : IPromptRenderer
     {
         public static string Text(List<ChatMessage> messages) =>
             "abcdefgh" + string.Join("\n", messages.Select(m => m.Content));
@@ -183,22 +239,25 @@ public sealed class InteractiveContextCompactionTests : IDisposable
             string architecture = null, List<ToolFunction> tools = null, bool enableThinking = false)
         {
             lock (renders)
+            {
                 renders.Add(messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList());
+                if (toolsOf != null) toolsOf[messages[^1].Content] = tools?.Count ?? 0;
+            }
             return Text(messages);
         }
     }
 
     /// <summary>Answers every prompt with <see cref="ReplyLength"/> o's and an end of turn, and
     /// counts the answers it finished.</summary>
-    private sealed class ReplyModel : ModelBase
+    private class ReplyModel : ModelBase
     {
         private int _replies;
         private int _run;
 
-        public ReplyModel(string path) : base(path, BackendType.Cpu)
+        public ReplyModel(string path, string architecture = "probe") : base(path, BackendType.Cpu)
         {
             FilePath = path;
-            Config = new ModelConfig { Architecture = "probe", VocabSize = 128, NumLayers = 1 };
+            Config = new ModelConfig { Architecture = architecture, VocabSize = 128, NumLayers = 1 };
             Tokenizer = new CharacterTokenizer();
             _maxContextLength = Window;
         }
@@ -224,6 +283,24 @@ public sealed class InteractiveContextCompactionTests : IDisposable
         }
 
         protected override void ResetKVCacheCore() { }
+    }
+
+    /// <summary>One made for spoken conversations, with a prompt for them, of a family that can be given tools.</summary>
+    private sealed class SpokenModel(string path) : ReplyModel(path, "qwen3"), ISpeechOutputModel, IAudioEncoderLoader
+    {
+        /// <summary>Its ear is not loaded.</summary>
+        public bool Deaf { get; set; }
+        public void LoadAudioEncoder(string mmProjPath) => Deaf = false;
+        public string SpokenReplySystemPrompt(string language) => Deaf ? null : "You are heard.";
+        public bool HasSpeechOutput => true;
+        public string SpeechOutputUnavailableReason => null;
+        public IReadOnlyList<string> SpeechVoices => ["one"];
+        public int SpeechSampleRate => 24000;
+        public bool IsSpeechVoice(string voice) => voice == "one";
+        public List<int> SpeechSynthesisPrompt(string text, string language, string voice) => [];
+        public string SpeechReplyInstruction(SpeechReplyOptions options) => "";
+        public int SpeechOpeningToken(SpeechReplyMode mode) => -1;
+        public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
     }
 
     private sealed class CharacterTokenizer : ITokenizer

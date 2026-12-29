@@ -1348,8 +1348,8 @@ namespace TensorSharp.Cli
 
             // Audio models: Whisper (--audio in, transcript out), Kokoro (--prompt in, speech
             // out) and ACE-Step (--prompt style tags and --lyrics in, a song out).
-            // --tts with a chat model that speaks (LFM3-Omni): its speech decoder is in the projector, which the chat
-            // routes below load; the TTS route returns before them, so it is loaded here.
+            // --tts with a chat model that speaks (LFM3-Omni, Sophon-Realtime): its speech decoder comes with the projector,
+            // which the chat routes below load; the TTS route returns before them, so it is loaded here.
             if (audioCli.Tts && mmProjPath != null && model is TensorSharp.Models.Audio.ISpeechOutputLoader)
             {
                 try
@@ -1851,8 +1851,10 @@ namespace TensorSharp.Cli
                     return;
                 }
                 audioPaths = new List<string> { audioPath };
+                // To a model of spoken conversations (Sophon-Realtime) a clip alone is what the user says.
                 if (!hasUserInput)
-                    rawText = "Listen to this audio and describe what you hear.";
+                    rawText = model is TensorSharp.Models.Audio.ISpokenTurnModel { JudgesSpokenTurns: true }
+                        ? string.Empty : "Listen to this audio and describe what you hear.";
                 _log.LogInformation(LogEventIds.UploadReceived,
                     "Audio input: {AudioPath} ({Bytes})",
                     LogContent.Of(audioPath), LoggingExtensions.FormatBytes(new FileInfo(audioPath).Length));
@@ -1878,6 +1880,10 @@ namespace TensorSharp.Cli
                 return;
             }
 
+            string spokenPrompt = string.IsNullOrWhiteSpace(systemPrompt)
+                ? SpokenPrompt(model, selectedSkills, codeRunner, tools, mcpHost, audioCli.Language) : null;
+            systemPrompt = spokenPrompt ?? systemPrompt;
+
             // Now that the model is loaded its context length is known, so the skills
             // block can be budgeted against it rather than against a guess, and the
             // family's ability to carry tool declarations can be consulted: Mistral 3
@@ -1898,7 +1904,7 @@ namespace TensorSharp.Cli
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
-            if (skillRegistry != null && audioCli.SpeechOut == null
+            if (skillRegistry != null && audioCli.SpeechOut == null && spokenPrompt == null
                 && (selectedSkills.Count > 0 || (skillOptions.Discovery && skillRegistry.Skills.Count > 0)))
             {
                 var skillCaps = SkillCapabilities.For(model.Config.Architecture);
@@ -2211,7 +2217,7 @@ namespace TensorSharp.Cli
                     inputTokens = model.MultimodalInjector.ProcessPromptTokens(history, inputTokens, requestId);
                     result = inference.Generate(inputTokens, turnMaxTokens, sampling ?? SamplingConfig.Greedy,
                         requestId: requestId, mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
-                        promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, enableThinking));
+                        promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, enableThinking, model.Config.ChatTemplate));
                 }
                 finally
                 {
@@ -2372,7 +2378,7 @@ namespace TensorSharp.Cli
                                 || !stopSampler.CheckStopSequences(model.Tokenizer.Decode(streamed)).shouldStop;
                         }, requestId: requestId, mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
                             sharedPrefixTokens: CliSharedPrefix.MatchingLength(sharedPrefix, inputTokens),
-                            promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, reqThinking));
+                            promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, reqThinking, model.Config.ChatTemplate));
                     }
                     finally
                     {
@@ -3287,6 +3293,14 @@ namespace TensorSharp.Cli
             }
         }
 
+        /// <summary>The prompt of a model made for spoken conversations (Sophon-Realtime), for a run or a chat without
+        /// <c>--system</c>, or null. The model calls no tool under it, so none is offered beside it, and one that asks for some
+        /// goes without it (as in the server's web chat).</summary>
+        internal static string SpokenPrompt(ModelBase model, IReadOnlyCollection<Skill> skills, ICodeRunner codeRunner, List<ToolFunction> tools,
+            TensorSharp.AgentHost.Mcp.McpToolHost mcp, string language)
+            => skills is { Count: > 0 } || codeRunner != null || tools is { Count: > 0 } || mcp is { HasTools: true }
+                ? null : (model as TensorSharp.Models.Audio.ISpeechOutputModel)?.SpokenReplySystemPrompt(language);
+
         /// <summary>The messages one single-shot round renders: the system turn, the user's
         /// request, and the assistant/tool exchanges earlier rounds produced.</summary>
         static List<ChatMessage> BuildInferenceMessages(string systemPrompt, string rawText,
@@ -3348,7 +3362,8 @@ namespace TensorSharp.Cli
         {
             // A spoken reply: the system prompt says how (voice, interleaving), as the server's pipeline adds it. A language
             // the model's speech modes do not speak (LFM3-Omni's speak English only) is spoken from the text reply instead,
-            // sentence by sentence, by its TTS prompt (the server's SpeechReplyPath.Synthesized).
+            // sentence by sentence, by its TTS prompt, and so is every reply of a model whose speech decoder reads text
+            // (the server's SpeechReplyPath.Synthesized and Streamed).
             var speaker = speech != null ? (TensorSharp.Models.Audio.ISpeechOutputModel)model : null;
             string speechLanguage = null;
             CliSpeechRequest synthesized = null;
@@ -3356,7 +3371,7 @@ namespace TensorSharp.Cli
             {
                 speechLanguage = string.IsNullOrWhiteSpace(speech.Options.Language)
                     ? speaker.SpeechLanguageOf(rawText, null) : speech.Options.Language.Trim();
-                if (speaker.SpeechReplyPathFor(speechLanguage) == TensorSharp.Models.Audio.SpeechReplyPath.Synthesized)
+                if (speaker.SpeechReplyPathFor(speechLanguage) != TensorSharp.Models.Audio.SpeechReplyPath.Direct)
                 {
                     synthesized = speech;
                     speech = null;
@@ -3442,7 +3457,7 @@ namespace TensorSharp.Cli
                 var result = inference.Generate(inputTokens, maxTokens, cfg, Emit,
                     requestId: requestId, mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
                     sharedPrefixTokens: CliSharedPrefix.MatchingLength(sharedPrefix, inputTokens),
-                    promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, enableThinking),
+                    promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, enableThinking, model.Config.ChatTemplate),
                     stepDriver: speechDriver);
                 if (speechDriver != null)
                 {
@@ -3492,15 +3507,24 @@ namespace TensorSharp.Cli
         /// <summary>
         /// A reply spoken from its text (<see cref="TensorSharp.Models.Audio.SpeechReplyPath.Synthesized"/>): each sentence of
         /// the reply's speakable text (<see cref="TensorSharp.Models.Audio.SpeechTextSegmenter"/>) by the model's TTS prompt, in
-        /// the sentence's language, written as one WAV to the request's path.
+        /// the sentence's language, written as one WAV to the request's path. A speech decoder that reads the text itself
+        /// (<see cref="TensorSharp.Models.Audio.SpeechReplyPath.Streamed"/>) gets it whole.
         /// </summary>
         static void SpeakReply(ModelBase model, string text, string language, CliSpeechRequest speech)
         {
             var tts = (TensorSharp.Models.Audio.ISpeechSynthesisModel)model;
             var speaker = (TensorSharp.Models.Audio.ISpeechOutputModel)model;
-            var segmenter = new TensorSharp.Models.Audio.SpeechTextSegmenter();
-            var pieces = new List<string>(segmenter.Append(text ?? string.Empty));
-            pieces.AddRange(segmenter.Flush());
+            var pieces = new List<string>();
+            if (speaker.SpeechReplyPathFor(language) == TensorSharp.Models.Audio.SpeechReplyPath.Streamed)
+            {
+                if (!string.IsNullOrWhiteSpace(text)) pieces.Add(text);
+            }
+            else
+            {
+                var segmenter = new TensorSharp.Models.Audio.SpeechTextSegmenter();
+                pieces.AddRange(segmenter.Append(text ?? string.Empty));
+                pieces.AddRange(segmenter.Flush());
+            }
             var clock = Stopwatch.StartNew();
             double firstAudioMs = -1;
             var pcm = new List<float>();
@@ -3524,11 +3548,11 @@ namespace TensorSharp.Cli
             double seconds = pcm.Count / (double)rate;
             double rtf = seconds / Math.Max(1e-9, clock.Elapsed.TotalSeconds);
             _log.LogInformation(LogEventIds.ChatCompleted,
-                "cli.speech wrote {Seconds:F2}s of speech ({Pieces} sentences spoken by the TTS prompt, language {Language}) to {Path}; " +
+                "cli.speech wrote {Seconds:F2}s of speech (from the reply's text in {Pieces} pieces, language {Language}) to {Path}; " +
                 "first audio after {FirstAudioMs:F0} ms of synthesis, {Rtf:F1}x real time", seconds, pieces.Count, language, speech.OutputPath,
                 firstAudioMs, rtf);
-            Console.WriteLine($"Wrote {seconds:F2}s of speech to {speech.OutputPath} ({pieces.Count} sentences spoken in " +
-                $"{language}; {rtf:F1}x real time)");
+            Console.WriteLine($"Wrote {seconds:F2}s of speech to {speech.OutputPath} ({(language == null ? "spoken from its text" : $"{pieces.Count} sentences spoken in {language}")}; " +
+                $"first audio after {firstAudioMs:F0} ms, {rtf:F1}x real time)");
         }
 
         /// <summary>Why the speech flags cannot apply to this run (null: they can, or none is set): --speech-out needs a
@@ -3545,7 +3569,7 @@ namespace TensorSharp.Cli
                 return null;
             }
             if (model is not TensorSharp.Models.Audio.ISpeechOutputModel speaker)
-                return $"--speech-out needs a chat model that speaks (LFM3-Omni with its mmproj); the loaded model ({model.Config?.Architecture}) does not.";
+                return $"--speech-out needs a chat model that speaks (LFM3-Omni or Sophon-Realtime with its --mmproj); the loaded model ({model.Config?.Architecture}) does not.";
             if (!speaker.HasSpeechOutput)
                 return $"--speech-out: {speaker.SpeechOutputUnavailableReason}";
             if (audio.Voice != null && !speaker.IsSpeechVoice(audio.Voice))

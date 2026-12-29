@@ -234,6 +234,40 @@ public sealed class SpokenReplyLanguageTests
             => Lfm3SpeechPrompt.SpeaksRepliesIn(language) ? SpeechReplyPath.Direct : SpeechReplyPath.Synthesized;
     }
 
+    /// <summary>The prompt that a model speaks with is for a conversation without one of its own.</summary>
+    [Fact]
+    public void ASpokenConversationHasTheModelsPromptUnlessItHasItsOwn()
+    {
+        var speaker = new PromptedSpeaker();
+        var bare = new List<ChatMessage> { new() { Role = "user", Content = "你好" } };
+        List<ChatMessage> prompted = ChatGenerationPipeline.WithSpokenSystemPrompt(bare, speaker, "zh");
+        Assert.Equal(new[] { "system: Speak zh.", "user: 你好" }, prompted.Select(m => $"{m.Role}: {m.Content}"));
+        Assert.Single(bare);
+
+        foreach (string role in new[] { "system", "developer" })
+        {
+            var own = new List<ChatMessage> { new() { Role = role, Content = "Be brief." }, new() { Role = "user", Content = "Hi" } };
+            Assert.Same(own, ChatGenerationPipeline.WithSpokenSystemPrompt(own, speaker, "en"));
+        }
+        Assert.Same(bare, ChatGenerationPipeline.WithSpokenSystemPrompt(bare, new PlainSpeaker(), "zh"));
+        Assert.Same(bare, ChatGenerationPipeline.WithSpokenSystemPrompt(bare, null, "zh"));
+        Assert.Null(ChatGenerationPipeline.WithSpokenSystemPrompt(null, speaker, "zh"));
+    }
+
+    private sealed class PromptedSpeaker : ISpeechOutputModel
+    {
+        public bool HasSpeechOutput => true;
+        public string SpeechOutputUnavailableReason => null;
+        public IReadOnlyList<string> SpeechVoices => new[] { "a" };
+        public int SpeechSampleRate => 24000;
+        public bool IsSpeechVoice(string voice) => voice == "a";
+        public List<int> SpeechSynthesisPrompt(string text, string language, string voice) => new();
+        public string SpeechReplyInstruction(SpeechReplyOptions options) => "";
+        public int SpeechOpeningToken(SpeechReplyMode mode) => -1;
+        public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
+        public string SpokenReplySystemPrompt(string language) => $"Speak {language}.";
+    }
+
     [Fact]
     public void AModelThatSaysNothingSpeaksEveryLanguageDirectly()
     {
@@ -318,8 +352,8 @@ public sealed class SpokenReplyLanguageTests
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var spokenFirst = new List<ChatStreamUpdate>();
         List<ChatStreamUpdate> all = new();
-        await foreach (ChatStreamUpdate u in ChatGenerationPipeline.SpeakTextReplyAsync(ct => TextReply(ReplyPieces, ct, gate: gate), tts.Speak,
-                           new SpeechTextSegmenter(firstPieceMinChars: 0), stats, CancellationToken.None))
+        await foreach (ChatStreamUpdate u in ChatGenerationPipeline.SpeakTextReplyAsync(ct => TextReply(ReplyPieces, ct, gate: gate),
+                           ct => new ReplySpeaker(tts.Speak, new SpeechTextSegmenter(firstPieceMinChars: 0), ct), stats, CancellationToken.None))
         {
             all.Add(u);
             if (u.Audio != null && all.Count(x => x.Audio != null) == 2) gate.TrySetResult();
@@ -351,8 +385,8 @@ public sealed class SpokenReplyLanguageTests
     {
         var tts = new Tts();
         var ex = await Assert.ThrowsAsync<NotSupportedException>(() => Drain(ChatGenerationPipeline.SpeakTextReplyAsync(
-            ct => TextReply(ReplyPieces, ct, failFirst: new NotSupportedException("no speech decoder")), tts.Speak,
-            new SpeechTextSegmenter(), null, CancellationToken.None)));
+            ct => TextReply(ReplyPieces, ct, failFirst: new NotSupportedException("no speech decoder")),
+            ct => new ReplySpeaker(tts.Speak, new SpeechTextSegmenter(), ct), null, CancellationToken.None)));
         Assert.Equal("no speech decoder", ex.Message);
         Assert.Empty(tts.Calls);
     }
@@ -362,7 +396,7 @@ public sealed class SpokenReplyLanguageTests
     {
         var tts = new Tts { FailOn = new InvalidOperationException("engine error") };
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(ChatGenerationPipeline.SpeakTextReplyAsync(
-            ct => TextReply(ReplyPieces, ct), tts.Speak, new SpeechTextSegmenter(), null, CancellationToken.None)));
+            ct => TextReply(ReplyPieces, ct), ct => new ReplySpeaker(tts.Speak, new SpeechTextSegmenter(), ct), null, CancellationToken.None)));
         Assert.Equal("engine error", ex.Message);
     }
 
@@ -370,8 +404,8 @@ public sealed class SpokenReplyLanguageTests
     public async Task AConsumerThatStopsReadingStopsTheSpeech()
     {
         var tts = new Tts { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
-        await using (IAsyncEnumerator<ChatStreamUpdate> e = ChatGenerationPipeline.SpeakTextReplyAsync(ct => TextReply(ReplyPieces, ct), tts.Speak,
-                         new SpeechTextSegmenter(firstPieceMinChars: 0), null, CancellationToken.None).GetAsyncEnumerator())
+        await using (IAsyncEnumerator<ChatStreamUpdate> e = ChatGenerationPipeline.SpeakTextReplyAsync(ct => TextReply(ReplyPieces, ct),
+                         ct => new ReplySpeaker(tts.Speak, new SpeechTextSegmenter(firstPieceMinChars: 0), ct), null, CancellationToken.None).GetAsyncEnumerator())
         {
             Assert.True(await e.MoveNextAsync());
             Assert.Equal(ReplyPieces[0], e.Current.Piece);
@@ -387,8 +421,8 @@ public sealed class SpokenReplyLanguageTests
     {
         using var cts = new CancellationTokenSource();
         var tts = new Tts { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
-        var task = Drain(ChatGenerationPipeline.SpeakTextReplyAsync(ct => TextReply(ReplyPieces, ct), tts.Speak,
-            new SpeechTextSegmenter(firstPieceMinChars: 0), null, cts.Token));
+        var task = Drain(ChatGenerationPipeline.SpeakTextReplyAsync(ct => TextReply(ReplyPieces, ct),
+            ct => new ReplySpeaker(tts.Speak, new SpeechTextSegmenter(firstPieceMinChars: 0), ct), null, cts.Token));
         for (int i = 0; i < 200 && tts.Calls.Count == 0; i++) await Task.Delay(10);
         cts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);

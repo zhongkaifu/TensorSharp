@@ -33,8 +33,14 @@ namespace TensorSharp.Models
     /// (<see cref="IReplyTokenPolicy"/>), as HF's generate does.</item>
     /// </list>
     /// </summary>
-    public partial class Lfm3RuntimeModel : ISpeechOutputModel, ISpeechSynthesisModel, IReplyTokenPolicy, ISpeechOutputLoader
+    public partial class Lfm3RuntimeModel : ISpeechOutputModel, ISpeechSynthesisModel, ISpeechTranscribingModel, IReplyTokenPolicy, ISpeechOutputLoader
     {
+        (string System, string Text) ISpeechTranscribingModel.TranscriptionPrompt(string language) => (Lfm3AudioPrompt.AsrSystemPrompt(language), "");
+
+        IReadOnlyList<string> ISpeechTranscribingModel.LanguagesAnsweredFromWords => Lfm3AudioPrompt.LanguagesAnsweredFromWords;
+
+        IReadOnlyList<string> ISpeechTranscribingModel.LanguagesToName => Lfm3AudioPrompt.LanguagesToName;
+
         /// <summary>llama.cpp's default frame limit of a TTS reply (40.96 s).</summary>
         public const int DefaultSpeechFrames = 512;
 
@@ -119,6 +125,20 @@ namespace TensorSharp.Models
             Console.WriteLine($"  Speech output: depthformer ({config.DepthLayers} layers) + LiquidCodec ({config.CodecLayers} layers) from {_speechSource}, " +
                 $"{(_speech.Weights.QuantizedBytes + _speech.Weights.DenseBytes) / (1024.0 * 1024):F0} MB of weights + {_speech.HostBytes / (1024.0 * 1024):F0} MB " +
                 $"of host rows, voices {string.Join("/", Lfm3SpeechPrompt.Voices)}, {config.SampleRate} Hz, in {clock.Elapsed.TotalSeconds:F1} s");
+            // As the audio tower's (LoadAudioEncoder).
+            Lfm3SpeechOutput speech = _speech;
+            if (DefersMediaWarmUps) AddMediaWarmUp(() => { if (ReferenceEquals(_speech, speech)) WarmUpSpeech(); });
+        }
+
+        private void WarmUpSpeech()
+        {
+            Lfm3CodecStream codec = RentCodec();
+            try { _speech.WarmUp(codec); }
+            finally
+            {
+                codec.Reset();
+                ReturnCodec(codec);
+            }
         }
 
         /// <summary>Tests: a speech output over synthetic networks (its hidden width this LM's) and control tokens of a

@@ -92,6 +92,8 @@ public sealed class WebUiSpokenReplyTests : IDisposable
         public int DrivenReplies;
         public override string Architecture => Arch;
         public override ISpeechOutputModel SpeechOutputModel => Speaker;
+        public override ISpokenTurnModel SpokenTurnModel => Judge;
+        public ISpokenTurnModel Judge { get; init; }
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> ChatStreamWithSkillsAsync(ChatSession session,
             List<ChatMessage> history, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken,
@@ -399,5 +401,24 @@ public sealed class WebUiSpokenReplyTests : IDisposable
         JsonElement text = JsonSerializer.SerializeToElement(Build(new TextService()).Chat.GetModels()).GetProperty("speechOutput");
         Assert.False(text.GetProperty("available").GetBoolean());
         Assert.Contains("(qwen35) has no speech output", text.GetProperty("reason").GetString(), StringComparison.Ordinal);
+    }
+
+    private sealed class TurnJudge : ISpokenTurnModel
+    {
+        public bool JudgesSpokenTurns => true;
+        public SpokenTurnPolicy SpokenTurnPolicy => new();
+        public SpokenTurnQuestion AskAboutSpokenTurn(string language, string lastReply) => throw new NotSupportedException();
+        public bool HearsItsOwnReplies => true;
+        public string InterruptedReplyMark => "";
+    }
+
+    /// <summary>To a model of spoken conversations a recording is what the user says; to any other it is something to be asked about.</summary>
+    [Fact]
+    public void ModelsSayWhetherARecordingIsATurn()
+    {
+        bool Takes(ModelService model) => JsonSerializer.SerializeToElement(Build(model).Chat.GetModels()).GetProperty("spokenTurns").GetBoolean();
+        Assert.True(Takes(new SpeakingService { Judge = new TurnJudge() }));
+        Assert.False(Takes(new SpeakingService()));
+        Assert.False(Takes(new TextService()));
     }
 }

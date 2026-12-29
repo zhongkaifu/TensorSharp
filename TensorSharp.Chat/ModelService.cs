@@ -729,6 +729,20 @@ namespace TensorSharp.Server
         /// </summary>
         public int ModelContextTokens => _lifecycle.Model?.Config?.DeclaredContextLength ?? 0;
 
+        /// <summary>The most tokens a conversation and the reply to it can have between them: the window the model runs with, or
+        /// what the engine's K/V cache holds where that is less. 0 when nothing is loaded.</summary>
+        internal int ConversationTokens
+        {
+            get
+            {
+                ModelBase? model = Model;
+                if (model == null || _engineHost.TryGetEngine() is not { } engine) return 0;
+                var pool = engine.PoolStats;
+                long cache = (long)pool.totalBlocks * pool.blockSize;
+                return (int)Math.Min(cache, model.MaxContextLength > 0 ? model.MaxContextLength : int.MaxValue);
+            }
+        }
+
         /// <summary>Approve optional knowledge expansion against the real rendered
         /// text prompt, preserving the requested reply budget. Media expansion needs
         /// GPU preparation and therefore stays on the ordinary retrieval path.</summary>
@@ -941,6 +955,12 @@ namespace TensorSharp.Server
                 session, history, maxTokens, cancellationToken, samplingConfig, enableThinking, speech, lora);
         }
 
+        /// <summary>A reply in a live conversation (<see cref="TensorSharp.Server.Realtime.RealtimeSession"/>).</summary>
+        internal virtual IAsyncEnumerable<ChatStreamUpdate>
+            LiveReplyStreamAsync(ChatSession session, TensorSharp.Server.Realtime.RealtimeReplyRequest request, int maxTokens,
+                SamplingConfig sampling, CancellationToken cancellationToken)
+            => _generation.LiveReplyStreamAsync(session, request, maxTokens, sampling, cancellationToken);
+
         /// <summary>
         /// Speech synthesis by the loaded model's TTS prompt on the engine (a speaking LLM: LFM3-Omni), batched with every
         /// other request: updates carry the PCM as each frame is decoded, then a terminal update with the counts.
@@ -956,6 +976,32 @@ namespace TensorSharp.Server
 
         /// <summary>The loaded model speaks through the engine now (an LLM with its speech decoder loaded).</summary>
         public bool HasSpeechOutput => SpeechOutputModel is { HasSpeechOutput: true };
+
+        /// <summary>The loaded model when it can judge whether its user has finished speaking, else null.</summary>
+        public virtual TensorSharp.Models.Audio.ISpokenTurnModel SpokenTurnModel
+            => _lifecycle.Model is TensorSharp.Models.Audio.ISpokenTurnModel { JudgesSpokenTurns: true } judge ? judge : null;
+
+        /// <summary>What the loaded model (<see cref="SpokenTurnModel"/>) makes of the user's turn, having heard
+        /// <paramref name="clipPath"/> after it said <paramref name="lastReply"/>.</summary>
+        internal virtual System.Threading.Tasks.Task<TensorSharp.Models.Audio.SpokenTurnState>
+            JudgeSpokenTurnAsync(string clipPath, string language, string lastReply, CancellationToken cancellationToken)
+            => _generation.JudgeSpokenTurnAsync(clipPath, language, lastReply, cancellationToken);
+
+        /// <summary>The language (a code) that is spoken in <paramref name="clipPath"/>, or null: nothing tells it for certain
+        /// (<see cref="ChatGenerationPipeline.LanguageOfSpeechAsync"/>).</summary>
+        internal virtual System.Threading.Tasks.Task<string?> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
+            => _generation.LanguageOfSpeechAsync(clipPath, cancellationToken);
+
+        /// <summary>What is said in <paramref name="clipPath"/>, as the loaded model writes it down
+        /// (<see cref="TensorSharp.Models.Audio.ISpeechTranscribingModel"/>).</summary>
+        internal virtual IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, CancellationToken cancellationToken)
+            => _generation.WriteDownSpeechAsync(clipPath, language, maxTokens, cancellationToken);
+
+        /// <summary>What is said in a clip of speech whose language is not known, the likeliest words first
+        /// (<see cref="ChatGenerationPipeline.HearSpeechAsync"/>).</summary>
+        internal virtual System.Threading.Tasks.Task<IReadOnlyList<TensorSharp.Models.Audio.SpeechWriting>>
+            HearSpeechAsync(string clipPath, double margin, int maxTokens, CancellationToken cancellationToken)
+            => _generation.HearSpeechAsync(clipPath, margin, maxTokens, cancellationToken);
 
         /// <summary>True when the loaded model is a DiffusionGemma block-diffusion model, which is
         /// generated via an iterative denoising sampler instead of the autoregressive engine.</summary>

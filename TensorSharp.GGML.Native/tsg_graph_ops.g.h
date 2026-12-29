@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "341c508de427cdf9";
+constexpr const char* kHash = "d63e0cc83f9c1a7a";
 
 enum TsgGraphOp : int
 {
@@ -86,6 +86,7 @@ enum TsgGraphOp : int
     OP_HC_POST = 79,                // srcs: x, residual, post, [comb]
     OP_QUANT_ROUND = 80,            // ip: mode
     OP_POOL_MAX_1D = 81,            // srcs: x, [pins]; ip: block
+    OP_SNAKE = 82,                  // srcs: x, alpha, inverse_beta
 };
 
 struct OpSignature
@@ -170,6 +171,7 @@ inline const OpSignature* signature(int op)
     case OP_HC_POST: { static const OpSignature s{ "HcPost", 3, 4, 0, 0, 0, 0 }; return &s; }
     case OP_QUANT_ROUND: { static const OpSignature s{ "QuantRound", 1, 1, 1, 1, 0, 0 }; return &s; }
     case OP_POOL_MAX_1D: { static const OpSignature s{ "PoolMax1d", 1, 2, 1, 1, 0, 0 }; return &s; }
+    case OP_SNAKE: { static const OpSignature s{ "Snake", 3, 3, 0, 0, 0, 0 }; return &s; }
     default: return nullptr;
     }
 }
@@ -519,6 +521,11 @@ namespace pool_max_1d {
 constexpr int SRC_X = 0;
 constexpr int SRC_PINS = 1;
 constexpr int IP_BLOCK = 0;
+}
+namespace snake {
+constexpr int SRC_X = 0;
+constexpr int SRC_ALPHA = 1;
+constexpr int SRC_INVERSE_BETA = 2;
 }
 } // namespace slots
 

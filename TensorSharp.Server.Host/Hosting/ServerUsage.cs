@@ -93,8 +93,9 @@ namespace TensorSharp.Server.Host.Hosting
                 new OptionHelp("--mmproj <path|none>",
                     "Multimodal projector: an mmproj GGUF, or - for the Gemma 4 family - a HuggingFace " +
                     ".safetensors shard holding the vision tower, for checkpoints published without an mmproj " +
-                    "(diffusiongemma-26B-A4B-it). A bare filename is resolved next to the model; 'none' disables " +
-                    "it. Requires --model. Default: none — pass the matching projector explicitly.",
+                    "(diffusiongemma-26B-A4B-it), or Sophon-Realtime's ear (ear/ear.safetensors, which speaks with the " +
+                    "talker/ and voices/ folders beside it). A bare filename is resolved next to the model; 'none' disables " +
+                    "it. An omni model with its projector also holds live spoken conversations on /v1/realtime. Requires --model. Default: none — pass the matching projector explicitly.",
                     "--mmproj mmproj-gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp(TensorSharp.Runtime.ChatTemplateFile.Flag + " <path>",
                     "Jinja chat template file that replaces the model's GGUF template (tokenizer.chat_template), as " +
@@ -467,7 +468,7 @@ namespace TensorSharp.Server.Host.Hosting
                     "its file name without the extension; one that does not load is logged and skipped. POST /v1/loras " +
                     "may load more, but only files inside this directory, named relative to it, and at most 32 adapters " +
                     "are held at once. Without it POST /v1/loras answers 403. A request selects an adapter with \"lora\"; " +
-                    "only nemotron_h, mistral3, hunyuan-dense and qwen35 / qwen35moe (Qwen 3.5, 3.6 and 3.8) on a single device apply them. Keep the directory " +
+                    "only nemotron_h, mistral3, hunyuan-dense, qwen3 and qwen35 / qwen35moe (Qwen 3.5, 3.6 and 3.8) on a single device apply them. Keep the directory " +
                     "writable only by the operator. Env: TS_LORAS_DIR. Default: none.",
                     "--loras-dir /srv/loras"),
             }),

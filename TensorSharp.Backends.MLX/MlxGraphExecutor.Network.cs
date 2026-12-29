@@ -36,6 +36,31 @@ namespace TensorSharp.MLX
             }
         }
 
+        /// <summary>x + b sin(a x)^2 with MLX's sine (its broadcasting is the op's: a and b have x's rank or fewer axes).</summary>
+        protected override Tensor Snake(Tensor x, Tensor alpha, Tensor inverseBeta, RunState run)
+        {
+            if (!OnDeviceF32(x, alpha, inverseBeta) || alpha.DimensionCount > x.DimensionCount || inverseBeta.DimensionCount > x.DimensionCount)
+                return base.Snake(x, alpha, inverseBeta, run);
+            CheckSnake(Ne(x), Ne(alpha), Ne(inverseBeta));
+            var arrays = new MlxNative.MlxArray[8];
+            try
+            {
+                arrays[0] = View(x);
+                arrays[1] = View(alpha);
+                arrays[2] = View(inverseBeta);
+                arrays[3] = MlxNative.Binary(MlxNative.MlxBinaryOp.Mul, arrays[0], arrays[1]);
+                arrays[4] = MlxNative.Unary(MlxNative.MlxUnaryOp.Sin, arrays[3]);
+                arrays[5] = MlxNative.Binary(MlxNative.MlxBinaryOp.Mul, arrays[4], arrays[4]);
+                arrays[6] = MlxNative.Binary(MlxNative.MlxBinaryOp.Mul, arrays[5], arrays[2]);
+                arrays[7] = MlxNative.Binary(MlxNative.MlxBinaryOp.Add, arrays[0], arrays[6]);
+                return Wrap(arrays[7], x.Sizes);
+            }
+            finally
+            {
+                foreach (var a in arrays) MlxNative.FreeArray(a);
+            }
+        }
+
         /// <summary>The depthwise conv as MLX's conv2d with one group a channel: x [N, H, W, C] is NHWC as it lies, the kernel
         /// [C, KH, KW] is the [C_out, KH, KW, 1] weight.</summary>
         protected override Tensor DepthwiseConv2d(Tensor x, Tensor kernel, int s0, int s1, int p0, int p1, int d0, int d1)

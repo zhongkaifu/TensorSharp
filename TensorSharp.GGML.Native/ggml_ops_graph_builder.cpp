@@ -813,6 +813,61 @@ namespace
         }
     }
 
+    // GraphOp.Snake on ggml-cpu: x + b sin(a x)^2 over the rows' disjoint spans, a and b repeated over x (upstream's CPU sine is
+    // one libm call a value). sin^2 has period pi, so the reduction to [-pi/2, pi/2] needs no sign, and the loop vectorizes;
+    // the polynomial's sin^2 is within 3e-7 of the function for |a x| up to 1000, past which libm's takes over.
+    static void snake_f32(ggml_tensor* dst, const ggml_tensor* x, const ggml_tensor* a, const ggml_tensor* b, int ith, int nth, void*)
+    {
+        const std::int64_t cols = x->ne[0], rows = ggml_nrows(x);
+        // Rows of samples are few and long, rows of channels many and short: the threads share out values either way.
+        const std::int64_t count = cols * rows, begin = count * ith / nth, end = count * (ith + 1) / nth;
+        auto row_of = [](const ggml_tensor* t, std::int64_t i1, std::int64_t i2, std::int64_t i3) {
+            return reinterpret_cast<const float*>(static_cast<const char*>(t->data) + (i1 % t->ne[1]) * t->nb[1] + (i2 % t->ne[2]) * t->nb[2]
+                                                  + (i3 % t->ne[3]) * t->nb[3]);
+        };
+        constexpr std::int64_t span = 256;
+        float av[span], bv[span], s2[span];
+        for (std::int64_t at = begin; at < end;)
+        {
+            const std::int64_t row = at / cols, col = at % cols;
+            const std::int64_t n = std::min({ span, cols - col, end - at });
+            const std::int64_t i1 = row % x->ne[1], i2 = (row / x->ne[1]) % x->ne[2], i3 = row / (x->ne[1] * x->ne[2]);
+            const float* xs = row_of(x, i1, i2, i3) + col;
+            const float* as = row_of(a, i1, i2, i3);
+            const float* bs = row_of(b, i1, i2, i3);
+            float* ys = static_cast<float*>(dst->data) + at;
+            float widest = 0.0f;
+            for (std::int64_t i = 0; i < n; ++i)
+            {
+                av[i] = (a->ne[0] == 1 ? as[0] : as[col + i]) * xs[i];
+                bv[i] = b->ne[0] == 1 ? bs[0] : bs[col + i];
+                widest = std::max(widest, std::fabs(av[i]));
+            }
+            if (widest <= 1000.0f)
+            {
+                for (std::int64_t i = 0; i < n; ++i)
+                {
+                    const float turns = std::nearbyint(av[i] * 0.31830987334251404f);
+                    const float r = ((av[i] - turns * 3.140625f) - turns * 0.0009675025939941406f) - turns * 1.5099580252808664e-07f;
+                    const float r2 = r * r;
+                    const float u = ((2.6348145638621645e-06f * r2 - 0.00019822761532850564f) * r2 + 0.008333242498338223f) * r2 - 0.1666666567325592f;
+                    const float s = r + r * r2 * u;
+                    s2[i] = s * s;
+                }
+            }
+            else
+            {
+                for (std::int64_t i = 0; i < n; ++i)
+                {
+                    const float s = std::sin(av[i]);
+                    s2[i] = s * s;
+                }
+            }
+            for (std::int64_t i = 0; i < n; ++i) ys[i] = xs[i] + s2[i] * bv[i];
+            at += n;
+        }
+    }
+
     // Whether this graph's run executes the DiT offload's nodes (tsg::h3_fused_node and the rotated INT8 kinds: GGML_OP_CUSTOM
     // nodes that only tsg::dit_offload_compute knows) and applies the offload's wide routes. A graph run alone does
     // (TSGgml_GraphRun). A ranked run (TSGgml_GraphRunRanked) hands each rank's graph to ggml's own backend, or to the fused-op
@@ -3172,12 +3227,15 @@ namespace
                         + std::to_string(src(0)->ne[0]) + ", " + std::to_string(src(0)->ne[1]) + ", " + std::to_string(src(0)->ne[2]) + ", "
                         + std::to_string(src(0)->ne[3]) + "] to " + extents + " (" + std::to_string(count) + ")");
             }
+            // Values the IR knows as packed may be a strided view here: OP_TOP_K's picks for several rows, the first columns of
+            // their argsort. ggml's reshape would end the process.
+            ggml_tensor* x = ggml_is_contiguous(src(0)) ? src(0) : ggml_cont(ctx, src(0));
             switch (nip)
             {
-            case 1: return ggml_reshape_1d(ctx, src(0), ip[0]);
-            case 2: return ggml_reshape_2d(ctx, src(0), ip[0], ip[1]);
-            case 3: return ggml_reshape_3d(ctx, src(0), ip[0], ip[1], ip[2]);
-            case 4: return ggml_reshape_4d(ctx, src(0), ip[0], ip[1], ip[2], ip[3]);
+            case 1: return ggml_reshape_1d(ctx, x, ip[0]);
+            case 2: return ggml_reshape_2d(ctx, x, ip[0], ip[1]);
+            case 3: return ggml_reshape_3d(ctx, x, ip[0], ip[1], ip[2]);
+            case 4: return ggml_reshape_4d(ctx, x, ip[0], ip[1], ip[2], ip[3]);
             default: throw std::runtime_error("graph builder: reshape needs 1-4 extents");
             }
         }
@@ -3657,6 +3715,20 @@ namespace
         case OP_HC_PRE: need(2); return build_hc_pre(g, src(0), src(1));
         case OP_HC_POST: need(3); return build_hc_post(g, src(0), src(1), src(2), src(slots::hc_post::SRC_COMB));
         case OP_QUANT_ROUND: need(1); return build_quant_round(g, src(0), static_cast<int>(ipar(slots::quant_round::IP_MODE, 0)));
+        case OP_SNAKE:
+        {
+            need(3);
+            ggml_tensor* x = src(0);
+            ggml_tensor* a = src(1);
+            ggml_tensor* b = src(2);
+            if (g_backend_type == BACKEND_TYPE_CPU && x->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                ggml_can_repeat(a, x) && ggml_can_repeat(b, x) && a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float))
+                return ggml_map_custom3(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), a, b, snake_f32, GGML_N_TASKS_MAX, nullptr);
+            // ggml-cuda, ggml-metal and ggml-vulkan fuse this chain into their snake kernel for channels of samples (x [T, C], a
+            // and b [1, C]); rows of channels run it as five elementwise kernels.
+            ggml_tensor* sine = ggml_sin(ctx, ggml_mul(ctx, x, a));
+            return ggml_add(ctx, x, ggml_mul(ctx, ggml_sqr(ctx, sine), b));
+        }
         case OP_POOL_MAX_1D:
             need(1);
             return build_pool_max_1d(g, src(0), src(slots::pool_max_1d::SRC_PINS), ipar(slots::pool_max_1d::IP_BLOCK, 0));

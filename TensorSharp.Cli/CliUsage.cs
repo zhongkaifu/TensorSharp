@@ -311,7 +311,8 @@ namespace TensorSharp.Cli
                     "to 16) calls them <Picture 1>, <Picture 2>, ... Default: none.",
                     "--image photo.jpg"),
                 new OptionHelp("--audio <file>",
-                    "Audio input for an audio-capable model (e.g. Gemma 4). Default: none.",
+                    "Audio input for an audio-capable model (Gemma 4, LFM3-Omni, Sophon-Realtime, ...). Without --input " +
+                    "the clip is described; Sophon-Realtime answers what is said in it. Default: none.",
                     "--audio speech.wav"),
                 new OptionHelp("--video <file>",
                     "Video input: frames are extracted and fed to the vision encoder. Default: none.",
@@ -320,14 +321,17 @@ namespace TensorSharp.Cli
                     "Multimodal projector (vision/audio encoder) that pairs with the model: an mmproj GGUF, or " +
                     "- for the Gemma 4 family - a HuggingFace .safetensors shard holding the vision tower, for " +
                     "checkpoints published without an mmproj (diffusiongemma-26B-A4B-it); a shard is never " +
-                    "auto-detected, so name it here. 'none' loads no projector and skips the lookup below. " +
+                    "auto-detected, so name it here. Sophon-Realtime's is its ear (ear/ear.safetensors); it speaks " +
+                    "with the talker/ and voices/ folders beside that one. 'none' loads no projector and skips " +
+                    "the lookup below. " +
                     "Default: when --image, --audio or --video is given, looked up next to the model by the " +
                     "architecture's own file names - Gemma 4: gemma-4-mmproj-F16.gguf; Qwen 3.5 family: " +
                     "Qwen3.5-mmproj-F16.gguf, or for Bonsai2 Ternary-Bonsai-2-27B-mmproj-BF16.gguf or " +
                     "Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf; Muse-Glimmer: *mmproj*Muse*Glimmer*.gguf; " +
                     "GLM-5.x and Qwen 3.8 Flash Next: " +
                     "*mmproj*.gguf; Mistral 3: mistral3-mmproj.gguf or *mmproj*istral*.gguf; Nemotron-H: " +
-                    "*Nemotron*mmproj*.gguf or *mmproj*Nemotron*.gguf; DeepSeek V4.1: deepseek41.vision.gguf. " +
+                    "*Nemotron*mmproj*.gguf or *mmproj*Nemotron*.gguf; DeepSeek V4.1: deepseek41.vision.gguf; " +
+                    "Sophon-Realtime: ear/ear.safetensors. " +
                     "Pass it explicitly for anything else.",
                     "--mmproj mmproj-gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp(ChatTemplateFile.Flag + " <path>",
@@ -339,18 +343,18 @@ namespace TensorSharp.Cli
                     "family's. Default: the GGUF's template.",
                     ChatTemplateFile.Flag + " chat_template.jinja"),
             }),
-            ("Speech output (TTS models; LFM3-Omni speaking through its mmproj)", new[]
+            ("Speech output (TTS models; LFM3-Omni and Sophon-Realtime with their --mmproj)", new[]
             {
                 new OptionHelp("--tts",
                     "Speak --prompt (or --input) with the model's text-to-speech and write the WAV to --output " +
                     "(default speech.wav). A dedicated TTS model (Kokoro) always synthesizes; a chat model that also " +
-                    "speaks (LFM3-Omni with its mmproj) synthesizes only with --tts - without it the prompt is a chat " +
-                    "turn. LFM3-Omni renders the GGUF's \"tts\" template (as llama-tts), speaks 80 ms frames until its " +
-                    "end-of-speech frame (at most 512 frames), and takes --voice, --language, --seed and " +
-                    "--speech-temperature. Default: off.",
+                    "speaks (LFM3-Omni, Sophon-Realtime) synthesizes only with --tts - without it the prompt is a chat " +
+                    "turn. LFM3-Omni renders the GGUF's \"tts\" template (as llama-tts) and speaks 80 ms frames until its " +
+                    "end-of-speech frame (at most 512 frames); Sophon-Realtime's talker reads the text itself. Both take " +
+                    "--voice, --language, --seed and --speech-temperature. Default: off.",
                     "--tts --prompt \"Hello there.\" --voice male --output hello.wav"),
                 new OptionHelp("--speech-out <file>",
-                    "A single-prompt chat reply is also spoken (LFM3-Omni with its mmproj): its speech is written to " +
+                    "A single-prompt chat reply is also spoken (LFM3-Omni, Sophon-Realtime): its speech is written to " +
                     "this WAV file (24 kHz mono 16-bit) and its text - the speech's transcript - printed as usual. " +
                     "Refused for a model without speech output, the interactive chat, JSONL batches, benchmarks, and " +
                     "with selected skills, --code-exec or --tools (discovered skills are not offered to it). Default: none " +
@@ -361,25 +365,28 @@ namespace TensorSharp.Cli
                     "12 frames of 80 ms; the text is the transcript; the system prompt gets \"Respond with " +
                     "interleaved text and audio.\"), audio = speech only (no transcript). LFM3-Omni speaks both in " +
                     "English only: a reply in another language (--language) is its text reply spoken by its TTS. " +
+                    "Sophon-Realtime speaks its text as it writes it, whatever the mode. " +
                     "Needs --speech-out. Default: interleaved.",
                     "--speech-out reply.wav --speech-mode audio"),
                 new OptionHelp("--speech-temperature <t>",
                     "Temperature of the speech codes of --tts or --speech-out (0 = argmax). The text slots keep " +
                     "--temperature. Range: 0 or more. Default: the model's (LFM3-Omni: 0.4, with repetition penalty " +
-                    "1.2 over 64 frames).",
+                    "1.2 over 64 frames; Sophon-Realtime: 0.7).",
                     "--speech-temperature 0.6"),
                 new OptionHelp("--voice <name>",
-                    "Voice of the speech: a Kokoro voice (zf_xiaoxiao, af_heart, ...), or female / male for " +
-                    "LFM3-Omni (case-insensitive; the voice is named in the system prompt). Default: the model's first " +
-                    "(LFM3-Omni: female).",
+                    "Voice of the speech: a Kokoro voice (zf_xiaoxiao, af_heart, ...), female / male for LFM3-Omni " +
+                    "(the voice is named in the system prompt), or chelsie / brand for Sophon-Realtime (the files of its " +
+                    "voices/ folder). Case does not matter. Default: the model's first (LFM3-Omni: female; " +
+                    "Sophon-Realtime: chelsie).",
                     "--voice male"),
                 new OptionHelp("--language <code>",
                     "Language of the speech (--tts, --speech-out) or of the audio to transcribe (Whisper). LFM3-Omni " +
                     "speaks ar, da, de, el, en (en-us), en-gb, es, fi, fr, he, it, ja, ko, nl, pl, pt, sv, tr, zh; its " +
                     "interleaved and audio modes speak English only, so a --speech-out reply in another language is " +
-                    "generated as text and spoken sentence by sentence by its TTS. Default for LFM3-Omni: the language " +
-                    "the text is written in (Chinese characters zh, kana ja, Hangul ko, Arabic, Hebrew, Greek; Latin " +
-                    "letters en); detected for Whisper.",
+                    "generated as text and spoken sentence by sentence by its TTS. Sophon-Realtime speaks zh and en (its " +
+                    "voices' languages; the talker also knows de, es, fr, it, ja, ko, pt and ru). Default for both: the " +
+                    "language the text is written in (Chinese characters zh, kana ja, Hangul ko, Arabic, Hebrew, Greek; " +
+                    "Latin letters en); detected for Whisper.",
                     "--language zh"),
             }),
             ("Compute backend and GPUs", new[]

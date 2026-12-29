@@ -167,6 +167,8 @@ public sealed class NetworkGraphTests
         ["rmsnorm"] = RmsNorm,
         ["layernorm"] = LayerNorm,
         ["gelu_erf"] = GeluErf,
+        ["snake_rows_of_channels"] = c => Snake(c, channelsInnermost: true),
+        ["snake_channels_of_samples"] = c => Snake(c, channelsInnermost: false),
         ["silu_sigmoid_swiglu"] = SiluSigmoidSwiglu,
         ["unary_squared"] = UnarySquared,
         ["residual_scale_broadcast"] = ResidualScaleBroadcast,
@@ -191,6 +193,9 @@ public sealed class NetworkGraphTests
         ["head_gate"] = HeadGate,
         ["get_rows"] = GetRows,
         ["slice_tail_sum_rows"] = SliceTailSumRows,
+        ["top_k_rows_picked"] = c => TopKRows(c, columns: 2048, rows: 3, k: 50),
+        ["top_k_rows_picked_narrow"] = c => TopKRows(c, columns: 96, rows: 4, k: 7),
+        ["top_1_rows_picked"] = c => TopKRows(c, columns: 2048, rows: 3, k: 1),
         ["mini_network"] = MiniNetwork,
     };
 
@@ -325,6 +330,34 @@ public sealed class NetworkGraphTests
         for (int i = 0; i < x.Length; i++)
             Assert.True(Math.Abs(actual[i] - expected[i]) <= 2e-6 + 1e-6 * Math.Abs(expected[i]),
                 $"{c.Lane} gelu_erf({x[i]}) = {actual[i]}, expected {expected[i]}");
+    }
+
+    /// <summary>x + b sin(a x)^2, the two parameters per channel, for rows of channels ([C, T], a and b [C]) and for channels of
+    /// samples ([T, C], a and b [1, C]: the layout ggml's GPU backends fuse), more values than one thread's share and arguments
+    /// past the range the CPU kernel's polynomial covers.</summary>
+    private static void Snake(LaneContext c, bool channelsInnermost)
+    {
+        var rng = new Random(41);
+        const int Channels = 24, Samples = 1500;
+        float[] alpha = Rand(rng, Channels).Select(v => MathF.Exp(v)).ToArray(), inverse = Rand(rng, Channels).Select(v => MathF.Exp(v)).ToArray();
+        long[] ne = channelsInnermost ? [Channels, Samples] : [Samples, Channels];
+        long[] parameters = channelsInnermost ? [Channels] : [1, Channels];
+        c.Weights.AddF32("alpha", alpha, parameters);
+        c.Weights.AddF32("inverse", inverse, parameters);
+        float[] x = Rand(rng, Channels * Samples).Select(v => v * 6).ToArray();
+        x[5] = 900f;
+        x[7] = -2500f;
+        float[] actual = c.Run(b => b.Snake(b.Input(x, ne), b.Weight("alpha"), b.Weight("inverse")));
+        Assert.Equal(x.Length, actual.Length);
+        for (int i = 0; i < x.Length; i++)
+        {
+            int channel = channelsInnermost ? i % Channels : i / Samples;
+            double sine = Math.Sin((double)alpha[channel] * x[i]), expected = x[i] + inverse[channel] * sine * sine;
+            // The product a x is rounded to binary32 before the sine: its half ulp moves sin^2 by as much.
+            double argument = Math.Abs((double)alpha[channel] * x[i]);
+            double tol = 1e-5 + 2e-6 * Math.Abs(expected) + inverse[channel] * argument * 1.2e-6;
+            Assert.True(Math.Abs(actual[i] - expected) <= tol, $"{c.Lane} snake({x[i]}, {alpha[channel]}, {inverse[channel]}) = {actual[i]}, expected {expected}");
+        }
     }
 
     private static void SiluSigmoidSwiglu(LaneContext c)
@@ -624,6 +657,26 @@ public sealed class NetworkGraphTests
         float[] table = c.Weights.ReadF32("table");
         AssertClose(ids.SelectMany(i => table.Skip(i * width).Take(width)).ToArray(), outputs[0], 1e-6, "get_rows q8_0");
         AssertClose(ids.SelectMany(i => dense.Skip(i * width).Take(width)).ToArray(), outputs[1], 0, "get_rows f32");
+    }
+
+    /// <summary>The columns of every row's k largest values, reshaped to one list and gathered through a table - Sophon's
+    /// code predictor picking several replies' codes in one graph. ggml's sort answers with a view as wide as the row: read
+    /// or reshaped as if it were packed, every row past the first would be another row's.</summary>
+    private static void TopKRows(LaneContext c, int columns, int rows, int k)
+    {
+        var rng = new Random(43);
+        // Distinct values (a shuffled ladder), so the order has one answer on every backend.
+        float[] x = Enumerable.Range(0, rows).SelectMany(_ => Enumerable.Range(0, columns).OrderBy(_ => rng.Next()).Select(v => v * 0.01f - 3f)).ToArray();
+        c.Weights.AddF32("identity", Enumerable.Range(0, columns).Select(v => (float)v).ToArray(), 1, columns);
+        float[] actual = c.Run(b =>
+        {
+            NetValue ids = b.Op(GraphOp.TopK, stackalloc[] { b.Input(x, columns, rows) }, stackalloc long[] { k, rows }, stackalloc long[] { k },
+                format: GraphFormat.I32);
+            return b.GetRows(b.Weight("identity"), b.Reshape(ids, (long)k * rows));
+        });
+        float[] expected = Enumerable.Range(0, rows)
+            .SelectMany(r => Enumerable.Range(0, columns).OrderByDescending(i => x[r * columns + i]).Take(k).Select(i => (float)i)).ToArray();
+        Assert.Equal(expected, actual);
     }
 
     private static void SliceTailSumRows(LaneContext c)

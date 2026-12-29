@@ -491,6 +491,9 @@ namespace TensorSharp.Chat
                 // option only when `available`, and `reason` says why not (a model that does not
                 // speak, or LFM3-Omni without the projector that carries its speech decoder).
                 speechOutput = SpeechOutputCapability(),
+                // A model of spoken conversations (Sophon-Realtime): a recording sent without words is what
+                // the user says, and the pages put no question about it beside it.
+                spokenTurns = _svc.IsLoaded && _svc.SpokenTurnModel != null,
                 // The reasoning-effort levels the loaded model offers (ReasoningEffortSupport), for the
                 // pages' effort pickers; null when a level changes nothing on it.
                 reasoningEffort = ReasoningEffortCapability(),
@@ -3344,9 +3347,22 @@ namespace TensorSharp.Chat
                 ? RequestWorkspaceLease.Acquire(_workspaces, _codeRunner, _svc.Architecture)
                 : null;
             workspace ??= workspaceLease?.Workspace;
-            var skillPlan = SkillRequestPlan.Create(
+
+            // A model made for spoken conversations was tuned with a prompt of its own, which the pages do not give it. Behind the
+            // skills and tools alone, 6,000 tokens of English, Sophon-Realtime answered every second Chinese question in English
+            // and gave another model's name as its own. With the prompt it does neither, but it calls no tool either, so it gets
+            // the prompt in their place, unless the chat asks for some or holds a file that only a tool can open. The same for
+            // spoken and typed turns, as everything here.
+            bool wantsTools = SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery)
+                || _options.DefaultSkills.Count > 0 || uiTools is { Count: > 0 } || body.TryGetProperty("studio", out _)
+                || codeInputFiles.Any(file => UploadContentPolicy.Classify(Path.GetExtension(file.SourcePath)) is "document" or "image");
+            List<ChatMessage> sent = messages;
+            string spokenPrompt = wantsTools ? null : ChatGenerationPipeline.SpokenSystemPrompt(sent, _svc.SpeechOutputModel, speech?.Language);
+            if (spokenPrompt != null) messages = ChatGenerationPipeline.AsSpokenConversation(sent, _svc.SpeechOutputModel, speech?.Language);
+            IReadOnlyList<string> unknownSkills = Array.Empty<string>();
+            var skillPlan = spokenPrompt != null ? null : SkillRequestPlan.Create(
                 _skills, requestedSkills, requestedDiscovery, uiTools,
-                _svc.Architecture, _svc.ContextTokens, _options, out var unknownSkills, codeRunner: _codeRunner,
+                _svc.Architecture, _svc.ContextTokens, _options, out unknownSkills, codeRunner: _codeRunner,
                 codeInputFiles: codeInputFiles,
                 workspace: workspace,
                 captureProducedFiles: ScriptFileCapture(),
@@ -3543,6 +3559,10 @@ namespace TensorSharp.Chat
 
             // Every refusal is behind us: this request is going to stream.
             OnChatRequest?.Invoke(chatSession.Id, body);
+
+            if (spokenPrompt != null)
+                messages = await ChatGenerationPipeline.WithLanguageNoteAsync(messages, sent, _svc.SpeechOutputModel, speech?.Language, _svc.LanguageOfSpeechAsync,
+                    webUiLogger, cancellationToken);
 
             var sw = Stopwatch.StartNew();
             int tokenCount = 0;
@@ -3994,13 +4014,7 @@ namespace TensorSharp.Chat
             webUiLogger.LogInformation(LogEventIds.ChatStarted,
                 "/api/chat spoken turn from its text: session={SessionId} voice={Voice} language={Language}",
                 chatSession.Id, options.Voice ?? "(default)", language ?? "(default)");
-            var replySpeaker = new ReplySpeaker(
-                (piece, index, ct) => _svc.SpeechSynthesisStreamAsync(piece, new TensorSharp.Models.Audio.SpeechSynthesisOptions
-                {
-                    Voice = options.Voice,
-                    Language = speaker.SpeechLanguageOf(piece, language),
-                }, ct),
-                new TensorSharp.Models.Audio.SpeechTextSegmenter(), cancellationToken, SpeechMaxLeadSeconds);
+            ReplySpeaker replySpeaker = ReplySpeaker.For(speaker, options, language, _svc.SpeechSynthesisStreamAsync, cancellationToken, SpeechMaxLeadSeconds);
             return new WebUiSpokenTurn(replySpeaker, language);
         }
 

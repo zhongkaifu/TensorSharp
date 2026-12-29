@@ -217,7 +217,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --video clip
 # Audio inference (Gemma 4)
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --audio speech.wav --backend ggml_metal
 
-# Speech output (LFM3-Omni with its mmproj; see "Speech output (LFM3-Omni)" below).
+# Speech output (LFM3-Omni with its mmproj, Sophon-Realtime with its ear; see "Speech output" below).
 # --tts speaks --prompt with the GGUF's "tts" template (as llama-tts does) and writes --output;
 # --speech-out speaks a chat reply too (--speech-mode interleaved|audio, --voice female|male,
 # --language, --seed, --speech-temperature).
@@ -225,6 +225,9 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf 
     --backend ggml_metal --tts --prompt "Hello there, nice to meet you." --voice male --language en --output hello.wav
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Omni-2B-Q8_0.gguf \
     --backend ggml_metal --input question.txt --speech-out reply.wav --speech-mode interleaved --voice female
+# A spoken question answered aloud: without --input the clip is the user's turn.
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-4b-flash.json \
+    --audio question.wav --speech-out reply.wav
 
 # PDF document input: born-digital PDFs are text-extracted and inlined into the
 # prompt; scanned PDFs become page images and need a vision model (--mmproj or a
@@ -901,7 +904,7 @@ of quietly losing a setting.
 | `--width <px>` / `--height <px>` | Default Qwen-Image-2.1 output size for an image request that names neither a size nor an area (the Web UI sends none); a request that sets its own width/height or target area keeps its own geometry. The default needs both values. A side that is not a multiple of 32 is rounded down to one (never below 32) with a one-time `[qwen-image] WARNING`; with only one side given, or an unparsable or negative value, the default is ignored with a one-time warning and the automatic size (a 2048×2048 area; 1024×1024 on the `cpu` backend) stays. A Qwen-Image server also warns at startup in either case; nothing is refused. A width/height set in the request itself must still be a positive multiple of 32. Env: `TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT`. They are also aliases of `--video-width` / `--video-height`. LTX 2.5 video defaults to 1024×1024 output with both sides positive multiples of 64; see its two-stage recipe below. |
 | `--lora <path>` / `--lora-scale <f>` / `--lora-config <path>` | LoRA plug-ins for the hosted Qwen-Image-2.1, MiniMax-H3 (FL2VA), MiniMax-H3-Image or Wan model, same spelling and binding rules as on the CLI (repeat `--lora` to stack Qwen-Image-2.1 plug-ins; scale and config bind to the preceding `--lora`). The files are checked at startup, and a plug-in the startup model does not take is refused there, before the plug-in downloads (a model a `--config` still has to download is checked right after that download); a model loaded later runs without plug-ins it does not take and logs a warning naming them. The startup log lists the set (`LoRA plug-ins (Qwen-Image-2.1 / MiniMax-H3): ...`). On Qwen-Image-2.1 the set applies to every image request, and a request's `steps` / `cfg` still override a plug-in's sampling recipe. A MiniMax-H3 Turbo plug-in applies to every clip and locks `--video-steps` and a request's `steps`, `flowShift` and `sampler` to its recipe. On MiniMax-H3-Image the set applies to every picture, a speed adapter locks a request's `steps` and `cfg`, and a request's `loras` list replaces the set before its picture runs. See [Qwen-Image-2.1 LoRA plug-ins](#qwen-image-21-lora-plug-ins), [MiniMax-H3 Turbo plug-ins](#minimax-h3-turbo-plug-ins) and [MiniMax-H3-Image LoRA plug-ins](#minimax-h3-image-lora-plug-ins). |
 | `--qwen-image-lora` / `--offload-cpu` | **Removed and rejected at startup, including as config-file keys.** Both served only the earlier Qwen-Image-Edit pipeline. `--qwen-image-lora` is replaced by `--lora` above; `--offload-cpu` has no replacement, because Qwen-Image-2.1 keeps its DiT weights resident. |
-| `--loras-dir <dir>` | Directory of text-model LoRA adapters, chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (only `nemotron_h`, `mistral3`, `hunyuan-dense` and `qwen35` / `qwen35moe` (Qwen 3.5, 3.6 and 3.8) on a single device apply them; anything else is a 400). An adapter is a llama.cpp GGUF adapter (`.gguf`, from `convert_lora_to_gguf.py`) or a `.safetensors` file whose tensors are named `<tensor>.lora_a` / `<tensor>.lora_b` after the base GGUF's tensors; a PEFT adapter as trained (`base_model.model...lora_A.weight` names) is refused with a pointer to that converter. Every adapter at the top level is loaded at startup, after the model, under its file name without the extension; one that does not load is logged with the reason and skipped. `POST /v1/loras` may load more, but only files inside this directory, named relative to it (an absolute path only when it is inside), and at most 32 adapters are held at once (409 beyond that). **Without it, `POST /v1/loras` answers 403**: earlier builds loaded any path the server could read. Keep the directory writable only by the operator. Not with `--embeddings`. Env: `TS_LORAS_DIR` (the flag wins). See [API_EXAMPLES](TensorSharp.Server.Host/API_EXAMPLES.md#text-model-lora-adapters-lora-v1loras). |
+| `--loras-dir <dir>` | Directory of text-model LoRA adapters, chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (only `nemotron_h`, `mistral3`, `hunyuan-dense`, `qwen3` and `qwen35` / `qwen35moe` (Qwen 3.5, 3.6 and 3.8) on a single device apply them; anything else is a 400). An adapter is a llama.cpp GGUF adapter (`.gguf`, from `convert_lora_to_gguf.py`) or a `.safetensors` file whose tensors are named `<tensor>.lora_a` / `<tensor>.lora_b` after the base GGUF's tensors; a PEFT adapter as trained (`base_model.model...lora_A.weight` names) is refused with a pointer to that converter. Every adapter at the top level is loaded at startup, after the model, under its file name without the extension; one that does not load is logged with the reason and skipped. `POST /v1/loras` may load more, but only files inside this directory, named relative to it (an absolute path only when it is inside), and at most 32 adapters are held at once (409 beyond that). **Without it, `POST /v1/loras` answers 403**: earlier builds loaded any path the server could read. Keep the directory writable only by the operator. Not with `--embeddings`. Env: `TS_LORAS_DIR` (the flag wins). See [API_EXAMPLES](TensorSharp.Server.Host/API_EXAMPLES.md#text-model-lora-adapters-lora-v1loras). |
 | `--temperature <f>` | Sampling temperature (`0` = greedy) |
 | `--top-k <N>` | Top-K filtering (`0` = disabled) |
 | `--top-p <f>` | Nucleus sampling threshold (`1.0` = disabled) |
@@ -3258,7 +3261,13 @@ phases, Studio jobs, model loads and the logs of one request.
   ([how to run them](eng/telemetry/README.md)). Both write their evidence to the git-ignored
   `docs/validation/`.
 
-## Speech output (LFM3-Omni)
+<a id="speech-output-lfm3-omni"></a>
+## Speech output
+
+Two chat models speak: LFM3-Omni and [Sophon-Realtime](#sophon-realtime). The routes and options are the same for both;
+how the speech is made differs. Both hold [live conversations](#live-conversations) too.
+
+### LFM3-Omni
 
 LFM3-Omni speaks when its mmproj is loaded (`--mmproj mmproj-LFM3-Omni-2B-*.gguf`: the `a.gen.*` depthformer
 and LiquidCodec decoder). A spoken reply runs on the same continuous-batching engine as text: each 80 ms frame
@@ -3273,8 +3282,8 @@ row (no LM head when no request of the step needs logits), so speech and text re
 | CLI `--voice female\|male`, `--language CODE`, `--seed N` | The voice and language named in the system prompt (default language: the one the text is written in, see below); the speech sampler's seed. |
 | `POST /v1/audio/speech` | `input`, `voice` (`female`/`male`; anything else, OpenAI's default `alloy` included, is a 400 listing the voices), `language` (default: the language `input` is written in), `response_format` `wav`/`pcm`/`pcm16`, `stream: true` (chunked; a WAV stream starts with an unknown-length header) or `stream_format: "audio"`/`"sse"`, `seed`, `temperature`, `max_frames`. `speed` other than 1 is a 400. |
 | `POST /v1/chat/completions`, `POST /v1/responses` | `"modalities": ["text","audio"]` (interleaved: the text is the transcript; the conversational mode) or `["audio"]` (speech only, opened with `<|audio_start|>`: LFM3-Omni then reads the user's message aloud rather than answering, as in llama.cpp), with `"audio": {"voice": "female", "format": "wav"\|"pcm16"}` (TensorSharp also reads `language`, `seed`, `temperature` there). Non-streaming: `message.audio = {id, expires_at, data, transcript}`; streaming (pcm16 only): `delta.audio` `id`, then `transcript` and `data` pieces in order, then `expires_at`. Sending the reply back as `{"role":"assistant","audio":{"id":...}}` renders it as its transcript for an hour. On chat completions a spoken request may carry `tools`, reasoning (`think`), skills and knowledge: it is the text completion with its content spoken (see *A spoken turn is a text turn* below); a reply with `tool_calls` carries them, and `message.audio` of its content if it has any. `response_format` with audio is a 400. Responses with audio still refuses `tools`, reasoning, skills and knowledge (a 400). |
-| `GET /v1/models` | A model that speaks lists `"capabilities": ["chat","audio_output"]` and its voices. |
-| `POST /api/chat` (the Web UI, TensorAgent) | `"speech": true` or `{"voice": ..., "language": ...}`: the request's turn as it runs without speech (reasoning, skills, tools, code execution, knowledge, sub-agents, every round, with the same frames), its answer spoken as it is written, the speech in `audio` frames (base64 PCM16 at `sampleRate`) between the others, and a `done` frame with `audioId`, `audioUrl` (the whole turn's WAV under `/uploads/`) and `audioSeconds`. `GET /api/models` reports `speechOutput: {available, voices, reason}`; the pages show a **Speak replies** switch only when it is available, play the reply as it arrives, and keep a player and a download. See [API_EXAMPLES.md → Spoken replies](TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech-lfm3-omni). |
+| `GET /v1/models` | A model that speaks lists `"audio_output"` among its `capabilities`, and its voices; one that can hold a live conversation lists `"realtime"` and `audio.realtime_route`. |
+| `POST /api/chat` (the Web UI, TensorAgent) | `"speech": true` or `{"voice": ..., "language": ...}`: the request's turn as it runs without speech (reasoning, skills, tools, code execution, knowledge, sub-agents, every round, with the same frames), its answer spoken as it is written, the speech in `audio` frames (base64 PCM16 at `sampleRate`) between the others, and a `done` frame with `audioId`, `audioUrl` (the whole turn's WAV under `/uploads/`) and `audioSeconds`. `GET /api/models` reports `speechOutput: {available, voices, reason}`; the pages show a **Speak replies** switch only when it is available, play the reply as it arrives, and keep a player and a download. See [API_EXAMPLES.md → Spoken replies](TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech). |
 
 **Languages.** LFM3-Omni's interleaved and audio modes speak English only; its TTS speaks all of ar, da, de, el,
 en (en-us, en-gb), es, fi, fr, he, it, ja, ko, nl, pl, pt, sv, tr and zh. A spoken reply's language is the request's
@@ -3320,6 +3329,39 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
   -d '{"model":"LFM3-Omni-2B-Q4_K_M","messages":[{"role":"user","content":"What is the capital of France?"}],
        "modalities":["text","audio"],"audio":{"voice":"female","format":"wav"}}'
 ```
+
+### Sophon-Realtime
+
+Sophon-Realtime-4B-Flash speaks with a decoder of its own beside the text model (the *talker*), which reads the reply's
+text while the model writes it. Load the encoder as the projector (`--mmproj ear.safetensors`); the talker, its codec
+and the voices are found beside it. The [preset](config/sophon-realtime-4b-flash.json) downloads them all. The routes
+and options above apply, with these differences:
+
+- The voices are `chelsie` (the default) and `brand`, the languages Chinese and English. The speech's temperature is 0.7
+  unless `--speech-temperature` or `temperature` says otherwise.
+- Every spoken reply is a text reply that is spoken as it is written, so `modalities` `["audio"]` gives a transcript
+  as well, and `--speech-mode` changes nothing.
+- A recording without words is the user's turn, which the model answers: in the CLI without `--input` (`--audio question.wav`), and in
+  the Web UI and TensorAgent.
+- Chats in the Web UI, TensorAgent and the CLI give it the project's own system prompt in place of their skills and tools,
+  unless the chat asks for some ([why](docs/models/sophon-realtime.md#run-it)).
+
+Files, quality and speed: [docs/models/sophon-realtime.md](docs/models/sophon-realtime.md).
+
+### Live conversations
+
+`TensorSharp.Server.Host` holds spoken conversations on the WebSocket `/v1/realtime`, OpenAI's Realtime protocol: the
+client streams the microphone, and the server finds the user's turns, answers them aloud and stops when the user talks
+over it. It needs no option, only a model that hears speech, loaded with its encoder (Gemma 4 too, which answers in text):
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # Chinese, English
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
+```
+
+OpenAI's SDKs and Microsoft.Extensions.AI's `IRealtimeClient` connect to `ws://localhost:5000/v1/realtime` (their
+endpoint is `http://localhost:5000/v1`). Programs in C# and Python, the session's fields and the differences from
+OpenAI's service: [API_EXAMPLES.md → Live conversations](TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime).
 
 ## HTTP APIs
 
@@ -3405,7 +3447,7 @@ curl -X POST http://localhost:5000/v1/responses \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "input": "Name three prime numbers.", "max_output_tokens": 128}'
 
 # Text-LoRA adapters (server started with --loras-dir /srv/loras; nemotron_h,
-# mistral3, hunyuan-dense and qwen35 only). POST loads a file from that directory, given
+# mistral3, hunyuan-dense, qwen3 and qwen35 only). POST loads a file from that directory, given
 # relative to it (403 without --loras-dir); "lora" then picks it for one request.
 curl -X POST http://localhost:5000/v1/loras \
   -H "Content-Type: application/json" \

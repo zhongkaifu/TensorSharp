@@ -31,6 +31,7 @@
 | Mistral 3 | `mistral3`（以及标为 `llama` 的 Mistral Small 3.x 文件） | 稠密文本 + 图像对话，YaRN 校正 RoPE 与 Pixtral 视觉编码器 | [models/mistral3_zh-cn.md](models/mistral3_zh-cn.md) | [models/mistral3.md](models/mistral3.md) |
 | Hunyuan Dense | `hunyuan-dense` | 腾讯的稠密 Hunyuan 解码器，例如 Hy-MT2 系列；仅文本，不支持工具调用与思维链；多 GPU 与批处理由共享解码运行时提供 | [models/hunyuan-dense_zh-cn.md](models/hunyuan-dense_zh-cn.md) | [models/hunyuan-dense.md](models/hunyuan-dense.md) |
 | LFM3 / LFM3-Omni | `lfm3` | Liquid 的 LFM3-1.7B（推理、Qwen3-Coder XML 工具调用）与 LFM3-Omni-2B（借助投影器输入图像、视频与音频）；配置与 TensorAgent 条目已固定版本；聊天协议与 llama.cpp 逐字节一致 | [models/lfm3_zh-cn.md](models/lfm3_zh-cn.md) | [models/lfm3.md](models/lfm3.md) |
+| Sophon-Realtime | `qwen3` | Sophon-Realtime-4B-Flash：通过 `/v1/realtime` 进行中文与英文语音对话；由模型自己判断一轮是否结束，边写边说；配置与 TensorAgent 条目已固定版本 | [models/sophon-realtime_zh-cn.md](models/sophon-realtime_zh-cn.md) | [models/sophon-realtime.md](models/sophon-realtime.md) |
 | Raon-1 nano | `raon1nano` | 纯文本 RDA/MLA 混合架构，运行于 CPU 与 GGML。加载器跳过 MTP 文件中的 NextN 权重。 | [models/raon_zh-cn.md](models/raon_zh-cn.md) | [models/raon.md](models/raon.md) |
 | Inkling 2 Mini | `inkling2`, `inkling2_loop` | 循环 MoE，单设备运行，支持思考、工具调用与静态图片。 | [models/inkling2_zh-cn.md](models/inkling2_zh-cn.md) | [models/inkling2.md](models/inkling2.md) |
 | Muse-Glimmer | `muse-glimmer`、`muse_glimmer` | 文本和图像对话，支持思考与 ATEM 工具调用。1.5 版新增视频输入、四档思考等级及配套的 DFlash2 草稿模型。 | [models/muse-glimmer_zh-cn.md](models/muse-glimmer_zh-cn.md) | [models/muse-glimmer.md](models/muse-glimmer.md) |

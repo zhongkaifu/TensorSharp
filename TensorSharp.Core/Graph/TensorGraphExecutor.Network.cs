@@ -9,12 +9,13 @@
 #nullable disable
 using System;
 using System.Collections.Generic;
+using System.Numerics.Tensors;
 
 namespace TensorSharp.Graph
 {
     /// <summary>
     /// The ops non-decoder networks (vision towers, audio encoders, small speech decoders) add to the interpreter:
-    /// ggml_norm, the exact GELU, a depthwise 2-D convolution and ggml's VISION 2-D rotary. Each has a reference here
+    /// ggml_norm, the exact GELU, Snake, a depthwise 2-D convolution and ggml's VISION 2-D rotary. Each has a reference here
     /// built from the backend's generic ops (the direct CUDA executor runs these, PTX unchanged); a backend with a
     /// kernel of its own overrides it.
     /// </summary>
@@ -101,6 +102,67 @@ namespace TensorSharp.Graph
             Ops.Sub(r, r, poly);
             Ops.Mul(r, r, 0.5f);
             return r;
+        }
+
+        /// <summary>
+        /// <see cref="GraphOp.Snake"/>, x + b sin(a x)^2, of contiguous F32 tensors: <paramref name="alpha"/> and
+        /// <paramref name="inverseBeta"/> (of one shape) repeat over <paramref name="x"/> along each axis. Default: on the host.
+        /// </summary>
+        protected virtual unsafe Tensor Snake(Tensor x, Tensor alpha, Tensor inverseBeta, RunState run)
+        {
+            long[] nx = Ne(x), na = Ne(alpha);
+            CheckSnake(nx, na, Ne(inverseBeta));
+            float[] xv = HostFloats(x, run), av = HostFloats(alpha, run), bv = HostFloats(inverseBeta, run);
+            var yv = new float[xv.Length];
+            fixed (float* xp = xv, ap = av, bp = bv, yp = yv) SnakeRows(xp, nx, ap, bp, na, yp);
+            var tensor = new Tensor(Allocator, DType.Float32, x.Sizes);
+            tensor.SetElementsAsFloat(yv);
+            return tensor;
+        }
+
+        /// <summary>Refuses parameters that do not repeat over x.</summary>
+        protected static void CheckSnake(long[] x, long[] alpha, long[] inverseBeta)
+        {
+            for (int i = 0; i < 4; i++)
+                if ((alpha[i] != 1 && alpha[i] != x[i]) || inverseBeta[i] != alpha[i])
+                    throw new NotSupportedException(
+                        $"Snake: x [{string.Join(",", x)}] with alpha [{string.Join(",", alpha)}] and inverse beta [{string.Join(",", inverseBeta)}]");
+        }
+
+        /// <summary>y = x + b sin(a x)^2 over contiguous rows, the parameters' extents <paramref name="na"/> 1 or x's.</summary>
+        protected static unsafe void SnakeRows(float* x, long[] nx, float* a, float* b, long[] na, float* y)
+        {
+            const int Span = 1024;
+            long cols = nx[0], count = cols * nx[1] * nx[2] * nx[3];
+            // Whole rows of channels, or spans of a long row of samples.
+            long chunk = Math.Max(1, (1L << 14) / Span) * Span, chunks = (count + chunk - 1) / chunk;
+            long xa = (long)x, aa = (long)a, ba = (long)b, ya = (long)y;
+
+            void Chunk(long index)
+            {
+                Span<float> t = stackalloc float[Span];
+                for (long at = index * chunk, end = Math.Min(count, (index + 1) * chunk); at < end;)
+                {
+                    long row = at / cols, col = at % cols;
+                    int n = (int)Math.Min(Span, Math.Min(cols - col, end - at));
+                    long i1 = row % nx[1], i2 = row / nx[1] % nx[2], i3 = row / (nx[1] * nx[2]);
+                    long parameters = na[0] * (i1 % na[1] + na[1] * (i2 % na[2] + na[2] * (i3 % na[3])));
+                    var xs = new ReadOnlySpan<float>((float*)xa + at, n);
+                    var ys = new Span<float>((float*)ya + at, n);
+                    Span<float> s = t[..n];
+                    float* ap = (float*)aa + parameters, bp = (float*)ba + parameters;
+                    if (na[0] == 1) TensorPrimitives.Multiply(xs, ap[0], s);
+                    else TensorPrimitives.Multiply(xs, new ReadOnlySpan<float>(ap + col, n), s);
+                    TensorPrimitives.Sin(s, s);
+                    TensorPrimitives.Multiply(s, s, s);
+                    if (na[0] == 1) TensorPrimitives.MultiplyAdd(s, bp[0], xs, ys);
+                    else TensorPrimitives.MultiplyAdd(s, new ReadOnlySpan<float>(bp + col, n), xs, ys);
+                    at += n;
+                }
+            }
+
+            if (chunks > 1) System.Threading.Tasks.Parallel.For(0L, chunks, Chunk);
+            else if (chunks == 1) Chunk(0);
         }
 
         /// <summary>ggml_pad: <paramref name="x"/> with Ip[i] zeros after its extent along ne[i] (keys padded to their mask).</summary>

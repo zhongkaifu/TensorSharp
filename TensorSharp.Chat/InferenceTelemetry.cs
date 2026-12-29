@@ -152,7 +152,8 @@ namespace TensorSharp.Server
             string finishReason,
             string assistantText,
             int reasoningTokens = 0,
-            string reasoningClosedBy = null)
+            string reasoningClosedBy = null,
+            bool oftenStopped = false)
         {
             LogContent assistantContent = LogContent.Of(LoggingExtensions.SanitizeForLogFull(assistantText));
             // How many of the tokens were reasoning and what ended it (model, budget, stop, repetition, loop,
@@ -161,7 +162,7 @@ namespace TensorSharp.Server
 
             if (wasCancelled)
             {
-                _logger.LogWarning(LogEventIds.ChatAborted,
+                _logger.Log(oftenStopped ? LogLevel.Information : LogLevel.Warning, LogEventIds.ChatAborted,
                     "chat.cancelled tokens={Tokens} promptTokens={PromptTokens} kvReused={KvReusedTokens} kvReusePercent={KvReusePercent:F1} ttftMs={TimeToFirstTokenMs} elapsedMs={ElapsedMs:F1} reasoningTokens={ReasoningTokens} reasoningClosedBy={ReasoningClosedBy} assistantOutput=\"{AssistantContent}\"",
                     generatedTokenCount, promptTokenCount, kvCacheReusedTokens, kvCacheReusePercent,
                     timeToFirstTokenMs, elapsedMs, reasoningTokens, closedBy, assistantContent);

@@ -118,6 +118,8 @@ namespace TensorSharp.Graph
             // DeepSeek V4/V4.1: hyper-connections, the trained cache rounding, the candidate filter's block maxima, sorts
             // (TensorGraphExecutor.HyperConnections.cs).
             GraphOp.HcComb, GraphOp.HcPre, GraphOp.HcPost, GraphOp.QuantRound, GraphOp.PoolMax1d, GraphOp.Argsort,
+            // Sophon-Realtime's speech codec.
+            GraphOp.Snake,
         };
 
         public IGraphPlan Compile(GraphProgram program)
@@ -2546,6 +2548,7 @@ namespace TensorSharp.Graph
                 case GraphOp.Norm: return V(LayerNormRows(T(0), Fp(0, 1e-6f), run));
                 case GraphOp.GroupNorm: return V(GroupNormRows(T(0), Ip(0, 32), Fp(0, 1e-6f), run));
                 case GraphOp.GeluErf: return V(GeluErf(In(T(0), run)));
+                case GraphOp.Snake: return V(Snake(Contig(T(0), run), Contig(T(1), run), Contig(T(2), run), run));
                 // ggml_gelu: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), the backend's GELU kernel.
                 case GraphOp.Gelu: return V(Ops.GELU(null, In(T(0), run)));
                 case GraphOp.Pad: return V(PadNode(T(0), n, run));

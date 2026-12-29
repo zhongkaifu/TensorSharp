@@ -98,6 +98,9 @@ namespace TensorSharp.Cli
         private readonly SessionWorkspace _codeWorkspace;
         private readonly List<Skill> _activeSkills = new();
         private string _skillSystemBlock;
+
+        /// <summary>What <see cref="SpokenPrompt"/> was when the skills and tools were last built, or, with it, left out.</summary>
+        private string _spokenPrompt;
         private SkillToolContext _skillToolContext;
 
         /// <summary>
@@ -503,7 +506,8 @@ namespace TensorSharp.Cli
             Console.WriteLine("  /backend <name>        Reload the current model on a different backend");
             Console.WriteLine($"                         ({string.Join(" | ", BackendNames)}).");
             Console.WriteLine("  /mmproj <path>         Load a multimodal projector for the current model:");
-            Console.WriteLine("                         an mmproj .gguf, or a Gemma 4 vision .safetensors shard");
+            Console.WriteLine("                         an mmproj .gguf, a Gemma 4 vision .safetensors shard, or");
+            Console.WriteLine("                         Sophon-Realtime's ear.safetensors");
             Console.WriteLine("                         (unloading one takes a reload: /model <path>).");
             Console.WriteLine();
             Console.WriteLine("Sampling:");
@@ -948,7 +952,7 @@ namespace TensorSharp.Cli
                 }
                 else
                 {
-                    Console.WriteLine("Usage: /mmproj <path-to-mmproj.gguf | path-to-vision.safetensors>");
+                    Console.WriteLine("Usage: /mmproj <path-to-mmproj.gguf | path-to-vision-or-ear.safetensors>");
                 }
                 return;
             }
@@ -961,6 +965,9 @@ namespace TensorSharp.Cli
             {
                 _model.MultimodalInjector.LoadProjectors(path);
                 _mmProjPath = path;
+                // (With its ear, a model may have a prompt of its own.)
+                if (_history.Count == 0 && SpokenPrompt() != _spokenPrompt)
+                    WarmSystemPrefix();
                 Console.WriteLine($"Loaded multimodal projector: {Path.GetFileName(path)}");
                 _log.LogInformation(LogEventIds.HostConfiguration,
                     "interactive loaded multimodal projector {MmProj}", path);
@@ -1455,6 +1462,9 @@ namespace TensorSharp.Cli
             _skillSystemBlock = null;
             _skillToolContext = null;
             _tools = _clientTools != null ? new List<ToolFunction>(_clientTools) : null;
+            _spokenPrompt = SpokenPrompt();
+            if (_spokenPrompt != null)
+                return;
 
             BuildSkillPlanContext();
 
@@ -1675,15 +1685,23 @@ namespace TensorSharp.Cli
             };
         }
 
-        /// <summary>The user's <c>--system</c> text and the Agent Skills block, in that order.</summary>
+        /// <summary>The user's <c>--system</c> text and the Agent Skills block, in that order, or the model's own prompt.</summary>
         private string ComposeSystemPrompt()
         {
+            if (_spokenPrompt != null)
+                return _spokenPrompt;
             if (string.IsNullOrEmpty(_skillSystemBlock))
                 return _systemPrompt;
             if (string.IsNullOrEmpty(_systemPrompt))
                 return _skillSystemBlock;
             return _systemPrompt.TrimEnd() + "\n\n" + _skillSystemBlock;
         }
+
+        /// <summary>The prompt of a model made for spoken conversations (Sophon-Realtime), or null. A chat has it that has no
+        /// <c>--system</c> of the user's and asks for no skill and no tool: under it the model calls none
+        /// (<see cref="Program.SpokenPrompt"/>).</summary>
+        private string SpokenPrompt() => string.IsNullOrEmpty(_systemPrompt)
+            ? Program.SpokenPrompt(_model, _activeSkills, _codeRunner, _clientTools, Mcp, language: null) : null;
 
         // Inline the contents of every queued /text file into the user prompt
         // body. We use a simple delimited block so the model can reliably tell
@@ -1764,7 +1782,7 @@ namespace TensorSharp.Cli
             // the unclamped --max-tokens never fired before the window ended the reply mid-thought.
             int replyAllowance = TensorSharp.Server.ChatGenerationPipeline.ClampGenerationReserve(
                 _maxTokens, promptTokenCount, _model.MaxContextLength);
-            bool budgetThinking = TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, _enableThinking);
+            bool budgetThinking = TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, _enableThinking, _model.Config.ChatTemplate);
             // A chat with no --max-tokens is open-ended, as a server request without max_tokens: no thinking budget.
             int thinkingBudget = budgetThinking
                 ? TensorSharp.Server.ChatGenerationPipeline.ThinkingBudgetFor(replyAllowance, enableThinking: true,
@@ -1999,6 +2017,12 @@ namespace TensorSharp.Cli
         /// <summary>Warm the invariant system/tool prefix through the shared engine.</summary>
         private void WarmSystemPrefix()
         {
+            // A conversation begins here, and the model or the user's system prompt may be another one than in the last.
+            if (SpokenPrompt() != _spokenPrompt)
+            {
+                RebuildSkillContext();
+                _warmPrefixTokens = 0;
+            }
             if (!PrefixCacheEnabled || !SchedulerConfig.FromEnvironment().EnablePrefixCaching
                 || _warmPrefixTokens > 0 || _history.Count != 0 || (_inference?.CachedTokens ?? 0) != 0)
                 return;

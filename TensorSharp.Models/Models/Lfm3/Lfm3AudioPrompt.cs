@@ -50,6 +50,20 @@ namespace TensorSharp.Models
         };
 
         /// <summary>
+        /// The languages whose speech LFM3-Omni does not converse in by ear, though it writes them down and answers the words:
+        /// Chinese, Japanese and Korean questions it repeats, translates or takes for something else (LFM3-Omni-2B, three to ten
+        /// spoken questions in each of the <see cref="Languages"/>). The other languages it answers as well by ear as in words.
+        /// </summary>
+        public static IReadOnlyList<string> LanguagesAnsweredFromWords { get; } = new[] { "zh", "yue", "ja", "ko" };
+
+        /// <summary>
+        /// What to ask for as well as <c>Perform ASR.</c>, which at times writes down speech in one of these languages in the letters
+        /// of another (a Chinese question in hangul or in pinyin). Of 548 clips in nine languages the likeliest of the four was in the
+        /// language spoken for 547, the unnamed one alone for 537: it was wrong for 11 of the 140 in Chinese (LFM3-Omni-2B Q4_K_M).
+        /// </summary>
+        public static IReadOnlyList<string> LanguagesToName { get; } = new[] { "zh", "ja", "ko" };
+
+        /// <summary>
         /// The ASR system prompt: <c>Perform ASR.</c> without a language (the model detects it), else <c>Perform ASR in
         /// &lt;Name&gt;.</c> with the English name of a known code; any other value is used as given (a name already, as
         /// llama.cpp passes unknown codes through).

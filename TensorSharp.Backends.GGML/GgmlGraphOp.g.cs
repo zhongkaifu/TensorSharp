@@ -150,5 +150,7 @@ namespace TensorSharp.GGML
         QuantRound = 80,
         /// <summary><see cref="TensorSharp.Graph.GraphOp.PoolMax1d"/> (OP_POOL_MAX_1D).</summary>
         PoolMax1d = 81,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.Snake"/> (OP_SNAKE).</summary>
+        Snake = 82,
     }
 }

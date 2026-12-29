@@ -18,6 +18,7 @@
     <InternalsVisibleTo Include="TensorAgent.Core" />
     <InternalsVisibleTo Include="TensorAgent.Tests" />
     <InternalsVisibleTo Include="TensorAgent.Maui" />
+    <InternalsVisibleTo Include="SophonProbe" />
   </ItemGroup>
   <ItemGroup>
     <!-- Deliberately NOT referenced: TensorSharp.Distributed (it references

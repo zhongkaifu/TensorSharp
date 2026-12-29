@@ -33,7 +33,7 @@ public sealed class SharedRuntimeFamiliesDirectCudaTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
-    /// <summary>A three-layer synthetic Mistral 3 or Hunyuan Dense with <paramref name="headDim"/>-wide heads (4,096-token
+    /// <summary>A three-layer synthetic Mistral 3, Hunyuan Dense or Qwen3 with <paramref name="headDim"/>-wide heads (4,096-token
     /// window).</summary>
     private string Build(string family, int headDim) => family switch
     {
@@ -44,6 +44,11 @@ public sealed class SharedRuntimeFamiliesDirectCudaTests : IDisposable
             Architecture = "hunyuan-dense", PreTokenizer = "hunyuan-dense", IncludeMistralControlTokens = false, IncludeQkNorms = true,
             RopeBase = 10000f, KeyLength = headDim, LayerCount = 3,
         }.Write(Path.Combine(_dir, $"hunyuan-{headDim}.gguf")),
+        "qwen3" => new DenseDecoderSyntheticModelBuilder
+        {
+            Architecture = "qwen3", PreTokenizer = "qwen2", IncludeMistralControlTokens = false, IncludeQkNorms = true,
+            RopeBase = 10000f, KeyLength = headDim, LayerCount = 3,
+        }.Write(Path.Combine(_dir, $"qwen3-{headDim}.gguf")),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -61,6 +66,7 @@ public sealed class SharedRuntimeFamiliesDirectCudaTests : IDisposable
     [CudaTheory]
     [InlineData("mistral3")]
     [InlineData("hunyuan")]
+    [InlineData("qwen3")]
     public void ThePrimaryStartsAtAFreshSlotWhateverTheWindow(string family)
     {
         string path = Build(family, DenseDecoderSyntheticModelBuilder.HeadDim);
@@ -117,6 +123,7 @@ public sealed class SharedRuntimeFamiliesDirectCudaTests : IDisposable
     [CudaTheory(TensorCoreModule = "tensorsharp_flash_prefill")]
     [InlineData("mistral3")]
     [InlineData("hunyuan")]
+    [InlineData("qwen3")]
     public void AQ8CacheRunsOnTheFlashKernels(string family)
     {
         string path = Build(family, 128);

@@ -56,6 +56,14 @@ namespace TensorSharp.Models.Architecture
             "LFM3-1.7B is text only. Remove the audio attachment or load LFM3-Omni with its mmproj.";
 
         /// <summary>
+        /// Qwen3's dense decoder is a text model, except as Sophon-Realtime's thinker, whose ear is a companion file.
+        /// </summary>
+        public const string Qwen3Message =
+            "This Qwen3 model has no audio encoder loaded: audio input needs Sophon-Realtime with its ear " +
+            "(--mmproj ear/ear.safetensors, with the talker and the voices beside it to speak). Other Qwen3 models are text only. " +
+            "Remove the audio attachment or load Sophon-Realtime with its ear.";
+
+        /// <summary>
         /// The refusal <paramref name="architecture"/> gives audio input when no
         /// optional audio tower is known to be loaded, or null when the family can
         /// consume audio or is not one this table knows (an unknown family is left
@@ -95,6 +103,10 @@ namespace TensorSharp.Models.Architecture
                 ModelArchitectureRegistry.TryGet(architecture, out ModelArchitectureDescriptor lfm3) &&
                 string.Equals(lfm3.Id, "lfm3", StringComparison.OrdinalIgnoreCase))
                 return Lfm3Message;
+            if (!audioEncoderLoaded &&
+                ModelArchitectureRegistry.TryGet(architecture, out ModelArchitectureDescriptor qwen3) &&
+                string.Equals(qwen3.Id, Qwen3Model.ArchitectureId, StringComparison.OrdinalIgnoreCase))
+                return Qwen3Message;
             return null;
         }
 
@@ -103,11 +115,11 @@ namespace TensorSharp.Models.Architecture
             => model == null ? null : UnsupportedReasonFor(model.Config?.Architecture, IsAudioEncoderLoaded(model));
 
         /// <summary>
-        /// Whether <paramref name="model"/> has an optional audio tower loaded that
-        /// this table's refusals depend on: Nemotron-H's and LFM3-Omni's (from the
-        /// mmproj); other families answer false, which the table ignores for them.
+        /// Whether <paramref name="model"/> hears: its audio tower is loaded (from the mmproj). This table's
+        /// refusals depend on it for Nemotron-H, LFM3 and Qwen3, and a live conversation needs it.
         /// </summary>
         public static bool IsAudioEncoderLoaded(ModelBase model)
-            => model is NemotronRuntimeModel { AudioEncoder: not null } or Lfm3RuntimeModel { IsAudioEncoderLoaded: true };
+            => model is NemotronRuntimeModel { AudioEncoder: not null } or Lfm3RuntimeModel { IsAudioEncoderLoaded: true }
+                or Qwen3Model { IsAudioEncoderLoaded: true } or IGemma4MediaTowers { AudioEncoder: not null };
     }
 }

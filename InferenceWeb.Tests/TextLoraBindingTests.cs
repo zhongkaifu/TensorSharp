@@ -256,7 +256,7 @@ public sealed class TextLoraBindingTests : IDisposable
 
         Assert.False(plan.IsApplicable);
         Assert.NotNull(plan.ModelRefusal);
-        Assert.Contains("nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe", plan.RefusalMessage);
+        Assert.Contains("nemotron_h, mistral3, hunyuan-dense, qwen3, qwen35 and qwen35moe", plan.RefusalMessage);
         Assert.Empty(plan.AppliedTargets);
     }
 

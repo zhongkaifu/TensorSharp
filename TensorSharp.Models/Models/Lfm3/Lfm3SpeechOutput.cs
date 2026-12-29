@@ -99,6 +99,19 @@ namespace TensorSharp.Models.Lfm3
         /// <summary>A request's codec stream (cold).</summary>
         public Lfm3CodecStream CreateCodecStream() => Codec.CreateStream();
 
+        /// <summary>Make two frames of speech in <paramref name="codec"/> (its first and one that goes on), so that the first reply does
+        /// not wait for the weights' upload and the backend's kernels. Nothing on the CPU backends, which have neither.</summary>
+        internal void WarmUp(Lfm3CodecStream codec)
+        {
+            if (_weights.Backend is BackendType.Cpu or BackendType.GgmlCpu) return;
+            Lfm3FrameSampler sampler = CreateSampler(0);
+            for (int i = 0; i < 2; i++)
+            {
+                sampler.Sample(new float[Config.HiddenSize]);
+                codec.Decode(new int[Lfm3SpeechConfig.Codebooks]);
+            }
+        }
+
         /// <summary>
         /// The LM input row of a frame: the plain sum of the 12 codebooks' embeddings (row code + codebook * 2017 of
         /// a.gen.code.out_embd), written to <paramref name="row"/> (<see cref="Lfm3SpeechConfig.HiddenSize"/> values). The

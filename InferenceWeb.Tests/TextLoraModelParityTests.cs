@@ -22,7 +22,7 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// A text LoRA applied at run time must be the model with merged weights, <c>W + s * B @ A</c>
-/// (PR #282 review items 2 and 8). Tiny synthetic mistral3, hunyuan-dense and Nemotron-H GGUFs
+/// (PR #282 review items 2 and 8). Tiny synthetic mistral3, hunyuan-dense, qwen3 and Nemotron-H GGUFs
 /// carry a rank-4/8 adapter on every projection the family adapts and the LM head, named as the
 /// GGUF stores them (attn_q/k/v and ffn_gate/up, which the model fuses at load, so the fused
 /// composites are exercised), and a twin GGUF holds the merged weights. Prompt prefill, decode
@@ -60,16 +60,19 @@ public sealed class TextLoraModelParityTests : IDisposable
     [Theory]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     public void LoraEqualsMergedTwin_Cpu(string arch) => RunParity(arch, BackendType.Cpu, halfLayer: 1, tolerance: 1e-3f);
 
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     public void LoraEqualsMergedTwin_GgmlCpu(string arch) => RunParity(arch, BackendType.GgmlCpu, halfLayer: null, tolerance: 2e-3f);
 
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     public void LoraEqualsMergedTwin_GgmlCuda(string arch) => RunParity(arch, BackendType.GgmlCuda, halfLayer: null, tolerance: 5e-3f);
 
     // Direct cuda runs the managed forward on device tensors: F32 matrices and the adapter's
@@ -80,8 +83,10 @@ public sealed class TextLoraModelParityTests : IDisposable
     [CudaTheory]
     [InlineData("mistral3", null, 1e-5f)]
     [InlineData("hunyuan-dense", null, 1e-5f)]
+    [InlineData("qwen3", null, 1e-5f)]
     [InlineData("mistral3", 1, 2e-3f)]
     [InlineData("hunyuan-dense", 1, 2e-3f)]
+    [InlineData("qwen3", 1, 2e-3f)]
     public void LoraEqualsMergedTwin_Cuda(string arch, int? halfLayer, float tolerance)
         => RunParity(arch, BackendType.Cuda, halfLayer, tolerance);
 
@@ -163,6 +168,7 @@ public sealed class TextLoraModelParityTests : IDisposable
     [Theory]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     public async Task EngineBatchedAdapterRequests_ProduceTheMergedTwinsTokens(string arch)
     {
         var fixture = Fixture.Write(_dir, arch, halfLayer: 1);
@@ -174,6 +180,7 @@ public sealed class TextLoraModelParityTests : IDisposable
     [CudaTheory]
     [InlineData("mistral3")]
     [InlineData("hunyuan-dense")]
+    [InlineData("qwen3")]
     public async Task EngineBatchedAdapterRequests_ProduceTheMergedTwinsTokens_Cuda(string arch)
     {
         var fixture = Fixture.Write(_dir, arch, halfLayer: 1);
@@ -658,7 +665,7 @@ public sealed class TextLoraModelParityTests : IDisposable
                 ? new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", LayerCount = Layers, HalfPrecisionLayer = halfLayer, Transform = transform }
                 : new DenseDecoderSyntheticModelBuilder
                 {
-                    Architecture = "hunyuan-dense", PreTokenizer = "hunyuan-dense", IncludeMistralControlTokens = false,
+                    Architecture = arch, PreTokenizer = arch == "qwen3" ? "qwen2" : arch, IncludeMistralControlTokens = false,
                     IncludeQkNorms = true, RopeBase = 10000f, LayerCount = Layers, HalfPrecisionLayer = halfLayer, Transform = transform,
                 };
 
@@ -669,7 +676,7 @@ public sealed class TextLoraModelParityTests : IDisposable
                 : null!).Write(Path.Combine(dir, arch + "-merged.gguf"));
 
             // Both containers end to end: mistral3 loads the llama.cpp GGUF adapter, hunyuan-dense
-            // the safetensors one.
+            // and qwen3 the safetensors one.
             string adapterPath = arch == "mistral3"
                 ? TextLoraFactors.WriteGguf(Path.Combine(dir, arch + "-adapter.gguf"), arch, Alpha, targets)
                 : TextLoraFactors.WriteSafetensors(Path.Combine(dir, arch + "-adapter.safetensors"), targets, Alpha);

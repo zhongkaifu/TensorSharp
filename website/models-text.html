@@ -239,6 +239,11 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json</code></pre>
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/lfm3.md">model card</a> (files, chat template, media placeholders, sampling)</p>
 
+  <h3 id="sophon-realtime">Sophon-Realtime-4B-Flash (spoken conversations in Chinese and English)</h3>
+  <p>Adventists AI's Sophon-Realtime-4B-Flash hears the user's voice itself, judges from it whether the user has finished, and speaks its reply while it is still writing it. Its text model is a fine-tuned Qwen3-4B (<code>general.architecture = qwen3</code>) that runs on the shared decoder runtime; the speech encoder, the Qwen3-TTS talker and its codec run on the same tensor executors. The preset downloads all of them (9.2 GB). Connect OpenAI's SDKs or Microsoft.Extensions.AI's <code>IRealtimeClient</code> to <a href="http-api.html#realtime"><code>/v1/realtime</code></a>; <code>/v1/audio/speech</code> and spoken turns in the chat routes and the Web UI work too.</p>
+  <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json</code></pre>
+  <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime.md">model card</a> (files, quality against the project's own server, latency per backend, limits)</p>
+
   <h3 id="mistral3">Mistral 3 (text + image)</h3>
   <pre data-lang="bash"><code>hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf --local-dir models
 hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --local-dir models
