@@ -32,8 +32,11 @@
 //   context THINKER EAR BACKEND CONTEXTS.json CLIPDIR [--only NAME,...] [--new N] [--force REF.json] [--out OUT.json]
 //                                        whole conversations {NAME: [{"role", "content", "audios": [path]}]} (a clip is looked up
 //                                        by its file name in CLIPDIR) answered greedily by the thinker, with the probabilities of the
-//                                        first token; --force follows the reply tokens of REF.json (what ref_ctx.py wrote for the
-//                                        same contexts) and prints how likely each was here and there, and the largest difference
+//                                        first token; --force follows the reply tokens of REF.json (what `reference.py context`
+//                                        wrote for them) and prints how likely each was here and there, and the largest difference
+//   hear   MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]
+//                                        a model that writes down what it hears (LFM3-Omni): the likeliest words in each clip, whose
+//                                        language is not told, what it writes without asking for one, and the times of both
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
@@ -86,7 +89,8 @@ static int Usage()
         "       SophonProbe talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]\n" +
         "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]\n" +
         "       SophonProbe turns THINKER EAR BACKEND REF.json WAVDIR [--reps N]\n" +
-        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]   (a model that writes down what it hears: LFM3-Omni)");
+        "       SophonProbe context THINKER EAR BACKEND CONTEXTS.json CLIPDIR [--only NAME,...] [--new N] [--force REF.json] [--out OUT.json]\n" +
+        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]");
     return 2;
 }
 
