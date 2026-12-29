@@ -2141,7 +2141,8 @@ Ask for a spoken reply with `speech`: `true` (the default voice), or
 `{"voice": "...", "language": "..."}` (both optional; `language` is the speech's
 language code, such as `en`, `zh` or `fr`; without it, the language the user's
 last message is written in by its script, Latin letters meaning English. On
-Sophon-Realtime it is the language of the model's own prompt too).
+Sophon-Realtime it is the language of the model's own prompt too, and the model
+is not told when the user changes theirs, as it is without a `language`).
 A spoken turn is the request's text turn: whatever the same request runs
 without `speech` (reasoning with `think`, `skills` and the catalog, the host's
 code tools, `tools`, knowledge, sub-agents, every round of the tool loop) it

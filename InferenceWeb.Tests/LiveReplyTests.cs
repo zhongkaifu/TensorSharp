@@ -636,6 +636,41 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
+    /// <summary>The note beside a turn goes on saying what it says. After "Paris." the last reply that tells a language is an older one, in the
+    /// language the user now comes back to: without a note of its own their turn would be answered in the other.</summary>
+    [Fact]
+    public async Task AUserWhoComesBackToTheirLanguageIsFollowedAsWell()
+    {
+        var (host, model) = Hosted(transcribes: false, prompted: true);
+        using (host)
+        await using (model)
+        {
+            (host.Languages["live-q"], host.Languages["live-n"]) = ("en", "zh");
+            string back = Clip(host, "live-n", null);
+            ChatMessage paris = new() { Role = "assistant", Content = "", AudioPaths = new() { "live-3.wav" } };
+            var request = new RealtimeReplyRequest { History = new() { Said(Clip(host, "live-q", null)) }, LastReply = "四个。" };
+            const string changed = "to s:Speak as I do. u:(the en)(live-q)";
+            Assert.Equal(changed, await Answer(model, request));
+            request = request with { History = new(request.History) { paris, Said(back) } };
+            const string cameBack = changed + " a:(live-3) u:(the zh)(live-n)";
+            Assert.Equal(cameBack, await Answer(model, request));
+            // The newer of the two notes counts: one who goes on needs no more.
+            host.Languages["live-o"] = "zh";
+            Assert.Equal(cameBack + " a:(live-3) u:(live-o)", await Answer(model, request with { History = new(request.History) { paris, Said(Clip(host, "live-o", null)) } }));
+
+            // Also where the client has taken away the replies that told one.
+            model.Forget(back);
+            Assert.Equal(cameBack, await Answer(model, request with { LastReply = null }));
+
+            // One who stays gets none once a reply was in their language, nor does one whose language nothing tells.
+            model.Forget(back);
+            host.Languages["live-n"] = "en";
+            Assert.Equal(changed + " a:(live-3) u:(live-n)", await Answer(model, request with { LastReply = "Four of them." }));
+            host.Languages["live-n"] = null;
+            Assert.Equal(changed + " a:(live-3) u:(live-n)", await Answer(model, request));
+        }
+    }
+
     [Fact]
     public async Task ALanguageThatIsNamedOrSettledIsNotLookedFor()
     {
@@ -876,6 +911,21 @@ public sealed class LiveReplyTests : IDisposable
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
         {
             if (IsEnabled(logLevel)) Lines.Enqueue(formatter(state, exception));
+        }
+    }
+
+    /// <summary>One that only writes here reads the user's words all the same.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheWordsTellTheLanguageWhetherTheModelSpeaksOrNot(bool mute)
+    {
+        var (host, model) = Hosted(mute: mute);
+        using (host)
+        await using (model)
+        {
+            Assert.Equal(("zh", "ja", "en", null, null), (model.LanguageOf("你好。"), model.LanguageOf("こんにちは。"), model.LanguageOf("Hello."), model.LanguageOf("7 + 5?"), model.LanguageOf(" ")));
+            Assert.Equal("to u:你好。", await Answer(model, new RealtimeReplyRequest { History = new() { Said(Clip(host, "live-j", "你好。")) } }));
         }
     }
 

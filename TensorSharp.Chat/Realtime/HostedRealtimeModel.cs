@@ -76,7 +76,7 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>The language the letters tell; Latin ones are taken for English.</summary>
         public string? LanguageOf(string? text)
-            => string.IsNullOrWhiteSpace(text) ? null : _speaker?.SpeechLanguageOf(text, null) ?? (text.Any(char.IsLetter) ? "en" : null);
+            => string.IsNullOrWhiteSpace(text) ? null : _converser?.SpeechLanguageOf(text, null) ?? (text.Any(char.IsLetter) ? "en" : null);
 
         public Task<SpokenTurnState> JudgeTurnAsync(string clip, string? language, string? lastReply, CancellationToken cancellationToken)
         {
@@ -95,9 +95,13 @@ namespace TensorSharp.Server.Realtime
                 : Reply(request, cancellationToken);
         }
 
+        /// <summary>The words of a turn that was given a note, that with them, or null.</summary>
+        private string? NoteOf(ChatMessage message)
+            => message is { Role: "user", AudioPaths: [.., string clip] } && _changes.TryGetValue(clip, out string? words) ? words : null;
+
         private ChatMessage WithItsNote(ChatMessage message)
         {
-            if (message is not { Role: "user", AudioPaths: [.., string clip] } || !_changes.TryGetValue(clip, out string? words)) return message;
+            if (NoteOf(message) is not { } words) return message;
             ChatMessage noted = message.WithRole(message.Role);
             noted.Content = words;
             return noted;
@@ -113,9 +117,10 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The request with a note that the user has changed language, or null: they have not.</summary>
         private async Task<RealtimeReplyRequest?> NotedAsync(RealtimeReplyRequest request, CancellationToken cancellationToken)
         {
-            if (await ChatGenerationPipeline.LanguageNoteAsync(request.History, request.LastReply, _converser!, _service.LanguageOfSpeechAsync, _logger,
-                cancellationToken).ConfigureAwait(false) is not { } note) return null;
             int turn = request.History.FindLastIndex(message => message.Role == "user");
+            string? lastNote = request.History.Take(turn).Select(NoteOf).LastOrDefault(words => words != null);
+            if (await ChatGenerationPipeline.LanguageNoteAsync(request.History, request.LastReply, lastNote, _converser!, _service.LanguageOfSpeechAsync, _logger,
+                cancellationToken).ConfigureAwait(false) is not { } note) return null;
             List<ChatMessage> noted = ChatGenerationPipeline.WithNote(request.History, turn, note);
             _changes[noted[turn].AudioPaths[^1]] = noted[turn].Content;
             return request with { History = noted };

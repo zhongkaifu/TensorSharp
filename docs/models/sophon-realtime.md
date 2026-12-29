@@ -59,9 +59,10 @@ In the Web UI, TensorAgent and the CLI, typed chats included, the model has its 
 of the skills and tools that other models get. Behind those, 6,000 tokens of English, it answered 23 of 45 Chinese
 questions in English, and under its own prompt it calls no tool ([Limits](#limits)). A chat that asks for a skill
 (picked in the page, `--skill`, `/skill`), that holds a picture or an Office file, which only a tool can open, or
-that asks for tools in the CLI (`--code-exec`, `--tools`, `--mcp`) gets them without the prompt. MCP servers ticked in
-the page are used only in a chat that asks for a skill as well. Your own system prompt (`--system`) replaces the
-model's. The HTTP APIs add it only to a request for a spoken reply.
+that asks for tools in the CLI (`--code-exec`, `--tools`, `--mcp`) gets them without the prompt. So does a chat with
+your own system prompt (`--system`), which replaces the model's. MCP servers ticked in the page, as they are by default,
+do not ask for tools: they are used in such chats only, whatever the page's count says. The HTTP APIs add the prompt
+only to a request for a spoken reply.
 
 The config names no backend: a Mac runs `ggml_metal`, a machine with an NVIDIA GPU `ggml_cuda`. On NVIDIA,
 prefer `ggml_cuda` to the direct `cuda` backend for this model ([Speed](#speed)).
@@ -112,9 +113,10 @@ back. The rules are the project's own:
   other language it answered 58 of 102 questions in that one, and so it often did a turn later. So while a reply is
   being begun, TensorSharp also has the model begin one to the new turn alone, which tells the language it heard. If
   that is not the language of the last reply, the turn gets a note, `(The user is speaking English now.)`, and the
-  reply is begun again: then 2 of 102 were in the wrong one. The turn keeps its note in the later prompts. Finding
-  the language takes about 40 ms on an M5 Pro, which the pause at the end of a turn hides. There are notes for
-  Chinese, English, Japanese and Korean. A named language and your own instructions switch them off.
+  reply is begun again: then 2 of 102 were in the wrong one. The turn keeps its note in the later prompts, and a user
+  who comes back to their language gets one as well. A turn without a change is answered about 40 ms later for it on an
+  M5 Pro, which the pause at the end of a turn hides. There are notes for Chinese, English, Japanese and Korean. A named
+  language and your own instructions switch them off.
 - **Instructions** replace the project's system prompt. Without any, the model is told that it is Sophon and that
   its replies are spoken, so they are short and free of markdown.
 

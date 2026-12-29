@@ -202,7 +202,7 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     private static ChatMessage Assistant(string words) => new() { Role = "assistant", Content = words };
 
     private static async Task<List<ChatMessage>> Noted(List<ChatMessage> history, string spoken, List<string> asked, string lastReply = null)
-        => await ChatGenerationPipeline.LanguageNoteAsync(history, lastReply, new Speaker(), (clip, _) =>
+        => await ChatGenerationPipeline.LanguageNoteAsync(history, lastReply, null, new Speaker(), (clip, _) =>
         {
             asked.Add(clip);
             return Task.FromResult(spoken);
@@ -297,6 +297,8 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
             Notes(User("几个？"), zh, spoken, zh, spoken, en, spoken, en, spoken, zh, User("name.m4a", "b.wav"), en, spoken));
         // A call in between, and replies that tell no language.
         Assert.Equal(new[] { "(the en)" }, Notes(spoken, zh, spoken, Assistant(""), new() { Role = "tool", Content = "4" }, en, spoken, Assistant("4"), spoken, en));
+        // The newest turn's is asked of the model (LanguageNoteAsync), whatever was said to it already: it would have two else.
+        Assert.Empty(Notes(spoken, zh, spoken, en, new() { Role = "tool", Content = "4" }));
         // A first reply changes nothing, nor is there one for what is typed, or for a language without a note.
         Assert.Empty(Notes(spoken, en, spoken, en, User("几个？"), zh, User("7 + 5?"), en, User("How many?", "a.wav"), zh, spoken, Assistant("四つです。")));
         Assert.Empty(Notes(zh, en, spoken));

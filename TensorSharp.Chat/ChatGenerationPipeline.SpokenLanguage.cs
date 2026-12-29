@@ -25,14 +25,16 @@ namespace TensorSharp.Server
         /// needs none, and may hold words of other languages. It never fails: a reply does without it.
         /// </summary>
         /// <param name="lastReply">What the model said last (<see cref="SpokenLanguage.Telling"/>), or null: the conversation has its words.</param>
+        /// <param name="lastNote">The words of the newest earlier turn that has such a note at its end, or null. The note goes on saying what it says:
+        /// after a reply that tells nothing ("Paris.") the last one that does may be older, and who comes back to its language needs a note too.</param>
         /// <param name="languageOf">The language that is spoken in a clip (<see cref="LanguageOfSpeechAsync"/>).</param>
-        internal static async Task<string?> LanguageNoteAsync(List<ChatMessage> history, string? lastReply, ISpeechOutputModel speaker,
+        internal static async Task<string?> LanguageNoteAsync(List<ChatMessage> history, string? lastReply, string? lastNote, ISpeechOutputModel speaker,
             Func<string, CancellationToken, Task<string?>> languageOf, ILogger logger, CancellationToken cancellationToken)
         {
             int asked = history.FindLastIndex(message => message?.Role == "user");
             if (asked < 0 || history[asked].AudioPaths is not { Count: > 0 } clips || SpokenLanguage.Of(history[asked].Content) != null) return null;
             lastReply ??= SpokenLanguage.Telling(history.Take(asked).Reverse().Where(message => message?.Role == "assistant").Select(message => message.Content));
-            if (string.IsNullOrWhiteSpace(lastReply)) return null;
+            if (string.IsNullOrWhiteSpace(lastReply) && lastNote == null) return null;
             string? language;
             try
             {
@@ -45,7 +47,8 @@ namespace TensorSharp.Server
                     logger.LogWarning(ex, "speech.language could not be found out: the reply may go on in the one of the conversation");
                 return null;
             }
-            if (language == null || language == SpokenLanguage.Of(lastReply) || speaker.LanguageChangeNote(language) is not { Length: > 0 } note) return null;
+            if (language == null || speaker.LanguageChangeNote(language) is not { Length: > 0 } note) return null;
+            if (language == SpokenLanguage.Of(lastReply) && lastNote?.EndsWith(note, StringComparison.Ordinal) != false) return null;
             logger.LogDebug("speech.language the user has changed to {Language}", language);
             return note;
         }
@@ -67,7 +70,7 @@ namespace TensorSharp.Server
         internal static async Task<List<ChatMessage>> WithLanguageNoteAsync(List<ChatMessage> history, List<ChatMessage> sent, ISpeechOutputModel? speaker,
             string? language, Func<string, CancellationToken, Task<string?>> languageOf, ILogger logger, CancellationToken cancellationToken)
             => string.IsNullOrWhiteSpace(language) && SpokenSystemPrompt(sent, speaker, language) is { Length: > 0 }
-                && await LanguageNoteAsync(sent, null, speaker!, languageOf, logger, cancellationToken).ConfigureAwait(false) is { } note
+                && await LanguageNoteAsync(sent, null, null, speaker!, languageOf, logger, cancellationToken).ConfigureAwait(false) is { } note
                 ? WithNote(history, history.FindLastIndex(message => message?.Role == "user"), note) : history;
 
         /// <summary>
@@ -77,8 +80,8 @@ namespace TensorSharp.Server
         internal static List<ChatMessage> WithEarlierLanguageNotes(List<ChatMessage> history, ISpeechOutputModel speaker)
         {
             string? before = null;
-            int turn = -1;
-            for (int i = 0; i < history.Count; i++)
+            int turn = -1, newest = history.FindLastIndex(message => message?.Role == "user");
+            for (int i = 0; i < newest; i++)
             {
                 if (history[i]?.Role == "user") turn = i;
                 if (history[i]?.Role != "assistant" || SpokenLanguage.Of(history[i].Content) is not { } language) continue;
