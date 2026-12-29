@@ -236,7 +236,7 @@ namespace TensorSharp.Server.Realtime
             var request = new RealtimeReplyRequest
             {
                 History = Conversation(answered, asked.Instructions ?? session.Instructions),
-                LastReply = asked.Input == null ? LastSaid() : null,
+                LastReply = asked.Input == null ? SpokenLanguage.Telling(Said()) : null,
                 Said = next.Said,
                 Speaks = speaks,
                 Voice = asked.Voice ?? session.Voice,

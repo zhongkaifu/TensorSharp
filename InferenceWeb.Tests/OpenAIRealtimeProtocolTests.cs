@@ -136,6 +136,12 @@ public sealed class OpenAIRealtimeProtocolTests
         JsonElement audio = session.GetProperty("audio");
         Assert.Equal(("one", "audio/pcma"), (audio.GetProperty("output").GetProperty("voice").GetString(), audio.GetProperty("output").GetProperty("format").GetProperty("type").GetString()));
         Assert.Equal(700, audio.GetProperty("input").GetProperty("turn_detection").GetProperty("silence_duration_ms").GetInt32());
+
+        // A form's empty field names no language.
+        session = await client.Update("""{"type":"realtime","audio":{"input":{"transcription":{"language":""}},"output":{"language":" "}}}""");
+        audio = session.GetProperty("audio");
+        Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (audio.GetProperty("input").GetProperty("transcription").GetProperty("language").ValueKind,
+            audio.GetProperty("output").GetProperty("language").ValueKind));
     }
 
     [Theory]

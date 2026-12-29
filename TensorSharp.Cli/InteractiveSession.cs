@@ -965,6 +965,9 @@ namespace TensorSharp.Cli
             {
                 _model.MultimodalInjector.LoadProjectors(path);
                 _mmProjPath = path;
+                // (With its ear, a model may have a prompt of its own.)
+                if (_history.Count == 0 && SpokenPrompt() != _spokenPrompt)
+                    WarmSystemPrefix();
                 Console.WriteLine($"Loaded multimodal projector: {Path.GetFileName(path)}");
                 _log.LogInformation(LogEventIds.HostConfiguration,
                     "interactive loaded multimodal projector {MmProj}", path);
@@ -2016,7 +2019,10 @@ namespace TensorSharp.Cli
         {
             // A conversation begins here, and the model or the user's system prompt may be another one than in the last.
             if (SpokenPrompt() != _spokenPrompt)
+            {
                 RebuildSkillContext();
+                _warmPrefixTokens = 0;
+            }
             if (!PrefixCacheEnabled || !SchedulerConfig.FromEnvironment().EnablePrefixCaching
                 || _warmPrefixTokens > 0 || _history.Count != 0 || (_inference?.CachedTokens ?? 0) != 0)
                 return;

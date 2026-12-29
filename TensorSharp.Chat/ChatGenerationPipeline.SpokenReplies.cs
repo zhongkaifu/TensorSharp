@@ -89,17 +89,15 @@ namespace TensorSharp.Server
             => SpokenSystemPrompt(history, speaker, language) is { Length: > 0 } prompt
                 ? [new() { Role = "system", Content = prompt }, .. history] : history;
 
-        /// <summary>The text of a spoken reply: under the model's own prompt where the conversation has none, and told of the language the user has
-        /// changed to (<see cref="WithLanguageNoteAsync"/>) where the request names none.</summary>
+        /// <summary>The text of a spoken reply (<see cref="AsSpokenConversation"/>).</summary>
         private async IAsyncEnumerable<ChatStreamUpdate> SpokenConversationReplyAsync(ChatSession session, List<ChatMessage> history, int maxTokens,
             SamplingConfig samplingConfig, bool enableThinking, ISpeechOutputModel speaker, SpeechReplyOptions speech, TextLoraAdapter lora,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            if (string.IsNullOrWhiteSpace(speech.Language) && SpokenSystemPrompt(history, speaker, null) is { Length: > 0 })
-                history = await WithLanguageNoteAsync(history, null, speaker, LanguageOfSpeechOverride ?? LanguageOfSpeechAsync, _logger, cancellationToken)
-                    .ConfigureAwait(false) ?? history;
-            await foreach (ChatStreamUpdate update in ChatStreamWithMetricsAsync(session, WithSpokenSystemPrompt(history, speaker, speech.Language), maxTokens,
-                cancellationToken, samplingConfig, null, enableThinking, new ChatTurnContext { Adapter = lora }).ConfigureAwait(false))
+            history = await WithLanguageNoteAsync(AsSpokenConversation(history, speaker, speech.Language), history, speaker, speech.Language,
+                LanguageOfSpeechOverride ?? LanguageOfSpeechAsync, _logger, cancellationToken).ConfigureAwait(false);
+            await foreach (ChatStreamUpdate update in ChatStreamWithMetricsAsync(session, history, maxTokens, cancellationToken, samplingConfig, null,
+                enableThinking, new ChatTurnContext { Adapter = lora }).ConfigureAwait(false))
                 yield return update;
         }
 

@@ -6,6 +6,7 @@ using TensorSharp.AgentHost.Skills;
 using TensorSharp;
 using TensorSharp.Cli;
 using TensorSharp.Models;
+using TensorSharp.Models.Architecture;
 using TensorSharp.Models.Audio;
 using TensorSharp.Server;
 
@@ -127,6 +128,22 @@ public sealed class InteractiveContextCompactionTests : IDisposable
         {
             Directory.Delete(skills, recursive: true);
         }
+    }
+
+    /// <summary>The model hears with a projector that <c>/mmproj</c> loads, and has that prompt from the next conversation on.</summary>
+    [Fact]
+    public void AnEarLoadedLaterBringsThatPromptWithIt()
+    {
+        using var early = new SpokenModel(_path) { Deaf = true };
+        var renders = new List<List<ChatMessage>>();
+        Run(Session(early, renders, ContextCompactionMode.Drop), early, $"/mmproj {_path}", Turn(1));
+        Assert.Equal(new[] { "You are heard.", Turn(1) }, TurnPrompt(renders, 1).Select(message => message.Content));
+
+        using var late = new SpokenModel(_path) { Deaf = true };
+        renders.Clear();
+        Run(Session(late, renders, ContextCompactionMode.Drop), late, Turn(1), $"/mmproj {_path}", Turn(2), "/reset", Turn(3));
+        foreach (int turn in new[] { 1, 2 }) Assert.DoesNotContain(TurnPrompt(renders, turn), message => message.Role == "system");
+        Assert.Equal(new[] { "You are heard.", Turn(3) }, TurnPrompt(renders, 3).Select(message => message.Content));
     }
 
     [Fact]
@@ -269,9 +286,12 @@ public sealed class InteractiveContextCompactionTests : IDisposable
     }
 
     /// <summary>One made for spoken conversations, with a prompt for them, of a family that can be given tools.</summary>
-    private sealed class SpokenModel(string path) : ReplyModel(path, "qwen3"), ISpeechOutputModel
+    private sealed class SpokenModel(string path) : ReplyModel(path, "qwen3"), ISpeechOutputModel, IAudioEncoderLoader
     {
-        public string SpokenReplySystemPrompt(string language) => "You are heard.";
+        /// <summary>Its ear is not loaded.</summary>
+        public bool Deaf { get; set; }
+        public void LoadAudioEncoder(string mmProjPath) => Deaf = false;
+        public string SpokenReplySystemPrompt(string language) => Deaf ? null : "You are heard.";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => ["one"];

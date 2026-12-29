@@ -9,12 +9,14 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Chat;
+using TensorSharp.Knowledge;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Lfm3;
@@ -60,8 +62,8 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
     {
         /// <summary>The prompt of a model made for spoken conversations, or null.</summary>
         public string Prompt { get; init; }
-        public string SpokenReplySystemPrompt(string language) => language == null ? Prompt : throw new InvalidOperationException("nobody named a language");
-        public string LanguageChangeNote(string language) => $"(now {language})";
+        public string SpokenReplySystemPrompt(string language) => language == null || Prompt == null ? Prompt : $"{Prompt} ({language})";
+        public string LanguageChangeNote(string language) => $"(the {language})";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };
@@ -133,10 +135,12 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         /// <summary>The clips whose language was asked for, which is English.</summary>
         public List<string> LanguagesAsked { get; } = new();
 
+        public Exception LanguageFails { get; init; }
+
         internal override Task<string> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
         {
             LanguagesAsked.Add(Path.GetFileName(clipPath));
-            return Task.FromResult("en");
+            return LanguageFails == null ? Task.FromResult("en") : Task.FromException<string>(LanguageFails);
         }
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> ChatStreamWithSkillsAsync(ChatSession session,
@@ -245,7 +249,8 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             throw new InvalidOperationException("the scripted turn runs no tool");
     }
 
-    private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false, string skills = null)
+    private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false, string skills = null,
+        KnowledgeStore knowledge = null)
     {
         string modelPath = Path.Combine(_root, "probe.gguf");
         if (!File.Exists(modelPath)) BackendFailureWarmupTests.WriteProbeGguf(modelPath);
@@ -264,7 +269,8 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             new SkillRegistry(new SkillRegistryOptions { Roots = skills == null ? [] : [skills] }),
             codeTools ? new CodeTools() : null,
             codeTools ? new SessionWorkspaceManager(Path.Combine(_root, "workspaces")) : null,
-            codeArtifacts: null, NullLoggerFactory.Instance);
+            codeArtifacts: null, NullLoggerFactory.Instance)
+        { Knowledge = knowledge };
         return (chat, session);
     }
 
@@ -494,28 +500,52 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         }
     }
 
-    /// <summary>Under that prompt a recording in another language than the last reply's says so. (Its text is the name the app gives it.)</summary>
-    [Theory]
-    [InlineData("You are heard.", "四个。", "voice.wav\n(now en)")]
-    [InlineData("You are heard.", "Four of them.", "voice.wav")]
-    [InlineData(null, "四个。", "voice.wav")]
-    public async Task ARecordingInAnotherLanguageSaysSo(string prompt, string lastReply, string asked)
+    private object[] SpokenAfter(string lastReply)
     {
         File.WriteAllBytes(Path.Combine(Uploads, "voice.wav"), Lfm3SpeechAudio.Wav(new float[3200], 16000));
-        var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = prompt } };
-        var (chat, session) = Build(model, codeTools: false, delegation: false);
-        await Frames(chat, Body(new Dictionary<string, object>
+        return [new { role = "user", content = "几个？" }, new { role = "assistant", content = lastReply }, new { role = "user", content = "", audioPaths = new[] { "voice.wav" } }];
+    }
+
+    /// <summary>Under that prompt a recording in another language than the last reply's says so, unless the client names one. The user's turn is
+    /// saved before that is found out, and answered if it cannot be.</summary>
+    [Theory]
+    [InlineData("You are heard.", "四个。", null, "You are heard.", "(the en)")]
+    [InlineData("You are heard.", "Four of them.", null, "You are heard.", "")]
+    [InlineData("You are heard.", "四个。", "zh", "You are heard. (zh)", "")]
+    [InlineData(null, "四个。", null, null, "")]
+    public async Task ARecordingInAnotherLanguageSaysSo(string prompt, string lastReply, string language, string system, string asked)
+    {
+        foreach (Exception failure in new Exception[] { null, new ModelUnloadedException() })
         {
-            ["sessionId"] = session.Id,
-            ["messages"] = new object[]
-            {
-                new { role = "user", content = "几个？" }, new { role = "assistant", content = lastReply },
-                new { role = "user", content = "voice.wav", audioPaths = new[] { "voice.wav" } },
-            },
-        }));
-        List<ChatMessage> history = Assert.Single(model.TurnCalls).History;
-        Assert.Equal(asked, history[^1].Content);
-        Assert.Equal(prompt == null ? Array.Empty<string>() : new[] { "voice.wav" }, model.LanguagesAsked);
+            var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = prompt }, LanguageFails = failure };
+            var (chat, session) = Build(model, codeTools: false, delegation: false);
+            int saved = -1;
+            chat.OnChatRequest = (_, _) => saved = model.LanguagesAsked.Count;
+            var body = new Dictionary<string, object> { ["sessionId"] = session.Id, ["messages"] = SpokenAfter(lastReply) };
+            if (language != null) body["speech"] = new { language };
+            Assert.Equal("Hello.", string.Concat((await Frames(chat, Body(body))).Select(f => Text(f, "token"))));
+            List<ChatMessage> history = Assert.Single(model.TurnCalls).History;
+            Assert.Equal(failure == null ? asked : "", history[^1].Content);
+            Assert.Equal(system, history.Find(message => message.Role == "system")?.Content);
+            Assert.Equal(prompt == null || language != null ? Array.Empty<string>() : new[] { "voice.wav" }, model.LanguagesAsked);
+            Assert.Equal(0, saved);
+        }
+    }
+
+    /// <summary>A library is searched for the user's words, and what it holds is none of theirs.</summary>
+    [Fact]
+    public async Task ALibraryIsNotSearchedForTheNoteOfALanguage()
+    {
+        using var store = new KnowledgeStore(Path.Combine(_root, "library"), new BuiltInKnowledgeExtractor());
+        KnowledgeCollection mine = await store.CreateCollectionAsync("mine");
+        await store.ImportAsync(mine.Id, "staff.txt", new MemoryStream(Encoding.UTF8.GetBytes("At the desk the en office answers.")));
+        var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = "You are heard." } };
+        var (chat, session) = Build(model, codeTools: false, delegation: false, knowledge: store);
+        await Frames(chat, Body(new { sessionId = session.Id, messages = SpokenAfter("四个。"), knowledgeCollections = new[] { mine.Id } }));
+        string turn = Assert.Single(model.TurnCalls).History[^1].Content;
+        Assert.StartsWith("Reference data", turn, StringComparison.Ordinal);
+        Assert.EndsWith("End of reference data.\n\n(the en)", turn, StringComparison.Ordinal);
+        Assert.DoesNotContain("office", turn, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------------------------------------ what is spoken

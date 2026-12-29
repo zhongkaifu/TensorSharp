@@ -122,6 +122,22 @@ public sealed class RealtimeSessionTests
         Assert.Equal("Four seasons.", reply.Request.LastReply);
     }
 
+    /// <summary>A short reply seldom tells which language the conversation is in.</summary>
+    [Fact]
+    public async Task TheLastReplyIsTheOneThatTellsTheLanguage()
+    {
+        await using var talk = new RealtimeTalk(Manual);
+        foreach (string said in new[] { "You have four seasons.", "Paris.", "四个。", "Seven." })
+        {
+            talk.Session.CreateItem(Typed("And?"));
+            talk.Session.CreateResponse(null);
+            ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+            Assert.Equal(said switch { "Paris." or "四个。" => "You have four seasons.", "Seven." => "四个。", _ => null }, reply.Request.LastReply);
+            reply.Say(said).End();
+            await talk.Next<RealtimeResponseDone>();
+        }
+    }
+
     [Fact]
     public async Task ATextSessionIsAnsweredInText()
     {

@@ -86,7 +86,7 @@ public sealed class LiveReplyTests : IDisposable
         public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
         public SpeechReplyPath SpeechReplyPathFor(string language) => SpeechReplyPath.Streamed;
         public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
-        public string LanguageChangeNote(string language) => $"(now {language})";
+        public string LanguageChangeNote(string language) => $"(the {language})";
         public string SpeechLanguageOf(string text, string preferred) => Prompted ? Lfm3SpeechPrompt.SpeechLanguageOf(text, preferred) : preferred;
 
         public ISpokenText SpeakText(SpeechReplyOptions options)
@@ -285,7 +285,7 @@ public sealed class LiveReplyTests : IDisposable
     /// <summary>A user who goes on in another language is followed: the model is asked which one it hears, and told. Not where a language is named, or
     /// the request has instructions of its own; and a model that cannot be asked answers as it will.</summary>
     [Theory]
-    [InlineData(null, null, true, "(now en)")]
+    [InlineData(null, null, true, "(the en)")]
     [InlineData(null, null, false, "")]
     [InlineData("zh", null, true, "")]
     [InlineData(null, "Be brief.", true, "")]
@@ -318,11 +318,13 @@ public sealed class LiveReplyTests : IDisposable
     {
         /// <summary>It has a prompt for spoken conversations.</summary>
         public bool Prompted { get; init; }
+        /// <summary>What it would speak with is not there.</summary>
+        public bool Mute { get; init; }
         public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
         public string SpokenReplyToolsPrompt(string language) => Prompted ? $"Call {language ?? "any"}." : null;
-        public string LanguageChangeNote(string language) => $"(now {language})";
+        public string LanguageChangeNote(string language) => $"(the {language})";
 
-        public bool HasSpeechOutput => true;
+        public bool HasSpeechOutput => !Mute;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "one" };
         public int SpeechSampleRate => 24000;
@@ -523,9 +525,9 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
-    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null, bool prompted = false)
+    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null, bool prompted = false, bool mute = false)
     {
-        var host = new Host(transcribes) { Speaker = new EnglishSpeaker { Prompted = prompted } };
+        var host = new Host(transcribes) { Speaker = new EnglishSpeaker { Prompted = prompted, Mute = mute } };
         host.LoadModel(_path, null, "cpu");
         return (host, new HostedRealtimeModel(host, EmbeddingEndpointTests.Options(embeddings: false), log ?? NullLogger.Instance));
     }
@@ -601,22 +603,36 @@ public sealed class LiveReplyTests : IDisposable
             await Task.Delay(30);
             Assert.False(answer.IsCompleted);
             host.Telling.SetResult();
-            Assert.Equal($"to {before}(now en)(live-q)", await answer.WaitAsync(Patience));
-            Assert.Equal(new[] { before + "(live-q)", before + "(now en)(live-q)" }, host.Asked);
+            Assert.Equal($"to {before}(the en)(live-q)", await answer.WaitAsync(Patience));
+            Assert.Equal(new[] { before + "(live-q)", before + "(the en)(live-q)" }, host.Asked);
             Assert.Equal(before + "(live-q)", Assert.Single(host.Stopped));
             Assert.Equal("", request.History[^1].Content);
 
-            // They have not changed it, or nobody can tell: the reply begun is the one.
-            foreach (string language in new[] { "zh", null })
+            // They have not changed it, or nobody can tell: the reply begun is the one. What an earlier one was told stays there.
+            string next = Clip(host, "live-n", null);
+            request = request with { History = new(request.History) { new() { Role = "assistant", Content = "", AudioPaths = new() { "live-3.wav" } }, Said(next) }, LastReply = "Four of them." };
+            const string then = before + "(the en)(live-q) a:(live-3) u:(live-n)";
+            foreach (string language in new[] { "en", null })
             {
-                host.Languages["live-q"] = language;
-                Assert.Equal($"to {before}(live-q)", await Answer(model, request));
+                host.Languages["live-n"] = language;
+                Assert.Equal($"to {then}", await Answer(model, request));
             }
             Assert.Empty(log.Lines);
             host.Languages.Clear();
-            Assert.Equal($"to {before}(live-q)", await Answer(model, request));
+            Assert.Equal($"to {then}", await Answer(model, request));
             Assert.Contains("could not be found out", Assert.Single(log.Lines), StringComparison.Ordinal);
             Assert.Equal((5, 1, 4), (host.Asked.Count, host.Stopped.Count, host.Told.Count));
+
+            // Also where a reply goes on from its own words, or is asked for once more: nothing has to be found out for those. With a language
+            // that is named they have no place.
+            Assert.Equal($"to {then}", await Answer(model, request with { Said = "Four" }));
+            Assert.Equal($"to {before}(the en)(live-q)", await Answer(model, request with { History = request.History.SkipLast(2).ToList(), LastReply = "四个。" }));
+            Assert.Equal($"to {then.Replace("(the en)", "").Replace("as I do.", "zh.")}", await Answer(model, request with { Language = "zh" }));
+            Assert.Equal((8, 1, 4), (host.Asked.Count, host.Stopped.Count, host.Told.Count));
+
+            // It goes with its clip.
+            model.Forget(clip);
+            Assert.Equal($"to {then.Replace("(the en)", "")}", await Answer(model, request with { Said = "Four" }));
         }
     }
 
@@ -639,10 +655,19 @@ public sealed class LiveReplyTests : IDisposable
                 await Answer(model, request);
             Assert.Empty(host.Told);
             Assert.Empty(host.Stopped);
-            Assert.Equal("to s:Speak as I do. u:(now en)(live-r)", await Answer(model, changed));
+            Assert.Equal("to s:Speak as I do. u:(the en)(live-r)", await Answer(model, changed));
             // A client's own conversation has the words.
             var own = new RealtimeReplyRequest { History = new() { new() { Role = "assistant", Content = "四个。" }, Said(clip) } };
-            Assert.Equal("to s:Speak as I do. a:四个。 u:(now en)(live-r)", await Answer(model, own));
+            Assert.Equal("to s:Speak as I do. a:四个。 u:(the en)(live-r)", await Answer(model, own));
+        }
+        // One that only writes here hears its user all the same.
+        var (quiet, writer) = Hosted(transcribes: false, prompted: true, mute: true);
+        using (quiet)
+        await using (writer)
+        {
+            quiet.Languages["live-t"] = "en";
+            Assert.Empty(writer.Voices);
+            Assert.Equal("to s:Speak as I do. u:(the en)(live-t)", await Answer(writer, new RealtimeReplyRequest { History = new() { Said(Clip(quiet, "live-t", null)) }, LastReply = "四个。" }));
         }
         // A model without such a prompt follows by itself, or not at all.
         var (other, plain) = Hosted(transcribes: false);

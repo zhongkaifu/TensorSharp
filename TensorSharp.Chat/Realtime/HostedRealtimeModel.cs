@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -33,6 +34,7 @@ namespace TensorSharp.Server.Realtime
         private readonly ILogger _logger;
         private readonly ModelBase _model;
         private readonly ISpeechOutputModel? _speaker;
+        private readonly ISpeechOutputModel? _converser;   // it too where it cannot speak here: its prompts are for what it hears as well
         private readonly ISpokenTurnModel? _judge;
         private readonly ISpeechTranscribingModel? _writer;
         private readonly ChatSession _session = new();
@@ -41,13 +43,17 @@ namespace TensorSharp.Server.Realtime
         // What was said in the user's clips, the language the model was told it is in (null: none), and what stops it writing.
         private readonly Dictionary<string, (string? Language, Task<string> Words, CancellationTokenSource Stop)> _said = new();
 
+        // What stands beside the clips with which the user changed their language: it stays there, or the model would fall back into the one before.
+        private readonly ConcurrentDictionary<string, string> _changes = new();
+
         public HostedRealtimeModel(ModelService service, ServerHostingOptions hosting, ILogger logger)
         {
             _service = service ?? throw new ArgumentNullException(nameof(service));
             _hosting = hosting ?? throw new ArgumentNullException(nameof(hosting));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _model = service.Model ?? throw new InvalidOperationException("No model is loaded.");
-            _speaker = service.HasSpeechOutput ? service.SpeechOutputModel : null;
+            _converser = service.SpeechOutputModel;
+            _speaker = service.HasSpeechOutput ? _converser : null;
             _judge = service.SpokenTurnModel;
             _writer = _model as ISpeechTranscribingModel;
         }
@@ -83,22 +89,37 @@ namespace TensorSharp.Server.Realtime
             RequireModel();
             if (_writer is { LanguagesAnsweredFromWords.Count: > 0 }) return ReplyInItsLanguageAsync(request, cancellationToken);
             // A reply that goes on from its own words goes on in their language.
-            bool mayHaveChanged = request.Language == null && string.IsNullOrEmpty(request.Said)
-                && ChatGenerationPipeline.SpokenSystemPrompt(request.History, _speaker, language: null) is { Length: > 0 };
-            return mayHaveChanged ? ReplyUnlessChangedAsync(request, stop => NotedAsync(request, stop), cancellationToken) : Reply(request, cancellationToken);
+            bool mayChange = request.Language == null && ChatGenerationPipeline.SpokenSystemPrompt(request.History, _converser, language: null) is { Length: > 0 };
+            if (mayChange && !_changes.IsEmpty) request = request with { History = request.History.ConvertAll(WithItsNote) };
+            return mayChange && string.IsNullOrEmpty(request.Said) ? ReplyUnlessChangedAsync(request, stop => NotedAsync(request, stop), cancellationToken)
+                : Reply(request, cancellationToken);
+        }
+
+        private ChatMessage WithItsNote(ChatMessage message)
+        {
+            if (message is not { Role: "user", AudioPaths: [.., string clip] } || !_changes.TryGetValue(clip, out string? words)) return message;
+            ChatMessage noted = message.WithRole(message.Role);
+            noted.Content = words;
+            return noted;
         }
 
         private IAsyncEnumerable<ChatStreamUpdate> Reply(RealtimeReplyRequest request, CancellationToken cancellationToken)
         {
-            if (_speaker != null) request = request with { History = WithSpokenPrompt(request) };
+            if (_converser != null) request = request with { History = WithSpokenPrompt(request) };
             return _service.LiveReplyStreamAsync(_session, request, _hosting.ResolveMaxTokens(request.MaxTokens),
                 request.Sampling ?? _hosting.SamplingDefaultsFor(_model).Values.Clone(), cancellationToken);
         }
 
         /// <summary>The request with a note that the user has changed language, or null: they have not.</summary>
         private async Task<RealtimeReplyRequest?> NotedAsync(RealtimeReplyRequest request, CancellationToken cancellationToken)
-            => await ChatGenerationPipeline.WithLanguageNoteAsync(request.History, request.LastReply, _speaker!, _service.LanguageOfSpeechAsync, _logger,
-                cancellationToken).ConfigureAwait(false) is { } noted ? request with { History = noted } : null;
+        {
+            if (await ChatGenerationPipeline.LanguageNoteAsync(request.History, request.LastReply, _converser!, _service.LanguageOfSpeechAsync, _logger,
+                cancellationToken).ConfigureAwait(false) is not { } note) return null;
+            int turn = request.History.FindLastIndex(message => message.Role == "user");
+            List<ChatMessage> noted = ChatGenerationPipeline.WithNote(request.History, turn, note);
+            _changes[noted[turn].AudioPaths[^1]] = noted[turn].Content;
+            return request with { History = noted };
+        }
 
         /// <summary>
         /// The reply to a request that may turn out to be another one once the user's turn has been looked into. It is begun at once, for that
@@ -216,6 +237,7 @@ namespace TensorSharp.Server.Realtime
             CancellationTokenSource? stop;
             lock (_said) stop = _said.Remove(clip, out var said) ? said.Stop : null;
             stop?.Cancel();
+            _changes.TryRemove(clip, out _);
         }
 
         /// <summary>What is said in a clip whose language nothing tells for certain: the likeliest of all that the model makes of it.</summary>
@@ -279,8 +301,8 @@ namespace TensorSharp.Server.Realtime
             // Not the language the conversation seems to be in: the user may change it, and with another prompt the model would
             // have to read the whole conversation anew.
             string? language = request.Language;
-            List<ChatMessage> history = ChatGenerationPipeline.WithSpokenSystemPrompt(request.History, _speaker, language);
-            if (request.Tools is not { Count: > 0 } || _speaker.SpokenReplyToolsPrompt(language) is not { Length: > 0 } functions) return history;
+            List<ChatMessage> history = ChatGenerationPipeline.WithSpokenSystemPrompt(request.History, _converser, language);
+            if (request.Tools is not { Count: > 0 } || _converser!.SpokenReplyToolsPrompt(language) is not { Length: > 0 } functions) return history;
             var result = new List<ChatMessage>(history);
             int system = result.FindIndex(message => message.Role is "system" or "developer");
             if (system < 0)

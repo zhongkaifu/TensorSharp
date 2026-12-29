@@ -3356,14 +3356,9 @@ namespace TensorSharp.Chat
             bool wantsTools = SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery)
                 || _options.DefaultSkills.Count > 0 || uiTools is { Count: > 0 } || body.TryGetProperty("studio", out _)
                 || codeInputFiles.Any(file => UploadContentPolicy.Classify(Path.GetExtension(file.SourcePath)) is "document" or "image");
-            string spokenPrompt = wantsTools ? null
-                : ChatGenerationPipeline.SpokenSystemPrompt(messages, _svc.SpeechOutputModel, language: null);
-            if (spokenPrompt != null)
-            {
-                messages = await ChatGenerationPipeline.WithLanguageNoteAsync(messages, null, _svc.SpeechOutputModel, _svc.LanguageOfSpeechAsync, webUiLogger,
-                    cancellationToken) ?? messages;
-                messages.Insert(0, new ChatMessage { Role = "system", Content = spokenPrompt });
-            }
+            List<ChatMessage> sent = messages;
+            string spokenPrompt = wantsTools ? null : ChatGenerationPipeline.SpokenSystemPrompt(sent, _svc.SpeechOutputModel, speech?.Language);
+            if (spokenPrompt != null) messages = ChatGenerationPipeline.AsSpokenConversation(sent, _svc.SpeechOutputModel, speech?.Language);
             IReadOnlyList<string> unknownSkills = Array.Empty<string>();
             var skillPlan = spokenPrompt != null ? null : SkillRequestPlan.Create(
                 _skills, requestedSkills, requestedDiscovery, uiTools,
@@ -3564,6 +3559,10 @@ namespace TensorSharp.Chat
 
             // Every refusal is behind us: this request is going to stream.
             OnChatRequest?.Invoke(chatSession.Id, body);
+
+            if (spokenPrompt != null)
+                messages = await ChatGenerationPipeline.WithLanguageNoteAsync(messages, sent, _svc.SpeechOutputModel, speech?.Language, _svc.LanguageOfSpeechAsync,
+                    webUiLogger, cancellationToken);
 
             var sw = Stopwatch.StartNew();
             int tokenCount = 0;

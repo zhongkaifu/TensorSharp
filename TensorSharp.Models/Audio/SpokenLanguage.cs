@@ -37,8 +37,13 @@ namespace TensorSharp.Models.Audio
         [GeneratedRegex(@"[A-Za-zÀ-ɏ]+")]
         private static partial Regex LatinWord();
 
-        [GeneratedRegex(@"[A-Za-zÀ-ɏ]+\z")]
-        private static partial Regex LastLatinWord();
+        /// <summary>The last word, and an "I" before it: the word may go on, and tells what that is.</summary>
+        [GeneratedRegex(@"(\bI\s+)?[A-Za-zÀ-ɏ]*\z")]
+        private static partial Regex Unfinished();
+
+        /// <summary>An "I" that is not the article of an Italian plural (<c>I gatti</c>).</summary>
+        [GeneratedRegex(@"\bI\b(?!\s+\p{L}+i\b)")]
+        private static partial Regex EnglishI();
 
         /// <summary>A sound tag of the model's (<c>[laughter]</c>, <c>&lt;strong&gt;</c>), or its beginning.</summary>
         [GeneratedRegex(@"\[[^\]]*\]?|<[^>]*>?")]
@@ -50,7 +55,19 @@ namespace TensorSharp.Models.Audio
         {
             if (string.IsNullOrWhiteSpace(text)) return null;
             return Lfm3SpeechPrompt.LanguageOfText(text)
-                ?? (LatinWord().Matches(text).Any(word => word.Value == "I" || s_english.Contains(word.Value)) ? "en" : null);
+                ?? (EnglishI().IsMatch(text) || LatinWord().Matches(text).Any(word => s_english.Contains(word.Value)) ? "en" : null);
+        }
+
+        /// <summary>Of what somebody said, the newest first, the first words that tell their language, else the first of all, or null.</summary>
+        public static string Telling(IEnumerable<string> said)
+        {
+            string newest = null;
+            foreach (string words in said)
+            {
+                if (Of(words) != null) return words;
+                if (!string.IsNullOrWhiteSpace(words)) newest ??= words;
+            }
+            return newest;
         }
 
         /// <summary>The language of a reply that begins with <paramref name="text"/> (null: not told), and whether more of it would not tell more.</summary>
@@ -59,8 +76,7 @@ namespace TensorSharp.Models.Audio
         {
             string said = Tag().Replace(text, " ");
             if (whole) return (Of(said), true);
-            // Its last word may go on.
-            said = LastLatinWord().Replace(said, "");
+            said = Unfinished().Replace(said, "", 1);
             string language = Of(said);
             if (language == "zh" && said.Count(c => c is >= '一' and <= '鿿') < CharactersThatTell) return (null, false);
             return (language, language != null || LatinWord().Count(said) >= WordsThatTell);

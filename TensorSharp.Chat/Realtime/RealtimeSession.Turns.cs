@@ -239,7 +239,7 @@ namespace TensorSharp.Server.Realtime
             var asking = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
             turn.Asking = asking;
             CancellationToken stop = asking.Token;
-            string clip = WriteClip(TurnSamples(turn), Rate), said = LastSaid(), language = NamedLanguage ?? LikelyLanguage;
+            string clip = WriteClip(TurnSamples(turn), Rate), said = Said().FirstOrDefault(), language = NamedLanguage ?? LikelyLanguage;
             Start(async () =>
             {
                 SpokenTurnState? answer = null;

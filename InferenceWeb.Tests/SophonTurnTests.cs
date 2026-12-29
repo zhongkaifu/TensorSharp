@@ -99,6 +99,7 @@ public sealed class SophonTurnTests : IClassFixture<SophonSyntheticCompanion>
         Assert.StartsWith("你是智子", model.SpokenReplySystemPrompt("Chinese"), StringComparison.Ordinal);
         Assert.StartsWith("You can call", model.SpokenReplyToolsPrompt("English"), StringComparison.Ordinal);
         Assert.Equal("(The user is speaking English now.)", model.LanguageChangeNote("English"));
+        Assert.All(new[] { "zh", "en", "ja", "ko" }, language => Assert.NotNull(SpokenLanguage.Of(model.LanguageChangeNote(language))));
         Assert.True(model.JudgesSpokenTurns);
         Assert.True(model.HearsItsOwnReplies);
         int[][] letters = SpokenTurnQuestion.LetterTokens(model.Tokenizer);

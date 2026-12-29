@@ -183,7 +183,7 @@ internal sealed partial class OpenAIRealtimeProtocol
         if (output.Has("voice", out Field voice)) options = options with { Voice = Voice(voice) };
         if (output.Has("speed", out Field speed) && !speed.IsNull && speed.Number(0.25, 1.5) != 1) throw speed.NotHere("The model's speech has one speed: 1.");
         // TensorSharp's own: the language the conversation is in, and how the speech is sampled.
-        if (output.Has("language", out Field language)) options = options with { Language = language.TextOrNull() };
+        if (output.Has("language", out Field language)) options = options with { Language = Language(language) };
         if (output.Has("temperature", out Field temperature)) options = options with { SpeechTemperature = temperature.IsNull ? null : (float)temperature.Number(0, 10) };
         if (output.Has("seed", out Field seed)) options = options with { SpeechSeed = seed.IsNull ? null : (uint)seed.Whole(0, int.MaxValue) };
         return options;
@@ -192,8 +192,11 @@ internal sealed partial class OpenAIRealtimeProtocol
     private RealtimeTranscription Transcription(Field given)
     {
         Ignore(given, "prompt", "delay", "keywords", "languages");
-        return new RealtimeTranscription(given.Has("language", out Field language) ? language.TextOrNull() : null);
+        return new RealtimeTranscription(given.Has("language", out Field language) ? Language(language) : null);
     }
+
+    /// <summary>A language the client names. (A form's empty field names none.)</summary>
+    private static string? Language(Field given) => given.TextOrNull() is { } code && !string.IsNullOrWhiteSpace(code) ? code : null;
 
     /// <summary>What a client names of how turns are detected; the rest stays where the kind is the same.</summary>
     private RealtimeTurnDetection TurnDetection(RealtimeTurnDetection? before, Field given)

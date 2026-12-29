@@ -140,9 +140,9 @@ namespace TensorSharp.Models.Audio
         /// functions, or null. <paramref name="language"/> as there.</summary>
         string SpokenReplyToolsPrompt(string language) => null;
 
-        /// <summary>What a host puts beside the newest spoken turn of a user who has changed to <paramref name="language"/> (a code), in a
+        /// <summary>What a host puts beside the spoken turn with which a user changed to <paramref name="language"/> (a code), in a
         /// conversation under <see cref="SpokenReplySystemPrompt"/> that names none, or null: the model follows them by itself, or does not
-        /// speak it.</summary>
+        /// speak it. Its words tell a language themselves (<see cref="SpokenLanguage.Of"/>): a turn that has it is not looked into again.</summary>
         string LanguageChangeNote(string language) => null;
     }
 

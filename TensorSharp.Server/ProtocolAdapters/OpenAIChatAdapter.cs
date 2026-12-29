@@ -20,7 +20,6 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Knowledge;
-using TensorSharp.Models.Audio;
 using TensorSharp.Server.Knowledge;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.RequestParsers;
@@ -294,9 +293,6 @@ public sealed partial class OpenAIChatAdapter
                 await ctx.Response.WriteAsJsonAsync(new { error = new { message, type = "invalid_request_error" } }).ConfigureAwait(false);
                 return;
             }
-            ISpeechOutputModel? speaker = _svc.SpeechOutputModel;
-            messages = ChatGenerationPipeline.WithSpokenSystemPrompt(messages, speaker,
-                speaker == null ? null : ChatGenerationPipeline.SpokenReplyLanguage(speaker, speech.Options, messages));
         }
 
         // A block-diffusion model has no tool-call loop: nothing could feed a result
@@ -492,9 +488,15 @@ public sealed partial class OpenAIChatAdapter
             return;
         }
 
+        // (Not beside the prompt of skills that the request asks for: a model with a prompt of its own calls no tool under it.)
+        List<ChatMessage> sent = inferenceMessages;
+        if (speech != null) inferenceMessages = ChatGenerationPipeline.AsSpokenConversation(sent, _svc.SpeechOutputModel, speech.Language);
         inferenceMessages = await knowledge.PrepareAsync(ctx, inferenceMessages, skillPlan?.ToolsOffered == true,
             completeDocumentFits: candidate => _svc.KnowledgePromptFits(candidate, maxTokens, effectiveTools, openaiThink)).ConfigureAwait(false);
         if (inferenceMessages == null) return;
+        if (speech != null)
+            inferenceMessages = await ChatGenerationPipeline.WithLanguageNoteAsync(inferenceMessages, sent, _svc.SpeechOutputModel, speech.Language,
+                _svc.LanguageOfSpeechAsync, openaiLogger, ctx.RequestAborted).ConfigureAwait(false);
 
         // Every other spoken reply is this text completion with its content spoken as it is written.
         using SpokenCompletion? spoken = speech == null ? null : new SpokenCompletion(this, ctx, requestId, speech, messages, stream);

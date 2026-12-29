@@ -33,6 +33,7 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     [InlineData("I'm a bit tired.", "en")]
     [InlineData("I agree.", "en")]
     [InlineData("i gatti", null)]
+    [InlineData("I gatti dormono sul divano.", null)]
     [InlineData("Hallo, wie ist das Wetter heute? Kannst du mir helfen?", null)]
     [InlineData("Raconte-moi une blague. Quelle est la plus haute montagne de France ?", null)]
     [InlineData("Jaja, eres muy gracioso. ¿Has visto el río más largo de España?", null)]
@@ -66,6 +67,8 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     [InlineData("안녕|하세요", "ko", 1)]
     [InlineData("Sure|,| here", "en", 2)]       // a word is over when another begins
     [InlineData("I|'m| glad", "en", 2)]
+    [InlineData("I| think| so", "en", 3)]       // (or an Italian article)
+    [InlineData("I| color|i| dell|'|ar", null, 5)]
     [InlineData("It|alia", null, 3)]            // (the end)
     [InlineData("[|laugh|ter|]| Thank| you", "en", 6)]
     [InlineData("<|strong|>|OK|</|strong|>|，|好的|，没问题", "zh", 10)]   // a tag's words are none of the reply's
@@ -180,7 +183,9 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     /// <summary>A speaker with a note for Chinese and English.</summary>
     private sealed class Speaker : ISpeechOutputModel
     {
-        public string LanguageChangeNote(string language) => language is "zh" or "en" ? $"(now {language})" : null;
+        public string Prompt { get; init; }
+        public string SpokenReplySystemPrompt(string language) => Prompt;
+        public string LanguageChangeNote(string language) => language is "zh" or "en" ? $"(the {language})" : null;
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => Array.Empty<string>();
@@ -196,18 +201,19 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
 
     private static ChatMessage Assistant(string words) => new() { Role = "assistant", Content = words };
 
-    private static Task<List<ChatMessage>> Noted(List<ChatMessage> history, string spoken, List<string> asked, string lastReply = null, ILogger log = null)
-        => ChatGenerationPipeline.WithLanguageNoteAsync(history, lastReply, new Speaker(), (clip, _) =>
+    private static async Task<List<ChatMessage>> Noted(List<ChatMessage> history, string spoken, List<string> asked, string lastReply = null)
+        => await ChatGenerationPipeline.LanguageNoteAsync(history, lastReply, new Speaker(), (clip, _) =>
         {
             asked.Add(clip);
-            return spoken == "?" ? Task.FromException<string>(new IOException("the clip is gone")) : Task.FromResult(spoken);
-        }, log ?? NullLogger.Instance, CancellationToken.None);
+            return Task.FromResult(spoken);
+        }, NullLogger.Instance, CancellationToken.None) is { } note ? ChatGenerationPipeline.WithNote(history, history.FindLastIndex(m => m.Role == "user"), note) : null;
 
     [Theory]
-    [InlineData("四个。", "", "en", "(now en)")]
-    [InlineData("Four of them.", "", "zh", "(now zh)")]
-    [InlineData("Four of them.", "New Recording 12.m4a", "zh", "New Recording 12.m4a\n(now zh)")]   // a page's name for the clip
-    [InlineData("Quatre.", "", "en", "(now en)")]                                                  // nothing tells it was not
+    [InlineData("四个。", "", "en", "(the en)")]
+    [InlineData("Four of them.", "", "zh", "(the zh)")]
+    [InlineData("Four of them.", "New Recording 12.m4a", "zh", "New Recording 12.m4a\n(the zh)")]   // a page's name for the clip
+    [InlineData("Quatre.", "", "en", "(the en)")]                                                  // nothing tells it was not
+    [InlineData("Quatre.", "", "zh", "(the zh)")]
     [InlineData("Four of them.", "", "en", null)]
     [InlineData("四个。", "", "zh", null)]
     [InlineData("四个。", "", null, null)]
@@ -227,6 +233,22 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
         Assert.Equal(noted, result[^1].Content);
         Assert.Equal("a.wav", Assert.Single(result[^1].AudioPaths));
         Assert.Equal(history.SkipLast(1), result.SkipLast(1));
+    }
+
+    /// <summary>A short reply seldom tells its language, but one before it did.</summary>
+    [Fact]
+    public async Task TheNewestReplyThatTellsItsLanguageCounts()
+    {
+        var asked = new List<string>();
+        ChatMessage en = Assistant("You have four of them."), zh = Assistant("四个。"), spoken = User("", "a.wav");
+        Assert.Null(await Noted(new() { spoken, zh, spoken, en, spoken, Assistant("Paris."), spoken, Assistant(""), spoken }, "en", asked));
+        Assert.Equal("(the en)", (await Noted(new() { spoken, en, spoken, zh, spoken, Assistant("2027."), spoken }, "en", asked))[^1].Content);
+        // One after the turn is none of the last.
+        Assert.Equal("(the zh)", (await Noted(new() { spoken, en, spoken, zh }, "zh", asked))[2].Content);
+
+        Assert.Equal("四个。", SpokenLanguage.Telling(new[] { "", "Seven.", "四个。", "You have four." }));
+        Assert.Equal("Seven.", SpokenLanguage.Telling(new[] { null, " ", "Seven.", "Paris." }));
+        Assert.Null(SpokenLanguage.Telling(new[] { "", null }));
     }
 
     /// <summary>Typed words the model follows better, and a page of English under a Chinese question would tell the wrong language.</summary>
@@ -255,16 +277,44 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
         };
         List<ChatMessage> result = await Noted(history, "en", asked, lastReply: "四个。");
         Assert.Equal("c.wav", Assert.Single(asked));
-        Assert.Equal(new[] { "", "", "(now en)", "Let me see.", "晴" }, result.Select(message => message.Content));
+        Assert.Equal(new[] { "", "", "(the en)", "Let me see.", "晴" }, result.Select(message => message.Content));
     }
 
+    /// <summary>A client sends its conversation without the notes: they stand again where the replies went over to another language.</summary>
+    [Fact]
+    public void EarlierTurnsKeepTheirNotes()
+    {
+        static string[] Notes(params ChatMessage[] history)
+        {
+            string[] before = history.Select(message => message.Content).ToArray();
+            List<ChatMessage> noted = ChatGenerationPipeline.WithEarlierLanguageNotes(new(history), new Speaker());
+            Assert.Equal(before, history.Select(message => message.Content));
+            Assert.Equal(history.Select(message => (message.Role, message.AudioPaths)), noted.Select(message => (message.Role, message.AudioPaths)));
+            return noted.Select(message => message.Content).Where((words, i) => words != before[i]).ToArray();
+        }
+        ChatMessage spoken = User("", "a.wav"), zh = Assistant("四个。"), en = Assistant("Four of them.");
+        Assert.Equal(new[] { "(the en)", "(the zh)", "name.m4a\n(the en)" },
+            Notes(User("几个？"), zh, spoken, zh, spoken, en, spoken, en, spoken, zh, User("name.m4a", "b.wav"), en, spoken));
+        // A call in between, and replies that tell no language.
+        Assert.Equal(new[] { "(the en)" }, Notes(spoken, zh, spoken, Assistant(""), new() { Role = "tool", Content = "4" }, en, spoken, Assistant("4"), spoken, en));
+        // A first reply changes nothing, nor is there one for what is typed, or for a language without a note.
+        Assert.Empty(Notes(spoken, en, spoken, en, User("几个？"), zh, User("7 + 5?"), en, User("How many?", "a.wav"), zh, spoken, Assistant("四つです。")));
+        Assert.Empty(Notes(zh, en, spoken));
+    }
+
+    /// <summary>The reply does without it, and ends by itself where nobody wants it any more or the model is gone.</summary>
     [Fact]
     public async Task ALanguageThatCannotBeFoundOutLeavesTheTurnAsItIs()
     {
-        var asked = new List<string>();
-        var log = new Lines();
-        Assert.Null(await Noted(new() { User("几个？"), Assistant("四个。"), User("", "a.wav") }, "?", asked, log: log));
-        Assert.Contains("could not be found out", Assert.Single(log.Of("speech.language")), StringComparison.Ordinal);
+        var history = new List<ChatMessage> { User("几个？"), Assistant("四个。"), User("", "a.wav") };
+        foreach (Exception failure in new Exception[] { new IOException("the clip is gone"), new ModelUnloadedException(), new OperationCanceledException() })
+            foreach (CancellationToken wanted in new[] { CancellationToken.None, new CancellationToken(canceled: true) })
+            {
+                var log = new Lines();
+                Assert.Same(history, await ChatGenerationPipeline.WithLanguageNoteAsync(history, history, new Speaker { Prompt = "You are heard." }, null,
+                    (_, _) => Task.FromException<string>(failure), log, wanted));
+                Assert.Equal(wanted.IsCancellationRequested ? 0 : 1, log.Of("speech.language could not be found out").Length);
+            }
     }
 
     private sealed class Lines : ILogger<ModelService>

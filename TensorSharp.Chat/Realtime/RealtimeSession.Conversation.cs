@@ -199,13 +199,12 @@ namespace TensorSharp.Server.Realtime
             _playing.Remove(reply);
         }
 
-        /// <summary>The words of the assistant's that the user heard last, or null.</summary>
-        private string LastSaid()
+        /// <summary>The words of the assistant's that the user has heard, the newest first.</summary>
+        private IEnumerable<string> Said()
         {
             for (int i = _entries.Count - 1; i >= 0; i--)
                 if (!_entries[i].Hidden && _entries[i].Item is { Kind: RealtimeItemKind.Message, Role: "assistant" }
-                    && (_entries[i].By?.Said ?? _entries[i].Text) is { Length: > 0 } words) return words;
-            return null;
+                    && (_entries[i].By?.Said ?? _entries[i].Text) is { Length: > 0 } words) yield return words;
         }
 
         /// <summary>The model hears a whole reply again in later turns. One that went on after a cut is in two parts: it reads it.</summary>
