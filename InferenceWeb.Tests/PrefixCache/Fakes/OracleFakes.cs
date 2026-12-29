@@ -6,7 +6,9 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace InferenceWeb.Tests.PrefixCache.Fakes;
@@ -168,6 +170,17 @@ internal static class OracleFakes
         ("P", () => P()), ("P2", () => P2()), ("S", () => S()), ("S2", () => S2()),
         ("R", () => R()), ("R2", () => R2()), ("N", () => N()),
     };
+
+    /// <summary>The scheduler of <paramref name="engine"/>, whose requests have ended, for a test that runs its steps itself. The
+    /// engine's worker may still be on its way to sleep: it would see what the test submits, and run a step beside the test's
+    /// over the same lists. Its compute gate, closed first, keeps it from the scheduler until the engine is disposed.</summary>
+    internal static async Task<ContinuousBatchScheduler> TakeScheduler(InferenceEngine engine)
+    {
+        engine.ComputeGate = new ComputeGate();
+        engine.ComputeGate.Close();
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        return engine.SchedulerForTests;
+    }
 }
 
 /// <summary>A sink that records what a model reported (DEC-23).</summary>

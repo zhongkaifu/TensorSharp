@@ -64,8 +64,7 @@ public class DeferredPrimaryCacheTests
         Assert.Equal(0, cache.EstimateReusablePrefix(next, primaryAvailable: false));
         Assert.Equal(first.NumComputedTokens, cache.EstimateReusablePrefix(next, primaryAvailable: true));
 
-        // (The engine has nothing to do, and leaves its scheduler alone.)
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         var running = Request("running", Enumerable.Range(200, 40).ToList(), "running");
         scheduler.Submit(running);
         Assert.Same(running, Assert.Single(scheduler.Schedule().ScheduledWork).Sequence);

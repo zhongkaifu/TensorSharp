@@ -184,8 +184,7 @@ public class RecurrentPromptCheckpointTests
         await Run(engine, Request("first"));
         Assert.Equal(64, engine.RadixCache!.EstimateReusablePrefix(Again("again"), primaryAvailable: false));
 
-        // (The engine has nothing to do, and leaves its scheduler alone.)
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         scheduler.Submit(Other("short", 40));
         scheduler.Submit(Again("again"));
         Assert.Equal(new[] { ("again", 1, false), ("short", 40, true) }, Step(scheduler, 20));
@@ -198,7 +197,7 @@ public class RecurrentPromptCheckpointTests
     {
         using var engine = new InferenceEngine(new OracleModel(Traits(), 8), TakingTurns());
         await Run(engine, Request("first"));
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         scheduler.Submit(Other("answer", 40));
         Step(scheduler, 20);
         scheduler.Submit(Other("long", 20_000));
