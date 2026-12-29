@@ -63,8 +63,7 @@ namespace TensorSharp.Server.Realtime
 
     /// <summary>Writing down what the user says.</summary>
     /// <param name="Language">The language spoken (a code), or null.</param>
-    /// <param name="Prompt">What the transcript should be guided by, or null.</param>
-    internal sealed record RealtimeTranscription(string? Language = null, string? Prompt = null);
+    internal sealed record RealtimeTranscription(string? Language = null);
 
     /// <summary>How the end of the user's turn is found while they stream their microphone.</summary>
     internal sealed record RealtimeTurnDetection

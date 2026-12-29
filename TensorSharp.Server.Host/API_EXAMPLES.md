@@ -1499,7 +1499,7 @@ What a client has to do itself:
 | `output_modalities` | `["audio"]` (speech and its transcript; the default of a model that speaks) or `["text"]` |
 | `audio.input.format`, `audio.output.format` | `{"type": "audio/pcm", "rate": 24000}` (16-bit little-endian mono; the default), `audio/pcmu`, `audio/pcma` |
 | `audio.input.turn_detection` | see below |
-| `audio.input.transcription` | `{"language": ..., "prompt": ...}`: write down what the user says; `null` for no transcripts |
+| `audio.input.transcription` | `{"language": ...}`: the loaded model writes down what the user says, whatever `model` names; `null` for no transcripts |
 | `audio.output.voice` | one of the model's voices (`GET /v1/models`) |
 | `audio.output.language`, `.temperature`, `.seed` | TensorSharp's own: the conversation's language and the sampling of the speech |
 | `tools`, `tool_choice`, `parallel_tool_calls` | the client's functions; `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
@@ -1523,9 +1523,12 @@ user speaks, `threshold` (0 to 1, for a noisy room) and `prefix_padding_ms` belo
 `retrieve` / `truncate` / `delete`, `response.create` (also `"conversation": "none"` with an `input` of its own, for a
 response beside the conversation) and `response.cancel`. **Server events** have OpenAI's names and shapes.
 
+`response.create` is refused while a reply is being given, but not after that reply has called a function: then it waits
+for the reply's end. A client that sends one with each of several results gets one answer to all of them.
+
 A reply that the user cut short ends with a `response.done` of status `cancelled` and reason `turn_detected`. The
-conversation keeps the part of it that the server reckons was heard, supposing that it was played as it came. A client
-that knows better says so with `conversation.item.truncate`.
+conversation keeps the part of it that the server reckons was heard, supposing that the client plays what it gets at
+once, one reply after the other. A client that knows better says so with `conversation.item.truncate`.
 
 Differences from OpenAI's service:
 
@@ -1534,7 +1537,7 @@ Differences from OpenAI's service:
   the field. WebRTC, SIP and `/v1/realtime/client_secrets` are not offered.
 - Refused with an `error` event: stored `prompt`s, a `speed` other than 1, `idle_timeout_ms`, pictures, and tools other
   than functions. Accepted without effect, with a warning in the server's log: `noise_reduction`, `tracing`, `include`,
-  `reasoning`.
+  `reasoning`, and a transcription's `prompt`, `keywords`, `languages` and `delay`.
 - A page may connect from the server's own origin or from the same machine; any other origin is HTTP 403.
 - As on the other routes, a preset's sampling wins over the request's unless the server runs with
   `--sampling-precedence request`.

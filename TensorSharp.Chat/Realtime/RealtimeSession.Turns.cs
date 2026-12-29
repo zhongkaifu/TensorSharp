@@ -42,8 +42,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>How much speech it takes to be known for it; the shortest turn a client may commit, and the longest there is.</summary>
         private const double FirstSound = 0.1, ShortestTurn = 0.1, LongestTurn = 600;
 
-        /// <summary>Audio this far ahead of the clock is not being recorded as it comes.</summary>
-        private const double Ahead = 0.5;
+        /// <summary>Audio this far ahead of the clock is not being recorded as it comes. What the network held back may come at once,
+        /// up to so much.</summary>
+        private const double Ahead = 0.5, HeldBack = 5;
 
         private readonly SpeechDetector _detector = new();
 
@@ -102,7 +103,7 @@ namespace TensorSharp.Server.Realtime
                 throw new RealtimeRequestException("input_audio_buffer_full", "audio",
                     $"{LongestTurn / 60:0} minutes of audio wait in the input audio buffer, the most there may be: commit it, clear it or send the next more slowly.");
             long now = _time.GetTimestamp();
-            if (_heardAt != 0) _ahead = Math.Max(0, _ahead - _time.GetElapsedTime(_heardAt, now).TotalSeconds);
+            if (_heardAt != 0) _ahead = Math.Max(-HeldBack, _ahead - _time.GetElapsedTime(_heardAt, now).TotalSeconds);
             _heardAt = now;
             _ahead += samples.Length / (double)Rate;
             _buffer.AddRange(samples);
@@ -164,6 +165,7 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The user speaks while a reply is given, or soon after: it stops, and what they did not hear of it was never said.</summary>
         private void Interrupt(Turn turn)
         {
+            _playedAt = 0;      // the client plays no more of what it has
             if (_reply is not { } reply) return;
             double heard = reply.HeardSeconds(_time, Reaction);
             // Nothing of it has reached the user: they are still in the turn it answers.
@@ -178,9 +180,9 @@ namespace TensorSharp.Server.Realtime
                 _logger.LogDebug("realtime {SessionId}: the user spoke {Heard:F1}s into {Seconds:F1}s of a reply", Id, heard, reply.SpeechSeconds);
             if (reply.CalledFunction || answered) return;
             if (cut) _cut = new Cut(reply, reply.Said, Now);
-            if (reply.Question?.Samples == null || !unheard && Since(reply.AcceptedAt) >= MergeWithin) return;
+            if (reply.Question == null || reply.Heard == null || !unheard && Since(reply.AcceptedAt) >= MergeWithin) return;
             turn.Merges = reply;
-            turn.Before = reply.Question.Samples;
+            turn.Before = reply.Heard;
             SetAside(reply, true);
             _lastSaid = reply.SaidBefore;
         }
@@ -199,7 +201,7 @@ namespace TensorSharp.Server.Realtime
             if (silence <= 1.5 * SpeechDetector.FrameSamples / Rate) turn.SilentSince = _time.GetTimestamp();
             if (turn.Draft == null && detection.Responds && !_options.TranscribesOnly && _active == null && _waiting.TrueForAll(next => next.IsPlain)
                 && silence >= DraftAfter && _detector.SpeechSeconds >= DraftSpeech)
-                turn.Draft = Begin(s_plain, held: true, question: Said(turn));
+                turn.Draft = Begin(new Waiting(s_plain, Said(turn, out float[] heard), heard), held: true);
             if (!Judges(detection))
             {
                 if (silence >= detection.Silence.TotalSeconds) EndTurn();
@@ -293,15 +295,16 @@ namespace TensorSharp.Server.Realtime
             return all;
         }
 
+        private Entry Said(Turn turn) => Said(turn, out _);
+
         /// <summary>The turn so far as an entry that is not in the conversation yet.</summary>
-        private Entry Said(Turn turn)
+        private Entry Said(Turn turn, out float[] samples)
         {
-            float[] samples = TurnSamples(turn);
+            samples = TurnSamples(turn);
             string clip = WriteClip(samples, Rate);
             return new Entry
             {
                 Item = new RealtimeItem { Id = turn.ItemId, Role = "user", Content = new[] { new RealtimeContent(RealtimeContentKind.InputAudio) } },
-                Samples = samples,
                 Clip = clip,
                 Sound = turn.Before == null ? clip : WriteClip(Buffered(0, _framed), Rate),
                 Seconds = samples.Length / (double)Rate,
@@ -314,7 +317,8 @@ namespace TensorSharp.Server.Realtime
             Turn turn = _turn;
             Response draft = turn.Draft;
             turn.Draft = null;
-            Entry question = draft?.Question ?? Said(turn);
+            float[] heard = draft?.Heard;
+            Entry question = draft?.Question ?? Said(turn, out heard);
             double silence = _detector.SilenceSeconds;
             _cut = null;
             CloseTurn(turn, question);
@@ -332,7 +336,7 @@ namespace TensorSharp.Server.Realtime
                 else
                 {
                     if (draft != null) Drop(draft);
-                    _waiting.Add(new Waiting(s_plain, question, null, turn.SilentSince));
+                    _waiting.Add(new Waiting(s_plain, question, heard) { SilentSince = turn.SilentSince });
                 }
             }
             else if (draft != null)
@@ -352,11 +356,12 @@ namespace TensorSharp.Server.Realtime
             Entry hum = Said(turn);
             hum.Hidden = true;
             CloseTurn(turn, hum);
-            // Its words are in the reply that goes on from them.
-            if (cut.Reply.Message != null) cut.Reply.Message.Hidden = true;
+            // Its words are in the reply that goes on from them, once that has any of its own.
+            Entry from = cut.Reply.Message ?? cut.Reply.GoesOnFrom;
+            if (from != null) from.Hidden = true;
             _lastSaid = cut.Said;
             if (_logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("realtime {SessionId}: the user only hummed, and the reply goes on", Id);
-            _waiting.Insert(0, new Waiting(cut.Reply.Asked, null, string.IsNullOrWhiteSpace(cut.Said) ? null : cut.Said, turn.SilentSince));
+            _waiting.Insert(0, new Waiting(cut.Reply.Asked) { Said = string.IsNullOrWhiteSpace(cut.Said) ? null : cut.Said, GoesOnFrom = from, SilentSince = turn.SilentSince });
             GoNext();
         }
 
@@ -436,7 +441,11 @@ namespace TensorSharp.Server.Realtime
             _detector.EndTurn();
             if (_turn == null) return;
             StopAsking(_turn);
-            if (_turn.Merges != null) SetAside(_turn.Merges, false);
+            if (_turn.Merges is { } reply)
+            {
+                SetAside(reply, false);
+                _lastSaid = reply.Said;
+            }
             _turn = null;
         }
 
@@ -454,6 +463,15 @@ namespace TensorSharp.Server.Realtime
             _turn.Draft = null;
             draft.Unwanted = true;
             Drop(draft);
+            if (draft.Stop == null) Discard(draft.Question);
+        }
+
+        /// <summary>What an entry that never joined the conversation leaves behind.</summary>
+        private void Discard(Entry question)
+        {
+            _model.Forget(question.Clip);
+            DeleteClip(question.Clip);
+            DeleteClip(question.Sound);
         }
 
         private static void Drop(Response draft)

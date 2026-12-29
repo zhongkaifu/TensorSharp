@@ -1350,7 +1350,7 @@ asyncio.run(main())
 | `output_modalities` | `["audio"]`（语音及其转写；会说话的模型的默认值）或 `["text"]` |
 | `audio.input.format`、`audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`（16 位小端单声道，默认）、`audio/pcmu`、`audio/pcma` |
 | `audio.input.turn_detection` | 见下文 |
-| `audio.input.transcription` | `{"language": ..., "prompt": ...}`：把用户的话写下来；`null` 表示不转写 |
+| `audio.input.transcription` | `{"language": ...}`：由已加载的模型把用户的话写下来，与 `model` 写什么无关；`null` 表示不转写 |
 | `audio.output.voice` | 模型的某个音色（见 `GET /v1/models`） |
 | `audio.output.language`、`.temperature`、`.seed` | TensorSharp 自己的字段：对话的语言，以及语音的采样 |
 | `tools`、`tool_choice`、`parallel_tool_calls` | 客户端的函数；`auto`、`none`、`required` 或 `{"type": "function", "name": ...}` |
@@ -1374,8 +1374,11 @@ asyncio.run(main())
 `truncate` / `delete`、`response.create`（也可以用 `"conversation": "none"` 和自己的 `input` 在对话之外生成回复）以及
 `response.cancel`。**服务端事件**的名称与结构与 OpenAI 相同。
 
+正在生成回复时，`response.create` 会被拒绝；但如果该回复已经调用了函数，请求会等到它结束。即使客户端为多个函数结果各发一次，也只会得到
+一个针对所有结果的回答。
+
 被用户打断的回复以状态为 `cancelled`、原因为 `turn_detected` 的 `response.done` 结束。对话中保留的是服务端估计用户已经听到的部分，前提是
-收到就立即播放。知道得更准确的客户端可以用 `conversation.item.truncate` 说明。
+客户端收到就立即播放，并且一个回复播完再播下一个。知道得更准确的客户端可以用 `conversation.item.truncate` 说明。
 
 与 OpenAI 服务的不同之处：
 
@@ -1383,7 +1386,8 @@ asyncio.run(main())
 - 测试版协议（`OpenAI-Beta: realtime=v1`、`modalities`、`input_audio_format` 等）会被拒绝，并给出字段的新名称。不提供 WebRTC、SIP 与
   `/v1/realtime/client_secrets`。
 - 以 `error` 事件拒绝的内容：已存储的 `prompt`、不为 1 的 `speed`、`idle_timeout_ms`、图片，以及函数以外的工具。接受但不起作用、并在
-  服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning`。
+  服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning`，以及转写的 `prompt`、
+  `keywords`、`languages`、`delay`。
 - 网页可以从服务自己的源或同一台机器连接；其他来源得到 HTTP 403。
 - 与其他路由一样，配置文件中的采样优先于请求中的采样，除非服务以 `--sampling-precedence request` 启动。
 

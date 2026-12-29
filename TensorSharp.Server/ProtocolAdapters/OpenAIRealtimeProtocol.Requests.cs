@@ -59,14 +59,33 @@ internal sealed partial class OpenAIRealtimeProtocol
             session.Refuse(new RealtimeRequestException("invalid_json", null, $"The message is not JSON: {ex.Message}"));
             return;
         }
-        string? eventId = root.Value.ValueKind == JsonValueKind.Object && root.Has("event_id", out Field id) && id.Value.ValueKind == JsonValueKind.String ? id.Value.GetString() : null;
+        string? eventId = null;
         try
         {
-            Do(session, root, eventId);
+            Readable(() =>
+            {
+                if (root.Object().Has("event_id", out Field id) && id.Value.ValueKind == JsonValueKind.String) eventId = id.Text();
+                Do(session, root, eventId);
+                return true;
+            });
         }
         catch (RealtimeRequestException ex)
         {
             session.Refuse(ex, eventId);
+        }
+    }
+
+    /// <summary>What <paramref name="read"/> makes of a client's message. JSON holds things that are no text, no number or no set of
+    /// names (half of a character, the same name twice): they are refused like any other wrong value, and the conversation goes on.</summary>
+    private static T Readable<T>(Func<T> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or OverflowException or NotSupportedException)
+        {
+            throw new RealtimeRequestException("invalid_value", null, $"The message cannot be read: {ex.Message}");
         }
     }
 
@@ -77,7 +96,7 @@ internal sealed partial class OpenAIRealtimeProtocol
         {
             case "session.update":
                 Field changed = root.Required("session").Object();
-                session.Update(before => Changed(before, changed), eventId);
+                session.Update(before => Readable(() => Changed(before, changed)), eventId);
                 break;
             case "input_audio_buffer.append":
                 session.AppendAudio(root.Required("audio").Bytes(), eventId);
@@ -172,8 +191,8 @@ internal sealed partial class OpenAIRealtimeProtocol
 
     private RealtimeTranscription Transcription(Field given)
     {
-        Ignore(given, "delay", "keywords", "languages");
-        return new RealtimeTranscription(given.Has("language", out Field language) ? language.TextOrNull() : null, given.Has("prompt", out Field prompt) ? prompt.TextOrNull() : null);
+        Ignore(given, "prompt", "delay", "keywords", "languages");
+        return new RealtimeTranscription(given.Has("language", out Field language) ? language.TextOrNull() : null);
     }
 
     /// <summary>What a client names of how turns are detected; the rest stays where the kind is the same.</summary>
@@ -344,7 +363,7 @@ internal sealed partial class OpenAIRealtimeProtocol
             ToolChoice = response.Has("tool_choice", out Field choice) && !choice.IsNull ? ToolChoice(choice) : null,
             MaxOutputTokens = response.Has("max_output_tokens", out Field limit) ? MaxOutputTokens(limit) : null,
             Metadata = response.Has("metadata", out Field metadata) && !metadata.IsNull
-                ? metadata.Object().Value.EnumerateObject().ToDictionary(pair => pair.Name, pair => new Field(pair.Value, $"{metadata.Name}.{pair.Name}").Text()) : null,
+                ? Metadata(metadata.Object()) : null,
         };
         if (options.Speaks == true && _model.Voices.Count == 0)
             throw new RealtimeRequestException("invalid_value", $"{response.Name}.output_modalities", $"{_model.Name} does not speak: ask for [\"text\"].");
@@ -357,14 +376,24 @@ internal sealed partial class OpenAIRealtimeProtocol
         };
     }
 
+    private static Dictionary<string, string> Metadata(Field given)
+    {
+        var notes = new Dictionary<string, string>();
+        foreach (JsonProperty pair in given.Value.EnumerateObject()) notes[pair.Name] = new Field(pair.Value, $"{given.Name}.{pair.Name}").Text();
+        return notes;
+    }
+
     private static bool IsObject(string json)
     {
         try
         {
             using JsonDocument document = JsonDocument.Parse(json);
-            return document.RootElement.ValueKind == JsonValueKind.Object;
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
+            // Every text in it, as each prompt that has the call will read it: one that cannot be read would end every reply to come.
+            JsonSerializer.SerializeToUtf8Bytes(document.RootElement);
+            return true;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
         {
             return false;
         }
@@ -403,7 +432,12 @@ internal sealed partial class OpenAIRealtimeProtocol
             return Value.EnumerateArray().Select((value, i) => new Field(value, $"{name}[{i}]")).ToArray();
         }
 
-        public string Text() => Value.ValueKind == JsonValueKind.String ? Value.GetString()! : throw Wrong("a string");
+        public string Text()
+        {
+            if (Value.ValueKind != JsonValueKind.String) throw Wrong("a string");
+            try { return Value.GetString()!; }
+            catch (InvalidOperationException) { throw Wrong("a string of whole characters"); }
+        }
 
         public string? TextOrNull() => IsNull ? null : Text();
 

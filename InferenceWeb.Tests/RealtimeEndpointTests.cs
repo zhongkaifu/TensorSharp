@@ -76,7 +76,10 @@ public sealed class RealtimeEndpointTests : IDisposable
             WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
-            builder.Services.AddSingleton(new OpenAIRealtimeAdapter(service, options, NullLoggerFactory.Instance));
+            // As the server makes it: with its own lifetime.
+            builder.Services.AddSingleton<ModelService>(service);
+            builder.Services.AddSingleton(options);
+            builder.Services.AddSingleton<OpenAIRealtimeAdapter>();
             var chat = new OpenAIChatAdapter(service, options, new UploadStoragePolicy(Path.Combine(root, "uploads")),
                 new SkillRegistry(new SkillRegistryOptions { Roots = Array.Empty<string>() }), null,
                 new SessionWorkspaceManager(Path.Combine(root, "workspaces")), NullLoggerFactory.Instance);
@@ -107,6 +110,9 @@ public sealed class RealtimeEndpointTests : IDisposable
             }
             return (socket, 101);
         }
+
+        /// <summary>The server is told to stop.</summary>
+        public Task StopAsync() => _app.StopAsync();
 
         public async ValueTask DisposeAsync()
         {
@@ -145,6 +151,39 @@ public sealed class RealtimeEndpointTests : IDisposable
         using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, patience.Token);
         Assert.Equal(WebSocketCloseStatus.NormalClosure, socket.CloseStatus);
+    }
+
+    /// <summary>A message that makes no sense brings an error, and the conversation goes on.</summary>
+    [Fact]
+    public async Task AMessageThatCannotBeReadDoesNotEndTheConversation()
+    {
+        await using Host host = await Host.StartAsync(_root);
+        using ClientWebSocket socket = (await host.TryConnect()).Socket;
+        await Next(socket);
+        foreach (string message in new[] { "{", "7", """{"type":"\ud800"}""", """{"event_id":"\ud800","type":"response.cancel"}""", """{"type":"response.cancel","ty\ud800pe":"x"}""" })
+        {
+            await Send(socket, message);
+            JsonElement told = await Next(socket);
+            Assert.Equal("error", told.GetProperty("type").GetString());
+            Assert.StartsWith("invalid_", told.GetProperty("error").GetProperty("code").GetString());
+        }
+        await Send(socket, """{"type":"input_audio_buffer.clear"}""");
+        Assert.Equal("input_audio_buffer.cleared", (await Next(socket)).GetProperty("type").GetString());
+    }
+
+    /// <summary>A server that stops takes leave of its conversations. It would wait for them otherwise, and then cut them off.</summary>
+    [Fact]
+    public async Task AServerThatStopsClosesTheConversation()
+    {
+        await using Host host = await Host.StartAsync(_root);
+        using ClientWebSocket socket = (await host.TryConnect()).Socket;
+        await Next(socket);
+        Task stopping = host.StopAsync();
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        WebSocketReceiveResult last = await socket.ReceiveAsync(new ArraySegment<byte>(new byte[16 << 10]), patience.Token);
+        Assert.Equal((WebSocketMessageType.Close, WebSocketCloseStatus.EndpointUnavailable), (last.MessageType, last.CloseStatus));
+        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, patience.Token);
+        await stopping;
     }
 
     /// <summary>A browser would let any page open the socket: one from elsewhere is turned away, one of the server's own machine is not.</summary>

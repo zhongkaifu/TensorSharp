@@ -34,8 +34,9 @@ namespace TensorSharp.Server.Realtime
 
     internal sealed record RealtimeItemDone(string? PreviousItemId, RealtimeItem Item) : RealtimeEvent;
 
-    /// <summary>An item the client asked for, with its sound.</summary>
-    internal sealed record RealtimeItemRetrieved(RealtimeItem Item) : RealtimeEvent;
+    /// <summary>An item the client asked for. <paramref name="Read"/> gives it with its sound, which is read only when it is told: a
+    /// client can ask for more of it than it takes.</summary>
+    internal sealed record RealtimeItemRetrieved(Func<RealtimeItem> Read) : RealtimeEvent;
 
     internal sealed record RealtimeItemDeleted(string ItemId) : RealtimeEvent;
 

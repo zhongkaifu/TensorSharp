@@ -4,6 +4,7 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
@@ -115,6 +116,11 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
         await foreach (string piece in asked.Pieces.Reader.ReadAllAsync(cancellationToken)) yield return piece;
     }
 
+    /// <summary>The clips nothing more is wanted of.</summary>
+    public ConcurrentQueue<string> Forgotten { get; } = new();
+
+    public void Forget(string clip) => Forgotten.Enqueue(clip);
+
     public ValueTask DisposeAsync()
     {
         Disposed = true;
@@ -185,6 +191,18 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
         }
 
         public void Break(Exception error) => Updates.Writer.TryComplete(error);
+
+        /// <summary>The session has taken its end: what could stop it is gone.</summary>
+        public async Task Taken()
+        {
+            for (int i = 0; i < 6000; i++)
+            {
+                try { _ = Stop.WaitHandle; }
+                catch (ObjectDisposedException) { return; }
+                await Task.Delay(10);
+            }
+            throw new TimeoutException("the session did not take the reply's end");
+        }
 
         private Reply Add(ChatStreamUpdate update)
         {

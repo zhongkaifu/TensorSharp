@@ -51,9 +51,6 @@ namespace TensorSharp.Server.Realtime
             /// <summary>How long the user speaks in it.</summary>
             public double Seconds;
 
-            /// <summary>What a reply heard, as long as the user may still turn out not to have finished.</summary>
-            public float[] Samples;
-
             /// <summary>The response it came from, or null.</summary>
             public Response By;
 
@@ -132,24 +129,33 @@ namespace TensorSharp.Server.Realtime
         {
             Entry entry = Find(itemId, "retrieve");
             RealtimeItem item = entry.Item;
-            if (entry.Sound != null)
+            string sound = entry.Sound;
+            double? heard = entry.By?.HeardUpTo;
+            RealtimeAudioEncoding encoding = entry.By?.Encoding ?? _options.InputEncoding;
+            Emit(new RealtimeItemRetrieved(() => WithSound(item, sound, heard, encoding)));
+        }
+
+        /// <summary>An item with its sound, the first <paramref name="heard"/> seconds of it where that is known. Without, once the
+        /// session is over: its clips are gone.</summary>
+        private static RealtimeItem WithSound(RealtimeItem item, string sound, double? heard, RealtimeAudioEncoding encoding)
+        {
+            if (sound == null) return item;
+            float[] samples;
+            int rate;
+            try { samples = ReadClip(sound, out rate); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return item; }
+            if (heard is double seconds) samples = samples[..Math.Min(samples.Length, (int)(seconds * rate))];
+            byte[] audio = RealtimeAudio.Encode(encoding, new StreamingResampler(rate, encoding.SampleRate()).Add(samples, last: true));
+            bool given = false;
+            return item with
             {
-                float[] samples = ReadClip(entry.Sound, out int rate);
-                if (entry.By?.HeardUpTo is double seconds) samples = samples[..Math.Min(samples.Length, (int)(seconds * rate))];
-                RealtimeAudioEncoding encoding = entry.By?.Encoding ?? _options.InputEncoding;
-                byte[] audio = RealtimeAudio.Encode(encoding, new StreamingResampler(rate, encoding.SampleRate()).Add(samples, last: true));
-                bool given = false;
-                item = item with
+                Content = item.Content.Select(part =>
                 {
-                    Content = item.Content.Select(part =>
-                    {
-                        if (given || part.Kind is not (RealtimeContentKind.InputAudio or RealtimeContentKind.OutputAudio)) return part;
-                        given = true;
-                        return part with { Audio = audio };
-                    }).ToArray(),
-                };
-            }
-            Emit(new RealtimeItemRetrieved(item));
+                    if (given || part.Kind is not (RealtimeContentKind.InputAudio or RealtimeContentKind.OutputAudio)) return part;
+                    given = true;
+                    return part with { Audio = audio };
+                }).ToArray(),
+            };
         }
 
         private void Truncate(string itemId, int audioEndMs)
@@ -189,7 +195,10 @@ namespace TensorSharp.Server.Realtime
                 float[] samples = ReadClip(message.Sound, out int rate);
                 message.Clip = WriteClip(samples.AsSpan(0, Math.Min(samples.Length, (int)(heard * rate))), rate);
             }
-            if (_reply == reply) _lastSaid = reply.Said;
+            if (_reply != reply) return;
+            // The client stops playing it; and one that is void was not what the model said last.
+            _playedAt = 0;
+            if (!message.Hidden) _lastSaid = reply.Said;
         }
 
         /// <summary>The model hears a whole reply again in later turns. One that went on after a cut is in two parts: it reads it.</summary>
@@ -219,7 +228,7 @@ namespace TensorSharp.Server.Realtime
         {
             var messages = new List<ChatMessage>();
             if (!string.IsNullOrWhiteSpace(instructions)) messages.Add(new ChatMessage { Role = "system", Content = instructions });
-            Entry[] seen = entries.Where(entry => !entry.Hidden && entry.Item.Status != RealtimeItemStatus.InProgress).ToArray();
+            Entry[] seen = entries.Where(entry => entry.Item.Status != RealtimeItemStatus.InProgress).ToArray();
             for (int i = 0; i < seen.Length; i++)
             {
                 Entry entry = seen[i];
@@ -293,10 +302,12 @@ namespace TensorSharp.Server.Realtime
             return path;
         }
 
-        /// <summary>What <see cref="WriteClip"/> wrote.</summary>
+        /// <summary>What <see cref="WriteClip"/> wrote. The session may end meanwhile, and delete it.</summary>
         private static float[] ReadClip(string path, out int rate)
         {
-            byte[] file = File.ReadAllBytes(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            byte[] file = new byte[stream.Length];
+            stream.ReadExactly(file);
             rate = BitConverter.ToInt32(file, 24);
             return RealtimeAudio.Decode(RealtimeAudioEncoding.Pcm16, file.AsSpan(44));
         }

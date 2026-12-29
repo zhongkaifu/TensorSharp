@@ -124,7 +124,7 @@ public sealed class OpenAIRealtimeProtocolTests
             {"type":"realtime","object":"realtime.session","model":"scripted","output_modalities":["audio"],"instructions":"Be brief.",
              "tools":[{"type":"function","name":"weather","description":"The weather of a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
              "tool_choice":{"type":"function","name":"weather"},"parallel_tool_calls":false,"max_output_tokens":128,"truncation":"disabled","tracing":null,"prompt":null,"include":null,
-             "audio":{"input":{"format":{"type":"audio/pcmu"},"transcription":{"model":"scripted","language":"zh","prompt":"names"},"noise_reduction":null,
+             "audio":{"input":{"format":{"type":"audio/pcmu"},"transcription":{"model":"scripted","language":"zh","prompt":null},"noise_reduction":null,
                                "turn_detection":{"type":"server_vad","threshold":0.7,"prefix_padding_ms":100,"silence_duration_ms":700,"idle_timeout_ms":null,"create_response":false,"interrupt_response":false}},
                       "output":{"format":{"type":"audio/pcma"},"voice":"two","speed":1,"language":"zh","temperature":0.5,"seed":7}}}
             """, session, "id");
@@ -246,6 +246,14 @@ public sealed class OpenAIRealtimeProtocolTests
     [InlineData("""{"event_id":"mine","type":"response.create","response":{"prompt":{"id":"p"}}}""", "unsupported_parameter", "response.prompt")]
     [InlineData("""{"event_id":"mine","type":"response.create","response":{"tools":[],"tool_choice":"required"}}""", "invalid_value", "response.tool_choice")]
     [InlineData("""{"event_id":"mine","type":"response.create","response":{"input":[{"type":"item_reference","id":"none"}]}}""", "item_reference_invalid_item_id", "item_id")]
+    // JSON can escape half of a character, which is no text.
+    [InlineData("""{"event_id":"\ud800","type":"response.cancel"}""", "invalid_value", "event_id")]
+    [InlineData("""{"event_id":"mine","type":"\ud800"}""", "invalid_value", "type")]
+    [InlineData("""{"event_id":"mine","type":"response.cancel","ty\ud800pe":"x"}""", "invalid_value", null)]
+    [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"role":"user","content":[{"type":"input_text","text":"\udc00"}]}}""", "invalid_value", "item.content[0].text")]
+    [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"function_call","name":"f","call_id":"c","arguments":"{\"a\":\"\\ud800\"}"}}""", "invalid_value", "item.arguments")]
+    [InlineData("""{"event_id":"mine","type":"conversation.item.create","item":{"type":"function_call","name":"f","call_id":"c","arguments":"{\"\\ud800\":1}"}}""", "invalid_value", "item.arguments")]
+    [InlineData("""{"event_id":"mine","type":"response.create","response":{"metadata":{"a\ud800":"b"}}}""", "invalid_value", null)]
     public async Task WhatIsWrongWithAMessageIsTold(string message, string code, string param)
     {
         await using var client = new Client();
@@ -264,6 +272,7 @@ public sealed class OpenAIRealtimeProtocolTests
     [InlineData("""{"type":"other"}""", "invalid_value", "type")]
     [InlineData("""{"model":"gpt-realtime"}""", "invalid_value", "model")]
     [InlineData("""{"instructions":7}""", "invalid_value", "instructions")]
+    [InlineData("""{"instructions":"\ud800"}""", "invalid_value", "instructions")]
     [InlineData("""{"output_modalities":[]}""", "invalid_type", "output_modalities")]
     [InlineData("""{"output_modalities":["video"]}""", "invalid_value", "output_modalities[0]")]
     [InlineData("""{"modalities":["audio","text"]}""", "unknown_parameter", "modalities")]
@@ -298,6 +307,26 @@ public sealed class OpenAIRealtimeProtocolTests
         JsonElement error = told.GetProperty("error");
         Assert.Equal((code, "session." + param, "mine"), (error.GetProperty("code").GetString(), error.GetProperty("param").GetString(), error.GetProperty("event_id").GetString()));
         Assert.Equal("", (await client.Update("{}")).GetProperty("instructions").GetString());
+    }
+
+    /// <summary>What JSON allows and no parser of a request expects is the request's fault, not the server's.</summary>
+    [Fact]
+    public async Task AnUpdateThatCannotBeReadIsRefused()
+    {
+        await using var client = new Client();
+        JsonElement told = Assert.Single(await client.Ask("""{"type":"session.update","event_id":"mine","session":{"tools":[{"type":"function","name":"f","description":"\ud800"}]}}"""));
+        JsonElement error = told.GetProperty("error");
+        Assert.Equal(("invalid_request_error", "invalid_value", "mine"), (error.GetProperty("type").GetString(), error.GetProperty("code").GetString(), error.GetProperty("event_id").GetString()));
+        Assert.Empty((await client.Update("{}")).GetProperty("tools").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task ANoteOfTheClientsThatIsNamedTwiceIsTheLast()
+    {
+        await using var client = new Client();
+        client.Send("""{"type":"response.create","response":{"instructions":"Sing.","metadata":{"a":"1","a":"2","b":"3"}}}""");
+        await client.Model.NextReply();
+        Assert.Equal(new[] { ("a", "2"), ("b", "3") }, (await client.Talk.Next<RealtimeResponseCreated>()).Response.Metadata.Select(note => (note.Key, note.Value)));
     }
 
     // ================================================================ a conversation

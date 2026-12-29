@@ -8,6 +8,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
@@ -373,6 +374,9 @@ public sealed class LiveReplyTests : IDisposable
         /// <summary>The words of a clip wait for this.</summary>
         public TaskCompletionSource Writing;
 
+        /// <summary>How many were given up while they waited.</summary>
+        public int Withdrawn;
+
         public List<string> Written { get; } = new();
         public List<string> Asked { get; } = new();
         public List<string> Stopped { get; } = new();
@@ -383,7 +387,15 @@ public sealed class LiveReplyTests : IDisposable
         internal override async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             lock (_gate) Written.Add($"{Path.GetFileNameWithoutExtension(clipPath)}/{language ?? "?"}");
-            if (Writing != null) await Writing.Task.WaitAsync(cancellationToken);
+            try
+            {
+                if (Writing != null) await Writing.Task.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref Withdrawn);
+                throw;
+            }
             await Task.Yield();
             if (Clips[Path.GetFileNameWithoutExtension(clipPath)] is not { } words) throw new IOException("the clip is gone");
             foreach (string piece in words.Split('_')) yield return piece;
@@ -426,11 +438,11 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
-    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true)
+    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null)
     {
         var host = new Host(transcribes);
         host.LoadModel(_path, null, "cpu");
-        return (host, new HostedRealtimeModel(host, EmbeddingEndpointTests.Options(embeddings: false), NullLogger.Instance));
+        return (host, new HostedRealtimeModel(host, EmbeddingEndpointTests.Options(embeddings: false), log ?? NullLogger.Instance));
     }
 
     private string Clip(Host host, string name, string words)
@@ -585,6 +597,52 @@ public sealed class LiveReplyTests : IDisposable
             // They are asked for again when they are wanted again.
             host.Clips["live-g"] = "你好。";
             Assert.Equal("to u:你好。", await Answer(model, new RealtimeReplyRequest { History = new() { Said(gone) }, LikelyLanguage = "zh" }));
+        }
+    }
+
+    /// <summary>A reply that was begun in a pause and dropped takes its clip with it: nobody writes that down any more, and nothing is
+    /// logged about it.</summary>
+    [Fact]
+    public async Task AForgottenClipIsNotWrittenDown()
+    {
+        var log = new Warnings();
+        var (host, model) = Hosted(log: log);
+        await using (model)
+        {
+            host.Writing = new TaskCompletionSource();
+            string dropped = Clip(host, "live-o", "你好。"), kept = Clip(host, "live-p", null);
+            using var stop = new CancellationTokenSource();
+            Task Asked(string clip, CancellationToken ct) => Task.Run(async () =>
+            {
+                await foreach (ChatStreamUpdate _ in model.ReplyAsync(new RealtimeReplyRequest { History = new() { Said(clip) } }, ct)) { }
+            });
+            Task early = Asked(dropped, stop.Token);
+            await Until(() => host.Written.Count == 1);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => early);
+            Assert.Equal(0, host.Withdrawn);
+            model.Forget(dropped);
+            await Until(() => host.Withdrawn == 1);
+            // One that is still wanted, and cannot be had, is another matter.
+            Task answer = Asked(kept, CancellationToken.None);
+            await Until(() => host.Written.Count == 2);
+            host.Writing.SetResult();
+            await answer;
+            Assert.Contains("could not be written down", Assert.Single(log.Lines));
+        }
+    }
+
+    private sealed class Warnings : ILogger
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+        {
+            if (IsEnabled(logLevel)) Lines.Enqueue(formatter(state, exception));
         }
     }
 

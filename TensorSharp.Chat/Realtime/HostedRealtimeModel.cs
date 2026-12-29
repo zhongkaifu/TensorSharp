@@ -39,8 +39,8 @@ namespace TensorSharp.Server.Realtime
         private readonly CancellationTokenSource _ending = new();
         private string? _promptLanguage;
 
-        // What was said in the user's clips, and the language the model was told it is in (null: none).
-        private readonly Dictionary<string, (string? Language, Task<string> Words)> _said = new();
+        // What was said in the user's clips, the language the model was told it is in (null: none), and what stops it writing.
+        private readonly Dictionary<string, (string? Language, Task<string> Words, CancellationTokenSource Stop)> _said = new();
 
         public HostedRealtimeModel(ModelService service, ServerHostingOptions hosting, ILogger logger)
         {
@@ -145,7 +145,7 @@ namespace TensorSharp.Server.Realtime
             }
             catch (Exception ex) when (ex is not ModelUnloadedException)
             {
-                if (!_ending.IsCancellationRequested) _logger.LogWarning(ex, "realtime: what the user said could not be written down: the model hears it");
+                if (IsWanted(message.AudioPaths[0])) _logger.LogWarning(ex, "realtime: what the user said could not be written down: the model hears it");
                 return null;
             }
             if (words.Length == 0 || request.Language == null && !IsAnsweredFromWords(LanguageOf(words))) return null;
@@ -165,22 +165,37 @@ namespace TensorSharp.Server.Realtime
             lock (_said)
             {
                 if (_said.TryGetValue(clip, out var known) && !known.Words.IsFaulted && !known.Words.IsCanceled) return known.Words;
+                var stop = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
+                CancellationToken stopped = stop.Token;
                 Task<string> words = Task.Run(async () =>
                 {
-                    if (language == null && _writer!.LanguagesToName.Count > 0) return await HearAsync(clip, likely).ConfigureAwait(false);
+                    if (language == null && _writer!.LanguagesToName.Count > 0) return await HearAsync(clip, likely, stopped).ConfigureAwait(false);
                     var text = new StringBuilder();
-                    await foreach (string piece in WriteDown(clip, language, _ending.Token).ConfigureAwait(false)) text.Append(piece);
+                    await foreach (string piece in WriteDown(clip, language, stopped).ConfigureAwait(false)) text.Append(piece);
                     return text.ToString().Trim();
                 });
-                _said[clip] = (language, words);
+                _said[clip] = (language, words, stop);
                 return words;
             }
         }
 
-        /// <summary>What is said in a clip whose language nothing tells for certain: the likeliest of all that the model makes of it.</summary>
-        private async Task<string> HearAsync(string clip, string? likely)
+        /// <summary>Someone may still read what was said in the clip.</summary>
+        private bool IsWanted(string clip)
         {
-            IReadOnlyList<SpeechWriting> heard = await _service.HearSpeechAsync(clip, KnownLanguage, MostTokens(clip), _ending.Token).ConfigureAwait(false);
+            lock (_said) return !_ending.IsCancellationRequested && _said.ContainsKey(clip);
+        }
+
+        public void Forget(string clip)
+        {
+            CancellationTokenSource? stop;
+            lock (_said) stop = _said.Remove(clip, out var said) ? said.Stop : null;
+            stop?.Cancel();
+        }
+
+        /// <summary>What is said in a clip whose language nothing tells for certain: the likeliest of all that the model makes of it.</summary>
+        private async Task<string> HearAsync(string clip, string? likely, CancellationToken cancellationToken)
+        {
+            IReadOnlyList<SpeechWriting> heard = await _service.HearSpeechAsync(clip, KnownLanguage, MostTokens(clip), cancellationToken).ConfigureAwait(false);
             if (_logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("realtime: the user may have said {Words}",
                     LogContent.Of(string.Join(" | ", heard.Select(words => $"{words.Words} ({words.LogLikelihood:F2})"))));

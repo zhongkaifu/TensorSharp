@@ -23,8 +23,8 @@ namespace TensorSharp.Server.Realtime
     /// <summary>The model's side of a live conversation: its responses, told as they are made.</summary>
     internal sealed partial class RealtimeSession
     {
-        /// <summary>The most responses outside the conversation that are made at a time.</summary>
-        private const int MostBeside = 4;
+        /// <summary>The most responses outside the conversation that are made at a time, and the most that wait for their turn in it.</summary>
+        private const int MostBeside = 4, MostWaiting = 16;
 
         private static readonly RealtimeResponseOptions s_plain = new();
 
@@ -37,9 +37,22 @@ namespace TensorSharp.Server.Realtime
         // The conversation's response that is being given, and its last one, given or not: the user may still be hearing it.
         private Response _active, _reply;
 
+        // The clock when the client has played all the speech the conversation has given it so far.
+        private long _playedAt;
+
         /// <summary>A response to make once the conversation's present one is over and the user has finished speaking.</summary>
-        private sealed record Waiting(RealtimeResponseOptions Asked, Entry Question = null, string Said = null, long SilentSince = 0)
+        /// <param name="Question">The turn of the user's that it answers by itself, or null.</param>
+        /// <param name="Heard">... as it sounds.</param>
+        private sealed record Waiting(RealtimeResponseOptions Asked, Entry Question = null, float[] Heard = null)
         {
+            /// <summary>The words it goes on from, or null, and the message that has them.</summary>
+            public string Said { get; init; }
+
+            public Entry GoesOnFrom { get; init; }
+
+            /// <summary>The clock when the user fell silent before it, or 0.</summary>
+            public long SilentSince { get; init; }
+
             /// <summary>It asks for no more than an answer: that to the user's next turn is one.</summary>
             public bool IsPlain => Said == null && Asked == s_plain;
         }
@@ -62,8 +75,17 @@ namespace TensorSharp.Server.Realtime
             /// <summary>The turn of the user's that it answers by itself, or null.</summary>
             public Entry Question { get; set; }
 
+            /// <summary>... as it sounds, as long as the user may still turn out not to have finished; else null.</summary>
+            public float[] Heard { get; set; }
+
             /// <summary>The words it goes on from, which the user has heard; "" for none.</summary>
             public string Prefix { get; set; } = "";
+
+            /// <summary>The message that has those words. The model does not see it: this response's own has them too, once there is one.</summary>
+            public Entry GoesOnFrom { get; init; }
+
+            /// <summary>The last entry of the conversation it was given, or null.</summary>
+            public Entry After { get; init; }
 
             /// <summary>It was begun in a pause that need not be the end of the turn: what comes of it is kept until that is known.</summary>
             public bool Held { get; set; }
@@ -112,7 +134,8 @@ namespace TensorSharp.Server.Realtime
             /// <summary>Where the last sound in it ends. Who has heard that has heard all of it: only silence follows.</summary>
             public double SoundSeconds { get; set; }
 
-            /// <summary>The clock when the client got the first of the speech, or null.</summary>
+            /// <summary>The clock when the client began to play the speech: when it got the first of it, or had played what it got
+            /// before. Null: there is none.</summary>
             public long? FirstAudioAt { get; set; }
 
             /// <summary>How much of the speech the client says was heard, or null.</summary>
@@ -144,7 +167,7 @@ namespace TensorSharp.Server.Realtime
             {
                 if (_beside.Count >= MostBeside)
                     throw new RealtimeRequestException("too_many_responses", null, $"{MostBeside} responses outside the conversation are being made, the most there can be.");
-                Begin(asked, held: false);
+                Begin(new Waiting(asked), held: false);
                 return;
             }
             if (_active is { CalledFunction: false })
@@ -153,7 +176,12 @@ namespace TensorSharp.Server.Realtime
             if (asked.Input == null && string.IsNullOrWhiteSpace(asked.Instructions ?? _options.Instructions) && _entries.TrueForAll(entry => entry.Hidden))
                 throw new RealtimeRequestException("invalid_value", null, "The conversation is empty and there are no instructions: there is nothing to respond to.");
             DropDraft();
-            _waiting.Add(new Waiting(asked));
+            var next = new Waiting(asked);
+            // One answer is one to everything before it, however many functions' results ask for it.
+            if (next.IsPlain && _waiting is [.., { IsPlain: true }]) return;
+            if (_waiting.Count >= MostWaiting)
+                throw new RealtimeRequestException("too_many_responses", null, $"{MostWaiting} responses wait for their turn in the conversation, the most there can be.");
+            _waiting.Add(next);
             BeginNext();
         }
 
@@ -174,25 +202,27 @@ namespace TensorSharp.Server.Realtime
             if (_active != null || _waiting.Count == 0 || UserHasTheFloor) return;
             Waiting next = _waiting[0];
             _waiting.RemoveAt(0);
-            Begin(next.Asked, held: false, next.Question, next.Said, next.SilentSince);
+            Begin(next, held: false);
         }
 
         /// <summary>Have the model make a response.</summary>
-        /// <param name="held">The client is not told of it yet; <paramref name="question"/> is not in the conversation.</param>
-        /// <param name="said">The words it goes on from, or null.</param>
-        private Response Begin(RealtimeResponseOptions asked, bool held, Entry question = null, string said = null, long silentSince = 0)
+        /// <param name="held">The client is not told of it yet; its question is not in the conversation.</param>
+        private Response Begin(Waiting next, bool held)
         {
             RealtimeSessionOptions session = _options;
+            RealtimeResponseOptions asked = next.Asked;
+            Entry question = next.Question;
             bool speaks = asked.Speaks ?? session.Speaks;
             RealtimeAudioEncoding encoding = asked.OutputEncoding ?? session.OutputEncoding;
             IReadOnlyList<ToolFunction> tools = asked.Tools ?? session.Tools;
             string choice = asked.ToolChoice ?? session.ToolChoice;
             if (asked.InConversation && asked.Input == null) ForgetOldTurns(question);
-            IEnumerable<Entry> answered = asked.Input != null ? asked.Input.Select(Given) : held ? _entries.Append(question) : _entries;
+            // An item the client names is given, whether the model would see it by itself or not.
+            IEnumerable<Entry> seen = _entries.Where(entry => !entry.Hidden), answered = asked.Input != null ? asked.Input.Select(Given) : held ? seen.Append(question) : seen;
             var request = new RealtimeReplyRequest
             {
                 History = Conversation(answered, asked.Instructions ?? session.Instructions),
-                Said = said,
+                Said = next.Said,
                 Speaks = speaks,
                 Voice = asked.Voice ?? session.Voice,
                 Language = NamedLanguage,
@@ -213,13 +243,16 @@ namespace TensorSharp.Server.Realtime
                 Encoding = encoding,
                 MaxOutputTokens = request.MaxTokens,
                 Question = question,
-                Prefix = said ?? "",
-                Said = said ?? "",
+                Heard = next.Heard,
+                Prefix = next.Said ?? "",
+                Said = next.Said ?? "",
+                GoesOnFrom = next.GoesOnFrom,
+                After = held ? question : _entries.LastOrDefault(),
                 Held = held,
                 Stop = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token),
                 Lead = speaks ? new LeadingSilence(_model.SpeechRate) : null,
                 ToWire = speaks ? new StreamingResampler(_model.SpeechRate, encoding.SampleRate()) : null,
-                SilentSince = silentSince,
+                SilentSince = next.SilentSince,
             };
             if (!held) Announce(reply);
             CancellationToken stop = reply.Stop.Token;
@@ -248,7 +281,7 @@ namespace TensorSharp.Server.Realtime
         {
             if (reply.Asked.InConversation)
             {
-                if (_reply?.Question is { } before) before.Samples = null;
+                if (_reply != null) _reply.Heard = null;
                 _active = _reply = reply;
                 reply.AcceptedAt = Now;
                 reply.SaidBefore = _lastSaid;
@@ -276,11 +309,7 @@ namespace TensorSharp.Server.Realtime
         {
             reply.Stop.Dispose();
             reply.Stop = null;
-            if (reply.Unwanted)
-            {
-                DeleteClip(reply.Question.Clip);
-                DeleteClip(reply.Question.Sound);
-            }
+            if (reply.Unwanted) Discard(reply.Question);
             if (error is ModelUnloadedException) ModelGone(error);
             else if (reply.Held) reply.Broken = error;
             else if (!reply.Over) Fail(reply, error);
@@ -342,8 +371,10 @@ namespace TensorSharp.Server.Realtime
             reply.Speech.AddRange(samples);
             reply.SpeechSeconds = reply.Speech.Count / (double)_model.SpeechRate;
             Send(reply, reply.ToWire.Add(samples));
-            if (reply.FirstAudioAt != null) return;
-            reply.FirstAudioAt = _time.GetTimestamp();
+            bool first = reply.FirstAudioAt == null, conversation = reply.Asked.InConversation;
+            reply.FirstAudioAt ??= Math.Max(_time.GetTimestamp(), conversation ? _playedAt : 0);
+            if (conversation) _playedAt = reply.FirstAudioAt.Value + (long)(reply.SpeechSeconds * _time.TimestampFrequency);
+            if (!first) return;
             if (reply.SilentSince != 0 && _logger.IsEnabled(LogLevel.Information))
                 _logger.LogInformation("realtime {SessionId}: the reply is heard {Milliseconds:F0} ms after the user fell silent", Id,
                     _time.GetElapsedTime(reply.SilentSince).TotalMilliseconds);
@@ -367,11 +398,23 @@ namespace TensorSharp.Server.Realtime
         private Entry Open(Response reply, RealtimeItem item)
         {
             var entry = new Entry { Item = item, By = reply };
+            if (reply.Asked.InConversation) _entries.Insert(PlaceOf(reply), entry);
             reply.Items.Add(entry);
-            if (reply.Asked.InConversation) _entries.Add(entry);
             Emit(new RealtimeOutputItemAdded(reply.Id, reply.Items.Count - 1, item));
             if (reply.Asked.InConversation) Emit(new RealtimeItemAdded(Before(entry), item));
             return entry;
+        }
+
+        /// <summary>Where the next item of a response goes: after what it answers, its other items and what they brought. The user may
+        /// have said more since then, which it does not answer.</summary>
+        private int PlaceOf(Response reply)
+        {
+            int last = reply.After == null ? -1 : _entries.IndexOf(reply.After);
+            if (last < 0 && reply.After != null && reply.Items.Count == 0) return _entries.Count;     // the client has deleted that
+            for (int i = last + 1; i < _entries.Count; i++)
+                if (_entries[i].By == reply || _entries[i].Item is { Kind: RealtimeItemKind.FunctionCallOutput } output && reply.Items.Exists(item => item.Item.CallId == output.CallId))
+                    last = i;
+            return last + 1;
         }
 
         private void Finish(Response reply, Entry entry, RealtimeItem item)
@@ -425,6 +468,11 @@ namespace TensorSharp.Server.Realtime
                     Content = new[] { new RealtimeContent(reply.Speaks ? RealtimeContentKind.OutputAudio : RealtimeContentKind.OutputText) { Text = text } },
                 });
                 reply.Said = message.Text = reply.Prefix + text;
+            }
+            else if (reply.GoesOnFrom != null)
+            {
+                // It had no words of its own to go on with: the message that has those before it stays what was said.
+                reply.GoesOnFrom.Hidden = false;
             }
             Emit(new RealtimeResponseDone(Told(reply, status) with { UserSpoke = userSpoke, Error = error, Usage = usage }));
             if (reply.Speech.Count > 0)

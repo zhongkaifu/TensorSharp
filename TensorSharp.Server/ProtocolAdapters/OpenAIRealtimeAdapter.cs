@@ -13,6 +13,7 @@ using System.Net.WebSockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.Realtime;
@@ -37,12 +38,15 @@ public sealed class OpenAIRealtimeAdapter
     private readonly ModelService _svc;
     private readonly ServerHostingOptions _options;
     private readonly ILogger _logger;
+    private readonly CancellationToken _serverStops;
 
-    public OpenAIRealtimeAdapter(ModelService svc, ServerHostingOptions options, ILoggerFactory loggerFactory)
+    /// <param name="lifetime">The server's: its conversations end when it stops, which would else wait for them.</param>
+    public OpenAIRealtimeAdapter(ModelService svc, ServerHostingOptions options, ILoggerFactory loggerFactory, IHostApplicationLifetime? lifetime = null)
     {
         _svc = svc;
         _options = options;
         _logger = loggerFactory.CreateLogger("TensorSharp.Server.Realtime");
+        _serverStops = lifetime?.ApplicationStopping ?? CancellationToken.None;
     }
 
     public async Task RealtimeAsync(HttpContext ctx)
@@ -100,6 +104,7 @@ public sealed class OpenAIRealtimeAdapter
         var clock = Stopwatch.StartNew();
         _logger.LogInformation(LogEventIds.SessionCreated, "realtime session {SessionId} began with {Model}", session.Id, _svc?.LoadedModelName);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using CancellationTokenRegistration goodbye = _serverStops.Register(session.Leave);
         Task sending = SendAsync(socket, session, protocol, stop);
         string end = "the client left";
         try
@@ -146,6 +151,7 @@ public sealed class OpenAIRealtimeAdapter
             if (!part.EndOfMessage) continue;
             if (part.MessageType == WebSocketMessageType.Text) protocol.Take(session, message.WrittenMemory);
             else session.Refuse(new RealtimeRequestException("invalid_message", null, "Messages are JSON, in text frames."));
+            await session.CaughtUpAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
             if (message.Capacity > 1 << 20) message = new ArrayBufferWriter<byte>(16 << 10);
             else message.ResetWrittenCount();
         }

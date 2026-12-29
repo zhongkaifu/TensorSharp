@@ -71,17 +71,15 @@ namespace TensorSharp.Server.Realtime
             if (after.InputEncoding != before.InputEncoding) NewStream(keep: true);
             _options = after;
             if (after.InputEncoding != before.InputEncoding) NewStream(keep: false);
-            if (after.TurnDetection is { } detection)
-            {
-                _detector.Threshold = detection.Threshold;
-                // Speech is listened for from here on; what is in the buffer is the client's to commit.
-                if (before.TurnDetection == null) _framed = _buffer.Count;
-            }
-            else
-            {
-                EndListening();
-            }
+            if (after.TurnDetection is { } detection) _detector.Threshold = detection.Threshold;
+            else EndListening();
             Emit(new RealtimeSessionChanged(false, Id, after));
+            if (before.TurnDetection == null)
+            {
+                // What the client has not committed is listened to as well.
+                _framed = 0;
+                Listen();
+            }
             GoNext();
         });
 
@@ -114,9 +112,21 @@ namespace TensorSharp.Server.Realtime
         /// <summary>Tell the client, in its turn, that a request of theirs cannot be done.</summary>
         public void Refuse(RealtimeRequestException reason, string? eventId = null) => Request(eventId, () => throw reason);
 
+        /// <summary>Completes once every request made so far has been done. Who takes them from far away makes no more before: else
+        /// they would pile up here.</summary>
+        public Task CaughtUpAsync()
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_work.Writer.TryWrite(done.SetResult)) done.SetResult();
+            return done.Task;
+        }
+
+        /// <summary>End the session soon: what it has told until then can still be read from <see cref="Events"/>.</summary>
+        public void Leave() => _work.Writer.TryWrite(End);
+
         public async ValueTask DisposeAsync()
         {
-            _work.Writer.TryWrite(End);
+            Leave();
             _work.Writer.TryComplete();
             await _loop.ConfigureAwait(false);
             await _model.DisposeAsync().ConfigureAwait(false);

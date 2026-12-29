@@ -85,7 +85,7 @@ internal sealed partial class OpenAIRealtimeProtocol
                 yield return new { type = "conversation.item.done", event_id, previous_item_id = e.PreviousItemId, item = Item(e.Item) };
                 break;
             case RealtimeItemRetrieved e:
-                yield return new { type = "conversation.item.retrieved", event_id, item = Item(e.Item) };
+                yield return new { type = "conversation.item.retrieved", event_id, item = Item(e.Read()) };
                 break;
             case RealtimeItemDeleted e:
                 yield return new { type = "conversation.item.deleted", event_id, item_id = e.ItemId };
@@ -189,7 +189,7 @@ internal sealed partial class OpenAIRealtimeProtocol
         object input = new
         {
             format = Format(options.InputEncoding),
-            transcription = options.Transcription is { } transcription ? new { model = _model.Name, language = transcription.Language, prompt = transcription.Prompt } : null,
+            transcription = options.Transcription is { } transcription ? new { model = _model.Name, language = transcription.Language, prompt = (string?)null } : null,
             noise_reduction = (object?)null,
             turn_detection = TurnDetection(options.TurnDetection),
         };

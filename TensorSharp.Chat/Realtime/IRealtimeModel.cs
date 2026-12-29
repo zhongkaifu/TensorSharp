@@ -52,6 +52,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>What the user says in a clip, as it is written down (<see cref="NotSupportedException"/> where the model does not
         /// do that).</summary>
         IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, CancellationToken cancellationToken);
+
+        /// <summary>The clip of a reply that was never given is about to go: nothing more is wanted of it.</summary>
+        void Forget(string clip) { }
     }
 
     /// <summary>One reply asked of a model.</summary>
