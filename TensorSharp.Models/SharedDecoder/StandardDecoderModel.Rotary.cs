@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Globalization;
 
 namespace TensorSharp.Models
 {
@@ -104,6 +105,36 @@ namespace TensorSharp.Models
 
             private static float CorrDim(int dims, int originalContext, float rotations, float freqBase)
                 => dims * MathF.Log(originalContext / (rotations * 2f * MathF.PI)) / (2f * MathF.Log(freqBase));
+        }
+
+        /// <summary>
+        /// The rotary the checkpoint's <c>rope.scaling.*</c> metadata names, over <paramref name="dims"/> dimensions of a head:
+        /// positions divided by the factor (<c>linear</c>, or no type, as llama.cpp reads it), YaRN as Hugging Face's
+        /// <c>_compute_yarn_parameters</c> defines it (its attention factor is 1 + 0.1 ln(factor) unless the file gives one),
+        /// or neither (<c>none</c>). A scaling the runtime has no kernel for is refused: read as a plain one it would answer
+        /// short prompts well and long ones badly.
+        /// </summary>
+        /// <param name="yarn">What the cached keys depend on beside the base and the factor; empty without YaRN.</param>
+        protected RotarySpec RotaryOfMetadata(int dims, bool neoX, out string yarn)
+        {
+            string arch = MetadataArchitecture ?? Config.Architecture, key = $"{arch}.rope.scaling.";
+            string type = (_gguf.GetString(key + "type") ?? "").ToLowerInvariant();
+            if (type is not ("" or "none" or "linear" or "yarn"))
+                throw new NotSupportedException($"{arch}: rope scaling '{type}' is not supported (linear and yarn are).");
+            if (type == "none") Config.RopeScale = 1f;
+            yarn = "";
+            float factor = Config.RopeScale;
+            if (type != "yarn" || factor <= 1f) return new RotarySpec(dims, neoX, Config.RopeBase, 1f / factor);
+
+            int trained = (int)_gguf.GetUint32(key + "original_context_length", _gguf.GetUint32($"{arch}.context_length", 0));
+            if (trained <= 0) throw new NotSupportedException($"{arch}: YaRN needs the context the model was trained with ({key}original_context_length).");
+            Config.OriginalContextLength = trained;
+            float fast = _gguf.GetFloat32(key + "yarn_beta_fast", 32f), slow = _gguf.GetFloat32(key + "yarn_beta_slow", 1f);
+            // RotarySpec multiplies by YaRN's own magnitude, which a file's attention factor stands in for.
+            float magnitude = _gguf.GetFloat32(key + "yarn_attn_factor", 0f);
+            float attention = magnitude > 0f ? magnitude / (1f + 0.1f * MathF.Log(factor)) : 1f;
+            yarn = string.Create(CultureInfo.InvariantCulture, $"yarn{trained}|{fast:R}|{slow:R}|{attention:R}");
+            return new RotarySpec(dims, neoX, Config.RopeBase, 1f / factor, trained, 1f, attention, fast, slow);
         }
 
         /// <summary>

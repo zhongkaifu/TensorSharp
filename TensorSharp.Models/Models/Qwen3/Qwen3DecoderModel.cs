@@ -33,6 +33,9 @@ namespace TensorSharp.Models
         /// <summary>Width of one attention head (Qwen3 names it in the metadata; it is not hidden / heads in every size).</summary>
         protected int HeadWidth { get; private set; }
 
+        /// <summary>The rotary's term in the caches' identity: its width, and YaRN's parameters where the file names it.</summary>
+        private protected string RotaryIdentity { get; private set; }
+
         /// <summary>Reads the layer's geometry from <see cref="ModelBase.Config"/> (parsed by the caller), then loads the weights
         /// and makes the caches.</summary>
         private protected void InitializeQwen3(string arch)
@@ -45,9 +48,17 @@ namespace TensorSharp.Models
                 throw new NotSupportedException($"{arch} expects equal key/value head dims, got key={key} value={value}.");
             }
             HeadWidth = key;
-            _rotary = new RotarySpec(key, neoX: true, Config.RopeBase, 1.0f / Config.RopeScale);
+            string yarn;
+            try { _rotary = RotaryOfMetadata(key, neoX: true, out yarn); }
+            catch (NotSupportedException)
+            {
+                Dispose();
+                throw;
+            }
+            if (yarn.Length > 0) yarn = "|" + yarn;
+            RotaryIdentity = $"rope={key}{yarn}";
             InitializeDecoder(key, key, string.Create(CultureInfo.InvariantCulture,
-                $"{arch}|{Config.NumHeads}|{Config.NumKVHeads}|{key}|{Config.Eps:R}|{Config.RopeBase:R}|{Config.RopeScale:R}"));
+                $"{arch}|{Config.NumHeads}|{Config.NumKVHeads}|{key}|{Config.Eps:R}|{Config.RopeBase:R}|{Config.RopeScale:R}{yarn}"));
             for (int l = 0; l < Config.NumLayers; l++)
             {
                 if (OwnsLayer(l) && (!_weights.ContainsKey($"blk.{l}.attn_q_norm.weight") || !_weights.ContainsKey($"blk.{l}.attn_k_norm.weight")))

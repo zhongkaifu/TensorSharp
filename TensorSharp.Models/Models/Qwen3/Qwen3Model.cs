@@ -34,7 +34,8 @@ namespace TensorSharp.Models
             InitializeQwen3(arch);
             Console.WriteLine($"Model: {arch}, Layers={Config.NumLayers}, Hidden={Config.HiddenSize}, " +
                 $"Heads={Config.NumHeads}, KVHeads={Config.NumKVHeads}, HeadDim={HeadWidth}, Vocab={Config.VocabSize}");
-            Console.WriteLine($"  RoPE dims={HeadWidth} base={Config.RopeBase} scale={Config.RopeScale} (NeoX, after QK-norm)");
+            Console.WriteLine($"  RoPE dims={HeadWidth} base={Config.RopeBase} scale={Config.RopeScale}" +
+                $"{(GraphRotary.ExtFactor != 0f ? $" by YaRN from {GraphRotary.OriginalContext} positions" : "")} (NeoX, after QK-norm)");
         }
 
         // Text LoRA: every projection of a decoder layer and the output head, as in Hunyuan dense.
@@ -48,7 +49,7 @@ namespace TensorSharp.Models
                 ? null
                 : "is not one of the projections qwen3 applies a LoRA delta to";
 
-        protected override string FingerprintExtras => $"|qwen3|rope={HeadWidth}";
+        protected override string FingerprintExtras => $"|qwen3|{RotaryIdentity}";
 
         public override void Dispose()
         {

@@ -53,7 +53,7 @@ namespace TensorSharp.Models.Sophon
             => (info.Name.StartsWith("blk.", StringComparison.Ordinal) || info.Name is "token_embd.weight" or "output.weight" or "output_norm.weight")
                 && base.ShouldLoadWeight(info);
 
-        protected override string FingerprintExtras => $"|qwen3tts|rope={HeadWidth}";
+        protected override string FingerprintExtras => $"|qwen3tts|{RotaryIdentity}";
 
         protected override void PrepareStoredWeights()
         {

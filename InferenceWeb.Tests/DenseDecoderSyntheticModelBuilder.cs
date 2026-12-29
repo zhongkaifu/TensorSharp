@@ -48,6 +48,10 @@ public sealed class DenseDecoderSyntheticModelBuilder
     public bool MoeSharedExpert { get; init; }
     public const int ExpertFfnLength = 32;
     public string RopeScalingType { get; init; }
+    /// <summary>The scaling's factor, the context the model was trained with and YaRN's attention factor (0 writes no key).</summary>
+    public float RopeScalingFactor { get; init; }
+    public int RopeOriginalContext { get; init; }
+    public float YarnAttentionFactor { get; init; }
     /// <summary>Qwen-VL's interleaved M-RoPE: rotated pairs per (T, H, W, extra) axis
     /// (<c>rope.dimension_sections</c>, summing to <see cref="KeyLength"/> / 2), or null for none.</summary>
     public int[] RopeSections { get; init; }
@@ -217,6 +221,12 @@ public sealed class DenseDecoderSyntheticModelBuilder
         }
         if (RopeScalingType != null)
             kv.Add(($"{a}.rope.scaling.type", Str(RopeScalingType)));
+        if (RopeScalingFactor > 0)
+            kv.Add(($"{a}.rope.scaling.factor", F32(RopeScalingFactor)));
+        if (RopeOriginalContext > 0)
+            kv.Add(($"{a}.rope.scaling.original_context_length", U32((uint)RopeOriginalContext)));
+        if (YarnAttentionFactor > 0)
+            kv.Add(($"{a}.rope.scaling.yarn_attn_factor", F32(YarnAttentionFactor)));
         if (RopeSections != null)
             kv.Add(($"{a}.rope.dimension_sections", I32Arr(RopeSections)));
         if (DeepStackLayers > 0)
