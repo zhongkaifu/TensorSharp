@@ -228,6 +228,9 @@ Sources: `Qwen3Model.cs`, `Qwen3Model.Audio.cs`, `Qwen3Model.Speech.cs` and `Qwe
   16 typed. Use another model where tools matter.
 - **Knowledge.** It is a 4B model. The project recommends its larger models where answers must be right. A knowledge
   library is searched for the words that the user typed; a spoken question has none, so nothing is found for it.
+- **The time.** It does not know it, and asked for it mostly says that it cannot hear you: 19 of 30 replies in Chinese,
+  25 of 30 in English. The project's own server answers the same clips in the same words. With the time in your
+  instructions it told it in all of 90 replies.
 - **Voices.** The four published vectors. The talker can clone a voice; TensorSharp does not offer that.
 - **Other languages.** The talker has language codes for German, Spanish, French, Italian, Japanese, Korean,
   Portuguese and Russian too. They are passed on but not checked.
