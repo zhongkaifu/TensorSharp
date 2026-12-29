@@ -357,6 +357,21 @@ public sealed class RealtimeSessionTests
         Assert.True(question.Stop.IsCancellationRequested);
     }
 
+    /// <summary>A client that first sends what it recorded while it connected, and keeps to the clock from then on, is a live one
+    /// soon.</summary>
+    [Fact]
+    public async Task AudioSentAtOnceDoesNotCountForGood()
+    {
+        await using RealtimeTalk talk = Judged();
+        talk.Session.AppendAudio(talk.Encoded(1.5, 0));
+        await talk.Pause(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Question question = await talk.Model.NextQuestion();
+        await talk.Speak(0.5);
+        Assert.True(question.Stop.IsCancellationRequested);
+    }
+
     [Fact]
     public async Task APlainSilenceIsTheClientsToAskFor()
     {
@@ -566,27 +581,52 @@ public sealed class RealtimeSessionTests
         Assert.Equal(3, reply.Heard.Length);
     }
 
-    /// <summary>The user goes on in their turn, and the client says that nothing was heard of the reply to its first part: what the
-    /// model said last is still what it said before that.</summary>
+    /// <summary>... nor may it be possible any more: the client has deleted an item that it was to answer.</summary>
+    [Fact]
+    public async Task WhatWasHeardStaysWhenTheReplyCannotGoOnAfterAHum()
+    {
+        await using RealtimeTalk talk = Judged();
+        talk.Session.CreateItem(Typed("Count.", "note"));
+        talk.Session.CreateResponse(new RealtimeResponseOptions { Input = new[] { new RealtimeItem { Kind = RealtimeItemKind.Reference, Id = "note" } } }, "mine");
+        (await talk.Model.NextReply()).Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        talk.Session.DeleteItem("note");
+        await talk.Pause(2.54);
+        await talk.Speak(0.3);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.1f, backchannel: 0.8f);
+        await talk.Noted("only hummed");
+        Assert.Equal("item_reference_invalid_item_id", Assert.Single(talk.Told.OfType<RealtimeError>()).Code);
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        Assert.Equal("One, two, three, four", (await talk.Model.NextQuestion()).LastReply);
+        ScriptedRealtimeModel.Reply reply;
+        do reply = await talk.Model.NextReply(); while (reply.Stop.IsCancellationRequested);     // the one begun in the pause of the hum
+        Assert.Equal(new[] { "assistant: One, two, three, four [cut]" }, reply.Heard[..^1]);
+    }
+
+    /// <summary>The user goes on in their turn, and the client says how much was heard of the reply to its first part: that is void
+    /// all the same, and what the model said last is still what it said before.</summary>
     [Fact]
     public async Task AVoidReplyIsNotTheLast()
     {
         await using RealtimeTalk talk = Judged();
-        foreach (string answer in new[] { "First.", "Second" })
+        foreach (string answer in new[] { "First.", Counting })
         {
             await talk.Speak(1.0);
             await talk.Pause(0.26);
             (await talk.Model.NextQuestion()).Answer(0.95f);
-            ScriptedRealtimeModel.Reply reply = (await talk.Model.NextReply()).Say(answer);
-            await talk.Next<RealtimeTextDelta>();
-            if (answer == "Second") break;
+            ScriptedRealtimeModel.Reply reply = (await talk.Model.NextReply()).Say(answer).Speak(4);
+            await talk.Next<RealtimeAudioDelta>();
+            if (answer == Counting) break;
             reply.End();
             await talk.Next<RealtimeResponseDone>();
             talk.Wait(5);
         }
+        await talk.Pause(1.3);
         await talk.Speak(0.5);
         Assert.True((await talk.Next<RealtimeResponseDone>()).Response is { Status: RealtimeResponseStatus.Cancelled, UserSpoke: true });
-        talk.Session.TruncateItem(talk.Told.OfType<RealtimeItemAdded>().Last(e => e.Item.Role == "assistant").Item.Id, 0);
+        talk.Session.TruncateItem(talk.Told.OfType<RealtimeItemAdded>().Last(e => e.Item.Role == "assistant").Item.Id, 1000);
         await talk.Pause(0.26);
         Assert.Equal("First.", (await talk.Model.NextQuestion()).LastReply);
         Assert.Single(talk.Told.OfType<RealtimeItemTruncated>());
@@ -632,6 +672,48 @@ public sealed class RealtimeSessionTests
         await talk.Pause(0.6);
         // 2.4 of its 4 seconds; 4.4 have gone by since it came.
         Assert.Equal("assistant: One, two, three, four, five [cut]", (await talk.Model.NextReply()).Heard[^2]);
+    }
+
+    /// <summary>The client still plays a reply and has the next one already when the user speaks: they have heard a part of the first,
+    /// and nothing of the second.</summary>
+    [Fact]
+    public async Task TheUserStopsEveryReplyTheClientHas()
+    {
+        await using RealtimeTalk talk = Judged();
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        (await talk.Model.NextReply()).Say(Counting).Speak(4).End();
+        await talk.Next<RealtimeResponseDone>();
+        talk.Session.CreateItem(Typed("And then?"));
+        talk.Session.CreateResponse(null);
+        (await talk.Model.NextReply()).Say("Nine, ten.").Speak(2).End();
+        await talk.Next<RealtimeResponseDone>();
+        await talk.Pause(2.54);
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        Assert.Equal("One, two, three, four, five", (await talk.Model.NextQuestion()).LastReply);
+        Assert.Equal(new[] { "user <1.1s>", "assistant: One, two, three, four, five [cut]", "user: And then?" }, (await talk.Model.NextReply()).Heard[..^1]);
+    }
+
+    /// <summary>A reply that was cut before any of it was heard is not what the model said last.</summary>
+    [Fact]
+    public async Task AReplyNobodyHeardIsNotTheLast()
+    {
+        await using RealtimeTalk talk = Judged(new RealtimeSessionOptions { Tools = new[] { new ToolFunction { Name = "weather" } } });
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        (await talk.Model.NextReply()).Say("Let me check.").Speak(1).Call("weather").End();
+        await talk.Next<RealtimeResponseDone>();
+        await talk.Pause(1.5);
+        talk.Session.CreateItem(new RealtimeItem { Kind = RealtimeItemKind.FunctionCallOutput, CallId = talk.Told.OfType<RealtimeArguments>().Single().Call.CallId, Output = "rain" });
+        talk.Session.CreateResponse(null);
+        (await talk.Model.NextReply()).Say("It rains.");
+        await talk.Next<RealtimeTextDelta>();
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        Assert.Equal("Let me check.", (await talk.Model.NextQuestion()).LastReply);
     }
 
     /// <summary>A reply that may not be interrupted can have its first word when the user has already said more: it answers what came
@@ -715,8 +797,24 @@ public sealed class RealtimeSessionTests
         answer.Say("It rains at noon.").End();
         await talk.Next<RealtimeResponseDone>();
         await talk.Settle();
-        Assert.False(talk.Model.AskedForReply);
+        Assert.Equal(2, talk.Told.OfType<RealtimeResponseCreated>().Count());
         Assert.Empty(talk.Told.OfType<RealtimeError>());
+    }
+
+    /// <summary>The client deletes an item that a response still waiting was to answer: that one is refused, and the user gets
+    /// their answer.</summary>
+    [Fact]
+    public async Task AResponseThatCannotBeMadeIsInNobodysWay()
+    {
+        await using var talk = new RealtimeTalk();
+        talk.Session.CreateItem(Typed("Mind the gap.", "note"));
+        await talk.Speak(1.0);
+        talk.Session.CreateResponse(new RealtimeResponseOptions { Input = new[] { new RealtimeItem { Kind = RealtimeItemKind.Reference, Id = "note" } } }, "mine");
+        talk.Session.DeleteItem("note");
+        await talk.Pause(0.6);
+        Assert.StartsWith("user <1.", Assert.Single((await talk.Model.NextReply()).Heard));
+        RealtimeError refused = Assert.Single(talk.Told.OfType<RealtimeError>());
+        Assert.Equal(("item_reference_invalid_item_id", "mine"), (refused.Code, refused.ClientEventId));
     }
 
     [Fact]

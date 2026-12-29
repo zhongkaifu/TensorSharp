@@ -25,8 +25,8 @@ namespace TensorSharp.Server.Realtime
         /// replies to come: once the window were full, every prompt would be another one, read from its beginning.</summary>
         private const double MostOfWindow = 0.6;
 
-        // What the user heard the model say last, and the language that was in.
-        private string _lastSaid, _spokenLanguage;
+        // The language of what the model said last.
+        private string _spokenLanguage;
 
         // The tokens the conversation had when the model last told, its reply included; 0 since turns left its view.
         private int _tokens;
@@ -195,10 +195,17 @@ namespace TensorSharp.Server.Realtime
                 float[] samples = ReadClip(message.Sound, out int rate);
                 message.Clip = WriteClip(samples.AsSpan(0, Math.Min(samples.Length, (int)(heard * rate))), rate);
             }
-            if (_reply != reply) return;
-            // The client stops playing it; and one that is void was not what the model said last.
-            _playedAt = 0;
-            if (!message.Hidden) _lastSaid = reply.Said;
+            // The client stops playing it.
+            _playing.Remove(reply);
+        }
+
+        /// <summary>The words of the assistant's that the user heard last, or null.</summary>
+        private string LastSaid()
+        {
+            for (int i = _entries.Count - 1; i >= 0; i--)
+                if (!_entries[i].Hidden && _entries[i].Item is { Kind: RealtimeItemKind.Message, Role: "assistant" }
+                    && (_entries[i].By?.Said ?? _entries[i].Text) is { Length: > 0 } words) return words;
+            return null;
         }
 
         /// <summary>The model hears a whole reply again in later turns. One that went on after a cut is in two parts: it reads it.</summary>

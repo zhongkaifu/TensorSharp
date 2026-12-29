@@ -46,6 +46,10 @@ namespace TensorSharp.Server.Realtime
         /// up to so much.</summary>
         private const double Ahead = 0.5, HeldBack = 5;
 
+        /// <summary>How much of what is ahead is forgotten in a second: a client that sent a lot at once (what it recorded while it
+        /// connected) and keeps to the clock since then is a live one again.</summary>
+        private const double Forgiven = 0.25;
+
         private readonly SpeechDetector _detector = new();
 
         // The user's audio that is in no turn yet, or in the open one, and how much of it the detector has heard.
@@ -103,7 +107,12 @@ namespace TensorSharp.Server.Realtime
                 throw new RealtimeRequestException("input_audio_buffer_full", "audio",
                     $"{LongestTurn / 60:0} minutes of audio wait in the input audio buffer, the most there may be: commit it, clear it or send the next more slowly.");
             long now = _time.GetTimestamp();
-            if (_heardAt != 0) _ahead = Math.Max(-HeldBack, _ahead - _time.GetElapsedTime(_heardAt, now).TotalSeconds);
+            if (_heardAt != 0)
+            {
+                double passed = _time.GetElapsedTime(_heardAt, now).TotalSeconds;
+                _ahead = Math.Max(-HeldBack, _ahead - passed);
+                _ahead -= Math.Clamp(_ahead, 0, passed * Forgiven);
+            }
             _heardAt = now;
             _ahead += samples.Length / (double)Rate;
             _buffer.AddRange(samples);
@@ -165,7 +174,11 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The user speaks while a reply is given, or soon after: it stops, and what they did not hear of it was never said.</summary>
         private void Interrupt(Turn turn)
         {
-            _playedAt = 0;      // the client plays no more of what it has
+            // The client plays no more of what it has: of the replies before the last, too, only what was heard was said.
+            foreach (Response earlier in _playing.ToArray())
+                if (earlier != _reply && earlier.Whole && earlier.HeardSeconds(_time, Reaction) is var part && part < earlier.SoundSeconds - 0.3)
+                    CutShort(earlier, part);
+            _playing.Clear();
             if (_reply is not { } reply) return;
             double heard = reply.HeardSeconds(_time, Reaction);
             // Nothing of it has reached the user: they are still in the turn it answers.
@@ -184,7 +197,6 @@ namespace TensorSharp.Server.Realtime
             turn.Merges = reply;
             turn.Before = reply.Heard;
             SetAside(reply, true);
-            _lastSaid = reply.SaidBefore;
         }
 
         /// <summary>A reply and the turn it answers leave the conversation the model sees, or come back to it.</summary>
@@ -227,7 +239,7 @@ namespace TensorSharp.Server.Realtime
             var asking = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
             turn.Asking = asking;
             CancellationToken stop = asking.Token;
-            string clip = WriteClip(TurnSamples(turn), Rate), said = _lastSaid, language = NamedLanguage ?? LikelyLanguage;
+            string clip = WriteClip(TurnSamples(turn), Rate), said = LastSaid(), language = NamedLanguage ?? LikelyLanguage;
             Start(async () =>
             {
                 SpokenTurnState? answer = null;
@@ -359,7 +371,6 @@ namespace TensorSharp.Server.Realtime
             // Its words are in the reply that goes on from them, once that has any of its own.
             Entry from = cut.Reply.Message ?? cut.Reply.GoesOnFrom;
             if (from != null) from.Hidden = true;
-            _lastSaid = cut.Said;
             if (_logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("realtime {SessionId}: the user only hummed, and the reply goes on", Id);
             _waiting.Insert(0, new Waiting(cut.Reply.Asked) { Said = string.IsNullOrWhiteSpace(cut.Said) ? null : cut.Said, GoesOnFrom = from, SilentSince = turn.SilentSince });
             GoNext();
@@ -441,11 +452,7 @@ namespace TensorSharp.Server.Realtime
             _detector.EndTurn();
             if (_turn == null) return;
             StopAsking(_turn);
-            if (_turn.Merges is { } reply)
-            {
-                SetAside(reply, false);
-                _lastSaid = reply.Said;
-            }
+            if (_turn.Merges is { } reply) SetAside(reply, false);
             _turn = null;
         }
 

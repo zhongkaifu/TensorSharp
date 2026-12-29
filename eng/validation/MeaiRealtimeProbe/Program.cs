@@ -398,7 +398,8 @@ sealed class Talk : IAsyncDisposable
                         break;
                     // The user began to speak: the loudspeaker falls silent, and where the reply was whole already the server is told
                     // how much of it was heard. Microsoft.Extensions.AI passes both on as they are.
-                    case { RawRepresentation: RealtimeServerUpdateInputAudioBufferSpeechStarted } when playing != null && playing.FirstAudio + playing.Audio.Count / (double)Rate > Now:
+                    case { RawRepresentation: RealtimeServerUpdateInputAudioBufferSpeechStarted }
+                        when playing != null && double.IsNaN(playing.Silenced) && playing.FirstAudio + playing.Audio.Count / (double)Rate > Now:
                         playing.Silenced = Now;
                         if (playing.Done.Task.IsCompleted)
                             await Session.SendAsync(new RealtimeClientMessage

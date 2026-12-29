@@ -271,6 +271,34 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.Equal(alone[0], (await Listen(Say(model, 0))).Codes);
     }
 
+    /// <summary>The first word to nobody finds the device's memory with a reply that is being spoken. The caller has the GPU lock, so
+    /// that none would come back while it waited: it does not, and the reply goes on.</summary>
+    [Fact]
+    public async Task AWarmUpWithoutRoomIsLeftOut()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        string alone = (await Listen(Say(model, 0, frames: 30))).Codes;
+        SophonTalkerModel talker = model.Speaker.Talker;
+        ISpokenText speech = Start(model, 0, frames: 30);
+        speech.Append(Texts[0]);
+        await speech.Audio.WaitToReadAsync();
+        talker.ForwardAllocationFailureForTests = (_, rows) => rows[0] > 1;
+        try
+        {
+            await Task.Run(() =>
+            {
+                lock (model.GpuComputeLock) model.Speaker.WarmUp(_ => new float[talker.Config.HiddenSize]);
+            }).WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        finally
+        {
+            talker.ForwardAllocationFailureForTests = null;
+        }
+        Assert.Equal(1, model.Speaker.RoomRefusals);
+        speech.Complete();
+        Assert.Equal(alone, (await Listen(speech)).Codes);
+    }
+
     private static async Task<List<string>> EachAlone(Qwen3Model model)
     {
         var codes = new List<string>();

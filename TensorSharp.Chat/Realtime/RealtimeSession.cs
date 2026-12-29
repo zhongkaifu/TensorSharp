@@ -104,7 +104,7 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The user heard only so much of a spoken reply: what the session itself reckons is replaced.</summary>
         public void TruncateItem(string itemId, int audioEndMs, string? eventId = null) => Request(eventId, () => Truncate(itemId, audioEndMs));
 
-        public void CreateResponse(RealtimeResponseOptions? options, string? eventId = null) => Request(eventId, () => Create(options ?? new()));
+        public void CreateResponse(RealtimeResponseOptions? options, string? eventId = null) => Request(eventId, () => Create(options ?? new(), eventId));
 
         /// <summary>Stop a response: the conversation's where <paramref name="responseId"/> is null.</summary>
         public void CancelResponse(string? responseId = null, string? eventId = null) => Request(eventId, () => Cancel(responseId));

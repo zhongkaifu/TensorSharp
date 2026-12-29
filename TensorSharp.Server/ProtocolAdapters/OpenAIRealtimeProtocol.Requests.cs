@@ -265,6 +265,7 @@ internal sealed partial class OpenAIRealtimeProtocol
             string type = tool.Object().Has("type", out Field kind) ? kind.Text() : "function";
             if (type != "function") throw kind.NotHere($"The session offers the client's own functions to the model, no '{type}' tools.");
             tool.Required("name").Text();
+            if (tool.Has("parameters", out Field schema)) RequireReadable(schema.Value);
         }
         return ToolFunctionParser.ParseOpenAIResponses(owner.Value) ?? (IReadOnlyList<ToolFunction>)Array.Empty<ToolFunction>();
     }
@@ -383,14 +384,17 @@ internal sealed partial class OpenAIRealtimeProtocol
         return notes;
     }
 
+    /// <summary>Read every text in what is kept as JSON: the prompts and the events that have it will. One that cannot be read
+    /// (<see cref="Readable"/>) would end every reply to come, or the conversation.</summary>
+    private static void RequireReadable(JsonElement json) => JsonSerializer.SerializeToUtf8Bytes(json);
+
     private static bool IsObject(string json)
     {
         try
         {
             using JsonDocument document = JsonDocument.Parse(json);
             if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
-            // Every text in it, as each prompt that has the call will read it: one that cannot be read would end every reply to come.
-            JsonSerializer.SerializeToUtf8Bytes(document.RootElement);
+            RequireReadable(document.RootElement);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)

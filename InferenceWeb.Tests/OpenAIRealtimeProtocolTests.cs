@@ -309,12 +309,16 @@ public sealed class OpenAIRealtimeProtocolTests
         Assert.Equal("", (await client.Update("{}")).GetProperty("instructions").GetString());
     }
 
-    /// <summary>What JSON allows and no parser of a request expects is the request's fault, not the server's.</summary>
-    [Fact]
-    public async Task AnUpdateThatCannotBeReadIsRefused()
+    /// <summary>What JSON allows and no parser of a request expects is the request's fault, not the server's: half of a character in a
+    /// function's words, or deep in its schema, which goes back to the client as it came.</summary>
+    [Theory]
+    [InlineData("""{"type":"function","name":"f","description":"\ud800"}""")]
+    [InlineData("""{"type":"function","name":"f","parameters":{"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string","description":"cut \ud83d"}}}}}}""")]
+    [InlineData("""{"type":"function","name":"f","parameters":{"type":"object","$defs":{"\udc00":{}}}}""")]
+    public async Task AnUpdateThatCannotBeReadIsRefused(string tool)
     {
         await using var client = new Client();
-        JsonElement told = Assert.Single(await client.Ask("""{"type":"session.update","event_id":"mine","session":{"tools":[{"type":"function","name":"f","description":"\ud800"}]}}"""));
+        JsonElement told = Assert.Single(await client.Ask($$$"""{"type":"session.update","event_id":"mine","session":{"tools":[{{{tool}}}]}}"""));
         JsonElement error = told.GetProperty("error");
         Assert.Equal(("invalid_request_error", "invalid_value", "mine"), (error.GetProperty("type").GetString(), error.GetProperty("code").GetString(), error.GetProperty("event_id").GetString()));
         Assert.Empty((await client.Update("{}")).GetProperty("tools").EnumerateArray());

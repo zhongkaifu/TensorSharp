@@ -1524,7 +1524,8 @@ user speaks, `threshold` (0 to 1, for a noisy room) and `prefix_padding_ms` belo
 response beside the conversation) and `response.cancel`. **Server events** have OpenAI's names and shapes.
 
 `response.create` is refused while a reply is being given, but not after that reply has called a function: then it waits
-for the reply's end. A client that sends one with each of several results gets one answer to all of them.
+for the reply's end, and several that wait get one answer together. For a reply that called several functions, send all
+their results first and then one `response.create`: an answer that has begun does not know of results that come later.
 
 A reply that the user cut short ends with a `response.done` of status `cancelled` and reason `turn_detected`. The
 conversation keeps the part of it that the server reckons was heard, supposing that the client plays what it gets at

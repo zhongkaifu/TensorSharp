@@ -1374,8 +1374,8 @@ asyncio.run(main())
 `truncate` / `delete`、`response.create`（也可以用 `"conversation": "none"` 和自己的 `input` 在对话之外生成回复）以及
 `response.cancel`。**服务端事件**的名称与结构与 OpenAI 相同。
 
-正在生成回复时，`response.create` 会被拒绝；但如果该回复已经调用了函数，请求会等到它结束。即使客户端为多个函数结果各发一次，也只会得到
-一个针对所有结果的回答。
+正在生成回复时，`response.create` 会被拒绝；但如果该回复已经调用了函数，请求会等到它结束，一起等待的多个请求合并为一个回答。如果回复调用了
+多个函数，请先发送全部结果，再发送一次 `response.create`：已经开始的回答不知道之后才到的结果。
 
 被用户打断的回复以状态为 `cancelled`、原因为 `turn_detected` 的 `response.done` 结束。对话中保留的是服务端估计用户已经听到的部分，前提是
 客户端收到就立即播放，并且一个回复播完再播下一个。知道得更准确的客户端可以用 `conversation.item.truncate` 说明。

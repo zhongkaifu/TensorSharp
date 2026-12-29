@@ -353,8 +353,8 @@ namespace TensorSharp.Models.Sophon
             }
         }
 
-        /// <summary>Say a word to nobody, so that the first listener does not wait for the networks' programs. The caller holds the
-        /// GPU lock.</summary>
+        /// <summary>Say a word to nobody, so that the first listener does not wait for the networks' programs. Without room for it
+        /// beside a reply that is being spoken it is not needed: that one has them. The caller holds the GPU lock.</summary>
         internal void WarmUp(Func<string, float[]> voice)
         {
             var reply = new Reply(this, new Style { Voice = voice, Language = "zh", Temperature = SophonCodes.DefaultTemperature });
@@ -365,7 +365,8 @@ namespace TensorSharp.Models.Sophon
             var round = new List<Reply> { reply };
             try
             {
-                while (!reply.Done) Round(round);
+                // (No memory comes back while the lock is held here: it is not tried again.)
+                while (!reply.Done && reply.RefusedAt == 0) Round(round);
             }
             finally { Release(reply); }
             if (reply.Error != null) ExceptionDispatchInfo.Throw(reply.Error);
