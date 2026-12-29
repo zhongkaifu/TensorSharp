@@ -37,7 +37,6 @@ namespace TensorSharp.Server.Realtime
         private readonly ISpeechTranscribingModel? _writer;
         private readonly ChatSession _session = new();
         private readonly CancellationTokenSource _ending = new();
-        private string? _promptLanguage;
 
         // What was said in the user's clips, the language the model was told it is in (null: none), and what stops it writing.
         private readonly Dictionary<string, (string? Language, Task<string> Words, CancellationTokenSource Stop)> _said = new();
@@ -87,7 +86,7 @@ namespace TensorSharp.Server.Realtime
 
         private IAsyncEnumerable<ChatStreamUpdate> Reply(RealtimeReplyRequest request, CancellationToken cancellationToken)
         {
-            if (request.Speaks && _speaker != null) request = request with { History = WithSpokenPrompt(request) };
+            if (_speaker != null) request = request with { History = WithSpokenPrompt(request) };
             return _service.LiveReplyStreamAsync(_session, request, _hosting.ResolveMaxTokens(request.MaxTokens),
                 request.Sampling ?? _hosting.SamplingDefaultsFor(_model).Values.Clone(), cancellationToken);
         }
@@ -250,9 +249,9 @@ namespace TensorSharp.Server.Realtime
         /// client's functions.</summary>
         private List<ChatMessage> WithSpokenPrompt(RealtimeReplyRequest request)
         {
-            // The model's own prompt keeps the first language the conversation turned out to be in: with another one the model
-            // would have to read all of it anew.
-            string language = request.Language ?? (_promptLanguage ??= request.LikelyLanguage);
+            // Not the language the conversation seems to be in: the user may change it, and with another prompt the model would
+            // have to read the whole conversation anew.
+            string? language = request.Language;
             List<ChatMessage> history = ChatGenerationPipeline.WithSpokenSystemPrompt(request.History, _speaker, language);
             if (request.Tools is not { Count: > 0 } || _speaker.SpokenReplyToolsPrompt(language) is not { Length: > 0 } functions) return history;
             var result = new List<ChatMessage>(history);

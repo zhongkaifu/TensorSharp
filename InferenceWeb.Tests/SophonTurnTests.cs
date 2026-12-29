@@ -90,7 +90,12 @@ public sealed class SophonTurnTests : IClassFixture<SophonSyntheticCompanion>
     {
         using var model = new Qwen3Model(_files.Thinker, BackendType.Cpu);
         Assert.False(model.JudgesSpokenTurns);
+        // A Qwen3 is Sophon only with it, and only Sophon is told that it is.
+        Assert.Null(model.SpokenReplySystemPrompt(null));
+        Assert.Null(model.SpokenReplyToolsPrompt("en"));
         model.LoadAudioEncoder(_files.Ear);
+        Assert.StartsWith("你是智子", model.SpokenReplySystemPrompt(null), StringComparison.Ordinal);
+        Assert.StartsWith("You can call", model.SpokenReplyToolsPrompt("English"), StringComparison.Ordinal);
         Assert.True(model.JudgesSpokenTurns);
         Assert.True(model.HearsItsOwnReplies);
         int[][] letters = SpokenTurnQuestion.LetterTokens(model.Tokenizer);

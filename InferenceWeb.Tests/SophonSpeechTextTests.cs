@@ -237,14 +237,16 @@ public sealed class SophonSpeechTextTests
         return segments.ToArray();
     }
 
-    /// <summary>The system prompt of a conversation whose language nobody named is the one under which the model answers in the
-    /// user's own; a named language gets the project's prompt in it.</summary>
+    /// <summary>A named language gets the project's prompt in it, and a conversation whose language nobody named the one under which
+    /// the model answers in the user's own.</summary>
     [Fact]
-    public void AConversationIsPromptedInItsLanguageAndInEnglishWhereNoneIsNamed()
+    public void AConversationIsPromptedInItsLanguageOrToldToFollowTheUsers()
     {
         Assert.StartsWith("你是智子", SophonPrompts.System("zh"), StringComparison.Ordinal);
         Assert.StartsWith("你可以调用", SophonPrompts.Tools("zh"), StringComparison.Ordinal);
-        foreach (string language in new[] { null, "en", "de" })
+        Assert.Equal(SophonPrompts.System("zh") + "用户说哪种语言，就用哪种语言回答。If the user speaks English, answer in English.", SophonPrompts.System(null));
+        Assert.Equal(SophonPrompts.Tools("zh"), SophonPrompts.Tools(null));
+        foreach (string language in new[] { "en", "de" })
         {
             Assert.StartsWith("You are Sophon", SophonPrompts.System(language), StringComparison.Ordinal);
             Assert.StartsWith("You can call", SophonPrompts.Tools(language), StringComparison.Ordinal);

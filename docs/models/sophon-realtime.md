@@ -55,6 +55,13 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-4
 A clip given without `--input` is the user's turn, and the model answers it. With `--input`, the text and the
 clip make one turn.
 
+In the Web UI, TensorAgent and the CLI, typed chats included, the model has its project's system prompt in place
+of the skills and tools that other models get. Behind those, 6,000 tokens of English, it answered 23 of 45 Chinese
+questions in English, and under its own prompt it calls no tool ([Limits](#limits)). A chat that asks for a skill
+(picked in the page, `--skill`, `/skill`), that holds a picture or an Office file, which only a tool can open, or
+that asks for tools in the CLI (`--code-exec`, `--tools`, `--mcp`) gets them without the prompt. Your own system
+prompt (`--system`) replaces it. The HTTP APIs add it only to a request for a spoken reply.
+
 The config names no backend: a Mac runs `ggml_metal`, a machine with an NVIDIA GPU `ggml_cuda`. On NVIDIA,
 prefer `ggml_cuda` to the direct `cuda` backend for this model ([Speed](#speed)).
 
@@ -98,9 +105,11 @@ back. The rules are the project's own:
   up again where it stopped.
 - **The language.** Name it if you know it: `audio.input.transcription.language` or `audio.output.language`, in
   Microsoft.Extensions.AI `TranscriptionOptions.SpeechLanguage`. It picks the language of the system prompt and of
-  the question about the end of a turn. A session that names none starts with the English prompt, under which the
-  model answers in the language it is spoken to (all of 90 Chinese and 48 English test questions). Under the
-  Chinese prompt it answered 21 of the 48 English questions in Chinese.
+  the question about the end of a turn. A session that names none has the project's Chinese prompt and one more
+  sentence, that the model is to answer in the language the user speaks. It did so for all of 217 test questions in
+  Chinese and in English. In the middle of a conversation it follows a change from English to Chinese (23 of 24), but
+  not one from Chinese to English: after two Chinese turns it answered 24 of 24 English questions in Chinese, under
+  every prompt tried. Open a new session to go on in English.
 - **Instructions** replace the project's system prompt. Without any, the model is told that it is Sophon and that
   its replies are spoken, so they are short and free of markdown.
 
@@ -206,8 +215,10 @@ Sources: `Qwen3Model.cs`, `Qwen3Model.Audio.cs`, `Qwen3Model.Speech.cs` and `Qwe
 - **No transcript of the user.** Asked to write down what it hears, the model got 23% of the characters wrong, so a
   request for input transcription is answered with `transcription_not_supported`. The project runs a separate speech
   recogniser for this.
-- **Tools.** They are offered to the model and its calls are parsed, but the project says that the 4B thinker "does
-  not support tool calling", and it does miss calls. Use another model where tools matter.
+- **Tools.** The project says that the 4B thinker "does not support tool calling". A client's functions are offered to it
+  and its calls are parsed, but under the project's prompt, or any that says its words will be spoken, it called none of
+  three functions for 24 questions that needed one. Without a prompt it called the right one for 11 of them spoken and
+  16 typed. Use another model where tools matter.
 - **Knowledge.** It is a 4B model. The project recommends its larger models where answers must be right.
 - **Voices.** The four published vectors. The talker can clone a voice; TensorSharp does not offer that.
 - **Other languages.** The talker has language codes for German, Spanish, French, Italian, Japanese, Korean,

@@ -41,7 +41,7 @@ namespace TensorSharp.Server
             ArgumentNullException.ThrowIfNull(speech);
             var speaker = _lifecycle.Model as ISpeechOutputModel;
             if (SpokenReplyRoute(speaker, speech, history, out string language) != SpeechReplyPath.Direct)
-                return SpokenTextReplyAsync(session, WithSpokenSystemPrompt(history, speaker, language), maxTokens, cancellationToken,
+                return SpokenTextReplyAsync(session, WithSpokenSystemPrompt(history, speaker, speech.Language), maxTokens, cancellationToken,
                     samplingConfig, enableThinking, speaker, speech, language, lora);
             return ChatStreamWithMetricsAsync(session, history, maxTokens, cancellationToken, samplingConfig, null, enableThinking,
                 new ChatTurnContext { Speech = speech, Adapter = lora });
@@ -78,17 +78,16 @@ namespace TensorSharp.Server
             return null;
         }
 
-        /// <summary>A conversation whose replies are spoken from their text, with the system prompt the model speaks with where it
-        /// has none of its own (<see cref="ISpeechOutputModel.SpokenReplySystemPrompt"/>). The caller's list is not changed.</summary>
+        /// <summary>The system prompt of a model made for spoken conversations (<see cref="ISpeechOutputModel.SpokenReplySystemPrompt"/>)
+        /// for a conversation that has none of its own, or null. <paramref name="language"/> is the one named for the conversation, or
+        /// null: what its last message is written in would change the prompt, and the model would read all of it anew.</summary>
+        internal static string? SpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel? speaker, string? language)
+            => history == null || history.Exists(m => m?.Role is "system" or "developer") ? null : speaker?.SpokenReplySystemPrompt(language);
+
+        /// <summary>The conversation with that prompt, where there is one. The caller's list is not changed.</summary>
         internal static List<ChatMessage> WithSpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel? speaker, string? language)
-        {
-            if (history == null || history.Exists(m => m?.Role is "system" or "developer")) return history;
-            string prompt = speaker?.SpokenReplySystemPrompt(language);
-            if (string.IsNullOrEmpty(prompt)) return history;
-            var result = new List<ChatMessage>(history.Count + 1) { new() { Role = "system", Content = prompt } };
-            result.AddRange(history);
-            return result;
-        }
+            => SpokenSystemPrompt(history, speaker, language) is { Length: > 0 } prompt
+                ? [new() { Role = "system", Content = prompt }, .. history] : history;
 
         private IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(ChatSession session, List<ChatMessage> history,
             int maxTokens, CancellationToken cancellationToken, SamplingConfig samplingConfig, bool enableThinking,

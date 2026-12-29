@@ -1880,6 +1880,10 @@ namespace TensorSharp.Cli
                 return;
             }
 
+            string spokenPrompt = string.IsNullOrWhiteSpace(systemPrompt)
+                ? SpokenPrompt(model, selectedSkills, codeRunner, tools, mcpHost, audioCli.Language) : null;
+            systemPrompt = spokenPrompt ?? systemPrompt;
+
             // Now that the model is loaded its context length is known, so the skills
             // block can be budgeted against it rather than against a guess, and the
             // family's ability to carry tool declarations can be consulted: Mistral 3
@@ -1900,7 +1904,7 @@ namespace TensorSharp.Cli
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
-            if (skillRegistry != null && audioCli.SpeechOut == null
+            if (skillRegistry != null && audioCli.SpeechOut == null && spokenPrompt == null
                 && (selectedSkills.Count > 0 || (skillOptions.Discovery && skillRegistry.Skills.Count > 0)))
             {
                 var skillCaps = SkillCapabilities.For(model.Config.Architecture);
@@ -3289,6 +3293,14 @@ namespace TensorSharp.Cli
             }
         }
 
+        /// <summary>The prompt of a model made for spoken conversations (Sophon-Realtime), for a run or a chat without
+        /// <c>--system</c>, or null. The model calls no tool under it, so none is offered beside it, and one that asks for some
+        /// goes without it (as in the server's web chat).</summary>
+        internal static string SpokenPrompt(ModelBase model, IReadOnlyCollection<Skill> skills, ICodeRunner codeRunner, List<ToolFunction> tools,
+            TensorSharp.AgentHost.Mcp.McpToolHost mcp, string language)
+            => skills is { Count: > 0 } || codeRunner != null || tools is { Count: > 0 } || mcp is { HasTools: true }
+                ? null : (model as TensorSharp.Models.Audio.ISpeechOutputModel)?.SpokenReplySystemPrompt(language);
+
         /// <summary>The messages one single-shot round renders: the system turn, the user's
         /// request, and the assistant/tool exchanges earlier rounds produced.</summary>
         static List<ChatMessage> BuildInferenceMessages(string systemPrompt, string rawText,
@@ -3361,7 +3373,6 @@ namespace TensorSharp.Cli
                     ? speaker.SpeechLanguageOf(rawText, null) : speech.Options.Language.Trim();
                 if (speaker.SpeechReplyPathFor(speechLanguage) != TensorSharp.Models.Audio.SpeechReplyPath.Direct)
                 {
-                    if (string.IsNullOrWhiteSpace(systemPrompt)) systemPrompt = speaker.SpokenReplySystemPrompt(speechLanguage);
                     synthesized = speech;
                     speech = null;
                     speaker = null;

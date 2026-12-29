@@ -161,9 +161,10 @@ namespace TensorSharp.Models
 
         public string SpeechLanguageOf(string text, string preferred) => Lfm3.Lfm3SpeechPrompt.SpeechLanguageOf(text, preferred);
 
-        public string SpokenReplySystemPrompt(string language) => SophonPrompts.System(SophonCodes.LanguageCode(language));
+        /// <summary>Sophon-Realtime's. (A Qwen3 that is not Sophon has no ear, and none.)</summary>
+        public string SpokenReplySystemPrompt(string language) => Ear == null ? null : SophonPrompts.System(SophonCodes.LanguageCode(language));
 
-        public string SpokenReplyToolsPrompt(string language) => SophonPrompts.Tools(SophonCodes.LanguageCode(language));
+        public string SpokenReplyToolsPrompt(string language) => Ear == null ? null : SophonPrompts.Tools(SophonCodes.LanguageCode(language));
 
         /// <summary>Speak a text while it is written. A language it is not in is taken as the text's own. A text that is to be spoken in
         /// a language the talker has not is refused; a conversation's reply in one is read as English.</summary>

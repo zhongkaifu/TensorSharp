@@ -50,6 +50,8 @@ public sealed class LiveReplyTests : IDisposable
 
         public string Script { get; init; } = "";
         public bool Loaded { get; init; } = true;
+        /// <summary>It has a prompt for spoken conversations.</summary>
+        public bool Prompted { get; init; }
         public ConcurrentQueue<string> Prompts { get; } = new();
         public List<SpeechReplyOptions> Asked { get; } = new();
         public List<SpokenScript> Spoken { get; } = new();
@@ -83,6 +85,8 @@ public sealed class LiveReplyTests : IDisposable
         public int SpeechOpeningToken(SpeechReplyMode mode) => -1;
         public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
         public SpeechReplyPath SpeechReplyPathFor(string language) => SpeechReplyPath.Streamed;
+        public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
+        public string SpeechLanguageOf(string text, string preferred) => Prompted ? Lfm3SpeechPrompt.SpeechLanguageOf(text, preferred) : preferred;
 
         public ISpokenText SpeakText(SpeechReplyOptions options)
         {
@@ -142,12 +146,12 @@ public sealed class LiveReplyTests : IDisposable
     }
 
     private async Task<(ScriptedSpeaker Model, List<ChatStreamUpdate> Updates)> Reply(RealtimeReplyRequest request, string script, string architecture = "qwen3", bool speaks = true,
-        string template = null)
+        string template = null, SpeechReplyOptions spoken = null)
     {
         ScriptedSpeaker model = null;
         using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) =>
         {
-            model = new ScriptedSpeaker(path, architecture) { Script = script, Loaded = speaks };
+            model = new ScriptedSpeaker(path, architecture) { Script = script, Loaded = speaks, Prompted = spoken != null };
             model.Config.ChatTemplate = template;
             return model;
         });
@@ -164,7 +168,9 @@ public sealed class LiveReplyTests : IDisposable
         using var session = new ChatSession();
         var updates = new List<ChatStreamUpdate>();
         using var stop = new CancellationTokenSource(Patience);
-        await foreach (ChatStreamUpdate update in pipeline.LiveReplyStreamAsync(session, request, 300, SamplingConfig.Greedy, stop.Token)) updates.Add(update);
+        IAsyncEnumerable<ChatStreamUpdate> reply = spoken == null ? pipeline.LiveReplyStreamAsync(session, request, 300, SamplingConfig.Greedy, stop.Token)
+            : pipeline.SpokenReplyStreamAsync(session, request.History, 300, stop.Token, SamplingConfig.Greedy, enableThinking: false, spoken, lora: null);
+        await foreach (ChatStreamUpdate update in reply) updates.Add(update);
         return (model, updates);
     }
 
@@ -259,10 +265,28 @@ public sealed class LiveReplyTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => Reply(new RealtimeReplyRequest { History = Ask("Hello"), Speaks = true, Voice = "three" }, "Hi."));
     }
 
+    /// <summary>A reply spoken to a request of its own: the model's prompt is that of the language the request names. What its last message is
+    /// written in, which may be another in the next request, does not choose it.</summary>
+    [Theory]
+    [InlineData(null, "你好", "Speak as I do.")]
+    [InlineData(null, "Hello", "Speak as I do.")]
+    [InlineData("zh", "Hello", "Speak zh.")]
+    public async Task ASpokenReplysPromptIsTheNamedLanguages(string named, string text, string prompt)
+    {
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask(text) }, "Hi.", spoken: new SpeechReplyOptions { Language = named });
+        Assert.Equal("Hi.", Words(updates));
+        Assert.StartsWith($"system:{prompt};user:{text};", Assert.Single(model.Prompts), StringComparison.Ordinal);
+    }
+
     // ================================================================ in the language it turns out to be in
 
     private sealed class EnglishSpeaker : ISpeechOutputModel
     {
+        /// <summary>It has a prompt for spoken conversations.</summary>
+        public bool Prompted { get; init; }
+        public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
+        public string SpokenReplyToolsPrompt(string language) => Prompted ? $"Call {language ?? "any"}." : null;
+
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "one" };
@@ -382,7 +406,9 @@ public sealed class LiveReplyTests : IDisposable
         public List<string> Stopped { get; } = new();
         public List<RealtimeReplyRequest> Requests { get; } = new();
 
-        public override ISpeechOutputModel SpeechOutputModel { get; } = new EnglishSpeaker();
+        public EnglishSpeaker Speaker { get; init; } = new();
+
+        public override ISpeechOutputModel SpeechOutputModel => Speaker;
 
         internal override async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
@@ -438,9 +464,9 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
-    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null)
+    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null, bool prompted = false)
     {
-        var host = new Host(transcribes);
+        var host = new Host(transcribes) { Speaker = new EnglishSpeaker { Prompted = prompted } };
         host.LoadModel(_path, null, "cpu");
         return (host, new HostedRealtimeModel(host, EmbeddingEndpointTests.Options(embeddings: false), log ?? NullLogger.Instance));
     }
@@ -467,6 +493,28 @@ public sealed class LiveReplyTests : IDisposable
         }
         Assert.True(done);
         return words.ToString();
+    }
+
+    /// <summary>The prompt that a model is made for spoken conversations with is the one of the language the client named, or the same in
+    /// every turn: with another one the model would have to read the whole conversation anew. A client's instructions replace it.</summary>
+    [Fact]
+    public async Task ThePromptIsTheNamedLanguagesAndNeverChanges()
+    {
+        var (host, model) = Hosted(transcribes: false, prompted: true);
+        using (host)
+        await using (model)
+        {
+            foreach (bool speaks in new[] { true, false })
+            {
+                foreach (string likely in new[] { null, "zh", "en" })
+                    Assert.Equal("to s:Speak as I do. u:Hi", await Answer(model, new RealtimeReplyRequest { History = Ask("Hi"), Speaks = speaks, LikelyLanguage = likely }));
+                Assert.Equal("to s:Speak zh. u:Hi", await Answer(model, new RealtimeReplyRequest { History = Ask("Hi"), Speaks = speaks, Language = "zh", LikelyLanguage = "en" }));
+                Assert.Equal("to s:Speak as I do.\n\nCall any. u:Hi", await Answer(model, new RealtimeReplyRequest { History = Ask("Hi"), Speaks = speaks, Tools = Weather }));
+                List<ChatMessage> instructed = Ask("Hi");
+                instructed.Insert(0, new() { Role = "system", Content = "Be brief." });
+                Assert.Equal("to s:Be brief.\n\nCall zh. u:Hi", await Answer(model, new RealtimeReplyRequest { History = instructed, Speaks = speaks, Tools = Weather, Language = "zh" }));
+            }
+        }
     }
 
     [Fact]

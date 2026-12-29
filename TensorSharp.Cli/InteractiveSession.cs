@@ -98,6 +98,9 @@ namespace TensorSharp.Cli
         private readonly SessionWorkspace _codeWorkspace;
         private readonly List<Skill> _activeSkills = new();
         private string _skillSystemBlock;
+
+        /// <summary>What <see cref="SpokenPrompt"/> was when the skills and tools were last built, or, with it, left out.</summary>
+        private string _spokenPrompt;
         private SkillToolContext _skillToolContext;
 
         /// <summary>
@@ -1456,6 +1459,9 @@ namespace TensorSharp.Cli
             _skillSystemBlock = null;
             _skillToolContext = null;
             _tools = _clientTools != null ? new List<ToolFunction>(_clientTools) : null;
+            _spokenPrompt = SpokenPrompt();
+            if (_spokenPrompt != null)
+                return;
 
             BuildSkillPlanContext();
 
@@ -1676,15 +1682,23 @@ namespace TensorSharp.Cli
             };
         }
 
-        /// <summary>The user's <c>--system</c> text and the Agent Skills block, in that order.</summary>
+        /// <summary>The user's <c>--system</c> text and the Agent Skills block, in that order, or the model's own prompt.</summary>
         private string ComposeSystemPrompt()
         {
+            if (_spokenPrompt != null)
+                return _spokenPrompt;
             if (string.IsNullOrEmpty(_skillSystemBlock))
                 return _systemPrompt;
             if (string.IsNullOrEmpty(_systemPrompt))
                 return _skillSystemBlock;
             return _systemPrompt.TrimEnd() + "\n\n" + _skillSystemBlock;
         }
+
+        /// <summary>The prompt of a model made for spoken conversations (Sophon-Realtime), or null. A chat has it that has no
+        /// <c>--system</c> of the user's and asks for no skill and no tool: under it the model calls none
+        /// (<see cref="Program.SpokenPrompt"/>).</summary>
+        private string SpokenPrompt() => string.IsNullOrEmpty(_systemPrompt)
+            ? Program.SpokenPrompt(_model, _activeSkills, _codeRunner, _clientTools, Mcp, language: null) : null;
 
         // Inline the contents of every queued /text file into the user prompt
         // body. We use a simple delimited block so the model can reliably tell
@@ -2000,6 +2014,9 @@ namespace TensorSharp.Cli
         /// <summary>Warm the invariant system/tool prefix through the shared engine.</summary>
         private void WarmSystemPrefix()
         {
+            // A conversation begins here, and the model or the user's system prompt may be another one than in the last.
+            if (SpokenPrompt() != _spokenPrompt)
+                RebuildSkillContext();
             if (!PrefixCacheEnabled || !SchedulerConfig.FromEnvironment().EnablePrefixCaching
                 || _warmPrefixTokens > 0 || _history.Count != 0 || (_inference?.CachedTokens ?? 0) != 0)
                 return;

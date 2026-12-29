@@ -58,6 +58,9 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
     /// <summary>LFM3-Omni's speech: its interleaved reply speaks English only, every other language from the text.</summary>
     private sealed class OmniSpeaker : ISpeechOutputModel
     {
+        /// <summary>The prompt of a model made for spoken conversations, or null.</summary>
+        public string Prompt { get; init; }
+        public string SpokenReplySystemPrompt(string language) => language == null ? Prompt : throw new InvalidOperationException("nobody named a language");
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };
@@ -231,7 +234,7 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             throw new InvalidOperationException("the scripted turn runs no tool");
     }
 
-    private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false)
+    private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false, string skills = null)
     {
         string modelPath = Path.Combine(_root, "probe.gguf");
         if (!File.Exists(modelPath)) BackendFailureWarmupTests.WriteProbeGguf(modelPath);
@@ -243,11 +246,11 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             supportedBackends: new[] { new BackendOption("cpu", "CPU") }, defaultMaxTokens: 100, maxTokensPinned: false,
             defaultVideoFrames: 0, defaultVideoFps: 0, defaultVideoWidth: 0, defaultVideoHeight: 0, defaultVideoSteps: 0,
             defaultVideoMode: null, uploadDirectory: Uploads, logDirectory: Path.Combine(_root, "logs"),
-            fileLoggingEnabled: false, samplingDefaults: null, skillsEnabled: false, skillsAllowScripts: false,
+            fileLoggingEnabled: false, samplingDefaults: null, skillsEnabled: skills != null, skillsAllowScripts: false,
             skillsSandbox: SkillSandboxMode.Required, skillsAllowNetwork: false,
             multiAgent: new TensorSharp.AgentHost.Agents.MultiAgentOptions { Enabled = delegation });
         var chat = new WebUiChatService(model, sessions, options, new UploadStoragePolicy(Uploads),
-            new SkillRegistry(new SkillRegistryOptions { Roots = [] }),
+            new SkillRegistry(new SkillRegistryOptions { Roots = skills == null ? [] : [skills] }),
             codeTools ? new CodeTools() : null,
             codeTools ? new SessionWorkspaceManager(Path.Combine(_root, "workspaces")) : null,
             codeArtifacts: null, NullLoggerFactory.Instance);
@@ -411,6 +414,73 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             previous = prompt;
         }
         Assert.Equal(3, model.TtsCalls.Count);   // the three spoken turns' replies, one sentence each
+    }
+
+    /// <summary>A model made for spoken conversations has a prompt, which the pages do not give it, and calls no tool under it: a chat
+    /// has that prompt in place of the host's skills and tools, typed turns and spoken ones alike. One that asks for a skill or a
+    /// tool, holds a file that only a tool can open, or has a system prompt of its own is like any other model's.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AModelMadeForSpokenConversationsHasItsOwnPromptInPlaceOfTools(bool spoken)
+    {
+        string skills = Path.Combine(_root, "skills"), skill = Path.Combine(skills, "sums");
+        Directory.CreateDirectory(skill);
+        File.WriteAllText(Path.Combine(skill, "SKILL.md"), "---\nname: sums\ndescription: Adds numbers up.\n---\n\n# Sums\n");
+
+        Directory.CreateDirectory(Uploads);
+        async Task<TurnCall> Turn(string prompt, string system = null, string[] named = null, bool? discovery = null, object[] tools = null,
+            string file = null)
+        {
+            var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = prompt } };
+            var (chat, session) = Build(model, codeTools: true, delegation: true, skills: skills);
+            object[] ask = Ask("Hi.");
+            if (file != null)
+            {
+                File.WriteAllText(Path.Combine(Uploads, file), "One line.");
+                ask = [new { role = "user", content = "Hi.", attachments = new[] { new { file, fileName = file } } }];
+            }
+            var body = new Dictionary<string, object>
+            {
+                ["sessionId"] = session.Id,
+                ["messages"] = system == null ? ask : [new { role = "system", content = system }, .. ask],
+            };
+            if (spoken) body["speech"] = true;
+            if (named != null) body["skills"] = named;
+            if (discovery != null) body["skills_discovery"] = discovery;
+            if (tools != null) body["tools"] = tools;
+            List<JsonElement> frames = await Frames(chat, Body(body));
+            Assert.Equal("Hello.", string.Concat(frames.Select(f => Text(f, "token"))));
+            Assert.Equal(spoken ? 1 : 0, model.TtsCalls.Count);
+            TurnCall call = Assert.Single(model.TurnCalls);
+            Assert.StartsWith("Hi.", call.History[^1].Content, StringComparison.Ordinal);
+            return call;
+        }
+
+        static string System(TurnCall call) => Assert.Single(call.History.SkipLast(1), message => message.Role == "system").Content;
+
+        foreach (TurnCall own in new[] { await Turn("You are heard."), await Turn("You are heard.", file: "notes.txt") })
+        {
+            Assert.Equal("You are heard.", System(own));
+            Assert.Null(own.Tools);
+            Assert.Null(own.Plan);
+        }
+
+        // The same chat with another model, whose prompt is the host's text and tools.
+        TurnCall host = await Turn(null);
+        Assert.Contains("Adds numbers up.", System(host), StringComparison.Ordinal);
+        Assert.Contains(host.Tools, tool => tool.Name == SkillToolNames.Shell);
+
+        foreach (TurnCall asked in new[]
+        {
+            await Turn("You are heard.", named: ["sums"]), await Turn("You are heard.", discovery: true),
+            await Turn("You are heard.", tools: WeatherTool), await Turn("You are heard.", system: "Be brief."),
+            await Turn("You are heard.", file: "report.docx"),
+        })
+        {
+            Assert.DoesNotContain("You are heard.", System(asked), StringComparison.Ordinal);
+            Assert.Contains(asked.Tools, tool => tool.Name == SkillToolNames.Shell);
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ what is spoken

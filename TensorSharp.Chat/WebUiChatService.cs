@@ -3344,9 +3344,22 @@ namespace TensorSharp.Chat
                 ? RequestWorkspaceLease.Acquire(_workspaces, _codeRunner, _svc.Architecture)
                 : null;
             workspace ??= workspaceLease?.Workspace;
-            var skillPlan = SkillRequestPlan.Create(
+
+            // A model made for spoken conversations was tuned with a prompt of its own, which the pages do not give it. Behind the
+            // skills and tools alone, 6,000 tokens of English, Sophon-Realtime answered every second Chinese question in English
+            // and gave another model's name as its own. With the prompt it does neither, but it calls no tool either, so it gets
+            // the prompt in their place, unless the chat asks for some or holds a file that only a tool can open. The same for
+            // spoken and typed turns, as everything here.
+            bool wantsTools = SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery)
+                || _options.DefaultSkills.Count > 0 || uiTools is { Count: > 0 } || body.TryGetProperty("studio", out _)
+                || codeInputFiles.Any(file => UploadContentPolicy.Classify(Path.GetExtension(file.SourcePath)) is "document" or "image");
+            string spokenPrompt = wantsTools ? null
+                : ChatGenerationPipeline.SpokenSystemPrompt(messages, _svc.SpeechOutputModel, language: null);
+            if (spokenPrompt != null) messages.Insert(0, new ChatMessage { Role = "system", Content = spokenPrompt });
+            IReadOnlyList<string> unknownSkills = Array.Empty<string>();
+            var skillPlan = spokenPrompt != null ? null : SkillRequestPlan.Create(
                 _skills, requestedSkills, requestedDiscovery, uiTools,
-                _svc.Architecture, _svc.ContextTokens, _options, out var unknownSkills, codeRunner: _codeRunner,
+                _svc.Architecture, _svc.ContextTokens, _options, out unknownSkills, codeRunner: _codeRunner,
                 codeInputFiles: codeInputFiles,
                 workspace: workspace,
                 captureProducedFiles: ScriptFileCapture(),

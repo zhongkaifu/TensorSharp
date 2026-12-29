@@ -131,8 +131,9 @@ namespace TensorSharp.Models.Audio
         ISpokenText SpeakText(SpeechReplyOptions options)
             => throw new NotSupportedException("The model does not speak a text while it is written.");
 
-        /// <summary>The system prompt a spoken reply runs with where its conversation has none, or null.
-        /// <paramref name="language"/> is the conversation's (null: the model's default).</summary>
+        /// <summary>The system prompt of a model made for spoken conversations, for one that has none, or null: a spoken reply's, a live
+        /// conversation's and, in place of the skills and tools and whether the replies are spoken or not, that of the hosts' own
+        /// chats. <paramref name="language"/> is the one named for the conversation (null: nobody named one).</summary>
         string SpokenReplySystemPrompt(string language) => null;
 
         /// <summary>What the system prompt of a spoken conversation adds, a blank line after it, where its replies may call

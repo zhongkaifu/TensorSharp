@@ -2899,6 +2899,8 @@ Sophon-Realtime-4B-Flash 在文本模型旁边另有一个语音解码器（*tal
 - 音色为 `chelsie`（默认）与 `brand`，语言为中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或 `temperature` 指定。
 - 每个语音回复都是边写边说的文本回复，因此 `modalities` 为 `["audio"]` 时同样有转写，`--speech-mode` 不起作用。
 - CLI 不带 `--input` 时，给出的语音提问（`--audio question.wav`）就是用户说的话。
+- 在 Web UI、TensorAgent 与 CLI 的聊天中，它使用原项目的系统提示，代替技能与工具，除非对话要求使用它们
+  （[原因](docs/models/sophon-realtime_zh-cn.md#运行)）。
 
 文件、质量与速度见 [docs/models/sophon-realtime_zh-cn.md](docs/models/sophon-realtime_zh-cn.md)。
 
