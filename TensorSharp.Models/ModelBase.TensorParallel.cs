@@ -203,31 +203,12 @@ namespace TensorSharp.Models
                 var w = kv.Value;
                 var shards = new Tensor[tp];
 
-                if (isCol)
-                {
-                    // Split along dim 0 (output dim).
-                    long shardSize = w.Sizes[0] / globalTp;
-                    _tpWholeOutputRows[name] = w.Sizes[0];
-                    for (int lr = 0; lr < tp; lr++)
-                    {
-                        int globalRank = rankOffset + lr;
-                        var view = w.Narrow(0, globalRank * shardSize, shardSize);
-                        shards[lr] = Ops.NewContiguous(view);
-                        view.Dispose();
-                    }
-                }
-                else
-                {
-                    // Split along dim 1 (input dim).
-                    long shardSize = w.Sizes[1] / globalTp;
-                    for (int lr = 0; lr < tp; lr++)
-                    {
-                        int globalRank = rankOffset + lr;
-                        var view = w.Narrow(1, globalRank * shardSize, shardSize);
-                        shards[lr] = Ops.NewContiguous(view);
-                        view.Dispose();
-                    }
-                }
+                // Split along dim 0 (output dim) or dim 1 (input dim).
+                int axis = isCol ? 0 : 1;
+                long shardSize = w.Sizes[axis] / globalTp;
+                if (isCol) _tpWholeOutputRows[name] = w.Sizes[0];
+                for (int lr = 0; lr < tp; lr++)
+                    shards[lr] = CopyRankShard(w, lr, axis, (rankOffset + lr) * shardSize, shardSize);
 
                 _tpWeights[name] = shards;
                 f32ToRemove.Add(name);
@@ -240,6 +221,22 @@ namespace TensorSharp.Models
             }
 
             Console.WriteLine($"  TP sharded: {quantToRemove.Count} quantized + {f32ToRemove.Count} F32 weights across {tp} GPUs.");
+        }
+
+        /// <summary>Entries [<paramref name="first"/>, <paramref name="first"/> + <paramref name="count"/>) of <paramref name="axis"/> (0: output rows, 1: input
+        /// columns) of an F32 weight as a local rank's shard, on that rank's own device: a direct-CUDA rank cannot read another GPU's memory.</summary>
+        private unsafe Tensor CopyRankShard(Tensor w, int rank, int axis, long first, long count)
+        {
+            long[] sizes = w.Sizes.ToArray();
+            long width = w.ElementCount() / sizes[0];
+            sizes[axis] = count;
+            var shard = new Tensor(_tpGroup.GetAllocator(rank), DType.Float32, sizes);
+            float* source = GetFloatPtrForRead(w) + (axis == 0 ? first * width : first), target = GetFloatPtrForOverwrite(shard);
+            long rows = axis == 0 ? 1 : sizes[0], run = axis == 0 ? count * width : count;
+            for (long row = 0; row < rows; row++)
+                Buffer.MemoryCopy(source + row * width, target + row * run, run * sizeof(float), run * sizeof(float));
+            InvalidateTensorDeviceCache(shard);
+            return shard;
         }
 
         /// <summary>
@@ -324,7 +321,7 @@ namespace TensorSharp.Models
             IntPtr temp = IntPtr.Zero;
             try
             {
-                if (_gguf != null && _gguf.TryResolveMapped(source, sourceBytes, out GgufFile file, out long offset))
+                if (_gguf != null && TryResolveMapped(source, sourceBytes, out GgufFile file, out long offset))
                 {
                     temp = (IntPtr)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)sourceBytes);
                     for (long read = 0; read < sourceBytes;)

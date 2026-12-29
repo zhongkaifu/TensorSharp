@@ -77,11 +77,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // GLM-5.3 Flash's KDA layers rewind only to their length or to zero; its checkpoint is its own (KDA, NoPE MLA with the
         // pooled indexer, Sinkhorn hyper-connections, the clamped sigmoid MoE).
         ["glm5next"] = typeof(Glm5NextRuntimeConformanceTests),
+        // Mistral 5's delta products rewind only to their length or to zero; its checkpoint is its own (residual streams, one K/V head under
+        // an indexer, experts in a latent space).
+        ["nemochonk"] = typeof(NemoChonkRuntimeTests),
     };
 
     /// <summary>Shared-runtime families that run whole-forward graphs only (StandardDecoderModel.RequiresGraphs): their
     /// dedicated suite has no per-op path to compare the graphs with. A family leaves the list when it gains one.</summary>
-    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp", "deepseek41", "glm5next" };
+    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp", "deepseek41", "glm5next", "nemochonk" };
 
     /// <summary>The mechanism test of routed experts on the host, which a dedicated suite of a dense family (no routed experts)
     /// does not declare.</summary>

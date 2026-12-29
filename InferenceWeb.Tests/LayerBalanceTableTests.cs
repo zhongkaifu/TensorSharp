@@ -44,6 +44,7 @@ public sealed class LayerBalanceTableTests : IDisposable
         "musespark" => new MuseSparkSyntheticModelBuilder().Write(Path.Combine(_dir, "musespark.gguf")),
         "inkling2" => new Inkling2SyntheticModelBuilder().Write(Path.Combine(_dir, "inkling2.gguf")),
         "glmdsa" => GlmDsaSyntheticModelBuilder.Write(Path.Combine(_dir, "glmdsa.gguf")),
+        "nemochonk" => new NemoChonkSyntheticModelBuilder().Write(Path.Combine(_dir, "nemochonk.gguf")),
         _ => throw new ArgumentException(family),
     };
 
@@ -83,6 +84,7 @@ public sealed class LayerBalanceTableTests : IDisposable
     [InlineData("musespark")]
     [InlineData("inkling2")]
     [InlineData("glmdsa")]
+    [InlineData("nemochonk")]
     public void PlansChangeOnlyWhereOffloadedStacksStreamInGroups(string family)
     {
         using var gguf = new GgufFile(Fixture(family));

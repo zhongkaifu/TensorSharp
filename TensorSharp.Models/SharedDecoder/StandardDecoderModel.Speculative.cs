@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Linq;
 
 using TensorSharp.Graph;
 using TensorSharp.Runtime.Scheduling;
@@ -293,7 +294,7 @@ namespace TensorSharp.Models
             if (follow == DraftFollow.FromStart && hAllOut.LongLength >= (long)rows * DraftFeatureWidth) follow = DraftFollow.None;
             if (follow != DraftFollow.None)
             {
-                request = request with { FollowDraft = follow, DraftRows = PrepareDraftFollow(active, tokens, media) };
+                request = request with { FollowDraft = follow, DraftRows = PrepareDraftFollow(active, tokens, media, hidden) };
                 _draftCarry = active.DraftCarry;
             }
             // A DFlash drafter's ring takes the rows of a forward whose caller reads only the last row's features (a prompt
@@ -590,25 +591,60 @@ namespace TensorSharp.Models
             return rows.ToArray();
         }
 
+        /// <summary>The windows that a lone request's verify can take (<see cref="SelectBatchedVerifyWindow"/>), widest last, where they
+        /// come in classes; null where every row count is a window.</summary>
+        private int[] VerifyWindowClasses()
+        {
+            int widest = BatchedSpecWindow(1);
+            int[] windows = Enumerable.Range(2, Math.Max(0, widest - 1)).Select(rows => SelectBatchedVerifyWindow(rows, widest, [0])).Distinct().Order().ToArray();
+            return windows.Length < widest - 1 ? windows : null;
+        }
+
+        /// <summary>
+        /// The verify windows that <see cref="WarmVerifyWidths"/> runs, widest last: every class where they come in classes, else each
+        /// count to the drafter's preferred window and its anchor. A cost table picks the widest class too, and on ggml_cuda its first
+        /// use loads kernels of its own: Mistral 5's first 16-row verify took 124 ms on an A40, where the later ones take 23.
+        /// </summary>
+        internal int[] VerifyWarmRows() => VerifyWindowClasses()
+            ?? Enumerable.Range(2, Math.Min(SmallChunkRows, Math.Max(2, Math.Max(SpecPreferredDraftWindow, 1) + 1)) - 1).ToArray();
+
         private void WarmVerifyWidths()
         {
-            if (!HasDFlash || GraphUnsupportedReason() != null || SpeculationRefusal != null) return;
-            int widest = Math.Min(SmallChunkRows, Math.Max(2, Math.Max(SpecPreferredDraftWindow, 1) + 1));
+            if (GraphUnsupportedReason() != null || SpeculationRefusal != null) return;
+            // (A drafter of its own file asks for speculation by being there; a head within the model's file does not.)
+            if (!HasDFlash && !(HasDraftLayer && VerifyWindowClasses() != null && SpeculationOptions.FromEnvironment() is { Enabled: true, ExplicitlyDisabled: false })) return;
+            int[] widths = VerifyWarmRows();
+            int widest = widths[^1];
             int safeToken = Config.VocabSize > 1 ? 1 : 0;
             var started = System.Diagnostics.Stopwatch.StartNew();
             var logits = new float[(long)widest * Config.VocabSize];
             var features = new float[(long)widest * SpecFeatureSize];
-            for (int rows = 2; rows <= widest; rows++)
+            int warmed = 0;
+            foreach (int rows in widths)
             {
                 ResetKVCache();
-                SpecForward(new[] { safeToken }, null, logits, allLogitsRows: false);
-                var window = new int[rows];
-                Array.Fill(window, safeToken);
-                SpecForward(window, features, logits, allLogitsRows: true);
-                SpecOnVerifyAccepted(rows - 2, rows);
+                try
+                {
+                    SpecForward(new[] { safeToken }, null, logits, allLogitsRows: false);
+                    var window = new int[rows];
+                    Array.Fill(window, safeToken);
+                    SpecForward(window, features, logits, allLogitsRows: true);
+                    SpecOnVerifyAccepted(rows - 2, rows);
+                }
+                // As the pooled slot's step (WarmPooledSlot): a convenience lost, not a failed load. (A verify keeps what it needs to take
+                // rows back, a hybrid's states of every row included, beside the caches of a device that the placement left nearly full.)
+                catch (InvalidOperationException ex) when ((ex is DeviceMemoryExhaustedException || IsGraphAllocationFailure(ex)) && !TryGetBackendFailure(out _))
+                {
+                    Console.Error.WriteLine($"[{Config.Architecture}] WARNING: the warm-up's verify of {rows} rows found no device memory ({ex.Message}); the "
+                        + "load goes on without it. The device is nearly full: keep more experts on the host (--n-cpu-moe), lower MAX_CONTEXT, or run "
+                        + "without speculation (--no-spec).");
+                    break;
+                }
+                warmed++;
             }
             ResetKVCache();
-            Console.WriteLine($"    Verify warmup (2-{widest} rows): {started.Elapsed.TotalMilliseconds:F1} ms");
+            if (warmed > 0)
+                Console.WriteLine($"    Verify warmup ({string.Join(", ", widths.Take(warmed))} rows): {started.Elapsed.TotalMilliseconds:F1} ms");
         }
 
         /// <summary>

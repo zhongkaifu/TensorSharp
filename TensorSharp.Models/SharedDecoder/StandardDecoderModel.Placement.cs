@@ -114,6 +114,11 @@ namespace TensorSharp.Models
                         : ExecutorFor(_mesh.Allocator(0, 0)) is TensorSharp.Models.Graph.ManagedGraphExecutor ? "the family's ranks do not lower"
                         : $"{ExecutorFor(_mesh.Allocator(0, 0))?.GetType().Name ?? "this backend"} reduces no ranks across nodes yet") +
                     "). Use a multi-node --layer-split.");
+            // Likewise experts in host memory beside a hybrid's stages of ranks, or beside the ranks of a family whose host seams are not marked for them.
+            if (!_rankGraphs && RequiresGraphs && GraphLoweringEnabled && HostsRoutedExperts && !RankedHostExpertsServe)
+                throw new NotSupportedException($"{Config.Architecture}: routed experts in host memory (--n-cpu-moe / --cpu-moe) do not run beside " +
+                    (_mesh.Stages > 1 || LayerSplitGroup != null ? $"stages of {tp} tensor-parallel devices (--layer-split with --tp)" : $"--tp {tp}") +
+                    ". Leave the option out, or use --layer-split alone.");
             if (!_rankGraphs) return;
             IGraphExecutor lead = ExecutorFor(_mesh.Allocator(0, 0));
             _rankSumsCrossHost = lead is IRankedGraphExecutor ranked && ranked.RanksSumOnHost(tp, _mesh.Stages);
@@ -163,7 +168,7 @@ namespace TensorSharp.Models
         /// the host, and the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages. The group is this
         /// process's own devices, or this node's ranks of a distributed group (<see cref="DistributedRanksServe"/>).</summary>
         private bool RankGraphsServe(int tp)
-            => GraphLoweringEnabled && AttentionLowers && RanksLower && (!MoeOffload.IsEnabled || RankedHostExpertsServe)
+            => GraphLoweringEnabled && AttentionLowers && RanksLower && (!HostsRoutedExperts || RankedHostExpertsServe)
                && StepAdapter == null
                && (OwnsTheMeshRanks
                    ? ExecutorFor(_mesh.Allocator(0, 0)) switch
@@ -182,14 +187,30 @@ namespace TensorSharp.Models
         /// split as without host experts. GGML's ranked runner on one node (tsg::tp_execute_plans' host seam: ggml_cuda's and
         /// ggml_vulkan's devices and the loopback ranks) and the tensor executors' lockstep ranks (the managed executor, the CUDA
         /// executor). Not across nodes, and not where a family's step adapter or a hybrid's stages run them (the stage threads
-        /// run a stage's seams). Only where the runtime emits the feed-forwards (<see cref="RuntimeEmitsFeedForward"/>): a family
-        /// with its own (Gemma 4, GPT-OSS, Nemotron-H, Inkling 2, Raon) emits its seams unmarked, which a ranked run refuses, so
-        /// it keeps the placement it had beside host experts.
+        /// run a stage's seams). Only where the seams are marked for the ranks (<see cref="MarksRankedHostExperts"/>): a family with
+        /// its own feed-forwards (Gemma 4, GPT-OSS, Nemotron-H, Inkling 2, Raon) emits its seams unmarked, which a ranked run
+        /// refuses, and has no other way to run on several ranks: its load is refused (<see cref="EnableRankGraphs"/>).
         /// </summary>
         private bool RankedHostExpertsServe
-            => LayerSplitGroup == null && _mesh.Stages == 1 && !(_tpGroup?.NodeCount > 1) && RuntimeEmitsFeedForward()
+            => LayerSplitGroup == null && _mesh.Stages == 1 && !(_tpGroup?.NodeCount > 1) && MarksRankedHostExperts
                && ExecutorFor(_mesh.Allocator(0, 0)) is TensorGraphExecutor
                    or GgmlGraphExecutor { Backend: GgmlBackendType.Cuda or GgmlBackendType.Vulkan or GgmlBackendType.Cpu or GgmlBackendType.Metal };
+
+        /// <summary>Whether this load was told to keep routed experts in host memory and the checkpoint has some (for a dense one the option means nothing).</summary>
+        private bool HostsRoutedExperts
+            => MoeOffload.IsEnabled && (_gguf == null || _gguf.Tensors.Keys.Any(MoeCpuOffloadConfig.IsRoutedExpertWeightName));
+
+        /// <summary>Whether a rank's host seams say so (<see cref="HostExpertsOnRank"/>): the runtime's own do; a family that emits its
+        /// feed-forwards declares it when its seams do too.</summary>
+        protected virtual bool MarksRankedHostExperts => RuntimeEmitsFeedForward();
+
+        /// <summary>A host seam's part in the ranks' sum (<see cref="GraphOp.MoeHostExperts"/>, ip[6]): the experts are computed once, and the
+        /// group's first rank carries them (1) while every other rank gives zeros (2). GGML's ranked runner computes the seam from rank 0's
+        /// inputs and zeros the others' itself; the tensor executors skip it on the other ranks. 0: no rank's step.</summary>
+        private protected static long HostExpertsOnRank(GraphStep step) => !OnRank(step) ? 0 : step.ShardRank == 0 ? 1 : 2;
+
+        /// <summary>Whether <paramref name="step"/> is a tensor-parallel rank's: its blocks' outputs are partials that the ranks sum.</summary>
+        private protected static bool OnRank(GraphStep step) => step.Rank >= 0 && step.Degree > 1;
 
         /// <summary>Whether <paramref name="name"/> is a routed-expert stack of a layer whose experts the host serves: named by
         /// <c>--n-cpu-moe</c> / <c>--cpu-moe</c>, or planned (<see cref="PlanTensorParallelExpertPlacement"/>).</summary>
@@ -428,6 +449,9 @@ namespace TensorSharp.Models
         internal (bool Sharded, bool Whole) WeightResidencyForTests(string name)
             => (_tpWeights.ContainsKey(name) || _tpQuantWeights.ContainsKey(name), _weights.ContainsKey(name) || _quantWeights.ContainsKey(name));
 
+        /// <summary>A local rank's shard of an F32 weight, for the descriptor tests (null: not sharded, or quantized).</summary>
+        internal Tensor DenseRankShardForTests(string name, int rank) => _tpWeights.TryGetValue(name, out Tensor[] shards) ? shards[rank] : null;
+
         /// <summary>The tensor-parallel layout of the layers <paramref name="stage"/> owns, in the order it is applied.</summary>
         internal List<WeightShardSpec> DescribeStageWeights(int stage)
         {
@@ -459,14 +483,21 @@ namespace TensorSharp.Models
                 }
                 else
                 {
+                    // Every rank of a family that replicates its KV heads projects them all, from whole weights.
                     Matrix(p + "attn_q.weight", WeightRole.AttentionQuery, l, WeightShardAxis.OutputRows);
-                    Matrix(p + "attn_k.weight", WeightRole.AttentionKey, l, WeightShardAxis.OutputRows);
-                    Matrix(p + "attn_v.weight", WeightRole.AttentionValue, l, WeightShardAxis.OutputRows);
+                    if (!ReplicatesKvHeads)
+                    {
+                        Matrix(p + "attn_k.weight", WeightRole.AttentionKey, l, WeightShardAxis.OutputRows);
+                        Matrix(p + "attn_v.weight", WeightRole.AttentionValue, l, WeightShardAxis.OutputRows);
+                    }
                     if (AttentionProjectionsHaveBiases)
                     {
                         Vector(p + "attn_q.bias", WeightRole.AttentionQuery, l, qRows);
-                        Vector(p + "attn_k.bias", WeightRole.AttentionKey, l, kRows);
-                        Vector(p + "attn_v.bias", WeightRole.AttentionValue, l, vRows);
+                        if (!ReplicatesKvHeads)
+                        {
+                            Vector(p + "attn_k.bias", WeightRole.AttentionKey, l, kRows);
+                            Vector(p + "attn_v.bias", WeightRole.AttentionValue, l, vRows);
+                        }
                     }
                 }
                 if (IsAttentionLayer(l))
@@ -1402,7 +1433,7 @@ namespace TensorSharp.Models
                 IntPtr key = w.EnsureDeviceCacheKey();
                 int path = -1;
                 long offset = 0;
-                if (_gguf.TryResolveMapped(w.Data, w.RawBytes, out GgufFile file, out long at))
+                if (TryResolveMapped(w.Data, w.RawBytes, out GgufFile file, out long at))
                 {
                     path = PathOf(file);
                     offset = at;
@@ -1431,7 +1462,7 @@ namespace TensorSharp.Models
                 if (!HasDeferredRowShards(kv.Key)) continue;
                 if (filePieces && ShouldPreloadCudaQuantWeightToDevice(kv.Key) && !ShouldRetainCudaHostQuantWeight(kv.Key)
                     && TryGetDeferredRowShards(kv.Key, out DeferredRowShards row) && row.SourceRowBytes <= RankStackGroup.MaxPieceGroupBytes
-                    && _gguf.TryResolveMapped(row.Source.Data, row.Source.RawBytes, out GgufFile file, out long at))
+                    && TryResolveMapped(row.Source.Data, row.Source.RawBytes, out GgufFile file, out long at))
                 {
                     int path = PathOf(file), stage = StageOfWeight(kv.Key);
                     var item = new int[row.Buffers.Length];
@@ -1463,7 +1494,7 @@ namespace TensorSharp.Models
             {
                 var (group, members) = groups[g];
                 if (!filePieces || group.Pieces == null || group.Built
-                    || !_gguf.TryResolveMapped(group.Source, group.SourceBytes, out GgufFile file, out long at)) continue;
+                    || !TryResolveMapped(group.Source, group.SourceBytes, out GgufFile file, out long at)) continue;
                 int path = PathOf(file);
                 group.AllocateUnfilled();
                 var taken = new List<(int Device, RankExpertStack Stack, int Item)>();

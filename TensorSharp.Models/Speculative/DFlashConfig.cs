@@ -958,7 +958,8 @@ namespace TensorSharp.Models
         /// it validates (dflash.context_length bounds a full layer's window; dflash.rope.dimension_count and
         /// dflash.rope.dimension_sections must describe the one rotary it runs; dflash.vocab_size must be the target's;
         /// dflash.markov_rank and dflash.has_confidence_head need the Markov head, whose confidence projection only weighs a
-        /// draft's confidence, never its token; dflash.dspine.source_revision is provenance).
+        /// draft's confidence, never its token; dflash.target_layer_count, of a safetensors drafter, is the count of layers that its
+        /// trainer numbers dflash.target_layers in, which the target's family reads; dflash.dspine.source_revision is provenance).
         /// </summary>
         private static readonly System.Collections.Generic.Dictionary<string, HeaderKind> AdmittedKeys = new(StringComparer.Ordinal)
         {
@@ -973,7 +974,8 @@ namespace TensorSharp.Models
             ["rope.scaling.original_context_length"] = HeaderKind.Count, ["rope.scaling.yarn_ext_factor"] = HeaderKind.Number,
             ["rope.scaling.attn_factor"] = HeaderKind.Number, ["rope.scaling.yarn_beta_fast"] = HeaderKind.Number,
             ["rope.scaling.yarn_beta_slow"] = HeaderKind.Number,
-            ["target_layers"] = HeaderKind.Counts, ["target_feature_tap"] = HeaderKind.Text, ["embedding_scale"] = HeaderKind.Number,
+            ["target_layers"] = HeaderKind.Counts, ["target_layer_count"] = HeaderKind.Count, ["target_feature_tap"] = HeaderKind.Text,
+            ["embedding_scale"] = HeaderKind.Number,
             ["conv_kernel_size"] = HeaderKind.Count, ["conv_group_size"] = HeaderKind.Count,
             ["selector_rank"] = HeaderKind.Count, ["selector_top_k"] = HeaderKind.Count, ["selector_softcap_mode"] = HeaderKind.Text,
             ["logit_scale"] = HeaderKind.Number, ["final_logit_softcapping"] = HeaderKind.Number,

@@ -65,9 +65,10 @@ namespace TensorSharp.Models
         {
             try
             {
-                return ModelFileLength.Of(path) + DFlashRingAllowanceBytes + Fp8WideningBytes(path);
+                return DFlashRingAllowanceBytes + (DFlashSafetensorsDraft.IsSafetensors(path) ? DFlashSafetensorsDraft.HeldBytes(path)
+                    : ModelFileLength.Of(path) + Fp8WideningBytes(path));
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or NotSupportedException)
             {
                 return 0;   // the attach reports the file itself
             }

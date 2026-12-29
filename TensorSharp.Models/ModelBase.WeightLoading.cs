@@ -121,9 +121,25 @@ namespace TensorSharp.Models
                 var named = new GgufTensorInfo { Name = name, Shape = info.Shape, Type = info.Type, Offset = info.Offset };
                 return ShouldLoadWeight(named) && ShouldPrefaultWeight(named);
             }, logProgress: false);
+            _additionalFiles.Add(file);
             var (f32, quant, quantBytes, _, _) = LoadTensorsFrom(file, rename);
             Console.WriteLine($"  {System.IO.Path.GetFileName(file.FilePaths[0])}: {f32} F32 and {quant} quantized tensors ({quantBytes / 1024 / 1024} MB).");
             ReportFp8Widening();
+        }
+
+        /// <summary>The files whose tensors the model loaded beside its own (a separate draft head).</summary>
+        private readonly List<GgufFile> _additionalFiles = new();
+
+        /// <summary>The file, the model's own or one loaded beside it, that holds a weight's mapped bytes, and where in it: what the
+        /// loaders read a device's weights from. A draft head of its own file was left to its first draft step, which copied its
+        /// experts out of the mapping (0.7 s on an A40 for Mistral 5's 3.5 GB head).</summary>
+        private protected bool TryResolveMapped(IntPtr data, long bytes, out GgufFile file, out long offset)
+        {
+            if (_gguf != null && _gguf.TryResolveMapped(data, bytes, out file, out offset)) return true;
+            foreach (GgufFile beside in _additionalFiles)
+                if (beside.TryResolveMapped(data, bytes, out file, out offset)) return true;
+            (file, offset) = (null, 0);
+            return false;
         }
 
         private (int F32, int Quant, long QuantBytes, long F32Bytes, long MappedBytes) LoadTensorsFrom(GgufFile file, Func<string, string> rename = null)
@@ -638,7 +654,7 @@ namespace TensorSharp.Models
                 int pathIndex = -1;
                 long offset = 0;
                 bool packed = false;
-                if (qw.IsFileBacked && _gguf != null && _gguf.TryResolveMapped(host, qw.RawBytes, out GgufFile file, out offset))
+                if (qw.IsFileBacked && _gguf != null && TryResolveMapped(host, qw.RawBytes, out GgufFile file, out offset))
                 {
                     pathIndex = PathOf(file);
                     packed = ReadsPackedInt4(weightName, qw);
@@ -1233,7 +1249,7 @@ namespace TensorSharp.Models
                 // Under layer split the weight belongs to its layer's GPU.
                 var owner = AllocatorForWeight(kv.Key) as CudaAllocator ?? cudaAllocator;
                 if (qw.IsFileBacked && _gguf != null && CudaQuantizedOps.TakesFileUpload(qw.GgmlType, qw.Ne0)
-                    && _gguf.TryResolveMapped(qw.Data, qw.RawBytes, out GgufFile file, out long offset))
+                    && TryResolveMapped(qw.Data, qw.RawBytes, out GgufFile file, out long offset))
                 {
                     fileWeights.Add(new CudaFileWeight(owner, cacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, file.FilePaths[0], offset));
                     fileNames.Add(kv.Key);

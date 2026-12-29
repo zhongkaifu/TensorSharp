@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using Xunit;
@@ -43,7 +44,7 @@ public sealed class StageRepeatTests : IDisposable
     }
 
     /// <summary>A model over <paramref name="stages"/> stages; <c>-rings</c>: its sliding-window rings hold 32 cells.</summary>
-    private StandardDecoderModel Open(string family, int stages)
+    private StandardDecoderModel Open(string family, int stages, BackendType backend = BackendType.Cpu)
     {
         StandardDecoderModel.RingGeometryForTests.Value = family.EndsWith("-rings", StringComparison.Ordinal) ? (16, 16) : null;
         return family switch
@@ -57,9 +58,11 @@ public sealed class StageRepeatTests : IDisposable
                 BlockCount = 8, SlidingWindow = 8, LogitScale = 0.19612f, Softcap = 20f, HeadScale = 3f, BlockOutputScale = 0.004f,
             }.Write(Path.Combine(_dir, family + ".gguf")), BackendType.Cpu, 1, null, stages),
             "qwen4" => new Qwen4ExpRuntimeModel(Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, family + ".gguf"), contextLength: 4096, expertCount: 64),
-                BackendType.Cpu, layerSplitDegree: stages),
+                backend, layerSplitDegree: stages),
+            "nemochonk" => new NemoChonkRuntimeModel(new NemoChonkSyntheticModelBuilder { Vocab = 128 }.Write(Path.Combine(_dir, family + ".gguf")),
+                backend, layerSplitDegree: stages),
             _ => (StandardDecoderModel)DeepSeek41Architecture.CreateRuntimeModel(
-                DeepSeekGoldens.WriteFixture(family.Replace("-rings", ""), Path.Combine(_dir, family)), BackendType.Cpu, layerSplitDegree: stages),
+                DeepSeekGoldens.WriteFixture(family.Replace("-rings", ""), Path.Combine(_dir, family)), backend, layerSplitDegree: stages),
         };
     }
 
@@ -108,6 +111,71 @@ public sealed class StageRepeatTests : IDisposable
             return all;
         }
         AssertBits(Serve(shortage: false), Serve(shortage: true), $"{family} over {stages} stages, {kind}");
+    }
+
+    /// <summary>
+    /// A layer whose experts are in host memory finds no device memory for its part of a step, once the layers before it have run. DeepSeek V4.1's states
+    /// hold each position's rows in its own place: the step runs again, to the bits of one with room. A hybrid's states have taken the rows in, so its
+    /// request ends with the memory's error (run again on them, the step gave other logits and no message), and the next request in its slot gives the
+    /// bits of a run with room.
+    /// </summary>
+    [Theory]
+    [InlineData("v41", "prompt", false)]
+    [InlineData("v41", "decode", false)]
+    [InlineData("qwen4", "prompt", true)]
+    [InlineData("qwen4", "decode", true)]
+    [InlineData("nemochonk", "prompt", true)]
+    [InlineData("nemochonk", "decode", true)]
+    [InlineData("nemochonk", "media", true)]     // (a prompt chunk with media runs in the active cache, one request at a time)
+    public void AStepThatEndsAtAHostedLayerRunsAgainOnlyOnStatesItLeft(string family, string kind, bool ends)
+    {
+        int[] prompt = Tokens(23, 5), chunk = kind == "decode" ? new[] { 9 } : Tokens(17, 6);
+        using IDisposable hosted = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        List<float[]> Serve(bool shortage)
+        {
+            using StandardDecoderModel model = Open(family, 1, TestGates.PinnedGgmlBackend);
+            var logits = new float[1][];
+            void Step(int[] rows, int start)
+            {
+                if (kind == "media" && rows.Length > 1) logits[0] = model.ForwardUnifiedMedia("a", rows, start);
+                else Assert.True(model.TryForwardUnified(new[] { "a" }, new[] { rows }, new[] { start }, logits));
+            }
+            void Begin()
+            {
+                model.EnsureSequenceSlot("a", 128);
+                Step(prompt, 0);
+            }
+            Begin();
+            if (shortage)
+            {
+                GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.InputsUnplaced, 1);
+                try
+                {
+                    if (ends)
+                    {
+                        var ex = Assert.Throws<DeviceMemoryExhaustedException>(() => Step(chunk, prompt.Length));
+                        Assert.Contains("(layer ", ex.Message);
+                        Assert.Equal(-1, ex.RowsRun!["a"]);
+                    }
+                    else Step(chunk, prompt.Length);
+                }
+                finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.InputsUnplaced, 0); }
+                if (ends)
+                {
+                    model.OnSequenceReleased("a");
+                    Begin();
+                }
+            }
+            if (!shortage || ends) Step(chunk, prompt.Length);
+            var all = new List<float[]> { (float[])logits[0].Clone() };
+            for (int step = 0; step < 3; step++)
+            {
+                Step(new[] { 30 + step }, prompt.Length + chunk.Length + step);
+                all.Add((float[])logits[0].Clone());
+            }
+            return all;
+        }
+        AssertBits(Serve(shortage: false), Serve(shortage: true), $"{family} on {TestGates.PinnedGgmlBackend}, {kind}");
     }
 
     /// <summary>

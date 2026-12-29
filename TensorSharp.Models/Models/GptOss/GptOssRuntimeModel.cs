@@ -184,8 +184,5 @@ namespace TensorSharp.Models
 
         /// <summary>Tests: whether <paramref name="layer"/> attends a sliding window.</summary>
         internal bool IsSlidingWindowLayerForTests(int layer) => SlidingWindow(layer) > 0;
-
-        /// <summary>Whether the model holds a weight of this name, fused or not (tests).</summary>
-        internal bool HasWeightForTests(string name) => HasWeight(name);
     }
 }

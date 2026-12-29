@@ -423,7 +423,7 @@ namespace TensorSharp.Models
                 {
                     if (!TryGetRankDeviceMemory(r, out long free, out long total) || total <= 0)
                         return;   // unknown: the uploads decide (RefuseRankGraphWeightsThatCannotFit)
-                    long pending = checked(other[r] + (r == 0 ? _pendingDraftBytes : 0));
+                    long pending = NotePlanned(r, checked(other[r] + (r == 0 ? _pendingDraftBytes : 0)));
                     long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
                     fits &= allShares + pending + headroom <= free;
                     long left = free - pending - headroom - DeviceScratchBytes;
@@ -495,6 +495,7 @@ namespace TensorSharp.Models
                 long b = t.Storage.ByteLength;
                 for (int r = 0; r < ranks; r++) bytes[r] += sharded.Contains(name) ? (b + ranks - 1) / ranks : b;
             }
+            bytes[0] += DraftLayerExpertBytes();   // the drafter runs whole there
             return bytes;
         }
 
@@ -522,8 +523,8 @@ namespace TensorSharp.Models
                     return;
                 // The caches and float weights were filled on the host; their first device bindings are still to come, and the
                 // file-backed weights go up with the routed experts after this plan.
-                pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
-                    + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
+                pending = NotePlanned(0, checked(CacheBytes() + _pendingDraftBytes + DraftLayerExpertBytes() + DeviceBoundFloatBytes()
+                    + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank())));
                 long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
                 // Experts that fit beside everything else stay whole on the device: the plan's scratch reserve is Flash Next's
                 // prompt arena, and on a 24 GB slice it offloaded 5 of Qwen3.6-35B-A3B's 40 layers that run whole there
@@ -618,6 +619,12 @@ namespace TensorSharp.Models
         /// <summary>Tests: the host's available memory in bytes (<see cref="MappedTableWarm.HostMemoryAvailable"/>'s reading) for
         /// the plans this flow makes.</summary>
         internal static readonly System.Threading.AsyncLocal<long?> HostMemoryAvailableForTests = new();
+
+        /// <summary>Tests: what the plan of the discrete GGML devices counted on each rank or stage besides the trunk's routed experts.</summary>
+        internal long[] PlannedOtherBytesForTests { get; private set; }
+
+        private long NotePlanned(int device, long bytes)
+            => (PlannedOtherBytesForTests ??= new long[Math.Max(_mesh.TensorParallel, _mesh.Stages)])[device] = bytes;
 
         /// <summary>Tests: the trailing MoE layers whose experts the device holds, in place of the plan's sizing to the device's
         /// free memory (<see cref="PlanCuda"/>).</summary>
@@ -771,7 +778,7 @@ namespace TensorSharp.Models
                     bytes[StageOfWeight(name)] += q.RawBytes;
             foreach (var (name, t) in _weights)
                 if (!IsHostOnlyWeight(name)) bytes[StageOfWeight(name)] += t.Storage.ByteLength;
-            for (int l = Config.NumLayers; l < TotalLayers; l++) bytes[^1] += LayerExpertBytes(l);
+            bytes[^1] += DraftLayerExpertBytes();
             return bytes;
         }
 
@@ -934,8 +941,8 @@ namespace TensorSharp.Models
                         stageExperts += layerBytes[l - from] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
                     // The stage's share of what binds on first use: its layers' caches, the float weights, the drafter on the
                     // last; and its device's file-backed weights, which go up with the routed experts after this plan.
-                    long pending = checked(CacheBytes() * (to - from) / Math.Max(1, n) + floatBytes / _mesh.Stages
-                        + (s == _mesh.Stages - 1 ? _pendingDraftBytes : 0) + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
+                    long pending = NotePlanned(s, checked(CacheBytes() * (to - from) / Math.Max(1, n) + floatBytes / _mesh.Stages
+                        + (s == _mesh.Stages - 1 ? _pendingDraftBytes + DraftLayerExpertBytes() : 0) + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank())));
                     long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
                     if (forced == null && stageExperts + pending + headroom <= free)
                         continue;
@@ -1281,8 +1288,6 @@ namespace TensorSharp.Models
             return bytes;
         }
 
-        /// <summary>Every weight the accelerator binds besides the trunk's routed experts (a draft layer's experts
-        /// are resident).</summary>
         /// <summary>The float weights whose first device bindings are still to come: every one but a host-only table (Flash
         /// Next's PLE table, where a checkpoint stores it as floats: it is read from the host, never bound).</summary>
         private long DeviceBoundFloatBytes()
@@ -1293,6 +1298,8 @@ namespace TensorSharp.Models
             return bytes;
         }
 
+        /// <summary>Every weight the accelerator binds besides the trunk's routed experts (a draft layer's experts
+        /// are resident).</summary>
         private long AcceleratorBoundNonExpertBytes()
         {
             long bytes = 0;
@@ -1304,8 +1311,16 @@ namespace TensorSharp.Models
             }
             foreach (var kv in _weights)
                 if (!IsHostOnlyWeight(kv.Key)) bytes += kv.Value.Storage.ByteLength;
-            for (int l = Config.NumLayers; l < TotalLayers; l++)
-                bytes += LayerExpertBytes(l);
+            return bytes + DraftLayerExpertBytes();
+        }
+
+        /// <summary>The routed experts of the draft layers, which are resident whatever the plan leaves of the trunk's: none of the trunk's layers
+        /// has them, nor do the file-backed weights that wait for their upload (<see cref="ModelBase.DeferredWeightFileBytes"/>). Left out of the
+        /// GGML devices' plans, Mistral 5's MTP head took 1.7 GB of the room that they had given to the trunk's experts.</summary>
+        private long DraftLayerExpertBytes()
+        {
+            long bytes = 0;
+            for (int l = Config.NumLayers; l < TotalLayers; l++) bytes += LayerExpertBytes(l);
             return bytes;
         }
 

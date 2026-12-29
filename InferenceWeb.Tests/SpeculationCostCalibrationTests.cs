@@ -251,6 +251,9 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         }
         Assert.Single(Directory.GetFiles(costs, "*.json"));
         Assert.Contains(SpeculationCostTable.BuildId, table.Identity);
+        // (The native library too: its kernels may be other ones beside the same assemblies.)
+        Assert.NotEqual("", TensorSharp.GGML.GgmlBasicOps.NativeLibraryId);
+        Assert.EndsWith("+" + TensorSharp.GGML.GgmlBasicOps.NativeLibraryId, table.Identity);
         // (The processor, where a host's name was: another container on the same kind of machine finds the table.)
         Assert.StartsWith(StandardDecoderModel.SpecCostProcessor(), table.Identity.Split('|')[5]);
 

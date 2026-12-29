@@ -54,6 +54,8 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
         "deepseek41" => Dsv41SyntheticModelBuilder.Write(_dir),
         // Its feed-forward ends in a convolution that keeps its last rows.
         "inkling2" => new Inkling2SyntheticModelBuilder().Write(Path.Combine(_dir, "inkling2.gguf")),
+        // Three streams between its blocks; a layer without a feed-forward; recurrent layers, the first and the last among them.
+        "nemochonk" => new NemoChonkSyntheticModelBuilder().Write(Path.Combine(_dir, "nemochonk.gguf")),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -73,6 +75,7 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
             "glm5next" => new Glm5NextRuntimeModel(path, backend),
             "deepseek41" => new DeepSeek41RuntimeModel(path, backend),
             "inkling2" => new Inkling2RuntimeModel(path, backend),
+            "nemochonk" => new NemoChonkRuntimeModel(path, backend, tp, group),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
@@ -364,6 +367,8 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
     [InlineData("deepseek41", "ggml")]
     [InlineData("inkling2", "managed")]
     [InlineData("inkling2", "ggml")]
+    [InlineData("nemochonk", "managed")]
+    [InlineData("nemochonk", "ggml")]
     public void PromptStepsBeforeTheLastRunNothingUnread(string family, string executor)
         => AssertUnreadStepsMatch(family, executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu);
 

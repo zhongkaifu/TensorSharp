@@ -44,6 +44,29 @@ public sealed class SpeculationCostKeyTests : IDisposable
         Assert.Null(Find(Key(visible: "1")));
     }
 
+    /// <summary>A native library built anew beside the same assemblies (other kernels, another ggml release) is told from the one before by its file:
+    /// its length, and what its head holds of its contents. Nothing else of the file counts: a copy of it is the same library.</summary>
+    [Fact]
+    public void ANativeLibraryIsKnownByItsContents()
+    {
+        string Library(string name, int length, int at)
+        {
+            var bytes = new byte[length];
+            new Random(1).NextBytes(bytes);
+            if (at >= 0) bytes[at] ^= 1;
+            string path = Path.Combine(_dir, name);
+            File.WriteAllBytes(path, bytes);
+            return TensorSharp.GGML.GgmlBasicOps.NativeLibraryIdOf(path);
+        }
+        string id = Library("a", 40000, -1);
+        Assert.Equal(id, Library("b", 40000, -1));
+        Assert.NotEqual(id, Library("c", 40000, 700));
+        Assert.NotEqual(id, Library("d", 40008, -1));
+        Assert.NotEqual("", Library("e", 100, -1));
+        Assert.Equal("", TensorSharp.GGML.GgmlBasicOps.NativeLibraryIdOf(Path.Combine(_dir, "missing")));
+        Assert.Equal("", TensorSharp.GGML.GgmlBasicOps.NativeLibraryIdOf(null));
+    }
+
     /// <summary>This host's processor is its architecture, its name and its threads, and nothing else.</summary>
     [Fact]
     public void TheProcessorOfThisHostIsItsNameAndItsThreads()

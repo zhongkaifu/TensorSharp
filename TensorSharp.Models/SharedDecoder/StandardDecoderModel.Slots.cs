@@ -49,9 +49,9 @@ namespace TensorSharp.Models
             public int Reached;
             public int Touched = int.MaxValue;     // positions its writes reached since its last zero (see _cacheTouched)
             public RecurrentState[][] Recurrent;   // [layer][rank]; hybrid stacks only
-            /// <summary>A step over several stages ended for want of device memory on a later one, after earlier ones had moved the
-            /// slot's <see cref="Recurrent"/> states past its <see cref="Length"/> or written its rings' rows from before it over: no
-            /// step may run on it again (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
+            /// <summary>A step ended for want of device memory on a later stage, or for a layer's experts in host memory, after the layers
+            /// before had moved the slot's <see cref="Recurrent"/> states past its <see cref="Length"/> or written its rings' rows from before
+            /// it over: no step may run on it again (<see cref="MayRunAgain"/>), and its request ends (<see cref="RowsRunSince"/>).</summary>
             public bool StatesAhead;
             public float[] Logits;                 // reused by batched steps
             public bool DeviceDirty;               // a graph wrote its rows/state in device memory
@@ -405,6 +405,7 @@ namespace TensorSharp.Models
             RopeOffsets = _ropeOffsets,
             DraftFollowed = _draftFollowed,
             DraftCarry = _draftCarry,
+            StatesAhead = _statesAhead,
             ReplayCallStart = _replayCallStart,
             ReplayCallEnd = _replayCallEnd,
             ReplaySkipped = _replaySkipped,
@@ -424,6 +425,7 @@ namespace TensorSharp.Models
             _ropeOffsets = slot.RopeOffsets;
             _draftFollowed = slot.DraftFollowed;
             _draftCarry = slot.DraftCarry;
+            _statesAhead = slot.StatesAhead;
             _replayCallStart = slot.ReplayCallStart;
             _replayCallEnd = slot.ReplayCallEnd;
             _replaySkipped = slot.ReplaySkipped ?? new();
@@ -431,6 +433,9 @@ namespace TensorSharp.Models
 
         // The active cache's draft-layer floor (see Slot.DraftStart).
         private int _draftStart;
+
+        // The active cache's Slot.StatesAhead.
+        private bool _statesAhead;
 
         // A whole-forward graph wrote the active cache/state in device memory.
         private bool _cacheDeviceDirty;
@@ -1523,6 +1528,18 @@ namespace TensorSharp.Models
             bool any = false;
             foreach (Slot slot in slots) any |= slot.StatesAhead |= slot.Recurrent != null;
             return any;
+        }
+
+        /// <summary>A step over <paramref name="slots"/> failed: whether it may have run some of its layers (<see cref="MayHaveRunInPart"/>). One
+        /// that found no memory for a hosted layer's experts has moved the recurrent states of the layers before it on, and must not run
+        /// again on those (<see cref="MarkStatesAhead"/>): it did, and gave other logits without a message. (<paramref name="keepsStates"/>: a
+        /// draft window's verify leaves the live states alone, and a draft layer has none.)</summary>
+        private bool RanInPart(Exception ex, Slot[] slots, bool keepsStates)
+        {
+            if (!MayHaveRunInPart(ex)) return false;
+            if (!keepsStates && IsGraphAllocationFailure(ex) && MarkStatesAhead(slots))
+                _statesAhead |= slots.Any(slot => slot.StatesAhead && ReferenceEquals(slot.K, _cacheK));   // (the active cache's step runs in a slot made for it)
+            return true;
         }
 
         /// <summary>Whether the rows of a sequence that ran, [<paramref name="start"/>, <paramref name="end"/>), may run again: not on

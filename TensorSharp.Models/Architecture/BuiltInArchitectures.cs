@@ -44,6 +44,7 @@ namespace TensorSharp.Models.Architecture
             GptOssArchitecture.Descriptor,
             NemotronArchitecture.Descriptor,
             Mistral3Architecture.Descriptor,
+            NemoChonkArchitecture.Descriptor,
             HunyuanDenseArchitecture.Descriptor,
             Lfm3Architecture.Descriptor,
             Inkling2Architecture.Descriptor,
