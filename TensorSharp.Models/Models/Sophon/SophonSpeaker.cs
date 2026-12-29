@@ -50,8 +50,8 @@ namespace TensorSharp.Models.Sophon
         /// words in 26 minutes of speech was 1.4 s.</summary>
         internal const double LongestPauseSeconds = 2;
 
-        /// <summary>What is not louder than this (of 1) is silence: -50 dB.</summary>
-        private const float Silence = 3e-3f;
+        /// <summary>What is not louder than this (of 1) is silence, and what is louder than that is voice, not breath or hum.</summary>
+        private const float Silence = 3e-3f, Voice = 0.1f;
 
         /// <summary>Text rows made ahead of the one a reply needs (one program makes eight).</summary>
         private const int RowsAhead = 8;
@@ -308,25 +308,25 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The silence that a segment's speech has come to.</summary>
         internal struct Pause
         {
-            // Samples since the last sound; before the first one, none count.
-            private int _length;
-            private bool _heard;
+            private int _samples, _voiced;
 
             /// <summary>It is no pause between words any more: the speech is over.</summary>
             public bool IsEnd { get; private set; }
 
             /// <summary>Go through the samples from <paramref name="start"/> on, a frame at a time. The frames after the one that shows
             /// the end are taken away: how many were made at once does not matter.</summary>
-            /// <param name="read">The talker has read all of the segment's text.</param>
-            public void Follow(List<float> pcm, int start, bool read)
+            /// <param name="tokens">The tokens of the segment's text, or null where the talker has not read them all. The words of a
+            /// token take three frames or more: with fewer frames of voice than tokens, words are still to come.</param>
+            public void Follow(List<float> pcm, int start, int? tokens)
             {
                 for (int at = start; at < pcm.Count && !IsEnd; at += SophonCodecDecoder.SamplesPerFrame)
                 {
                     int length = Math.Min(SophonCodecDecoder.SamplesPerFrame, pcm.Count - at);
-                    int last = CollectionsMarshal.AsSpan(pcm).Slice(at, length).LastIndexOfAnyExceptInRange(-Silence, Silence);
-                    _length = last < 0 ? _length + length : length - 1 - last;
-                    _heard |= last >= 0;
-                    IsEnd = read && _heard && _length > LongestPauseSeconds * SophonCodecDecoder.SampleRate;
+                    Span<float> frame = CollectionsMarshal.AsSpan(pcm).Slice(at, length);
+                    int last = frame.LastIndexOfAnyExceptInRange(-Silence, Silence);
+                    _samples = last < 0 ? _samples + length : length - 1 - last;
+                    if (frame.ContainsAnyExceptInRange(-Voice, Voice)) _voiced++;
+                    IsEnd = _voiced >= tokens && _samples > LongestPauseSeconds * SophonCodecDecoder.SampleRate;
                     if (IsEnd) pcm.RemoveRange(at + length, pcm.Count - at - length);
                 }
             }
@@ -617,7 +617,7 @@ namespace TensorSharp.Models.Sophon
                 done += take * Codebooks;
             }
             r.Undecoded.RemoveRange(0, done);
-            r.Pause.Follow(r.Pcm, before, read: r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count);
+            r.Pause.Follow(r.Pcm, before, r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count ? r.Text.Tokens.Count : null);
         }
 
         /// <summary>Give back what a reply holds of the device.</summary>
