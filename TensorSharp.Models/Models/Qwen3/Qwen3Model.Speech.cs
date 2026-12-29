@@ -47,27 +47,33 @@ namespace TensorSharp.Models
             DisposeSpeech();
             if (Companion.MissingForSpeech is { } missing)
             {
-                _speechUnavailable = $"beside {Companion.EarPath} there is no {missing}";
-                Console.WriteLine($"{Config.Architecture}: speech output is off: {_speechUnavailable}");
+                SpeechIsOff($"beside {Companion.EarPath} there is no {missing}");
                 return;
             }
             if (BackendSession.TensorParallelGroup != null || LayerSplitDegree > 1)
             {
-                _speechUnavailable = "the talker runs on one device: load the model without --tp and --layer-split";
-                Console.WriteLine($"{Config.Architecture}: speech output is off: {_speechUnavailable}");
+                SpeechIsOff("the talker runs on one device: load the model without --tp and --layer-split");
                 return;
             }
             var clock = Stopwatch.StartNew();
             var parts = new Stack<IDisposable>();
             try
             {
-                foreach (string key in Companion.Voices.Keys) _voiceVectors[key] = Companion.ReadVoice(key);
                 T Kept<T>(T part) where T : IDisposable
                 {
                     parts.Push(part);
                     return part;
                 }
                 GgufFile file = Kept(Companion.OpenTalker());
+                int width = (int)file.GetUint32(SophonTalkerModel.ArchitectureId + ".embedding_length");
+                foreach (string key in Companion.Voices.Keys)
+                    if (Companion.ReadVoice(key, width) is { } vector) _voiceVectors[key] = vector;
+                if (_voiceVectors.Count == 0)
+                {
+                    parts.Pop().Dispose();
+                    SpeechIsOff($"none of the files beside {Companion.EarPath} is a voice");
+                    return;
+                }
                 SophonTalkerModel talker = Kept(ConstructOnSession(BackendSession,
                     () => new SophonTalkerModel(Companion.TalkerPath, Companion.OpenTalker(), _backend, asQ8: true), GpuComputeLock));
                 SophonTextRows text = Kept(SophonTextRows.Load(file, _allocator, _backend));
@@ -76,8 +82,8 @@ namespace TensorSharp.Models
                 SophonCodecDecoder codec;
                 using (GgufFile codecFile = Companion.OpenCodec())
                     codec = Kept(SophonCodecDecoder.Load(codecFile, _allocator, _backend, asF16: _backend != BackendType.Cpu));
-                if (text.Width != talker.Config.HiddenSize || _voiceVectors.Values.Any(v => v.Length != text.Width))
-                    throw new InvalidDataException($"Sophon-Realtime's talker is {talker.Config.HiddenSize} wide, its text rows {text.Width}, the voices {string.Join("/", _voiceVectors.Values.Select(v => v.Length).Distinct())}");
+                if (text.Width != talker.Config.HiddenSize)
+                    throw new InvalidDataException($"Sophon-Realtime's talker is {talker.Config.HiddenSize} wide, its text rows {text.Width}");
                 _speaker = new SophonSpeaker(talker, text, predictor, codec, Tokenizer, GpuComputeLock, () => ComputeGate);
                 _talkerFile = file;
             }
@@ -94,6 +100,12 @@ namespace TensorSharp.Models
             AddMediaWarmUp(() => { if (ReferenceEquals(_speaker, speaker)) speaker.WarmUp(language => VoiceVector(_voiceNames[0], language)); });
             Console.WriteLine($"{Config.Architecture}: Sophon-Realtime's talker and codec, voices {string.Join("/", _voiceNames)}, " +
                 $"{SophonCodecDecoder.SampleRate} Hz, in {clock.Elapsed.TotalSeconds:F1} s");
+        }
+
+        private void SpeechIsOff(string reason)
+        {
+            _speechUnavailable = reason;
+            Console.WriteLine($"{Config.Architecture}: speech output is off: {reason}");
         }
 
         private void DisposeSpeech()
@@ -153,18 +165,21 @@ namespace TensorSharp.Models
 
         public string SpokenReplyToolsPrompt(string language) => SophonPrompts.Tools(SophonCodes.LanguageCode(language));
 
-        /// <summary>Speak a text while it is written. A language it is not in is taken as the text's own.</summary>
+        /// <summary>Speak a text while it is written. A language it is not in is taken as the text's own. A text that is to be spoken in
+        /// a language the talker has not is refused; a conversation's reply in one is read as English.</summary>
         public ISpokenText SpeakText(SpeechReplyOptions options)
         {
             ArgumentNullException.ThrowIfNull(options);
-            if (_speaker == null) throw new NotSupportedException(SpeechOutputUnavailableReason);
+            SophonSpeaker speaker = _speaker ?? throw new NotSupportedException(SpeechOutputUnavailableReason);
+            if (options.Synthesis && SophonCodes.LanguageCode(options.Language) is { } language && !SophonCodes.Languages.ContainsKey(language))
+                throw new ArgumentException($"language '{options.Language}' is not one this model speaks ({string.Join(", ", SophonCodes.Languages.Keys)}).");
             string voice = string.IsNullOrWhiteSpace(options.Voice) ? _voiceNames[0] : options.Voice.Trim();
             if (!IsSpeechVoice(voice))
                 throw new ArgumentException($"voice '{voice}' is not one of this model's voices ({string.Join(", ", _voiceNames)}; case does not matter).");
             float temperature = options.Temperature ?? SophonCodes.DefaultTemperature;
             if (!(temperature >= 0f) || float.IsInfinity(temperature))
                 throw new ArgumentOutOfRangeException(nameof(options), $"speech temperature {temperature}: it is 0 (the best code each time) or more.");
-            return _speaker.Speak(new SophonSpeaker.Style
+            return speaker.Speak(new SophonSpeaker.Style
             {
                 Voice = language => VoiceVector(voice, language),
                 Language = options.Language,
@@ -214,6 +229,7 @@ namespace TensorSharp.Models
             using ISpokenText speech = SpeakText(new SpeechReplyOptions
             {
                 Voice = options.Voice, Language = options.Language, Seed = options.Seed, Temperature = options.Temperature, MaxFrames = options.MaxFrames,
+                Synthesis = true,
             });
             speech.Append(text);
             speech.Complete();

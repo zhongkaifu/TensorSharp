@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Channels;
@@ -32,6 +33,10 @@ namespace TensorSharp.Models.Sophon
     /// the text goes on while it is spoken. A reply that has spoken all the text it has waits for more: what it says does not
     /// depend on when the text came. The replies beside it change its values only by what a backend's products round
     /// differently in a larger batch (the managed CPU's do not).
+    /// </para>
+    /// <para>
+    /// What fails for one reply ends that one: a network that fails for a round's replies together runs for each alone. A reply
+    /// whose context the device has no room for beside the others' waits for one of theirs.
     /// </para>
     /// </summary>
     internal sealed class SophonSpeaker : IDisposable
@@ -65,6 +70,10 @@ namespace TensorSharp.Models.Sophon
 
         private const double CodecSlackSeconds = 0.6;
 
+        /// <summary>A reply that waits for room looks again this often although no other reply has given any back: the
+        /// conversations' text takes and gives memory of the same device.</summary>
+        private static readonly TimeSpan s_roomRetry = TimeSpan.FromMilliseconds(250);
+
         private const int Codebooks = SophonCodecDecoder.Codebooks;
 
         private readonly SophonTalkerModel _talker;
@@ -80,6 +89,11 @@ namespace TensorSharp.Models.Sophon
         private Thread _worker;
         private bool _changed, _disposed;
         private long _segments;
+
+        // The worker's own: the talker's contexts that replies hold, how many they have given back, and what has been said once.
+        private int _contexts;
+        private long _givenBack;
+        private bool _toldOfRoom, _toldOfFailure, _toldOfLanguage;
 
         /// <param name="gpuLock">The thinker's (<see cref="ModelBase.GpuComputeLock"/>), which the talker shares.</param>
         /// <param name="computeGate">The host's gate over the device, asked before every round (null: none).</param>
@@ -117,6 +131,11 @@ namespace TensorSharp.Models.Sophon
         internal long Rounds { get; private set; }
 
         internal long FramesMade { get; private set; }
+
+        /// <summary>Times a reply found no room for its context beside the others' (tests).</summary>
+        internal long RoomRefusals { get; private set; }
+
+        internal SophonTalkerModel Talker => _talker;
 
         /// <summary>Start speaking a text.</summary>
         internal ISpokenText Speak(Style style)
@@ -166,6 +185,9 @@ namespace TensorSharp.Models.Sophon
             public SophonCodecStream Codec;
             public Exception Error;
             public bool Cancelled, Done;
+
+            /// <summary>When the device had no room for the reply's context, and what the others had given back by then.</summary>
+            public long RefusedAt, RefusedAfter;
             public Pause Pause;
             private List<(Edit Kind, string Text)> _taken = new();
             private long _samples, _firstAudioAt;
@@ -234,10 +256,9 @@ namespace TensorSharp.Models.Sophon
                 Cancelled = true;
             }
 
-            /// <summary>The segment is spoken: on to the next one.</summary>
+            /// <summary>The segment is spoken, its context given back: on to the next one.</summary>
             public void NextSegment()
             {
-                Slot = null;
                 Frame = 0;
                 Rows.Clear();
                 First.Clear();
@@ -347,6 +368,7 @@ namespace TensorSharp.Models.Sophon
                 while (!reply.Done) Round(round);
             }
             finally { Release(reply); }
+            if (reply.Error != null) ExceptionDispatchInfo.Throw(reply.Error);
         }
 
         /// <summary>The worker has something new to look at. The caller holds the gate.</summary>
@@ -395,14 +417,8 @@ namespace TensorSharp.Models.Sophon
                 }
                 catch (Exception e)
                 {
-                    // The replies it was making fail; the thread goes on for the others.
-                    foreach (Reply r in round)
-                    {
-                        r.Fail(e);
-                        try { Release(r); }
-                        catch (Exception again) { Console.Error.WriteLine($"Sophon-Realtime: a failed reply's state was not freed: {again.Message}"); }
-                        r.Done = true;
-                    }
+                    // Not one reply's work (that is caught where it is done): all that were in the round end, and the thread goes on.
+                    foreach (Reply r in round) End(r, e);
                 }
                 finally { Monitor.Exit(_gpuLock); }
                 foreach (Reply r in round) r.Deliver();
@@ -417,8 +433,9 @@ namespace TensorSharp.Models.Sophon
         private static readonly TimeSpan s_engineAtWork = TimeSpan.FromMilliseconds(100);
 
         /// <summary>The replies of the next round: those with something to do, the ones whose playback is closest behind first. One
-        /// far enough ahead of its playback waits while the engine steps.</summary>
-        private static List<Reply> Choose(List<Reply> active, bool engineSteps, out bool held)
+        /// far enough ahead of its playback waits while the engine steps, and one without room for its context until there may be
+        /// some.</summary>
+        private List<Reply> Choose(List<Reply> active, bool engineSteps, out bool held)
         {
             var round = new List<(Reply Reply, double Lead)>();
             held = false;
@@ -426,7 +443,7 @@ namespace TensorSharp.Models.Sophon
             {
                 if (r.Done || !(r.Cancelled || r.CanGoOn)) continue;
                 double lead = r.Cancelled ? double.NegativeInfinity : r.Lead;
-                if (engineSteps && lead > r.Style.MaxLeadSeconds)
+                if (engineSteps && lead > r.Style.MaxLeadSeconds || !r.Cancelled && WaitsForRoom(r))
                 {
                     held = true;
                     continue;
@@ -436,53 +453,100 @@ namespace TensorSharp.Models.Sophon
             return round.OrderBy(r => r.Lead).Take(MostInRound).Select(r => r.Reply).ToList();
         }
 
+        private bool WaitsForRoom(Reply r) => r.Slot == null && r.RefusedAt != 0 && r.RefusedAfter == _givenBack
+            && Stopwatch.GetElapsedTime(r.RefusedAt) < s_roomRetry;
+
         /// <summary>One frame of each of <paramref name="round"/>. The caller holds the GPU lock.</summary>
         private void Round(List<Reply> round)
         {
             Rounds++;
             foreach (Reply r in round)
-            {
-                if (r.Cancelled || r.AtEnd)
-                {
-                    Release(r);
-                    r.Done = true;
-                }
-            }
-            List<Reply> going = round.Where(r => !r.Done).ToList();
-            if (going.Count == 0) return;
-            MakeTextRows(going);
-            Step(going.Where(r => r.Slot != null).ToList());
-            foreach (Reply r in going)
-                if (r.Slot == null) Open(r);
+                if (r.Cancelled || r.AtEnd) End(r);
+            Together(round, MakeTextRows);
+            Together(round.FindAll(r => r.Slot != null), Step);
+            // Where there is room for one more, a reply that goes on with its next segment comes before one that has not begun.
+            foreach (Reply r in round.FindAll(r => r.Slot == null && !r.Done).OrderByDescending(r => r.HasSpoken)) Alone(r, Open);
 
             var framed = new List<Reply>();
-            foreach (Reply r in going)
+            foreach (Reply r in round.FindAll(r => r.Logits != null))
             {
-                int end = Math.Min(SophonTalkerModel.MaxFrames, FramesPerToken * Math.Max(1, r.Text.Tokens.Count) + SpareFrames);
-                SophonCodes.Allow(r.Logits, r.Frame, mayEnd: r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count - 1);
-                int code = r.Text.SegmentEnded && r.Frame > end || r.Pause.IsEnd ? SophonCodes.Eos : r.Sampler.Sample(r.Logits, r.First);
-                r.Logits = null;
-                if (code == SophonCodes.Eos)
+                Alone(r, one =>
                 {
-                    _talker.OnSequenceReleased(r.Slot);
-                    Decode(r, all: true);
-                    r.NextSegment();
-                    if (!r.AtEnd) continue;
-                    Release(r);
-                    r.Done = true;
-                    continue;
+                    if (FirstCode(one)) framed.Add(one);
+                });
+            }
+            Together(framed, Predict);
+            foreach (Reply r in framed) Alone(r, Finish);
+        }
+
+        /// <summary>A frame's codes are drawn: its samples.</summary>
+        private void Finish(Reply r)
+        {
+            r.Record();
+            FramesMade++;
+            Decode(r, all: !r.HasSpoken || !r.CanGoOn || r.AtEnd || r.Lead < CodecSlackSeconds);
+        }
+
+        /// <summary>Do a reply's own work. Where it fails, that reply ends, and no other.</summary>
+        private void Alone(Reply r, Action<Reply> work)
+        {
+            if (r.Done) return;
+            try { work(r); }
+            catch (Exception e) { End(r, e); }
+        }
+
+        /// <summary>Run a network for <paramref name="replies"/> at once, or, where that fails, for each by itself: only those that
+        /// cannot go on alone end. (The memory a step of several takes may be there for one, or one of them alone may lack it.)</summary>
+        private void Together(List<Reply> replies, Action<List<Reply>> network)
+        {
+            List<Reply> going = replies.FindAll(r => !r.Done);
+            if (going.Count > 1)
+            {
+                try
+                {
+                    network(going);
+                    return;
                 }
+                catch (Exception e)
+                {
+                    if (!_toldOfFailure)
+                        Console.Error.WriteLine($"Sophon-Realtime: speech for {going.Count} replies at once failed, each goes on by itself: {e.Message}");
+                    _toldOfFailure = true;
+                }
+            }
+            foreach (Reply r in going) Alone(r, one => network(new List<Reply> { one }));
+        }
+
+        /// <summary>The reply is over, with <paramref name="error"/> or as it should: what it holds of the device goes back.</summary>
+        private void End(Reply r, Exception error = null)
+        {
+            if (r.Done) return;
+            if (error != null) r.Fail(error);
+            r.Done = true;
+            r.Logits = null;
+            try { Release(r); }
+            catch (Exception e) { Console.Error.WriteLine($"Sophon-Realtime: a reply's state was not freed: {e.Message}"); }
+        }
+
+        /// <summary>Draw the first code of a reply's next frame; false where the segment is over instead.</summary>
+        private bool FirstCode(Reply r)
+        {
+            float[] logits = r.Logits;
+            r.Logits = null;
+            int end = Math.Min(SophonTalkerModel.MaxFrames, FramesPerToken * Math.Max(1, r.Text.Tokens.Count) + SpareFrames);
+            SophonCodes.Allow(logits, r.Frame, mayEnd: r.Text.SegmentEnded && r.Frame >= r.Text.Tokens.Count - 1);
+            int code = r.Text.SegmentEnded && r.Frame > end || r.Pause.IsEnd ? SophonCodes.Eos : r.Sampler.Sample(logits, r.First);
+            if (code != SophonCodes.Eos)
+            {
                 r.First.Add(code);
                 r.Codes[0] = code;
-                framed.Add(r);
+                return true;
             }
-            for (int at = 0; at < framed.Count; at += MostInRound) Predict(framed.GetRange(at, Math.Min(MostInRound, framed.Count - at)));
-            foreach (Reply r in framed)
-            {
-                r.Record();
-                FramesMade++;
-                Decode(r, all: !r.HasSpoken || !r.CanGoOn || r.AtEnd || r.Lead < CodecSlackSeconds);
-            }
+            CloseContext(r);
+            Decode(r, all: true);
+            r.NextSegment();
+            if (r.AtEnd) End(r);
+            return false;
         }
 
         /// <summary>The rows of the tokens the replies read next, and of the few after them that are here.</summary>
@@ -500,9 +564,11 @@ namespace TensorSharp.Models.Sophon
                     for (int i = r.Rows.Count, end = Math.Min(r.Text.Tokens.Count, r.Frame + RowsAhead); i < end; i++) r.Rows.Add(made[next++]);
         }
 
-        /// <summary>The talker over each reply's last frame and next text token.</summary>
+        /// <summary>The talker over each reply's last frame and next text token. A step that fails may have run some replies' rows:
+        /// they have their logits, and are left out when the others' run again.</summary>
         private void Step(List<Reply> replies)
         {
+            replies = replies.FindAll(r => r.Logits == null);
             if (replies.Count == 0) return;
             int count = replies.Count;
             var ids = new string[count];
@@ -525,26 +591,65 @@ namespace TensorSharp.Models.Sophon
                 wanted[i] = true;
                 hidden[i] = r.Hidden;
             }
-            if (!_talker.TryForwardUnifiedRows(ids, tokens, starts, rows, wanted, logits, hidden))
-                throw new InvalidOperationException("Sophon-Realtime's talker declined a step.");
-            for (int i = 0; i < count; i++) replies[i].Logits = (float[])logits[i].Clone();
+            bool all = false;
+            try
+            {
+                all = _talker.TryForwardUnifiedRows(ids, tokens, starts, rows, wanted, logits, hidden);
+                if (!all) throw new InvalidOperationException("Sophon-Realtime's talker declined a step.");
+            }
+            finally
+            {
+                for (int i = 0; i < count; i++)
+                    if (all || logits[i] != null && _talker.CanBatchDecode(ids[i], starts[i] + 1)) replies[i].Logits = (float[])logits[i].Clone();
+            }
         }
 
-        /// <summary>A new context of the talker for a segment: its prompt.</summary>
+        /// <summary>A new context of the talker for a segment: its prompt. Where the device has no room for one more beside the other
+        /// replies', the reply waits (<see cref="WaitsForRoom"/>).</summary>
         private void Open(Reply r)
         {
-            string slot = $"speech-{++_segments}";
             float[] prompt = Prompt(r.Rows[0], r.Style.Voice, LanguageOf(r));
-            r.Slot = slot;
-            _talker.EnsureSequenceSlot(slot, SlotRows);
-            r.Logits = (float[])_talker.Prefill(slot, prompt, r.Hidden).Clone();
+            r.Slot = $"speech-{++_segments}";
+            _contexts++;
+            try
+            {
+                _talker.EnsureSequenceSlot(r.Slot, SlotRows);
+                r.Logits = (float[])_talker.Prefill(r.Slot, prompt, r.Hidden).Clone();
+            }
+            catch (Exception e) when (_contexts > 1 && (e is SequenceSlotUnavailableException || DeviceMemoryFailure.Is(e)))
+            {
+                CloseContext(r, refused: true);
+                (r.RefusedAt, r.RefusedAfter) = (Stopwatch.GetTimestamp(), _givenBack);
+                RoomRefusals++;
+                if (!_toldOfRoom)
+                    Console.Error.WriteLine($"Sophon-Realtime: no device memory for one more spoken reply beside {_contexts}; it waits until one of them ends ({e.Message})");
+                _toldOfRoom = true;
+            }
         }
 
-        /// <summary>The language a segment is spoken in: the one asked for where the text's script suits it, else the text's.</summary>
+        /// <summary>The talker forgets a reply's segment. The next reply without room looks again then, unless the segment never had
+        /// any (<paramref name="refused"/>).</summary>
+        private void CloseContext(Reply r, bool refused = false)
+        {
+            if (r.Slot == null) return;
+            string slot = r.Slot;
+            r.Slot = null;
+            _contexts--;
+            if (!refused) _givenBack++;
+            _talker.OnSequenceReleased(slot);
+        }
+
+        /// <summary>The language a segment is spoken in: the one asked for where the text's script suits it, else the text's; English
+        /// for one the talker has not.</summary>
         private string LanguageOf(Reply r)
         {
             string text = _tokenizer.Decode(r.Text.Tokens.Take(Headroom).ToList());
-            return Lfm3.Lfm3SpeechPrompt.SpeechLanguageOf(text, SophonCodes.LanguageCode(r.Style.Language)) ?? (text.Any(char.IsLetter) ? "en" : "zh");
+            string language = Lfm3.Lfm3SpeechPrompt.SpeechLanguageOf(text, SophonCodes.LanguageCode(r.Style.Language)) ?? (text.Any(char.IsLetter) ? "en" : "zh");
+            if (SophonCodes.Languages.ContainsKey(language)) return language;
+            if (!_toldOfLanguage)
+                Console.Error.WriteLine($"Sophon-Realtime speaks {string.Join(", ", SophonCodes.Languages.Keys)}: a reply in another language ('{language}') is read as English");
+            _toldOfLanguage = true;
+            return "en";
         }
 
         /// <summary>
@@ -558,8 +663,7 @@ namespace TensorSharp.Models.Sophon
             float[][] role = _text.Rows(SophonCodes.Role.ToArray()), controls = _text.Rows(new[] { SophonCodes.TextPad, SophonCodes.TextBos });
             int at = 0;
             foreach (float[] row in role) row.CopyTo(prompt, width * at++);
-            int spoken = SophonCodes.Languages.TryGetValue(language, out int id) ? id : SophonCodes.Languages["en"];
-            foreach (int code in new[] { SophonCodes.Think, SophonCodes.ThinkBos, spoken, SophonCodes.ThinkEos, -1, SophonCodes.Pad, SophonCodes.Bos })
+            foreach (int code in new[] { SophonCodes.Think, SophonCodes.ThinkBos, SophonCodes.Languages[language], SophonCodes.ThinkEos, -1, SophonCodes.Pad, SophonCodes.Bos })
             {
                 Span<float> row = prompt.AsSpan(width * at++, width);
                 (code == SophonCodes.Bos ? firstToken : controls[code == SophonCodes.Pad ? 1 : 0]).CopyTo(row);
@@ -623,10 +727,12 @@ namespace TensorSharp.Models.Sophon
         /// <summary>Give back what a reply holds of the device.</summary>
         private void Release(Reply r)
         {
-            if (r.Slot != null) _talker.OnSequenceReleased(r.Slot);
-            r.Slot = null;
-            _codec.Return(r.Codec);
+            SophonCodecStream codec = r.Codec;
             r.Codec = null;
+            // (One that failed may have left its stream in the middle of a frame.)
+            if (r.Error != null) codec?.Dispose();
+            else _codec.Return(codec);
+            CloseContext(r);
         }
 
         /// <summary>Stop every reply and free the networks. The caller holds the GPU lock, or nothing runs.</summary>

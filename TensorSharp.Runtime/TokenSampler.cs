@@ -661,13 +661,16 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>A draw from the whole row at the temperature, nothing cut off: the row is read from its best token down, as
-        /// far as the draw falls.</summary>
+        /// far as the draw falls. Where the row holds values that are not numbers, or the temperature leaves it without any, that
+        /// is the best token.</summary>
         private int DrawFromWholeRow(float[] scores)
         {
+            int first = FirstLargest(scores);
+            if (float.IsNaN(scores[first])) return Best(scores, scores.Length)[0];
             Scale(scores, 1.0f / _config.Temperature);
-            float max = scores[FirstLargest(scores)];
+            float max = scores[first];
             double sum = SumOfExp(scores, max);
-            if (!(sum > 0d)) return Best(scores, scores.Length)[0];
+            if (!(sum > 0d)) return first;
             double r = _rng.NextDouble() * sum;
             for (int k = FirstBest; ; k *= MoreBest)
             {

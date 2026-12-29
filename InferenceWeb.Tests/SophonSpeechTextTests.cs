@@ -58,6 +58,14 @@ public sealed class SophonSpeechTextTests
     [InlineData("Run this:\n```sh\nls -l\n```\nThen look.", "Run this:\nThen look.")]
     [InlineData("看表：\n| a | b |\n|---|---|\n| 1 | 2 |\n就这些。", "看表：\n就这些。")]
     [InlineData("```\nonly code", "")]
+    [InlineData("Steps:\n1. ```sh\n   ls -l\n   ```\n2. Look.\n- ~\n", "Steps:\n2. Look.\n- ~\n")]
+    [InlineData("> ```\n> code\n> ```\nAfter it.", "After it.")]
+    [InlineData("````md\n```\ncode\n```\nstill code\n````\nAfter it.", "After it.")]
+    [InlineData("```sh\nls\n```sh\n- ```\n  ```  \nAfter it.", "After it.")]
+    // Code on a line of the text is a part of it.
+    [InlineData("Type ```ls -l``` there.\nThen look.", "Type ls -l there.\nThen look.")]
+    [InlineData("```ls -l```\nThen look.", "ls -l\nThen look.")]
+    [InlineData("- ``ls`` shows it.\n- |x| is a size.", "- ls shows it.\n- |x| is a size.")]
     public void CodeAndTablesAreNotSpoken(string text, string spoken)
     {
         Assert.Equal(spoken, SophonSpeechText.Speakable(text, final: true));
@@ -71,10 +79,10 @@ public sealed class SophonSpeechTextTests
         string[] bits =
         {
             "[laughter]", "<strong>", "</strong>", "<laughter>", "</laughter>", "[smiles]", "(aside)", "（旁白）", "**", "`", "```", "\n", "| x |\n", "→", "(", "[", "<", ")", "]", ">",
-            "你好", "，", "。", "hello", " world", "3.5", ".", new string('x', 45),
+            "你好", "，", "。", "hello", " world", "3.5", ".", new string('x', 45), "- ", "1", "2) ", "> ", "  ", " ",
         };
         var rng = new Random(3);
-        for (int i = 0; i < 400; i++)
+        for (int i = 0; i < 1000; i++)
         {
             string text = string.Concat(Enumerable.Range(0, rng.Next(1, 14)).Select(_ => bits[rng.Next(bits.Length)])), last = "";
             for (int n = 1; n <= text.Length; n++)
@@ -113,6 +121,17 @@ public sealed class SophonSpeechTextTests
         Assert.Equal(new[] { 182, 118 }, Segments(new string('天', 300)).Select(s => s.Length));
         // Marks alone take no time, but a context has its limit.
         Assert.All(Segments(string.Concat(Enumerable.Repeat("- ", 700)) + "好。"), s => Assert.InRange(s.Length, 1, 600));
+    }
+
+    /// <summary>Marks that lead nowhere cost no more than other text: a long one is cleaned in one pass.</summary>
+    [Fact]
+    public void ALongTextFullOfMarksIsSpoken()
+    {
+        string line = "一(二[三*四<五#六`七（八【九，";
+        string text = string.Concat(Enumerable.Repeat(line, 20000));
+        string spoken = SophonSpeechText.Speakable(text, final: true);
+        Assert.StartsWith("一二三四五六七八九，", spoken, StringComparison.Ordinal);
+        Assert.InRange(spoken.Length, 20000 * 9, 20000 * 10);
     }
 
     [Fact]

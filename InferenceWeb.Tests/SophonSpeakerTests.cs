@@ -6,6 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +15,7 @@ using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Sophon;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -219,6 +222,110 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.InRange(made, 1, 1999);
     }
 
+    /// <summary>A step for several replies finds no device memory: some of its rows ran, others did not. The one reply that finds
+    /// none by itself either ends with that; the others say what they say alone.</summary>
+    [Fact]
+    public async Task AReplyThatFindsNoMemoryEndsAlone()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        List<string> alone = await EachAlone(model);
+        SophonTalkerModel talker = model.Speaker.Talker;
+        string failing = $"speech-{Texts.Length + 3}";   // the third of them to begin, whichever that is
+        int steps = 0;
+        talker.ForwardAllocationFailureForTests = (ids, rows) => rows[0] == 1 && ids.Contains(failing) && ++steps > 3;
+        ISpokenText[] together = Enumerable.Range(0, Texts.Length).Select(i => Say(model, i)).ToArray();
+        int failed = 0;
+        for (int i = 0; i < Texts.Length; i++)
+        {
+            try { Assert.Equal(alone[i], (await Listen(together[i])).Codes); }
+            catch (DeviceMemoryExhaustedException) { failed++; }
+        }
+        Assert.Equal(1, failed);
+        Assert.Equal(0, model.Speaker.RoomRefusals);
+        Assert.Equal(alone[1], (await Listen(Say(model, 1))).Codes);
+    }
+
+    /// <summary>The device has memory for two contexts' prompts at a time: the other replies wait for theirs, and all are spoken.
+    /// One that finds none although no other reply holds any ends with that.</summary>
+    [Fact]
+    public async Task AReplyWaitsForTheMemoryOfAnother()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        List<string> alone = await EachAlone(model);
+        SophonTalkerModel talker = model.Speaker.Talker;
+        int most = 0;
+        talker.ForwardAllocationFailureForTests = (_, rows) =>
+        {
+            bool fits = rows[0] == 1 || talker.RunningSlotCountForTests <= 2;
+            if (fits) most = Math.Max(most, talker.RunningSlotCountForTests);
+            return !fits;
+        };
+        ISpokenText[] together = Enumerable.Range(0, Texts.Length).Select(i => Say(model, i)).ToArray();
+        for (int i = 0; i < Texts.Length; i++) Assert.Equal(alone[i], (await Listen(together[i])).Codes);
+        Assert.Equal(2, most);
+        Assert.InRange(model.Speaker.RoomRefusals, 1, 100);
+
+        talker.ForwardAllocationFailureForTests = (_, rows) => rows[0] > 1;
+        await Assert.ThrowsAsync<DeviceMemoryExhaustedException>(() => Listen(Say(model, 0)));
+        talker.ForwardAllocationFailureForTests = null;
+        Assert.Equal(alone[0], (await Listen(Say(model, 0))).Codes);
+    }
+
+    private static async Task<List<string>> EachAlone(Qwen3Model model)
+    {
+        var codes = new List<string>();
+        for (int i = 0; i < Texts.Length; i++) codes.Add((await Listen(Say(model, i))).Codes);
+        return codes;
+    }
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public Task AReplyWithoutRoomWaits_GgmlMetal() => AReplyWithoutRoomWaits(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public Task AReplyWithoutRoomWaits_GgmlCuda() => AReplyWithoutRoomWaits(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public Task AReplyWithoutRoomWaits_GgmlVulkan() => AReplyWithoutRoomWaits(BackendType.GgmlVulkan);
+
+    [CudaFact]
+    public Task AReplyWithoutRoomWaits_DirectCuda() => AReplyWithoutRoomWaits(BackendType.Cuda);
+
+    /// <summary>A device that holds one reply's context and no second: the replies are spoken one after another, whole.</summary>
+    private async Task AReplyWithoutRoomWaits(BackendType backend)
+    {
+        using Qwen3Model model = Load(backend);
+        SophonTalkerModel talker = model.Speaker.Talker;
+        await Listen(Say(model, 0, frames: 2));   // (a slot's size is known once there was one)
+        int most = 0;
+        (long, long) Memory()
+        {
+            most = Math.Max(most, talker.RunningSlotCountForTests);
+            return (talker.RunningSlotCountForTests == 0 ? 8L << 30 : 64L << 20, 16L << 30);
+        }
+        talker.DeviceMemoryProbe = () => Memory();
+        if (backend == BackendType.Cuda) talker.DeviceRoomForTests = Memory;
+        talker.CountPooledCopiesAsDroppedForTests();
+        ISpokenText[] speeches = Enumerable.Range(0, 3).Select(i => Say(model, i, frames: 6 + i)).ToArray();
+        for (int i = 0; i < speeches.Length; i++)
+            Assert.Equal((6 + i) * SophonCodecDecoder.SamplesPerFrame, (await Listen(speeches[i])).Samples.Length);
+        _output.WriteLine($"{backend}: {model.Speaker.RoomRefusals} times without room, at most {most} contexts at once");
+        Assert.True(model.Speaker.RoomRefusals > 0, "no reply was without room");
+    }
+
+    /// <summary>Text no Unicode form is defined for is spoken like any other.</summary>
+    [Fact]
+    public async Task MalformedTextIsNoEnd()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        foreach (string text in new[] { "One \ud83d two.", "One \ufffe two." })
+        {
+            using ISpokenText speech = model.SpeakText(new SpeechReplyOptions { Temperature = 0, MaxFrames = 8 });
+            speech.Append(text);
+            speech.Complete();
+            Assert.Equal(8 * SophonCodecDecoder.SamplesPerFrame, (await Listen(speech)).Samples.Length);
+        }
+    }
+
     [Fact]
     public async Task NothingToSayIsAnEmptySpeech()
     {
@@ -290,9 +397,9 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.False(model.IsSpeechVoice("alloy"));
         Assert.Contains("alloy", Assert.Throws<ArgumentException>(() => model.SpeakText(new SpeechReplyOptions { Voice = "alloy" })).Message);
 
-        async Task<string> With(string voice, string language)
+        async Task<string> With(string voice, string language, bool synthesis = false)
         {
-            using ISpokenText speech = model.SpeakText(new SpeechReplyOptions { Voice = voice, Language = language, Temperature = 0, MaxFrames = 6 });
+            using ISpokenText speech = model.SpeakText(new SpeechReplyOptions { Voice = voice, Language = language, Temperature = 0, MaxFrames = 6, Synthesis = synthesis });
             speech.Append("Two or three.");
             speech.Complete();
             return (await Listen(speech)).Codes;
@@ -303,6 +410,46 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.NotEqual(standard, await With("chelsie", "de"));
         // The words are not Chinese, whatever was asked for: they are read as what they are.
         Assert.Equal(standard, await With("chelsie", "zh"));
+        // A conversation may be in a language the talker has not; a text to be spoken in it is refused.
+        Assert.Equal(standard, await With("chelsie", "nl"));
+        Assert.Equal(standard, await With("chelsie", "English", synthesis: true));
+        Assert.Matches("'nl'.*zh, en, de", (await Assert.ThrowsAsync<ArgumentException>(() => With("chelsie", "nl", synthesis: true))).Message);
+        Assert.Throws<ArgumentException>(() => model.Synthesize("Twee of drie.", new SpeechSynthesisOptions { Language = "nl" }));
+    }
+
+    /// <summary>Beside an ear in a folder of its own files may lie another program's that is only named like a voice: it is left
+    /// out. A file in <c>voices/</c> is meant to be one.</summary>
+    [Fact]
+    public void WhatIsNoVoiceIsLeftOut()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "ts-voices-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(folder, "voices"));
+        try
+        {
+            const int Width = 64;
+            void Vector(string name, int width) => SophonSyntheticCompanion.WriteNpy(Path.Combine(folder, name), Enumerable.Range(0, width).Select(i => i / 8f).ToArray());
+            Vector("anna_en.npy", Width);
+            Vector("wide_en.npy", 2 * Width);
+            Vector("matrix_ab.npy", 1 << 19);
+            File.WriteAllText(Path.Combine(folder, "notes_en.npy"), "not an array");
+            File.WriteAllText(Path.Combine(folder, "notes_de.pt"), "not an archive");
+            using (var archive = ZipFile.Open(Path.Combine(folder, "large_en.pt"), ZipArchiveMode.Create))
+            {
+                using (var pickle = new StreamWriter(archive.CreateEntry("x/data.pkl").Open())) pickle.Write("torch FloatStorage");
+                using Stream storage = archive.CreateEntry("x/data/0").Open();
+                storage.Write(new byte[4 << 20]);
+            }
+            Vector(Path.Combine("voices", "bella_en.npy"), Width);
+            Vector(Path.Combine("voices", "broken_en.npy"), Width - 1);
+
+            SophonCompanion companion = SophonCompanion.Locate(Path.Combine(folder, "ear.safetensors"));
+            Assert.Equal(8, companion.Voices.Count);
+            foreach (string voice in new[] { "anna_en", "bella_en" })
+                Assert.Equal(Enumerable.Range(0, Width).Select(i => i / 8f), companion.ReadVoice(voice, Width));
+            foreach (string other in new[] { "wide_en", "matrix_ab", "notes_en", "notes_de", "large_en" }) Assert.Null(companion.ReadVoice(other, Width));
+            Assert.Contains("broken_en.npy", Assert.Throws<InvalidDataException>(() => companion.ReadVoice("broken_en", Width)).Message);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
     }
 
     // ================================================================ the talker

@@ -153,26 +153,45 @@ namespace TensorSharp.Models.Sophon
             return values;
         }
 
-        /// <summary>Voice <paramref name="key"/>'s speaker vector.</summary>
-        internal float[] ReadVoice(string key)
+        /// <summary>The bytes a voice's file, and what is packed in it, may have at most. (The published ones have 8 KB.)</summary>
+        private const int LargestVoice = 1 << 20;
+
+        /// <summary>Voice <paramref name="key"/>'s speaker vector of <paramref name="width"/> values. Null for a file beside the ear
+        /// that is named like a voice and is none: another program's may lie there. One in <c>voices/</c> must be a voice.</summary>
+        internal float[] ReadVoice(string key, int width)
         {
             string path = _voices[key];
-            byte[] bytes = path.EndsWith(".npy", StringComparison.OrdinalIgnoreCase) ? ReadNpy(path) : ReadTorch(path);
-            return MemoryMarshal.Cast<byte, float>(bytes).ToArray();
+            try
+            {
+                if (new FileInfo(path).Length > LargestVoice) throw TooLarge();
+                byte[] bytes = path.EndsWith(".npy", StringComparison.OrdinalIgnoreCase) ? ReadNpy(path) : ReadTorch(path);
+                float[] vector = MemoryMarshal.Cast<byte, float>(bytes).ToArray();
+                return vector.Length == width ? vector
+                    : throw new InvalidDataException($"it has {vector.Length} values where the talker is {width} wide");
+            }
+            catch (InvalidDataException e)
+            {
+                string told = $"'{path}' is not a voice of this talker: {e.Message}";
+                if (Path.GetFileName(Path.GetDirectoryName(path)) == "voices") throw new InvalidDataException(told, e);
+                Console.WriteLine($"Sophon-Realtime: {told}; it is left out");
+                return null;
+            }
         }
+
+        private static InvalidDataException TooLarge() => new("it is larger than a voice can be");
 
         /// <summary>The values of a one-dimensional little-endian F32 .npy.</summary>
         private static byte[] ReadNpy(string path)
         {
             byte[] file = File.ReadAllBytes(path);
             if (file.Length < 12 || file[0] != 0x93 || !file.AsSpan(1, 5).SequenceEqual("NUMPY"u8))
-                throw new InvalidDataException($"'{path}' is not a .npy file");
+                throw new InvalidDataException("it is not a .npy file");
             bool wide = file[6] >= 2;
             int length = wide ? checked((int)BitConverter.ToUInt32(file, 8)) : BitConverter.ToUInt16(file, 8);
             int data = (wide ? 12 : 10) + length;
             string header = data <= file.Length ? System.Text.Encoding.ASCII.GetString(file, wide ? 12 : 10, length) : "";
             if (!header.Contains("'<f4'", StringComparison.Ordinal) || (file.Length - data) % 4 != 0)
-                throw new InvalidDataException($"voice '{path}' is not a vector of F32 values");
+                throw new InvalidDataException("it is not a vector of F32 values");
             return file[data..];
         }
 
@@ -184,15 +203,16 @@ namespace TensorSharp.Models.Sophon
             ZipArchiveEntry[] storages = archive.Entries.Where(e => e.FullName.Contains("/data/", StringComparison.Ordinal)
                 && !e.FullName.Contains("/.data/", StringComparison.Ordinal)).ToArray();
             if (pickle == null || storages.Length != 1 || ReadAll(pickle).AsSpan().IndexOf("FloatStorage"u8) < 0)
-                throw new InvalidDataException($"voice '{path}' is not a single F32 tensor");
+                throw new InvalidDataException("it is not a single F32 tensor");
             return ReadAll(storages[0]);
 
             static byte[] ReadAll(ZipArchiveEntry e)
             {
+                // (The size the archive names is not to be relied on.)
+                var bytes = new byte[LargestVoice + 1];
                 using Stream s = e.Open();
-                using var buffer = new MemoryStream();
-                s.CopyTo(buffer);
-                return buffer.ToArray();
+                int length = s.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+                return length <= LargestVoice ? bytes[..length] : throw TooLarge();
             }
         }
 

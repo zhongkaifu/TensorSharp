@@ -116,6 +116,26 @@ public sealed class TokenSamplerWholeRowTests
         }
     }
 
+    /// <summary>A temperature that takes the scores out of what a float holds draws the best token.</summary>
+    [Theory]
+    [InlineData(0.9f, 0f)]
+    [InlineData(1f, 0.05f)]
+    [InlineData(1f, 0f)]
+    public void ATemperatureNextToNothingDrawsTheBestToken(float topP, float minP)
+    {
+        foreach (float temperature in new[] { 1e-30f, 5e-38f, 1e-38f, float.Epsilon })
+        {
+            var sampler = new TokenSampler(new SamplingConfig { Temperature = temperature, TopK = 0, TopP = topP, MinP = minP, RepetitionPenalty = 1f, Seed = 3 });
+            foreach (string shape in new[] { "peaked", "spread" })
+                foreach (float offset in new[] { 0f, -50f })
+                {
+                    float[] row = Row(new Random(5), 5000, shape);
+                    for (int i = 0; i < row.Length; i++) row[i] += offset;
+                    Assert.Equal(TokenSampler.FirstLargest(row), sampler.Sample(row));
+                }
+        }
+    }
+
     /// <summary>A min-p nothing reaches keeps the best token, as with a top-k.</summary>
     [Fact]
     public void AMinPAboveOneKeepsTheBestToken()

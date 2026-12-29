@@ -49,6 +49,9 @@ namespace TensorSharp.Models.Sophon
             public readonly StringBuilder Text = new();
             public bool Ended;
 
+            /// <summary>What is spoken of it, once it has ended.</summary>
+            public string Speakable;
+
             /// <summary>Characters of its speakable text that earlier segments spoke.</summary>
             public int Spoken;
         }
@@ -150,7 +153,8 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The tokens of what is still to be spoken of <paramref name="passage"/>, those handed out first.</summary>
         private List<int> TokensOf(Passage passage, out string speakable)
         {
-            speakable = Speakable(passage.Text.ToString(), passage.Ended).Normalize(NormalizationForm.FormC);
+            speakable = passage.Speakable ?? BpeTokenizer.NormalizeNfc(Speakable(passage.Text.ToString(), passage.Ended));
+            if (passage.Ended) passage.Speakable = speakable;
             int from = Math.Min(passage.Spoken, speakable.Length);
             while (from < speakable.Length && char.IsWhiteSpace(speakable[from])) from++;
             // The characters a segment starts after are spoken for: its tokens' text is counted from here.
@@ -252,41 +256,38 @@ namespace TensorSharp.Models.Sophon
         /// </summary>
         internal static string Speakable(string text, bool final)
         {
-            string rest = WithoutBlocks(text, final);
+            ReadOnlySpan<char> rest = WithoutBlocks(text, final);
             var said = new StringBuilder(rest.Length);
             var open = new List<string>();
             while (rest.Length > 0)
             {
-                int at = rest.AsSpan().IndexOfAny("[<(（【*#`");
+                int at = rest.IndexOfAny(s_marks);
                 if (at != 0)
                 {
                     Say(at < 0 ? rest : rest[..at], said, open);
-                    if (at < 0) return Closed(said, open, final);
+                    if (at < 0) break;
                     rest = rest[at..];
                 }
                 char close = rest[0] switch { '[' => ']', '<' => '>', '(' => ')', '（' => '）', '【' => '】', _ => '\0' };
-                if (close == '\0')
-                {
-                    rest = rest[1..];
-                    continue;
-                }
-                int end = rest.IndexOf(close, 1);
-                if (end < 0 ? rest.Length > LongestTag : end > LongestTag)
-                {
-                    // Too long for a tag or an aside, whether or not it closes: its text is spoken.
-                    rest = rest[1..];
-                    continue;
-                }
+                int end = close == '\0' ? -1 : rest[..Math.Min(rest.Length, LongestTag + 1)].IndexOf(close);
                 if (end < 0)
                 {
-                    if (final) Say(WithoutOpenAside(rest), said, open);
-                    break;
+                    if (close != '\0' && rest.Length <= LongestTag)
+                    {
+                        if (final) Say(WithoutOpenAside(rest.ToString()), said, open);
+                        break;
+                    }
+                    // A mark, or a bracket too far from its end for a tag or an aside: the text after it is spoken.
+                    rest = rest[1..];
+                    continue;
                 }
-                if (rest[0] is '[' or '<') Tag(rest[..(end + 1)], said, open);
+                if (rest[0] is '[' or '<') Tag(rest[..(end + 1)].ToString(), said, open);
                 rest = rest[(end + 1)..];
             }
             return Closed(said, open, final);
         }
+
+        private static readonly System.Buffers.SearchValues<char> s_marks = System.Buffers.SearchValues.Create("[<(（【*#`");
 
         /// <summary>The end of a text without what follows a bracket its last line leaves open.</summary>
         private static string WithoutOpenAside(string rest)
@@ -318,9 +319,9 @@ namespace TensorSharp.Models.Sophon
             said.Append(tag);
         }
 
-        private static void Say(string text, StringBuilder said, List<string> open)
+        private static void Say(ReadOnlySpan<char> spoken, StringBuilder said, List<string> open)
         {
-            text = text.Replace("→", ", so ").Replace("⇒", ", so ").Replace("≥", " at least ").Replace("≤", " at most ");
+            string text = spoken.ToString().Replace("→", ", so ").Replace("⇒", ", so ").Replace("≥", " at least ").Replace("≤", " at most ");
             // An emphasis lasts to the end of its clause at most.
             int mark = open.Contains("strong") ? text.AsSpan().IndexOfAny("，。！？、,.!?;；:：") : -1;
             if (mark >= 0)
@@ -332,23 +333,60 @@ namespace TensorSharp.Models.Sophon
             said.Append(text);
         }
 
-        /// <summary>The lines outside fenced code that are not table rows. A last line that may still turn out to be either waits.</summary>
+        /// <summary>The lines outside fenced code that are not table rows. A last line that may still turn out to open such a block
+        /// waits for the rest of it.</summary>
         private static string WithoutBlocks(string text, bool final)
         {
-            if (!text.Contains('`') && !text.Contains('|')) return text;
             var kept = new StringBuilder(text.Length);
-            bool fenced = false;
+            int fence = 0;
             for (int at = 0; at < text.Length;)
             {
                 int end = text.IndexOf('\n', at);
                 bool whole = end >= 0;
-                string line = text[at..(whole ? end + 1 : text.Length)], head = line.TrimStart();
+                ReadOnlySpan<char> line = text.AsSpan(at, (whole ? end + 1 : text.Length) - at), head = Content(line, inBlock: fence > 0);
                 at += line.Length;
-                if (!whole && !final && head.Length is > 0 and < 3 && "```".StartsWith(head, StringComparison.Ordinal)) break;
-                if (head.StartsWith("```", StringComparison.Ordinal)) fenced = !fenced;
-                else if (!fenced && !head.StartsWith('|')) kept.Append(line);
+                int ticks = head.IndexOfAnyExcept('`');
+                if (ticks < 0) ticks = head.Length;
+                ReadOnlySpan<char> after = head[ticks..];
+                if (fence > 0)
+                {
+                    if (ticks >= fence && after.IsWhiteSpace()) fence = 0;
+                    continue;
+                }
+                // (Between backticks on one line it is a piece of code in the text, whose words are spoken.)
+                bool opens = ticks >= 3 && !after.Contains('`');
+                if (!whole && !final && (opens || ticks < 3 && after.IsEmpty || MayBecomeMark(head))) break;
+                if (opens) fence = ticks;
+                else if (!line.TrimStart().StartsWith("|")) kept.Append(line);
             }
             return kept.ToString();
         }
+
+        /// <summary>A line without its indent and the quote and list marks before its text, behind which a block may open; one
+        /// closes behind quote marks alone.</summary>
+        private static ReadOnlySpan<char> Content(ReadOnlySpan<char> line, bool inBlock)
+        {
+            while (true)
+            {
+                line = line.TrimStart();
+                int mark = MarkLength(line);
+                if (mark == 0 || mark == line.Length || !char.IsWhiteSpace(line[mark]) || inBlock && line[0] != '>') return line;
+                line = line[mark..];
+            }
+        }
+
+        /// <summary>The length of the quote or list mark a line begins with (<c>&gt;</c>, <c>-</c>, <c>*</c>, <c>+</c>, <c>1.</c>,
+        /// <c>1)</c>), or 0.</summary>
+        private static int MarkLength(ReadOnlySpan<char> line)
+        {
+            if (line.IsEmpty) return 0;
+            if (line[0] is '>' or '-' or '*' or '+') return 1;
+            int digits = line.IndexOfAnyExceptInRange('0', '9');
+            return digits is > 0 and < 10 && line[digits] is '.' or ')' ? digits + 1 : 0;
+        }
+
+        /// <summary>The line so far is such a mark, or digits that may become one.</summary>
+        private static bool MayBecomeMark(ReadOnlySpan<char> line)
+            => MarkLength(line) == line.Length || line.Length < 10 && !line.ContainsAnyExceptInRange('0', '9');
     }
 }

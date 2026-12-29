@@ -269,7 +269,7 @@ public sealed class SophonSyntheticCompanion : IDisposable
         return values;
     }
 
-    private static void WriteNpy(string path, float[] values)
+    internal static void WriteNpy(string path, float[] values)
     {
         string header = $"{{'descr': '<f4', 'fortran_order': False, 'shape': ({values.Length},), }}";
         header += new string(' ', 63 - (10 + header.Length) % 64) + "\n";
