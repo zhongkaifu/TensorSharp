@@ -4,7 +4,7 @@
 // Issue #525: a live spoken conversation with TensorSharp.Server through Microsoft.Extensions.AI's IRealtimeClient and
 // IRealtimeClientSession, as an application has it: a microphone that never stops, replies played as they arrive.
 //
-//   dotnet run -c Release -- --endpoint http://127.0.0.1:5000/v1 --model NAME --out DIR [--voice V] [--instructions TEXT] SCENARIO...
+//   dotnet run -c Release -- --endpoint http://127.0.0.1:5000/v1 --model NAME --out DIR [--voice V] [--instructions TEXT] [--language CODE] SCENARIO...
 //
 //   talk=WAV,WAV...     hands-free: each file is said in real time once the reply before it has been heard
 //   barge=WAV,WAV       the second file is said while the reply to the first is being heard, which must be cut off: by the
@@ -89,6 +89,8 @@ RealtimeSessionOptions Spoken(bool turnDetection = true) => new()
     InputAudioFormat = new RealtimeAudioFormat("audio/pcm", Talk.Rate),
     OutputAudioFormat = new RealtimeAudioFormat("audio/pcm", Talk.Rate),
     VoiceActivityDetection = new VoiceActivityDetectionOptions { Enabled = turnDetection, AllowInterruption = true },
+    // The one way that the client has to name the conversation's language. A model that does not write down what it hears still goes by it.
+    TranscriptionOptions = language == null ? null : new TranscriptionOptions { SpeechLanguage = language },
 };
 
 void Heard(string name, Reply reply, List<string> problems)
@@ -146,7 +148,8 @@ async Task ToolAsync(string argument, List<string> problems)
     options = new RealtimeSessionOptions
     {
         Instructions = options.Instructions, Voice = options.Voice, OutputModalities = options.OutputModalities, InputAudioFormat = options.InputAudioFormat,
-        OutputAudioFormat = options.OutputAudioFormat, VoiceActivityDetection = options.VoiceActivityDetection, Tools = [AIFunctionFactory.Create(GetWeather, "get_weather")],
+        OutputAudioFormat = options.OutputAudioFormat, VoiceActivityDetection = options.VoiceActivityDetection, TranscriptionOptions = options.TranscriptionOptions,
+        Tools = [AIFunctionFactory.Create(GetWeather, "get_weather")],
     };
     await using var talk = await Talk.BeginAsync(client, options);
     double said = await talk.SayAsync(Wav.Read(argument));
@@ -215,7 +218,7 @@ async Task WriteAsync(string argument, List<string> problems)
     Heard("write", await talk.AnswerAsync(await talk.SayAsync(Wav.Read(argument))), problems);
     string written = await talk.NextTranscriptAsync();
     Console.WriteLine($"  the user said: {written}");
-    if (string.IsNullOrWhiteSpace(written)) problems.Add("the user's speech was not written down");
+    if (string.IsNullOrWhiteSpace(written)) problems.Add($"the user's speech was not written down {talk.WhyNotWritten}");
     problems.AddRange(talk.Errors);
 }
 
@@ -236,7 +239,7 @@ async Task TranscribeAsync(string argument, List<string> problems)
         await Task.Delay(1500);
         while (talk.NextTranscriptNow() is { } more) parts.Add(more);
         Console.WriteLine($"  {Path.GetFileName(wav)}: {(parts.Count == 1 ? $"{(first - said) * 1000:F0} ms to" : "")} \"{string.Join("\" \"", parts)}\"");
-        if (parts.TrueForAll(string.IsNullOrWhiteSpace)) problems.Add("nothing was written down");
+        if (parts.TrueForAll(string.IsNullOrWhiteSpace)) problems.Add($"nothing was written down {talk.WhyNotWritten}");
     }
     if (talk.Replies > 0) problems.Add("a transcription session answered");
     problems.AddRange(talk.Errors);
@@ -284,6 +287,9 @@ sealed class Talk : IAsyncDisposable
     public IRealtimeClientSession Session { get; }
 
     public List<string> Errors { get; } = new();
+
+    /// <summary>Why the server did not write down what the user said last.</summary>
+    public string WhyNotWritten { get; private set; } = "";
 
     public int Replies { get; private set; }
 
@@ -436,7 +442,7 @@ sealed class Talk : IAsyncDisposable
                         _transcripts.Writer.TryWrite(written.Transcription ?? "");
                         break;
                     case InputAudioTranscriptionRealtimeServerMessage written when message.Type == RealtimeServerMessageType.InputAudioTranscriptionFailed:
-                        Errors.Add($"not written down: {written.Error?.Message}");
+                        WhyNotWritten = $"({written.Error?.Message})";
                         _transcripts.Writer.TryWrite("");
                         break;
                 }
