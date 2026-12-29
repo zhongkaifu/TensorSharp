@@ -464,7 +464,7 @@ public sealed class WebUiRoutesTests : IDisposable
             {
                 "Gemma4", "Qwen35", "Bonsai", "Qwen38", "MuseGlimmer", "Qwen38FlashNext", "QwenImage", "MiniMaxH3",
                 "MiniMaxH3Image", "Ltx25", "Qwen36", "GptOss", "Nemotron", "Mistral3", "HunyuanDense", "DeepSeek41", "Glm5",
-                "DiffusionGemma", "Wan", "Lfm3", "Qwen4", "SophonRealtime",
+                "DiffusionGemma", "Wan", "Lfm3", "Qwen4", "SophonRealtime", "Mistral5",
             }),
             string.Join(", ", families));
         Assert.True(kinds.SetEquals(new[] { "Dense", "MixtureOfExperts", "Diffusion" }), string.Join(", ", kinds));

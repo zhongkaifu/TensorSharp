@@ -1,0 +1,61 @@
+{
+  // Mistral 5 Nano Preview (NemoChonk 95B-A7B) on one NVIDIA GPU of 40 GB or more (ggml_cuda): unsloth's UD-IQ2_XXS with
+  // the vision projector and the model's own MTP head, which drafts.
+  //   TensorSharp.Server.Host --config config/mistral-5-nano-cuda.json
+  //
+  // Downloads 33.7 GB: the model (26.8 GB), the projector (3.4 GB) and the MTP head (3.5 GB). --mmproj none leaves the
+  // projector out, --no-spec the head.
+  // Better weights, by --model (they need files of their own from the same repository):
+  //   one 48 GB card           UD-IQ3_XXS (41.4 GB), with --mmproj none --no-spec: nothing else fits beside it
+  //   two 48 GB cards          UD-Q4_K_XL (53.4 GB in two shards) with --tp 2, or --layer-split 2
+  //   one 48 GB card + memory  UD-Q4_K_XL as it is: the layers that do not fit keep their experts in system memory
+  // A smaller card: "n-cpu-moe": N keeps the experts of the first N layers in system memory.
+  //
+  // Licence: the Mistral 5 Ecosystem Open-Weight License, not an open-source one. Keep its notice with copies; offering the
+  // model as a service, or more than US$1B of revenue in twelve months, needs a licence from Mistral AI.
+  //
+  // Measurements: docs/models/mistral5.md. Apple Silicon: config/mistral-5-nano.json.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/nemochonk-nano-95b-a7b",
+    // Sizes and SHA-256s read from the tree API on 2026-12-28.
+    "repo": "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429"
+  },
+
+  "backend": "ggml_cuda",
+  "max-tokens": 8192,
+  "continuous-batching": true,
+
+  // The model card's settings, also the GGUF's general.sampling; it names neither a top-k nor a repetition penalty. The
+  // model always reasons: a request chooses how much with reasoning_effort (low, high, or xhigh for the card's "max").
+  "temperature": 1.0,
+  "top-k": 0,
+  "top-p": 1.0,
+  "min-p": 0.005,
+  "repeat-penalty": 1.0,
+
+  // f16, the cache the measurements used: eight layers keep K/V (one 256-wide head) and the indexer's keys, about 10 KiB a
+  // token; the other 32 keep a recurrent state of a fixed size.
+  "kv-cache-dtype": "f16",
+
+  "model": {
+    "path": "${root}/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "urls": ["${repo}/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"],
+    "sha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839"
+  },
+  "mmproj": {
+    "path": "${root}/mmproj-BF16.gguf",
+    "urls": ["${repo}/mmproj-BF16.gguf"],
+    "sha256": "6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b"
+  },
+
+  // The MTP head is a file of its own and naming it turns speculation on. The first load measures what a step costs on this
+  // machine (kept on disk), and each step's length is chosen from that; "spec-pmin" turns the choice off, so leave it
+  // unset. Startup falls back to plain decoding if the download is unavailable.
+  "draft-model": {
+    "path": "${root}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    "urls": ["${repo}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"],
+    "sha256": "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce",
+    "optional": true
+  }
+}

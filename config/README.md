@@ -359,6 +359,8 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: on an RTX A40 99-101 tok/s on code, 64-65 on prose, 233-244 for 16 requests at once; with 7 drafts a step on an RTX 5090 155-178 tok/s long-generation decode (89-96 plain) |
 | [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. On an M5 Pro prompts run at up to 3,331 tok/s and replies at 85-152 tok/s by the text, 345 where they repeat their input ([measurements](../docs/models/qwen4.md#speed-on-an-m5-class-mac-ggml_metal)). The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
 | [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`). Plain decode on one RTX A5000 (24 GB) measured 104 tok/s after a 512-token prompt and 465 tok/s for 16 streams. Add [`local/qwen4-35b-a3b-cuda-dflash2.json`](local/qwen4-35b-a3b-cuda-dflash2.json) as a second config for concurrent DFlash2 text generation |
+| [`mistral-5-nano.json`](mistral-5-nano.json) | Mistral 5 Nano 95B-A7B (UD-IQ2_XXS) + vision + DFlash2 drafter | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac, 31.3 GB of files. On an M5 Pro replies at 65-94 tok/s by the text (66 plain) and prompts at about 2,100 tok/s ([measurements](../docs/models/mistral5.md#speed)). The weights' [licence](../docs/models/mistral5.md#licence) has conditions |
+| [`mistral-5-nano-cuda.json`](mistral-5-nano-cuda.json) | Mistral 5 Nano 95B-A7B (UD-IQ2_XXS) + vision + MTP head | The same model on one 48 GB NVIDIA GPU (`ggml_cuda`), 33.7 GB of files. On an RTX A40 replies at 111-138 tok/s by the text (115 plain) and prompts at about 4,000 tok/s. Larger files run over several GPUs or with experts in system memory: see the comments in the file |
 | [`muse-glimmer-1.5-30b.json`](muse-glimmer-1.5-30b.json) | Muse-Glimmer 1.5 30B (the publisher's INT4 weights as Q4_K) + image and video projector + DFlash 2 drafter | Multimodal LLM on NVIDIA (`ggml_cuda`) and, with `--backend ggml_metal`, on Apple Silicon. Server decode over six kinds of prompt: 114 tok/s on an RTX A5000 (44 plain), 45 tok/s on an M5 Pro (19 plain). [Comparison with muse-inference and llama.cpp](../docs/perf/muse-glimmer-1.5-comparison.md) |
 | [`muse-glimmer-30b.json`](muse-glimmer-30b.json) | Muse-Glimmer 30B (UD-Q4_K_XL) + vision + DFlash drafter | Multimodal LLM (`ggml_cuda`) |
 | [`muse-glimmer-30b-iq2xxs.json`](muse-glimmer-30b-iq2xxs.json) | Muse-Glimmer 30B (UD-IQ2_XXS) + vision + DFlash drafter | The same, smaller (`ggml_metal`) |
@@ -395,7 +397,8 @@ Notes:
   keys now fail with a message naming the replacement). Any drafter that ships
   as its own GGUF — Gemma's assistant head, a DFlash/DSpark block drafter — is
   named by `"draft-model"`, and naming it is the request: no `"spec": true`
-  needed beside it. Qwen3.6, Qwen3.8-27B, GLM 5.2 and GLM-5.3 embed theirs in the
+  needed beside it. Mistral 5 also takes a DFlash2 drafter as published: name its
+  `.safetensors` file and keep its `config.json` in the same directory. Qwen3.6, Qwen3.8-27B, GLM 5.2 and GLM-5.3 embed theirs in the
   trunk, so `"spec": true` is all they need. `"spec-type"`, `"spec-draft"` and
   `"spec-pmin"` only tune speculation and never turn it on. `"spec-type": "ngram"` needs no drafter at
   all, but it still needs a model that can act as a speculative target; the

@@ -49,7 +49,8 @@ public enum CatalogFileRole
     VisionProjector,
     /// <summary>A diffusion model's image or video VAE safetensors.</summary>
     Vae,
-    /// <summary>Speculative-decoding draft head.</summary>
+    /// <summary>Speculative-decoding draft head: the file the engine is given first, then any other it reads beside that one (the
+    /// config.json of a drafter published as safetensors).</summary>
     Draft,
     /// <summary>A diffusion model's audio VAE safetensors.</summary>
     AudioVae,
@@ -135,6 +136,8 @@ public enum CatalogFamily
     Qwen4,
     /// <summary>Sophon-Realtime: spoken conversations, on a Qwen3 thinker with an ear and a talker of its own.</summary>
     SophonRealtime,
+    /// <summary>Mistral 5: NemoChonk Nano 95B-A7B (nemochonk).</summary>
+    Mistral5,
 }
 
 /// <summary>Dense or mixture-of-experts.</summary>

@@ -158,7 +158,7 @@ public static class EngineMemoryPolicy
             CatalogFamily.Qwen4 or CatalogFamily.Qwen35 or CatalogFamily.Qwen36 or CatalogFamily.Qwen38
             or CatalogFamily.Qwen38FlashNext or CatalogFamily.Gemma4 or CatalogFamily.DiffusionGemma
             or CatalogFamily.GptOss or CatalogFamily.Bonsai or CatalogFamily.MuseGlimmer
-            or CatalogFamily.Nemotron or CatalogFamily.Mistral3 or CatalogFamily.HunyuanDense
+            or CatalogFamily.Nemotron or CatalogFamily.Mistral3 or CatalogFamily.Mistral5 or CatalogFamily.HunyuanDense
             or CatalogFamily.Lfm3 or CatalogFamily.SophonRealtime;
 
     /// <summary>Apply the context and the independent KV memory policy before model construction.</summary>

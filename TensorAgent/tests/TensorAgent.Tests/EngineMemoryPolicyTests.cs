@@ -115,6 +115,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
 
     [Theory]
     [InlineData("qwen4-35b-a3b-q4kxl", 1_048_576)]
+    [InlineData("mistral-5-nano-95b-a7b-iq2xxs", 1_048_576)]
     [InlineData("muse-glimmer-1.5-30b-q4k", 1_048_576)]
     [InlineData("qwen3.5-9b-iq4xs", 262_144)]
     [InlineData("gemma-4-e2b-q8", 131_072)]
@@ -380,17 +381,18 @@ public sealed class EngineMemoryPolicyTests : IDisposable
     /// The legacy engines of Gemma 4 and Qwen 3.8 Flash Next refused a block-quantized cache.
     /// The shared runtime reads one, so without the entry's word the app's default (q8_0 on a
     /// desktop, q4_0 on a phone) would reach the engine and cost speed: 5% and 7% on Gemma 4 E4B,
-    /// 4 to 11% on Qwen4 with q8_0, for a cache that is small beside the weights.
+    /// 4 to 11% on Qwen4 with q8_0, for a cache that is small beside the weights. Mistral 5 keeps
+    /// no quantized cache at all (10 KiB a token at f16, in its eight attention layers).
     /// </para>
     /// </summary>
     [Fact]
     public void TheFamiliesAQuantizedCacheSlowsDownKeepTheirF16Cache()
     {
         List<CatalogModel> kept = ModelCatalog.BuiltIn
-            .Where(m => m.Family is CatalogFamily.Gemma4 or CatalogFamily.Qwen4 or CatalogFamily.Qwen38FlashNext)
+            .Where(m => m.Family is CatalogFamily.Gemma4 or CatalogFamily.Qwen4 or CatalogFamily.Qwen38FlashNext or CatalogFamily.Mistral5)
             .ToList();
 
-        Assert.Equal(8, kept.Count);
+        Assert.Equal(9, kept.Count);
         foreach (CatalogModel m in kept)
         {
             Assert.True(m.KeepsKvCacheDtype && m.KvCacheDtype == "f16", $"{m.Id} asks for {m.KvCacheDtype} and lets the setting change it");

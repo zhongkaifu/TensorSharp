@@ -339,6 +339,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | Muse-Glimmer 1.5 30B (INT4 as Q4_K) | text; image and video with optional projector | download: 15,686,273,440-byte main GGUF; 1,664,293,760-byte projector and 1,883,980,192-byte DFlash 2 drafter optional (the files of [`muse-glimmer-1.5-30b.json`](../config/muse-glimmer-1.5-30b.json)) | 32 GB | `meta-models/Muse-Glimmer-1.5-30B-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
 | Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector and 431,126,016-byte DFlash2 Q8_0 drafter optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` + `maternion/Qwen4-35B-A3B-DFlash2-GGUF` |
+| Mistral 5 Nano 95B-A7B (UD-IQ2_XXS) | text; image with optional projector | download: 26,760,020,512-byte main GGUF; 3,375,479,264-byte BF16 projector and 1,119,685,744-byte DFlash2 drafter (safetensors, with its 1,234-byte `config.json`) optional (the files of [`mistral-5-nano.json`](../config/mistral-5-nano.json)). The weights and the drafter come under a licence with [conditions](../docs/models/mistral5.md#licence) | 48 GB | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` + `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` |
 | Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: four shards of 10,946,618, 49,732,486,272, 1,037,181,344 and 28,800,138,432 bytes (79.6 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,618, 39,196,009,888 and 28,800,138,432 bytes (68.01 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen-Image 2.1 (Q4_K_M) | text or a photo in, a picture out | download: 4,189,343,904-byte DiT + 5,027,784,800-byte Qwen3-VL-8B text encoder + 675,509,688-byte VAE + 1,159,029,824-byte vision projector | 24 GB | `Abiray/Qwen-Image-2.1-GGUF` + `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `Comfy-Org/Qwen-Image-2.1` |
@@ -373,7 +374,7 @@ Each chat entry separates the **model context** (combined input and output limit
 from the **device default** used when TensorAgent loads it. The Models page labels
 both; the catalog API exposes `modelContextLength` and `defaultContextLength` (the
 legacy `contextLength` still means the load default). Decoders with growable caches
-default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B and Muse-Glimmer 1.5,
+default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B, Mistral 5 Nano and Muse-Glimmer 1.5,
 **262,144** for Qwen3.8 Flash Next, and **131,072** for Gemma 4 E2B/E4B. These
 limits are not eager allocations: a large-window load starts with at most **2,048**
 KV cells and grows on demand. The GLM 5.x and DeepSeek V4.1 entries keep their device
@@ -387,7 +388,7 @@ restart the app after editing). It cannot exceed the verified model window.
 full logical window, very long requests need enough runtime memory and longer
 prefill; the default is not a full-window benchmark. Each entry also carries a K/V cache
 precision, which the "KV cache precision" setting overrides unless the entry keeps its own
-(Gemma 4, Qwen4 and Qwen3.8 Flash Next keep FP16), and its model card's
+(Gemma 4, Mistral 5, Qwen4 and Qwen3.8 Flash Next keep FP16), and its model card's
 sampling values (for Bonsai 2 27B, the publisher's thinking-mode recommendation:
 temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; for Qwen3.8 Flash Next, the
 `general.sampling` values its GGUF carries: temperature 1.0, top-k 20, top-p 0.95,
@@ -424,8 +425,8 @@ The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
 numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Sophon-Realtime, Qwen-Image 2.1 and its
 Q5_K_S Turbo the 24 GB tier, Qwen3.8 27B, both Muse-Glimmer 30B entries, the 8-bit Turbo, MiniMax-H3, the 4-bit
-MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
-8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
+MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Mistral 5 Nano, Flash Next UD-Q2_K_XL
+and the 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
 use workstation tiers up to 512 GB; the card shows the requirement. Eligibility uses system RAM on both Mac and Windows;
 it does not certify every backend or device at that tier. For an installed model
 whose optional projector is missing, **Add vision** downloads just the projector.
@@ -987,9 +988,9 @@ was removed rather than left there implying it was.
 The rest of Settings, with its defaults: the reply output limit (256 to 262,144 new
 tokens, 2,048 by default); KV cache precision (FP16, Q8 or Q4, Q4 by default — it
 overrides the catalog entry's precision and applies at the next model load, but Gemma 4,
-Qwen4 and Qwen3.8 Flash Next use FP16 whatever it says. On an M5 Pro Gemma 4 E4B and Qwen4
+Mistral 5, Qwen4 and Qwen3.8 Flash Next use FP16 whatever it says. On an M5 Pro Gemma 4 E4B and Qwen4
 decoded 4 to 11% slower from a quantized cache, which saves little beside their weights, and
-Flash Next runs on Qwen4's kernels; Qwen3.5 9B, Muse Glimmer 1.5 and Nemotron 3.5 Lightning
+Flash Next runs on Qwen4's kernels, and Mistral 5 has no quantized cache; Qwen3.5 9B, Muse Glimmer 1.5 and Nemotron 3.5 Lightning
 lost about 1%, so for the others the setting counts); the
 tool timeout (10 to 600 s in steps of 10, 120 by default); "Show reasoning by default"
 (off); "Reasoning effort" (Model default; Low, Medium, High or Extra high: a new chat
@@ -1706,6 +1707,23 @@ tokens, two rounds, the median in tok/s):
 | Q8, at most 4 drafts and a fixed gate (the desktop app before) | 132 | 93 | 86 | 179 |
 
 An 8-bit cache would save 0.3 GB in a full 32K window.
+
+On 2026-12-29 Mistral 5 Nano 95B-A7B (UD-IQ2_XXS, the files of [`mistral-5-nano.json`](../config/mistral-5-nano.json)) joined the
+48 GB tier, measured on the same M5 Pro with the projector and the DFlash2 drafter, through the app's host
+(`eng/validation/TensorAgentHost`), not in the app itself:
+
+| Mistral 5 Nano 95B-A7B (UD-IQ2_XXS) | |
+| --- | --- |
+| `chat-e2e.py`: fact, follow-up, new chat, story, thinking, shell, image | 7 of 7, twice |
+| load | 21.7 s the first time, 14.5 s of it to measure what a draft costs (kept on disk); 0.6 s after that |
+| first token of the first message: 6.4k-token prompt read / found on disk | 4.9 s / 0.6 s |
+| first token, follow-up / new chat / story / shell | 0.11-0.18 s |
+| first token of a question about a picture | 2.0 s |
+| decode, short answers / a 2,100-token story | 54-84 / 106-113 tok/s |
+| prompt reuse, follow-up / new chat | 99.8% / 99.8% |
+| footprint at its highest, beside the files | 2.9 GB beside 31.3 GB |
+
+31.3 + 2.9 GB and about 5 GB for macOS is about 39 GB, so the entry needs 48 GB rather than 32.
 
 ## Layout
 

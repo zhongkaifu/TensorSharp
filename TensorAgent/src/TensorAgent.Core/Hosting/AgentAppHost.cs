@@ -2577,11 +2577,8 @@ public sealed class AgentAppHost : IDisposable
         && model?.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft) is { } draft
         && draft.IsNamed(Path.GetFileName(loadedPath));
 
-    private static string? InstalledDraftPath(CatalogModel model, string directory)
-    {
-        CatalogFile? draft = model.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft);
-        return draft is null ? null : ModelStore.InstalledPath(directory, draft);
-    }
+    private static string? InstalledDraftPath(CatalogModel model, string directory) =>
+        ModelStore.InstalledCompanion(directory, model, CatalogFileRole.Draft);
 
     private int _speculationBenchStarted;
     private int _imageBenchStarted;

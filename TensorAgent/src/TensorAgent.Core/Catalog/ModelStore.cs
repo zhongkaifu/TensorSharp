@@ -185,9 +185,15 @@ public sealed class ModelStore
 
     private static bool IsWeights(CatalogFile file) => file.Role is CatalogFileRole.Weights or CatalogFileRole.WeightsShard;
 
-    /// <summary>Path of an installed optional/required companion by role, or null.</summary>
-    public string? CompanionPath(CatalogModel model, CatalogFileRole role) =>
-        model.Files.FirstOrDefault(f => f.Role == role) is { } file ? InstalledPath(model, file) : null;
+    /// <summary>Path of an installed optional/required companion by role, or null. A role of several files (a drafter published as
+    /// safetensors, which the engine reads with the config.json beside it) counts once all of them are there; the path is the first's.</summary>
+    public string? CompanionPath(CatalogModel model, CatalogFileRole role) => InstalledCompanion(DirectoryFor(model), model, role);
+
+    internal static string? InstalledCompanion(string directory, CatalogModel model, CatalogFileRole role)
+    {
+        string?[] files = model.Files.Where(f => f.Role == role).Select(file => InstalledPath(directory, file)).ToArray();
+        return files.Length > 0 && Array.IndexOf(files, null) < 0 ? files[0] : null;
+    }
 
     /// <summary>
     /// The complete file on disk that serves as <paramref name="file"/>: the release the catalog names, else an

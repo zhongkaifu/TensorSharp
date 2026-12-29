@@ -42,6 +42,7 @@ public sealed class ModelBrowserTests
     [InlineData(CatalogFamily.Glm5, "glm", "GLM")]
     [InlineData(CatalogFamily.Nemotron, "nemotron", "Nemotron")]
     [InlineData(CatalogFamily.Mistral3, "mistral", "Mistral")]
+    [InlineData(CatalogFamily.Mistral5, "mistral", "Mistral")]
     [InlineData(CatalogFamily.HunyuanDense, "hunyuan", "Hunyuan")]
     [InlineData(CatalogFamily.DiffusionGemma, "diffusiongemma", "DiffusionGemma")]
     [InlineData(CatalogFamily.Wan, "wan", "Wan")]
