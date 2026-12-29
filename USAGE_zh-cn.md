@@ -174,7 +174,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --video clip
 # 音频推理（Gemma 4）
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --audio speech.wav --backend ggml_metal
 
-# 语音输出（LFM3-Omni 加载其 mmproj；见下文“语音输出（LFM3-Omni）”）。
+# 语音输出（LFM3-Omni 加载其 mmproj，Sophon-Realtime 加载其 ear；见下文“语音输出”）。
 # --tts 用 GGUF 的 "tts" 模板朗读 --prompt（与 llama-tts 相同）并写入 --output；
 # --speech-out 让对话回复也说出来（--speech-mode interleaved|audio、--voice female|male、
 # --language、--seed、--speech-temperature）。
@@ -182,6 +182,9 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf 
     --backend ggml_metal --tts --prompt "你好，很高兴认识你。" --voice male --language zh --output hello.wav
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Omni-2B-Q8_0.gguf \
     --backend ggml_metal --input question.txt --speech-out reply.wav --speech-mode interleaved --voice female
+# 用语音回答一个语音提问：不带 --input 时，音频就是用户说的话。
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-4b-flash.json \
+    --audio question.wav --speech-out reply.wav
 
 # PDF 文档输入：文字型 PDF 会提取文本层并内联进提示词；扫描型 PDF 会转成页面
 # 图像，需要视觉模型（--mmproj 或内置视觉编码器）。--input 提供针对文档的指令。
@@ -2828,7 +2831,13 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ./models/
   查询该资源直到数据到达（[运行方法](eng/telemetry/README.md)，英文）。两者都把证据写入被 git 忽略的
   `docs/validation/`。
 
-## 语音输出（LFM3-Omni）
+<a id="语音输出lfm3-omni"></a>
+## 语音输出
+
+有两个对话模型会说话：LFM3-Omni 与 [Sophon-Realtime](#sophon-realtime)。两者的路由和选项相同，生成语音的方式不同。两者也都能进行
+[实时语音对话](#实时语音对话)。
+
+### LFM3-Omni
 
 LFM3-Omni 在加载其 mmproj（`--mmproj mmproj-LFM3-Omni-2B-*.gguf`，其中的 `a.gen.*` 即 depthformer 与
 LiquidCodec 解码器）后即可说话。语音回复与文本运行在同一个连续批处理引擎上：每个 80 ms 的语音帧是一次解码步骤，
@@ -2843,8 +2852,8 @@ LiquidCodec 解码器）后即可说话。语音回复与文本运行在同一�
 | CLI `--voice female\|male`、`--language CODE`、`--seed N` | 写入系统提示的音色与语言（语言默认为文本所用的语言，见下文）；语音采样器的种子。 |
 | `POST /v1/audio/speech` | `input`、`voice`（`female`/`male`；其他值，包括 OpenAI 默认的 `alloy`，返回 400 并列出可用音色）、`language`（默认为 `input` 所用的语言）、`response_format` `wav`/`pcm`/`pcm16`、`stream: true`（分块；WAV 流以未知长度头开头）或 `stream_format: "audio"`/`"sse"`、`seed`、`temperature`、`max_frames`。`speed` 不为 1 时返回 400。 |
 | `POST /v1/chat/completions`、`POST /v1/responses` | `"modalities": ["text","audio"]`（交错：文本即转写；对话模式）或 `["audio"]`（纯语音，以 `<|audio_start|>` 开始：LFM3-Omni 会朗读用户的消息而不是回答，与 llama.cpp 相同），配合 `"audio": {"voice": "female", "format": "wav"\|"pcm16"}`（TensorSharp 还读取其中的 `language`、`seed`、`temperature`）。非流式：`message.audio = {id, expires_at, data, transcript}`；流式（仅 pcm16）：`delta.audio` 先发 `id`，再按顺序发 `transcript` 与 `data` 片段，最后是 `expires_at`。一小时内把回复以 `{"role":"assistant","audio":{"id":...}}` 发回，会按其转写渲染。在 chat completions 上，语音请求可以带 `tools`、推理（`think`）、技能和知识库：它就是该请求的文本补全，并把其内容说出来（见下文“语音轮次就是文本轮次”）；带 `tool_calls` 的回复照常返回工具调用，有内容时再附上内容的 `message.audio`。音频与 `response_format` 同用会返回 400。Responses 的音频请求仍拒绝 `tools`、推理、技能与知识库（400）。 |
-| `GET /v1/models` | 会说话的模型列出 `"capabilities": ["chat","audio_output"]` 及其音色。 |
-| `POST /api/chat`（Web UI、TensorAgent） | `"speech": true` 或 `{"voice": ..., "language": ...}`：该请求不带语音时的轮次照常运行（推理、技能、工具、代码执行、知识库、子代理以及每一轮，帧也相同），其回答边写边说，语音在夹于其他帧之间的 `audio` 帧中（base64 PCM16，采样率为 `sampleRate`），`done` 帧带有 `audioId`、`audioUrl`（整个轮次的 WAV，位于 `/uploads/`）和 `audioSeconds`。`GET /api/models` 报告 `speechOutput: {available, voices, reason}`；页面只在其可用时显示 **Speak replies** 开关，边生成边播放，并保留播放器与下载链接。见 [API_EXAMPLES_zh-cn.md → 语音回复](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#语音回复speechlfm3-omni)。 |
+| `GET /v1/models` | 会说话的模型在 `capabilities` 中列出 `"audio_output"`，并列出其音色；能进行实时对话的模型还列出 `"realtime"` 与 `audio.realtime_route`。 |
+| `POST /api/chat`（Web UI、TensorAgent） | `"speech": true` 或 `{"voice": ..., "language": ...}`：该请求不带语音时的轮次照常运行（推理、技能、工具、代码执行、知识库、子代理以及每一轮，帧也相同），其回答边写边说，语音在夹于其他帧之间的 `audio` 帧中（base64 PCM16，采样率为 `sampleRate`），`done` 帧带有 `audioId`、`audioUrl`（整个轮次的 WAV，位于 `/uploads/`）和 `audioSeconds`。`GET /api/models` 报告 `speechOutput: {available, voices, reason}`；页面只在其可用时显示 **Speak replies** 开关，边生成边播放，并保留播放器与下载链接。见 [API_EXAMPLES_zh-cn.md → 语音回复](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#语音回复speech)。 |
 
 **语言。** LFM3-Omni 的交错模式与纯语音模式只会说英语；它的 TTS 能说 ar、da、de、el、en（en-us、en-gb）、es、fi、fr、
 he、it、ja、ko、nl、pl、pt、sv、tr 与 zh。语音回复的语言取请求中的 `language`（`speech.language`、`audio.language`、
@@ -2880,6 +2889,33 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
   -d '{"model":"LFM3-Omni-2B-Q4_K_M","messages":[{"role":"user","content":"法国的首都是哪里？"}],
        "modalities":["text","audio"],"audio":{"voice":"female","format":"wav"}}'
 ```
+
+### Sophon-Realtime
+
+Sophon-Realtime-4B-Flash 在文本模型旁边另有一个语音解码器（*talker*），模型一边写，它一边读出回复的文本。把编码器作为投影器加载
+（`--mmproj ear.safetensors`）；talker、它的编解码器与音色会在旁边自动找到。[配置](config/sophon-realtime-4b-flash.json)会下载全部文件。
+上面的路由与选项同样适用，区别在于：
+
+- 音色为 `chelsie`（默认）与 `brand`，语言为中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或 `temperature` 指定。
+- 每个语音回复都是边写边说的文本回复，因此 `modalities` 为 `["audio"]` 时同样有转写，`--speech-mode` 不起作用。
+- CLI 不带 `--input` 时，给出的语音提问（`--audio question.wav`）就是用户说的话。
+
+文件、质量与速度见 [docs/models/sophon-realtime_zh-cn.md](docs/models/sophon-realtime_zh-cn.md)。
+
+### 实时语音对话
+
+`TensorSharp.Server.Host` 在 WebSocket `/v1/realtime` 上进行语音对话，使用 OpenAI 的 Realtime 协议：客户端持续发送麦克风的声音，
+服务端找出用户的每一轮话，用语音回答，并在用户打断时停下。它不需要任何选项，只需要一个能听语音的模型，并加载其编码器（Gemma 4 也可以，
+它以文字回答）：
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # 中文、英文
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
+```
+
+OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 `IRealtimeClient` 可连接 `ws://localhost:5000/v1/realtime`（SDK 中的地址为
+`http://localhost:5000/v1`）。C# 与 Python 程序、会话的各个字段以及与 OpenAI 服务的不同之处见
+[API_EXAMPLES_zh-cn.md → 实时语音对话](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)。
 
 ## HTTP API
 

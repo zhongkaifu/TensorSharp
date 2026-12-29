@@ -1,0 +1,73 @@
+{
+  // Sophon-Realtime-4B-Flash (thinker at Q4_K_M): spoken conversations in Chinese and English, for less memory
+  // than config/sophon-realtime-4b-flash.json, whose comments say how to use it. The ear, the talker, its codec
+  // and the voices are the same files (the two configs share them); only the thinker's GGUF differs.
+  // Run with:
+  //   TensorSharp.Server.Host --config config/sophon-realtime-4b-flash-q4.json
+  //   TensorSharp.Cli --config config/sophon-realtime-4b-flash-q4.json --audio question.wav --speech-out reply.wav
+  // Downloads 7.4 GB on the first run: the thinker 2.50 GB, the ear 0.39 GB, the talker and its codec 4.54 GB.
+  // About 5.2 GB of weights in memory. What the 4 bits cost: over 80 recorded conversations it chose the original
+  // weights' next word 93% of the time (the Q8_0 file 99%), and it judges a little less surely whether you have
+  // finished speaking. On a machine that holds the Q8_0 file, prefer that one.
+  // License: Apache-2.0.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/sophon-realtime",
+    "hf": "https://huggingface.co",
+    "gguf": "${hf}/Xylolabs/Sophon-Realtime-4B-Flash-GGUF/resolve/baf989385031c4fb4d0d7abb0a74465447cd56d7",
+    "release": "${hf}/adventists-ai/Sophon-Realtime-4B-Flash/resolve/052cb79374c1e91450a223f43f33da030a06f9e4",
+    "mlx": "${hf}/adventists-ai/Sophon-Realtime-4B-Flash-MLX/resolve/42cf281bbb5f5a0869912d64a19771a0e5278394"
+  },
+
+  // What the project serves its thinker with (no top-k, no repetition penalty). Speech has a sampling of its own:
+  // temperature 0.7, top-k 50, penalty 1.05.
+  "temperature": 0.7,
+  "top-k": 0,
+  "top-p": 0.9,
+  "min-p": 0,
+  "repeat-penalty": 1,
+  "max-tokens": 1024,
+
+  "model": {
+    "path": "${root}/Sophon-Realtime-4B-Flash-Q4_K_M.gguf",
+    "urls": [ "${gguf}/Sophon-Realtime-4B-Flash-Q4_K_M.gguf" ],
+    "sha256": "c01eac9a05ec3ad98766110ef317da4d80a900305ec21098f13f6cbaffea7936"
+  },
+  "mmproj": {
+    "path": "${root}/ear.safetensors",
+    "urls": [ "${mlx}/ear/ear.safetensors" ],
+    "sha256": "c2a5a1ce68a1c3bf0b127f3db88ac0c1d05948cb416589a5219de5207d0fd942",
+    "files": [
+      {
+        "path": "${root}/talker.safetensors",
+        "urls": [ "${release}/talker/model.safetensors" ],
+        "sha256": "4058a6b5f8a133bb60626b183c836c84a9ed0f9267abfe74639a97b553c8b836"
+      },
+      {
+        "path": "${root}/speech_tokenizer.safetensors",
+        "urls": [ "${release}/talker/speech_tokenizer/model.safetensors" ],
+        "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+      },
+      {
+        "path": "${root}/chelsie_zh.npy",
+        "urls": [ "${mlx}/voices/chelsie_zh.npy" ],
+        "sha256": "e4cb30246e4197baf3cec9405aa9a040b05e6897784d4e9a71b78fff77eed362"
+      },
+      {
+        "path": "${root}/chelsie_en.npy",
+        "urls": [ "${mlx}/voices/chelsie_en.npy" ],
+        "sha256": "e05a907b2c51564caa85a44c77fe90abd71512d8bc4b60a449d36e5d42278169"
+      },
+      {
+        "path": "${root}/brand_zh.npy",
+        "urls": [ "${mlx}/voices/brand_zh.npy" ],
+        "sha256": "44adf5d14f44815330e5f9d85f554ff01473ddd8a2490d9892f8c0f30bdf86fe"
+      },
+      {
+        "path": "${root}/brand_en.npy",
+        "urls": [ "${mlx}/voices/brand_en.npy" ],
+        "sha256": "3371839f5cc76f59a313eb2af8de14513e52b0df1fa3e59789c5bd16a016a946"
+      }
+    ]
+  }
+}

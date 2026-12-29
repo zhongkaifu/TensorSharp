@@ -77,7 +77,7 @@ class CatalogInventoryTests(unittest.TestCase):
                      "nemotron-3-nano-omni-30b-a3b", "nemotron-3.5-lightning-30b-a3b",
                      "mistral-small-3.1-24b", "hunyuan-hy-mt2-1.8b",
                      "glm-5.2", "glm-5.3", "glm-5.3-flash", "qwen3.8-27b",
-                     "lfm3-1.7b", "lfm3-omni-2b"]
+                     "lfm3-1.7b", "lfm3-omni-2b", "sophon-realtime-4b-flash"]
         source = "\n".join(path.read_text(encoding="utf-8") for path in
                            (REPO / "TensorAgent/src/TensorAgent.Core/Catalog").glob("ModelCatalog*.cs"))
         source += (REPO / "config/agent-qwen3.8-27b.json").read_text(encoding="utf-8")

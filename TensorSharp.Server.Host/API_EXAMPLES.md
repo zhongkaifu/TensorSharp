@@ -5,7 +5,7 @@
 TensorSharp.Server.Host provides four API styles, a Jev-compatible decision endpoint, and a few utility endpoints:
 
 - **Ollama-compatible** (`/api/generate`, `/api/chat/ollama`, `/api/tags`, `/api/show`, `/api/embed`)
-- **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `GET /v1/models/{id}`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
+- **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `GET /v1/models/{id}`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/realtime`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
 - **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, and `/v1/models` in Anthropic's shape for requests with an `anthropic-version` header)
 - **Jev-compatible** typed decisions (`/v1/systemone`, DiffusionGemma only)
 - **Web UI** (`/api/chat`, `/api/sessions`, `/api/models`, `/api/models/load`, `/api/upload`, `/api/skills`, `/api/image-edit`, `/api/image-edit/stream`, `/api/image-generate`, `/api/image-generate/stream`, `/api/video-generate`, `/api/video-generate/stream`)
@@ -1344,6 +1344,205 @@ A session on a `ChatClient` needs nothing: Chat Completions always sends the his
 [`eng/validation/OpenAISdkReasoningRepro`](../eng/validation/OpenAISdkReasoningRepro/Program.cs)
 runs every one of these paths against a server and reports what each received.
 
+### Live conversations (`/v1/realtime`)
+
+`/v1/realtime?model=...` is a WebSocket that speaks OpenAI's Realtime protocol. The client streams the
+user's microphone; the server finds where the user's turns begin and end, answers each of them, and stops
+when the user talks over it. OpenAI's SDKs and Microsoft.Extensions.AI's `IRealtimeClient` /
+`IRealtimeClientSession` connect to it with only the endpoint changed.
+
+The model has to hear speech, so its audio encoder must be loaded. Two presets also speak:
+
+| | [Sophon-Realtime-4B-Flash](../docs/models/sophon-realtime.md) | [LFM3-Omni-2B](../docs/models/lfm3.md#live-conversations) |
+|---|---|---|
+| Config | [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json) | [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json) |
+| Good for | live conversation in Chinese and English | a small model that also takes images and calls functions |
+| End of a turn | the model judges it from the user's voice | 0.5 s of silence |
+| Speaks | Chinese, English | 18 languages |
+| Writes down what the user said | no | yes |
+| Functions | weak | yes, with English instructions or none |
+
+`GET /v1/models` lists `"realtime"` among such a model's `capabilities`. A model that hears but does not speak, such as
+Gemma 4 E4B with its mmproj, answers in text: its sessions have `"output_modalities": ["text"]`.
+
+**C#**, with `Microsoft.Extensions.AI.OpenAI`. The program sends a recording as if it were a microphone and
+writes the spoken answer to a file:
+
+```csharp
+// dotnet add package Microsoft.Extensions.AI.OpenAI
+#pragma warning disable MEAI001, OPENAI002 // the realtime types are marked experimental
+using System.ClientModel;
+using Microsoft.Extensions.AI;
+using OpenAI.Realtime;
+using RealtimeAudioFormat = Microsoft.Extensions.AI.RealtimeAudioFormat;
+using RealtimeSessionOptions = Microsoft.Extensions.AI.RealtimeSessionOptions;
+
+const string Model = "Sophon-Realtime-4B-Flash-Q8_0";
+var server = new RealtimeClientOptions { Endpoint = new Uri("http://localhost:5000/v1") };
+using IRealtimeClient client = new OpenAIRealtimeClient(new RealtimeClient(new ApiKeyCredential("not-needed"), server), Model);
+await using IRealtimeClientSession session = await client.CreateSessionAsync(new RealtimeSessionOptions
+{
+    Instructions = "你是一个语音助手，回答要简短。",
+    Voice = "chelsie",
+    OutputModalities = ["audio"],
+    InputAudioFormat = new RealtimeAudioFormat("audio/pcm", 24000),     // 16-bit little-endian mono, both ways
+    OutputAudioFormat = new RealtimeAudioFormat("audio/pcm", 24000),
+    VoiceActivityDetection = new VoiceActivityDetectionOptions { Enabled = true, AllowInterruption = true },
+    TranscriptionOptions = new TranscriptionOptions { SpeechLanguage = "zh" },   // names the conversation's language
+});
+
+// The microphone: 20 ms at a time, silence included, for as long as the session lasts. Here a file, then silence.
+using var stop = new CancellationTokenSource();
+Task microphone = Task.Run(async () =>
+{
+    using FileStream recording = File.OpenRead("question.pcm");
+    var piece = new byte[960];
+    while (!stop.IsCancellationRequested)
+    {
+        Array.Clear(piece);
+        recording.ReadAtLeast(piece, piece.Length, throwOnEndOfStream: false);
+        await session.SendAsync(new InputAudioBufferAppendRealtimeClientMessage(new DataContent(piece, "audio/pcm")));
+        await Task.Delay(20);
+    }
+});
+
+using FileStream loudspeaker = File.Create("reply.pcm");
+await foreach (RealtimeServerMessage message in session.GetStreamingResponseAsync())
+{
+    if (message is OutputTextAudioRealtimeServerMessage part)
+    {
+        if (message.Type == RealtimeServerMessageType.OutputAudioDelta) loudspeaker.Write(Convert.FromBase64String(part.Audio!));
+        if (message.Type == RealtimeServerMessageType.OutputAudioTranscriptionDelta) Console.Write(part.Text);
+    }
+    else if (message.RawRepresentation is RealtimeServerUpdateInputAudioBufferSpeechStarted)
+    {
+        // The user speaks: stop playing what is left of the reply (the server has stopped making it).
+    }
+    else if (message is ErrorRealtimeServerMessage error)
+    {
+        Console.WriteLine($"error: {error.Error?.Message}");
+    }
+    else if (message.Type == RealtimeServerMessageType.ResponseDone)
+    {
+        break;   // one answer is enough for a sample; a conversation goes on
+    }
+}
+stop.Cancel();
+await microphone;
+```
+
+`ffmpeg -i question.wav -f s16le -ac 1 -ar 24000 question.pcm` makes the recording, and
+`ffplay -f s16le -ar 24000 reply.pcm` plays the answer. Functions run by themselves with
+`client.AsBuilder().UseFunctionInvocation().Build()`, as in a chat.
+
+**Python**, with OpenAI's SDK:
+
+```python
+# pip install "openai[realtime]"
+import asyncio, base64
+from openai import AsyncOpenAI
+
+async def main():
+    client = AsyncOpenAI(base_url="http://localhost:5000/v1", api_key="not-needed")
+    pcm = {"type": "audio/pcm", "rate": 24000}          # 16-bit little-endian mono
+    async with client.realtime.connect(model="Sophon-Realtime-4B-Flash-Q8_0") as server:
+        await server.session.update(session={
+            "type": "realtime",
+            "instructions": "You are a voice assistant. Keep your answers short.",
+            "audio": {
+                "input": {"format": pcm, "turn_detection": {"type": "semantic_vad"}},
+                "output": {"format": pcm, "voice": "chelsie"},
+            },
+        })
+
+        async def microphone():                         # 20 ms at a time, silence included
+            with open("question.pcm", "rb") as file:
+                while True:
+                    piece = file.read(960)
+                    await server.input_audio_buffer.append(audio=base64.b64encode(piece.ljust(960, b"\0")).decode())
+                    await asyncio.sleep(0.02)
+
+        talking = asyncio.create_task(microphone())
+        with open("reply.pcm", "wb") as loudspeaker:
+            async for event in server:
+                if event.type == "response.output_audio.delta":
+                    loudspeaker.write(base64.b64decode(event.delta))
+                elif event.type == "response.output_audio_transcript.delta":
+                    print(event.delta, end="", flush=True)
+                elif event.type == "input_audio_buffer.speech_started":
+                    pass                                # stop playing what is left of the reply
+                elif event.type == "error":
+                    print("error:", event.error.message)
+                elif event.type == "response.done":
+                    break                               # one answer is enough for a sample
+        talking.cancel()
+
+asyncio.run(main())
+```
+
+What a client has to do itself:
+
+- **Keep streaming.** The end of a turn is found in the silence after it, so send the microphone's silence too.
+- **Stop its loudspeaker** on `input_audio_buffer.speech_started`. The server sends speech faster than it is played,
+  so the client holds some of the reply when the user begins to talk over it.
+- **Cancel the echo.** What the loudspeaker plays must not come back through the microphone, or the model hears
+  itself. Headphones do, or the platform's echo cancellation.
+- **Name the language** if it knows it: `audio.input.transcription.language`, or `audio.output.language`
+  (TensorSharp's own field, which asks for no transcripts). A session that names none finds out from the speech.
+
+**The session** (`session.update`; every field may change at any time and holds from the next reply on):
+
+| Field | Values |
+|---|---|
+| `type` | `realtime`, or `transcription` (nothing is answered; only for a model that writes down what it hears) |
+| `instructions` | the system prompt. Without it, the model's own for spoken conversations, where it has one |
+| `output_modalities` | `["audio"]` (speech and its transcript; the default of a model that speaks) or `["text"]` |
+| `audio.input.format`, `audio.output.format` | `{"type": "audio/pcm", "rate": 24000}` (16-bit little-endian mono; the default), `audio/pcmu`, `audio/pcma` |
+| `audio.input.turn_detection` | see below |
+| `audio.input.transcription` | `{"language": ..., "prompt": ...}`: write down what the user says; `null` for no transcripts |
+| `audio.output.voice` | one of the model's voices (`GET /v1/models`) |
+| `audio.output.language`, `.temperature`, `.seed` | TensorSharp's own: the conversation's language and the sampling of the speech |
+| `tools`, `tool_choice`, `parallel_tool_calls` | the client's functions; `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
+| `max_output_tokens` | a number or `"inf"` |
+| `truncation` | `auto` (the default) or `disabled`: whether old turns leave the model's view. Sophon-Realtime keeps the last 8 turns or 2 minutes of speech, as its own server does; with every model the older half goes once the conversation fills 60% of the context window |
+| `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, … | TensorSharp's own: the sampling of the text, as in [Sampling Options](#5-sampling-options) |
+
+**Turn detection:**
+
+| `turn_detection` | The user's turn ends |
+|---|---|
+| `{"type": "server_vad"}` | when the model judges that they have finished, where it can (Sophon-Realtime); else after 0.5 s of silence |
+| `{"type": "server_vad", "silence_duration_ms": 700}` | after that much silence |
+| `{"type": "semantic_vad", "eagerness": "low" \| "medium" \| "high" \| "auto"}` | when the model judges so, and after 8, 4 or 2 s of silence at the latest (`auto`: the model's own limit). A model that cannot judge waits for 1, 0.5, 0.3 or 0.5 s of silence |
+| `null` | when the client says so: `input_audio_buffer.commit`, then `response.create` |
+
+`create_response: false` finds the turns without answering them, `interrupt_response: false` lets a reply go on while the
+user speaks, `threshold` (0 to 1, for a noisy room) and `prefix_padding_ms` belong to `server_vad`.
+
+**Client events:** `session.update`, `input_audio_buffer.append` / `commit` / `clear`, `conversation.item.create` /
+`retrieve` / `truncate` / `delete`, `response.create` (also `"conversation": "none"` with an `input` of its own, for a
+response beside the conversation) and `response.cancel`. **Server events** have OpenAI's names and shapes.
+
+A reply that the user cut short ends with a `response.done` of status `cancelled` and reason `turn_detected`. The
+conversation keeps the part of it that the server reckons was heard, supposing that it was played as it came. A client
+that knows better says so with `conversation.item.truncate`.
+
+Differences from OpenAI's service:
+
+- Only the loaded model answers; another name is HTTP 404 `model_not_found`. The key is not checked.
+- The beta protocol (`OpenAI-Beta: realtime=v1`, `modalities`, `input_audio_format`, …) is refused with the new name of
+  the field. WebRTC, SIP and `/v1/realtime/client_secrets` are not offered.
+- Refused with an `error` event: stored `prompt`s, a `speed` other than 1, `idle_timeout_ms`, pictures, and tools other
+  than functions. Accepted without effect, with a warning in the server's log: `noise_reduction`, `tracing`, `include`,
+  `reasoning`.
+- A page may connect from the server's own origin or from the same machine; any other origin is HTTP 403.
+- As on the other routes, a preset's sampling wins over the request's unless the server runs with
+  `--sampling-precedence request`.
+
+[`eng/validation/MeaiRealtimeProbe`](../eng/validation/MeaiRealtimeProbe/Program.cs) runs conversations, interruptions,
+functions, transcripts and manual turns against a server with Microsoft.Extensions.AI's client and reports how long each
+answer took.
+
 ### Sub-agents (`multi_agent`)
 
 On a family that renders tool declarations and has a tool parser (every chat
@@ -1597,7 +1796,7 @@ curl http://localhost:5000/api/version
 curl http://localhost:5000/api/models
 ```
 
-`/api/models` returns the single hosted GGUF (and projector if any), the loaded backend name, the list of available backends, the resolved architecture, the effective context window (`contextTokens`, with the model file's own window in `modelContextTokens`), whether a vision encoder is loaded (`visionReady`), the configured default `max_tokens`, the `skills` block described under [Skills](#skills-apiskills), and `speechOutput` (`available`, `voices`, `reason`: whether `/api/chat` can give a spoken reply, see [Spoken replies](#spoken-replies-speech-lfm3-omni)). When the hosted model generates video it also returns a `video` object — `family` (`"ltx-2.5"`, `"minimax-h3"`, `"wan"`), `supportsAudio`, `supportsImageConditioning`, `supportsEndImageConditioning`, `supportsKeyframeConditioning`, `defaultPreviewFrames`, `supportsReferenceConditioning`, `maxReferenceImages` — and `null` otherwise. That block is how a client learns whether to offer a first frame, a last frame, or up to N references without pattern-matching an architecture string: the same three images are three references on MiniMax-H3's Ref2VA checkpoint and an illegal request on FL2VA. Likewise an `image` object when it makes pictures — `family` (`"qwen_image"`, `"minimax-h3-image"`), `supportsEdit`, `supportsMask`, and `minimumArea` (the smallest output area it makes pictures at as trained, 0 for none; 4,194,304 for MiniMax-H3-Image) — and `null` otherwise; the Web UI and TensorAgent's page know an image model by it. The model entry in `/api/tags`, `/v1/models`, and `/api/show` always reports the file actually launched with `--model`. If a CUDA backend is missing from `supportedBackends`, the host did not detect a usable NVIDIA driver/device or GGML CUDA initialization path at startup; the direct `cuda` backend still needs cuBLAS discoverable when inference runs. If `ggml_vulkan` is missing, the native GGML bridge was not built with Vulkan enabled or no Vulkan 1.3 device/driver was found. If `mlx` is missing, the host did not detect a usable Apple Silicon MLX runtime.
+`/api/models` returns the single hosted GGUF (and projector if any), the loaded backend name, the list of available backends, the resolved architecture, the effective context window (`contextTokens`, with the model file's own window in `modelContextTokens`), whether a vision encoder is loaded (`visionReady`), the configured default `max_tokens`, the `skills` block described under [Skills](#skills-apiskills), and `speechOutput` (`available`, `voices`, `reason`: whether `/api/chat` can give a spoken reply, see [Spoken replies](#spoken-replies-speech)). When the hosted model generates video it also returns a `video` object — `family` (`"ltx-2.5"`, `"minimax-h3"`, `"wan"`), `supportsAudio`, `supportsImageConditioning`, `supportsEndImageConditioning`, `supportsKeyframeConditioning`, `defaultPreviewFrames`, `supportsReferenceConditioning`, `maxReferenceImages` — and `null` otherwise. That block is how a client learns whether to offer a first frame, a last frame, or up to N references without pattern-matching an architecture string: the same three images are three references on MiniMax-H3's Ref2VA checkpoint and an illegal request on FL2VA. Likewise an `image` object when it makes pictures — `family` (`"qwen_image"`, `"minimax-h3-image"`), `supportsEdit`, `supportsMask`, and `minimumArea` (the smallest output area it makes pictures at as trained, 0 for none; 4,194,304 for MiniMax-H3-Image) — and `null` otherwise; the Web UI and TensorAgent's page know an image model by it. The model entry in `/api/tags`, `/v1/models`, and `/api/show` always reports the file actually launched with `--model`. If a CUDA backend is missing from `supportedBackends`, the host did not detect a usable NVIDIA driver/device or GGML CUDA initialization path at startup; the direct `cuda` backend still needs cuBLAS discoverable when inference runs. If `ggml_vulkan` is missing, the native GGML bridge was not built with Vulkan enabled or no Vulkan 1.3 device/driver was found. If `mlx` is missing, the host did not detect a usable Apple Silicon MLX runtime.
 
 ---
 
@@ -1920,18 +2119,20 @@ fields - they all measure the same thing (prompt tokens served from cached KV
 state: the session's prior turn, or a system/tool prefix shared across
 conversations).
 
-### Spoken replies (`speech`, LFM3-Omni)
+<a id="spoken-replies-speech-lfm3-omni"></a>
+### Spoken replies (`speech`)
 
 A model that speaks (LFM3-Omni with its mmproj, which carries the speech
-decoder) can say its reply aloud while it writes it. `/api/models` reports
+decoder, or Sophon-Realtime with its talker) can say its reply aloud while it writes it. `/api/models` reports
 whether the loaded model can:
 
 ```json
 "speechOutput": { "available": true, "voices": ["female", "male"], "reason": null }
 ```
 
-`voices` lists the default first; `reason` says why not when `available` is
-false (a model without speech output, or LFM3-Omni loaded without its mmproj).
+`voices` lists the default first (`chelsie`, `brand` on Sophon-Realtime); `reason`
+says why not when `available` is false (a model without speech output, or one
+loaded without its speech decoder).
 Ask for a spoken reply with `speech`: `true` (the default voice), or
 `{"voice": "...", "language": "..."}` (both optional; `language` is the speech's
 language code, such as `en`, `zh` or `fr`; without it, the language the user's
@@ -1940,8 +2141,8 @@ A spoken turn is the request's text turn: whatever the same request runs
 without `speech` (reasoning with `think`, `skills` and the catalog, the host's
 code tools, `tools`, knowledge, sub-agents, every round of the tool loop) it
 runs, with the same frames, and the model's TTS speaks the answer text of each
-round, sentence by sentence, as it is written (the text before a tool call when
-the call begins). Reasoning, tool calls and tool results are never spoken, nor
+round, sentence by sentence (Sophon-Realtime word by word), as it is written (the
+text before a tool call when the call begins). Reasoning, tool calls and tool results are never spoken, nor
 are fenced code, table rows, emoji, markdown markers, a host note in the answer
 (`_(...)_`) or an inline code span of 40 characters or more; a URL is said as
 its host, a path of three or more parts as its last name. Every spoken turn,

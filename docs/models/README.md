@@ -13,6 +13,7 @@ Start with the output you need, then check the model's inputs, weights and backe
 | Search text, code or media | [Embedding guide](../embeddings.md): Snowflake, MiniLM and EmbeddingGemma 2 output vectors; media support depends on the encoder. |
 | Generate or edit images | [Qwen-Image-2.1](qwenimage21.md) or [MiniMax-H3-Image](minimax-h3-image.md). Check the model card for reference formats and licensing. |
 | Generate video, with or without audio | [LTX 2.5](ltx-2.5.md), [MiniMax-H3](minimax-h3.md) or [Wan](wan.md); compare the outputs below. |
+| Hold a spoken conversation with a model | [Sophon-Realtime](sophon-realtime.md) for Chinese and English, or [LFM3-Omni](lfm3.md#live-conversations); both answer on [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime), OpenAI's Realtime protocol. |
 | Transcribe speech, speak text, or make music | [Whisper](whisper.md), [Kokoro](kokoro.md) or [ACE-Step 1.5](ace-step.md); see the audio table below. |
 | Get files for a model you have chosen | [Model downloads](../../MODEL_DOWNLOADS.md) and its card; check the named quantization, memory and companion files. |
 
@@ -43,7 +44,8 @@ Media in the input column is content the model receives; the output column disti
 | [Hunyuan Dense](hunyuan-dense.md) | Text | Text | Text only, no tools. Tensor parallelism, layer split and hybrid placement have simulated-device checks. |
 | [Inkling 2 Mini](inkling2.md) | Text, image with projector | Text | Single-device looped MoE with reasoning and tools. Optional DSpark or DFlash2 drafter. |
 | [Raon-1 nano](raon.md) | Text | Text | Implemented: whole-forward graphs on `cpu` and the GGML backends, on one device or `--layer-split N` stages; Q8_0 checked against Transformers on `ggml_cuda`, `ggml_cpu` and `cpu`. |
-| [LFM3 / LFM3-Omni](lfm3.md) | Text; image, video, audio on Omni with its projector | Text; speech on Omni (TTS and spoken chat replies) | Conditional: the chat protocol and Omni image, video and audio input are checked against llama.cpp end to end (Metal, MLX, the CPU lanes, and ggml_cuda, direct CUDA and ggml_vulkan on an NVIDIA A40; the text server's scenarios also on an RTX PRO 4500). The NVFP4 config's FP4 tensor-core route (Blackwell) ran on that RTX PRO 4500 (sm_120). |
+| [LFM3 / LFM3-Omni](lfm3.md) | Text; image, video, audio on Omni with its projector | Text; speech on Omni (TTS, spoken chat replies, live conversations) | Conditional: the chat protocol and Omni image, video and audio input are checked against llama.cpp end to end (Metal, MLX, the CPU lanes, and ggml_cuda, direct CUDA and ggml_vulkan on an NVIDIA A40; the text server's scenarios also on an RTX PRO 4500). The NVFP4 config's FP4 tensor-core route (Blackwell) ran on that RTX PRO 4500 (sm_120). |
+| [Sophon-Realtime-4B-Flash](sophon-realtime.md) | Text, speech | Text, 24 kHz speech | Conditional: speech needs the ear, the talker and its codec, which the presets download. Compared with the project's own server on an A40 (`ggml_cuda`, `cuda`, `ggml_vulkan`) and on an M5 Pro (`ggml_metal`, `mlx`, `ggml_cpu`). One device. |
 | [GLM 5.x](glm.md) | Text; image only on 5.3-Flash | Text | GLM-5.2/5.3 use `glm-dsa`, where NextN excludes active TP. GLM-5.3-Flash uses the shared decoder with optional NextN, hybrid placement and multi-node `ggml_cuda`. |
 | [DeepSeek V4.1 Flash 1214](deepseek41.md#run-the-1214-preset) | Text, image/video with projector | Text | A40 checks cover CUDA tensor parallelism and layer split, and Vulkan expert tiers. The preset includes the Q8_0 DSpark drafter. |
 | [Muse Spark](muse-spark.md) | Text, image with Spark projector | Text | Conditional: multi-GPU or large host memory. Recorded CUDA measurements do not qualify every backend; audio is unsupported. |
@@ -68,6 +70,7 @@ DeepSeek 1017 defaults to approximate YOCO prefill; read its [quality and benchm
 
 | Family / card | Inputs | Output / task | Conditions and evidence |
 |---|---|---|---|
+| [Sophon-Realtime](sophon-realtime.md), [LFM3-Omni](lfm3.md#live-conversations) | Speech, live or from a file; text | Spoken and written replies, live conversations; LFM3-Omni also transcribes | Chat models that hear and speak. Verified on the CUDA, Vulkan, Metal, MLX and `ggml_cpu` backends the cards name; the speech checked with Whisper. |
 | [Whisper](whisper.md) | Speech, any length | Transcript with segment / word timestamps; translation on checkpoints trained for it | Verified: `cpu` and `cuda`; text identical to transformers on English and Mandarin long-form clips. |
 | [Kokoro-82M](kokoro.md) | Mandarin text, or phonemes | 24 kHz speech | Verified: `cpu`; phonemes identical to Kokoro's pipeline. No English text front end yet. |
 | [ACE-Step 1.5](ace-step.md) | Caption, lyrics, tempo / key / metre | 48 kHz stereo songs | Verified: `cuda` and `cpu` against ComfyUI stage by stage; reference audio not implemented. |

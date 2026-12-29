@@ -217,7 +217,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --video clip
 # Audio inference (Gemma 4)
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --audio speech.wav --backend ggml_metal
 
-# Speech output (LFM3-Omni with its mmproj; see "Speech output (LFM3-Omni)" below).
+# Speech output (LFM3-Omni with its mmproj, Sophon-Realtime with its ear; see "Speech output" below).
 # --tts speaks --prompt with the GGUF's "tts" template (as llama-tts does) and writes --output;
 # --speech-out speaks a chat reply too (--speech-mode interleaved|audio, --voice female|male,
 # --language, --seed, --speech-temperature).
@@ -225,6 +225,9 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf 
     --backend ggml_metal --tts --prompt "Hello there, nice to meet you." --voice male --language en --output hello.wav
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model LFM3-Omni-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Omni-2B-Q8_0.gguf \
     --backend ggml_metal --input question.txt --speech-out reply.wav --speech-mode interleaved --voice female
+# A spoken question answered aloud: without --input the clip is the user's turn.
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-4b-flash.json \
+    --audio question.wav --speech-out reply.wav
 
 # PDF document input: born-digital PDFs are text-extracted and inlined into the
 # prompt; scanned PDFs become page images and need a vision model (--mmproj or a
@@ -3258,7 +3261,13 @@ phases, Studio jobs, model loads and the logs of one request.
   ([how to run them](eng/telemetry/README.md)). Both write their evidence to the git-ignored
   `docs/validation/`.
 
-## Speech output (LFM3-Omni)
+<a id="speech-output-lfm3-omni"></a>
+## Speech output
+
+Two chat models speak: LFM3-Omni and [Sophon-Realtime](#sophon-realtime). The routes and options are the same for both;
+how the speech is made differs. Both hold [live conversations](#live-conversations) too.
+
+### LFM3-Omni
 
 LFM3-Omni speaks when its mmproj is loaded (`--mmproj mmproj-LFM3-Omni-2B-*.gguf`: the `a.gen.*` depthformer
 and LiquidCodec decoder). A spoken reply runs on the same continuous-batching engine as text: each 80 ms frame
@@ -3273,8 +3282,8 @@ row (no LM head when no request of the step needs logits), so speech and text re
 | CLI `--voice female\|male`, `--language CODE`, `--seed N` | The voice and language named in the system prompt (default language: the one the text is written in, see below); the speech sampler's seed. |
 | `POST /v1/audio/speech` | `input`, `voice` (`female`/`male`; anything else, OpenAI's default `alloy` included, is a 400 listing the voices), `language` (default: the language `input` is written in), `response_format` `wav`/`pcm`/`pcm16`, `stream: true` (chunked; a WAV stream starts with an unknown-length header) or `stream_format: "audio"`/`"sse"`, `seed`, `temperature`, `max_frames`. `speed` other than 1 is a 400. |
 | `POST /v1/chat/completions`, `POST /v1/responses` | `"modalities": ["text","audio"]` (interleaved: the text is the transcript; the conversational mode) or `["audio"]` (speech only, opened with `<|audio_start|>`: LFM3-Omni then reads the user's message aloud rather than answering, as in llama.cpp), with `"audio": {"voice": "female", "format": "wav"\|"pcm16"}` (TensorSharp also reads `language`, `seed`, `temperature` there). Non-streaming: `message.audio = {id, expires_at, data, transcript}`; streaming (pcm16 only): `delta.audio` `id`, then `transcript` and `data` pieces in order, then `expires_at`. Sending the reply back as `{"role":"assistant","audio":{"id":...}}` renders it as its transcript for an hour. On chat completions a spoken request may carry `tools`, reasoning (`think`), skills and knowledge: it is the text completion with its content spoken (see *A spoken turn is a text turn* below); a reply with `tool_calls` carries them, and `message.audio` of its content if it has any. `response_format` with audio is a 400. Responses with audio still refuses `tools`, reasoning, skills and knowledge (a 400). |
-| `GET /v1/models` | A model that speaks lists `"capabilities": ["chat","audio_output"]` and its voices. |
-| `POST /api/chat` (the Web UI, TensorAgent) | `"speech": true` or `{"voice": ..., "language": ...}`: the request's turn as it runs without speech (reasoning, skills, tools, code execution, knowledge, sub-agents, every round, with the same frames), its answer spoken as it is written, the speech in `audio` frames (base64 PCM16 at `sampleRate`) between the others, and a `done` frame with `audioId`, `audioUrl` (the whole turn's WAV under `/uploads/`) and `audioSeconds`. `GET /api/models` reports `speechOutput: {available, voices, reason}`; the pages show a **Speak replies** switch only when it is available, play the reply as it arrives, and keep a player and a download. See [API_EXAMPLES.md → Spoken replies](TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech-lfm3-omni). |
+| `GET /v1/models` | A model that speaks lists `"audio_output"` among its `capabilities`, and its voices; one that can hold a live conversation lists `"realtime"` and `audio.realtime_route`. |
+| `POST /api/chat` (the Web UI, TensorAgent) | `"speech": true` or `{"voice": ..., "language": ...}`: the request's turn as it runs without speech (reasoning, skills, tools, code execution, knowledge, sub-agents, every round, with the same frames), its answer spoken as it is written, the speech in `audio` frames (base64 PCM16 at `sampleRate`) between the others, and a `done` frame with `audioId`, `audioUrl` (the whole turn's WAV under `/uploads/`) and `audioSeconds`. `GET /api/models` reports `speechOutput: {available, voices, reason}`; the pages show a **Speak replies** switch only when it is available, play the reply as it arrives, and keep a player and a download. See [API_EXAMPLES.md → Spoken replies](TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech). |
 
 **Languages.** LFM3-Omni's interleaved and audio modes speak English only; its TTS speaks all of ar, da, de, el,
 en (en-us, en-gb), es, fi, fr, he, it, ja, ko, nl, pl, pt, sv, tr and zh. A spoken reply's language is the request's
@@ -3320,6 +3329,36 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
   -d '{"model":"LFM3-Omni-2B-Q4_K_M","messages":[{"role":"user","content":"What is the capital of France?"}],
        "modalities":["text","audio"],"audio":{"voice":"female","format":"wav"}}'
 ```
+
+### Sophon-Realtime
+
+Sophon-Realtime-4B-Flash speaks with a decoder of its own beside the text model (the *talker*), which reads the reply's
+text while the model writes it. Load the encoder as the projector (`--mmproj ear.safetensors`); the talker, its codec
+and the voices are found beside it. The [preset](config/sophon-realtime-4b-flash.json) downloads them all. The routes
+and options above apply, with these differences:
+
+- The voices are `chelsie` (the default) and `brand`, the languages Chinese and English. The speech's temperature is 0.7
+  unless `--speech-temperature` or `temperature` says otherwise.
+- Every spoken reply is a text reply that is spoken as it is written, so `modalities` `["audio"]` gives a transcript
+  as well, and `--speech-mode` changes nothing.
+- A spoken question given to the CLI without `--input` (`--audio question.wav`) is the user's turn.
+
+Files, quality and speed: [docs/models/sophon-realtime.md](docs/models/sophon-realtime.md).
+
+### Live conversations
+
+`TensorSharp.Server.Host` holds spoken conversations on the WebSocket `/v1/realtime`, OpenAI's Realtime protocol: the
+client streams the microphone, and the server finds the user's turns, answers them aloud and stops when the user talks
+over it. It needs no option, only a model that hears speech, loaded with its encoder (Gemma 4 too, which answers in text):
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # Chinese, English
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
+```
+
+OpenAI's SDKs and Microsoft.Extensions.AI's `IRealtimeClient` connect to `ws://localhost:5000/v1/realtime` (their
+endpoint is `http://localhost:5000/v1`). Programs in C# and Python, the session's fields and the differences from
+OpenAI's service: [API_EXAMPLES.md → Live conversations](TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime).
 
 ## HTTP APIs
 

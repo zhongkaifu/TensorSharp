@@ -239,6 +239,11 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json</code></pre>
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/lfm3_zh-cn.md">模型卡</a>（文件、聊天模板、媒体占位符、采样）</p>
 
+  <h3 id="sophon-realtime">Sophon-Realtime-4B-Flash（中文与英文语音对话）</h3>
+  <p>Adventists AI 的 Sophon-Realtime-4B-Flash 直接听用户的声音，从中判断用户是否说完，并边写边说自己的回复。它的文本模型是微调过的 Qwen3-4B（<code>general.architecture = qwen3</code>），运行在共享解码运行时上；语音编码器、Qwen3-TTS talker 及其编解码器运行在同一批张量执行器上。配置会下载全部文件（9.2 GB）。OpenAI 的 SDK 或 Microsoft.Extensions.AI 的 <code>IRealtimeClient</code> 可连接 <a href="http-api_zh-cn.html#realtime"><code>/v1/realtime</code></a>；<code>/v1/audio/speech</code> 以及聊天路由与 Web UI 中的语音轮次同样可用。</p>
+  <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json</code></pre>
+  <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime_zh-cn.md">模型卡</a>（文件、与原项目服务的质量对照、各后端的延迟、限制）</p>
+
   <h3 id="mistral3">Mistral 3（文本 + 图像）</h3>
   <pre data-lang="bash"><code>hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf --local-dir models
 hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --local-dir models

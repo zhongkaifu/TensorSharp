@@ -250,9 +250,10 @@ show at its end than at its start (a spoken reply's audio is queued as it arrive
 any of that). The bundled Web UI follows the reader the same way.
 
 **Spoken replies.** With a model that speaks loaded (LFM3-Omni and its projector, which carries
-the speech decoder), the composer shows a **Speak replies** switch and, when the model has more
-than one, a voice picker. A reply sent with it on is spoken while it is written: the page plays the
-speech chunks as they arrive (the audio starts from the tap that sends, as WebKit requires; a reply
+the speech decoder, or Sophon-Realtime, whose talker comes with it), the composer shows a
+**Speak replies** switch and, when the model has more than one, a voice picker. A reply sent with
+it on is spoken while it is written: the page plays the speech chunks as they arrive (the audio
+starts from the tap that sends, as WebKit requires; a reply
 plays as playback, so the iPhone's Silent mode does not mute it and other audio pauses until the reply
 has played, and it resumes after a call, Siri or a trip to the background interrupts it) and
 **Stop speaking** silences it; the finished reply keeps a player and **Save audio**, which goes
@@ -260,11 +261,11 @@ through the app's save picker like a picture's **Download**. The WAV is saved wi
 and plays again when it is reopened, and the next turn carries the reply back by its id, so the
 host reuses its cached prompt. A spoken turn is the turn the app runs without the switch: reasoning,
 skills, the on-device code tools (Python, files in the conversation's workspace) and every tool
-round run as usual, and the model's TTS speaks the answer text of each round as it is written (the
+round run as usual, and the model's own voice speaks the answer text of each round as it is written (the
 text before a tool call while the tool runs); reasoning, tool calls, tool output, code blocks and
 tables are not read aloud. If the speech stops, the answer still completes and a note under it says
 so. It speaks the language the message is written in. A spoken turn's prompt is the text turn's, so
-switching Speak replies on or off in a conversation keeps reusing its cached prompt. See [API_EXAMPLES.md → Spoken replies](../TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech-lfm3-omni).
+switching Speak replies on or off in a conversation keeps reusing its cached prompt. See [API_EXAMPLES.md → Spoken replies](../TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech).
 
 What is shared is the API, not the document. The routes under the page —
 `/api/chat`, `/api/models`, `/api/sessions`, `/api/upload`, `/api/skills`,
@@ -332,7 +333,8 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | Bonsai 2 27B (PTQ1_0) | text; image with optional projector | download: 5,946,648,928-byte main GGUF; 629,246,976-byte projector optional | 16 GB | `prism-ml/Ternary-Bonsai-2-27B-gguf` |
 | Qwen3.5 9B (IQ4_XS) | text; image and video with optional projector | download: 5,168,653,536-byte main GGUF; 918,166,080-byte projector optional | 12 GB | `unsloth/Qwen3.5-9B-GGUF` |
 | LFM3 1.7B (Q4_K_M), experimental | text, thinking, tool calls | download: 1,099,627,808-byte main GGUF (the file of [`lfm3-1.7b.json`](../config/lfm3-1.7b.json)) | 12 GB | `LiquidAI/LFM3-1.7B-GGUF` |
-| LFM3-Omni 2B (Q4_K_M), experimental | text, image, video, audio in (no spoken replies yet) | download: 1,099,630,080-byte main GGUF + 506,842,528-byte projector (the files of [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json)) | 12 GB | `LiquidAI/LFM3-Omni-2B-GGUF` |
+| LFM3-Omni 2B (Q4_K_M), experimental | text, image, video, audio in; spoken replies | download: 1,099,630,080-byte main GGUF + 506,842,528-byte projector (the files of [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json)) | 12 GB | `LiquidAI/LFM3-Omni-2B-GGUF` |
+| Sophon-Realtime 4B Flash (Q8_0), experimental | text, speech in; spoken replies in Chinese and English | download: 4,280,405,184-byte main GGUF + 394,515,320-byte ear + 3,857,413,744-byte talker + 682,293,092-byte speech decoder + four voices of 8,320 bytes (9.21 GB in all; the files of [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json)) | 24 GB | `Xylolabs/Sophon-Realtime-4B-Flash-GGUF` + `adventists-ai/Sophon-Realtime-4B-Flash-MLX` (ear and voices) + `adventists-ai/Sophon-Realtime-4B-Flash` (talker) |
 | Qwen3.8 27B (UD-IQ3_XXS) | text; image and video with optional projector | download: 10,934,860,704-byte main GGUF; 931,146,432-byte BF16 projector and 1,143,006,816-byte DFlash2 Q4_K_M drafter optional (the files of [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json)) | 32 GB | `unsloth/Qwen3.8-27B-GGUF` + `z-lab/Qwen3.8-27B-DFlash2-GGUF` |
 | Muse-Glimmer 1.5 30B (INT4 as Q4_K) | text; image and video with optional projector | download: 15,686,273,440-byte main GGUF; 1,664,293,760-byte projector and 1,883,980,192-byte DFlash 2 drafter optional (the files of [`muse-glimmer-1.5-30b.json`](../config/muse-glimmer-1.5-30b.json)) | 32 GB | `meta-models/Muse-Glimmer-1.5-30B-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
@@ -420,7 +422,7 @@ or a different search is shown. A hidden download finishing does not interrupt b
 
 The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
-numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Qwen-Image 2.1 and its
+numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Sophon-Realtime, Qwen-Image 2.1 and its
 Q5_K_S Turbo the 24 GB tier, Qwen3.8 27B, both Muse-Glimmer 30B entries, the 8-bit Turbo, MiniMax-H3, the 4-bit
 MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
@@ -2523,7 +2525,8 @@ checked and these were not:
 - **Spoken replies in the app.** The page's switch, live playback, player, Save link and the
   recorded transcript are tested in JavaScriptCore with a fake AudioContext and on the host
   (`SpokenReplyPageTests`, `SpokenReplyRecordingTests`); the same `/api/chat` route was run against
-  LFM3-Omni on TensorSharp.Server. Playback inside the app's WKWebView, the iOS save picker, the
+  LFM3-Omni and Sophon-Realtime on TensorSharp.Server, the latter with the files as its entry
+  lays them out, but Sophon-Realtime was not run in the app. Playback inside the app's WKWebView, the iOS save picker, the
   Mac app's and Windows' save dialogs for a WAV were not run.
 - **Pictures on a phone.** The page makes and edits pictures through `/api/chat` with
   Qwen-Image 2.1, which needs the 24 GB memory tier and was measured in the Mac app;
