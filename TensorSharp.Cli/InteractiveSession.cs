@@ -1765,7 +1765,7 @@ namespace TensorSharp.Cli
             // the unclamped --max-tokens never fired before the window ended the reply mid-thought.
             int replyAllowance = TensorSharp.Server.ChatGenerationPipeline.ClampGenerationReserve(
                 _maxTokens, promptTokenCount, _model.MaxContextLength);
-            bool budgetThinking = TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, _enableThinking);
+            bool budgetThinking = TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, _enableThinking, _model.Config.ChatTemplate);
             // A chat with no --max-tokens is open-ended, as a server request without max_tokens: no thinking budget.
             int thinkingBudget = budgetThinking
                 ? TensorSharp.Server.ChatGenerationPipeline.ThinkingBudgetFor(replyAllowance, enableThinking: true,

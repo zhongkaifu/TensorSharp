@@ -877,7 +877,7 @@ namespace TensorSharp.Server
                 CaptureInputMessages(requestTelemetry, renderHistory);
             var cfg = samplingConfig ?? SamplingConfig.Default;
             // A family whose prompt opens the block with thinking off too is budgeted as if asked.
-            bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking);
+            bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking, model.Config.ChatTemplate);
             // A request with no output limit (none of its own, none on the host) has no thinking budget either: its limit is
             // the context window, and a budget of three quarters of that is no budget a turn should be held to.
             bool openEnded = TensorSharp.Server.Hosting.ServerHostingOptions.IsUnbounded(maxTokens);
@@ -3746,9 +3746,10 @@ namespace TensorSharp.Server
         }
 
         /// <summary>True when the thinking budget applies to this request: thinking was asked
-        /// for, or the family's prompt opens the block regardless (GLM-5.3-Flash).</summary>
-        internal static bool ReasonsWhetherAsked(string architecture, bool enableThinking)
-            => enableThinking || ChatProtocolRegistry.For(architecture)?.PromptAlwaysOpensThinking == true;
+        /// for, or the family's prompt opens the block regardless (GLM-5.3-Flash), or this
+        /// checkpoint's <paramref name="chatTemplate"/> does (Qwen3's Thinking releases).</summary>
+        internal static bool ReasonsWhetherAsked(string architecture, bool enableThinking, string chatTemplate = null)
+            => enableThinking || ChatProtocolRegistry.For(architecture)?.ReasonsUnasked(chatTemplate) == true;
 
         /// <summary>
         /// Find the length of the longest prefix of the byte buffer that forms valid UTF-8.

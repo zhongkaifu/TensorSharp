@@ -14,7 +14,7 @@ Adventists AI 的 Sophon-Realtime-4B-Flash 用中文和英文进行语音对话�
 
 | 属性 | 值 |
 |---|---|
-| GGUF 架构 | `qwen3`（thinker）。其他稠密 Qwen3 文本模型也用同一个类加载 |
+| GGUF 架构 | `qwen3`（thinker）。其他稠密 Qwen3 文本模型也用同一个类加载，按文件写明的位置缩放（linear 或 YaRN）和模板的思考方式（混合、Instruct 或 Thinking）运行 |
 | 模型类 | 共享解码运行时上的 `Qwen3Model`；ear、talker、编码预测器与编解码器位于 [`TensorSharp.Models/Models/Sophon/`](../../TensorSharp.Models/Models/Sophon/) |
 | 输入 | 文本；语音：在 `/v1/realtime` 上为实时流，在其他路由上为 WAV、MP3 或 Ogg Vorbis 片段 |
 | 输出 | 文本；24 kHz 语音 |

@@ -2213,7 +2213,7 @@ namespace TensorSharp.Cli
                     inputTokens = model.MultimodalInjector.ProcessPromptTokens(history, inputTokens, requestId);
                     result = inference.Generate(inputTokens, turnMaxTokens, sampling ?? SamplingConfig.Greedy,
                         requestId: requestId, mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
-                        promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, enableThinking));
+                        promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, enableThinking, model.Config.ChatTemplate));
                 }
                 finally
                 {
@@ -2374,7 +2374,7 @@ namespace TensorSharp.Cli
                                 || !stopSampler.CheckStopSequences(model.Tokenizer.Decode(streamed)).shouldStop;
                         }, requestId: requestId, mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
                             sharedPrefixTokens: CliSharedPrefix.MatchingLength(sharedPrefix, inputTokens),
-                            promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, reqThinking));
+                            promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, reqThinking, model.Config.ChatTemplate));
                     }
                     finally
                     {
@@ -3446,7 +3446,7 @@ namespace TensorSharp.Cli
                 var result = inference.Generate(inputTokens, maxTokens, cfg, Emit,
                     requestId: requestId, mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
                     sharedPrefixTokens: CliSharedPrefix.MatchingLength(sharedPrefix, inputTokens),
-                    promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, enableThinking),
+                    promptTailCheckpointOptional: !TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(model.Config.Architecture, enableThinking, model.Config.ChatTemplate),
                     stepDriver: speechDriver);
                 if (speechDriver != null)
                 {

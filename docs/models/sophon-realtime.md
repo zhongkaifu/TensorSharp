@@ -16,7 +16,7 @@ It has three parts, which run together on one device:
 
 | Property | Value |
 |---|---|
-| GGUF architecture | `qwen3` (the thinker). Other dense Qwen3 text models load through the same class |
+| GGUF architecture | `qwen3` (the thinker). Other dense Qwen3 text models load through the same class, with the position scaling their file names (linear or YaRN) and the reasoning their template asks for (hybrid, Instruct or Thinking) |
 | Model class | `Qwen3Model` on the shared decoder runtime; ear, talker, predictor and codec in [`TensorSharp.Models/Models/Sophon/`](../../TensorSharp.Models/Models/Sophon/) |
 | Input | text; speech, as a live stream on `/v1/realtime` or a WAV, MP3 or Ogg Vorbis clip on the other routes |
 | Output | text; 24 kHz speech |

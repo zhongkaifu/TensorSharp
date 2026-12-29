@@ -283,6 +283,13 @@ namespace TensorSharp.Runtime
         /// </summary>
         public bool PromptAlwaysOpensThinking { get; init; }
 
+        /// <summary><see cref="PromptAlwaysOpensThinking"/> for a family of which only some checkpoints' templates do, given the
+        /// GGUF's (Qwen3's Thinking releases).</summary>
+        public Func<string?, bool>? TemplateAlwaysOpensThinking { get; init; }
+
+        /// <summary>Whether a checkpoint with this template reasons in every reply, asked or not.</summary>
+        public bool ReasonsUnasked(string? template) => PromptAlwaysOpensThinking || TemplateAlwaysOpensThinking?.Invoke(template) == true;
+
         /// <summary>
         /// Trained single token with which the MODEL opens its reasoning channel
         /// mid-reply, or null when only the prompt ever opens it. With it declared the

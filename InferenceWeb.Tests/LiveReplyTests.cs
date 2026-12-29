@@ -140,11 +140,16 @@ public sealed class LiveReplyTests : IDisposable
             => (tools is { Count: > 0 } ? $"[{string.Join(",", tools.Select(tool => tool.Name))}]" : "") + string.Concat(messages.Select(message => $"{message.Role}:{message.Content};")) + "»";
     }
 
-    private async Task<(ScriptedSpeaker Model, List<ChatStreamUpdate> Updates)> Reply(RealtimeReplyRequest request, string script, string architecture = "qwen3", bool speaks = true)
+    private async Task<(ScriptedSpeaker Model, List<ChatStreamUpdate> Updates)> Reply(RealtimeReplyRequest request, string script, string architecture = "qwen3", bool speaks = true,
+        string template = null)
     {
         ScriptedSpeaker model = null;
-        using var lifecycle = new ModelLifecycleService(NullLogger.Instance,
-            (path, backend, tp, draft) => model = new ScriptedSpeaker(path, architecture) { Script = script, Loaded = speaks });
+        using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) =>
+        {
+            model = new ScriptedSpeaker(path, architecture) { Script = script, Loaded = speaks };
+            model.Config.ChatTemplate = template;
+            return model;
+        });
         lifecycle.LoadModel(_path, null, "cpu");
         using var host = new InferenceEngineHost(lifecycle, NullLogger.Instance)
         {
@@ -154,7 +159,7 @@ public sealed class LiveReplyTests : IDisposable
                 EnablePrefixCaching = false, Speculation = SpeculationOptions.Disabled,
             },
         };
-        var pipeline = new ChatGenerationPipeline(lifecycle, host, new KVCachePromptRenderer(new PlainRenderer()), new InferenceTelemetry(NullLogger.Instance), NullLogger.Instance);
+        var pipeline = new ChatGenerationPipeline(lifecycle, host, new KVCachePromptRenderer(template == null ? new PlainRenderer() : new GgufPromptRenderer()), new InferenceTelemetry(NullLogger.Instance), NullLogger.Instance);
         using var session = new ChatSession();
         var updates = new List<ChatStreamUpdate>();
         using var stop = new CancellationTokenSource(Patience);
@@ -217,6 +222,21 @@ public sealed class LiveReplyTests : IDisposable
         Assert.Equal("Paris", made.Arguments["city"].ToString());
         Assert.True(updates[^1].Done);
         Assert.DoesNotContain(updates, update => update.Piece?.Contains("tool_call") == true);
+    }
+
+    /// <summary>A Thinking checkpoint reasons in a conversation too, where nobody asks it to: its prompt opens the block. None of
+    /// that is said.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReasoningNobodyAskedForIsNotSaid(bool speaks)
+    {
+        const string template = "{%- for message in messages %}{{- message.role + ':' + message.content + ';' }}{%- endfor %}{%- if add_generation_prompt %}{{- '»<think>\\n' }}{%- endif %}";
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("Hello"), Speaks = speaks }, "<think>\nThey greet me.\n</think>\n\nHi there.", template: template);
+        Assert.Equal("user:Hello;»<think>\n", Assert.Single(model.Prompts));
+        Assert.Equal("Hi there.", Words(updates));
+        if (speaks) Assert.Equal("Hi there.", Assert.Single(model.Spoken).Text);
+        Assert.Equal("eos", updates[^1].FinishReason);
     }
 
     [Fact]

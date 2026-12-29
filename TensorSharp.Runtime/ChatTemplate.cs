@@ -1600,6 +1600,40 @@ namespace TensorSharp.Runtime
             };
         }
 
+        /// <summary>
+        /// What a Qwen3 template writes of the reply behind the assistant's header: with thinking on nothing, as the model opens its
+        /// block itself, and with it off an empty block. A Thinking release's template opens the block for the model, whatever the
+        /// request asks for (<c>&lt;|im_start|&gt;assistant\n&lt;think&gt;\n</c>), and some fine-tunes' with thinking on.
+        /// </summary>
+        public static string? Qwen3GenerationSuffix(bool thinking, string? template)
+            => (thinking ? OpensThinkingBlock(template) : AlwaysOpensThinkingBlock(template)) ? "<think>\n"
+                : thinking ? null : "<think>\n\n</think>\n\n";
+
+        /// <summary>Whether a ChatML template's generation prompt can end inside a reasoning block (one it does not close at once).</summary>
+        public static bool OpensThinkingBlock(string? template)
+        {
+            const string open = "<think>";
+            ReadOnlySpan<char> part = GenerationPart(template);
+            for (int at; (at = part.IndexOf(open, StringComparison.Ordinal)) >= 0;)
+            {
+                part = part[(at + open.Length)..];
+                // The template's source has its line breaks as \n in a string, or as they are.
+                if (!part.TrimStart("\\n\r\n ").StartsWith("</think>", StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        /// <summary><see cref="OpensThinkingBlock"/>, with thinking off as well: the template does not ask there.</summary>
+        public static bool AlwaysOpensThinkingBlock(string? template)
+            => OpensThinkingBlock(template) && !GenerationPart(template).Contains("enable_thinking", StringComparison.Ordinal);
+
+        /// <summary>A template's text from where it last asks for a generation prompt.</summary>
+        private static ReadOnlySpan<char> GenerationPart(string? template)
+        {
+            int at = template == null ? -1 : template.LastIndexOf("add_generation_prompt", StringComparison.Ordinal);
+            return at < 0 ? default : template.AsSpan(at);
+        }
+
         private static bool IsQwen35Family(string? architecture)
         {
             // Not Qwen3-VL (qwen3vl, qwen3vlmoe): its templates frame reasoning differently (see its ChatProtocol).
