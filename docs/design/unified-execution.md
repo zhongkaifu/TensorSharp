@@ -1084,6 +1084,31 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   the first cell that it sees and how many from there on, round the ring's end. `DFlashBlockWindow` fills a block's mask and its spans
   by one rule. `RingKeys` stores the keys and values that a verify step projects for the drafter, every sequence's at once. Drafting
   seven tokens for each of 16 requests takes 7.3 ms instead of 10.1, for 8 requests 4.4 instead of 5.6, for one the same 2.6.
+* **Mistral 5's own nodes (`nemochonk`), on ggml_metal and ggml_cuda:** the family's operators are regions of the IR that any executor can
+  run as elementary ops, and that the native builder serves as nodes of TensorSharp's own. `DeltaProduct` is a recurrent layer's mixer
+  from the projections to the gated output: the convolution over the sequence's last rows, then three rank-1 updates of a 128 x 64 state a
+  head and token, the state held in registers while the scan runs. It serves every sequence of a step, a window of drafted tokens keeps
+  its rows instead of a state for each, and `DeltaProductCommit` moves the states past the rows kept. `WideRead` and `WideWrite` are the
+  diagonal read (with its RMS norm) and write of the three residual streams, a write and the read behind it one pass. `IndexPicks`
+  chooses the 2,048 cells of a sparse attention layer (`tsg_delta_product.h`, `tsg_wide_residual.h`, `tsg_metal_prompt_picks.h`).
+  Routed experts without a gate matrix have kernels for few rows and for prompts on both backends (`tsg_metal_few_rows.h`,
+  `tsg_metal_prompt_experts.h`, `tsg_routed_experts.h`). Layouts and masks are the ones above, so batched steps, verify windows,
+  `--tp` and `--layer-split` take the same nodes. `TS_METAL_STEP_KERNELS` and `TS_CUDA_STEP_KERNELS` switch them off by part.
+* **K-quant products of a few rows on ggml_metal:** ggml-metal multiplies one or two rows in F32, more of them in halves, so a verify window
+  and a decode step differ in the fourth digit. `tsg_few_rows.metal` takes a row as two half rows (the rounded values, and what the
+  rounding left, scaled by a power of two), which gives the F32 product to about 1e-7 in tiles of eight rows on the neural
+  accelerators. It takes Q4_K matrices from 3 rows and Q5_K from 2, up to 48, in every family whose rows are RMS-normed, because the
+  halves need a bound on the rows, and routed expert stacks up to 64 rows. 16 rows of a Q5_K matrix [3072, 4608] take 67 us instead of
+  106 (M5 Pro). Somewhere between 48 and 64 rows products in halves become the faster ones.
+* **Prompts with INT8 activations on ggml_metal:** a program may allow it (`GraphProgram.PromptInt8Activations`; Mistral 5 does, and its
+  perplexity over 9,216 and 6,144 tokens stays within 0.1% of llama.cpp's). From 17 rows on, `tsg_int8_rows.metal` rounds the rows once,
+  32 inputs a scale, for every matrix that reads them, and multiplies INT8 by INT8 at 32 TMAC/s where halves reach 16: a Q4_K product
+  runs at 19.5 TMAC/s against ggml-metal's 9.7 to 10.5. `tsg_int8_experts.metal` does the same for expert stacks of IQ1_S to IQ3_S and Q3_K.
+  Decode steps and verify windows keep F32.
+* **Dense products grouped by their rows on ggml_cuda:** ggml-cuda launches a kernel a product, and a product of one row lasts
+  hardly longer than a launch. In programs that ask for it (`GraphProgram.GroupedRowProducts`) the builder joins the products
+  of one or two rows that read the same rows (`tsg_grouped_products.h`), which made a decode step of Mistral 5 7 to 9% faster on an A40.
+  From four rows on ggml-cuda's own kernels are faster and stay.
 * **Attention without a mask, and what surrounds a wide product, on ggml_metal:** a picture or sound tower's flash attention over
   every row was more than half of an encode, because ggml-metal's tensor kernels serve a few head widths alone. `tsg_full_attn`
   takes heads of 64, 72, 80, 96 or 128 columns from 17 rows on: it rounds the keys and values to halves itself, and each simdgroup

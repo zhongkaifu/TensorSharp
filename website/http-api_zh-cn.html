@@ -128,7 +128,7 @@ curl -X POST http://localhost:5000/api/generate \
   <h3 id="reasoning-effort">推理强度（reasoning effort）</h3>
   <p>所有聊天端点都接受推理强度级别 —— <code>/api/chat</code>、<code>/api/chat/ollama</code> 与 <code>/v1/chat/completions</code> 上为 <code>reasoning_effort</code>，<code>/v1/responses</code> 上为 <code>reasoning.effort</code> —— 取值 <code>low</code>、<code>medium</code>、<code>high</code> 或 <code>xhigh</code>。不指定级别的请求与以前完全相同。级别的作用取决于模型：</p>
   <ul>
-    <li><strong>聊天模板会读取级别的模型</strong>（GPT-OSS、Qwen3.8-27B、Qwen4、GLM-5.3 Flash、Inkling 2、Muse Spark / Glimmer、MiniMax-M3）：级别按模型训练时的方式渲染进提示词。模板渲染结果相同的级别视为同一级：Qwen4 提供 low / high / xhigh，GLM-5.3 Flash 提供 low / high / xhigh（Max）。</li>
+    <li><strong>聊天模板会读取级别的模型</strong>（GPT-OSS、Qwen3.8-27B、Qwen4、GLM-5.3 Flash、Inkling 2、Muse Spark / Glimmer、MiniMax-M3、Mistral 5）：级别按模型训练时的方式渲染进提示词。模板渲染结果相同的级别视为同一级：Qwen4 提供 low / high / xhigh，GLM-5.3 Flash 提供 low / high / xhigh（Max），Mistral 5 提供 low / high（默认）/ xhigh（max）。</li>
     <li><strong>提示词不读取级别、但用训练过的 token 结束推理的模型</strong>（Qwen 3.5 / 3.6、Gemma 4、DeepSeek-V4.1、LFM3、Nemotron-H 等）：<code>low</code> 在 1,024 个 token、<code>medium</code> 在 4,096 个 token 处写出该 token 结束推理并让模型作答；<code>high</code> 与 <code>xhigh</code> 不设上限。</li>
     <li>其他模型：级别不起作用。</li>
   </ul>
@@ -292,13 +292,13 @@ print(message.stop_reason, [block.type for block in message.content])   # tool_u
 }</code></pre>
   <p>续接循环：把助手的 <code>tool_calls</code> 与一条携带函数结果的 <code>{"role": "tool", "tool_call_id": "...", "content": "..."}</code> 消息追加进去，再次调用该端点。（Ollama 端点使用同样的流程，配以一条 <code>role: "tool"</code> 消息。）</p>
 
-  <h3 id="tool-choice">要求 Qwen4 或 LFM3 调用函数</h3>
-  <p>在 <code>/v1/chat/completions</code> 请求中加入 <code>"tool_choice": "required"</code>，即可要求模型调用已声明的函数之一。使用 Qwen4 聊天模板或 LFM3 时，若只允许调用上例中的 <code>get_weather</code>，可在请求中加入以下字段。</p>
+  <h3 id="tool-choice">要求模型调用函数</h3>
+  <p>在 <code>/v1/chat/completions</code> 请求中加入 <code>"tool_choice": "required"</code>，即可要求模型调用已声明的函数之一。DeepSeek V4.1、MiniMax-M3、LFM3、Mistral 5 以及使用 Qwen4 聊天模板的模型以语法约束保证这一点。在这些模型上，若只允许调用上例中的 <code>get_weather</code>，可在请求中加入以下字段。</p>
   <pre data-lang="json"><code>{
   "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
   "parallel_tool_calls": false
 }</code></pre>
-  <p>XML 语法约束从首个 token 开始生效，开启思考时则在 <code>&lt;/think&gt;</code> 之后生效。<a href="#anthropic">Messages API</a> 的 <code>any</code> 和 <code>tool</code> 分别对应必调和指定函数。此约束不适用于 <code>auto</code>、<code>none</code>、Qwen 3.8 Flash Next 或更早的 Qwen 模板。必调或指定函数与 <code>response_format</code> 同时使用会返回 HTTP 400。</p>
+  <p>语法约束从首个 token 开始生效，模型先推理时则在推理结束后生效（Mistral 5 总是先推理）。<a href="#anthropic">Messages API</a> 的 <code>any</code> 和 <code>tool</code> 分别对应必调和指定函数。此约束不适用于 <code>auto</code>、<code>none</code>、Qwen 3.8 Flash Next 或更早的 Qwen 模板。必调或指定函数与 <code>response_format</code> 同时使用会返回 HTTP 400。</p>
 
   <h2 id="skills">4 · 通过 HTTP 使用 Agent Skills</h2>
   <p><a href="features_zh-cn.html#skills">Agent Skill（智能体技能）</a>是一个面向模型的说明文件夹——一份 <code>SKILL.md</code>，外加它引用的脚本、参考文档与素材——服务端只在任务需要时才加载它。所有聊天接口 —— <code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/messages</code>、兼容 Ollama 的 <code>/api/chat/ollama</code>，以及 Web UI 的 <code>/api/chat</code> —— 都接受同样的两个可选字段：</p>
@@ -428,7 +428,7 @@ curl -X DELETE http://localhost:5000/api/skills/pdf   # {"removed":true}</code><
     },
     "max_tokens": 120
   }'</code></pre>
-  <div class="callout warn"><div class="ic">⚠️</div><p><code>json_schema</code> 不能与调用方的 <code>tools</code> 同时使用。<code>think</code> 同样会被拒绝，但语法能等推理结束后再生效的家族除外——Gemma 4、Qwen 3.8 Flash Next、GPT-OSS、Muse-Glimmer、Muse Spark、DeepSeek V4.1、<code>glm5next</code> 与 Nemotron-H——在这些家族上语法从推理结束处开始约束。它可以与 <code>skills</code> 组合，但选中技能正文会被内联，而且该请求不会提供任何内置技能 / 代码工具，因为 schema 约束下无法生成调用标记。无效 schema 返回 HTTP <code>400</code>；校验失败的输出返回 HTTP <code>422</code>。</p></div>
+  <div class="callout warn"><div class="ic">⚠️</div><p><code>json_schema</code> 不能与调用方的 <code>tools</code> 同时使用。<code>think</code> 同样会被拒绝，但语法能等推理结束后再生效的家族除外——Gemma 4、Qwen 3.8 Flash Next、GPT-OSS、Muse-Glimmer、Muse Spark、DeepSeek V4.1、<code>glm5next</code>、Nemotron-H 与 Mistral 5——在这些家族上语法从推理结束处开始约束。它可以与 <code>skills</code> 组合，但选中技能正文会被内联，而且该请求不会提供任何内置技能 / 代码工具，因为 schema 约束下无法生成调用标记。无效 schema 返回 HTTP <code>400</code>；校验失败的输出返回 HTTP <code>422</code>。</p></div>
 
   <h2 id="knowledge">个人知识库 API</h2>
   <p>独立服务器设置 <code>TS_KNOWLEDGE_DIRECTORY</code> 后启用 <code>/api/knowledge</code>：<code>GET/POST /collections</code>、<code>DELETE /collections/{id}</code>、文档列表/上传/删除/重新索引与版本化原文件下载，以及 <code>POST /search</code> 和 <code>POST /read</code>。上传每请求一个 multipart 文件；搜索/读取显式传入 <code>collectionIds</code>。TensorAgent 的重命名、聊天导入和预览扩展不代表独立宿主提供同样端点。</p>

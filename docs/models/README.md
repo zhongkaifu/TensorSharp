@@ -41,6 +41,7 @@ Media in the input column is content the model receives; the output column disti
 | [GPT OSS](gptoss.md) | Text | Text | Implemented: thinking mode and tools. Speculation uses n-gram drafts or the separate gpt-oss-20b DFlash block drafter; check the card for backend and cache requirements. |
 | [Nemotron-H / Omni](nemotron.md) | Text; image on Omni; conditional audio | Text | Conditional: audio needs a Parakeet companion absent from public GGUFs. Speculation uses n-gram drafts, the Nemotron 3.5 MTP head or the Lightning DFlash / DSpark block drafters. |
 | [Mistral 3](mistral3.md) | Text, image | Text | Unsupported: explicit thinking mode and tools. Check the named checkpoint/backend coverage. |
+| [Mistral 5](mistral5.md) | Text, image | Text | Implemented: reasoning (always on; low, high or xhigh) and tools. Speculation uses the MTP head, a DFlash2 drafter or n-gram drafts. The published checkpoint ran on Metal, CUDA and Vulkan; MLX and the CPU backends ran synthetic ones only. |
 | [Hunyuan Dense](hunyuan-dense.md) | Text | Text | Text only, no tools. Tensor parallelism, layer split and hybrid placement have simulated-device checks. |
 | [Inkling 2 Mini](inkling2.md) | Text, image with projector | Text | Single-device looped MoE with reasoning and tools. Optional DSpark or DFlash2 drafter. |
 | [Raon-1 nano](raon.md) | Text | Text | Implemented: whole-forward graphs on `cpu` and the GGML backends, on one device or `--layer-split N` stages; Q8_0 checked against Transformers on `ggml_cuda`, `ggml_cpu` and `cpu`. |

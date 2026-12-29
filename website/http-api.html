@@ -128,7 +128,7 @@ curl -X POST http://localhost:5000/api/generate \
   <h3 id="reasoning-effort">Reasoning effort</h3>
   <p>Every chat endpoint also takes a reasoning-effort level — <code>reasoning_effort</code> on <code>/api/chat</code>, <code>/api/chat/ollama</code> and <code>/v1/chat/completions</code>, <code>reasoning.effort</code> on <code>/v1/responses</code> — one of <code>low</code>, <code>medium</code>, <code>high</code> or <code>xhigh</code>. A request that names none runs exactly as before. What a level does depends on the model:</p>
   <ul>
-    <li><strong>Its chat template reads the level</strong> (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, Inkling 2, Muse Spark / Glimmer, MiniMax-M3): the level is rendered into the prompt, as the model was trained to see it. Levels the template renders the same way are one level: Qwen4 offers low / high / xhigh, GLM-5.3 Flash low / high / xhigh (Max).</li>
+    <li><strong>Its chat template reads the level</strong> (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, Inkling 2, Muse Spark / Glimmer, MiniMax-M3, Mistral 5): the level is rendered into the prompt, as the model was trained to see it. Levels the template renders the same way are one level: Qwen4 offers low / high / xhigh, GLM-5.3 Flash low / high / xhigh (Max), Mistral 5 low / high (its default) / xhigh (max).</li>
     <li><strong>Its prompt ignores the level, but it closes its reasoning with a trained token</strong> (Qwen 3.5 / 3.6, Gemma 4, DeepSeek-V4.1, LFM3, Nemotron-H, ...): <code>low</code> ends the reasoning at 1,024 tokens and <code>medium</code> at 4,096, by writing that token and letting the model answer; <code>high</code> and <code>xhigh</code> add no limit.</li>
     <li>Any other model: the level changes nothing.</li>
   </ul>
@@ -292,13 +292,13 @@ print(message.stop_reason, [block.type for block in message.content])   # tool_u
 }</code></pre>
   <p>Continue the loop by appending the assistant <code>tool_calls</code> plus a <code>{"role": "tool", "tool_call_id": "...", "content": "..."}</code> message with the function result, then calling the endpoint again. (The Ollama endpoint uses the same flow with a <code>role: "tool"</code> message.)</p>
 
-  <h3 id="tool-choice">Require a function call on Qwen4 or LFM3</h3>
-  <p>On <code>/v1/chat/completions</code>, set <code>"tool_choice": "required"</code> to require a call to one of the declared functions. To restrict calls to the example’s <code>get_weather</code> function, add these fields to a request using the Qwen4 chat template or LFM3.</p>
+  <h3 id="tool-choice">Require a function call</h3>
+  <p>On <code>/v1/chat/completions</code>, set <code>"tool_choice": "required"</code> to require a call to one of the declared functions. DeepSeek V4.1, MiniMax-M3, LFM3, Mistral 5 and models with the Qwen4 chat template enforce it with a grammar. To restrict calls to the example’s <code>get_weather</code> function, add these fields to a request for one of them.</p>
   <pre data-lang="json"><code>{
   "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
   "parallel_tool_calls": false
 }</code></pre>
-  <p>The XML grammar applies from the first token, or after <code>&lt;/think&gt;</code> when thinking is enabled. The <a href="#anthropic">Messages API</a> maps <code>any</code> and <code>tool</code> to required and named calls respectively. This constraint does not apply to <code>auto</code>, <code>none</code>, Qwen 3.8 Flash Next or earlier Qwen templates. Combining a required or named call with <code>response_format</code> returns HTTP 400.</p>
+  <p>The grammar applies from the first token, or once the reasoning ends (Mistral 5 always reasons first). The <a href="#anthropic">Messages API</a> maps <code>any</code> and <code>tool</code> to required and named calls respectively. This constraint does not apply to <code>auto</code>, <code>none</code>, Qwen 3.8 Flash Next or earlier Qwen templates. Combining a required or named call with <code>response_format</code> returns HTTP 400.</p>
 
   <h2 id="skills">4 · Agent Skills over HTTP</h2>
   <p>An <a href="features.html#skills">Agent Skill</a> is a folder of model-facing instructions — a <code>SKILL.md</code> plus the scripts, reference documents and assets it refers to — that the server loads only when a task needs it. Every chat surface — <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code>, the Ollama-compatible <code>/api/chat/ollama</code>, and the Web UI's <code>/api/chat</code> — takes the same two optional fields:</p>
@@ -428,7 +428,7 @@ curl -X DELETE http://localhost:5000/api/skills/pdf   # {"removed":true}</code><
     },
     "max_tokens": 120
   }'</code></pre>
-  <div class="callout warn"><div class="ic">⚠️</div><p><code>json_schema</code> cannot be combined with caller <code>tools</code>. <code>think</code> is refused too, except on families whose reasoning the grammar can wait out — Gemma 4, Qwen 3.8 Flash Next, GPT-OSS, Muse-Glimmer, Muse Spark, DeepSeek V4.1, <code>glm5next</code> and Nemotron-H — where the grammar starts once the reasoning ends. It can be combined with <code>skills</code>, but the selected skill bodies are inlined and all built-in skill/code tools are suppressed for that request because schema-constrained output cannot emit their call markup. Invalid schemas return HTTP <code>400</code>; outputs that fail validation return HTTP <code>422</code>.</p></div>
+  <div class="callout warn"><div class="ic">⚠️</div><p><code>json_schema</code> cannot be combined with caller <code>tools</code>. <code>think</code> is refused too, except on families whose reasoning the grammar can wait out — Gemma 4, Qwen 3.8 Flash Next, GPT-OSS, Muse-Glimmer, Muse Spark, DeepSeek V4.1, <code>glm5next</code>, Nemotron-H and Mistral 5 — where the grammar starts once the reasoning ends. It can be combined with <code>skills</code>, but the selected skill bodies are inlined and all built-in skill/code tools are suppressed for that request because schema-constrained output cannot emit their call markup. Invalid schemas return HTTP <code>400</code>; outputs that fail validation return HTTP <code>422</code>.</p></div>
 
   <h2 id="knowledge">Personal knowledge API</h2>
   <p>Setting <code>TS_KNOWLEDGE_DIRECTORY</code> on the standalone server enables <code>/api/knowledge</code>: <code>GET/POST /collections</code>, <code>DELETE /collections/{id}</code>, document listing/upload/deletion/reindexing and versioned original downloads, plus <code>POST /search</code> and <code>POST /read</code>. Upload one multipart file per request; search/read require explicit <code>collectionIds</code>. TensorAgent rename, chat-import and preview extensions do not imply equivalent standalone routes.</p>

@@ -30,6 +30,7 @@
 | Nemotron 3.5 | Nemotron-3.5-Lightning-30B-A3B（23 Mamba-2 + 23 MoE + 6 注意力的混合架构） | [unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF](https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF)，例如 `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MXFP4_MOE.gguf`（MoE 专家为 MXFP4，约 17 GB）；`general.architecture` = `nemotron_h_moe`。更小 / 其他量化见 [ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF](https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF)（BF16/Q4_0/Q8_0 与独立的 MTP GGUF）。TensorSharp 在这个主干上用 n-gram 草稿、它的 MTP 头（主干内的 NextN 块，或通过 `--draft-model` 加载的 MTP GGUF），以及 ggml-org 仓库中的 DFlash 与 DSpark 块级草稿器（`dflash-` / `dspark-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4.gguf`，通过 `--draft-model` 加载）做投机解码。在一张 A40 上的 Lightning Q4_0 实测：`ggml_cuda` 上 MTP 头的草稿接受率为 64.5-85.7%，decode 为 1.12-1.24 倍；DSpark 在 `ggml_cuda` 上为普通解码的 0.85-1.52 倍，在 `cuda` 上为 1.03-1.58 倍，DFlash 为 0.74-1.22 倍（见 [nemotron_zh-cn.md](docs/models/nemotron_zh-cn.md#块级草稿器dflash--dspark)） |
 | Nemotron 3.5 | DSpark 投机 drafter，第三方导出——**未测试** | [magnitudedev/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark-GGUF](https://huggingface.co/magnitudedev/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark-GGUF)（官方 DSpark 模块的 llama.cpp DFlash 导出版）。未在 TensorSharp 上验证；已验证的 DSpark drafter 是上一行 ggml-org 的 `dspark-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4.gguf` |
 | Mistral 3 | Mistral-Small-3.1-24B-Instruct | [bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF](https://huggingface.co/bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF)，Pixtral 投影器 `mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf` |
+| Mistral 5 | NemoChonk-Nano-95B-A7B-Preview（混合 MoE，7B 激活，支持图像） | [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/230bd63684ec5070de38c6feecec8ce2767de429)，修订 `230bd636`：`NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf`（26.8 GB，即 [`config/mistral-5-nano.json`](config/mistral-5-nano.json) 与 [`config/mistral-5-nano-cuda.json`](config/mistral-5-nano-cuda.json) 使用的文件）、UD-IQ3_XXS（41.4 GB）或 `UD-Q4_K_XL/`（两个分片共 53.4 GB）；图像输入用 `mmproj-BF16.gguf`；MTP 头为 `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`（3.5 GB）。DFlash2 草稿器：[tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2/tree/9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6)（1.1 GB，`model.safetensors` 及其 `config.json`）。许可证并非开源许可证，见 [Mistral 5 卡片](docs/models/mistral5_zh-cn.md#许可证) |
 | Hunyuan Dense | 腾讯稠密 Hunyuan 检查点（`hunyuan-dense`） | 任何 `general.architecture` 为 `hunyuan-dense` 的 GGUF 均可加载，例如 Hy-MT2 系列（参考对话模板取自 `tencent/Hy-MT2-1.8B`）。仅文本（多 GPU 由共享解码运行时提供），没有投影器也没有草稿模型。见 [hunyuan-dense](docs/models/hunyuan-dense_zh-cn.md) |
 | Raon-1 nano | KRAFTON Raon-1 nano 3.1B（mHC + PLE + RDA/MLA 混合，`raon1nano`） | [KRAFTON/Raon-1-nano-gguf](https://huggingface.co/KRAFTON/Raon-1-nano-gguf/tree/67d566c2064079b67d0623c5a4acb981e13475cb)（修订 `67d566c2`）— `raon-1-nano-Q8_0.gguf`（3.39 GB，对照测试所用文件）；另有 Q4_K_M、Q6_K、F16。`*_MTP` 文件可加载，但其 NextN 块不运行。仅文本。可使用单设备，或在 `ggml_cuda` 与 `ggml_vulkan` 上按层切分。见 [raon](docs/models/raon_zh-cn.md) |
 | LFM3 | LFM3-1.7B（短卷积 + 注意力混合；推理、工具调用） | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/tree/cd0c74c575b5c416f3011b5b4c298077f26ca8c2)，版本 `cd0c74c5` —— `LFM3-1.7B-Q4_K_M.gguf`（1.10 GB，即 [`config/lfm3-1.7b.json`](config/lfm3-1.7b.json) 的文件）；另有 Q5_K_M、Q6_K、Q8_0、BF16、F16、量化感知的 `QAD-Q4_0` 与 `NVFP4`（仅 FFN 权重，用于 Blackwell：[`config/lfm3-1.7b-nvfp4.json`](config/lfm3-1.7b-nvfp4.json)；其 FP4 张量核路径已在 sm_120 GPU 上运行）。`general.architecture` = `lfm3`；没有投影器，没有草稿模型。见 [lfm3](docs/models/lfm3_zh-cn.md) |
@@ -273,6 +274,18 @@ hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mmproj-
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf --mmproj models/mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --input prompt.txt --max-tokens 300 --backend ggml_cuda
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf --mmproj models/mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --backend ggml_cuda
 ```
+
+**Mistral 5**（混合 MoE，文本 + 图像）：
+
+```bash
+hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf mmproj-BF16.gguf --revision 230bd63684ec5070de38c6feecec8ce2767de429 --local-dir models/nemochonk-nano-95b-a7b
+hf download tlwu/NemoChonk-Nano-95B-A7B-DFlash2 model.safetensors config.json --revision 9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6 --local-dir models/nemochonk-dflash2-tlwu
+
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/mistral-5-nano.json --image photo.png --input prompt.txt
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/mistral-5-nano.json
+```
+
+配置文件会自行下载同样固定版本的文件：`mistral-5-nano.json` 面向 48 GB 内存的 Mac，使用 DFlash2 草稿器；`mistral-5-nano-cuda.json` 面向单张 48 GB NVIDIA GPU，使用模型自己的 MTP 头。该模型总是先推理再回答。更大的文件、多 GPU、速度与许可证见 [mistral5](docs/models/mistral5_zh-cn.md)。
 
 **DiffusionGemma**（块文本扩散，文本 + 图像输入）：
 

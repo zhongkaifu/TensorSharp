@@ -254,6 +254,16 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/mistralai_Mistral-
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf \
     --mmproj models/mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --backend ggml_cuda</code></pre>
 
+  <h3 id="mistral5">Mistral 5 Nano（混合架构 MoE；文本 + 图像、推理、工具、MTP 或 DFlash2 起草）</h3>
+  <p><strong>Mistral 5 Nano Preview</strong>（<a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview" target="_blank" rel="noopener">NemoChonk-Nano-95B-A7B-Preview</a>，GGUF 架构 <code>nemochonk</code>）共有 95B 参数，每个 token 约使用 7B。40 个块中有 32 个是带循环状态的线性注意力，8 个是稀疏注意力，512 个专家在潜空间中工作。它在共享解码运行时上支持所有后端；<code>ggml_metal</code> 与 <code>ggml_cuda</code> 有专用内核。</p>
+  <pre data-lang="bash"><code># 48 GB 内存的 Apple Silicon：UD-IQ2_XXS、投影器和 DFlash2 草稿模型（31.3 GB）
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/mistral-5-nano.json
+
+# 单张 48 GB 的 NVIDIA GPU：UD-IQ2_XXS、投影器和 MTP 头（33.7 GB）
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/mistral-5-nano-cuda.json</code></pre>
+  <p>两个预设（<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/mistral-5-nano.json">Metal</a>、<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/mistral-5-nano-cuda.json">CUDA</a>）按 revision 与 SHA-256 固定下载，并设置了发布方推荐的采样参数。<code>--mmproj none</code> 不加载投影器，<code>--no-spec</code> 不加载草稿模型。更大的文件可以用 <code>--tp 2</code> 或 <code>--layer-split 2</code> 分布在两张 GPU 上，或把部分层的专家放在系统内存。模型始终会推理，强度由 <code>reasoning_effort</code> 的 <code>low</code>、<code>high</code>（默认）或 <code>xhigh</code> 决定。</p>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/mistral5_zh-cn.md">模型卡片</a>列出了实测速度、与 llama.cpp 和 Splash 的对比，以及未测试的内容。权重采用的不是开源许可证：部署前请阅读<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/mistral5_zh-cn.md#许可证">附加条件</a>。</p>
+
   <h3 id="muse-glimmer">Muse-Glimmer（文本 + 图像、思维链、工具、DFlash 起草）</h3>
   <pre data-lang="bash"><code>hf download unsloth/Muse-Glimmer-30B-GGUF Muse-Glimmer-30B-UD-IQ2_XXS.gguf --local-dir models
 hf download unsloth/Muse-Glimmer-30B-GGUF mmproj-Muse-Glimmer-30B-Q8_0.gguf --local-dir models
@@ -347,6 +357,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
       <tr><td>Qwen 3.8 Flash Next</td><td>图像 · 视频</td><td>Qwen3.5-VL 视觉塔，使用 (T,H,W) IMRoPE 位置；支持多图提示与多轮图像会话；跨轮 KV 复用止于第一个图像或视频片段。视频以 OpenAI <code>video_url</code> 内容部分传入（base64 MP4 / WebM / MOV），采样为带时间的帧——每个部分可设 <code>fps</code> 与 <code>max_frames</code>，默认取 <code>VIDEO_SAMPLE_FPS</code> / <code>VIDEO_MAX_FRAMES</code>，否则为 1 fps、16 帧——并按 Qwen-VL 的时间 patch 布局排列。投影器：<code>mmproj-BF16.gguf</code>（同仓库）。</td></tr>
       <tr><td>GLM 5.x（5.3-Flash）</td><td>图像</td><td>GLM-OCR ViT，以 Qwen-VL 图视觉塔变体的形式在模型自己的执行器上运行，覆盖每个后端；投影后的行替换 <code>&lt;|image|&gt;</code> 占位行。支持多图与多轮图像会话。投影器：<code>mmproj-BF16.gguf</code>（同仓库）。GLM-5.2 与 GLM-5.3（<code>glm-dsa</code>）均仅文本：GLM-5.3 仓库在任何量化下都未发布 mmproj，且给 <code>glm-dsa</code> 传入 <code>--mmproj</code> 只会被忽略、不会报错，因此仍是一次纯文本运行。只有 <code>glm5next</code> 接受投影器。</td></tr>
       <tr><td>Mistral 3</td><td>图像</td><td>Pixtral 视觉编码器。投影器：<code>mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf</code>。</td></tr>
+      <tr><td>Mistral 5</td><td>图像</td><td>Pixtral 风格的视觉塔，在模型自己的执行器上运行，支持所有后端。图片长边最多缩放到 1,540 像素；每 28 x 28 像素占一个 token，每行再加一个。投影器：<code>mmproj-BF16.gguf</code>（同一仓库）。</td></tr>
       <tr><td>Muse-Glimmer 1.0 / 1.5</td><td>图像 · 视频（1.5）</td><td>两个版本的投影器不同。1.5 用带时间信息的帧对处理视频。</td></tr>
       <tr><td>Muse Spark</td><td>图像</td><td>共享的 Muse-Glimmer 视觉编码器，配合该发布自带的 <code>mmproj-Q8_0.gguf</code>（仓库根目录）。它的投影器类型是 <code>muse-glimmer</code>，但 8192 宽的输出必须与 Spark 解码器匹配，因此 Muse-Glimmer-30B 的投影器会被拒绝。图像以 OpenAI <code>image_url</code> 内容部分或 CLI 的 <code>--image</code> 传入；投影器里带有音频塔也不会启用音频。</td></tr>
       <tr><td>MiniMax-M3.1</td><td>图像 · 视频（抽样帧）</td><td>32 块 ViT、投影器与 2×2 patch 合并来自 <code>clip.projector_type = minimax_m3</code> 的 mmproj，需从 Hugging Face 发布版转换（目前没有公开发布），通过 <code>--mmproj</code> 传入。每张图 4 到 576 个 token，最多相当于 672×672 像素；图像行在原生执行器内替换占位符。<code>video_url</code> 部分会被抽成带时间的帧走图像路径（未在真实模型上测量）。拒绝音频：该发布没有音频塔。</td></tr>
@@ -358,7 +369,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
   <p>通过 <a href="cli_zh-cn.html#examples">CLI</a>（<code>--image</code>、<code>--video</code>、<code>--audio</code>、<code>--pdf</code>）、<a href="server_zh-cn.html#webui">Web UI</a> 上传，或 <a href="http-api_zh-cn.html">HTTP API</a>（Ollama 用 base64 <code>images</code> 数组，OpenAI 用 <code>image_url</code> data URI）发送文件。数字版 PDF 会提取完整文本层并内联到提示中；扫描版 PDF 会转换为页面图像，需要支持视觉的模型。CLI 的 <code>--pdf</code> 仅用于一次性模式；CLI 与 Web UI 上传都由 <code>TS_PDF_MAX_PAGES</code> 限制页数（默认读取全部页）。</p>
 
   <h2 id="thinking">思考 / 推理模式</h2>
-  <p>具备思考能力的模型（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Gemma 4、GPT OSS、Nemotron-H、DeepSeek V4.1、GLM 5.x、Muse-Glimmer、Muse Spark、MiniMax-M3.1）会在最终答案前产生结构化的思维链。思考内容与可见回复分离，便于客户端显示或隐藏。</p>
+  <p>具备思考能力的模型（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Gemma 4、GPT OSS、Nemotron-H、DeepSeek V4.1、GLM 5.x、Muse-Glimmer、Muse Spark、MiniMax-M3.1、Mistral 5）会在最终答案前产生结构化的思维链。思考内容与可见回复分离，便于客户端显示或隐藏。</p>
   <ul>
     <li><strong>Qwen 3.5/3.6 / Nemotron-H</strong> —— <code>&lt;think&gt;…&lt;/think&gt;</code> 标签。关闭思考时，Nemotron-H Reasoning-128K 有时会在已闭合的 <code>&lt;think&gt;&lt;/think&gt;</code> 之后继续推理并自己写出 <code>&lt;/think&gt;</code>。若它从回复的前 2,048 个字符之内开始，这段文本会作为推理上报，而不是作为答案；更晚出现的闭合被当作答案文本，推理和字面的 <code>&lt;/think&gt;</code> 因此留在答案中，这是已知限制（<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/nemotron_zh-cn.md#12-输出解析器与聊天模板">详情</a>）。</li>
     <li><strong>Qwen 3.8 Flash Next</strong> —— 同样是 <code>&lt;think&gt;…&lt;/think&gt;</code> 标签，开关方式也相同：关闭思考时，发布的模板会渲染一个已闭合的空 <code>&lt;think&gt;&lt;/think&gt;</code> 块。</li>
@@ -369,6 +380,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
     <li><strong>Muse-Glimmer</strong> —— 聊天模板输出的 <code>assistant to=self</code> 推理通道。</li>
     <li><strong>Muse Spark</strong> —— 同一套通道协议：在 <code>assistant to=self</code> 消息里推理，在 <code>assistant to=user</code> 中作答。模板还会渲染推理等级（low / medium / high / xhigh）。</li>
     <li><strong>MiniMax-M3.1</strong> —— <code>&lt;mm:think&gt;…&lt;/mm:think&gt;</code>，自适应：模板没有开关，由模型逐轮决定；<code>"think": true</code> 会在提示中打开该块，推理无法关闭。<code>reasoning_effort</code>（low / medium / high）渲染为 <code>&lt;effort&gt;</code>。</li>
+    <li><strong>Mistral 5</strong> —— <code>[THINK]…[/THINK]</code>，始终开启。<code>reasoning_effort</code> 把级别写入提示：<code>low</code>、<code>high</code>（默认）或 <code>xhigh</code>（发布方称为 <code>max</code>）。关闭思考的请求按 <code>low</code> 运行。</li>
     <li><strong>DiffusionGemma</strong> —— 不通过提示开启：提示词始终以关闭思考的方式渲染。模型自发写出的思考块会被解析出来，只有在 <code>"think": true</code> 时才作为推理内容返回。</li>
   </ul>
   <p>通过 <code>--think</code>（CLI）、<code>"think": true</code>（Ollama API / Web UI）或浏览器中的思考开关启用。响应会单独暴露推理 —— 例如 Ollama 聊天响应中的 <code>message.thinking</code>。</p>
@@ -381,6 +393,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
     <li><strong>Gemma 4</strong> —— <code>&lt;|tool_call&gt;call:function_name{args}&lt;tool_call|&gt;</code></li>
     <li><strong>GPT OSS (Harmony)</strong> —— 工具以 TypeScript 命名空间声明；调用在 commentary 通道发出。</li>
     <li><strong>MiniMax-M3.1</strong> —— 命名空间 XML：<code>]&lt;]minimax[&gt;[&lt;tool_call&gt;</code> 内每次调用一个 <code>&lt;invoke name="…"&gt;</code>，每个参数一个元素，按声明的 schema 推断类型。在 <code>/v1/chat/completions</code> 上，<code>tool_choice</code> 为 <code>required</code> 或指定函数时在 <code>&lt;/mm:think&gt;</code> 之后由语法强制，<code>parallel_tool_calls: false</code> 只允许一次调用。</li>
+    <li><strong>Mistral 5</strong> —— <code>[TOOL_CALLS]NAME[ARGS]{…}</code>，并行调用依次排列。在 Chat Completions 与 Anthropic Messages 上，<code>tool_choice</code> 为 <code>required</code> 或指定函数时在 <code>[/THINK]</code> 之后由语法强制；为 <code>auto</code> 时，模型一开始写调用，语法就接管。</li>
     <li><strong>DeepSeek V4.1</strong> —— <em>带空格的</em> DSML（<code>&lt;｜DSML｜ calls&gt;</code>），不是已移除的 DeepSeek V4 的无空格格式。在 <code>/v1/chat/completions</code> 上，请求级语法在 token 层面强制约束声明的工具：<code>tool_choice</code> 的 auto / required / none / 指定函数，以及 <code>parallel_tool_calls: false</code> 都会被遵守；不支持的 schema 断言在生成前以 HTTP 400 拒绝。</li>
     <li><strong>GLM 5.x</strong> —— 逐参数标签的 XML：<code>&lt;tool_call&gt;NAME&lt;arg_key&gt;k&lt;/arg_key&gt;&lt;arg_value&gt;v&lt;/arg_value&gt;…&lt;/tool_call&gt;</code>。函数名以裸文本紧跟在开标签之后，每个参数自成一组键值对；模板里用 <code>tojson</code> 渲染过的值会被解析回数字、数组与对象。</li>
     <li><strong>Muse-Glimmer</strong> —— 聊天模板声明的 ATEM XML 标记；解析器会把调用提取成同样的结构化 <code>tool_calls</code>。</li>

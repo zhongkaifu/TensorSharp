@@ -41,6 +41,7 @@
 | [GPT OSS](gptoss_zh-cn.md) | 文本 | 文本 | 已实现：显式思考模式与工具。投机解码使用 n-gram 草稿或独立的 gpt-oss-20b DFlash 块级草稿器；后端与缓存要求见卡片。 |
 | [Nemotron-H / Omni](nemotron_zh-cn.md) | 文本；Omni 图像；有条件的音频 | 文本 | 条件支持：音频需要公开 GGUF 未附带的 Parakeet 伴随文件。投机解码使用 n-gram 草稿、Nemotron 3.5 MTP 头或 Lightning 的 DFlash / DSpark 块级草稿器。 |
 | [Mistral 3](mistral3_zh-cn.md) | 文本、图像 | 文本 | 不支持：显式思考模式与工具。验证范围以具体检查点与后端为准。 |
+| [Mistral 5](mistral5_zh-cn.md) | 文本、图像 | 文本 | 已实现：推理（始终开启；low、high 或 xhigh）与工具。投机解码使用 MTP 头、DFlash2 草稿器或 n-gram 草稿。公开检查点在 Metal、CUDA 与 Vulkan 上运行过；MLX 与 CPU 后端只运行过合成检查点。 |
 | [Hunyuan Dense](hunyuan-dense_zh-cn.md) | 文本 | 文本 | 仅文本，不支持工具。张量并行、按层切分和混合放置已在模拟设备上检查。 |
 | [Inkling 2 Mini](inkling2_zh-cn.md) | 文本，配投影器可输入图像 | 文本 | 单设备循环 MoE，支持思考与工具调用。可选 DSpark 或 DFlash2 草稿模型。 |
 | [Raon-1 nano](raon_zh-cn.md) | 文本 | 文本 | 已实现：在 `cpu` 与各 GGML 后端上以整模型前向图运行，单设备或 `--layer-split N` 阶段；Q8_0 已在 `ggml_cuda`、`ggml_cpu` 与 `cpu` 上对照 Transformers 验证。 |

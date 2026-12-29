@@ -34,7 +34,7 @@
   <pre data-lang="bash"><code># 完整层放到两张本地 GPU；服务端接受相同参数
 TensorSharp.Cli/bin/TensorSharp.Cli --model qwen38-flash-next.gguf \
     --backend ggml_cuda --layer-split 2</code></pre>
-  <p>配置文件等价写法：<code>{ "layer-split": 2 }</code>。环境变量：<code>TENSORSHARP_LAYER_SPLIT_DEGREE=2</code>。在声明了混合模式的架构上，<code>--tp T</code> 让每个阶段成为一个张量并行组；配合 <code>--tp-node-id</code>/<code>--tp-peers</code>，声明支持的模型族（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Mistral 3、GLM-5.3-Flash 与 DeepSeek V4.1）可让各阶段跨多台机器（见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/multi-node-inference.md">多节点推理</a>）。</p>
+  <p>配置文件等价写法：<code>{ "layer-split": 2 }</code>。环境变量：<code>TENSORSHARP_LAYER_SPLIT_DEGREE=2</code>。在声明了混合模式的架构上，<code>--tp T</code> 让每个阶段成为一个张量并行组；配合 <code>--tp-node-id</code>/<code>--tp-peers</code>，声明支持的模型族（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Mistral 3、Mistral 5、GLM-5.3-Flash 与 DeepSeek V4.1）可让各阶段跨多台机器（见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/multi-node-inference.md">多节点推理</a>）。</p>
 
   <h2 id="how">张量并行的工作原理</h2>
   <p>每个 transformer block 被改写为一对互补的切分方式，因此每半个 block 只需要一次集合通信：</p>
@@ -100,6 +100,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model model.gguf --backend cuda
     <thead><tr><th>架构</th><th>TP</th><th>策略 / 说明</th></tr></thead>
     <tbody>
       <tr><td>Mistral 3</td><td class="yes">✅</td><td>共享解码运行时：<code>--tp T</code>、<code>--layer-split P</code>（本地或跨节点）及两者组合（混合），各种本地放置下都保持批处理。</td></tr>
+      <tr><td>Mistral 5</td><td class="yes">✅</td><td>共享解码运行时：<code>--tp 2</code>、<code>4</code> 或 <code>8</code>，<code>--layer-split P</code> 以及两者组合，均支持批处理。delta-product 头及其状态、查询头与专家宽度会被切分；共享的键值头、索引与残差流在每个 rank 上各有一份。在两张 A40 上，53 GB 的 <code>UD-Q4_K_XL</code> 用 <code>--tp 2</code> 解码 84 tok/s，用 <code>--layer-split 2</code> 为 72 tok/s。跨节点运行于 <code>ggml_cuda</code>，只在同一台机器的多个进程之间测试过。</td></tr>
       <tr><td>Gemma 4</td><td class="yes">✅</td><td>稠密与 MoE、逐层 head 维度；多模态嵌入会注入 TP 路径，因此视觉 / 音频提示不会丢失。GGML 上融合的整模 MoE 主干在<em>每个专家内部</em>切分（gate/up 列并行、down 行并行），从而保留全局专家 id。Direct CUDA 使用逐专家切分。</td></tr>
       <tr><td>Qwen 3.5 / 3.6 family</td><td class="yes">✅</td><td>共享解码运行时。一个 rank 拥有一段 GatedDeltaNet key head 及读取它们的 value head，并维护自己常驻设备的 delta/conv 状态，循环路径无需跨 rank 通信。执行器支持按 rank 的图（<code>cuda</code>，以及 ggml 融合 all-reduce 可用时的 <code>ggml_cuda</code>）且没有主机专家时，每个路由与共享专家按宽度切片，单 stage 且输出头不共享时 LM head 按词表切分；其他情况下 GDN block 作为一个打包的按 rank 原生内核运行，其余逐算子，路由专家整块分到各 rank。按层切分与 <code>--tp</code> × <code>--layer-split</code> 混合同样可用。例外是 Bonsai2 经 PRISM 旋转的 <code>qwen35</code> 文件：它们需要单设备 GGML 后端，会拒绝 <code>--tp</code>。</td></tr>
       <tr><td>Qwen 3.8 Flash Next</td><td><code>cuda</code>、<code>ggml_cuda</code></td><td>共享运行时把注意力头、GDN 头和专家宽度分到各 rank。每个 rank 都运行完整的 PLE 层、QSA 索引器和超连接混合器。单机可组合 <code>--tp T</code> 和 <code>--layer-split P</code>，混合放置的一致性测试在托管 CPU 上使用模拟设备。<a href="models-text_zh-cn.html#qwen4exp">模型指南 →</a></td></tr>
