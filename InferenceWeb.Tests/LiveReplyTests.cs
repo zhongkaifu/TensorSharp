@@ -331,6 +331,7 @@ public sealed class LiveReplyTests : IDisposable
         protected override void ResetKVCacheCore() { }
         public (string System, string Text) TranscriptionPrompt(string language) => ("Write.", "");
         public IReadOnlyList<string> LanguagesAnsweredFromWords => new[] { "zh", "ja" };
+        public IReadOnlyList<string> LanguagesToName => new[] { "zh", "ja" };
     }
 
     private sealed class PlainModel(string path) : ModelBase(path, BackendType.Cpu)
@@ -345,6 +346,9 @@ public sealed class LiveReplyTests : IDisposable
 
         /// <summary>What is said in each clip.</summary>
         public ConcurrentDictionary<string, string> Clips { get; } = new();
+
+        /// <summary>What else is made of a clip, and how likely that is where its words are at -4.</summary>
+        public ConcurrentDictionary<string, SpeechWriting[]> Others { get; } = new();
 
         /// <summary>The words of a clip wait for this.</summary>
         public TaskCompletionSource Writing;
@@ -363,6 +367,15 @@ public sealed class LiveReplyTests : IDisposable
             await Task.Yield();
             if (Clips[Path.GetFileNameWithoutExtension(clipPath)] is not { } words) throw new IOException("the clip is gone");
             foreach (string piece in words.Split('_')) yield return piece;
+        }
+
+        internal override async Task<IReadOnlyList<SpeechWriting>> HearSpeechAsync(string clipPath, double margin, int maxTokens, CancellationToken cancellationToken)
+        {
+            Assert.True(margin > 0);
+            string clip = Path.GetFileNameWithoutExtension(clipPath);
+            var words = new StringBuilder();
+            await foreach (string piece in WriteDownSpeechAsync(clipPath, null, maxTokens, cancellationToken)) words.Append(piece);
+            return Others.GetValueOrDefault(clip, []).Append(new SpeechWriting(words.ToString(), -4)).OrderByDescending(writing => writing.LogLikelihood).ToList();
         }
 
         internal override async IAsyncEnumerable<ChatStreamUpdate> LiveReplyStreamAsync(ChatSession session, RealtimeReplyRequest request, int maxTokens, SamplingConfig sampling,
@@ -463,7 +476,7 @@ public sealed class LiveReplyTests : IDisposable
             Assert.Equal("u:(live-c)", Assert.Single(host.Stopped));
             Assert.Equal("zh", host.Requests[^1].LikelyLanguage);
 
-            // In a conversation that is in Chinese the words come first, written down as Chinese.
+            // In a conversation that is in Chinese the words come first.
             var history = new List<ChatMessage> { Said(first), new() { Role = "assistant", Content = "四个。" }, Said(second) };
             Assert.Equal("to u:一年有几个季节？ a:四个。 u:谢谢。", await Answer(model, new RealtimeReplyRequest { History = history, LikelyLanguage = "zh" }));
             Assert.Equal(3, host.Asked.Count);
@@ -471,7 +484,7 @@ public sealed class LiveReplyTests : IDisposable
             history.AddRange(new ChatMessage[] { new() { Role = "assistant", Content = "不客气。" }, Said(third) });
             Assert.Equal("to u:一年有几个季节？ a:四个。 u:谢谢。 a:不客气。 u:(live-e)", await Answer(model, new RealtimeReplyRequest { History = history, LikelyLanguage = "zh" }));
             Assert.Equal(4, host.Asked.Count);
-            Assert.Equal(new[] { "live-c/?", "live-d/zh", "live-e/zh" }, host.Written);
+            Assert.Equal(new[] { "live-c/?", "live-d/?", "live-e/?" }, host.Written);
             Assert.Single(host.Stopped);
             // The history the session gave is not changed.
             Assert.Equal(first, Assert.Single(history[0].AudioPaths));
@@ -481,6 +494,46 @@ public sealed class LiveReplyTests : IDisposable
             Assert.Equal(3, host.Written.Count);
             Assert.Equal("一年有几个季节？", await Transcript(model, first, "ja"));
             Assert.Equal("live-c/ja", host.Written[^1]);
+        }
+    }
+
+    [Fact]
+    public async Task TheLikeliestWordsAreWhatWasSaid()
+    {
+        var (host, model) = Hosted();
+        await using (model)
+        {
+            // Asked for no language, the model writes the question in hangul.
+            string clip = Clip(host, "live-j", "이면 여러 기절.");
+            host.Others["live-j"] = new[] { new SpeechWriting("一年有几个季节？", -0.5), new SpeechWriting("今夜有几个季节？", -1.4) };
+            Assert.Equal("to u:一年有几个季节？", await Answer(model, new RealtimeReplyRequest { History = new() { Said(clip) } }));
+            Assert.Equal("一年有几个季节？", await Transcript(model, clip, null));
+
+            // The client only wants the words: they are the likeliest too.
+            string other = Clip(host, "live-k", "하하");
+            host.Others["live-k"] = new[] { new SpeechWriting("哈哈，你真会聊天。", -1) };
+            Assert.Equal("哈哈，你真会聊天。", await Transcript(model, other, null));
+        }
+    }
+
+    [Theory]
+    [InlineData(null, "to u:(live-m)")]
+    [InlineData("en", "to u:(live-m)")]
+    [InlineData("ja", "to u:(live-m)")]
+    [InlineData("zh", "to u:More than今天天气怎么样？")]
+    [InlineData("zh-TW", "to u:More than今天天气怎么样？")]
+    public async Task TheLanguageTheUserSpeaksCountsForSomething(string likely, string answer)
+    {
+        var (host, model) = Hosted();
+        await using (model)
+        {
+            string clip = Clip(host, "live-m", "More than今天天气怎么样？");
+            host.Others["live-m"] = new[] { new SpeechWriting("More and Xin Tian Tianqi", -3.5) };
+            Assert.Equal(answer, await Answer(model, new RealtimeReplyRequest { History = new() { Said(clip) }, LikelyLanguage = likely }));
+            // Not for much: what is far likelier is what was said.
+            string sure = Clip(host, "live-n", "怀");
+            host.Others["live-n"] = new[] { new SpeechWriting("Why?", -0.1) };
+            Assert.Equal("to u:(live-n)", await Answer(model, new RealtimeReplyRequest { History = new() { Said(sure) }, LikelyLanguage = likely }));
         }
     }
 

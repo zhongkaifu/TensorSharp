@@ -28,64 +28,86 @@ namespace TensorSharp.Server
             var model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
             if (model is not ISpokenTurnModel { JudgesSpokenTurns: true } judge)
                 throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) does not judge whether its user has finished speaking.");
-            var engine = _engineHost.TryGetEngine();
-            if (engine == null)
-            {
-                if (model.IsRetiring) throw new ModelUnloadedException();
-                throw new InvalidOperationException("The continuous-batching engine is unavailable for this model.");
-            }
-
-            var clock = Stopwatch.StartNew();
+            InferenceEngine engine = EngineOf(model);
             SpokenTurnQuestion question = judge.AskAboutSpokenTurn(language, lastReply);
-            var message = new List<ChatMessage> { new() { Role = "user", Content = question.Text, AudioPaths = new List<string> { clipPath } } };
-            string requestId = $"turn-{Guid.NewGuid():N}";
-            bool prepared = false;
+            using var driver = new SpokenTurnDriver(question);
+            await AskAboutSpeechAsync(model, engine, "turn", new[] { (new List<ChatMessage> { Spoken(question.Text, clipPath) }, (ISequenceStepDriver)driver) },
+                maxNewTokens: 1, cancellationToken).ConfigureAwait(false);
+            SpokenTurnState state = driver.Answer ?? throw new OperationCanceledException("The question about the user's turn was not answered.");
+            _logger.LogDebug("speech.turn finished={Finished:F2} backchannel={Backchannel:F2}", state.Finished, state.Backchannel);
+            return state;
+        }
+
+        private InferenceEngine EngineOf(ModelBase model)
+            => _engineHost.TryGetEngine() ?? throw (model.IsRetiring ? new ModelUnloadedException()
+                : new InvalidOperationException("The continuous-batching engine is unavailable for this model."));
+
+        private static ChatMessage Spoken(string text, string clipPath) => new() { Role = "user", Content = text ?? "", AudioPaths = new List<string> { clipPath } };
+
+        /// <summary>
+        /// Requests of their own about clips of speech, batched with every other one: each is a prompt, and the driver that makes its
+        /// answer from what the model has to say to it. They leave nothing in the prefix cache.
+        /// </summary>
+        private async Task AskAboutSpeechAsync(ModelBase model, InferenceEngine engine, string kind,
+            IReadOnlyList<(List<ChatMessage> Prompt, ISequenceStepDriver Driver)> questions, int maxNewTokens, CancellationToken cancellationToken)
+        {
+            var clock = Stopwatch.StartNew();
+            var asked = new List<SequenceState>();
+            var prepared = new List<string>();
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var running = new List<Task<InferenceCompletion>>();
             try
             {
-                List<int> prompt = _kvCacheRenderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, message,
-                    model.Config.Architecture, addGenerationPrompt: true, tools: null, enableThinking: false);
-                IReadOnlyList<PromptMediaSpan> spans;
                 using (var preparing = new PreparationHold(engine))
                 {
                     object preparationLock = model.MediaPreparationLock;
-                    GpuLockWaiters.Enter(preparationLock);
-                    lock (preparationLock)
+                    foreach ((List<ChatMessage> messages, ISequenceStepDriver driver) in questions)
                     {
-                        GpuLockWaiters.Exit(preparationLock);
-                        cancellationToken.ThrowIfCancellationRequested();
-                        prepared = true;
-                        prompt = PrepareMediaPrompt(model, cancellationToken, message, prompt, requestId);
-                        spans = model.MultimodalInjector.GetPreparedMediaSpans(requestId);
+                        string requestId = $"{kind}-{Guid.NewGuid():N}";
+                        List<int> prompt = _kvCacheRenderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, messages,
+                            model.Config.Architecture, addGenerationPrompt: true, tools: null, enableThinking: false);
+                        GpuLockWaiters.Enter(preparationLock);
+                        lock (preparationLock)
+                        {
+                            GpuLockWaiters.Exit(preparationLock);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            prepared.Add(requestId);
+                            prompt = PrepareMediaPrompt(model, cancellationToken, messages, prompt, requestId);
+                            asked.Add(new SequenceState(requestId, prompt, maxNewTokens, engine.PoolStats.blockSize, SamplingConfig.Greedy,
+                                mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId), cacheBreakpoints: Array.Empty<int>())
+                            {
+                                StepDriver = driver,
+                            });
+                        }
                     }
                 }
                 double preparedMs = clock.Elapsed.TotalMilliseconds;
-
-                using var driver = new SpokenTurnDriver(question);
-                var seq = new SequenceState(requestId, prompt, maxNewTokens: 1, engine.PoolStats.blockSize, SamplingConfig.Greedy,
-                    mediaSpans: spans, cacheBreakpoints: Array.Empty<int>())
-                {
-                    StepDriver = driver,
-                };
-                InferenceRequestHandle handle;
                 try
                 {
-                    handle = engine.SubmitRequest(seq, cancellationToken);
+                    // Together, so that they run in the same steps.
+                    foreach (SequenceState sequence in asked) running.Add(engine.SubmitRequest(sequence, stop.Token).Completion);
                 }
                 catch (ObjectDisposedException ex) when (model.IsRetiring || cancellationToken.IsCancellationRequested)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     throw new ModelUnloadedException(ex);
                 }
-                await handle.Completion.ConfigureAwait(false);
-                SpokenTurnState state = driver.Answer ?? throw new OperationCanceledException(cancellationToken);
+                InferenceCompletion[] ended = await Task.WhenAll(running).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Array.Exists(ended, end => end.Status == SequenceStatus.FinishedAborted))
+                    throw model.IsRetiring ? new ModelUnloadedException() : new OperationCanceledException("The engine ended a request before it was answered.");
                 if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("speech.turn promptTokens={PromptTokens} finished={Finished:F2} backchannel={Backchannel:F2} preparedMs={PreparedMs:F0} totalMs={TotalMs:F0}",
-                        prompt.Count, state.Finished, state.Backchannel, preparedMs, clock.Elapsed.TotalMilliseconds);
-                return state;
+                    _logger.LogDebug("speech.{Kind} promptTokens={PromptTokens} preparedMs={PreparedMs:F0} totalMs={TotalMs:F0}",
+                        kind, string.Join('/', asked.ConvertAll(sequence => sequence.PromptTokens.Count)), preparedMs, clock.Elapsed.TotalMilliseconds);
             }
             finally
             {
-                if (prepared) model.MultimodalInjector.ClearPreparedPromptState(requestId);
+                if (running.Exists(request => !request.IsCompleted))
+                {
+                    stop.Cancel();
+                    await Task.WhenAny(Task.WhenAll(running)).ConfigureAwait(false);
+                }
+                foreach (string requestId in prepared) model.MultimodalInjector.ClearPreparedPromptState(requestId);
             }
         }
     }

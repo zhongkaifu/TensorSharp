@@ -66,6 +66,8 @@ switch (args[0])
         return Turns(args[1], args[2], args[3], args[4], args[5], args.Skip(6).ToArray());
     case "context" when args.Length >= 6:
         return Context(args[1], args[2], args[3], args[4], args[5], args.Skip(6).ToArray());
+    case "hear" when args.Length >= 5:
+        return Hear(args[1], args[2], args[3], args.Skip(4).ToArray());
     default:
         return Usage();
 }
@@ -83,7 +85,8 @@ static int Usage()
         "       SophonProbe predictor EAR BACKEND REFDIR NAME... [--batch N] [--q8] [--noise SEED]\n" +
         "       SophonProbe talker EAR BACKEND REFDIR NAME... [--batch N] [--q8]\n" +
         "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]\n" +
-        "       SophonProbe turns THINKER EAR BACKEND REF.json WAVDIR [--reps N]");
+        "       SophonProbe turns THINKER EAR BACKEND REF.json WAVDIR [--reps N]\n" +
+        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]   (a model that writes down what it hears: LFM3-Omni)");
     return 2;
 }
 
@@ -511,7 +514,7 @@ static int Context(string thinkerPath, string earPath, string backend, string co
             double worst = Enumerable.Range(0, count).Select(i => Math.Abs(theirs[i] - driver.P[i])).DefaultIfEmpty(0).Max();
             Console.WriteLine($"    here/there {string.Join("  ", Enumerable.Range(0, count).Select(i => $"{model.Tokenizer.Decode(new List<int> { driver.Tokens[i] })} {driver.P[i]:F3}/{theirs[i]:F3}"))}\n    largest difference {worst:F4}");
         }
-        saved[context.Name] = new { prompt_tokens = prompt.Count, ids = driver.Tokens, p = driver.P, first_choices = driver.FirstChoices, top = driver.First.Select(t => new object[] { t.Token, t.P }), text };
+        saved[context.Name] = new { prompt_tokens = prompt.Count, ids = driver.Tokens, p = driver.P, end = driver.End, first_choices = driver.FirstChoices, top = driver.First.Select(t => new object[] { t.Token, t.P }), text };
         if (theirs == null) continue;
         tokens += driver.Tokens.Count;
         choices += driver.FirstChoices;
@@ -520,6 +523,35 @@ static int Context(string thinkerPath, string earPath, string backend, string co
     }
     if (tokens > 0)
         Console.WriteLine($"{saved.Count} contexts, {tokens} tokens followed: {100.0 * choices / tokens:F1}% are the first choice here; negative log-likelihood {surprise / tokens:F4} a token (there {their / tokens:F4})");
+    if (save != null) File.WriteAllText(save, System.Text.Json.JsonSerializer.Serialize(saved));
+    return 0;
+}
+
+/// What each clip says, written down as a live conversation has it where no one names the language; the time beside the model's
+/// one try without a language.
+static int Hear(string modelPath, string mmprojPath, string backend, string[] wavs)
+{
+    string? save = Text(ref wavs, "--out");
+    wavs = wavs.SelectMany(wav => Directory.Exists(wav) ? Directory.GetFiles(wav, "*.wav").Order(StringComparer.Ordinal) : (IEnumerable<string>)new[] { wav }).ToArray();
+    using var service = new ModelService();
+    service.LoadModel(modelPath, mmprojPath, backend);
+    var speaker = service.SpeechOutputModel;
+    List<double> together = new(), alone = new();
+    var saved = new Dictionary<string, object>();
+    foreach (string wav in wavs)
+    {
+        int tokens = 64 + (int)(new FileInfo(wav).Length / 2000);
+        var clock = Stopwatch.StartNew();
+        IReadOnlyList<SpeechWriting> heard = service.HearSpeechAsync(wav, 1, tokens, default).GetAwaiter().GetResult();
+        together.Add(clock.Elapsed.TotalMilliseconds);
+        clock.Restart();
+        string unnamed = string.Concat(service.WriteDownSpeechAsync(wav, null, tokens, default).ToBlockingEnumerable()).Trim();
+        alone.Add(clock.Elapsed.TotalMilliseconds);
+        string name = Path.GetFileNameWithoutExtension(wav), language = speaker?.SpeechLanguageOf(heard[0].Words, null) ?? "-";
+        Console.WriteLine($"{name}: {language} {heard[0].Words} ({heard[0].LogLikelihood:F2}){(unnamed == heard[0].Words ? "" : "; without a language " + unnamed)}");
+        saved[name] = new { language, words = heard.Select(words => new { words.Words, words.LogLikelihood }), unnamed };
+    }
+    Console.WriteLine($"{wavs.Length} clips: {Median(together)} each, {Median(alone)} without a language and nothing else");
     if (save != null) File.WriteAllText(save, System.Text.Json.JsonSerializer.Serialize(saved));
     return 0;
 }
@@ -588,6 +620,9 @@ sealed class FollowingDriver(int[]? followed, int limit, int[] ends) : TensorSha
     public List<int> Tokens { get; } = new();
     public List<double> P { get; } = new();
 
+    /// <summary>How likely the end was where it ended by itself.</summary>
+    public double End { get; private set; } = 1;
+
     /// <summary>How many of the tokens were the likeliest.</summary>
     public int FirstChoices { get; private set; }
 
@@ -603,7 +638,11 @@ sealed class FollowingDriver(int[]? followed, int limit, int[] ends) : TensorSha
             First = Enumerable.Range(0, logits!.Length).OrderByDescending(i => logits![i]).Take(8).Select(i => (i, Likely(i))).ToArray();
         if (Tokens.Count >= (followed?.Length ?? limit)) return TensorSharp.Runtime.Scheduling.DriverSlot.Stop();
         int likeliest = Array.IndexOf(logits!, logits!.Max()), next = followed != null ? followed[Tokens.Count] : likeliest;
-        if (followed == null && ends.Contains(next)) return TensorSharp.Runtime.Scheduling.DriverSlot.Stop();
+        if (followed == null && ends.Contains(next))
+        {
+            End = Likely(next);
+            return TensorSharp.Runtime.Scheduling.DriverSlot.Stop();
+        }
         Tokens.Add(next);
         if (next == likeliest) FirstChoices++;
         P.Add(Likely(next));

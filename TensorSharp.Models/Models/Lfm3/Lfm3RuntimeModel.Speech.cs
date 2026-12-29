@@ -39,6 +39,8 @@ namespace TensorSharp.Models
 
         IReadOnlyList<string> ISpeechTranscribingModel.LanguagesAnsweredFromWords => Lfm3AudioPrompt.LanguagesAnsweredFromWords;
 
+        IReadOnlyList<string> ISpeechTranscribingModel.LanguagesToName => Lfm3AudioPrompt.LanguagesToName;
+
         /// <summary>llama.cpp's default frame limit of a TTS reply (40.96 s).</summary>
         public const int DefaultSpeechFrames = 512;
 

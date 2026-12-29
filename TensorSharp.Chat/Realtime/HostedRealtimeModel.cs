@@ -23,6 +23,10 @@ namespace TensorSharp.Server.Realtime
     /// every other one's.</summary>
     internal sealed class HostedRealtimeModel : IRealtimeModel
     {
+        /// <summary>How much likelier (the natural logarithm) words in the language the user is known to speak count: about three times
+        /// as likely, for a user seldom changes it. More would hide it when they do.</summary>
+        private const double KnownLanguage = 1;
+
         private readonly ModelService _service;
         private readonly ServerHostingOptions _hosting;
         private readonly ILogger _logger;
@@ -34,7 +38,7 @@ namespace TensorSharp.Server.Realtime
         private readonly CancellationTokenSource _ending = new();
         private string? _promptLanguage;
 
-        // What was said in the user's clips, and the language the model was told it is in.
+        // What was said in the user's clips, and the language the model was told it is in (null: none).
         private readonly Dictionary<string, (string? Language, Task<string> Words)> _said = new();
 
         public HostedRealtimeModel(ModelService service, ServerHostingOptions hosting, ILogger logger)
@@ -134,10 +138,7 @@ namespace TensorSharp.Server.Realtime
             string words;
             try
             {
-                // A likely language is a help where the model is to read it, and does no harm if the user speaks another. "English"
-                // would: speech in those it is told to be English it translates.
-                words = await WordsIn(message.AudioPaths[0], request.Language ?? (IsAnsweredFromWords(request.LikelyLanguage) ? request.LikelyLanguage : null))
-                    .ConfigureAwait(false);
+                words = await WordsIn(message.AudioPaths[0], request.Language, request.LikelyLanguage).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not ModelUnloadedException)
             {
@@ -154,13 +155,16 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>What is said in a clip. It is written down once, whatever becomes of the reply it is wanted for, so that every
         /// later prompt has it the same.</summary>
-        private Task<string> WordsIn(string clip, string? language)
+        /// <param name="language">The language it is in, or null: the model finds out.</param>
+        /// <param name="likely">The language the user is known to speak, or null.</param>
+        private Task<string> WordsIn(string clip, string? language, string? likely)
         {
             lock (_said)
             {
                 if (_said.TryGetValue(clip, out var known) && !known.Words.IsFaulted && !known.Words.IsCanceled) return known.Words;
                 Task<string> words = Task.Run(async () =>
                 {
+                    if (language == null && _writer!.LanguagesToName.Count > 0) return await HearAsync(clip, likely).ConfigureAwait(false);
                     var text = new StringBuilder();
                     await foreach (string piece in WriteDown(clip, language, _ending.Token).ConfigureAwait(false)) text.Append(piece);
                     return text.ToString().Trim();
@@ -170,9 +174,22 @@ namespace TensorSharp.Server.Realtime
             }
         }
 
+        /// <summary>What is said in a clip whose language nothing tells for certain: the likeliest of all that the model makes of it.</summary>
+        private async Task<string> HearAsync(string clip, string? likely)
+        {
+            IReadOnlyList<SpeechWriting> heard = await _service.HearSpeechAsync(clip, KnownLanguage, MostTokens(clip), _ending.Token).ConfigureAwait(false);
+            _logger.LogDebug("realtime: the user may have said {Words}", string.Join(" | ", heard.Select(words => $"{words.Words} ({words.LogLikelihood:F2})")));
+            return heard.MaxBy(words => words.LogLikelihood + (likely != null && SameLanguage(LanguageOf(words.Words), likely) ? KnownLanguage : 0)).Words;
+        }
+
+        private static bool SameLanguage(string? one, string another)
+            => one != null && string.Equals(one.Split('-', '_')[0], another.Split('-', '_')[0], StringComparison.OrdinalIgnoreCase);
+
         /// <summary>No one speaks more than some tokens a second.</summary>
+        private int MostTokens(string clip) => _hosting.ResolveMaxTokens(64 + (int)(16 * new FileInfo(clip).Length / (2.0 * SpeechDetector.SampleRate)));
+
         private IAsyncEnumerable<string> WriteDown(string clip, string? language, CancellationToken cancellationToken)
-            => _service.WriteDownSpeechAsync(clip, language, _hosting.ResolveMaxTokens(64 + (int)(16 * new FileInfo(clip).Length / (2.0 * SpeechDetector.SampleRate))), cancellationToken);
+            => _service.WriteDownSpeechAsync(clip, language, MostTokens(clip), cancellationToken);
 
         public async IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
@@ -180,6 +197,7 @@ namespace TensorSharp.Server.Realtime
             if (_writer == null) throw new NotSupportedException($"{Name} does not write down what it hears.");
             Task<string>? known;
             lock (_said) known = _said.TryGetValue(clip, out var said) && (options.Language == null || options.Language == said.Language) ? said.Words : null;
+            if (known == null && options.Language == null && _writer.LanguagesToName.Count > 0) known = WordsIn(clip, null, null);
             if (known != null && await Settled(known.WaitAsync(cancellationToken)).ConfigureAwait(false) is { } words)
             {
                 if (words.Length > 0) yield return words;

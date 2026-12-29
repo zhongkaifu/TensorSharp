@@ -39,6 +39,10 @@ namespace TensorSharp.Models.Audio
         /// <summary>The languages (codes) in which the model understands speech but does not answer it well by ear: in a
         /// conversation it is given what was said in them as the words it wrote down.</summary>
         IReadOnlyList<string> LanguagesAnsweredFromWords => Array.Empty<string>();
+
+        /// <summary>The languages (codes) to name as well when a clip's language is not known: speech in them the model at times takes
+        /// for another language's when its prompt names none. The likeliest of all that it writes down is what was said.</summary>
+        IReadOnlyList<string> LanguagesToName => Array.Empty<string>();
     }
 
     public sealed class TranscriptionOptions

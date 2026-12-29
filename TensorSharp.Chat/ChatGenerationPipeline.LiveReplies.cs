@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
@@ -14,6 +15,7 @@ using Microsoft.Extensions.Logging;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Runtime.Grammar;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.ProtocolAdapters;
 using TensorSharp.Server.Realtime;
 
@@ -130,15 +132,47 @@ namespace TensorSharp.Server
         {
             ArgumentException.ThrowIfNullOrEmpty(clipPath);
             ModelBase model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
-            if (model is not ISpeechTranscribingModel writer)
-                throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) does not write down what it hears.");
-            (string system, string text) = writer.TranscriptionPrompt(language);
-            var asked = new List<ChatMessage>();
-            if (!string.IsNullOrEmpty(system)) asked.Add(new ChatMessage { Role = "system", Content = system });
-            asked.Add(new ChatMessage { Role = "user", Content = text ?? "", AudioPaths = new List<string> { clipPath } });
+            List<ChatMessage> asked = ToWriteDown(WriterOf(model), clipPath, language);
             using var session = new ChatSession();
             await foreach (ChatStreamUpdate update in ChatStreamWithMetricsAsync(session, asked, maxTokens, cancellationToken, SamplingConfig.Greedy).ConfigureAwait(false))
                 if (!string.IsNullOrEmpty(update.Piece)) yield return update.Piece;
+        }
+
+        /// <summary>
+        /// What is said in a clip of speech whose language is not known, as the loaded model writes it down: it is asked without a
+        /// language and at the same time for each of those it may take for another's (<see cref="ISpeechTranscribingModel.LanguagesToName"/>).
+        /// Of all that it wrote to its end the likeliest comes first, and nothing is in it twice.
+        /// </summary>
+        /// <param name="margin">Words that are this much less likely than others are written to their end too, for a caller that
+        /// knows more than the clip tells.</param>
+        internal async Task<IReadOnlyList<SpeechWriting>> HearSpeechAsync(string clipPath, double margin, int maxTokens, CancellationToken cancellationToken)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(clipPath);
+            ModelBase model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
+            ISpeechTranscribingModel writer = WriterOf(model);
+            var contest = new SpeechWritingDriver.Contest(margin);
+            var writings = new List<(List<ChatMessage> Prompt, ISequenceStepDriver Driver)>();
+            foreach (string language in writer.LanguagesToName.Prepend(null))
+                writings.Add((ToWriteDown(writer, clipPath, language), new SpeechWritingDriver(contest, model.Tokenizer.IsEos)));
+            await AskAboutSpeechAsync(model, EngineOf(model), "heard", writings, maxTokens, cancellationToken).ConfigureAwait(false);
+
+            List<SpeechWritingDriver> drivers = writings.ConvertAll(writing => (SpeechWritingDriver)writing.Driver);
+            if (drivers.Exists(driver => driver.IsWhole)) drivers.RemoveAll(driver => !driver.IsWhole);
+            return drivers.Select(driver => new SpeechWriting(model.Tokenizer.Decode(driver.Tokens).Trim(), driver.LogLikelihood))
+                .OrderByDescending(writing => writing.LogLikelihood).DistinctBy(writing => writing.Words).ToList();
+        }
+
+        private static ISpeechTranscribingModel WriterOf(ModelBase model) => model as ISpeechTranscribingModel
+            ?? throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) does not write down what it hears.");
+
+        /// <summary>The conversation in which a model writes down a clip (null <paramref name="language"/>: whichever it is in).</summary>
+        private static List<ChatMessage> ToWriteDown(ISpeechTranscribingModel writer, string clipPath, string language)
+        {
+            (string system, string text) = writer.TranscriptionPrompt(language);
+            var asked = new List<ChatMessage>();
+            if (!string.IsNullOrEmpty(system)) asked.Add(new ChatMessage { Role = "system", Content = system });
+            asked.Add(Spoken(text, clipPath));
+            return asked;
         }
 
         /// <summary>Hold a reply that must call a function (any, or the one the client names) to that, where the model's calls have a

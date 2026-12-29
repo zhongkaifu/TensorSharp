@@ -978,6 +978,12 @@ namespace TensorSharp.Server
         internal virtual IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, CancellationToken cancellationToken)
             => _generation.WriteDownSpeechAsync(clipPath, language, maxTokens, cancellationToken);
 
+        /// <summary>What is said in a clip of speech whose language is not known, the likeliest words first
+        /// (<see cref="ChatGenerationPipeline.HearSpeechAsync"/>).</summary>
+        internal virtual System.Threading.Tasks.Task<IReadOnlyList<TensorSharp.Models.Audio.SpeechWriting>>
+            HearSpeechAsync(string clipPath, double margin, int maxTokens, CancellationToken cancellationToken)
+            => _generation.HearSpeechAsync(clipPath, margin, maxTokens, cancellationToken);
+
         /// <summary>True when the loaded model is a DiffusionGemma block-diffusion model, which is
         /// generated via an iterative denoising sampler instead of the autoregressive engine.</summary>
         public virtual bool IsDiffusionModel => _lifecycle.Model is DiffusionGemmaModel;
