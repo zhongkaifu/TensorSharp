@@ -85,7 +85,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
         var key = new StringBuilder(parallelToolCalls ? "qwen-xml auto" : "qwen-xml auto, one call");
         foreach (ToolFunction tool in declared)
         {
-            string schema = ParameterSchema(tool);
+            string schema = ToolArgumentSchema.ParameterSchemaText(tool);
             key.Append('\n').Append(tool.Name?.Length ?? 0).Append(':').Append(tool.Name)
                 .Append(DeclaresParameters(tool) ? ' ' : '?').Append(schema.Length).Append(':').Append(schema);
         }
@@ -125,7 +125,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
             ValidateName(tool.Name, "function");
             if (!names.Add(tool.Name)) throw Unsupported($"duplicate function name '{tool.Name}'");
             if (choice == QwenXmlToolChoice.Named && tool.Name != namedTool) continue;
-            using JsonDocument document = JsonDocument.Parse(ParameterSchema(tool));
+            using JsonDocument document = JsonDocument.Parse(ToolArgumentSchema.ParameterSchemaText(tool));
             JsonElement root = document.RootElement;
             string members = rules.Members(root, root);
             string call = rules.Next("call");
@@ -160,7 +160,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
         foreach (ToolFunction tool in tools)
         {
             ValidateName(tool.Name, "function");
-            using JsonDocument document = JsonDocument.Parse(ParameterSchema(tool));
+            using JsonDocument document = JsonDocument.Parse(ToolArgumentSchema.ParameterSchemaText(tool));
             calls.Add(Literal(tool.Name + ">") + " " + rules.Call(document.RootElement, DeclaresParameters(tool), ref states));
         }
         rules.Add("root", "gap (" + Literal(FunctionOpen) + " (" + string.Join(" | ", calls) + ") | aside)");
@@ -174,20 +174,6 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
 
     /// <summary>A function that declares nothing about its parameters says nothing about what it takes either.</summary>
     private static bool DeclaresParameters(ToolFunction tool) => tool.ParametersSchemaJson != null || tool.Parameters is { Count: > 0 };
-
-    /// <summary>The client's schema when it sent one, else the flattened parameters.</summary>
-    private static string ParameterSchema(ToolFunction tool)
-    {
-        if (tool.ParametersSchemaJson != null) return tool.ParametersSchemaJson;
-        var properties = new Dictionary<string, object>();
-        foreach (var (name, parameter) in tool.Parameters ?? new())
-        {
-            var schema = new Dictionary<string, object> { ["type"] = string.IsNullOrEmpty(parameter.Type) ? "string" : parameter.Type };
-            if (parameter.Enum is { Count: > 0 } && (string)schema["type"] == "string") schema["enum"] = parameter.Enum;
-            properties[name] = schema;
-        }
-        return JsonSerializer.Serialize(new { type = "object", properties, required = tool.Required ?? new() });
-    }
 
     private static NotSupportedException Unsupported(string detail)
         => new("Unsupported tool schema/policy for the Qwen-XML tool-call grammar: " + detail + ".");
@@ -208,14 +194,20 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
 
         public Rules()
         {
-            foreach (string line in JsonSchemaGrammarCompiler.JsonValueGrammar.Split('\n'))
+            AddLines(JsonSchemaGrammarCompiler.JsonValueGrammar);
+            Add("integer", "\"-\"? (\"0\" | [1-9] [0-9]*)");
+        }
+
+        /// <summary>The rules of a grammar's text but its root.</summary>
+        private void AddLines(string gbnf)
+        {
+            foreach (string line in gbnf.Split('\n'))
             {
                 int separator = line.IndexOf("::=", StringComparison.Ordinal);
                 if (separator < 0) continue;
                 string name = line[..separator].Trim();
                 if (name != "root") Add(name, line[(separator + 3)..].Trim());
             }
-            Add("integer", "\"-\"? (\"0\" | [1-9] [0-9]*)");
         }
 
         public string Next(string prefix) => prefix + "-" + _next++;
@@ -373,16 +365,7 @@ public sealed class QwenXmlToolGrammar : IToolCallGrammar
             Add("line", "\"\" | \"\\n\" | \"\\r\\n\"");
             Add("any", ".*");
             Add("aside", "[^< \\t\\r\\n] any");
-            // JSON as models write it: any indentation (the bound only ends a run of blanks) and numbers of any length.
-            Add("j-ws", "[ \\t\\r\\n]{0,200}");
-            Add("j-value", "j-object | j-array | j-string | j-number | \"true\" | \"false\" | \"null\"");
-            Add("j-object", "\"{\" j-ws (j-pair (j-ws \",\" j-ws j-pair)* j-ws)? \"}\"");
-            Add("j-pair", "j-string j-ws \":\" j-ws j-value");
-            Add("j-array", "\"[\" j-ws (j-value (j-ws \",\" j-ws j-value)* j-ws)? \"]\"");
-            Add("j-string", "\"\\\"\" j-char* \"\\\"\"");
-            Add("j-char", "[^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" unit)");
-            Add("j-integer", "\"-\"? (\"0\" | [1-9] [0-9]*)");
-            Add("j-number", "j-integer (\".\" [0-9]+)? ([eE] [-+]? [0-9]+)?");
+            AddLines(JsonSchemaGrammarCompiler.WrittenJsonRules);
             // A text value whose </parameter> was part of it: the parser ends the value there, finds text where a tag
             // belongs and reports a call it cannot read. The grammar lets such a reply go (what it would close instead is
             // the call with half its value), but not one that ends, or that goes on to </tool_call> or to another call

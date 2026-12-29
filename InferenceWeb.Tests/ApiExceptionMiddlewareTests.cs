@@ -249,6 +249,27 @@ public class ApiExceptionMiddlewareTests
         if (path == "/v1/chat/completions") Assert.EndsWith("data: [DONE]\n\n", body);
     }
 
+    /// <summary>A role that the model's chat format does not have is the caller's to correct, and the answer names it.</summary>
+    [Theory]
+    [InlineData("nemochonk", "/v1/chat/completions")]
+    [InlineData("inkling2", "/v1/responses")]
+    [InlineData("minimax-m3", "/api/chat")]
+    [InlineData("deepseek41", "/v1/chat/completions")]
+    public async Task ARoleTheModelDoesNotHave_Becomes400WithItsName(string architecture, string path)
+    {
+        var ctx = ContextFor(path);
+        var messages = new List<ChatMessage> { new() { Role = "user", Content = "a" }, new() { Role = "critic", Content = "b" } };
+
+        await ApiExceptionMiddleware.InvokeAsync(ctx, () =>
+        {
+            ChatTemplate.RenderFromGgufTemplate(null, messages, true, architecture);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(400, ctx.Response.StatusCode);
+        Assert.Contains("critic", await BodyOf(ctx));
+    }
+
     [Fact]
     public async Task OnAnthropicRoute_UsesAnthropicsErrorEnvelope()
     {

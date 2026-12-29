@@ -1,4 +1,4 @@
-"""End-to-end checks of a TensorSharp server hosting Inkling 2 over the OpenAI chat API, standard library only.
+"""End-to-end checks of a TensorSharp server hosting Inkling 2 or Mistral 5 over the OpenAI chat API, standard library only.
 
     python -I eng/inkling2/server_e2e.py http://127.0.0.1:4100 MODEL_ID
 
@@ -15,7 +15,7 @@ import sys
 import time
 import urllib.parse
 
-FRAMING = ("<|message_", "<|content_", "<|end_message|>")
+FRAMING = ("<|message_", "<|content_", "<|end_message|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
 WEATHER = [{"type": "function", "function": {
     "name": "get_weather", "description": "Current weather for a city.",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]

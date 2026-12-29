@@ -67,6 +67,21 @@ namespace TensorSharp.Runtime
             }
         }
 
+        /// <summary>The same as the text that a tool-call grammar is compiled from: the client's schema as it sent it, else one of the
+        /// flattened parameters, with those that a call has to have.</summary>
+        internal static string ParameterSchemaText(ToolFunction tool)
+        {
+            if (tool.ParametersSchemaJson != null) return tool.ParametersSchemaJson;
+            var properties = new Dictionary<string, object>();
+            foreach (var (name, parameter) in tool.Parameters ?? new())
+            {
+                var schema = new Dictionary<string, object> { ["type"] = string.IsNullOrEmpty(parameter.Type) ? "string" : parameter.Type };
+                if (parameter.Enum is { Count: > 0 } && (string)schema["type"] == "string") schema["enum"] = parameter.Enum;
+                properties[name] = schema;
+            }
+            return JsonSerializer.Serialize(new { type = "object", properties, required = tool.Required ?? new() });
+        }
+
         /// <summary>A local <c>$ref</c> (<c>#/$defs/X</c>, <c>#/definitions/X</c>) resolved
         /// against the parameters schema.</summary>
         internal static JsonElement? Resolve(JsonElement schema, JsonElement? root, int depth)

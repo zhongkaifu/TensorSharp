@@ -187,7 +187,7 @@ public class MiniMaxM3ProtocolTests
             new() { Role = "user", Content = "a" },
             new() { Role = "root", Content = "late root" },
         };
-        var error = Assert.Throws<ArgumentException>(() => ChatTemplate.RenderMiniMaxM3(messages));
+        var error = Assert.Throws<UnknownMessageRoleException>(() => ChatTemplate.RenderMiniMaxM3(messages));
         Assert.Contains("'root' at position 1", error.Message);
     }
 

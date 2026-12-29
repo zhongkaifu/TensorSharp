@@ -81,7 +81,7 @@ namespace TensorSharp.Runtime
                     "assistant" => Inkling2MessageModel,
                     "system" => "<|message_system|>",
                     "tool" => "<|message_tool|>",
-                    _ => throw new ArgumentException($"Inkling 2: unknown message role '{message.Role}'."),
+                    _ => throw new UnknownMessageRoleException($"Inkling 2: unknown message role '{message.Role}'."),
                 };
                 if (!effortEmitted && message.Role != "system")
                 {

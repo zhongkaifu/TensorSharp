@@ -127,6 +127,13 @@ namespace TensorSharp.Runtime
         public bool RendersDeveloperRole { get; init; }
 
         /// <summary>
+        /// The conversation in the order in which the family's format writes it, where that is read off a reply's structured calls (Mistral 5 puts
+        /// parallel results in the order of their calls). Settled before cached replies become their tokens
+        /// (<see cref="Runtime.ToolCallRawSplicing"/>), which have no such calls. Null: as given.
+        /// </summary>
+        public Func<List<ChatMessage>, List<ChatMessage>>? OrderHistory { get; init; }
+
+        /// <summary>
         /// Append the media placeholder tokens this family's template expects for one
         /// message, before its text content. Null for text-only protocols.
         ///
@@ -214,6 +221,13 @@ namespace TensorSharp.Runtime
         /// disabled, but must finish their reasoning block before JSON enforcement.
         /// </summary>
         public string? ThinkingGrammarActivationTrigger { get; init; }
+
+        /// <summary>
+        /// The control token with which a reply of this family opens its reasoning itself, where it may also leave the reasoning out (the rest of
+        /// a begun answer): a grammar that waits for the reasoning's end then holds a reply that begins with anything else from its first token
+        /// (<c>GrammarConstraint.ActivateAfter</c>). Null: such a reply is only checked at its end.
+        /// </summary>
+        public string? GrammarOpeningToken { get; init; }
 
         /// <summary>
         /// True when this family's prompt carries the request's

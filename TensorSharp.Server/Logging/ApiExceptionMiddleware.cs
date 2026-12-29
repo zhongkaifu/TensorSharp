@@ -192,9 +192,11 @@ public static class ApiExceptionMiddleware
 
     private static async Task WriteErrorAsync(HttpContext context, Exception ex)
     {
-        // Media the request carried that no decoder could read: the caller's input, and its message names the attachment
-        // (by file name only), so it is returned as the 400's reason.
-        bool malformed = IsMalformedRequest(ex) || ex is TensorSharp.Models.Media.MediaInputException;
+        // Media the request carried that no decoder could read, or a message role that the model's chat format does not have:
+        // the caller's input, and the exception's message names it (an attachment by file name only), so it is returned as
+        // the 400's reason.
+        bool named = ex is TensorSharp.Models.Media.MediaInputException or TensorSharp.Runtime.UnknownMessageRoleException;
+        bool malformed = named || IsMalformedRequest(ex);
         // A request the device has no memory for: the server's own capacity, with the numbers the caller can act on.
         string refusal = "";
         bool refused = !malformed && DeviceMemoryRefusal.TryDescribe(ex, out refusal);
@@ -217,7 +219,7 @@ public static class ApiExceptionMiddleware
         // target element has type 'Number'"), so it is safe and useful to
         // return. Anything else is a server fault whose detail stays in the
         // log, where RequestLoggingMiddleware has already written it.
-        string message = ex is TensorSharp.Models.Media.MediaInputException
+        string message = named
             ? ex.Message
             : malformed
             ? $"Could not read the request body: {ex.Message}"

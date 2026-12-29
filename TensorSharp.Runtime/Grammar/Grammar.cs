@@ -144,6 +144,47 @@ namespace TensorSharp.Runtime.Grammar
         }
 
         /// <summary>
+        /// One past the last code point: it stands in front of a control token's text, in a grammar (<see cref="ControlToken"/>) and in the
+        /// bytes of its vocabulary (<see cref="GrammarTokenVocabulary.ControlByte"/>). No text has it, so that plain tokens that spell the
+        /// control token do not match in its place, and only an element that names it takes it (no <c>.</c>, no negated class).
+        /// </summary>
+        internal const uint ControlMark = 0x110000;
+        private const string ControlMarkLiteral = "\"\\U00110000\" ";
+
+        /// <summary>The control token of that text in GBNF, for a vocabulary that tells it from text that spells it
+        /// (<see cref="ISpecialTokenVocabulary.TellsSpecialTokensFromText"/>). For every other one: <see cref="ControlTokensAsText"/>.</summary>
+        internal static string ControlToken(string text) => ControlMarkLiteral + Literal(text);
+
+        /// <summary><paramref name="gbnf"/> with the text of each <see cref="ControlToken"/> in its place.</summary>
+        internal static string ControlTokensAsText(string gbnf) => gbnf.Replace(ControlMarkLiteral, "", StringComparison.Ordinal);
+
+        /// <summary><paramref name="gbnf"/> with <paramref name="prefix"/> before the name of every rule, so that it can be a part of another grammar.</summary>
+        internal static string WithPrefix(string gbnf, string prefix)
+        {
+            var text = new StringBuilder(gbnf.Length * 2);
+            for (int i = 0; i < gbnf.Length;)
+            {
+                int end = i + 1;
+                if (InName(gbnf[i]))
+                {
+                    while (end < gbnf.Length && InName(gbnf[end])) end++;
+                    text.Append(prefix);
+                }
+                else if (gbnf[i] is '"' or '[' or '{')   // a literal, a class or a count, which name nothing
+                {
+                    char close = gbnf[i] switch { '[' => ']', '{' => '}', _ => '"' };
+                    while (end < gbnf.Length && gbnf[end] != close) end += gbnf[end] == '\\' ? 2 : 1;
+                    end = Math.Min(end + 1, gbnf.Length);
+                }
+                text.Append(gbnf, i, end - i);
+                i = end;
+            }
+            return text.ToString();
+
+            static bool InName(char c) => char.IsLetterOrDigit(c) || c is '-' or '_';
+        }
+
+        /// <summary>
         /// Compile a JSON Schema (or <c>null</c>/empty for "any JSON value") into
         /// a grammar that admits exactly the documents the schema accepts.
         /// </summary>
@@ -263,6 +304,9 @@ namespace TensorSharp.Runtime.Grammar
             }
 
             public void SetRule(int id, List<GrammarElement> elements) => _rules[id] = elements;
+
+            /// <summary>Whether a reserved rule has been set (a parsed one has its End at least).</summary>
+            public bool IsDefined(int id) => _rules[id].Count > 0;
 
             public int RuleCount => _rules.Count;
 

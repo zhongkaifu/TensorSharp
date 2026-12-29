@@ -52,6 +52,11 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>Whether each id is in the trie (not a control token, and spelled by at least one byte).</summary>
         private readonly bool[] _inTrie;
 
+        /// <summary>A byte that no text has. It stands in front of the bytes of the control tokens that a grammar allows, where the vocabulary
+        /// tells them from text that spells them (<see cref="Grammar.ControlMark"/>).</summary>
+        internal const byte ControlByte = 0xFF;
+        private readonly HashSet<int> _told;
+
         // The same trie as one flat pre-order sequence, the layout of llguidance's TokTrie (Magnitude's token masks):
         // node i's incoming byte, its depth, and where its subtree ends. A mask walk is a single forward loop over
         // these arrays that jumps past a subtree the moment its prefix dies (GrammarMaskCache.Walk).
@@ -76,8 +81,9 @@ namespace TensorSharp.Runtime.Grammar
 
         private GrammarTokenVocabulary(
             int[] childStart, byte[] childByte, int[] childNode, int[] nodeToken,
-            int vocabSize, IReadOnlyCollection<int> special, int[][] aliasLists, bool[] inTrie)
+            int vocabSize, IReadOnlyCollection<int> special, int[][] aliasLists, bool[] inTrie, HashSet<int> told)
         {
+            _told = told;
             _childStart = childStart;
             _childByte = childByte;
             _childNode = childNode;
@@ -125,6 +131,13 @@ namespace TensorSharp.Runtime.Grammar
 
         internal int[] AliasList(int k) => _aliasLists[k];
 
+        /// <summary>The bytes that this trie has for a token of the tokenizer it was built from.</summary>
+        internal void AppendTokenBytes(ITokenizer tokenizer, int tokenId, List<byte> bytes)
+        {
+            if (_told.Contains(tokenId)) bytes.Add(ControlByte);
+            tokenizer.AppendTokenBytes(tokenId, bytes);
+        }
+
         /// <summary>
         /// Get (building on first use) the trie for <paramref name="tokenizer"/>.
         /// Cached weakly against the tokenizer, so it is built once per model and
@@ -165,6 +178,7 @@ namespace TensorSharp.Runtime.Grammar
             // marker. This vocabulary is cached separately: JSON and other
             // grammars must continue to exclude it and every other control ID.
             special.ExceptWith(allowedControlTokens);
+            var told = new HashSet<int>(tokenizer is ISpecialTokenVocabulary { TellsSpecialTokensFromText: true } ? allowedControlTokens : []);
 
             // Every token's bytes, back to back.
             var data = new List<byte>(vocabSize * 8);
@@ -189,7 +203,9 @@ namespace TensorSharp.Runtime.Grammar
                     // trie means it is never unmasked, which is the safe side.
                     continue;
                 }
-                if (buffer.Count == 0) continue;
+                // (Byte-level vocabularies have a token for each byte, the control tokens' own included.)
+                if (buffer.Count == 0 || (told.Count > 0 && buffer.Contains(ControlByte))) continue;
+                if (told.Contains(id)) buffer.Insert(0, ControlByte);
                 start[id] = data.Count;
                 length[id] = buffer.Count;
                 data.AddRange(buffer);
@@ -263,7 +279,7 @@ namespace TensorSharp.Runtime.Grammar
                 nodeToken[aliasNode] = -2 - alias++;
             }
             return new GrammarTokenVocabulary(
-                childStart, childByte, childNode, nodeToken, vocabSize, special, aliasLists, inTrie);
+                childStart, childByte, childNode, nodeToken, vocabSize, special, aliasLists, inTrie, told);
         }
 
         /// <summary>Orders token ids by their bytes, then by id.</summary>

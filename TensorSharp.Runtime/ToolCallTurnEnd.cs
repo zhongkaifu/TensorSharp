@@ -61,7 +61,7 @@ namespace TensorSharp.Runtime
         /// text: its bytes are decoded as soon as they complete a UTF-8 character.</summary>
         public bool ObserveToken(ITokenizer tokenizer, int token)
         {
-            tokenizer.AppendTokenBytes(token, _bytes);
+            tokenizer.AppendReplyTokenBytes(token, _bytes, first: _bytes.Count == 0);
             int valid = ValidUtf8Length(_bytes);
             if (valid <= _decodedBytes) return false;
             string piece = Encoding.UTF8.GetString(CollectionsMarshal.AsSpan(_bytes).Slice(_decodedBytes, valid - _decodedBytes));

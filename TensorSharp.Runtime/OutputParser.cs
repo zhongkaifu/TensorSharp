@@ -3857,6 +3857,14 @@ namespace TensorSharp.Runtime
                 : protocol?.GrammarActivationTrigger;
         }
 
+        /// <summary>Have the grammar of a structured answer apply where the answer of a reply begins: behind the reasoning of a family that
+        /// writes one (<see cref="GrammarActivationTrigger"/>), else at the first token.</summary>
+        public static void ActivateAtAnswer(Grammar.GrammarConstraint grammar, string architecture, bool enableThinking = false)
+        {
+            if (GrammarActivationTrigger(architecture, enableThinking) is { } trigger)
+                grammar.ActivateAfter(trigger, skipLeadingWhitespace: true, ChatProtocolRegistry.For(architecture)?.GrammarOpeningToken);
+        }
+
         /// <summary>
         /// True when the reply is unreadable without its parser: the framing tokens and
         /// the whole chain of thought would otherwise stream to the client as if they

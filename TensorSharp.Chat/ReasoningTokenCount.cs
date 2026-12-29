@@ -35,6 +35,7 @@ internal static class ReasoningTokenCount
         var bytes = new List<byte>(16);
         var chars = new char[64];
         int reasoning = 0, pending = 0;
+        bool first = true;
         Kind last = Kind.None;
 
         void Settle(ParsedOutput parsed, bool final)
@@ -68,7 +69,8 @@ internal static class ReasoningTokenCount
         foreach (int token in tokens)
         {
             bytes.Clear();
-            tokenizer.AppendTokenBytes(token, bytes);
+            tokenizer.AppendReplyTokenBytes(token, bytes, first);
+            first = false;
             byte[] piece = bytes.ToArray();
             int needed = decoder.GetCharCount(piece, 0, piece.Length, flush: false);
             if (needed > chars.Length) chars = new char[needed * 2];

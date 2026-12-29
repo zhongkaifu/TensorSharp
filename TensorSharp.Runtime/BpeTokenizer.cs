@@ -35,6 +35,11 @@ namespace TensorSharp.Runtime
     {
         /// <summary>Ids that are control/special markers, not literal text.</summary>
         IReadOnlyCollection<int> SpecialTokenIds { get; }
+
+        /// <summary>Whether the model's format tells a special token from text that spells it, in what the model reads
+        /// (<see cref="BpeTokenizer.QuotedMark"/>) and in what it writes (<see cref="ReplyText"/>). False where a spelled
+        /// one becomes the token.</summary>
+        bool TellsSpecialTokensFromText => false;
     }
 
     public interface ITokenizer
@@ -72,6 +77,17 @@ namespace TensorSharp.Runtime
         private readonly Task<BpeMerger> _merger;
         private readonly List<string> _specialTokens;
         private readonly Regex[] _pretokenizerPasses;
+        private readonly bool _digitsFromTheRight;
+
+        /// <summary>
+        /// Stands inside a control token's text where a prompt quotes it ("[\uFDD0INST]"): <see cref="Encode"/> then reads the quote as text, and
+        /// drops the mark. For renderers whose format encodes the caller's text without control tokens (Mistral 5's). U+FDD0 is a noncharacter,
+        /// which Unicode sets aside for a program's own use. In a reply's text it stands in front of a control token (<see cref="ReplyText"/>).
+        /// </summary>
+        public const char QuotedMark = '\uFDD0';
+
+        /// <inheritdoc/>
+        public bool TellsSpecialTokensFromText { get; }
         private readonly int _bosTokenId;
         private readonly int[] _eosTokenIds;
         private readonly bool _addBos;
@@ -146,6 +162,8 @@ namespace TensorSharp.Runtime
                     new Regex(pattern, RegexOptions.Compiled),
                 }
                 : new[] { new Regex(pattern, RegexOptions.Compiled) };
+            _digitsFromTheRight = preTokenizerType is "tekken-num3" or "raon";
+            TellsSpecialTokensFromText = preTokenizerType is "tekken-num3";
         }
 
         /// <summary>
@@ -186,6 +204,13 @@ namespace TensorSharp.Runtime
                     @"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|" +
                     @"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|" +
                     @"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                // Mistral 5 (llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3): Tekken with digits in threes from the right
+                // ("12345" is "12" + "345"), which SplitForBpe counts off: the published regex looks ahead to the end of the
+                // run for every piece, a second for 80,000 digits.
+                "tekken-num3" =>
+                    @"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|" +
+                    @"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|" +
+                    @"\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                 // Qwen3.5 keeps Unicode combining marks attached to letters and
                 // excludes them from the punctuation run. This matches llama.cpp's
                 // tokenizer.ggml.pre == "qwen35" pre-tokenizer exactly.
@@ -212,11 +237,11 @@ namespace TensorSharp.Runtime
                     @"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
                 // KRAFTON Raon-1 (llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON): tokenizer.json's Split regex as published. Runs of
                 // CJK and of other letters (with their marks) are separate pieces, a single space joins letter runs ("hello
-                // world" is one piece), and digits group in threes from the right ("12345" is "12" + "345").
+                // world" is one piece), and digits group in threes from the right ("12345" is "12" + "345": see "tekken-num3").
                 "raon" =>
                     @" ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+|" +
                     @" ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+)*|" +
-                    @"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                    @"\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                 _ =>
                     @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             };
@@ -266,6 +291,7 @@ namespace TensorSharp.Runtime
             }
 
             var ids = new List<int>();
+            bool quotes = TellsSpecialTokensFromText && text.Contains(QuotedMark);
             foreach (var frag in fragments)
             {
                 if (frag.ids != null)
@@ -277,7 +303,8 @@ namespace TensorSharp.Runtime
                 // Special tokens are matched on the raw text first: their HF added-token
                 // entries are normalized=false, and llama.cpp normalizes each remaining
                 // fragment, not the whole prompt.
-                string fragmentText = _normalizeNfc ? NormalizeNfc(frag.text) : frag.text;
+                string fragmentText = quotes ? frag.text.Replace(QuotedMark.ToString(), "", StringComparison.Ordinal) : frag.text;
+                if (_normalizeNfc) fragmentText = NormalizeNfc(fragmentText);
                 foreach (string split in SplitForBpe(fragmentText))
                 {
                     if (_pieceCache.TryGetValue(split, out int[]? cached))
@@ -409,11 +436,18 @@ namespace TensorSharp.Runtime
             }
 
             var splits = new List<string>(ranges.Count);
+            void Add(int from, int to)
+            {
+                int start = offsets == null ? from : offsets[from], end = offsets == null ? to : offsets[to];
+                splits.Add(text.Substring(start, end - start));
+            }
             foreach (var range in ranges)
             {
-                int start = offsets == null ? range.Start : offsets[range.Start];
-                int end = offsets == null ? range.Start + range.Length : offsets[range.Start + range.Length];
-                splits.Add(text.Substring(start, end - start));
+                int from = range.Start, end = range.Start + range.Length;
+                if (_digitsFromTheRight && char.IsNumber(matchText[from]))
+                    for (; end - from > 3; from += (end - from - 1) % 3 + 1)
+                        Add(from, from + (end - from - 1) % 3 + 1);
+                Add(from, end);
             }
             return splits;
         }

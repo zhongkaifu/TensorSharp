@@ -163,7 +163,8 @@ namespace TensorSharp.Runtime
         /// <summary>
         /// Whether a reply may hold more than one tool call: OpenAI's <c>parallel_tool_calls</c>, Anthropic's
         /// <c>disable_parallel_tool_use</c>. A request fact as <see cref="ReasoningEffort"/> is; the grammar that takes
-        /// over a call the model opens reads it (<see cref="Runtime.Grammar.QwenXmlToolGrammar.OnDemand"/>).
+        /// over a call the model opens reads it (<see cref="Runtime.Grammar.QwenXmlToolGrammar.OnDemand"/>,
+        /// <see cref="Runtime.Grammar.Mistral5ToolGrammar.OnDemand"/>).
         /// </summary>
         public bool ParallelToolCalls { get; set; } = true;
 

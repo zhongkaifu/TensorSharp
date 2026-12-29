@@ -300,7 +300,7 @@ namespace TensorSharp.Runtime.Grammar
         private static uint[] BuildClassStarts(Grammar grammar)
         {
             var bounds = new SortedSet<uint> { 0 };
-            void Bound(uint value) { if (value <= 0x10FFFF) bounds.Add(value); }
+            void Bound(uint value) { if (value <= Grammar.ControlMark) bounds.Add(value); }
             for (int p = 0; p < grammar.ElementCount; p++)
             {
                 GrammarElement e = grammar[p];
@@ -318,6 +318,7 @@ namespace TensorSharp.Runtime.Grammar
                     if (e.Value < 0x10FFFF) Bound(e.Value + 1);
                 }
             }
+            Bound(Grammar.ControlMark);
             var starts = new uint[bounds.Count];
             bounds.CopyTo(starts);
             return starts;
@@ -450,6 +451,8 @@ namespace TensorSharp.Runtime.Grammar
         private (bool Matched, int Next) MatchChar(int pos, uint codePoint)
         {
             GrammarElement e = _grammar[pos];
+            // What takes any character, or any but some, takes text.
+            if (codePoint == Grammar.ControlMark && e.Type != GrammarElementType.Char) return (false, pos);
             bool isPositive = e.Type == GrammarElementType.Char ||
                               e.Type == GrammarElementType.CharAny;
             bool found = false;
@@ -605,6 +608,7 @@ namespace TensorSharp.Runtime.Grammar
                 if (b >= 0xC2 && b <= 0xDF) { partial = new PartialUtf8((uint)(b & 0x1F), 1); return true; }
                 if (b >= 0xE0 && b <= 0xEF) { partial = new PartialUtf8((uint)(b & 0x0F), 2); return true; }
                 if (b >= 0xF0 && b <= 0xF4) { partial = new PartialUtf8((uint)(b & 0x07), 3); return true; }
+                if (b == GrammarTokenVocabulary.ControlByte) { codePoint = Grammar.ControlMark; complete = true; return true; }
                 return false;   // stray continuation, overlong lead, or above U+10FFFF
             }
 

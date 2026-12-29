@@ -229,6 +229,24 @@ public class MiniMaxM3ProtocolToolGrammarTests
         Assert.True(constraint.IsComplete);
     }
 
+    /// <summary>A schema's own names of types, and unions of them in one string, are the types they mean; what is no type is any JSON.</summary>
+    [Theory]
+    [InlineData("int|null", "3", "x")]
+    [InlineData("int | None", "null", "x")]
+    [InlineData("float", "1.5", "x")]
+    [InlineData("bool|int", "true", "x")]
+    [InlineData("list|null", "[1]", "]")]
+    [InlineData("date-time", "3", "]")]
+    public void DeclaredTypes_AreReadAsClientsWriteThem(string type, string value, string refused)
+    {
+        var tools = ToolFunction.ParseList($$$"""
+            [{"name": "f", "parameters": {"type": "object", "properties": {"p": {"type": "{{{type}}}"}}, "required": ["p"]}}]
+            """);
+        var plan = MiniMaxM3ToolGrammar.Compile(tools, MiniMaxM3ToolChoice.Required);
+        AssertAccepted(plan, "</mm:think>" + Open + Invoke("f", Arg("p", value)) + Close);
+        AssertRejected(plan, "</mm:think>" + Open + Invoke("f", Arg("p", refused)), "</mm:think>" + Open + Ns + "<invoke name=\"f\">" + Ns + "<p>");
+    }
+
     [Fact]
     public void NamedAndSingleCall_RestrictTheBlock()
     {

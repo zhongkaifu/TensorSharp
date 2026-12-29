@@ -221,6 +221,67 @@ public class BpeTokenizerTests
         Assert.Equal(new[] { 0, 3 }, defaultTokenizer.Encode("a\u0301!", addSpecial: false));
     }
 
+    /// <summary>Mistral 5's Tekken (llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3) takes a run of digits in threes from its right end, where Tekken takes
+    /// each digit alone. Whole pieces are tokens here.</summary>
+    [Theory]
+    [InlineData("7", "7")]
+    [InlineData("12", "12")]
+    [InlineData("123", "123")]
+    [InlineData("1234", "1|234")]
+    [InlineData("12345", "12|345")]
+    [InlineData("123456", "123|456")]
+    [InlineData("1234567", "1|234|567")]
+    [InlineData("a12345b", "a|12|345|b")]
+    [InlineData("12.3456", "12|.|3|456")]
+    [InlineData("1234 12345", "1|234|\u0120|12|345")]
+    public void Encode_Mistral5TakesDigitsInThreesFromTheRight(string text, string pieces)
+    {
+        string[] vocab = ["\u0120", ".", "a", "b", "1", "2", "3", "4", "5", "6", "7", "12", "123", "234", "345", "456", "567"];
+        BpeTokenizer Make(string type) => new(vocab, new int[vocab.Length], [], bosTokenId: -1, eosTokenIds: [], addBos: false, addEos: false, preTokenizerType: type);
+        Assert.Equal(pieces.Split('|'), Make("tekken-num3").Encode(text, addSpecial: false).Select(id => vocab[id]));
+        Assert.Equal(text.Replace(' ', '\u0120').Select(c => c.ToString()), Make("tekken").Encode(text, addSpecial: false).Select(id => vocab[id]));
+    }
+
+    /// <summary>The digits' split against the published regex, which looks ahead to the end of a run for each of its pieces.</summary>
+    [Fact]
+    public void SplitForBpe_Mistral5CountsDigitsOffAsThePublishedRegex()
+    {
+        var published = new System.Text.RegularExpressions.Regex(@"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|[^\p{N}]+");
+        foreach (string type in new[] { "tekken-num3", "raon" })
+        {
+            var tokenizer = new BpeTokenizer(["a"], [1], [], -1, [], false, false, preTokenizerType: type);
+            string[] Digits(string text) => tokenizer.SplitForBpe(text).Where(piece => piece.Any(char.IsNumber)).ToArray();
+            for (int length = 1; length <= 20; length++)
+            {
+                string digits = string.Concat(Enumerable.Range(0, length).Select(i => "0123456789½٣"[(i * 7 + length) % 12]));
+                Assert.Equal(published.Matches(digits).Select(m => m.Value), Digits(digits));
+                Assert.Equal(Digits(digits).Concat(Digits(digits)), Digits(digits + "a" + digits));
+            }
+            // Digits outside the Basic Multilingual Plane are two characters each, and count once.
+            Assert.Equal(new[] { "𝟏", "𝟐𝟑𝟒" }, tokenizer.SplitForBpe("𝟏𝟐𝟑𝟒"));
+            Assert.Equal(33_334, tokenizer.SplitForBpe(new string('7', 100_000)).Count);
+        }
+    }
+
+    /// <summary>A control token's text with the mark inside is text, and the mark is no part of it.</summary>
+    [Fact]
+    public void Encode_ReadsAMarkedControlTokenAsText()
+    {
+        string[] vocab = ["[", "]", "I", "x", "[I]"];
+        var tokenizer = new BpeTokenizer(vocab, [1, 1, 1, 1, 3], [], -1, [], false, false, preTokenizerType: "tekken-num3");
+        Assert.Equal(new[] { 4, 3, 0, 2, 1, 3, 4 }, tokenizer.Encode($"[I]x[{BpeTokenizer.QuotedMark}I]x[I]", addSpecial: false));
+    }
+
+    /// <summary>In a vocabulary whose format quotes nothing, the mark is a character like any other.</summary>
+    [Fact]
+    public void Encode_KeepsTheMarkOfAnotherVocabulary()
+    {
+        string[] vocab = ["x", "\u00EF", "\u00B7", "\u0132"];   // EF B7 90 as GPT-2 writes its bytes
+        List<int> Encode(string type) => new BpeTokenizer(vocab, [1, 1, 1, 1], [], -1, [], false, false, preTokenizerType: type).Encode($"x{BpeTokenizer.QuotedMark}x", addSpecial: false);
+        Assert.Equal(new[] { 0, 1, 2, 3, 0 }, Encode("gpt-4o"));
+        Assert.Equal(new[] { 0, 0 }, Encode("tekken-num3"));
+    }
+
     [Fact]
     public void Encode_Gemma4UsesRankedBpeOverRawUnicodeAndEscapedSpaces()
     {

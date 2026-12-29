@@ -396,14 +396,9 @@ public sealed class AnthropicMessagesAdapter
         {
             JsonElement shim = request.OpenAIToolShim;
             OpenAIChatAdapter.ValidateClientToolChoice(shim, request.Tools);
-            if (ChatProtocolRegistry.For(_svc.Architecture)?.Id == "deepseek41")
-                toolGrammar = OpenAIChatAdapter.PrepareDeepSeek41ToolGrammar(shim, request.Tools, effectiveTools, null);
-            else if (ChatProtocolRegistry.For(_svc.Architecture)?.Id == "minimax-m3")
-                toolGrammar = OpenAIChatAdapter.PrepareMiniMaxM3ToolGrammar(shim, request.Tools, null);
-            else if (TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(_svc.Architecture, _svc.ChatTemplate))
-                toolGrammar = OpenAIChatAdapter.PrepareQwenXmlToolGrammar(shim, request.Tools, null);
+            toolGrammar = OpenAIChatAdapter.PrepareToolGrammar(_svc.Architecture, _svc.ChatTemplate, shim, request.Tools, effectiveTools, null);
         }
-        catch (Exception ex) when (ex is NotSupportedException or JsonException or ArgumentException)
+        catch (Exception ex) when (ex is NotSupportedException or JsonException or ArgumentException or TensorSharp.Runtime.Grammar.GrammarParseException)
         {
             await WriteErrorAsync(ctx, 400, ex.Message).ConfigureAwait(false);
             return;

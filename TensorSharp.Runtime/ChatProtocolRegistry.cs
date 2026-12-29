@@ -509,6 +509,40 @@ namespace TensorSharp.Runtime
                 ThinkingGrammarActivationTrigger = ChatTemplate.Inkling2ContentText,
             });
 
+            // ---- Mistral 5 ---------------------------------------------------
+            // Tekken's v15 format. The prompt ends with [/INST] and the model opens its reply with [THINK] at every effort level, so its
+            // replies always need the parser. Every past turn keeps its reasoning, which is what the live cache holds from generation.
+            Register(new ChatProtocol
+            {
+                Id = "mistral5",
+                Architectures = new[] { "nemochonk" },
+                Render = r => ChatTemplate.RenderMistral5(r.Messages, r.Tools, r.ReasoningEffort, continues: r.AddGenerationPrompt),
+                PreferOwnRenderer = _ => true,
+                RendersReasoningEffort = true,
+                TemplateReasoningEffort = ChatTemplate.Mistral5TemplateReasoningEffort,
+                RendersAssistantReasoning = true,
+                RendersReasoningOfEveryTurn = true,
+                AppendMediaPlaceholders = (msg, sb) =>
+                {
+                    if (msg.ImagePaths != null)
+                        foreach (var _ in msg.ImagePaths) sb.Append("[IMG]");
+                },
+                CreateOutputParser = () => new Mistral5OutputParser(),
+                OutputParserAlwaysRequired = true,
+                // A result is framed by its own message; only the order of parallel results reads the calls.
+                OrderHistory = ChatTemplate.ToolResultsInOrderOfCalls,
+                ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                // Thinking off is low effort, not a reply without reasoning: the budget holds there too, or a reply that spent its tokens
+                // reasoning would have no answer.
+                PromptAlwaysOpensThinking = true,
+                ThinkingBudgetOpenToken = ChatTemplate.Mistral5ThinkOpen,
+                ThinkingBudgetEndToken = ChatTemplate.Mistral5ThinkClose,
+                ThinkingBudgetClosingText = HandOverToAnswer,
+                GrammarActivationTrigger = ChatTemplate.Mistral5ThinkClose,
+                ThinkingGrammarActivationTrigger = ChatTemplate.Mistral5ThinkClose,
+                GrammarOpeningToken = ChatTemplate.Mistral5ThinkOpen,
+            });
+
             // ---- Others -----------------------------------------------------
             Register(new ChatProtocol
             {
