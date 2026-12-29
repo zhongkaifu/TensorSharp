@@ -485,8 +485,10 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     [Fact]
     public void Talker_ManagedCpu() => Talker(BackendType.Cpu, 2e-4);
 
+    // These products have the file's BF16 weights (a loaded model holds the talker as Q8_0). Only on ARM64 does ggml_cpu keep
+    // their activations in F32; elsewhere ggml rounds them to BF16 as well: 2.6e-3 to 6.9e-3 from the managed CPU on a Xeon.
     [GgmlFact(BackendType.GgmlCpu)]
-    public void Talker_GgmlCpu() => Talker(BackendType.GgmlCpu, 2e-3);
+    public void Talker_GgmlCpu() => Talker(BackendType.GgmlCpu, QwenVLVisionTower.GlmOcrPolicy.GgmlCpuBFloat16ProductsKeepF32Activations ? 2e-3 : 1.5e-2);
 
     [GgmlFact(BackendType.GgmlMetal)]
     public void Talker_GgmlMetal() => Talker(BackendType.GgmlMetal, 5e-3);
