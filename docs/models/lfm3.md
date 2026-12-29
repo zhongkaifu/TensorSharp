@@ -526,7 +526,7 @@ interleaved replies, the card's "Respond with interleaved text and audio.".
 **Languages.** LFM3-Omni's interleaved and audio modes speak English only (as LFM3-Audio's
 card says of its voice chat): a Chinese reply in either is read with English sounds whatever
 the system prompt says, and the card's interleaved prompt alone makes the model answer a
-Chinese question in English (measurements below). Its TTS prompt speaks all 19 speech
+Chinese question in English (measurements below). Its TTS prompt speaks all 18 speech
 languages. So a spoken reply's language is the request's (`speech.language` on `/api/chat`,
 `audio.language` on chat completions and Responses, CLI `--language`), else the one the
 user's latest message is written in, by its script (Chinese characters `zh`, kana `ja`, Hangul

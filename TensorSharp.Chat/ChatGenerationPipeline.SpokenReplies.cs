@@ -7,7 +7,7 @@
 //
 // Spoken replies whose text is generated as an ordinary text reply and spoken while it is written; the text is the speech's
 // transcript, as an interleaved reply's is. Two cases: a language the model's own speech modes do not speak (LFM3-Omni's
-// interleaved and audio modes speak English only; its TTS prompt speaks 19 languages), each sentence spoken by the TTS prompt
+// interleaved and audio modes speak English only; its TTS prompt speaks 18 languages), each sentence spoken by the TTS prompt
 // as soon as it is complete, on the engine beside the text that is still being generated; and a model with a speech decoder
 // beside it that reads the text as it comes (Sophon-Realtime's talker).
 
