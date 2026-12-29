@@ -109,6 +109,8 @@ namespace TensorSharp.Models
                 ? $"lfm3: '{Path.GetFileName(mmProjPath)}' has no audio tower; audio input is refused."
                 : $"lfm3: audio tower from '{Path.GetFileName(mmProjPath)}': {AudioEncoder.LayerCount} layers of {AudioEncoder.Width}, " +
                   "one row per 80 ms; videos are heard with their soundtrack");
+            // For a host that runs it once it is ready; a load that text follows does not wait for it.
+            if (DefersMediaWarmUps && AudioEncoder is { } ear) AddMediaWarmUp(() => { if (ReferenceEquals(AudioEncoder, ear)) ear.WarmUp(); });
         }
 
         public void SetVisionEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
