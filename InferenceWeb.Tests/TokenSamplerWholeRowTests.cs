@@ -82,7 +82,7 @@ public sealed class TokenSamplerWholeRowTests
     [InlineData(1f, 0f, 2f)]
     public void TheDrawIsTheOrderedRows(float topP, float minP, float temperature)
     {
-        foreach (int vocab in new[] { 40, 300, 5000, 80_000 })
+        foreach (int vocab in new[] { 5, 40, 300, 5000, 80_000 })
             foreach (string shape in new[] { "peaked", "spread", "flat", "masked" })
             {
                 int draws = vocab > 10_000 ? 4 : 25;
@@ -116,6 +116,75 @@ public sealed class TokenSamplerWholeRowTests
         }
     }
 
+    /// <summary>A top-k of the whole vocabulary or more, or below zero, is none.</summary>
+    [Theory]
+    [InlineData(0.9f, 0f)]
+    [InlineData(1f, 0.05f)]
+    [InlineData(1f, 0f)]
+    public void ATopKOfTheWholeRowIsNone(float topP, float minP)
+    {
+        const int vocab = 4_099;
+        foreach (int topK in new[] { vocab, vocab + 1, -1 })
+        {
+            TokenSampler Sampler(int k) => new(new SamplingConfig { Temperature = 1f, TopK = k, TopP = topP, MinP = minP, RepetitionPenalty = 1f, Seed = 8 });
+            TokenSampler none = Sampler(0), all = Sampler(topK);
+            var rng = new Random(3);
+            for (int draw = 0; draw < 12; draw++)
+            {
+                float[] row = Row(rng, vocab, "peaked");
+                Assert.Equal(none.Sample(row), all.Sample(row));
+            }
+        }
+    }
+
+    /// <summary>Rows without a distribution give their largest: one score, infinite ones, everything masked, or a NaN in front.</summary>
+    [Theory]
+    [InlineData(0.9f, 0f)]
+    [InlineData(0.9f, 0.05f)]
+    [InlineData(1f, 0.05f)]
+    [InlineData(1f, 0f)]
+    public void ARowWithoutADistributionGivesItsLargest(float topP, float minP)
+    {
+        const float inf = float.PositiveInfinity, nan = float.NaN;
+        int Draw(params float[] row) => new TokenSampler(
+            new SamplingConfig { Temperature = 1f, TopK = 0, TopP = topP, MinP = minP, RepetitionPenalty = 1f, Seed = 1 }).Sample(row);
+        Assert.Equal(0, Draw(3f));
+        Assert.Equal(1, Draw(1f, inf, 2f, -inf));
+        Assert.Equal(2, Draw(-inf, -inf, 1f, -inf));
+        Assert.Equal(1, Draw(nan, 50f, 1f, 2f));
+        Assert.Equal(3, Draw(nan, nan, 1f, 80f, 2f));
+        // The same behind a row long enough for the best to be selected, with the NaN among the values that the selection begins with.
+        float[] row = Row(new Random(5), 5000, "spread");
+        row[4321] = 60f;
+        foreach (int at in new[] { 0, 7, 63, 4999 })
+        {
+            float kept = row[at];
+            row[at] = nan;
+            Assert.Equal(4321, Draw(row));
+            row[at] = kept;
+        }
+    }
+
+    /// <summary>Of equal scores a seed draws the same token in every run, and each of them has its share.</summary>
+    [Fact]
+    public void EqualScoresAreDrawnAlike()
+    {
+        var row = new float[300];
+        Array.Fill(row, -30f);
+        int[] best = [7, 130, 131, 290];
+        foreach (int id in best) row[id] = 4f;
+        var drawn = new Dictionary<int, int>();
+        for (int seed = 0; seed < 256; seed++)
+        {
+            int Draw() => new TokenSampler(new SamplingConfig { Temperature = 1f, TopK = 0, TopP = 1f, MinP = 0.5f, RepetitionPenalty = 1f, Seed = seed }).Sample((float[])row.Clone());
+            int id = Draw();
+            Assert.Equal(id, Draw());
+            drawn[id] = drawn.GetValueOrDefault(id) + 1;
+        }
+        Assert.Equal(best, drawn.Keys.Order());
+        Assert.All(drawn.Values, times => Assert.InRange(times, 40, 90));
+    }
+
     /// <summary>A temperature that takes the scores out of what a float holds draws the best token.</summary>
     [Theory]
     [InlineData(0.9f, 0f)]
@@ -137,6 +206,19 @@ public sealed class TokenSamplerWholeRowTests
     }
 
     /// <summary>A min-p nothing reaches keeps the best token, as with a top-k.</summary>
+    /// <summary>A share past the sum of the parts (the row's sum rounds differently): the last token that has a part, not one a grammar masked.</summary>
+    [Theory]
+    [InlineData(6)]
+    [InlineData(5000)]
+    public void TheEndOfTheSumIsATokenOfTheDistribution(int vocab)
+    {
+        var row = Enumerable.Repeat(float.NegativeInfinity, vocab).ToArray();
+        (row[1], row[3], row[4]) = (2f, 3f, 1f);
+        var sampler = new TokenSampler(new SamplingConfig { Temperature = 1f });
+        double sum = 1 + Math.Exp(-1) + Math.Exp(-2);
+        Assert.Equal(new[] { 3, 1, 4, 4 }, new[] { 0.5, 1.2, sum - 1e-6, sum * (1 + 1e-12) }.Select(share => sampler.AtShare(row, 3f, share)));
+    }
+
     [Fact]
     public void AMinPAboveOneKeepsTheBestToken()
     {
