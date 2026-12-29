@@ -90,7 +90,7 @@ namespace TensorSharp.Server.Realtime
     /// talker may begin with half a second of nothing.</summary>
     internal sealed class LeadingSilence
     {
-        private const float Audible = 1e-3f;
+        internal const float Audible = 1e-3f;
 
         private readonly int _most, _kept;
         private int _cut;

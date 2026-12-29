@@ -52,6 +52,8 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
 
     public int SpeechRate => Rate;
 
+    public int Window { get; init; }
+
     public SpokenTurnPolicy TurnPolicy { get; init; }
 
     public bool Transcribes { get; init; } = true;

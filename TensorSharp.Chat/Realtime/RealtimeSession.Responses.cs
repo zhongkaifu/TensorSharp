@@ -108,6 +108,9 @@ namespace TensorSharp.Server.Realtime
 
             public double SpeechSeconds { get; set; }
 
+            /// <summary>Where the last sound in it ends. Who has heard that has heard all of it: only silence follows.</summary>
+            public double SoundSeconds { get; set; }
+
             /// <summary>The clock when the client got the first of the speech, or null.</summary>
             public long? FirstAudioAt { get; set; }
 
@@ -333,6 +336,8 @@ namespace TensorSharp.Server.Realtime
             samples = reply.Lead.Cut(samples);
             if (samples.Length == 0) return;
             OpenMessage(reply);
+            int last = samples.AsSpan().LastIndexOfAnyExceptInRange(-LeadingSilence.Audible, LeadingSilence.Audible);
+            if (last >= 0) reply.SoundSeconds = (reply.Speech.Count + last + 1) / (double)_model.SpeechRate;
             reply.Speech.AddRange(samples);
             reply.SpeechSeconds = reply.Speech.Count / (double)_model.SpeechRate;
             Send(reply, reply.ToWire.Add(samples));
@@ -429,8 +434,9 @@ namespace TensorSharp.Server.Realtime
                 reply.Speech.TrimExcess();
             }
             if (!conversation) return;
+            if (usage != null && reply.Asked.Input == null) _tokens = usage.InputTokens + usage.OutputTextTokens + usage.OutputAudioTokens;
             _lastSaid = reply.Said;
-            if (heard is double seconds && !(reply.Whole && seconds >= reply.SpeechSeconds)) CutShort(reply, seconds);
+            if (heard is double seconds && !(reply.Whole && seconds >= reply.SoundSeconds)) CutShort(reply, seconds);
             _spokenLanguage = _model.LanguageOf(reply.Text.ToString()) ?? _spokenLanguage;
             TranscribeWaiting();
             BeginNext();

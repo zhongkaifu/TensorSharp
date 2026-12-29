@@ -729,6 +729,20 @@ namespace TensorSharp.Server
         /// </summary>
         public int ModelContextTokens => _lifecycle.Model?.Config?.DeclaredContextLength ?? 0;
 
+        /// <summary>The most tokens a conversation and the reply to it can have between them: the window the model runs with, or
+        /// what the engine's K/V cache holds where that is less. 0 when nothing is loaded.</summary>
+        internal int ConversationTokens
+        {
+            get
+            {
+                ModelBase? model = Model;
+                if (model == null || _engineHost.TryGetEngine() is not { } engine) return 0;
+                var pool = engine.PoolStats;
+                long cache = (long)pool.totalBlocks * pool.blockSize;
+                return (int)Math.Min(cache, model.MaxContextLength > 0 ? model.MaxContextLength : int.MaxValue);
+            }
+        }
+
         /// <summary>Approve optional knowledge expansion against the real rendered
         /// text prompt, preserving the requested reply budget. Media expansion needs
         /// GPU preparation and therefore stays on the ordinary retrieval path.</summary>

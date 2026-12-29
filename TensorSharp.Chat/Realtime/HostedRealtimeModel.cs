@@ -58,6 +58,8 @@ namespace TensorSharp.Server.Realtime
 
         public int SpeechRate => _speaker?.SpeechSampleRate ?? 24000;
 
+        public int Window => _service.ConversationTokens;
+
         public SpokenTurnPolicy? TurnPolicy => _judge?.SpokenTurnPolicy;
 
         public bool Transcribes => _writer != null;

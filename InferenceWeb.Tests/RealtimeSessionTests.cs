@@ -382,6 +382,21 @@ public sealed class RealtimeSessionTests
         Assert.Equal("assistant <2.0s>", (await talk.Model.NextReply()).Heard[1]);
     }
 
+    /// <summary>A reply's speech can end in silence. A user who speaks then has heard all it said.</summary>
+    [Fact]
+    public async Task AReplyIsHeardOnceItsLastSoundIs()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        (await talk.Model.NextReply()).Say(Counting).Speak(2).Speak(4, level: 0).End();
+        await talk.Next<RealtimeResponseDone>();
+        await talk.Pause(2.5);
+        await talk.Speak(0.8);
+        await talk.Pause(0.6);
+        Assert.Equal("assistant: " + Counting, (await talk.Model.NextReply()).Heard[1]);
+    }
+
     /// <summary>A user who speaks within two seconds of a reply's start was usually still in their turn - unless the reply was short
     /// and they have heard it: then they answer it.</summary>
     [Fact]
@@ -776,6 +791,29 @@ public sealed class RealtimeSessionTests
             Assert.Equal(2 * i - 1, reply.Heard.Length);
             reply.Say("Yes.").End();
             await whole.Next<RealtimeResponseDone>();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AConversationThatTakesMostOfTheWindowLosesItsOlderHalf(bool forgets)
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { ForgetsOldTurns = forgets }, new ScriptedRealtimeModel { Window = 1000 });
+        talk.Session.CreateItem(new RealtimeItem { Role = "system", Content = new[] { new RealtimeContent(RealtimeContentKind.InputText) { Text = "Be brief." } } });
+        // What each reply read and wrote: past 600 with the fourth, and then again only with the seventh.
+        int[] tokens = { 200, 400, 600, 700, 500, 600, 650, 300 };
+        int[] turns = forgets ? new[] { 1, 2, 3, 4, 3, 4, 5, 3 } : new[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            talk.Session.CreateItem(Typed($"Question {i + 1}"));
+            talk.Session.CreateResponse(null);
+            ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+            Assert.Equal(turns[i], reply.Heard.Count(line => line.StartsWith("user", StringComparison.Ordinal)));
+            Assert.Equal("system: Be brief.", reply.Heard[0]);
+            Assert.Equal($"user: Question {i + 2 - turns[i]}", reply.Heard[1]);
+            reply.Say("Yes.").End(prompt: tokens[i] - 30, tokens: 30);
+            await talk.Next<RealtimeResponseDone>();
         }
     }
 

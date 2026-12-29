@@ -21,8 +21,15 @@ namespace TensorSharp.Server.Realtime
         private readonly List<Entry> _entries = new();
         private readonly string _conversationId = NewId("conv");
 
+        /// <summary>A conversation that has taken this much of the model's window loses its older half. The rest is for the turns and
+        /// replies to come: once the window were full, every prompt would be another one, read from its beginning.</summary>
+        private const double MostOfWindow = 0.6;
+
         // What the user heard the model say last, and the language that was in.
         private string _lastSaid, _spokenLanguage;
+
+        // The tokens the conversation had when the model last told, its reply included; 0 since turns left its view.
+        private int _tokens;
 
         /// <summary>An item of the conversation.</summary>
         private sealed class Entry
@@ -156,7 +163,7 @@ namespace TensorSharp.Server.Realtime
                     $"The item has {reply.SpeechSeconds * 1000:0}ms of audio: it cannot be truncated at {audioEndMs}ms.");
             DropDraft();
             reply.HeardUpTo = seconds;
-            if (reply.Over && !(reply.Whole && seconds >= reply.SpeechSeconds - 0.05))
+            if (reply.Over && !(reply.Whole && seconds >= reply.SoundSeconds - 0.05))
             {
                 CutShort(reply, seconds);
                 if (_cut?.Reply == reply) _cut = _cut with { Said = reply.Said };
@@ -170,7 +177,7 @@ namespace TensorSharp.Server.Realtime
         {
             if (reply.Message is not { } message) return;
             heard = reply.HeardUpTo ?? heard;
-            string text = reply.Text.ToString(), part = reply.Speaks ? HeardPart(text, heard, reply.SpeechSeconds, reply.Whole) : text;
+            string text = reply.Text.ToString(), part = reply.Speaks ? HeardPart(text, heard, reply.SoundSeconds, reply.Whole) : text;
             reply.Said = reply.Prefix + part;
             message.Text = string.IsNullOrWhiteSpace(reply.Said) ? "" : reply.Said + _model.InterruptedReplyMark;
             message.Record = null;
@@ -248,19 +255,25 @@ namespace TensorSharp.Server.Realtime
         private static Dictionary<string, object> ArgumentsOf(string json)
             => string.IsNullOrWhiteSpace(json) ? new() : JsonSerializer.Deserialize<Dictionary<string, object>>(json);
 
-        /// <summary>The model was tuned with conversations of a certain length. In a longer one its view loses the oldest turns, a
-        /// few at a time, so that most prompts still begin as the one before them did.</summary>
+        /// <summary>A longer conversation than the model was tuned with, or than fits its window, loses its oldest turns from the
+        /// model's view: several at a time, so that most prompts still begin as the one before them did.</summary>
         /// <param name="question">The turn that is to be answered, which does not count.</param>
         private void ForgetOldTurns(Entry question)
         {
-            if (!_options.ForgetsOldTurns || _model.TurnPolicy is not { } policy) return;
+            if (!_options.ForgetsOldTurns) return;
             Entry[] turns = _entries.Where(entry => !entry.Hidden && entry != question && entry.Item.Role == "user").ToArray();
-            double seconds = turns.Sum(turn => turn.Seconds);
-            bool TooLong(int count, double share)
-                => policy.HistoryTurns > 0 && count > share * policy.HistoryTurns || policy.HistorySpeechSeconds > 0 && seconds > share * policy.HistorySpeechSeconds;
-            if (!TooLong(turns.Length, 1)) return;
             int forgotten = 0;
-            while (forgotten < turns.Length - 1 && TooLong(turns.Length - forgotten, 0.75)) seconds -= turns[forgotten++].Seconds;
+            if (_model.TurnPolicy is { } policy)
+            {
+                double seconds = turns.Sum(turn => turn.Seconds);
+                bool TooLong(int count, double share)
+                    => policy.HistoryTurns > 0 && count > share * policy.HistoryTurns || policy.HistorySpeechSeconds > 0 && seconds > share * policy.HistorySpeechSeconds;
+                if (TooLong(turns.Length, 1))
+                    while (forgotten < turns.Length - 1 && TooLong(turns.Length - forgotten, 0.75)) seconds -= turns[forgotten++].Seconds;
+            }
+            if (_tokens > MostOfWindow * _model.Window && _model.Window > 0) forgotten = Math.Max(forgotten, turns.Length / 2);
+            if (forgotten == 0) return;
+            _tokens = 0;
             foreach (Entry entry in _entries.Take(_entries.IndexOf(turns[forgotten])))
                 if (entry.Item.Role != "system") entry.Hidden = true;
         }

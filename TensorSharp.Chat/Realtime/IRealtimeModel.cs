@@ -24,6 +24,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The rate of the speech in a reply's updates.</summary>
         int SpeechRate { get; }
 
+        /// <summary>The most tokens a conversation and the reply to it have between them, or 0: not known.</summary>
+        int Window { get; }
+
         /// <summary>When to ask <see cref="JudgeTurnAsync"/> and what the answers mean, or null: the model cannot tell.</summary>
         SpokenTurnPolicy? TurnPolicy { get; }
 
