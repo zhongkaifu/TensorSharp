@@ -59,6 +59,7 @@ internal sealed class PrefixTreeOptions
     public long EngineSerial { get; init; }
     public int PublicMax { get; init; } = 4;                           // TS_PREFIX_CHECKPOINTS_MAX
     public int ScopedEndStateLeavesMax { get; init; } = 4;             // TS_RETAINED_FUSED_CACHE_MAX; 0 = unlimited
+    public int StatesForOthersMax { get; init; }                       // states other prompts start from that stay beside those (EnforceScopedCount)
     public bool BatchedPagedEnabled { get; init; }
     public int MinCloneTokens { get; init; }                           // DEC-13; 0 = always clone
     public bool BranchSnapshots { get; init; }                         // tell where a prompt leaves what was computed before (BranchPosition)
@@ -1729,9 +1730,7 @@ internal sealed class PrefixTree
     /// within a tier, ceiling ScopeNewest (<see cref="EnforceCount"/>).</summary>
     internal bool EnforceCountSubCaps(RadixNode? requestedPublicState = null)
     {
-        bool ok = true;
-        ok &= EnforceCount(() => _options.ScopedEndStateLeavesMax > 0 && _scopedEndStates > _options.ScopedEndStateLeavesMax,
-                           n => n.ScopeIx != 0 && n.EndState!.Kind != EndStateKind.PrimaryResident);
+        bool ok = EnforceScopedCount();
         while (_publicEndStates > _options.PublicMax && FindCoveredPublicAncestor(requestedPublicState) is { } ancestor)
         {
             // Once both branches have their own exact checkpoints, keeping the
@@ -1750,6 +1749,26 @@ internal sealed class PrefixTree
                            n => n.ScopeIx == 0 && n.EndState!.Kind != EndStateKind.PrimaryResident);
         ok &= EnforceCount(() => Caps.MaxRetainedNativeSlots > 0 && _nativeSlots > Caps.MaxRetainedNativeSlots,
                            n => n.EndState!.Kind == EndStateKind.NativeSlot);
+        return ok;
+    }
+
+    private readonly List<RadixNode> _beside = new();
+
+    /// <summary>The cap on scoped end states. Beside those it counts stay the <see cref="PrefixTreeOptions.StatesForOthersMax"/> most
+    /// recently used ones that other prompts start from (<see cref="CollectForOthers"/>). The state behind a document is made before
+    /// anyone asks about it again, so by tier it goes before every state that a conversation goes on from. Where as many
+    /// conversations as the cap allows had been served in the last minutes, it went as soon as it was kept, and each question about
+    /// the document computed all of it.</summary>
+    private bool EnforceScopedCount()
+    {
+        int max = _options.ScopedEndStateLeavesMax;
+        if (max <= 0 || _scopedEndStates <= max) return true;
+        _beside.Clear();
+        CollectForOthers(_options.StatesForOthersMax, _beside);
+        _beside.RemoveAll(n => n.EndState is null or { Kind: EndStateKind.PrimaryResident });   // (the cap does not count them)
+        bool ok = EnforceCount(() => _scopedEndStates - _beside.Count > max,
+                               n => n.ScopeIx != 0 && n.EndState!.Kind != EndStateKind.PrimaryResident && !_beside.Contains(n));
+        _beside.Clear();
         return ok;
     }
 
