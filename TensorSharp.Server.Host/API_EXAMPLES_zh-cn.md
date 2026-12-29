@@ -1607,7 +1607,7 @@ curl http://localhost:5000/api/version
 curl http://localhost:5000/api/models
 ```
 
-`/api/models` 返回唯一承载的 GGUF（如有投影器一并返回），加载后的后端名、可用后端列表、解析出的架构、实际生效的上下文窗口（`contextTokens`，模型文件自身的窗口见 `modelContextTokens`）、是否已加载视觉编码器（`visionReady`）、配置好的默认 `max_tokens`、[技能](#技能apiskills)一节介绍的 `skills` 块，以及 `speechOutput`（`available`、`voices`、`reason`：`/api/chat` 能否给出语音回复，见[语音回复](#语音回复speech)）。当承载模型会生成视频时，它还会返回一个 `video` 对象 —— `family`（`"ltx-2.5"`、`"minimax-h3"`、`"wan"`）、`supportsAudio`、`supportsImageConditioning`、`supportsEndImageConditioning`、`supportsKeyframeConditioning`、`defaultPreviewFrames`、`supportsReferenceConditioning`、`maxReferenceImages` —— 其他模型下该字段为 `null`。客户端正是靠这一块判断该不该提供首帧、尾帧或最多 N 个参考，而不必去匹配架构字符串：同样三张图片，在 MiniMax-H3 的 Ref2VA 检查点上是三个参考，在 FL2VA 上则是一个非法请求。同样，当承载模型生成图片时还会返回一个 `image` 对象 —— `family`（`"qwen_image"`、`"minimax-h3-image"`）、`supportsEdit`、`supportsMask`，以及 `minimumArea`（模型按训练方式出图的最小面积，没有则为 0；MiniMax-H3-Image 为 4,194,304）—— 其他模型下为 `null`；Web UI 与 TensorAgent 的页面据此识别图像模型。`/api/tags`、`/v1/models`、`/api/show` 中的模型条目始终汇报通过 `--model` 实际启动的文件。如果某个 CUDA 后端没有出现在 `supportedBackends` 中，说明服务启动时未检测到可用的 NVIDIA 驱动/设备或 GGML CUDA 初始化路径；Direct `cuda` 后端在实际推理时仍需要能找到 cuBLAS。如果 `ggml_vulkan` 缺失，说明原生 GGML 桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。如果 `mlx` 缺失，说明主机未检测到可用的 Apple Silicon MLX 运行时。
+`/api/models` 返回唯一承载的 GGUF（如有投影器一并返回），加载后的后端名、可用后端列表、解析出的架构、实际生效的上下文窗口（`contextTokens`，模型文件自身的窗口见 `modelContextTokens`）、是否已加载视觉编码器（`visionReady`）、配置好的默认 `max_tokens`、[技能](#技能apiskills)一节介绍的 `skills` 块、`speechOutput`（`available`、`voices`、`reason`：`/api/chat` 能否给出语音回复，见[语音回复](#语音回复speech)），以及 `spokenTurns`（不带文字发送的录音是否就是用户说的话，由模型直接回答；否则它是一个文件，由客户端用文字提问）。当承载模型会生成视频时，它还会返回一个 `video` 对象 —— `family`（`"ltx-2.5"`、`"minimax-h3"`、`"wan"`）、`supportsAudio`、`supportsImageConditioning`、`supportsEndImageConditioning`、`supportsKeyframeConditioning`、`defaultPreviewFrames`、`supportsReferenceConditioning`、`maxReferenceImages` —— 其他模型下该字段为 `null`。客户端正是靠这一块判断该不该提供首帧、尾帧或最多 N 个参考，而不必去匹配架构字符串：同样三张图片，在 MiniMax-H3 的 Ref2VA 检查点上是三个参考，在 FL2VA 上则是一个非法请求。同样，当承载模型生成图片时还会返回一个 `image` 对象 —— `family`（`"qwen_image"`、`"minimax-h3-image"`）、`supportsEdit`、`supportsMask`，以及 `minimumArea`（模型按训练方式出图的最小面积，没有则为 0；MiniMax-H3-Image 为 4,194,304）—— 其他模型下为 `null`；Web UI 与 TensorAgent 的页面据此识别图像模型。`/api/tags`、`/v1/models`、`/api/show` 中的模型条目始终汇报通过 `--model` 实际启动的文件。如果某个 CUDA 后端没有出现在 `supportedBackends` 中，说明服务启动时未检测到可用的 NVIDIA 驱动/设备或 GGML CUDA 初始化路径；Direct `cuda` 后端在实际推理时仍需要能找到 cuBLAS。如果 `ggml_vulkan` 缺失，说明原生 GGML 桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。如果 `mlx` 缺失，说明主机未检测到可用的 Apple Silicon MLX 运行时。
 
 ---
 
@@ -1896,7 +1896,7 @@ system/工具前缀）。
 `voices` 中第一个是默认声音（Sophon-Realtime 为 `chelsie`、`brand`）；`available` 为 false 时 `reason` 说明原因（模型没有语音输出，
 或未加载其语音解码器）。用 `speech` 请求语音回复：`true`（默认声音），或 `{"voice": "...", "language": "..."}`
 （两者均可省略；`language` 是语音的语言代码，如 `en`、`zh`、`fr`；省略时取用户最后一条消息按文字判断出的语言，拉丁字母
-即英语）。语音轮次就是该请求的文本轮次：不带 `speech` 时同一请求运行的一切（`think` 推理、`skills` 与技能目录、主机的
+即英语；在 Sophon-Realtime 上它也决定模型自带提示的语言）。语音轮次就是该请求的文本轮次：不带 `speech` 时同一请求运行的一切（`think` 推理、`skills` 与技能目录、主机的
 代码工具、`tools`、知识库、子代理以及工具循环的每一轮），它都照常运行，帧也相同；模型的 TTS 逐句（Sophon-Realtime 为逐词）说出每一轮边写边出的回答
 文本（工具调用之前的文字在调用开始时说出）。推理、工具调用与工具结果从不朗读，代码块、表格行、表情符号、markdown 标记、
 主机写在回答中的说明（`_(...)_`）以及 40 个字符及以上的行内代码也不朗读；URL 读作其主机名，三段及以上的路径读作最后一段。

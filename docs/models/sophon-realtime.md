@@ -53,14 +53,15 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-4
 ```
 
 A clip given without `--input` is the user's turn, and the model answers it. With `--input`, the text and the
-clip make one turn.
+clip make one turn. The Web UI and TensorAgent do the same with a recording that is sent without words.
 
 In the Web UI, TensorAgent and the CLI, typed chats included, the model has its project's system prompt in place
 of the skills and tools that other models get. Behind those, 6,000 tokens of English, it answered 23 of 45 Chinese
 questions in English, and under its own prompt it calls no tool ([Limits](#limits)). A chat that asks for a skill
 (picked in the page, `--skill`, `/skill`), that holds a picture or an Office file, which only a tool can open, or
-that asks for tools in the CLI (`--code-exec`, `--tools`, `--mcp`) gets them without the prompt. Your own system
-prompt (`--system`) replaces it. The HTTP APIs add it only to a request for a spoken reply.
+that asks for tools in the CLI (`--code-exec`, `--tools`, `--mcp`) gets them without the prompt. MCP servers ticked in
+the page are used only in a chat that asks for a skill as well. Your own system prompt (`--system`) replaces the
+model's. The HTTP APIs add it only to a request for a spoken reply.
 
 The config names no backend: a Mac runs `ggml_metal`, a machine with an NVIDIA GPU `ggml_cuda`. On NVIDIA,
 prefer `ggml_cuda` to the direct `cuda` backend for this model ([Speed](#speed)).
@@ -105,11 +106,15 @@ back. The rules are the project's own:
   up again where it stopped.
 - **The language.** Name it if you know it: `audio.input.transcription.language` or `audio.output.language`, in
   Microsoft.Extensions.AI `TranscriptionOptions.SpeechLanguage`. It picks the language of the system prompt and of
-  the question about the end of a turn. A session that names none has the project's Chinese prompt and one more
-  sentence, that the model is to answer in the language the user speaks. It did so for all of 217 test questions in
-  Chinese and in English. In the middle of a conversation it follows a change from English to Chinese (23 of 24), but
-  not one from Chinese to English: after two Chinese turns it answered 24 of 24 English questions in Chinese, under
-  every prompt tried. Open a new session to go on in English.
+  the question about the end of a turn. A session that names none has the project's English prompt, under which the
+  model answers users in their own language: it did for all of 497 test questions in Chinese and in English.
+- **A change of language.** By itself the model goes on in the language of the conversation. After two turns in the
+  other language it answered 58 of 102 questions in that one, and so it often did a turn later. So while a reply is
+  being begun, TensorSharp also has the model begin one to the new turn alone, which tells the language it heard. If
+  that is not the language of the last reply, the turn gets a note, `(The user is speaking English now.)`, and the
+  reply is begun again: then 2 of 102 were in the wrong one. The turn keeps its note in the later prompts. Finding
+  the language takes about 40 ms on an M5 Pro, which the pause at the end of a turn hides. There are notes for
+  Chinese, English, Japanese and Korean. A named language and your own instructions switch them off.
 - **Instructions** replace the project's system prompt. Without any, the model is told that it is Sophon and that
   its replies are spoken, so they are short and free of markdown.
 
@@ -219,7 +224,8 @@ Sources: `Qwen3Model.cs`, `Qwen3Model.Audio.cs`, `Qwen3Model.Speech.cs` and `Qwe
   and its calls are parsed, but under the project's prompt, or any that says its words will be spoken, it called none of
   three functions for 24 questions that needed one. Without a prompt it called the right one for 11 of them spoken and
   16 typed. Use another model where tools matter.
-- **Knowledge.** It is a 4B model. The project recommends its larger models where answers must be right.
+- **Knowledge.** It is a 4B model. The project recommends its larger models where answers must be right. A knowledge
+  library is searched for the words that the user typed; a spoken question has none, so nothing is found for it.
 - **Voices.** The four published vectors. The talker can clone a voice; TensorSharp does not offer that.
 - **Other languages.** The talker has language codes for German, Spanish, French, Italian, Japanese, Korean,
   Portuguese and Russian too. They are passed on but not checked.

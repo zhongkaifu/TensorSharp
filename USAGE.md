@@ -3341,7 +3341,8 @@ and options above apply, with these differences:
   unless `--speech-temperature` or `temperature` says otherwise.
 - Every spoken reply is a text reply that is spoken as it is written, so `modalities` `["audio"]` gives a transcript
   as well, and `--speech-mode` changes nothing.
-- A spoken question given to the CLI without `--input` (`--audio question.wav`) is the user's turn.
+- A recording without words is the user's turn, which the model answers: in the CLI without `--input` (`--audio question.wav`), and in
+  the Web UI and TensorAgent.
 - Chats in the Web UI, TensorAgent and the CLI give it the project's own system prompt in place of their skills and tools,
   unless the chat asks for some ([why](docs/models/sophon-realtime.md#run-it)).
 
