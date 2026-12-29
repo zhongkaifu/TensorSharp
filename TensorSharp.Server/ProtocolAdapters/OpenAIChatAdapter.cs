@@ -116,12 +116,12 @@ public sealed partial class OpenAIChatAdapter
                     })
                     .ToList(),
             }];
-        // A model that speaks (its speech decoder loaded) says so: the chat modalities it serves, its voices, and whether it
-        // hears too, which is what a live conversation takes.
+        // A model that speaks (its speech decoder loaded) says so, with the chat modalities it serves and its voices; one that
+        // hears can hold a live conversation, in text if it does not speak.
+        string? realtime = _svc.IsAudioEncoderLoaded ? "/v1/realtime" : null;
         if (data.Count > 0 && _svc.SpeechOutputModel is { HasSpeechOutput: true } speaker)
         {
-            bool converses = _svc.IsAudioEncoderLoaded;
-            data[0]["capabilities"] = converses ? new[] { "chat", "audio_output", "realtime" } : new[] { "chat", "audio_output" };
+            data[0]["capabilities"] = realtime != null ? new[] { "chat", "audio_output", "realtime" } : new[] { "chat", "audio_output" };
             data[0]["audio"] = new
             {
                 voices = speaker.SpeechVoices,
@@ -129,8 +129,13 @@ public sealed partial class OpenAIChatAdapter
                 modalities = new[] { new[] { "text" }, new[] { "text", "audio" }, new[] { "audio" } },
                 formats = new[] { "wav", "pcm16" },
                 speech_route = "/v1/audio/speech",
-                realtime_route = converses ? "/v1/realtime" : null,
+                realtime_route = realtime,
             };
+        }
+        else if (data.Count > 0 && realtime != null)
+        {
+            data[0]["capabilities"] = new[] { "chat", "realtime" };
+            data[0]["audio"] = new { modalities = new[] { new[] { "text" } }, realtime_route = realtime };
         }
         return Results.Json(new { @object = "list", data });
     }

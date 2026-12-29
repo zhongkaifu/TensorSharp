@@ -14,6 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.Models;
+using TensorSharp.Models.Architecture;
 using TensorSharp.Models.Audio;
 using TensorSharp.Runtime;
 using TensorSharp.Server;
@@ -76,9 +77,13 @@ public sealed class RealtimeEndpointTests : IDisposable
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             builder.Services.AddSingleton(new OpenAIRealtimeAdapter(service, options, NullLoggerFactory.Instance));
+            var chat = new OpenAIChatAdapter(service, options, new UploadStoragePolicy(Path.Combine(root, "uploads")),
+                new SkillRegistry(new SkillRegistryOptions { Roots = Array.Empty<string>() }), null,
+                new SessionWorkspaceManager(Path.Combine(root, "workspaces")), NullLoggerFactory.Instance);
             WebApplication app = builder.Build();
             app.UseRealtimeWebSockets();
             app.MapRealtimeEndpoints();
+            app.MapGet("/v1/models", () => chat.ListModels());
             await app.StartAsync();
             return new Host { _app = app, Service = service, Address = new Uri(app.Urls.First()) };
         }
@@ -181,6 +186,36 @@ public sealed class RealtimeEndpointTests : IDisposable
         (ClientWebSocket socket, int status) = await host.TryConnect(query);
         socket?.Dispose();
         Assert.Equal(expected, status);
+    }
+
+    /// <summary>The list of models says which of them a client can talk to: one that hears, though it answers in text if it does not
+    /// speak.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheListOfModelsTells(bool hears)
+    {
+        await using Host host = await Host.StartAsync(_root, hears);
+        using var client = new HttpClient { BaseAddress = host.Address };
+        JsonElement model = JsonDocument.Parse(await client.GetStringAsync("/v1/models")).RootElement.GetProperty("data")[0];
+        Assert.Equal(hears, model.TryGetProperty("capabilities", out JsonElement capabilities));
+        if (!hears) return;
+        Assert.Equal(new[] { "chat", "realtime" }, capabilities.EnumerateArray().Select(c => c.GetString()));
+        Assert.Equal("/v1/realtime", model.GetProperty("audio").GetProperty("realtime_route").GetString());
+        Assert.Equal("""[["text"]]""", model.GetProperty("audio").GetProperty("modalities").GetRawText());
+    }
+
+    /// <summary>Gemma 4 hears once its audio tower is loaded, as LFM3-Omni and Sophon-Realtime do.</summary>
+    [Fact]
+    public void Gemma4HearsWithItsAudioTower()
+    {
+        var model = (Gemma4RuntimeModel)RuntimeHelpers.GetUninitializedObject(typeof(Gemma4RuntimeModel));
+        GC.SuppressFinalize(model);
+        Assert.False(AudioInputSupport.IsAudioEncoderLoaded(model));
+        var tower = (Gemma4AudioEncoder)RuntimeHelpers.GetUninitializedObject(typeof(Gemma4AudioEncoder));
+        GC.SuppressFinalize(tower);
+        typeof(Gemma4RuntimeModel).GetProperty(nameof(Gemma4RuntimeModel.AudioEncoder))!.SetValue(model, tower);
+        Assert.True(AudioInputSupport.IsAudioEncoderLoaded(model));
     }
 
     [Fact]

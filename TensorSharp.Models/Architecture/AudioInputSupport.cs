@@ -115,12 +115,11 @@ namespace TensorSharp.Models.Architecture
             => model == null ? null : UnsupportedReasonFor(model.Config?.Architecture, IsAudioEncoderLoaded(model));
 
         /// <summary>
-        /// Whether <paramref name="model"/> has an optional audio tower loaded that
-        /// this table's refusals depend on: Nemotron-H's, LFM3-Omni's and Sophon-Realtime's
-        /// (from the mmproj); other families answer false, which the table ignores for them.
+        /// Whether <paramref name="model"/> hears: its audio tower is loaded (from the mmproj). This table's
+        /// refusals depend on it for Nemotron-H, LFM3 and Qwen3, and a live conversation needs it.
         /// </summary>
         public static bool IsAudioEncoderLoaded(ModelBase model)
             => model is NemotronRuntimeModel { AudioEncoder: not null } or Lfm3RuntimeModel { IsAudioEncoderLoaded: true }
-                or Qwen3Model { IsAudioEncoderLoaded: true };
+                or Qwen3Model { IsAudioEncoderLoaded: true } or IGemma4MediaTowers { AudioEncoder: not null };
     }
 }

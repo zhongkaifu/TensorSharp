@@ -80,7 +80,7 @@ public sealed class OpenAIRealtimeAdapter
             (status, code, refusal) = (404, "model_not_found", loadError);
         else if (!_svc.IsAudioEncoderLoaded)
             (code, refusal) = ("model_not_supported", TensorSharp.Models.Architecture.AudioInputSupport.UnsupportedReasonFor(_svc.Model)
-                ?? $"{_svc.LoadedModelName} does not hear: a live conversation needs a model with its audio encoder loaded (LFM3-Omni with its mmproj, Sophon-Realtime with its ear).");
+                ?? $"{_svc.LoadedModelName} does not hear: a live conversation needs a model with its audio encoder loaded (Sophon-Realtime with its ear, LFM3-Omni or Gemma 4 with its mmproj).");
         return refusal == null;
     }
 
