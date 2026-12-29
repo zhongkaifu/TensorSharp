@@ -142,9 +142,28 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
             Assert.Equal(new[] { language, language, language }, await Task.WhenAll(clips.Select(clip => service.LanguageOfSpeechAsync(clip, CancellationToken.None))));
             string prompt = service.SpeechOutputModel.SpokenReplySystemPrompt(null);
             Assert.StartsWith("You are Sophon", prompt, StringComparison.Ordinal);
-            Assert.Equal($"<|im_start|>system\n{prompt}<|im_end|>\n<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n", Assert.Single(asked.Distinct()));
+            // (And its prompt alone, to see where what conversations share ends.)
+            Assert.Equal($"<|im_start|>system\n{prompt}<|im_end|>\n<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n", Assert.Single(asked.Distinct(), text => text.Contains("<|audio|>")));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.LanguageOfSpeechAsync(clips[0], new CancellationToken(true)));
             await Assert.ThrowsAnyAsync<Exception>(() => service.LanguageOfSpeechAsync(clips[0] + ".gone", CancellationToken.None));
+        }
+        finally { foreach (string clip in clips) File.Delete(clip); }
+    }
+
+    /// <summary>It starts from the state of the model's own prompt, which conversations have too, and leaves no other.</summary>
+    [Fact]
+    public async Task AskingForASpokenTurnsLanguageStartsFromTheModelsOwnPrompt()
+    {
+        Listener model = null;
+        var log = new Lines();
+        using var service = new ModelService(log, (path, _, _, _) => model = new Listener(path, "sure "));
+        service.LoadModel(files.Thinker, files.Ear, "cpu");
+        int own = model.Tokenizer.Encode($"<|im_start|>system\n{service.SpeechOutputModel.SpokenReplySystemPrompt(null)}<|im_end|>", false).Count;
+        string[] clips = { Clip(0.9, 1), Clip(1.4, 2) };
+        try
+        {
+            foreach (string clip in new[] { clips[0], clips[0], clips[1] }) Assert.Equal("en", await service.LanguageOfSpeechAsync(clip, CancellationToken.None));
+            Assert.Equal(new[] { 0, own, own }, log.Of("speech.language promptTokens=").Select(line => int.Parse(line.Split("reusedTokens=")[1].Split(' ')[0])));
         }
         finally { foreach (string clip in clips) File.Delete(clip); }
     }
@@ -245,17 +264,18 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
         var asked = new List<string>();
         var log = new Lines();
         Assert.Null(await Noted(new() { User("几个？"), Assistant("四个。"), User("", "a.wav") }, "?", asked, log: log));
-        Assert.Contains("could not be found out", Assert.Single(log.Warnings), StringComparison.Ordinal);
+        Assert.Contains("could not be found out", Assert.Single(log.Of("speech.language")), StringComparison.Ordinal);
     }
 
-    private sealed class Lines : ILogger
+    private sealed class Lines : ILogger<ModelService>
     {
-        public List<string> Warnings { get; } = new();
+        private readonly List<string> _lines = new();
+        public string[] Of(string opening) { lock (_lines) return _lines.Where(line => line.StartsWith(opening, StringComparison.Ordinal)).ToArray(); }
         public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
         {
-            if (logLevel >= LogLevel.Warning) Warnings.Add(formatter(state, exception));
+            lock (_lines) _lines.Add(formatter(state, exception));
         }
     }
 }

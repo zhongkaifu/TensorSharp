@@ -56,7 +56,7 @@ namespace TensorSharp.Server
         /// <summary>
         /// The language (a code) that is spoken in a clip, or null: nothing tells it for certain. The loaded model would answer the clip in it, were it
         /// all of a conversation under the model's own prompt: a request of its own on the engine (<see cref="SpokenLanguageDriver"/>), batched
-        /// with every other one, which leaves nothing in the prefix cache.
+        /// with every other one.
         /// </summary>
         internal async Task<string?> LanguageOfSpeechAsync(string clipPath, CancellationToken cancellationToken)
         {

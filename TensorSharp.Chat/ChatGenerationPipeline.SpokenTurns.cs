@@ -46,7 +46,8 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// Requests of their own about clips of speech, batched with every other one: each is a prompt, and the driver that makes its
-        /// answer from what the model has to say to it. They leave nothing in the prefix cache.
+        /// answer from what the model has to say to it. Of theirs the prefix cache keeps their system prompt at most, which
+        /// conversations have too: they start from its state.
         /// </summary>
         private async Task AskAboutSpeechAsync(ModelBase model, InferenceEngine engine, string kind,
             IReadOnlyList<(List<ChatMessage> Prompt, ISequenceStepDriver Driver)> questions, int maxNewTokens, CancellationToken cancellationToken)
@@ -73,8 +74,10 @@ namespace TensorSharp.Server
                             cancellationToken.ThrowIfCancellationRequested();
                             prepared.Add(requestId);
                             prompt = PrepareMediaPrompt(model, cancellationToken, messages, prompt, requestId);
+                            int shared = ComputeSharedPrefixTokens(model, messages, prompt, model.Config.Architecture, tools: null, enableThinking: false);
                             asked.Add(new SequenceState(requestId, prompt, maxNewTokens, engine.PoolStats.blockSize, SamplingConfig.Greedy,
-                                mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId), cacheBreakpoints: Array.Empty<int>())
+                                mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(requestId),
+                                cacheBreakpoints: shared > 0 ? new[] { shared } : Array.Empty<int>(), sharedPrefixTokens: shared)
                             {
                                 StepDriver = driver,
                             });
@@ -97,8 +100,9 @@ namespace TensorSharp.Server
                 if (Array.Exists(ended, end => end.Status == SequenceStatus.FinishedAborted))
                     throw model.IsRetiring ? new ModelUnloadedException() : new OperationCanceledException("The engine ended a request before it was answered.");
                 if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("speech.{Kind} promptTokens={PromptTokens} preparedMs={PreparedMs:F0} totalMs={TotalMs:F0}",
-                        kind, string.Join('/', asked.ConvertAll(sequence => sequence.PromptTokens.Count)), preparedMs, clock.Elapsed.TotalMilliseconds);
+                    _logger.LogDebug("speech.{Kind} promptTokens={PromptTokens} reusedTokens={ReusedTokens} preparedMs={PreparedMs:F0} totalMs={TotalMs:F0}",
+                        kind, string.Join('/', asked.ConvertAll(sequence => sequence.PromptTokens.Count)), string.Join('/', asked.ConvertAll(sequence => sequence.PrefixCacheReusedTokens)),
+                        preparedMs, clock.Elapsed.TotalMilliseconds);
             }
             finally
             {
