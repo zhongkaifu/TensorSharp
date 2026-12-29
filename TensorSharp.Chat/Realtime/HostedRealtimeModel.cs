@@ -15,6 +15,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
+using TensorSharp.Runtime.Logging;
 using TensorSharp.Server.Hosting;
 
 namespace TensorSharp.Server.Realtime
@@ -148,7 +149,7 @@ namespace TensorSharp.Server.Realtime
                 return null;
             }
             if (words.Length == 0 || request.Language == null && !IsAnsweredFromWords(LanguageOf(words))) return null;
-            _logger.LogDebug("realtime: the model reads what the user said: {Words}", words);
+            _logger.LogDebug("realtime: the model reads what the user said: {Words}", LogContent.Of(words));
             ChatMessage read = message.WithRole(message.Role);
             read.AudioPaths = null;
             read.Content = string.IsNullOrEmpty(message.Content) ? words : message.Content + "\n" + words;
@@ -180,7 +181,9 @@ namespace TensorSharp.Server.Realtime
         private async Task<string> HearAsync(string clip, string? likely)
         {
             IReadOnlyList<SpeechWriting> heard = await _service.HearSpeechAsync(clip, KnownLanguage, MostTokens(clip), _ending.Token).ConfigureAwait(false);
-            _logger.LogDebug("realtime: the user may have said {Words}", string.Join(" | ", heard.Select(words => $"{words.Words} ({words.LogLikelihood:F2})")));
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("realtime: the user may have said {Words}",
+                    LogContent.Of(string.Join(" | ", heard.Select(words => $"{words.Words} ({words.LogLikelihood:F2})"))));
             return heard.MaxBy(words => words.LogLikelihood + (likely != null && SameLanguage(LanguageOf(words.Words), likely) ? KnownLanguage : 0)).Words;
         }
 

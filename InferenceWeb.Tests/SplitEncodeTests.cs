@@ -18,6 +18,7 @@ using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Models.Architecture;
 using TensorSharp.Models.Graph;
+using TensorSharp.Models.Sophon;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using Xunit;
@@ -54,6 +55,8 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
         NoLock,
         /// <summary>It takes its lock only where it is free, and otherwise runs on programs and states of this encode's own.</summary>
         OwnStates,
+        /// <summary>Its parts share nothing: it takes its lock for one at a time, and copies the part's rows out under it.</summary>
+        PartByPart,
     }
 
     /// <summary>
@@ -72,6 +75,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
         ["MiniMaxM3VisionEncoder"] = [("MiniMaxM3VisionEncoder", Rule.NoLock)],
         ["NemotronVisionEncoder"] = [("NemotronVisionEncoder", Rule.NoLock)],
         ["NemotronAudioEncoder"] = [("NemotronAudioEncoder", Rule.NoLock)],
+        ["Qwen3Model"] = [("SophonEar", Rule.PartByPart)],                               // Sophon-Realtime
     };
 
     /// <summary>The encoders <see cref="Build"/> makes from synthetic weights. (The audio encoders of Gemma 4 and LFM3 have no
@@ -80,7 +84,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
     {
         var data = new TheoryData<string, BackendType>();
         foreach (string encoder in new[] { "QwenVLVisionTower", "Gemma4VisionTower", "MuseGlimmerVisionTower", "MuseGlimmerVisionTower, a frame pair",
-            "Inkling2VisionTower", "Lfm3VisionEncoder", "Mistral3VisionEncoder", "MiniMaxM3VisionEncoder", "NemotronVisionEncoder", "NemotronAudioEncoder" })
+            "Inkling2VisionTower", "Lfm3VisionEncoder", "Mistral3VisionEncoder", "MiniMaxM3VisionEncoder", "NemotronVisionEncoder", "NemotronAudioEncoder", "SophonEar" })
         {
             data.Add(encoder, BackendType.Cpu);
             data.Add(encoder, TestGates.PinnedGgmlBackend);
@@ -253,6 +257,14 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
                 audio.SetHostModel(model);
                 return (i => Values(audio.Encode(Noise(32 * 8, i), 32, 32)), audio);
             }
+            case "SophonEar":
+            {
+                // Three parts: a clip is heard in pieces of 30 s.
+                using var files = new SophonSyntheticCompanion();
+                using GgufFile file = SophonCompanion.Locate(files.Ear).OpenEar();
+                SophonEar ear = SophonEar.Load(file, lane.Allocator, lane.Backend);
+                return (i => ear.Encode(SophonSyntheticCompanion.Clip(62, i), model.YieldGpuComputeLock), ear);
+            }
             default: throw new ArgumentOutOfRangeException(nameof(encoder), encoder, null);
         }
     }
@@ -345,7 +357,8 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
     /// <summary>
     /// Every class of the model library that gives the GPU lock away is known here, and its encoder keeps the rule named for it:
     /// it pauses through SplitEncode.Pause (and is among <see cref="Encoders"/>), or it takes no lock at all, or it only takes
-    /// one that is free. A new encoder, or a lock added to one of these, is noticed.
+    /// one that is free, or it takes one for a part at a time (and is among them too). A new encoder, or a lock added to one of
+    /// these, is noticed.
     /// </summary>
     [Fact]
     public void EveryEncoderThatGivesTheLockAwayKeepsARule()
@@ -371,7 +384,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
         {
             bool waits = Locks(nameof(Monitor.Enter)) || Locks(nameof(Lock.EnterScope)), tries = Locks(nameof(Monitor.TryEnter));
             output.WriteLine($"{encoder}: {rule}{(waits ? ", waits for a lock" : "")}{(tries ? ", tries one" : "")}{(run.Contains(encoder) ? "" : " (not run here)")}");
-            if (rule == Rule.Pauses) Assert.Contains(encoder, run);
+            if (rule is Rule.Pauses or Rule.PartByPart) Assert.Contains(encoder, run);
             if (rule == Rule.NoLock) Assert.False(waits || tries, $"{encoder} takes a lock now: it must not hold it while it gives the GPU lock away (SplitEncode.Pause)");
             if (rule == Rule.OwnStates) Assert.True(tries, $"{encoder} no longer tries its lock before it takes states of its own");
 

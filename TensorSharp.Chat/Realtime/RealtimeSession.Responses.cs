@@ -15,6 +15,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Models.Audio;
+using TensorSharp.Runtime.Logging;
 using TensorSharp.Server.ProtocolAdapters;
 
 namespace TensorSharp.Server.Realtime
@@ -385,7 +386,7 @@ namespace TensorSharp.Server.Realtime
         {
             if (call.ParseError != null)
             {
-                _logger.LogWarning("realtime {SessionId}: {Error}", Id, call.ParseError);
+                _logger.LogWarning("realtime {SessionId}: {Error}", Id, LogContent.Of(call.ParseError));
                 return;
             }
             reply.CalledFunction = true;

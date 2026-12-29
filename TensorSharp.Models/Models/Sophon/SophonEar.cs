@@ -255,11 +255,13 @@ namespace TensorSharp.Models.Sophon
                 int count = Math.Min(PieceFrames, frames - first);
                 float[] windows = Windows(features, frames, first, count, out int windowCount);
                 int columns = ColumnsOf(count);
-                float[] piece;
                 lock (_sync)
-                    piece = _graph.Run(b => b.Output(Emit(b, windows, windowCount, columns)))[0];
-                Array.Copy(piece, 0, rows, at, piece.LongLength);
-                at += piece.LongLength;
+                {
+                    // The program's next run, another clip's, rewrites its output.
+                    float[] piece = _graph.Run(b => b.Output(Emit(b, windows, windowCount, columns)))[0];
+                    Array.Copy(piece, 0, rows, at, piece.LongLength);
+                    at += piece.LongLength;
+                }
             }
             return rows;
         }

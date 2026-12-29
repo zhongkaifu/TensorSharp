@@ -74,10 +74,11 @@ public sealed class PrefixCacheFamilyCoverageTests
             Assert.True(typeof(IPrefixCacheModelDiagnostics).IsAssignableFrom(family), $"{family.Name} does not implement IPrefixCacheModelDiagnostics");
         }
         // DeepSeek4RuntimeModel is not in the list: it is the abstract base of V4.1, the one DeepSeek family that is served.
+        // SophonTalkerModel is no family of its own: Sophon-Realtime's speaker steps it, and it has the contract from the shared decoder.
         Assert.Equal(
             new[] { "DeepSeek41RuntimeModel", "DiffusionGemmaModel", "Gemma4RuntimeModel", "Glm5NextRuntimeModel", "GlmDsaModel", "GptOssRuntimeModel", "HunyuanDenseModel",
                     "Inkling2RuntimeModel", "Lfm3RuntimeModel", "MiniMaxM3Model", "Mistral3Model", "MuseGlimmerRuntimeModel",
-                    "MuseSparkModel", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3VLModel", "Qwen4ExpRuntimeModel", "RaonRuntimeModel" },
+                    "MuseSparkModel", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3Model", "Qwen3VLModel", "Qwen4ExpRuntimeModel", "RaonRuntimeModel", "SophonTalkerModel" },
             engineServed.Select(t => t.Name).ToArray());
     }
 
@@ -89,6 +90,7 @@ public sealed class PrefixCacheFamilyCoverageTests
     [InlineData(typeof(Mistral3Model))]
     [InlineData(typeof(HunyuanDenseModel))]
     [InlineData(typeof(Qwen35RuntimeModel))]
+    [InlineData(typeof(Qwen3Model))]
     [InlineData(typeof(Qwen3VLModel))]
     [InlineData(typeof(Qwen4ExpRuntimeModel))]
     [InlineData(typeof(MuseGlimmerRuntimeModel))]

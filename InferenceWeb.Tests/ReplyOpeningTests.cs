@@ -18,7 +18,7 @@ public class ReplyOpeningTests
         string[] Opening(bool thinking) => ChatProtocolRegistry.All.Where(protocol => protocol.ReplyOpensUnseen(thinking, null)).Select(protocol => protocol.Id).Order().ToArray();
         string[] always = { "harmony", "inkling2", "muse-glimmer", "muse-glimmer-1.5", "muse-spark" };
         Assert.Equal(always, Opening(thinking: false));
-        Assert.Equal(always.Concat(new[] { "gemma4", "lfm3" }).Order(), Opening(thinking: true));
+        Assert.Equal(always.Concat(new[] { "gemma4", "lfm3", "qwen3" }).Order(), Opening(thinking: true));
     }
 
     /// <summary>The header each of them opens with really shows nothing, and the text behind it does.</summary>
@@ -30,6 +30,7 @@ public class ReplyOpeningTests
     [InlineData("muse-glimmer-1.5", true, " to=self<|message|>")]
     [InlineData("gemma4", true, "<|channel>thought\n")]
     [InlineData("lfm3", true, "<think>")]
+    [InlineData("qwen3", true, "<think>\n")]
     public void TheHeaderShowsNothing(string architecture, bool thinking, string header)
     {
         Assert.True(ChatProtocolRegistry.For(architecture)!.ReplyOpensUnseen(thinking, null));
