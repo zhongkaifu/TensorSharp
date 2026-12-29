@@ -264,6 +264,13 @@ namespace TensorSharp.Models.Sophon
             return rows;
         }
 
+        /// <summary>Encode a second of silence, so that the first thing a user says does not wait for the weights' upload and the
+        /// backend's kernels. Nothing on the CPU backends, which have neither.</summary>
+        internal void WarmUp()
+        {
+            if (_weights.Backend is not (BackendType.Cpu or BackendType.GgmlCpu)) Encode(new float[SampleRate]);
+        }
+
         /// <summary>A tensor [rows, <see cref="OutputWidth"/>] of <paramref name="rows"/> on the ear's allocator.</summary>
         internal Tensor ToTensor(float[] rows)
         {

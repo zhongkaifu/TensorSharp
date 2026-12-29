@@ -70,6 +70,8 @@ namespace TensorSharp.Models
             }
             Companion = companion;
             _audioToken = token;
+            SophonEar loaded = Ear;
+            AddMediaWarmUp(() => { if (ReferenceEquals(Ear, loaded)) loaded.WarmUp(); });
             Console.WriteLine($"{Config.Architecture}: Sophon-Realtime's ear from '{name}': {Ear.LayerCount} layers of {Ear.Width}, " +
                 "one row per 160 ms");
         }
