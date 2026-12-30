@@ -54,8 +54,12 @@ namespace TensorSharp.GGML
         /// the best of them.</summary>
         public const int PromptPicks = 256;
 
+        /// <summary>A prompt's products with dense Q4_K, Q5_K and IQ4_XS matrices over rows rounded to INT8, in the programs that
+        /// ask for it (<see cref="TensorSharp.Graph.GraphProgram.PromptInt8Activations"/>).</summary>
+        public const int PromptInt8 = 512;
+
         /// <summary>All of them.</summary>
-        public const int All = 511;
+        public const int All = 1023;
 
         /// <summary>The parts of a step the kernels take, a mask of the constants above; 0 none, -1 the default (all of them,
         /// or what TS_METAL_STEP_KERNELS says). A graph compiled before a change keeps the nodes it was built with.</summary>
@@ -99,5 +103,15 @@ namespace TensorSharp.GGML
 
         /// <summary>The prompts' n-gram layers among them.</summary>
         public static long NgramLayerNodes => GgmlNative.TSGgml_MetalStepNodes(1);
+
+        /// <summary>The products of two to eight rows and a Q4_K or Q5_K matrix among them.</summary>
+        public static long KQuantProducts => GgmlNative.TSGgml_MetalStepNodes(2);
+
+        /// <summary>The products of <see cref="PromptInt8"/> among them.</summary>
+        public static long Int8Products => GgmlNative.TSGgml_MetalStepNodes(3);
+
+        /// <summary>The layers of routed experts that <see cref="PromptInt8"/> computed since the process started (among
+        /// <see cref="GgmlMetalPromptExperts.Layers"/>, not among <see cref="Nodes"/>).</summary>
+        public static long Int8ExpertLayers => GgmlNative.TSGgml_MetalStepNodes(4);
     }
 }

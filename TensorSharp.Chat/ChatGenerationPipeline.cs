@@ -383,8 +383,8 @@ namespace TensorSharp.Server
             await foreach (var update in
                 ChatStreamWithMetricsAsync(session, history, maxTokens, cancellationToken, samplingConfig, tools, enableThinking))
             {
-                if (!string.IsNullOrEmpty(update.Piece))
-                    yield return update.Piece;
+                if ((_lifecycle.Model?.Tokenizer).UnmarkedReply(update.Piece) is { Length: > 0 } piece)
+                    yield return piece;
             }
         }
 
@@ -1056,7 +1056,7 @@ namespace TensorSharp.Server
                 // they count as generated tokens, but their marker text (<|im_end|>) is not answer text,
                 // as vLLM and SGLang leave it out of theirs.
                 if (!(cfg.IgnoreEos && model.Tokenizer.IsEos(nextToken)))
-                    model.Tokenizer.AppendTokenBytes(nextToken, rawBytes);
+                    model.Tokenizer.AppendReplyTokenBytes(nextToken, rawBytes, first: rawBytes.Count == 0);
                 int validLen = FindValidUtf8Length(rawBytes);
                 // Decode only the bytes that completed a UTF-8 boundary since the
                 // last token. The prior valid prefix already ended on a character
@@ -1276,7 +1276,7 @@ namespace TensorSharp.Server
                 _telemetry.LogChatFinished(
                     true, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                     promptTokenCount > 0 ? 100.0 * kvCacheReusedTokens / promptTokenCount : 0.0,
-                    timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds, 0, finishReason, assistantText,
+                    timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds, 0, finishReason, model.Tokenizer.UnmarkedReply(assistantText),
                     reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopped).Throw();
             }
@@ -1294,7 +1294,7 @@ namespace TensorSharp.Server
             _telemetry.LogChatFinished(
                 wasCancelled, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                 kvCacheReusePercent, timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds,
-                tokensPerSecond, finishReason, assistantText, reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
+                tokensPerSecond, finishReason, model.Tokenizer.UnmarkedReply(assistantText), reasoningTokens, seq.Reasoning?.ClosedBy, turnContext.IsLive);
 
             long totalNs = InferenceTelemetry.ToNanos(totalSw.ElapsedTicks);
             yield return new ChatStreamUpdate("", true, promptTokenCount, generatedTokens.Count,
@@ -2748,7 +2748,7 @@ namespace TensorSharp.Server
                 // The same generation as a chat, reported as the text completion it is.
                 turnContext: new ChatTurnContext { OperationName = TelemetryAttributes.OperationTextCompletion }))
             {
-                yield return item;
+                yield return item with { Piece = (_lifecycle.Model?.Tokenizer).UnmarkedReply(item.Piece) };   // sent as it was generated, not parsed
             }
         }
 
@@ -3832,23 +3832,27 @@ namespace TensorSharp.Server
         internal const int MaxUnrequestedThinkingTokens = 64;
 
         /// <summary>
-        /// Holds a reply that may call <paramref name="tools"/> to a call it opens (<see cref="QwenXmlToolGrammar.OnDemand"/>),
-        /// where the family's calls have such a grammar. Qwen4 ends some replies inside their call, with nothing wrong
-        /// but the choice between two close tokens, and the call was lost. Every route and every round of the host's own
+        /// Holds a reply that may call <paramref name="tools"/> to a call it opens (<see cref="QwenXmlToolGrammar.OnDemand"/>,
+        /// <see cref="Mistral5ToolGrammar.OnDemand"/>), where the family's calls have such a grammar. Qwen4 ends some replies
+        /// inside their call, with nothing wrong but the choice between two close tokens, and the call was lost; Mistral 5
+        /// makes several calls where the request allows one. Every route and every round of the host's own
         /// tool loop comes through here with the tools its prompt shows. A grammar the caller installed (a required or a
         /// named tool, a response format) stands.
         /// </summary>
         internal static SamplingConfig WithToolCallGrammar(SamplingConfig config, ITokenizer tokenizer, string architecture,
             string template, List<ToolFunction> tools, bool thinking, ILogger logger)
         {
-            if (config.Grammar != null || tools is not { Count: > 0 } || tokenizer == null
-                || !QwenXmlToolGrammar.AppliesTo(architecture, template))
+            if (config.Grammar != null || tools is not { Count: > 0 } || tokenizer == null)
+                return config;
+            bool qwenXml = QwenXmlToolGrammar.AppliesTo(architecture, template);
+            if (!qwenXml && !Mistral5ToolGrammar.AppliesTo(architecture))
                 return config;
             SamplingConfig result = config.Clone();   // the caller's may serve other requests
-            result.Grammar = QwenXmlToolGrammar.OnDemand(tools, tokenizer, thinking, config.ParallelToolCalls,
-                reason => logger.LogWarning(LogEventIds.RequestContentDropped,
-                    "Tool calls are not held to their schemas for a request with {Tools} tools, and a call the model breaks off is lost: {Reason}",
-                    tools.Count, reason));
+            void Declined(string reason) => logger.LogWarning(LogEventIds.RequestContentDropped,
+                "Tool calls are not held to their schemas for a request with {Tools} tools, and a call the model breaks off is lost: {Reason}",
+                tools.Count, reason);
+            result.Grammar = qwenXml ? QwenXmlToolGrammar.OnDemand(tools, tokenizer, thinking, config.ParallelToolCalls, Declined)
+                : Mistral5ToolGrammar.OnDemand(tools, tokenizer, config.ParallelToolCalls, Declined);
             return result;
         }
 

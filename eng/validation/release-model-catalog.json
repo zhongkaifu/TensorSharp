@@ -29,6 +29,7 @@
     {"id":"glm52","repo":"unsloth/GLM-5.2-GGUF","patterns":["UD-IQ2_XXS/*.gguf"],"modalities":["text"]},
     {"id":"glm53","repo":"unsloth/GLM-5.3-GGUF","patterns":["UD-Q2_K_XL/*.gguf"],"modalities":["text"]},
     {"id":"glm53-flash","repo":"unsloth/GLM-5.3-Flash-GGUF","patterns":["UD-Q2_K_XL/*.gguf","mmproj-BF16.gguf"],"modalities":["text","image"]},
+    {"id":"mistral5-nano","repo":"unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF","patterns":["NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf","mmproj-BF16.gguf"],"modalities":["text","image"]},
     {"id":"gemma4-12b","repo":"unsloth/gemma-4-12B-it-qat-GGUF","patterns":["gemma-4-12B-it-qat-UD-Q4_K_XL.gguf","mmproj-BF16.gguf"],"modalities":["text","image","video","audio"]},
     {"id":"gemma4-26b-qat","repo":"unsloth/gemma-4-26B-A4B-it-qat-GGUF","patterns":["gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf","mmproj-BF16.gguf"],"modalities":["text","image","video","audio"]},
     {"id":"gemma4-26b","repo":"ggml-org/gemma-4-26B-A4B-it-GGUF","patterns":["gemma-4-26B-A4B-it-Q4_0.gguf","mmproj-gemma-4-26B-A4B-it-Q8_0.gguf","mtp-gemma-4-26B-A4B-it-Q4_0.gguf"],"modalities":["text","image","video","audio"]},
@@ -48,6 +49,8 @@
     {"id":"gemma4-12b-qat-draft","repo":"unsloth/gemma-4-12B-it-qat-GGUF","patterns":["mtp-gemma-4-12B-it.gguf"],"companion":true},
     {"id":"gemma4-26b-qat-draft","repo":"unsloth/gemma-4-26B-A4B-it-qat-GGUF","patterns":["mtp-gemma-4-26B-A4B-it.gguf"],"companion":true},
     {"id":"nemotron35-dspark","repo":"magnitudedev/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark-GGUF","patterns":["NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark.gguf"],"companion":true},
+    {"id":"mistral5-nano-mtp","repo":"unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF","patterns":["mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"],"companion":true},
+    {"id":"mistral5-nano-dflash2","repo":"tlwu/NemoChonk-Nano-95B-A7B-DFlash2","patterns":["model.safetensors","config.json"],"companion":true},
     {"id":"muse-dflash2","repo":"z-lab/Muse-Glimmer-30B-DFlash2-GGUF","patterns":["*Q4_K_M.gguf"],"companion":true},
     {"id":"qwen38-27b-dflash2","repo":"z-lab/Qwen3.8-27B-DFlash2-GGUF","patterns":["*Q4_K_M.gguf"],"companion":true}
   ],

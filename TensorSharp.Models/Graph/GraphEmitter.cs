@@ -416,6 +416,12 @@ namespace TensorSharp.Models.Graph
         /// <summary>The program carries <see cref="GraphProgram.TokenInt8Activations"/>; before the first entry.</summary>
         public void MarkTokenInt8Activations() => _b.MarkTokenInt8Activations();
 
+        /// <summary>The program carries <see cref="GraphProgram.PromptInt8Activations"/>; before the first entry.</summary>
+        public void MarkPromptInt8Activations() => _b.MarkPromptInt8Activations();
+
+        /// <summary>The program carries <see cref="GraphProgram.GroupedRowProducts"/>; before the first entry.</summary>
+        public void MarkGroupedRowProducts() => _b.MarkGroupedRowProducts();
+
         /// <summary>The recorded program (see <see cref="GraphProgramBuilder.ToProgram"/>).</summary>
         public GraphProgram ToProgram(bool replayable, bool reorder = false)
         {

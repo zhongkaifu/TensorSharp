@@ -1049,6 +1049,9 @@ namespace TensorSharp.Models
             _quantWeights.ContainsKey(name) || _weights.ContainsKey(name) ||
             _tpQuantWeights.ContainsKey(name) || _tpWeights.ContainsKey(name);
 
+        /// <summary>Whether the model holds a weight of this name, sharded or not (tests).</summary>
+        internal bool HasWeightForTests(string name) => HasWeight(name);
+
         protected bool OwnsLayer(int layer) => LayerPlacement == null || LayerPlacement.Owns(PlacementLayer(layer));
 
         // ---------------------------------------------------------------- KV caches
@@ -1178,6 +1181,7 @@ namespace TensorSharp.Models
             _replaySkipped.Clear();
             _cacheSeqLen = 0;
             _cacheReached = 0;
+            _statesAhead = false;
             _linearTicks = _attnTicks = _normTicks = _embTicks = _lmHeadTicks = _logitsCopyTicks = 0;
             _forwardCount = 0;
             _forwardSw.Reset();
@@ -1430,7 +1434,7 @@ namespace TensorSharp.Models
                 DFlashFollowPlan dflash = followed
                     ? PlanDFlashFollow(new string[1], new[] { start }, new[] { seqLen }, new[] { _followPlainPromptEnd }) : null;
                 _followPlainPrompt = false;
-                float[] draftRows = follow != DraftFollow.None ? PrepareDraftFollow(active, tokens, media) : null;
+                float[] draftRows = follow != DraftFollow.None ? PrepareDraftFollow(active, tokens, media, hidden) : null;
                 _draftCarry = active.DraftCarry;
 
                 float[][] graphLogits = null;
@@ -1448,8 +1452,9 @@ namespace TensorSharp.Models
                         }
                         // A request's chunk that runs here and not as a step over slots (a prompt with media): what no running
                         // request uses makes its graph's room as it does theirs (TryForwardSlotsInCalls). The failed allocation
-                        // wrote no state.
-                        catch (InvalidOperationException ex) when (_activeKey != null && attempt < 2 && _mesh.IsSingleDevice && IsGraphAllocationFailure(ex))
+                        // wrote no state, but for one of a hosted layer's experts, after the layers before it (RanInPart).
+                        catch (InvalidOperationException ex) when (_activeKey != null && attempt < 2 && _mesh.IsSingleDevice && IsGraphAllocationFailure(ex)
+                                                                   && !active.StatesAhead)
                         {
                             FreeGraphMemory(last: attempt > 0);
                         }

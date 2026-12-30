@@ -55,6 +55,10 @@ namespace TensorSharp.Models
         private protected static bool LoadsOwnDraftBlock(SpeculationOptions speculation, ITensorParallelGroup group)
             => speculation == null || group is { NodeCount: > 1 } || speculation.DraftsWith(DraftHeadKind.PerToken);
 
+        /// <summary>A draft head's file that was named beside a checkpoint whose own block drafts: said, not passed over.</summary>
+        private protected void SayDraftFileIsNotRead(string draftModelPath)
+            => Console.Error.WriteLine($"[{Config.Architecture}] --draft-model '{System.IO.Path.GetFileName(draftModelPath)}' is not read: this checkpoint has its own NextN block, which drafts.");
+
         /// <summary>The model line's word on a NextN block the load left in the file (<see cref="LoadsOwnDraftBlock"/>).</summary>
         private protected const string DraftBlockLeftNote = "NextN block not loaded (no speculation drafts with it; --spec loads it)";
 
@@ -853,10 +857,16 @@ namespace TensorSharp.Models
             return slot.DraftFollowed == start && start > slot.DraftStart && slot.DraftCarry != null ? DraftFollow.FromCarry : DraftFollow.None;
         }
 
+        /// <summary>Whether the draft layer reads the rows that media put over the tokens they stand for, as the trunk does (an MTP
+        /// head trained on the merged embeddings), rather than the embedding of those tokens. For a layer that shares the
+        /// trunk's embedding.</summary>
+        protected virtual bool DraftReadsMediaRows => false;
+
         /// <summary>The carry a followed step writes (allocated on the draft layer's stage), and the followed rows' draft
-        /// embedding when the step's input rows are not it (media rows, the layer's own embedding, a later stage's step):
-        /// null reads the step's input rows.</summary>
-        private float[] PrepareDraftFollow(Slot slot, int[] tokens, bool media)
+        /// embedding when the step's input rows are not it (media rows of a layer that does not read them, the layer's own
+        /// embedding, a later stage's step): null reads the step's input rows.</summary>
+        /// <param name="embeddedRows">The step's embedded rows, its media rows in them (null: none here).</param>
+        private float[] PrepareDraftFollow(Slot slot, int[] tokens, bool media, Tensor embeddedRows = null)
         {
             if (slot.DraftCarry == null)
             {
@@ -865,7 +875,9 @@ namespace TensorSharp.Models
                 finally { EnterStage(0); }
             }
             // (A per-rank step's draft layer runs after the ranks, on the rows' draft embedding: FollowDraftAfterRankedStep.)
-            if (_mesh.Stages == 1 && !media && !DraftOwnEmbedding && !_rankGraphs) return null;
+            bool readsMedia = media && embeddedRows != null && DraftReadsMediaRows && !DraftOwnEmbedding;
+            if (_mesh.Stages == 1 && (!media || readsMedia) && !DraftOwnEmbedding && !_rankGraphs) return null;
+            if (readsMedia) return embeddedRows.GetElementsAsFloat(tokens.Length * Config.HiddenSize);
             using Tensor embedded = DraftEmbedding(tokens);
             return embedded.GetElementsAsFloat(tokens.Length * Config.HiddenSize);
         }

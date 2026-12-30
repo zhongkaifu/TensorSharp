@@ -575,6 +575,10 @@ namespace TensorSharp.Runtime.Grammar
 
         // --- a grammar the reply may never need (see OnDemand) ---
         private readonly Task<GrammarMaskCache?>? _onDemand;
+        // The one token that brings it in, where it is no text; else -1.
+        private int _triggerToken = -1;
+        /// <summary>The next token is the reply's first, and may be this one instead of the grammar's (<see cref="ActivateAfter(string, bool, string)"/>); else -1.</summary>
+        private int _openingToken = -1;
         private static readonly GrammarState NothingYet = new(StackSet.Empty);
         private static readonly GrammarState NoContinuation = new(StackSet.None);
 
@@ -617,6 +621,18 @@ namespace TensorSharp.Runtime.Grammar
         }
 
         /// <summary>
+        /// As <see cref="OnDemand(Task{GrammarMaskCache?}, ITokenizer, string[])"/>, for a grammar that a control token of the vocabulary
+        /// brings in. Its text spelled out in plain tokens, which is how a model quotes it, does not: an answer about the format of a
+        /// call would otherwise be forced to go on as one.
+        /// </summary>
+        public static GrammarConstraint OnDemand(Task<GrammarMaskCache?> grammar, ITokenizer tokenizer, int triggerToken)
+        {
+            if (grammar == null) throw new ArgumentNullException(nameof(grammar));
+            if (tokenizer == null) throw new ArgumentNullException(nameof(tokenizer));
+            return new GrammarConstraint(null, tokenizer, grammar, NothingYet) { _active = false, _triggerToken = triggerToken };
+        }
+
+        /// <summary>
         /// Copy the current parser and delayed-trigger position for an independent
         /// request. Interned grammar states and synchronized mask caches are shared;
         /// mutable UTF-8, trigger-tail and token scratch state are request-owned.
@@ -628,6 +644,8 @@ namespace TensorSharp.Runtime.Grammar
             _trigger = _trigger,
             _triggerStage = _triggerStage,
             _triggerMatched = _triggerMatched,
+            _triggerToken = _triggerToken,
+            _openingToken = _openingToken,
             _active = _active,
             _skipLeadingWhitespace = _skipLeadingWhitespace,
             _inLeadingWhitespace = _inLeadingWhitespace,
@@ -651,7 +669,8 @@ namespace TensorSharp.Runtime.Grammar
         /// only a token that completes the marker with an invalid grammar
         /// suffix is masked; ordinary prelude tokens remain unrestricted.
         /// </summary>
-        /// <param name="triggerText">Marker after which the grammar enforces.</param>
+        /// <param name="triggerText">Marker after which the grammar enforces: the control token of that text where the format tells it from
+        /// text that spells it (<see cref="ReplyText.ControlToken"/>), and the dormant grammar masks nothing (<see cref="IsIdle"/>).</param>
         /// <param name="skipLeadingWhitespace">
         /// Treat whitespace between the marker and the first grammar byte as part of
         /// the prelude, as llama.cpp's <c>&lt;/think&gt;\s*</c> trigger patterns do.
@@ -662,11 +681,20 @@ namespace TensorSharp.Runtime.Grammar
         /// grammars whose root does not itself begin with whitespace, such as the JSON
         /// response_format grammars.
         /// </param>
-        public void ActivateAfter(string triggerText, bool skipLeadingWhitespace)
+        /// <param name="openingText">
+        /// The control token that opens what the marker ends, for a model that writes it itself and may leave all of that out
+        /// (<see cref="ChatProtocol.GrammarOpeningToken"/>): the reply begins with this token or with the grammar's text, which is in force
+        /// from there. Null: a reply that never comes to the marker stays free.
+        /// </param>
+        public void ActivateAfter(string triggerText, bool skipLeadingWhitespace, string? openingText = null)
         {
             if (string.IsNullOrEmpty(triggerText)) return;
-            ActivateAfterTriggers(triggerText);
+            if (ReplyText.ControlToken(_tokenizer, triggerText) is >= 0 and int token)
+                (_trigger, _triggerToken, _active, _inLeadingWhitespace) = (null, token, false, false);
+            else
+                ActivateAfterTriggers(triggerText);
             _skipLeadingWhitespace = skipLeadingWhitespace;
+            _openingToken = openingText == null ? -1 : _tokenizer.LookupToken(openingText);
         }
 
         public void ActivateAfter(string triggerText) => ActivateAfter(triggerText, skipLeadingWhitespace: false);
@@ -691,7 +719,7 @@ namespace TensorSharp.Runtime.Grammar
         public bool IsActive => _active;
 
         /// <summary>The grammar can legally end here, so EOS is permitted.</summary>
-        public bool IsComplete => !_active || (_partial.Remaining == 0 && _state.CanTerminate);
+        public bool IsComplete => (!_active && _openingToken < 0) || (_partial.Remaining == 0 && _state.CanTerminate);
 
         /// <summary>
         /// No continuation exists. Should not happen while the sampler honours
@@ -701,9 +729,10 @@ namespace TensorSharp.Runtime.Grammar
 
         /// <summary>
         /// The grammar has no part in the next draw: nothing it could continue is left (<see cref="IsDead"/>), or it is one
-        /// the reply has not brought in (<see cref="OnDemand"/>). A sampler then draws as if there were none.
+        /// the reply has not brought in (<see cref="OnDemand"/>, or a control token's: <see cref="ActivateAfter(string, bool, string)"/>).
+        /// A sampler then draws as if there were none.
         /// </summary>
-        public bool IsIdle => _state.IsDead || (!_active && _onDemand != null);
+        public bool IsIdle => _state.IsDead || (!_active && _openingToken < 0 && (_onDemand != null || _trigger == null));
 
         /// <summary>Whether a sampled draw is made first and the mask built only if the grammar refuses the drawn token, as
         /// llama.cpp samples. The draws of a reply that needs no correction are then those of the reply without a
@@ -718,7 +747,8 @@ namespace TensorSharp.Runtime.Grammar
         public int CountIdle(ReadOnlySpan<int> tokens)
         {
             if (!IsIdle) return 0;
-            if (_state.IsDead || _trigger == null) return tokens.Length;
+            if (_state.IsDead) return tokens.Length;
+            if (_trigger == null) return tokens.IndexOf(_triggerToken) is >= 0 and int at ? at : tokens.Length;
             int stage = _triggerStage, matched = _triggerMatched;
             for (int i = 0; i < tokens.Length; i++)
             {
@@ -735,7 +765,13 @@ namespace TensorSharp.Runtime.Grammar
         /// <summary>Current mask; bit <c>i</c> set means token <c>i</c> is legal.</summary>
         public ulong[] CurrentMask()
         {
-            if (_cache == null)
+            if (_openingToken >= 0)
+            {
+                var first = (ulong[])(_skipLeadingWhitespace ? _cache!.GetLeadingWhitespaceMask(_state) : _cache!.GetMask(_state)).Clone();
+                first[_openingToken >> 6] |= 1UL << (_openingToken & 63);
+                return first;
+            }
+            if (_cache == null || (!_active && _trigger == null))
             {
                 var all = new ulong[(_tokenizer.VocabSize + 63) >> 6];
                 Array.Fill(all, ulong.MaxValue);
@@ -772,7 +808,7 @@ namespace TensorSharp.Runtime.Grammar
             ulong[]? mask = _active && !_inLeadingWhitespace ? _cache.TryGetCachedMask(_state, _partial) : CurrentMask();
             if (mask != null) return (mask[tokenId >> 6] & (1UL << (tokenId & 63))) != 0;
             _tokenBytes.Clear();
-            try { _tokenizer.AppendTokenBytes(tokenId, _tokenBytes); }
+            try { _cache.Vocabulary.AppendTokenBytes(_tokenizer, tokenId, _tokenBytes); }
             catch { return false; }   // the trie leaves out what the tokenizer cannot spell (GrammarTokenVocabulary.Build)
             return _cache.Admits(_state, _partial, tokenId, _tokenBytes);
         }
@@ -861,11 +897,26 @@ namespace TensorSharp.Runtime.Grammar
         public void Accept(int tokenId)
         {
             if (_tokenizer.IsEos(tokenId)) return;
+            if (_openingToken >= 0)
+            {
+                if (tokenId != _openingToken) (_trigger, _active, _inLeadingWhitespace) = (null, true, _skipLeadingWhitespace);
+                _openingToken = -1;
+            }
+            if (!_active && _trigger == null)
+            {
+                if (tokenId == _triggerToken && !_state.IsDead)
+                {
+                    _active = TakeOver();
+                    _inLeadingWhitespace = _skipLeadingWhitespace;
+                }
+                return;
+            }
 
             _tokenBytes.Clear();
             try
             {
-                _tokenizer.AppendTokenBytes(tokenId, _tokenBytes);
+                if (_active) _cache!.Vocabulary.AppendTokenBytes(_tokenizer, tokenId, _tokenBytes);
+                else _tokenizer.AppendTokenBytes(tokenId, _tokenBytes);
             }
             catch (Exception ex)
             {

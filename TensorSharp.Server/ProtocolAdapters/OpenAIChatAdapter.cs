@@ -418,14 +418,9 @@ public sealed partial class OpenAIChatAdapter
         try
         {
             ValidateClientToolChoice(body, openaiTools);
-            if (IsDeepSeek41(_svc.Architecture))
-                toolGrammar = PrepareDeepSeek41ToolGrammar(body, openaiTools, effectiveTools, responseFormat);
-            else if (IsMiniMaxM3(_svc.Architecture))
-                toolGrammar = PrepareMiniMaxM3ToolGrammar(body, openaiTools, responseFormat);
-            else if (TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(_svc.Architecture, _svc.ChatTemplate))
-                toolGrammar = PrepareQwenXmlToolGrammar(body, openaiTools, responseFormat);
+            toolGrammar = PrepareToolGrammar(_svc.Architecture, _svc.ChatTemplate, body, openaiTools, effectiveTools, responseFormat);
         }
-        catch (Exception ex) when (ex is NotSupportedException or JsonException or ArgumentException)
+        catch (Exception ex) when (ex is NotSupportedException or JsonException or ArgumentException or TensorSharp.Runtime.Grammar.GrammarParseException)
         {
             ctx.Response.StatusCode = 400;
             await ctx.Response.WriteAsJsonAsync(new { error = new { message = ex.Message, type = "invalid_request_error" } }).ConfigureAwait(false);
@@ -663,10 +658,8 @@ public sealed partial class OpenAIChatAdapter
             // A model that reasons before it answers must be allowed to
             // do so: enforcing the schema from token 0 forbids its own
             // channel header and it answers the shape instead of the
-            // question (see OutputParserFactory.GrammarActivationTrigger).
-            string? trigger = OutputParserFactory.GrammarActivationTrigger(_svc.Architecture, enableThinking);
-            if (trigger != null)
-                constraint.ActivateAfter(trigger, skipLeadingWhitespace: true);
+            // question.
+            OutputParserFactory.ActivateAtAnswer(constraint, _svc.Architecture, enableThinking);
             withGrammar.Grammar = constraint;
             return withGrammar;
         }

@@ -469,6 +469,45 @@ public class PrefixTreeEvictionTests
         Tk.Valid(t);
     }
 
+    /// <summary>Beside the states the count allows stay the most recently used of those that other prompts start from, read by another
+    /// conversation or not yet. The others of them count as they did: one nobody has read goes before what conversations go on from.</summary>
+    [Theory]
+    [InlineData(0, false, false)]
+    [InlineData(1, false, true)]
+    [InlineData(2, true, true)]
+    [InlineData(9, true, true)]
+    public void CountSubCap_StatesOthersStartFromStayBesideIt(int beside, bool olderStays, bool newerStays)
+    {
+        PrefixTree t = Tk.Tree(Tk.Caps(pages: PageSupport.None), scopedMax: 3, othersMax: beside);
+        RadixNode Talk(int seed) => Tk.Put(t, Tk.Key(t, Tk.Seq(1000 * seed, 40)), 30, Tk.Scope(t), host: 1);
+        (RadixNode Text, RadixNode Newest) About(int seed)
+        {
+            int scope = Tk.Scope(t);
+            KeyRope key = Tk.Key(t, Tk.Seq(1000 * seed, 80));
+            return (Tk.Put(t, key, 40, scope, flags: NodeFlags.ForOthers, host: 1), Tk.Put(t, key, 60, scope, host: 1));
+        }
+        RadixNode first = Talk(1), second = Talk(2);
+        (RadixNode older, RadixNode one) = About(3);
+        (RadixNode newer, RadixNode two) = About(4);
+
+        Assert.True(t.EnforceCountSubCaps());
+
+        Assert.Equal((olderStays, newerStays), (older.EndState is not null, newer.EndState is not null));
+        Assert.Null(first.EndState);                                // the oldest of four conversations, whatever stays beside three
+        Assert.All(new[] { second, one, two }, n => Assert.NotNull(n.EndState));
+        Tk.Valid(t, new InvariantCheckContext(AfterEvictionTrigger: true));
+        // With none beside the cap, one that has served another conversation is among those it counts, by its last use.
+        if (beside != 1) return;
+        t.NoteServesOthers(second);
+        LockReceipt read = t.AcquireState(second);
+        t.Release(ref read);
+        RadixNode third = Talk(5);
+        Assert.True(t.EnforceCountSubCaps());
+        Assert.Null(newer.EndState);                                // its place beside the cap is the one read since
+        Assert.All(new[] { second, one, two, third }, n => Assert.NotNull(n.EndState));
+        Tk.Valid(t, new InvariantCheckContext(AfterEvictionTrigger: true));
+    }
+
     [Fact]
     public void CountSubCap_EvictsAnotherScopesSupersededStateBeforeAnIdleScopesNewest()
     {

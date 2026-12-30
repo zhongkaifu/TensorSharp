@@ -78,8 +78,8 @@ Shipped implementations:
 
 | Name | Class | Weights | Notes |
 | --- | --- | --- | --- |
-| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, [Qwen4 Unsloth UD-Q4_K_XL](models/qwen4.md), GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
-| `block` | `BlockDraftSpeculator` | required | A whole block per pass with a confidence head: MiniMax-M3.1 DSpark (a `dflash` GGUF with a Markov head that its native executor loads with the target on a layer split; [card](models/minimax-m3.md#dspark-speculative-decoding)), DFlash and DFlash2 (Muse-Glimmer, Qwen 3.8), Nemotron 3.5 Lightning's DFlash and DSpark drafters on Nemotron-H ([card](models/nemotron.md#block-drafters-dflash--dspark)), and the gpt-oss-20b DFlash drafter on GPT-OSS ([card](models/gptoss.md#8-serving-mechanisms)). [DeepSeek V4.1](models/deepseek41.md#speculation-n-gram-and-dspark) accepts a matching `deepseek41-dspark` or 1017 `dflash` companion on every backend. Multi-node TP excludes DSpark. |
+| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, [Qwen4 Unsloth UD-Q4_K_XL](models/qwen4.md), GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head and [Mistral 5](models/mistral5.md#speculative-decoding)'s MTP head (each a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
+| `block` | `BlockDraftSpeculator` | required | A whole block per pass with a confidence head: MiniMax-M3.1 DSpark (a `dflash` GGUF with a Markov head that its native executor loads with the target on a layer split; [card](models/minimax-m3.md#dspark-speculative-decoding)), DFlash and DFlash2 (Muse-Glimmer, Qwen 3.8), DFlash2 on [Mistral 5](models/mistral5.md#speculative-decoding) from the `.safetensors` file as published, Nemotron 3.5 Lightning's DFlash and DSpark drafters on Nemotron-H ([card](models/nemotron.md#block-drafters-dflash--dspark)), and the gpt-oss-20b DFlash drafter on GPT-OSS ([card](models/gptoss.md#8-serving-mechanisms)). [DeepSeek V4.1](models/deepseek41.md#speculation-n-gram-and-dspark) accepts a matching `deepseek41-dspark` or 1017 `dflash` companion on every backend. Multi-node TP excludes DSpark. |
 | `ngram` | `NGramSpeculator` | **none** | Suffix matching over the sequence's own tokens (prompt-lookup decoding). [DeepSeek V4.1](models/deepseek41.md#speculation-n-gram-and-dspark) and [Muse-Glimmer](models/muse-glimmer.md#quick-start) both support `--spec --spec-type ngram` without a drafter. MiniMax-M3.1 requires a layer split for speculation. |
 | `auto` | — | — | Default: use whatever drafter the checkpoint carries. A checkpoint without one declines, and the reason names `--spec-type ngram`. |
 
@@ -1189,7 +1189,8 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   ([What measuring them costs a start](#what-measuring-them-costs-a-start)). Its key holds the model files, the
   architecture, the drafter, the backend, the processor and the threads the process may use, `CUDA_VISIBLE_DEVICES`, the
   name of each GPU the model runs on (a host with different cards keeps a table for each), the most sequences the
-  scheduler runs at once and the build. Later launches read it (the load line
+  scheduler runs at once and the build (the managed assemblies' and the native library's: building with another ggml
+  release measures again). Later launches read it (the load line
   `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
   again. A model that the Web UI or a request makes a running server load gets its table the same way, and so does one
   that TensorAgent loads with a drafter of its catalog on a computer (it keeps the tables in its own data folder); on a

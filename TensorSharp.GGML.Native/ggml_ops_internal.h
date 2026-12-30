@@ -1077,10 +1077,11 @@ namespace tsg
         ggml_tensor* up_scales = nullptr;
         float oai_alpha = 1.702f;
         float oai_limit = 7.0f;
-        // activation 0 only: > 0 clamps before silu(gate) * up as DeepSeek V4.1 does
-        // (gate to (-inf, limit], up to [-limit, limit]); the host decode kernel and the
-        // general host evaluation (moe_ffn_host_experts) honour it, the accelerator tiers
-        // do not (the graph builder keeps a clamped layer off them).
+        // activation 0: > 0 clamps before silu(gate) * up as DeepSeek V4.1 does
+        // (gate to (-inf, limit], up to [-limit, limit]); activation 3: > 0 bounds the up
+        // product before the square, relu(limit tanh(up / limit))^2 (Mistral 5). The host
+        // decode kernel and the general host evaluation (moe_ffn_host_experts) honour it, the
+        // accelerator tiers do not (the graph builder keeps a clamped layer off them).
         float swiglu_limit = 0.0f;
 
         int num_experts = 0;
@@ -1634,8 +1635,8 @@ namespace tsg
         // square, F32 [seq_len, n_used] as routing_weights; null for none.
         const float* route_up_scales = nullptr,
         const std::array<const float*, 3>& expert_scales = {}, int q8_fp4_activations = 0,
-        // activation 0 only: > 0 clamps the gate to (-inf, limit] and the up
-        // product to [-limit, limit] first (HostMoeSegment::swiglu_limit).
+        // activation 0: > 0 clamps the gate to (-inf, limit] and the up product to
+        // [-limit, limit] first; 3: > 0 bounds the up product (HostMoeSegment::swiglu_limit).
         float swiglu_limit = 0.0f);
 
     ggml_tensor* apply_moe_expert_scale(ggml_context* ctx, ggml_tensor* product,

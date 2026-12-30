@@ -1837,7 +1837,7 @@ namespace TensorSharp.Cli
             bool EmitToken(int token)
             {
                 generatedTokens.Add(token);
-                _model.Tokenizer.AppendTokenBytes(token, rawBytes);
+                _model.Tokenizer.AppendReplyTokenBytes(token, rawBytes, first: rawBytes.Count == 0);
                 int validLen = FindValidUtf8Length(rawBytes);
                 string decoded = Encoding.UTF8.GetString(rawBytes.GetRange(0, validLen).ToArray());
                 string piece = prevCharLen < decoded.Length ? decoded.Substring(prevCharLen) : string.Empty;

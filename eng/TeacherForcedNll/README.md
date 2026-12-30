@@ -14,6 +14,7 @@ TENSORSHARP_LAYER_SPLIT_DEGREE=4 dotnet out/tfnll/TeacherForcedNll.dll model.ggu
 Outputs in the run directory: `summary.json` (`complete` is false until the end; per-chunk `nll_sum`, `ppl`, `top1`, token
 hashes), `targets.i32`, `nll.f64`, `topk_ids.i32`, `topk_lp.f32` (one row per scored position).
 
+- `--bos`: every window begins with BOS in place of its first token, as llama-perplexity's do for a vocabulary that adds one.
 - `--append`: continue an earlier run in the same directory up to `--chunks` in total; the chunks already scored must cover
   the same tokens (per-chunk SHA-256).
 - `--cases FILE`: teacher-force recorded continuations after their prompts (`[{"name", "prompt", "continuation"}]`, raw text

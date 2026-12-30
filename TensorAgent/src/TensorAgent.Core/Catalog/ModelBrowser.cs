@@ -84,7 +84,7 @@ public static class ModelBrowser
         CatalogFamily.DeepSeek41 => ("deepseek", "DeepSeek"),
         CatalogFamily.Glm5 => ("glm", "GLM"),
         CatalogFamily.Nemotron => ("nemotron", "Nemotron"),
-        CatalogFamily.Mistral3 => ("mistral", "Mistral"),
+        CatalogFamily.Mistral3 or CatalogFamily.Mistral5 => ("mistral", "Mistral"),
         CatalogFamily.HunyuanDense => ("hunyuan", "Hunyuan"),
         CatalogFamily.DiffusionGemma => ("diffusiongemma", "DiffusionGemma"),
         CatalogFamily.Wan => ("wan", "Wan"),

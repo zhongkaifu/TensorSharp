@@ -94,8 +94,7 @@ public sealed class ModelKnowledgeReranker(ModelService model, Action<string, in
             } },
         });
         var grammar = GrammarLibrary.NewConstraint(GrammarLibrary.ForJsonSchema(schema, tokenizer), tokenizer);
-        string? trigger = OutputParserFactory.GrammarActivationTrigger(architecture, false);
-        if (trigger != null) grammar.ActivateAfter(trigger, skipLeadingWhitespace: true);
+        OutputParserFactory.ActivateAtAnswer(grammar, architecture);
         // This independent config never inherits or mutates the user's answer grammar.
         return new SamplingConfig { Temperature = 0, Grammar = grammar };
     }

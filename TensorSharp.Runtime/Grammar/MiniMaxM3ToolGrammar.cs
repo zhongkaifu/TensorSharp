@@ -83,7 +83,7 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
             ValidateName(tool.Name, "function");
             if (!names.Add(tool.Name)) throw Unsupported($"duplicate function name '{tool.Name}'");
             if (choice == MiniMaxM3ToolChoice.Named && tool.Name != namedTool) continue;
-            using JsonDocument document = JsonDocument.Parse(ParameterSchema(tool));
+            using JsonDocument document = JsonDocument.Parse(ToolArgumentSchema.ParameterSchemaText(tool));
             JsonElement root = document.RootElement;
             string members = rules.Members(root, root, 0);
             string invoke = rules.Next("invoke");
@@ -97,19 +97,6 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
         // Auto arms after the block's opener; required/named must write it first.
         rules.Add("root", choice == MiniMaxM3ToolChoice.Auto ? calls : "ws " + Literal(CallsOpen) + " " + calls);
         return new(rules.Emit(), choice);
-    }
-
-    private static string ParameterSchema(ToolFunction tool)
-    {
-        if (tool.ParametersSchemaJson != null) return tool.ParametersSchemaJson;
-        var properties = new Dictionary<string, object>();
-        foreach (var (name, parameter) in tool.Parameters ?? new())
-        {
-            var schema = new Dictionary<string, object> { ["type"] = string.IsNullOrEmpty(parameter.Type) ? "string" : parameter.Type };
-            if (parameter.Enum is { Count: > 0 } && (string)schema["type"] == "string") schema["enum"] = parameter.Enum;
-            properties[name] = schema;
-        }
-        return JsonSerializer.Serialize(new { type = "object", properties, required = tool.Required ?? new() });
     }
 
     private static NotSupportedException Unsupported(string detail)
@@ -273,17 +260,18 @@ public sealed class MiniMaxM3ToolGrammar : IToolCallGrammar
         {
             if (s.TryGetProperty("type", out JsonElement type))
             {
-                if (type.ValueKind == JsonValueKind.String) return type.GetString()!;
-                // A union of literal types, such as the nullable ["integer", "null"], is a
-                // choice of those literals ("integer|null"); one with a container is any JSON.
-                if (type.ValueKind == JsonValueKind.Array)
+                // A union of literal types, such as the nullable ["integer", "null"] (which some clients write
+                // "int|null"), is a choice of those literals ("integer|null"); one with a container is any JSON.
+                IEnumerable<string> declared = type.ValueKind switch
                 {
-                    string[] names = type.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.String)
-                        .Select(t => t.GetString()!).Distinct().ToArray();
-                    if (names.Length == 1) return names[0];
-                    return names.Length > 0 && names.All(n => n is "integer" or "number" or "boolean" or "null")
-                        ? string.Join("|", names) : "any";
-                }
+                    JsonValueKind.String => type.GetString()!.Split('|'),
+                    JsonValueKind.Array => type.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.String).Select(t => t.GetString()!),
+                    _ => [],
+                };
+                string[] names = declared.Select(ToolArgumentSchema.TypeName).Distinct().ToArray();
+                if (names.Length == 1) return names[0];
+                if (names.Length > 1)
+                    return names.All(n => n is "integer" or "number" or "boolean" or "null") ? string.Join("|", names) : "any";
             }
             if (s.TryGetProperty("properties", out _)) return "object";
             if (s.TryGetProperty("items", out _)) return "array";

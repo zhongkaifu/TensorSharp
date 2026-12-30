@@ -662,6 +662,36 @@
       ]
     },
     {
+      "id": "nemochonk",
+      "aliases": [
+        "nemochonk"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "layout": "moe",
+      "notes": "Mistral 5 Nano. On the shared decoder runtime on every backend: gated delta products, sparse attention, routed experts in a latent space, an MTP block of its own file or a DFlash2 drafter. f16/f32 KV only. The published checkpoint ran on ggml_metal, ggml_cuda, cuda and ggml_vulkan; MLX and the CPU backends ran synthetic checkpoints only.",
+      "source_evidence": [
+        "TensorSharp.Models/Models/NemoChonk/NemoChonkArchitecture.cs",
+        "docs/models/mistral5.md"
+      ],
+      "configuration_status": "configured",
+      "presets": [
+        "mistral-5-nano",
+        "mistral-5-nano-cuda"
+      ]
+    },
+    {
       "id": "hunyuan-dense",
       "aliases": [
         "hunyuan-dense"
@@ -3418,6 +3448,114 @@
         "mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf": 14333910496,
         "mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf": 878054144
       },
+      "status": "configured"
+    },
+    {
+      "id": "mistral-5-nano",
+      "config": "config/mistral-5-nano.json",
+      "kind": "text",
+      "family": "nemochonk",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "cli_image"
+      ],
+      "source_evidence": [
+        "config/mistral-5-nano.json",
+        "TensorSharp.Models/Models/NemoChonk/NemoChonkArchitecture.cs",
+        "TensorSharp.Models/Models/NemoChonk/Runtime/NemoChonkRuntimeModel.cs",
+        "docs/models/mistral5.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Mistral5.cs"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf": 26760020512,
+        "mmproj-BF16.gguf": 3375479264,
+        "model.safetensors": 1119685744,
+        "config.json": 1234
+      },
+      "notes": [
+        "unsloth UD-IQ2_XXS (pinned 230bd636) with the BF16 projector, and tlwu's DFlash2 drafter (pinned 9ab9d4aa) as its trainer publishes it: a safetensors file that reads its config.json beside it. The Apple Silicon preset and TensorAgent's mistral-5-nano-95b-a7b-iq2xxs entry (48 GB tier)."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "mistral-5-nano-cuda",
+      "config": "config/mistral-5-nano-cuda.json",
+      "kind": "text",
+      "family": "nemochonk",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "cli_image"
+      ],
+      "source_evidence": [
+        "config/mistral-5-nano-cuda.json",
+        "TensorSharp.Models/Models/NemoChonk/NemoChonkArchitecture.cs",
+        "TensorSharp.Models/Models/NemoChonk/Runtime/NemoChonkRuntimeModel.cs",
+        "docs/models/mistral5.md"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf": 26760020512,
+        "mmproj-BF16.gguf": 3375479264,
+        "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf": 3530492736
+      },
+      "notes": [
+        "The same weights with the publisher's MTP head (Q8_0) as the drafter, which was the faster of the two at the model card's sampling on an RTX A40."
+      ],
       "status": "configured"
     },
     {

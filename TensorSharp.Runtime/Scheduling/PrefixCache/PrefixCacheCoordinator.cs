@@ -61,6 +61,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                 EndState = EndStateSupport.None, CanCaptureCopy = false,
                 AdoptPrimaryOnDisplacement = false, DeferPrimaryConversion = false, PagedEndStates = false,
             };
+        int keptStates = capabilities.CountCapsByBytes && options.RetainedFusedCacheBudget is null
+            ? 0 : options.RetainedFusedCacheBudgetFor(scheduler.Config.MaxNumRunningSequences);
         _tree = new PrefixTree(new PrefixTreeOptions
         {
             Capabilities = capabilities,
@@ -69,8 +71,9 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             ContextLength = model.MaxContextLength > 0 ? model.MaxContextLength : int.MaxValue,
             PublicMax = capabilities.CountCapsByBytes && options.PrefixCheckpointBudget > 0
                 ? Math.Max(options.PrefixCheckpointBudget, ByteBoundPublicMax) : options.PrefixCheckpointBudget,
-            ScopedEndStateLeavesMax = capabilities.CountCapsByBytes && options.RetainedFusedCacheBudget is null
-                ? 0 : options.RetainedFusedCacheBudgetFor(scheduler.Config.MaxNumRunningSequences),
+            ScopedEndStateLeavesMax = keptStates,
+            // (None beside three or fewer, where none is made for others: KeepsMoreThanAConversationLeaves.)
+            StatesForOthersMax = keptStates / 4,
             PageHost = new PageHost(pool),
             PageHostBytes = InferenceEngine.ComputeBlockByteSize(model, pool.BlockSize),
             PoolPagesCap = pool.NumBlocks,

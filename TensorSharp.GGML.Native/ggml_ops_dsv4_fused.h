@@ -81,7 +81,8 @@ enum tsg_dsv4_fused_kind : int32_t
     // segmented sort, which reads a count back to the host and so waits for the device mid-graph): F32 contiguous src[0]
     // [ncols, rows] -> I32 [i0, rows], each row's i0 largest values' columns in descending order, equal values by column
     // (the lower first: a stable descending sort's head). A radix select of the i0-th value, then a sort of the picks; no
-    // host round trip. i0 <= TSG_TOP_K_MAX.
+    // host round trip. i0 <= TSG_TOP_K_MAX. i1 = tsg_top_k_parts > 1: a row's blocks each take the best of a part of its columns,
+    // which the node holds behind its results ([i0, rows * (1 + i1)]), and one block the best of those.
     TSG_GRAPH_TOP_K             = 33,
     // A product of GraphProgram.TokenInt8Activations: F32 tokens src[0] [K, M] (strided rows) times the packed group-256 INT4
     // matrix `object` (tsg::Int4Groups [K, N], tsg_int4_groups.h) -> F32 [N, M], each group of 256 of a
@@ -182,6 +183,12 @@ enum tsg_dsv4_fused_kind : int32_t
 };
 
 #define TSG_TOP_K_MAX 2048
+// The parts of a row of `columns` whose `k` largest TSG_GRAPH_TOP_K looks for (ggml_cuda): more than one for a few of a vocabulary's, over which one
+// block a row counts for long (0.76 ms for 32 of 262,144 on an A40).
+static inline int tsg_top_k_parts(int64_t columns, int64_t k) {
+    const int64_t parts = columns / 16384;
+    return k > 64 || parts < 2 ? 1 : (int) (parts > TSG_TOP_K_MAX / 64 ? TSG_TOP_K_MAX / 64 : parts);
+}
 
 // TSG_GRAPH_ROWS_PRODUCT's part size (its i0) and the parts of K values.
 #define TSG_ROWS_PRODUCT_PART 2048

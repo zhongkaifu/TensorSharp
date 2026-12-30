@@ -8,15 +8,19 @@
 // registers. The products read their operands themselves, from halves that were laid side by side before (tsg_prompt_picks_queries with the
 // size of the heads' weights in them, tsg_prompt_picks_keys): nothing goes through threadgroup memory, and no simdgroup waits for another.
 //
+// The rows of a step that has only a few (tsg_prompt_picks_step) are scored in floats, from the keys where they stand.
+//
 // Best ones (tsg_prompt_picks_top): a row a threadgroup. A sample of the scores says from what value on about two to three times as many
-// are left as it wants; those go to threadgroup memory in the one reading of the row, and are told apart there. A row whose sample misled
-// it, or with more equal scores at the edge than fit, finds the edge by its scores' bits over the whole row. Of equal scores the pool of the
-// lower number goes first.
+// are left as it wants; those go to threadgroup memory in the one reading of the row, and are told apart there. A row that wants more than
+// find room there (tsg_prompt_picks_many) counts its scores in bins between the ends of such a sample, and tells apart those of the bin at
+// the edge. A row whose sample misled it, or with more equal scores at the edge than fit, finds the edge by its scores' bits over the whole
+// row. Of equal scores the pool of the lower number goes first.
 
 constant ushort HEADS [[function_constant(0)]];      // of the index, at most 32
 constant bool MASKED [[function_constant(1)]];       // what a row sees is given by values, which are added to the scores
 constant bool LISTED [[function_constant(2)]];       // a list says in which rows of a table the pools' keys stand; else they stand one after the other
 constant bool WIDE [[function_constant(3)]];         // the keys are floats
+constant ushort TOGETHER [[function_constant(4)]];   // tsg_prompt_picks_step: rows that share a reading of the keys
 constant constexpr ushort DIMS = 128;                // of a head
 
 struct TsgPicksArgs {
@@ -97,6 +101,36 @@ kernel void tsg_prompt_picks_score(constant TsgPicksArgs& a [[buffer(0)]], devic
     all.store(to);
 }
 
+// The scores of a step of few rows: a simdgroup takes 128 of the pools for TOGETHER rows, a lane four dimensions of every key.
+kernel void tsg_prompt_picks_step(constant TsgPicksArgs& a [[buffer(0)]], device const float* q [[buffer(1)]], device const float* w [[buffer(2)]],
+                                  device const half* k [[buffer(3)]], device const int* listed [[buffer(4)]], device const half* mask [[buffer(5)]],
+                                  device float* scores [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kPools = 128, kKeys = 8;
+    const uint first = tg.y * TOGETHER;
+    const uint seen = MASKED ? a.pools : tsg_seen(a, min(first + TOGETHER, a.rows) - 1), end = min((tg.x + 1) * kPools, seen);
+    float4 x[32]; float size[32];   // HEADS * TOGETHER of them
+    TSG_UNROLL for (ushort r = 0; r < TOGETHER; ++r) {
+        const uint row = min(first + r, a.rows - 1);
+        TSG_UNROLL for (ushort h = 0; h < HEADS; ++h) {
+            x[r * HEADS + h] = ((device const packed_float4*)(q + ulong(row) * a.q_row + ulong(h) * a.q_head))[lane];
+            size[r * HEADS + h] = w[ulong(row) * a.w_row + h];
+        }
+    }
+    for (uint p = tg.x * kPools; p < end; p += kKeys) {
+        float4 key[kKeys];
+        TSG_UNROLL for (ushort i = 0; i < kKeys; ++i) {
+            const ulong from = ulong(LISTED ? uint(listed[min(p + i, a.pools - 1)]) : min(p + i, a.pools - 1)) * a.k_row + lane * 4;
+            key[i] = WIDE ? float4(*(device const packed_float4*)((device const float*)k + from)) : float4(half4(*(device const packed_half4*)(k + from)));
+        }
+        TSG_UNROLL for (ushort r = 0; r < TOGETHER; ++r) TSG_UNROLL for (ushort i = 0; i < kKeys; ++i) {
+            float score = 0.0f;
+            TSG_UNROLL for (ushort h = 0; h < HEADS; ++h) score += max(simd_sum(dot(x[r * HEADS + h], key[i])), 0.0f) * size[r * HEADS + h];
+            const uint row = first + r;
+            if (lane == i && row < a.rows && p + i < a.pools) scores[ulong(row) * a.stride + p + i] = MASKED ? score + float(mask[ulong(row) * a.m_row + p + i]) : score;
+        }
+    }
+}
+
 constant constexpr uint kThreads = 256, kKept = 2048, kBins = 2048, kSample = 2048, kEdge = 256;
 
 // Bits that stand in the order of the values.
@@ -145,6 +179,46 @@ struct TsgTeam {
         return found;
     }
 };
+
+// By the bits of the scores: the edge's value, eight at a time, each over the whole row.
+static inline void tsg_picks_by_bits(thread const TsgTeam& team, device const float* score, device int* out, uint n, uint top) {
+    const uint tid = team.tid;
+    const ushort lane = team.lane, sg = team.sg;
+    threadgroup uint* shared = team.shared;
+    uint high_bits = 0, above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        team.clear(kThreads);
+        for (uint i = tid; i < n; i += kThreads) {
+            const float x = score[i];
+            const uint u = x > -INFINITY ? tsg_in_order(x) : 0u;
+            if (shift == 24 || u >> (shift + 8) == high_bits) team.count(u >> shift & 255u);
+        }
+        const uint3 edge = team.bin_of(kThreads, top - above);
+        high_bits = high_bits << 8 | edge.x;
+        above += edge.y;
+    }
+    // Those above it, and the first of its equals. A row that sees too few has -inf (0) there: no pick.
+    const uint share = (n + kThreads - 1) / kThreads, begin = min(tid * share, n), stop = min(begin + share, n);
+    uint more = 0, same = 0;
+    for (uint i = begin; i < stop; ++i) {
+        const float x = score[i];
+        const uint u = x > -INFINITY ? tsg_in_order(x) : 0u;
+        more += u > high_bits;
+        same += u == high_bits;
+    }
+    uint at = simd_prefix_exclusive_sum(more), equal = simd_prefix_exclusive_sum(same);
+    const uint all_more = simd_sum(more), all_same = simd_sum(same);
+    if (lane == 0) { shared[sg * 2] = all_more; shared[sg * 2 + 1] = all_same; }
+    team.meet();
+    TSG_UNROLL for (ushort i = 0; i < 8; ++i) if (i < sg) { at += shared[i * 2]; equal += shared[i * 2 + 1]; }
+    equal += above;
+    for (uint i = begin; i < stop; ++i) {
+        const float x = score[i];
+        const uint u = x > -INFINITY ? tsg_in_order(x) : 0u;
+        if (u > high_bits) out[at++] = int(i);
+        else if (u == high_bits) { if (equal < top) out[equal] = high_bits != 0 ? int(i) : -1; ++equal; }
+    }
+}
 
 // A threadgroup a row: its best pools, `top` of them, in no order; -1 where it sees fewer.
 kernel void tsg_prompt_picks_top(constant TsgPicksArgs& a [[buffer(0)]], device const float* scores [[buffer(1)]], device int* picks [[buffer(2)]],
@@ -233,38 +307,83 @@ kernel void tsg_prompt_picks_top(constant TsgPicksArgs& a [[buffer(0)]], device 
         }
     }
     if (settled) return;
-    // By the bits of the scores: the edge's value, eight at a time, each over the whole row.
-    uint high_bits = 0, above = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        team.clear(kThreads);
-        for (uint i = tid; i < n; i += kThreads) {
-            const float x = score[i];
-            const uint u = x > -INFINITY ? tsg_in_order(x) : 0u;
-            if (shift == 24 || u >> (shift + 8) == high_bits) team.count(u >> shift & 255u);
+    tsg_picks_by_bits(team, score, out, n, a.top);
+}
+
+// The same where it wants more than find room in threadgroup memory. Its bins cover the ends of a sample; what lies beyond them counts at the ends.
+kernel void tsg_prompt_picks_many(constant TsgPicksArgs& a [[buffer(0)]], device const float* scores [[buffer(1)]], device int* picks [[buffer(2)]],
+                                  threadgroup atomic_uint* bins [[threadgroup(0)]], threadgroup uint* shared [[threadgroup(1)]], threadgroup atomic_uint* counters [[threadgroup(2)]],
+                                  uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = a.first + tg;
+    if (row >= a.rows) return;
+    device const float* score = scores + ulong(tg) * a.stride;
+    device int* out = picks + ulong(row) * a.top;
+    const uint n = MASKED ? a.pools : tsg_seen(a, row);
+    if (!MASKED && n <= a.top) {
+        for (uint i = tid; i < a.top; i += kThreads) out[i] = i < n ? int(i) : -1;
+        return;
+    }
+    const TsgTeam team{tid, lane, sg, bins, shared};
+    float low = INFINITY, high = -INFINITY;
+    TSG_UNROLL for (uint i = 0; i < kSample / kThreads; ++i) {
+        const float x = score[ulong(i * kThreads + tid) * n / kSample];
+        if (x > -INFINITY) { low = min(low, x); high = max(high, x); }
+    }
+    const float2 ends = team.range(low, high);
+    const float scale = float(kBins - 1) / (ends.y - ends.x);
+    if (ends.x < ends.y && ends.y < INFINITY && scale < INFINITY) {
+        const auto bin_of = [&](float4 x) { return uint4(clamp((x - ends.x) * scale, 0.0f, float(kBins - 1))); };
+        team.clear(kBins);
+        for (uint i = tid * 16; i < n; i += kThreads * 16) {
+            float4 x[4];
+            TSG_UNROLL for (ushort j = 0; j < 4; ++j) x[j] = ((device const float4*)(score + i))[j];
+            TSG_UNROLL for (ushort j = 0; j < 4; ++j) {
+                const uint4 bin = bin_of(x[j]);
+                TSG_UNROLL for (ushort e = 0; e < 4; ++e) if (x[j][e] > -INFINITY && i + j * 4 + e < n) team.count(bin[e]);
+            }
         }
-        const uint3 edge = team.bin_of(kThreads, a.top - above);
-        high_bits = high_bits << 8 | edge.x;
-        above += edge.y;
+        const uint3 edge = team.bin_of(kBins, a.top);
+        const bool every = edge.y + edge.z < a.top;   // it sees fewer than it may pick
+        if (every || edge.z <= kEdge) {
+            // Those above the edge's bin are in; of those in it, the best.
+            if (tid == 0) for (ushort i = 0; i < 2; ++i) atomic_store_explicit(counters + i, 0u, memory_order_relaxed);
+            team.meet();
+            for (uint i = tid * 16; i < n; i += kThreads * 16) {
+                float4 x[4]; bool4 take[4], near[4];
+                uint mine = 0;
+                TSG_UNROLL for (ushort j = 0; j < 4; ++j) x[j] = ((device const float4*)(score + i))[j];
+                TSG_UNROLL for (ushort j = 0; j < 4; ++j) {
+                    const uint4 bin = bin_of(x[j]);
+                    const bool4 live = x[j] > -INFINITY && i + j * 4 + uint4(0, 1, 2, 3) < n;
+                    take[j] = live && (every || bin > edge.x);
+                    near[j] = live && !take[j] && bin == edge.x;
+                    mine += uint(take[j].x) + uint(take[j].y) + uint(take[j].z) + uint(take[j].w);
+                }
+                uint at = mine != 0 ? atomic_fetch_add_explicit(counters, mine, memory_order_relaxed) : 0;
+                TSG_UNROLL for (ushort j = 0; j < 4; ++j) TSG_UNROLL for (ushort e = 0; e < 4; ++e) {
+                    if (take[j][e]) out[at++] = int(i + j * 4 + e);
+                    if (near[j][e]) {
+                        const uint slot = atomic_fetch_add_explicit(counters + 1, 1u, memory_order_relaxed);
+                        atomic_store_explicit(bins + slot, i + j * 4 + e, memory_order_relaxed);
+                        atomic_store_explicit(bins + kEdge + slot, as_type<uint>(x[j][e]), memory_order_relaxed);
+                    }
+                }
+            }
+            team.meet();
+            if (every) for (uint i = edge.y + tid; i < a.top; i += kThreads) out[i] = -1;
+            else if (tid < edge.z) {
+                const uint mine = atomic_load_explicit(bins + tid, memory_order_relaxed);
+                const float x = as_type<float>(atomic_load_explicit(bins + kEdge + tid, memory_order_relaxed));
+                uint better = 0;
+                for (uint i = 0; i < edge.z; ++i) {
+                    const float y = as_type<float>(atomic_load_explicit(bins + kEdge + i, memory_order_relaxed));
+                    better += y > x || (y == x && atomic_load_explicit(bins + i, memory_order_relaxed) < mine);
+                }
+                if (better < a.top - edge.y) out[edge.y + better] = int(mine);
+            }
+            return;
+        }
     }
-    // Those above it, and the first of its equals. A row that sees too few has -inf (0) there: no pick.
-    const uint share = (n + kThreads - 1) / kThreads, begin = min(tid * share, n), stop = min(begin + share, n);
-    uint more = 0, same = 0;
-    for (uint i = begin; i < stop; ++i) {
-        const float x = score[i];
-        const uint u = x > -INFINITY ? tsg_in_order(x) : 0u;
-        more += u > high_bits;
-        same += u == high_bits;
-    }
-    uint at = simd_prefix_exclusive_sum(more), equal = simd_prefix_exclusive_sum(same);
-    const uint all_more = simd_sum(more), all_same = simd_sum(same);
-    if (lane == 0) { shared[sg * 2] = all_more; shared[sg * 2 + 1] = all_same; }
-    team.meet();
-    TSG_UNROLL for (ushort i = 0; i < 8; ++i) if (i < sg) { at += shared[i * 2]; equal += shared[i * 2 + 1]; }
-    equal += above;
-    for (uint i = begin; i < stop; ++i) {
-        const float x = score[i];
-        const uint u = x > -INFINITY ? tsg_in_order(x) : 0u;
-        if (u > high_bits) out[at++] = int(i);
-        else if (u == high_bits) { if (equal < a.top) out[equal] = high_bits != 0 ? int(i) : -1; ++equal; }
-    }
+    tsg_picks_by_bits(team, score, out, n, a.top);
 }

@@ -12,13 +12,16 @@ namespace TensorSharp.Models
     internal static class DFlashDraftFiles
     {
         /// <summary>
-        /// <paramref name="path"/> when it names a DFlash drafter GGUF (general.architecture = dflash), else null: the same
-        /// flag also names an MTP-only file for other architectures, so the architecture string decides, not the extension.
+        /// <paramref name="path"/> when it names a DFlash drafter, a GGUF (general.architecture = dflash) or a trainer's safetensors file
+        /// (<see cref="DFlashSafetensorsDraft"/>), else null: the same flag also names an MTP-only file for other architectures, so what the
+        /// file declares decides, not the extension.
         /// </summary>
         internal static string Resolve(string path)
         {
             if (string.IsNullOrWhiteSpace(path) || !System.IO.File.Exists(path))
                 return null;
+            if (DFlashSafetensorsDraft.IsSafetensors(path))
+                return DFlashSafetensorsDraft.Names(path) ? path : null;
             try
             {
                 using var probe = new GgufFile(path);
@@ -31,5 +34,8 @@ namespace TensorSharp.Models
                 return null;
             }
         }
+
+        /// <summary>The drafter at <paramref name="path"/> as a GGUF (<see cref="DFlashSafetensorsDraft"/> for a safetensors file).</summary>
+        internal static GgufFile Open(string path) => DFlashSafetensorsDraft.IsSafetensors(path) ? DFlashSafetensorsDraft.Open(path) : new GgufFile(path);
     }
 }

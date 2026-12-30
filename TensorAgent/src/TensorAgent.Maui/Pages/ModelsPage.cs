@@ -1294,8 +1294,7 @@ public sealed class ModelRow : BindableObject
             ? store.RemainingBytes(Model, new[] { CatalogFileRole.Projector }) : 0;
         // An earlier release of the draft still speculates; the button then offers the current one.
         NeedsDraft = IsInstalled
-            && Model.Files.FirstOrDefault(f => f.Role == CatalogFileRole.Draft && f.Optional) is { } draft
-            && !store.IsFileInstalled(Model, draft);
+            && Model.Files.Any(f => f.Role == CatalogFileRole.Draft && f.Optional && !store.IsFileInstalled(Model, f));
         HasEarlierDraft = NeedsDraft && store.CompanionPath(Model, CatalogFileRole.Draft) is not null;
         DraftBytesRemaining = NeedsDraft
             ? store.RemainingBytes(Model, new[] { CatalogFileRole.Draft }) : 0;

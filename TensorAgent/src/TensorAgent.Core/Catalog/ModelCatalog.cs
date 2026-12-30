@@ -380,6 +380,8 @@ public static partial class ModelCatalog
         },
         // Qwen4-35B-A3B at UD-Q4_K_XL (ModelCatalog.Qwen4.cs), for a 48 GB Mac.
         Qwen4Moe(),
+        // Mistral 5 Nano 95B-A7B at UD-IQ2_XXS (ModelCatalog.Mistral5.cs), for a 48 GB Mac.
+        Mistral5Nano(),
         new CatalogModel
         {
             // The fastest Flash Next on a 48 GB Mac (config/qwen3.8-flash-next.json): ISTA-DASLab's GSQ-RCO Q2_0 with

@@ -157,6 +157,7 @@ internal sealed class TreeTraceHarness
             PayloadValidator = _validator,
             PublicMax = _tiny ? 1 : 2,
             ScopedEndStateLeavesMax = _tiny ? 3 : 0,
+            StatesForOthersMax = seed % 2,
             BatchedPagedEnabled = _profile.BatchedPaged,
             PageHostBytes = PageHostBytes,
             QuerySpareBytes = c => c == ResourceClass.PoolPages ? -1 : spare,

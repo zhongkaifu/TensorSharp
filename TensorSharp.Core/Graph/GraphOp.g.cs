@@ -180,18 +180,18 @@ namespace TensorSharp.Graph
         /// layer's router and gate stack (a hint: an executor may read that layer's predicted experts ahead); Ip: the
         /// layer, the activation (0 SwiGLU, 1 GPT-OSS's clamped SwiGLU at Fp alpha and limit, 2 GeGLU, 3 relu(up)^2, 4
         /// DeepSeek V4.1's clamped SwiGLU: the gate clamped to (-inf, Fp limit], the up product to [-limit, limit],
-        /// then silu(gate) * up), a fused gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1:
-        /// srcs[6..8] the gate, up and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]), or the SwiGLU outer-scale mask
-        /// (Ip[5]: bits 0..2 select the F32 vectors for gate, up and down in srcs[6..8], one scale per expert), and
-        /// Ip[6] (RankedSum) on a tensor-parallel rank's program whose experts' output joins the partial the ranks sum:
-        /// 1 on the first rank, which carries the experts' output, 2 on every other rank, whose output is zeros (the
-        /// ranks' inputs are the same rows: the experts are computed once). Result [n, rows] = sum over k of w *
-        /// down(silu(gate x) * up x) for each row's experts. An executor with <see
-        /// cref="GraphCapabilities.HostExperts"/> pauses the program there (an accelerator tier registered for the gate
-        /// stack runs the routes it holds); the others do not take it. Schema: operands x, ids, route_weights, gate,
-        /// up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip [layer], [activation],
-        /// [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales], [ranked_sum]; fp [alpha], [limit]
-        /// (bracketed slots may be left out).</summary>
+        /// then silu(gate) * up, 5 Mistral 5's relu(limit tanh(up / limit))^2 at Fp limit, one projection as at 3), a
+        /// fused gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1: srcs[6..8] the gate, up
+        /// and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]), or the SwiGLU outer-scale mask (Ip[5]: bits 0..2 select
+        /// the F32 vectors for gate, up and down in srcs[6..8], one scale per expert), and Ip[6] (RankedSum) on a
+        /// tensor-parallel rank's program whose experts' output joins the partial the ranks sum: 1 on the first rank,
+        /// which carries the experts' output, 2 on every other rank, whose output is zeros (the ranks' inputs are the
+        /// same rows: the experts are computed once). Result [n, rows] = sum over k of w * down(silu(gate x) * up x)
+        /// for each row's experts. An executor with <see cref="GraphCapabilities.HostExperts"/> pauses the program
+        /// there (an accelerator tier registered for the gate stack runs the routes it holds); the others do not take
+        /// it. Schema: operands x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2], [next_router],
+        /// [next_gate]; ip [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales],
+        /// [ranked_sum]; fp [alpha], [limit] (bracketed slots may be left out).</summary>
         MoeHostExperts = 54,
         /// <summary>A lightning indexer's scores (ggml_lightning_indexer): srcs q [d, heads, rows], keys [d, 1, n], the
         /// heads' weights [heads, rows] and a mask [n, rows] (F16). Result [n, rows] = sum over heads of weight *

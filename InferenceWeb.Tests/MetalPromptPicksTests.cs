@@ -50,6 +50,7 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
     [InlineData(3, 97, 5001, 4, 19900, 512, Keys.Strided, Seen.Causal, 2)]
     [InlineData(8, 65, 2100, 2, 4150, 300, Keys.Pooled, Seen.Causal, 2)]
     [InlineData(1, 17, 3000, 4, 12000, 1024, Keys.Listed, Seen.Causal, 2)]
+    [InlineData(4, 140, 6000, 1, 5990, 2048, Keys.Strided, Seen.Causal, 2)]     // more picks than are held beside their scores
     [InlineData(4, 130, 4000, 4, 0, 512, Keys.Listed, Seen.Added, 2)]           // some rows with fewer pools than they may pick
     [InlineData(2, 64, 9000, 4, 35990, 512, Keys.Pooled, Seen.Added, 2)]
     [InlineData(4, 97, 9000, 4, 35990, 512, Keys.Listed, Seen.AddedWithInfinities, 2)]   // fewer of them than a row picks, and more
@@ -68,6 +69,87 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
             output.WriteLine($"{s} {keys} {seen}: {worst:E2}; fewest picks of a row {picks.Min(p => p.Length)}");
             Assert.Equal(1, nodes);
             Assert.InRange(worst, 0, 2e-3);
+        }
+    }
+
+    /// <summary><see cref="GraphFusion.IndexPicks"/>: the cells that a step's rows pick, few rows or many and few cells or many, are those of its
+    /// rule. (The region's own ops pick none here.)</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
+    [InlineData(4, 1, 2304, 2047, 2048, Seen.Causal, 2)]         // a row that sees as many as it may pick
+    [InlineData(4, 1, 2304, 2048, 2048, Seen.Causal, 2)]         // and one more
+    [InlineData(4, 1, 9344, 9300, 2048, Seen.Causal, 60)]
+    [InlineData(4, 1, 9344, 9300, 2048, Seen.CausalValues, 60)]
+    [InlineData(4, 1, 100_000, 99_998, 2048, Seen.Causal, 60)]
+    [InlineData(4, 3, 9344, 9300, 2048, Seen.Causal, 2)]
+    [InlineData(4, 8, 5003, 4990, 2048, Seen.Causal, 60)]
+    [InlineData(2, 16, 4099, 2040, 2048, Seen.Causal, 60)]       // rows that see fewer than they may pick, and more
+    [InlineData(4, 7, 4099, 0, 2048, Seen.Added, 60)]
+    [InlineData(4, 5, 6000, 5990, 40, Seen.Causal, 60)]
+    [InlineData(4, 17, 9344, 9300, 2048, Seen.Causal, 60)]
+    [InlineData(4, 300, 6080, 5700, 2048, Seen.Causal, 60)]
+    [InlineData(4, 300, 6080, 5700, 2048, Seen.CausalValues, 2)]
+    [InlineData(4, 300, 2300, 1900, 2048, Seen.Causal, 2)]
+    [InlineData(4, 600, 30_000, 29_000, 2048, Seen.Causal, 60)]  // more scores than are kept at a time
+    [InlineData(4, 130, 20_000, 0, 5000, Seen.Added, 60)]
+    [InlineData(4, 97, 9000, 0, 2048, Seen.AddedWithInfinities, 60)]
+    [InlineData(1, 140, 9000, 8800, 2048, Seen.Causal, 0)]       // so few different scores that their order alone decides
+    [InlineData(1, 2, 9000, 8990, 2048, Seen.Causal, 0)]
+    public void ARegionsRowsPickTheBestCells(int heads, int rows, int cells, int start, int top, Seen seen, int largest)
+    {
+        var s = new Index(128, heads, rows, cells, 1, start, top);
+        var x = new Operands(s, seen, largest, others: 1);
+        int[][] best = Best(s, x);
+        using var _ = new MetalStepParts(GgmlMetalStepKernels.PromptPicks);
+        (long nodes, int[] got) = Count(() => Picks(s, x, seen));
+        Assert.Equal(1, nodes);
+        for (int r = 0; r < rows; r++)
+        {
+            int[] picked = [.. got.AsSpan(r * top, top).ToArray().Where(c => c >= 0).Order()];
+            Assert.True(best[r].Order().SequenceEqual(picked), $"row {r}: {picked.Length} picks, {best[r].Length} expected, {best[r].Except(picked).Count()} missing");
+        }
+    }
+
+    /// <summary>The picks of an IndexPicks region over keys in a cache of halves, one behind the other.</summary>
+    private static int[] Picks(Index s, Operands x, Seen seen)
+    {
+        var pins = new List<GCHandle>();
+        var (inputs, sizes, handles) = (new List<int>(), new List<long>(), new List<object>());
+        var g = new GraphProgramBuilder(record: true);
+        int Leaf(int format, long[] ne, object of)
+        {
+            long bytes = ne.Aggregate(format == GraphFormat.F16 ? 2L : 4L, (a, b) => a * b);
+            int leaf = g.Leaf(GraphLeafRole.Input, format, ne, IntPtr.Zero, bytes);
+            inputs.Add(leaf);
+            sizes.Add(bytes);
+            handles.Add(of);
+            return leaf;
+        }
+        try
+        {
+            int query = Leaf(GraphFormat.F32, [s.Dims, s.Heads, s.Rows], x.Queries), weights = Leaf(GraphFormat.F32, [s.Heads, s.Rows], x.Weights);
+            int visible = Leaf(GraphFormat.F16, [s.Pools, s.Rows], seen == Seen.Causal ? new CausalMaskInput(s.Pools, s.Start, s.Rows, 0) : x.Mask);
+            int key = g.Op(GraphOp.View, [Leaf(GraphFormat.F16, [s.Dims, s.Pools], Array.ConvertAll(x.Keys, value => (Half)value))],
+                [3, s.Dims, 1, s.Pools, 1, s.Dims * 2, s.Dims * 2, 0, 0]);
+            int none = Leaf(GraphFormat.I32, [s.Top, s.Rows], Enumerable.Repeat(-1, s.Top * s.Rows).ToArray());
+            g.BeginFused(GraphFusion.IndexPicks, [query, key, weights, visible], [s.Top], default);
+            int picks = g.Op(GraphOp.Cont, [none]);
+            g.EndFused([picks]);
+            g.Output(g.Op(GraphOp.Cont, [picks]), s.Top * s.Rows);
+            using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Metal).Compile(g.ToProgram(replayable: true, reorder: false));
+            var data = new IntPtr[inputs.Count];
+            for (int i = 0; i < data.Length; i++)
+            {
+                if (handles[i] is CausalMaskInput) continue;
+                GCHandle pin = GCHandle.Alloc(handles[i], GCHandleType.Pinned);
+                pins.Add(pin);
+                data[i] = pin.AddrOfPinnedObject();
+            }
+            Assert.True(plan.Run(inputs.ToArray(), data, sizes.ToArray(), handles.Select(h => h as CausalMaskInput).ToArray<object>()), plan.LastError);
+            return Array.ConvertAll((float[])plan.Outputs[0], v => (int)v);   // (whole numbers come as floats)
+        }
+        finally
+        {
+            foreach (GCHandle pin in pins) pin.Free();
         }
     }
 
@@ -99,10 +181,9 @@ public sealed class MetalPromptPicksTests(ITestOutputHelper output)
         Assert.Equal(got[0], got[2]);
     }
 
-    /// <summary>An index of another size, more picks than the kernels have room for, and a part switched off keep ggml's ops, and the cells.</summary>
+    /// <summary>An index of another size and a part switched off keep ggml's ops, and the cells.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptAttention)]
     [InlineData(32, 512, true)]
-    [InlineData(128, 1025, true)]
     [InlineData(128, 512, false)]
     public void WhatTheKernelsDoNotTakeStaysWithGgml(int dims, int top, bool on)
     {

@@ -292,10 +292,11 @@ namespace TensorSharp.Models
                 return true;
             }
 
-            /// <summary>A layer of one-projection experts (Nemotron-H's <c>ffn_up_exps</c> and <c>ffn_down_exps</c>, no gate):
-            /// relu(s up x)^2, then down, s each route's up scale (empty: 1), read from the model's mapping.</summary>
+            /// <summary>A layer of one-projection experts (Nemotron-H's and Mistral 5's <c>ffn_up_exps</c> and <c>ffn_down_exps</c>, no
+            /// gate): relu(s up x)^2, bounded by <paramref name="limit"/> tanh(· / limit) before the square where that is above zero, then
+            /// down, s each route's up scale (empty: 1), read from the model's mapping.</summary>
             public unsafe bool ComputeReluSquared(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
-                ReadOnlySpan<float> upScales, ReadOnlySpan<byte> skip, int rows, Span<float> output)
+                ReadOnlySpan<float> upScales, ReadOnlySpan<byte> skip, int rows, Span<float> output, float limit = 0f)
             {
                 if (!_m._stackedExpertWeights.TryGetValue($"blk.{layer}.ffn_up_exps.weight", out StackedExpertWeights up)
                     || !_m._stackedExpertWeights.TryGetValue($"blk.{layer}.ffn_down_exps.weight", out StackedExpertWeights down))
@@ -315,7 +316,7 @@ namespace TensorSharp.Models
                         int n = Math.Min(HostRowsPerCall, rows - r0);
                         if (!GgmlBasicOps.HostExpertRowsReluSquared(up.Data, down.Data, up.GgmlType, down.GgmlType, (int)up.NumExperts,
                                 hidden, ff, k, n, xp + (long)r0 * hidden, ip + (long)r0 * k, wp + (long)r0 * k,
-                                scaled ? up0 + (long)r0 * k : null, sp + (long)r0 * k, op + (long)r0 * hidden))
+                                scaled ? up0 + (long)r0 * k : null, sp + (long)r0 * k, op + (long)r0 * hidden, limit))
                             return false;
                     }
                 }
@@ -436,8 +437,8 @@ namespace TensorSharp.Models
         private float[] HostFloatsOf(string name)
             => _weights.TryGetValue(name, out Tensor t) ? t.GetElementsAsFloat(checked((int)t.ElementCount())) : null;
 
-        /// <summary>The routed experts' activation where the host computes them: 0 silu(gate) * up (the default), 2
-        /// gelu_tanh(gate) * up (Gemma 4).</summary>
+        /// <summary>The routed experts' activation where the host computes them (<see cref="GraphOp.MoeHostExperts"/>): 0 silu(gate) * up
+        /// (the default), 2 gelu_tanh(gate) * up (Gemma 4), 5 relu(limit tanh(up / limit))^2 (Mistral 5).</summary>
         private protected virtual int HostExpertActivation => 0;
 
         /// <summary>The expert host of an offloaded <paramref name="layer"/> on a tensor executor, or null (a resident layer,

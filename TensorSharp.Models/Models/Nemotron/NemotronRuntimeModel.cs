@@ -169,6 +169,8 @@ namespace TensorSharp.Models
                     : leftInFile ? "; " + DraftBlockLeftNote : ""));
             if (HasExperts) Console.WriteLine("  " + DescribeExperts());
 
+            bool dflash = !string.IsNullOrWhiteSpace(draftModelPath) && SpeculativeDraftHeadLoader.IsDFlashDrafter(draftModelPath);
+            if (dflash) _pendingDraftBytes = ExpertPlacementPlanner.PendingDFlashDraftBytes(draftModelPath);   // (it attaches after the experts are placed)
             InitializeDecoder(headDim, valueDim, string.Create(CultureInfo.InvariantCulture,
                 $"nemotron_h|{Config.NumHeads}|{_attentionKv}|{headDim}|{valueDim}|{Config.Eps:R}|{_attentionScale:R}|{_convKernel}|{_dInner}|" +
                 $"{_dState}|{_nHead}|{_nGroup}|{LayerKinds()}|{string.Join(",", _layerExpertsUsed)}|{_expertWeightsNorm}|{_expertWeightsScale:R}"));
@@ -182,8 +184,8 @@ namespace TensorSharp.Models
                 Dispose();
                 throw;
             }
-            if (!string.IsNullOrWhiteSpace(draftModelPath) && SpeculativeDraftHeadLoader.IsDFlashDrafter(draftModelPath))
-                AttachDraftModel(draftModelPath);
+            if (dflash) AttachDraftModel(draftModelPath);
+            _pendingDraftBytes = 0;
         }
 
         private bool HasExperts => Array.Exists(_layerExperts, e => e > 0);
@@ -341,6 +343,8 @@ namespace TensorSharp.Models
         }
 
         // ---------------------------------------------------------------- the MTP head
+
+        internal override string DraftFileNeeds => $"the model's MTP head (blk.{Config.NumLayers}.nextn.*)";
 
         /// <summary>A Nemotron MTP head GGUF (<c>nextn_predict_layers</c>, its <c>blk.{NumLayers}.nextn.*</c> block), validated and
         /// open, or null when <paramref name="path"/> is another drafter.</summary>

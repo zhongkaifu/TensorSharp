@@ -96,7 +96,7 @@ internal sealed class PrefixTreeInvariantChecker
         ResourceVector cached = default, prot = default;
         var keyOwners = new Dictionary<string, RadixNode>(StringComparer.Ordinal);
         var blockOwners = new Dictionary<KvBlock, RadixNode>(ReferenceEqualityComparer.Instance);
-        int primaryResidents = 0, publicTop = 0, scopedEndStates = 0, publicEndStates = 0, nativeSlots = 0;
+        int primaryResidents = 0, publicTop = 0, scopedEndStates = 0, statesForOthers = 0, publicEndStates = 0, nativeSlots = 0;
         int blockSize = tree.Options.BlockSize;
         IPrefixTreePageHost host = tree.PageHost;
         ulong stateHash = 0;
@@ -153,7 +153,11 @@ internal sealed class PrefixTreeInvariantChecker
                     if (!es.Footprint.Bytes.IsZero) Fail("I14", $"PrimaryResident {n} charges bytes");
                 }
                 else if (n.ScopeIx == 0) publicEndStates++;
-                else scopedEndStates++;
+                else
+                {
+                    scopedEndStates++;
+                    if ((n.Flags & (NodeFlags.ForOthers | NodeFlags.ServesOthers)) != 0 && !tree.Scopes[n.ScopeIx].Retired) statesForOthers++;
+                }
                 if (es.Kind == EndStateKind.NativeSlot) nativeSlots++;
                 if (es.Persisted && (!n.IsPublicBoundary || PathHasMedia(n))) Fail("I20", $"{n} persisted end state is not a media-free public boundary");
                 if (PrefixTree.IsInsideSpan(n, n.Depth)) Fail("I13", $"{n} end state lies strictly inside a media span");
@@ -310,8 +314,9 @@ internal sealed class PrefixTreeInvariantChecker
                 long cap = tree.EffectiveCap(c);
                 if (tree.Cached[c] > cap) Fail("I21", $"Cached[{c}] {tree.Cached[c]} > EffectiveCap {cap}");
             }
-            if (tree.Options.ScopedEndStateLeavesMax > 0 && scopedEndStates > tree.Options.ScopedEndStateLeavesMax)
-                Fail("I21", $"{scopedEndStates} scoped end states > sub-cap {tree.Options.ScopedEndStateLeavesMax}");
+            int beside = Math.Min(statesForOthers, tree.Options.StatesForOthersMax);
+            if (tree.Options.ScopedEndStateLeavesMax > 0 && scopedEndStates - beside > tree.Options.ScopedEndStateLeavesMax)
+                Fail("I21", $"{scopedEndStates} scoped end states > sub-cap {tree.Options.ScopedEndStateLeavesMax} and {beside} for others");
             if (publicEndStates > tree.Options.PublicMax)
                 Fail("I21", $"{publicEndStates} public end states > PublicMax {tree.Options.PublicMax}");
             if (tree.Caps.MaxRetainedNativeSlots > 0 && nativeSlots > tree.Caps.MaxRetainedNativeSlots)

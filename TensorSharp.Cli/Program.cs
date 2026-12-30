@@ -2229,7 +2229,7 @@ namespace TensorSharp.Cli
                 _log.LogInformation(LogEventIds.KvCacheReusePlan,
                     "radix prefix reused={ReusedTokens}/{PromptTokens} prefillMs={PrefillMs:F1}",
                     result.Completion.PrefixCacheReusedTokens, inputTokens.Count, prefillMs);
-                string rawOutput = model.Tokenizer.Decode(generatedTokens);
+                string rawOutput = model.Tokenizer.DecodeReply(generatedTokens);
 
                 var parser = CliOutputParser.Create(arch, enableThinking, null,
                     CliOutputParser.PromptTail(arch, model.Config.ChatTemplate, model.Tokenizer, inputTokens));
@@ -3449,7 +3449,7 @@ namespace TensorSharp.Cli
                         return false;
                     if (cfg.StopSequences == null || cfg.StopSequences.Count == 0)
                         return true;
-                    var (trimmed, shouldStop) = sampler.CheckStopSequences(model.Tokenizer.Decode(streamed));
+                    var (trimmed, shouldStop) = sampler.CheckStopSequences(model.Tokenizer.DecodeReply(streamed));
                     if (shouldStop)
                         trimmedAtStop = trimmed;
                     return !shouldStop;
@@ -3488,7 +3488,7 @@ namespace TensorSharp.Cli
                         trimmedAtStop != null ? "stop_sequence" : result.Completion.FinishReason, result.Tokens.Count);
                     model.PrintTimingStats();
                 }
-                string decoded = trimmedAtStop ?? model.Tokenizer.Decode(result.Tokens);
+                string decoded = trimmedAtStop ?? model.Tokenizer.DecodeReply(result.Tokens);
                 var parser = CliOutputParser.Create(model.Config.Architecture, enableThinking, tools, promptTail);
                 bool parserRequired = OutputParserFactory.IsAlwaysRequired(model.Config.Architecture, model.Config.ChatTemplate);
                 bool useParser = enableThinking || (tools != null && tools.Count > 0) || parserRequired;
@@ -4329,7 +4329,7 @@ namespace TensorSharp.Cli
                 // Append the assistant turn so subsequent renders include it.
                 var parser = CliOutputParser.Create(arch, enableThinking, null,
                     CliOutputParser.PromptTail(arch, model.Config.ChatTemplate, model.Tokenizer, inputTokens));
-                var parsed = parser.Add(model.Tokenizer.Decode(generatedTokens), true);
+                var parsed = parser.Add(model.Tokenizer.DecodeReply(generatedTokens), true);
                 history.Add(new ChatMessage
                 {
                     Role = "assistant",

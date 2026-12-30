@@ -86,7 +86,7 @@ public abstract partial class StandardDecoderModel
             // (The key holds the sequences the scheduler runs at once: the table times steps of up to that many.)
             string identity = SpeculationCostTable.IdentityFor(ModelFilePaths, Config.Architecture,
                 $"{speculator.Describe()}x{speculator.ScoredDraftCapacity}", _backend.ToString(),
-                $"{SpecCostDevice()}/x{CalibrationSequenceLimit}", SpeculationCostTable.BuildId);
+                $"{SpecCostDevice()}/x{CalibrationSequenceLimit}", SpecCostBuild());
             string path = SpeculationCostTable.PathFor(directory, identity);
             SpeculationCostTable table = SpeculationCostTable.TryLoad(path, identity);
             if (table != null)
@@ -129,6 +129,16 @@ public abstract partial class StandardDecoderModel
         {
             speculator.Dispose();
         }
+    }
+
+    /// <summary>The build part of a table's key: the runtime's id, those of the assemblies that hold the model's steps and the executor's
+    /// kernels, and on a ggml backend the native library's. (A library built anew with another ggml release or other kernels beside the same
+    /// assemblies costs differently: Mistral 5 kept verifying 8 rows on an A40 after a change of the kernels had made them 6 ms slower.)</summary>
+    private string SpecCostBuild()
+    {
+        static string Module(object of) => of == null ? "" : "+" + of.GetType().Assembly.ManifestModule.ModuleVersionId.ToString("N")[..8];
+        string native = _allocator is TensorSharp.GGML.GgmlAllocator ? TensorSharp.GGML.GgmlBasicOps.NativeLibraryId : null;
+        return SpeculationCostTable.BuildId + Module(this) + Module(GraphExecutor) + (string.IsNullOrEmpty(native) ? "" : "+" + native);
     }
 
     /// <summary>The device part of a table's key: the processor, the devices its GPU backends were limited to, and the

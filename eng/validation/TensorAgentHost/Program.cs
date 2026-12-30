@@ -13,7 +13,8 @@ using TensorSharp.Server;
 
 if (args.Contains("--help"))
 {
-    Console.WriteLine("TensorAgentHost --root <evidence-dir> --skills <skills-dir> [--catalog-model <installed-id> | --weights <checkpoint> | --config <local-preset>] [--mmproj <gguf>] [--backend ggml_metal] [--port 0] [--network] [--unconfined] [--context 32768] [--max-tokens 4096] [--kv-cache-dtype f16] [--web-root <dir>] [--stop-file <file>]");
+    Console.WriteLine("TensorAgentHost --root <evidence-dir> --skills <skills-dir> [--catalog-model <installed-id> | --weights <checkpoint> | --config <local-preset>] [--mmproj <gguf>] [--backend ggml_metal] [--port 0] [--network] [--unconfined] [--context 32768] [--max-tokens 4096] [--kv-cache-dtype f16] [--device-memory 32] [--web-root <dir>] [--stop-file <file>]");
+    Console.WriteLine("  --device-memory is the memory tier in GB that decides which catalog entries are offered (a phone's is always 12).");
     Console.WriteLine("  --config imports model, mmproj, backend, max-tokens, kv-cache-dtype and environment defaults without downloads. Launcher flags override option values.");
     Console.WriteLine("  iOS path on a desktop: --in-process --python-root <CPython prefix> [--phone] [--settings <a TensorAgent settings.json>]");
     Console.WriteLine("    --in-process  the phone's execution: embedded Python and JavaScript in this process, no program launches");
@@ -89,7 +90,7 @@ if (values.ContainsKey("--python-root") && !inProcess)
 var paths = new AgentPaths(Path.Combine(root, "data"), Path.Combine(root, "cache"))
 {
     BundledSkillsDirectory = Required("--skills"),
-    DeviceMemoryGB = phone ? 12 : 32,
+    DeviceMemoryGB = phone ? 12 : Number("--device-memory", 32),
     DeviceClass = phone ? DeviceClass.Phone : DeviceClass.Desktop,
     // The iOS execution path (InProcessShellBackend + EmbeddedPython) on this machine:
     // the same SkillHostProfile as a phone, so a skill's verdicts and the shell's

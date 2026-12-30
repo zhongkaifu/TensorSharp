@@ -394,7 +394,7 @@ namespace TensorSharp.Models
         {
             string path = DFlashDraftFiles.Resolve(draftModelPath);
             if (path == null) return false;
-            using var draft = new GgufFile(path);
+            using var draft = DFlashDraftFiles.Open(path);
             return DFlashConfig.DeclaresEveryLayerCausal(draft) && AllowsCausalDFlash2(draft);
         }
 

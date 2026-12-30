@@ -89,7 +89,8 @@ namespace TensorSharp.Models
             // Likewise a per-token head the constructor attached itself: Qwen3.8-Flash-Next's shared MTP block loads with
             // the model (the runtime's draft layer).
             if (model is Qwen4ExpRuntimeModel { DraftHeadKind: DraftHeadKind.PerToken }
-                or NemotronRuntimeModel { DraftHeadKind: DraftHeadKind.PerToken })
+                or NemotronRuntimeModel { DraftHeadKind: DraftHeadKind.PerToken }
+                or NemoChonkRuntimeModel { DraftHeadKind: DraftHeadKind.PerToken })
                 return true;
 
             if (!File.Exists(draftPath))
@@ -148,9 +149,11 @@ namespace TensorSharp.Models
             {
                 // A draft GGUF was named but this architecture does not consume a
                 // separate draft file (Qwen 3.6 embeds its NextN block in the
-                // trunk). Say so rather than leave the operator wondering why
-                // their flag was ignored.
-                error = $"--draft-model was given but the loaded model architecture "
+                // trunk), or its constructor found nothing to draft from in this one.
+                // Say so rather than leave the operator wondering why their flag was ignored.
+                error = model?.DraftFileNeeds is { } needs
+                    ? $"--draft-model '{Path.GetFileName(draftPath)}' holds no draft for this model: it has to hold {needs}."
+                    : $"--draft-model was given but the loaded model architecture "
                         + $"'{model?.Config?.Architecture ?? "unknown"}' does not use a separate draft GGUF.";
                 return false;
             }
@@ -179,6 +182,8 @@ namespace TensorSharp.Models
         /// the same flag also names MTP-only assistant files.</summary>
         internal static bool IsDFlashDrafter(string path)
         {
+            // A trainer's safetensors file: its config.json says (another one is refused by the loader, naming what it needs).
+            if (DFlashSafetensorsDraft.IsSafetensors(path)) return true;
             try
             {
                 using var probe = new GgufFile(path);
@@ -212,6 +217,11 @@ namespace TensorSharp.Models
         /// <see cref="SpeculativeDraftHeadLoader"/>, which attaches drafters AFTER the
         /// constructor and must honour the tensor-parallel exclusions the constructors apply.</summary>
         internal bool TensorParallelActive => IsTensorParallel;
+
+        /// <summary>What a draft file has to hold for a family whose constructor reads its own draft block from one
+        /// (null: the family takes no such file). The constructor leaves a file without that block to
+        /// <see cref="SpeculativeDraftHeadLoader"/>, which says so.</summary>
+        internal virtual string DraftFileNeeds => null;
     }
 
     /// <summary>A target that attaches a separate per-token draft GGUF after its load (Gemma 4's gemma4-assistant head).</summary>

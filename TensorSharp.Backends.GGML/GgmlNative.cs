@@ -765,10 +765,19 @@ internal enum GgmlIndexReductionOp
     internal static class GgmlNativeLibraryState
     {
         private static int s_loaded;
+        private static string s_path, s_id;
 
         internal static bool IsLoaded => Volatile.Read(ref s_loaded) != 0;
 
-        internal static void MarkLoaded() => Volatile.Write(ref s_loaded, 1);
+        /// <summary>The library was bound, from <paramref name="path"/> where it is a file that the resolver found itself.</summary>
+        internal static void MarkLoaded(string path = null)
+        {
+            s_path = path;
+            Volatile.Write(ref s_loaded, 1);
+        }
+
+        /// <summary>See <see cref="GgmlBasicOps.NativeLibraryId"/>.</summary>
+        internal static string Id => s_id ??= IsLoaded ? GgmlBasicOps.NativeLibraryIdOf(s_path) : null;
     }
 
     internal static partial class GgmlNative
@@ -1914,7 +1923,7 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostExpertRowsReluSquared(IntPtr up, IntPtr down, int upType, int downType,
             int numExperts, int hidden, int nFf, int nUsed, int rows, float* x, int* ids, float* weights, float* upScales,
-            byte* skip, float* output);
+            byte* skip, float* output, float limit);
         [LibraryImport(DllName)]
         internal static partial void TSGgml_HostExpertIoUnregister(IntPtr baseAddress);
         [LibraryImport(DllName)]
@@ -3640,7 +3649,7 @@ internal enum GgmlIndexReductionOp
                     continue;
                 }
 
-                GgmlNativeLibraryState.MarkLoaded();
+                GgmlNativeLibraryState.MarkLoaded(candidate);
                 return handle;
             }
 

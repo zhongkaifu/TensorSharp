@@ -173,9 +173,9 @@ namespace TensorSharp.Runtime
                         // The template would drop the message without a word (a root message
                         // anywhere but first included); the model would then answer a
                         // conversation the caller did not send.
-                        throw new ArgumentException(
+                        throw new UnknownMessageRoleException(
                             $"Unsupported MiniMax-M3 message role '{message.Role}' at position {i}: the template renders " +
-                            "root (first message only), system, developer, user, assistant and tool.", nameof(messages));
+                            "root (first message only), system, developer, user, assistant and tool.");
                 }
             }
 

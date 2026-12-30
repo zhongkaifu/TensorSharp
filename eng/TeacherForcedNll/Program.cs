@@ -16,8 +16,9 @@ using TensorSharp.Runtime;
 
 if (args.Length < 4)
 {
-    Console.Error.WriteLine("usage: TeacherForcedNll MODEL BACKEND OUT_DIR TEXT_FILE [--ctx 4608] [--chunks 20] [--topk 10] [--first-chunk 0] [--no-prefill]");
+    Console.Error.WriteLine("usage: TeacherForcedNll MODEL BACKEND OUT_DIR TEXT_FILE [--ctx 4608] [--chunks 20] [--topk 10] [--first-chunk 0] [--no-prefill] [--bos]");
     Console.Error.WriteLine("       [--append] [--cases FILE [--block N]]");
+    Console.Error.WriteLine("  --bos: the first token of every window is replaced by BOS, as llama-perplexity does for a vocabulary that adds one.");
     Console.Error.WriteLine("  BACKEND: ggml_cuda | ggml_vulkan | ggml_cpu | ggml_metal | cuda | cpu | mlx; layer split / TP from");
     Console.Error.WriteLine("  TENSORSHARP_LAYER_SPLIT_DEGREE / TENSORSHARP_TP_DEGREE. Writes summary.json (complete=false until the");
     Console.Error.WriteLine("  end), targets.i32, nll.f64, topk_ids.i32, topk_lp.f32 (row-major, one row per scored position).");
@@ -152,6 +153,9 @@ static byte[] IdBytesStatic(List<int> v) { var l = v.ToArray(); var b = new byte
 int chunks = Math.Min(maxChunks, ids.Count / ctx - firstChunk);
 int toRun = chunks - (startChunk - firstChunk);
 if (chunks <= 0) { Console.Error.WriteLine($"[tfnll] {ids.Count} tokens: too few for ctx {ctx}"); return 1; }
+bool bos = args.Contains("--bos");
+if (bos)
+    for (int c = 0; c < chunks; c++) ids[(firstChunk + c) * ctx] = model.Tokenizer.BosTokenId;
 int first = ctx / 2;
 string Sha(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
 byte[] IdBytes(IEnumerable<int> v) { var l = v.ToArray(); var b = new byte[l.Length * 4]; Buffer.BlockCopy(l, 0, b, 0, b.Length); return b; }
@@ -178,7 +182,7 @@ void Write(bool complete) => File.WriteAllText(summaryPath, JsonSerializer.Seria
     complete, model = Path.GetFileName(modelPath), arch = model.Config.Architecture, family = model.GetType().Name, backend = backendName, tp,
     layer_split = Environment.GetEnvironmentVariable("TENSORSHARP_LAYER_SPLIT_DEGREE"), load_seconds = loadSw.Elapsed.TotalSeconds,
     text = Path.GetFileName(textPath), text_sha256 = Sha(File.ReadAllBytes(textPath)), text_tokens = ids.Count,
-    text_token_ids_sha256 = Sha(IdBytes(ids)), ctx, first_chunk = firstChunk, chunks_planned = chunks, prefill,
+    text_token_ids_sha256 = Sha(IdBytes(ids)), ctx, bos, first_chunk = firstChunk, chunks_planned = chunks, prefill,
     prefill_tokens = prefill ? first - 1 : 0, scored_per_chunk = ctx - first, topk = topK,
     ppl = scoredAll > 0 ? Math.Exp(nllAll / scoredAll) : (double?)null, nll_sum = nllAll, scored = scoredAll,
     top1_accuracy = scoredAll > 0 ? (double)top1All / scoredAll : (double?)null, all_finite = finite,

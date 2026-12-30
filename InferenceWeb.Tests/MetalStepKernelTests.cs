@@ -402,6 +402,78 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         Assert.True(worst < 2e-3, $"{worst}");
     }
 
+    /// <summary>2 to 48 rows times a Q4_K or Q5_K matrix (tsg_metal_few_rows.h), of a decode or verify step: as exact as F32's products, and a row's bits
+    /// the same whatever rows it is beside. The rows are normed and scaled ones, or a clamped squared ReLU's: the kernel's halves need their largest
+    /// value. Other rows' products, and those that ggml-metal's kernels finish first, are ggml's.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(Q4K, 256, 32)]
+    [InlineData(Q5K, 768, 96)]
+    [InlineData(Q4K, 1536, 4128)]
+    [InlineData(Q5K, 3072, 4608)]
+    [InlineData(Q5K, 4096, 3072)]
+    public void AFewRowsOfAKQuantMatrixAreAsExactAsF32(int format, int columns, int matrixRows)
+    {
+        const float eps = 1e-5f, limit = 16;
+        byte[] matrix = KQuant(format, columns, matrixRows, new Random(61)), back = KQuant(format, columns, columns, new Random(64));
+        float[] gain = Normal(new Random(62), columns);
+        float[][] pool = Rows(columns, 63);
+        float[][] Products(int[] window, bool normed) => Step([(format, [columns, matrixRows], matrix), (GraphFormat.F32, [columns], gain)],
+            [([columns, window.Length], window.SelectMany(t => pool[t]).ToArray())], (g, w, i) =>
+        {
+            int n = g.Op(GraphOp.Mul, g.Op(GraphOp.RmsNorm, [i[0]], [], [eps]), w[1]);
+            return [(n, (long)columns * window.Length), (g.Op(GraphOp.MulMat, w[0], normed ? n : i[0]), (long)matrixRows * window.Length)];
+        });
+
+        using var parts = new MetalStepParts(GgmlMetalStepKernels.Dense);
+        int[][] windows = [.. Windows.Where(w => w.Length >= (format == Q4K ? 3 : 2)), .. new[] { 17, 48 }.Select(rows => Enumerable.Range(3, rows).Select(t => t % MaxRows).ToArray())];
+        var steps = new List<float[]>();
+        var rows = new float[MaxRows][];
+        Assert.Equal(windows.Length, Taken(() =>
+        {
+            foreach (int[] window in windows)
+            {
+                float[][] o = Products(window, normed: true);
+                for (int t = 0; t < window.Length; t++) rows[window[t]] = o[0].AsSpan(t * columns, columns).ToArray();
+                steps.Add(o[1]);
+            }
+        }));
+        float[][] products = SameBits($"format {format} [{columns}, {matrixRows}]", windows, steps, matrixRows);
+        double worst = 0;
+        for (int t = 0; t < MaxRows; t++)
+        {
+            if (rows[t] is null) continue;
+            double[] exact = Product(format, matrix, columns, 0, matrixRows, Array.ConvertAll(rows[t], v => (double)v));
+            double all = exact.Sum(v => v * v), off = exact.Zip(products[t], (a, b) => (a - b) * (a - b)).Sum();
+            worst = Math.Max(worst, all == 0 ? off : Math.Sqrt(off / all));
+        }
+        output.WriteLine($"format {format} [{columns}, {matrixRows}]: a row at worst {worst:E2} off the exact one");
+        Assert.True(worst < 1e-6, $"{worst}");
+
+        Assert.Equal(0, Taken(() => { Products([0], true); Products([0, 1, 2], normed: false); Products(Enumerable.Range(0, 49).Select(t => t % MaxRows).ToArray(), true); }));
+
+        // An FFN of two products with relu(16 tanh(u / 16))^2 between them: the first one's kernel writes that in place of u. Something else that reads it has ggml's.
+        float[] x = Enumerable.Range(0, 3).SelectMany(t => pool[8 + t]).ToArray();
+        float[][] Ffn(bool read) => Step([(format, [columns, columns], back), (GraphFormat.F32, [columns], gain)], [([columns, 3], x)], (g, w, i) =>
+        {
+            int u = g.Op(GraphOp.MulMat, w[0], g.Op(GraphOp.Mul, g.Op(GraphOp.RmsNorm, [i[0]], [], [eps]), w[1]));
+            int bounded = g.Op(GraphOp.Scale, [g.Op(GraphOp.Tanh, [g.Op(GraphOp.Scale, [u], [], [1 / limit])])], [], [limit]);
+            int act = g.Op(GraphOp.Sqr, [g.Op(GraphOp.Relu, [bounded])]);
+            (int, long) y = (g.Op(GraphOp.MulMat, w[0], act), 3L * columns);
+            return read ? [y, (act, 3L * columns)] : [y];
+        });
+        float[][] alone = null, ffn = null;
+        Assert.Equal(2, Taken(() => alone = Ffn(read: false)));
+        Assert.Equal(3, Taken(() => ffn = Ffn(read: true)));
+        Assert.Equal(alone[0], ffn[0]);
+        for (int t = 0; t < 3; t++)
+        {
+            double[] exact = Product(format, back, columns, 0, columns, Array.ConvertAll(ffn[1].AsSpan(t * columns, columns).ToArray(), v => (double)v));
+            double error = Math.Sqrt(exact.Zip(ffn[0].Skip(t * columns), (a, b) => (a - b) * (a - b)).Sum() / exact.Sum(v => v * v));
+            output.WriteLine($"row {t} of an activation: {error:E2}");
+            Assert.True(error < 1e-6, $"row {t} of an activation: {error:E2}");
+        }
+    }
+
     /// <summary>What a product's node does not take along, and that a product read by itself too is there for its reader.</summary>
     [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void WhatElseFollowsAProductStaysAnOpOfItsOwn()

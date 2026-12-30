@@ -1,6 +1,6 @@
-"""Render Inkling 2's published chat template the way transformers does, for the renderer's reference strings.
+"""Render a published chat template (Inkling 2's, Mistral 5's) the way transformers does, for the renderer's reference strings.
 
-    python eng/inkling2/render_template_reference.py chat_template.jinja cases.json
+    python eng/inkling2/render_template_reference.py chat_template.jinja cases.json [EOS_TOKEN]
 
 cases.json is a list of {"messages": [...], "tools": [...] (optional), "reasoning_effort": ... (optional)}. Prints a
 JSON list of the rendered prompts. Needs jinja2. transformers renders with an ImmutableSandboxedEnvironment
@@ -27,6 +27,7 @@ def raise_exception(message):
 
 def main() -> int:
     template_path, cases_path = sys.argv[1], sys.argv[2]
+    eos_token = sys.argv[3] if len(sys.argv) > 3 else ""
     with open(template_path, encoding="utf-8") as handle:
         source = handle.read()
     # The generation tag is transformers' AssistantTracker; its body renders as written.
@@ -39,7 +40,7 @@ def main() -> int:
         cases = json.load(handle)
     rendered = []
     for case in cases:
-        kwargs = {"messages": case["messages"], "add_generation_prompt": True}
+        kwargs = {"messages": case["messages"], "add_generation_prompt": True, "eos_token": eos_token}
         if case.get("tools"):
             kwargs["tools"] = case["tools"]
         if "reasoning_effort" in case:

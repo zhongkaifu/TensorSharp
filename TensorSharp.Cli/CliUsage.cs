@@ -286,7 +286,7 @@ namespace TensorSharp.Cli
                 new OptionHelp("--reasoning-effort <level>",
                     "How much the model reasons before it answers: low, medium, high or xhigh; turns thinking on. " +
                     "A model whose chat template reads the level (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, " +
-                    "Inkling 2, Muse, MiniMax-M3) renders it; a model that only closes its reasoning with a trained " +
+                    "Inkling 2, Mistral 5, Muse, MiniMax-M3) renders it; a model that only closes its reasoning with a trained " +
                     "token (Qwen 3.5 / 3.6, Gemma 4, ...) caps the reasoning at 1,024 tokens for low and 4,096 for " +
                     "medium, and high adds no cap. Interactive chat shows the levels the loaded model offers with " +
                     "/effort. Default: the model's own default.",
@@ -328,7 +328,7 @@ namespace TensorSharp.Cli
                     "architecture's own file names - Gemma 4: gemma-4-mmproj-F16.gguf; Qwen 3.5 family: " +
                     "Qwen3.5-mmproj-F16.gguf, or for Bonsai2 Ternary-Bonsai-2-27B-mmproj-BF16.gguf or " +
                     "Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf; Muse-Glimmer: *mmproj*Muse*Glimmer*.gguf; " +
-                    "GLM-5.x and Qwen 3.8 Flash Next: " +
+                    "GLM-5.x, Mistral 5 and Qwen 3.8 Flash Next: " +
                     "*mmproj*.gguf; Mistral 3: mistral3-mmproj.gguf or *mmproj*istral*.gguf; Nemotron-H: " +
                     "*Nemotron*mmproj*.gguf or *mmproj*Nemotron*.gguf; DeepSeek V4.1: deepseek41.vision.gguf; " +
                     "Sophon-Realtime: ear/ear.safetensors. " +

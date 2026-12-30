@@ -35,12 +35,17 @@ one simdgroup's work each, weights decoded straight into the matrix unit's coope
 shared expert in the routed ones' passes;
 a delta-net layer's recurrence over a prompt in blocks of 16 rows whose products run on the matrix units, on halves
 (`kernels/tsg_gdn_blocks.metal`), a prompt's hyper-connection write that norms its streams for the next read in the pass
-that holds them (`kernels/tsg_step_rows.metal`), and a prompt's attention whose neighbouring rows share a tile and all the cells
-that any of them chose (`kernels/tsg_prompt_attn.metal`).
+that holds them (`kernels/tsg_step_rows.metal`), a prompt's attention whose neighbouring rows share a tile and all the cells
+that any of them chose (`kernels/tsg_prompt_attn.metal`), the products of a few rows with a tile per matrix or expert and the activation
+in the product's own pass (`kernels/tsg_few_rows.metal`), and a prompt's products of INT8 tiles, whose activations are rounded per group of
+inputs, for dense matrices and for routed experts (`kernels/tsg_int8_rows.metal`, `kernels/tsg_int8_experts.metal`).
 Two more follow [inferrax](https://github.com/erfanzar/inferrax) (MIT License, Copyright (c) 2026 Erfan Zare Chavoshi; no code of its
 was taken): an index's scores in tiles of 64 rows and 64 blocks whose operands the matrix units read themselves, with each row's best
 blocks told apart in threadgroup memory instead of sorted (`kernels/tsg_prompt_picks.metal`), and the n-gram layer of a prompt's rows
 in one kernel behind its products, which Splash has as well (`kernels/tsg_step_ngram.metal`).
+One follows [DwarfStar](https://github.com/antirez/ds4) (MIT License, Copyright (c) 2026 The ds4.c authors): a gated delta product's scan
+over a prompt keeps the state in the registers of the SIMD groups, whose lanes split a head's keys, so that no step waits for memory or for a
+barrier (`kernels/tsg_delta_product.metal`; `../tsg_cuda_delta_product.cu` does the same with warps, as DwarfStar's CUDA kernel does).
 
 The kernels also read the i-quant grids and block structs of ggml's `ggml-common.h` (MIT), which the build
 prepends from the unmodified upstream checkout in `ExternalProjects/ggml`.

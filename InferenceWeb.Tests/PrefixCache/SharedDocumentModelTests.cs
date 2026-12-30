@@ -48,6 +48,7 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
                 "lfm3" => new Lfm3SyntheticModelBuilder().Write(path),
                 "nemotron" => new NemotronSyntheticModelBuilder { ContextLength = 4096 }.Write(path),
                 "mistral3" => new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3" }.Write(path),
+                "nemochonk" => new NemoChonkSyntheticModelBuilder().Write(path),
                 "muse-glimmer" => new MuseGlimmerSyntheticModelBuilder { BlockCount = 8 }.Write(path),
                 _ => throw new ArgumentOutOfRangeException(nameof(family)),
             };
@@ -94,6 +95,8 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
     [InlineData("nemotron", "ggml")]
     [InlineData("mistral3", "ggml")]
     [InlineData("muse-glimmer", "ggml")]
+    [InlineData("nemochonk", "managed")]
+    [InlineData("nemochonk", "ggml")]
     public Task AQuestionAboutADocumentAnotherConversationRead(string family, string executor)
         => AnswersAsAlone(family, executor == "managed" ? BackendType.Cpu : TestGates.PinnedGgmlBackend);
 
@@ -105,13 +108,16 @@ public sealed class SharedDocumentModelTests(ITestOutputHelper output) : IDispos
 
     private async Task AnswersAsAlone(string family, BackendType backend)
     {
-        // One after the other, and three at once.
+        // One after the other, and three at once; behind as many other conversations as the cache keeps states for.
+        const int before = 4;
         var asked = new List<SequenceState>();
         var reused = new List<int>();
         using (StandardDecoderModel model = Create(family, backend))
         using (InferenceEngine engine = Engine(model))
         {
             int vocabulary = model.Config.VocabSize;
+            await Serve(engine, [.. Enumerable.Range(0, before).Select(i =>
+                new SequenceState($"else-{i}", Text(700 + i, 40, vocabulary), 4, 16, SamplingConfig.Greedy, cacheScope: "else-" + i))]);
             foreach (int[] who in new int[][] { [0], [1], [2], [3, 4, 5] })
             {
                 SequenceState[] now = [.. who.Select(one => About(one, vocabulary))];

@@ -165,8 +165,7 @@ public partial class RadixHolderEngineTests
         var first = Request("first", Text(1, 600));
         await Run(engine, first);
 
-        // (The engine has nothing to do, and leaves its scheduler alone.)
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         var turn = new SequenceState("turn", first.PromptTokens.Concat(first.OutputTokens).Take(first.NumComputedTokens).Concat(Text(2, 20)).ToList(),
             4096, 8, SamplingConfig.Greedy, cacheScope: "conversation");
         scheduler.Submit(turn);

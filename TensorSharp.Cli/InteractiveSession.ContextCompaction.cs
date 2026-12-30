@@ -204,7 +204,7 @@ namespace TensorSharp.Cli
                 sharedPrefixTokens: CliSharedPrefix.MatchingLength(_sharedPrefix, prompt));
             var bytes = new List<byte>();
             foreach (int token in result.Tokens)
-                _model.Tokenizer.AppendTokenBytes(token, bytes);
+                _model.Tokenizer.AppendReplyTokenBytes(token, bytes, first: bytes.Count == 0);
             string text = Encoding.UTF8.GetString(bytes.ToArray());
             IOutputParser parser = CliOutputParser.Create(arch, enableThinking, tools,
                 CliOutputParser.PromptTail(arch, _model.Config.ChatTemplate, _model.Tokenizer, prompt));

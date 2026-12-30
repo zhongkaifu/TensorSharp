@@ -159,6 +159,8 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedBegin" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedEnd" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphGroupedRowProducts" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CudaStepNodes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphHandOff" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphKeepOutputs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeaf" SymbolType="Function" />
@@ -171,6 +173,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphOverlapSteps" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphPreloadWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphPreloadWideWeights" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphPromptInt8Activations" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRunRanked" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRunRankedDistributed" SymbolType="Function" />

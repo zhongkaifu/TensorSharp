@@ -114,7 +114,7 @@ public sealed class MessageThinkingTokenBudget
                         _transitionFrom = -1;
                 }
                 _bytes.Clear();
-                _policy.Tokenizer.AppendTokenBytes(token, _bytes);
+                _policy.Tokenizer.AppendReplyTokenBytes(token, _bytes, first: index == 0);
                 if (_characters.Length < _bytes.Count + 2) _characters = new char[_bytes.Count + 2];
                 int written = _decoder.GetChars(_bytes.ToArray(), 0, _bytes.Count, _characters, 0, flush: false);
                 bool wasThinking = _parser.IsThinkingChannelOpen;

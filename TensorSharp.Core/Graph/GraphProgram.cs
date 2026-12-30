@@ -694,6 +694,43 @@ namespace TensorSharp.Graph
         /// each sequence's history [n * hc, (taps - 1) * distance], the last normed gated values. Ip: n, hc, taps, distance, then each
         /// sequence's rows. Fp: the norms' eps, the scores' floor. Result: the streams [n * hc, rows].</summary>
         NgramLayer = 82,
+
+        /// <summary>A gated delta-product layer's whole mixer (Mistral 5's recurrent layers), from its input projections to the gated, normed
+        /// output its output projection takes: the causal convolution over [q | k | v] and its SiLU, the norms of the queries and keys, a
+        /// token's decay and its <c>updates</c> Householder updates of a state [dk, dv] a head, the read of the state by the query, the gate
+        /// and the RMS norm a head. Its ops are what the layer emits without it. Inputs: q [dk * heads, rows], k [dk * heads * updates, rows]
+        /// (every head's keys of the first update, then the next's), v [dv * heads * updates, rows] in the same order, the gate's logits
+        /// [dv * heads, rows], the decays' [heads, rows] and the betas' [heads * updates, rows], the taps [width, channels] of the channels
+        /// [q | k | v], dt and a [heads] and the output norm's weight [dv * heads]. Then for each sequence its conv window [width - 1,
+        /// channels] and its state [dk, dv, heads], and of a verify window also the planes its operands are saved in (its saved rows of the
+        /// convolved channels, of the decays' logs and of the betas, one after another) and its conv history [width - 1 + its rows, channels].
+        /// A sequence without planes moves its window and state on past its rows inside the region; a verify window reads both and writes its
+        /// planes and history, what <see cref="DeltaProductCommit"/> reads. Ip: dk, dv, heads, updates, the conv width, then each sequence's
+        /// rows and saved rows (0: no verify window). Fp: the output norm's eps, the keys' eps, the least log decay (none from 0 on). Result:
+        /// [dv * heads, rows].</summary>
+        DeltaProduct = 83,
+
+        /// <summary>The commit of <see cref="DeltaProduct"/>'s verify windows, any number of them on any layers of one shape: each state over the
+        /// kept rows of its window, and the conv window after them. Inputs, for each window: its conv window, state, saved planes and history,
+        /// as there. Ip: dk, dv, heads, updates, the conv width, then each window's rows, saved rows and kept rows. Fp: the keys' eps. No
+        /// result: the region writes the states and conv windows.</summary>
+        DeltaProductCommit = 84,
+
+        /// <summary>A sublayer's read of a residual of several streams with constant weights (Mistral 5's wide residual): the RMS norm of the
+        /// streams' weighted sum, <c>rms_norm(sum over c of read_c stream_c) gain</c>. Inputs: the streams [n * streams, rows], stream c at
+        /// elements [c n, (c + 1) n) of a row, and the gain [n]. Ip: n, the streams. Fp: the read weights, then eps. Result: [n, rows].</summary>
+        WideRead = 85,
+
+        /// <summary>A sublayer's write into such streams: <c>stream_c = keep_c stream_c + add_c output</c>. Inputs: the streams [n * streams, rows]
+        /// and the sublayer's output [n, rows]. Ip: n, the streams. Fp: the keep weights, then the add weights. Result: the streams.</summary>
+        WideWrite = 86,
+
+        /// <summary>The cells that a lightning indexer picks for a sparse attention's rows (Mistral 5's): of those that a row sees, the ones with the
+        /// highest scores, the sum over the indexer's heads of <c>weight relu(q_head . key)</c>, of equal ones the first. Inputs: the queries
+        /// [d, heads, rows], the cells' keys [d, 1, cells] as their cache holds them, the heads' weights [heads, rows] and the mask
+        /// [cells, rows]. Ip: the picks a row. Result: [picks, rows] (I32) in any order; a row that sees fewer has further ones that its mask
+        /// closes, or none (-1).</summary>
+        IndexPicks = 87,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);
@@ -808,6 +845,23 @@ namespace TensorSharp.Graph
         /// product's shape runs it so; every other product, weight and executor runs as stored. Part of the signature.
         /// </summary>
         public bool TokenInt8Activations { get; init; }
+
+        /// <summary>
+        /// The program forwards prompt rows, and its products of them with dense K-quant matrices may round the rows to INT8, every 32
+        /// inputs against their own peak (<see cref="GraphProgramBuilder.MarkPromptInt8Activations"/>), as ggml-cuda and ggml-cpu do with
+        /// every such product: the neural accelerators of an M5 take half the time then. An executor with kernels that gain by it uses them;
+        /// every other product and executor runs as stored. A family opts in where it measured the quality. Part of the signature.
+        /// </summary>
+        public bool PromptInt8Activations { get; init; }
+
+        /// <summary>
+        /// The program's products of a few rows with quantized matrices may run together where they read the same rows
+        /// (<see cref="GraphProgramBuilder.MarkGroupedRowProducts"/>): an executor with a kernel for it rounds the rows once and passes over
+        /// all of the matrices in one launch; the values are those of one product after the other. On a GPU a short product is mostly the
+        /// wait between two launches: a decode step of Mistral 5 makes some 400 products on an A40. A family opts in where it measured the
+        /// gain. Part of the signature.
+        /// </summary>
+        public bool GroupedRowProducts { get; init; }
 
         /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
         /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
@@ -939,6 +993,34 @@ namespace TensorSharp.Graph
         public bool TokenInt8Activations => _tokenInt8Activations;
 
         private bool _tokenInt8Activations;
+
+        /// <summary>The program will carry <see cref="GraphProgram.PromptInt8Activations"/>. Part of the signature; before any
+        /// entry, as <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkPromptInt8Activations()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("PromptInt8Activations is a program attribute: mark it before the first entry.");
+            if (PromptInt8Activations) return;
+            PromptInt8Activations = true;
+            Mix(17);
+        }
+
+        /// <summary>Whether <see cref="MarkPromptInt8Activations"/> was called.</summary>
+        public bool PromptInt8Activations { get; private set; }
+
+        /// <summary>The program will carry <see cref="GraphProgram.GroupedRowProducts"/>. Part of the signature; before any entry, as
+        /// <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkGroupedRowProducts()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("GroupedRowProducts is a program attribute: mark it before the first entry.");
+            if (GroupedRowProducts) return;
+            GroupedRowProducts = true;
+            Mix(18);
+        }
+
+        /// <summary>Whether <see cref="MarkGroupedRowProducts"/> was called.</summary>
+        public bool GroupedRowProducts { get; private set; }
 
         public bool Recording => _entries != null;
 
@@ -1105,6 +1187,8 @@ namespace TensorSharp.Graph
                 DeviceOutputs = _deviceOutputs,
                 RowSteps = _rowSteps,
                 TokenInt8Activations = _tokenInt8Activations,
+                PromptInt8Activations = PromptInt8Activations,
+                GroupedRowProducts = GroupedRowProducts,
             };
         }
     }

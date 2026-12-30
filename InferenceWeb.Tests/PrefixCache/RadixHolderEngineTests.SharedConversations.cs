@@ -202,6 +202,33 @@ public partial class RadixHolderEngineTests
             Assert.Equal((who, BehindTheDocument), (who, (await Run(engine, About(who, hint: 9))).PrefixCacheReusedTokens));
     }
 
+    /// <summary>A document finds room where as many conversations as the cache keeps states for were served just before, and takes none of
+    /// theirs: the question after the first starts behind it, and the conversations go on as they do where nobody read a document. The
+    /// state is made for prompts nobody has sent yet, so it went before every one that a conversation goes on from, and each question
+    /// computed the document again (Mistral 5 on an A40, after 16 short chats at once: 1.8 s instead of 0.2 s at 7.4K tokens, 20 s at 65K).</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(8)]
+    [InlineData(4)]
+    public async Task ADocument_FindsRoomBesideTheConversationsServedBefore(int? kept)
+    {
+        const int asked = 2;
+        int conversations = kept ?? 16;
+        using var engine = new InferenceEngine(OracleFakes.R(8), Sharing(kept: kept));
+        SequenceState Talk(int i) => Request("else-" + i, Text(100 + i, 60), "else-" + i);
+        SequenceState[] talks = [.. Enumerable.Range(0, conversations).Select(Talk)];
+        foreach (SequenceState talk in talks) await Run(engine, talk);
+        for (int who = 0; who < asked; who++)
+            Assert.Equal((who, who == 0 ? 0 : BehindTheDocument), (who, (await Run(engine, About(who, hint: 9))).PrefixCacheReusedTokens));
+        // (The two who asked are conversations, too: they take the places of the two served longest ago.)
+        for (int i = conversations - 1; i >= asked; i--)
+        {
+            var next = new SequenceState("next-" + i, [.. talks[i].PromptTokens, .. talks[i].OutputTokens, .. Text(300 + i, 20)], 3, 8, SamplingConfig.Greedy,
+                cacheScope: talks[i].CacheScope);
+            Assert.InRange((await Run(engine, next)).PrefixCacheReusedTokens, talks[i].PromptTokens.Count, next.PromptTokens.Count);
+        }
+    }
+
     /// <summary>A machine a little short of memory keeps the document people ask about, with what the last conversations go on from. One
     /// that is far short keeps neither.</summary>
     [Theory]

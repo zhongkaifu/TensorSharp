@@ -153,7 +153,7 @@ namespace TensorSharp.Models
                     if (w.IsExternalView)
                     {
                         // A view the checkpoint's mappings do not hold (no longer mapped) is left to the first step's binding.
-                        if (!_gguf.TryResolveMapped(w.Data, w.TotalRawBytes, out GgufFile file, out offset)) continue;
+                        if (!TryResolveMapped(w.Data, w.TotalRawBytes, out GgufFile file, out offset)) continue;
                         string name = file.FilePaths[0];
                         if (!pathIndex.TryGetValue(name, out path))
                         {

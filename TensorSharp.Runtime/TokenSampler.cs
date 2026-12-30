@@ -635,12 +635,14 @@ namespace TensorSharp.Runtime
         /// What top-p, or min-p without it, keeps of the whole row, best first. That is a few dozen of the 100 to 250 thousand
         /// ids at most steps, so the best are selected and more of them only while the kept mass lies further down: ordering
         /// every id took 12 ms a token of Qwen3's 151,936 on an M5 Pro, beside a decode step of 18 ms. Null where the row has to
-        /// be ordered whole: the mass lies over much of it, or it holds values that are not numbers.
+        /// be ordered whole: the mass lies over much of it, or it holds values that are not numbers. Top-p is a share of the
+        /// whole row's mass; min-p alone asks for nothing but the largest score, and the sum it goes without was three quarters
+        /// of its draw (0.27 ms of Mistral 5's 262,144 ids on an M5 Pro).
         /// </summary>
         private int[]? BestOfWholeRow(float[] scores)
         {
             float max = scores[FirstLargest(scores)];
-            double sum = SumOfExp(scores, max);
+            double sum = _config.TopP < 1.0f ? SumOfExp(scores, max) : float.IsFinite(max) && AreNumbers(scores) ? 1d : 0d;
             if (!(sum > 0d)) return null;
             for (int k = FirstBest; k <= scores.Length / 4; k *= MoreBest)
             {
@@ -671,19 +673,45 @@ namespace TensorSharp.Runtime
             float max = scores[first];
             double sum = SumOfExp(scores, max);
             if (!(sum > 0d)) return first;
-            double r = _rng.NextDouble() * sum;
+            return AtShare(scores, max, _rng.NextDouble() * sum);
+        }
+
+        /// <summary>The first token, the largest score first, up to which exp(score - <paramref name="max"/>) sums to
+        /// <paramref name="share"/>. The sums of a whole row round differently, so its last share may lie past them all: that is the last
+        /// token with a part in them, not one that a mask took out.</summary>
+        internal int AtShare(float[] scores, float max, double share)
+        {
             for (int k = FirstBest; ; k *= MoreBest)
             {
                 if (k > scores.Length / 4) k = scores.Length;
                 int[] best = Best(scores, k);
+                int last = best[0];
                 double cumulative = 0d;
                 foreach (int id in best)
                 {
-                    cumulative += Math.Exp(scores[id] - max);
-                    if (r <= cumulative) return id;
+                    double part = Math.Exp(scores[id] - max);
+                    if (part > 0d) last = id;
+                    cumulative += part;
+                    if (share <= cumulative) return id;
                 }
-                if (k == scores.Length) return best[^1];
+                if (k == scores.Length) return last;
             }
+        }
+
+        /// <summary>Whether none of the scores is NaN.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static bool AreNumbers(ReadOnlySpan<float> scores)
+        {
+            int i = 0;
+            Vector<int> numbers = Vector<int>.AllBitsSet;
+            for (; i <= scores.Length - Vector<float>.Count; i += Vector<float>.Count)
+            {
+                var some = new Vector<float>(scores.Slice(i));
+                numbers &= Vector.Equals(some, some);
+            }
+            bool all = Vector.EqualsAll(numbers, Vector<int>.AllBitsSet);
+            for (; i < scores.Length; i++) all &= !float.IsNaN(scores[i]);
+            return all;
         }
 
         /// <summary>The sum of exp(score - <paramref name="max"/>) over the row, whose largest that is; NaN where a score is.</summary>

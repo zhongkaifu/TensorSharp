@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using TensorSharp.Runtime.Grammar;
 
 namespace TensorSharp.Server.ProtocolAdapters;
 
@@ -48,5 +49,33 @@ public sealed partial class OpenAIChatAdapter
             throw new NotSupportedException("tool_choice requires at least one client-declared function.");
         if (named != null && !clientTools.Any(tool => string.Equals(tool.Name, named, StringComparison.Ordinal)))
             throw new NotSupportedException($"The named tool_choice function '{named}' is not declared in tools.");
+    }
+
+    /// <summary>
+    /// The grammar that holds a reply to the request's <c>tool_choice</c>, on the families that have one; null where the family has none or
+    /// the choice leaves the reply free. Every route that takes a choice asks here, after <see cref="ValidateClientToolChoice"/>.
+    /// </summary>
+    internal static IToolCallGrammar? PrepareToolGrammar(string architecture, string? template, JsonElement body,
+        List<ToolFunction>? clientTools, List<ToolFunction>? effectiveTools, StructuredOutputFormat? responseFormat)
+        => IsDeepSeek41(architecture) ? PrepareDeepSeek41ToolGrammar(body, clientTools, effectiveTools, responseFormat)
+            : IsMiniMaxM3(architecture) ? PrepareMiniMaxM3ToolGrammar(body, clientTools, responseFormat)
+            : QwenXmlToolGrammar.AppliesTo(architecture, template) ? PrepareQwenXmlToolGrammar(body, clientTools, responseFormat)
+            : Mistral5ToolGrammar.AppliesTo(architecture) ? PrepareMistral5ToolGrammar(body, clientTools, responseFormat)
+            : null;
+
+    /// <summary>What a <c>tool_choice</c> of <c>required</c> or a named function asks for: the function (null for any), and whether the reply
+    /// may hold several calls. Null for every other choice.</summary>
+    private static (string? Function, bool Parallel)? ReadForcedChoice(JsonElement body, StructuredOutputFormat? responseFormat)
+    {
+        if (!body.TryGetProperty("tool_choice", out var requested))
+            return null;
+        string? function = null;
+        if (requested.ValueKind == JsonValueKind.Object)
+            function = requested.GetProperty("function").GetProperty("name").GetString();
+        else if (requested.ValueKind != JsonValueKind.String || requested.GetString() != "required")
+            return null;
+        if (responseFormat != null)
+            throw new NotSupportedException("A required tool call cannot be combined with response_format.");
+        return (function, !body.TryGetProperty("parallel_tool_calls", out var parallel) || parallel.ValueKind != JsonValueKind.False);
     }
 }

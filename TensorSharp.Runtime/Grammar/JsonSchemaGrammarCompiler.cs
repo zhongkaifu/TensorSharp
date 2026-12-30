@@ -87,6 +87,20 @@ null   ::= ""null"" ws
 ws     ::= [ \t\n]{0,20}
 ";
 
+        /// <summary>The rules of JSON as models write it in a call that they open themselves (<c>j-value</c>, <c>j-object</c>, ...): any
+        /// indentation (the bound only ends a run of blanks), and numbers of any length.</summary>
+        internal const string WrittenJsonRules = @"j-ws ::= [ \t\r\n]{0,200}
+j-value ::= j-object | j-array | j-string | j-number | ""true"" | ""false"" | ""null""
+j-object ::= ""{"" j-ws (j-pair (j-ws "","" j-ws j-pair)* j-ws)? ""}""
+j-pair ::= j-string j-ws "":"" j-ws j-value
+j-array ::= ""["" j-ws (j-value (j-ws "","" j-ws j-value)* j-ws)? ""]""
+j-string ::= ""\"""" j-char* ""\""""
+j-char ::= [^""\\\x00-\x1F] | ""\\"" ([""\\bfnrt/] | ""u"" unit)
+j-integer ::= ""-""? (""0"" | [1-9] [0-9]*)
+j-number ::= j-integer (""."" [0-9]+)? ([eE] [-+]? [0-9]+)?
+unit ::= [0-9a-cA-CefEF] [0-9a-fA-F]{3} | [dD] ([0-7] [0-9a-fA-F]{2} | [89abAB] [0-9a-fA-F]{2} ""\\u"" [dD] [c-fC-F] [0-9a-fA-F]{2})
+";
+
         /// <summary>
         /// Compile <paramref name="schemaJson"/> to GBNF. A null or empty schema,
         /// or one with no constraints, yields the any-JSON-value grammar.
@@ -803,7 +817,7 @@ ws     ::= [ \t\n]{0,20}
             }
 
             /// <summary>The rule of an object of whose properties nothing is known, but whether it may have any.</summary>
-            private string AnyObject(bool closed, string name) => closed ? AddRule(Sanitize(name), "\"{\" ws \"}\" ws") : Primitive("object-any");
+            private string AnyObject(bool closed, string name) => closed ? AddRule(Sanitize(name), $"\"{{\" {Primitive("ws")} \"}}\" ws") : Primitive("object-any");
 
             /// <summary>
             /// Emit an object rule: the required properties and then any of the

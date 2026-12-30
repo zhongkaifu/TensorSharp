@@ -51,6 +51,9 @@ namespace TensorSharp.Runtime.Grammar
 
                 if (!state.SymbolIds.TryGetValue("root", out int rootId))
                     throw new GrammarParseException("grammar must define a 'root' rule");
+                // A name without a rule would match the empty text, without a word.
+                foreach (var (name, id) in state.SymbolIds)
+                    if (!state.Builder.IsDefined(id)) throw new GrammarParseException($"grammar refers to a rule '{name}' that it does not define");
 
                 Grammar grammar = state.Builder.Build(rootId);
                 DetectLeftRecursion(grammar);

@@ -110,7 +110,7 @@ namespace TensorSharp.Runtime
                         sb.Append("<｜end▁of▁sentence｜>");
                         break;
                     default:
-                        throw new ArgumentException($"Unsupported DeepSeek V4.1 message role: {message.Role}.", nameof(messages));
+                        throw new UnknownMessageRoleException($"Unsupported DeepSeek V4.1 message role: {message.Role}.");
                 }
 
                 bool followedByAssistant = i + 1 < turns.Count && turns[i + 1].Role is "assistant" or "latest_reminder";

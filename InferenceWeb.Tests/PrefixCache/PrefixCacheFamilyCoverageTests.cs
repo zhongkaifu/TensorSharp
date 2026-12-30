@@ -78,7 +78,8 @@ public sealed class PrefixCacheFamilyCoverageTests
         Assert.Equal(
             new[] { "DeepSeek41RuntimeModel", "DiffusionGemmaModel", "Gemma4RuntimeModel", "Glm5NextRuntimeModel", "GlmDsaModel", "GptOssRuntimeModel", "HunyuanDenseModel",
                     "Inkling2RuntimeModel", "Lfm3RuntimeModel", "MiniMaxM3Model", "Mistral3Model", "MuseGlimmerRuntimeModel",
-                    "MuseSparkModel", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3Model", "Qwen3VLModel", "Qwen4ExpRuntimeModel", "RaonRuntimeModel", "SophonTalkerModel" },
+                    "MuseSparkModel", "NemoChonkRuntimeModel", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3Model", "Qwen3VLModel", "Qwen4ExpRuntimeModel",
+                    "RaonRuntimeModel", "SophonTalkerModel" },
             engineServed.Select(t => t.Name).ToArray());
     }
 

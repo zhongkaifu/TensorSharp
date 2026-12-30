@@ -64,6 +64,13 @@ public sealed class GgmlVerifyWindowRowInvarianceTests : IDisposable
         // DeltaNet, and full attention with or without its selected keys (QSA).
         "qwen4exp" => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"), indexerTopK: 64, qsa: false),
         "qwen4exp-qsa" => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-qsa.gguf"), indexerTopK: 64, qsa: true),
+        // Mistral 5: residual streams, gated delta products, multi-query attention over an indexer's picks, routed experts without a gate matrix.
+        "nemochonk" => new NemoChonkSyntheticModelBuilder().Write(Path.Combine(_dir, "nemochonk.gguf")),
+        // The same over block-quantized matrices and experts as wide as TensorSharp's kernels take them (tsg_routed_experts.h, tsg_grouped_products.h).
+        "nemochonk-q" => new NemoChonkSyntheticModelBuilder
+        {
+            Vocab = 128, Hidden = 256, HeadDim = 64, IndexerTopK = 64, ProductHeads = 4, DenseFf = 512, Latent = 512, ExpertFf = 512, WeightType = GgmlType.Q4_K, ExpertType = GgmlType.IQ2_XXS,
+        }.Write(Path.Combine(_dir, "nemochonk-q.gguf")),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -75,6 +82,8 @@ public sealed class GgmlVerifyWindowRowInvarianceTests : IDisposable
     [InlineData("mistral3")]
     [InlineData("qwen4exp")]
     [InlineData("qwen4exp-qsa")]
+    [InlineData("nemochonk")]
+    [InlineData("nemochonk-q")]
     public void WindowRowsAreTheDecodeRowsBitForBit(string family)
     {
         using IDisposable invariant = RowInvariantGgmlCuda.On();

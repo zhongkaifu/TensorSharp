@@ -190,7 +190,7 @@ public partial class RadixHolderEngineTests
             BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
         });
         await Run(engine, Conversation(5, PublicPrefix));
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;   // (as below: the engine leaves it alone)
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         SequenceState[] running = Enumerable.Range(0, 4).Select(i => Request("answer-" + i, Text(9 + i, 40), "answer-" + i)).ToArray();
         foreach (SequenceState answer in running) scheduler.Submit(answer);
         while (running.Any(answer => answer.OutputTokens.Count == 0)) Step();
@@ -246,8 +246,7 @@ public partial class RadixHolderEngineTests
         });
         engine.StepTimeForTests = step => StepTime(step, fixedPart);
         await Run(engine, Conversation(5, PublicPrefix));
-        // (The engine has nothing to do, and leaves its scheduler alone.)
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         SequenceState running = Request("answer", Text(9, 40), "answer"), waiter = Conversation(1, PublicPrefix, after: afterThePrefix);
         if (answering)
         {
@@ -315,7 +314,7 @@ public partial class RadixHolderEngineTests
         engine.StepTimeForTests = StepTime;
         await Run(engine, Conversation(5, PublicPrefix));
         await Run(engine, Request("sized", Text(8, 3000), "sized"));
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;   // (the engine has nothing to do, and leaves it alone)
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         SequenceState again = Conversation(5, PublicPrefix, id: "again"), other = Request("other", Text(9, 1000), "other");
         scheduler.Submit(again);
         scheduler.Submit(other);
@@ -334,7 +333,7 @@ public partial class RadixHolderEngineTests
             BlockSize = 8, NumBlocks = 8192, SoloPrefillChunkSize = 4096, EnablePrefixCaching = true, StopRepetition = false,
         });
         await Run(engine, Conversation(5, PublicPrefix));
-        ContinuousBatchScheduler scheduler = engine.SchedulerForTests;
+        ContinuousBatchScheduler scheduler = await OracleFakes.TakeScheduler(engine);
         scheduler.SetCanonicalPrefillChunk(256);
         model.FailNext("clone");
         SequenceState waiter = Conversation(1, PublicPrefix, after: 100);

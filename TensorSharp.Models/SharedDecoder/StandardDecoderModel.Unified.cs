@@ -737,7 +737,7 @@ namespace TensorSharp.Models
                 if (ex is not InvalidOperationException || !IsGraphAllocationFailure(ex) || SlotApiAcrossNodes) throw;
                 // As a step over slots reports it. (A mesh's stages may have run some layers of the rows: they are not taken again.)
                 throw StepWithoutMemory(ex, tokens.Length, !_mesh.IsSingleDevice ? null
-                    : new Dictionary<string, int>(StringComparer.Ordinal) { [requestId] = _cacheSeqLen - start });
+                    : new Dictionary<string, int>(StringComparer.Ordinal) { [requestId] = _statesAhead ? -1 : _cacheSeqLen - start });
             }
             finally
             {

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "tsg_prompt_experts_source.inc"
+#include "tsg_int8_experts_source.inc"
 
 namespace
 {
@@ -42,6 +43,17 @@ namespace
     };
     static_assert(sizeof(Args) == 64, "TsgPeArgs");
 
+    // tsg_int8_experts.metal's, and a formula of its own for the plan.
+    struct Int8Args
+    {
+        std::int64_t up_expert, down_expert;
+        std::int32_t H, F, T, routes, experts, up_row, down_row;
+        float limit;
+    };
+    static_assert(sizeof(Int8Args) == 48, "TsgIeArgs");
+    constexpr NSUInteger kInt8Threads = 4 * 32, kInt8Shared = 512 * 16 + 16 * 32 * 4;   // four simdgroups' (TSG_IE_S) decoded weights and their scales
+    constexpr std::int64_t kInt8Entries = 20;   // an expert's, on average, from which on a layer is faster so
+
     struct State
     {
         std::mutex mu;
@@ -49,25 +61,48 @@ namespace
         int state = 0;                                  // 0 untried, 1 ready, -1 not here
         std::map<int, id<MTLLibrary>> libraries;        // by weight format (0: the kernels that read no weights)
         std::map<std::tuple<int, std::string, bool>, id<MTLComputePipelineState>> pipelines;   // by weight format, kernel, TSG_PE_LINES
-        std::map<std::tuple<int, bool, bool>, bool> usable;   // by weight format, (true) down weights, (true) rows long enough for lines
-        std::atomic<long long> nodes{0};
+        std::map<std::tuple<int, tsg::MetalExperts, bool>, bool> usable;   // by weight format, what they are read as, (true) rows long enough for lines
+        std::map<int, id<MTLLibrary>> int8_libraries;   // the same for tsg_int8_experts.metal
+        std::map<std::pair<int, std::string>, id<MTLComputePipelineState>> int8_pipelines;
+        std::map<std::pair<int, int>, bool> int8_usable;   // by the stacks' formats
+        std::atomic<long long> nodes{0}, int8_nodes{0};
     };
     State& state() { static State s; return s; }
     std::atomic<int> g_enabled{1};
 
     // The kernels of one weight format, compiled on first use. Under s.mu.
+    id<MTLLibrary> compile(State& s, const char* source, NSString* macro, int format)
+    {
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.languageVersion = (MTLLanguageVersion)(4 << 16);   // MTLLanguageVersion4_0, absent in older SDKs
+        options.preprocessorMacros = @{ macro : @(format) };
+        NSError* error = nil;
+        id<MTLLibrary> l = [s.device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+        if (l == nil)
+            throw std::runtime_error("the kernels of weight format " + std::to_string(format) + ": " + (error ? error.localizedDescription.UTF8String : "?"));
+        return l;
+    }
     id<MTLLibrary> library(State& s, int format)
     {
         auto it = s.libraries.find(format);
         if (it != s.libraries.end()) return it->second;
-        MTLCompileOptions* options = [MTLCompileOptions new];
-        options.languageVersion = (MTLLanguageVersion)(4 << 16);   // MTLLanguageVersion4_0, absent in older SDKs
-        options.preprocessorMacros = @{ @"TSG_PE_FMT" : @(format) };
+        return s.libraries[format] = compile(s, kTsgPromptExpertsSource, @"TSG_PE_FMT", format);
+    }
+    id<MTLComputePipelineState> int8_pipeline(State& s, int format, const char* name, NSUInteger threads)
+    {
+        const auto key = std::make_pair(format, std::string(name));
+        auto it = s.int8_pipelines.find(key);
+        if (it != s.int8_pipelines.end()) return it->second;
+        auto from = s.int8_libraries.find(format);
+        if (from == s.int8_libraries.end()) from = s.int8_libraries.emplace(format, compile(s, kTsgInt8ExpertsSource, @"TSG_IE_FMT", format)).first;
+        id<MTLFunction> f = [from->second newFunctionWithName:[NSString stringWithUTF8String:name]];
+        if (f == nil) throw std::runtime_error(std::string("no kernel ") + name);
         NSError* error = nil;
-        id<MTLLibrary> l = [s.device newLibraryWithSource:[NSString stringWithUTF8String:kTsgPromptExpertsSource] options:options error:&error];
-        if (l == nil)
-            throw std::runtime_error("the kernels of weight format " + std::to_string(format) + ": " + (error ? error.localizedDescription.UTF8String : "?"));
-        return s.libraries[format] = l;
+        id<MTLComputePipelineState> p = [s.device newComputePipelineStateWithFunction:f error:&error];
+        if (p == nil) throw std::runtime_error(std::string("pipeline ") + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
+        if (p.maxTotalThreadsPerThreadgroup < threads || p.threadExecutionWidth != 32)
+            throw std::runtime_error(std::string(name) + " runs in " + std::to_string(p.maxTotalThreadsPerThreadgroup) + " threads a threadgroup here");
+        return s.int8_pipelines[key] = p;
     }
 
     // `threads`: what a threadgroup of it is dispatched with; `lines`: see reads_lines. Under s.mu.
@@ -96,13 +131,16 @@ namespace
 
     // The node's kernels, in the order they run.
     struct Kernels { id<MTLComputePipelineState> halves, count, tiles, share, sort, gated, down, sum; };
-    id<MTLComputePipelineState> gated_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_gated", 64, lines); }
-    id<MTLComputePipelineState> down_kernel(State& s, int format, bool lines) { return pipeline(s, format, "tsg_pe_down", 64, lines); }
-    Kernels kernels(State& s, int gate_format, bool gate_lines, int down_format, bool down_lines)
+    constexpr int kSquared = 2;   // the node's activation (TsgPeArgs)
+    id<MTLComputePipelineState> products_kernel(State& s, int format, tsg::MetalExperts as, bool lines)
+    {
+        return pipeline(s, format, as == tsg::MetalExperts::Down ? "tsg_pe_down" : as == tsg::MetalExperts::Squared ? "tsg_pe_squared" : "tsg_pe_gated", 64, lines);
+    }
+    Kernels kernels(State& s, int gate_format, bool gate_lines, int down_format, bool down_lines, tsg::MetalExperts gate_as = tsg::MetalExperts::Gated)
     {
         return { pipeline(s, 0, "tsg_pe_half_rows", 256), pipeline(s, 0, "tsg_pe_count", kBlock), pipeline(s, 0, "tsg_pe_tiles", kExperts),
-                 pipeline(s, 0, "tsg_pe_share", 32), pipeline(s, 0, "tsg_pe_sort", kBlock), gated_kernel(s, gate_format, gate_lines), down_kernel(s, down_format, down_lines),
-                 pipeline(s, 0, "tsg_pe_sum", 256) };
+                 pipeline(s, 0, "tsg_pe_share", 32), pipeline(s, 0, "tsg_pe_sort", kBlock), products_kernel(s, gate_format, gate_as, gate_lines),
+                 products_kernel(s, down_format, tsg::MetalExperts::Down, down_lines), pipeline(s, 0, "tsg_pe_sum", 256) };
     }
 
     // An M5-class GPU (ggml's rule for its own tensor kernels), or any Metal 4 device with TS_METAL_TENSOR_ENABLE=1, that compiles the
@@ -115,6 +153,9 @@ namespace
         s.pipelines.clear();
         s.usable.clear();
         s.libraries.clear();
+        s.int8_pipelines.clear();
+        s.int8_usable.clear();
+        s.int8_libraries.clear();
         s.state = -1;
         NSString* name = device.name;
         const bool recent = [name containsString:@"M5"] || [name containsString:@"M6"] || [name containsString:@"A19"]
@@ -184,8 +225,39 @@ namespace
         }
     };
 
+    struct Int8Layout
+    {
+        using Part = Layout::Part;
+        std::int64_t blocks;
+        std::size_t bytes = 0;
+        Part out, codes, sizes, counts, bundles, grids, order, peak, inner, inner_sizes, products, powers;
+        Int8Layout(std::int64_t H, std::int64_t F, std::int64_t T, std::int64_t routes, std::int64_t experts)
+        {
+            const std::int64_t entries = T * routes, tiles = std::min(entries, entries / kTile + experts), groups = F / 32;
+            blocks = (entries + kBlock - 1) / kBlock;
+            const auto take = [&](std::int64_t n) {
+                const Part here{ bytes, static_cast<std::size_t>(n) };
+                bytes += (here.bytes + 255) & ~std::size_t(255);
+                return here;
+            };
+            out = take(H * T * 4);
+            codes = take(H * T);
+            sizes = take(H / 32 * T * 4);
+            counts = take(blocks * experts * 4);
+            bundles = take(tiles * 16);
+            grids = take(2 * static_cast<std::int64_t>(kGrid));
+            order = take(entries * 4);
+            peak = take(entries * 4);
+            inner = take(tiles * groups * 2 * 32 * 16);
+            inner_sizes = take(tiles * groups * 8 * 16);
+            products = take(entries * H * 2);
+            powers = take(entries * (H / kTile));
+        }
+    };
+
     // The arguments at 0 and the operands from 1 on, in their order.
-    void set(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> kernel, const Args& a, std::initializer_list<ggml_metal_buffer_id> operands)
+    template <typename A>
+    void set(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> kernel, const A& a, std::initializer_list<ggml_metal_buffer_id> operands)
     {
         [enc setComputePipelineState:kernel];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
@@ -195,6 +267,57 @@ namespace
     void groups(id<MTLComputeCommandEncoder> enc, std::int64_t count, NSUInteger threads)
     {
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(count), 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
+
+    void run_int8(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
+    {
+        const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *up = node->src[3], *down = node->src[5];
+        const std::int64_t H = up->ne[0], F = up->ne[1], experts = up->ne[2], T = ids->ne[1], routes = ids->ne[0];
+        const Int8Layout l(H, F, T, routes, experts);
+        if (d.i0 != kSquared || d.i1 != 0 || !(d.f0 > 0.0f) || x->type != GGML_TYPE_F32 || x->ne[0] != H || !ggml_is_contiguous(x) || ggml_nrows(x) != T || down->ne[0] != F || down->ne[1] != H
+            || down->ne[2] != experts || H % kBlock != 0 || F % kBlock != 0 || H > 4 * 256 || experts > static_cast<std::int64_t>(kExperts) || ggml_nbytes(node) < l.bytes)
+            throw std::runtime_error("a node of another shape");
+        const auto i32 = [](std::int64_t v) { return static_cast<std::int32_t>(v); };
+        const std::int64_t up_row = static_cast<std::int64_t>(up->nb[1]), down_row = static_cast<std::int64_t>(down->nb[1]);
+        const Int8Args a{ static_cast<std::int64_t>(up->nb[2]), static_cast<std::int64_t>(down->nb[2]), i32(H), i32(F), i32(T), i32(routes), i32(experts), i32(up_row), i32(down_row), d.f0 };
+        const Args plan{ a.up_expert, a.down_expert, a.H, a.F, a.T, a.routes, a.experts, a.up_row, a.down_row, i32(static_cast<std::int64_t>(ids->nb[1] / sizeof(std::int32_t))), d.i0, d.f0 };
+        // Whatever may throw comes before the first dispatch.
+        id<MTLComputePipelineState> count = pipeline(s, 0, "tsg_pe_count", kBlock), sort = pipeline(s, 0, "tsg_pe_sort", kBlock), sum = pipeline(s, 0, "tsg_pe_sum", 256),
+                                    round = int8_pipeline(s, 0, "tsg_ie_round", 256), bundle = int8_pipeline(s, 0, "tsg_ie_bundles", kExperts),
+                                    first = int8_pipeline(s, up->type, "tsg_ie_up", kInt8Threads), second = int8_pipeline(s, down->type, "tsg_ie_down", kInt8Threads);
+        const Place rows = place(x), picks = place(ids), shares = place(weights), wu = place(up), wd = place(down);
+        const ggml_metal_buffer_id own = place(node).id;
+        const auto here = [&](const Layout::Part& p) { ggml_metal_buffer_id b = own; b.offs += p.at; return Place{ b, p.bytes }; };
+        const Place out = here(l.out), codes = here(l.codes), sizes = here(l.sizes), counts = here(l.counts), bundles = here(l.bundles), grids = here(l.grids), order = here(l.order),
+                    peak = here(l.peak), inner = here(l.inner), inner_sizes = here(l.inner_sizes), products = here(l.products), powers = here(l.powers);
+        const auto bundled = [&](id<MTLComputeCommandEncoder> enc, std::size_t n) {
+            [enc setThreadgroupMemoryLength:kInt8Shared atIndex:0];
+            [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>) grids.id.metal indirectBufferOffset:grids.id.offs + n * kGrid
+                                  threadsPerThreadgroup:MTLSizeMake(kInt8Threads, 1, 1)];
+        };
+
+        tsg::metal::NodeEncoder& encoder = tsg::metal::node_encoder();
+        id<MTLComputeCommandEncoder> enc = encoder.next(dev, { rows.range(), picks.range() }, { codes.range(), sizes.range(), counts.range() });
+        set(enc, round, a, { rows.id, codes.id, sizes.id });
+        groups(enc, T, static_cast<NSUInteger>(std::min<std::int64_t>(256, (H / 4 + 31) / 32 * 32)));
+        set(enc, count, plan, { picks.id, counts.id });
+        groups(enc, l.blocks, kBlock);
+        enc = encoder.next(dev, { counts.range() }, { counts.range(), bundles.range(), grids.range() });
+        set(enc, bundle, a, { counts.id, bundles.id, grids.id });
+        groups(enc, 1, kExperts);
+        enc = encoder.next(dev, { picks.range(), counts.range() }, { order.range(), peak.range() });
+        set(enc, sort, plan, { picks.id, counts.id, order.id, peak.id });
+        groups(enc, l.blocks, kBlock);
+        enc = encoder.next(dev, { codes.range(), sizes.range(), wu.range(), bundles.range(), order.range(), grids.range() }, { inner.range(), inner_sizes.range() });
+        set(enc, first, a, { codes.id, sizes.id, wu.id, bundles.id, order.id, inner.id, inner_sizes.id });
+        bundled(enc, 0);
+        enc = encoder.next(dev, { inner.range(), inner_sizes.range(), wd.range(), bundles.range(), order.range(), grids.range() }, { products.range(), powers.range() });
+        set(enc, second, a, { inner.id, inner_sizes.id, wd.id, bundles.id, order.id, products.id, powers.id });
+        bundled(enc, 1);
+        enc = encoder.next(dev, { products.range(), powers.range(), shares.range() }, { out.range() });
+        set(enc, sum, plan, { products.id, shares.id, out.id, powers.id, out.id, out.id });   // (without a shared expert it reads neither of the last two)
+        [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H / 4), static_cast<NSUInteger>(T), 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, static_cast<NSUInteger>(H / 4)), 1, 1)];
     }
 
     void run(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
@@ -218,7 +341,8 @@ namespace
                       static_cast<std::int32_t>(gate->nb[1]), static_cast<std::int32_t>(down->nb[1]),
                       static_cast<std::int32_t>(ids->nb[1] / sizeof(std::int32_t)), d.i0, d.f0, 0, static_cast<std::int32_t>(shared) };
         // Whatever may throw comes before the first dispatch.
-        const Kernels k = kernels(s, gate->type, reads_lines(H, T * routes, experts), down->type, reads_lines(F, T * routes, experts));
+        const Kernels k = kernels(s, gate->type, reads_lines(H, T * routes, experts), down->type, reads_lines(F, T * routes, experts),
+                                  d.i0 == kSquared ? tsg::MetalExperts::Squared : tsg::MetalExperts::Gated);
         const Place rows = place(x), picks = place(ids), shares = place(weights), wg = place(gate), wu = place(up), wd = place(down);
         const ggml_metal_buffer_id own = place(node).id;
         const auto here = [&](const Layout::Part& p) { ggml_metal_buffer_id b = own; b.offs += p.at; return Place{ b, p.bytes }; };
@@ -314,11 +438,13 @@ bool metal_prompt_experts_available(ggml_backend* backend)
 
 void metal_prompt_experts_enable(int on) { g_enabled.store(on != 0 ? 1 : 0, std::memory_order_relaxed); }
 
-bool metal_prompt_experts_reads(const ggml_tensor* stack, bool down)
+bool metal_prompt_experts_reads(const ggml_tensor* stack, MetalExperts as)
 {
     switch (stack->type)
     {
     case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: break;
+    case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_MXFP4: break;
     default: return false;
     }
     if (stack->ne[0] % ggml_blck_size(stack->type) != 0 || stack->nb[0] != ggml_type_size(stack->type)
@@ -329,14 +455,14 @@ bool metal_prompt_experts_reads(const ggml_tensor* stack, bool down)
     if (s.state <= 0) return false;
     // A graph that finds a kernel missing keeps ggml's products, where a node it had built would fail.
     const bool wide = stack->ne[0] >= kLineInputs;
-    auto [known, first] = s.usable.try_emplace({ static_cast<int>(stack->type), down, wide }, false);
+    auto [known, first] = s.usable.try_emplace({ static_cast<int>(stack->type), as, wide }, false);
     if (!first) return known->second;
     @autoreleasepool
     {
         try
         {
             for (const bool lines : { false, true })
-                if (wide || !lines) (void) (down ? down_kernel(s, stack->type, lines) : gated_kernel(s, stack->type, lines));
+                if (wide || !lines) (void) products_kernel(s, stack->type, as, lines);
             known->second = true;
         }
         catch (const std::exception& e)
@@ -345,6 +471,46 @@ bool metal_prompt_experts_reads(const ggml_tensor* stack, bool down)
         }
     }
     return known->second;
+}
+
+bool metal_int8_experts_takes(const ggml_tensor* up, const ggml_tensor* down, std::int64_t rows, std::int64_t routes)
+{
+    const auto read = [](const ggml_tensor* w) {
+        switch (w->type)
+        {
+        case GGML_TYPE_Q3_K: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: break;
+        default: return false;
+        }
+        return w->ne[0] % kBlock == 0 && w->ne[1] % 32 == 0 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) && w->nb[1] == ggml_row_size(w->type, w->ne[0]) && w->view_offs % 4 == 0;
+    };
+    if (!read(up) || !read(down) || up->ne[0] > 4 * 256 || up->ne[2] > static_cast<std::int64_t>(kExperts) || rows * routes < kInt8Entries * up->ne[2]) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.state <= 0) return false;
+    auto [known, first] = s.int8_usable.try_emplace({ static_cast<int>(up->type), static_cast<int>(down->type) }, false);
+    if (!first) return known->second;
+    @autoreleasepool
+    {
+        try
+        {
+            (void) int8_pipeline(s, 0, "tsg_ie_round", 256);
+            (void) int8_pipeline(s, 0, "tsg_ie_bundles", kExperts);
+            (void) int8_pipeline(s, up->type, "tsg_ie_up", kInt8Threads);
+            (void) int8_pipeline(s, down->type, "tsg_ie_down", kInt8Threads);
+            known->second = true;
+        }
+        catch (const std::exception& e)
+        {
+            std::fprintf(stderr, "[%s] INT8: %s; experts of these formats run in halves.\n", kWho, e.what());
+        }
+    }
+    return known->second;
+}
+
+std::int64_t metal_int8_experts_rows(std::int64_t width, std::int64_t inner, std::int64_t rows, std::int64_t routes, std::int64_t experts)
+{
+    const std::int64_t row = width * static_cast<std::int64_t>(sizeof(float));
+    return (static_cast<std::int64_t>(Int8Layout(width, inner, rows, routes, experts).bytes) + row - 1) / row - rows;
 }
 
 bool metal_prompt_experts_shares(int type, std::int64_t width, std::int64_t inner) { return metal::shared_expert_takes(type, width, inner); }
@@ -367,9 +533,11 @@ bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wai
         @autoreleasepool
         {
             if (!ready(s, dev)) throw std::runtime_error("the kernels are not available");
-            run(s, dev, node, *d);
+            if (d->i2 != 0) run_int8(s, dev, node, *d);
+            else run(s, dev, node, *d);
             metal::node_encoder().encoded();
             s.nodes.fetch_add(1, std::memory_order_relaxed);
+            if (d->i2 != 0) s.int8_nodes.fetch_add(1, std::memory_order_relaxed);
             if (wait) metal::node_encoder().wait();
         }
         return !(wait && metal::node_encoder().failed());
@@ -383,4 +551,5 @@ bool metal_prompt_experts_run(ggml_backend* backend, ggml_tensor* node, bool wai
 }
 
 long long metal_prompt_experts_count() { return state().nodes.load(std::memory_order_relaxed); }
+long long metal_int8_experts_count() { return state().int8_nodes.load(std::memory_order_relaxed); }
 } // namespace tsg

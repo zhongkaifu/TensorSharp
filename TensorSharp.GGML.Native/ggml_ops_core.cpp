@@ -3568,7 +3568,7 @@ namespace tsg
                         tag != nullptr ? tag : "graph",
                         static_cast<long long>(s.graphs), s.nodes,
                         s.total_us / 1000.0 / static_cast<double>(s.graphs));
-            for (std::size_t i = 0; i < sorted.size() && i < 24; i++)
+            for (std::size_t i = 0; i < sorted.size() && i < (by_type == 2 ? 96u : 24u); i++)
             {
                 const NodeProfileBucket& b = sorted[i].second;
                 std::fprintf(stderr, "    %-18s %8.3f ms/graph  %6.1f%%  %6lld nodes/graph  worst %s\n",

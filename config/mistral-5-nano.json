@@ -1,0 +1,71 @@
+{
+  // Mistral 5 Nano Preview (NemoChonk 95B-A7B) on Apple Silicon (ggml_metal), for a 48 GB Mac: unsloth's UD-IQ2_XXS with
+  // the vision projector and a DFlash2 drafter. nemochonk: 40 layers (32 gated delta products, 8 sparse attention over one
+  // KV head), 512 routed experts with 10 active, three residual streams, a context of up to 1M tokens. Text and images in,
+  // text out, with reasoning and tool calls.
+  //   TensorSharp.Cli         --config config/mistral-5-nano.json --image photo.png
+  //   TensorSharp.Server.Host --config config/mistral-5-nano.json
+  //
+  // Downloads 31.3 GB: the model (26.8 GB), the projector (3.4 GB) and the drafter (1.1 GB). --mmproj none leaves the
+  // projector out, --no-spec the drafter.
+  //
+  // Licence: the Mistral 5 Ecosystem Open-Weight License, not an open-source one. Keep its notice with copies; offering the
+  // model as a service, or more than US$1B of revenue in twelve months, needs a licence from Mistral AI. The drafter has
+  // the same terms.
+  //
+  // Measurements, larger files and other machines: docs/models/mistral5.md. NVIDIA: config/mistral-5-nano-cuda.json.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/nemochonk-nano-95b-a7b",
+    "draftRoot": "${modelRoot}/nemochonk-dflash2-tlwu",
+    // Sizes and SHA-256s read from the tree API on 2026-12-28.
+    "repo": "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429",
+    "draftRepo": "https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2/resolve/9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6"
+  },
+
+  "backend": "ggml_metal",
+  "max-tokens": 8192,
+  "continuous-batching": true,
+
+  // The model card's settings, also the GGUF's general.sampling; it names neither a top-k nor a repetition penalty. The
+  // model always reasons: a request chooses how much with reasoning_effort (low, high, or xhigh for the card's "max").
+  "temperature": 1.0,
+  "top-k": 0,
+  "top-p": 1.0,
+  "min-p": 0.005,
+  "repeat-penalty": 1.0,
+
+  // f16, the cache the measurements used: eight layers keep K/V (one 256-wide head) and the indexer's keys, about 10 KiB a
+  // token; the other 32 keep a recurrent state of a fixed size.
+  "kv-cache-dtype": "f16",
+
+  "model": {
+    "path": "${root}/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "urls": ["${repo}/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"],
+    "sha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839"
+  },
+  // The BF16 projector: llama.cpp reported NaN on Vulkan with the F16 one.
+  "mmproj": {
+    "path": "${root}/mmproj-BF16.gguf",
+    "urls": ["${repo}/mmproj-BF16.gguf"],
+    "sha256": "6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b"
+  },
+
+  // DFlash2: the drafter as its trainer publishes it, a safetensors file that needs its config.json beside it. The first
+  // load measures what a step costs on this machine (kept on disk), and each step's length is chosen from that; "spec-pmin"
+  // turns the choice off, so leave it unset. Startup falls back to plain decoding if the download is unavailable.
+  "draft-model": {
+    "path": "${draftRoot}/model.safetensors",
+    "urls": ["${draftRepo}/model.safetensors"],
+    "sha256": "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53",
+    "optional": true,
+    "files": [
+      {
+        "path": "${draftRoot}/config.json",
+        "urls": ["${draftRepo}/config.json"],
+        "sha256": "4503db6fc925dc2df52ffd43067e93304b526c1e0c46a9d72ca1ab7c77bba2d3",
+        "optional": true
+      }
+    ]
+  }
+}

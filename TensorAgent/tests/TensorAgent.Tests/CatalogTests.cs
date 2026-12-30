@@ -18,6 +18,7 @@ public sealed class CatalogTests
         }
 
         Assert.Equal(1_048_576, ModelCatalog.Find("qwen4-35b-a3b-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(1_048_576, ModelCatalog.Find("mistral-5-nano-95b-a7b-iq2xxs")!.DeclaredContextLength);
         Assert.Equal(1_048_576, ModelCatalog.Find("muse-glimmer-1.5-30b-q4k")!.DeclaredContextLength);
         Assert.Equal(262_144, ModelCatalog.Find("qwen3.8-flash-next-q2kxl")!.DeclaredContextLength);
         Assert.Equal(131_072, ModelCatalog.Find("gemma-4-e4b-iq4xs")!.DeclaredContextLength);
@@ -48,6 +49,7 @@ public sealed class CatalogTests
             "muse-glimmer-1.5-30b-q4k",
             "muse-glimmer-30b-q4kxl",
             "qwen4-35b-a3b-q4kxl",
+            "mistral-5-nano-95b-a7b-iq2xxs",
             "qwen3.8-flash-next-gsq-q2-0",
             "qwen3.8-flash-next-q2kxl",
             "qwen3.8-flash-next-iq1m",
@@ -113,8 +115,9 @@ public sealed class CatalogTests
                 }
                 // A size read from a pointer file (~130 bytes) instead of the object is the
                 // mistake this catches. Loose tokenizer files are genuinely small - MiniMax-H3's
-                // tokenizer_config.json is 11 kB, a voice 8 kB - so they are held to a kilobyte instead.
-                Assert.True(f.Bytes > (f.Role is CatalogFileRole.Tokenizer or CatalogFileRole.Voice ? 1_000 : 1_000_000),
+                // tokenizer_config.json is 11 kB, a voice 8 kB - so they are held to a kilobyte instead, as is
+                // the config.json that a safetensors drafter is read with.
+                Assert.True(f.Bytes > (f.Role is CatalogFileRole.Tokenizer or CatalogFileRole.Voice || f.FileName == "config.json" ? 1_000 : 1_000_000),
                     $"{m.Id}/{f.FileName}: size {f.Bytes}");
                 Assert.Matches("^[0-9a-f]{64}$", f.Sha256);
                 Assert.False(f.FileName.Contains('/'), $"{m.Id}: file names are bare ({f.FileName})");
@@ -342,6 +345,7 @@ public sealed class CatalogTests
         "muse-glimmer-1.5-30b-q4k",
         "muse-glimmer-30b-q4kxl",
         "qwen4-35b-a3b-q4kxl",
+        "mistral-5-nano-95b-a7b-iq2xxs",
         "qwen3.8-flash-next-gsq-q2-0",
         "qwen3.8-flash-next-q2kxl",
         "qwen3.8-flash-next-iq1m",
@@ -386,6 +390,7 @@ public sealed class CatalogTests
     [InlineData("qwen3.8-flash-next-q2kxl", 48)]
     [InlineData("qwen3.8-flash-next-iq1m", 32)]
     [InlineData("qwen4-35b-a3b-q4kxl", 48)]
+    [InlineData("mistral-5-nano-95b-a7b-iq2xxs", 48)]
     public void TheDesktopTiersHoldTheModelsNoPhoneCanRunWell(string id, int tier)
     {
         CatalogModel model = Assert.IsType<CatalogModel>(ModelCatalog.Find(id));
@@ -502,6 +507,9 @@ public sealed class CatalogTests
         // keeps resident; the n-gram table (shard 2) is read row by row from the mapping. phys_footprint_peak over
         // chat-e2e.py's seven scenarios with the projector, on the app's default q4_0 cache.
         ["qwen4-35b-a3b-q4kxl"] = (24.72, 5.53, "chat-e2e.py's seven scenarios with the projector in the Mac app, phys_footprint_peak"),
+        // Measured 2026-12-29 through AgentAppHost (eng/validation/TensorAgentHost, CoreCLR, /usr/bin/time -l), the larger of
+        // two runs (2.81 and 2.88 GB): the files are the weights, the projector and the drafter, all of them mapped.
+        ["mistral-5-nano-95b-a7b-iq2xxs"] = (31.26, 2.88, "chat-e2e.py's seven scenarios with the projector and drafter through AgentAppHost, LeanCaches"),
     };
 
     // IQ1_M's 32 GB tier was validated on Windows with 16 GB CUDA VRAM and SSD paging.
@@ -951,6 +959,8 @@ public sealed class CatalogTests
         // Added 2026-12-04.
         "qwen4-35b-a3b-q4kxl",
         "sophon-realtime-4b-flash-q8-0",
+        // Added 2026-12-29.
+        "mistral-5-nano-95b-a7b-iq2xxs",
     };
 
     /// <summary>

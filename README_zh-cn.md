@@ -26,6 +26,7 @@
 - **文本与多模态模型。** 支持稠密与 MoE GGUF 模型、推理、图像 / 音频输入和文档问答。各模型家族的能力见[支持的模型](docs/supported_models_zh-cn.md)。
 - **[Muse-Glimmer 1.5 30B](docs/models/muse-glimmer_zh-cn.md)。** [INT4 预设](config/muse-glimmer-1.5-30b.json)配套图像与视频投影器、DFlash 2 草稿模型。可查看 [M5 Pro 和 RTX A5000 上的速度与质量对比](docs/perf/muse-glimmer-1.5-comparison_zh-cn.md)。
 - **[Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)。** 支持 GGUF 和本地 Hugging Face BF16 或 ModelOpt NVFP4 文本权重。Metal 预设自带 DFlash2。CUDA 基础预设默认普通解码，添加 `--spec` 可启用内嵌 MTP。
+- **[Mistral 5 Nano](docs/models/mistral5_zh-cn.md)。** 950 亿参数、约 70 亿激活的混合专家模型，支持文本与图像，预设分别面向 [48 GB 内存的 Mac](config/mistral-5-nano.json) 与 [48 GB 的 NVIDIA GPU](config/mistral-5-nano-cuda.json)。
 - **嵌入与媒体生成。** [EmbeddingGemma 2](docs/embeddings_zh-cn.md) 提供文本 / 代码嵌入及可选的图像、音频和视频输入；[Qwen-Image-2.1 与 Turbo](docs/models/qwenimage21_zh-cn.md) 支持图像生成与蒙版编辑；[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)支持约 4–20 MP 的图像生成与编辑；[LTX 2.5 Distilled](docs/models/ltx-2.5_zh-cn.md)（48 kHz）与 [MiniMax-H3](docs/models/minimax-h3_zh-cn.md)（32 kHz）支持视频与立体声音频联合生成。
 - **高效服务。** 连续批处理与分页、Radix 前缀共享 KV 缓存默认开启；支持的模型还可使用投机解码与多 GPU 放置。详见[功能说明](FEATURES_zh-cn.md)。
 - **可选的 OpenTelemetry 遥测。** 服务端与 CLI 可以导出聊天、嵌入、工具调用、模型加载、图像与视频生成以及 Video Studio 任务的 trace、指标和日志，通过 OTLP 发送，或直接发往 Azure Application Insights。默认关闭；除非显式开启，提示词与输出都不会进入导出数据。详见[遥测](USAGE_zh-cn.md#遥测opentelemetry)与[现成的后端示例](examples/opentelemetry/README.md)（英文）。
@@ -109,7 +110,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 
 ## 支持的模型家族一览
 
-- **文本、推理与多模态 LLM：** [Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)、[DeepSeek V4.1 Flash 1214](docs/models/deepseek41_zh-cn.md)、[GLM 5.x（含 5.3-Flash）](docs/models/glm_zh-cn.md)、[Gemma 4](docs/models/gemma4_zh-cn.md)、[Qwen3-VL](docs/models/qwen3vl_zh-cn.md)、[Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35_zh-cn.md)、[Qwen 3.8 Flash Next](docs/models/qwen38-flash-next_zh-cn.md)、[Bonsai2](docs/models/bonsai2_zh-cn.md)（Qwen 家族）、[GPT OSS](docs/models/gptoss_zh-cn.md)、[Nemotron-H](docs/models/nemotron_zh-cn.md)、[Mistral 3](docs/models/mistral3_zh-cn.md)、[Hunyuan Dense](docs/models/hunyuan-dense_zh-cn.md)、[Inkling 2 Mini](docs/models/inkling2_zh-cn.md)、[Raon-1 nano](docs/models/raon_zh-cn.md)、[LFM3 / LFM3-Omni](docs/models/lfm3_zh-cn.md)、[Sophon-Realtime-4B-Flash](docs/models/sophon-realtime_zh-cn.md)、[Muse-Glimmer 1.0 / 1.5](docs/models/muse-glimmer_zh-cn.md)、[Muse Spark](docs/models/muse-spark_zh-cn.md)（816B MoE，多 GPU）与 [MiniMax-M3.1-Flash](docs/models/minimax-m3_zh-cn.md)（428B MoE，多 GPU）。
+- **文本、推理与多模态 LLM：** [Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)、[DeepSeek V4.1 Flash 1214](docs/models/deepseek41_zh-cn.md)、[GLM 5.x（含 5.3-Flash）](docs/models/glm_zh-cn.md)、[Gemma 4](docs/models/gemma4_zh-cn.md)、[Qwen3-VL](docs/models/qwen3vl_zh-cn.md)、[Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35_zh-cn.md)、[Qwen 3.8 Flash Next](docs/models/qwen38-flash-next_zh-cn.md)、[Bonsai2](docs/models/bonsai2_zh-cn.md)（Qwen 家族）、[GPT OSS](docs/models/gptoss_zh-cn.md)、[Nemotron-H](docs/models/nemotron_zh-cn.md)、[Mistral 3](docs/models/mistral3_zh-cn.md)、[Mistral 5](docs/models/mistral5_zh-cn.md)、[Hunyuan Dense](docs/models/hunyuan-dense_zh-cn.md)、[Inkling 2 Mini](docs/models/inkling2_zh-cn.md)、[Raon-1 nano](docs/models/raon_zh-cn.md)、[LFM3 / LFM3-Omni](docs/models/lfm3_zh-cn.md)、[Sophon-Realtime-4B-Flash](docs/models/sophon-realtime_zh-cn.md)、[Muse-Glimmer 1.0 / 1.5](docs/models/muse-glimmer_zh-cn.md)、[Muse Spark](docs/models/muse-spark_zh-cn.md)（816B MoE，多 GPU）与 [MiniMax-M3.1-Flash](docs/models/minimax-m3_zh-cn.md)（428B MoE，多 GPU）。
 - **文本扩散：** [DiffusionGemma](docs/models/diffusiongemma_zh-cn.md)，包含 `/v1/systemone` 上的 [Jev 类型化判定](docs/models/jev_zh-cn.md)（支持文本、图像、上传文档、抽样视频帧，以及通过已配置 ASR 配套服务得到的语音转录）。
 - **图像生成/编辑与视频生成：** [Qwen-Image-2.1](docs/models/qwenimage21_zh-cn.md)、[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)、[LTX 2.5 Distilled（视频 + 48 kHz 立体声音频）](docs/models/ltx-2.5_zh-cn.md)、[MiniMax-H3（视频 + 立体声音频）](docs/models/minimax-h3_zh-cn.md) 与 [Wan 2.1 / 2.2](docs/models/wan_zh-cn.md)。
 - **嵌入：** [EmbeddingGemma 2](docs/embeddings_zh-cn.md)，包括文本 / 代码及可选的图像、音频、视频输入；以及 Snowflake Arctic Embed L v2.0、all-MiniLM-L6-v2 等 BERT / XLM-R 编码器。
@@ -118,7 +119,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 
 各模型的后端、模态、功能支持与验证覆盖范围不同，详见[支持的模型](docs/supported_models_zh-cn.md)各表、[模型卡片](docs/models/README_zh-cn.md)及[嵌入指南](docs/embeddings_zh-cn.md)。
 
-TensorAgent 的[内置目录](TensorAgent/README.md)可按模型家族、内存档位和下载状态筛选。当前源码包含 45 项，其中 Muse-Glimmer 1.5 属于 32 GB 档，Qwen4-35B-A3B 和实验性的 LTX 2.5 Distilled 属于 48 GB 档。内存档位用于筛选，实际运行还取决于设备和后端。详见[验证范围](TensorAgent/README.md#what-has-not-been-verified)。
+TensorAgent 的[内置目录](TensorAgent/README.md)可按模型家族、内存档位和下载状态筛选。当前源码包含 46 项，其中 Muse-Glimmer 1.5 属于 32 GB 档，Qwen4-35B-A3B、Mistral 5 Nano 和实验性的 LTX 2.5 Distilled 属于 48 GB 档。内存档位用于筛选，实际运行还取决于设备和后端。详见[验证范围](TensorAgent/README.md#what-has-not-been-verified)。
 
 ## 实际运行效果
 

@@ -282,7 +282,7 @@ namespace TensorSharp.Models
             if (string.IsNullOrEmpty(ggufPath) || !System.IO.File.Exists(ggufPath))
                 throw new System.IO.FileNotFoundException("DFlash drafter GGUF not found.", ggufPath);
 
-            var draftFile = new GgufFile(ggufPath);
+            var draftFile = DFlashDraftFiles.Open(ggufPath);
             if (DFlashConfig.IsFamilyBlockDrafter(draftFile))
             {
                 // The family's own blocks (DeepSeek's DSpark): the model keeps the file open (its stages' weights may be views of it).
@@ -317,9 +317,10 @@ namespace TensorSharp.Models
                 throw new NotSupportedException($"DFlash drafter '{drafterName}' carries tensors TensorSharp's drafter does not implement: {unread}.");
             if (DFlashTapLayers(draft, cfg.TargetLayerIds) is { } taps && !taps.AsSpan().SequenceEqual(cfg.TargetLayerIds))
             {
+                string given = string.Join(",", cfg.TargetLayerIds);
                 cfg.UseTargetLayers(taps);
-                Console.WriteLine($"  DFlash: '{drafterName}' numbers its taps by the layer they leave; reading the inputs of layers " +
-                    $"[{string.Join(",", cfg.TargetLayerIds)}].");
+                Console.WriteLine($"  DFlash: '{drafterName}' numbers its taps [{given}] as its trainer does; they are the inputs of layers " +
+                    $"[{string.Join(",", cfg.TargetLayerIds)}] here.");
             }
             // The vocabulary the drafter was exported against: the target's (Magnitude's check), or its head's padded rows.
             if (cfg.VocabSize > 0 && cfg.VocabSize != Config.VocabSize && cfg.VocabSize != DFlashTargetHeadRows())
@@ -352,7 +353,13 @@ namespace TensorSharp.Models
             if (cfg.IsDSpine && DSpineBackendRefusal() is { } dspineRefusal)
                 throw new NotSupportedException($"DSpine drafter refused: {dspineRefusal}.");
 
-            LoadDFlashDraftTensors(draft, cfg.IsDSpine);
+            LoadDFlashDraftTensors(draft, cfg.IsDSpine, eightBit: DFlashSafetensorsDraft.IsSafetensors(ggufPath));
+            // Every block reads this row, of the table that DFlashEmbedding reads: one past its end was read from what lies behind it.
+            long embedded = _dflashOwnEmbd != IntPtr.Zero ? _dflashOwnEmbdRows
+                : _quantWeights.TryGetValue("token_embd.weight", out QuantizedWeight packed) && packed != null ? packed.Ne1
+                : _weights.TryGetValue("token_embd.weight", out Tensor table) && table != null ? table.Sizes[0] : 0;
+            if (embedded > 0 && cfg.MaskTokenId >= embedded)
+                throw new ModelLoadRefusedException($"DFlash drafter '{drafterName}': its mask token {cfg.MaskTokenId} is past the embedding's {embedded} rows.");
             AttachDFlashSidecarScales();
 
             _dflash = cfg;
@@ -481,10 +488,13 @@ namespace TensorSharp.Models
         /// dictionaries under the "dflash." prefix. Byte-for-byte the same shape as
         /// the gemma4-assistant loader's (Gemma4RuntimeModel.LoadAssistantTensors, "mtp."), minus the
         /// converter-spelling normalization DFlash does not need: the drafter's
-        /// tensor names are already the final ones.
+        /// tensor names are already the final ones. With <paramref name="eightBit"/> (a trainer's safetensors file, which nobody
+        /// quantized) its BF16 matrices are held as Q8_0: a quarter of the F32 that a GGUF's BF16 ones are read as, for the kernels
+        /// that every backend has for Q8_0. A drafter only proposes: the target decides every token.
         /// </summary>
-        private unsafe void LoadDFlashDraftTensors(GgufFile draft, bool dspine = false)
+        private unsafe void LoadDFlashDraftTensors(GgufFile draft, bool dspine = false, bool eightBit = false)
         {
+            long eightBitBytes = 0;
             foreach (var kv in draft.Tensors)
             {
                 var info = kv.Value;
@@ -497,6 +507,27 @@ namespace TensorSharp.Models
                     continue;
                 }
                 long byteCount = draft.GetTensorByteCount(info);
+                if (eightBit && DFlashSafetensorsDraft.HeldInEightBits(info))
+                {
+                    long columns = (long)info.Shape[0], rows = (long)info.Shape[1], bytes = WeightRequant.Q8_0Bytes(rows, columns);
+                    if (IsGgmlBackend)
+                        EnsureQuantBackendAvailable();
+                    IntPtr halves = QuantizedWeight.AllocateBuffer(byteCount), quantized = QuantizedWeight.AllocateBuffer(bytes);
+                    try
+                    {
+                        draft.ReadTensorDataToNative(info, halves, byteCount);
+                        WeightRequant.Bf16ToQ8_0((ushort*)halves, (byte*)quantized, rows, columns);
+                        _quantWeights[name] = new QuantizedWeight(quantized, bytes, WeightRequant.GgmlTypeQ8_0, columns, rows);
+                        quantized = IntPtr.Zero;
+                    }
+                    finally
+                    {
+                        QuantizedWeight.FreeBuffer(halves);
+                        if (quantized != IntPtr.Zero) QuantizedWeight.FreeBuffer(quantized);
+                    }
+                    eightBitBytes += bytes;
+                    continue;
+                }
 
                 // F16/BF16 linears are NOT "quantized" for this path: the GGML
                 // AddmmQuant family only implements block-quant types, and
@@ -551,6 +582,8 @@ namespace TensorSharp.Models
                     _weights[name] = tensor;
                 }
             }
+            if (eightBitBytes > 0)
+                Console.WriteLine($"  DFlash: the drafter's BF16 matrices are held as Q8_0 ({eightBitBytes / 1000000} MB).");
         }
 
         /// <summary>

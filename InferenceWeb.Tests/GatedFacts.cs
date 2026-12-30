@@ -845,6 +845,19 @@ namespace InferenceWeb.Tests
         private MetalKernels _kernels;
     }
 
+    /// <summary>[Theory] of kernels that TensorSharp has for both ggml_metal and ggml_cuda: it runs where the process pins one of them, on Metal
+    /// unless the GPU does not take <paramref name="metal"/>, and skips visibly in the other lanes.</summary>
+    [TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class StepKernelsTheoryAttribute : TheoryAttribute, ITraitAttribute
+    {
+        public string RequiresValue => $"{BackendType.GgmlMetal},{BackendType.GgmlCuda}";
+
+        public StepKernelsTheoryAttribute(MetalKernels metal)
+            => Skip = TestGates.PinnedGgmlBackend == BackendType.GgmlCuda ? null
+                : TestGates.GgmlPinSkip(BackendType.GgmlMetal)?.Replace("=metal", "=metal or cuda") ?? TestGates.MetalKernelsSkip(BackendType.GgmlMetal, metal);
+    }
+
     /// <summary>
     /// [Fact] that runs an architecture on the pinned GGML backend (<c>TestGates.PinnedGgmlBackend</c>) without
     /// needing weights: it runs in every lane whose pinned backend the architecture's serving contract lists, and

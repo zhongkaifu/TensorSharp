@@ -96,6 +96,16 @@ namespace TensorSharp.Models
         /// (the routed experts' weighted sum in prompt steps). Opted in per family where measured. Default: no.</summary>
         protected virtual bool GgmlCudaBackendFusions => false;
 
+        /// <summary>A prompt chunk's step may round the rows of its dense K-quant products to INT8 where the executor gains by it
+        /// (<see cref="GraphProgram.PromptInt8Activations"/>); decode steps and verify windows never do. Opted in per family where the
+        /// quality was measured. Default: no.</summary>
+        protected virtual bool RoundsPromptRows => false;
+
+        /// <summary>A step's products of a few rows with several quantized matrices may run together where the executor has a kernel for it
+        /// (<see cref="GraphProgram.GroupedRowProducts"/>): the same values, fewer launches. Opted in per family where the gain was measured.
+        /// Default: no.</summary>
+        protected virtual bool GroupsRowProducts => false;
+
         /// <summary>A family that emits its own routed experts and sizes them by <see cref="GraphStep.FeedForwardRows"/> lets a
         /// prompt step's last layer run them on the rows the head reads only (<see cref="PrunesLastLayerRows"/>); the runtime's
         /// own MoE sizes its routes by the step's rows, which that cut leaves it (<see cref="GraphStep.PruneToLastRows"/>).
@@ -2666,7 +2676,11 @@ namespace TensorSharp.Models
                     return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
                         deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
             }
-            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            catch (Exception ex)
+            {
+                ran = RanInPart(ex, slots, keepsStates: snapshots || drafting);
+                throw;
+            }
             finally
             {
                 if (ran && !drafting) NoteRowsWritten(slots, starts, counts);   // (a draft layer's rows lie in linear caches of its own)
@@ -3046,6 +3060,7 @@ namespace TensorSharp.Models
         {
             _productTaps = CaptureLayersForTests != null ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
             step.PromptChunks = request.PromptChunks;
+            if (request.PromptChunks && RoundsPromptRows) step.MarkPromptInt8Activations();
             step.InitialVerifySnapshotCapacity = request.InitialVerifySnapshotCapacity;
             int n = step.Sequences, rows = step.Rows, hiddenSize = Config.HiddenSize, width = StreamWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
@@ -3609,6 +3624,7 @@ namespace TensorSharp.Models
             for (int r = 0; r < ranks; r++)
             {
                 steps[r].PromptChunks = request.PromptChunks;
+                if (request.PromptChunks && RoundsPromptRows) steps[r].MarkPromptInt8Activations();
                 steps[r].SetPositions(r == 0 ? positions : (int[])positions.Clone());   // each rank's own: an advance bumps it
                 if (request.PositionTable != null)
                 {
@@ -3847,7 +3863,11 @@ namespace TensorSharp.Models
                     return TryRunRankedCompiledStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
                 return TryRunRankedStreamedStep(runner, hidden, carry, slots, first, counts, starts, request, span, out result);
             }
-            catch (Exception ex) when (!MayHaveRunInPart(ex)) { ran = false; throw; }
+            catch (Exception ex)
+            {
+                ran = RanInPart(ex, slots, keepsStates: request.RecurrentSnapshots);
+                throw;
+            }
             finally
             {
                 if (ran) NoteRowsWritten(slots, starts, counts);
@@ -5957,10 +5977,7 @@ namespace TensorSharp.Models
                 // A clamped SwiGLU (DeepSeek V4.1) is the op's activation 4 at fp[1] = the limit (the native seam refuses it
                 // with outer scales).
                 long activation = limit > 0f ? 4 : 0;
-                // A tensor-parallel rank's seam (ip[6], RankedHostExperts): the experts' output joins the rank's partial the ranks
-                // sum, so it is computed once, rank 0 carrying it (1) and every other rank zeros (2): GGML's ranked runner computes
-                // the seam from rank 0's inputs and zeros the others' itself; the tensor executors skip it on the other ranks.
-                long ranked = step.Rank >= 0 && step.Degree > 1 ? step.ShardRank == 0 ? 1 : 2 : 0;
+                long ranked = HostExpertsOnRank(step);
                 ReadOnlySpan<long> ip = ranked != 0 ? stackalloc long[] { layer, activation, 0, 0, 0, scaleMask, ranked }
                     : scaleMask != 0 ? stackalloc long[] { layer, activation, 0, 0, 0, scaleMask }
                     : activation != 0 ? stackalloc long[] { layer, activation } : stackalloc long[] { layer };
@@ -6335,6 +6352,7 @@ namespace TensorSharp.Models
                 // too: Muse-Glimmer 1.5's was trained with 16-bit activations, and drafts as well with 8 (accepted drafts of
                 // six 384-token replies on ggml_metal: 1,559 against 1,536), 20.4 ms a block instead of 28.4 (M5 Pro).
                 if (model.GroupedInt4Weights) MarkTokenInt8Activations();
+                if (model.GroupsRowProducts) MarkGroupedRowProducts();
                 RecurrentSnapshots = snapshots;
                 _m = model;
                 _record = record;

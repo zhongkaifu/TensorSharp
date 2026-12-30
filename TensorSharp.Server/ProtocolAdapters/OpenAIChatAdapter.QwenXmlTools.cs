@@ -22,25 +22,10 @@ public sealed partial class OpenAIChatAdapter
     internal static QwenXmlToolGrammar? PrepareQwenXmlToolGrammar(JsonElement body,
         List<ToolFunction>? clientTools, StructuredOutputFormat? responseFormat)
     {
-        if (!body.TryGetProperty("tool_choice", out var requested))
+        if (ReadForcedChoice(body, responseFormat) is not { } choice)
             return null;
-        QwenXmlToolChoice choice;
-        string? name = null;
-        if (requested.ValueKind == JsonValueKind.String && requested.GetString() == "required")
-            choice = QwenXmlToolChoice.Required;
-        else if (requested.ValueKind == JsonValueKind.Object)
-        {
-            choice = QwenXmlToolChoice.Named;
-            name = requested.GetProperty("function").GetProperty("name").GetString();
-        }
-        else
-            return null;
-        if (responseFormat != null)
-            throw new NotSupportedException("A required tool call cannot be combined with response_format.");
-
-        bool parallel = !body.TryGetProperty("parallel_tool_calls", out var parallelProperty)
-            || parallelProperty.ValueKind != JsonValueKind.False;
-        var plan = QwenXmlToolGrammar.Compile(clientTools ?? [], choice, name, parallel);
+        var plan = QwenXmlToolGrammar.Compile(clientTools ?? [],
+            choice.Function == null ? QwenXmlToolChoice.Required : QwenXmlToolChoice.Named, choice.Function, choice.Parallel);
         _ = Grammar.Parse(plan.Source); // Reject unsupported recipes before any SSE headers or inference.
         return plan;
     }

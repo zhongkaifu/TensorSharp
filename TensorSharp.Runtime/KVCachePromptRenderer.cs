@@ -444,8 +444,9 @@ namespace TensorSharp.Runtime
             if (messages == null)
                 throw new ArgumentNullException(nameof(messages));
 
-            ToolCallRawSplicing splicing =
-                ChatProtocolRegistry.For(architecture)?.ToolCallRawSplicing ?? ToolCallRawSplicing.Never;
+            ChatProtocol? protocol = ChatProtocolRegistry.For(architecture);
+            messages = protocol?.OrderHistory?.Invoke(messages) ?? messages;
+            ToolCallRawSplicing splicing = protocol?.ToolCallRawSplicing ?? ToolCallRawSplicing.Never;
             bool hasCachedToolCallRound = false;
             bool isGemma4ReplayCandidate = splicing == ToolCallRawSplicing.WhenTemplateLosesTheRound
                 && _innerRenderer is GgufPromptRenderer

@@ -94,6 +94,22 @@ public sealed class SpeculativeDraftHeadLoaderTests : IDisposable
         Assert.DoesNotContain("embedding_length_out", fatal);
     }
 
+    /// <summary>A family that reads its MTP block from a file of its own says what such a file has to hold when the named one has none (it was
+    /// told that its architecture takes no draft file).</summary>
+    [Fact]
+    public void TryAttachConfiguredDraftHead_SaysWhatADraftFileWithoutABlockLacks()
+    {
+        string trunk = new NemoChonkSyntheticModelBuilder().Write(Path.Combine(_dir, "trunk.gguf"));
+        _env.Set(SpeculationEnvVars.DraftModel, trunk);
+        using ModelBase model = ModelBase.Create(trunk, BackendType.Cpu, draftModelPath: trunk);
+
+        Assert.False(SpeculativeDraftHeadLoader.TryAttachConfiguredDraftHead(model, out string error, out bool refusedByModel));
+
+        Assert.False(refusedByModel);   // another file could attach
+        Assert.Contains("'trunk.gguf' holds no draft for this model", error);
+        Assert.Contains($"MTP block (blk.{model.Config.NumLayers}.nextn.*)", error);
+    }
+
     private string WriteArchitectureGguf(string name, string architecture)
     {
         string path = Path.Combine(_dir, name);
