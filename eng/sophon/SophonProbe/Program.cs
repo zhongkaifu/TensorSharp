@@ -33,7 +33,10 @@
 //                                        whole conversations {NAME: [{"role", "content", "audios": [path]}]} (a clip is looked up
 //                                        by its file name in CLIPDIR) answered greedily by the thinker, with the probabilities of the
 //                                        first token; --force follows the reply tokens of REF.json (what `reference.py context`
-//                                        wrote for them) and prints how likely each was here and there, and the largest difference
+//                                        wrote for them) and prints how likely each was here and there, and the largest difference.
+//                                        Sophon-Realtime v2's conversations (`reference.py thoughts`) are {"messages", "opening",
+//                                        "follow"}: the model thinks, and its turn begins with "opening"; how often its first choice is
+//                                        the reference's is told as well
 //   hear   MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]
 //                                        a model that writes down what it hears (LFM3-Omni): the likeliest words in each clip, whose
 //                                        language is not told, what it writes without asking for one, and the times of both
@@ -158,6 +161,7 @@ static int Ear(string earPath, BackendType backend, string outDir, string[] wavs
     var load = Stopwatch.StartNew();
     using GgufFile file = companion.OpenEar();
     using SophonEar ear = SophonEar.Load(file, session.Allocator, backend);
+    ear.KnowsBlocks = false;   // (every run is measured)
     Console.WriteLine($"ear: {ear.LayerCount} layers of {ear.Width}, {ear.Heads} heads, rows of {ear.OutputWidth}; loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
     foreach (string wav in wavs)
     {
@@ -292,6 +296,15 @@ static int Predictor(string earPath, BackendType backend, string reference, stri
     return 0;
 }
 
+/// A voice's row for a language: a file's (the 4B), or one of the talker's codes (the 29B).
+static float[] VoiceRow(SophonCompanion companion, SophonCodePredictor predictor, string voice, string language, int width)
+{
+    if (companion.Voices.ContainsKey($"{voice}_{language}")) return companion.ReadVoice($"{voice}_{language}", width);
+    var row = new float[width];
+    predictor.AddFirst(SophonRelease.V2.Voices[voice], row);
+    return row;
+}
+
 static int Talker(string earPath, BackendType backend, string reference, string[] names)
 {
     int batch = Option(ref names, "--batch", 1);
@@ -302,7 +315,7 @@ static int Talker(string earPath, BackendType backend, string reference, string[
     SophonTalkerModel talker = ModelBase.ConstructOnSession(session, () => new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), backend, q8), new object());
     using GgufFile file = companion.OpenTalker();
     using SophonTextRows text = SophonTextRows.Load(file, session.Allocator, backend);
-    using SophonCodePredictor predictor = SophonCodePredictor.Load(file, session.Allocator, backend, q8);
+    SophonCodePredictor predictor = SophonCodePredictor.Load(file, session.Allocator, backend, q8);
     Console.WriteLine($"talker: loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
     int width = talker.Config.HiddenSize, vocab = talker.Config.VocabSize;
     foreach (string name in names)
@@ -315,7 +328,7 @@ static int Talker(string earPath, BackendType backend, string reference, string[
         float[][] rows = text.Rows(ids.Append(SophonCodes.TextEos).Append(SophonCodes.TextPad).ToArray());
         string voice = info.RootElement.TryGetProperty("voice", out var v) ? v.GetString()! : "chelsie", language = info.RootElement.GetProperty("lang").GetString()!;
         var speaker = new SophonSpeaker(talker, text, predictor, null, null, new object());
-        Console.WriteLine($"{name}: the prompt: {Against(prompt, speaker.Prompt(rows[0], l => companion.ReadVoice($"{voice}_{l}", width), language))}");
+        Console.WriteLine($"{name}: the prompt: {Against(prompt, speaker.Prompt(rows[0], l => VoiceRow(companion, predictor, voice, l, width), language))}");
         string[] requests = Enumerable.Range(0, batch).Select(i => $"{name}-{i}").ToArray();
         var hidden = requests.Select(_ => new float[width]).ToArray();
         var logits = new float[batch][];
@@ -365,6 +378,7 @@ static int Talker(string earPath, BackendType backend, string reference, string[
             $"{same}/{compared} first codes as the project's; prompt {Median(prefill)}, {Median(times)} a step");
     }
     talker.Dispose();
+    predictor.Dispose();
     session.Release();
     return 0;
 }
@@ -380,19 +394,22 @@ static int Speak(string thinker, string earPath, BackendType backend, string cas
     BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
     SophonCompanion companion = SophonCompanion.Locate(earPath);
     ITokenizer tokenizer;
-    using (var gguf = new GgufFile(thinker)) tokenizer = ModelBase.CreateTokenizerFromGguf(gguf);
+    bool second = companion.VocabularyPath != null;   // (the 29B's talker has a vocabulary of its own)
+    if (second) tokenizer = BpeVocabularyFiles.Read(companion.VocabularyPath!, companion.MergesPath!);
+    else using (var gguf = new GgufFile(thinker)) tokenizer = ModelBase.CreateTokenizerFromGguf(gguf);
     var gpu = new object();
     var load = Stopwatch.StartNew();
     using GgufFile file = companion.OpenTalker();
     SophonTalkerModel talker = ModelBase.ConstructOnSession(session, () => new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), backend, asQ8: !bf16), gpu);
     SophonCodecDecoder codec;
     using (GgufFile codecFile = companion.OpenCodec()) codec = SophonCodecDecoder.Load(codecFile, session.Allocator, backend, asF16: backend != BackendType.Cpu);
-    var speaker = new SophonSpeaker(talker, SophonTextRows.Load(file, session.Allocator, backend), SophonCodePredictor.Load(file, session.Allocator, backend, asQ8: false),
-        codec, tokenizer, gpu);
+    SophonCodePredictor predictor = SophonCodePredictor.Load(file, session.Allocator, backend, asQ8: false);
+    var speaker = new SophonSpeaker(talker, SophonTextRows.Load(file, session.Allocator, backend), predictor, codec, tokenizer, gpu,
+        segments: (second ? SophonRelease.V2 : SophonRelease.Flash).Segments);
     int width = talker.Config.HiddenSize;
     double loaded = load.Elapsed.TotalMilliseconds;
     load.Restart();
-    lock (gpu) speaker.WarmUp(l => companion.ReadVoice($"chelsie_{l}", width));
+    lock (gpu) speaker.WarmUp(l => VoiceRow(companion, predictor, "chelsie", l, width));
     Console.WriteLine($"speaker: loaded in {loaded:F0} ms, warmed up in {load.Elapsed.TotalMilliseconds:F0} ms");
     bool good = true;
     var manifest = new List<string>();
@@ -409,7 +426,7 @@ static int Speak(string thinker, string earPath, BackendType backend, string cas
             double began = clock.Elapsed.TotalMilliseconds, first = 0;
             using ISpokenText reply = speaker.Speak(new SophonSpeaker.Style
             {
-                Voice = l => companion.ReadVoice($"{voice}_{l}", width), Language = language, Temperature = temperature, Seed = seed,
+                Voice = l => { lock (gpu) return VoiceRow(companion, predictor, voice, l, width); }, Language = language, Temperature = temperature, Seed = seed,
             });
             if (dribble == 0) reply.Append(text);
             else
@@ -480,40 +497,55 @@ static int Context(string thinkerPath, string earPath, string backend, string co
     using var contexts = System.Text.Json.JsonDocument.Parse(File.ReadAllText(contextsPath));
     using var reference = force == null ? null : System.Text.Json.JsonDocument.Parse(File.ReadAllText(force));
     var saved = new Dictionary<string, object>();
-    int tokens = 0, choices = 0;
-    double surprise = 0, their = 0;
+    int tokens = 0, choices = 0, alike = 0, bests = 0;
+    double surprise = 0, their = 0, apart = 0;
     foreach (System.Text.Json.JsonProperty context in contexts.RootElement.EnumerateObject())
     {
         if (only != null && !only.Split(',').Contains(context.Name)) continue;
         var messages = new List<ChatMessage>();
-        foreach (System.Text.Json.JsonElement m in context.Value.EnumerateArray())
+        bool thinks = context.Value.ValueKind == System.Text.Json.JsonValueKind.Object;
+        foreach (System.Text.Json.JsonElement m in (thinks ? context.Value.GetProperty("messages") : context.Value).EnumerateArray())
         {
             var message = new ChatMessage { Role = m.GetProperty("role").GetString()!, Content = m.GetProperty("content").GetString() ?? "" };
             if (m.TryGetProperty("audios", out System.Text.Json.JsonElement audios) && audios.GetArrayLength() > 0)
                 message.AudioPaths = audios.EnumerateArray().Select(a => Path.Combine(clips, Path.GetFileName(a.GetString()!))).ToList();
             messages.Add(message);
         }
-        int[]? followed = null;
+        int[]? followed = null, best = null;
         double[]? theirs = null;
         if (reference != null && reference.RootElement.TryGetProperty(context.Name, out System.Text.Json.JsonElement known))
         {
             followed = known.GetProperty("ids").EnumerateArray().Select(i => i.GetInt32()).ToArray();
             theirs = known.GetProperty("p").EnumerateArray().Select(i => i.GetDouble()).ToArray();
+            if (known.TryGetProperty("best", out System.Text.Json.JsonElement choice)) best = choice.EnumerateArray().Select(i => i.GetInt32()).ToArray();
         }
+        else if (thinks && reference != null) continue;
         string id = "context-" + context.Name;
         List<int> prompt = renderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, messages, model.Config.Architecture,
-            addGenerationPrompt: true, tools: null, enableThinking: false);
+            addGenerationPrompt: true, tools: null, enableThinking: thinks);
         lock (model.GpuComputeLock)
             prompt = model.MultimodalInjector.ProcessPromptTokens(messages, prompt, id, null, default);
-        using var driver = new FollowingDriver(followed, limit, model.Tokenizer.EosTokenIds);
-        var sequence = new TensorSharp.Runtime.Scheduling.SequenceState(id, prompt, limit + 1, engine.PoolStats.blockSize, SamplingConfig.Greedy,
+        int asked = prompt.Count;
+        if (thinks && context.Value.GetProperty("opening").GetString() is { Length: > 0 } opening) prompt = prompt.Concat(model.Tokenizer.Encode(opening, addSpecial: false)).ToList();
+        if (thinks && reference != null && reference.RootElement.GetProperty(context.Name).GetProperty("prompt_tokens").GetInt32() is int expected && expected != asked)
+            Console.WriteLine($"{context.Name}: {asked} PROMPT TOKENS HERE, {expected} THERE");
+        int most = followed?.Length ?? limit;
+        using var driver = new FollowingDriver(followed, most, model.Tokenizer.EosTokenIds);
+        var sequence = new TensorSharp.Runtime.Scheduling.SequenceState(id, prompt, most + 1, engine.PoolStats.blockSize, SamplingConfig.Greedy,
             mediaSpans: model.MultimodalInjector.GetPreparedMediaSpans(id), cacheBreakpoints: Array.Empty<int>()) { StepDriver = driver };
         engine.SubmitRequest(sequence, default).Completion.GetAwaiter().GetResult();
         model.MultimodalInjector.ClearPreparedPromptState(id);
         string text = model.Tokenizer.Decode(driver.Tokens);
-        Console.WriteLine($"{context.Name}: {prompt.Count} prompt tokens; first token {string.Join("  ", driver.First.Select(t => $"{model.Tokenizer.Decode(new List<int> { t.Token })} {t.P:F4}"))}");
-        Console.WriteLine($"    {(followed == null ? "says" : "follows")} {text}");
-        if (theirs != null)
+        if (best != null)
+        {
+            int same = driver.Choices.Zip(best).Count(pair => pair.First == pair.Second);
+            (alike, bests, apart) = (alike + same, bests + best.Length, apart + driver.P.Zip(theirs!).Sum(pair => Math.Abs(pair.First - pair.Second)));
+            Console.WriteLine($"{context.Name}: {prompt.Count} prompt tokens, {best.Length} followed, first choices alike {same}, " +
+                $"{driver.P.Average(p => -Math.Log(p)):F4} a token (there {theirs!.Average(p => -Math.Log(p)):F4})");
+        }
+        else Console.WriteLine($"{context.Name}: {prompt.Count} prompt tokens; first token {string.Join("  ", driver.First.Select(t => $"{model.Tokenizer.Decode(new List<int> { t.Token })} {t.P:F4}"))}");
+        if (best == null) Console.WriteLine($"    {(followed == null ? "says" : "follows")} {text}");
+        if (theirs != null && best == null)
         {
             int count = Math.Min(theirs.Length, driver.P.Count);
             double worst = Enumerable.Range(0, count).Select(i => Math.Abs(theirs[i] - driver.P[i])).DefaultIfEmpty(0).Max();
@@ -528,6 +560,7 @@ static int Context(string thinkerPath, string earPath, string backend, string co
     }
     if (tokens > 0)
         Console.WriteLine($"{saved.Count} contexts, {tokens} tokens followed: {100.0 * choices / tokens:F1}% are the first choice here; negative log-likelihood {surprise / tokens:F4} a token (there {their / tokens:F4})");
+    if (bests > 0) Console.WriteLine($"{100.0 * alike / bests:F2}% of the first choices are the reference's; a token's probability differs by {apart / bests:F4} on average");
     if (save != null) File.WriteAllText(save, System.Text.Json.JsonSerializer.Serialize(saved));
     return 0;
 }
@@ -631,6 +664,9 @@ sealed class FollowingDriver(int[]? followed, int limit, int[] ends) : TensorSha
     /// <summary>How many of the tokens were the likeliest.</summary>
     public int FirstChoices { get; private set; }
 
+    /// <summary>The likeliest token at each place.</summary>
+    public List<int> Choices { get; } = new();
+
     public (int Token, double P)[] First { get; private set; } = Array.Empty<(int, double)>();
     public bool NextNeedsLogits => true;
     public bool NextNeedsHidden => false;
@@ -649,6 +685,7 @@ sealed class FollowingDriver(int[]? followed, int limit, int[] ends) : TensorSha
             return TensorSharp.Runtime.Scheduling.DriverSlot.Stop();
         }
         Tokens.Add(next);
+        Choices.Add(likeliest);
         if (next == likeliest) FirstChoices++;
         P.Add(Likely(next));
         return TensorSharp.Runtime.Scheduling.DriverSlot.Text(next);

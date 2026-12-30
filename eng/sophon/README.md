@@ -1,8 +1,9 @@
 # Sophon-Realtime validation tools
 
-Tools that compare TensorSharp's Sophon-Realtime (`Qwen3Model` with `SophonEar`, `SophonSpeaker` and the live conversation)
-with the project's own code, piece by piece and end to end. Outputs belong in the ignored `artifacts/sophon/`. The results are
-in [the model's page](../../docs/models/sophon-realtime.md).
+Tools that compare TensorSharp's Sophon-Realtime models (the 4B-Flash on `Qwen3Model` and v2 29B on `Qwen35RuntimeModel`, both
+with `SophonEar`, `SophonSpeaker` and the live conversation) with the project's own code, piece by piece and end to end. Outputs
+belong in the ignored `artifacts/sophon/`. The results are in the models' pages: [4B-Flash](../../docs/models/sophon-realtime.md),
+[v2 29B](../../docs/models/sophon-realtime-v2.md).
 
 ## The reference
 
@@ -15,6 +16,9 @@ export SOPHON_MODEL=~/models/Sophon-Realtime-4B-Flash        # adventists-ai/Sop
 export SOPHON_EAR=~/models/Sophon-Realtime-4B-Flash-MLX/ear/ear.safetensors
 ```
 
+For v2, `SOPHON_MODEL` is a download of adventists-ai/Sophon-Realtime-v2-29B (which holds its own code) and `SOPHON_EAR` the ear of
+adventists-ai/Sophon-Realtime-v2-29B-MLX; `reference.py ear`, `talker`, `thoughts` and `context` run for it.
+
 The clips are the project's examples (`live/cases/*.wav`, `flash/examples/hello_zh.wav`) as 16 kHz mono
 (`ffmpeg -i X.wav -ar 16000 -ac 1 clips/X.wav`). A name that begins with `en_` is English, any other Chinese.
 
@@ -22,6 +26,8 @@ The clips are the project's examples (`live/cases/*.wav`, `flash/examples/hello_
   talker's greedy replies with every hidden row, whole conversations and the thinker's answers to them, and whether the user has
   finished speaking. All but `turns` run without its server. The codec's rotary table is a buffer that no file holds, and
   `from_pretrained` leaves it unset; the script sets it, since the samples are wrong without it.
+- `reference.py thoughts` makes conversations for `context` of what v2's own server thought and said (`spoken-questions.py
+  --reference`), so that the thinker is scored on both of its jobs.
 - `http-replies.py URL OUT_DIR WAV... --reference` keeps the replies of its server (`flash/start.sh`): `greedy.json` and the
   speech.
 
@@ -38,7 +44,7 @@ every mode's arguments.
 | `talker` | `reference.py talker` | the hidden rows' cosine and the logits' difference, teacher forced, N replies a step |
 | `speak` | `reference.py talker` | whole texts spoken: codes, samples, time to the first samples, speed |
 | `turns` | `reference.py turns` | how many turn decisions differ at each threshold a conversation uses |
-| `context` | `reference.py context` | how likely the project's own answer is, token by token (`--force`) |
+| `context` | `reference.py context` | how likely the project's own answer is, token by token (`--force`), and how often the likeliest token is its |
 | `hear` | | a model that writes down what it hears (LFM3-Omni): the language and the words found in each clip |
 
 ```bash
@@ -49,12 +55,20 @@ python compare-ear.py artifacts/sophon/ref artifacts/sophon/ear
 
 ## End to end
 
+- `spoken-questions.py URL OUT_DIR CLIP...` asks a realtime server spoken questions as a client with a microphone does, each in a
+  conversation of its own, and keeps the replies with their times: the first sound after the last word, for how long a player stood
+  still, how many replies were begun, what was heard of a wrong one. `--set DIR` asks the questions of Big Bench Audio (a folder with
+  its `metadata.jsonl`), `--par 4` four at once, `--reference` speaks the protocol of v2's own gateway. `--tools function-questions.json`
+  gives the model eight functions and asks 74 questions, 60 of which need them.
+- `score-answers.py puzzles|functions replies.jsonl` scores what it kept, by rules and without a judge model: which of the Big Bench
+  Audio answers are right, or whether the right functions were called with the right arguments and their results told.
 - `http-replies.py URL OUT_DIR WAV... --against REF/greedy.json --think` asks TensorSharp.Server the same questions: the texts
   and the prompts' token counts against the project's, the times to the first text and the first audio, and the speech. The
   server must let a request choose its sampling: a preset wants `--sampling-precedence request`. `--think` leaves out the
   empty think block, as the project's chat endpoint does.
 - `duplex-client.py URL OUT.json CLIP_DIR CLIP...` holds a live conversation over `/v1/realtime` in real time, 20 ms of
-  microphone at a time, and cuts a reply off where the script says so; with `--reference` over the project's own protocol.
+  microphone at a time, and cuts a reply off where the script says so; with `--reference` over the project's own protocol,
+  with `--tools function-questions.json` in a session with functions.
   `duplex-times.py OUT.json...` gives the time from the user's last word to each reply's first audio, and whether a player would
   have run dry. Run several clients at once for several conversations.
 - `speech-silences.py URL OUT_DIR` speaks short texts and measures the silence at their ends (the talker's own habit of going
