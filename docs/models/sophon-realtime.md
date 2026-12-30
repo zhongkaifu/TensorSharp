@@ -4,7 +4,8 @@
 
 Sophon-Realtime-4B-Flash by Adventists AI holds spoken conversations in Chinese and English. It hears the
 user's voice itself (nothing is transcribed first), judges from what it hears whether the user has finished,
-and speaks its reply while it is still writing it. The user can talk over it at any time.
+and speaks its reply while it is still writing it. The user can talk over it at any time. Its larger successor,
+[Sophon-Realtime v2 29B](sophon-realtime-v2.md), also thinks while it speaks and calls functions.
 
 It has three parts, which run together on one device:
 
@@ -202,6 +203,8 @@ The model has no engine of its own:
 - The thinker is a `StandardDecoderModel`: the graph IR, continuous batching, prefix cache and tensor executors that
   every decoder shares. The ear, the code predictor and the codec are `NetworkGraph` programs on the same executors.
   The codec's SnakeBeta activation is the graph operation `Snake`, which every executor implements.
+- The ear encodes a clip 8 s at a time and remembers what it encoded last, so that of a turn that goes on only the last
+  8 s are encoded again.
 - A spoken turn is a prompt whose `<|audio|>` places take the ear's rows, one row for each 160 ms. The question about
   the end of a turn is a request of one prompt whose answer is read from the last logits, so it is batched with
   whatever else the engine is doing.
@@ -211,9 +214,9 @@ The model has no engine of its own:
 - The server builds the programs of the ear and the talker once it has been idle for 2 s after its port opened, so
   the first conversation need not wait for them.
 
-Sources: `Qwen3Model.cs`, `Qwen3Model.Audio.cs`, `Qwen3Model.Speech.cs` and `Qwen3Model.Turns.cs` in
-`TensorSharp.Models/Models/Qwen3/`; the conversation in `TensorSharp.Chat/Realtime/`; the protocol in
-`TensorSharp.Server/ProtocolAdapters/OpenAIRealtime*.cs`. Tests: `Sophon*Tests`, `Realtime*Tests`,
+Sources: `Qwen3Model.cs` and `Qwen3Model.Sophon.cs` in `TensorSharp.Models/Models/Qwen3/`; the ear, the talker and the
+questions about turns in `TensorSharp.Models/Models/Sophon/`; the conversation in `TensorSharp.Chat/Realtime/`; the protocol
+in `TensorSharp.Server/ProtocolAdapters/OpenAIRealtime*.cs`. Tests: `Sophon*Tests`, `Realtime*Tests`,
 `OpenAIRealtimeProtocolTests` and `LiveReplyTests`. The probes behind the tables above are in `eng/sophon/`;
 `eng/validation/MeaiRealtimeProbe` drives a running server with Microsoft.Extensions.AI's client.
 

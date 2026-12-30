@@ -266,6 +266,22 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/so
 
 然后即可在 `ws://localhost:5000/v1/realtime` 上开始实时对话：[C# 与 Python 示例](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)。
 
+**Sophon-Realtime v2 29B**（同样是语音对话，由 27B 的 thinker 边想边说；[adventists-ai/Sophon-Realtime-v2-29B-GGUF](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-GGUF)、[adventists-ai/Sophon-Realtime-v2-29B](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B)）：
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json
+```
+
+手动下载：
+
+```bash
+hf download adventists-ai/Sophon-Realtime-v2-29B-GGUF DuplexJev-27B-Q4_K_M.gguf --revision 50c2990c9c7342ebeff340d50aa7dc8647f5d6f2 --local-dir models/sophon2
+hf download adventists-ai/Sophon-Realtime-v2-29B-MLX ear/ear.safetensors --revision 95dd319b7e2b77eb73decc7ffb736babdf5fdbe0 --local-dir models/sophon2
+hf download adventists-ai/Sophon-Realtime-v2-29B talker/model.safetensors talker/vocab.json talker/merges.txt talker/speech_tokenizer/model.safetensors --revision 15ec51a36e4dc9292c9c81df40198e2ed92f8e7c --local-dir models/sophon2
+
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/sophon2/DuplexJev-27B-Q4_K_M.gguf --mmproj models/sophon2/ear/ear.safetensors --backend ggml_cuda
+```
+
 **Mistral 3**（文本 + 图像）：
 
 ```bash

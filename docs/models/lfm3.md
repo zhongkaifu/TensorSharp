@@ -673,8 +673,8 @@ LFM3-Omni holds spoken conversations on `/v1/realtime`, OpenAI's Realtime protoc
 - **Transcripts** of what the user says come with `audio.input.transcription`; a session of `"type": "transcription"` does
   nothing else.
 
-For live conversation in Chinese prefer [Sophon-Realtime-4B-Flash](sophon-realtime.md), which answers Chinese by ear and
-judges the end of a turn itself.
+For live conversation in Chinese prefer [Sophon-Realtime-4B-Flash](sophon-realtime.md) or [v2 29B](sophon-realtime-v2.md),
+which answer Chinese by ear and judge the end of a turn themselves.
 
 ## Benchmarking
 

@@ -2841,7 +2841,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ./models/
 <a id="语音输出lfm3-omni"></a>
 ## 语音输出
 
-有两个对话模型会说话：LFM3-Omni 与 [Sophon-Realtime](#sophon-realtime)。两者的路由和选项相同，生成语音的方式不同。两者也都能进行
+会说话的对话模型有 LFM3-Omni 与 [Sophon-Realtime](#sophon-realtime)（4B-Flash 与 v2 29B）。它们的路由和选项相同，生成语音的方式不同，也都能进行
 [实时语音对话](#实时语音对话)。
 
 ### LFM3-Omni
@@ -2899,17 +2899,19 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
 
 ### Sophon-Realtime
 
-Sophon-Realtime-4B-Flash 在文本模型旁边另有一个语音解码器（*talker*），模型一边写，它一边读出回复的文本。把编码器作为投影器加载
-（`--mmproj ear.safetensors`）；talker、它的编解码器与音色会在旁边自动找到。[配置](config/sophon-realtime-4b-flash.json)会下载全部文件。
-上面的路由与选项同样适用，区别在于：
+Sophon-Realtime-4B-Flash 与 v2 29B 在文本模型旁边另有一个语音解码器（*talker*），模型一边写，它一边读出回复的文本。把编码器作为投影器加载
+（`--mmproj ear.safetensors`）；talker、它的编解码器与音色会在旁边自动找到。配置（[4B-Flash](config/sophon-realtime-4b-flash.json)、
+[v2 29B](config/sophon-realtime-v2-29b.json)）会下载全部文件。上面的路由与选项同样适用，区别在于：
 
-- 音色为 `chelsie`（默认）与 `brand`，语言为中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或 `temperature` 指定。
+- 4B 的音色为 `chelsie`（默认）与 `brand`，v2 只有 `chelsie`；两者都面向中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或
+  `temperature` 指定。
 - 每个语音回复都是边写边说的文本回复，因此 `modalities` 为 `["audio"]` 时同样有转写，`--speech-mode` 不起作用。
 - 不带文字的录音就是用户说的话，由模型直接回答：在 CLI 中是不带 `--input`（`--audio question.wav`），在 Web UI 与 TensorAgent 中也是如此。
-- 在 Web UI、TensorAgent 与 CLI 的聊天中，它使用原项目的系统提示，代替技能与工具，除非对话要求使用它们
-  （[原因](docs/models/sophon-realtime_zh-cn.md#运行)）。
+- 在 Web UI、TensorAgent 与 CLI 的聊天中，4B 使用原项目的系统提示，代替技能与工具，除非对话要求使用它们
+  （[原因](docs/models/sophon-realtime_zh-cn.md#运行)）；v2 与其他模型一样使用技能与工具。
+- 在实时对话中，v2 边想边说。在其他地方，只有请求要求思考时它才思考，并且想完再说。
 
-文件、质量与速度见 [docs/models/sophon-realtime_zh-cn.md](docs/models/sophon-realtime_zh-cn.md)。
+文件、质量与速度见 [Sophon-Realtime-4B-Flash](docs/models/sophon-realtime_zh-cn.md) 与 [Sophon-Realtime v2 29B](docs/models/sophon-realtime-v2_zh-cn.md)。
 
 ### 实时语音对话
 
@@ -2919,6 +2921,7 @@ Sophon-Realtime-4B-Flash 在文本模型旁边另有一个语音解码器（*tal
 
 ```bash
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # 中文、英文
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json  # 同样是中文、英文，并且边想边说
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
 ```
 

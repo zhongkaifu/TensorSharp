@@ -3275,8 +3275,8 @@ phases, Studio jobs, model loads and the logs of one request.
 <a id="speech-output-lfm3-omni"></a>
 ## Speech output
 
-Two chat models speak: LFM3-Omni and [Sophon-Realtime](#sophon-realtime). The routes and options are the same for both;
-how the speech is made differs. Both hold [live conversations](#live-conversations) too.
+The chat models that speak are LFM3-Omni and [Sophon-Realtime](#sophon-realtime) (4B-Flash and v2 29B). The routes and options
+are the same; how the speech is made differs. All of them hold [live conversations](#live-conversations) too.
 
 ### LFM3-Omni
 
@@ -3343,21 +3343,22 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
 
 ### Sophon-Realtime
 
-Sophon-Realtime-4B-Flash speaks with a decoder of its own beside the text model (the *talker*), which reads the reply's
-text while the model writes it. Load the encoder as the projector (`--mmproj ear.safetensors`); the talker, its codec
-and the voices are found beside it. The [preset](config/sophon-realtime-4b-flash.json) downloads them all. The routes
-and options above apply, with these differences:
+Sophon-Realtime-4B-Flash and v2 29B speak with a decoder of their own beside the text model (the *talker*), which reads the
+reply's text while the model writes it. Load the encoder as the projector (`--mmproj ear.safetensors`); the talker, its
+codec and the voices are found beside it. The presets ([4B-Flash](config/sophon-realtime-4b-flash.json),
+[v2 29B](config/sophon-realtime-v2-29b.json)) download them all. The routes and options above apply, with these differences:
 
-- The voices are `chelsie` (the default) and `brand`, the languages Chinese and English. The speech's temperature is 0.7
-  unless `--speech-temperature` or `temperature` says otherwise.
+- The 4B has the voices `chelsie` (the default) and `brand`, v2 only `chelsie`. Both are made for Chinese and English. The
+  speech's temperature is 0.7 unless `--speech-temperature` or `temperature` says otherwise.
 - Every spoken reply is a text reply that is spoken as it is written, so `modalities` `["audio"]` gives a transcript
   as well, and `--speech-mode` changes nothing.
 - A recording without words is the user's turn, which the model answers: in the CLI without `--input` (`--audio question.wav`), and in
   the Web UI and TensorAgent.
-- Chats in the Web UI, TensorAgent and the CLI give it the project's own system prompt in place of their skills and tools,
-  unless the chat asks for some ([why](docs/models/sophon-realtime.md#run-it)).
+- Chats in the Web UI, TensorAgent and the CLI give the 4B its project's system prompt in place of their skills and tools,
+  unless the chat asks for some ([why](docs/models/sophon-realtime.md#run-it)). v2 has them, as other models do.
+- In a live conversation v2 thinks while it speaks. Everywhere else it thinks when the request asks for it, and then before it speaks.
 
-Files, quality and speed: [docs/models/sophon-realtime.md](docs/models/sophon-realtime.md).
+Files, quality and speed: [Sophon-Realtime-4B-Flash](docs/models/sophon-realtime.md), [Sophon-Realtime v2 29B](docs/models/sophon-realtime-v2.md).
 
 ### Live conversations
 
@@ -3367,6 +3368,7 @@ over it. It needs no option, only a model that hears speech, loaded with its enc
 
 ```bash
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # Chinese, English
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json  # the same, and it thinks while it speaks
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
 ```
 

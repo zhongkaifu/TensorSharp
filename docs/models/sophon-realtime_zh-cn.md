@@ -3,7 +3,8 @@
 [← 返回模型索引](README_zh-cn.md) | [English](sophon-realtime.md)
 
 Adventists AI 的 Sophon-Realtime-4B-Flash 用中文和英文进行语音对话。它直接听用户的声音，不先转写成文字；从听到的内容判断用户
-是否已经说完；回复一边写一边说。用户随时可以打断它。
+是否已经说完；回复一边写一边说。用户随时可以打断它。更大的后继型号 [Sophon-Realtime v2 29B](sophon-realtime-v2_zh-cn.md) 还能边想边说，
+并调用函数。
 
 它由三部分组成，在同一块设备上一起运行：
 
@@ -171,14 +172,15 @@ Q4_K_M 为 93%。原始回复的平均负对数似然：BF16 为 0.221，Q8_0 �
 
 - thinker 是一个 `StandardDecoderModel`，使用所有解码器共用的图 IR、连续批处理、前缀缓存与张量执行器。ear、编码预测器与编解码器是同一批
   执行器上的 `NetworkGraph` 程序。编解码器的 SnakeBeta 激活函数是图运算 `Snake`，每个执行器都实现了它。
+- ear 每次编码 8 秒，并记住最近编码过的内容，因此用户继续说话时，只需重新编码最后的 8 秒。
 - 语音轮次就是一个提示，其中的 `<|audio|>` 位置填入 ear 的输出行，每 160 ms 一行。询问一轮是否结束，是一个只有提示的请求，答案从最后的
   logits 读出，因此它会与引擎正在做的其他工作合批。
 - `SophonSpeaker` 按轮推进。每一轮把所有有文本可读的回复各推进一个 80 ms 的帧：talker 的一步、预测器的 15 个编码、编解码器。thinker 写作
   期间，它的步骤与这些轮次交替使用设备，所以回复能边写边说，多个对话也共用每一轮。
 - 服务端口打开并空闲 2 秒之后，服务会构建 ear 与 talker 的程序，这样第一个对话就不必等待。
 
-源码：`TensorSharp.Models/Models/Qwen3/` 中的 `Qwen3Model.cs`、`Qwen3Model.Audio.cs`、`Qwen3Model.Speech.cs` 与
-`Qwen3Model.Turns.cs`；对话逻辑在 `TensorSharp.Chat/Realtime/`；协议在 `TensorSharp.Server/ProtocolAdapters/OpenAIRealtime*.cs`。
+源码：`TensorSharp.Models/Models/Qwen3/` 中的 `Qwen3Model.cs` 与 `Qwen3Model.Sophon.cs`；ear、talker 与关于一轮是否结束的询问在
+`TensorSharp.Models/Models/Sophon/`；对话逻辑在 `TensorSharp.Chat/Realtime/`；协议在 `TensorSharp.Server/ProtocolAdapters/OpenAIRealtime*.cs`。
 测试：`Sophon*Tests`、`Realtime*Tests`、`OpenAIRealtimeProtocolTests` 与 `LiveReplyTests`。得出上面各表的探针在 `eng/sophon/`；
 `eng/validation/MeaiRealtimeProbe` 用 Microsoft.Extensions.AI 的客户端测试一个运行中的服务。
 

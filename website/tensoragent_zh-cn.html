@@ -85,8 +85,8 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
   <p>推理在本机运行。首次下载模型需要联网；必要文件齐全后，普通聊天可以离线使用。<strong>允许访问网络</strong>控制模型运行的代码与软件包安装，不会阻止应用下载你主动请求的模型。</p>
 
   <h3 id="catalog">浏览模型目录</h3>
-  <p>使用<strong>全部、兼容、已下载</strong>按设备和下载状态筛选模型。也可按名称、家族、量化或输入类型搜索。<code>main</code> 有 46 个条目，v2026.12.09 安装包有 44 个，具体模型有所不同。</p>
-  <p>在 <code>main</code> 中，<a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5 30B</a> 是独立的 32 GB 档条目。纯文本只需主权重，图像与视频输入需选装投影器，投机解码可选装 DFlash 2 草稿模型。实验性的 <a href="models-text_zh-cn.html#sophon-realtime">Sophon-Realtime 4B Flash</a> 能听、能说中文和英文，属于 24 GB 档。<a href="models-text_zh-cn.html#mistral5">Mistral 5 Nano</a> 读取文本与图像，属于 48 GB 档，DFlash2 草稿模型可选装。实验性的 <a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash 1214</a> 属于 512 GB 档，替换了两个旧的 DeepSeek 条目。以上几项都需要使用晚于 v2026.12.09 的构建。</p>
+  <p>使用<strong>全部、兼容、已下载</strong>按设备和下载状态筛选模型。也可按名称、家族、量化或输入类型搜索。<code>main</code> 有 47 个条目，v2026.12.09 安装包有 44 个，具体模型有所不同。</p>
+  <p>在 <code>main</code> 中，<a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5 30B</a> 是独立的 32 GB 档条目。纯文本只需主权重，图像与视频输入需选装投影器，投机解码可选装 DFlash 2 草稿模型。实验性的 <a href="models-text_zh-cn.html#sophon-realtime">Sophon-Realtime 4B Flash</a> 能听、能说中文和英文，属于 24 GB 档；更大的后继型号 <a href="models-text_zh-cn.html#sophon-realtime-v2">v2 29B</a> 同样为实验性，边想边说，属于 48 GB 档。<a href="models-text_zh-cn.html#mistral5">Mistral 5 Nano</a> 读取文本与图像，属于 48 GB 档，DFlash2 草稿模型可选装。实验性的 <a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash 1214</a> 属于 512 GB 档，替换了两个旧的 DeepSeek 条目。以上几项都需要使用晚于 v2026.12.09 的构建。</p>
   <p><strong>Qwen4 35B-A3B</strong>（<code>UD-Q4_K_XL</code>）列在 48 GB 档位：两个权重分片共 36.24 GB，其中 11.5 GB n-gram 表从 SSD 按需读取；可选的 <code>mmproj-F16.gguf</code> 增加图像输入。当前源码让该模型的缓存按需增长，声明窗口为 1,048,576 token，实际可用长度受设备内存限制。目录还提供可选的 DFlash2 草稿模型；未安装时，应用可使用 n-gram 推测。CLI/服务端可用 <code>--spec</code> 开启内嵌 MTP。已记录 M5 Pro 上七项聊天/思考/shell/图像场景通过，其他设备仍需按<a href="models-text_zh-cn.html#qwen4">模型卡的验证范围</a>判断。</p>
   <h3 id="steering">生成时引导回答</h3>
   <p>回答尚未完成时，可在输入框输入并发送新的指令。当前生成会中断，已经产生的回答保留在聊天中，然后按新指令生成；宿主先等待旧生成清理完成。输入框为空时，发送按钮显示<strong>停止</strong>；有新内容时显示引导操作。引导不能撤销已经执行的工具动作。</p>

@@ -1351,16 +1351,16 @@ user's microphone; the server finds where the user's turns begin and end, answer
 when the user talks over it. OpenAI's SDKs and Microsoft.Extensions.AI's `IRealtimeClient` /
 `IRealtimeClientSession` connect to it with only the endpoint changed.
 
-The model has to hear speech, so its audio encoder must be loaded. Two presets also speak:
+The model has to hear speech, so its audio encoder must be loaded. Three models also speak:
 
-| | [Sophon-Realtime-4B-Flash](../docs/models/sophon-realtime.md) | [LFM3-Omni-2B](../docs/models/lfm3.md#live-conversations) |
-|---|---|---|
-| Config | [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json) | [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json) |
-| Good for | live conversation in Chinese and English | a small model that also takes images and calls functions |
-| End of a turn | the model judges it from the user's voice | 0.5 s of silence |
-| Speaks | Chinese, English | 18 languages |
-| Writes down what the user said | no | yes |
-| Functions | weak | yes, with English instructions or none |
+| | [Sophon-Realtime-4B-Flash](../docs/models/sophon-realtime.md) | [Sophon-Realtime v2 29B](../docs/models/sophon-realtime-v2.md) | [LFM3-Omni-2B](../docs/models/lfm3.md#live-conversations) |
+|---|---|---|---|
+| Config | [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json) | [`sophon-realtime-v2-29b-q4.json`](../config/sophon-realtime-v2-29b-q4.json) | [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json) |
+| Good for | live conversation in Chinese and English | the same, and questions that need thought: it thinks while it speaks | a small model that also takes images and calls functions |
+| End of a turn | the model judges it from the user's voice | the same | 0.5 s of silence |
+| Speaks | Chinese, English | Chinese, English | 18 languages |
+| Writes down what the user said | no | no | yes |
+| Functions | weak | yes | yes, with English instructions or none |
 
 `GET /v1/models` lists `"realtime"` among such a model's `capabilities`. A model that hears but does not speak, such as
 Gemma 4 E4B with its mmproj, answers in text: its sessions have `"output_modalities": ["text"]`.
@@ -2134,7 +2134,7 @@ whether the loaded model can:
 "speechOutput": { "available": true, "voices": ["female", "male"], "reason": null }
 ```
 
-`voices` lists the default first (`chelsie`, `brand` on Sophon-Realtime); `reason`
+`voices` lists the default first (`chelsie`, `brand` on Sophon-Realtime-4B-Flash; `chelsie` on v2); `reason`
 says why not when `available` is false (a model without speech output, or one
 loaded without its speech decoder).
 Ask for a spoken reply with `speech`: `true` (the default voice), or
