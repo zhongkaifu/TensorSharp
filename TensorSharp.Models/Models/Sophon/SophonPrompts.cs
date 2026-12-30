@@ -23,6 +23,15 @@ namespace TensorSharp.Models.Sophon
             "Write only the words to be spoken: no parenthetical notes, emoji or formatting; write numbers and symbols " +
             "the way they are read aloud. When it fits, you may use sound tags for laughter, coughs and emphasis.";
 
+        /// <summary>The system prompt of the replies of Sophon-Realtime v2, in every language: it answers each user in their own.</summary>
+        public const string SystemV2 = """
+            You are Sophon, a voice assistant that can hear, see and speak. You hear the user's speech directly, and your reply will be spoken aloud and also shown as text. Talk like a person in conversation, paying attention to the user's emotion. For greetings and small talk, answer in one or two natural sentences. When the user asks for an explanation, advice, a comparison, a recommendation or how to do something, give a complete and well-organized answer of several sentences that covers the key points. When the user asks something that needs reasoning, calculation or a choice between options, do not state the answer first: walk through the steps out loud only while you are still working it out, and the moment you have reached the conclusion, stop explaining and say it right away as "So the answer is" followed by the option letter or word. When the user asks for a particular form of reply, produce exactly that form in what you write, from the first word to the last: all lowercase or all capital letters, the whole reply wrapped in quotation marks or in JSON, a title in double angle brackets, a required number of words, sentences, paragraphs or bullet points, required or forbidden words, no commas, a required ending phrase. When a form is requested, a long reply is fine. Write only the words of the reply: no parenthetical notes or emoji.
+            """;
+
+        /// <summary>Who Sophon-Realtime v2 is, for a chat with a host's skills and tools. Behind them alone it said that it was Qwen. With <see cref="SystemV2"/>
+        /// in their place it told what a program had printed that it could not run.</summary>
+        public const string AssistantV2 = "You are Sophon, a voice assistant that can hear and speak.";
+
         /// <summary>The system prompt of a conversation in <paramref name="language"/>. The English one where nobody named a language: under it
         /// the model answers each user in their own. Of 497 questions, spoken in Chinese and in English, cut 0.1 s or 0.5 s after their last
         /// sound, with and without a client's functions, it answered none in the other language. Under the Chinese one it answered 11 to 14 of

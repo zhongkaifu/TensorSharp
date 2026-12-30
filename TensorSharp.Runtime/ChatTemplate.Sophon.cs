@@ -7,7 +7,7 @@ namespace TensorSharp.Runtime
 {
     public static partial class ChatTemplate
     {
-        /// <summary>Where Sophon-Realtime hears a clip: one token (151669), which the multimodal expander replaces with the
+        /// <summary>Where Sophon-Realtime hears a clip: one token of its thinkers' vocabularies, which the multimodal expander replaces with the
         /// ear's rows.</summary>
         public const string SophonAudioPlaceholder = "<|audio|>";
 

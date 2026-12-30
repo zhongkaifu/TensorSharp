@@ -123,6 +123,26 @@ public sealed class SophonSpeechTextTests
         Assert.All(Segments(string.Concat(Enumerable.Repeat("- ", 700)) + "好。"), s => Assert.InRange(s.Length, 1, 600));
     }
 
+    /// <summary>v2's talker says 150 characters in one go: the segment ends with the clause.</summary>
+    [Fact]
+    public void AShortWindedTalkerIsCutAtItsClauses()
+    {
+        string clause = "这是一个很长的句子，";
+        Assert.Equal(new[] { 150, 50 }, Segments(string.Concat(Enumerable.Repeat(clause, 20)), segments: SophonSegments.V2).Select(s => s.Length));
+        // "1,000" and "3.5" end nothing; a comma with a space after it does.
+        string words = new string('a', 149) + " 1,000 or 3.5 of them, and no more.";
+        Assert.Equal(new[] { words[..(words.IndexOf("them,", StringComparison.Ordinal) + 5)], "and no more." }, Segments(words, segments: SophonSegments.V2));
+        // Without any end near, twice as far.
+        Assert.Equal(new[] { 300, 100 }, Segments(new string('天', 400), segments: SophonSegments.V2).Select(s => s.Length));
+
+        var rng = new Random(5);
+        string text = string.Concat(Enumerable.Range(0, 80).Select(i => i % 7 == 0 ? "It costs 1,000 now. " : i % 3 == 0 ? "hello world, " : Sentence));
+        string[] whole = Segments(text, segments: SophonSegments.V2);
+        Assert.Equal(whole, Segments(text, () => rng.Next(1, 9), SophonSegments.V2));
+        Assert.Equal(whole, Segments(text, () => 1, SophonSegments.V2));
+        Assert.All(whole.SkipLast(1), s => Assert.InRange(s.Length, 150, 175));
+    }
+
     /// <summary>Marks that lead nowhere cost no more than other text: a long one is cleaned in one pass.</summary>
     [Fact]
     public void ALongTextFullOfMarksIsSpoken()
@@ -209,16 +229,16 @@ public sealed class SophonSpeechTextTests
 
     /// <summary>The segments a text is spoken in, given out whole, or in pieces of the lengths <paramref name="piece"/> says while
     /// the talker takes what is ready.</summary>
-    private static string[] Segments(string text, Func<int> piece = null)
+    private static string[] Segments(string text, Func<int> piece = null, SophonSegments segments = null)
     {
-        var speech = new SophonSpeechText(Encode, Decode);
-        var segments = new List<string>();
+        var speech = new SophonSpeechText(Encode, Decode, segments);
+        var cut = new List<string>();
         void Take()
         {
             speech.Update();
             while (speech.SegmentEnded && speech.Tokens.Count > 0)
             {
-                segments.Add(Decode(speech.Tokens.ToList()));
+                cut.Add(Decode(speech.Tokens.ToList()));
                 speech.NextSegment();
             }
         }
@@ -229,12 +249,12 @@ public sealed class SophonSpeechTextTests
             int had = speech.Tokens.Count;
             string before = Decode(speech.Tokens.ToList());
             Take();
-            if (speech.Tokens.Count >= had && !speech.SegmentEnded && segments.Count == 0) Assert.StartsWith(before, Decode(speech.Tokens.ToList()), StringComparison.Ordinal);
+            if (speech.Tokens.Count >= had && !speech.SegmentEnded && cut.Count == 0) Assert.StartsWith(before, Decode(speech.Tokens.ToList()), StringComparison.Ordinal);
         }
         speech.Complete();
         Take();
         Assert.True(speech.Finished);
-        return segments.ToArray();
+        return cut.ToArray();
     }
 
     /// <summary>The project's prompts are for a conversation whose language is known. Under the English one the model answers each user in

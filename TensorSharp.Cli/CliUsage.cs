@@ -322,7 +322,7 @@ namespace TensorSharp.Cli
                     "- for the Gemma 4 family - a HuggingFace .safetensors shard holding the vision tower, for " +
                     "checkpoints published without an mmproj (diffusiongemma-26B-A4B-it); a shard is never " +
                     "auto-detected, so name it here. Sophon-Realtime's is its ear (ear/ear.safetensors); it speaks " +
-                    "with the talker/ and voices/ folders beside that one. 'none' loads no projector and skips " +
+                    "with the talker/ folder beside that one and, for the 4B, voices/. 'none' loads no projector and skips " +
                     "the lookup below. " +
                     "Default: when --image, --audio or --video is given, looked up next to the model by the " +
                     "architecture's own file names - Gemma 4: gemma-4-mmproj-F16.gguf; Qwen 3.5 family: " +
@@ -375,8 +375,8 @@ namespace TensorSharp.Cli
                     "--speech-temperature 0.6"),
                 new OptionHelp("--voice <name>",
                     "Voice of the speech: a Kokoro voice (zf_xiaoxiao, af_heart, ...), female / male for LFM3-Omni " +
-                    "(the voice is named in the system prompt), or chelsie / brand for Sophon-Realtime (the files of its " +
-                    "voices/ folder). Case does not matter. Default: the model's first (LFM3-Omni: female; " +
+                    "(the voice is named in the system prompt), or chelsie / brand for Sophon-Realtime-4B-Flash (the files of its " +
+                    "voices/ folder) and chelsie for v2. Case does not matter. Default: the model's first (LFM3-Omni: female; " +
                     "Sophon-Realtime: chelsie).",
                     "--voice male"),
                 new OptionHelp("--language <code>",

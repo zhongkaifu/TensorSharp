@@ -90,6 +90,7 @@ internal sealed class CliInferenceSession : IDisposable
             StepDriver = stepDriver,
             // No --max-tokens: bounded by the window only, its K/V reserved as it generates.
             OpenEndedGeneration = maxTokens >= UnboundedMaxTokens,
+            SuppressedTokens = TensorSharp.Server.ChatGenerationPipeline.NeverClosesAgain(_model, _model.Tokenizer, prompt),
         };
 
         // One chat span and the request metrics per call, recorded the way the server's

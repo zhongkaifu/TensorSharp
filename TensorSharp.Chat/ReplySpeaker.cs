@@ -249,6 +249,10 @@ namespace TensorSharp.Server
             try { _cancel.Cancel(); } catch (ObjectDisposedException) { /* already disposed */ }
         }
 
+        /// <summary>A speech decoder has made all it can of the text so far (<see cref="ISpokenText.IsWaiting"/>). Speech that is made piece
+        /// by piece does not tell: false.</summary>
+        public bool IsWaiting => _speech?.IsWaiting == true;
+
         /// <summary>A task that completes when audio can be read or the speech has ended (one at a time, so a caller that
         /// waits for it beside something else never piles up waits).</summary>
         public Task WhenAudioOrEnd()

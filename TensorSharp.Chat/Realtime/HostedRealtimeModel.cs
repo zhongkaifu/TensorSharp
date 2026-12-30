@@ -78,10 +78,19 @@ namespace TensorSharp.Server.Realtime
         public string? LanguageOf(string? text)
             => string.IsNullOrWhiteSpace(text) ? null : _converser?.SpeechLanguageOf(text, null) ?? (text.Any(char.IsLetter) ? "en" : null);
 
-        public Task<SpokenTurnState> JudgeTurnAsync(string clip, string? language, string? lastReply, CancellationToken cancellationToken)
+        public Task<SpokenTurnState> JudgeTurnAsync(string clip, string? language, string? lastReply, RealtimeReplyRequest? within, CancellationToken cancellationToken)
         {
             RequireModel();
-            return _service.JudgeSpokenTurnAsync(clip, language, lastReply, cancellationToken);
+            return within != null ? _service.JudgeSpokenTurnAsync(_session, WithSpokenPrompt(within), clip, cancellationToken)
+                : _service.JudgeSpokenTurnAsync(clip, language, lastReply, cancellationToken);
+        }
+
+        public bool ReadsAhead => (_model as ISpokenThoughtModel)?.SpokenThought != null;
+
+        public Task ReadAheadAsync(RealtimeReplyRequest conversation, CancellationToken cancellationToken)
+        {
+            RequireModel();
+            return _service.ReadAheadAsync(_session, conversation with { History = WithSpokenPrompt(conversation) }, cancellationToken);
         }
 
         public IAsyncEnumerable<ChatStreamUpdate> ReplyAsync(RealtimeReplyRequest request, CancellationToken cancellationToken)
@@ -109,7 +118,7 @@ namespace TensorSharp.Server.Realtime
 
         private IAsyncEnumerable<ChatStreamUpdate> Reply(RealtimeReplyRequest request, CancellationToken cancellationToken)
         {
-            if (_converser != null) request = request with { History = WithSpokenPrompt(request) };
+            request = request with { History = WithSpokenPrompt(request) };
             return _service.LiveReplyStreamAsync(_session, request, _hosting.ResolveMaxTokens(request.MaxTokens),
                 request.Sampling ?? _hosting.SamplingDefaultsFor(_model).Values.Clone(), cancellationToken);
         }
@@ -289,7 +298,7 @@ namespace TensorSharp.Server.Realtime
         public ValueTask DisposeAsync()
         {
             _ending.Cancel();
-            _service.DisposeSession(_session);
+            _service.EndConversation(_session);
             return ValueTask.CompletedTask;
         }
 
@@ -303,6 +312,7 @@ namespace TensorSharp.Server.Realtime
         /// client's functions.</summary>
         private List<ChatMessage> WithSpokenPrompt(RealtimeReplyRequest request)
         {
+            if (_converser == null) return request.History;
             // Not the language the conversation seems to be in: the user may change it, and with another prompt the model would
             // have to read the whole conversation anew.
             string? language = request.Language;

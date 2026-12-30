@@ -21,12 +21,14 @@ namespace TensorSharp.Models
             // the host.
             Factory = c => new Qwen35RuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath,
                 c.GivenSpeculation),
-            ProjectorFileHints = new[]
-            {
+            // The last ones are Sophon-Realtime v2's ear, for its thinker: another model's pictures come first.
+            ProjectorFileHints =
+            [
                 "Qwen3.5-mmproj-F16.gguf",
                 "Ternary-Bonsai-2-27B-mmproj-BF16.gguf",
                 "Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
-            },
+                .. Sophon.SophonCompanion.ProjectorFileHints,
+            ],
             // A multi-node --layer-split runs on the shared decoder runtime: each node loads only its layers, and its
             // stages may be --tp groups of their own size (nodes of different shapes).
             SupportsDistributedLayerSplit = true,

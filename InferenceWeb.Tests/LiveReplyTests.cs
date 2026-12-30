@@ -38,7 +38,7 @@ public sealed class LiveReplyTests : IDisposable
     // ================================================================ on the pipeline
 
     /// <summary>Writes a script after the prompt's '»', from wherever it is, and its speech decoder says what it is given.</summary>
-    private sealed class ScriptedSpeaker : ModelBase, ISpeechOutputModel
+    private sealed class ScriptedSpeaker : ModelBase, ISpeechOutputModel, ISpokenThoughtModel
     {
         private readonly StringBuilder _fed = new();
 
@@ -52,6 +52,9 @@ public sealed class LiveReplyTests : IDisposable
         public bool Loaded { get; init; } = true;
         /// <summary>It has a prompt for spoken conversations.</summary>
         public bool Prompted { get; init; }
+        /// <summary>Its vocabulary has the marks of reasoning.</summary>
+        public bool Reasons { init => Tokenizer = new CharTokenizer(value); }
+        public SpokenThoughtPolicy SpokenThought { get; init; }
         public ConcurrentQueue<string> Prompts { get; } = new();
         public List<SpeechReplyOptions> Asked { get; } = new();
         public List<SpokenScript> Spoken { get; } = new();
@@ -69,6 +72,7 @@ public sealed class LiveReplyTests : IDisposable
             string text = _fed.ToString(), said = text[(text.LastIndexOf('»') + 1)..];
             if (tokens.Length > 1) Prompts.Enqueue(text);
             var logits = new float[0x10000];
+            logits[CharTokenizer.End] = 5;
             logits[said.Length < Script.Length && Script.StartsWith(said, StringComparison.Ordinal) ? Script[said.Length] : CharTokenizer.End] = 10;
             return logits;
         }
@@ -121,19 +125,27 @@ public sealed class LiveReplyTests : IDisposable
         public void Retract(string text) { lock (_text) _text.Append("<-").Append(text); }
         public void EndPassage() { lock (_text) _text.Append('|'); }
         public void Complete() => _audio.Writer.TryComplete();
+        public bool IsWaiting => true;
         public void Dispose() => _audio.Writer.TryComplete();
     }
 
-    private sealed class CharTokenizer : ITokenizer
+    private sealed class CharTokenizer(bool reasons = false) : ITokenizer
     {
         public const int End = 1;
+        public const char Open = '\u0002', Close = '\u0003';
 
-        public string[] Vocab { get; } = Enumerable.Range(0, 0x10000).Select(i => i == End ? "<|im_end|>" : ((char)i).ToString()).ToArray();
+        public string[] Vocab { get; } = Enumerable.Range(0, 0x10000).Select(i => i switch
+        {
+            End => "<|im_end|>",
+            Open when reasons => "<think>",
+            Close when reasons => "</think>",
+            _ => ((char)i).ToString(),
+        }).ToArray();
         public int VocabSize => 0x10000;
         public int BosTokenId => -1;
         public int[] EosTokenIds => new[] { End };
         public bool IsEos(int id) => id == End;
-        public int LookupToken(string token) => -1;
+        public int LookupToken(string token) => reasons && token is "<think>" or "</think>" ? Array.IndexOf(Vocab, token) : -1;
         public List<int> Encode(string text, bool addSpecial = true) => text.Select(c => (int)c).ToList();
         public string Decode(List<int> tokens) => string.Concat(tokens.Select(id => Vocab[id]));
         public void AppendTokenBytes(int token, List<byte> bytes) => bytes.AddRange(Encoding.UTF8.GetBytes(Vocab[token]));
@@ -147,12 +159,16 @@ public sealed class LiveReplyTests : IDisposable
     }
 
     private async Task<(ScriptedSpeaker Model, List<ChatStreamUpdate> Updates)> Reply(RealtimeReplyRequest request, string script, string architecture = "qwen3", bool speaks = true,
-        string template = null, SpeechReplyOptions spoken = null, Func<string, CancellationToken, Task<string>> languageOf = null, ILogger log = null)
+        string template = null, SpeechReplyOptions spoken = null, Func<string, CancellationToken, Task<string>> languageOf = null, ILogger log = null,
+        SpokenThoughtPolicy thought = null)
     {
         ScriptedSpeaker model = null;
         using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) =>
         {
-            model = new ScriptedSpeaker(path, architecture) { Script = script, Loaded = speaks, Prompted = spoken != null };
+            model = new ScriptedSpeaker(path, architecture)
+            {
+                Script = script, Loaded = speaks, Prompted = spoken != null, SpokenThought = thought, Reasons = template?.Contains(CharTokenizer.Close) == true,
+            };
             model.Config.ChatTemplate = template;
             return model;
         });
@@ -223,11 +239,10 @@ public sealed class LiveReplyTests : IDisposable
     [Fact]
     public async Task ACallIsToldApartAndTheWordsBeforeItAreSaidAtOnce()
     {
-        const string call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
-        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("Weather?"), Speaks = true, Tools = Weather }, "Let me check." + call);
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("Weather?"), Speaks = true, Tools = Weather }, "Let me check." + WeatherCall);
         Assert.StartsWith("[get_weather]", Assert.Single(model.Prompts));
         Assert.Equal("Let me check.", Words(updates));
-        Assert.Equal("Let me check.|", Assert.Single(model.Spoken).Text);
+        Assert.Equal("Let me check.||", Assert.Single(model.Spoken).Text);
         ToolCall made = Assert.Single(updates.SelectMany(update => update.ParsedToolCalls ?? new List<ToolCall>()));
         Assert.Equal("get_weather", made.Name);
         Assert.Equal("Paris", made.Arguments["city"].ToString());
@@ -237,6 +252,57 @@ public sealed class LiveReplyTests : IDisposable
 
     /// <summary>A Thinking checkpoint reasons in a conversation too, where nobody asks it to: its prompt opens the block. None of
     /// that is said.</summary>
+    private const string WeatherCall = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+    [Theory]
+    [InlineData("", true, "zh: one moment.|<call>|")]
+    [InlineData("\n", true, "zh: one moment.|<call>|")]
+    [InlineData("Let me see.", true, "Let me see.|<call>|")]
+    [InlineData("", false, "<call>")]
+    public async Task AUserIsToldThatAFunctionIsCalledBeforeTheCallIsWritten(string before, bool speaks, string expected)
+    {
+        var policy = new SpokenThoughtPolicy { CallNotice = language => language + ": one moment." };
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("巴黎的天气怎么样？"), Speaks = speaks, Tools = Weather, LikelyLanguage = "en" },
+            before + WeatherCall, thought: policy);
+        var told = new StringBuilder();
+        foreach (ChatStreamUpdate update in updates.Where(update => !update.Done && update.Audio == null))
+            told.Append(update.ParsedToolCalls is { Count: > 0 } ? "<call>" : update.Piece?.Trim('\n'));
+        Assert.Equal(expected.Replace("|", ""), told.ToString());
+        // The passage ends with the words, not with the call.
+        if (speaks) Assert.Equal(expected.Replace("<call>", ""), Assert.Single(model.Spoken).Text.Trim('\n'));
+        Assert.Single(updates.SelectMany(update => update.ParsedToolCalls ?? new List<ToolCall>()));
+    }
+
+    [Fact]
+    public async Task TheUserIsToldOnceAndInTheirLanguage()
+    {
+        var asked = new List<string>();
+        Task<string> Heard(string clip, CancellationToken _)
+        {
+            asked.Add(clip);
+            return clip switch { "deutsch" => Task.FromResult("de"), "noise" => Task.FromResult<string>(null), _ => throw new InvalidOperationException("the engine is gone") };
+        }
+        Task<string> Notice(RealtimeReplyRequest request)
+            => ChatGenerationPipeline.CallNoticeAsync(request, language => language, Heard, NullLogger.Instance, CancellationToken.None);
+        RealtimeReplyRequest Spoken(string clip) => new() { History = new() { new() { Role = "user", Content = "", AudioPaths = new() { clip } } }, LikelyLanguage = "fr" };
+
+        Assert.Equal("de", await Notice(Spoken("deutsch")));
+        Assert.Equal("fr", await Notice(Spoken("noise")));
+        Assert.Equal("en", await Notice(Spoken("noise") with { LikelyLanguage = null }));
+        Assert.Null(await Notice(Spoken("broken")));
+        Assert.Equal(4, asked.Count);
+        // Nobody asks what is known.
+        Assert.Equal("ja", await Notice(Spoken("broken") with { Language = "ja" }));
+        Assert.Equal("zh", await Notice(new RealtimeReplyRequest { History = Ask("今天天气怎么样？"), LikelyLanguage = "fr" }));
+        // The user has heard it: before the call whose result is answered now, or in the words the reply goes on from.
+        RealtimeReplyRequest results = Spoken("deutsch");
+        results.History.Add(new ChatMessage { Role = "assistant", Content = "Einen Moment." });
+        results.History.Add(new ChatMessage { Role = "tool", Content = "17 degrees" });
+        Assert.Null(await Notice(results));
+        Assert.Null(await Notice(Spoken("deutsch") with { Said = "Ja," }));
+        Assert.Equal(4, asked.Count);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -248,6 +314,30 @@ public sealed class LiveReplyTests : IDisposable
         Assert.Equal("Hi there.", Words(updates));
         if (speaks) Assert.Equal("Hi there.", Assert.Single(model.Spoken).Text);
         Assert.Equal("eos", updates[^1].FinishReason);
+    }
+
+    /// <summary>A model that reasons while it speaks writes replies from inside its reasoning as well, and may take for one of those a reply whose
+    /// prompt has closed it: it gives its answer, closes the reasoning and gives the answer again.</summary>
+    [Theory]
+    [InlineData(true, "It is blue.")]
+    [InlineData(false, "It is blue.</think>It is blue.")]
+    public async Task ReasoningThatIsClosedIsNotClosedAgain(bool reasonsWhileItSpeaks, string said)
+    {
+        string closed = $"{CharTokenizer.Open}\n\n{CharTokenizer.Close}";
+        string template = "{%- for message in messages %}{{- message.role + ':' + message.content + ';' }}{%- endfor %}{{- '»" + closed.Replace("\n", "\\n") + "' }}";
+        var policy = new SpokenThoughtPolicy { Opening = "<think>\n", ClosingToken = "</think>" };
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("Why?") }, closed + "It is blue." + CharTokenizer.Close + "It is blue.", "qwen35",
+            template: template, spoken: new SpeechReplyOptions(), thought: reasonsWhileItSpeaks ? policy : null);
+        Assert.EndsWith("»" + closed, Assert.Single(model.Prompts));
+        Assert.Equal(said, Words(updates));
+        Assert.Equal("eos", updates[^1].FinishReason);
+        if (!reasonsWhileItSpeaks) return;
+        Assert.Equal(said, Assert.Single(model.Spoken).Text);
+        // Whatever words a host has put after it. A prompt that opens the reasoning lets the model close it.
+        IReadOnlyList<int> Never(string prompt) => ChatGenerationPipeline.NeverClosesAgain(model, model.Tokenizer, model.Tokenizer.Encode(prompt));
+        Assert.Equal(new[] { (int)CharTokenizer.Close }, Never(closed + "So the answer is"));
+        Assert.Null(Never(closed + "Hi." + CharTokenizer.Open + "\n"));
+        Assert.Null(Never("Hi."));
     }
 
     [Fact]

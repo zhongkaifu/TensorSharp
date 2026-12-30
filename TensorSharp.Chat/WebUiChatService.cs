@@ -3349,18 +3349,19 @@ namespace TensorSharp.Chat
             workspace ??= workspaceLease?.Workspace;
 
             // A model made for spoken conversations was tuned with a prompt of its own, which the pages do not give it. Behind the
-            // skills and tools alone, 6,000 tokens of English, Sophon-Realtime answered every second Chinese question in English
-            // and gave another model's name as its own. With the prompt it does neither, but it calls no tool either, so it gets
-            // the prompt in their place, unless the chat asks for some or holds a file that only a tool can open. The same for
-            // spoken and typed turns, as everything here.
+            // skills and tools alone, 6,000 tokens of English, Sophon-Realtime-4B-Flash answered every second Chinese question in
+            // English and gave another model's name as its own. With the prompt it does neither, but it calls no tool either, so it
+            // gets the prompt in their place, unless the chat asks for some or holds a file that only a tool can open. The 29B needs
+            // only its name before them, and has the prompt where the host has none to offer. The same for spoken and typed turns, as
+            // everything here.
             bool wantsTools = SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery)
                 || _options.DefaultSkills.Count > 0 || uiTools is { Count: > 0 } || body.TryGetProperty("studio", out _)
                 || codeInputFiles.Any(file => UploadContentPolicy.Classify(Path.GetExtension(file.SourcePath)) is "document" or "image");
             List<ChatMessage> sent = messages;
-            string spokenPrompt = wantsTools ? null : ChatGenerationPipeline.SpokenSystemPrompt(sent, _svc.SpeechOutputModel, speech?.Language);
-            if (spokenPrompt != null) messages = ChatGenerationPipeline.AsSpokenConversation(sent, _svc.SpeechOutputModel, speech?.Language);
+            string spokenPrompt = ChatGenerationPipeline.SpokenSystemPrompt(sent, _svc.SpeechOutputModel, speech?.Language);
+            string assistantPrompt = spokenPrompt == null ? null : _svc.SpeechOutputModel.AssistantSystemPrompt;
             IReadOnlyList<string> unknownSkills = Array.Empty<string>();
-            var skillPlan = spokenPrompt != null ? null : SkillRequestPlan.Create(
+            var skillPlan = spokenPrompt != null && assistantPrompt == null && !wantsTools ? null : SkillRequestPlan.Create(
                 _skills, requestedSkills, requestedDiscovery, uiTools,
                 _svc.Architecture, _svc.ContextTokens, _options, out unknownSkills, codeRunner: _codeRunner,
                 codeInputFiles: codeInputFiles,
@@ -3370,6 +3371,9 @@ namespace TensorSharp.Chat
                 multiAgent: SkillSelectionParser.ParseMultiAgent(body),
                 mcpServers: SkillSelectionParser.ParseMcpServers(body), knowledge: knowledge,
                 studio: TensorSharp.Chat.Studio.StudioChatScope.Create(Studio, _svc, body, _options.UploadDirectory));
+            if (skillPlan != null || wantsTools) spokenPrompt = null;
+            if (spokenPrompt != null) messages = ChatGenerationPipeline.AsSpokenConversation(sent, _svc.SpeechOutputModel, speech?.Language);
+            else if (assistantPrompt != null) messages = ChatGenerationPipeline.WithSystemPrompt(sent, assistantPrompt);
 
             if (unknownSkills.Count > 0)
             {

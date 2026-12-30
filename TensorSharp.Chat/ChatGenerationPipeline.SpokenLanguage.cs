@@ -31,6 +31,8 @@ namespace TensorSharp.Server
         internal static async Task<string?> LanguageNoteAsync(List<ChatMessage> history, string? lastReply, string? lastNote, ISpeechOutputModel speaker,
             Func<string, CancellationToken, Task<string?>> languageOf, ILogger logger, CancellationToken cancellationToken)
         {
+            // A model that follows its user by itself is not asked what it hears.
+            if (string.IsNullOrEmpty(speaker.LanguageChangeNote("en")) && string.IsNullOrEmpty(speaker.LanguageChangeNote("zh"))) return null;
             int asked = history.FindLastIndex(message => message?.Role == "user");
             if (asked < 0 || history[asked].AudioPaths is not { Count: > 0 } clips || SpokenLanguage.Of(history[asked].Content) != null) return null;
             lastReply ??= SpokenLanguage.Telling(history.Take(asked).Reverse().Where(message => message?.Role == "assistant").Select(message => message.Content));

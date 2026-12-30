@@ -75,6 +75,9 @@ namespace TensorSharp.Server.Realtime
 
             public int? MaxOutputTokens { get; init; }
 
+            /// <summary>What the model was asked for.</summary>
+            public RealtimeReplyRequest Request { get; init; }
+
             /// <summary>The turn of the user's that it answers by itself, or null.</summary>
             public Entry Question { get; set; }
 
@@ -94,6 +97,9 @@ namespace TensorSharp.Server.Realtime
             public bool Held { get; set; }
 
             public List<ChatStreamUpdate> Kept { get; } = new();
+
+            /// <summary>Tells the model that it is given.</summary>
+            public TaskCompletionSource Released { get; init; }
 
             /// <summary>What stops it; null once nothing more comes.</summary>
             public CancellationTokenSource Stop { get; set; }
@@ -223,33 +229,15 @@ namespace TensorSharp.Server.Realtime
         /// <param name="held">The client is not told of it yet; its question is not in the conversation.</param>
         private Response Begin(Waiting next, bool held)
         {
-            RealtimeSessionOptions session = _options;
             RealtimeResponseOptions asked = next.Asked;
             Entry question = next.Question;
-            bool speaks = asked.Speaks ?? session.Speaks;
-            RealtimeAudioEncoding encoding = asked.OutputEncoding ?? session.OutputEncoding;
-            IReadOnlyList<ToolFunction> tools = asked.Tools ?? session.Tools;
-            string choice = asked.ToolChoice ?? session.ToolChoice;
+            RealtimeAudioEncoding encoding = asked.OutputEncoding ?? _options.OutputEncoding;
             if (asked.InConversation && asked.Input == null) ForgetOldTurns(question);
             // An item the client names is given, whether the model would see it by itself or not.
             IEnumerable<Entry> seen = _entries.Where(entry => !entry.Hidden), answered = asked.Input != null ? asked.Input.Select(Given) : held ? seen.Append(question) : seen;
-            var request = new RealtimeReplyRequest
-            {
-                History = Conversation(answered, asked.Instructions ?? session.Instructions),
-                LastReply = asked.Input == null ? SpokenLanguage.Telling(Said()) : null,
-                Said = next.Said,
-                Speaks = speaks,
-                Voice = asked.Voice ?? session.Voice,
-                Language = NamedLanguage,
-                LikelyLanguage = LikelyLanguage,
-                Tools = choice == "none" || tools.Count == 0 ? null : tools.ToList(),
-                ToolChoice = choice,
-                CallsInParallel = session.CallsInParallel,
-                MaxTokens = asked.MaxOutputTokens ?? session.MaxOutputTokens,
-                Sampling = session.Sampling,
-                SpeechTemperature = session.SpeechTemperature,
-                SpeechSeed = session.SpeechSeed,
-            };
+            var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            RealtimeReplyRequest request = RequestFor(asked, answered) with { Said = next.Said, Released = released.Task };
+            bool speaks = request.Speaks;
             var reply = new Response
             {
                 Asked = asked,
@@ -257,6 +245,7 @@ namespace TensorSharp.Server.Realtime
                 Voice = speaks ? request.Voice ?? _model.Voices.FirstOrDefault() : null,
                 Encoding = encoding,
                 MaxOutputTokens = request.MaxTokens,
+                Request = request,
                 Question = question,
                 Heard = next.Heard,
                 Prefix = next.Said ?? "",
@@ -264,6 +253,7 @@ namespace TensorSharp.Server.Realtime
                 GoesOnFrom = next.GoesOnFrom,
                 After = held ? question : _entries.LastOrDefault(),
                 Held = held,
+                Released = released,
                 Stop = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token),
                 Lead = speaks ? new LeadingSilence(_model.SpeechRate) : null,
                 ToWire = speaks ? new StreamingResampler(_model.SpeechRate, encoding.SampleRate()) : null,
@@ -292,8 +282,33 @@ namespace TensorSharp.Server.Realtime
             return reply;
         }
 
+        /// <summary>What the model is asked for: a reply to a conversation.</summary>
+        private RealtimeReplyRequest RequestFor(RealtimeResponseOptions asked, IEnumerable<Entry> conversation)
+        {
+            RealtimeSessionOptions session = _options;
+            IReadOnlyList<ToolFunction> tools = asked.Tools ?? session.Tools;
+            string choice = asked.ToolChoice ?? session.ToolChoice;
+            return new RealtimeReplyRequest
+            {
+                History = Conversation(conversation, asked.Instructions ?? session.Instructions),
+                LastReply = asked.Input == null ? SpokenLanguage.Telling(Said()) : null,
+                Speaks = asked.Speaks ?? session.Speaks,
+                Voice = asked.Voice ?? session.Voice,
+                Language = NamedLanguage,
+                LikelyLanguage = LikelyLanguage,
+                Tools = choice == "none" || tools.Count == 0 ? null : tools.ToList(),
+                ToolChoice = choice,
+                CallsInParallel = session.CallsInParallel,
+                MaxTokens = asked.MaxOutputTokens ?? session.MaxOutputTokens,
+                Sampling = session.Sampling,
+                SpeechTemperature = session.SpeechTemperature,
+                SpeechSeed = session.SpeechSeed,
+            };
+        }
+
         private void Announce(Response reply)
         {
+            reply.Released.TrySetResult();
             if (reply.Asked.InConversation)
             {
                 if (_reply != null) _reply.Heard = null;
@@ -510,6 +525,8 @@ namespace TensorSharp.Server.Realtime
             _spokenLanguage = _model.LanguageOf(reply.Text.ToString()) ?? _spokenLanguage;
             TranscribeWaiting();
             BeginNext();
+            // (What the user cut, changes some more: that is read afterwards. What a function returns comes at once.)
+            if (!userSpoke && !reply.CalledFunction) ReadAhead();
         }
 
         private RealtimeResponse Told(Response reply, RealtimeResponseStatus status) => new()

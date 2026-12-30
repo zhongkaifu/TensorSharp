@@ -299,6 +299,216 @@ public sealed class RealtimeSessionTests
         Assert.Equal(("A joke, then.", "en"), (third.LastReply, third.Language));
     }
 
+    /// <summary>Who speaks in several sentences pauses after a whole one, and goes on: however sure the model is, more silence must tell.</summary>
+    [Fact]
+    public async Task ALongTurnIsOverOnlyAfterMoreSilence()
+    {
+        double lasted = 0;
+        SpokenTurnPolicy policy = ScriptedRealtimeModel.Judge with { LeastSilence = (seconds, _) => (lasted = seconds) >= 1.95 ? 0.7 : 0 };
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { TurnPolicy = policy });
+        await talk.Speak(1.0);
+        await talk.Pause(0.26);
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        await talk.Next<RealtimeSpeechStopped>();
+        await talk.Settle();
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.True(reply.Request.Released.IsCompleted);
+        Assert.InRange(lasted, 0.98, 1.02);
+        reply.Say("Yes.").End();
+        await talk.Next<RealtimeResponseDone>();
+
+        talk.Wait(5);
+        await talk.Speak(2.0);
+        await talk.Pause(0.26);
+        ScriptedRealtimeModel.Reply early = await talk.Model.NextReply();
+        early.Say("Too early.").Speak(0.3);
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        await talk.Noted("is finished with P=0.95");
+        await talk.Pause(0.2);
+        Assert.Single(talk.Told.OfType<RealtimeSpeechStopped>());
+        Assert.False(early.Request.Released.IsCompleted);
+        Assert.InRange(lasted, 1.98, 2.02);
+        // The user goes on: nobody has heard a word, and the next pause is judged anew.
+        await talk.Speak(0.5);
+        Assert.True(early.Stop.IsCancellationRequested);
+        await talk.Pause(0.26);
+        reply = await talk.Model.NextReply();
+        reply.Say("Now.").Speak(0.3).End();
+        (await talk.Model.NextQuestion()).Answer(0.94f);
+        await talk.Noted("is finished with P=0.94");
+        Assert.False(reply.Request.Released.IsCompleted);
+        await talk.Pause(0.5);
+        Assert.Equal(2, talk.Told.OfType<RealtimeSpeechStopped>().Count());
+        Assert.True(reply.Request.Released.IsCompleted);
+        Assert.Equal("Now.", TextOf((await talk.Next<RealtimeResponseDone>()).Response));
+        // Nothing was asked while the end was only waited for.
+        Assert.False(talk.Model.AskedAboutTurn);
+
+        // An answer that comes later than that ends it at once.
+        talk.Wait(5);
+        await talk.Speak(2.0);
+        await talk.Pause(0.8);
+        ScriptedRealtimeModel.Reply late = await talk.Model.NextReply();
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        await talk.Noted("is finished with P=0.95");
+        await talk.Next<RealtimeSpeechStopped>();
+        Assert.True(late.Request.Released.IsCompleted);
+    }
+
+    private static RealtimeTalk AskedWithReply() => new(model: new ScriptedRealtimeModel { TurnPolicy = ScriptedRealtimeModel.Judge with { AsksWithReply = true } });
+
+    /// <summary>A model that reads the conversation once for the question and the reply is asked as soon as the reply is begun. Its answer counts from
+    /// the first check on.</summary>
+    [Fact]
+    public async Task TheFirstQuestionComesWithTheReply()
+    {
+        await using RealtimeTalk talk = AskedWithReply();
+        await talk.Speak(1.0);
+        await talk.Pause(0.14);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        ScriptedRealtimeModel.Question question = await talk.Model.NextQuestion();
+        Assert.Same(reply.Request, question.Within);
+        Assert.InRange(question.Seconds, 1.08, 1.16);
+        question.Answer(0.95f);
+        await talk.Noted("is finished with P=0.95");
+        Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
+        Assert.False(reply.Request.Released.IsCompleted);
+        await talk.Pause(0.1);
+        Assert.InRange(talk.Told.OfType<RealtimeSpeechStopped>().Single().AudioEndMs, 1180, 1240);
+        Assert.True(reply.Request.Released.IsCompleted);
+        reply.Say("Yes.").End();
+        await talk.Next<RealtimeResponseDone>();
+        Assert.False(talk.Model.AskedAboutTurn);
+        // The next turn's stands in the conversation that has this one.
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.14);
+        question = await talk.Model.NextQuestion();
+        Assert.Equal(new[] { "user", "assistant", "user" }, question.Within.History.Select(message => message.Role));
+    }
+
+    /// <summary>What the model was not sure enough of for the first check is enough for a later one; meanwhile it is asked again about more of the
+    /// silence, unless its answers take long.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnAnswerCountsForTheRestOfThePause(bool slowly)
+    {
+        await using RealtimeTalk talk = AskedWithReply();
+        await talk.Speak(1.0);
+        await talk.Pause(0.14);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        ScriptedRealtimeModel.Question question = await talk.Model.NextQuestion();
+        if (slowly) await talk.Pause(0.26);
+        question.Answer(0.4f);
+        await talk.Noted("is finished with P=0.40");
+        await talk.Pause(slowly ? 0.1 : 0.32);
+        Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
+        if (slowly)
+        {
+            Assert.False(talk.Model.AskedAboutTurn);
+        }
+        else
+        {
+            // Two checks have passed: one question about all of the silence, within the same conversation. It is no surer.
+            question = await talk.Model.NextQuestion();
+            Assert.InRange(question.Seconds, 1.38, 1.5);
+            Assert.Same(reply.Request, question.Within);
+            question.Answer(0.35f);
+            await talk.Noted("is finished with P=0.35");
+            Assert.False(talk.Model.AskedAboutTurn);
+        }
+        await talk.Pause(0.4);
+        Assert.InRange(talk.Told.OfType<RealtimeSpeechStopped>().Single().AudioEndMs, 1780, 1840);
+        Assert.True(reply.Request.Released.IsCompleted);
+        Assert.False(reply.Stop.IsCancellationRequested);
+        // A new pause begins without an answer.
+        reply.Say("Yes.").End();
+        await talk.Next<RealtimeResponseDone>();
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await talk.Pause(0.14);
+        (await talk.Model.NextQuestion()).Answer(0.4f);
+        await talk.Noted("is finished with P=0.40");
+        await talk.Speak(0.5);
+        await talk.Pause(0.14);
+        question = await talk.Model.NextQuestion();
+        await talk.Pause(0.9);
+        Assert.Single(talk.Told.OfType<RealtimeSpeechStopped>());
+        Assert.False(question.Stop.IsCancellationRequested);
+    }
+
+    /// <summary>What may only be a hum along to the reply it cut is asked about in the longer question, which can say so.</summary>
+    [Fact]
+    public async Task WhatMayBeAHumIsAskedAboutByItself()
+    {
+        await using RealtimeTalk talk = AskedWithReply();
+        await talk.Speak(1.0);
+        await talk.Pause(0.14);
+        (await talk.Model.NextQuestion()).Answer(0.95f);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        await talk.Noted("is finished with P=0.95");
+        await talk.Pause(0.16);
+        reply.Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(2.54);
+        await talk.Speak(0.36);
+        await talk.Pause(0.16);
+        await talk.Model.NextReply();
+        Assert.False(talk.Model.AskedAboutTurn);
+        await talk.Pause(0.1);
+        ScriptedRealtimeModel.Question question = await talk.Model.NextQuestion();
+        Assert.Null(question.Within);
+        question.Answer(0.1f, backchannel: 0.8f);
+        await talk.Noted("only hummed");
+        // Who goes on for longer than anybody hums has a turn like any other.
+        ScriptedRealtimeModel.Reply rest = await talk.Model.NextReply();
+        rest.Say(", five.").Speak(3);
+        await talk.Next<RealtimeAudioDelta>(e => e.ResponseId != null);
+        await talk.Pause(1.0);
+        await talk.Speak(1.6);
+        await talk.Pause(0.14);
+        Assert.NotNull((await talk.Model.NextQuestion()).Within);
+    }
+
+    /// <summary>What the next turn follows is read before it comes: the prompt, then the conversation after each reply, as the user heard it.</summary>
+    [Fact]
+    public async Task TheConversationIsReadAheadOfTheNextTurn()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "Be brief." }, new ScriptedRealtimeModel { ReadsAhead = true });
+        Assert.Equal(new[] { "system: Be brief." }, await talk.Model.NextReadAhead());
+        talk.Session.Update(options => options with { Voice = "two" });
+        talk.Session.Update(options => options with { Instructions = "Be kind." });
+        Assert.Equal(new[] { "system: Be kind." }, await talk.Model.NextReadAhead());
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.False(talk.Model.AskedToReadAhead);
+        reply.Say(Counting).Speak(4).End();
+        await talk.Next<RealtimeResponseDone>();
+        Assert.Equal(new[] { "system: Be kind.", "user <1.1s>", "assistant: " + Counting }, await talk.Model.NextReadAhead());
+        await talk.Pause(2.54);
+        await talk.Speak(0.8);
+        Assert.Equal(new[] { "system: Be kind.", "user <1.1s>", "assistant: One, two, three, four, five [cut]" }, await talk.Model.NextReadAhead());
+        await talk.Pause(0.6);
+        Assert.Equal(4, (await talk.Model.NextReply()).Heard.Length);
+        Assert.False(talk.Model.AskedToReadAhead);
+    }
+
+    [Fact]
+    public async Task WhatCouldNotBeReadAheadIsReadTheNextTime()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "Be brief." }, new ScriptedRealtimeModel { ReadsAhead = true, FailsToReadAhead = true });
+        Assert.Equal(new[] { "system: Be brief." }, await talk.Model.NextReadAhead());
+        await talk.Noted("could not be read ahead");
+        talk.Model.FailsToReadAhead = false;
+        talk.Session.Update(options => options with { Voice = "two" });
+        Assert.Equal(new[] { "system: Be brief." }, await talk.Model.NextReadAhead());
+        talk.Session.Update(options => options with { Voice = "one" });
+        await talk.Settle();
+        Assert.False(talk.Model.AskedToReadAhead);
+    }
+
     [Fact]
     public async Task SpeakingOnWithdrawsTheQuestion()
     {
@@ -335,6 +545,54 @@ public sealed class RealtimeSessionTests
         Assert.Empty(talk.Told.OfType<RealtimeSpeechStopped>());
         await talk.Pause(0.2);
         Assert.InRange(talk.Told.OfType<RealtimeSpeechStopped>().Single().AudioEndMs, 2180, 2260);
+    }
+
+    /// <summary>Who went on after a pause that had seemed the end of their turn pauses so long again: it must be a longer one the next time.</summary>
+    [Fact]
+    public async Task APauseThatWasNotTheEndMakesTheNextOneLonger()
+    {
+        double mistaken = -1;
+        SpokenTurnPolicy policy = ScriptedRealtimeModel.Judge with { LeastSilence = (_, pause) => 1.5 * (mistaken = pause) };
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { TurnPolicy = policy });
+        async Task Finish(float sure, double pause, int turns)
+        {
+            await talk.Pause(0.26);
+            (await talk.Model.NextQuestion()).Answer(sure);
+            await talk.Noted($"is finished with P={sure:F2}");
+            await talk.Pause(pause - 0.26);
+            Assert.Equal(turns, talk.Told.OfType<RealtimeSpeechStopped>().Count());
+        }
+        await talk.Speak(1.0);
+        await Finish(0.95f, 0.5, turns: 1);
+        Assert.Equal(0, mistaken);
+        await talk.Speak(1.0);
+        await Finish(0.96f, 0.7, turns: 1);
+        Assert.InRange(mistaken, 0.48, 0.52);
+        // It is over now. A third part counts from the longest pause, and an answered turn's pauses do not count for the next.
+        await talk.Pause(0.1);
+        await talk.Settle();
+        Assert.Equal(2, talk.Told.OfType<RealtimeSpeechStopped>().Count());
+        await talk.Speak(1.0);
+        await Finish(0.97f, 1.0, turns: 2);
+        Assert.InRange(mistaken, 0.78, 0.82);
+        await talk.Pause(0.24);
+        await talk.Settle();
+        Assert.Equal(3, talk.Told.OfType<RealtimeSpeechStopped>().Count());
+        for (int part = 1; part < 3; part++) await talk.Model.NextReply();
+        (await talk.Model.NextReply()).Say("I see.").Speak(0.3).End();
+        await talk.Next<RealtimeResponseDone>(done => done.Response.Status == RealtimeResponseStatus.Completed);
+        talk.Wait(5);
+        await talk.Speak(1.0);
+        await Finish(0.98f, 0.3, turns: 4);
+        Assert.Equal(0, mistaken);
+        // Who speaks to the reply, however soon, has not paused.
+        (await talk.Model.NextReply()).Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(1.0);
+        await talk.Speak(1.0);
+        await Finish(0.99f, 0.3, turns: 5);
+        Assert.Equal(0, mistaken);
+        Assert.StartsWith("user <2.", Assert.Single((await talk.Model.NextReply()).Heard.Skip(2)));
     }
 
     [Fact]
@@ -792,6 +1050,32 @@ public sealed class RealtimeSessionTests
         Assert.Equal(new[] { "user <1.1s>", "assistant: One moment. calls weather(city=上海, days=2)", "tool: rain" }, answer.Heard);
         answer.Say("It rains.").End();
         Assert.Equal("It rains.", TextOf((await talk.Next<RealtimeResponseDone>()).Response));
+    }
+
+    /// <summary>The functions are read before the user speaks. What one returns comes at once: nothing is read between a call and the answer.</summary>
+    [Fact]
+    public async Task AConversationWithFunctionsIsReadAheadToo()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions(), new ScriptedRealtimeModel { ReadsAhead = true });
+        Assert.Empty(await talk.Model.NextReadAhead());
+        talk.Session.Update(options => options with { Tools = new[] { new ToolFunction { Name = "weather" } } });
+        Assert.Empty(await talk.Model.NextReadAhead());
+        talk.Session.Update(options => options with { Tools = new[] { new ToolFunction { Name = "time" } } });
+        Assert.Empty(await talk.Model.NextReadAhead());
+        talk.Session.Update(options => options with { Tools = new[] { new ToolFunction { Name = "time", ParametersSchemaJson = "{\"type\": \"object\"}" } } });
+        Assert.Empty(await talk.Model.NextReadAhead());
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        (await talk.Model.NextReply()).Say("One moment.").Speak(0.5).Call("time", new()).End();
+        RealtimeOutputItemDone called = await talk.Next<RealtimeOutputItemDone>(e => e.Item.Kind == RealtimeItemKind.FunctionCall);
+        await talk.Next<RealtimeResponseDone>();
+        await talk.Settle();
+        Assert.False(talk.Model.AskedToReadAhead);
+        talk.Session.CreateItem(new RealtimeItem { Kind = RealtimeItemKind.FunctionCallOutput, CallId = called.Item.CallId, Output = "noon" });
+        talk.Session.CreateResponse(null);
+        (await talk.Model.NextReply()).Say("It is noon.").Speak(0.5).End();
+        await talk.Next<RealtimeResponseDone>();
+        Assert.Equal(new[] { "user <1.1s>", "assistant: One moment. calls time()", "tool: noon", "assistant: It is noon." }, await talk.Model.NextReadAhead());
     }
 
     /// <summary>A client that asks for a reply with each function's result gets one, to all of them.</summary>

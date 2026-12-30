@@ -4,9 +4,11 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
 using System.Collections.Generic;
 
 using TensorSharp.Models.Architecture;
+using TensorSharp.Models.Sophon;
 using TensorSharp.Runtime;
 
 namespace TensorSharp.Models
@@ -31,6 +33,8 @@ namespace TensorSharp.Models
         {
             VisionEncoder?.Dispose();
             VisionEncoder = null;
+            // (Sophon-Realtime's ear has no pictures in it.)
+            if (SophonCompanion.IsCompanion(mmProjPath)) return;
             var tower = new QwenVLVisionTower(mmProjPath, _allocator, _backend);
             tower.SetHostModel(this);
             VisionEncoder = tower;
@@ -44,10 +48,16 @@ namespace TensorSharp.Models
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
             IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
-            => QwenVLMultimodalPrompt.ProcessQwenVLHistory(context, this, VisionEncoder, history, inputTokens);
+        {
+            if (!SophonRealtime.HasClips(history)) return QwenVLMultimodalPrompt.ProcessQwenVLHistory(context, this, VisionEncoder, history, inputTokens);
+            if (history.Exists(message => message?.ImagePaths is { Count: > 0 }))
+                throw new NotSupportedException($"{Config.Architecture}: a conversation has pictures or speech here, not both. Remove one of them.");
+            return Sophon.Expand(context, history, inputTokens);
+        }
 
         public override void Dispose()
         {
+            _sophon?.Dispose();
             VisionEncoder?.Dispose();
             VisionEncoder = null;
             base.Dispose();

@@ -70,6 +70,10 @@ namespace TensorSharp.Models.Sophon
 
         private const double CodecSlackSeconds = 0.6;
 
+        /// <summary>With less than this left to hear, a reply's speech is urgent: a pause in the text's steps, a longer one among them, would be
+        /// heard.</summary>
+        private const double UrgentSeconds = 1;
+
         /// <summary>A reply that waits for room looks again this often although no other reply has given any back: the
         /// conversations' text takes and gives memory of the same device.</summary>
         private static readonly TimeSpan s_roomRetry = TimeSpan.FromMilliseconds(250);
@@ -83,6 +87,7 @@ namespace TensorSharp.Models.Sophon
         private readonly ITokenizer _tokenizer;
         private readonly object _gpuLock;
         private readonly Func<ComputeGate> _computeGate;
+        private readonly SophonSegments _segmentLengths;
         private readonly object _gate = new();
         private readonly List<Reply> _replies = new();
         private readonly CancellationTokenSource _stop = new();
@@ -97,9 +102,11 @@ namespace TensorSharp.Models.Sophon
 
         /// <param name="gpuLock">The thinker's (<see cref="ModelBase.GpuComputeLock"/>), which the talker shares.</param>
         /// <param name="computeGate">The host's gate over the device, asked before every round (null: none).</param>
+        /// <param name="segments">How long the talker's segments get (null: the 4B's).</param>
         internal SophonSpeaker(SophonTalkerModel talker, SophonTextRows text, SophonCodePredictor predictor, SophonCodecDecoder codec,
-            ITokenizer tokenizer, object gpuLock, Func<ComputeGate> computeGate = null)
+            ITokenizer tokenizer, object gpuLock, Func<ComputeGate> computeGate = null, SophonSegments segments = null)
         {
+            _segmentLengths = segments;
             _talker = talker;
             _text = text;
             _predictor = predictor;
@@ -166,7 +173,7 @@ namespace TensorSharp.Models.Sophon
             // Under the speaker's gate.
             private List<(Edit Kind, string Text)> _edits = new();
             private readonly List<int[]> _frames = new();
-            private bool _stopped;
+            private bool _stopped, _isWaiting = true;
 
             // The worker's own.
             public readonly Style Style;
@@ -190,13 +197,14 @@ namespace TensorSharp.Models.Sophon
             public long RefusedAt, RefusedAfter;
             public Pause Pause;
             private List<(Edit Kind, string Text)> _taken = new();
-            private long _samples, _firstAudioAt;
+            private long _samples;
+            private double _heardUntil;
 
             public Reply(SophonSpeaker speaker, Style style)
             {
                 _speaker = speaker;
                 Style = style;
-                Text = new SophonSpeechText(t => speaker._tokenizer.Encode(t, addSpecial: false), speaker._tokenizer.Decode);
+                Text = new SophonSpeechText(t => speaker._tokenizer.Encode(t, addSpecial: false), speaker._tokenizer.Decode, speaker._segmentLengths);
                 Sampler = new TokenSampler(SophonCodes.Sampling(style.Temperature, style.Seed));
                 Noise = new Random(style.Seed);
                 Hidden = new float[speaker._talker.Config.HiddenSize];
@@ -222,12 +230,15 @@ namespace TensorSharp.Models.Sophon
 
             public void Complete() => Write(Edit.Complete, null);
 
+            public bool IsWaiting { get { lock (_speaker._gate) return _isWaiting || _stopped; } }
+
             private void Write(Edit kind, string text)
             {
                 lock (_speaker._gate)
                 {
                     if (_stopped) return;
                     _edits.Add((kind, text));
+                    _isWaiting = false;
                     _speaker.Wake();
                 }
             }
@@ -280,6 +291,8 @@ namespace TensorSharp.Models.Sophon
                 }
                 _taken.Clear();
                 Text.Update();
+                bool waits = !CanGoOn;
+                lock (_speaker._gate) _isWaiting = waits && _edits.Count == 0;
             }
 
             /// <summary>
@@ -291,8 +304,10 @@ namespace TensorSharp.Models.Sophon
             /// <summary>Nothing is left to say, or the reply has the frames it may have.</summary>
             public bool AtEnd => Slot == null && Text.SegmentEnded && Text.Tokens.Count == 0 || FramesInAll >= Style.MaxFrames;
 
-            /// <summary>How far the speech is ahead of its playback, had that begun with the first samples.</summary>
-            public double Lead => _samples == 0 ? 0 : _samples / (double)SophonCodecDecoder.SampleRate - Stopwatch.GetElapsedTime(_firstAudioAt).TotalSeconds;
+            /// <summary>How much of the speech somebody who hears it as it comes has still to hear.</summary>
+            public double Lead => Math.Max(0, _heardUntil - Now);
+
+            private static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
             public bool HasSpoken => _samples > 0;
 
@@ -310,8 +325,9 @@ namespace TensorSharp.Models.Sophon
             {
                 if (Pcm.Count > 0)
                 {
-                    if (_samples == 0) _firstAudioAt = Stopwatch.GetTimestamp();
+                    if (_samples == 0) FadeIn(CollectionsMarshal.AsSpan(Pcm));
                     _samples += Pcm.Count;
+                    _heardUntil = Math.Max(_heardUntil, Now) + Pcm.Count / (double)SophonCodecDecoder.SampleRate;
                     _audio.Writer.TryWrite(Pcm.ToArray());
                     Pcm.Clear();
                 }
@@ -324,6 +340,14 @@ namespace TensorSharp.Models.Sophon
                 lock (_speaker._gate) _stopped = true;
                 _audio.Writer.TryComplete(Error);
             }
+        }
+
+        /// <summary>Speech begins out of silence. The codec's first samples do not always, which would be heard as a click: over the first 20 ms they
+        /// come up from it, as in the project's engine.</summary>
+        internal static void FadeIn(Span<float> samples)
+        {
+            const int Fade = SophonCodecDecoder.SampleRate / 50;
+            for (int i = 0; i < Math.Min(Fade, samples.Length); i++) samples[i] *= 0.5f - 0.5f * MathF.Cos(MathF.PI * (i + 0.5f) / Fade);
         }
 
         /// <summary>The silence that a segment's speech has come to.</summary>
@@ -400,7 +424,8 @@ namespace TensorSharp.Models.Sophon
                     catch (Exception e) { r.Fail(e); }
                 }
 
-                List<Reply> round = Choose(active, GpuLockWaiters.IsStepping(_gpuLock, s_engineAtWork), out bool held);
+                bool engineSteps = GpuLockWaiters.IsStepping(_gpuLock, s_engineAtWork);
+                List<Reply> round = Choose(active, engineSteps, out bool held);
                 if (round.Count == 0)
                 {
                     lock (_gate)
@@ -414,7 +439,7 @@ namespace TensorSharp.Models.Sophon
                 try
                 {
                     if (_disposed) return;
-                    Round(round);
+                    Turn(round, engineSteps ? GpuLockWaiters.LastStep(_gpuLock) : TimeSpan.Zero);
                 }
                 catch (Exception e)
                 {
@@ -427,10 +452,28 @@ namespace TensorSharp.Models.Sophon
             }
         }
 
+        /// <summary>One round, and more for the replies whose speech is urgent, for as long as the engine's last step took: one frame beside each
+        /// step of a large model would not keep up with the listener. The caller holds the GPU lock.</summary>
+        private void Turn(List<Reply> replies, TimeSpan longest)
+        {
+            long began = Stopwatch.GetTimestamp();
+            List<Reply> round = replies;
+            for (TimeSpan before = TimeSpan.Zero; ;)
+            {
+                Round(round);
+                TimeSpan now = Stopwatch.GetElapsedTime(began);
+                if (2 * now - before > longest) return;
+                before = now;
+                foreach (Reply r in round) r.Deliver();
+                round = replies.FindAll(r => !r.Done && r.CanGoOn && !WaitsForRoom(r) && r.Lead < UrgentSeconds);
+                if (round.Count == 0) return;
+            }
+        }
+
         /// <summary>How long replies held back for the engine wait before they look again.</summary>
         private const int HeldMs = 20;
 
-        /// <summary>The engine is at work while its steps begin less than this apart.</summary>
+        /// <summary>The engine is at work while less than this passes between its steps.</summary>
         private static readonly TimeSpan s_engineAtWork = TimeSpan.FromMilliseconds(100);
 
         /// <summary>The replies of the next round: those with something to do, the ones whose playback is closest behind first. One

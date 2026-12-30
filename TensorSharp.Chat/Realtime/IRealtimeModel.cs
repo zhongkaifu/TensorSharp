@@ -42,8 +42,16 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The language (a code) that <paramref name="text"/> shows it is written in, or null.</summary>
         string? LanguageOf(string? text);
 
+        /// <summary>A reply comes sooner where the conversation before the user's turn has been read by then.</summary>
+        bool ReadsAhead { get; }
+
+        /// <summary>Read a conversation that the user's next turn will follow, while nobody waits for it.</summary>
+        Task ReadAheadAsync(RealtimeReplyRequest conversation, CancellationToken cancellationToken);
+
         /// <summary>Whether the user has finished speaking, from their speech so far.</summary>
-        Task<SpokenTurnState> JudgeTurnAsync(string clip, string? language, string? lastReply, CancellationToken cancellationToken);
+        /// <param name="within">A reply that has been begun to that speech, or to all but the last of its silence, where the model is to be asked
+        /// within its conversation (<see cref="SpokenTurnPolicy.AsksWithReply"/>); null: the question stands by itself.</param>
+        Task<SpokenTurnState> JudgeTurnAsync(string clip, string? language, string? lastReply, RealtimeReplyRequest? within, CancellationToken cancellationToken);
 
         /// <summary>A reply as it is made: its text (<see cref="ChatStreamUpdate.Piece"/>), its speech, its function calls
         /// (<see cref="ChatStreamUpdate.ParsedToolCalls"/>), and last the terminal update.</summary>
@@ -69,6 +77,9 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>Words the reply has already said: it goes on from them (null: a reply from its beginning).</summary>
         public string? Said { get; init; }
+
+        /// <summary>Ends once the reply is given to the user, who until then may turn out not to have finished speaking.</summary>
+        public Task Released { get; init; } = Task.CompletedTask;
 
         /// <summary>The reply is spoken; else it is text.</summary>
         public bool Speaks { get; init; }

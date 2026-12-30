@@ -45,14 +45,14 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     private Qwen3Model Load(BackendType backend)
     {
         var model = new Qwen3Model(_files.Thinker, backend);
-        model.LoadAudioEncoder(_files.Ear);
-        model.LoadSpeechOutput(_files.Ear);
-        Assert.True(model.HasSpeechOutput, model.SpeechOutputUnavailableReason);
+        model.Sophon.LoadEar(_files.Ear);
+        model.Sophon.LoadSpeech();
+        Assert.True(model.Sophon.HasSpeechOutput, model.Sophon.SpeechOutputUnavailableReason);
         return model;
     }
 
     private static ISpokenText Start(Qwen3Model model, int which, float temperature = 0, int frames = 14)
-        => model.SpeakText(new SpeechReplyOptions { Temperature = temperature, Seed = (uint)(100 + which), MaxFrames = frames });
+        => model.Sophon.SpeakText(new SpeechReplyOptions { Temperature = temperature, Seed = (uint)(100 + which), MaxFrames = frames });
 
     private static ISpokenText Say(Qwen3Model model, int which, float temperature = 0, int frames = 14)
     {
@@ -117,7 +117,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
                 Assert.True(samples.Max(Math.Abs) > 0.01f, $"reply {i} is silent");
             }
         }
-        _output.WriteLine($"{backend}: {model.Speaker.FramesMade} frames in {model.Speaker.Rounds} rounds");
+        _output.WriteLine($"{backend}: {model.Sophon.Speaker.FramesMade} frames in {model.Sophon.Speaker.Rounds} rounds");
     }
 
     // ================================================================ what a reply says
@@ -185,6 +185,75 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.InRange(codes.Split('\n').Length, first + tokens, 400);
     }
 
+    /// <summary>Whoever writes the text can tell when all of it so far has been said.</summary>
+    [Fact]
+    public async Task AReplyWaitsOnceItHasSaidWhatItMay()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        ISpokenText speech = Start(model, 1, frames: 400);
+        Assert.True(speech.IsWaiting);
+        speech.Append(Texts[1]);
+        Assert.False(speech.IsWaiting);
+        int first = await Waiting(speech);
+        Assert.True(first > 0);
+        // Nothing is made while it waits, and more text ends the wait.
+        await Task.Delay(100);
+        Assert.Equal(first, speech.Frames.Count);
+        speech.Append(Texts[0]);
+        speech.EndPassage();
+        Assert.False(speech.IsWaiting);
+        Assert.True(await Waiting(speech) > first);
+        speech.Complete();
+        await Listen(speech);
+        Assert.True(speech.IsWaiting);
+    }
+
+    /// <summary>The frames made by the time the reply waits for more text.</summary>
+    private static async Task<int> Waiting(ISpokenText speech)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        while (!speech.IsWaiting) await Task.Delay(5, limit.Token);
+        return speech.Frames.Count;
+    }
+
+    /// <summary>Beside an engine whose steps take long, a reply that somebody waits for makes more than one frame between two of them.</summary>
+    [Fact]
+    public async Task AReplyKeepsUpBesideLongSteps()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        await Listen(Say(model, 2, frames: 4));
+        using var over = new CancellationTokenSource();
+        int steps = 0;
+        var engine = new Thread(() =>
+        {
+            while (!over.IsCancellationRequested)
+            {
+                GpuLockWaiters.YieldToWaiters(model.GpuComputeLock, TimeSpan.FromSeconds(1));
+                GpuLockWaiters.StepDue(model.GpuComputeLock);
+                lock (model.GpuComputeLock)
+                {
+                    GpuLockWaiters.StepBegun(model.GpuComputeLock);
+                    Thread.Sleep(250);
+                    GpuLockWaiters.StepEnded(model.GpuComputeLock);
+                }
+                Interlocked.Increment(ref steps);
+            }
+        });
+        engine.Start();
+        try
+        {
+            while (Volatile.Read(ref steps) < 2) await Task.Delay(5);
+            int before = Volatile.Read(ref steps);
+            await Listen(Say(model, 0, frames: 12));
+            Assert.InRange(Volatile.Read(ref steps) - before, 1, 9);
+        }
+        finally
+        {
+            over.Cancel();
+            engine.Join();
+        }
+    }
+
     /// <summary>The frames made once no more come for a while.</summary>
     private static async Task<int> Still(ISpokenText speech)
     {
@@ -229,7 +298,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     {
         using Qwen3Model model = Load(BackendType.Cpu);
         List<string> alone = await EachAlone(model);
-        SophonTalkerModel talker = model.Speaker.Talker;
+        SophonTalkerModel talker = model.Sophon.Speaker.Talker;
         string failing = $"speech-{Texts.Length + 3}";   // the third of them to begin, whichever that is
         int steps = 0;
         talker.ForwardAllocationFailureForTests = (ids, rows) => rows[0] == 1 && ids.Contains(failing) && ++steps > 3;
@@ -241,7 +310,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
             catch (DeviceMemoryExhaustedException) { failed++; }
         }
         Assert.Equal(1, failed);
-        Assert.Equal(0, model.Speaker.RoomRefusals);
+        Assert.Equal(0, model.Sophon.Speaker.RoomRefusals);
         Assert.Equal(alone[1], (await Listen(Say(model, 1))).Codes);
     }
 
@@ -252,7 +321,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     {
         using Qwen3Model model = Load(BackendType.Cpu);
         List<string> alone = await EachAlone(model);
-        SophonTalkerModel talker = model.Speaker.Talker;
+        SophonTalkerModel talker = model.Sophon.Speaker.Talker;
         int most = 0;
         talker.ForwardAllocationFailureForTests = (_, rows) =>
         {
@@ -263,7 +332,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         ISpokenText[] together = Enumerable.Range(0, Texts.Length).Select(i => Say(model, i)).ToArray();
         for (int i = 0; i < Texts.Length; i++) Assert.Equal(alone[i], (await Listen(together[i])).Codes);
         Assert.Equal(2, most);
-        Assert.InRange(model.Speaker.RoomRefusals, 1, 100);
+        Assert.InRange(model.Sophon.Speaker.RoomRefusals, 1, 100);
 
         talker.ForwardAllocationFailureForTests = (_, rows) => rows[0] > 1;
         await Assert.ThrowsAsync<DeviceMemoryExhaustedException>(() => Listen(Say(model, 0)));
@@ -278,7 +347,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     {
         using Qwen3Model model = Load(BackendType.Cpu);
         string alone = (await Listen(Say(model, 0, frames: 30))).Codes;
-        SophonTalkerModel talker = model.Speaker.Talker;
+        SophonTalkerModel talker = model.Sophon.Speaker.Talker;
         ISpokenText speech = Start(model, 0, frames: 30);
         speech.Append(Texts[0]);
         await speech.Audio.WaitToReadAsync();
@@ -287,14 +356,14 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         {
             await Task.Run(() =>
             {
-                lock (model.GpuComputeLock) model.Speaker.WarmUp(_ => new float[talker.Config.HiddenSize]);
+                lock (model.GpuComputeLock) model.Sophon.Speaker.WarmUp(_ => new float[talker.Config.HiddenSize]);
             }).WaitAsync(TimeSpan.FromSeconds(60));
         }
         finally
         {
             talker.ForwardAllocationFailureForTests = null;
         }
-        Assert.Equal(1, model.Speaker.RoomRefusals);
+        Assert.Equal(1, model.Sophon.Speaker.RoomRefusals);
         speech.Complete();
         Assert.Equal(alone, (await Listen(speech)).Codes);
     }
@@ -322,7 +391,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     private async Task AReplyWithoutRoomWaits(BackendType backend)
     {
         using Qwen3Model model = Load(backend);
-        SophonTalkerModel talker = model.Speaker.Talker;
+        SophonTalkerModel talker = model.Sophon.Speaker.Talker;
         await Listen(Say(model, 0, frames: 2));   // (a slot's size is known once there was one)
         int most = 0;
         (long, long) Memory()
@@ -336,8 +405,8 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         ISpokenText[] speeches = Enumerable.Range(0, 3).Select(i => Say(model, i, frames: 6 + i)).ToArray();
         for (int i = 0; i < speeches.Length; i++)
             Assert.Equal((6 + i) * SophonCodecDecoder.SamplesPerFrame, (await Listen(speeches[i])).Samples.Length);
-        _output.WriteLine($"{backend}: {model.Speaker.RoomRefusals} times without room, at most {most} contexts at once");
-        Assert.True(model.Speaker.RoomRefusals > 0, "no reply was without room");
+        _output.WriteLine($"{backend}: {model.Sophon.Speaker.RoomRefusals} times without room, at most {most} contexts at once");
+        Assert.True(model.Sophon.Speaker.RoomRefusals > 0, "no reply was without room");
     }
 
     /// <summary>Text no Unicode form is defined for is spoken like any other.</summary>
@@ -347,7 +416,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         using Qwen3Model model = Load(BackendType.Cpu);
         foreach (string text in new[] { "One \ud83d two.", "One \ufffe two." })
         {
-            using ISpokenText speech = model.SpeakText(new SpeechReplyOptions { Temperature = 0, MaxFrames = 8 });
+            using ISpokenText speech = model.Sophon.SpeakText(new SpeechReplyOptions { Temperature = 0, MaxFrames = 8 });
             speech.Append(text);
             speech.Complete();
             Assert.Equal(8 * SophonCodecDecoder.SamplesPerFrame, (await Listen(speech)).Samples.Length);
@@ -396,6 +465,27 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.Equal(ends ? ((int)((6.8 + SophonSpeaker.LongestPauseSeconds) * Rate) / Frame + 1) * Frame : speech.Count, heard.Count);
     }
 
+    /// <summary>A reply's first 20 ms come up from silence, and nothing after them is changed.</summary>
+    [Fact]
+    public async Task SpeechBeginsOutOfSilence()
+    {
+        const int Fade = SophonCodecDecoder.SampleRate / 50;
+        float[] level = Enumerable.Repeat(1f, 3 * Fade).ToArray();
+        SophonSpeaker.FadeIn(level);
+        Assert.InRange(level[0], 0, 1e-4f);
+        Assert.InRange(level[Fade / 2], 0.49f, 0.51f);
+        Assert.All(level.Take(Fade).Zip(level.Skip(1)), p => Assert.True(p.First <= p.Second));
+        Assert.All(level.Skip(Fade), x => Assert.Equal(1, x));
+
+        using Qwen3Model model = Load(BackendType.Cpu);
+        for (int text = 0; text < Texts.Length; text++)
+        {
+            (_, float[] samples) = await Listen(Say(model, text));
+            Assert.InRange(samples.Take(5).Max(Math.Abs), 0, 3e-4f);
+            Assert.True(samples.Take(Fade).Max(Math.Abs) > 1e-3f);
+        }
+    }
+
     [Fact]
     public async Task TheModelsEndEndsTheSpeech()
     {
@@ -419,15 +509,15 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     public async Task VoicesAndTheirLanguages()
     {
         using Qwen3Model model = Load(BackendType.Cpu);
-        Assert.Equal(new[] { "chelsie", "brand" }, model.SpeechVoices);
-        Assert.True(model.IsSpeechVoice("Brand"));
-        Assert.True(model.IsSpeechVoice("chelsie_en"));
-        Assert.False(model.IsSpeechVoice("alloy"));
-        Assert.Contains("alloy", Assert.Throws<ArgumentException>(() => model.SpeakText(new SpeechReplyOptions { Voice = "alloy" })).Message);
+        Assert.Equal(new[] { "chelsie", "brand" }, model.Sophon.SpeechVoices);
+        Assert.True(model.Sophon.IsSpeechVoice("Brand"));
+        Assert.True(model.Sophon.IsSpeechVoice("chelsie_en"));
+        Assert.False(model.Sophon.IsSpeechVoice("alloy"));
+        Assert.Contains("alloy", Assert.Throws<ArgumentException>(() => model.Sophon.SpeakText(new SpeechReplyOptions { Voice = "alloy" })).Message);
 
         async Task<string> With(string voice, string language, bool synthesis = false)
         {
-            using ISpokenText speech = model.SpeakText(new SpeechReplyOptions { Voice = voice, Language = language, Temperature = 0, MaxFrames = 6, Synthesis = synthesis });
+            using ISpokenText speech = model.Sophon.SpeakText(new SpeechReplyOptions { Voice = voice, Language = language, Temperature = 0, MaxFrames = 6, Synthesis = synthesis });
             speech.Append("Two or three.");
             speech.Complete();
             return (await Listen(speech)).Codes;
@@ -442,7 +532,7 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.Equal(standard, await With("chelsie", "nl"));
         Assert.Equal(standard, await With("chelsie", "English", synthesis: true));
         Assert.Matches("'nl'.*zh, en, de", (await Assert.ThrowsAsync<ArgumentException>(() => With("chelsie", "nl", synthesis: true))).Message);
-        Assert.Throws<ArgumentException>(() => model.Synthesize("Twee of drie.", new SpeechSynthesisOptions { Language = "nl" }));
+        Assert.Throws<ArgumentException>(() => model.Sophon.Synthesize("Twee of drie.", new SpeechSynthesisOptions { Language = "nl" }));
     }
 
     /// <summary>Beside an ear in a folder of its own files may lie another program's that is only named like a voice: it is left

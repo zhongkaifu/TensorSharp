@@ -76,7 +76,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
         ["MiniMaxM3VisionEncoder"] = [("MiniMaxM3VisionEncoder", Rule.NoLock)],
         ["NemotronVisionEncoder"] = [("NemotronVisionEncoder", Rule.NoLock)],
         ["NemotronAudioEncoder"] = [("NemotronAudioEncoder", Rule.NoLock)],
-        ["Qwen3Model"] = [("SophonEar", Rule.PartByPart)],                               // Sophon-Realtime
+        ["SophonRealtime"] = [("SophonEar", Rule.PartByPart)],
     };
 
     /// <summary>The encoders <see cref="Build"/> makes from synthetic weights. (The audio encoders of Gemma 4 and LFM3 have no
@@ -267,10 +267,11 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
             }
             case "SophonEar":
             {
-                // Three parts: a clip is heard in pieces of 30 s.
+                // Nine parts: a clip is heard in pieces of 30 s, and those in blocks of 8 s.
                 using var files = new SophonSyntheticCompanion();
                 using GgufFile file = SophonCompanion.Locate(files.Ear).OpenEar();
                 SophonEar ear = SophonEar.Load(file, lane.Allocator, lane.Backend);
+                ear.KnowsBlocks = false;
                 return (i => ear.Encode(SophonSyntheticCompanion.Clip(62, i), model.YieldGpuComputeLock), ear);
             }
             default: throw new ArgumentOutOfRangeException(nameof(encoder), encoder, null);

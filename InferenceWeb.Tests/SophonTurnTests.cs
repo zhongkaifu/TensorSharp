@@ -88,7 +88,8 @@ public sealed class SophonTurnTests : IClassFixture<SophonSyntheticCompanion>
     [Fact]
     public void AModelWithItsEarIsAsked()
     {
-        using var model = new Qwen3Model(_files.Thinker, BackendType.Cpu);
+        using var thinker = new Qwen3Model(_files.Thinker, BackendType.Cpu);
+        ISophonThinker model = thinker;
         Assert.False(model.JudgesSpokenTurns);
         // A Qwen3 is Sophon only with it, and only Sophon is told that it is.
         Assert.Null(model.SpokenReplySystemPrompt(null));
@@ -98,13 +99,15 @@ public sealed class SophonTurnTests : IClassFixture<SophonSyntheticCompanion>
         Assert.StartsWith("You are Sophon", model.SpokenReplySystemPrompt(null), StringComparison.Ordinal);
         Assert.StartsWith("你是智子", model.SpokenReplySystemPrompt("Chinese"), StringComparison.Ordinal);
         Assert.StartsWith("You can call", model.SpokenReplyToolsPrompt("English"), StringComparison.Ordinal);
+        Assert.Null(model.AssistantSystemPrompt);   // (it calls none of a host's)
         Assert.Equal("(The user is speaking English now.)", model.LanguageChangeNote("English"));
         Assert.All(new[] { "zh", "en", "ja", "ko" }, language => Assert.NotNull(SpokenLanguage.Of(model.LanguageChangeNote(language))));
         Assert.True(model.JudgesSpokenTurns);
         Assert.True(model.HearsItsOwnReplies);
-        int[][] letters = SpokenTurnQuestion.LetterTokens(model.Tokenizer);
+        Assert.Null(model.SpokenThought);
+        int[][] letters = SpokenTurnQuestion.LetterTokens(thinker.Tokenizer);
         Assert.Equal(4, letters.Length);
-        for (int i = 0; i < 4; i++) Assert.All(letters[i], token => Assert.Equal(((char)('A' + i)).ToString(), model.Tokenizer.Decode(new() { token }).Trim()));
+        for (int i = 0; i < 4; i++) Assert.All(letters[i], token => Assert.Equal(((char)('A' + i)).ToString(), thinker.Tokenizer.Decode(new() { token }).Trim()));
         // Later in a pause the model need be less sure; after the longest one it is not asked.
         SpokenTurnPolicy policy = model.SpokenTurnPolicy;
         Assert.Equal(policy.Checks.OrderBy(c => c.SilenceSeconds), policy.Checks);

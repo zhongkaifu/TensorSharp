@@ -289,54 +289,8 @@ namespace TensorSharp.Models.MiniMaxH3
                     "merges.txt and tokenizer_config.json (from MiniMaxAI/MiniMax-H3/processor) next " +
                     $"to the GGUF, or set TS_VIDEO_TOKENIZER. Looked in '{dir}'.");
 
-            using var doc = JsonDocument.Parse(File.ReadAllText(vocabPath));
-            var byId = new SortedDictionary<int, string>();
-            foreach (var p in doc.RootElement.EnumerateObject())
-                byId[p.Value.GetInt32()] = p.Name;
-
-            // Special tokens live in tokenizer_config.json's added_tokens_decoder,
-            // above the base vocabulary's id range.
-            string cfgPath = Path.Combine(dir, "tokenizer_config.json");
-            var special = new HashSet<int>();
-            if (File.Exists(cfgPath))
-            {
-                using var cfg = JsonDocument.Parse(File.ReadAllText(cfgPath));
-                if (cfg.RootElement.TryGetProperty("added_tokens_decoder", out var added))
-                    foreach (var p in added.EnumerateObject())
-                        if (int.TryParse(p.Name, out int id) &&
-                            p.Value.TryGetProperty("content", out var c))
-                        {
-                            byId[id] = c.GetString();
-                            special.Add(id);
-                        }
-            }
-
-            int size = byId.Count == 0 ? 0 : byId.Keys.GetEnumerator().MoveNext() ? 0 : 0;
-            int maxId = -1;
-            foreach (int id in byId.Keys) if (id > maxId) maxId = id;
-            size = maxId + 1;
-
-            var vocab = new string[size];
-            var types = new int[size];
-            for (int i = 0; i < size; i++) vocab[i] = string.Empty;
-            foreach (var kv in byId)
-            {
-                vocab[kv.Key] = kv.Value;
-                types[kv.Key] = special.Contains(kv.Key) ? 3 : 1;   // 3 = control
-            }
-
-            var merges = new List<string>();
-            foreach (string line in File.ReadLines(mergesPath))
-            {
-                if (line.Length == 0 || line[0] == '#') continue;
-                merges.Add(line);
-            }
-
             // H3 adds no BOS and no EOS: `add_bos_token = add_eos_token = false`.
-            int eos = Array.IndexOf(vocab, "<|endoftext|>");
-            return new BpeTokenizer(vocab, types, merges.ToArray(),
-                bosTokenId: eos, eosTokenIds: eos >= 0 ? new[] { eos } : Array.Empty<int>(),
-                addBos: false, addEos: false);
+            return BpeVocabularyFiles.Read(vocabPath, mergesPath, Path.Combine(dir ?? ".", "tokenizer_config.json"));
         }
 
         // ---- rope -----------------------------------------------------------

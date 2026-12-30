@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace InferenceWeb.Tests;
@@ -391,8 +392,7 @@ internal static class SyntheticGguf
     /// merges): every token is one byte.</summary>
     public static void AddByteTokenizer(List<Kv> kv, int vocab, uint bos, uint eos)
     {
-        var tokens = new List<string>(vocab);
-        foreach (int b in ByteToUnicode(vocab)) tokens.Add(char.ConvertFromUtf32(b));
+        List<string> tokens = ByteTokens(vocab);
         var types = new int[vocab];
         Array.Fill(types, 1);
         kv.Add(new Str { Key = "tokenizer.ggml.model", V = "gpt2" });
@@ -405,6 +405,9 @@ internal static class SyntheticGguf
         kv.Add(new Bool { Key = "tokenizer.ggml.add_bos_token", V = false });
         kv.Add(new Bool { Key = "tokenizer.ggml.add_eos_token", V = false });
     }
+
+    /// <summary>A vocabulary of the first <paramref name="count"/> bytes, as a byte-level BPE writes them.</summary>
+    public static List<string> ByteTokens(int count) => ByteToUnicode(count).Select(char.ConvertFromUtf32).ToList();
 
     /// <summary>GPT-2's byte-to-unicode mapping, restricted to the first <paramref name="count"/> bytes.</summary>
     private static IEnumerable<int> ByteToUnicode(int count)

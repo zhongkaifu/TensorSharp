@@ -67,11 +67,21 @@ public sealed class NemotronAudioRefusalTests : IDisposable
     [InlineData(null)]
     [InlineData("")]
     [InlineData("gemma4")]
-    [InlineData("qwen35")]
     [InlineData("not-a-registered-architecture")]
     public void FamiliesWithAnAudioTowerOrUnknownToTheRegistryAreNotGated(string? architecture)
     {
         Assert.Null(ChatGenerationPipeline.AudioInputErrorFor(architecture));
+    }
+
+    /// <summary>The thinkers of Sophon-Realtime are models of families that otherwise do not hear.</summary>
+    [Theory]
+    [InlineData("qwen3", AudioInputSupport.Qwen3Message)]
+    [InlineData("qwen35", AudioInputSupport.Qwen35Message)]
+    [InlineData("qwen4exp", AudioInputSupport.Qwen35Message)]
+    public void AThinkerHearsOnlyWithItsEar(string architecture, string message)
+    {
+        Assert.Equal(message, ChatGenerationPipeline.AudioInputErrorFor(architecture));
+        Assert.Null(ChatGenerationPipeline.AudioInputErrorFor(architecture, audioEncoderLoaded: true));
     }
 
     [Fact]

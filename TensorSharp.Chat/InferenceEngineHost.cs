@@ -233,6 +233,10 @@ namespace TensorSharp.Server
             }
         }
 
+        /// <summary>Tell the standing engine, if there is one, that a conversation is over for good (<see cref="InferenceEngine.EndConversation"/>).
+        /// Never constructs an engine and never waits for the gate.</summary>
+        public void EndConversation(string cacheScope) => System.Threading.Volatile.Read(ref _engine)?.EndConversation(cacheScope);
+
         /// <summary>
         /// Ask the standing engine, if there is one, to release the model's copy of every
         /// retired LoRA adapter once no request it runs still holds it. Never constructs an

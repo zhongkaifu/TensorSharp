@@ -38,6 +38,9 @@ namespace TensorSharp.Models.Audio
         /// <summary>The text is complete.</summary>
         void Complete();
 
+        /// <summary>All that can be said of the text so far has been made into speech: it waits for more of it, or is over.</summary>
+        bool IsWaiting { get; }
+
         /// <summary>The codes of the frames made so far, in order.</summary>
         IReadOnlyList<int[]> Frames { get; }
     }

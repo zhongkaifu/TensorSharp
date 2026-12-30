@@ -102,6 +102,8 @@ public class ContentContractTests
         new("TensorSharp.Chat/WebUiChatService.cs", "turnPromptTokens", "spoken turn done", "token count (an int)"),
         new("TensorSharp.Chat/ChatGenerationPipeline.SpokenTurns.cs", "string.Join('/', asked.ConvertAll(sequence => sequence.PromptTokens.Count))",
             "speech.{Kind} promptTokens=", "token counts of the questions about a clip"),
+        new("TensorSharp.Chat/ChatGenerationPipeline.ThoughtfulReplies.cs", "writer.PromptTokens", "speech.reply", "token count (an int)"),
+        new("TensorSharp.Chat/ChatGenerationPipeline.ThoughtfulReplies.cs", "end.PromptTokenCount", "speech.request", "token count (an int)"),
 
         // ---- Model, draft-model, projector and LoRA file names: operator configuration
         //      (the command line, TS_LORAS, the model directory), not a client's content. ----

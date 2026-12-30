@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using T = InferenceWeb.Tests.MiniMaxH3ImageFixture.T;
 
 namespace InferenceWeb.Tests;
@@ -20,7 +21,7 @@ namespace InferenceWeb.Tests;
 /// types and layouts). What the code fixes stays real: the talker's 3,072 codes and the text table's 151,936 rows, 16 codebooks
 /// of 2,048, 1,920 samples a frame, heads of 64 (ear, codec) and 128 (predictor). Values depend on the tensor's name alone.
 /// </summary>
-public sealed class SophonSyntheticCompanion : IDisposable
+public class SophonSyntheticCompanion : IDisposable
 {
     internal const int Hidden = DenseDecoderSyntheticModelBuilder.Hidden;
 
@@ -30,14 +31,28 @@ public sealed class SophonSyntheticCompanion : IDisposable
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-sophon-" + Guid.NewGuid().ToString("N"));
 
-    public SophonSyntheticCompanion()
+    private static readonly string[] s_controls = { "<|audio|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+
+    public SophonSyntheticCompanion() : this(v2: false)
+    {
+    }
+
+    /// <param name="v2">The files of the second release: a Qwen 3.5 thinker (GGUF <c>qwen35</c>), and the talker's own vocabulary in place of voices.</param>
+    private protected SophonSyntheticCompanion(bool v2)
     {
         foreach (string folder in new[] { "ear", "voices", "talker/speech_tokenizer" }) Directory.CreateDirectory(Path.Combine(_dir, folder));
-        Thinker = new DenseDecoderSyntheticModelBuilder
+        string thinker = Path.Combine(_dir, "thinker.gguf");
+        Thinker = !v2 ? new DenseDecoderSyntheticModelBuilder
         {
-            Architecture = "qwen3", PreTokenizer = "qwen2", IncludeQkNorms = true, KeyLength = 64,
-            ControlTokens = new[] { "<|audio|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" },
-        }.Write(Path.Combine(_dir, "thinker.gguf"));
+            Architecture = "qwen3", PreTokenizer = "qwen2", IncludeQkNorms = true, KeyLength = 64, ControlTokens = s_controls,
+        }.Write(thinker) : new Qwen35DenseSyntheticModelBuilder
+        {
+            Width = Hidden, Ff = Ffn, UntiedOutput = true, ControlTokens = s_controls, ContextLength = 8192, Tags = new[] { "duplexjev", "speech-to-decision" },
+            NextNIsMissing = true,
+            // It writes ASCII, with a mark now and then: words, for whoever cuts them into clauses.
+            Transform = (name, values) => name != "output.weight" ? null
+                : values.Select((value, i) => i / Hidden is >= ' ' and < 127 or '\n' ? value * (i / Hidden is ' ' or ',' or '.' ? 1.5f : 1) : 0).ToArray(),
+        }.Write(thinker);
         Ear = Path.Combine(_dir, "ear", "ear.safetensors");
         MiniMaxH3ImageFixture.WriteSafetensors(Ear, EarTensors());
         MiniMaxH3ImageFixture.WriteSafetensors(Path.Combine(_dir, "talker", "model.safetensors"), TalkerTensors());
@@ -48,6 +63,13 @@ public sealed class SophonSyntheticCompanion : IDisposable
             }
             """);
         MiniMaxH3ImageFixture.WriteSafetensors(Path.Combine(_dir, "talker", "speech_tokenizer", "model.safetensors"), CodecTensors());
+        if (v2)
+        {
+            File.WriteAllText(Path.Combine(_dir, "talker", "vocab.json"),
+                JsonSerializer.Serialize(SyntheticGguf.ByteTokens(256).Select((token, id) => (token, id)).ToDictionary(t => t.token, t => t.id)));
+            File.WriteAllText(Path.Combine(_dir, "talker", "merges.txt"), "#version: 0.2\n");
+            return;
+        }
         foreach (string voice in new[] { "chelsie_zh", "chelsie_en", "brand_en" })
             WriteNpy(Path.Combine(_dir, "voices", voice + ".npy"), Values("voices/" + voice, Hidden, 0.8f));
     }
@@ -278,5 +300,13 @@ public sealed class SophonSyntheticCompanion : IDisposable
         stream.Write(BitConverter.GetBytes((ushort)header.Length));
         stream.Write(Encoding.ASCII.GetBytes(header));
         stream.Write(MemoryMarshal.AsBytes(values.AsSpan()));
+    }
+}
+
+/// <summary>Sophon-Realtime v2's files at the same sizes.</summary>
+public sealed class SophonV2SyntheticCompanion : SophonSyntheticCompanion
+{
+    public SophonV2SyntheticCompanion() : base(v2: true)
+    {
     }
 }
