@@ -183,6 +183,21 @@ public sealed class GpuLockWaitersTests
     }
 
     [Fact]
+    public void AStepsLengthIsKnownOnceItHasRun()
+    {
+        object gpuLock = new();
+        Assert.Equal(TimeSpan.Zero, GpuLockWaiters.LastStep(gpuLock));
+        GpuLockWaiters.StepBegun(gpuLock);
+        Assert.Equal(TimeSpan.Zero, GpuLockWaiters.LastStep(gpuLock));
+        Thread.Sleep(30);
+        GpuLockWaiters.StepEnded(gpuLock);
+        Assert.InRange(GpuLockWaiters.LastStep(gpuLock).TotalMilliseconds, 29, 5000);
+        TimeSpan last = GpuLockWaiters.LastStep(gpuLock);
+        GpuLockWaiters.StepBegun(gpuLock);
+        Assert.Equal(last, GpuLockWaiters.LastStep(gpuLock));
+    }
+
+    [Fact]
     public void YieldIsBoundedWhenAWaiterNeverTakesTheLock()
     {
         object gpuLock = new();

@@ -1759,26 +1759,37 @@ namespace TensorSharp.Models
                             if (features[owners[i]] != null) roundFeatures[i] = new float[(long)parts[i].Length * featureWidth];
                     }
                     FollowRound(owners);
-                    if (!TryForwardSlots(ids, parts, partStarts.ToArray(), logits, roundFeatures, roundRowIO))
+                    bool declined = false;
+                    try { declined = !TryForwardSlots(ids, parts, partStarts.ToArray(), logits, roundFeatures, roundRowIO); }
+                    finally
+                    {
+                        // Also where a piece of the round found no memory: the requests whose rows ran keep their outputs (ForwardPart).
+                        if (!declined) KeepOutputs();
+                    }
+                    if (declined)
                     {
                         if (round == 0) return false;
                         throw new InvalidOperationException($"{Config.Architecture}: round {round} of a batched step in ring steps declined after the first ran.");
                     }
-                    if (roundFeatures != null)
-                        for (int i = 0; i < owners.Count; i++)
-                        {
-                            float[] all = features[owners[i]], part = roundFeatures[i];
-                            if (all == null || part == null) continue;
-                            int length = chunks[owners[i]].Length, held = (int)Math.Min(length, all.LongLength / featureWidth);
-                            int at = (round - (rounds - pieces[owners[i]])) * widths[owners[i]], firstHeld = length - held;
-                            for (int r = 0; r < parts[i].Length; r++)
+
+                    void KeepOutputs()
+                    {
+                        if (roundFeatures != null)
+                            for (int i = 0; i < owners.Count; i++)
                             {
-                                int row = at + r - firstHeld;
-                                if (row >= 0) Array.Copy(part, (long)r * featureWidth, all, (long)row * featureWidth, featureWidth);
+                                float[] all = features[owners[i]], part = roundFeatures[i];
+                                if (all == null || part == null) continue;
+                                int length = chunks[owners[i]].Length, held = (int)Math.Min(length, all.LongLength / featureWidth);
+                                int at = (round - (rounds - pieces[owners[i]])) * widths[owners[i]], firstHeld = length - held;
+                                for (int r = 0; r < parts[i].Length; r++)
+                                {
+                                    int row = at + r - firstHeld;
+                                    if (row >= 0) Array.Copy(part, (long)r * featureWidth, all, (long)row * featureWidth, featureWidth);
+                                }
                             }
-                        }
-                    if (lastRound)
-                        for (int i = 0; i < owners.Count; i++) outLogits[owners[i]] = logits[i];
+                        if (lastRound)
+                            for (int i = 0; i < owners.Count; i++) outLogits[owners[i]] = logits[i];
+                    }
                 }
             }
             finally
@@ -2190,13 +2201,14 @@ namespace TensorSharp.Models
             try
             {
                 bool capture = rowIO == null && ((features != null && Array.Exists(features, f => f != null)) || CaptureLayersForTests != null);
-                PackedPromptEmbedding packed = rowIO?.InputRows == null && MarksPromptChunks(true, counts)
+                PackedPromptEmbedding packed = rowIO?.InputRows == null && MarksPromptChunks(true, counts) && !StepHoldsMedia(requestIds, starts, counts)
                     ? PreparePackedPromptEmbedding(flatTokens) : null;
                 if (packed == null)
                 {
                     // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
                     embedded = EmbedForNode(flatTokens);
                     InjectRows(embedded, rowIO, lastRows);
+                    InjectStepMedia(embedded, requestIds, queryStart, starts, counts);
                 }
                 // A lone speculating request's prompt chunk hands the draft layer its rows, and every speculating request's
                 // chunk its DFlash ring's (FollowPlainPrompt); a request that does not speculate, its ring's where one is free
@@ -2253,6 +2265,7 @@ namespace TensorSharp.Models
                 EnterStage(0);
                 Tensor hidden = EmbedStep(flatTokens);
                 InjectRows(hidden, rowIO, lastRows);
+                InjectStepMedia(hidden, requestIds, queryStart, starts, counts);
                 hidden = RunLayers(hidden, TokenPositions.Explicit(positions), batch);
                 all = ProjectRows(hidden, lastRows, rowIO?.Logits ?? true, rowIO?.Hidden);
                 hidden.Dispose();

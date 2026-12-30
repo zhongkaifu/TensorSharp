@@ -244,6 +244,11 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/l
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json</code></pre>
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime.md">model card</a> (files, quality against the project's own server, latency per backend, limits)</p>
 
+  <h3 id="sophon-realtime-v2">Sophon-Realtime v2 29B (spoken conversations; thinks while it speaks)</h3>
+  <p>The larger successor of <a href="#sophon-realtime">Sophon-Realtime-4B-Flash</a>. Its text model, DuplexJev-27B, is a fine-tuned Qwen3.8-27B (<code>general.architecture = qwen35</code>) that runs on the shared decoder runtime like the other models of its family; the speech encoder, the talker and its codec run on the same tensor executors. In a live conversation one request thinks about the question while others write the reply clause by clause, so that it answers at once and still concludes from the whole thought. It calls the client's functions, too. The presets download every file: 22.1 GB with the Q4_K_M thinker, 33.9 GB with Q8_0. Clients connect to <a href="http-api.html#realtime"><code>/v1/realtime</code></a> as with the 4B; <code>/v1/audio/speech</code> and spoken turns in the chat routes and the Web UI work too.</p>
+  <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json</code></pre>
+  <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime-v2.md">model card</a> (files, how a conversation runs, quality and latency beside the project's own server, limits)</p>
+
   <h3 id="mistral3">Mistral 3 (text + image)</h3>
   <pre data-lang="bash"><code>hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf --local-dir models
 hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --local-dir models

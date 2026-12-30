@@ -554,6 +554,60 @@ public partial class RadixHolderEngineTests
         Assert.False(cache.CanSharePendingPublicCheckpoint(child, parent));
     }
 
+    /// <summary>Requests that one caller starts from the same place (<see cref="SequenceState.KeptPrefixTokens"/>): the first computes the way
+    /// there, the others wait for its state instead of computing it as well. Another conversation's does not. Where the state would spare them less
+    /// than its caller finds worth a step (<see cref="SequenceState.LeastKeptTokens"/>), none is made and nobody waits.</summary>
+    [Fact]
+    public async Task ARequestWaitsForTheStateItsSiblingKeepsForIt()
+    {
+        SequenceState Starting(string name, int seed, string scope, int kept = 41, int least = 0)
+            => new(name, Tokens(41).Concat(Tokens(20, seed)).ToList(), 3, 8, SamplingConfig.Greedy, cacheScope: scope, sharedPrefixTokens: 19,
+                cacheBreakpoints: new[] { 19, 41 }) { KeptPrefixTokens = kept, LeastKeptTokens = least };
+        using (var model = OracleFakes.R(8))
+        {
+            var (_, cache) = PendingCheckpointScheduler(model);
+            SequenceState first = Starting("first", 81, "a");
+            first.Status = SequenceStatus.Running;
+            Assert.True(cache!.CanSharePendingPublicCheckpoint(Starting("second", 82, "a"), first));
+            Assert.False(cache.CanSharePendingPublicCheckpoint(Starting("second", 82, "a"), first, reusableLength: 41));
+            // (The public prefix serves everyone.)
+            Assert.False(cache.CanSharePendingPublicCheckpoint(Starting("other", 82, "b"), first, reusableLength: 19));
+            SequenceState unkept = Starting("unkept", 81, "a", kept: 0);
+            unkept.Status = SequenceStatus.Running;
+            Assert.False(cache.CanSharePendingPublicCheckpoint(Starting("second", 82, "a"), unkept, reusableLength: 19));
+            foreach ((int least, bool waits) in new[] { (41, true), (42, false) })
+            {
+                SequenceState producer = Starting("worth " + least, 81, "a", least: least);
+                producer.Status = SequenceStatus.Running;
+                Assert.Equal(waits, cache.CanSharePendingPublicCheckpoint(Starting("second", 82, "a"), producer, reusableLength: 19));
+            }
+        }
+        foreach ((int least, int first) in new[] { (41, 41), (42, 61) })
+        {
+            using var model = OracleFakes.R(8);
+            var (scheduler, _) = PendingCheckpointScheduler(model);
+            // (The public prefix's state is not asked for here.)
+            scheduler.Submit(new SequenceState("splits", Tokens(61), 3, 8, SamplingConfig.Greedy, cacheScope: "a", cacheBreakpoints: new[] { 41 })
+                { KeptPrefixTokens = 41, LeastKeptTokens = least });
+            Assert.Equal(first, Assert.Single(scheduler.Schedule().ScheduledWork).NumScheduledTokens);
+        }
+        using var engine = new InferenceEngine(OracleFakes.R(8), Configuration());
+        SequenceState reply = Starting("reply", 83, "a"), question = Starting("question", 84, "a");
+        InferenceRequestHandle one = engine.SubmitRequest(reply), other = engine.SubmitRequest(question);
+        await Task.WhenAll(one.Completion, other.Completion);
+        Assert.Equal((0, 41), (reply.PrefixCacheReusedTokens, question.PrefixCacheReusedTokens));
+        // The state stays for the next one.
+        SequenceState next = Starting("next", 85, "a");
+        Assert.Equal(41, (await Run(engine, next)).PrefixCacheReusedTokens);
+        using var cold = new InferenceEngine(OracleFakes.R(8), Configuration(false));
+        foreach (SequenceState made in new[] { reply, question, next })
+        {
+            var reference = Request("reference-" + made.RequestId, made.PromptTokens.ToList());
+            await Run(cold, reference);
+            Assert.Equal(reference.OutputTokens, made.OutputTokens);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1070,6 +1124,71 @@ public partial class RadixHolderEngineTests
         var next = first.PromptTokens.Concat(first.OutputTokens).Take(first.NumComputedTokens)
             .Concat(new[] { 91, 92 }).ToList();
         Assert.Equal(0, (await Run(engine, Request("other", next, "b"))).PrefixCacheReusedTokens);
+    }
+
+    /// <summary>A conversation that is over for good leaves no state behind, at once or with the last of its requests; what it shares
+    /// with others and what others left stays.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnEndedConversation_GivesItsStatesUp(bool whileItRuns)
+    {
+        var gate = new ComputeGate();
+        using var model = new PausingOracle(gate);
+        using var engine = new InferenceEngine(model, Configuration()) { ComputeGate = gate };
+        PrefixTree tree = engine.RadixCache!.Tree;
+        int[] Private() => tree.PayloadKeys.Select(key => tree.TryGetNodeByKey(key, out RadixNode node) ? node.ScopeIx : 0).Where(scope => scope != 0)
+            .Order().ToArray();
+        async Task<InferenceCompletion> Serve(SequenceState request)
+        {
+            Task<InferenceCompletion> running = engine.SubmitRequest(request).Completion;
+            while (!running.IsCompleted)
+            {
+                gate.Open();
+                await Task.Delay(1);
+            }
+            await engine.WhenStepSettledAsync();
+            return await running;
+        }
+        List<int> Next(SequenceState turn) => turn.PromptTokens.Concat(turn.OutputTokens).Take(turn.NumComputedTokens).Concat(new[] { 91, 92 }).ToList();
+
+        SequenceState ended = Request("ended", Tokens(32), "a", shared: 16), other = Request("other", Tokens(16).Concat(Tokens(16, 60)).ToList(), "b", shared: 16);
+        await Serve(ended);
+        int[] its = Private();
+        await Serve(other);
+        Assert.NotEmpty(its);
+        int[] others = Private().Except(its).ToArray();
+        Assert.Single(others);
+        Task<InferenceCompletion>? last = null;
+        if (whileItRuns)
+        {
+            // Stands still after the prompt; its state is taken with it.
+            int calls = model.ForwardCalls;
+            gate.Open();
+            last = engine.SubmitRequest(Request("last", Next(ended), "a", shared: 16)).Completion;
+            Assert.True(SpinWait.SpinUntil(() => model.ForwardCalls > calls && engine.StepsHeldByGate > 0, TimeSpan.FromSeconds(5)));
+        }
+        engine.EndConversation("a");
+        engine.EndConversation("nobody's");
+        if (last != null)
+        {
+            while (!last.IsCompleted)
+            {
+                gate.Open();
+                await Task.Delay(1);
+            }
+            Assert.True((await last).PrefixCacheReusedTokens > 16);
+        }
+        gate.Open();
+        await engine.WhenStepSettledAsync();
+        Assert.Equal(others, Private().Distinct());
+        Assert.Equal(2, tree.Scopes.LiveCount);   // the public one and the other conversation's
+
+        SequenceState again = Request("again", Next(ended), "a", shared: 16);
+        Assert.Equal(16, (await Serve(again)).PrefixCacheReusedTokens);
+        Assert.Equal(other.NumComputedTokens, (await Serve(Request("other-2", Next(other), "b", shared: 16))).PrefixCacheReusedTokens);
+        // Taken up again, it is a conversation like any other.
+        Assert.Equal(again.NumComputedTokens, (await Serve(Request("again-2", Next(again), "a", shared: 16))).PrefixCacheReusedTokens);
     }
 
     [Fact]

@@ -939,6 +939,7 @@ namespace TensorSharp.Runtime
                         foreach (var _ in msg.ImagePaths)
                             sb.Append("<|vision_start|><|image_pad|><|vision_end|>");
                     }
+                    AppendSophonAudioPlaceholders(msg, sb);
                     sb.Append($"{(msg.Content ?? "").Trim()}<|im_end|>\n");
                 }
 

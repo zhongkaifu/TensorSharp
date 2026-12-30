@@ -1,0 +1,65 @@
+{
+  // Sophon-Realtime v2 29B (thinker at Q4_K_M): full-duplex spoken conversations that think while they speak, for a
+  // GPU with 24 GB or a Mac with 48 GB. config/sophon-realtime-v2-29b.json says how to use it: the ear, the talker,
+  // its codec and its vocabulary are the same files (the two configs share them); only the thinker's GGUF differs.
+  // Run with:
+  //   TensorSharp.Server.Host --config config/sophon-realtime-v2-29b-q4.json
+  //   TensorSharp.Cli --config config/sophon-realtime-v2-29b-q4.json --audio question.wav --speech-out reply.wav
+  // Downloads 22.1 GB on the first run: the thinker 16.74 GB, the ear 0.78 GB, the talker, its codec and its
+  // vocabulary 4.55 GB.
+  // No backend is named: ggml_metal on a Mac, ggml_cuda where an NVIDIA GPU is usable. Add --backend for another.
+  // License: Apache-2.0 (weights and code; see the repositories' NOTICE).
+  // Pinned: the GGUF to adventists-ai/Sophon-Realtime-v2-29B-GGUF@50c2990c9c73, the ear to
+  // adventists-ai/Sophon-Realtime-v2-29B-MLX@95dd319b7e2b, the talker, its codec and its vocabulary to
+  // adventists-ai/Sophon-Realtime-v2-29B@15ec51a36e4d; each SHA-256 is the file's.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/sophon-realtime-v2",
+    "hf": "https://huggingface.co/adventists-ai",
+    "gguf": "${hf}/Sophon-Realtime-v2-29B-GGUF/resolve/50c2990c9c7342ebeff340d50aa7dc8647f5d6f2",
+    "release": "${hf}/Sophon-Realtime-v2-29B/resolve/15ec51a36e4dc9292c9c81df40198e2ed92f8e7c",
+    "mlx": "${hf}/Sophon-Realtime-v2-29B-MLX/resolve/95dd319b7e2b77eb73decc7ffb736babdf5fdbe0"
+  },
+
+  // For typed chats, what the thinker's own card asks for. A spoken reply is the likeliest one unless its client
+  // sets a temperature; speech has a sampling of its own (temperature 0.7, top-k 50, penalty 1.05).
+  "temperature": 1.0,
+  "top-k": 20,
+  "top-p": 0.95,
+  "min-p": 0,
+  "repeat-penalty": 1,
+  "max-tokens": 4096,
+
+  "model": {
+    "path": "${root}/DuplexJev-27B-Q4_K_M.gguf",
+    "urls": [ "${gguf}/DuplexJev-27B-Q4_K_M.gguf" ],
+    "sha256": "f1baaeed171fcb7a1b1d9333254e48c92c7cfc993958e73e554780db78d2e3fc"
+  },
+  "mmproj": {
+    "path": "${root}/ear.safetensors",
+    "urls": [ "${mlx}/ear/ear.safetensors" ],
+    "sha256": "b5453170ac7a5251174af9e139d6f44a4c3133ac0ed56d18f132fe86df2bf24c",
+    "files": [
+      {
+        "path": "${root}/talker.safetensors",
+        "urls": [ "${release}/talker/model.safetensors" ],
+        "sha256": "52d627d7bdbdd2cc5f03683753afcd919591a0492bd706b70239d8ee53a48d54"
+      },
+      {
+        "path": "${root}/speech_tokenizer.safetensors",
+        "urls": [ "${release}/talker/speech_tokenizer/model.safetensors" ],
+        "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+      },
+      {
+        "path": "${root}/talker_vocab.json",
+        "urls": [ "${release}/talker/vocab.json" ],
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      },
+      {
+        "path": "${root}/talker_merges.txt",
+        "urls": [ "${release}/talker/merges.txt" ],
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      }
+    ]
+  }
+}

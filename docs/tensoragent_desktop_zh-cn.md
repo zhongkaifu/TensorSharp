@@ -69,7 +69,7 @@ Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 5. 等待下载和校验完成，选择 **使用**。等待加载完成、模型名出现在输入框上方。首次加载与首次回复可能因缓存准备而耗时较长。
 6. 输入 `请用三个简短要点介绍你能帮我做什么。`，按 **Enter** 或发送按钮。**Shift+Enter** 换行，**停止** 中断回复，**新聊天** 开启独立对话。
 
-**源码版目录与发布包有何不同？** `main` 中的 [Muse-Glimmer 1.5 30B](models/muse-glimmer_zh-cn.md) 是独立的 32 GB 档条目。纯文本只需主权重，图像和视频输入需要投影器，DFlash 2 草稿模型可选。实验性的 [Sophon-Realtime 4B Flash](models/sophon-realtime_zh-cn.md)（能听、能说中文和英文）属于 24 GB 档，实验性的 [DeepSeek V4.1 Flash 1214](models/deepseek41_zh-cn.md) 属于 512 GB 档。若使用上面的 `v2026.12.09` 安装包，目录中没有这几项。
+**源码版目录与发布包有何不同？** `main` 中的 [Muse-Glimmer 1.5 30B](models/muse-glimmer_zh-cn.md) 是独立的 32 GB 档条目。纯文本只需主权重，图像和视频输入需要投影器，DFlash 2 草稿模型可选。实验性的 [Sophon-Realtime 4B Flash](models/sophon-realtime_zh-cn.md)（能听、能说中文和英文）属于 24 GB 档，同样为实验性的后继型号 [Sophon-Realtime v2 29B](models/sophon-realtime-v2_zh-cn.md) 属于 48 GB 档，实验性的 [DeepSeek V4.1 Flash 1214](models/deepseek41_zh-cn.md) 属于 512 GB 档。若使用上面的 `v2026.12.09` 安装包，目录中没有这几项。
 
 下载中断会保留部分文件，回到“模型”选择 **继续** 或 **重试**。应用会在使用前校验模型文件；使用内置目录时无需手动下载 GGUF。
 

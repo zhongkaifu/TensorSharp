@@ -55,6 +55,7 @@ namespace TensorSharp.Server.Realtime
             if (options.TurnDetection is { } detection) _detector.Threshold = detection.Threshold;
             Emit(new RealtimeSessionChanged(true, Id, options));
             _loop = Task.Run(RunAsync);
+            Post(ReadAhead);
         }
 
         public string Id { get; } = NewId("sess");
@@ -81,6 +82,7 @@ namespace TensorSharp.Server.Realtime
                 Listen();
             }
             GoNext();
+            ReadAhead();
         });
 
         /// <summary>The user's audio, in the session's input encoding.</summary>

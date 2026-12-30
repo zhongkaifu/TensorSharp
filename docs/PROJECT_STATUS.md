@@ -108,10 +108,12 @@ These architecture families carry limits worth knowing before you plan around th
 - **Live spoken conversations (`/v1/realtime`)** — OpenAI's Realtime protocol over
   WebSocket, tested with Microsoft.Extensions.AI's realtime client and OpenAI's Python
   SDK. Sophon-Realtime-4B-Flash (`qwen3`: Chinese and English, judges the end of a turn,
-  speaks while it writes) and LFM3-Omni answer on it. Checked on `ggml_cuda`, `cuda` and
+  speaks while it writes), Sophon-Realtime v2 29B (`qwen35`: also thinks while it speaks and
+  calls functions) and LFM3-Omni answer on it. Checked on `ggml_cuda`, `cuda` and
   `ggml_vulkan` (one A40) and on `ggml_metal`, `mlx` and `ggml_cpu` (one M5 Pro); WebRTC
   and several GPUs for one speaking model are not implemented. See the
-  [Sophon-Realtime](models/sophon-realtime.md) and [LFM3](models/lfm3.md#live-conversations) cards.
+  [Sophon-Realtime-4B-Flash](models/sophon-realtime.md), [v2 29B](models/sophon-realtime-v2.md) and
+  [LFM3](models/lfm3.md#live-conversations) cards.
 
 GLM-5.3 is not on that list because it needed no new architecture: the non-Flash
 release is the same `glm-dsa` block shape as GLM-5.2 — 79 blocks (78 trunk plus

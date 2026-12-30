@@ -29,6 +29,10 @@ namespace TensorSharp.Models.Audio
         /// (null or empty: nothing yet), in <paramref name="language"/> (a code; null: the model's default).</summary>
         SpokenTurnQuestion AskAboutSpokenTurn(string language, string lastReply);
 
+        /// <summary>The question as the end of the conversation whose reply is begun meanwhile (<see cref="SpokenTurnPolicy.AsksWithReply"/>): what
+        /// its last message says, the clip's placeholder first. Null: the model is asked in a prompt of its own only.</summary>
+        SpokenTurnQuestion AskWithinConversation() => null;
+
         /// <summary>In a later turn's prompt the model hears its own spoken replies again, as audio, rather than reading them.</summary>
         bool HearsItsOwnReplies { get; }
 
@@ -45,8 +49,26 @@ namespace TensorSharp.Models.Audio
         /// <summary>The questions: after so much silence, and how likely the turn must then be finished to be taken as such.</summary>
         public IReadOnlyList<SpokenTurnCheck> Checks { get; init; } = Array.Empty<SpokenTurnCheck>();
 
+        /// <summary>The first question is asked with the reply that is begun in a pause, within its conversation: the two read the user's speech
+        /// once. The answer is known sooner, and counts for the rest of the pause: once a later check asks no more than that, the turn is over.</summary>
+        public bool AsksWithReply { get; init; }
+
+        /// <summary>How likely the turn must be finished to be taken as such after so much silence: more than it can be before the first check.</summary>
+        public float EnoughAfter(double silenceSeconds)
+        {
+            float enough = float.PositiveInfinity;
+            foreach (SpokenTurnCheck check in Checks)
+                if (check.SilenceSeconds <= silenceSeconds) enough = check.Finished;
+            return enough;
+        }
+
         /// <summary>After this much silence the turn is over whatever the model says.</summary>
         public double LongestSilenceSeconds { get; init; } = 2.0;
+
+        /// <summary>The least silence after which a turn is over, however sure the model is, by the seconds it has lasted (who has said a whole
+        /// sentence pauses there, and may go on with the next) and by the longest pause in it that was already taken for its end (0: none; who
+        /// pauses so long once does so again). Null: every turn is over as soon as the model takes it for finished.</summary>
+        public Func<double, double, double> LeastSilence { get; init; }
 
         /// <summary>A short utterance over the assistant's speech that is at least this likely a back-channel, and likelier that
         /// than a finished turn, does not take the turn: the reply it cut goes on.</summary>
@@ -70,14 +92,15 @@ namespace TensorSharp.Models.Audio
         private readonly IReadOnlyList<int> _states;
 
         /// <param name="text">The user message.</param>
-        /// <param name="letters">The tokens that spell each option's letter, in the order the options are listed.</param>
-        /// <param name="states">What each option says: 0 finished, 1 unfinished, 2 back-channel, 3 hesitating.</param>
+        /// <param name="letters">The tokens that spell the options' letters, in the order the options are listed (more are ignored).</param>
+        /// <param name="states">What each option says: 0 finished, 1 unfinished, 2 back-channel, 3 hesitating. A state that no option says is not
+        /// likely at all.</param>
         public SpokenTurnQuestion(string text, IReadOnlyList<int[]> letters, IReadOnlyList<int> states)
         {
             Text = text ?? throw new ArgumentNullException(nameof(text));
             _letters = letters ?? throw new ArgumentNullException(nameof(letters));
             _states = states ?? throw new ArgumentNullException(nameof(states));
-            if (letters.Count != 4 || states.Count != 4) throw new ArgumentException("one letter for each of the four states", nameof(letters));
+            if (states.Count is < 2 or > 4 || letters.Count < states.Count) throw new ArgumentException("two to four states, and a letter for each", nameof(letters));
         }
 
         /// <summary>The user message that asks.</summary>
@@ -87,8 +110,9 @@ namespace TensorSharp.Models.Audio
         public SpokenTurnState Read(ReadOnlySpan<float> logits)
         {
             Span<double> best = stackalloc double[4];
+            best.Fill(double.NegativeInfinity);
             double top = double.NegativeInfinity, sum = 0;
-            for (int option = 0; option < 4; option++)
+            for (int option = 0; option < _states.Count; option++)
             {
                 float most = float.NegativeInfinity;
                 foreach (int token in _letters[option]) most = Math.Max(most, logits[token]);
@@ -150,6 +174,8 @@ namespace TensorSharp.Models.Audio
         public bool NextNeedsLogits => Answer == null;
 
         public bool NextNeedsHidden => false;
+
+        public bool EndsWithPrompt => true;
 
         public DriverSlot Next(float[] logits, float[] hidden, Func<int> drawToken)
         {

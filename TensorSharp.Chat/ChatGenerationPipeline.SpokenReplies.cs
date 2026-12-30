@@ -86,8 +86,11 @@ namespace TensorSharp.Server
 
         /// <summary>The conversation with that prompt, where there is one. The caller's list is not changed.</summary>
         internal static List<ChatMessage> WithSpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel? speaker, string? language)
-            => SpokenSystemPrompt(history, speaker, language) is { Length: > 0 } prompt
-                ? [new() { Role = "system", Content = prompt }, .. history] : history;
+            => SpokenSystemPrompt(history, speaker, language) is { Length: > 0 } prompt ? WithSystemPrompt(history, prompt) : history;
+
+        /// <summary>A conversation that has none, with a system prompt. The caller's list is not changed.</summary>
+        internal static List<ChatMessage> WithSystemPrompt(List<ChatMessage> history, string prompt)
+            => [new() { Role = "system", Content = prompt }, .. history];
 
         /// <summary>The text of a spoken reply (<see cref="AsSpokenConversation"/>).</summary>
         private async IAsyncEnumerable<ChatStreamUpdate> SpokenConversationReplyAsync(ChatSession session, List<ChatMessage> history, int maxTokens,
@@ -102,8 +105,14 @@ namespace TensorSharp.Server
         }
 
         /// <summary>A text reply, spoken as it is written (<see cref="ReplySpeaker.For"/>).</summary>
-        private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
-            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds,
+        private IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
+            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds, CancellationToken cancellationToken)
+            => SpokenTextReplyAsync((_, ct) => textReply(ct), speaker, speech, language, maxLeadSeconds, onSpeech: null, cancellationToken);
+
+        /// <param name="textReply">The text, by a writer that may look at what speaks it.</param>
+        /// <param name="onSpeech">Told of each piece of the speech, as it is passed on.</param>
+        private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<ReplySpeaker, CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
+            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds, Action<ChatStreamUpdate> onSpeech,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             // What a driven reply would refuse, refused before anything is generated (the protocols answer it with a 400).
@@ -116,7 +125,7 @@ namespace TensorSharp.Server
             var stats = new SynthesizedReplyStats();
             await foreach (ChatStreamUpdate update in SpeakTextReplyAsync(textReply,
                 ct => ReplySpeaker.For(speaker, speech, language, SpeechSynthesisStreamAsync, ct, maxLeadSeconds),
-                stats, cancellationToken).ConfigureAwait(false))
+                stats, onSpeech, cancellationToken).ConfigureAwait(false))
             {
                 if (update.Done)
                 {
@@ -149,9 +158,17 @@ namespace TensorSharp.Server
         /// later request renders (and reuses) as its text. An error of either side ends the stream with it (the text's
         /// first); a consumer that stops reading stops both.
         /// </summary>
-        internal static async IAsyncEnumerable<ChatStreamUpdate> SpeakTextReplyAsync(
+        internal static IAsyncEnumerable<ChatStreamUpdate> SpeakTextReplyAsync(
             Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
-            Func<CancellationToken, ReplySpeaker> newSpeaker, SynthesizedReplyStats stats,
+            Func<CancellationToken, ReplySpeaker> newSpeaker, SynthesizedReplyStats stats, CancellationToken cancellationToken)
+            => SpeakTextReplyAsync((_, ct) => textReply(ct), newSpeaker, stats, onSpeech: null, cancellationToken);
+
+        /// <param name="textReply">The text, by a writer that may look at what speaks it: when it is asked for its next update, that has been
+        /// given the one before.</param>
+        /// <param name="onSpeech">Told of each piece of the speech, as it is passed on.</param>
+        internal static async IAsyncEnumerable<ChatStreamUpdate> SpeakTextReplyAsync(
+            Func<ReplySpeaker, CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
+            Func<CancellationToken, ReplySpeaker> newSpeaker, SynthesizedReplyStats stats, Action<ChatStreamUpdate> onSpeech,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             stats ??= new SynthesizedReplyStats();
@@ -165,7 +182,7 @@ namespace TensorSharp.Server
 
             Task text = Task.Run(async () =>
             {
-                await foreach (ChatStreamUpdate update in textReply(token).WithCancellation(token).ConfigureAwait(false))
+                await foreach (ChatStreamUpdate update in textReply(speaker, token).WithCancellation(token).ConfigureAwait(false))
                 {
                     if (update.Done)
                     {
@@ -183,7 +200,10 @@ namespace TensorSharp.Server
             Task speech = Task.Run(async () =>
             {
                 await foreach (ChatStreamUpdate update in speaker.Audio.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
+                {
                     output.Writer.TryWrite(update);
+                    onSpeech?.Invoke(update);
+                }
                 await speaker.Completion.ConfigureAwait(false);
             }, CancellationToken.None);
 

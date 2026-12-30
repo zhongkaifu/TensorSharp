@@ -71,6 +71,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// <see cref="NextNeedsLogits"/> was true, <paramref name="hidden"/> when <see cref="NextNeedsHidden"/> was).
         /// <paramref name="drawToken"/> draws a text token from the logits with the request's sampler.</summary>
         DriverSlot Next(float[]? logits, float[]? hidden, Func<int> drawToken);
+
+        /// <summary>The request only asks: its driver reads the answer from what the prompt ends with, and <see cref="Next"/> then says stop. It is
+        /// called as soon as the prompt has run, and the request ends with that step rather than in the next, which may be another request's long
+        /// prompt.</summary>
+        bool EndsWithPrompt => false;
     }
 
     /// <summary>

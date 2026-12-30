@@ -63,6 +63,13 @@ namespace TensorSharp.Models.Architecture
             "(--mmproj ear/ear.safetensors, with the talker and the voices beside it to speak). Other Qwen3 models are text only. " +
             "Remove the audio attachment or load Sophon-Realtime with its ear.";
 
+        /// <summary>The Qwen 3.5 family's decoder takes text and pictures, except as Sophon-Realtime v2's thinker, whose ear is a companion
+        /// file.</summary>
+        public const string Qwen35Message =
+            "This model has no audio encoder loaded: audio input needs Sophon-Realtime v2 with its ear " +
+            "(--mmproj ear/ear.safetensors, with talker/ beside it to speak). Other models of its family take text and pictures. " +
+            "Remove the audio attachment or load Sophon-Realtime with its ear.";
+
         /// <summary>
         /// The refusal <paramref name="architecture"/> gives audio input when no
         /// optional audio tower is known to be loaded, or null when the family can
@@ -107,6 +114,10 @@ namespace TensorSharp.Models.Architecture
                 ModelArchitectureRegistry.TryGet(architecture, out ModelArchitectureDescriptor qwen3) &&
                 string.Equals(qwen3.Id, Qwen3Model.ArchitectureId, StringComparison.OrdinalIgnoreCase))
                 return Qwen3Message;
+            if (!audioEncoderLoaded &&
+                ModelArchitectureRegistry.TryGet(architecture, out ModelArchitectureDescriptor qwen35) &&
+                qwen35.Id is "qwen35" or "qwen4exp")
+                return Qwen35Message;
             return null;
         }
 
@@ -116,10 +127,10 @@ namespace TensorSharp.Models.Architecture
 
         /// <summary>
         /// Whether <paramref name="model"/> hears: its audio tower is loaded (from the mmproj). This table's
-        /// refusals depend on it for Nemotron-H, LFM3 and Qwen3, and a live conversation needs it.
+        /// refusals depend on it for Nemotron-H, LFM3 and Sophon-Realtime's thinkers, and a live conversation needs it.
         /// </summary>
         public static bool IsAudioEncoderLoaded(ModelBase model)
             => model is NemotronRuntimeModel { AudioEncoder: not null } or Lfm3RuntimeModel { IsAudioEncoderLoaded: true }
-                or Qwen3Model { IsAudioEncoderLoaded: true } or IGemma4MediaTowers { AudioEncoder: not null };
+                or Sophon.ISophonThinker { Sophon.Ear: not null } or IGemma4MediaTowers { AudioEncoder: not null };
     }
 }

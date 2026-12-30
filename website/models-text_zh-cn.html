@@ -244,6 +244,11 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/l
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json</code></pre>
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime_zh-cn.md">模型卡</a>（文件、与原项目服务的质量对照、各后端的延迟、限制）</p>
 
+  <h3 id="sophon-realtime-v2">Sophon-Realtime v2 29B（语音对话，边想边说）</h3>
+  <p><a href="#sophon-realtime">Sophon-Realtime-4B-Flash</a> 更大的后继型号。它的文本模型 DuplexJev-27B 是微调过的 Qwen3.8-27B（<code>general.architecture = qwen35</code>），与同家族的其他模型一样运行在共享解码运行时上；语音编码器、talker 及其编解码器运行在同一批张量执行器上。在实时对话中，一个请求负责思考问题，其他请求逐句写出回复，因此它能立刻开口，结论仍来自完整的思考。它也能调用客户端的函数。配置会下载全部文件：使用 Q4_K_M 的 thinker 时为 22.1 GB，Q8_0 时为 33.9 GB。客户端与 4B 一样连接 <a href="http-api_zh-cn.html#realtime"><code>/v1/realtime</code></a>；<code>/v1/audio/speech</code> 以及聊天路由与 Web UI 中的语音轮次同样可用。</p>
+  <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json</code></pre>
+  <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime-v2_zh-cn.md">模型卡片</a>（文件、对话如何运行、与原项目服务对照的质量和延迟、限制）</p>
+
   <h3 id="mistral3">Mistral 3（文本 + 图像）</h3>
   <pre data-lang="bash"><code>hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf --local-dir models
 hf download bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf --local-dir models

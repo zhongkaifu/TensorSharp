@@ -93,10 +93,11 @@ BM25 检索不需要嵌入模型。可选 GGUF 嵌入增加语义检索；聊天
   路径，没有工具调用也没有思考模式。见[模型卡片](models/hunyuan-dense_zh-cn.md)。
 - **实时语音对话（`/v1/realtime`）**——WebSocket 上的 OpenAI Realtime 协议，已用
   Microsoft.Extensions.AI 的实时客户端与 OpenAI 的 Python SDK 测试。Sophon-Realtime-4B-Flash
-  （`qwen3`：中文与英文，自己判断一轮是否结束，边写边说）与 LFM3-Omni 可以应答。已在 `ggml_cuda`、
+  （`qwen3`：中文与英文，自己判断一轮是否结束，边写边说）、Sophon-Realtime v2 29B（`qwen35`：还能边想边说并调用函数）与
+  LFM3-Omni 可以应答。已在 `ggml_cuda`、
   `cuda`、`ggml_vulkan`（一块 A40）以及 `ggml_metal`、`mlx`、`ggml_cpu`（一台 M5 Pro）上检查；尚未实现
-  WebRTC，也不能用多块 GPU 运行一个会说话的模型。见 [Sophon-Realtime](models/sophon-realtime_zh-cn.md) 与
-  [LFM3](models/lfm3_zh-cn.md#实时对话) 卡片。
+  WebRTC，也不能用多块 GPU 运行一个会说话的模型。见 [Sophon-Realtime-4B-Flash](models/sophon-realtime_zh-cn.md)、
+  [v2 29B](models/sophon-realtime-v2_zh-cn.md) 与 [LFM3](models/lfm3_zh-cn.md#实时对话) 卡片。
 
 GLM-5.3 不在上面这份清单里，是因为它不需要新架构：非 Flash 版与 GLM-5.2 是同一套
 `glm-dsa` 块形态——79 块（78 层主干加一个 NextN）、256 个路由专家 top-8 外加一个共享

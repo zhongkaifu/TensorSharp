@@ -47,7 +47,7 @@ namespace
     struct CombineArgs { std::uint32_t H, R, shared; };
     struct HcArgs { std::uint32_t n, hc, T, rank; float eps; std::uint32_t out; float unit; };   // tsg_step_hc.metal
     struct MoeTile { std::uint16_t expert, rows, pair[8]; };
-    struct GdnArgs { std::uint32_t T, key_heads, value_heads, channels; float eps; std::uint32_t last, from; };   // tsg_gdn_blocks.metal
+    struct GdnArgs { std::uint32_t T, key_heads, value_heads, channels; float eps; std::uint32_t last, from, silu; };   // tsg_gdn_blocks.metal
 
     // The kernels of one product for steps of more and more rows, whose simdgroups share a threadgroup's sums.
     struct Family { const char* names[2]; };
@@ -432,7 +432,7 @@ namespace
             const std::int64_t blocks = std::min(pass, all - first), from = first * kGdnRows, rows = std::min(T - from, blocks * kGdnRows);
             const bool last = first + blocks == all;
             const GdnArgs a{ static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(hk), static_cast<std::uint32_t>(hv), static_cast<std::uint32_t>(channels), d.f0,
-                             static_cast<std::uint32_t>(blocks - 1), static_cast<std::uint32_t>(from) };
+                             static_cast<std::uint32_t>(blocks - 1), static_cast<std::uint32_t>(from), 0 };
             const Range rkeys = range_of(keys, halves(blocks * hk * 2 * kGdnRows * kGdnWidth)), rvalues = range_of(values, halves(blocks * V * kGdnRows)),
                 rgates = range_of(gates, floats(blocks * hv * kGdnRows * 2)), rsolutions = range_of(solutions, static_cast<std::size_t>(blocks * hv) * kGdnSolution),
                 rtail = range_of(tail, floats(channels * 3)), rwindow = range_of(window, floats(channels * 3)), rstate = range_of(state, floats(kGdnWidth * V));
@@ -478,13 +478,13 @@ namespace
         const ggml_tensor *o = node->src[0], *z = node->src[1], *gamma = node->src[2];
         const std::int64_t hv = d.i0, T = d.i1, V = hv * kGdnWidth;
         const bool half_rows = node->type == GGML_TYPE_F16, half_gates = z != nullptr && z->type == GGML_TYPE_F16;
-        if (o == nullptr || z == nullptr || gamma == nullptr || o->type != GGML_TYPE_F16 || (z->type != GGML_TYPE_F32 && !half_gates) || gamma->type != GGML_TYPE_F32
+        if (o == nullptr || z == nullptr || gamma == nullptr || o->type != GGML_TYPE_F16 || (z->type != GGML_TYPE_F32 && !half_gates) || gamma->type != GGML_TYPE_F32 || (half_rows && d.i2 != 0)
             || !ggml_is_contiguous(o) || !ggml_is_contiguous(z) || !ggml_is_contiguous(gamma) || !ggml_is_contiguous(node) || ggml_nelements(z) != V * T || ggml_nelements(gamma) != kGdnWidth
             || node->ne[0] != V || node->ne[1] != (half_rows ? tsg::metal_step_half_rows(V, T) : T) || (!half_rows && node->type != GGML_TYPE_F32)
             || ggml_nbytes(o) < halves(gdn_blocks(T) * kGdnRows * V))
             throw std::runtime_error("delta-net outputs of another shape");
         const std::int64_t blocks = half_rows ? tiles(T) * (kRowTile / kGdnRows) : gdn_blocks(T);
-        const GdnArgs a{ static_cast<std::uint32_t>(T), 0, static_cast<std::uint32_t>(hv), 0, d.f0, static_cast<std::uint32_t>(blocks - 1), 0 };
+        const GdnArgs a{ static_cast<std::uint32_t>(T), 0, static_cast<std::uint32_t>(hv), 0, d.f0, static_cast<std::uint32_t>(blocks - 1), 0, d.i2 != 0 ? 1u : 0u };
         const ggml_metal_buffer_id from = bytes_of(o, kWho), gate = bytes_of(z, kWho), norm = bytes_of(gamma, kWho), to = bytes_of(node, kWho);
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(from, halves(gdn_blocks(T) * kGdnRows * V)), range_of(gate, ggml_nbytes(z)), range_of(norm, floats(kGdnWidth)) },
             { range_of(to, ggml_nbytes(node)) });

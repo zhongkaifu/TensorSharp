@@ -63,6 +63,8 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         /// <summary>The prompt of a model made for spoken conversations, or null.</summary>
         public string Prompt { get; init; }
         public string SpokenReplySystemPrompt(string language) => language == null || Prompt == null ? Prompt : $"{Prompt} ({language})";
+        /// <summary>What it has before a host's skills and tools, or null: it calls none.</summary>
+        public string AssistantSystemPrompt { get; init; }
         public string LanguageChangeNote(string language) => $"(the {language})";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
@@ -498,6 +500,49 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             Assert.DoesNotContain("You are heard.", System(asked), StringComparison.Ordinal);
             Assert.Contains(asked.Tools, tool => tool.Name == SkillToolNames.Shell);
         }
+    }
+
+    /// <summary>One that can use the skills and tools has them, behind its name: in every chat, unless that has a system prompt of its own. Where the
+    /// host offers none it has its whole prompt.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OneThatCallsToolsHasThemBehindItsName(bool spoken)
+    {
+        async Task<TurnCall> Turn(bool codeTools, string system = null, bool? discovery = null)
+        {
+            var model = new AgentService { PlainReply = _ => "Hello.", Speaker = new OmniSpeaker { Prompt = "You are heard.", AssistantSystemPrompt = "You are Someone." } };
+            var (chat, session) = Build(model, codeTools, delegation: codeTools);
+            var body = new Dictionary<string, object>
+            {
+                ["sessionId"] = session.Id,
+                ["messages"] = system == null ? Ask("Hi.") : [new { role = "system", content = system }, .. Ask("Hi.")],
+            };
+            if (spoken) body["speech"] = true;
+            if (discovery != null) body["skills_discovery"] = discovery;
+            await Frames(chat, Body(body));
+            Assert.Equal(spoken ? 1 : 0, model.TtsCalls.Count);
+            return Assert.Single(model.TurnCalls);
+        }
+
+        static string System(TurnCall call) => Assert.Single(call.History, message => message.Role == "system").Content;
+
+        foreach (TurnCall named in new[] { await Turn(codeTools: true), await Turn(codeTools: true, discovery: true) })
+        {
+            Assert.StartsWith("You are Someone.", System(named), StringComparison.Ordinal);
+            Assert.DoesNotContain("You are heard.", System(named), StringComparison.Ordinal);
+            Assert.Contains(named.Tools, tool => tool.Name == SkillToolNames.Shell);
+        }
+
+        TurnCall told = await Turn(codeTools: true, system: "Be brief.");
+        Assert.StartsWith("Be brief.", System(told), StringComparison.Ordinal);
+        Assert.DoesNotContain("You are Someone.", System(told), StringComparison.Ordinal);
+        Assert.Contains(told.Tools, tool => tool.Name == SkillToolNames.Shell);
+
+        TurnCall alone = await Turn(codeTools: false);
+        Assert.Equal("You are heard.", System(alone));
+        Assert.Null(alone.Tools);
+        Assert.Null(alone.Plan);
     }
 
     private object[] SpokenAfter(string lastReply)

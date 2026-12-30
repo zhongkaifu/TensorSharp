@@ -438,7 +438,7 @@ LFM3-Omni 可以在 `/v1/realtime` 上进行语音对话，使用 OpenAI 的 Rea
 - **函数。** 指令为英文或没有指令时，模型会调用函数。指令为中文时不会，文本聊天也是如此，除非 `tool_choice` 要求调用。
 - **转写**：设置 `audio.input.transcription` 即可得到用户所说内容的文字；`"type": "transcription"` 的会话只做转写。
 
-中文实时对话建议使用 [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md)：它直接听中文作答，并自己判断一轮是否结束。
+中文实时对话建议使用 [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md) 或 [v2 29B](sophon-realtime-v2_zh-cn.md)：它们直接听中文作答，并自己判断一轮是否结束。
 
 ## 基准测试
 

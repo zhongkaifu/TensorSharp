@@ -175,6 +175,17 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         public int? QuestionTokens { get; init; }
 
+        /// <summary>A state within the first so many tokens stays in the cache for the requests that its caller will start from it: this one
+        /// gets a copy. (A conversation's next turn takes the state it goes on from, which nothing needs after it.)</summary>
+        public int KeptPrefixTokens { get; init; }
+
+        /// <summary>The fewest tokens that a state at <see cref="KeptPrefixTokens"/> must spare each of those requests, past what the cache holds for
+        /// this one already, to be made: the prompt ends a step there for it, and a few more rows take a device no longer than fewer do.</summary>
+        public int LeastKeptTokens { get; init; }
+
+        /// <summary>Whether the prompt leaves a state at <see cref="KeptPrefixTokens"/> (known once it is admitted).</summary>
+        internal bool KeepsPrefix => KeptPrefixTokens > 0 && KeptPrefixTokens - PrefixCacheReusedTokens >= LeastKeptTokens;
+
         /// <summary>The answer begins with tokens its client does not see (<see cref="ChatProtocol.ReplyOpensUnseen"/>): the prompt's end
         /// shows nothing yet, and the scheduler ends no step early for it.</summary>
         public bool AnswerOpensUnseen { get; init; }
@@ -318,9 +329,9 @@ namespace TensorSharp.Runtime.Scheduling
             return CachedSampler;
         }
 
-        /// <summary>Tokens this request's sampler never draws (their logits are -inf before every other stage), set by the
-        /// engine at submission from the model's <see cref="IReplyTokenPolicy"/>; null for none.</summary>
-        public IReadOnlyList<int>? SuppressedTokens { get; internal set; }
+        /// <summary>Tokens this request's sampler never draws (their logits are -inf before every other stage): its host's, and
+        /// those the engine adds at submission from the model's <see cref="IReplyTokenPolicy"/>; null for none.</summary>
+        public IReadOnlyList<int>? SuppressedTokens { get; set; }
 
         /// <summary>
         /// The driver of a request whose decode slots are not all text tokens (speech output): the engine asks it for each
@@ -446,8 +457,13 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary><see cref="EarlyFirstToken"/> was already published to the consumer.</summary>
         internal bool EarlyFirstTokenPublished;
 
+        /// <summary>The output tokens up to this many were streamed when they were drawn, before the steps that forward them
+        /// (InferenceEngine.StreamAhead), or as the prompt ended: the results of those steps stream none of them again, a step
+        /// that is made up for after a preemption or a shortage of memory included.</summary>
+        internal int TokensStreamedAhead;
+
         /// <summary>The request's reply ended when its ending token was drawn, before the step that forwards that token
-        /// (InferenceEngine.EndStreamAhead): the token is streamed and the handle's StreamCompletion set; the step's results
+        /// (InferenceEngine.StreamAhead): the token is streamed and the handle's StreamCompletion set; the step's results
         /// finish the request as before (the retained state then holds the token), streaming nothing more.</summary>
         internal bool StreamEndedAhead;
 
@@ -618,10 +634,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// and the output it had generated (<see cref="PrefillTarget"/>).</summary>
         internal void ResetForPreemption()
         {
-            // Every token it streamed is known: re-admission computes them with the prompt, and the next draw comes from the last
-            // one's logits, as it would have without the preemption. One drawn for a step that ran nothing was not streamed
-            // (OutputTokenAwaitsForward): it stays drawn, and the first decode step after them forwards and streams it. Computed
-            // again with the others, it was missing from the reply.
+            // Every token a step forwarded is known: re-admission computes them with the prompt, and the next draw comes from the last
+            // one's logits, as it would have without the preemption. One drawn for a step that ran nothing (OutputTokenAwaitsForward)
+            // stays drawn, and the first decode step after them forwards it; that step's results stream it where it was not streamed
+            // when it was drawn (TokensStreamedAhead). Computed again with the others, it was missing from the reply.
             RecomputedOutputTokens = OutputTokens.Count - (OutputTokenAwaitsForward ? 1 : 0);
             NumComputedTokens = 0;
             LastLogits = null;

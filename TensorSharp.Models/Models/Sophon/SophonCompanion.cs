@@ -19,9 +19,9 @@ namespace TensorSharp.Models.Sophon
 {
     /// <summary>
     /// The files Sophon-Realtime publishes beside its thinker: the ear (the audio encoder and its projector), the talker (a
-    /// Qwen3-TTS decoder with its code predictor), the talker's codec, and the voices. They are read where they are, as the
-    /// project ships them (safetensors); a talker or codec tensor is mapped onto the names the decoder runtime and the
-    /// networks load, never copied or converted on disk.
+    /// Qwen3-TTS decoder with its code predictor), the talker's codec, and, by release (<see cref="SophonRelease"/>), the voices or
+    /// the talker's vocabulary. They are read where they are, as the project ships them (safetensors); a talker or codec tensor is
+    /// mapped onto the names the decoder runtime and the networks load, never copied or converted on disk.
     /// <para>
     /// <c>--mmproj</c> names the ear. The rest is found from it, in the published tree or flat in one folder:
     /// </para>
@@ -30,8 +30,9 @@ namespace TensorSharp.Models.Sophon
     /// talker/model.safetensors                         talker.safetensors
     /// talker/speech_tokenizer/model.safetensors        speech_tokenizer.safetensors
     /// voices/chelsie_zh.pt (or .npy), ...              chelsie_zh.pt (or .npy), ...
+    /// talker/vocab.json, talker/merges.txt             talker_vocab.json, talker_merges.txt
     /// </code>
-    /// <para>The ear alone is enough to listen; speaking needs all four (<see cref="MissingForSpeech"/> says what is missing).</para>
+    /// <para>The ear alone is enough to listen; speaking needs the others (<see cref="MissingForSpeech"/> says what is missing).</para>
     /// </summary>
     public sealed partial class SophonCompanion
     {
@@ -63,17 +64,24 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The voices found, as <c>name_language</c> (<c>chelsie_zh</c>), to their files.</summary>
         public IReadOnlyDictionary<string, string> Voices => _voices;
 
-        /// <summary>What speech output lacks, or null when every part is here.</summary>
-        public string MissingForSpeech
+        /// <summary>The talker's vocabulary (<c>vocab.json</c>) and its merges (<c>merges.txt</c>), or null.</summary>
+        public string VocabularyPath { get; private set; }
+
+        public string MergesPath { get; private set; }
+
+        /// <summary>What speech output lacks of the parts <paramref name="release"/> has, or null when every one is here.</summary>
+        public string MissingForSpeech(SophonRelease release)
         {
-            get
+            var missing = new List<string>();
+            if (TalkerPath == null) missing.Add("talker/model.safetensors");
+            if (CodecPath == null) missing.Add("talker/speech_tokenizer/model.safetensors");
+            if (release.Voices.Count == 0 && _voices.Count == 0) missing.Add("voices/chelsie_zh.pt");
+            if (release.TalkerHasItsOwnVocabulary)
             {
-                var missing = new List<string>();
-                if (TalkerPath == null) missing.Add("talker/model.safetensors");
-                if (CodecPath == null) missing.Add("talker/speech_tokenizer/model.safetensors");
-                if (_voices.Count == 0) missing.Add("voices/chelsie_zh.pt");
-                return missing.Count == 0 ? null : string.Join(", ", missing);
+                if (VocabularyPath == null) missing.Add("talker/vocab.json");
+                if (MergesPath == null) missing.Add("talker/merges.txt");
             }
+            return missing.Count == 0 ? null : string.Join(", ", missing);
         }
 
         // ================================================================ finding the parts
@@ -107,6 +115,8 @@ namespace TensorSharp.Models.Sophon
             {
                 TalkerPath = First(root, "talker/model.safetensors", "talker.safetensors"),
                 CodecPath = First(root, "talker/speech_tokenizer/model.safetensors", "speech_tokenizer/model.safetensors", "speech_tokenizer.safetensors"),
+                VocabularyPath = First(root, "talker/vocab.json", "talker_vocab.json"),
+                MergesPath = First(root, "talker/merges.txt", "talker_merges.txt"),
             };
             foreach (string folder in new[] { Path.Combine(root, "voices"), root })
             {

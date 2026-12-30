@@ -9,7 +9,7 @@ using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace InferenceWeb.Tests.PrefixCache;
 
-/// <summary>§5.3.4: each of the conditions (a)-(g) failing alone.</summary>
+/// <summary>§5.3.4: each of the conditions (a)-(h) failing alone.</summary>
 public class DonationDecisionTests
 {
     private static (PrefixTree Tree, int Scope, RadixNode X, KeyRope Key) Setup(EndStateSupport support = EndStateSupport.CopyAndDonate)
@@ -122,6 +122,20 @@ public class DonationDecisionTests
         Assert.Equal(MaterializeMode.DonateEndState, plan.Mode);
         Assert.False(t.DonationConditionsHold(x, 23, primary: false, waiting: null));   // 17 > 16
         Assert.Equal(MaterializeMode.CloneEndState, t.DonationDecision(x, 23, primary: false, waiting: null));
+    }
+
+    /// <summary>Several requests are to start from the state (the clauses of a reply that is thought about, the next turn): none takes it.</summary>
+    [Fact]
+    public void H_AStateThatIsWantedAgain_Clones()
+    {
+        (PrefixTree t, int s, RadixNode x, _) = Setup();
+        KeyRope key = Tk.Key(t, Tk.Cat(Tk.Seq(1, 40), Tk.Seq(900, 5)));
+        Assert.Equal(MaterializeMode.CloneEndState, Tk.Plan(t, Tk.Req(key, s, p: 8) with { KeptPrefix = 40 }).Mode);
+        Assert.Equal(MaterializeMode.CloneEndState, Tk.Plan(t, Tk.Req(key, s, p: 8) with { KeptPrefix = 60 }).Mode);
+        // One that lies after what is wanted again is this request's own.
+        Assert.Equal(MaterializeMode.DonateEndState, Tk.Plan(t, Tk.Req(key, s, p: 8) with { KeptPrefix = 39 }).Mode);
+        Assert.False(t.DonationConditionsHold(x, 40, primary: false, waiting: null, keptPrefix: 40));
+        Assert.True(t.DonationConditionsHold(x, 40, primary: false, waiting: null, keptPrefix: 39));
     }
 
     [Fact]

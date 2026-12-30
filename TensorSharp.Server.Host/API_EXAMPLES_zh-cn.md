@@ -1205,16 +1205,16 @@ AIAgent agent = new ChatClientAgent(chat, agentOptions);
 起止，逐一回答，并在用户打断时停下。OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 `IRealtimeClient` / `IRealtimeClientSession`
 只需改用本服务的地址即可连接。
 
-模型必须能听语音，因此要加载它的音频编码器。有两个配置还能说话：
+模型必须能听语音，因此要加载它的音频编码器。有三个模型还能说话：
 
-| | [Sophon-Realtime-4B-Flash](../docs/models/sophon-realtime_zh-cn.md) | [LFM3-Omni-2B](../docs/models/lfm3_zh-cn.md#实时对话) |
-|---|---|---|
-| 配置 | [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json) | [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json) |
-| 适合 | 中文与英文的实时对话 | 还要看图、调用函数的小模型场景 |
-| 一轮何时结束 | 由模型根据用户的声音判断 | 静音 0.5 秒 |
-| 能说 | 中文、英文 | 18 种语言 |
-| 转写用户的话 | 否 | 是 |
-| 函数 | 较弱 | 支持（指令用英文，或不给指令） |
+| | [Sophon-Realtime-4B-Flash](../docs/models/sophon-realtime_zh-cn.md) | [Sophon-Realtime v2 29B](../docs/models/sophon-realtime-v2_zh-cn.md) | [LFM3-Omni-2B](../docs/models/lfm3_zh-cn.md#实时对话) |
+|---|---|---|---|
+| 配置 | [`sophon-realtime-4b-flash.json`](../config/sophon-realtime-4b-flash.json) | [`sophon-realtime-v2-29b-q4.json`](../config/sophon-realtime-v2-29b-q4.json) | [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json) |
+| 适合 | 中文与英文的实时对话 | 同上，以及需要思考的问题：边想边说 | 还要看图、调用函数的小模型场景 |
+| 一轮何时结束 | 由模型根据用户的声音判断 | 同左 | 静音 0.5 秒 |
+| 能说 | 中文、英文 | 中文、英文 | 18 种语言 |
+| 转写用户的话 | 否 | 否 | 是 |
+| 函数 | 较弱 | 支持 | 支持（指令用英文，或不给指令） |
 
 `GET /v1/models` 会在这类模型的 `capabilities` 中列出 `"realtime"`。能听但不会说的模型，例如加载了 mmproj 的
 Gemma 4 E4B，以文字回答：其会话的 `output_modalities` 为 `["text"]`。
@@ -1893,7 +1893,7 @@ system/工具前缀）。
 "speechOutput": { "available": true, "voices": ["female", "male"], "reason": null }
 ```
 
-`voices` 中第一个是默认声音（Sophon-Realtime 为 `chelsie`、`brand`）；`available` 为 false 时 `reason` 说明原因（模型没有语音输出，
+`voices` 中第一个是默认声音（Sophon-Realtime-4B-Flash 为 `chelsie`、`brand`，v2 为 `chelsie`）；`available` 为 false 时 `reason` 说明原因（模型没有语音输出，
 或未加载其语音解码器）。用 `speech` 请求语音回复：`true`（默认声音），或 `{"voice": "...", "language": "..."}`
 （两者均可省略；`language` 是语音的语言代码，如 `en`、`zh`、`fr`；省略时取用户最后一条消息按文字判断出的语言，拉丁字母
 即英语；在 Sophon-Realtime 上它也决定模型自带提示的语言，而且给出它之后，不再像不给时那样告诉模型用户换了语言）。语音轮次就是该请求的文本轮次：不带 `speech` 时同一请求运行的一切（`think` 推理、`skills` 与技能目录、主机的

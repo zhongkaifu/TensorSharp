@@ -13,7 +13,7 @@
 | 搜索文本、代码或媒体 | [嵌入指南](../embeddings_zh-cn.md)：Snowflake、MiniLM 与 EmbeddingGemma 2 输出向量；媒体支持取决于编码器。 |
 | 生成或编辑图像 | [Qwen-Image-2.1](qwenimage21_zh-cn.md) 或 [MiniMax-H3-Image](minimax-h3-image_zh-cn.md)。参考图格式和许可说明见模型卡片。 |
 | 生成视频，或同时生成音频 | [LTX 2.5](ltx-2.5_zh-cn.md)、[MiniMax-H3](minimax-h3_zh-cn.md) 或 [Wan](wan_zh-cn.md)；比较下表的输出区别。 |
-| 与模型进行语音对话 | [Sophon-Realtime](sophon-realtime_zh-cn.md)（中文与英文），或 [LFM3-Omni](lfm3_zh-cn.md#实时对话)；两者都使用 OpenAI 的 Realtime 协议，在 [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime) 上应答。 |
+| 与模型进行语音对话 | [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md) 或边想边说的 [v2 29B](sophon-realtime-v2_zh-cn.md)（中文与英文），或 [LFM3-Omni](lfm3_zh-cn.md#实时对话)；它们都使用 OpenAI 的 Realtime 协议，在 [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime) 上应答。 |
 | 语音转写、朗读文本或生成音乐 | [Whisper](whisper_zh-cn.md)、[Kokoro](kokoro_zh-cn.md) 或 [ACE-Step 1.5](ace-step_zh-cn.md)；见下方音频表。 |
 | 已经选定模型，需要文件 | [模型下载](../../MODEL_DOWNLOADS_zh-cn.md)与该模型卡片；按卡片核对量化、内存及伴随文件。 |
 
@@ -47,6 +47,7 @@
 | [Raon-1 nano](raon_zh-cn.md) | 文本 | 文本 | 已实现：在 `cpu` 与各 GGML 后端上以整模型前向图运行，单设备或 `--layer-split N` 阶段；Q8_0 已在 `ggml_cuda`、`ggml_cpu` 与 `cpu` 上对照 Transformers 验证。 |
 | [LFM3 / LFM3-Omni](lfm3_zh-cn.md) | 文本；Omni 借助投影器输入图像、视频、音频 | 文本；Omni 可输出语音（TTS、语音聊天回复、实时对话） | 有条件：聊天协议与 Omni 的图像、视频、音频输入已与 llama.cpp 端到端核对（Metal、MLX、CPU 路径，以及 NVIDIA A40 上的 ggml_cuda、直连 CUDA 与 ggml_vulkan；文本服务的场景也在 RTX PRO 4500 上运行）。NVFP4 配置的 FP4 张量核心路径（Blackwell）已在这块 RTX PRO 4500（sm_120）上运行。 |
 | [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md) | 文本、语音 | 文本、24 kHz 语音 | 有条件：语音需要 ear、talker 及其编解码器，配置会自动下载。已在 A40（`ggml_cuda`、`cuda`、`ggml_vulkan`）与 M5 Pro（`ggml_metal`、`mlx`、`ggml_cpu`）上与原项目自己的服务对照。单设备。 |
+| [Sophon-Realtime v2 29B](sophon-realtime-v2_zh-cn.md) | 文本、语音 | 文本、24 kHz 语音 | 有条件：语音需要 ear、talker 及其编解码器与词表，配置会自动下载。已在 A40（`ggml_cuda`）上与原项目自己的服务对照，并在 M5 Pro（`ggml_metal`）上运行。单设备。 |
 | [GLM 5.x](glm_zh-cn.md) | 文本；仅 5.3-Flash 支持图像 | 文本 | GLM-5.2 与 5.3 使用 `glm-dsa`，启用张量并行时不能用 NextN。GLM-5.3-Flash 使用共享解码器，支持可选 NextN、混合放置与 `ggml_cuda` 多节点。 |
 | [DeepSeek V4.1 Flash 1214](deepseek41_zh-cn.md#运行-1214-预设) | 文本，配投影器可输入图像和视频 | 文本 | A40 实测覆盖 CUDA 张量并行和按层切分，以及 Vulkan 专家分层。预设包含 Q8_0 DSpark 草稿模型。 |
 | [Muse Spark](muse-spark_zh-cn.md) | 文本；图像需 Spark 投影器 | 文本 | 条件支持：需要多 GPU 或大容量主机内存。已记录 CUDA 测量不能覆盖所有后端；不支持音频。 |
@@ -71,7 +72,7 @@ DeepSeek 1017 的默认 YOCO prefill 是近似计算；选择精确设置前请�
 
 | 家族 / 卡片 | 输入 | 输出 / 任务 | 条件与依据 |
 |---|---|---|---|
-| [Sophon-Realtime](sophon-realtime_zh-cn.md)、[LFM3-Omni](lfm3_zh-cn.md#实时对话) | 实时或来自文件的语音；文本 | 语音与文字回复、实时对话；LFM3-Omni 还能转写 | 能听会说的对话模型。已在卡片所列的 CUDA、Vulkan、Metal、MLX 与 `ggml_cpu` 后端上验证，语音用 Whisper 核对。 |
+| [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md)、[v2 29B](sophon-realtime-v2_zh-cn.md)、[LFM3-Omni](lfm3_zh-cn.md#实时对话) | 实时或来自文件的语音；文本 | 语音与文字回复、实时对话；LFM3-Omni 还能转写 | 能听会说的对话模型。已在卡片所列的 CUDA、Vulkan、Metal、MLX 与 `ggml_cpu` 后端上验证，语音用 Whisper 核对。 |
 | [Whisper](whisper_zh-cn.md) | 任意长度的语音 | 带片段 / 词级时间戳的转写；支持翻译的检查点可翻译 | 已验证：`cpu` 与 `cuda`；英语和普通话长音频文本与 transformers 完全一致。 |
 | [Kokoro-82M](kokoro_zh-cn.md) | 普通话文本或音素 | 24 kHz 语音 | 已验证：`cpu`；音素与 Kokoro 管线完全一致。暂无英文文本前端。 |
 | [ACE-Step 1.5](ace-step_zh-cn.md) | 风格描述、歌词、速度 / 调式 / 拍号 | 48 kHz 立体声歌曲 | 已验证：`cuda` 与 `cpu` 逐阶段对照 ComfyUI；尚未实现参考音频。 |

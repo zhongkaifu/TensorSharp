@@ -11,10 +11,23 @@ using System.Text;
 
 namespace TensorSharp.Models.Sophon
 {
+    /// <summary>How long a segment of speech gets before it ends by itself.</summary>
+    /// <param name="Seek">From here on it ends at the next of <paramref name="Ends"/>, or of <paramref name="SpacedEnds"/> with a space
+    /// after it ("3.5" is no sentence end): seconds of speech, estimated, or characters.</param>
+    /// <param name="Force">From here on at any clause end near, or where it is.</param>
+    internal sealed record SophonSegments(double Seek, double Force, bool InCharacters, string Ends, string SpacedEnds)
+    {
+        /// <summary>A talker whose speech degrades after about a minute.</summary>
+        public static readonly SophonSegments Flash = new(25, 40, false, "。！？!?；;…\n", ".");
+
+        /// <summary>One that skips the end of a text much longer than this, or cuts it.</summary>
+        public static readonly SophonSegments V2 = new(150, 300, true, "，。！？!?；;…\n", ",.");
+    }
+
     /// <summary>
     /// What the talker reads of a reply while the thinker writes it: the tokens of the text to speak, handed out as soon as no
-    /// later text can change them, in segments. A segment is one context of the talker: its speech degrades after about a
-    /// minute, so a long text is cut at a sentence end, and a passage (<see cref="EndPassage"/>: a tool call follows) ends one too.
+    /// later text can change them, in segments. A segment is one context of the talker: it loses its way in a long one
+    /// (<see cref="SophonSegments"/>), so a long text is cut, and a passage (<see cref="EndPassage"/>: nothing follows for a while) ends one too.
     /// <para>
     /// The rules are the project's (its thinker-to-talker step and segmenter). They look at the text only, never at how much of
     /// it has been spoken, so a reply is spoken the same however fast its text comes.
@@ -23,10 +36,6 @@ namespace TensorSharp.Models.Sophon
     /// </summary>
     internal sealed class SophonSpeechText
     {
-        /// <summary>From this much estimated speech a segment ends at the next sentence end; from <see cref="ForceSeconds"/> at a
-        /// clause end, or where it is.</summary>
-        public const double SeekSeconds = 25, ForceSeconds = 40;
-
         private const int ForceReach = 12;
 
         /// <summary>A segment has no more tokens than this (a text of marks alone takes no time by the estimate).</summary>
@@ -35,10 +44,11 @@ namespace TensorSharp.Models.Sophon
         /// <summary>An aside in brackets longer than this is text.</summary>
         private const int LongestTag = 40;
 
-        private const string SentenceEnds = "。！？!?；;…\n", ClauseEnds = "，,、：:.";
+        private const string ClauseEnds = "，,、：:.";
 
         private readonly Func<string, List<int>> _encode;
         private readonly Func<List<int>, string> _decode;
+        private readonly SophonSegments _segments;
         private readonly Dictionary<int, string> _pieces = new();
         private readonly List<Passage> _passages = new() { new Passage() };
         private readonly List<int> _tokens = new();
@@ -56,10 +66,11 @@ namespace TensorSharp.Models.Sophon
             public int Spoken;
         }
 
-        public SophonSpeechText(Func<string, List<int>> encode, Func<List<int>, string> decode)
+        public SophonSpeechText(Func<string, List<int>> encode, Func<List<int>, string> decode, SophonSegments segments = null)
         {
             _encode = encode;
             _decode = decode;
+            _segments = segments ?? SophonSegments.Flash;
         }
 
         /// <summary>The segment's tokens that no later text can change.</summary>
@@ -127,7 +138,7 @@ namespace TensorSharp.Models.Sophon
                 List<int> ids = TokensOf(passage, out string speakable);
                 if (passage.Ended && _tokens.Count == 0 && !HasSomethingToSay(speakable)) ids.Clear();
                 int stable = passage.Ended ? ids.Count : Math.Max(0, ids.Count - 1);
-                (int count, bool ended) = Segment(ids, stable, passage.Ended, Piece);
+                (int count, bool ended) = Segment(_segments, ids, stable, passage.Ended, Piece);
                 for (int i = _tokens.Count; i < count; i++) _tokens.Add(ids[i]);
                 if (!ended) return;
                 passage.Spoken += _decode(ids.GetRange(0, Math.Min(count, ids.Count))).Length;
@@ -185,22 +196,23 @@ namespace TensorSharp.Models.Sophon
         /// <paramref name="final"/>) are known to be the segment's, and whether it ends there. A segment whose end depends on
         /// tokens that are not here yet hands out none past the first place it could end at.
         /// </summary>
-        internal static (int Count, bool Ended) Segment(IReadOnlyList<int> ids, int stable, bool final, Func<int, string> piece)
+        internal static (int Count, bool Ended) Segment(SophonSegments segments, IReadOnlyList<int> ids, int stable, bool final, Func<int, string> piece)
         {
             var clock = new Clock();
+            int characters = 0;
             for (int j = 0; j < stable; j++)
             {
                 string text = piece(ids[j]);
-                double seconds = clock.Add(text);
+                characters += text.Length;
+                double seconds = clock.Add(text), length = segments.InCharacters ? characters : seconds;
                 bool last = j + 1 >= stable;
                 if (j + 1 >= MostTokens && !(last && final)) return (j + 1, true);
-                if (seconds < SeekSeconds) continue;
+                if (length < segments.Seek) continue;
                 if (last && final) break;
-                if (EndsIn(text, SentenceEnds)) return (j + 1, true);
+                if (EndsIn(text, segments.Ends)) return (j + 1, true);
                 if (last) return (j + 1, false);
-                // "3.5" is no sentence end.
-                if (EndsIn(text, ".") && piece(ids[j + 1]) is { Length: > 0 } next && char.IsWhiteSpace(next[0])) return (j + 1, true);
-                if (seconds < ForceSeconds) continue;
+                if (EndsIn(text, segments.SpacedEnds) && piece(ids[j + 1]) is { Length: > 0 } next && char.IsWhiteSpace(next[0])) return (j + 1, true);
+                if (length < segments.Force) continue;
                 int reach = Math.Min(stable, j + ForceReach);
                 for (int k = j; k < reach; k++)
                     if (EndsIn(piece(ids[k]), ClauseEnds)) return (k + 1, true);

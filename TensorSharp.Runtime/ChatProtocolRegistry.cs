@@ -191,7 +191,7 @@ namespace TensorSharp.Runtime
                 // drifted apart — pretty-printed versus compact tool JSON — so a chat
                 // whose thinking toggle changed between turns re-prefilled everything
                 // from the first tool declaration on. One renderer, one prompt.
-                AppendMediaPlaceholders = AppendQwenVisionPads,
+                AppendMediaPlaceholders = AppendQwen35Placeholders,
                 CreateOutputParser = () => new Qwen35OutputParser(),
                 // The template frames the generation prompt as `<think>\n` (thinking on)
                 // or `<think>\n\n</think>\n\n` (off) after the assistant marker, and does
@@ -886,5 +886,13 @@ namespace TensorSharp.Runtime
         // single definition of that grouping, shared with the injector.
         private static void AppendQwenVisionPads(ChatMessage msg, System.Text.StringBuilder sb)
             => QwenVideoFrames.AppendPlaceholders(msg, sb);
+
+        /// <summary>Pictures and videos, and the clips that a thinker of Sophon-Realtime v2 hears (any other model of the family refuses them
+        /// before its prompt is rendered).</summary>
+        private static void AppendQwen35Placeholders(ChatMessage msg, System.Text.StringBuilder sb)
+        {
+            AppendQwenVisionPads(msg, sb);
+            ChatTemplate.AppendSophonAudioPlaceholders(msg, sb);
+        }
     }
 }

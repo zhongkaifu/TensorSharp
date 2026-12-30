@@ -6,6 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 using TensorSharp.Graph;
 using TensorSharp.Models.Graph;
@@ -28,8 +30,10 @@ namespace TensorSharp.Models.Sophon
     /// <item>Projector: two columns a row (zero-padded to an even count) -> RMSNorm -> Linear 4096 -> a * silu(b) ->
     /// RMSNorm -> Linear to the thinker's width.</item>
     /// </list>
-    /// A clip past 30 s is encoded in pieces of 3000 frames whose rows follow each other. Encodes are serialized (one graph,
-    /// its programs cached by the clip's length); the caller holds the model's GPU lock, and may yield it between pieces.
+    /// A clip past 30 s is encoded as pieces of 3000 frames whose rows follow each other. Nothing in a piece reaches past an attention block,
+    /// so each block is a run of its own: a program holds the first convolution's maps of all its windows at once, 0.8 GB for a clip of 30 s, and
+    /// clips have any length. The blocks encoded last are kept (<see cref="KnownBlocks"/>): a turn is heard anew at each of its pauses, and
+    /// all but its end was heard at the one before. Encodes are serialized; the caller holds the model's GPU lock, and may yield it between blocks.
     /// </summary>
     public sealed class SophonEar : IDisposable
     {
@@ -47,6 +51,9 @@ namespace TensorSharp.Models.Sophon
         /// <summary>Frames of one piece of a long clip.</summary>
         public const int PieceFrames = 3000;
 
+        /// <summary>How many blocks' rows are kept (at most 1 MB each): about eight minutes of speech.</summary>
+        internal const int MostKnownBlocks = 64;
+
         private const int MelBins = 128, Hop = 160, MinSamples = 320, Stack = 2;
         private const float LayerNormEps = 1e-5f, RmsNormEps = 1e-6f;
 
@@ -56,8 +63,10 @@ namespace TensorSharp.Models.Sophon
         private readonly NetworkGraph _graph;
         private readonly object _sync = new();
         private readonly float[] _positions;
-        private readonly int _blockColumns;
+        private readonly int _blockFrames;
         private readonly int _accumulation, _operands;
+        private readonly Dictionary<string, float[]> _known = new();
+        private readonly LinkedList<string> _knownByAge = new();
         private bool _disposed;
 
         private SophonEar(NetworkWeights weights, BackendType backend, IGraphExecutor executor, int width, int layers, int heads, int outputWidth, int blockWindows)
@@ -67,10 +76,10 @@ namespace TensorSharp.Models.Sophon
             LayerCount = layers;
             Heads = heads;
             OutputWidth = outputWidth;
-            _blockColumns = WindowColumns * blockWindows;
+            _blockFrames = WindowFrames * blockWindows;
             _positions = Sinusoids(WindowColumns, width);
-            // A conversation asks about the same clip several times while it grows, a row (160 ms) at a time.
-            _graph = new NetworkGraph(weights, executor, "sophon ear") { MaxCachedPlans = 12 };
+            // A whole block's, and the last end's.
+            _graph = new NetworkGraph(weights, executor, "sophon ear") { MaxCachedPlans = 2 };
             // Each backend's precision (WeightPrecision has the weights'), as the vision towers have it. Relative L2 of the rows of
             // six clips (1 to 31 s) from the published encoder's in F32, and the median encode of the first (2 s), on an A40,
             // against the backend's own products and attention over the file's BF16:
@@ -121,6 +130,12 @@ namespace TensorSharp.Models.Sophon
         public NetworkGraph Graph => _graph;
 
         public NetworkWeights Weights => _weights;
+
+        /// <summary>Keep the rows of the blocks encoded last (the default), or encode every one.</summary>
+        public bool KnowsBlocks { get; set; } = true;
+
+        /// <summary>How many blocks were not encoded, because they were known.</summary>
+        internal int KnownBlocks { get; private set; }
 
         // ================================================================ loading
 
@@ -230,15 +245,15 @@ namespace TensorSharp.Models.Sophon
         // ================================================================ encoding
 
         /// <summary>The thinker's rows of a 16 kHz mono clip, [<see cref="RowsOf"/>][<see cref="OutputWidth"/>].
-        /// <paramref name="betweenPieces"/> runs between the 30 s pieces of a long clip (the model's GPU-lock yield).</summary>
-        public float[] Encode(ReadOnlySpan<float> samples, Action betweenPieces = null)
+        /// <paramref name="betweenBlocks"/> runs between the blocks of a clip past 8 s (the model's GPU-lock yield).</summary>
+        public float[] Encode(ReadOnlySpan<float> samples, Action betweenBlocks = null)
         {
             float[] features = Features(samples, out int frames);
-            return EncodeFeatures(features, frames, betweenPieces);
+            return EncodeFeatures(features, frames, betweenBlocks);
         }
 
         /// <summary>The rows of a clip's features (<see cref="Features"/>).</summary>
-        public float[] EncodeFeatures(float[] features, int frames, Action betweenPieces = null)
+        public float[] EncodeFeatures(float[] features, int frames, Action betweenBlocks = null)
         {
             ArgumentNullException.ThrowIfNull(features);
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -249,21 +264,52 @@ namespace TensorSharp.Models.Sophon
                 total += RowsOfFrames(Math.Min(PieceFrames, frames - first));
             var rows = new float[(long)total * OutputWidth];
             long at = 0;
-            for (int first = 0; first < frames; first += PieceFrames)
+            bool ran = false;
+            for (int first = 0, count; first < frames; first += count)
             {
-                if (first > 0) betweenPieces?.Invoke();
-                int count = Math.Min(PieceFrames, frames - first);
+                count = Math.Min(Math.Min(_blockFrames, PieceFrames - first % PieceFrames), frames - first);
                 float[] windows = Windows(features, frames, first, count, out int windowCount);
-                int columns = ColumnsOf(count);
-                lock (_sync)
+                string key = KnowsBlocks ? $"{count} {Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes<float>(windows)))}" : null;
+                if (Known(key) is not { } block)
                 {
-                    // The program's next run, another clip's, rewrites its output.
-                    float[] piece = _graph.Run(b => b.Output(Emit(b, windows, windowCount, columns)))[0];
-                    Array.Copy(piece, 0, rows, at, piece.LongLength);
-                    at += piece.LongLength;
+                    if (ran) betweenBlocks?.Invoke();
+                    ran = true;
+                    int columns = ColumnsOf(count);
+                    lock (_sync)
+                    {
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        // (The program's next run, another clip's, rewrites its output.)
+                        block = (float[])_graph.Run(b => b.Output(Emit(b, windows, windowCount, columns)))[0].Clone();
+                        Keep(key, block);
+                    }
                 }
+                Array.Copy(block, 0, rows, at, block.LongLength);
+                at += block.LongLength;
             }
             return rows;
+        }
+
+        private float[] Known(string key)
+        {
+            if (key == null) return null;
+            lock (_sync)
+            {
+                if (!_known.TryGetValue(key, out float[] rows)) return null;
+                KnownBlocks++;
+                _knownByAge.Remove(key);
+                _knownByAge.AddLast(key);
+                return rows;
+            }
+        }
+
+        /// <summary>The caller holds the lock.</summary>
+        private void Keep(string key, float[] rows)
+        {
+            if (key == null || !_known.TryAdd(key, rows)) return;
+            _knownByAge.AddLast(key);
+            if (_known.Count <= MostKnownBlocks) return;
+            _known.Remove(_knownByAge.First.Value);
+            _knownByAge.RemoveFirst();
         }
 
         /// <summary>Encode a second of silence, so that the first thing a user says does not wait for the weights' upload and the
@@ -304,6 +350,7 @@ namespace TensorSharp.Models.Sophon
             return bias == null ? y : b.Add(y, b.Vector(bias, w.Ne1));
         }
 
+        /// <summary>One block, or what there is of it.</summary>
         private NetValue Emit(NetworkBuilder b, float[] windows, int windowCount, int columns)
         {
             const string tower = "audio_tower.";
@@ -325,14 +372,7 @@ namespace TensorSharp.Models.Sophon
                 NetValue q = b.Reshape(Linear(b, h, p + "self_attn.q_proj.weight", p + "self_attn.q_proj.bias"), headDim, Heads, columns);
                 NetValue k = b.Reshape(Linear(b, h, p + "self_attn.k_proj.weight", p + "self_attn.k_proj.bias"), headDim, Heads, columns);
                 NetValue v = b.Reshape(Linear(b, h, p + "self_attn.v_proj.weight", p + "self_attn.v_proj.bias"), headDim, Heads, columns);
-                NetValue attended = default;
-                for (int first = 0; first < columns; first += _blockColumns)
-                {
-                    int count = Math.Min(_blockColumns, columns - first);
-                    NetValue block = b.Attention(b.Slice(q, 2, first, count), b.Slice(k, 2, first, count), b.Slice(v, 2, first, count), scale);
-                    attended = attended.Valid ? b.Concat(attended, block, 1) : block;
-                }
-                x = b.Add(x, Linear(b, attended, p + "self_attn.out_proj.weight", p + "self_attn.out_proj.bias"));
+                x = b.Add(x, Linear(b, b.Attention(q, k, v, scale), p + "self_attn.out_proj.weight", p + "self_attn.out_proj.bias"));
                 h = b.LayerNorm(x, p + "final_layer_norm.weight", p + "final_layer_norm.bias", LayerNormEps);
                 x = b.Add(x, Linear(b, b.GeluErf(Linear(b, h, p + "fc1.weight", p + "fc1.bias")), p + "fc2.weight", p + "fc2.bias"));
             }
@@ -349,10 +389,15 @@ namespace TensorSharp.Models.Sophon
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            _graph.Dispose();
-            _weights.Dispose();
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _known.Clear();
+                _knownByAge.Clear();
+                _graph.Dispose();
+                _weights.Dispose();
+            }
         }
     }
 }

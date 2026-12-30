@@ -1,0 +1,74 @@
+{
+  // Sophon-Realtime v2 29B (Q8_0): full-duplex spoken conversations that think while they speak. DuplexJev-27B, a
+  // Qwen3.8-27B thinker, hears through its own encoder (the "ear") and speaks through a Qwen3-TTS talker. One
+  // request thinks about what you said while others write the reply clause by clause from as much of the thought
+  // as there is, so the reply begins at once and its conclusion is the whole thought's. For a GPU with 48 GB; the
+  // Q4_K_M config next to this one runs in 24.
+  // Run with:
+  //   TensorSharp.Server.Host --config config/sophon-realtime-v2-29b.json
+  //       live conversations on ws://HOST:5000/v1/realtime (OpenAI's Realtime protocol: OpenAI's SDKs and
+  //       Microsoft.Extensions.AI's IRealtimeClient), /v1/audio/speech, spoken turns in the Web UI
+  //   TensorSharp.Cli --config config/sophon-realtime-v2-29b.json --audio question.wav --speech-out reply.wav
+  // Downloads 33.9 GB on the first run and reuses the files after:
+  //   the thinker (model)       DuplexJev-27B, Q8_0 GGUF                     28.60 GB
+  //   the ear (mmproj)          the audio encoder and its projector           0.78 GB
+  //   the talker and its codec  talker.safetensors, speech_tokenizer...       3.86 + 0.68 GB
+  //   the talker's vocabulary   talker_vocab.json, talker_merges.txt          4 MB
+  // The engine is given the ear and finds the rest beside it by these names, or in the folders the project
+  // publishes them in (ear/, talker/, talker/speech_tokenizer/). The ear alone is enough to listen.
+  // No backend is named: ggml_metal on a Mac, ggml_cuda where an NVIDIA GPU is usable. Add --backend for another.
+  // License: Apache-2.0 (weights and code; see the repositories' NOTICE).
+  // Pinned: the GGUF to adventists-ai/Sophon-Realtime-v2-29B-GGUF@50c2990c9c73, the ear to
+  // adventists-ai/Sophon-Realtime-v2-29B-MLX@95dd319b7e2b, the talker, its codec and its vocabulary to
+  // adventists-ai/Sophon-Realtime-v2-29B@15ec51a36e4d; each SHA-256 is the file's.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/sophon-realtime-v2",
+    "hf": "https://huggingface.co/adventists-ai",
+    "gguf": "${hf}/Sophon-Realtime-v2-29B-GGUF/resolve/50c2990c9c7342ebeff340d50aa7dc8647f5d6f2",
+    "release": "${hf}/Sophon-Realtime-v2-29B/resolve/15ec51a36e4dc9292c9c81df40198e2ed92f8e7c",
+    "mlx": "${hf}/Sophon-Realtime-v2-29B-MLX/resolve/95dd319b7e2b77eb73decc7ffb736babdf5fdbe0"
+  },
+
+  // For typed chats, what the thinker's own card asks for. A spoken reply is the likeliest one unless its client
+  // sets a temperature; speech has a sampling of its own (temperature 0.7, top-k 50, penalty 1.05).
+  "temperature": 1.0,
+  "top-k": 20,
+  "top-p": 0.95,
+  "min-p": 0,
+  "repeat-penalty": 1,
+  "max-tokens": 4096,
+
+  "model": {
+    "path": "${root}/DuplexJev-27B-Q8_0.gguf",
+    "urls": [ "${gguf}/DuplexJev-27B-Q8_0.gguf" ],
+    "sha256": "e03d2df5bb82168ff478ab3048958285002c120a916567c337a4f8a0ccb46ce7"
+  },
+  "mmproj": {
+    "path": "${root}/ear.safetensors",
+    "urls": [ "${mlx}/ear/ear.safetensors" ],
+    "sha256": "b5453170ac7a5251174af9e139d6f44a4c3133ac0ed56d18f132fe86df2bf24c",
+    "files": [
+      {
+        "path": "${root}/talker.safetensors",
+        "urls": [ "${release}/talker/model.safetensors" ],
+        "sha256": "52d627d7bdbdd2cc5f03683753afcd919591a0492bd706b70239d8ee53a48d54"
+      },
+      {
+        "path": "${root}/speech_tokenizer.safetensors",
+        "urls": [ "${release}/talker/speech_tokenizer/model.safetensors" ],
+        "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+      },
+      {
+        "path": "${root}/talker_vocab.json",
+        "urls": [ "${release}/talker/vocab.json" ],
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      },
+      {
+        "path": "${root}/talker_merges.txt",
+        "urls": [ "${release}/talker/merges.txt" ],
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      }
+    ]
+  }
+}

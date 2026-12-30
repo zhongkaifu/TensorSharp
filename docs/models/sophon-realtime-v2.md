@@ -1,0 +1,272 @@
+# Sophon-Realtime v2 29B (`qwen35`)
+
+[← back to model index](README.md) | [中文](sophon-realtime-v2_zh-cn.md)
+
+Sophon-Realtime v2 29B by Adventists AI holds spoken conversations. It hears the user's voice itself (nothing is
+transcribed first), judges from what it hears whether the user has finished, and answers at once: it thinks about the
+question while it already speaks. The user can talk over it at any time. Its small sibling,
+[Sophon-Realtime-4B-Flash](sophon-realtime.md), answers without thinking.
+
+It has three parts, which run together on one device:
+
+- the **thinker**, DuplexJev-27B, a fine-tuned Qwen3.8-27B, writes the replies and the thoughts behind them. It is the
+  GGUF you load as the model;
+- the **ear**, the Qwen3-ASR audio encoder and a projector, turns speech into input rows for the thinker. It is what
+  `--mmproj` names;
+- the **talker**, Sophon-TTS-Flash, a fine-tuned Qwen3-TTS decoder with its code predictor and codec, speaks the text.
+  TensorSharp finds it beside the ear.
+
+| Property | Value |
+|---|---|
+| GGUF architecture | `qwen35` (the thinker) |
+| Model class | [`Qwen35RuntimeModel`](../../TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.Sophon.cs) on the shared decoder runtime; ear, talker, predictor and codec in [`TensorSharp.Models/Models/Sophon/`](../../TensorSharp.Models/Models/Sophon/), as for the 4B |
+| Input | text; speech, as a live stream on `/v1/realtime` or a WAV, MP3 or Ogg Vorbis clip on the other routes |
+| Output | text; 24 kHz speech |
+| Languages | it answers in the language it is spoken to; tested in Chinese and English ([Limits](#limits)) |
+| Voice | `chelsie` |
+| Live conversations | [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime), OpenAI's Realtime protocol over WebSocket |
+| Thinking | in a live conversation, while it speaks; elsewhere `<think>`, off unless asked for |
+| Tool calling | yes, in live conversations too |
+| Speculative decoding | n-gram drafts. The file's metadata counts an MTP block, but it holds none |
+| Ready-made configs | [`config/sophon-realtime-v2-29b.json`](../../config/sophon-realtime-v2-29b.json) (Q8_0 thinker), [`config/sophon-realtime-v2-29b-q4.json`](../../config/sophon-realtime-v2-29b-q4.json) (Q4_K_M) |
+| TensorAgent | `sophon-realtime-v2-29b-q4km` (experimental, 48 GB tier) |
+| License | Apache-2.0, weights and code |
+
+## Run it
+
+A config downloads its pinned files on the first run and checks their SHA-256: 33.9 GB with the Q8_0 thinker, 22.1 GB
+with Q4_K_M.
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json
+```
+
+The server then offers what it does [with the 4B](sophon-realtime.md#run-it): live conversations on
+`ws://localhost:5000/v1/realtime`, to which OpenAI's SDKs and Microsoft.Extensions.AI's `IRealtimeClient` connect
+unchanged, text to speech on `/v1/audio/speech`, and spoken questions and replies on `/v1/chat/completions`,
+`/v1/responses` and in the Web UI (**Speak replies**).
+
+One question from a file, answered into another:
+
+```bash
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-v2-29b-q4.json --audio question.wav --speech-out reply.wav
+```
+
+In the Web UI, TensorAgent and the CLI, a chat with the model has the skills and tools that every model gets, behind one
+line that says that it is Sophon: without that line it said that it was Qwen. The [4B](sophon-realtime.md#run-it) has the
+project's system prompt in their place, but under that prompt v2 made up the output of a program it was asked to run. The
+prompt is used for live conversations, for spoken replies over HTTP and with `--speech-out`, and in chats where the host has
+no skill and no tool to offer. Your own system prompt (`--system`) replaces either.
+
+The configs name no backend: a Mac runs `ggml_metal`, a machine with an NVIDIA GPU `ggml_cuda`.
+
+## Files
+
+| Part | File | Size | From |
+|---|---|---:|---|
+| Thinker, Q8_0 | `DuplexJev-27B-Q8_0.gguf` | 28.60 GB | [adventists-ai/Sophon-Realtime-v2-29B-GGUF](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-GGUF) |
+| Thinker, Q4_K_M | `DuplexJev-27B-Q4_K_M.gguf` | 16.74 GB | the same |
+| Ear | `ear/ear.safetensors` | 0.78 GB | [adventists-ai/Sophon-Realtime-v2-29B-MLX](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-MLX) |
+| Talker | `talker/model.safetensors` | 3.86 GB | [adventists-ai/Sophon-Realtime-v2-29B](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B) |
+| Codec | `talker/speech_tokenizer/model.safetensors` | 0.68 GB | the same |
+| The talker's vocabulary | `talker/vocab.json`, `talker/merges.txt` | 4.4 MB | the same |
+
+The files are read as published; nothing is converted. Keep the folders above, or put everything in one folder as
+`ear.safetensors`, `talker.safetensors`, `speech_tokenizer.safetensors`, `talker_vocab.json` and `talker_merges.txt` (as
+the configs do). With the ear alone the model listens and writes, and the log says which file its speech lacks. The
+vision tower and the voice-cloning encoder of the main repository are not used.
+
+**Which thinker.** Q4_K_M is the one to begin with. It answers as many questions correctly as Q8_0
+([below](#questions-with-one-right-answer)) and thinks over 40% faster, so its replies wait less for their
+conclusions. Q8_0 is closer to the original weights: in 66 spoken conversations
+its likeliest next word was that of the BF16 weights in 98.9% of 10,685 places, Q4_K_M's in 95.7%.
+
+**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 18.9 GiB of GPU memory once it is loaded and
+at most 28.2 GiB with four conversations at once; the Q8_0 preset takes 30.7 GiB and 36.7 GiB. What the prefix cache keeps
+is given up when the memory is needed: with 23.5 GiB free, what a card with 24 GB has, Q4_K_M answered as fast. On a Mac
+the Q4_K_M preset used up to 23.8 GiB. It was tested on 48 GB; smaller Macs were not.
+
+## A live conversation
+
+A client opens `/v1/realtime`, streams the microphone without stopping, silence included, and plays what comes back. The
+rules are those of the project's own server unless this section says otherwise.
+
+- **It thinks while it speaks.** One request thinks about the user's turn, up to 1,600 tokens. Another writes the first
+  clause of the reply at the same time, without waiting for it, and the talker speaks that clause while it is being
+  written. Each later clause is written when the listener is about to run out of speech, from as much of the thought as
+  there is, and once the thought is whole the rest follows in one go. An answer, a verdict or a number is not said before
+  the thought is over: the reply first says a few words such as "Let me …" that buy time and then waits, telling a
+  listener who has heard nothing for 8 s that it is still thinking. It concludes from an unfinished thought only when
+  that has gone on for 400 more tokens or 30 s. The project's server waits for 3 s, which
+  [was too short here](#questions-with-one-right-answer).
+- **The end of a turn.** When the user falls silent, the model is asked within the conversation whether they have
+  finished. It is asked 0.2 s into the pause and again at 0.6, 0.9, 1.2, 1.5 and 2.0 s, and each time a lower probability
+  (from 95% down to 15%) is enough. After a long turn the reply also waits a little for more, 0.15 s for every second the
+  user has spoken and at most 1.1 s in all: a listener who has heard a whole sentence cannot tell from it that another
+  one follows. If the user goes on after a pause that was taken for the end, the next one has to be longer. These numbers
+  are TensorSharp's own ([why](#the-end-of-a-turn)).
+- **Early replies.** The reply and the thought are begun 0.1 s into a pause and kept back until the turn is known to be
+  over. If the user goes on within 2 s of its end, both are dropped and the two parts become one turn.
+- **Talking over the model.** The reply stops as soon as the user is heard to speak, and the conversation keeps only the
+  part they had heard. A short "mm-hm" does not count: the model recognises it, and the reply is taken up again.
+- **Functions.** In a session with functions the model answers or calls at once, without a thought. The project's server
+  thinks before it calls, which [did not make the calls better](#functions). Before the first call of a turn the model
+  says "One moment." in the user's language, so that the call is not met with silence. The client sends the results and a
+  `response.create`, as with OpenAI's models.
+- **Text only.** With `output_modalities: ["text"]` nobody waits for a first sound, so the model thinks to the end and
+  then writes the reply.
+- **The language.** The model answers in the language it hears. One named in the session
+  (`audio.input.transcription.language` or `audio.output.language`) picks the talker's.
+- **Instructions** replace the project's system prompt in front of the replies. The thinking request has only the
+  project's facts about Sophon before the conversation, as on the project's server.
+- **The history.** The last 8 turns or 2 minutes of speech stay in the model's view (`truncation: auto`).
+
+Live replies are not sampled: the model takes the likeliest next word unless the client sets a `temperature`. Typed chats
+use the config's sampling, which is what the thinker's own card asks for.
+
+## Quality
+
+Measured on 30 December 2026 on a Mac with an M5 Pro and 48 GB (`ggml_metal`) and on an NVIDIA A40 with 48 GB
+(`ggml_cuda`), with the Q4_K_M thinker unless a line says otherwise. The same client plays the same recordings to
+TensorSharp and to the project's own server, at the speed of speech and over a local connection. The *first sound* is the
+time from the user's last word to the first sound of the reply that is not taken back. The project's server ran its 4-bit
+weights with vLLM 0.30.0 on the same A40.
+
+### Questions with one right answer
+
+130 questions of [Big Bench Audio](https://huggingface.co/datasets/ArtificialAnalysis/big_bench_audio), the ones on which
+the project publishes its results: logic puzzles read aloud, 5 to 58 s long, each with one right answer. A script compares
+the conclusion of the reply with it; no other model judges. *Heard to the end* is when a listener has heard the whole reply,
+from the last word of the question.
+
+| Server | At once | Questions | Right | First sound, median and 90% | Heard to the end, median |
+|---|---:|---:|---:|---:|---:|
+| A40, `ggml_cuda` | 1 | 40 | 39 | 1.08 s, 1.08 s | 14.0 s |
+| the same with Q8_0 | 1 | 40 | 39 | 1.08 s, 1.08 s | 19.4 s |
+| A40, the project's server | 1 | 40 | 39 | 1.83 s, 2.28 s | 19.2 s |
+| A40, `ggml_cuda` | 4 | 130 | 127 | 1.19 s, 1.88 s | 24.0 s |
+| A40, the project's server | 4 | 130 | 125 | 2.84 s, 4.77 s | 26.3 s |
+| M5 Pro, `ggml_metal` | 1 | 16 | 16 | 1.08 s, 1.31 s | 28.2 s |
+
+A conclusion waits for the thought behind it, and the reply is silent for that long once it has said its first sentences:
+for 0.5 s in the median question on the A40 with one conversation, for 8.6 s with four, and for 8.1 s on the Mac. The
+project's server gives the thought 3 s. With that rule the answers that TensorSharp drew from the whole thought were right in
+59 of 59 questions, and those from an unfinished one in 33 of 37. The project's server also said its conclusion a second time in
+37 of the 130 replies.
+
+### Functions
+
+74 spoken questions in Chinese and English to a session with eight functions; 60 of them need one, 14 do not. Times are
+medians on the A40, from the user's last word.
+
+| Server | Right calls | Needless calls | Answered from the result | Call after | First sound | Answer after | Answer without a call |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TensorSharp | 58 of 60 | 0 | 60 of 60 | 1.65 s | 0.54 s | 1.99 s | 0.43 s |
+| The project's server | 58 of 60 | 1 | 48 of 60 | 2.75 s | 2.58 s | 4.94 s | 5.16 s |
+
+The project's server says nothing after some calls, such as one that switches a light. On the Mac 57 of the 60 calls were
+right and all results were answered; the call came after 2.59 s.
+
+### The end of a turn
+
+What has been said tells little about whether the user has finished: a pause between two sentences sounds much like the end.
+At the ends of the 130 questions above the model was at least 90% sure in 128, but it was as sure in 197 of the 566 pauses
+within them, in 103 of the questions. A higher threshold would not help: 95% still takes 112 of the pauses for the end, and
+misses a fifth of the ends. What tells them apart is how long the silence lasts, so a longer turn has to be silent for longer.
+Replayed over these answers, a reply would have been heard too early in 74 of the 130 questions without that wait, and in 17 with it. In
+the measured conversations it happened in 2 of 40 and, four at once, in 15 of 130. Such a reply stops as soon as the user goes on,
+and the parts become one turn. In the short questions, which hold no such pauses, it never happened.
+
+### The networks, piece by piece
+
+Compared with the project's own networks in PyTorch: the ear on six clips of 3 to 37 s (382 rows), the talker, its code
+predictor and the codec on five texts (418 frames of 80 ms) that the project's talker spoke, each frame from the project's
+input. The ear's error is the relative one of a row, in the median row and in the worst. The project's own ear, run in BF16
+instead of F32, is 1.0% to 2.6% from itself in the median row and up to 88% in the worst.
+
+| Backend | Ear | Talker, first codes alike | Predictor, the 15 other codes alike | Codec, signal over difference |
+|---|---:|---:|---:|---:|
+| `ggml_metal` (M5 Pro) | 0.05-0.10%, 6% | 99.5% | 100% | 60-61 dB |
+| `mlx` (M5 Pro) | 0.14-0.31%, 9% | 99.5% | 100% | 41-43 dB |
+| `ggml_cuda` (A40) | 0.05-0.10%, 6% | 99.0% | 99.2% | 52-55 dB |
+| `cuda` (A40) | 0.05-0.09%, 5% | 98.8% | 99.3% | 61-66 dB |
+| `ggml_vulkan` (A40) | 0.06-0.14%, 4% | 99.5% | 99.8% | 61-66 dB |
+
+The talker runs in Q8_0, to which it is converted while it loads; in its own precision every backend chose the project's first
+code in every frame. The codes that differ are near ties.
+
+### The speech
+
+Whisper large-v3-turbo wrote down what was spoken. It disagrees with the text, once numbers and variant characters are
+written alike, in:
+
+| Speech | English words | Chinese characters |
+|---|---:|---:|
+| The talker alone, five texts three times over | 0 of 480 | 3 of 2,448 (0.1%) |
+| Replies to short questions, TensorSharp | 5 of 327 (1.5%) | 4 of 766 (0.5%) |
+| Replies to short questions, the project's server | 0 of 357 | 22 of 880 (2.5%) |
+| Replies to 40 puzzles, TensorSharp | 21 of 1,384 (1.5%) | |
+| Replies to 40 puzzles, the project's server | 22 of 1,632 (1.3%) | |
+
+Most of these are not errors of the voice: Whisper writes "time zone" for "timezone", and "Carmelo" for the puzzles' "Carmello".
+Most of the project's 22 characters come from one joke.
+
+## Speed
+
+The first sound after short questions (1.3 to 5.3 s; 26 in Chinese, 16 in English), one conversation at a time, and how
+fast the model thinks while it speaks:
+
+| Server | Thinker | First sound, Chinese: median, 90% | English: median, 90% | Thoughts, tokens a second |
+|---|---|---:|---:|---:|
+| A40, `ggml_cuda` | Q4_K_M | 0.54 s, 0.72 s | 0.41 s, 0.68 s | 24 |
+| A40, `ggml_cuda` | Q8_0 | 0.54 s, 0.72 s | 0.45 s, 0.68 s | 17 |
+| A40, `ggml_vulkan` | Q4_K_M | 0.66 s, 0.77 s | 0.64 s, 0.72 s | 21 |
+| A40, `cuda` | Q4_K_M | 0.73 s, 0.82 s | 0.71 s, 0.82 s | 18 |
+| A40, the project's server | 4-bit | 0.87 s, 1.06 s | 0.91 s, 1.06 s | |
+| M5 Pro, `ggml_metal` | Q4_K_M | 0.60 s, 0.72 s | 0.64 s, 0.68 s | 14 |
+| M5 Pro, `mlx` | Q4_K_M | 0.79 s, 0.92 s | 0.83 s, 1.18 s | 11 |
+
+Prefer `ggml_cuda` to `cuda` and `ggml_metal` to `mlx`: they are faster at every step.
+
+On `ggml_vulkan`, set `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`, a switch of ggml's own. The ear and the talker get ready
+once the server has opened its port, and a question asked in that time waits for them. On the A40 this took 27 s, nearly
+all of it for copying the ear's weights to the card. With the switch it took 2.6 s, and the replies after it came as
+fast. The very first start takes longer, 19 s with the switch: the driver compiles its shaders then and keeps them for
+the next start.
+
+## How it runs
+
+The model has no engine of its own:
+
+- The thinker is the same `Qwen35RuntimeModel` that runs the Qwen 3.5, 3.6 and 3.8 models: the graph IR, continuous
+  batching, prefix cache and tensor executors that every decoder shares. The ear, the code predictor and the codec are
+  `NetworkGraph` programs on the same executors, the 4B's with other sizes.
+- A reply is a set of ordinary requests that begin with the same conversation: the question about the end of the turn, the
+  thought, and one request for each clause, whose prompt holds the thought so far as its reasoning. Prompts with clips
+  share a step with each other and with the replies that are being written. The states of the delta-net layers after the
+  user's speech and after the thought so far are kept, so a clause reads only what is new.
+- After each reply the conversation is read ahead, up to where the user's next turn begins. When that comes, only the
+  turn itself is left to read.
+- On Apple GPUs a prompt's rows use the INT8 products of the Metal tensor API for this thinker, and the delta-net layers
+  of every Qwen 3.5-family model a kernel for whole prompts.
+- `SophonSpeaker` speaks the clauses as they come, as for the [4B](sophon-realtime.md#how-it-runs).
+
+Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.cs` and `SophonTurns.cs` in
+`TensorSharp.Models/Models/Sophon/`; `ThoughtfulReply.cs`, `ChatGenerationPipeline.ThoughtfulReplies.cs` and `Realtime/` in
+`TensorSharp.Chat/`. Tests: `SophonV2ReplyTests`, `ThoughtfulReplyTests`, `SophonThoughtTests`, `MediaPromptsTogetherTests`
+and the 4B's. The probes behind the tables above are in `eng/sophon/`.
+
+## Limits
+
+- **No transcript of the user**, as with the 4B: a request for input transcription is answered with
+  `transcription_not_supported`.
+- **Waits for the thought.** A question that takes long to think about makes the reply stand still after its first
+  sentence or two ([Speed](#speed)): on a slower device longer, for the thought is written at the speed of the thinker.
+- **Long replies.** A spoken reply stops at the end of the sentence in which it passes 2,500 characters, about three minutes
+  of English. Its status is then `incomplete`.
+- **Functions or thoughts.** A session with functions answers everything without a thought, hard questions too.
+- **Images.** The project publishes a vision tower for the thinker. TensorSharp does not load it beside the ear.
+- **Voices.** `chelsie` only. The talker can clone a voice from a recording; TensorSharp does not offer that.
+- **Other languages.** The model answers in German, Spanish, French, Italian, Japanese, Korean, Portuguese and Russian
+  too, and the talker has codes for them. They were not tested.
+- **One device.** With `--tp` or `--layer-split` the thinker loads, but it does not speak.

@@ -937,6 +937,7 @@ namespace TensorSharp.Server
                 OpenEndedGeneration = openEnded,
                 QuestionTokens = QuestionTokensOf(model.Tokenizer, renderHistory, inputTokens),
                 AnswerOpensUnseen = ChatProtocolRegistry.For(arch)?.ReplyOpensUnseen(enableThinking, recordedSuffix) == true,
+                SuppressedTokens = NeverClosesAgain(model, model.Tokenizer, inputTokens),
             };
             RecordPromptRender(requestTelemetry, renderStartUtc, seq.SubmittedAt, mediaPreparation);
             // Lets the engine link its optional per-step spans to this request. Never a parent
@@ -1171,7 +1172,7 @@ namespace TensorSharp.Server
             try
             {
                 // The reply's end, which the engine can reach a step before it has finished with the request: the forward of
-                // the token that ended it, which only the state a later turn adopts needs (InferenceEngine.EndStreamAhead).
+                // the token that ended it, which only the state a later turn adopts needs (InferenceEngine.StreamAhead).
                 // That turn's request is admitted after that step.
                 completion = await handle.StreamCompletion.ConfigureAwait(false);
                 kvCacheReusedTokens = completion.PrefixCacheReusedTokens;
@@ -3979,6 +3980,22 @@ namespace TensorSharp.Server
                 if (t < 0 || t >= tokenizer.VocabSize || t == endId || tokenizer.IsEos(t))
                     return null;
             return ids.ToArray();
+        }
+
+        /// <summary>
+        /// The close of the reasoning, for a reply whose prompt has closed it, on a model that reasons while it speaks; null otherwise. Such a
+        /// model writes a reply from inside its reasoning as well, and at times took an ordinary one for that: it gave the answer, closed the
+        /// reasoning and gave the answer again (2 of 135 replies of Sophon-Realtime v2 to a chat with a host's tools), and who listens has heard
+        /// the first by then.
+        /// </summary>
+        internal static IReadOnlyList<int> NeverClosesAgain(object model, ITokenizer tokenizer, IReadOnlyList<int> promptTokens)
+        {
+            if ((model as TensorSharp.Models.Audio.ISpokenThoughtModel)?.SpokenThought is not { Opening: { } opening, ClosingToken: { } closing }) return null;
+            int open = TrainedSingleToken(tokenizer, opening.Trim()), close = TrainedSingleToken(tokenizer, closing);
+            // (The template puts a line break after it, a host at times the first words of the reply.)
+            for (int i = promptTokens.Count - 1; close >= 0 && i >= Math.Max(0, promptTokens.Count - 64) && promptTokens[i] != open; i--)
+                if (promptTokens[i] == close) return new[] { close };
+            return null;
         }
 
         internal static int TrainedSingleToken(ITokenizer tokenizer, string text)

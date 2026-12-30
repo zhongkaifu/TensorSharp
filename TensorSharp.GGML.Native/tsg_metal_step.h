@@ -72,7 +72,7 @@ enum MetalStepRows
     METAL_STEP_ROWS_GELU = 4,        // ggml's tanh GELU
 };
 
-// A prompt's gated delta-net mixer in blocks of 16 rows (tsg_gdn_blocks.metal): heads of 128, a convolution of 4 taps, a sigmoid gate.
+// A prompt's gated delta-net mixer in blocks of 16 rows (tsg_gdn_blocks.metal): heads of 128, a convolution of 4 taps, a sigmoid or a SiLU gate.
 struct MetalStepGdn { std::int64_t key_heads = 0, value_heads = 0, rows = 0; };
 bool metal_step_gdn_runs(ggml_backend* backend);            // the device runs the kernels, whatever the mask
 bool metal_step_takes_gdn(const MetalStepGdn& g);           // a rule over the shape alone

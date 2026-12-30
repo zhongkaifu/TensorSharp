@@ -40,6 +40,8 @@ public sealed class ReplySpeakerStreamedTests
 
         public void Complete() => Told.Add(".");
 
+        public bool IsWaiting => true;
+
         public void Dispose() => Disposed.TrySetResult();
     }
 

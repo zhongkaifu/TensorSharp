@@ -20,6 +20,10 @@
                  [--gguf FILE] [--force EARLIER.json]
         the thinker's greedy answer to whole conversations {NAME: [{"role", "content", "audios": [path]}]}, with how likely
         each token was. --gguf takes the thinker's weights from a GGUF; --force follows the tokens of an earlier output
+    reference.py thoughts OUT_DIR SET=REPLIES.jsonl... [--n N]
+        Sophon-Realtime v2: the first N questions of each set as its project's own server answered them (spoken-questions.py --reference),
+        as conversations for `context`: SET.ID.thinks (the question and the thought that followed) and SET.ID.speaks (the question
+        and that thought, and the reply that followed). OUT_DIR/contexts.json names the clips the replies name
     reference.py turns URL OUT.json WAV...
         the project's question whether the user has finished speaking, asked of its running server over clips cut at several
         points: [{"name", "lang", "samples", "said", "p": [finished, unfinished, back-channel, hesitating]}]
@@ -30,6 +34,10 @@ project's flash/install.sh makes (torch, transformers, vllm-omni, soundfile, sox
     SOPHON_SOURCE   a checkout of https://github.com/adventists-ai/sophon-realtime
     SOPHON_MODEL    a download of adventists-ai/Sophon-Realtime-4B-Flash (thinker/, talker/, voices/)
     SOPHON_EAR      ear/ear.safetensors of adventists-ai/Sophon-Realtime-4B-Flash-MLX
+
+`ear`, `talker` and `context` also run for adventists-ai/Sophon-Realtime-v2-29B as SOPHON_MODEL, whose own code (minimal/) they use, with
+the ear of adventists-ai/Sophon-Realtime-v2-29B-MLX. There `context` scores what follows each conversation ("follow") in one pass, in
+BF16; layers that the GPU has no room for (--layers) are held in host memory.
 """
 import argparse
 import base64
@@ -50,6 +58,7 @@ import soundfile
 
 SOURCE, MODEL, EAR = (os.environ.get(name, "") for name in ("SOPHON_SOURCE", "SOPHON_MODEL", "SOPHON_EAR"))
 AUDIO = "<|audio|>"
+V2 = os.path.isdir(f"{MODEL}/minimal/sophon_thinker")
 
 
 def name_of(path):
@@ -81,15 +90,21 @@ class Ear:
         from safetensors.torch import load_file
         from transformers import WhisperFeatureExtractor
 
-        # The project's package imports its training framework, which its modelling code does without.
-        sys.path.insert(0, f"{SOURCE}/finetune")
-        sys.modules.setdefault("swift", types.ModuleType("swift"))
-        package = types.ModuleType("sophon_swift")
-        package.__path__ = [f"{SOURCE}/finetune/sophon_swift"]
-        sys.modules["sophon_swift"] = package
-        from sophon_swift.modeling_duplexjev import DuplexJevConfig, DuplexJevProjector
-        from sophon_swift.modeling_qwen3_asr_encoder import Qwen3ASREncoder
-        from sophon_swift.processing import SophonRealtimeProcessor
+        if V2:
+            sys.path.insert(0, f"{MODEL}/minimal")
+            from sophon_thinker.modeling_duplexjev import DuplexJevConfig, DuplexJevProjector
+            from sophon_thinker.modeling_qwen3_asr_encoder import Qwen3ASREncoder
+            from sophon_thinker.processing import SophonRealtimeProcessor
+        else:
+            # The project's package imports its training framework, which its modelling code does without.
+            sys.path.insert(0, f"{SOURCE}/finetune")
+            sys.modules.setdefault("swift", types.ModuleType("swift"))
+            package = types.ModuleType("sophon_swift")
+            package.__path__ = [f"{SOURCE}/finetune/sophon_swift"]
+            sys.modules["sophon_swift"] = package
+            from sophon_swift.modeling_duplexjev import DuplexJevConfig, DuplexJevProjector
+            from sophon_swift.modeling_qwen3_asr_encoder import Qwen3ASREncoder
+            from sophon_swift.processing import SophonRealtimeProcessor
 
         with open(f"{MODEL}/thinker/config.json", encoding="utf-8") as f:
             config = DuplexJevConfig(**{k: v for k, v in json.load(f).items() if k not in ("architectures", "model_type")})
@@ -132,6 +147,7 @@ SILENT_CODES = [212, 215, 462, 619, 690, 763, 951, 1181, 1318, 1657, 1879, 1995]
 LANGUAGE_CODES = dict(zh=2055, en=2050, de=2053, es=2054, ja=2058, fr=2061, ko=2064, ru=2069, it=2070, pt=2071)
 THINK, THINK_BOS, THINK_EOS, PAD, BOS, END = 2154, 2156, 2157, 2148, 2149, 2150
 TEXT_PAD, TEXT_BOS, TEXT_EOS = 151671, 151672, 151673
+VOICES_V2 = dict(chelsie=3067, chelsie_zh=3068)  # rows of the talker's code table
 ASSISTANT = [151644, 77091, 198]
 
 
@@ -169,7 +185,7 @@ def talker(a):
     codec = Qwen3TTSTokenizerV2Model.from_pretrained(f"{MODEL}/talker/speech_tokenizer", dtype=torch.float32).to(device).eval()
     # from_pretrained makes the model on the meta device, which leaves the rotary table (a buffer that no file holds) unset.
     codec.decoder.pre_transformer.rotary_emb.inv_freq = (1.0 / 10000 ** (torch.arange(0, 64, 2).float() / 64)).to(device)
-    tokenizer = AutoTokenizer.from_pretrained(f"{MODEL}/thinker")
+    tokenizer = AutoTokenizer.from_pretrained(f"{MODEL}/{'talker' if V2 else 'thinker'}")
 
     allowed = torch.full((3072,), float("-inf"), device=device)
     allowed[1:2048] = 0
@@ -191,7 +207,7 @@ def talker(a):
     for case in cases:
         name, language, voice = case["name"], case["lang"], case.get("voice", "chelsie")
         ids = tokenizer(case["text"], add_special_tokens=False)["input_ids"]
-        voice = torch.load(f"{MODEL}/voices/{voice}_{language}.pt", map_location="cpu", weights_only=True).reshape(1, -1).float().to(device)
+        voice = code_rows([VOICES_V2[voice]]) if V2 else torch.load(f"{MODEL}/voices/{voice}_{language}.pt", map_location="cpu", weights_only=True).reshape(1, -1).float().to(device)
         style = torch.cat([code_rows([THINK, THINK_BOS, LANGUAGE_CODES[language], THINK_EOS]), voice, code_rows([PAD, BOS])])
         pad = text_rows([TEXT_PAD])
         prompt = torch.cat([text_rows(ASSISTANT), torch.cat([pad.expand(5, -1), text_rows([TEXT_BOS])]) + style[:-1], text_rows(ids[:1]) + style[-1:]])
@@ -293,7 +309,83 @@ def thinker_weights(gguf, dtype):
     return state
 
 
+def thoughts(a):
+    prompt = lambda name: open(f"{MODEL}/prompts/{name}.txt", encoding="utf-8").read().strip()
+    facts, system, contexts = prompt("about"), prompt("system_en"), {}
+    for named in a.sets:
+        name, path = named.split("=", 1)
+        seen = []
+        for reply in map(json.loads, open(path, encoding="utf-8")):
+            if reply["id"] in seen or not reply["thought"] or not reply["text"] or len(seen) >= a.n:
+                continue
+            seen.append(reply["id"])
+            asked = lambda told: [{"role": "system", "content": told}, {"role": "user", "content": "", "audios": [reply["id"] + ".wav"]}]
+            contexts[f"{name}.{reply['id']}.thinks"] = dict(messages=asked(facts), opening="", follow=reply["thought"].strip() + "\n</think>")
+            contexts[f"{name}.{reply['id']}.speaks"] = dict(messages=asked(system), opening="[think-level: 1]\n" + reply["thought"].strip() + "\n</think>\n\n",
+                                                            follow=reply["text"].strip() + "<|im_end|>")
+    os.makedirs(a.out, exist_ok=True)
+    with open(f"{a.out}/contexts.json", "w", encoding="utf-8") as f:
+        json.dump(contexts, f, ensure_ascii=False, indent=1)
+    print(len(contexts), "conversations")
+
+
+def context_v2(a):
+    import torch
+    from transformers import AutoTokenizer
+    sys.path.insert(0, f"{MODEL}/minimal")
+    from sophon_thinker.modeling_duplexjev import DuplexJevConfig, DuplexJevForConditionalGeneration
+    from sophon_thinker.modeling_qwen3_asr_encoder import _get_feat_extract_output_lengths as columns_of
+    from sophon_thinker.processing import SophonRealtimeProcessor
+    from transformers import WhisperFeatureExtractor
+    folder = f"{MODEL}/thinker"
+    config, tokenizer = DuplexJevConfig.from_pretrained(folder), AutoTokenizer.from_pretrained(folder)
+    whole = ["audio_tower", "multi_modal_projector", "language_model.model.embed_tokens", "language_model.model.norm", "language_model.model.rotary_emb",
+             "language_model.lm_head"]
+    places = {part: 0 for part in whole} | {f"language_model.model.layers.{i}": 0 if i < a.layers else "cpu" for i in range(config.num_hidden_layers)}
+    model = DuplexJevForConditionalGeneration.from_pretrained(folder, config=config, dtype=torch.bfloat16, device_map=places).eval()
+    processor = SophonRealtimeProcessor(tokenizer, WhisperFeatureExtractor.from_pretrained(folder), audio_token_index=config.audio_token_index)
+    with open(a.contexts, encoding="utf-8") as f:
+        contexts = json.load(f)
+    out, tokens, first, surprise = {}, 0, 0, 0.0
+    for name, asked in contexts.items():
+        if a.only and name not in a.only.split(","):
+            continue
+        started = time.time()
+        clips = [read_clip(os.path.join(a.clips, os.path.basename(p))) for m in asked["messages"] for p in m.get("audios", [])]
+        heard = processor.audio_features(clips)
+        # Every row the ear makes of a clip, as its servers have them ("audio_full_length" of the configuration): this code leaves the last ones out.
+        del heard["tokens_per_clip"]
+        heard["audio_token_len"] = torch.ceil(columns_of(heard["audio_lens"]) / config.stack_factor).to(torch.int64)
+        pieces, rows = iter(heard["audio_token_len"].tolist()), []
+        for clip in clips:
+            rows.append(sum(next(pieces) for _ in range(-(-len(processor._align(clip)) // (160 * processor.audio_context_size)))))
+        rendered = tokenizer.apply_chat_template([{"role": m["role"], "content": (m["content"] or "") + AUDIO * len(m.get("audios", []))} for m in asked["messages"]],
+                                                 tokenize=False, add_generation_prompt=True, enable_thinking=True)
+        ids, waiting = [], iter(rows)
+        for token in tokenizer(rendered, add_special_tokens=False).input_ids:
+            ids += [token] * next(waiting) if token == config.audio_token_index else [token]
+        asked_tokens = len(ids)
+        ids += tokenizer(asked["opening"], add_special_tokens=False).input_ids if asked["opening"] else []
+        follow = tokenizer(asked["follow"], add_special_tokens=False).input_ids
+        with torch.inference_mode():
+            logits = model(input_ids=torch.tensor([ids + follow], device=0), use_cache=False, logits_to_keep=len(follow) + 1,
+                           **{k: v.to(0) for k, v in heard.items()}).logits[0, :-1].float()
+        chances = torch.log_softmax(logits, -1)
+        likely = chances[torch.arange(len(follow)), torch.tensor(follow, device=chances.device)]
+        best = chances.argmax(-1).tolist()
+        out[name] = dict(prompt_tokens=asked_tokens, opening=asked["opening"], ids=follow, p=[float(f"{x:.6g}") for x in likely.exp().tolist()], best=best,
+                         best_p=[round(x, 6) for x in chances.max(-1).values.exp().tolist()])
+        tokens, first, surprise = tokens + len(follow), first + sum(x == y for x, y in zip(best, follow)), surprise - float(likely.sum())
+        print(f"{name}: {asked_tokens} prompt tokens, {len(follow)} followed, first choices {sum(x == y for x, y in zip(best, follow))}, "
+              f"{-float(likely.mean()):.4f} a token, {time.time() - started:.1f} s", flush=True)
+        with open(a.out, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False)
+    print(f"{len(out)} conversations, {tokens} tokens: {100 * first / tokens:.1f}% are the first choice, negative log-likelihood {surprise / tokens:.4f} a token")
+
+
 def context(a):
+    if V2:
+        return context_v2(a)
     import torch
     from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
     reference, tokenizer = Ear(), AutoTokenizer.from_pretrained(f"{MODEL}/thinker")
@@ -427,7 +519,7 @@ def main():
     def command(run, *names, needs=()):
         sub = commands.add_parser(run.__name__)
         for name in names:
-            sub.add_argument(name, nargs="+" if name == "wavs" else None)
+            sub.add_argument(name, nargs="+" if name in ("wavs", "sets") else None)
         sub.set_defaults(run=run, needs=needs)
         return sub
 
@@ -441,9 +533,12 @@ def main():
     sub.add_argument("--only", default="")
     sub.add_argument("--gguf", default="")
     sub.add_argument("--force", default="")
+    sub.add_argument("--layers", type=int, default=44, help="v2: so many of its 64 layers stay on the GPU")
+    sub = command(thoughts, "out", "sets", needs=("SOPHON_MODEL",))
+    sub.add_argument("--n", type=int, default=1000)
     command(turns, "url", "out", "wavs")
     a = parser.parse_args()
-    missing = [name for name in a.needs if not os.environ.get(name)]
+    missing = [name for name in a.needs if not os.environ.get(name) and not (V2 and name == "SOPHON_SOURCE")]
     if missing:
         parser.error("set " + ", ".join(missing))
     a.run(a)

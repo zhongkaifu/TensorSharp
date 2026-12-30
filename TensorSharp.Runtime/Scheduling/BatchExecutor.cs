@@ -2417,9 +2417,10 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>
         /// Invoked on the engine's thread, inside a unified step, for each plain decode token the step has drawn and
-        /// committed, before it forwards the token, so a token that ends its request can end the request's stream then
-        /// (InferenceEngine sets it: <see cref="SequenceState.StreamEndedAhead"/>). Null: a request's stream ends with the
-        /// results of the step that forwards its last token.
+        /// committed, before it forwards the token, so that it is streamed then, and one that ends its request ends the
+        /// request's stream (InferenceEngine sets it: <see cref="SequenceState.TokensStreamedAhead"/>,
+        /// <see cref="SequenceState.StreamEndedAhead"/>). Null: tokens are streamed with the results of the step that
+        /// forwards them.
         /// </summary>
         internal Action<SequenceState, int>? PlainDecodeTokenDrawn { get; set; }
 
@@ -2465,6 +2466,7 @@ namespace TensorSharp.Runtime.Scheduling
             HashSet<string>? handled = skip;
             var batch = new List<(ScheduledSequenceWork Work, int[] Tokens, int Start, int Sampled, SpecSeqContext? Drafter, float[]? Row)>(prepared.Count);
             var injector = _model.MultimodalInjector;
+            bool holdsMedia = false;
             // The step's host phases (tensorsharp.engine.step.phase.duration), as the batched decode records them: the
             // decoders' draws ("sample") and the forward ("issue", bucketed by the rows it ran).
             long sampleTicks = 0;
@@ -2486,6 +2488,14 @@ namespace TensorSharp.Runtime.Scheduling
                         if (injector != null && injector.HasPendingEmbeddings(seq.RequestId))
                         {
                             injector.QueuePromptEmbeddingsForSlice(start, chunk.Length, seq.RequestId);
+                            // With the other requests' rows where the model takes them there. (A drafter follows a prompt with media in its own
+                            // forward, which hands it the rows.)
+                            if (!SpeculationEnabledThisStep && model.TryTakeMediaRows(seq.RequestId, start))
+                            {
+                                holdsMedia = true;
+                                batch.Add((work, chunk, start, -1, null, null));
+                                continue;
+                            }
                             long started = Stopwatch.GetTimestamp();
                             // A driven request's prompt ends here and its first slot is made from the final hidden row.
                             float[]? hidden = seq.StepDriver is { NextNeedsHidden: true } && start + chunk.Length == seq.PromptTokens.Count
@@ -2504,6 +2514,7 @@ namespace TensorSharp.Runtime.Scheduling
                             }
                             if (seq.StepDriver != null) seq.LastHidden = hidden;
                             CompleteUnified(seq, chunk.Length, -1, logits, Stopwatch.GetTimestamp() - started, results);
+                            EndWithPrompt(seq, results);
                             continue;
                         }
                         // A request in its own slot gets the hint the primary cache's prompt does (BuildPrefillChunk).
@@ -2599,7 +2610,8 @@ namespace TensorSharp.Runtime.Scheduling
                 }
             }
             // A request whose rows did not all run: what ran completes (a prompt chunk's leading rows), the rest is taken
-            // again at a later step - a decode row keeps the token it drew (it was never streamed).
+            // again at a later step - a decode row keeps the token it drew, which its client may have by now
+            // (PlainDecodeTokenDrawn): it is not drawn again.
             bool Deferred(int i)
             {
                 if (ran == null || ran[i] >= tokens[i].Length) return false;
@@ -2613,7 +2625,7 @@ namespace TensorSharp.Runtime.Scheduling
                 if (yielding?.Contains(i) == true)
                 {
                     // Its slot goes back; it is admitted again (and prefills again) once a running request finishes. A token it
-                    // drew for this step was not streamed and stays its next one (SequenceState.ResetForPreemption).
+                    // drew for this step, streamed or not, stays its next one (SequenceState.ResetForPreemption).
                     if (batch[i].Sampled >= 0) seq.OutputTokenAwaitsForward = true;
                     if (HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);   // the conversation it continues stays kept, for then
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
@@ -2647,7 +2659,7 @@ namespace TensorSharp.Runtime.Scheduling
                 if (batch.Exists(item => item.Work.Sequence.StepDriver != null))
                 {
                     ForwardDrivenUnifiedWork(model, batch.ConvertAll(item => (item.Work.Sequence, item.Tokens, item.Start, item.Sampled, item.Row)),
-                        ids, tokens, starts, stepRows, started, results);
+                        ids, tokens, starts, stepRows, started, Forward, Deferred, results);
                     return;
                 }
                 // The model picks the next token where the logits are, and the next step takes it from the
@@ -2744,8 +2756,18 @@ namespace TensorSharp.Runtime.Scheduling
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Unified step failed for {Count} sequences; failing them.", batch.Count);
+                var rowsRun = (ex as DeviceMemoryExhaustedException)?.RowsRun;
                 foreach (var item in batch)
-                    FailUnified(item.Work.Sequence, ex, results);
+                {
+                    SequenceState seq = item.Work.Sequence;
+                    // Without memory for any of its rows, the conversation it continues stays kept, for a turn that fits.
+                    if (rowsRun != null && rowsRun.GetValueOrDefault(seq.RequestId) == 0 && HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);
+                    FailUnified(seq, ex, results);
+                }
+            }
+            finally
+            {
+                if (holdsMedia) model.DropMediaRows();
             }
         }
 
@@ -2774,11 +2796,14 @@ namespace TensorSharp.Runtime.Scheduling
                 if (i != earliest && sequences[i].OutputTokens.Count == 0 && !sequences[i].OutputTokenAwaitsForward
                     && sequences[i].NumComputedTokens < sequences[i].PromptTokens.Count && !sequences[i].EarlyFirstTokenPublished)
                     (yielding ??= new HashSet<int>()).Add(i);
-            if (yielding == null && sequences.Count > 1 && sequences.TrueForAll(seq => seq.StepDriver == null))
+            int again = sequences.Count(seq => !seq.ReplyCannotBeRecomputed);
+            // A reply whose slots a driver chose cannot be computed again: it ends with this step, which leaves the others its memory.
+            if (yielding == null && again > 0 && again < sequences.Count) return true;
+            if (yielding == null && again > 1)
             {
-                // Replies alone: the youngest (lowest priority, then newest: the scheduler's own victim order) waits for one of
-                // the others to finish and computes its prompt and output again, nothing streamed twice. All of them had failed,
-                // each reply cut off where it was.
+                // Replies alone (a prompt admitted before them may be among them): the youngest (lowest priority, then newest: the
+                // scheduler's own victim order) waits for one of the others to finish and computes its prompt and output again,
+                // nothing streamed twice. All of them had failed, each reply cut off where it was.
                 static long Rank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
                 int youngest = 0;
                 for (int i = 1; i < sequences.Count; i++)
@@ -2992,8 +3017,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// final hidden row, or both) - only for the chunk that ends its prompt, or a decode row. The LM head runs when any
         /// request of the step wants logits. Throws (failing the step's requests) when the model has no row I/O.
         /// </summary>
+        /// <param name="forward">Runs it, noting how far it came where it found no device memory.</param>
+        /// <param name="deferred">Whether the request at an index did not run whole then: its result has been given.</param>
         private void ForwardDrivenUnifiedWork(IUnifiedBatchModel model, List<(SequenceState Seq, int[] Tokens, int Start, int Sampled, float[]? Row)> batch,
-            string[] ids, int[][] tokens, int[] starts, int stepRows, long started, List<SequenceStepResult> results)
+            string[] ids, int[][] tokens, int[] starts, int stepRows, long started, Func<Func<bool>, bool> forward, Func<int, bool> deferred,
+            List<SequenceStepResult> results)
         {
             if (!model.SupportsUnifiedRowIO)
                 throw new NotSupportedException($"{_model.Config?.Architecture ?? "The model"} has no decode steps with row input and output.");
@@ -3016,16 +3044,34 @@ namespace TensorSharp.Runtime.Scheduling
                 wantLogits[i] = ends && driver.NextNeedsLogits;
                 hidden[i] = ends && driver.NextNeedsHidden ? HiddenBuffer(seq) : null;
             }
-            if (!model.TryForwardUnifiedRows(ids, tokens, starts, rows, wantLogits, lastLogits, hidden))
+            if (!forward(() => model.TryForwardUnifiedRows(ids, tokens, starts, rows, wantLogits, lastLogits, hidden)))
                 throw new InvalidOperationException("the model declined a unified step whose slots it had prepared");
             RecordStepPhase(s_phaseIssue, started, stepRows);
             long ticksPerSequence = (Stopwatch.GetTimestamp() - started) / n;
             if (n >= 2) ReportBatchedFusedDecodeSuccess(n);
             for (int i = 0; i < n; i++)
             {
+                if (deferred(i)) continue;
                 var seq = batch[i].Seq;
                 if (seq.StepDriver != null) seq.LastHidden = hidden[i];
                 CompleteUnified(seq, tokens[i].Length, batch[i].Sampled, wantLogits[i] ? lastLogits[i] : null, ticksPerSequence, results);
+                EndWithPrompt(seq, results);
+            }
+        }
+
+        /// <summary>A request that only asks (<see cref="ISequenceStepDriver.EndsWithPrompt"/>) has its answer once its prompt has run, and ends.</summary>
+        private void EndWithPrompt(SequenceState seq, List<SequenceStepResult> results)
+        {
+            if (seq.StepDriver is not { EndsWithPrompt: true } driver || seq.OutputTokens.Count > 0 || seq.NumComputedTokens != seq.PrefillTarget) return;
+            try
+            {
+                DriverSlot slot = driver.Next(seq.LastLogits, seq.LastHidden, () => TakePendingOrSample(seq));
+                if (!slot.IsStop) throw new InvalidOperationException($"{seq.RequestId}: its driver goes on after a prompt that it said it ends with.");
+                results.Add(new SequenceStepResult { Sequence = seq, DriverStopReason = slot.StopReason });
+            }
+            catch (Exception ex)
+            {
+                FailUnified(seq, ex, results);
             }
         }
 

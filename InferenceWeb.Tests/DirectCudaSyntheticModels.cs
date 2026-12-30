@@ -360,10 +360,16 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
     /// <summary>Append a NextN/MTP block (blk.{Layers}: gated full attention, dense FFN and the
     /// nextn projection and norms), as Qwen 3.6 / 3.8 checkpoints ship.</summary>
     public bool NextN { get; init; }
+    /// <summary>Count such a block and leave it out, as DuplexJev-27B's files do.</summary>
+    public bool NextNIsMissing { get; init; }
+    /// <summary>general.tags.</summary>
+    public string[] Tags { get; init; }
     /// <summary>Qwen-VL's picture tokens as the last three of the vocabulary (<see cref="VisionStart"/>, <see cref="ImagePad"/>,
     /// <see cref="VisionEnd"/>), for a fixture with a vision tower.</summary>
     public bool ImageTokens { get; init; }
     public const int VisionStart = Vocab - 3, ImagePad = Vocab - 2, VisionEnd = Vocab - 1;
+    /// <summary>Control tokens in the last places of the vocabulary: bytes that no text has.</summary>
+    public string[] ControlTokens { get; init; }
 
     /// <summary>A file whose greedy continuation depends on the history: with the tied head these
     /// small files repeat their last token (0/12 argmax changes when only the history changes);
@@ -376,8 +382,8 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
         var kv = new List<Kv>
         {
             new Str { Key = "general.architecture", V = a },
-            new U32 { Key = $"{a}.block_count", V = (uint)(Layers + (NextN ? 1 : 0)) },
-            new U32 { Key = $"{a}.nextn_predict_layers", V = NextN ? 1u : 0u },
+            new U32 { Key = $"{a}.block_count", V = (uint)(Layers + (NextN || NextNIsMissing ? 1 : 0)) },
+            new U32 { Key = $"{a}.nextn_predict_layers", V = NextN || NextNIsMissing ? 1u : 0u },
             new U32 { Key = $"{a}.context_length", V = (uint)ContextLength },
             new U32 { Key = $"{a}.embedding_length", V = (uint)Width },
             new U32 { Key = $"{a}.feed_forward_length", V = (uint)Ff },
@@ -396,7 +402,14 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
             new U32 { Key = $"{a}.full_attention_interval", V = 4 },
             new U32 { Key = $"{a}.rope.dimension_count", V = 64 },
         };
+        if (Tags != null) kv.Add(new StrArr { Key = "general.tags", V = Tags });
         AddByteTokenizer(kv, Vocab, bos: 1, eos: 2);
+        if (ControlTokens != null)
+        {
+            var tokens = (List<string>)((StrArr)kv.Find(k => k.Key == "tokenizer.ggml.tokens")!).V;
+            int[] types = (int[])((I32Arr)kv.Find(k => k.Key == "tokenizer.ggml.token_type")!).V;
+            for (int i = 0; i < ControlTokens.Length; i++) (tokens[Vocab - ControlTokens.Length + i], types[Vocab - ControlTokens.Length + i]) = (ControlTokens[i], 3);
+        }
         if (ImageTokens)
         {
             var tokens = (List<string>)((StrArr)kv.Find(k => k.Key == "tokenizer.ggml.tokens")!).V;

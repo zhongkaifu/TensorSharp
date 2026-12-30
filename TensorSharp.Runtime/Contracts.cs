@@ -373,6 +373,13 @@ namespace TensorSharp.Runtime
         IReadOnlyList<Scheduling.PromptMediaSpan> GetPreparedMediaSpans(string requestId)
             => Array.Empty<Scheduling.PromptMediaSpan>();
 
+        /// <summary><paramref name="requestId"/>'s prompt begins with the whole one prepared for <paramref name="prepared"/>, and has no media
+        /// after it: it gets the same embeddings, without preparing them again. It is cleared by itself.</summary>
+        void SharePreparedPrompt(string prepared, string requestId)
+        {
+            if (HasPendingEmbeddings(prepared)) throw new NotSupportedException("This injector prepares its media for each request.");
+        }
+
         /// <summary>Discard the per-request bucket. Called when a request finishes (success,
         /// error, or abort).</summary>
         void ClearPreparedPromptState(string requestId);

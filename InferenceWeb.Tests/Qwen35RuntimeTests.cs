@@ -246,6 +246,10 @@ public sealed class Qwen35RuntimeTests : IDisposable
     public void HostExpertsInTheGraphMatchTheAccelerator(string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        // Metal's prompt kernel for the delta-net layers moves their output by a thousandth. One prompt in twenty to a hundred has a route
+        // of this fixture so near a tie that this turns it, in one of the runs or in all, and the tier is what is compared here.
+        using var env = new NativeEnvScope();
+        env.Set("TS_METAL_GDN_PROMPT", "0");
         BackendType backend = TestGates.PinnedGgmlBackend;
         string path = Fixture(variant);
         List<float[]> device, host, tiered;
@@ -2785,6 +2789,39 @@ public sealed class Qwen35RuntimeTests : IDisposable
             double rel = RelL2(actual[i], legacy[i]);
             Assert.True(rel <= tolerance, $"draft row {i}: relL2 {rel:E2} from Qwen35Model");
         }
+    }
+
+    /// <summary>A fine-tune may keep the count of the draft block and leave the block out (DuplexJev-27B's files do): the layers before it are the
+    /// model, and there is nothing to draft with.</summary>
+    [Fact]
+    public void ADraftBlockThatIsNotInTheFileIsNone()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, NextNIsMissing = true }.Write(Path.Combine(_dir, "q35-no-nextn.gguf"));
+        int[] prompt = Enumerable.Range(0, 17).Select(i => 40 + (i * 11) % 150).ToArray();
+        using var model = Create(path, backend: TestGates.PinnedGgmlBackend);
+        using var plain = Create(Fixture("dense"), backend: TestGates.PinnedGgmlBackend);
+        Assert.Equal(8, model.Config.NumLayers);
+        Assert.Equal(plain.Forward(prompt), model.Forward(prompt));
+        Assert.Equal(TensorSharp.Runtime.Speculative.DraftHeadKind.None, ((TensorSharp.Runtime.Speculative.ISpeculativeModel)model).DraftHeadKind);
+    }
+
+    private sealed class PromptRows(string path) : Qwen35RuntimeModel(path, BackendType.Cpu)
+    {
+        public bool AreRounded => RoundsPromptRows;
+    }
+
+    /// <summary>Prompt rows are rounded for speed in Sophon's thinker alone, whose files say what they are: it was measured, the family's other models
+    /// were not.</summary>
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("vision", false)]
+    [InlineData("duplexjev", true)]
+    public void OnlySophonsThinkerRoundsItsPromptRows(string tag, bool rounds)
+    {
+        string path = new Qwen35DenseSyntheticModelBuilder { Tags = tag == null ? null : new[] { "text", tag } }.Write(Path.Combine(_dir, "q35-tagged.gguf"));
+        using var model = new PromptRows(path);
+        Assert.Equal(rounds, model.AreRounded);
     }
 
     private static List<float[]> DraftTrace(ModelBase model)

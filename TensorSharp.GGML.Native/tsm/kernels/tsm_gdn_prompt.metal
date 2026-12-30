@@ -14,7 +14,7 @@
 //   tsm_gdn_scan   per (value head, 32 columns): the state column in registers (32 rows a simdgroup, 4 simdgroups);
 //                  per token a = S^T k, b = S^T q (old state), delta = (v - g a) beta, o = (g b + delta kq) / sqrt(128)
 //                  (= S_new^T q / sqrt(128)), S = g S + k delta^T
-//   tsm_gdn_post   per (token, head): y = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z)
+//   tsm_gdn_post   per (token, head): y = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z), or times silu(z) (TensorSharp's: Qwen 3.5)
 //
 // Layouts (ggml's tensors): qkv [T][channels] (q | k | v, channels = 2 * h_k * 128 + h_v * 128), z and y [T][h_v * 128],
 // alpha and beta [T][h_v], the conv history [channels][3], the conv weights [channels][4]. Value head h reads q/k head
@@ -26,7 +26,7 @@ struct TsmGdnArgs {
     uint h_v;
     uint channels;
     float eps;
-    uint pad;
+    uint silu;   // the gate is silu(z)
 };
 
 static inline float tsm_gdn_conv(device const float* qkv, device const float* hist, device const float* cw, int ch, int t,
@@ -182,7 +182,8 @@ kernel void tsm_gdn_post(device const float* o [[buffer(0)]], device const float
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot = (part[0] + part[1]) + (part[2] + part[3]);
     const float rs = rsqrt(tot / 128.0f + a.eps);
-    y[i] = ((rs * ov) * gamma[tid]) * (1.0f / (1.0f + exp(-z[i])));
+    const float gate = 1.0f / (1.0f + exp(-z[i]));
+    y[i] = ((rs * ov) * gamma[tid]) * (a.silu != 0 ? z[i] * gate : gate);
 }
 
 // The staged conv tail into the layer's history: grid ceil(channels * 3 / 256), 256 threads.

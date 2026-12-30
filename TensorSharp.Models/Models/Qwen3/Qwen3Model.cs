@@ -53,8 +53,7 @@ namespace TensorSharp.Models
 
         public override void Dispose()
         {
-            DisposeSpeech();
-            DisposeEar();
+            _sophon?.Dispose();
             base.Dispose();
         }
     }

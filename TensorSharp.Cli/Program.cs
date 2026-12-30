@@ -1880,9 +1880,11 @@ namespace TensorSharp.Cli
                 return;
             }
 
-            string spokenPrompt = string.IsNullOrWhiteSpace(systemPrompt)
-                ? SpokenPrompt(model, selectedSkills, codeRunner, tools, mcpHost, audioCli.Language) : null;
-            systemPrompt = spokenPrompt ?? systemPrompt;
+            bool offersSkills = skillRegistry != null && audioCli.SpeechOut == null
+                && (selectedSkills.Count > 0 || (skillOptions.Discovery && skillRegistry.Skills.Count > 0));
+            var (ownPrompt, inPlaceOfTools) = string.IsNullOrWhiteSpace(systemPrompt)
+                ? OwnPrompt(model, selectedSkills, offersSkills, codeRunner, tools, mcpHost, audioCli.Language) : default;
+            systemPrompt = ownPrompt ?? systemPrompt;
 
             // Now that the model is loaded its context length is known, so the skills
             // block can be budgeted against it rather than against a guess, and the
@@ -1904,8 +1906,7 @@ namespace TensorSharp.Cli
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
-            if (skillRegistry != null && audioCli.SpeechOut == null && spokenPrompt == null
-                && (selectedSkills.Count > 0 || (skillOptions.Discovery && skillRegistry.Skills.Count > 0)))
+            if (offersSkills && !inPlaceOfTools)
             {
                 var skillCaps = SkillCapabilities.For(model.Config.Architecture);
                 var catalogSkills = skillOptions.Discovery
@@ -3293,13 +3294,21 @@ namespace TensorSharp.Cli
             }
         }
 
-        /// <summary>The prompt of a model made for spoken conversations (Sophon-Realtime), for a run or a chat without
-        /// <c>--system</c>, or null. The model calls no tool under it, so none is offered beside it, and one that asks for some
-        /// goes without it (as in the server's web chat).</summary>
-        internal static string SpokenPrompt(ModelBase model, IReadOnlyCollection<Skill> skills, ICodeRunner codeRunner, List<ToolFunction> tools,
-            TensorSharp.AgentHost.Mcp.McpToolHost mcp, string language)
-            => skills is { Count: > 0 } || codeRunner != null || tools is { Count: > 0 } || mcp is { HasTools: true }
-                ? null : (model as TensorSharp.Models.Audio.ISpeechOutputModel)?.SpokenReplySystemPrompt(language);
+        /// <summary>The prompt that a model made for spoken conversations (Sophon-Realtime) has in a run or a chat without
+        /// <c>--system</c>, or null, and whether it takes the place of the skills and tools. One that uses them has only its name
+        /// before them. Under the whole prompt another calls none, so none is offered beside it, and a chat that asks for some goes
+        /// without it (as in the server's web chat).</summary>
+        /// <param name="skills">The skills asked for.</param>
+        /// <param name="offersSkills">There are skills to offer unasked.</param>
+        internal static (string Prompt, bool InPlaceOfTools) OwnPrompt(ModelBase model, IReadOnlyCollection<Skill> skills, bool offersSkills,
+            ICodeRunner codeRunner, List<ToolFunction> tools, TensorSharp.AgentHost.Mcp.McpToolHost mcp, string language)
+        {
+            if (model is not TensorSharp.Models.Audio.ISpeechOutputModel speaker || speaker.SpokenReplySystemPrompt(language) is not { } prompt)
+                return default;
+            string assistant = speaker.AssistantSystemPrompt;
+            bool asked = skills is { Count: > 0 } || codeRunner != null || tools is { Count: > 0 } || mcp is { HasTools: true };
+            return asked || (assistant != null && offersSkills) ? (assistant, false) : (prompt, true);
+        }
 
         /// <summary>The messages one single-shot round renders: the system turn, the user's
         /// request, and the assistant/tool exchanges earlier rounds produced.</summary>

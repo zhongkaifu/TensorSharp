@@ -86,7 +86,7 @@ public sealed class SophonNetworksTests : IClassFixture<SophonSyntheticCompanion
     {
         using var context = new LaneContext(lane);
         SophonCompanion companion = SophonCompanion.Locate(_files.Ear);
-        Assert.Null(companion.MissingForSpeech);
+        Assert.Null(companion.MissingForSpeech(SophonRelease.Flash));
         return network switch
         {
             "ear" => Ear(context, companion, tolerance),
@@ -120,16 +120,46 @@ public sealed class SophonNetworksTests : IClassFixture<SophonSyntheticCompanion
     {
         using GgufFile file = companion.OpenEar();
         using SophonEar ear = SophonEar.Load(file, c.Allocator, c.Backend, c.Lane == Lane.Reference ? c.Graph.Executor : null);
-        // Longer than an attention block of 8 s, its last window partly filled.
-        float[] clip = SophonSyntheticCompanion.Clip(9.37), features = SophonEar.Features(clip, out int frames);
+        // Longer than an attention block of 8 s, its last window partly filled. (The loudest sound is among the first: the features are cut off so
+        // far below it.)
+        float[] clip = SophonSyntheticCompanion.Clip(9.37);
+        for (int i = 0; i < 3200; i++) clip[i] *= 3;
+        // A turn is heard at each of its pauses: what was heard at the last one is not encoded again, and comes out as if it were.
+        const int BlockRows = 8 * SophonEar.WindowColumns / 2;
+        float[] sofar = ear.Encode(clip.AsSpan(0, 140_000));
+        (int runs, int known) = (ear.Graph.Runs, ear.KnownBlocks);
         float[] rows = ear.Encode(clip), brief = ear.Encode(clip.AsSpan(0, 9000));
+        Assert.Equal((runs + 2, known + 1), (ear.Graph.Runs, ear.KnownBlocks));
         Assert.Equal(SophonEar.RowsOf(clip.Length) * ear.OutputWidth, rows.Length);
         Assert.Equal(SophonEar.RowsOf(9000) * ear.OutputWidth, brief.Length);
-        const int Block = 800, BlockRows = 8 * SophonEar.WindowColumns / 2;
-        var first = new float[128 * Block];
-        for (int m = 0; m < 128; m++) Array.Copy(features, m * frames, first, m * Block, Block);
-        AssertSame("a block of the clip by itself", rows.AsSpan(0, BlockRows * ear.OutputWidth), ear.EncodeFeatures(first, Block), tolerance);
+        Assert.True(sofar.AsSpan(0, BlockRows * ear.OutputWidth).SequenceEqual(rows.AsSpan(0, BlockRows * ear.OutputWidth)));
+        ear.KnowsBlocks = false;
+        AssertSame("the clip encoded anew", rows, ear.Encode(clip), tolerance);
+        Assert.Equal((runs + 4, known + 1), (ear.Graph.Runs, ear.KnownBlocks));
         return rows.Concat(brief).ToArray();
+    }
+
+    [Fact]
+    public void TheEarKeepsWhatItHeardLast()
+    {
+        using var context = new LaneContext(Lane.Managed);
+        using GgufFile file = SophonCompanion.Locate(_files.Ear).OpenEar();
+        using SophonEar ear = SophonEar.Load(file, context.Allocator, context.Backend);
+        float[][] clips = Enumerable.Range(0, SophonEar.MostKnownBlocks + 1).Select(i => SophonSyntheticCompanion.Clip(0.1, seed: i)).ToArray();
+        float[][] rows = clips.Select(clip => ear.Encode(clip)).ToArray();
+        Assert.Equal(0, ear.KnownBlocks);
+        Assert.Equal(rows[1], ear.Encode(clips[1]));      // the oldest that is left, now the newest
+        Assert.Equal(1, ear.KnownBlocks);
+        Assert.Equal(rows[0], ear.Encode(clips[0]));      // gone, and in the place of the next oldest now
+        Assert.Equal(1, ear.KnownBlocks);
+        Assert.Equal(rows[1], ear.Encode(clips[1]));
+        Assert.Equal(2, ear.KnownBlocks);
+        Assert.Equal(rows[2], ear.Encode(clips[2]));
+        Assert.Equal(2, ear.KnownBlocks);
+        // What was kept is not what a caller got.
+        float[] mine = ear.Encode(clips[1]);
+        Array.Clear(mine);
+        Assert.Equal(rows[1], ear.Encode(clips[1]));
     }
 
     /// <summary>A clip's rows count as the project's processor counts them: a row per 160 ms, one for what is shorter.</summary>

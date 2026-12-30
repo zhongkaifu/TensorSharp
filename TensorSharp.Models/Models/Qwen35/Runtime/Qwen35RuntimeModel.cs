@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 using TensorSharp.Runtime.Speculative;
 
@@ -91,6 +92,8 @@ namespace TensorSharp.Models
             // NextN / MTP draft blocks are counted in block_count but are not decoder layers.
             int nextn = (int)_gguf.GetUint32($"{arch}.nextn_predict_layers", 0);
             Config.NumLayers -= nextn;
+            // (A fine-tune may keep the count and leave the block out: DuplexJev-27B's files do.)
+            if (nextn > 0 && !_gguf.Tensors.Keys.Any(name => name.StartsWith($"blk.{Config.NumLayers}.", StringComparison.Ordinal))) nextn = 0;
             // The NextN/MTP block drafts on one device, the last of this process's whole-layer stages, (unsharded) on
             // rank 0 of a tensor-parallel group, or on the last stage of a multi-node pipeline, which the driver runs.
             bool drafts = tpGroup == null || tpGroup is ILayerSplitGroup || tpGroup.NodeCount == 1;

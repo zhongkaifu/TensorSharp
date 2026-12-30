@@ -22,8 +22,8 @@ constexpr constant uint TSG_GB_ROWS = 16;    // rows a block
 constexpr constant uint TSG_GB_D = 128;      // a head's keys and values
 constexpr constant float TSG_GB_UNIT = 16384.0f;   // the coefficients' scale: none is larger than one, as |k|, |q| <= 1 and b <= 1
 
-// T: the prompt's rows. from: the first row of this pass, whose blocks are `last` + 1.
-struct TsgGdnBlocksArgs { uint T, key_heads, value_heads, channels; float eps; uint last, from; };
+// T: the prompt's rows. from: the first row of this pass, whose blocks are `last` + 1. silu: the outputs' gate is silu(z), else sigmoid(z).
+struct TsgGdnBlocksArgs { uint T, key_heads, value_heads, channels; float eps; uint last, from, silu; };
 
 // A value head's block solved. decay: P_t. parts: the coefficients of residual s in update t (row t) and in output t (row 16 + t),
 // times TSG_GB_UNIT, as two halves.
@@ -321,9 +321,9 @@ kernel void tsg_gdn_blocks_scan(constant TsgGdnBlocksArgs& a [[buffer(0)]], devi
     TSG_GB_EACH(TSG_GB_STORE)
 }
 
-// y = o / sqrt(mean(o^2) + eps) * gamma * sigmoid(z), with o the scan's over sqrt(128): as F32 rows, or as the halves that a dense product
-// takes (tsg_rows_halves: whole tiles of 32 rows, those past T zeros, and each row's scale), all over the power of two that brings the
-// largest value they can have, sqrt(128) times gamma's, to [2^14, 2^15). Grid (value heads, blocks), 128 threads.
+// y = o / sqrt(mean(o^2) + eps) * gamma * gate(z), with o the scan's over sqrt(128): as F32 rows, or, behind a sigmoid, as the halves that a
+// dense product takes (tsg_rows_halves: whole tiles of 32 rows, those past T zeros, and each row's scale), all over the power of two that
+// brings the largest value they can have, sqrt(128) times gamma's, to [2^14, 2^15). Grid (value heads, blocks), 128 threads.
 static inline void tsg_gb_put(device float* y, float v) { *y = v; }
 static inline void tsg_gb_put(device half* y, float v) { *y = half(v); }
 template <typename Z, typename Y>
@@ -373,7 +373,8 @@ kernel void tsg_gdn_blocks_outputs(constant TsgGdnBlocksArgs& a [[buffer(0)]], d
             if (4 * q + n < live)
             {
                 const ulong at = ulong(first + 4 * q + n) * width + column;
-                tsg_gb_put(y + at, u[n] / (1.0f + exp(-float(z[at]))));
+                const float gate = float(z[at]);
+                tsg_gb_put(y + at, (a.silu != 0 ? u[n] * gate : u[n]) / (1.0f + exp(-gate)));
             }
     }
 }

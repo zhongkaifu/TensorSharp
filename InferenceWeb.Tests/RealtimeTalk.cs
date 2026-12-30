@@ -36,6 +36,7 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     private readonly Channel<Reply> _replies = Channel.CreateUnbounded<Reply>();
     private readonly Channel<Question> _questions = Channel.CreateUnbounded<Question>();
     private readonly Channel<Clip> _clips = Channel.CreateUnbounded<Clip>();
+    private readonly Channel<string[]> _ahead = Channel.CreateUnbounded<string[]>();
 
     /// <summary>Questions at 0.2, 0.4 and 0.8 s of silence, and the end of the turn at 1.2 s.</summary>
     public static readonly SpokenTurnPolicy Judge = new()
@@ -77,6 +78,11 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     /// <summary>The next clip to write down.</summary>
     public Task<Clip> NextClip() => Next(_clips.Reader, "the session had nothing to write down");
 
+    /// <summary>The next conversation to read ahead, a line a message as <see cref="Reply.Heard"/> has them.</summary>
+    public Task<string[]> NextReadAhead() => Next(_ahead.Reader, "the session had nothing read ahead");
+
+    public bool AskedToReadAhead => _ahead.Reader.TryPeek(out _);
+
     /// <summary>Whether the session asked for something that no test has taken yet.</summary>
     public bool AskedForReply => _replies.Reader.TryPeek(out _);
 
@@ -95,9 +101,19 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
         }
     }
 
-    public async Task<SpokenTurnState> JudgeTurnAsync(string clip, string language, string lastReply, CancellationToken cancellationToken)
+    public bool ReadsAhead { get; init; }
+
+    public bool FailsToReadAhead { get; set; }
+
+    public Task ReadAheadAsync(RealtimeReplyRequest conversation, CancellationToken cancellationToken)
     {
-        var question = new Question(Seconds(clip), language, lastReply, cancellationToken);
+        _ahead.Writer.TryWrite(conversation.History.Select(Reply.Describe).ToArray());
+        return FailsToReadAhead ? Task.FromException(new InvalidOperationException("no memory")) : Task.CompletedTask;
+    }
+
+    public async Task<SpokenTurnState> JudgeTurnAsync(string clip, string language, string lastReply, RealtimeReplyRequest within, CancellationToken cancellationToken)
+    {
+        var question = new Question(Seconds(clip), language, lastReply, within, cancellationToken);
         _questions.Writer.TryWrite(question);
         return await question.Answered.Task.WaitAsync(cancellationToken);
     }
@@ -135,7 +151,7 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     }
 
     /// <summary>A question about the user's turn: how much of their speech it is about, and what it says.</summary>
-    internal sealed record Question(double Seconds, string Language, string LastReply, CancellationToken Stop)
+    internal sealed record Question(double Seconds, string Language, string LastReply, RealtimeReplyRequest Within, CancellationToken Stop)
     {
         public TaskCompletionSource<SpokenTurnState> Answered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -210,7 +226,7 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
             return this;
         }
 
-        private static string Describe(ChatMessage message)
+        internal static string Describe(ChatMessage message)
         {
             string text = message.Role;
             foreach (string clip in message.AudioPaths ?? new()) text += FormattableString.Invariant($" <{Seconds(clip):F1}s>");

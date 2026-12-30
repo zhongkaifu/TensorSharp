@@ -130,6 +130,39 @@ public sealed class InteractiveContextCompactionTests : IDisposable
         }
     }
 
+    /// <summary>One that can use the skills has them, behind its name, and its whole prompt where there are none.</summary>
+    [Fact]
+    public void OneThatCallsToolsHasTheSkillsBehindItsName()
+    {
+        string skills = Directory.CreateTempSubdirectory("interactive-skills-").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(skills, "sums"));
+            File.WriteAllText(Path.Combine(skills, "sums", "SKILL.md"), "---\nname: sums\ndescription: Adds.\n---\n\n# Sums\n");
+            using var model = new SpokenModel(_path) { AssistantSystemPrompt = "You are Someone." };
+            var renders = new List<List<ChatMessage>>();
+            var toolsOf = new Dictionary<string, int>();
+            Run(Session(model, renders, ContextCompactionMode.Drop, new SkillRegistry(new SkillRegistryOptions { Roots = [skills] }), toolsOf), model,
+                Turn(1), "/system Be brief.", Turn(2), "/system", "/skill sums", Turn(3));
+
+            string System(int turn) => Assert.Single(TurnPrompt(renders, turn), message => message.Role == "system").Content;
+            foreach ((int turn, string begins) in new[] { (1, "You are Someone.\n\n"), (2, "Be brief.\n\n"), (3, "You are Someone.\n\n") })
+            {
+                Assert.StartsWith(begins, System(turn), StringComparison.Ordinal);
+                Assert.Contains("## Agent skills", System(turn), StringComparison.Ordinal);
+                Assert.True(toolsOf[Turn(turn)] > 0);
+            }
+
+            renders.Clear();
+            Run(Session(model, renders, ContextCompactionMode.Drop), model, Turn(1));
+            Assert.Equal(new[] { "You are heard.", Turn(1) }, TurnPrompt(renders, 1).Select(message => message.Content));
+        }
+        finally
+        {
+            Directory.Delete(skills, recursive: true);
+        }
+    }
+
     /// <summary>The model hears with a projector that <c>/mmproj</c> loads, and has that prompt from the next conversation on.</summary>
     [Fact]
     public void AnEarLoadedLaterBringsThatPromptWithIt()
@@ -292,6 +325,8 @@ public sealed class InteractiveContextCompactionTests : IDisposable
         public bool Deaf { get; set; }
         public void LoadAudioEncoder(string mmProjPath) => Deaf = false;
         public string SpokenReplySystemPrompt(string language) => Deaf ? null : "You are heard.";
+        /// <summary>What it has before skills and tools, or null: it calls none.</summary>
+        public string AssistantSystemPrompt { get; init; }
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => ["one"];

@@ -653,6 +653,13 @@ namespace TensorSharp.Server
             session?.Dispose();
         }
 
+        /// <summary>Dispose a session whose conversation nobody can take up again (a live one), with what the engine keeps for its next turn.</summary>
+        internal void EndConversation(ChatSession session)
+        {
+            _engineHost.EndConversation(session.ResolveCacheScope(null));
+            session.Dispose();
+        }
+
         /// <summary>
         /// Stream chat inference tokens.
         /// </summary>
@@ -986,6 +993,17 @@ namespace TensorSharp.Server
         internal virtual System.Threading.Tasks.Task<TensorSharp.Models.Audio.SpokenTurnState>
             JudgeSpokenTurnAsync(string clipPath, string language, string lastReply, CancellationToken cancellationToken)
             => _generation.JudgeSpokenTurnAsync(clipPath, language, lastReply, cancellationToken);
+
+        /// <summary>The same, asked within the <paramref name="conversation"/> of a reply that is begun meanwhile.</summary>
+        internal virtual System.Threading.Tasks.Task<TensorSharp.Models.Audio.SpokenTurnState>
+            JudgeSpokenTurnAsync(ChatSession session, List<ChatMessage> conversation, string clipPath, CancellationToken cancellationToken)
+            => _generation.JudgeSpokenTurnAsync(session, conversation, clipPath, cancellationToken);
+
+        /// <summary>Have the loaded model read what <paramref name="session"/>'s next live reply will begin with
+        /// (<see cref="ChatGenerationPipeline.ReadAheadAsync"/>).</summary>
+        internal virtual System.Threading.Tasks.Task ReadAheadAsync(ChatSession session, TensorSharp.Server.Realtime.RealtimeReplyRequest conversation,
+                CancellationToken cancellationToken)
+            => _generation.ReadAheadAsync(session, conversation, cancellationToken);
 
         /// <summary>The language (a code) that is spoken in <paramref name="clipPath"/>, or null: nothing tells it for certain
         /// (<see cref="ChatGenerationPipeline.LanguageOfSpeechAsync"/>).</summary>

@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -28,6 +29,9 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>The user goes on this soon after their turn seemed over: it was not, and the reply to its first part is void.</summary>
         private const double MergeWithin = 2.0;
+
+        /// <summary>Who has heard this much of that reply by then speaks to it; before, they only paused.</summary>
+        private const double Noticed = 0.5;
 
         /// <summary>A hum over a reply counts as one up to this much speech, this soon after it cut the reply (later still where only
         /// silence ended the turn).</summary>
@@ -64,6 +68,13 @@ namespace TensorSharp.Server.Realtime
 
         private Turn _turn;
         private Cut _cut;
+
+        // Where in the audio the last turn seemed to end, and its Turn.Mistaken.
+        private (long At, double Mistaken) _end;
+
+        // The conversation that the model was last asked to read ahead, and what stops it.
+        private string _read;
+        private CancellationTokenSource _reading;
         private readonly Queue<(Entry Question, RealtimeTranscription Options)> _toTranscribe = new();
 
         /// <summary>What the user is saying.</summary>
@@ -76,6 +87,9 @@ namespace TensorSharp.Server.Realtime
 
             public float[] Before { get; set; }
 
+            /// <summary>The longest pause in it that was taken for its end, in seconds.</summary>
+            public double Mistaken { get; set; }
+
             /// <summary>A reply begun in the present pause.</summary>
             public Response Draft { get; set; }
 
@@ -84,13 +98,25 @@ namespace TensorSharp.Server.Realtime
 
             public int NextCheck { get; set; }
 
+            /// <summary>The model's last answer about it, where that counts for the rest of the pause, and how much silence there must be before it
+            /// is asked again: the device has the reply to make.</summary>
+            public float? Answer { get; set; }
+
+            public double AskAfter { get; set; }
+
             /// <summary>The likeliest the turn has been finished, and how likely a mere hum it was last.</summary>
             public float Finished { get; set; }
 
             public float Backchannel { get; set; }
 
+            /// <summary>The model takes it for finished: it is over after so much silence, unless the user goes on.</summary>
+            public double? OverAfter { get; set; }
+
             /// <summary>The clock when the present pause began.</summary>
             public long SilentSince { get; set; }
+
+            /// <summary>The samples from before the user began to speak.</summary>
+            public int LeadIn { get; init; }
         }
 
         /// <summary>A reply that the user's speech cut short, and the words of it they had heard.</summary>
@@ -136,14 +162,19 @@ namespace TensorSharp.Server.Realtime
                         break;
                     case SpeechFrame.Began:
                         DropAudio(Math.Max(0, _framed - Prefix(detection)));
-                        _turn = new Turn();
+                        _turn = new Turn { LeadIn = Math.Max(0, _framed - Samples(_detector.SpeechSeconds)) };
                         Emit(new RealtimeSpeechStarted(Milliseconds(_bufferStart), _turn.ItemId));
                         if (detection.Interrupts) Interrupt(_turn);
+                        // (What they did not hear of the last reply has left it.)
+                        ReadAhead();
                         break;
                     case SpeechFrame.Resumed:
                         StopAsking(_turn);
                         DropDraft();
                         _turn.NextCheck = 0;
+                        _turn.Answer = null;
+                        _turn.AskAfter = 0;
+                        _turn.OverAfter = null;
                         break;
                     case SpeechFrame.Silence:
                         Pause(_turn, detection);
@@ -192,11 +223,53 @@ namespace TensorSharp.Server.Realtime
             if (cut && _logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("realtime {SessionId}: the user spoke {Heard:F1}s into {Seconds:F1}s of a reply", Id, heard, reply.SpeechSeconds);
             if (reply.CalledFunction || answered) return;
-            if (cut) _cut = new Cut(reply, reply.Said, Now);
+            // Nobody hums along to what they do not hear: of this reply, or of the one it goes on from.
+            if (cut && (!unheard || !string.IsNullOrEmpty(reply.Prefix))) _cut = new Cut(reply, reply.Said, Now);
             if (reply.Question == null || reply.Heard == null || !unheard && Since(reply.AcceptedAt) >= MergeWithin) return;
             turn.Merges = reply;
             turn.Before = reply.Heard;
+            turn.Mistaken = heard < Noticed ? Math.Max(_end.Mistaken, (_bufferStart + _framed - _end.At) / (double)Rate - _detector.SpeechSeconds) : _end.Mistaken;
             SetAside(reply, true);
+        }
+
+        /// <summary>Have the model read the conversation as far as it has come while nobody waits for it: the next turn follows it.</summary>
+        private void ReadAhead()
+        {
+            if (!_model.ReadsAhead || _active != null || _waiting.Count > 0 || _turn?.Draft != null || _options.TranscribesOnly) return;
+            ForgetOldTurns(null);
+            RealtimeReplyRequest conversation = RequestFor(s_plain, _entries.Where(entry => !entry.Hidden));
+            string now = string.Join('\n', conversation.History.Select(message => $"{message.Role} {message.AudioPaths?[0]} {message.Content}")
+                .Append(conversation.Language)
+                .Concat(conversation.Tools?.Select(tool => $"{JsonSerializer.Serialize(tool)} {tool.ParametersSchemaJson}") ?? Array.Empty<string>()));
+            if (now == _read) return;
+            _read = now;
+            _reading?.Cancel();
+            var reading = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
+            _reading = reading;
+            CancellationToken stop = reading.Token;
+            Start(async () =>
+            {
+                Exception failure = null;
+                try
+                {
+                    await _model.ReadAheadAsync(conversation, stop).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                Post(() =>
+                {
+                    if (failure != null && !stop.IsCancellationRequested)
+                    {
+                        // The next reply reads it then, or says what is wrong.
+                        _read = null;
+                        _logger.LogDebug(failure, "realtime {SessionId}: the conversation could not be read ahead", Id);
+                    }
+                    if (_reading == reading) _reading = null;
+                    reading.Dispose();
+                });
+            });
         }
 
         /// <summary>A reply and the turn it answers leave the conversation the model sees, or come back to it.</summary>
@@ -213,7 +286,15 @@ namespace TensorSharp.Server.Realtime
             if (silence <= 1.5 * SpeechDetector.FrameSamples / Rate) turn.SilentSince = _time.GetTimestamp();
             if (turn.Draft == null && detection.Responds && !_options.TranscribesOnly && _active == null && _waiting.TrueForAll(next => next.IsPlain)
                 && silence >= DraftAfter && _detector.SpeechSeconds >= DraftSpeech)
+            {
                 turn.Draft = Begin(new Waiting(s_plain, Said(turn, out float[] heard), heard), held: true);
+                if (Judges(detection) && _model.TurnPolicy.AsksWithReply && turn.Asking == null && turn.NextCheck == 0 && !MayBeAside)
+                {
+                    // With the reply, and about the same clip.
+                    turn.NextCheck = 1;
+                    Ask(turn, float.PositiveInfinity, turn.Draft.Question.Clip, isOwn: false, turn.Draft.Request);
+                }
+            }
             if (!Judges(detection))
             {
                 if (silence >= detection.Silence.TotalSeconds) EndTurn();
@@ -221,11 +302,21 @@ namespace TensorSharp.Server.Realtime
             }
             SpokenTurnPolicy policy = _model.TurnPolicy;
             int last = policy.Checks.Count - 1;
-            if (turn.Asking == null && last >= 0)
+            if (silence >= turn.OverAfter)
+            {
+                EndTurn();
+                return;
+            }
+            if (turn.OverAfter == null && turn.Answer >= policy.EnoughAfter(silence))
+            {
+                TakeForFinished(turn);
+                if (_turn == null) return;
+            }
+            if (turn.Asking == null && turn.OverAfter == null && last >= 0 && silence >= turn.AskAfter)
             {
                 // Past the last of the model's own questions, for a client that waits longer: once a second.
                 SpokenTurnCheck check = policy.Checks[Math.Min(turn.NextCheck, last)];
-                if (silence >= check.SilenceSeconds + Math.Max(0, turn.NextCheck - last)) Ask(turn, check.Finished);
+                if (silence >= check.SilenceSeconds + Math.Max(0, turn.NextCheck - last)) Ask(turn, check.Finished, silence);
             }
             if (silence < (detection.LongestSilence?.TotalSeconds ?? policy.LongestSilenceSeconds)) return;
             if (IsAside(turn, turn.Finished, AsideWithin + policy.LongestSilenceSeconds)) GoOn(turn);
@@ -233,31 +324,48 @@ namespace TensorSharp.Server.Realtime
         }
 
         /// <summary>Ask the model whether the user has finished; it is so if that is at least <paramref name="enough"/> likely.</summary>
-        private void Ask(Turn turn, float enough)
+        private void Ask(Turn turn, float enough, double silence)
         {
-            turn.NextCheck++;
+            IReadOnlyList<SpokenTurnCheck> checks = _model.TurnPolicy.Checks;
+            RealtimeReplyRequest within = _model.TurnPolicy.AsksWithReply && !MayBeAside ? turn.Draft?.Request : null;
+            // (The answer to one question within a conversation counts for every check there is until it comes.)
+            do turn.NextCheck++;
+            while (within != null && turn.NextCheck < checks.Count && checks[turn.NextCheck].SilenceSeconds <= silence);
+            Ask(turn, enough, WriteClip(TurnSamples(turn), Rate), isOwn: true, within);
+        }
+
+        private void Ask(Turn turn, float enough, string clip, bool isOwn, RealtimeReplyRequest within)
+        {
             var asking = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
             turn.Asking = asking;
             CancellationToken stop = asking.Token;
-            string clip = WriteClip(TurnSamples(turn), Rate), said = Said().FirstOrDefault(), language = NamedLanguage ?? LikelyLanguage;
+            string said = Said().FirstOrDefault(), language = NamedLanguage ?? LikelyLanguage;
+            double askedAt = _detector.SilenceSeconds;
             Start(async () =>
             {
                 SpokenTurnState? answer = null;
                 Exception error = null;
                 try
                 {
-                    answer = await _model.JudgeTurnAsync(clip, language, said, stop).ConfigureAwait(false);
+                    answer = await _model.JudgeTurnAsync(clip, language, said, within, stop).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     error = ex;
                 }
-                DeleteClip(clip);
+                if (isOwn) DeleteClip(clip);
                 Post(() =>
                 {
                     bool current = turn.Asking == asking;
                     if (current) turn.Asking = null;
                     asking.Dispose();
+                    if (current && within != null)
+                    {
+                        // Its questions take a third of the device's time at most.
+                        turn.AskAfter = _detector.SilenceSeconds + 2 * (_detector.SilenceSeconds - askedAt);
+                        turn.Answer = answer?.Finished;
+                        enough = _model.TurnPolicy.EnoughAfter(_detector.SilenceSeconds);
+                    }
                     if (error is ModelUnloadedException) ModelGone(error);
                     else if (current) Judge(turn, answer, enough, error);
                 });
@@ -281,7 +389,7 @@ namespace TensorSharp.Server.Realtime
                     _logger.LogDebug("realtime {SessionId}: {Silence:F2}s into a pause the turn is finished with P={Finished:F2} (enough: {Enough:F2}), a hum with P={Backchannel:F2}",
                         Id, _detector.SilenceSeconds, state.Finished, enough, state.Backchannel);
                 if (IsAside(turn, state.Finished, AsideWithin)) GoOn(turn);
-                else if (state.Finished >= enough) EndTurn();
+                else if (state.Finished >= enough) TakeForFinished(turn);
             }
             else
             {
@@ -291,10 +399,25 @@ namespace TensorSharp.Server.Realtime
             Listen();
         }
 
+        /// <summary>The model takes the user's turn for finished: it is over, a long one a little later.</summary>
+        private void TakeForFinished(Turn turn)
+        {
+            double spoken = SecondsOf(turn) - turn.LeadIn / (double)Rate - _detector.SilenceSeconds;
+            if (_model.TurnPolicy.LeastSilence?.Invoke(spoken, turn.Mistaken) is double least && least > _detector.SilenceSeconds) turn.OverAfter = least;
+            else EndTurn();
+        }
+
         /// <summary>The user only hummed along to a reply, which stopped for it.</summary>
         private bool IsAside(Turn turn, float finished, double within)
-            => _cut is { } cut && Since(cut.At) < within && _detector.SpeechSeconds < AsideSpeech && turn.Backchannel >= _model.TurnPolicy.Backchannel
-                && turn.Backchannel > finished && UserHasTheFloor;
+            => Hums(within) && turn.Backchannel >= _model.TurnPolicy.Backchannel && turn.Backchannel > finished;
+
+        /// <summary>What the user says cut a reply a moment ago and is as short as a hum.</summary>
+        private bool Hums(double within) => _cut is { } cut && Since(cut.At) < within && _detector.SpeechSeconds < AsideSpeech && UserHasTheFloor;
+
+        /// <summary>It may turn out to be one: that is asked in the longer question.</summary>
+        private bool MayBeAside => Hums(AsideWithin + _model.TurnPolicy.LongestSilenceSeconds);
+
+        private double SecondsOf(Turn turn) => ((turn.Before?.Length ?? 0) + _framed) / (double)Rate;
 
         /// <summary>What the turn sounds like so far, with what was said before it where it goes on from there.</summary>
         private float[] TurnSamples(Turn turn)
@@ -387,6 +510,7 @@ namespace TensorSharp.Server.Realtime
         private void CloseTurn(Turn turn, Entry question)
         {
             StopAsking(turn);
+            _end = (_bufferStart + _framed - Samples(_detector.SilenceSeconds), turn.Mistaken);
             Emit(new RealtimeSpeechStopped(Milliseconds(_bufferStart + _framed), turn.ItemId));
             _turn = null;
             _detector.EndTurn();

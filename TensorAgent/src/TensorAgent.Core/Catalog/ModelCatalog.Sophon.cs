@@ -70,4 +70,59 @@ public static partial class ModelCatalog
         License = ApacheLicense,
         Notes = "catalog.sophonRealtime.notes",
     };
+
+    // Sophon-Realtime v2 29B: DuplexJev-27B, a Qwen3.8-27B thinker (qwen35 GGUF) that reasons while it speaks, with an ear and a
+    // talker of its own. The files are config/sophon-realtime-v2-29b-q4.json's, all of the project's own repositories, read on
+    // 2026-12-29: the thinker's GGUF, the ear of its MLX build, and the talker, codec and vocabulary of the original release (the
+    // talker reads another vocabulary than the thinker writes). Sizes and SHA-256 are checked against the downloaded bytes.
+    private const string SophonV2GgufCommit = "50c2990c9c7342ebeff340d50aa7dc8647f5d6f2";
+    private const string SophonV2MlxCommit = "95dd319b7e2b77eb73decc7ffb736babdf5fdbe0";
+    private const string SophonV2Commit = "15ec51a36e4dc9292c9c81df40198e2ed92f8e7c";
+
+    private static CatalogModel SophonRealtimeV2() => new()
+    {
+        Id = "sophon-realtime-v2-29b-q4km",
+        DisplayName = "Sophon-Realtime v2 29B",
+        Family = CatalogFamily.SophonRealtime,
+        Kind = CatalogArchitectureKind.Dense,
+        Parameters = "29B",
+        Quantization = "Q4_K_M",
+        Files = new[]
+        {
+            new CatalogFile(CatalogFileRole.Weights, "DuplexJev-27B-Q4_K_M.gguf",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B-GGUF", SophonV2GgufCommit, "DuplexJev-27B-Q4_K_M.gguf"),
+                16_742_037_536, "f1baaeed171fcb7a1b1d9333254e48c92c7cfc993958e73e554780db78d2e3fc"),
+            new CatalogFile(CatalogFileRole.Projector, "ear.safetensors",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B-MLX", SophonV2MlxCommit, "ear/ear.safetensors"),
+                779_718_278, "b5453170ac7a5251174af9e139d6f44a4c3133ac0ed56d18f132fe86df2bf24c"),
+            // Required, as the ear is: a spoken conversation is what the entry is for.
+            new CatalogFile(CatalogFileRole.SpeechDecoder, "talker.safetensors",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B", SophonV2Commit, "talker/model.safetensors"),
+                3_857_413_776, "52d627d7bdbdd2cc5f03683753afcd919591a0492bd706b70239d8ee53a48d54"),
+            new CatalogFile(CatalogFileRole.SpeechDecoder, "speech_tokenizer.safetensors",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B", SophonV2Commit, "talker/speech_tokenizer/model.safetensors"),
+                682_293_092, "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"),
+            new CatalogFile(CatalogFileRole.SpeechDecoder, "talker_vocab.json",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B", SophonV2Commit, "talker/vocab.json"),
+                2_776_833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
+            new CatalogFile(CatalogFileRole.SpeechDecoder, "talker_merges.txt",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B", SophonV2Commit, "talker/merges.txt"),
+                1_671_839, "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"),
+        },
+        // Input only, as for the 4B.
+        Modalities = CatalogModalities.Audio,
+        MinDeviceMemoryGB = 48,
+        ContextLength = 16384,
+        DeclaredContextLength = 262_144,
+        // One layer in four is full attention (16 of 64), of four KV heads of 256; the rest keep a state of fixed size.
+        KvBytesPerToken = 16 * 4 * 256 * 2 * 2,
+        KvCacheDtype = "f16",
+        LeanCaches = true,
+        // The GGUF's own (general.sampling.*), Qwen3.8's. A spoken reply in a live conversation is the likeliest one whatever this says.
+        Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.0f) { RepetitionPenalty = 1.0f },
+        SupportsThinking = true,
+        Experimental = true,
+        License = ApacheLicense,
+        Notes = "catalog.sophonRealtimeV2.notes",
+    };
 }

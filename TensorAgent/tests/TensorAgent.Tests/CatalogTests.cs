@@ -30,6 +30,7 @@ public sealed class CatalogTests
         Assert.Equal(1_048_576, ModelCatalog.Find("glm-5.3-flash-q2kxl")!.DeclaredContextLength);
         Assert.Equal(128_000, ModelCatalog.Find("lfm3-omni-2b-q4km")!.DeclaredContextLength);
         Assert.Equal(40_960, ModelCatalog.Find("sophon-realtime-4b-flash-q8-0")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("sophon-realtime-v2-29b-q4km")!.DeclaredContextLength);
         Assert.Null(ModelCatalog.Find("qwen-image-2.1-q4km")!.DeclaredContextLength);
     }
 
@@ -45,6 +46,7 @@ public sealed class CatalogTests
             "lfm3-1.7b-q4km",
             "lfm3-omni-2b-q4km",
             "sophon-realtime-4b-flash-q8-0",
+            "sophon-realtime-v2-29b-q4km",
             "qwen3.8-27b-iq3xxs",
             "muse-glimmer-1.5-30b-q4k",
             "muse-glimmer-30b-q4kxl",
@@ -961,6 +963,7 @@ public sealed class CatalogTests
         "sophon-realtime-4b-flash-q8-0",
         // Added 2026-12-29.
         "mistral-5-nano-95b-a7b-iq2xxs",
+        "sophon-realtime-v2-29b-q4km",
     };
 
     /// <summary>

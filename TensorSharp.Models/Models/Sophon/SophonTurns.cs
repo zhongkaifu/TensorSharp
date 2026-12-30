@@ -28,6 +28,30 @@ namespace TensorSharp.Models.Sophon
             HistorySpeechSeconds = 120,
         };
 
+        /// <summary>
+        /// Sophon-Realtime v2's, whose question stands in the conversation (<see cref="QuestionWithin"/>). The numbers are TensorSharp's: the
+        /// project's server asks the longer question, whose answers it believes at other probabilities, and waits another 0.5 s after 6 s of speech.
+        /// They come from 566 answers about the pauses within 130 recorded questions of 10 to 60 s and 130 about their ends. At the end it is at
+        /// least 90 % sure 98 times in 100. In a pause it hardly ever is before 2.5 s of speech, and is in a third of them after: the listener has
+        /// heard a whole sentence. So the longer the user has been speaking, the longer a reply waits for more: with these numbers one would have
+        /// been heard in a pause of 16 of the 130 questions, without that in 59. Those are questions of speakers who pause for a second after each
+        /// sentence: after one such mistake a reply waits for more than that.
+        /// </summary>
+        public static readonly SpokenTurnPolicy PolicyV2 = Policy with
+        {
+            Checks = new SpokenTurnCheck[] { new(0.2, 0.95f), new(0.6, 0.93f), new(0.9, 0.85f), new(1.2, 0.5f), new(1.5, 0.3f), new(2.0, 0.15f) },
+            LeastSilence = (seconds, mistaken) => Math.Max(Math.Min(1.1, 0.2 + 0.15 * seconds), Math.Min(1.6, 1.4 * mistaken)),
+            AsksWithReply = true,
+        };
+
+        /// <summary>The short question of the project's engines for one device, which stands in the conversation itself: what the thinker has read
+        /// of that and of the user's speech serves the reply too.</summary>
+        private const string Finished = ChatTemplate.SophonAudioPlaceholder + "\n\n用户说完了吗？A. 说完了 B. 没说完 只答字母。";
+
+        private static readonly int[] s_statesFinished = { 0, 1 };
+
+        public static SpokenTurnQuestion QuestionWithin(int[][] letters) => new(Finished, letters, s_statesFinished);
+
         // Each option's place among the states: finished, unfinished, back-channel, hesitating.
         private static readonly int[] s_statesZh = { 1, 3, 2, 0 }, s_statesEn = { 2, 1, 0, 3 };
 

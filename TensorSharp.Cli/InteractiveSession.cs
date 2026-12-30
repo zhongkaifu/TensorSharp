@@ -99,8 +99,8 @@ namespace TensorSharp.Cli
         private readonly List<Skill> _activeSkills = new();
         private string _skillSystemBlock;
 
-        /// <summary>What <see cref="SpokenPrompt"/> was when the skills and tools were last built, or, with it, left out.</summary>
-        private string _spokenPrompt;
+        /// <summary>What <see cref="OwnPrompt"/> was when the skills and tools were last built, or, with it, left out.</summary>
+        private string _ownPrompt;
         private SkillToolContext _skillToolContext;
 
         /// <summary>
@@ -966,7 +966,7 @@ namespace TensorSharp.Cli
                 _model.MultimodalInjector.LoadProjectors(path);
                 _mmProjPath = path;
                 // (With its ear, a model may have a prompt of its own.)
-                if (_history.Count == 0 && SpokenPrompt() != _spokenPrompt)
+                if (_history.Count == 0 && OwnPrompt().Prompt != _ownPrompt)
                     WarmSystemPrefix();
                 Console.WriteLine($"Loaded multimodal projector: {Path.GetFileName(path)}");
                 _log.LogInformation(LogEventIds.HostConfiguration,
@@ -1462,8 +1462,8 @@ namespace TensorSharp.Cli
             _skillSystemBlock = null;
             _skillToolContext = null;
             _tools = _clientTools != null ? new List<ToolFunction>(_clientTools) : null;
-            _spokenPrompt = SpokenPrompt();
-            if (_spokenPrompt != null)
+            (_ownPrompt, bool inPlaceOfTools) = OwnPrompt();
+            if (inPlaceOfTools)
                 return;
 
             BuildSkillPlanContext();
@@ -1507,9 +1507,7 @@ namespace TensorSharp.Cli
             if (_skillRegistry == null || !_skillOptions.Enabled)
                 return;
 
-            var catalog = _skillOptions.Discovery
-                ? _skillRegistry.Skills
-                : (IReadOnlyList<Skill>)Array.Empty<Skill>();
+            IReadOnlyList<Skill> catalog = SkillCatalog();
             if (_activeSkills.Count == 0 && catalog.Count == 0)
                 return;
 
@@ -1685,23 +1683,25 @@ namespace TensorSharp.Cli
             };
         }
 
-        /// <summary>The user's <c>--system</c> text and the Agent Skills block, in that order, or the model's own prompt.</summary>
+        /// <summary>The user's <c>--system</c> text, or the model's own prompt, and the Agent Skills block, in that order.</summary>
         private string ComposeSystemPrompt()
         {
-            if (_spokenPrompt != null)
-                return _spokenPrompt;
+            string system = string.IsNullOrEmpty(_systemPrompt) ? _ownPrompt : _systemPrompt;
             if (string.IsNullOrEmpty(_skillSystemBlock))
-                return _systemPrompt;
-            if (string.IsNullOrEmpty(_systemPrompt))
+                return system;
+            if (string.IsNullOrEmpty(system))
                 return _skillSystemBlock;
-            return _systemPrompt.TrimEnd() + "\n\n" + _skillSystemBlock;
+            return system.TrimEnd() + "\n\n" + _skillSystemBlock;
         }
 
-        /// <summary>The prompt of a model made for spoken conversations (Sophon-Realtime), or null. A chat has it that has no
-        /// <c>--system</c> of the user's and asks for no skill and no tool: under it the model calls none
-        /// (<see cref="Program.SpokenPrompt"/>).</summary>
-        private string SpokenPrompt() => string.IsNullOrEmpty(_systemPrompt)
-            ? Program.SpokenPrompt(_model, _activeSkills, _codeRunner, _clientTools, Mcp, language: null) : null;
+        /// <summary>The prompt that a model made for spoken conversations (Sophon-Realtime) has in a chat without the user's
+        /// <c>--system</c>, or null, and whether it takes the place of the skills and tools (<see cref="Program.OwnPrompt"/>).</summary>
+        private (string Prompt, bool InPlaceOfTools) OwnPrompt() => string.IsNullOrEmpty(_systemPrompt)
+            ? Program.OwnPrompt(_model, _activeSkills, SkillCatalog().Count > 0, _codeRunner, _clientTools, Mcp, language: null) : default;
+
+        /// <summary>The skills that the model may find by itself.</summary>
+        private IReadOnlyList<Skill> SkillCatalog() => _skillRegistry != null && _skillOptions is { Enabled: true, Discovery: true }
+            ? _skillRegistry.Skills : Array.Empty<Skill>();
 
         // Inline the contents of every queued /text file into the user prompt
         // body. We use a simple delimited block so the model can reliably tell
@@ -2018,7 +2018,7 @@ namespace TensorSharp.Cli
         private void WarmSystemPrefix()
         {
             // A conversation begins here, and the model or the user's system prompt may be another one than in the last.
-            if (SpokenPrompt() != _spokenPrompt)
+            if (OwnPrompt().Prompt != _ownPrompt)
             {
                 RebuildSkillContext();
                 _warmPrefixTokens = 0;

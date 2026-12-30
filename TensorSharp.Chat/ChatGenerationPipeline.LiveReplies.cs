@@ -35,16 +35,20 @@ namespace TensorSharp.Server
             ArgumentNullException.ThrowIfNull(request);
             ModelBase model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
             bool calls = request.Tools is { Count: > 0 };
-            if (calls) sampling = WithToolChoice(sampling, model, request);
-            IAsyncEnumerable<ChatStreamUpdate> Text(CancellationToken ct)
+            SpokenThoughtPolicy policy = (model as ISpokenThoughtModel)?.SpokenThought, thought = calls ? null : policy;
+            if (calls) sampling = WithToolChoice(policy != null ? request.Sampling ?? SamplingConfig.Greedy : sampling, model, request);
+            IAsyncEnumerable<ChatStreamUpdate> Text(ReplySpeaker decoder, CancellationToken ct)
             {
                 IAsyncEnumerable<ChatStreamUpdate> reply = ChatStreamWithMetricsAsync(session, request.History, maxTokens, ct, sampling, request.Tools,
                     enableThinking: false, new ChatTurnContext { ReplyPrefix = request.Said, IsLive = true });
                 string architecture = model.Config.Architecture;
                 return calls || OutputParserFactory.IsAlwaysRequired(architecture, model.Config.ChatTemplate, sampling)
-                    ? TellCallsApartAsync(reply, architecture, request.Tools, ct) : reply;
+                    ? TellCallsApartAsync(reply, architecture, request.Tools, ct, decoder == null ? null : decoder.Pause,
+                        decoder == null || policy?.CallNotice == null ? null
+                            : stop => CallNoticeAsync(request, policy.CallNotice, LanguageOfSpeechOverride ?? LanguageOfSpeechAsync, _logger, stop)) : reply;
             }
-            if (!request.Speaks) return Text(cancellationToken);
+            if (!request.Speaks)
+                return thought == null ? Text(null, cancellationToken) : ThoughtThroughReplyStreamAsync(session, request, maxTokens, model, thought, cancellationToken);
 
             if (model is not ISpeechOutputModel { HasSpeechOutput: true } speaker)
                 throw new NotSupportedException((model as ISpeechOutputModel)?.SpeechOutputUnavailableReason
@@ -53,10 +57,11 @@ namespace TensorSharp.Server
             {
                 Voice = request.Voice, Language = request.Language, Seed = request.SpeechSeed, Temperature = request.SpeechTemperature,
             };
+            if (thought != null) return ThoughtfulReplyStreamAsync(session, request, maxTokens, model, thought, speaker, speech, cancellationToken);
             IAsyncEnumerable<ChatStreamUpdate> Spoken(string language, CancellationToken ct) => SpokenTextReplyAsync(Text, speaker, speech,
                 // A speech decoder reads the language from the words, which know it better than a guess.
                 speaker.SpeechReplyPathFor(language) == SpeechReplyPath.Streamed ? request.Language : language,
-                ReplySpeaker.DefaultMaxLeadSeconds, ct);
+                ReplySpeaker.DefaultMaxLeadSeconds, onSpeech: null, ct);
             string likely = request.Language ?? request.LikelyLanguage;
             if (calls || !string.IsNullOrEmpty(request.Said) || speaker.SpeechReplyPathFor(likely) != SpeechReplyPath.Direct)
                 return Spoken(likely, cancellationToken);
@@ -108,12 +113,16 @@ namespace TensorSharp.Server
 
         /// <summary>A text reply with its function calls (<see cref="ChatStreamUpdate.ParsedToolCalls"/>) and its reasoning told apart
         /// from its words, each call as soon as it is whole.</summary>
+        /// <param name="pause">Has what speaks the reply say its words to their end: called when a call begins, for writing that takes a while.</param>
+        /// <param name="notice">What is said before a call where the model says nothing, or null.</param>
         internal static async IAsyncEnumerable<ChatStreamUpdate> TellCallsApartAsync(IAsyncEnumerable<ChatStreamUpdate> reply, string architecture,
-            List<ToolFunction> tools, [EnumeratorCancellation] CancellationToken cancellationToken)
+            List<ToolFunction> tools, [EnumeratorCancellation] CancellationToken cancellationToken, Action pause = null, Func<CancellationToken, Task<string>> notice = null)
         {
             IOutputParser parser = OutputParserFactory.Create(architecture);
             parser.Init(false, tools);
             parser.StreamWithoutHolding();
+            bool saysSomething = false, calls = false;
+            string recent = "";
             await foreach (ChatStreamUpdate update in reply.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 if (update.RawGenerationSuffix != null && !update.Done) parser.SetGenerationPromptSuffix(update.RawGenerationSuffix);
@@ -121,8 +130,38 @@ namespace TensorSharp.Server
                 ParsedOutput parsed = update.Done ? FinishReasonMapper.EndReply(parser, update.FinishReason) : parser.Add(update.Piece, false);
                 if (!string.IsNullOrEmpty(parsed.Content) || !string.IsNullOrEmpty(parsed.Thinking) || parsed.ToolCalls is { Count: > 0 })
                     yield return ChatStreamUpdate.Parsed(parsed.Content, parsed.Thinking, parsed.ToolCalls);
+                saysSomething |= !string.IsNullOrWhiteSpace(parsed.Content);
+                if (!calls && !update.Done) recent = recent[Math.Max(0, recent.Length - QwenXmlToolGrammar.CallOpen.Length)..] + update.Piece;
+                if (!calls && recent.Contains(QwenXmlToolGrammar.CallOpen, StringComparison.Ordinal))
+                {
+                    calls = true;
+                    if (!saysSomething && notice != null && await notice(cancellationToken).ConfigureAwait(false) is { Length: > 0 } words)
+                        yield return ChatStreamUpdate.Parsed(words, null, null);
+                    pause?.Invoke();
+                }
                 if (update.Done) yield return update;
             }
+        }
+
+        /// <summary>What a reply says before its first function call (<see cref="SpokenThoughtPolicy.CallNotice"/>), in the language the user has just
+        /// spoken, or null: it goes on from a function's result, and they have heard it.</summary>
+        /// <param name="languageOf">The language that is spoken in a clip (<see cref="LanguageOfSpeechAsync"/>).</param>
+        internal static async Task<string> CallNoticeAsync(RealtimeReplyRequest request, Func<string, string> notice,
+            Func<string, CancellationToken, Task<string>> languageOf, ILogger logger, CancellationToken cancellationToken)
+        {
+            if (!string.IsNullOrEmpty(request.Said) || request.History is not [.., { Role: "user" } asked]) return null;
+            string language = request.Language ?? SpokenLanguage.Of(asked.Content);
+            if (language == null && asked.AudioPaths is [.., string clip])
+                try
+                {
+                    language = await languageOf(clip, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(ex, "speech.language could not be found out: a function is called without a word");
+                    return null;
+                }
+            return notice(language ?? request.LikelyLanguage ?? "en");
         }
 
         /// <summary>What is said in a clip of speech, as the loaded model writes it down.</summary>
