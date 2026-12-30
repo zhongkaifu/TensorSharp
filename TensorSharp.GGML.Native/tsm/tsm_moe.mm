@@ -875,7 +875,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
     // ---- prompt GDN (tsm_moe.h TSG_METAL_GDN_PROMPT)
     namespace
     {
-        struct TsmGdnArgs { std::uint32_t n_tok, h_k, h_v, channels; float eps; std::uint32_t pad; };
+        struct TsmGdnArgs { std::uint32_t n_tok, h_k, h_v, channels; float eps; std::uint32_t silu; };
         static_assert(sizeof(TsmGdnArgs) == 24, "TsmGdnArgs must match tsm_gdn_prompt.metal");
         std::atomic<long long> g_gdn_prompt_count{0};
     }
@@ -1011,7 +1011,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             {
                 const std::int64_t T = std::min(kGdnBlock, rows - from);
                 const TsmGdnArgs args{static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(h_k), static_cast<std::uint32_t>(h_v),
-                    static_cast<std::uint32_t>(channels), d->f0, 0};
+                    static_cast<std::uint32_t>(channels), d->f0, d->i2 != 0 ? 1u : 0u};
                 const ggml_metal_buffer_id qkv = at(tensor_id(node->src[0]), floats(from * channels)), z = at(tensor_id(node->src[1]), floats(from * V)),
                     al = at(tensor_id(node->src[2]), floats(from * h_v)), be = at(tensor_id(node->src[3]), floats(from * h_v)), y = at(out, floats(from * V));
                 const Range rqn = range(qn, floats(T * h_k * 128)), rkn = range(kn, floats(T * h_k * 128)), rvc = range(vc, floats(T * V)),

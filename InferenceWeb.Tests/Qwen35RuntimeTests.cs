@@ -246,6 +246,10 @@ public sealed class Qwen35RuntimeTests : IDisposable
     public void HostExpertsInTheGraphMatchTheAccelerator(string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        // Metal's prompt kernel for the delta-net layers moves their output by a thousandth. One prompt in twenty to a hundred has a route
+        // of this fixture so near a tie that this turns it, in one of the runs or in all, and the tier is what is compared here.
+        using var env = new NativeEnvScope();
+        env.Set("TS_METAL_GDN_PROMPT", "0");
         BackendType backend = TestGates.PinnedGgmlBackend;
         string path = Fixture(variant);
         List<float[]> device, host, tiered;

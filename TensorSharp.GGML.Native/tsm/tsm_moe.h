@@ -91,7 +91,8 @@ namespace tsm
         // A delta-net layer's mixer for more rows than a step's kernels take (tsg_metal_gdn_step.h): F32 qkv src[0] [(2 i0 + i1) 128, T],
         // z src[1] [i1 128, T], alpha and beta src[2], src[3] [i1, T], the convolution's taps src[4] [4, channels], dt and a src[5],
         // src[6] [i1], the norm's weight src[7] [128], the convolution's history src[8] [3, channels] and the recurrent state src[9]
-        // [128, 128, i1], both updated in place; f0 the norm's eps -> F32 [i1 128, T + scratch], the gated output in its first T rows.
+        // [128, 128, i1], both updated in place; f0 the norm's eps, i2 1 where the gate is silu(z) and not sigmoid(z) -> F32
+        // [i1 128, T + scratch], the gated output in its first T rows.
         TSG_METAL_GDN_PROMPT = 133,
         // A prompt's attention over each row's chosen cells alone: F32 queries src[0] [256, T, H], F16 caches src[1], src[2]
         // [256, cells, kv heads] (any strides), F16 mask src[3] [cells, T]; its finite cells are the choice, at most i0 a row, or

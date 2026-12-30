@@ -507,40 +507,45 @@ public sealed class MetalDeltaNetStepTests(ITestOutputHelper output) : IDisposab
     /// <summary>A prompt's rows, 17 at the least: every row's output is the recurrence's after the rows before it, and the state and the
     /// convolution window they leave are what the next prompt and the steps behind it go on from. Row by row, in single precision.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
-    [InlineData(16, 32, 17, 40)]
-    [InlineData(2, 4, 100, 33)]
-    [InlineData(1, 2, 1100, 17)]
-    [InlineData(3, 6, 257, 64)]
-    public void APromptsRowsAreTheRecurrencesRows(int keyHeads, int valueHeads, int first, int second)
-        => PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: false, null, 0, 1e-5);
+    [InlineData(16, 32, true, 17, 40)]
+    [InlineData(16, 48, false, 17, 40)]
+    [InlineData(2, 4, true, 100, 33)]
+    [InlineData(1, 2, false, 1100, 17)]
+    [InlineData(3, 6, true, 257, 64)]
+    public void APromptsRowsAreTheRecurrencesRows(int keyHeads, int valueHeads, bool sigmoid, int first, int second)
+        => PromptsAreTheRecurrence(keyHeads, valueHeads, sigmoid, first, second, blocks: false, null, 0, 1e-5);
 
     /// <summary>The same in blocks of 16 rows whose products run on the neural accelerators, in one pass and in several, the last block
     /// full or not: keys, queries and values are rounded to halves once.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNetBlocks)]
-    [InlineData(16, 32, 17, 40)]
-    [InlineData(2, 4, 100, 33)]
-    [InlineData(1, 2, 1300, 17)]
-    [InlineData(3, 6, 257, 64)]
-    [InlineData(4, 12, 48, 770)]
-    [InlineData(2, 2, 32, 95)]
-    public void APromptsBlocksAreTheRecurrencesRows(int keyHeads, int valueHeads, int first, int second)
-        => PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: true, null, 2, 2e-3);
+    [InlineData(16, 32, true, 17, 40)]
+    [InlineData(16, 48, false, 17, 40)]
+    [InlineData(2, 4, true, 100, 33)]
+    [InlineData(1, 2, true, 1300, 17)]
+    [InlineData(3, 6, false, 257, 64)]
+    [InlineData(4, 12, true, 48, 770)]
+    [InlineData(4, 12, false, 48, 770)]
+    [InlineData(2, 2, true, 32, 95)]
+    public void APromptsBlocksAreTheRecurrencesRows(int keyHeads, int valueHeads, bool sigmoid, int first, int second)
+        => PromptsAreTheRecurrence(keyHeads, valueHeads, sigmoid, first, second, blocks: true, null, 2, 2e-3);
 
     /// <summary>Between products, as in a model, the projections and the outputs are halves that no pass converts: the rows of the two
-    /// projections, their products, the blocks, the outputs and their product are all the nodes there are.</summary>
+    /// projections, their products, the blocks, the outputs and their product are all the nodes there are. A SiLU gate leaves the outputs
+    /// without a bound, which the halves' scale needs: they are floats, and one pass more converts them.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNetBlocks)]
-    [InlineData(2, 4, 100, 33)]
-    [InlineData(1, 2, 1300, 17)]
-    [InlineData(3, 6, 49, 64)]
-    public void APromptsBlocksPassHalvesBetweenProducts(int keyHeads, int valueHeads, int first, int second)
+    [InlineData(2, 4, true, 100, 33)]
+    [InlineData(1, 2, true, 1300, 17)]
+    [InlineData(3, 6, true, 49, 64)]
+    [InlineData(2, 6, false, 100, 33)]
+    public void APromptsBlocksPassHalvesBetweenProducts(int keyHeads, int valueHeads, bool sigmoid, int first, int second)
     {
         using var products = new Identities();
-        PromptsAreTheRecurrence(keyHeads, valueHeads, first, second, blocks: true, products, 7, 2e-3);
+        PromptsAreTheRecurrence(keyHeads, valueHeads, sigmoid, first, second, blocks: true, products, sigmoid ? 7 : 8, 2e-3);
     }
 
-    private void PromptsAreTheRecurrence(int keyHeads, int valueHeads, int first, int second, bool blocks, Identities products, int nodes, double bound)
+    private void PromptsAreTheRecurrence(int keyHeads, int valueHeads, bool sigmoid, int first, int second, bool blocks, Identities products, int nodes, double bound)
     {
-        var layer = new Layer(keyHeads, valueHeads, sigmoid: true);
+        var layer = new Layer(keyHeads, valueHeads, sigmoid);
         using var weights = new Weights(layer);
         using var sequence = new Sequence(layer, 7);
         float[][] rows = layer.Rows(first + second + 2, 19);

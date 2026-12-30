@@ -153,8 +153,9 @@ enum tsg_dsv4_fused_kind : int32_t
     // [128, 128, i1], both moved on in place, f0 the norms' eps -> F16 [128 i1, metal_step_gdn_rows]: the recurrence's outputs as its
     // scan leaves them, for TSG_GRAPH_GDN_OUTPUTS alone.
     TSG_GRAPH_GDN_BLOCKS        = 167,
-    // Its rows, normed and gated: such a node src[0], the gates' rows src[1] [128 i0, i1] as F32 or F16 and the norm's weight src[2] [128]
-    // -> F32 [128 i0, i1], i0 the value heads and i1 the rows, or F16: the TSG_GRAPH_HALF_ROWS node of those rows.
+    // Its rows, normed and gated by sigmoid (i2 1: SiLU): such a node src[0], the gates' rows src[1] [128 i0, i1] as F32 or F16 and the norm's
+    // weight src[2] [128] -> F32 [128 i0, i1], i0 the value heads and i1 the rows, or F16, behind a sigmoid: the TSG_GRAPH_HALF_ROWS node of
+    // those rows (a sigmoid bounds them, which gives their scale).
     TSG_GRAPH_GDN_OUTPUTS       = 168,
     // Attention of every row over every key, without a mask, on ggml_metal (tsg_metal_full_attn.h; no other backend builds the node):
     // softmax(q k^T f0) v of q = src[0] F32 [D, T, H], k = src[1] and v = src[2], F16 or F32 [D, cells, HKV], all of any strides

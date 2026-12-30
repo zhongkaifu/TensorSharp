@@ -2434,7 +2434,7 @@ namespace
         if (ggml_tensor* halves = made != nullptr && owned_kind(made) == TSG_WIDE_RESIDUAL ? wide_half_rows(g, made, x) : nullptr; halves != nullptr) return halves;
         if (made == nullptr || x->view_offs != 0 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != made->ne[0]) return nullptr;
         const std::int64_t rows = ggml_nelements(x) / x->ne[0];
-        if (owned_kind(made) == TSG_GRAPH_GDN_OUTPUTS && rows == made->ne[1])
+        if (owned_kind(made) == TSG_GRAPH_GDN_OUTPUTS && rows == made->ne[1] && owned_desc(made)->i2 == 0)
         {
             const tsg_dsv4_fused_desc d = *owned_desc(made);
             ggml_tensor* halves = owned_node(g, TSG_GRAPH_GDN_OUTPUTS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { made->src[0], made->src[1], made->src[2] }, d.i0,
@@ -7587,8 +7587,8 @@ namespace
     bool try_serve_gdn_prompt_metal(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
         // qkv, z, alpha, beta, conv kernel, dt, a, norm weight, conv window, recurrent state; ip dk, kHeads, dv, vHeads, gate
-        // (1 sigmoid: the kernels gate with sigmoid(z) only), conv width; fp eps.
-        if (kind != FUSED_DELTA_NET_PROMPT || g_backend_type != BACKEND_TYPE_METAL || g->ranked || ns != 10 || nip < 6 || nfp < 1 || ip[4] != 1) return false;
+        // (1 sigmoid, 0 SiLU), conv width; fp eps.
+        if (kind != FUSED_DELTA_NET_PROMPT || g_backend_type != BACKEND_TYPE_METAL || g->ranked || ns != 10 || nip < 6 || nfp < 1) return false;
 #if defined(TSG_GGML_USE_METAL)
         const std::int64_t T = node_at(g, s[0])->ne[1];
         if (T < kPromptRows || !tsg::metal_graph_ops_available(graph_backend(g))) return false;
@@ -7623,6 +7623,7 @@ namespace
             g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
             ggml_tensor* y = owned_node(g, TSG_GRAPH_GDN_OUTPUTS, V, T, 1, 1, { scan, as_halves(node_at(g, s[1])), node_at(g, s[7]) }, vh, "a prompt's delta-net outputs");
             g->owned_descs.back().i1 = static_cast<int>(T);
+            g->owned_descs.back().i2 = ip[4] != 1 ? 1 : 0;
             g->owned_descs.back().f0 = fp[0];
             results = { ggml_reshape_3d(g->ctx, y, dv, vh, T) };
             return true;
@@ -7631,6 +7632,7 @@ namespace
                                        { node_at(g, s[0]), node_at(g, s[1]), node_at(g, s[2]), node_at(g, s[3]), node_at(g, s[4]), node_at(g, s[5]), node_at(g, s[6]), node_at(g, s[7]),
                                          node_at(g, s[8]), node_at(g, s[9]) }, kh, "a prompt's delta-net mixer");
         g->owned_descs.back().i1 = vh;
+        g->owned_descs.back().i2 = ip[4] != 1 ? 1 : 0;
         g->owned_descs.back().f0 = fp[0];
         // It updates the layer's states: at its place in the program, whoever reads its output.
         g->effects.push_back(node);
