@@ -151,6 +151,18 @@ namespace TensorSharp.Runtime.Scheduling
         float[] ForwardUnifiedMediaRows(string requestId, int[] tokens, int start, float[] lastHidden)
             => throw new NotSupportedException("This model's media prompts do not return the final hidden row.");
 
+        /// <summary>
+        /// The media just queued on the model for request <paramref name="requestId"/>'s prompt chunk from position <paramref name="start"/> on
+        /// (<see cref="IMultimodalInjector.QueuePromptEmbeddingsForSlice"/>) become the request's own until <see cref="DropMediaRows"/>: the forwards over
+        /// several requests write them over the rows of the tokens they stand for, so the chunk runs in the step's one forward. False, everything still
+        /// queued, where the chunk needs a forward of its own (<see cref="ForwardUnifiedMedia"/>): a position table drives its rows, its media read one
+        /// another, or the model does not say that they may share a step (the default).
+        /// </summary>
+        bool TryTakeMediaRows(string requestId, int start) => false;
+
+        /// <summary>The step is over: forgets the media of <see cref="TryTakeMediaRows"/>.</summary>
+        void DropMediaRows() { }
+
         /// <summary>What the last step left queued for the device (a recurrent state's commit, held back for the next draft to go
         /// ahead of it) runs now, and has run when this returns: no step follows soon.</summary>
         void FinishQueuedWork() { }

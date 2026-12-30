@@ -624,7 +624,7 @@ internal sealed class PrefixTree
                 continue;
             }
             CandidateKind kind = primary ? CandidateKind.PrimaryResident : CandidateKind.EndState;
-            MaterializeMode mode = DonationDecision(c, length, primary, waiting, r.ScopeIx);
+            MaterializeMode mode = DonationDecision(c, length, primary, waiting, r.ScopeIx, r.KeptPrefix);
             if (mode == MaterializeMode.None)
             {
                 SetDeclineIfNone(plan, kind, SourceDecline.DonateOnlyShared);
@@ -821,7 +821,7 @@ internal sealed class PrefixTree
             SetDeclineIfNone(plan, CandidateKind.TruncatedEndState, SourceDecline.ModelRefused);
             return default;
         }
-        MaterializeMode mode = DonationDecision(d, target, primary, waiting, r.ScopeIx);
+        MaterializeMode mode = DonationDecision(d, target, primary, waiting, r.ScopeIx, r.KeptPrefix);
         if (mode == MaterializeMode.None)
         {
             SetDeclineIfNone(plan, CandidateKind.TruncatedEndState, SourceDecline.DonateOnlyShared);
@@ -845,9 +845,10 @@ internal sealed class PrefixTree
     /// Donation decision (§5.3.4, P8 + DEC-14). Returns the mode, or <see cref="MaterializeMode.None"/>
     /// when the candidate is rejected (a donate-only payload that cannot be donated).
     /// </summary>
-    internal MaterializeMode DonationDecision(RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1)
+    internal MaterializeMode DonationDecision(RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1,
+        int keptPrefix = 0)
     {
-        bool donatable = DonationConditionsHold(x, length, primary, waiting, requestScope);
+        bool donatable = DonationConditionsHold(x, length, primary, waiting, requestScope, keptPrefix);
         if (primary)
         {
             if (donatable) return MaterializeMode.KeepPrimary;
@@ -886,11 +887,14 @@ internal sealed class PrefixTree
             ? !PrimarySurvivesDecline
             : Caps.EndState == EndStateSupport.DonateOnly && requestScope == x.ScopeIx;
 
-    /// <summary>Conditions (a)-(g). For a PrimaryResident, (e) reads <c>Caps.PrimaryResident</c>. (f) is waived
+    /// <summary>Conditions (a)-(h). For a PrimaryResident, (e) reads <c>Caps.PrimaryResident</c>. (f) is waived
     /// where holding to it keeps nothing worth keeping (<see cref="SlackWaived"/>), and (g), that a conversation's state is taken by
-    /// its own next turn alone and only copied for another's, where the primary goes at the next step whoever has it.</summary>
-    internal bool DonationConditionsHold(RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1)
+    /// its own next turn alone and only copied for another's, where the primary goes at the next step whoever has it. (h) keeps a state
+    /// the request's caller starts others from (<see cref="SequenceState.KeptPrefixTokens"/>).</summary>
+    internal bool DonationConditionsHold(RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1,
+        int keptPrefix = 0)
     {
+        if (x.Depth <= keptPrefix) return false;                                              // (h)
         if (x.Children.Count != 0) return false;                                              // (a)
         if (x.LockRef != 0 || x.StateLockRef != 0 || x.PinRef != 0) return false;             // (b)
         if (x.ScopeIx == 0) return false;                                                     // (c)

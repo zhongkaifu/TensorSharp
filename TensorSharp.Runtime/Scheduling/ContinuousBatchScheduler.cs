@@ -231,7 +231,8 @@ namespace TensorSharp.Runtime.Scheduling
             if (_radixCache != null && seq.CacheBreakpoints != null)
             {
                 foreach (int breakpoint in seq.CacheBreakpoints)
-                    if (breakpoint > start && breakpoint <= seq.PromptTokens.Count && breakpoint < start + want)
+                    if (breakpoint > start && breakpoint <= seq.PromptTokens.Count && breakpoint < start + want
+                        && (breakpoint != seq.KeptPrefixTokens || seq.KeepsPrefix))
                         want = breakpoint - start;
             }
             if (_radixCache != null && _radixCache.PublicCheckpointsSupported)

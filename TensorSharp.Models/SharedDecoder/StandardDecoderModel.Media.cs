@@ -235,5 +235,75 @@ namespace TensorSharp.Models
             foreach (var (media, _, _) in _pendingMedia) media.Dispose();
             _pendingMedia.Clear();
         }
+
+        // ================================================================ in a step over several requests' slots
+
+        /// <summary>
+        /// Whether prompts with media run in the step's one forward with the other requests' rows (<see cref="TryTakeMediaRows"/>), each request's media
+        /// written over its own rows, instead of one forward after another: a media row is then a row like any other, at the position its place in the
+        /// prompt gives it (what a table or a mask says of a forward's rows, it says of one sequence's). A spoken turn is two prompts with the same clip,
+        /// the question whether the user has finished and the reply's beginning: 53 and 63 rows of Sophon-Realtime v2 took a Mac 330 ms one after the
+        /// other. Opted in per family. Default: no.
+        /// </summary>
+        protected virtual bool MediaRowsShareSteps => false;
+
+        /// <summary>The media rows of the step being run, by request, each run of them at the position of its first.</summary>
+        private Dictionary<string, List<(Tensor Rows, int Position)>> _stepMedia;
+
+        /// <summary>Prompt chunks whose media rows entered a step over slots (tests).</summary>
+        internal int MediaChunksInSlotSteps { get; private set; }
+
+        public bool TryTakeMediaRows(string requestId, int start)
+        {
+            if (!MediaRowsShareSteps || MediaAttentionInEffect != MediaAttention.Causal || StreamInputReadsMediaRows || _pendingPositionTable != null
+                || !_mesh.IsSingleDevice || _rankGraphs || IsMultiNodePipeline || !SupportsPerSequenceFusedForward) return false;
+            if (_pendingMedia.Count == 0) return true;   // (its media lie in other chunks)
+            _stepMedia ??= new Dictionary<string, List<(Tensor, int)>>(StringComparer.Ordinal);
+            if (!_stepMedia.TryGetValue(requestId, out var rows)) _stepMedia[requestId] = rows = new List<(Tensor, int)>();
+            foreach (var (media, offset, _) in _pendingMedia) rows.Add((media, checked(start + offset)));
+            _pendingMedia.Clear();
+            MediaChunksInSlotSteps++;
+            return true;
+        }
+
+        public void DropMediaRows()
+        {
+            if (_stepMedia == null) return;
+            foreach (var rows in _stepMedia.Values)
+                foreach (var (media, _) in rows) media.Dispose();
+            _stepMedia.Clear();
+        }
+
+        /// <summary>Whether the step's rows [<paramref name="starts"/>[s], + <paramref name="counts"/>[s]) of some request hold media.</summary>
+        private bool StepHoldsMedia(IReadOnlyList<string> requestIds, int[] starts, int[] counts)
+        {
+            if (_stepMedia is not { Count: > 0 }) return false;
+            for (int s = 0; s < requestIds.Count; s++)
+                if (_stepMedia.TryGetValue(requestIds[s], out var rows))
+                    foreach (var (media, position) in rows)
+                        if (position < starts[s] + counts[s] && position + media.Sizes[0] > starts[s]) return true;
+            return false;
+        }
+
+        /// <summary>Writes the step's media over the embeddings of the tokens they stand for: request s's rows are those from
+        /// <paramref name="first"/>[s] on. A step may run in pieces, and again (<see cref="TryForwardSlots"/>): the media stay until it is over.</summary>
+        private unsafe void InjectStepMedia(Tensor embedded, IReadOnlyList<string> requestIds, int[] first, int[] starts, int[] counts)
+        {
+            if (!StepHoldsMedia(requestIds, starts, counts)) return;
+            int dim = Config.HiddenSize;
+            float* destination = GetFloatPtr(embedded);
+            for (int s = 0; s < requestIds.Count; s++)
+            {
+                if (!_stepMedia.TryGetValue(requestIds[s], out var rows)) continue;
+                foreach (var (media, position) in rows)
+                {
+                    int from = Math.Max(position, starts[s]), to = Math.Min(position + (int)media.Sizes[0], starts[s] + counts[s]);
+                    if (from >= to) continue;
+                    long bytes = (long)(to - from) * dim * sizeof(float);
+                    Buffer.MemoryCopy(GetFloatPtr(media) + (long)(from - position) * dim, destination + (long)(first[s] + from - starts[s]) * dim, bytes, bytes);
+                }
+            }
+            HostWritten(embedded);
+        }
     }
 }

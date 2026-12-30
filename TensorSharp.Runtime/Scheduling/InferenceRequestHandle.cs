@@ -59,7 +59,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// The request's reply has ended: every token is in <see cref="Tokens"/> (which is complete) and the result is
         /// final. Never later than <see cref="Completion"/>, and with its values; earlier where the engine ends a request's
         /// stream when it draws the token that ends it, a step before the step that forwards that token
-        /// (InferenceEngine.EndStreamAhead), whose forward the request's retained state still needs. A consumer that only
+        /// (InferenceEngine.StreamAhead), whose forward the request's retained state still needs. A consumer that only
         /// delivers the reply can finish here; <see cref="Completion"/> is when the engine has finished with the request
         /// (its state released or retained, its ID free to submit again, its forward times all counted).
         /// </summary>
@@ -151,7 +151,7 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         /// <summary>The reply has ended with <paramref name="status"/> and <paramref name="reason"/>, the ones the step that
-        /// forwards its ending token will finish the request with (InferenceEngine.EndStreamAhead): <see cref="Tokens"/> is
+        /// forwards its ending token will finish the request with (InferenceEngine.StreamAhead): <see cref="Tokens"/> is
         /// completed and <see cref="StreamCompletion"/> set now; <see cref="Completion"/> follows once the engine has finished
         /// with the request. Engine thread.</summary>
         internal void EndStream(SequenceStatus status, string? reason)

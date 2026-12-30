@@ -65,7 +65,8 @@ internal readonly record struct MatchRequest(
     ExpectedRoute Route,                     // from ExecutionPlanner.PredictAdmissionRoute (§7.3)
     bool PrimaryAvailable,                   // running == 0 && no scheduled work this step
     bool PromptEnd = false,                  // an end state that kept the prompt's last logits may end AT len (K6 waived)
-    bool AnyScope = false);                  // every conversation's states may serve it, by copy (IsolationMode.Shared)
+    bool AnyScope = false,                   // every conversation's states may serve it, by copy (IsolationMode.Shared)
+    int KeptPrefix = 0);                     // states up to here serve it by copy only: more requests start from them
 
 /// <summary>One matched node on a trail: <c>Matched</c> elements of its edge, starting at <c>StartDepth</c>.</summary>
 internal readonly record struct TrailEntry(RadixNode Node, int StartDepth, int Matched, int Prev)

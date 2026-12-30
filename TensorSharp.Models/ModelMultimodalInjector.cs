@@ -562,6 +562,24 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>Nothing is encoded and no lock of the device's is taken: requests that branch from one prompt cost no more than their
+        /// tokens.</summary>
+        public void SharePreparedPrompt(string prepared, string requestId)
+        {
+            string from = NormalizeRequestId(prepared), to = NormalizeRequestId(requestId);
+            ArgumentException.ThrowIfNullOrEmpty(from, nameof(prepared));
+            ArgumentException.ThrowIfNullOrEmpty(to, nameof(requestId));
+            if (from == to) throw new ArgumentException("A request shares another's prompt, not its own.", nameof(requestId));
+            lock (_bucketLock)
+            {
+                // The table of positions is made for one prompt's length.
+                if (_mropePositionsByRequest.ContainsKey(from))
+                    throw new NotSupportedException("A prompt with pictures is prepared for each request.");
+                if (_visionByRequest.TryGetValue(from, out var vision)) _visionByRequest[to] = new List<PreparedEmbeddingSpan>(vision);
+                if (_audioByRequest.TryGetValue(from, out var audio)) _audioByRequest[to] = new List<PreparedEmbeddingSpan>(audio);
+            }
+        }
+
         public void ClearPreparedPromptState(string requestId)
         {
             string key = NormalizeRequestId(requestId);

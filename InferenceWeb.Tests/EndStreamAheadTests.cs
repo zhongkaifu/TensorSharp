@@ -5,10 +5,10 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// A plain decode token that ends its request ends the request's reply when the unified step draws it, before the step
-// forwards it (InferenceEngine.EndStreamAhead, InferenceRequestHandle.StreamCompletion): the client gets the last token and
-// the end of the reply a step sooner, and the forward still runs, so the state the request leaves holds every token (a
-// later turn adopts it); Completion still comes when the engine has finished with the request.
+// A plain decode token is streamed when the unified step draws it, before the step forwards it, and one that ends its request
+// ends the request's reply then (InferenceEngine.StreamAhead, InferenceRequestHandle.StreamCompletion): the client gets every
+// token and the end of the reply a step sooner, and the forward still runs, so the state the request leaves holds every token
+// (a later turn adopts it); Completion still comes when the engine has finished with the request.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -99,6 +99,53 @@ public sealed class EndStreamAheadTests : IDisposable
         var tokens = new List<int>();
         await foreach (int t in submitted.Tokens.ReadAllAsync()) tokens.Add(t);
         Assert.Equal(await Stream(plainEngine, Request("x", prompt, maxNew), endAhead: false), tokens);
+    }
+
+    /// <summary>When a step begins the forward of a token, the token is streamed, once, and the stream is the one of an engine that streams
+    /// each with its step's results.</summary>
+    [Fact]
+    public async Task EveryTokenIsStreamedBeforeItsForward()
+    {
+        const int prompt = 24, maxNew = 8;
+        var model = new UnifiedOnlyOracle();
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false));
+        SequenceState seq = Request("x", prompt, maxNew);
+        InferenceRequestHandle? handle = null;
+        engine.SubmissionPublishedForTests = h => Volatile.Write(ref handle, h);
+        var streamed = new List<(int Drawn, int Streamed)>();
+        model.BeforeForward = ids =>
+        {
+            if (seq.OutputTokens.Count > 0) streamed.Add((seq.OutputTokens.Count, Volatile.Read(ref handle)!.PublishedTokens));
+        };
+        InferenceRequestHandle submitted = engine.SubmitRequest(seq);
+        await submitted.Completion.WaitAsync(Timeout);
+        Assert.Equal(Enumerable.Range(1, maxNew).Select(n => (n, n)), streamed);
+        var tokens = new List<int>();
+        await foreach (int t in submitted.Tokens.ReadAllAsync()) tokens.Add(t);
+        using var plainEngine = new InferenceEngine(new UnifiedOnlyOracle(), Configuration(prefixCache: false));
+        Assert.Equal(await Stream(plainEngine, Request("x", prompt, maxNew), endAhead: false), tokens);
+    }
+
+    /// <summary>The token that spent the reasoning's budget for good (three transitions to the answer that the model ignored) says so as soon as it
+    /// is streamed: whoever reads it ends the reply there, not a token later.</summary>
+    [Fact]
+    public async Task TheTokenThatSpentTheReasoningsBudgetSaysSoWhenItIsStreamed()
+    {
+        const int maxNew = 12, spent = 2 + 2 * MessageThinkingTokenBudget.MaxTransitions;
+        var model = new UnifiedOnlyOracle();
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false));
+        SamplingConfig config = SamplingConfig.Greedy;
+        config.MessageThinkingBudget = new MessageThinkingTokenBudget(2, model.Tokenizer, "muse-glimmer", "<|start|>assistant to=self<|message|>", new[] { 5, 6 });
+        var seq = new SequenceState("x", Enumerable.Range(1, 24).ToList(), maxNew, 8, config);
+        var streamed = new List<(int Drawn, bool Spent)>();
+        model.BeforeForward = _ =>
+        {
+            int drawn = seq.OutputTokens.Count;
+            if (drawn > 0) streamed.Add((drawn, seq.MessageThinkingBudgetExhaustedAt(drawn)));
+        };
+        await engine.SubmitRequest(seq).Completion.WaitAsync(Timeout);
+        Assert.Equal(new[] { 5, 6, 5, 6, 5, 6 }, seq.OutputTokens.Skip(2).Take(6));
+        Assert.Equal(Enumerable.Range(1, maxNew).Select(n => (n, n >= spent)), streamed);
     }
 
     /// <summary>Requests of one ID, one after another, each submitted once the previous one's Completion arrived (the reply
@@ -207,7 +254,7 @@ public sealed class EndStreamAheadTests : IDisposable
 
     private static async Task<List<int>> Stream(InferenceEngine engine, SequenceState seq, bool endAhead)
     {
-        engine.EndStreamAheadForTests = endAhead;
+        engine.StreamAheadForTests = endAhead;
         InferenceRequestHandle handle = engine.SubmitRequest(seq);
         var tokens = new List<int>();
         await foreach (int t in handle.Tokens.ReadAllAsync()) tokens.Add(t);

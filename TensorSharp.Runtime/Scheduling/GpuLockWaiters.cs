@@ -38,9 +38,10 @@ namespace TensorSharp.Runtime.Scheduling
             public int Waiting;
             // Threads inside YieldToWaiters, holding back for those waiters.
             public int Yielding;
-            // The engine worker is on its way to a step (StepDue), and when it began the last one (0: none yet).
+            // The engine worker is on its way to a step (StepDue); when it began the last one (0: none yet), and how long that took.
             public int StepDue;
             public long StepBegunAt;
+            public long StepTicks;
         }
 
         /// <summary>Registers the calling thread as waiting for <paramref name="gpuLock"/>; pair
@@ -113,13 +114,27 @@ namespace TensorSharp.Runtime.Scheduling
             Volatile.Write(ref counts.StepDue, 0);
         }
 
-        /// <summary>Whether the engine worker is at work on <paramref name="gpuLock"/>: a step is due, or the last one began less
+        /// <summary>The step that the engine worker began (<see cref="StepBegun"/>) has run.</summary>
+        public static void StepEnded(object gpuLock)
+        {
+            Counts counts = s_waiters.GetValue(gpuLock, _ => new Counts());
+            Volatile.Write(ref counts.StepTicks, Stopwatch.GetTimestamp() - Volatile.Read(ref counts.StepBegunAt));
+        }
+
+        /// <summary>How long the engine worker's last step on <paramref name="gpuLock"/> took. A thread with rounds of its own that takes as long
+        /// for a turn shares the device evenly with it.</summary>
+        public static TimeSpan LastStep(object gpuLock)
+            => gpuLock != null && s_waiters.TryGetValue(gpuLock, out var counts)
+                ? Stopwatch.GetElapsedTime(0, Volatile.Read(ref counts.StepTicks)) : TimeSpan.Zero;
+
+        /// <summary>Whether the engine worker is at work on <paramref name="gpuLock"/>: a step is due, or the last one ended less
         /// than <paramref name="within"/> ago. A thread with rounds of its own asks before it does work that can wait.</summary>
         public static bool IsStepping(object gpuLock, TimeSpan within)
         {
             if (gpuLock == null || !s_waiters.TryGetValue(gpuLock, out var counts)) return false;
             long begun = Volatile.Read(ref counts.StepBegunAt);
-            return Volatile.Read(ref counts.StepDue) != 0 || begun != 0 && Stopwatch.GetElapsedTime(begun) < within;
+            return Volatile.Read(ref counts.StepDue) != 0
+                || begun != 0 && Stopwatch.GetElapsedTime(begun + Volatile.Read(ref counts.StepTicks)) < within;
         }
 
         /// <summary>

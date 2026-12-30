@@ -284,9 +284,21 @@ public partial class SpeculativeExecutionTests
         Assert.False(injector.QueuePromptEmbeddingsForSlice(prompt.Count, 1, requestId));
         Assert.Equal(spans, seq.MediaSpans);
         var expectedSpans = spans.ToArray();
+
+        // Another request whose prompt begins with this one has the same embeddings, and keeps them when this one's are gone.
+        string branch = requestId + "-branch";
+        injector.SharePreparedPrompt(requestId, branch);
+        Assert.Equal(expectedSpans, injector.GetPreparedMediaSpans(branch));
+        Assert.True(injector.QueuePromptEmbeddingsForSlice(0, prompt.Count + 5, branch));
+        Assert.Equal(2 * expectedSpans.Length, preparedModel.Delivered);
+        Assert.Throws<ArgumentException>(() => injector.SharePreparedPrompt(requestId, requestId));
+
         Assert.IsType<List<PromptMediaSpan>>(spans).Clear();
         injector.ClearPreparedPromptState(requestId);
         Assert.Empty(injector.GetPreparedMediaSpans(requestId));
+        Assert.Equal(expectedSpans, injector.GetPreparedMediaSpans(branch));
+        injector.ClearPreparedPromptState(branch);
+        Assert.False(injector.HasPendingEmbeddings(branch));
         Assert.Equal(expectedSpans, seq.MediaSpans); // Constructor takes a snapshot.
 
         var baseline = new FakeSpeculativeModel();

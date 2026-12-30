@@ -151,6 +151,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         var key = RadixKeyBuilder.BuildPrompt(sequence.PromptTokens, spans, _tree.KeyPool);
         _requests.Add(sequence, new RequestKey(key, scopeIx, spans));
         _tree.NoteRequests(scopeIx, 1, 0);
+        _tree.Scopes[scopeIx].Ended = false;
         NoteInFlight(_requests.Count);
     }
 
@@ -233,7 +234,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         if (!_model.CanPrefillMediaAfterReusedPrefix(sequence.PromptTokens.Count) && sequence.MediaSpans.Count > 0)
             limit = Math.Min(limit, CheckpointsSupported ? sequence.SharedPrefixTokens : 0);
         return new MatchRequest(key, sequence.PromptTokens.Count, GetScope(sequence), sequence.SharedPrefixTokens,
-            Math.Max(0, limit), GetSpans(sequence), route, PrimaryAvailable, promptEnd, ConversationsShare);
+            Math.Max(0, limit), GetSpans(sequence), route, PrimaryAvailable, promptEnd, ConversationsShare, sequence.KeptPrefixTokens);
     }
 
     /// <summary>The admission plan of the model's requests under <paramref name="options"/> (the executor's step plans run
@@ -445,6 +446,11 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                     || length > sequence.SharedPrefixTokens || !producer.IsPublicCheckpointBoundary(length)) continue;
                 if (HaveInCommon(sequence, producer, length)) return true;
             }
+        // Two that one caller starts from the same place: the first computes the way there, and leaves its state for the other.
+        int kept = producer.KeptPrefixTokens;
+        if (producer.KeepsPrefix && kept > reusableLength && kept > producer.NumComputedTokens && kept < sequence.PromptTokens.Count && sequence.CacheScope is not null
+            && string.Equals(sequence.CacheScope, producer.CacheScope, StringComparison.Ordinal)
+            && producer.CacheBreakpoints?.Contains(kept) == true && HaveInCommon(sequence, producer, kept)) return true;
         if (MayReadPrivateStatesOf(sequence, producer))
             foreach (int length in PrivateCheckpointBoundaries(producer))
                 if (length > reusableLength && length > producer.NumComputedTokens && length < sequence.PromptTokens.Count
@@ -1207,10 +1213,28 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         if (!_requests.Remove(sequence, out var request)) return;
         _tree.NoteRequests(request.Scope, -1, 0);
         _tree.ReleaseRopeOwner(request.Key);
-        if (sequence.CacheScope is null) _tree.RetireScope(_tree.Scopes[request.Scope].Id);
+        ScopeRecord scope = _tree.Scopes[request.Scope];
+        if (sequence.CacheScope is null || (scope.Ended && !HasRequests(scope))) _tree.RetireScope(scope.Id);
         RetireEmptyScopes();
         Drain();
     }
+
+    /// <summary>
+    /// A conversation is over for good (a live session that closed). The states it left serve nobody else, and would push those of other
+    /// conversations out of the budget until they are the oldest themselves: they are given up now, or with the last of its requests.
+    /// What it shares with every conversation (public prefixes, pages) stays.
+    /// </summary>
+    internal void EndConversation(string cacheScope)
+    {
+        if (!_tree.Scopes.TryGetIndex(ScopeOf(cacheScope), out int index)) return;
+        ScopeRecord scope = _tree.Scopes[index];
+        scope.Ended = true;
+        if (HasRequests(scope)) return;
+        _tree.RetireScope(scope.Id);
+        Drain();
+    }
+
+    private static bool HasRequests(ScopeRecord scope) => scope.RunningRequests + scope.WaitingRequests > 0;
 
     internal void ReleaseRequest(string requestId)
     {
