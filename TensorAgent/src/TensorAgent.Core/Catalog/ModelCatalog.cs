@@ -262,6 +262,7 @@ public static partial class ModelCatalog
         Lfm3Omni(),
         // Spoken conversations (ModelCatalog.Sophon.cs).
         SophonRealtime(),
+        SophonRealtimeV2(),
         new CatalogModel
         {
             Id = "qwen3.8-27b-iq3xxs",

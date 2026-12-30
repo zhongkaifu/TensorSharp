@@ -4,7 +4,8 @@ using TensorSharp.Models.Sophon;
 
 namespace TensorAgent.Tests;
 
-/// <summary>The Sophon-Realtime entry: a thinker and, in files of their own, the ear, the talker, its codec and the voices.</summary>
+/// <summary>The Sophon-Realtime entries: a thinker and, in files of their own, the ear, the talker, its codec and, by release, the voices or the
+/// talker's vocabulary.</summary>
 public sealed class SophonCatalogTests
 {
     private const string Release = "https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash/resolve/052cb79374c1e91450a223f43f33da030a06f9e4/";
@@ -35,18 +36,41 @@ public sealed class SophonCatalogTests
         Assert.Equal(40_960, EngineMemoryPolicy.DefaultContextLength(model, DeviceClass.Desktop));
     }
 
-    /// <summary>The store keeps an entry's files in one folder; the engine is given the ear and looks for the rest there.</summary>
     [Fact]
-    public void TheEngineFindsTheOtherPartsBesideTheEar()
+    public void V2IsAThinkerWithItsEarTalkerCodecAndVocabulary()
     {
-        CatalogModel model = ModelCatalog.Find("sophon-realtime-4b-flash-q8-0")!;
+        const string release = "https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B/resolve/15ec51a36e4dc9292c9c81df40198e2ed92f8e7c/talker/";
+        CatalogModel model = ModelCatalog.Find("sophon-realtime-v2-29b-q4km")!;
+        Assert.Equal(CatalogFamily.SophonRealtime, model.Family);
+        Assert.Equal(("https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-GGUF/resolve/50c2990c9c7342ebeff340d50aa7dc8647f5d6f2/DuplexJev-27B-Q4_K_M.gguf",
+                16_742_037_536, "f1baaeed171fcb7a1b1d9333254e48c92c7cfc993958e73e554780db78d2e3fc"),
+            (model.Weights.Url, model.Weights.Bytes, model.Weights.Sha256));
+        Assert.Equal("https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-MLX/resolve/95dd319b7e2b77eb73decc7ffb736babdf5fdbe0/ear/ear.safetensors", model.Projector!.Url);
+        Assert.Equal(new[] { release + "model.safetensors", release + "speech_tokenizer/model.safetensors", release + "vocab.json", release + "merges.txt" },
+            model.Files.Where(f => f.Role == CatalogFileRole.SpeechDecoder).Select(f => f.Url));
+        // The codec is the 4B's, byte for byte.
+        Assert.Equal(ModelCatalog.Find("sophon-realtime-4b-flash-q8-0")!.Files.Single(f => f.FileName == "speech_tokenizer.safetensors").Sha256,
+            model.Files.Single(f => f.FileName == "speech_tokenizer.safetensors").Sha256);
+        Assert.DoesNotContain(model.Files, f => f.Optional || f.Role == CatalogFileRole.Voice);
+        Assert.Equal(CatalogModalities.Audio, model.Modalities);
+        Assert.True(model.SupportsThinking);
+        Assert.Equal(262_144, EngineMemoryPolicy.DefaultContextLength(model, DeviceClass.Desktop));
+    }
+
+    /// <summary>The store keeps an entry's files in one folder; the engine is given the ear and looks for the rest there.</summary>
+    [Theory]
+    [InlineData("sophon-realtime-4b-flash-q8-0", "brand_en brand_zh chelsie_en chelsie_zh")]
+    [InlineData("sophon-realtime-v2-29b-q4km", "")]
+    public void TheEngineFindsTheOtherPartsBesideTheEar(string id, string voices)
+    {
+        CatalogModel model = ModelCatalog.Find(id)!;
         string folder = Directory.CreateTempSubdirectory("tensoragent-sophon-").FullName;
         try
         {
             foreach (CatalogFile file in model.Files) File.WriteAllBytes(Path.Combine(folder, file.FileName), Array.Empty<byte>());
             SophonCompanion found = SophonCompanion.Locate(Path.Combine(folder, model.Projector!.FileName));
-            Assert.Null(found.MissingForSpeech);
-            Assert.Equal(new[] { "brand_en", "brand_zh", "chelsie_en", "chelsie_zh" }, found.Voices.Keys.Order(StringComparer.Ordinal));
+            Assert.Null(found.MissingForSpeech(voices.Length > 0 ? SophonRelease.Flash : SophonRelease.V2));
+            Assert.Equal(voices, string.Join(' ', found.Voices.Keys.Order(StringComparer.Ordinal)));
         }
         finally
         {

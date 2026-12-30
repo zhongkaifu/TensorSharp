@@ -125,13 +125,16 @@
       ],
       "modalities": [
         "text",
-        "image"
+        "image",
+        "audio"
       ],
       "layout": "dense_or_moe",
-      "notes": "Vision requires the matching projector. Every backend, cuda included, loads the shared decoder runtime (Qwen35RuntimeModel); on cuda its graphs run on CudaGraphExecutor.",
+      "notes": "Vision requires the matching projector. Every backend, cuda included, loads the shared decoder runtime (Qwen35RuntimeModel); on cuda its graphs run on CudaGraphExecutor. Sophon-Realtime v2's thinker (DuplexJev-27B) is of this family: with its ear as the projector it hears speech and judges the user's turn, and with the talker beside the ear it thinks while it speaks its replies (/v1/realtime, /v1/audio/speech, chat audio).",
       "source_evidence": [
         "TensorSharp.Models/Models/Qwen35/Qwen35Architecture.cs",
-        "docs/models/qwen35.md"
+        "TensorSharp.Models/Models/Sophon/SophonCompanion.cs",
+        "docs/models/qwen35.md",
+        "docs/models/sophon-realtime.md"
       ],
       "configuration_status": "configured",
       "presets": [
@@ -147,7 +150,9 @@
         "qwen3.6-35b-a3b",
         "qwen3.8-27b",
         "qwen3.8-27b-cuda-dflash2",
-        "qwen3.8-27b-metal-dflash2"
+        "qwen3.8-27b-metal-dflash2",
+        "sophon-realtime-v2-29b",
+        "sophon-realtime-v2-29b-q4"
       ]
     },
     {
@@ -2424,6 +2429,114 @@
         "Not a reasoning model and not trained to call tools, so no cli_thinking, cli_tools or server_tools scenario.",
         "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/validation/MeaiRealtimeProbe holds a live conversation on /v1/realtime.",
         "The Q8_0 preset's ear, talker, codec and voices, shared on disk."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "sophon-realtime-v2-29b",
+      "config": "config/sophon-realtime-v2-29b.json",
+      "kind": "text",
+      "family": "qwen35",
+      "modalities": [
+        "text",
+        "audio"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools"
+      ],
+      "source_evidence": [
+        "config/sophon-realtime-v2-29b.json",
+        "docs/models/sophon-realtime.md"
+      ],
+      "layout": "dense",
+      "file_sizes": {
+        "DuplexJev-27B-Q8_0.gguf": 28595759136,
+        "ear.safetensors": 779718278,
+        "talker.safetensors": 3857413776,
+        "speech_tokenizer.safetensors": 682293092,
+        "talker_vocab.json": 2776833,
+        "talker_merges.txt": 1671839
+      },
+      "notes": [
+        "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/sophon/spoken-questions.py asks a server's /v1/realtime spoken questions and times the answers."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "sophon-realtime-v2-29b-q4",
+      "config": "config/sophon-realtime-v2-29b-q4.json",
+      "kind": "text",
+      "family": "qwen35",
+      "modalities": [
+        "text",
+        "audio"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools"
+      ],
+      "source_evidence": [
+        "config/sophon-realtime-v2-29b-q4.json",
+        "docs/models/sophon-realtime.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Sophon.cs"
+      ],
+      "layout": "dense",
+      "file_sizes": {
+        "DuplexJev-27B-Q4_K_M.gguf": 16742037536,
+        "ear.safetensors": 779718278,
+        "talker.safetensors": 3857413776,
+        "speech_tokenizer.safetensors": 682293092,
+        "talker_vocab.json": 2776833,
+        "talker_merges.txt": 1671839
+      },
+      "notes": [
+        "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/sophon/spoken-questions.py asks a server's /v1/realtime spoken questions and times the answers.",
+        "The Q8_0 preset's ear, talker, codec and vocabulary, shared on disk."
       ],
       "status": "configured"
     },
