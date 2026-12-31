@@ -44,7 +44,9 @@ namespace TensorSharp.Server
             ModelBase model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
             SpokenTurnQuestion question = JudgeOf(model).AskWithinConversation()
                 ?? throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) is not asked about a turn within a conversation.");
-            var asked = new List<ChatMessage>(conversation) { [^1] = Spoken(question.Text, clipPath) };
+            ChatMessage asking = Spoken(question.Text, clipPath);
+            asking.ImagePaths = conversation[^1].ImagePaths;
+            var asked = new List<ChatMessage>(conversation) { [^1] = asking };
             return await AskAboutTurnAsync(model, question, asked, session.ResolveCacheScope(null), cancellationToken,
                 sharesClip: clipPath == conversation[^1].AudioPaths[0]).ConfigureAwait(false);
         }

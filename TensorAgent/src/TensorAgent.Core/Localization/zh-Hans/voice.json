@@ -1,0 +1,22 @@
+{
+  "voice.title": "从录音制作声音",
+  "voice.name": "名称",
+  "voice.consent": "这是我自己的声音，或者说话的人已允许我使用。",
+  "voice.record": "● 录音",
+  "voice.stop": "■ 停止 · {seconds} 秒",
+  "voice.choose": "选择录音…",
+  "voice.make": "制作声音",
+  "voice.making": "正在制作声音…",
+  "voice.made": "“{name}”已可使用。",
+  "voice.delete": "删除",
+  "voice.deleteForGood": "确定永久删除？",
+  "voice.deleteNamed": "删除声音“{name}”",
+  "voice.close": "关闭",
+  "voice.how": "回复可以用录音里的声音朗读：请准备 {least} 到 {most} 秒录音，只有一个人说话，吐字清楚，环境安静。",
+  "voice.example": "可以读这一段：“午饭后太阳出来了，我们沿着河边散步，买了两杯咖啡，聊了聊明年夏天去哪里玩。”",
+  "voice.noMicrophone": "浏览器只允许 localhost 或 HTTPS 页面使用麦克风。",
+  "voice.noRecording": "此应用在这里无法录音。请改为选择一段录音。",
+  "voice.microphoneRefused": "麦克风未获允许。请允许此页面使用麦克风，然后重试。",
+  "voice.microphoneMissing": "没有找到麦克风。",
+  "voice.microphoneFailed": "无法使用麦克风：{error}"
+}

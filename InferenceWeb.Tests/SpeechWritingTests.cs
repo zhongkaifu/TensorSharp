@@ -94,6 +94,8 @@ public sealed class SpeechWritingTests(SophonSyntheticCompanion files) : IClassF
     /// <summary>The toy thinker with its ear, asked to write: what it writes means nothing, and is another thing for each language.</summary>
     private sealed class Writer(string path) : Qwen3Model(path, BackendType.Cpu), ISpeechTranscribingModel
     {
+        public bool WritesDownSpeech => true;
+
         // The toy has no chat template: the clip's place is in the text.
         public (string System, string Text) TranscriptionPrompt(string language) => (language == null ? "Write." : $"Write in {language}.", "<|audio|>");
 

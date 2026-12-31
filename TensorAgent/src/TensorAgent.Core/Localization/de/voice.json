@@ -1,0 +1,22 @@
+{
+  "voice.title": "Stimmen aus Aufnahmen",
+  "voice.name": "Name",
+  "voice.consent": "Das ist meine eigene Stimme, oder die sprechende Person hat mir die Nutzung erlaubt.",
+  "voice.record": "● Aufnehmen",
+  "voice.stop": "■ Stopp · {seconds} s",
+  "voice.choose": "Aufnahme auswählen…",
+  "voice.make": "Stimme erstellen",
+  "voice.making": "Stimme wird erstellt…",
+  "voice.made": "„{name}“ ist bereit.",
+  "voice.delete": "Löschen",
+  "voice.deleteForGood": "Endgültig löschen?",
+  "voice.deleteNamed": "Stimme „{name}“ löschen",
+  "voice.close": "Schließen",
+  "voice.how": "Antworten können mit der Stimme aus einer Aufnahme gesprochen werden: {least} bis {most} Sekunden, in denen eine Person deutlich spricht, in ruhiger Umgebung.",
+  "voice.example": "Du könntest das vorlesen: „Nach dem Mittagessen kam die Sonne heraus, also gingen wir am Fluss entlang, kauften zwei Kaffee und sprachen über den nächsten Sommer.“",
+  "voice.noMicrophone": "Der Browser erlaubt das Mikrofon nur Seiten auf localhost oder über HTTPS.",
+  "voice.noRecording": "Diese App kann hier nicht aufnehmen. Wähle stattdessen eine Aufnahme aus.",
+  "voice.microphoneRefused": "Das Mikrofon ist nicht erlaubt. Erlaube es für diese Seite und versuche es erneut.",
+  "voice.microphoneMissing": "Es wurde kein Mikrofon gefunden.",
+  "voice.microphoneFailed": "Das Mikrofon konnte nicht verwendet werden: {error}"
+}

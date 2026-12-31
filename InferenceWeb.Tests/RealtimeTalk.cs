@@ -10,6 +10,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using TensorSharp;
 using TensorSharp.Models.Audio;
+using TensorSharp.Models.Media;
 using TensorSharp.Runtime;
 using TensorSharp.Server;
 using TensorSharp.Server.Realtime;
@@ -59,6 +60,8 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     public SpokenTurnPolicy TurnPolicy { get; init; }
 
     public bool Transcribes { get; init; } = true;
+
+    public bool Sees { get; init; }
 
     public bool HearsItsReplies { get; init; }
 
@@ -187,7 +190,7 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
 
         public Channel<ChatStreamUpdate> Updates { get; } = Channel.CreateUnbounded<ChatStreamUpdate>();
 
-        /// <summary>The conversation it was given, a line a message: "user <1.4s>", "assistant: text", "assistant: calls f({...})".</summary>
+        /// <summary>The conversation it was given, a line a message: "user [64x48] <1.4s>", "assistant: text", "assistant: calls f({...})".</summary>
         public string[] Heard { get; }
 
         public Reply Say(string text) => Add(ChatStreamUpdate.Text(text));
@@ -229,6 +232,11 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
         internal static string Describe(ChatMessage message)
         {
             string text = message.Role;
+            foreach (string picture in message.ImagePaths ?? new())
+            {
+                (int width, int height) = MediaCodecs.Image.ReadDimensions(File.ReadAllBytes(picture));
+                text += $" [{width}x{height}]";
+            }
             foreach (string clip in message.AudioPaths ?? new()) text += FormattableString.Invariant($" <{Seconds(clip):F1}s>");
             if (!string.IsNullOrEmpty(message.Content)) text += ": " + message.Content;
             foreach (ToolCall call in message.ToolCalls ?? new())
@@ -300,6 +308,9 @@ internal sealed class RealtimeTalk : IAsyncDisposable
         for (int i = 0; i < samples.Length; i++) samples[i] = level * MathF.Sin(2 * MathF.PI * 200 * i / rate);
         return samples;
     }
+
+    /// <summary>A picture's file.</summary>
+    public static byte[] Picture(int width, int height) => MediaCodecs.Image.EncodePng(new byte[width * height * 3], width, height, 3);
 
     /// <summary>Every request made of the session so far has been worked off, and what it told is in <see cref="Told"/>.</summary>
     public async Task Settle()

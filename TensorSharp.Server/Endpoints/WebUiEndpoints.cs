@@ -33,6 +33,10 @@ public static class WebUiEndpoints
             ?? ctx.RequestServices.GetRequiredService<WebUiAdapter>().GetModels());
         endpoints.MapPost("/api/models/load",
             (HttpContext ctx, HttpRequest req, WebUiAdapter adapter) => adapter.LoadModelAsync(ctx, req));
+        endpoints.MapPost("/api/voices",
+            (HttpRequest req, WebUiAdapter adapter) => adapter.AddVoiceAsync(req));
+        endpoints.MapDelete("/api/voices/{name}",
+            (HttpRequest req, string name, WebUiAdapter adapter) => adapter.RemoveVoice(req, name));
         endpoints.MapPost("/api/chat",
             (HttpContext ctx, WebUiAdapter adapter) => adapter.ChatStreamAsync(ctx));
         return endpoints;

@@ -116,6 +116,9 @@ namespace TensorSharp.Models.Sophon
             _computeGate = computeGate;
         }
 
+        /// <summary>The width of a voice's vector.</summary>
+        internal int VoiceWidth => _talker.Config.HiddenSize;
+
         /// <summary>How one text is spoken.</summary>
         internal sealed class Style
         {

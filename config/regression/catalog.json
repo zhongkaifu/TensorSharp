@@ -129,7 +129,7 @@
         "audio"
       ],
       "layout": "dense_or_moe",
-      "notes": "Vision requires the matching projector. Every backend, cuda included, loads the shared decoder runtime (Qwen35RuntimeModel); on cuda its graphs run on CudaGraphExecutor. Sophon-Realtime v2's thinker (DuplexJev-27B) is of this family: with its ear as the projector it hears speech and judges the user's turn, and with the talker beside the ear it thinks while it speaks its replies (/v1/realtime, /v1/audio/speech, chat audio).",
+      "notes": "Vision requires the matching projector. Every backend, cuda included, loads the shared decoder runtime (Qwen35RuntimeModel); on cuda its graphs run on CudaGraphExecutor. Sophon-Realtime v2's thinker (DuplexJev-27B) is of this family: with its ear as the projector it hears speech, writes it down and judges the user's turn, with visual.safetensors beside the ear it sees pictures, and with the talker there it thinks while it speaks its replies (/v1/realtime, /v1/audio/speech, chat audio).",
       "source_evidence": [
         "TensorSharp.Models/Models/Qwen35/Qwen35Architecture.cs",
         "TensorSharp.Models/Models/Sophon/SophonCompanion.cs",
@@ -2439,6 +2439,7 @@
       "family": "qwen35",
       "modalities": [
         "text",
+        "image",
         "audio"
       ],
       "backends": [
@@ -2469,19 +2470,20 @@
       ],
       "source_evidence": [
         "config/sophon-realtime-v2-29b.json",
-        "docs/models/sophon-realtime.md"
+        "docs/models/sophon-realtime-v2.md"
       ],
       "layout": "dense",
       "file_sizes": {
         "DuplexJev-27B-Q8_0.gguf": 28595759136,
         "ear.safetensors": 779718278,
+        "visual.safetensors": 921497224,
         "talker.safetensors": 3857413776,
         "speech_tokenizer.safetensors": 682293092,
         "talker_vocab.json": 2776833,
         "talker_merges.txt": 1671839
       },
       "notes": [
-        "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/sophon/spoken-questions.py asks a server's /v1/realtime spoken questions and times the answers."
+        "Speech and pictures are not among these scenarios: eng/sophon/SophonProbe compares the ear, the picture encoder, the talker, the codec, the encoder of voices and the turn questions with the reference, eng/sophon/spoken-questions.py asks a server's /v1/realtime spoken questions and times the answers."
       ],
       "status": "configured"
     },
@@ -2492,6 +2494,7 @@
       "family": "qwen35",
       "modalities": [
         "text",
+        "image",
         "audio"
       ],
       "backends": [
@@ -2522,21 +2525,22 @@
       ],
       "source_evidence": [
         "config/sophon-realtime-v2-29b-q4.json",
-        "docs/models/sophon-realtime.md",
+        "docs/models/sophon-realtime-v2.md",
         "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Sophon.cs"
       ],
       "layout": "dense",
       "file_sizes": {
         "DuplexJev-27B-Q4_K_M.gguf": 16742037536,
         "ear.safetensors": 779718278,
+        "visual.safetensors": 921497224,
         "talker.safetensors": 3857413776,
         "speech_tokenizer.safetensors": 682293092,
         "talker_vocab.json": 2776833,
         "talker_merges.txt": 1671839
       },
       "notes": [
-        "Speech is not among these scenarios: eng/sophon/SophonProbe compares the ear, the talker, the codec and the turn questions with the reference, eng/sophon/spoken-questions.py asks a server's /v1/realtime spoken questions and times the answers.",
-        "The Q8_0 preset's ear, talker, codec and vocabulary, shared on disk."
+        "Speech and pictures are not among these scenarios: eng/sophon/SophonProbe compares the ear, the picture encoder, the talker, the codec, the encoder of voices and the turn questions with the reference, eng/sophon/spoken-questions.py asks a server's /v1/realtime spoken questions and times the answers.",
+        "The Q8_0 preset's ear, picture encoder, talker, codec and vocabulary, shared on disk."
       ],
       "status": "configured"
     },

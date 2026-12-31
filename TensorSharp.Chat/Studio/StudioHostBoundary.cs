@@ -72,13 +72,14 @@ public sealed class StudioHostBoundary
     };
 
     public static bool AllowsMutation(string marker, string origin, string scheme, string authority)
-    {
-        if (marker != "1") return false;
-        // Native/API clients omit Origin. Browser callers must match the origin of this host.
-        return string.IsNullOrEmpty(origin) || Uri.TryCreate(origin, UriKind.Absolute, out var uri)
-            && uri.Scheme.Equals(scheme, StringComparison.OrdinalIgnoreCase)
+        => marker == "1" && AllowsOrigin(origin, authority, scheme);
+
+    /// <summary>Native/API clients omit Origin. Browser callers must match the origin of this host, but for its scheme where
+    /// <paramref name="scheme"/> is null.</summary>
+    public static bool AllowsOrigin(string origin, string authority, string scheme = null)
+        => string.IsNullOrEmpty(origin) || Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+            && (scheme == null || uri.Scheme.Equals(scheme, StringComparison.OrdinalIgnoreCase))
             && uri.Authority.Equals(authority, StringComparison.OrdinalIgnoreCase);
-    }
 
     /// <summary>Standalone server Studio is local-only unless an operator explicitly enables protected remote deployment.</summary>
     public static bool AllowsServerConnection([System.Diagnostics.CodeAnalysis.AllowNull] IPAddress peer, string host, bool allowRemote = false)

@@ -109,6 +109,21 @@ namespace TensorSharp.Models.Sophon
             }
         }
 
+        /// <summary>A conv's kernel [K, Cin, Cout] as rows of its taps, [K * Cin, Cout], a tap's channels together.</summary>
+        internal static float[] KernelAsMatrix(float[] kernel, long[] ne)
+        {
+            long taps = ne[0], cin = ne[1], cout = ne[2];
+            if (taps == 1) return kernel;
+            var laid = new float[kernel.LongLength];
+            Parallel.For(0L, cout, o =>
+            {
+                for (long i = 0; i < cin; i++)
+                    for (long k = 0; k < taps; k++)
+                        laid[(o * taps + k) * cin + i] = kernel[(o * cin + i) * taps + k];
+            });
+            return laid;
+        }
+
         private sealed class Loader
         {
             private readonly GgufFile _file;
@@ -240,19 +255,10 @@ namespace TensorSharp.Models.Sophon
                 _weights.AddF32(Prefix + name + ".beta", Array.ConvertAll(beta, v => (float)(1 / (Math.Exp(v) + 1e-9))));
             }
 
-            /// <summary>A kernel [K, Cin, Cout] as rows of its taps, [K * Cin, Cout], a tap's channels together.</summary>
             private void Conv(string name)
             {
                 float[] w = Read(name + ".weight", out long[] ne);
-                long taps = ne[0], cin = ne[1], cout = ne[2];
-                var laid = new float[w.LongLength];
-                Parallel.For(0L, cout, o =>
-                {
-                    for (long i = 0; i < cin; i++)
-                        for (long k = 0; k < taps; k++)
-                            laid[(o * taps + k) * cin + i] = w[(o * cin + i) * taps + k];
-                });
-                Matrix(name + ".weight", laid, taps * cin, cout);
+                Matrix(name + ".weight", KernelAsMatrix(w, ne), ne[0] * ne[1], ne[2]);
                 Vector(name + ".bias");
             }
 

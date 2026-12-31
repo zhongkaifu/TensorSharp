@@ -9,18 +9,20 @@
   //       live conversations on ws://HOST:5000/v1/realtime (OpenAI's Realtime protocol: OpenAI's SDKs and
   //       Microsoft.Extensions.AI's IRealtimeClient), /v1/audio/speech, spoken turns in the Web UI
   //   TensorSharp.Cli --config config/sophon-realtime-v2-29b.json --audio question.wav --speech-out reply.wav
-  // Downloads 33.9 GB on the first run and reuses the files after:
+  // Downloads 34.8 GB on the first run and reuses the files after:
   //   the thinker (model)       DuplexJev-27B, Q8_0 GGUF                     28.60 GB
   //   the ear (mmproj)          the audio encoder and its projector           0.78 GB
+  //   the picture encoder       visual.safetensors                            0.92 GB
   //   the talker and its codec  talker.safetensors, speech_tokenizer...       3.86 + 0.68 GB
   //   the talker's vocabulary   talker_vocab.json, talker_merges.txt          4 MB
   // The engine is given the ear and finds the rest beside it by these names, or in the folders the project
-  // publishes them in (ear/, talker/, talker/speech_tokenizer/). The ear alone is enough to listen.
+  // publishes them in (ear/, vision/, talker/, talker/speech_tokenizer/). The ear alone is enough to listen; without
+  // the picture encoder the model takes no pictures.
   // No backend is named: ggml_metal on a Mac, ggml_cuda where an NVIDIA GPU is usable. Add --backend for another.
   // License: Apache-2.0 (weights and code; see the repositories' NOTICE).
   // Pinned: the GGUF to adventists-ai/Sophon-Realtime-v2-29B-GGUF@50c2990c9c73, the ear to
-  // adventists-ai/Sophon-Realtime-v2-29B-MLX@95dd319b7e2b, the talker, its codec and its vocabulary to
-  // adventists-ai/Sophon-Realtime-v2-29B@15ec51a36e4d; each SHA-256 is the file's.
+  // adventists-ai/Sophon-Realtime-v2-29B-MLX@95dd319b7e2b, the picture encoder, the talker, its codec and its
+  // vocabulary to adventists-ai/Sophon-Realtime-v2-29B@15ec51a36e4d; each SHA-256 is the file's.
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-../models}",
     "root": "${modelRoot}/sophon-realtime-v2",
@@ -49,6 +51,11 @@
     "urls": [ "${mlx}/ear/ear.safetensors" ],
     "sha256": "b5453170ac7a5251174af9e139d6f44a4c3133ac0ed56d18f132fe86df2bf24c",
     "files": [
+      {
+        "path": "${root}/visual.safetensors",
+        "urls": [ "${release}/vision/visual.safetensors" ],
+        "sha256": "d7defc90994f7bbc58a8feb8d3c4144895babb434a9be9f47e88ae3646e1df33"
+      },
       {
         "path": "${root}/talker.safetensors",
         "urls": [ "${release}/talker/model.safetensors" ],

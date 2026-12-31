@@ -28,12 +28,21 @@ public sealed class MlxFloatWeightProductTests
     [InlineData(GgmlTensorType.BF16, 2048, 40)]
     [InlineData(GgmlTensorType.F16, 66, 9)]
     [InlineData(GgmlTensorType.BF16, 66, 9)]
-    public unsafe void FloatWeightProductsMatchTheReference(GgmlTensorType type, int inDim, int outDim)
+    [InlineData(GgmlTensorType.F32, 256, 13, 1)]
+    [InlineData(GgmlTensorType.F32, 256, 13, 2)]
+    [InlineData(GgmlTensorType.F32, 256, 13, 4)]
+    [InlineData(GgmlTensorType.F16, 256, 13, 1)]
+    [InlineData(GgmlTensorType.F16, 256, 13, 2)]
+    [InlineData(GgmlTensorType.BF16, 256, 13, 1)]
+    [InlineData(GgmlTensorType.BF16, 256, 13, 2)]
+    [InlineData(GgmlTensorType.BF16, 256, 13, 16385)]
+    [InlineData(GgmlTensorType.BF16, 256, 13, 16386)]
+    public unsafe void FloatWeightProductsMatchTheReference(GgmlTensorType type, int inDim, int outDim, int offset = 0)
     {
         var random = new Random((int)type * 31 + inDim);
         int elementBytes = type == GgmlTensorType.F32 ? 4 : 2;
         var exact = new double[outDim * inDim];
-        IntPtr raw = (IntPtr)NativeMemory.AlignedAlloc((nuint)(outDim * inDim * elementBytes), 64);
+        IntPtr memory = (IntPtr)NativeMemory.AlignedAlloc((nuint)(outDim * inDim * elementBytes + offset), 16384), raw = memory + offset;
         try
         {
             for (int i = 0; i < exact.Length; i++)
@@ -95,7 +104,7 @@ public sealed class MlxFloatWeightProductTests
         }
         finally
         {
-            NativeMemory.AlignedFree((void*)raw);
+            NativeMemory.AlignedFree((void*)memory);
         }
     }
 }

@@ -33,9 +33,17 @@ namespace TensorSharp.Models
         {
             VisionEncoder?.Dispose();
             VisionEncoder = null;
-            // (Sophon-Realtime's ear has no pictures in it.)
-            if (SophonCompanion.IsCompanion(mmProjPath)) return;
-            var tower = new QwenVLVisionTower(mmProjPath, _allocator, _backend);
+            // Sophon-Realtime's picture encoder is a file of its own beside its ear. Without it the model hears and does not see.
+            SophonCompanion companion = SophonCompanion.IsCompanion(mmProjPath) ? SophonCompanion.Locate(mmProjPath) : null;
+            if (companion is { PicturesPath: null }) return;
+            QwenVLVisionTower tower = companion == null ? new QwenVLVisionTower(mmProjPath, _allocator, _backend)
+                : QwenVLVisionTower.FromView(companion.OpenPictures(), _allocator, _backend);
+            if (companion != null && tower.ProjectionDim != Config.HiddenSize)
+            {
+                int width = tower.ProjectionDim;
+                tower.Dispose();
+                throw new NotSupportedException($"'{companion.PicturesPath}' feeds a thinker of width {width}; this one has {Config.HiddenSize}.");
+            }
             tower.SetHostModel(this);
             VisionEncoder = tower;
             // Its blank encode (the weights' upload, the kernels): now, or after the host is ready where it defers them.
@@ -50,9 +58,12 @@ namespace TensorSharp.Models
             IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
         {
             if (!SophonRealtime.HasClips(history)) return QwenVLMultimodalPrompt.ProcessQwenVLHistory(context, this, VisionEncoder, history, inputTokens);
-            if (history.Exists(message => message?.ImagePaths is { Count: > 0 }))
-                throw new NotSupportedException($"{Config.Architecture}: a conversation has pictures or speech here, not both. Remove one of them.");
-            return Sophon.Expand(context, history, inputTokens);
+            // A clip's rows stand at text positions, so the pictures' table counts them as the tokens they are by then. Where they stand is known once the
+            // pictures have been given their room.
+            List<int> heard = Sophon.Expand(context, history, inputTokens, out List<IMediaEmbedding> clips);
+            List<int> expanded = QwenVLMultimodalPrompt.ProcessQwenVLHistory(context, this, VisionEncoder, history, heard);
+            Sophon.AddClips(context, expanded, clips);
+            return expanded;
         }
 
         public override void Dispose()

@@ -120,7 +120,7 @@ public class WebUiSpokenReplySourceTests
         string html = ReadWebUi();
         string session = Between(html, "function setSpeechSession(type)", "function wakeSpeechPlayback()");
         Assert.Contains("const session = navigator.audioSession;", session, StringComparison.Ordinal);
-        Assert.Contains("if (!session) return;", session, StringComparison.Ordinal);
+        Assert.Contains("if (!session || (recordingVoice && type !== 'auto')) return;", session, StringComparison.Ordinal);
         Assert.Contains("session.type = type;", session, StringComparison.Ordinal);
         string prime = Between(html, "function primeSpeechPlayback(forReply)", "function onSpeechToggle()");
         int playback = prime.IndexOf("if (forReply) setSpeechSession('playback');", StringComparison.Ordinal);
@@ -140,6 +140,10 @@ public class WebUiSpokenReplySourceTests
         string request = Between(html, "async function requestAssistantResponse()", "function revertFrom(");
         Assert.Contains("releaseSpeechPlayback();", request, StringComparison.Ordinal);
         Assert.Contains("if (liveSpeech) liveSpeech.end(); else releaseSpeechPlayback();", request, StringComparison.Ordinal);
+
+        // A recording (voice.js) has the audio to itself: the reply that sounds stops, and one that begins meanwhile is silent.
+        Assert.Contains("if (recordingVoice) { if (activeLiveSpeech) activeLiveSpeech.stop(); setSpeechSession('auto'); }", session, StringComparison.Ordinal);
+        Assert.Contains("liveSpeech = activeLiveSpeech = player;\n    if (recordingVoice) player.stop();", request, StringComparison.Ordinal);
     }
 
     [Fact]

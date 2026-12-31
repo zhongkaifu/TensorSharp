@@ -1431,6 +1431,7 @@ button.primary:hover { background: var(--accent-hover); }
           <span>Speak replies</span>
         </label>
         <select id="speech-voice" class="speech-voice" style="display:none" title="Voice of spoken replies" aria-label="Voice of spoken replies"></select>
+        <button type="button" id="speech-voices" class="speech-voice" style="display:none" onclick="openVoices()" title="Voices from recordings" aria-label="Voices from recordings">&#xFF0B;</button>
       </span>
       <button type="button" class="model-value skills-pill" id="skills-pill" style="display:none" onclick="openSkillsModal()" title="Agent Skills the model can use">&#x1F9E9; Skills</button>
       <button type="button" class="model-value skills-pill" id="mcp-pill" style="display:none" onclick="openMcpModal()" title="MCP servers whose tools the model can use">&#x1F50C; MCP</button>
@@ -4440,6 +4441,7 @@ async function requestAssistantResponse() {
       releaseSpeechPlayback();
     });
     liveSpeech = activeLiveSpeech = player;
+    if (recordingVoice) player.stop();
   }
 
   let fullText = '';
@@ -4970,9 +4972,11 @@ function updateSpeechControl() {
   const label = document.getElementById('speech-toggle-label');
   const toggle = document.getElementById('speech-toggle');
   const voice = document.getElementById('speech-voice');
+  const ownVoices = document.getElementById('speech-voices');
   if (!currentSpeechCaps) {
     label.style.display = 'none';
     voice.style.display = 'none';
+    ownVoices.style.display = 'none';
     toggle.checked = false;
     return;
   }
@@ -4988,6 +4992,16 @@ function updateSpeechControl() {
   });
   if (keep && voices.includes(keep)) voice.value = keep;
   voice.style.display = toggle.checked && voices.length > 1 ? '' : 'none';
+  ownVoices.style.display = toggle.checked && currentSpeechCaps.cloning ? '' : 'none';
+}
+
+/** The dialog that makes voices from recordings and forgets them (voice.js). A new one is picked at once. */
+function openVoices() {
+  window.TensorSharpVoice.voices(currentSpeechCaps.cloning, (speechOutput, made) => {
+    if (speechOutput && speechOutput.available === true) currentSpeechCaps = speechOutput;
+    updateSpeechControl();
+    if (made) document.getElementById('speech-voice').value = made;
+  });
 }
 
 function speechRequested() {
@@ -5014,9 +5028,17 @@ let activeLiveSpeech = null;
  */
 function setSpeechSession(type) {
   const session = navigator.audioSession;
-  if (!session) return;
+  if (!session || (recordingVoice && type !== 'auto')) return;
   try { if (session.type !== type) session.type = type; } catch (e) { console.warn('Audio session type not set:', e); }
 }
+
+/** A voice is being recorded (voice.js). No reply is spoken meanwhile: it would be heard in the recording, and WebKit
+ * gives a page that has asked for playback no microphone. */
+let recordingVoice = false;
+document.addEventListener('ts-recording', e => {
+  recordingVoice = e.detail;
+  if (recordingVoice) { if (activeLiveSpeech) activeLiveSpeech.stop(); setSpeechSession('auto'); }
+});
 
 /**
  * Resume the AudioContext when it is not running ('suspended', or WebKit's 'interrupted' by a call, Siri or the tab
@@ -5249,5 +5271,7 @@ setInterval(pollQueueStatus, 1000);
 </script>
 <link rel="stylesheet" href="/studio.css">
 <script src="/studio.js"></script>
+<link rel="stylesheet" href="/voice.css">
+<script src="/voice.js"></script>
 </body>
 </html>

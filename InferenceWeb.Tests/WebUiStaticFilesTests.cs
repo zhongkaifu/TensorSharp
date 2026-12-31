@@ -41,6 +41,8 @@ public sealed class WebUiStaticFilesTests
                 "window.currentEditor = true;");
             await File.WriteAllTextAsync(Path.Combine(baseDirectory, "wwwroot", "mask-editor.css"),
                 ".mask-editor { display: block; }");
+            foreach (string shared in new[] { "studio.js", "studio.css", "voice.js", "voice.css" })
+                await File.WriteAllTextAsync(Path.Combine(baseDirectory, "wwwroot", shared), "/* " + shared + " */");
 
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions
             {
@@ -61,7 +63,7 @@ public sealed class WebUiStaticFilesTests
             foreach (string path in new[]
             {
                 "/", "/index.html", "/chat/session", "/app.js", "/app.css",
-                "/mask-editor.js?v=2", "/mask-editor.css?v=2",
+                "/mask-editor.js?v=2", "/mask-editor.css?v=2", "/studio.js", "/studio.css", "/voice.js", "/voice.css",
             })
             {
                 using var response = await client.GetAsync(path);
@@ -71,6 +73,11 @@ public sealed class WebUiStaticFilesTests
                     Assert.Equal(index, await response.Content.ReadAsStringAsync());
                 if (path.StartsWith("/mask-editor.js", StringComparison.Ordinal))
                     Assert.Equal("window.currentEditor = true;", await response.Content.ReadAsStringAsync());
+                if (path.StartsWith("/studio.", StringComparison.Ordinal) || path.StartsWith("/voice.", StringComparison.Ordinal))
+                {
+                    Assert.Equal("/* " + path[1..] + " */", await response.Content.ReadAsStringAsync());
+                    Assert.Equal(path.EndsWith(".css", StringComparison.Ordinal) ? "text/css" : "text/javascript", response.Content.Headers.ContentType?.MediaType);
+                }
             }
 
             // Keep conditional requests available: unchanged code can return 304,

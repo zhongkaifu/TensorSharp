@@ -201,8 +201,8 @@ namespace TensorSharp.Server
                 .OrderByDescending(writing => writing.LogLikelihood).DistinctBy(writing => writing.Words).ToList();
         }
 
-        private static ISpeechTranscribingModel WriterOf(ModelBase model) => model as ISpeechTranscribingModel
-            ?? throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) does not write down what it hears.");
+        private static ISpeechTranscribingModel WriterOf(ModelBase model) => model is ISpeechTranscribingModel { WritesDownSpeech: true } writer ? writer
+            : throw new NotSupportedException($"The loaded model ({model.Config.Architecture}) does not write down what it hears.");
 
         /// <summary>The conversation in which a model writes down a clip (null <paramref name="language"/>: whichever it is in).</summary>
         private static List<ChatMessage> ToWriteDown(ISpeechTranscribingModel writer, string clipPath, string language)

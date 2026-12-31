@@ -1,17 +1,18 @@
 {
   // Sophon-Realtime v2 29B (thinker at Q4_K_M): full-duplex spoken conversations that think while they speak, for a
-  // GPU with 24 GB or a Mac with 48 GB. config/sophon-realtime-v2-29b.json says how to use it: the ear, the talker,
-  // its codec and its vocabulary are the same files (the two configs share them); only the thinker's GGUF differs.
+  // GPU with 24 GB or a Mac with 48 GB. config/sophon-realtime-v2-29b.json says how to use it: the ear, the picture
+  // encoder, the talker, its codec and its vocabulary are the same files (the two configs share them); only the
+  // thinker's GGUF differs.
   // Run with:
   //   TensorSharp.Server.Host --config config/sophon-realtime-v2-29b-q4.json
   //   TensorSharp.Cli --config config/sophon-realtime-v2-29b-q4.json --audio question.wav --speech-out reply.wav
-  // Downloads 22.1 GB on the first run: the thinker 16.74 GB, the ear 0.78 GB, the talker, its codec and its
-  // vocabulary 4.55 GB.
+  // Downloads 23.0 GB on the first run: the thinker 16.74 GB, the ear 0.78 GB, the picture encoder 0.92 GB, the
+  // talker, its codec and its vocabulary 4.55 GB.
   // No backend is named: ggml_metal on a Mac, ggml_cuda where an NVIDIA GPU is usable. Add --backend for another.
   // License: Apache-2.0 (weights and code; see the repositories' NOTICE).
   // Pinned: the GGUF to adventists-ai/Sophon-Realtime-v2-29B-GGUF@50c2990c9c73, the ear to
-  // adventists-ai/Sophon-Realtime-v2-29B-MLX@95dd319b7e2b, the talker, its codec and its vocabulary to
-  // adventists-ai/Sophon-Realtime-v2-29B@15ec51a36e4d; each SHA-256 is the file's.
+  // adventists-ai/Sophon-Realtime-v2-29B-MLX@95dd319b7e2b, the picture encoder, the talker, its codec and its
+  // vocabulary to adventists-ai/Sophon-Realtime-v2-29B@15ec51a36e4d; each SHA-256 is the file's.
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-../models}",
     "root": "${modelRoot}/sophon-realtime-v2",
@@ -40,6 +41,11 @@
     "urls": [ "${mlx}/ear/ear.safetensors" ],
     "sha256": "b5453170ac7a5251174af9e139d6f44a4c3133ac0ed56d18f132fe86df2bf24c",
     "files": [
+      {
+        "path": "${root}/visual.safetensors",
+        "urls": [ "${release}/vision/visual.safetensors" ],
+        "sha256": "d7defc90994f7bbc58a8feb8d3c4144895babb434a9be9f47e88ae3646e1df33"
+      },
       {
         "path": "${root}/talker.safetensors",
         "urls": [ "${release}/talker/model.safetensors" ],

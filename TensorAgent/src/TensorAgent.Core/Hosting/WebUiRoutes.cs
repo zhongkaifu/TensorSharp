@@ -46,6 +46,9 @@ namespace TensorAgent.Core.Hosting;
 /// </summary>
 public static partial class WebUiRoutes
 {
+    /// <summary>The largest form with a voice's recording: the page sends some seconds of it as a WAV.</summary>
+    private const long MaxVoiceFormBytes = 64L << 20;
+
     /// <summary>
     /// Bind the shared Web UI API. <paramref name="chat"/> and
     /// <paramref name="uploadDirectory"/> are required; the rest are optional and their
@@ -132,6 +135,27 @@ public static partial class WebUiRoutes
             JsonElement body = await request.ReadJsonAsync(ct);
             return Json(await Guarded(() => chat.LoadModelAsync(body, ct)));
         });
+        server.MapPost("/api/voices", async (request, ct) =>
+        {
+            if (!request.HasFormContentType)
+                return LoopbackResponse.Json(new { error = Loc.T("host.upload.notMultipart") }, 400);
+            try
+            {
+                using MultipartForm form = await MultipartFormReader.ReadAsync(request.Raw.InputStream, request.Raw.ContentType ?? string.Empty, ct,
+                    MaxVoiceFormBytes, 1);
+                WebUiUploadFile? recording = form.Files.FirstOrDefault() is { } file ? new WebUiUploadFile(file.FileName, file.Length, file.OpenRead) : null;
+                return Json(await Guarded(() => chat.AddVoiceAsync(form["name"], form["consent"], recording, ct)));
+            }
+            catch (InvalidDataException)
+            {
+                return LoopbackResponse.Json(new { error = Loc.T("host.upload.invalid") }, 400);
+            }
+            catch (UploadLimitExceededException ex)
+            {
+                return LoopbackResponse.Json(new { error = ex.Message }, ex.StatusCode);
+            }
+        });
+        server.MapDelete("/api/voices/{name}", (request, _) => OkGuarded(() => chat.RemoveVoice(request.RouteValues["name"])));
         server.MapPost("/api/chat", async (request, ct) =>
         {
             JsonElement body = await request.ReadJsonAsync(ct);

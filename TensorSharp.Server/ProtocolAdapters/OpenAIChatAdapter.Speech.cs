@@ -94,8 +94,8 @@ internal sealed class SpeechReplyRequest
         {
             if (audio.TryGetProperty("voice", out JsonElement v) && v.ValueKind != JsonValueKind.Null)
             {
-                if (v.ValueKind != JsonValueKind.String) { error = "audio.voice must be a string."; return null; }
-                voice = v.GetString();
+                voice = AudioAdapter.VoiceOf(audio);
+                if (voice == null) { error = "audio.voice must be a string, or an object with an id."; return null; }
             }
             if (audio.TryGetProperty("format", out JsonElement f) && f.ValueKind != JsonValueKind.Null)
             {

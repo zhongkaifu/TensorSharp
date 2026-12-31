@@ -43,6 +43,7 @@ public sealed class StudioHostTests : IAsyncLifetime
     [InlineData("", "", false)]
     [InlineData("1", "https://evil.example", false)]
     [InlineData("1", "http://localhost:8001", false)]
+    [InlineData("1", "https://localhost:8000", false)]
     [InlineData("1", "http://localhost:8000", true)]
     [InlineData("1", "", true)]
     public void WritesRequireCustomHeaderAndMatchingOrigin(string marker, string origin, bool expected) =>

@@ -238,7 +238,7 @@ namespace TensorSharp.Server.Realtime
             if (!_model.ReadsAhead || _active != null || _waiting.Count > 0 || _turn?.Draft != null || _options.TranscribesOnly) return;
             ForgetOldTurns(null);
             RealtimeReplyRequest conversation = RequestFor(s_plain, _entries.Where(entry => !entry.Hidden));
-            string now = string.Join('\n', conversation.History.Select(message => $"{message.Role} {message.AudioPaths?[0]} {message.Content}")
+            string now = string.Join('\n', conversation.History.Select(message => $"{message.Role} {message.AudioPaths?[0]} {string.Join(' ', message.ImagePaths ?? new())} {message.Content}")
                 .Append(conversation.Language)
                 .Concat(conversation.Tools?.Select(tool => $"{JsonSerializer.Serialize(tool)} {tool.ParametersSchemaJson}") ?? Array.Empty<string>()));
             if (now == _read) return;

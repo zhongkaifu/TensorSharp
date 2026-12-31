@@ -554,7 +554,63 @@ namespace TensorSharp.Chat
                 available = reason == null,
                 voices = reason == null ? speaker.SpeechVoices : (IReadOnlyList<string>)Array.Empty<string>(),
                 reason,
+                // Voices made from recordings: whether one can be made now, how long the recording is to be, and those that were.
+                cloning = _svc.IsLoaded && _svc.VoiceCloningUnavailableReason == null ? new
+                {
+                    leastSeconds = _svc.VoiceSampleSeconds.Least,
+                    mostSeconds = _svc.VoiceSampleSeconds.Most,
+                    voices = _svc.ClonedVoices.Select(v => v.Name).ToArray(),
+                } : null,
             };
+        }
+
+        /// <summary>
+        /// <c>POST /api/voices</c> (a form: <c>name</c>, <c>consent</c> = <c>true</c> and the file <c>recording</c>) — a voice made from a recording;
+        /// answers <c>{ name, speechOutput }</c>, the latter as in <c>/api/models</c>. 400 <c>{ error }</c> for what cannot be one.
+        /// </summary>
+        public async Task<object> AddVoiceAsync(string name, string consent, WebUiUploadFile recording, CancellationToken cancellationToken)
+        {
+            if (recording == null) throw new WebUiRequestRejectedException(400, new { error = "Send the recording as the form's file 'recording'." });
+            try
+            {
+                await using Stream content = recording.OpenReadStream();
+                ClonedVoice voice = await _svc.AddVoiceAsync(name, consent, recording.FileName, content, cancellationToken).ConfigureAwait(false);
+                return new { name = voice.Name, speechOutput = SpeechOutputCapability() };
+            }
+            catch (Exception ex) when (VoiceFailure(ex) is { } failure)
+            {
+                throw failure;
+            }
+        }
+
+        /// <summary><c>DELETE /api/voices/{name}</c> — forget a voice made from a recording; answers <c>{ speechOutput }</c>, 404 where there is none.</summary>
+        public object RemoveVoice(string name)
+        {
+            try
+            {
+                if (_svc.RemoveVoice(name)) return new { speechOutput = SpeechOutputCapability() };
+            }
+            catch (Exception ex) when (VoiceFailure(ex) is { } failure)
+            {
+                throw failure;
+            }
+            throw new WebUiRequestRejectedException(404, new { error = $"There is no voice called '{name}' that was made from a recording." });
+        }
+
+        /// <summary>Why the voices could not be changed, for the page to show; null for what is no such reason.</summary>
+        private WebUiRequestRejectedException VoiceFailure(Exception ex)
+        {
+            if (TensorSharp.Runtime.Scheduling.DeviceMemoryRefusal.TryDescribe(ex, out string refusal))
+                return new WebUiRequestRejectedException(507, new { error = refusal });
+            int status = ex switch
+            {
+                ArgumentException or NotSupportedException => 400,
+                ModelUnloadedException => 503,
+                InvalidOperationException or IOException or UnauthorizedAccessException => 500,
+                _ => 0,
+            };
+            if (status == 500) _loggerFactory.CreateLogger("TensorSharp.Server.WebUI.Voices").LogError(ex, "The voices could not be changed");
+            return status == 0 ? null : new WebUiRequestRejectedException(status, new { error = ex.Message });
         }
 
         /// <summary>

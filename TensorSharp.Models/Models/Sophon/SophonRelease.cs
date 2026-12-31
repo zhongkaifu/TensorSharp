@@ -44,6 +44,7 @@ namespace TensorSharp.Models.Sophon
             TurnQuestionLanguage = "zh",
             System = _ => SophonPrompts.SystemV2,
             Assistant = SophonPrompts.AssistantV2,
+            WriteDown = SophonPrompts.WriteDownV2,
             // The voices are rows of the talker's codes, trained for the release. (It has two more, which its server does not offer: they
             // come out garbled.)
             Voices = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["chelsie"] = 3067, ["chelsie_en"] = 3067, ["chelsie_zh"] = 3068 },
@@ -78,6 +79,10 @@ namespace TensorSharp.Models.Sophon
         internal string Assistant { get; private init; }
 
         internal Func<string, string> LanguageChange { get; private init; } = _ => null;
+
+        /// <summary>The system prompt under which the thinker writes down a clip instead of answering it, or null: a quarter of the words it
+        /// writes are not the speaker's (the 4B's).</summary>
+        internal string WriteDown { get; private init; }
 
         /// <summary>The voices that are rows of the talker's table of codes; none for a release that ships them as files.</summary>
         internal IReadOnlyDictionary<string, int> Voices { get; private init; } = new Dictionary<string, int>();

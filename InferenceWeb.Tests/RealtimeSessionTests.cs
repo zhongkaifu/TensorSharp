@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System.Text.Json;
+using System.Text;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Runtime;
@@ -1355,6 +1356,70 @@ public sealed class RealtimeSessionTests
         Assert.Equal(new[] { "user <1.0s>: What is it?" }, (await talk.Model.NextReply()).Heard);
     }
 
+    private static RealtimeItem Shown(byte[] picture, string id, string words = null, string role = "user")
+    {
+        var content = new List<RealtimeContent> { new(RealtimeContentKind.InputImage) { Image = picture, ImageType = "image/png" } };
+        if (words != null) content.Add(new RealtimeContent(RealtimeContentKind.InputText) { Text = words });
+        return new RealtimeItem { Id = id, Role = role, Content = content.ToArray() };
+    }
+
+    /// <summary>A picture is read when it comes, and seen with what the user says next: spoken, typed or in the same message.</summary>
+    [Fact]
+    public async Task APictureIsSeenWithWhatTheUserSaysNext()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { Sees = true, ReadsAhead = true });
+        byte[] picture = RealtimeTalk.Picture(64, 48);
+        Assert.Empty(await talk.Model.NextReadAhead());
+        talk.Session.CreateItem(Shown(picture, "one"));
+        Assert.Equal(new[] { "user [64x48]" }, await talk.Model.NextReadAhead());
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Equal(new[] { "user [64x48] <1.1s>" }, reply.Heard);
+        reply.Say("A cat.").End();
+        await talk.Next<RealtimeResponseDone>();
+        Assert.Equal(new[] { "user [64x48] <1.1s>", "assistant: A cat." }, await talk.Model.NextReadAhead());
+
+        talk.Session.CreateItem(Shown(RealtimeTalk.Picture(40, 40), "two"));
+        talk.Session.CreateItem(Shown(RealtimeTalk.Picture(50, 40), "three"));
+        talk.Session.CreateItem(Typed("And these?", "four"));
+        talk.Session.CreateItem(Shown(RealtimeTalk.Picture(60, 40), "five", "And this?"));
+        talk.Session.CreateItem(Shown(RealtimeTalk.Picture(70, 40), "six"));
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "user [64x48] <1.1s>", "assistant: A cat.", "user [40x40] [50x40]: And these?", "user [60x40]: And this?", "user [70x40]" },
+            (await talk.Model.NextReply()).Heard);
+
+        talk.Session.RetrieveItem("one");
+        RealtimeContent back = (await talk.Next<RealtimeItemRetrieved>()).Read().Content.Single();
+        Assert.Equal((RealtimeContentKind.InputImage, "image/png"), (back.Kind, back.ImageType));
+        Assert.Equal(picture, back.Image);
+        Assert.All(talk.Told.OfType<RealtimeItemAdded>().SelectMany(e => e.Item.Content), part => Assert.Null(part.Image));
+    }
+
+    /// <summary>A picture that the model cannot see is refused when it comes: every reply after it would fail.</summary>
+    [Fact]
+    public async Task APictureThatCannotBeSeenIsRefused()
+    {
+        byte[] whole = RealtimeTalk.Picture(64, 48);
+        await using (var blind = new RealtimeTalk(Manual))
+        {
+            blind.Session.CreateItem(Shown(whole, "one"));
+            Assert.Contains("does not see", (await blind.Next<RealtimeError>()).Message);
+        }
+
+        await using var talk = new RealtimeTalk(Manual, new ScriptedRealtimeModel { Sees = true });
+        talk.Session.CreateItem(Typed("Look.", "typed"));
+        foreach (byte[] broken in new[] { Array.Empty<byte>(), Encoding.ASCII.GetBytes("no picture"), whole[..(whole.Length / 2)], RealtimeTalk.Picture(64, 31) })
+        {
+            talk.Session.CreateItem(Shown(broken, "broken"));
+            RealtimeError refused = await talk.Next<RealtimeError>();
+            Assert.Equal(("invalid_value", "item.content"), (refused.Code, refused.Param));
+        }
+        talk.Session.CreateItem(Shown(whole, "broken"));
+        talk.Session.CreateResponse(null);
+        Assert.Equal(new[] { "user: Look.", "user [64x48]" }, (await talk.Model.NextReply()).Heard);
+    }
+
     /// <summary>The sound of an item is read when the client is told of it, one at a time, however often it asks; and once the session
     /// is over there is none.</summary>
     [Fact]
@@ -1435,6 +1500,52 @@ public sealed class RealtimeSessionTests
             reply.Say("Yes.").End();
             await whole.Next<RealtimeResponseDone>();
         }
+    }
+
+    /// <summary>Pictures shown without a word are no turns: they stay as long as what the user said about them.</summary>
+    [Fact]
+    public async Task PicturesLeaveTheModelsViewWithTheTurnTheyWereShownFor()
+    {
+        await using RealtimeTalk talk = Seeing();
+        for (int i = 1; i <= 5; i++)
+        {
+            talk.Session.CreateItem(Shown(RealtimeTalk.Picture(40 + i, 40), null));
+            talk.Session.CreateItem(Shown(RealtimeTalk.Picture(40 + i, 41), null));
+            talk.Session.CreateItem(Typed($"Question {i}"));
+            // Three turns at most, this one among them, and in the fourth's place two.
+            int seen = new[] { 1, 2, 3, 2, 3 }[i - 1];
+            Assert.Equal(Enumerable.Range(i + 1 - seen, seen).Select(n => $"user [{40 + n}x40] [{40 + n}x41]: Question {n}"), await Questions(talk));
+        }
+    }
+
+    [Fact]
+    public async Task PicturesWithoutQuestionsLeaveTheModelsViewToo()
+    {
+        await using RealtimeTalk talk = Seeing();
+        for (int i = 1; i <= 5; i++)
+        {
+            // Each is a turn once it was answered.
+            talk.Session.CreateItem(Shown(RealtimeTalk.Picture(40 + i, 40), null));
+            Assert.Equal(new[] { 1, 2, 3, 4, 3 }[i - 1], (await Questions(talk)).Length);
+        }
+
+        // One every second: the last four are for the question, and each before them counts as a turn.
+        await using RealtimeTalk film = Seeing();
+        for (int i = 1; i <= 40; i++) film.Session.CreateItem(Shown(RealtimeTalk.Picture(40 + i, 40), null));
+        film.Session.CreateItem(Typed("What was that?"));
+        Assert.Equal(new[] { "user [76x40] [77x40] [78x40] [79x40] [80x40]: What was that?" }, await Questions(film));
+    }
+
+    private static RealtimeTalk Seeing() => new(Manual, new ScriptedRealtimeModel { TurnPolicy = ScriptedRealtimeModel.Judge, Sees = true });
+
+    /// <summary>What of the user's the model sees when it is asked to reply, which it does.</summary>
+    private static async Task<string[]> Questions(RealtimeTalk talk)
+    {
+        talk.Session.CreateResponse(null);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Yes.").End();
+        await talk.Next<RealtimeResponseDone>();
+        return reply.Heard.Where(line => line.StartsWith("user", StringComparison.Ordinal)).ToArray();
     }
 
     [Theory]

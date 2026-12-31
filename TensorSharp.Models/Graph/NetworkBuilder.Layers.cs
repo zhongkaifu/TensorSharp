@@ -178,6 +178,10 @@ namespace TensorSharp.Models.Graph
         public NetValue Tanh(NetValue x) => Unary(GraphOp.Tanh, x);
         public NetValue Relu(NetValue x) => Unary(GraphOp.Relu, x);
         public NetValue Exp(NetValue x) => Unary(GraphOp.Exp, x);
+        public NetValue Sqrt(NetValue x) => Unary(GraphOp.Sqrt, x);
+
+        /// <summary>The softmax of each row (ne0).</summary>
+        public NetValue SoftMax(NetValue x) => Emit(GraphOp.SoftMaxExt, Cont(x), x.Ne0, x.Ne1, x.Ne2, x.Ne3, default, stackalloc[] { 1f, 0f });
 
         /// <summary>The Snake activation, x + <paramref name="inverseBeta"/> * sin(<paramref name="alpha"/> x)^2, the parameters (of one
         /// shape) repeated over <paramref name="x"/>: [C] for rows of channels [C, T] (GraphOp.Snake).</summary>

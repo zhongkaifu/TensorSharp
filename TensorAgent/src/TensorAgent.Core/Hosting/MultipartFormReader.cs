@@ -118,7 +118,7 @@ public static class MultipartFormReader
                     string temp = Path.Combine(spoolDirectory, "upload-" + Guid.NewGuid().ToString("N") + ".part");
                     currentTemp = temp;
                     long length;
-                    await using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
+                    await using (var fs = new FileStream(temp, SpoolOptions()))
                     {
                         await reader.CopyUntilAsync(delimiter, fs, ct).ConfigureAwait(false);
                         length = fs.Length;
@@ -145,6 +145,17 @@ public static class MultipartFormReader
             }
             throw;
         }
+    }
+
+    /// <summary>The temp folder may be everyone's; what is sent, a recording of somebody's voice for one, is this user's alone.</summary>
+    private static FileStreamOptions SpoolOptions()
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 1 << 16, Options = FileOptions.Asynchronous,
+        };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return options;
     }
 
     private static string? GetBoundary(string contentType)

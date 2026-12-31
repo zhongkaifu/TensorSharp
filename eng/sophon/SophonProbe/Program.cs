@@ -40,6 +40,13 @@
 //   hear   MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]
 //                                        a model that writes down what it hears (LFM3-Omni): the likeliest words in each clip, whose
 //                                        language is not told, what it writes without asking for one, and the times of both
+//   voice  EAR BACKEND OUTDIR WAV... [--reps N]
+//                                        the voice in each recording, as the talker takes it: the features and the
+//                                        vector, as OUTDIR/NAME.voicemel.f32 and NAME.voice.f32, with the times; against `reference.py
+//                                        voice`'s where OUTDIR has them (NAME.voicemel.npy, NAME.voice.npy)
+//   picture EAR BACKEND OUTDIR IMAGE... [--reps N]
+//                                        each picture's rows as the thinker of Sophon-Realtime v2 takes them, as OUTDIR/NAME.seen.f32, with
+//                                        the times; against `reference.py picture`'s where OUTDIR has them (NAME.pixels.npy, NAME.seen.npy)
 // BACKEND: ggml_metal | ggml_cpu | cpu | mlx | ggml_cuda | ggml_vulkan | cuda
 using System.Diagnostics;
 using System.Globalization;
@@ -56,6 +63,8 @@ using TensorSharp.Server;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length < 1) return Usage();
+// Metal's device asserts at the program's end that none of its buffers is left, and ggml keeps some to use again.
+AppDomain.CurrentDomain.ProcessExit += (_, _) => { if (TensorSharp.GGML.GgmlBasicOps.IsNativeLibraryLoaded) TensorSharp.GGML.GgmlBasicOps.Shutdown(); };
 switch (args[0])
 {
     case "ear" when args.Length >= 5:
@@ -74,6 +83,10 @@ switch (args[0])
         return Context(args[1], args[2], args[3], args[4], args[5], args.Skip(6).ToArray());
     case "hear" when args.Length >= 5:
         return Hear(args[1], args[2], args[3], args.Skip(4).ToArray());
+    case "picture" when args.Length >= 5:
+        return Picture(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
+    case "voice" when args.Length >= 5:
+        return Voice(args[1], Backend(args[2]), args[3], args.Skip(4).ToArray());
     default:
         return Usage();
 }
@@ -93,7 +106,8 @@ static int Usage()
         "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]\n" +
         "       SophonProbe turns THINKER EAR BACKEND REF.json WAVDIR [--reps N]\n" +
         "       SophonProbe context THINKER EAR BACKEND CONTEXTS.json CLIPDIR [--only NAME,...] [--new N] [--force REF.json] [--out OUT.json]\n" +
-        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]");
+        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]\n" +
+        "       SophonProbe voice EAR BACKEND OUTDIR WAV... [--reps N]\n       SophonProbe picture EAR BACKEND OUTDIR IMAGE... [--reps N]");
     return 2;
 }
 
@@ -188,6 +202,80 @@ static int Ear(string earPath, BackendType backend, string outDir, string[] wavs
             (reps > 0 ? $"mel {melTimes[reps / 2]:F1} ms, encode median {times[reps / 2]:F1} ms (min {times[0]:F1}, max {times[^1]:F1})" : ""));
     }
     ear.Dispose();
+    session.Release();
+    return 0;
+}
+
+static int Picture(string earPath, BackendType backend, string outDir, string[] images)
+{
+    int reps = Option(ref images, "--reps", 3);
+    Directory.CreateDirectory(outDir);
+    BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
+    SophonCompanion companion = SophonCompanion.Locate(earPath);
+    var load = Stopwatch.StartNew();
+    QwenVLVisionTower tower = companion.PicturesPath == null ? throw new FileNotFoundException("no vision/visual.safetensors beside the ear")
+        : QwenVLVisionTower.FromView(companion.OpenPictures(), session.Allocator, backend);
+    Console.WriteLine($"picture encoder loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
+    var processor = new Qwen35ImageProcessor(tower.PatchSize, tower.SpatialMergeSize);
+    foreach (string image in images)
+    {
+        string name = Path.GetFileNameWithoutExtension(image), at = Path.Combine(outDir, name);
+        (float[] pixels, int height, int width) = processor.ProcessImage(image);
+        float[] rows;
+        using (Tensor seen = tower.Encode(pixels, height, width)) rows = seen.GetElementsAsFloat((int)seen.ElementCount());
+        WriteFloats(at + ".seen.f32", rows);
+        var times = new List<double>();
+        for (int i = 0; i < reps; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            using Tensor seen = tower.Encode(pixels, height, width);
+            seen.GetElementsAsFloat(1);
+            times.Add(sw.Elapsed.TotalMilliseconds);
+        }
+        string against = "";
+        if (File.Exists(at + ".seen.npy"))
+        {
+            against = $"; pixels {Against(ReadNpy<float>(at + ".pixels.npy", "<f4"), pixels)}; rows {Against(ReadNpy<float>(at + ".seen.npy", "<f4"), rows)}";
+        }
+        Console.WriteLine($"{name}: {width}x{height}, {rows.Length / tower.ProjectionDim} rows, {Median(times)}{against}");
+    }
+    tower.Dispose();
+    session.Release();
+    return 0;
+}
+
+static int Voice(string earPath, BackendType backend, string outDir, string[] wavs)
+{
+    int reps = Option(ref wavs, "--reps", 3);
+    Directory.CreateDirectory(outDir);
+    BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(backend));
+    using GgufFile file = SophonCompanion.Locate(earPath).OpenTalker();
+    var load = Stopwatch.StartNew();
+    SophonVoiceEncoder encoder = SophonVoiceEncoder.Load(file, session.Allocator, backend);
+    Console.WriteLine($"voice encoder loaded in {load.Elapsed.TotalMilliseconds:F0} ms");
+    foreach (string wav in wavs)
+    {
+        string name = Path.GetFileNameWithoutExtension(wav), at = Path.Combine(outDir, name);
+        float[] samples = Lfm3AudioPreprocessor.ToMono(AudioIO.Decode(wav), SophonVoiceEncoder.SampleRate);
+        samples = samples[..Math.Min(samples.Length, (int)(SophonRealtime.MostSampleSeconds * SophonVoiceEncoder.SampleRate))];
+        float[] mel = SophonVoiceEncoder.Features(samples, out int frames), voice = encoder.Encode(samples);
+        WriteFloats(at + ".voicemel.f32", mel);
+        WriteFloats(at + ".voice.f32", voice);
+        var times = new List<double>();
+        for (int i = 0; i < reps; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            encoder.Encode(samples);
+            times.Add(sw.Elapsed.TotalMilliseconds);
+        }
+        string against = "";
+        if (File.Exists(at + ".voice.npy"))
+        {
+            against = $"; features {Against(ReadNpy<float>(at + ".voicemel.npy", "<f4"), mel)}; voice {Against(ReadNpy<float>(at + ".voice.npy", "<f4"), voice)}";
+        }
+        Console.WriteLine($"{name}: {samples.Length} samples, {frames} frames, {Median(times)}{against}");
+    }
+    encoder.Dispose();
     session.Release();
     return 0;
 }

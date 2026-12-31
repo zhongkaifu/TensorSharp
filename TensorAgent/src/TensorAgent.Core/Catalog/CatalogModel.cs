@@ -45,7 +45,8 @@ public enum CatalogFileRole
     /// <summary>A diffusion model's text encoder weights, in the format its family
     /// requires (GGUF or safetensors).</summary>
     TextEncoder,
-    /// <summary>Qwen-Image-2.1 vision mmproj (image-grounded conditioning; required for editing).</summary>
+    /// <summary>A vision encoder beside another file that leads: Qwen-Image-2.1's mmproj (image-grounded conditioning; required for
+    /// editing), Sophon-Realtime v2's picture encoder, which the engine finds beside the ear.</summary>
     VisionProjector,
     /// <summary>A diffusion model's image or video VAE safetensors.</summary>
     Vae,

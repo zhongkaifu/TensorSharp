@@ -127,6 +127,12 @@ namespace TensorSharp.Models
                 blockGeluErf: false, qwenImage21Companion: false, executor);
         }
 
+        /// <summary>Qwen 3.5's tower from a file under the names of its projector's that is not one by itself (Sophon-Realtime v2 ships its picture
+        /// encoder in safetensors): <paramref name="gguf"/> becomes the tower's to close.</summary>
+        internal static QwenVLVisionTower FromView(GgufFile gguf, IAllocator allocator, BackendType backend, IGraphExecutor executor = null)
+            => new(gguf, ownsFile: true, miniMaxH3: false, glmOcr: null, allocator, backend, mergerGeluErf: false, blockGeluErf: false,
+                qwenImage21Companion: false, executor);
+
         private static GgufFile OpenMmproj(string mmProjPath)
         {
             ArgumentException.ThrowIfNullOrEmpty(mmProjPath);
@@ -194,8 +200,13 @@ namespace TensorSharp.Models
                 if (miniMaxH3) LoadMiniMaxH3Weights(gguf);
                 else if (_glmOcr) LoadGlmOcrWeights(gguf);
                 else
-                    Weights.LoadGguf(gguf, n => (n.StartsWith("v.", StringComparison.Ordinal) && n != PositionTable)
+                {
+                    // (A projector file has the patch kernel's two temporal slices, a checkpoint the whole.)
+                    bool wholeKernel = gguf.Tensors.TryGetValue(PatchKernel, out GgufTensorInfo kernel) && kernel.Shape.Length == 5;
+                    Weights.LoadGguf(gguf, n => (n.StartsWith("v.", StringComparison.Ordinal) && n != PositionTable && !(wholeKernel && n == PatchKernel))
                         || n.StartsWith("mm.", StringComparison.Ordinal));
+                    if (wholeKernel) AddPatchSlices(gguf, PatchKernel);
+                }
                 _deepStackBlocks = _glmOcr ? ValidateGlmOcrWeights(out _hasPatchBias) : ValidateWeights(out _hasPatchBias);
                 AddPatchKernels();
                 // Layer norms in one pass on the tensor executors (their norm kernel with the weight and bias): composed, they
@@ -487,8 +498,16 @@ namespace TensorSharp.Models
                     Load(h + "linear_fc2." + end, v + "fc2." + end);
                 }
             Load("patch_embed.proj.bias", PatchBias);
-            // [C_out][C_in][T][P][P] -> slice t's [C_out][C_in][P][P].
-            GgufTensorInfo kernel = gguf.Tensors[p + "patch_embed.proj.weight"];
+            AddPatchSlices(gguf, p + "patch_embed.proj.weight");
+        }
+
+        /// <summary>The Conv3d patch kernel <paramref name="name"/> as its two temporal slices: [C_out][C_in][T][P][P] -> slice t's
+        /// [C_out][C_in][P][P].</summary>
+        private void AddPatchSlices(GgufFile gguf, string name)
+        {
+            GgufTensorInfo kernel = gguf.Tensors[name];
+            if (kernel.NumElements != 2L * 3 * PatchSize * PatchSize * EmbeddingLength)
+                throw new NotSupportedException($"qwen-vl vision: '{name}' is [{string.Join(", ", kernel.Shape)}], not a kernel over two frames of {PatchSize} x {PatchSize}");
             var conv = new float[kernel.NumElements];
             if (kernel.Type == GgmlTensorType.F32) gguf.ReadTensorDataToFloat32(kernel, conv, conv.LongLength);
             else NativeDequant.DequantizeToFloat32((int)kernel.Type, gguf.ReadTensorData(kernel), 0, conv, 0, conv.LongLength);

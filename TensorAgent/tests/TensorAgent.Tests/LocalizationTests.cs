@@ -815,6 +815,7 @@ public sealed class LocalizationTests : IDisposable
                 .Concat(SourceFiles(Path.Combine(Repo, "TensorAgent", "src", "TensorAgent.Maui"), "*.cs", "*.js", "*.html"))
                 .Append(Path.Combine(Repo, "TensorSharp.Chat", "WebUi", "mask-editor.js"))
                 .Append(Path.Combine(Repo, "TensorSharp.Chat", "WebUi", "studio.js"))
+                .Append(Path.Combine(Repo, "TensorSharp.Chat", "WebUi", "voice.js"))
             : SourceFiles(Path.Combine(Repo, "TensorAgent", "src", "TensorAgent.Sharing"), "*.cs")
                 .Concat(SourceFiles(Path.Combine(Repo, "TensorAgent", "src", "TensorAgent.ShareExtension"), "*.cs"));
 

@@ -100,6 +100,7 @@ public sealed class MultipartFormReaderTests
         Assert.Equal("image/jpeg", file.ContentType);
         Assert.Equal(photo.Length, file.Length);
         Assert.Equal(photo, await File.ReadAllBytesAsync(file.TempPath));
+        if (!OperatingSystem.IsWindows()) Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file.TempPath));
     }
 
     /// <summary>

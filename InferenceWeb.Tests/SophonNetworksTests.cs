@@ -19,7 +19,7 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// Sophon-Realtime's networks on toy files (<see cref="SophonSyntheticCompanion"/>) on every executor: the ear, the talker's
-/// text rows, the code predictor and the codec, each held to what does not depend on the executor - a clip's first attention
+/// text rows, the code predictor, the codec and the encoder of voices, each held to what does not depend on the executor - a clip's first attention
 /// block does not see what follows it, a reply's codes do not depend on the replies beside it, a stream's samples not on how
 /// its frames are cut - and to the managed CPU's values. (The published weights are compared with the project's own code by
 /// eng/sophon.)
@@ -35,7 +35,7 @@ public sealed class SophonNetworksTests : IClassFixture<SophonSyntheticCompanion
         _output = output;
     }
 
-    public static TheoryData<string> Networks => new() { "ear", "text rows", "predictor", "codec" };
+    public static TheoryData<string> Networks => new() { "ear", "text rows", "predictor", "codec", "voice" };
 
     [Theory]
     [MemberData(nameof(Networks))]
@@ -93,6 +93,7 @@ public sealed class SophonNetworksTests : IClassFixture<SophonSyntheticCompanion
             "text rows" => TextRows(context, companion, tolerance),
             "predictor" => Predictor(context, companion, tolerance),
             "codec" => Codec(context, companion, tolerance),
+            "voice" => Voice(context, companion, tolerance),
             _ => throw new ArgumentOutOfRangeException(nameof(network)),
         };
     }
@@ -195,6 +196,81 @@ public sealed class SophonNetworksTests : IClassFixture<SophonSyntheticCompanion
 
         double[] Product(float[] w, float[] bias, double[] x)
             => Enumerable.Range(0, width).Select(r => bias[r] + Enumerable.Range(0, width).Sum(k => w[r * width + k] * x[k])).ToArray();
+    }
+
+    /// <summary>The vector of a voice, by its definition: each layer over double-precision maps [channels][frames], one after the other.</summary>
+    private float[] Voice(LaneContext c, SophonCompanion companion, double tolerance)
+    {
+        using GgufFile file = companion.OpenTalker();
+        Assert.True(SophonVoiceEncoder.IsIn(file));
+        using SophonVoiceEncoder encoder = SophonVoiceEncoder.Load(file, c.Allocator, c.Backend, c.Lane == Lane.Reference ? c.Graph.Executor : null);
+        float[] clip = SophonSyntheticCompanion.Clip(1.3, seed: 3, SophonVoiceEncoder.SampleRate);
+        float[] voice = encoder.Encode(clip), brief = encoder.Encode(clip.AsSpan(0, SophonVoiceEncoder.LeastSamples));
+        Assert.Throws<ArgumentException>(() => encoder.Encode(clip.AsSpan(0, SophonVoiceEncoder.LeastSamples - 1)));
+        // (Twice the same: what the first call returned is not the second's.)
+        Assert.NotEqual(voice, brief);
+        Assert.Equal(voice, encoder.Encode(clip));
+
+        float[] mel = SophonVoiceEncoder.Features(clip, out int frames);
+        Assert.Equal(clip.Length / 256, frames);
+        double[][] x = Enumerable.Range(0, 128).Select(m => Enumerable.Range(0, frames).Select(f => (double)mel[f * 128 + m]).ToArray()).ToArray();
+        x = Relu(Conv(x, "blocks.0.conv", 1));
+        var blocks = new List<double[]>();
+        for (int b = 1; b <= 3; b++)
+        {
+            string p = $"blocks.{b}.";
+            double[][] h = Relu(Conv(x, p + "tdnn1.conv", 1)), last = null;
+            int part = h.Length / 8;
+            var parts = new List<double[]>(h[..part]);
+            for (int i = 1; i < 8; i++)
+            {
+                double[][] into = h[(i * part)..((i + 1) * part)];
+                if (last != null) into = into.Zip(last, (a, l) => a.Zip(l, (u, v) => u + v).ToArray()).ToArray();
+                parts.AddRange(last = Relu(Conv(into, $"{p}res2net_block.blocks.{i - 1}.conv", b + 1)));
+            }
+            h = Relu(Conv(parts.ToArray(), p + "tdnn2.conv", 1));
+            double[][] gate = Conv(Relu(Conv(h.Select(row => new[] { row.Average() }).ToArray(), p + "se_block.conv1", 1)), p + "se_block.conv2", 1);
+            x = h.Select((row, i) => row.Select((v, f) => v / (1 + Math.Exp(-gate[i][0])) + x[i][f]).ToArray()).ToArray();
+            blocks.AddRange(x);
+        }
+        x = Relu(Conv(blocks.ToArray(), "mfa.conv", 1));
+        double[][] even = x.Select(row => row.Select(_ => 1.0 / frames).ToArray()).ToArray(), about = Statistics(x, even);
+        double[][] beside = x.Concat(about.Select(row => Enumerable.Repeat(row[0], frames).ToArray())).ToArray();
+        double[][] weights = Conv(Relu(Conv(beside, "asp.tdnn.conv", 1)).Select(row => row.Select(Math.Tanh).ToArray()).ToArray(), "asp.conv", 1).Select(row =>
+        {
+            double sum = row.Sum(Math.Exp);
+            return row.Select(v => Math.Exp(v) / sum).ToArray();
+        }).ToArray();
+        AssertSame("the voice by its definition", Conv(Statistics(x, weights), "fc", 1).Select(row => (float)row[0]).ToArray(), voice, Math.Max(tolerance, 1e-3));
+        return voice.Concat(brief).ToArray();
+
+        double[][] Conv(double[][] input, string name, int dilation)
+        {
+            float[] w = SophonCompanion.ReadValues(file, $"speaker_encoder.{name}.weight", out long[] ne);
+            float[] bias = SophonCompanion.ReadValues(file, $"speaker_encoder.{name}.bias", out _);
+            (int taps, int from, int to, int length) = ((int)ne[0], (int)ne[1], (int)ne[2], input[0].Length);
+            Assert.Equal(from, input.Length);
+            return Enumerable.Range(0, to).Select(o => Enumerable.Range(0, length).Select(f =>
+            {
+                double sum = bias[o];
+                for (int k = 0; k < taps; k++)
+                {
+                    int at = Math.Abs(f + (k - taps / 2) * dilation);
+                    if (at >= length) at = 2 * (length - 1) - at;
+                    for (int i = 0; i < from; i++) sum += w[(o * from + i) * taps + k] * input[i][at];
+                }
+                return sum;
+            }).ToArray()).ToArray();
+        }
+
+        static double[][] Relu(double[][] map) => map.Select(row => row.Select(v => Math.Max(v, 0)).ToArray()).ToArray();
+
+        static double[][] Statistics(double[][] map, double[][] weights)
+        {
+            double[] mean = map.Select((row, i) => row.Select((v, f) => v * weights[i][f]).Sum()).ToArray();
+            return mean.Concat(map.Select((row, i) => Math.Sqrt(Math.Max(row.Select((v, f) => weights[i][f] * (v - mean[i]) * (v - mean[i])).Sum(), 1e-12))))
+                .Select(v => new[] { v }).ToArray();
+        }
     }
 
     private float[] Predictor(LaneContext c, SophonCompanion companion, double tolerance)

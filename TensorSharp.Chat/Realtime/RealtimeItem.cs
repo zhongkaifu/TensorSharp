@@ -59,6 +59,7 @@ namespace TensorSharp.Server.Realtime
     {
         InputText,
         InputAudio,
+        InputImage,
         OutputText,
         OutputAudio,
     }
@@ -71,5 +72,11 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>An audio part's sound in the session's encoding, where the client sent it or asked for it; else null.</summary>
         public byte[]? Audio { get; init; }
+
+        /// <summary>A picture's file, where the client sent it or asked for it; else null.</summary>
+        public byte[]? Image { get; init; }
+
+        /// <summary>What the client calls the picture's type ("image/png").</summary>
+        public string? ImageType { get; init; }
     }
 }

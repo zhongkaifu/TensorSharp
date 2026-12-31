@@ -12,6 +12,7 @@
     this.tagName = String(tag || 'div').toUpperCase();
     this.children = [];
     this.attrs = {};
+    this.dataset = {};
     this.handlers = {};
     this.parentNode = null;
     this._class = '';
@@ -65,6 +66,7 @@
     this.children.push(child);
     return child;
   };
+  Element.prototype.append = function () { Array.prototype.forEach.call(arguments, this.appendChild, this); };
   Element.prototype.insertBefore = function (child, before) {
     var at = this.children.indexOf(before);
     child.parentNode = this;
