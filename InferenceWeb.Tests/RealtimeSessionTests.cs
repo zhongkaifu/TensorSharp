@@ -40,6 +40,48 @@ public sealed class RealtimeSessionTests
 
     private static string TextOf(RealtimeResponse response) => response.Output.Single(item => item.Kind == RealtimeItemKind.Message).Content.Single().Text;
 
+    // ================================================================ what stays on the disk
+
+    /// <summary>The clips of a call go with it, and where its host was killed, when a host starts the next time. Not those of a host that is running, whatever its version.</summary>
+    [Fact]
+    public async Task WhatWasSaidDoesNotStayOnTheDisk()
+    {
+        static string Left(string owner, int days = 0)
+        {
+            string directory = Directory.CreateTempSubdirectory("tensorsharp-realtime-").FullName;
+            File.WriteAllText(Path.Combine(directory, "1.wav"), "a word");
+            if (owner != null) File.WriteAllText(Path.Combine(directory, ".owner"), owner);
+            Directory.SetLastWriteTimeUtc(directory, DateTime.UtcNow.AddDays(-days));
+            return directory;
+        }
+        static HashSet<string> Directories() => Directory.GetDirectories(Path.GetTempPath(), "tensorsharp-realtime-*").ToHashSet();
+
+        string killed = Left(owner: $"{Environment.ProcessId}\n{DateTime.UtcNow.AddDays(-3).Ticks}\n"), old = Left(owner: null, days: 2), young = Left(owner: null);
+        try
+        {
+            HashSet<string> before = Directories();
+            string running;
+            await using (var talk = new RealtimeTalk())
+            {
+                await talk.Pause(0.5);
+                await talk.Speak(1.0);
+                await talk.Pause(0.7);
+                await talk.Model.NextReply();
+                running = Assert.Single(Directories().Except(before), directory => File.Exists(Path.Combine(directory, "1.wav")));
+                TensorSharp.Server.Realtime.RealtimeSession.SweepOrphans(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+                Assert.True(File.Exists(Path.Combine(running, "1.wav")));
+            }
+            Assert.False(Directory.Exists(running));
+            Assert.False(Directory.Exists(killed));
+            Assert.False(Directory.Exists(old));
+            Assert.True(Directory.Exists(young));
+        }
+        finally
+        {
+            foreach (string directory in new[] { killed, old, young }) if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
     // ================================================================ a turn and its answer
 
     [Fact]

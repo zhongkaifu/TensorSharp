@@ -8,7 +8,10 @@ using System;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TensorSharp.Server.ProtocolAdapters;
+using TensorSharp.Server.Realtime;
 
 namespace TensorSharp.Server.Endpoints;
 
@@ -20,8 +23,10 @@ public static class RealtimeEndpoints
     public static IApplicationBuilder UseRealtimeWebSockets(this IApplicationBuilder app)
         => app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30), KeepAliveTimeout = TimeSpan.FromSeconds(60) });
 
+    /// <summary>Maps the route, and deletes what conversations left that a killed host did not end.</summary>
     public static IEndpointRouteBuilder MapRealtimeEndpoints(this IEndpointRouteBuilder endpoints)
     {
+        RealtimeSession.SweepOrphans(endpoints.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("TensorSharp.Server.Realtime"));
         // Any method: a WebSocket is a GET over HTTP/1.1 and a CONNECT over HTTP/2, and the rest is told what this is.
         endpoints.Map("/v1/realtime", (HttpContext ctx, OpenAIRealtimeAdapter adapter) => adapter.RealtimeAsync(ctx))
             .DisableRequestTimeout();

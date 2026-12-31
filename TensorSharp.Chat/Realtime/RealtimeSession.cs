@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using TensorSharp.AgentHost.Skills;
 using TensorSharp.Models.Audio;
 
 namespace TensorSharp.Server.Realtime
@@ -31,11 +32,12 @@ namespace TensorSharp.Server.Realtime
     internal sealed partial class RealtimeSession : IAsyncDisposable
     {
         private const int Rate = SpeechDetector.SampleRate;
+        private const string DirectoryPrefix = "tensorsharp-realtime-";
 
         private readonly IRealtimeModel _model;
         private readonly ILogger _logger;
         private readonly TimeProvider _time;
-        private readonly string _directory = Directory.CreateTempSubdirectory("tensorsharp-realtime-").FullName;
+        private readonly string _directory = NewDirectory();
         private readonly Channel<Action> _work = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions { SingleReader = true });
         private readonly Channel<RealtimeEvent> _events = Channel.CreateUnbounded<RealtimeEvent>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         private readonly HashSet<Task> _running = new();
@@ -188,6 +190,39 @@ namespace TensorSharp.Server.Realtime
                 {
                     _logger.LogWarning("realtime session {SessionId}: its clips could not be deleted: {Error}", Id, ex.Message);
                 }
+            }
+        }
+
+        private static string NewDirectory()
+        {
+            string directory = Directory.CreateTempSubdirectory(DirectoryPrefix).FullName;
+            WorkspaceOwner.Stamp(directory);
+            return directory;
+        }
+
+        /// <summary>
+        /// Deletes the clips of sessions that did not come to their end: their host was killed, or its user quit it in the middle of a call. What somebody said
+        /// must not stay on the disk for that. For the start of a host; others may be running beside it.
+        /// </summary>
+        public static void SweepOrphans(ILogger logger)
+        {
+            try
+            {
+                foreach (string directory in Directory.EnumerateDirectories(Path.GetTempPath(), DirectoryPrefix + "*"))
+                {
+                    // (One without an owner is about to get it, or belongs to an older version, which may be running.)
+                    if (WorkspaceOwner.IsHeldByALiveProcess(directory)
+                        || !WorkspaceOwner.IsStamped(directory) && Directory.GetLastWriteTimeUtc(directory) > DateTime.UtcNow.AddDays(-1)) continue;
+                    try { Directory.Delete(directory, recursive: true); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        logger.LogDebug("The clips of an earlier conversation ({Directory}) could not be deleted: {Error}", directory, ex.Message);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning("The clips of earlier conversations could not be looked for: {Error}", ex.Message);
             }
         }
 

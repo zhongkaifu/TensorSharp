@@ -8,7 +8,8 @@ the same tools as for a typed message: files and code, [skills](agent_skills.md)
 [browser](playwright_agent.md) or [this computer's programs](computer_use.md). While the agent works you go on talking: ask
 how far it is, change the task, or have it stop. The voice tells you the result, and all of it stands in the chat as text.
 
-Everything runs on the machine that TensorSharp runs on. No sound leaves it, and none is kept.
+Everything runs on the machine that TensorSharp runs on. No sound leaves it, and none is kept: the recordings are deleted
+when the call ends, and where the program was ended before that, when it starts the next time.
 
 ## What it needs
 

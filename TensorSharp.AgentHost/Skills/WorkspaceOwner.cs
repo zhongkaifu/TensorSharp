@@ -69,6 +69,9 @@ namespace TensorSharp.AgentHost.Skills
             }
         }
 
+        /// <summary>Whether any process has recorded itself there.</summary>
+        public static bool IsStamped(string workspaceRoot) => File.Exists(Path.Combine(workspaceRoot, FileName));
+
         /// <summary>
         /// Whether <paramref name="workspaceRoot"/> is owned by a process that is still
         /// running. False for an unreadable, missing or malformed stamp, so anything a

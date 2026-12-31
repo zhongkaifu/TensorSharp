@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="InferenceWeb.Tests" />
+    <InternalsVisibleTo Include="TensorSharp.Chat" />
   </ItemGroup>
   <ItemGroup>
     <!-- One direction only: the agentic layer builds ON the runtime. The runtime

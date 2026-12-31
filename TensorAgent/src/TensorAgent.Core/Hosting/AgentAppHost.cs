@@ -149,6 +149,8 @@ public sealed class AgentAppHost : IDisposable
             Path.Combine(Paths.CacheRoot, "prefix-cache"),
             id => !ModelCatalog.IsRetired(id),
             HostLog);
+        // And what was said in a call during which the app was quit.
+        RealtimeSession.SweepOrphans(HostLog);
         // The downloads belong to the APP, not to the model list: a five-gigabyte
         // transfer must not end because the user went back to the chat. See
         // ModelDownloadManager.
