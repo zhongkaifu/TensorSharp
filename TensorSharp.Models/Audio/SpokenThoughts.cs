@@ -21,9 +21,20 @@ namespace TensorSharp.Models.Audio
         SpokenThoughtPolicy SpokenThought { get; }
     }
 
+    /// <summary>How a model is asked whether there is anything to think about in the user's turn: its reasoning begins with <paramref name="Question"/>, and its next
+    /// token answers.</summary>
+    /// <param name="WorkedOut">What it answers where the user wants something worked out ...</param>
+    /// <param name="Told">... and where they only want to be told something: then nothing that the reply states waits for a thought.</param>
+    /// <param name="Least">The least probability of the former, of both together, that is worth a thought.</param>
+    public sealed record SpokenJudgement(string Question, string WorkedOut, string Told, double Least);
+
     /// <summary>The words, the budgets and the clock of a model's spoken thoughts (<see cref="ISpokenThoughtModel"/>).</summary>
     public sealed record SpokenThoughtPolicy
     {
+        /// <summary>How the model is asked whether a turn has to be thought about, or null: every one is, or in a conversation with functions every one whose reply gives cause
+        /// to.</summary>
+        public SpokenJudgement Judgement { get; init; }
+
         // ---- what the thinking request reads
 
         /// <summary>The system message of the request that thinks: the model's own prompt is for the one that speaks. What a client has told the model of the

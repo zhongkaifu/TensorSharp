@@ -53,7 +53,7 @@ The chat's choices hold for its calls: the skills and MCP servers that are switc
   remove that echo, but not perfectly in every room: use headphones or lower the volume.
 - **It breaks off when somebody else speaks.** It cannot tell voices apart. Switch the microphone off in the bar while you
   talk with others.
-- **It pauses in the middle of an answer.** It thinks before it states a number or a conclusion, and says that it is still
+- **It pauses in the middle of an answer.** It thinks before it states what it has to work out, and says that it is still
   thinking while that takes long. A sum or a date took [6 s on an A40 and 15 s on an M5 Pro](models/sophon-realtime-v2.md#voice-calls),
   and up to 39 s there.
 - **The button is missing.** The loaded model cannot be called.

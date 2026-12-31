@@ -32,6 +32,10 @@ namespace TensorSharp.Models.Sophon
         public static readonly SpokenThoughtPolicy Policy = new()
         {
             Facts = Facts,
+            // (Asked about 230 spoken questions in Chinese and English: at least 0.64 for all but one that had something to work out, whether a penguin can fly if all birds can;
+            // at most 0.51 for all but two that had not, how many days a year has and what day it is.)
+            Judgement = new("What the user wants is either (A) worked out: a sum, a date, a count, a comparison, a puzzle, a question of logic; or (B) told, explained, "
+                + "recommended, done or talked about, from what I know. It is (", WorkedOut: "A", Told: "B", Least: 0.55),
             // (Not the project's, whose thought only hears the turn: of 130 spoken puzzles 121 were right without the words and 127 with them, after
             // two thirds of the thinking; of 60 short sums 57 and 60.)
             Heard = words => $"(What the user said, written down: {words})",

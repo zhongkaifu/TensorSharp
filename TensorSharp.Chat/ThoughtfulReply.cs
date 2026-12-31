@@ -41,10 +41,19 @@ namespace TensorSharp.Server
         private readonly List<int> _tokens = new();
         private readonly List<(int Tokens, int Characters)> _cuts = new() { (0, 0) };
         private readonly StringBuilder _text = new();
-        private volatile bool _whole;
+        private volatile bool _begun, _whole;
         private volatile int _count;
 
         public bool IsWhole => _whole;
+
+        /// <summary>It is known whether there is anything to think about.</summary>
+        public bool IsDecided => _begun || _whole;
+
+        /// <summary>There is not: it was over before it began.</summary>
+        public bool IsNeedless => _whole && !_begun;
+
+        /// <summary>There is something to think about.</summary>
+        public void Begin() => _begun = true;
 
         /// <summary>How many tokens there are.</summary>
         public int Count => _count;
@@ -72,6 +81,7 @@ namespace TensorSharp.Server
             lock (_gate)
             {
                 if (_whole) return;
+                _begun = true;
                 _tokens.Add(token);
                 _count++;
                 if (text.Length == 0) return;
@@ -106,7 +116,7 @@ namespace TensorSharp.Server
     /// <summary>The requests a thoughtful reply is made of.</summary>
     internal interface IThoughtfulWriter
     {
-        /// <summary>Begin to think about the user's turn.</summary>
+        /// <summary>Begin to think about the user's turn, unless the model finds nothing there to think about (<see cref="SpokenThinking.IsNeedless"/>).</summary>
         SpokenThinking Think();
 
         /// <summary>Write how the reply goes on after <paramref name="said"/>, knowing <paramref name="thought"/>, as it comes: to its end, or for as
@@ -243,7 +253,7 @@ namespace TensorSharp.Server
     /// written: the listener waits for it. While the thought goes on, the next one is written only when the listener is about to run out of
     /// speech, so that it knows as much of the thought as it can. What states what only the whole thought can tell is not said: the
     /// reply waits, first in silence for as long as speech is left, then with a few words that buy time, then in silence again. Once the
-    /// thought is whole the rest is written in one go.
+    /// thought is whole the rest is written in one go; so it is where the model has found nothing to think about.
     /// </summary>
     internal sealed partial class ThoughtfulReply
     {
@@ -254,6 +264,9 @@ namespace TensorSharp.Server
 
         /// <summary>However slow the device is, no clause is written earlier than this before it is needed: from too little of the thought.</summary>
         private const double MostLead = 3;
+
+        /// <summary>Whether there is anything to think about is waited for, for at most as long, before the reply says that it thinks.</summary>
+        private const double MostUndecided = 2;
 
         /// <summary>The thinking waits until so much speech is ready, for at most as long: both want the device then, and its prompt takes a while in
         /// which no speech is made.</summary>
@@ -276,6 +289,7 @@ namespace TensorSharp.Server
         private bool _passageIsOpen, _hasAsked, _wouldCall, _answeredAgain;
         private string _asked;
         private int _passageFrom, _openings, _stills;
+        private IReadOnlyList<string> _stillThinking = [];
 
         /// <param name="said">What the reply has said already and goes on from.</param>
         /// <param name="released">Ends once the user's turn is known to be over: only then does anyone hear the reply.</param>
@@ -396,8 +410,9 @@ namespace TensorSharp.Server
                 else if (spoken)
                 {
                     (clause, ended) = await ClauseAsync(thought, Said, _policy.ClauseEnd, _policy.ClauseTokens, cancellationToken).ConfigureAwait(false);
-                    // One that says a whole clause again knows nothing new before its thought does: a listener would hear it again and again.
-                    if (again = !concluded && _policy.ClauseEnd(clause + " ") > 0 && WasSaid(clause))
+                    // One that says a whole clause again knows nothing new before its thought does: a listener would hear it again and again. Nor does one that says of its own
+                    // accord that it is still thinking, as it has read that it did.
+                    if (again = !concluded && (_policy.ClauseEnd(clause + " ") > 0 && WasSaid(clause) || _stillThinking.Any(words => Plain(words) == Plain(clause))))
                     {
                         Unsaid++;
                         clause = "";
@@ -442,8 +457,8 @@ namespace TensorSharp.Server
                 if (!held && concludes)
                 {
                     // It is about to conclude what it has not thought through.
-                    Unsaid++;
                     await QuietlyAsync(cancellationToken).ConfigureAwait(false);
+                    if (!_thinking.IsNeedless) Unsaid++;
                     if (_thinking.IsWhole) continue;
                     // (Time is not bought twice in a row.)
                     clause = boughtTime ? null : await BuyTimeAsync(_thinking.Now, Said + clause, cancellationToken).ConfigureAwait(false);
@@ -483,6 +498,7 @@ namespace TensorSharp.Server
                 if (ends >= 2 && !_thinking.IsWhole && MayEnd()) yield break;
                 // It has said all it knows, and the thought goes on.
                 await QuietlyAsync(cancellationToken).ConfigureAwait(false);
+                if (_thinking.IsNeedless) yield break;
                 if (_thinking.IsWhole)
                 {
                     ends = 2;
@@ -755,6 +771,8 @@ namespace TensorSharp.Server
         /// <summary>Until the listener needs more words soon, or the thought is whole.</summary>
         private async Task UntilNeededAsync(CancellationToken cancellationToken)
         {
+            // (Without anything to think about the reply goes on at once: as one passage.)
+            await UntilAsync(() => _thinking.IsDecided || _voice.SecondsToHear <= Lead, double.PositiveInfinity, cancellationToken).ConfigureAwait(false);
             if (_thinking.IsWhole || _voice.SecondsToHear <= Lead) return;
             // What has been said must last until then: it is spoken to its end.
             EndPassage();
@@ -765,6 +783,7 @@ namespace TensorSharp.Server
         private async Task QuietlyAsync(CancellationToken cancellationToken)
         {
             Think();
+            await UntilAsync(() => _thinking.IsDecided, MostUndecided, cancellationToken).ConfigureAwait(false);
             if (_thinking.IsWhole) return;
             EndPassage();
             await UntilAsync(() => _thinking.IsWhole || _voice.SecondsToHear <= _policy.QuietSeconds, double.PositiveInfinity, cancellationToken).ConfigureAwait(false);
@@ -779,7 +798,7 @@ namespace TensorSharp.Server
             double began = _clock.Seconds;
             double Left() => _policy.HoldSeconds - (_clock.Seconds - began);
             bool IsOver() => _thinking.IsWhole || _thinking.Count - from >= _policy.HoldTokens || Left() <= 0;
-            IReadOnlyList<string> told = _policy.StillThinking(await LanguageOfAsync(Said, cancellationToken).ConfigureAwait(false));
+            IReadOnlyList<string> told = _stillThinking = _policy.StillThinking(await LanguageOfAsync(Said, cancellationToken).ConfigureAwait(false));
             // (A wait before this one may have ended in silence.)
             double silent = _voice.SilentSeconds;
             while (true)

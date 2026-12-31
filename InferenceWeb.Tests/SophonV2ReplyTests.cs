@@ -40,13 +40,14 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
 
     private const int MostSaid = 60;
 
-    /// <summary>The toy's thoughts would never end by themselves, nor would its replies.</summary>
-    private sealed class Thinker(string path, BackendType backend, Func<string, string> heard) : Qwen35RuntimeModel(path, backend), ISpokenThoughtModel
+    /// <summary>The toy's thoughts would never end by themselves, nor would its replies. Whether it finds something to think about is chance: of what it answers so much is enough.</summary>
+    private sealed class Thinker(string path, BackendType backend, Func<string, string> heard, double enough) : Qwen35RuntimeModel(path, backend), ISpokenThoughtModel
     {
         SpokenThoughtPolicy ISpokenThoughtModel.SpokenThought => Sophon.Ear == null ? null : SophonThoughts.Policy with
         {
             MostThought = 40, ConclusionTokens = 6, ClauseTokens = 24, MostClauses = 4, MostCharacters = MostSaid, HoldSeconds = 0.5, EndSeconds = 0.5,
             Heard = heard ?? SophonThoughts.Policy.Heard,
+            Judgement = SophonThoughts.Policy.Judgement with { Least = enough },
         };
 
         /// <summary>How often somebody was about to encode something.</summary>
@@ -83,9 +84,11 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
         private static partial Regex Request();
     }
 
-    private (ModelService Service, HostedRealtimeModel Model) Host(BackendType backend = BackendType.Cpu, Func<string, string> heard = null)
+    private const double Always = 0, Never = 2;
+
+    private (ModelService Service, HostedRealtimeModel Model) Host(BackendType backend = BackendType.Cpu, Func<string, string> heard = null, double thinks = Always)
     {
-        var service = new ModelService(_log, (path, _, _, _) => new Thinker(path, backend, heard));
+        var service = new ModelService(_log, (path, _, _, _) => new Thinker(path, backend, heard, thinks));
         service.LoadModel(files.Thinker, files.Ear, "cpu");
         Assert.True(service.HasSpeechOutput, service.SpeechOutputModel?.SpeechOutputUnavailableReason);
         return (service, new HostedRealtimeModel(service, EmbeddingEndpointTests.Options(embeddings: false), _log));
@@ -148,7 +151,7 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
 
             // Those were there, and the user's speech was read once for the clauses and the question together.
             int opening = 1 + "user\n".Length, rows = 70, system = ahead.Min(read => read.Prompt) - 1 - opening;
-            (int Prompt, int Reused)[] heard = _log.Requests("speaks").Concat(_log.Requests("speaks on")).Concat(_log.Requests("turn")).ToArray();
+            (int Prompt, int Reused)[] heard = _log.Requests("speaks").Concat(_log.Requests("speaks on")).Concat(_log.Requests("turn")).Append(Assert.Single(_log.Requests("judges"))).ToArray();
             Assert.True(heard.Length > 2);
             Assert.All(heard.Concat(_log.Requests("thinks")), read => Assert.True(read.Reused >= system, $"{read} of {system}"));
             Assert.Equal(heard.Length - 1, heard.Count(read => read.Reused >= system + opening + rows));
@@ -164,6 +167,33 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
             await Hear(model, new RealtimeReplyRequest { History = history, Speaks = true });
             foreach (string kind in new[] { "speaks", "speaks on", "thinks" })
                 Assert.All(_log.Requests(kind), read => Assert.Contains(conversation, earlier => read.Reused >= earlier.Prompt - 1 && read.Prompt > earlier.Prompt));
+        }
+    }
+
+    /// <summary>Whether there is anything to think about the model says itself, once its reply has begun. If there is not, there is no thought, and the rest of the reply is written
+    /// in one go.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhatIsOnlyToldIsNotThoughtAbout(bool speaks)
+    {
+        (ModelService service, HostedRealtimeModel model) = Host(thinks: Never);
+        using (service)
+        await using (model)
+        {
+            var history = new List<ChatMessage> { Spoken(1.6, 9) };
+            var request = new RealtimeReplyRequest { History = history, Speaks = speaks, MaxTokens = MostSaid };
+            await model.ReadAheadAsync(new RealtimeReplyRequest { History = [], Speaks = speaks }, CancellationToken.None);
+            (string words, int samples, ChatStreamUpdate end) = await Hear(model, request);
+            Assert.NotEqual("", words.Trim());
+            Assert.Equal((speaks, 0), (samples > 0, end.ReasoningTokens));
+            Assert.Empty(_log.Requests("thinks"));
+            // (The user's speech is read once.)
+            (int Prompt, int Reused)[] replied = _log.Requests("speaks").Concat(_log.Requests("speaks on")).ToArray();
+            int asked = Assert.Single(_log.Requests("judges")).Reused;
+            Assert.All(replied, read => Assert.InRange(asked, Math.Max(read.Reused, read.Prompt - 60), read.Prompt));
+            Assert.InRange(_log.Requests("speaks").Length + _log.Requests("speaks on").Length, 1, 3);
+            if (speaks) Assert.Contains(_log.Lines, line => line.Contains(" workedOut=0.", StringComparison.Ordinal) && line.Contains(" thoughtTokens=0 ", StringComparison.Ordinal));
         }
     }
 

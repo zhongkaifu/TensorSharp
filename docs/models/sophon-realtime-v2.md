@@ -98,16 +98,17 @@ Macs were not.
 A client opens `/v1/realtime`, streams the microphone without stopping, silence included, and plays what comes back. The
 rules are those of the project's own server unless this section says otherwise.
 
-- **It thinks while it speaks.** One request thinks about the user's turn, up to 1,600 tokens. It hears the turn and
-  also reads what the model itself has written down of it. Tried on 130 spoken puzzles outside a conversation, that made
-  the thoughts a third shorter, and 127 answers were right instead of 121. Another request writes the first clause of
-  the reply at the same time, without waiting for the thought, and the talker speaks that clause while it is being
-  written. Each later clause is written when the listener is about to run out of speech, from as much of the thought as
-  there is, and once the thought is whole the rest follows in one go. An answer, a verdict or a number is not said
-  before the thought is over: the reply first says a few words such as "Let me …" that buy time and then waits, telling
-  a listener who has heard nothing for 5 s that it is still thinking, and after three times every 10 s. It concludes from
-  an unfinished thought only when that has gone on for 400 more tokens or 30 s. The project's server waits for 3 s, which
-  [was too short here](#questions-with-one-right-answer).
+- **It thinks while it speaks.** The first clause of a reply is written at once, and the talker speaks it while it is being
+  written. Then the model is asked within the conversation, with one token for an answer, whether the user wants something
+  worked out, such as a sum, a date or a puzzle, or only told. What is only to be told follows in one go, however long it
+  is. Otherwise a request thinks about the user's turn, up to 1,600 tokens. It hears the turn and also reads what the model
+  itself has written down of it: tried on 130 spoken puzzles outside a conversation, that made the thoughts a third
+  shorter, and 127 answers were right instead of 121. Each later clause is written when the listener is about to run out of
+  speech, from as much of the thought as there is, and once the thought is whole the rest follows in one go. An answer, a
+  verdict or a number is not said before the thought is over: the reply first says a few words such as "Let me …" that buy
+  time and then waits, telling a listener who has heard nothing for 5 s that it is still thinking, and after three times
+  every 10 s. It concludes from an unfinished thought only when that has gone on for 400 more tokens or 30 s. The project's
+  server thinks about every turn and waits for 3 s, which [was too short here](#questions-with-one-right-answer).
 - **The end of a turn.** When the user falls silent, the model is asked within the conversation whether they have
   finished. It is asked 0.2 s into the pause and again at 0.6, 0.9, 1.2, 1.5 and 2.0 s, and each time a lower probability
   (from 95% down to 15%) is enough. After a long turn the reply also waits a little for more, 0.15 s for every second the
@@ -121,9 +122,10 @@ rules are those of the project's own server unless this section says otherwise.
 - **Functions.** In a session with functions the model answers or calls at once, without a thought. The project's server
   thinks before it calls, which [did not make the calls better](#functions). For a question that has to be thought about
   the model has one more function, which the client neither declares nor sees: when it calls that, or only says that it
-  will work something out, the reply goes on as one that is thought about. Before the first call of a turn the model says
-  "One moment." in the user's language, so that the call is not met with silence. The client sends the results and a
-  `response.create`, as with OpenAI's models.
+  will work something out, the reply goes on as one that is thought about. So does an explanation that goes on for long
+  without either, if the model finds, asked as above, that there was something to work out. Before the first call of a
+  turn the model says "One moment." in the user's language, so that the call is not met with silence. The client sends
+  the results and a `response.create`, as with OpenAI's models.
 - **Text only.** With `output_modalities: ["text"]` nobody waits for a first sound, so the model thinks to the end and
   then writes the reply.
 - **The language.** The model answers in the language it hears. One named in the session
@@ -368,8 +370,12 @@ Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.c
   sentence or two ([Speed](#speed)): on a slower device longer, for the thought is written at the speed of the thinker.
 - **Long replies.** A spoken reply stops at the end of the sentence in which it passes 2,500 characters, about three minutes
   of English. Its status is then `incomplete`.
-- **Functions and thoughts.** In a session with functions the model itself decides which questions it thinks about. Now and
-  then it answers a hard one at once.
+- **What is thought about.** The model itself decides that, and now and then it answers a hard question at once or stops to
+  think about an easy one ("How many days are there in a year?"). What waits for the thought then, TensorSharp finds by its
+  words: digits and "the answer is" in ten languages, but verdicts, days of the week and numbers in words only in English
+  and Chinese.
+- **The date.** Where the instructions do not tell it, the model may state a wrong one with confidence: it took the day of
+  the test for 22 June 2026. The calls of the Web UI and of TensorAgent tell it.
 - **No video.** A live conversation takes pictures only, and video in chats was not tested.
 - **Voices from recordings** were tested only with quiet recordings of synthetic voices. A reply in such a voice needs
   Sophon-Realtime, v2 or the 4B, as the loaded model: no other model speaks with it.

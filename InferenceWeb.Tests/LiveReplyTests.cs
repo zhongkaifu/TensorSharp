@@ -609,6 +609,93 @@ public sealed class LiveReplyTests : IDisposable
         if (!pieces.Contains('<')) Assert.Equal((pieces.Replace("|", ""), 1), await All(new RealtimeReplyRequest { History = results, TurnSeconds = seconds }));
     }
 
+    /// <summary>That it goes on for long, or answers a long question at once, is only a cause to ask whether there was anything to work out. Its model is asked once the reply goes on;
+    /// if there was not, all of it is given as it comes. Where it shows that it works something out nobody is asked.</summary>
+    [Theory]
+    [InlineData(3, true, "Once upon a time there was a fox.| He counted| the stars every night, until one of them fell into the lake behind the hill,| and that was the 7th of them.| It shone on.|",
+        "Once upon a time there was a fox. He counted the stars every night, until one of them fell into the lake behind the hill, and that was the 7th of them. It shone on.", 1)]
+    [InlineData(3, false, "Once upon a time there was a fox.| He counted| the stars every night, until one of them fell into the lake behind the hill, and it was cold, and it was dark, and it was late, and he was all alone out there,|| and that was the 7th.",
+        "Once upon a time there was a fox.(thinks after 'Once upon a time there was a fox.')", 1)]
+    // It ends before that, or calls something: it is given either way.
+    [InlineData(3, false, "It is a quarter past eight now.| Shall I| go on?", "It is a quarter past eight now. Shall I go on?", 1)]
+    [InlineData(3, false, "I will do that for you.| It takes a while.|<look_up>", "I will do that for you. It takes a while.<look_up>", 1)]
+    // The question took long.
+    [InlineData(9, true, "There| are| 3| ways| to| do| that|.| The| first| is| yours|.", "There are 3 ways to do that. The first is yours.", 1)]
+    [InlineData(9, false, "There| are| 3| ways| to| do| that|.| The| first| is| yours|.", "(thinks after '')", 1)]
+    [InlineData(9, true, "Three|.", "Three.", 1)]
+    // One sentence, or nothing but a call: nobody asks.
+    [InlineData(3, false, "It is a quarter past eight now.", "It is a quarter past eight now.", 0)]
+    [InlineData(3, false, "Let me look that up for you.|<look_up>", "Let me look that up for you.<look_up>", 0)]
+    [InlineData(3, true, "|<think>", "(thinks after '')", 0)]
+    // It works something out.
+    [InlineData(3, true, "327|加|48|等于|375|。", "(thinks after '')", 0)]
+    [InlineData(3, true, "I'll| work| that| out|.| So| the| answer| is| 4|.", "I'll work that out.(thinks after 'I'll work that out.')", 0)]
+    public async Task ItsModelIsAskedWhetherAnAnswerHadToBeThoughtAbout(double seconds, bool told, string pieces, string expected, int asked)
+    {
+        foreach (bool atOnce in new[] { true, false })
+        {
+            int asks = 0;
+            var answered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            async IAsyncEnumerable<ChatStreamUpdate> Reply()
+            {
+                foreach (string piece in pieces.Split('|'))
+                {
+                    if (piece.Length > 0 && piece[0] == '<') yield return ChatStreamUpdate.Parsed(null, null, [new ToolCall { Name = piece.Trim('<', '>'), Arguments = new() }]);
+                    else yield return ChatStreamUpdate.Parsed(piece, null, null);
+                }
+                // (Only one that gives cause to waits for the answer.)
+                answered.TrySetResult(!told);
+                await Task.CompletedTask;
+                yield return new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos");
+            }
+            static async IAsyncEnumerable<ChatStreamUpdate> Thinking(string said)
+            {
+                yield return ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null);
+                await Task.CompletedTask;
+                yield return new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos");
+            }
+            var given = new StringBuilder();
+            int ends = 0;
+            await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Reply(), SophonThoughts.Policy, new RealtimeReplyRequest { History = Ask("Is it so?"), TurnSeconds = seconds },
+                Thinking, CancellationToken.None, judge: async stop =>
+                {
+                    asks++;
+                    if (atOnce) return !told;
+                    await Task.WhenAny(answered.Task, Task.Delay(50, stop));
+                    return !told;
+                }))
+            {
+                given.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+                if (update.Done) ends++;
+            }
+            Assert.Equal((expected, 1, asked), (given.ToString(), ends, asks));
+        }
+    }
+
+    /// <summary>One that goes on after it has explained for long is asked about before it does.</summary>
+    [Theory]
+    [InlineData(true, " one does.")]
+    [InlineData(false, "(thinks after '')")]
+    public async Task AnExplanationThatGoesOnIsAskedAboutFirst(bool told, string expected)
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Told(params ChatStreamUpdate[] updates)
+        {
+            foreach (ChatStreamUpdate update in updates) yield return update;
+            await Task.CompletedTask;
+        }
+        var request = new RealtimeReplyRequest
+        {
+            History = Ask("Is it so?"),
+            Said = "Let us trace the chain of statements. If the last one tells the truth, then the one before him lies, which means that the one before that tells the truth, and so the first",
+        };
+        int asks = 0;
+        var given = new StringBuilder();
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(ChatStreamUpdate.Parsed(" one", null, null), ChatStreamUpdate.Parsed(" does.", null, null)),
+            SophonThoughts.Policy, request, said => Told(ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null)), CancellationToken.None, judge: _ => Task.FromResult(asks++ < 0 || !told)))
+            given.Append(update.Piece);
+        Assert.Equal((expected, 1), (given.ToString(), asks));
+    }
+
     [Fact]
     public async Task TheUserIsToldOnceAndInTheirLanguage()
     {

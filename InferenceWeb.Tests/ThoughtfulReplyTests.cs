@@ -75,12 +75,19 @@ namespace InferenceWeb.Tests
             public (double After, string Text)[] Thought = { };
             public double WholeAfter = double.PositiveInfinity;
 
+            /// <summary>When it is known whether there is anything to think about, in seconds after it was asked, and that there is not.</summary>
+            public double DecidedAfter;
+            public bool Needless;
+
             public SpokenThinking Think()
             {
                 Assert.Null(ThoughtBegan);
                 double now = Clock.Seconds;
                 ThoughtBegan = now;
                 int token = 100;
+                Action decided = Needless ? () => Thinking.End() : Thinking.Begin;
+                if (DecidedAfter > 0) Clock.At(now + DecidedAfter, decided);
+                else decided();
                 foreach ((double after, string text) in Thought) Clock.At(now + after, () => Thinking.Add(token++, text));
                 if (WholeAfter < double.PositiveInfinity) Clock.At(now + WholeAfter, () => Thinking.End());
                 return Thinking;
@@ -178,6 +185,77 @@ namespace InferenceWeb.Tests
             Assert.Equal(2, model.Asked.Count);
             Assert.Equal(3, reply.ThoughtTokens);
             Assert.False(reply.WasCut);
+        }
+
+        /// <summary>Where the model finds nothing to think about, a reply is written in one go: no number in it waits, nothing says that it thinks, and its speech is one passage. It goes
+        /// on once that is known.</summary>
+        [Theory]
+        [InlineData(0.15)]
+        [InlineData(0.6)]
+        public void WhatIsOnlyToldWaitsForNoThought(double decided)
+        {
+            var model = new Model { Needless = true, DecidedAfter = decided };
+            model.Clauses.Enqueue(("The history| of Beijing| goes back| some| 700,000| years,", false));
+            model.Rests.Enqueue(" some 700,000 years.| It was the capital| for 700 years.");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice);
+            Assert.Equal("The history of Beijing goes back some 700,000 years. It was the capital for 700 years.", Speak(model, reply, voice));
+            Assert.Equal(["clause", "rest"], model.Asked.Select(asked => asked.Kind));
+            Assert.InRange(model.Asked[1].At, model.ThoughtBegan!.Value + decided, model.ThoughtBegan!.Value + decided + 0.05);
+            Assert.Equal((0, 0, 0, 0.0), (reply.Fillers, reply.Unsaid, reply.ThoughtTokens, reply.HeldSeconds));
+            Assert.DoesNotContain(model.Voiced.TakeWhile(voiced => !voiced.What.EndsWith("years.")), voiced => voiced.What == "|");
+            Assert.Equal(0, LongestSilence(model), 2);
+
+            // With its first word as well.
+            model = new Model { Needless = true, DecidedAfter = decided };
+            model.Clauses.Enqueue(("8 planets.", true));
+            model.Rests.Enqueue("8| planets.");
+            Assert.Equal("8 planets.", Speak(model, Reply(model, out voice), voice));
+
+            // One that its model has ended is over then: it is not asked whether there is more to say.
+            model = new Model { Needless = true, DecidedAfter = decided };
+            model.Clauses.Enqueue(("My favorite color is a deep and quiet blue.", true));
+            Assert.Equal("My favorite color is a deep and quiet blue.", Speak(model, Reply(model, out voice), voice));
+            Assert.Single(model.Asked);
+        }
+
+        /// <summary>Whether there is anything to think about is not waited for for long: a listener hears that the reply thinks, if there is.</summary>
+        [Fact]
+        public void AReplyThatConcludesAtOnceSaysThatItThinksOnceThatIsKnown()
+        {
+            var model = new Model { DecidedAfter = 0.3, Thought = new[] { (1.0, "327"), (2.0, " times 48"), (3.5, " is 15696") }, WholeAfter = 4, Else = "" };
+            model.Clauses.Enqueue(("15,000 or so.", true));
+            model.Clauses.Enqueue((" work that out.", false));
+            model.Rests.Enqueue(" So the answer is 15,696.");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice);
+            Assert.Equal(" Let me work that out. So the answer is 15,696.", Speak(model, reply, voice));
+            Assert.InRange(model.Voiced[0].At, model.ThoughtBegan!.Value + 0.3, model.ThoughtBegan!.Value + 0.3 + model.ClauseSeconds + 0.1);
+            Assert.Equal((1, 1), (reply.Fillers, reply.Unsaid));
+
+            // (It hangs: then it is as if there were.)
+            model = new Model { DecidedAfter = 5, Thought = new[] { (5.5, "327") }, WholeAfter = 6, Else = "" };
+            model.Clauses.Enqueue(("15,000 or so.", true));
+            model.Clauses.Enqueue((" work that out.", false));
+            model.Rests.Enqueue(" So the answer is 15,696.");
+            Assert.StartsWith(" Let me work that out.", Speak(model, Reply(model, out voice), voice));
+            Assert.InRange(model.Voiced[0].At, 2, 3);
+        }
+
+        /// <summary>What a reply has told its listener while it waited, its model writes again of its own accord. That is no answer: the reply is not over before it has given
+        /// one.</summary>
+        [Fact]
+        public void ThatItIsStillThinkingIsNoAnswer()
+        {
+            var model = new Model { Thought = Enumerable.Range(1, 1500).Select(i => (i * 0.03, " so")).ToArray(), WholeAfter = 46, Else = "我还在想。" };
+            model.Clauses.Enqueue(("这个问题要先看两边各有多少，", false));
+            model.Clauses.Enqueue(("左边一共有17个人，", false));
+            model.Clauses.Enqueue(("数一数两边的人。", false));
+            model.Clauses.Enqueue(("所以答案是17。", false));
+            model.Rests.Enqueue("所以答案是19。");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: "zh");
+            string said = Speak(model, reply, voice);
+            Assert.EndsWith("所以答案是19。", said);
+            Assert.DoesNotContain("17", said);
+            Assert.InRange(reply.WholeAt!.Value, 46, 50);
         }
 
         /// <summary>A reply that has just said that it thinks does so at once. It says no such thing again, and nothing of what it would have concluded

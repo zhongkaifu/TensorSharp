@@ -44,7 +44,7 @@ namespace TensorSharp.Server
                 voice = new ReplyVoice(() => decoder.IsWaiting, decoder.Pause, policy.SecondsOf, request.Released, clock);
                 IAsyncEnumerable<ChatStreamUpdate> reply = calling == null ? Thoughtful("", decoder, clock, ct)
                     : UntilItThinksAsync(calling(decoder, voice.EndPassage, null, ct), policy, request, said => Thoughtful(said, decoder, clock, ct), ct,
-                        voice.EndPassage);
+                        voice.EndPassage, JudgeOf(model, session, request, policy));
                 await foreach (ChatStreamUpdate update in ConcludedInItsLanguageAsync(reply, policy, request.Said, LanguageOf, LikelyAsync, ct).ConfigureAwait(false))
                 {
                     if (update is { Done: false, Piece.Length: > 0 }) voice.Say(update.Piece);
@@ -56,7 +56,7 @@ namespace TensorSharp.Server
             {
                 RealtimeReplyRequest asked = said.Length == 0 ? request : request with { Said = request.Said + said };
                 await MayEncodeAsync(model, ct).ConfigureAwait(false);
-                await using var writer = new ThoughtWriter(this, model, session, asked, policy, ct, isWaitedFor: () => decoder.RunsShort);
+                await using var writer = new ThoughtWriter(this, model, session, asked, policy, ct, isWaitedFor: () => decoder.RunsShort, judges: calling == null);
                 var reply = new ThoughtfulReply(policy, writer, voice, asked.Said, request.Released, LanguageOf, LikelyAsync, maxTokens, clock,
                     isSpeaking: !string.IsNullOrWhiteSpace(said), wantsTime: calling != null && string.IsNullOrWhiteSpace(asked.Said), mayCall: calling != null);
                 await foreach (string words in reply.WriteAsync(ct).ConfigureAwait(false)) yield return ChatStreamUpdate.Parsed(words, null, null);
@@ -78,8 +78,8 @@ namespace TensorSharp.Server
                 }
                 _logger.LogInformation(LogEventIds.ChatCompleted,
                     "speech.reply thought about while it was spoken: clauses={Clauses} fillers={Fillers} unsaid={Unsaid} heldSeconds={HeldSeconds:F1} tokens={Tokens} " +
-                    "thoughtTokens={ThoughtTokens} thoughtMs={ThoughtMs:F0} wordsMs={WordsMs:F0} preparedMs={PreparedMs:F0} promptTokens={PromptTokens} totalMs={TotalMs:F0}",
-                    reply.Clauses, reply.Fillers, reply.Unsaid, reply.HeldSeconds, reply.Tokens, reply.ThoughtTokens, reply.WholeAt * 1000 ?? -1,
+                    "workedOut={WorkedOut:F2} thoughtTokens={ThoughtTokens} thoughtMs={ThoughtMs:F0} wordsMs={WordsMs:F0} preparedMs={PreparedMs:F0} promptTokens={PromptTokens} totalMs={TotalMs:F0}",
+                    reply.Clauses, reply.Fillers, reply.Unsaid, reply.HeldSeconds, reply.Tokens, writer.WorkedOut ?? -1, reply.ThoughtTokens, reply.WholeAt * 1000 ?? -1,
                     writer.WordsMs, writer.PreparedMs, writer.PromptTokens, clock.Seconds * 1000);
                 if (_logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("speech.thought {Thought}", LogContent.Of(reply.Thought.Text));
                 yield return end ?? writer.End(reply.Tokens, reply.WasCut, reply.ThoughtTokens);
@@ -110,14 +110,34 @@ namespace TensorSharp.Server
             }
         }
 
-        /// <summary>The same reply as text: nobody waits for its first sound, so it is thought through first.</summary>
+        /// <summary>Finds out for a reply that may call functions whether what its user wants has to be worked out (<see cref="SpokenThoughtPolicy.Judgement"/>).
+        /// Null: its model cannot be asked.</summary>
+        private Func<CancellationToken, Task<bool>> JudgeOf(ModelBase model, ChatSession session, RealtimeReplyRequest request, SpokenThoughtPolicy policy)
+            => policy.Judgement == null ? null : async cancellationToken =>
+            {
+                try
+                {
+                    await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
+                    await using var writer = new ThoughtWriter(this, model, session, request, policy, cancellationToken);
+                    bool must = await writer.MustBeWorkedOutAsync(cancellationToken).ConfigureAwait(false);
+                    _logger.LogInformation("speech.reply goes on without having asked to think: workedOut={WorkedOut:F2} preparedMs={PreparedMs:F0}", writer.WorkedOut ?? -1, writer.PreparedMs);
+                    return must;
+                }
+                catch (Exception ex)
+                {
+                    if (!cancellationToken.IsCancellationRequested) _logger.LogWarning(ex, "speech.reply: whether it has to be thought about could not be found out: it is");
+                    return true;
+                }
+            };
+
+        /// <summary>The same reply as text: nobody waits for its first sound, so it is thought through first, where there is anything to think about.</summary>
         /// <param name="said">What a reply that may call functions has said before it was thought about, after what the request says.</param>
         /// <param name="calling">See <see cref="ThoughtfulReplyStreamAsync"/>.</param>
         private async IAsyncEnumerable<ChatStreamUpdate> ThoughtThroughReplyStreamAsync(ChatSession session, RealtimeReplyRequest request, string said, int maxTokens,
             ModelBase model, SpokenThoughtPolicy policy, CallingReply calling, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
-            await using var writer = new ThoughtWriter(this, model, session, request, policy, cancellationToken);
+            await using var writer = new ThoughtWriter(this, model, session, request, policy, cancellationToken, judges: calling == null);
             SpokenThinking thinking = writer.Think();
             await writer.Thought.WaitAsync(cancellationToken).ConfigureAwait(false);
             int tokens = 0;
@@ -217,7 +237,7 @@ namespace TensorSharp.Server
             private readonly Conversation _speaks, _calls;
             private readonly List<ChatMessage> _asked;       // null: nothing thinks
             private readonly Func<string, Task<string>> _wordsOf;
-            private readonly bool _isAhead;
+            private readonly bool _isAhead, _judges;
             private readonly Func<bool> _isWaitedFor;
             private readonly long _window;
 
@@ -232,11 +252,13 @@ namespace TensorSharp.Server
             /// thought about.</param>
             /// <param name="isWaitedFor">Whether somebody waits for what is said next, and so for the thought too (<see cref="SequenceState.IsWaitedFor"/>). Null:
             /// nobody does.</param>
+            /// <param name="judges">There is a thought only where the model finds something to think about (<see cref="MustBeWorkedOutAsync"/>).</param>
             public ThoughtWriter(ChatGenerationPipeline pipeline, ModelBase model, ChatSession session, RealtimeReplyRequest request, SpokenThoughtPolicy policy,
                 CancellationToken cancellationToken, bool isAhead = false, (List<ChatMessage> History, List<ToolFunction> Functions)? calling = null,
-                Func<bool> isWaitedFor = null)
+                Func<bool> isWaitedFor = null, bool judges = false)
             {
                 _isWaitedFor = isWaitedFor;
+                _judges = judges;
                 _pipeline = pipeline;
                 _model = model;
                 _engine = pipeline.EngineOf(model);
@@ -278,6 +300,9 @@ namespace TensorSharp.Server
             public double WordsMs { get; private set; }
 
             public int PromptTokens => _speaks.Tokens.Count;
+
+            /// <summary>How sure the model was that what the user wants has to be worked out, or null: it was not asked.</summary>
+            public double? WorkedOut { get; private set; }
 
             /// <summary>Ends with the thought.</summary>
             public Task Thought { get; private set; } = Task.CompletedTask;
@@ -434,10 +459,32 @@ namespace TensorSharp.Server
                 return thinking;
             }
 
+            /// <summary>Whether what the user wants has to be worked out: the model itself says so. (It is asked in the conversation that speaks, which has been read by then
+            /// as far as the question: the answer takes one step.)</summary>
+            public async Task<bool> MustBeWorkedOutAsync(CancellationToken cancellationToken)
+            {
+                if (_policy.Judgement is not { } judgement) return true;
+                var answer = new Judgement(Encode(judgement.WorkedOut)[0], Encode(judgement.Told)[0]);
+                using (var request = new Request(this, "judges", _speaks, Encode(_policy.Opening + judgement.Question), mostTokens: 1, settled: 0, SamplingConfig.Greedy, answer, cancellationToken))
+                {
+                    _preparing.Release();
+                    await request.EndedAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                WorkedOut = answer.WorkedOut;
+                return answer.WorkedOut >= judgement.Least;
+            }
+
             private async Task ThinkAsync(SpokenThinking thinking, CancellationToken cancellationToken)
             {
                 try
                 {
+                    if (_judges)
+                    {
+                        // (The words of the turn are written down meanwhile: the thought reads them, or what is read for the next one.)
+                        if (_wordsOf != null) foreach (string clip in _asked[^1].AudioPaths ?? []) _ = _wordsOf(clip);
+                        if (!await MustBeWorkedOutAsync(cancellationToken).ConfigureAwait(false)) return;
+                    }
+                    thinking.Begin();
                     int closing = Encode(_policy.ClosingToken)[0];
                     Conversation asked = await PrepareThoughtAsync(cancellationToken).ConfigureAwait(false);
                     int most = (int)Math.Clamp(_window - Math.Max(_speaks.Tokens.Count, asked.Tokens.Count) - RoomForReply, 0, _policy.MostThought);
@@ -632,6 +679,27 @@ namespace TensorSharp.Server
                 public bool EndsWithPrompt => true;
 
                 public DriverSlot Next(float[] logits, float[] hidden, Func<int> drawToken) => DriverSlot.Stop();
+
+                public void Dispose() { }
+            }
+
+            /// <summary>Reads from what a prompt ends with which of two tokens comes next, and writes nothing.</summary>
+            private sealed class Judgement(int workedOut, int told) : ISequenceStepDriver
+            {
+                /// <summary>The probability of the one, of both together.</summary>
+                public double WorkedOut { get; private set; } = 1;
+
+                public bool NextNeedsLogits => true;
+
+                public bool NextNeedsHidden => false;
+
+                public bool EndsWithPrompt => true;
+
+                public DriverSlot Next(float[] logits, float[] hidden, Func<int> drawToken)
+                {
+                    WorkedOut = 1 / (1 + Math.Exp((double)logits[told] - logits[workedOut]));
+                    return DriverSlot.Stop();
+                }
 
                 public void Dispose() { }
             }
