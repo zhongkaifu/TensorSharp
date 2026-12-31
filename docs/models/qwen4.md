@@ -766,7 +766,11 @@ runtime places them, so other models take the ones that fit them.
   them, the delta-net recurrence in blocks of 16 rows, the hyper-connection
   streams in blocks that stay in the GPU's cache, and the attention as described
   [below](#a-prompts-attention-on-ggml_metal). A sparse layer's choice of its
-  cells is one node, and so is the n-gram layer. The step that ends a prompt runs
+  cells is one node, and so is the n-gram layer. The hyper-connection streams go
+  from one write to the next read as halves, and from 512 rows on the products
+  with the file's dense Q8_0 matrices take their rows rounded to 8 bits, one
+  scale for every 32 inputs; the routed experts keep F16 rows, and replies are
+  never rounded. The step that ends a prompt runs
   its last layer's experts for the one row that the head reads, and the steps
   before it leave them out. A lone request's first tokens run ahead while the
   n-gram rows of the others are read from the file.
@@ -802,6 +806,19 @@ Seconds to the first token of one prompt of new English prose, December 27, 2026
 | 29,534 | 15.6 | 8.87 | 8.88 |
 | 67,751 | 40.4 | 20.9 | 21.1 |
 | 121,004 | 81.7 | 39.0 | 39.4 |
+
+What the prompt steps gained since, one request, December 30, 2026 (tok/s):
+
+| Prompt tokens | The version above | `--prompt-products f16` | Default (`int8`) |
+| ---: | ---: | ---: | ---: |
+| 1,820 | 2,598 | 2,737 | 2,913 |
+| 7,575 | 3,151 | 3,362 | 3,655 |
+| 28,455 | 3,198 | 3,411 | 3,737 |
+
+Rounding the dense products' rows costs nothing that shows: over 55,296 tokens of real text behind prompts of 2,303 tokens the
+perplexity is 4.783 with `int8`, 4.783 with `f16` and 4.780 computed 8 rows at a time, and the same token is the likeliest one
+at 96.1% and 96.8% of the positions. Of 60 questions about documents of 8,000 tokens and in conversations of up to 25,000, 51 were
+answered right with `int8` and 50 with `f16`.
 
 These kernels also follow the file's weights more closely: ggml-metal's matrix kernels decode its Q4_K experts
 0.30% off (rms), TensorSharp's 0.02%. Greedy replies can therefore take another wording than those of earlier

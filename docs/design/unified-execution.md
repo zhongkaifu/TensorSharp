@@ -1100,10 +1100,12 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   `--tp` and `--layer-split` take the same nodes. `TS_METAL_STEP_KERNELS` and `TS_CUDA_STEP_KERNELS` switch them off by part.
 * **K-quant products of a few rows on ggml_metal:** ggml-metal multiplies one or two rows in F32, more of them in halves, so a verify window
   and a decode step differ in the fourth digit. `tsg_few_rows.metal` takes a row as two half rows (the rounded values, and what the
-  rounding left, scaled by a power of two), which gives the F32 product to about 1e-7 in tiles of eight rows on the neural
-  accelerators. It takes Q4_K matrices from 3 rows and Q5_K from 2, up to 48, in every family whose rows are RMS-normed, because the
-  halves need a bound on the rows, and routed expert stacks up to 64 rows. 16 rows of a Q5_K matrix [3072, 4608] take 67 us instead of
-  106 (M5 Pro). Somewhere between 48 and 64 rows products in halves become the faster ones.
+  rounding left, scaled by a power of two), which gives the F32 product to about 1e-7 in one pass over the weights for up to eight
+  rows on the neural accelerators. It takes Q4_K matrices from 3 rows and Q5_K from 2, in every family whose rows are RMS-normed, because
+  the halves need a bound on the rows, and routed expert stacks up to 64 rows. From 9 rows on a dense K-quant product takes its rows as
+  halves, as ggml-metal's do, and up to 32 of them share a pass over the weights (`tsg_step_rows.metal`): 16 rows of a Q4_K matrix
+  [3072, 9216] take 74 us where two passes at F32's precision took 100 and ggml-metal takes 142, and 32 rows 81 instead of 177 and 340 (M5
+  Pro). A prompt's 512 rows and more take 21 to 33% less time than in ggml-metal's kernels.
 * **Prompts with INT8 activations on ggml_metal:** a program may allow it (`GraphProgram.PromptInt8Activations`): Mistral 5's and Qwen4's
   do (`StandardDecoderModel.RoundsPromptRows`), and `--prompt-products` decides otherwise for either and for any other family. From 17 rows
   on, `tsg_int8_rows.metal` rounds the rows once, 32 inputs a scale, for every matrix that reads them, and multiplies INT8 by INT8, of which
@@ -1157,7 +1159,9 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   read is neither bound nor uploaded. The activations take one INT8 scale for each 256 values, where the checkpoint was trained
   with one a token: the sums are per group anyway, and perplexity over 5,888 tokens is that of unrounded activations (8.758
   against 8.765; one scale a token 8.841, argmax agreement 97.7% against 93.1%). Every row count takes the route and a row's bits do not depend on the rows beside it, so a
-  verify window computes what one-token steps do. On ggml_cuda (`tsg_cuda_int4_groups.h`, sm_80 and newer) one tensor-core GEMM
+  verify window computes what one-token steps do. A prompt's rows are multiplied in tiles whose operands both lie in the neural
+  accelerators' registers (`tsg_w4a8_tiles`), eight runs of 32 inputs to one fold of their group: 27 to 29 TMAC/s on an M5 Pro, where
+  tiles that read their rows from memory make 21, to the same bits. On ggml_cuda (`tsg_cuda_int4_groups.h`, sm_80 and newer) one tensor-core GEMM
   serves one token and a prompt chunk alike, over a layout of its own (134 bytes a group); the tokens' codes are a node, the
   products of one token tensor share a launch, and a gate and an up product under a SwiGLU are one node. The weight loader
   (`GgmlWeightFile.Packed`) packs each matrix on the device as its bytes arrive, so no Q4_K copy stays; a tensor-parallel
@@ -1196,6 +1200,17 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   between ggml's stretches in shared command buffers (`tsg_metal_stream.h`): ggml's nodes are encoded by ggml-metal's unchanged
   op encoder on TensorSharp's command buffer, as ggml-metal's own graph compute does on its own. `TS_METAL_STREAM=0` submits
   each stretch and kernel by itself.
+  Most of the nodes share one concurrent encoder (`tsg_metal_encoder.h`). A kernel is not encoded where its node is: it is recorded
+  with the bytes that it reads and writes, and takes its place in the first of up to 16 open phases that nothing it needs forbids; one
+  barrier stands between two phases. So kernels far apart in the graph run side by side, such as Mistral 5's routed experts and the
+  mixer of their layer, and the device drains once for a phase, not once for a kernel (`TS_METAL_PHASES=0`: in the graph's order).
+  Two things more belong to a step of up to 8 rows whose routed experts the kernel for few rows serves (`step_joins`: experts of one
+  projection, up and down in 1 to 3 bits or MXFP4), because their products leave the device room for other kernels. ggml's nodes
+  between TensorSharp's own take part, the recorder standing in for the encoder that ggml-metal's op encoder writes to (more than 64
+  of them in a row keep encoders of their own). And a result's memory is kept for 96 nodes behind its last reader, or as many as
+  take 4 MB together: ggml's allocator hands memory on at once, and a kernel ahead of the graph's order would wait for readers that
+  have nothing to do with it but the address. A plain step of Mistral 5 Nano on an M5 Pro takes 14.3 ms with both and 14.9 without;
+  with 16 rows, or in a block drafter's graph, both cost more than they save.
 * **Diffusion-transformer regions on GGML (CUDA):** `AdaLnModulate`, `GatedResidual`, `TableRopeQkNorm` (the
   form that goes on through its attention), `LoraLinear` and a BF16/F16 `SwigluFfn` are served *inside* the
   graph in a program marked `WideTokenProducts`: the region becomes the DiT offload's `GGML_OP_CUSTOM` node

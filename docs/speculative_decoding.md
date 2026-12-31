@@ -1316,27 +1316,65 @@ on the tenth position of the main chain. With a drafter that hands over that lat
   follows. A recurrent layer steps every row from the state after the row it follows; Mistral 5's delta products do that inside
   one kernel, whose window holds the path of each row.
 - **Keeping it.** The accepted proposals are the path from the anchor to the last row whose token was drawn. Where that path is
-  not the window's first rows its K/V moves down to where the chain's would lie, in the trunk's caches and in the drafter's ring,
-  and the recurrent layers commit the path's rows. Each emitted token is still drawn from the row of the text before it, so a
+  not the window's first rows its K/V moves down to where the chain's would lie, in the trunk's caches and in the drafter's ring
+  (by the host where the caches are its memory, by a small graph on a GPU with memory of its own), and the recurrent layers commit
+  the path's rows. Each emitted token is still drawn from the row of the text before it, so a
   sampled reply keeps its distribution.
 
-It runs on one device with f16 or f32 K/V for Muse Glimmer (`ggml_metal`, `ggml_cpu`) and Mistral 5 (`ggml_metal`), for one
-request and for several together. Every other model and backend verifies chains, and so do prompt lookup's copies, an explicit `--spec-pmin`, and runs with
-`TS_SPEC_TREE=0`. The stats line counts the steps whose window branched (`treeSteps`).
+It runs on one device with f16 or f32 K/V for Muse Glimmer (`ggml_metal`, `ggml_cuda`, `ggml_cpu`) and Mistral 5 (`ggml_metal`),
+for one request and for several together. Every other model and backend verifies chains. Two backends were measured and trees were
+no faster there, because each row costs much of its own: a row of Glimmer 1.5's INT4 products takes 12 ms on the direct CUDA
+backend, and 3 to 20 ms up to the ninth row on `ggml_vulkan` (an A40: 49.2 tok/s with trees and 49.0 with chains, over 38 prompts).
+Chains also stay for prompt lookup's copies, an explicit `--spec-pmin`, `ggml_cuda`'s row-invariant steps
+(`TS_GGML_ROW_INVARIANT_DECODE=1`) and runs with `TS_SPEC_TREE=0`. The stats line counts the steps whose window branched
+(`treeSteps`).
 
 What it brings depends on what a row costs. On Muse Glimmer 1.5 a verify of 16 rows takes little longer than one of four; on
 Mistral 5 each row reads experts of its own. Greedy requests to the server on an M5 Pro (20 GPU cores), tokens a second, chains
-and then trees (code: sixteen requests of up to 384 tokens; prose and Chinese: two each):
+and then trees (means over 16 coding, 8 prose, 8 Chinese and 6 reasoning prompts, up to 384 or 400 tokens each):
 
-| Model | Code | Prose | Chinese | Four requests at once |
-|---|---|---|---|---|
-| Muse Glimmer 1.5 30B INT4-Q4_K, DFlash2 | 126 → 131 | 25.6 → 30.7 | 25.7 → 28.5 | 204 → 211 |
-| Mistral 5 Nano UD-IQ2_XXS, DFlash2 | 94 → 95 | 70.8 → 72.8 | 93.8 → 96.8 | 157 → 158 |
+| Model | Code | Prose | Chinese | Reasoning | Four requests at once |
+|---|---|---|---|---|---|
+| Muse Glimmer 1.5 30B INT4-Q4_K, DFlash2 | 90 → 104 | 40 → 46 | 24 → 29 | 80 → 95 | 190 → 201 |
+| Mistral 5 Nano UD-IQ2_XXS, DFlash2 | 98 → 105 | 74 → 78 | 81 → 83 | 106 → 115 | 179 → 178 |
+
+On `ggml_cuda` (a slice of an RTX PRO 6000 with 46 SMs and 24 GB), Muse Glimmer 1.5's greedy replies to the same prompts: code
+131 → 150 tokens a second, prose 51 → 64, Chinese 37 → 43, reasoning 125 → 139; four at once 344 → 373 in all. On a whole A40, with
+replies of up to 256 tokens: code 183 → 208, prose 92 → 109, Chinese 63 → 71, reasoning 175 → 208; four at once 427 → 448.
 
 A tree's rows are the rows of the chains it holds: the tests compare them bit for bit where the kernels are the same ones, and
 the likelihood of a held-out text is the same through trees, chains and plain steps ([eng/TeacherForcedNll](../eng/TeacherForcedNll/README.md)).
 As with any change of the window, a greedy reply can part from plain decoding's at a near-tie
 ([What greedy parity delivers](#what-greedy-parity-delivers)).
+
+### Proposals for a reply that samples
+
+At a temperature above 0 the token of a row is drawn, and a drafter that proposes its likeliest tokens is refused wherever the
+draw falls on another one. But nothing keeps the drafter from knowing the draw. TensorSharp's sampler gives every token id a
+number of noise (`DrawNoise`), a function of the reply's seed, of the token's place in the reply and of the id, and takes the token
+whose log weight and noise together are the largest. That draws each token with exactly the share its weight has (the Gumbel-max
+rule; the 64 likeliest tokens are compared one by one, all others as a group), and the numbers of the next rows are known before
+those rows are computed. So a DFlash2 drafter's candidates are scored under the same numbers (`DraftLattice.Under`), for trees and
+for chains, and it proposes the tokens that are likely to be drawn rather than the likeliest ones.
+
+Nothing about the reply depends on it. The drafter's scores only decide what is verified; every token is still drawn from its own
+row by the same rule, so the distribution is the model's, and one seed gives one reply with and without a drafter, up to
+near-ties between the kernels of different windows. Replies at the settings of the presets, M5 Pro (tokens a second, without
+the noise and then with it; means of three seeds of 500 tokens each, whose texts part at such ties, so that one cell is good to a
+few percent):
+
+| Model | Code | Prose | Reasoning | Chinese |
+|---|--:|--:|--:|--:|
+| Mistral 5 Nano, DFlash2 | 75.5 → 77.7 | 67.5 → 71.6 | 99.4 → 104.9 | 67.1 → 69.4 |
+| Qwen4-35B-A3B, DFlash2 | 169.8 → 175.9 | 82.3 → 80.7 | 180.8 → 191.2 | 78.4 → 79.2 |
+| Muse Glimmer 1.5, DFlash2 | 107.7 → 107.8 | 29.7 → 30.8 | 102.1 → 108.2 | 24.8 → 24.6 |
+
+On `ggml_cuda` (a slice of an RTX PRO 6000) Muse Glimmer 1.5's replies to 22 other prompts at temperature 1, three seeds each, went from
+60.8 to 64.6 tokens a second in prose, from 40.7 to 39.7 in Chinese and from 124.0 to 130.2 in reasoning. On an A40, 44 replies at
+temperature 1 were 3.9 % faster with Mistral 5 and 1.7 % with Qwen4-35B-A3B (standard errors 1.1 and 1.0).
+
+`TS_SPEC_NOISE=0` proposes the likeliest tokens as before. Drafts of a token-by-token head (MTP) are picked on the device and do
+not take the noise.
 
 ### What measuring them costs a start
 
@@ -1551,6 +1589,12 @@ produced; at a closer near-tie it can be the other one, and from there the two
 streams are different, equally well-formed continuations. Nothing stronger is
 delivered on a GPU backend, and a stream-equality check against plain greedy is
 therefore evidence about the prompt's margins as much as about speculation.
+
+On `ggml_metal` how far the two kernels disagree depends on the rows of the step, those of all its requests together. Up to eight of
+them a K-quant product is F32's result to about 2e-7. A step of nine rows or more takes its rows as halves, as ggml-metal's own products
+of several rows do, which moves a product by about 2.5e-4 of its size, so its argmax can be the other one at a somewhat wider tie. The
+text is as likely: over 55,296 tokens of text the perplexity of Mistral 5 through windows of 16 rows is 6.059 with
+rows as halves and 6.058 with F32's (0.0002 ± 0.0004 nats a token), and the argmax is the same one at 99.1% of the positions.
 
 The 2026-09-16 campaign reported every server-side Gemma 4 speculative variant
 differing from plain greedy (6/6 512-token decode cases on E4B, 12B and

@@ -31,6 +31,8 @@ Every engine with its DFlash 2 drafter. Tokens a second; **bold** is the fastest
 - **Prompts** are level with muse-inference on the M5 Pro (within 2% either way) and 6-18% faster on the A5000.
 - **Without a drafter** the engines are bound by memory bandwidth and lie within 2% of each other, but for llama.cpp on the A5000.
 - **Answers** are as good as the other engines': see [Quality](#quality).
+- **Since then** TensorSharp's prompts got faster on the M5 Pro: 707 -> 922 tok/s at 2,000 tokens and 704 -> 910 at 8,000 (December 30, 2026;
+  the same results bit for bit, both operands of the products in registers). The tables keep the numbers of the comparison.
 - "Before this work" is TensorSharp's main branch (fa9ee50f1) on the A5000 and the first version that loaded the model on the Mac.
   Main did not know the model's chat template and fell back to a generic one, so its replies are other texts: its decode rows
   compare step times, not the same tokens.
