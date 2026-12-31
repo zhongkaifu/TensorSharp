@@ -17,7 +17,8 @@ export SOPHON_EAR=~/models/Sophon-Realtime-4B-Flash-MLX/ear/ear.safetensors
 ```
 
 For v2, `SOPHON_MODEL` is a download of adventists-ai/Sophon-Realtime-v2-29B (which holds its own code) and `SOPHON_EAR` the ear of
-adventists-ai/Sophon-Realtime-v2-29B-MLX; `reference.py ear`, `talker`, `thoughts` and `context` run for it.
+adventists-ai/Sophon-Realtime-v2-29B-MLX; `reference.py ear`, `talker`, `thoughts` and `context` run for it, and `voice` and
+`picture` for nothing else.
 
 The clips are the project's examples (`live/cases/*.wav`, `flash/examples/hello_zh.wav`) as 16 kHz mono
 (`ffmpeg -i X.wav -ar 16000 -ac 1 clips/X.wav`). A name that begins with `en_` is English, any other Chinese.
@@ -28,6 +29,10 @@ The clips are the project's examples (`live/cases/*.wav`, `flash/examples/hello_
   `from_pretrained` leaves it unset; the script sets it, since the samples are wrong without it.
 - `reference.py thoughts` makes conversations for `context` of what v2's own server thought and said (`spoken-questions.py
   --reference`), so that the thinker is scored on both of its jobs.
+- `reference.py voice OUT_DIR WAV...` writes the features of each recording and the vector that the project's encoder takes from
+  its first 12 seconds. The encoder is the same in both releases; the script takes it, and its code, from v2's.
+- `reference.py picture OUT_DIR IMAGE...` writes each picture as the processor of v2 prepares it, and the rows of the picture
+  encoder in Hugging Face's transformers (`qwen3_5`).
 - `http-replies.py URL OUT_DIR WAV... --reference` keeps the replies of its server (`flash/start.sh`): `greedy.json` and the
   speech.
 
@@ -45,12 +50,24 @@ every mode's arguments.
 | `speak` | `reference.py talker` | whole texts spoken: codes, samples, time to the first samples, speed |
 | `turns` | `reference.py turns` | how many turn decisions differ at each threshold a conversation uses |
 | `context` | `reference.py context` | how likely the project's own answer is, token by token (`--force`), and how often the likeliest token is its |
-| `hear` | | a model that writes down what it hears (LFM3-Omni): the language and the words found in each clip |
+| `hear` | | a model that writes down what it hears (LFM3-Omni, Sophon-Realtime v2): the language and the words found in each clip |
+| `voice` | `reference.py voice` | the signal over the difference of the features and of the vector of each recording's voice, the times |
+| `picture` | `reference.py picture` | the same of the prepared pixels and of the rows of each picture that v2 sees |
 
 ```bash
 python reference.py ear artifacts/sophon/ref clips/*.wav
 dotnet SophonProbe.dll ear ear.safetensors ggml_metal artifacts/sophon/ear clips/*.wav
 python compare-ear.py artifacts/sophon/ref artifacts/sophon/ear
+```
+
+`voice` and `picture` look for the reference in the folder they write to, so give both sides the same one. They need the parts
+beside the ear: the talker's file, or `visual.safetensors`.
+
+```bash
+python reference.py voice artifacts/sophon/voice recordings/*.wav
+dotnet SophonProbe.dll voice ear.safetensors ggml_metal artifacts/sophon/voice recordings/*.wav
+python reference.py picture artifacts/sophon/picture pictures/*.png
+dotnet SophonProbe.dll picture ear.safetensors ggml_metal artifacts/sophon/picture pictures/*.png
 ```
 
 ## End to end

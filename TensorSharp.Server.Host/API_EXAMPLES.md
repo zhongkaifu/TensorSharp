@@ -5,10 +5,10 @@
 TensorSharp.Server.Host provides four API styles, a Jev-compatible decision endpoint, and a few utility endpoints:
 
 - **Ollama-compatible** (`/api/generate`, `/api/chat/ollama`, `/api/tags`, `/api/show`, `/api/embed`)
-- **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `GET /v1/models/{id}`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/realtime`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
+- **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `GET /v1/models/{id}`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/voices`, `/v1/realtime`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
 - **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, and `/v1/models` in Anthropic's shape for requests with an `anthropic-version` header)
 - **Jev-compatible** typed decisions (`/v1/systemone`, DiffusionGemma only)
-- **Web UI** (`/api/chat`, `/api/sessions`, `/api/models`, `/api/models/load`, `/api/upload`, `/api/skills`, `/api/image-edit`, `/api/image-edit/stream`, `/api/image-generate`, `/api/image-generate/stream`, `/api/video-generate`, `/api/video-generate/stream`)
+- **Web UI** (`/api/chat`, `/api/sessions`, `/api/models`, `/api/models/load`, `/api/upload`, `/api/voices`, `/api/skills`, `/api/image-edit`, `/api/image-edit/stream`, `/api/image-generate`, `/api/image-generate/stream`, `/api/video-generate`, `/api/video-generate/stream`)
 - **Utilities** (`/api/version`, `/api/queue/status`, `/health`)
 - **Personal knowledge** (`/api/knowledge`, opt-in with `TS_KNOWLEDGE_DIRECTORY`)
 
@@ -1359,7 +1359,9 @@ The model has to hear speech, so its audio encoder must be loaded. Three models 
 | Good for | live conversation in Chinese and English | the same, and questions that need thought: it thinks while it speaks | a small model that also takes images and calls functions |
 | End of a turn | the model judges it from the user's voice | the same | 0.5 s of silence |
 | Speaks | Chinese, English | Chinese, English | 18 languages |
-| Writes down what the user said | no | no | yes |
+| Writes down what the user said | no | yes | yes |
+| Sees pictures | no | yes, with `visual.safetensors` beside its ear | yes, but not tested in live conversations |
+| Speaks in [voices from recordings](#voices-from-recordings-v1audiovoices) | yes | yes | no |
 | Functions | weak | yes | yes, with English instructions or none |
 
 `GET /v1/models` lists `"realtime"` among such a model's `capabilities`. A model that hears but does not speak, such as
@@ -1499,8 +1501,8 @@ What a client has to do itself:
 | `output_modalities` | `["audio"]` (speech and its transcript; the default of a model that speaks) or `["text"]` |
 | `audio.input.format`, `audio.output.format` | `{"type": "audio/pcm", "rate": 24000}` (16-bit little-endian mono; the default), `audio/pcmu`, `audio/pcma` |
 | `audio.input.turn_detection` | see below |
-| `audio.input.transcription` | `{"language": ...}`: the loaded model writes down what the user says, whatever `model` names; `null` for no transcripts |
-| `audio.output.voice` | one of the model's voices (`GET /v1/models`) |
+| `audio.input.transcription` | `{}` or `{"language": ...}`: the loaded model writes down what the user says, whatever `model` names; `null` for no transcripts |
+| `audio.output.voice` | one of the model's voices (`GET /v1/models`), [those from recordings](#voices-from-recordings-v1audiovoices) too: its name, or `{"id": ...}` |
 | `audio.output.language`, `.temperature`, `.seed` | TensorSharp's own: the conversation's language and the sampling of the speech |
 | `tools`, `tool_choice`, `parallel_tool_calls` | the client's functions; `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
 | `max_output_tokens` | a number or `"inf"` |
@@ -1531,14 +1533,35 @@ A reply that the user cut short ends with a `response.done` of status `cancelled
 conversation keeps the part of it that the server reckons was heard, supposing that the client plays what it gets at
 once, one reply after the other. A client that knows better says so with `conversation.item.truncate`.
 
+**Pictures.** A model that sees takes pictures in the user's messages, as data URLs:
+
+```json
+{"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+  {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRg..."}]}}
+```
+
+The model reads a picture as soon as it comes. One without words belongs to what the user says next: send it, and the
+user can ask about it aloud. Words can also stand beside it, as `input_text` in the same message; `response.create` then
+asks for the answer, as after any typed message. A picture is refused with an `error` event if it is not a
+`data:image/...;base64,` URL (pictures are not fetched), if it cannot be read, if it has fewer than 32 pixels on a side, or
+if the model does not see. `conversation.item.retrieve` gives the picture back; the other events show only
+`{"type": "input_image"}`. When old turns leave the model's view (`truncation`), their pictures go with them. Pictures
+without words count as part of the turn that follows them, but only the last four in a row: each before those is a turn.
+
+**Transcripts.** With `audio.input.transcription` in the session, what the user said comes in
+`conversation.item.input_audio_transcription.delta` and `.completed`. A reply does not wait for it: the transcript is begun
+after the reply's first sound, or at once where there is no reply. Sophon-Realtime-4B-Flash answers with `.failed` and the
+code `transcription_not_supported`.
+
 Differences from OpenAI's service:
 
 - Only the loaded model answers; another name is HTTP 404 `model_not_found`. The key is not checked.
 - The beta protocol (`OpenAI-Beta: realtime=v1`, `modalities`, `input_audio_format`, …) is refused with the new name of
   the field. WebRTC, SIP and `/v1/realtime/client_secrets` are not offered.
-- Refused with an `error` event: stored `prompt`s, a `speed` other than 1, `idle_timeout_ms`, pictures, and tools other
-  than functions. Accepted without effect, with a warning in the server's log: `noise_reduction`, `tracing`, `include`,
-  `reasoning`, and a transcription's `prompt`, `keywords`, `languages` and `delay`.
+- Refused with an `error` event: stored `prompt`s, a `speed` other than 1, `idle_timeout_ms`, pictures that are not data
+  URLs, and tools other than functions. Accepted without effect, with a warning in the server's log: `noise_reduction`,
+  `tracing`, `include`, `reasoning`, a picture's `detail`, and a transcription's `prompt`, `keywords`, `languages` and
+  `delay`.
 - A page may connect from the server's own origin or from the same machine; any other origin is HTTP 403.
 - As on the other routes, a preset's sampling wins over the request's unless the server runs with
   `--sampling-precedence request`.
@@ -1546,6 +1569,69 @@ Differences from OpenAI's service:
 [`eng/validation/MeaiRealtimeProbe`](../eng/validation/MeaiRealtimeProbe/Program.cs) runs conversations, interruptions,
 functions, transcripts and manual turns against a server with Microsoft.Extensions.AI's client and reports how long each
 answer took.
+
+### Voices from recordings (`/v1/audio/voices`)
+
+[Sophon-Realtime](../docs/models/sophon-realtime-v2.md#voices-from-recordings), v2 and the 4B, speaks in a voice that was
+made from 3 to 12 seconds of a recording. **Use only your own voice, or one whose owner agreed.**
+
+```bash
+# Make a voice
+curl http://localhost:5000/v1/audio/voices \
+  -F name=Anna -F consent=true -F audio_sample=@anna.wav
+
+# Speak with it
+curl http://localhost:5000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model": "DuplexJev-27B-Q4_K_M", "input": "Good morning!", "voice": "Anna"}' -o morning.wav
+
+# List the voices of the loaded model: its own, and those from recordings, which have a created_at
+curl http://localhost:5000/v1/audio/voices
+
+# Delete the voice
+curl -X DELETE http://localhost:5000/v1/audio/voices/Anna
+```
+
+The answers to the first, the third and the last:
+
+```json
+{"id": "Anna", "object": "audio.voice", "name": "Anna", "created_at": 1798660800}
+```
+
+```json
+{"object": "list", "data": [
+  {"id": "chelsie", "object": "audio.voice", "name": "chelsie"},
+  {"id": "Anna", "object": "audio.voice", "name": "Anna", "created_at": 1798660800}]}
+```
+
+```json
+{"id": "Anna", "object": "audio.voice.deleted", "deleted": true}
+```
+
+| Field of the form | Value |
+|---|---|
+| `name` | the voice's name, and its `id`: 1 to 40 letters of any script, digits, spaces, hyphens, dots, apostrophes and underscores, beginning with a letter or a digit. Case does not matter. A name that another voice has is refused |
+| `consent` | `true`: you state that the voice is your own, or that its owner agreed. OpenAI's service takes the id of a recorded consent here |
+| `audio_sample` | the recording, up to 64 MB: WAV, MP3 or Ogg Vorbis, and other formats that the platform decodes. One person speaks clearly, in a quiet room. It has at least 3 seconds; of a longer one the first 12 are used |
+
+What cannot become a voice is HTTP 400 with the reason: a recording that is too short, too quiet, damaged or cannot be
+read, a name that is taken, no `consent`, a 101st voice, or a loaded model that makes no voices. `DELETE` is HTTP 404 for a
+voice that was not made from a recording. A web page of another origin can neither make nor delete voices: HTTP 403.
+
+The name works wherever a voice is chosen: `voice` on `/v1/audio/speech`, `audio.voice` on `/v1/chat/completions` and
+`/v1/responses`, `audio.output.voice` on `/v1/realtime`, and `speech.voice` on [`/api/chat`](#spoken-replies-speech). The
+`/v1` routes also take OpenAI's `{"id": "Anna"}`. A voice that is deleted finishes the reply it is speaking.
+
+The recording is not kept. The voice is a list of numbers in `~/.tensorsharp/voices.json`, which only the user who runs the
+server can read; TensorAgent has a file of its own in its data folder. Several servers can use the file at the same time
+(with `voices.json.lock` beside it they take turns to change it), and what one of them or you change in it holds without a
+restart. If a server cannot make sense of the file, it logs `voices.unreadable` and leaves the file as it is: no voice can
+be made or deleted until you fix or delete it. Of two voices with one name it uses the first and logs `voices.repeated`. A
+voice that was made with v2 works with the 4B, and the other way round.
+
+The pages use two routes of their own. `POST /api/voices` takes `name`, `consent` and the file as `recording`, and answers
+`{"name": "Anna", "speechOutput": {...}}`; `DELETE /api/voices/{name}` answers `{"speechOutput": {...}}`. `speechOutput` is
+that of [`/api/models`](#spoken-replies-speech).
 
 ### Sub-agents (`multi_agent`)
 
@@ -1800,7 +1886,7 @@ curl http://localhost:5000/api/version
 curl http://localhost:5000/api/models
 ```
 
-`/api/models` returns the single hosted GGUF (and projector if any), the loaded backend name, the list of available backends, the resolved architecture, the effective context window (`contextTokens`, with the model file's own window in `modelContextTokens`), whether a vision encoder is loaded (`visionReady`), the configured default `max_tokens`, the `skills` block described under [Skills](#skills-apiskills), `speechOutput` (`available`, `voices`, `reason`: whether `/api/chat` can give a spoken reply, see [Spoken replies](#spoken-replies-speech)), and `spokenTurns` (whether a recording sent without words is the user's turn, which the model answers; else it is a file that a client asks about in words). When the hosted model generates video it also returns a `video` object — `family` (`"ltx-2.5"`, `"minimax-h3"`, `"wan"`), `supportsAudio`, `supportsImageConditioning`, `supportsEndImageConditioning`, `supportsKeyframeConditioning`, `defaultPreviewFrames`, `supportsReferenceConditioning`, `maxReferenceImages` — and `null` otherwise. That block is how a client learns whether to offer a first frame, a last frame, or up to N references without pattern-matching an architecture string: the same three images are three references on MiniMax-H3's Ref2VA checkpoint and an illegal request on FL2VA. Likewise an `image` object when it makes pictures — `family` (`"qwen_image"`, `"minimax-h3-image"`), `supportsEdit`, `supportsMask`, and `minimumArea` (the smallest output area it makes pictures at as trained, 0 for none; 4,194,304 for MiniMax-H3-Image) — and `null` otherwise; the Web UI and TensorAgent's page know an image model by it. The model entry in `/api/tags`, `/v1/models`, and `/api/show` always reports the file actually launched with `--model`. If a CUDA backend is missing from `supportedBackends`, the host did not detect a usable NVIDIA driver/device or GGML CUDA initialization path at startup; the direct `cuda` backend still needs cuBLAS discoverable when inference runs. If `ggml_vulkan` is missing, the native GGML bridge was not built with Vulkan enabled or no Vulkan 1.3 device/driver was found. If `mlx` is missing, the host did not detect a usable Apple Silicon MLX runtime.
+`/api/models` returns the single hosted GGUF (and projector if any), the loaded backend name, the list of available backends, the resolved architecture, the effective context window (`contextTokens`, with the model file's own window in `modelContextTokens`), whether a vision encoder is loaded (`visionReady`), the configured default `max_tokens`, the `skills` block described under [Skills](#skills-apiskills), `speechOutput` (`available`, `voices`, `reason`, `cloning`: whether `/api/chat` can give a spoken reply, and whether the model makes voices from recordings, see [Spoken replies](#spoken-replies-speech)), and `spokenTurns` (whether a recording sent without words is the user's turn, which the model answers; else it is a file that a client asks about in words). When the hosted model generates video it also returns a `video` object — `family` (`"ltx-2.5"`, `"minimax-h3"`, `"wan"`), `supportsAudio`, `supportsImageConditioning`, `supportsEndImageConditioning`, `supportsKeyframeConditioning`, `defaultPreviewFrames`, `supportsReferenceConditioning`, `maxReferenceImages` — and `null` otherwise. That block is how a client learns whether to offer a first frame, a last frame, or up to N references without pattern-matching an architecture string: the same three images are three references on MiniMax-H3's Ref2VA checkpoint and an illegal request on FL2VA. Likewise an `image` object when it makes pictures — `family` (`"qwen_image"`, `"minimax-h3-image"`), `supportsEdit`, `supportsMask`, and `minimumArea` (the smallest output area it makes pictures at as trained, 0 for none; 4,194,304 for MiniMax-H3-Image) — and `null` otherwise; the Web UI and TensorAgent's page know an image model by it. The model entry in `/api/tags`, `/v1/models`, and `/api/show` always reports the file actually launched with `--model`. If a CUDA backend is missing from `supportedBackends`, the host did not detect a usable NVIDIA driver/device or GGML CUDA initialization path at startup; the direct `cuda` backend still needs cuBLAS discoverable when inference runs. If `ggml_vulkan` is missing, the native GGML bridge was not built with Vulkan enabled or no Vulkan 1.3 device/driver was found. If `mlx` is missing, the host did not detect a usable Apple Silicon MLX runtime.
 
 ---
 
@@ -2131,12 +2217,22 @@ decoder, or Sophon-Realtime with its talker) can say its reply aloud while it wr
 whether the loaded model can:
 
 ```json
-"speechOutput": { "available": true, "voices": ["female", "male"], "reason": null }
+"speechOutput": { "available": true, "voices": ["female", "male"], "reason": null, "cloning": null }
 ```
 
 `voices` lists the default first (`chelsie`, `brand` on Sophon-Realtime-4B-Flash; `chelsie` on v2); `reason`
 says why not when `available` is false (a model without speech output, or one
-loaded without its speech decoder).
+loaded without its speech decoder). `cloning` is `null` unless the model makes
+[voices from recordings](#voices-from-recordings-v1audiovoices). Sophon-Realtime v2 does; here with
+one such voice, which `voices` lists after the model's own:
+
+```json
+"speechOutput": { "available": true, "voices": ["chelsie", "Anna"], "reason": null,
+                  "cloning": { "leastSeconds": 3, "mostSeconds": 12, "voices": ["Anna"] } }
+```
+
+`leastSeconds` and `mostSeconds` say how much of a recording a voice is made from.
+
 Ask for a spoken reply with `speech`: `true` (the default voice), or
 `{"voice": "...", "language": "..."}` (both optional; `language` is the speech's
 language code, such as `en`, `zh` or `fr`; without it, the language the user's
@@ -2202,6 +2298,14 @@ when `speechOutput.available`; it plays the `audio` frames as they arrive, and
 leaves an `<audio>` player and a **Download audio** link in the bubble when the
 reply is done. TensorAgent's chat does the same, with **Save audio** going
 through the app's save picker.
+
+When `cloning` is not `null`, both pages have a **＋** beside the voice picker while
+**Speak replies** is on. It opens the dialog **Voices from recordings**: record a
+voice there (up to 12 seconds) or choose a file, name it, and confirm that it is
+your own voice or that its speaker allowed you to use it. The dialog also deletes
+voices. Recording silences a reply that is being spoken, so that it is not heard in it.
+A browser gives its microphone only to a page on `localhost` or over HTTPS, and
+TensorAgent's page on the Mac has none; a file can be chosen anywhere.
 
 ### File Uploads (`/api/upload`) — images, video, audio, text, PDF
 

@@ -5,7 +5,8 @@
 Sophon-Realtime-4B-Flash by Adventists AI holds spoken conversations in Chinese and English. It hears the
 user's voice itself (nothing is transcribed first), judges from what it hears whether the user has finished,
 and speaks its reply while it is still writing it. The user can talk over it at any time. Its larger successor,
-[Sophon-Realtime v2 29B](sophon-realtime-v2.md), also thinks while it speaks and calls functions.
+[Sophon-Realtime v2 29B](sophon-realtime-v2.md), also thinks while it speaks, sees pictures, writes down what the user
+said and calls functions.
 
 It has three parts, which run together on one device:
 
@@ -13,7 +14,8 @@ It has three parts, which run together on one device:
 - the **ear**, the Qwen3-ASR audio encoder and a projector, turns speech into input rows for the thinker. It
   is what `--mmproj` names;
 - the **talker**, a fine-tuned Qwen3-TTS decoder with its code predictor and codec, speaks the text.
-  TensorSharp finds it, and the voices, beside the ear.
+  TensorSharp finds it, and the voices, beside the ear. Its file also has the encoder that takes the voice from a
+  recording.
 
 | Property | Value |
 |---|---|
@@ -22,7 +24,7 @@ It has three parts, which run together on one device:
 | Input | text; speech, as a live stream on `/v1/realtime` or a WAV, MP3 or Ogg Vorbis clip on the other routes |
 | Output | text; 24 kHz speech |
 | Languages | Chinese and English |
-| Voices | `chelsie` (the default) and `brand`, each with a Chinese and an English vector |
+| Voices | `chelsie` (the default) and `brand`, each with a Chinese and an English vector, and [voices from recordings](sophon-realtime-v2.md#voices-from-recordings) |
 | Live conversations | [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime), OpenAI's Realtime protocol over WebSocket |
 | Thinking | `<think>`, off unless asked for |
 | Tool calling | the protocol works, but the 4B thinker was not trained for it ([Limits](#limits)) |
@@ -45,7 +47,10 @@ The server then offers:
   [C# and Python examples](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime);
 - text to speech on `/v1/audio/speech`;
 - spoken questions and spoken replies on `/v1/chat/completions`, `/v1/responses` and in the Web UI
-  (**Speak replies**).
+  (**Speak replies**);
+- voices from recordings, as [with v2](sophon-realtime-v2.md#voices-from-recordings): 3 to 12 seconds of speech become a
+  voice with a name. Use only your own voice, or one whose owner agreed. Each of the two models speaks with the voices
+  that were made with the other.
 
 One question from a file, answered into another:
 
@@ -201,8 +206,8 @@ keeps them for later starts.
 The model has no engine of its own:
 
 - The thinker is a `StandardDecoderModel`: the graph IR, continuous batching, prefix cache and tensor executors that
-  every decoder shares. The ear, the code predictor and the codec are `NetworkGraph` programs on the same executors.
-  The codec's SnakeBeta activation is the graph operation `Snake`, which every executor implements.
+  every decoder shares. The ear, the code predictor, the codec and the encoder of voices are `NetworkGraph` programs on
+  the same executors. The codec's SnakeBeta activation is the graph operation `Snake`, which every executor implements.
 - The ear encodes a clip 8 s at a time and remembers what it encoded last, so that of a turn that goes on only the last
   8 s are encoded again.
 - A spoken turn is a prompt whose `<|audio|>` places take the ear's rows, one row for each 160 ms. The question about
@@ -234,10 +239,12 @@ in `TensorSharp.Server/ProtocolAdapters/OpenAIRealtime*.cs`. Tests: `Sophon*Test
 - **The time.** It does not know it, and asked for it mostly says that it cannot hear you: 19 of 30 replies in Chinese,
   25 of 30 in English. The project's own server answers the same clips in the same words. With the time in your
   instructions it told it in all of 90 replies.
-- **Voices.** The four published vectors. The talker can clone a voice; TensorSharp does not offer that.
+- **Voices from recordings** were tested only with quiet recordings of synthetic voices
+  ([what was measured](sophon-realtime-v2.md#voices-from-recordings)).
 - **Other languages.** The talker has language codes for German, Spanish, French, Italian, Japanese, Korean,
   Portuguese and Russian too. They are passed on but not checked.
 - **Sound tags.** Replies may hold tags such as `[laughter]` or `<strong>…</strong>`. They shape the speech and stay in
   the transcript; strip them if you show it.
 - **One device.** With `--tp` or `--layer-split` the thinker loads, but it does not speak.
 - **Images.** The published 4B takes none, although its system prompt says that it can see.
+  [v2](sophon-realtime-v2.md#pictures) does.
