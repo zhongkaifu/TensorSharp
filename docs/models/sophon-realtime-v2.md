@@ -98,12 +98,14 @@ Macs were not.
 A client opens `/v1/realtime`, streams the microphone without stopping, silence included, and plays what comes back. The
 rules are those of the project's own server unless this section says otherwise.
 
-- **It thinks while it speaks.** One request thinks about the user's turn, up to 1,600 tokens. Another writes the first
-  clause of the reply at the same time, without waiting for it, and the talker speaks that clause while it is being
+- **It thinks while it speaks.** One request thinks about the user's turn, up to 1,600 tokens. It hears the turn and
+  also reads what the model itself has written down of it. Tried on 130 spoken puzzles outside a conversation, that made
+  the thoughts a third shorter, and 127 answers were right instead of 121. Another request writes the first clause of
+  the reply at the same time, without waiting for the thought, and the talker speaks that clause while it is being
   written. Each later clause is written when the listener is about to run out of speech, from as much of the thought as
-  there is, and once the thought is whole the rest follows in one go. An answer, a verdict or a number is not said before
-  the thought is over: the reply first says a few words such as "Let me …" that buy time and then waits, telling a
-  listener who has heard nothing for 8 s that it is still thinking. It concludes from an unfinished thought only when
+  there is, and once the thought is whole the rest follows in one go. An answer, a verdict or a number is not said
+  before the thought is over: the reply first says a few words such as "Let me …" that buy time and then waits, telling
+  a listener who has heard nothing for 5 s that it is still thinking. It concludes from an unfinished thought only when
   that has gone on for 400 more tokens or 30 s. The project's server waits for 3 s, which
   [was too short here](#questions-with-one-right-answer).
 - **The end of a turn.** When the user falls silent, the model is asked within the conversation whether they have
@@ -117,15 +119,23 @@ rules are those of the project's own server unless this section says otherwise.
 - **Talking over the model.** The reply stops as soon as the user is heard to speak, and the conversation keeps only the
   part they had heard. A short "mm-hm" does not count: the model recognises it, and the reply is taken up again.
 - **Functions.** In a session with functions the model answers or calls at once, without a thought. The project's server
-  thinks before it calls, which [did not make the calls better](#functions). Before the first call of a turn the model
-  says "One moment." in the user's language, so that the call is not met with silence. The client sends the results and a
+  thinks before it calls, which [did not make the calls better](#functions). For a question that has to be thought about
+  the model has one more function, which the client neither declares nor sees: when it calls that, or only says that it
+  will work something out, the reply goes on as one that is thought about. Before the first call of a turn the model says
+  "One moment." in the user's language, so that the call is not met with silence. The client sends the results and a
   `response.create`, as with OpenAI's models.
 - **Text only.** With `output_modalities: ["text"]` nobody waits for a first sound, so the model thinks to the end and
   then writes the reply.
 - **The language.** The model answers in the language it hears. One named in the session
-  (`audio.input.transcription.language` or `audio.output.language`) picks the talker's.
-- **Instructions** replace the project's system prompt in front of the replies. The thinking request has only the
-  project's facts about Sophon before the conversation, as on the project's server.
+  (`audio.input.transcription.language` or `audio.output.language`) picks the talker's. Instructions of the client's own
+  can hold it to the language they are written in: with `audio.output.language: "auto"` it follows the user all the same.
+- **Instructions** replace the project's system prompt in front of the replies. The thinking request has the project's
+  facts about Sophon before the conversation, as on the project's server, and after them the client's
+  `reasoning.instructions`, or its `instructions` if there are none. In `reasoning.instructions` belongs what an answer may
+  depend on, such as the date or the user's name, but no rules for speaking.
+- **The time.** Instructions tell when a conversation began. If the session names what the user's clock shows
+  (`"user_time": "2026-12-31T17:05:00+09:00"`), the model reads the time as "(17:12)" beside what the user says, whenever
+  a minute has passed since it was told last. Say in the instructions what that is.
 - **The history.** The last 8 turns or 2 minutes of speech stay in the model's view (`truncation: auto`).
 
 Live replies are not sampled: the model takes the likeliest next word unless the client sets a `temperature`. Typed chats
@@ -179,7 +189,7 @@ The model speaks as `chelsie`, or in a voice made from 3 to 12 seconds of a reco
 in a quiet room. **Use only your own voice, or one whose owner agreed.**
 
 In the Web UI and in TensorAgent, turn on **Speak replies** and press **＋** beside the list of voices. The dialog records
-you (not in TensorAgent for the Mac) or takes a file. Over HTTP:
+you or takes a file. Over HTTP:
 
 ```bash
 curl http://localhost:5000/v1/audio/voices -F name=Anna -F consent=true -F audio_sample=@anna.wav
@@ -345,7 +355,8 @@ Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.c
   sentence or two ([Speed](#speed)): on a slower device longer, for the thought is written at the speed of the thinker.
 - **Long replies.** A spoken reply stops at the end of the sentence in which it passes 2,500 characters, about three minutes
   of English. Its status is then `incomplete`.
-- **Functions or thoughts.** A session with functions answers everything without a thought, hard questions too.
+- **Functions and thoughts.** In a session with functions the model itself decides which questions it thinks about. Now and
+  then it answers a hard one at once.
 - **No video.** A live conversation takes pictures only, and video in chats was not tested.
 - **Voices from recordings** were tested only with quiet recordings of synthetic voices. A reply in such a voice needs
   Sophon-Realtime, v2 or the 4B, as the loaded model: no other model speaks with it.

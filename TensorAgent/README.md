@@ -269,13 +269,27 @@ switching Speak replies on or off in a conversation keeps reusing its cached pro
 
 **Voices from recordings.** With Sophon-Realtime loaded and Speak replies on, **＋** beside the voice picker makes a voice
 from 3 to 12 seconds of a recording. Record it there or choose a file, name the voice, and confirm that it is your own or
-that its speaker allowed you to use it: use only your own voice, or one whose owner agreed. The app for the Mac cannot
-record in this dialog, because WebKit gives its page no microphone: choose a file there. The recording is not kept. The
+that its speaker allowed you to use it: use only your own voice, or one whose owner agreed. The recording is not kept. The
 voice is a list of numbers in `voices.json` in the app's data folder, and the same dialog deletes it. See
 [API_EXAMPLES.md → Voices from recordings](../TensorSharp.Server.Host/API_EXAMPLES.md#voices-from-recordings-v1audiovoices).
 
+**Voice calls.** With a model that hears and speaks loaded, a telephone button beside the message box calls the chat's agent
+([Voice calls](../docs/voice_calls.md)). A live conversation on `/v1/realtime` is the voice; it hands work to the agent, whose
+turns are the chat's own, and the page (`voice.js`, shared with the desktop server's) carries the messages between the two.
+The conversation keeps what was said, the tasks and their answers.
+
+- **Sound.** WebKit gives a page of a Mac Catalyst app no microphone, so on the Mac, iPhone and iPad the app provides one and
+  the loudspeaker (`CallDevice`, on `AVAudioEngine` with the system's voice processing, which cancels the echo): the page
+  opens `/api/agent/sound`, a WebSocket of 24 kHz PCM16 both ways on which the app also says how much was heard. On Windows
+  the page uses WebView2's microphone.
+- **Resources.** While a call is on, the app keeps the model loaded, and on a phone the screen on. After the model is loaded
+  the app reads what every call begins with, so that the first answer does not wait for it.
+- **Tests.** A build with `-p:TensorAgentTestHooks=true` (never for an app that is given to anybody) and
+  `TENSORAGENT_PAGE_DRIVER=FOLDER` in its environment is driven by scripts in that folder and hears recordings instead of the
+  microphone: `eng/voice/call.mjs --browser app` holds calls in it ([eng/voice](../eng/voice/README.md)).
+
 What is shared is the API, not the document. The routes under the page —
-`/api/chat`, `/api/models`, `/api/voices`, `/api/sessions`, `/api/upload`, `/api/skills`,
+`/api/chat`, `/api/models`, `/api/voices`, `/api/voice/call`, `/api/chat/add`, `/api/sessions`, `/api/upload`, `/api/skills`,
 `/api/image-edit`, `/api/video-generate` — are bound to the same
 `WebUiChatService` and `SkillsService` the desktop server binds, so streaming,
 tool progress, reasoning blocks, skill steps and artifact links behave

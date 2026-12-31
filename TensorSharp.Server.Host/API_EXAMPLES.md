@@ -8,7 +8,7 @@ TensorSharp.Server.Host provides four API styles, a Jev-compatible decision endp
 - **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `GET /v1/models/{id}`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/voices`, `/v1/realtime`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
 - **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, and `/v1/models` in Anthropic's shape for requests with an `anthropic-version` header)
 - **Jev-compatible** typed decisions (`/v1/systemone`, DiffusionGemma only)
-- **Web UI** (`/api/chat`, `/api/sessions`, `/api/models`, `/api/models/load`, `/api/upload`, `/api/voices`, `/api/skills`, `/api/image-edit`, `/api/image-edit/stream`, `/api/image-generate`, `/api/image-generate/stream`, `/api/video-generate`, `/api/video-generate/stream`)
+- **Web UI** (`/api/chat`, `/api/sessions`, `/api/models`, `/api/models/load`, `/api/upload`, `/api/voices`, `/api/voice/call`, `/api/chat/add`, `/api/skills`, `/api/image-edit`, `/api/image-edit/stream`, `/api/image-generate`, `/api/image-generate/stream`, `/api/video-generate`, `/api/video-generate/stream`)
 - **Utilities** (`/api/version`, `/api/queue/status`, `/health`)
 - **Personal knowledge** (`/api/knowledge`, opt-in with `TS_KNOWLEDGE_DIRECTORY`)
 
@@ -1490,7 +1490,9 @@ What a client has to do itself:
 - **Cancel the echo.** What the loudspeaker plays must not come back through the microphone, or the model hears
   itself. Headphones do, or the platform's echo cancellation.
 - **Name the language** if it knows it: `audio.input.transcription.language`, or `audio.output.language`
-  (TensorSharp's own field, which asks for no transcripts). A session that names none finds out from the speech.
+  (TensorSharp's own field, which asks for no transcripts). A session that names none finds out from the speech. With
+  `"audio": {"output": {"language": "auto"}}` the model is told each time to answer in the language it has just heard:
+  for a user who changes it, or whose instructions and functions are in another one.
 
 **The session** (`session.update`; every field may change at any time and holds from the next reply on):
 
@@ -1503,8 +1505,9 @@ What a client has to do itself:
 | `audio.input.turn_detection` | see below |
 | `audio.input.transcription` | `{}` or `{"language": ...}`: the loaded model writes down what the user says, whatever `model` names; `null` for no transcripts |
 | `audio.output.voice` | one of the model's voices (`GET /v1/models`), [those from recordings](#voices-from-recordings-v1audiovoices) too: its name, or `{"id": ...}` |
-| `audio.output.language`, `.temperature`, `.seed` | TensorSharp's own: the conversation's language and the sampling of the speech |
+| `audio.output.language`, `.temperature`, `.seed` | TensorSharp's own: the conversation's language (a code, or `auto`) and the sampling of the speech |
 | `tools`, `tool_choice`, `parallel_tool_calls` | the client's functions; `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
+| `reasoning.instructions` | TensorSharp's own: what a model that thinks while it speaks (Sophon-Realtime v2) is told for its thoughts, such as the date or the user's name. Without it they get `instructions` |
 | `max_output_tokens` | a number or `"inf"` |
 | `truncation` | `auto` (the default) or `disabled`: whether old turns leave the model's view. Sophon-Realtime keeps the last 8 turns or 2 minutes of speech, as its own server does; with every model the older half goes once the conversation fills 60% of the context window |
 | `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, … | TensorSharp's own: the sampling of the text, as in [Sampling Options](#5-sampling-options) |
@@ -1560,8 +1563,8 @@ Differences from OpenAI's service:
   the field. WebRTC, SIP and `/v1/realtime/client_secrets` are not offered.
 - Refused with an `error` event: stored `prompt`s, a `speed` other than 1, `idle_timeout_ms`, pictures that are not data
   URLs, and tools other than functions. Accepted without effect, with a warning in the server's log: `noise_reduction`,
-  `tracing`, `include`, `reasoning`, a picture's `detail`, and a transcription's `prompt`, `keywords`, `languages` and
-  `delay`.
+  `tracing`, `include`, `reasoning.effort` and `.summary`, a picture's `detail`, and a transcription's `prompt`,
+  `keywords`, `languages` and `delay`.
 - A page may connect from the server's own origin or from the same machine; any other origin is HTTP 403.
 - As on the other routes, a preset's sampling wins over the request's unless the server runs with
   `--sampling-precedence request`.
@@ -2304,8 +2307,79 @@ When `cloning` is not `null`, both pages have a **＋** beside the voice picker 
 voice there (up to 12 seconds) or choose a file, name it, and confirm that it is
 your own voice or that its speaker allowed you to use it. The dialog also deletes
 voices. Recording silences a reply that is being spoken, so that it is not heard in it.
-A browser gives its microphone only to a page on `localhost` or over HTTPS, and
-TensorAgent's page on the Mac has none; a file can be chosen anywhere.
+A browser gives its microphone only to a page on `localhost` or over HTTPS;
+a file can be chosen anywhere.
+
+### Voice calls
+
+[A call with the chat's agent](../docs/voice_calls.md) is held by the page. It uses four routes: a live conversation on
+[`/v1/realtime`](#live-conversations-v1realtime) for the voice, `/api/chat` for the agent's work, and the two below. The
+bundled pages do it in [`voice.js`](../TensorSharp.Chat/WebUi/voice.js).
+
+`/api/models` says whether the loaded model can be called, and whether it can then have the agent work:
+
+```json
+"calls": { "available": true, "agent": true, "reason": null }
+```
+
+**`POST /api/voice/call`** says how to hold a call in a chat. The body has the chat's choices as `/api/chat` takes them, and
+what the voice should know of the user; every field is optional:
+
+```bash
+curl -X POST http://localhost:5000/api/voice/call \
+  -H "Content-Type: application/json" \
+  -d '{"mcp_servers": ["playwright"], "voice": "chelsie", "now": "2027-01-04T09:30:00-08:00", "language": "zh-CN"}'
+```
+
+| Field | |
+|---|---|
+| `skills`, `skills_discovery`, `mcp_servers` | what the agent will have in this chat: the voice is told what it can ask for |
+| `voice` | one of the model's voices |
+| `now` | what the user's clock shows; without it, the server's |
+| `language` | the language of the page. The voice answers in the one it hears; this one is for words that show none, such as a web address |
+| `messages` | the chat so far, as `/api/chat` takes it: `role`, `content` and, for what a call added, `call` (see below) |
+
+The answer has all that the page needs:
+
+```json
+{
+  "url": "/v1/realtime",
+  "session": { "type": "realtime", "audio": { "input": { "transcription": {} }, "output": { "language": "auto", "voice": "chelsie" } },
+               "instructions": "...", "reasoning": { "instructions": "..." }, "tools": [ "... ask_agent, check_agent, stop_agent ..." ] },
+  "items": [ { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": "(What was said in this chat so far:)\n..." } ] } ],
+  "agent": { "started": "...", "added": "...", "addition": "...", "working": "...", "idle": "...", "stopped": "...", "finished": "...", "failed": "..." },
+  "sees": true
+}
+```
+
+- Open `url` as a WebSocket, send `session` in the first `session.update`, and add each of `items` with a
+  `conversation.item.create`. They tell the voice what was said in the chat (the last ~3,000 letters of it), as an account:
+  with the chat's messages as its own, it learns from them to say that something is done and to ask nobody.
+- When the model calls `ask_agent`, answer with `agent.started` and send the request to `/api/chat` in the user's name, with
+  `"call": "task"` on the message. Messages of what was said on the call carry `"call": "said"`: the agent then reads them as an
+  account of the conversation and not as its own words.
+- When that turn is over, give the voice its answer: a `function_call` item for `check_agent` that you make up, its
+  `function_call_output` with `agent.finished` (or `agent.failed`), and a `response.create`. The words in braces, such as
+  `{answer}`, are for you to fill in.
+- `agent` is `null` if the model calls no functions in a spoken conversation; the session then has no instructions and no
+  functions. `sees` says whether it takes pictures.
+- A model that cannot be called is HTTP 409 with the reason in `error`.
+
+**`POST /api/chat/add`** says more to a turn that is running, without starting it anew:
+
+```bash
+curl -X POST http://localhost:5000/api/chat/add \
+  -H "Content-Type: application/json" \
+  -d '{"sessionId": "a3b1c2...", "text": "And two bottles of soy sauce, please."}'
+```
+
+It answers `{"read": true}` once the agent has read it, which it does between two steps of its work, or `{"read": false}` when
+the turn ended without it (or none was running): then send it as the next message. A `sessionId` that names no chat is HTTP
+404.
+
+A step can take minutes, and a browser does not wait that long for an answer. With an `id` of your own in the body, one that no
+other addition has, the answer is `{"read": null}` if neither has happened after 20 seconds: send the same request again. The
+same `id` is the same addition, which the agent reads once, so it can also be sent again after a lost connection.
 
 ### File Uploads (`/api/upload`) — images, video, audio, text, PDF
 
