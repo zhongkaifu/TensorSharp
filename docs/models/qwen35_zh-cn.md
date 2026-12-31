@@ -9,7 +9,7 @@
 | 模型类 | 共享解码运行时上的 [`Qwen35RuntimeModel`](../../TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.cs)，所有后端通用 |
 | 视觉编码器 | [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs) |
 | 图像处理器 | [`Qwen35ImageProcessor`](../../TensorSharp.Models/Models/Qwen35/ImageProcessor.cs) |
-| 示例模型 | Qwen3.5-9B（dense hybrid）、Qwen3.5-35B-A3B / Qwen3.6-35B-A3B（MoE 系列）、Qwen3.6-27B / Qwen3.8-27B（dense）；另有 [Bonsai2 27B](bonsai2_zh-cn.md)（PRISM PQ2_0 / PTQ1_0）与能听语音的 DuplexJev-27B（[Sophon-Realtime v2](sophon-realtime-v2_zh-cn.md) 的 thinker） |
+| 示例模型 | Qwen3.5-9B（dense hybrid）、Qwen3.5-35B-A3B / Qwen3.6-35B-A3B（MoE 系列）、Qwen3.6-27B / Qwen3.8-27B（dense）；另有 [Bonsai2 27B](bonsai2_zh-cn.md)（PRISM PQ2_0 / PTQ1_0）与能听语音、能看图片的 DuplexJev-27B（[Sophon-Realtime v2](sophon-realtime-v2_zh-cn.md) 的 thinker） |
 | 模态 | 文本、图像、视频（`video_url`，采样为带时间的帧对，见 § 4.6） |
 | 思维链模式 | 是（`<think> ... </think>`） |
 | 工具调用 | 是（`<tool_call>{...}</tool_call>`） |

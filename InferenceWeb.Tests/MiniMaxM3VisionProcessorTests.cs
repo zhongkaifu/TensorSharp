@@ -98,21 +98,21 @@ namespace InferenceWeb.Tests
         [Fact]
         public void BicubicAntialias_MatchesTorchvisionUint8_Downscale()
         {
-            byte[] actual = MiniMaxM3ImageProcessor.ResizeBicubicAntialiasU8(TinyImage(), 13, 11, 7, 5);
+            byte[] actual = ImageProcessorUtils.ResizeBicubicAntialiasU8(TinyImage(), 13, 11, 7, 5);
             Assert.Equal(Expected5x7, actual);
         }
 
         [Fact]
         public void BicubicAntialias_MatchesTorchvisionUint8_MixedAxes()
         {
-            byte[] actual = MiniMaxM3ImageProcessor.ResizeBicubicAntialiasU8(TinyImage(), 13, 11, 29, 4);
+            byte[] actual = ImageProcessorUtils.ResizeBicubicAntialiasU8(TinyImage(), 13, 11, 29, 4);
             Assert.Equal(Expected4x29, actual);
         }
 
         [Fact]
         public void BicubicAntialias_MatchesTorchvisionUint8_UpscaleWithClamping()
         {
-            byte[] actual = MiniMaxM3ImageProcessor.ResizeBicubicAntialiasU8(TinyImage(), 13, 11, 17, 23);
+            byte[] actual = ImageProcessorUtils.ResizeBicubicAntialiasU8(TinyImage(), 13, 11, 17, 23);
             Assert.Equal(3 * 23 * 17, actual.Length);
             Assert.Equal(Expected23x17Head, actual.Take(Expected23x17Head.Length).ToArray());
             Assert.Equal(Expected23x17Mid, actual.Skip(560).Take(Expected23x17Mid.Length).ToArray());
@@ -125,10 +125,10 @@ namespace InferenceWeb.Tests
         public void BicubicAntialias_SameSizeIsIdentityAndConstantStaysConstant()
         {
             byte[] img = TinyImage();
-            Assert.Same(img, MiniMaxM3ImageProcessor.ResizeBicubicAntialiasU8(img, 13, 11, 13, 11));
+            Assert.Same(img, ImageProcessorUtils.ResizeBicubicAntialiasU8(img, 13, 11, 13, 11));
 
             var flat = Enumerable.Repeat((byte)173, 3 * 40 * 30).ToArray();
-            byte[] down = MiniMaxM3ImageProcessor.ResizeBicubicAntialiasU8(flat, 40, 30, 9, 7);
+            byte[] down = ImageProcessorUtils.ResizeBicubicAntialiasU8(flat, 40, 30, 9, 7);
             Assert.All(down, v => Assert.Equal(173, v));
         }
 
@@ -137,7 +137,7 @@ namespace InferenceWeb.Tests
         {
             foreach (var (inSize, outSize) in new[] { (1024, 756), (13, 7), (11, 23), (1920, 896), (56, 56) })
             {
-                MiniMaxM3ImageProcessor.ComputeInt16Weights(inSize, outSize,
+                ImageProcessorUtils.ComputeInt16Weights(inSize, outSize,
                     out int[] starts, out int[] counts, out short[] weights, out int window, out int precision);
                 Assert.InRange(precision, 1, 22);
                 for (int i = 0; i < outSize; i++)
