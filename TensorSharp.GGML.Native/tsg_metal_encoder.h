@@ -64,8 +64,9 @@ public:
     Counts counts();
 
 private:
-    // One recorded kernel: its calls, the bytes it reads (the kernels of a phase start with the largest), and the node it is of.
-    struct Kernel { std::uint32_t first, last; std::size_t reads; int name, kind; };
+    // One recorded kernel: its calls, the node it is of, and the most bytes that a kernel of that node reads in this phase (whose nodes start
+    // with the largest).
+    struct Kernel { std::uint32_t first, last; std::size_t reads; int name, kind; long node; };
     // Kernels that run side by side, and what they read and write in all; a fence lets no later kernel join it or pass it.
     struct Phase { std::vector<Range> reads, writes; std::vector<Kernel> kernels; bool fence = false; };
 

@@ -149,8 +149,9 @@ id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, const Ra
     Phase& phase = phases_[at];
     std::size_t bytes = 0;
     for (std::size_t i = 0; i < nreads; i++) bytes += reads[i].end - reads[i].begin;
+    for (Kernel& k : phase.kernels) if (k.node == node) bytes = k.reads = std::max(bytes, k.reads);
     const auto first = static_cast<std::uint32_t>(recorder_->calls.size());
-    phase.kernels.push_back({ first, first, bytes, static_cast<int>(names_.size()) - 1, g_kind.load(std::memory_order_relaxed) });
+    phase.kernels.push_back({ first, first, bytes, static_cast<int>(names_.size()) - 1, g_kind.load(std::memory_order_relaxed), node });
     phase.reads.insert(phase.reads.end(), reads, reads + nreads);
     phase.writes.insert(phase.writes.end(), writes, writes + nwrites);
     open_phase_ = static_cast<int>(at);
@@ -198,7 +199,9 @@ void NodeEncoder::encode_phase()
     else
         [encoder_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
     // The device hands out a kernel's threadgroups once it has handed out all of the kernel's before it: the small ones fill
-    // the cores that the large one leaves idle at its end.
+    // the cores that the large one leaves idle at its end. A node's own kernels keep its order, which knows more than bytes
+    // tell: the scan of a delta-product mixer takes its rows one after another and is late unless it starts first (4 % of a
+    // prompt of Mistral 5).
     std::stable_sort(phase.kernels.begin(), phase.kernels.end(), [](const Kernel& a, const Kernel& b) { return a.reads > b.reads; });
     for (const Kernel& k : phase.kernels) [recorder_ replayFrom:k.first to:k.last on:encoder_];
     encoded_ += static_cast<int>(phase.kernels.size());
