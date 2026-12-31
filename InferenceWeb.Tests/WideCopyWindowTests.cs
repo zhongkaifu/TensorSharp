@@ -343,6 +343,54 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
         Assert.True(steps - together.Count <= steps / 4, $"{together.Count} of {steps} steps verified");
     }
 
+    /// <summary>The token that a verify begins with is the reply's whatever becomes of the drafts after it: it is streamed before the verify,
+    /// and every token once.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task WhatAVerifyBeginsWithIsStreamedBeforeIt(int requests)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using StandardDecoderModel model = Create(Gemma, BackendType.Cpu, drafter: true);
+        model.SpecCostTableForTests = CheapRows();
+        int[] prompt = MuseGlimmerRuntimeSpeculationTests.LongPrompt;
+        SamplingConfig sampling = SamplingConfig.Greedy;
+        sampling.IgnoreEos = true;
+        sampling.StopRepetition = false;
+        async Task<List<int>[]> Replies(bool ahead, Action<BatchedVerifyRecord, IReadOnlyDictionary<string, InferenceRequestHandle>> verified)
+        {
+            using var engine = new InferenceEngine(model, new SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 256, NumBlocks = 16, BlockSize = 256,
+                EnablePrefixCaching = false, Speculation = new SpeculationOptions { Enabled = true },
+            }, NullLogger.Instance) { StreamAheadForTests = ahead };
+            var handles = new System.Collections.Concurrent.ConcurrentDictionary<string, InferenceRequestHandle>();
+            engine.SubmissionPublishedForTests = handle => handles[handle.Sequence.RequestId] = handle;
+            engine.SpecVerifyObserverForTests = record => verified(record, handles);
+            var submitted = Enumerable.Range(0, requests).Select(i => engine.SubmitRequest(new SequenceState($"r{i}", prompt, 96, 256, sampling))).ToList();
+            return await Task.WhenAll(submitted.Select(async handle =>
+            {
+                var tokens = new List<int>();
+                await foreach (int token in handle.Tokens.ReadAllAsync()) tokens.Add(token);
+                await handle.Completion.WaitAsync(TimeSpan.FromMinutes(3));
+                Assert.Equal(handle.Sequence.OutputTokens, tokens);
+                return tokens;
+            })).WaitAsync(TimeSpan.FromMinutes(3));
+        }
+
+        int before = 0, drafted = 0;
+        List<int>[] replies = await Replies(ahead: true, (record, handles) =>
+        {
+            if (record.Window > 1) drafted++;
+            for (int i = 0; i < record.Ids.Length; i++)
+                if (handles[record.Ids[i]].PublishedTokens == record.Positions[i] - prompt.Length + 1) before++;
+                else throw new InvalidOperationException($"{record.Ids[i]}: {handles[record.Ids[i]].PublishedTokens} tokens streamed at position {record.Positions[i]}");
+        });
+        Assert.True(before > 0 && drafted > 0, $"{before} tokens before a verify, {drafted} verifies with drafts");
+        Assert.All(replies, reply => Assert.Equal(96, reply.Count));
+        Assert.Equal(await Replies(ahead: false, (_, _) => { }), replies);
+    }
+
     /// <summary>A copy's window ends with the reply at the latest, so a slot that holds the reply and a drafter's padded window has room
     /// for every one: wide windows make no slot larger.</summary>
     [Fact]

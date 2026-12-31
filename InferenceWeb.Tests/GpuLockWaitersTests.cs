@@ -195,6 +195,13 @@ public sealed class GpuLockWaitersTests
         TimeSpan last = GpuLockWaiters.LastStep(gpuLock);
         GpuLockWaiters.StepBegun(gpuLock);
         Assert.Equal(last, GpuLockWaiters.LastStep(gpuLock));
+        // One that computed nothing (an answer was over) says nothing of the next one.
+        for (int i = 0; i < 20; i++)
+        {
+            GpuLockWaiters.StepBegun(gpuLock);
+            GpuLockWaiters.StepEnded(gpuLock);
+        }
+        Assert.InRange(GpuLockWaiters.LastStep(gpuLock).TotalMilliseconds, 1, 5000);
     }
 
     [Fact]

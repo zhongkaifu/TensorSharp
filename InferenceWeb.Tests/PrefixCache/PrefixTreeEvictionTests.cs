@@ -508,6 +508,44 @@ public class PrefixTreeEvictionTests
         Tk.Valid(t, new InvariantCheckContext(AfterEvictionTrigger: true));
     }
 
+    /// <summary>Beside the states the count allows stay the newest of the live conversations' scopes used last, and of each the one before: a call's requests go
+    /// on from several, and all of them are needed as soon as its user has spoken, the ones before where they spoke into a reply.</summary>
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(2, 2)]
+    [InlineData(3, 3)]
+    [InlineData(9, 3)]
+    public void CountSubCap_WhatALiveConversationGoesOnFromStaysBesideIt(int beside, int kept)
+    {
+        PrefixTree t = Tk.Tree(Tk.Caps(pages: PageSupport.None), scopedMax: 2, liveMax: beside);
+        (RadixNode Oldest, RadixNode Before, RadixNode Newest) Line(int seed)
+        {
+            int scope = Tk.Scope(t);
+            t.Scopes[scope].IsSpoken = true;
+            t.NoteRequests(scope, 1, 0);
+            t.NoteRequests(scope, -1, 0);
+            KeyRope key = Tk.Key(t, Tk.Seq(1000 * seed, 80));
+            return (Tk.Put(t, key, 20, scope, host: 1), Tk.Put(t, key, 40, scope, host: 1), Tk.Put(t, key, 60, scope, host: 1));
+        }
+        (RadixNode Oldest, RadixNode Before, RadixNode Newest)[] lines = { Line(1), Line(2), Line(3) };
+        RadixNode[] chats = Enumerable.Range(4, 3).Select(seed => Tk.Put(t, Tk.Key(t, Tk.Seq(1000 * seed, 40)), 30, Tk.Scope(t), host: 1)).ToArray();
+
+        Assert.True(t.EnforceCountSubCaps());
+
+        Assert.Equal(Enumerable.Range(0, 3).Select(i => i >= 3 - kept), lines.Select(line => line.Newest.EndState is not null));
+        Assert.All(lines, line => Assert.Equal((null, line.Newest.EndState is null), (line.Oldest.EndState, line.Before.EndState is null)));
+        // The chats have the cap for themselves, as without a call.
+        Assert.Equal(new[] { false, true, true }, chats.Select(chat => chat.EndState is not null));
+        Tk.Valid(t, new InvariantCheckContext(AfterEvictionTrigger: true));
+
+        // A conversation that is over has no place beside it.
+        foreach ((_, _, RadixNode newest) in lines)
+            if (newest.EndState is not null) t.RetireScope(t.Scopes[newest.ScopeIx].Id);
+        Assert.True(t.EnforceCountSubCaps());
+        Assert.Equal(2, t.ScopedEndStateCount);
+        Tk.Valid(t, new InvariantCheckContext(AfterEvictionTrigger: true));
+    }
+
     [Fact]
     public void CountSubCap_EvictsAnotherScopesSupersededStateBeforeAnIdleScopesNewest()
     {

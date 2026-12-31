@@ -357,6 +357,40 @@ public partial class RadixHolderEngineTests
         return first!;
     }
 
+    /// <summary>What is being read ahead of a conversation's next request is not read by that as well: it waits for the state, for which the other goes
+    /// on with its priority. If nothing has been read yet it goes first itself, and leaves the state for what was to be read ahead.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhatIsReadAheadOfARequest_IsReadOnce(bool begun)
+    {
+        const int before = 1200, asked = 30;
+        List<int> conversation = Text(1, before), prompt = conversation.Concat(Text(700, asked)).ToList();
+        var ahead = new SequenceState("ahead", conversation.Append(5).ToList(), 1, 8, SamplingConfig.Greedy, cacheScope: "talk", sharedPrefixTokens: PublicPrefix,
+            cacheBreakpoints: new[] { PublicPrefix, before }) { KeptPrefixTokens = before, LeastKeptTokens = 1, Priority = 1 };
+        var reply = new SequenceState("reply", prompt, 3, 8, SamplingConfig.Greedy, cacheScope: "talk", sharedPrefixTokens: PublicPrefix)
+            { KeptPrefixTokens = before, Priority = 2 };
+        OracleModel model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Wide(step: 256));
+        var steps = new List<string>();
+        InferenceRequestHandle? answer = null;
+        engine.ScheduledForTests = output =>
+        {
+            steps.Add(string.Join("+", output.ScheduledWork.Select(work => work.Sequence.RequestId)));
+            if (begun && steps.Count == 2) answer = engine.SubmitRequest(reply);
+        };
+        engine.ComputeGate = new ComputeGate();
+        engine.ComputeGate.Close();
+        InferenceRequestHandle reading = engine.SubmitRequest(ahead);
+        if (!begun) answer = engine.SubmitRequest(reply);
+        engine.ComputeGate.Open();
+        await reading.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        await answer!.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(begun ? (0, before) : (before, 0), (ahead.PrefixCacheReusedTokens, reply.PrefixCacheReusedTokens));
+        Assert.Equal(before + asked, model.ForwardLengths.Where(length => length > 1).Sum());
+        Assert.Equal(await Alone(prompt), reply.OutputTokens);
+    }
+
     /// <summary>What the cache holds of it does not count towards the 256 tokens, and nobody waits for a request that starts behind
     /// where it could start itself.</summary>
     [Theory]

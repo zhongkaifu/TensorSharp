@@ -47,6 +47,7 @@ internal sealed class TreeTraceHarness
         public int[] System = Array.Empty<int>();
         public List<int> Transcript = new();                 // tokens after the system prompt
         public List<MediaSpanRecord> Spans = new();          // absolute positions
+        public bool IsSpoken;                                // a live conversation's
     }
 
     private sealed class Request
@@ -158,6 +159,7 @@ internal sealed class TreeTraceHarness
             PublicMax = _tiny ? 1 : 2,
             ScopedEndStateLeavesMax = _tiny ? 3 : 0,
             StatesForOthersMax = seed % 2,
+            LiveStatesMax = seed / 2 % 3,
             BatchedPagedEnabled = _profile.BatchedPaged,
             PageHostBytes = PageHostBytes,
             QuerySpareBytes = c => c == ResourceClass.PoolPages ? -1 : spare,
@@ -362,6 +364,7 @@ internal sealed class TreeTraceHarness
             System = _rng.Next(4) switch { 0 => Array.Empty<int>(), var i => _systemPrompts[i - 1] },
         };
         s.Id = FreshId();
+        s.IsSpoken = s.Id.Value % 3 == 0;                    // (no draw of its own: the seeds' traces stay what they were)
         if (_sessions.Count >= 8) _sessions.RemoveAt(_rng.Next(_sessions.Count));
         _sessions.Add(s);
         return s;
@@ -392,6 +395,7 @@ internal sealed class TreeTraceHarness
         {
             r.ScopeId = s.Id;
             r.ScopeIx = _tree.InternScope(s.Id, s.Kind);
+            _tree.Scopes[r.ScopeIx].IsSpoken = s.IsSpoken;
         }
         r.Key = RadixKeyBuilder.BuildPrompt(r.Tokens, r.Spans, _tree.KeyPool);
         r.Limit = r.Tokens.Length - 1;

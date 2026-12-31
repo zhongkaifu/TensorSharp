@@ -249,6 +249,58 @@ public partial class RadixHolderEngineTests
         Assert.Equal(await Alone(third.PromptTokens), third.OutputTokens);
     }
 
+    /// <summary>The requests of a live conversation go on from several lines, all of them as soon as its user has spoken. A machine short of memory
+    /// keeps them all, where of other conversations it keeps the last.</summary>
+    [Theory]
+    [InlineData(false, 1 << 20, 1)]
+    [InlineData(true, 1 << 20, 3)]
+    [InlineData(true, 0, 3)]
+    public async Task ShortOfMemory_ALiveConversationGoesOnFromEachOfItsLines(bool live, long tolerated, int kept)
+    {
+        var model = new OracleModel(OracleFakes.R().Traits with { LiveStates = 3 }, 8) { HostMemoryDeficitBytes = long.MaxValue / 4, ToleratedDeficitBytes = tolerated };
+        using var engine = new InferenceEngine(model, Sharing(IsolationMode.Lineage));
+        SequenceState Line(string id, List<int> prompt, string? scope) => new(id, prompt, 3, 8, SamplingConfig.Greedy, cacheScope: scope) { IsLive = live };
+        var lines = new List<SequenceState>();
+        for (int i = 0; i < 3; i++)
+        {
+            lines.Add(Line("first-" + i, Text(i, 60), "line-" + i));
+            await Run(engine, lines[i]);
+        }
+        int wentOn = 0;
+        foreach (SequenceState line in lines.AsEnumerable().Reverse())
+        {
+            SequenceState next = Line("next-" + line.RequestId, [.. line.PromptTokens, .. line.OutputTokens, .. Text(50, 20)], line.CacheScope);
+            if ((await Run(engine, next)).PrefixCacheReusedTokens >= 60) wentOn++;
+        }
+        Assert.Equal(kept, wentOn);
+    }
+
+    /// <summary>A user who speaks into a reply has heard a part of it. The next request goes on from what the reply went on from, which the count of a chat's
+    /// states leaves alone as well as the reply's end.</summary>
+    [Theory]
+    [InlineData(1, 1200)]
+    [InlineData(0, 400)]
+    public async Task AReplyThatTheUserSpokeInto_LeavesTheStateBeforeIt(int live, int reused)
+    {
+        using var engine = new InferenceEngine(new OracleModel(OracleFakes.R().Traits with { LiveStates = live }, 8), Sharing(IsolationMode.Lineage, kept: 1));
+        List<int> said = Text(1, 1200), question = Text(2, 30);
+        SequenceState Turn(string id, List<int> prompt, int kept, int answer = 8) =>
+            new(id, prompt, answer, 8, SamplingConfig.Greedy, cacheScope: "talk", sharedPrefixTokens: 400, cacheBreakpoints: new[] { 400, kept })
+            { IsLive = true, KeptPrefixTokens = kept, LeastKeptTokens = 1 };
+        await Run(engine, Turn("reads-ahead", [.. said, 5], 1200, answer: 1));
+        SequenceState reply = Turn("reply", [.. said, .. question], 1200);
+        Assert.Equal(1200, (await Run(engine, reply)).PrefixCacheReusedTokens);
+        // (Another chat takes the place of the reply in the model's own cache, which no count touches.)
+        await Run(engine, Request("else", Text(7, 60), "else"));
+        Assert.Equal(live == 1 ? 2 : 1, engine.RadixCache!.Tree.ScopedEndStateCount);
+        List<int> heard = [.. reply.PromptTokens, .. reply.OutputTokens.Take(3)];
+        SequenceState next = Turn("next", [.. heard, .. Text(3, 40)], heard.Count);
+        Assert.Equal(reused, (await Run(engine, next)).PrefixCacheReusedTokens);
+        // And the one after it goes on from that.
+        List<int> goesOn = [.. next.PromptTokens, .. next.OutputTokens];
+        Assert.InRange((await Run(engine, Turn("after", [.. goesOn, .. Text(4, 40)], goesOn.Count))).PrefixCacheReusedTokens, heard.Count, goesOn.Count);
+    }
+
     /// <summary>A picture in the text belongs to it: the same one serves, another in its place does not, and a state is not kept inside
     /// one. A family that starts nowhere past a picture shares the text before it.</summary>
     [Theory]

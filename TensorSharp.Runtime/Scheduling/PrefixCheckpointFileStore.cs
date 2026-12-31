@@ -41,7 +41,7 @@ namespace TensorSharp.Runtime.Scheduling;
 /// check, or that cannot be read at all, is deleted and counts as absent. A save
 /// goes to a temporary file and is renamed into place, so a process killed mid-write
 /// (which on a phone is not rare) never leaves a half-checkpoint to be found. At
-/// most <see cref="MaxFilesPerModel"/> files are kept, the least recently used going
+/// most <see cref="MaxFiles"/> files are kept, the least recently used going
 /// first; a prefix changes whenever the skills, the tools or the thinking default
 /// do, and each variant is a file.
 /// </para>
@@ -57,6 +57,13 @@ public sealed class PrefixCheckpointFileStore : IPrefixCheckpointStore
     /// thinking modes, so four keep a restart from prefilling either mode again (at two,
     /// the second mode's pair evicted the first's). Older ones go when a new one is saved.</summary>
     public const int MaxFilesPerModel = 4;
+
+    /// <summary>What the live conversations of a model that thinks beside what it says begin with takes this many more: it reads the instructions to speak,
+    /// to call functions and to think (<see cref="SequenceState.SavedPrefixTokens"/>).</summary>
+    public const int LiveFilesPerModel = 3;
+
+    /// <summary>How many files are kept.</summary>
+    public int MaxFiles { get; set; } = MaxFilesPerModel;
 
     private readonly ILogger _log;
 
@@ -192,7 +199,7 @@ public sealed class PrefixCheckpointFileStore : IPrefixCheckpointStore
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temp, path, overwrite: true);
-            EvictBeyond(MaxFilesPerModel, keep: path);
+            EvictBeyond(MaxFiles, keep: path);
             return true;
         }
         catch (Exception ex)
@@ -201,6 +208,30 @@ public sealed class PrefixCheckpointFileStore : IPrefixCheckpointStore
             TryDelete(temp);
             return false;
         }
+    }
+
+    public int LongestPrefix(string modelFingerprint, ReadOnlySpan<int> tokens)
+    {
+        int longest = 0;
+        try
+        {
+            if (!System.IO.Directory.Exists(Directory)) return 0;
+            foreach (string path in System.IO.Directory.EnumerateFiles(Directory, "*" + Extension))
+            {
+                try
+                {
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    if (PrefixOf(stream, Identity(modelFingerprint), atMost: tokens.Length) is { } stored && stored.Length > longest && tokens.StartsWith(stored))
+                        longest = stored.Length;
+                }
+                catch (Exception) { /* Whoever opens it says what is wrong with it. */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "prefix checkpoints under {Directory} could not be looked through", Directory);
+        }
+        return longest;
     }
 
     /// <summary>Remove everything kept for this model (the model is being deleted).</summary>
@@ -229,18 +260,22 @@ public sealed class PrefixCheckpointFileStore : IPrefixCheckpointStore
     }
 
     private static bool HeaderMatches(Stream stream, string modelFingerprint, ReadOnlySpan<int> prefixTokens)
+        => PrefixOf(stream, modelFingerprint, atMost: prefixTokens.Length) is { } stored && prefixTokens.SequenceEqual(stored);
+
+    /// <summary>The tokens a file is for; null where it is another model's or for more than <paramref name="atMost"/>.</summary>
+    private static int[]? PrefixOf(Stream stream, string modelFingerprint, int atMost)
     {
         var r = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         if (r.ReadUInt32() != Magic || r.ReadInt32() != Version)
-            return false;
+            return null;
         if (!string.Equals(r.ReadString(), modelFingerprint ?? string.Empty, StringComparison.Ordinal))
-            return false;
+            return null;
         int count = r.ReadInt32();
-        if (count != prefixTokens.Length || count < 0)
-            return false;
+        if (count < 0 || count > atMost)
+            return null;
         var stored = new int[count];
         stream.ReadExactly(MemoryMarshal.AsBytes(stored.AsSpan()));
-        return prefixTokens.SequenceEqual(stored);
+        return stored;
     }
 
     private void EvictBeyond(int keepCount, string keep)

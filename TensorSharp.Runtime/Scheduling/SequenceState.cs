@@ -138,6 +138,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// or two apart, and four conversations starting at once had shared none of them.</summary>
         public const int RelatedPrefixStep = 32;
 
+        /// <summary>Where a checkpoint serves two prompts that part inside the <paramref name="shared"/> first tokens of <paramref name="prompt"/>, or 0:
+        /// they do not, or too soon.</summary>
+        public static int RelatedPrefix(IReadOnlyList<int> prompt, IReadOnlyList<int> other, int shared)
+        {
+            int same = 0, limit = Math.Min(other.Count, shared);
+            while (same < limit && other[same] == prompt[same]) same++;
+            same = same < shared ? same - same % RelatedPrefixStep : 0;
+            return same >= MinRelatedPrefixTokens ? same : 0;
+        }
+
         /// <summary>The one of <see cref="PublicCheckpointBoundaries"/> that only this process knows: how many leading tokens of
         /// the public prefix another recent request's public prefix has too (0: none). Its checkpoint serves the next such
         /// request, not one after a restart, which has nothing to compare its prefix with, so it gets no file.</summary>
@@ -377,7 +387,33 @@ namespace TensorSharp.Runtime.Scheduling
 
         public SequenceStatus Status { get; internal set; }
         public DateTime SubmittedAt { get; }
+
+        /// <summary>Which requests go first: a prompt of a higher one is computed before the others, whatever their lengths, and gives its room up after
+        /// them. 0 for ordinary requests.</summary>
         public int Priority { get; set; } = 0;
+
+        /// <summary>Somebody waits for this many first tokens of the answer (the words that a voice begins to speak with): until they are there nothing
+        /// of a lower <see cref="Priority"/> goes on, neither prompts nor answers, for a step that carries them takes longer. For the same reason they
+        /// come one by one, without drafts to verify.</summary>
+        public int UrgentTokens { get; init; }
+
+        /// <summary>Whether somebody waits for the answer's next token after those, too: the voice that speaks it is about to have nothing left to say.
+        /// Asked between two steps. Null: nobody does.</summary>
+        public Func<bool>? IsWaitedFor { get; init; }
+
+        /// <summary>It is a request of a live conversation, several of which work on each spoken reply. What the next ones start from is kept beside the
+        /// states of chats (<see cref="PrefixCache.PrefixCacheCapabilities.LiveStates"/>). None of its states goes to a file, but the one at
+        /// <see cref="SavedPrefixTokens"/>: what the conversation begins with mostly says when that was, so no later one starts from it, and the files of
+        /// chats would go for it. It starts from the longest saved one there is, wherever that ends.</summary>
+        public bool IsLive { get; init; }
+
+        /// <summary>How many leading tokens of the public prefix live conversations will have in common after a restart too (0: this request does not say):
+        /// the state there goes to a file. Only a host that prepares such conversations before anybody has one says it, for those are the ones to come;
+        /// one of <see cref="CacheBreakpoints"/>.</summary>
+        public int SavedPrefixTokens { get; init; }
+
+        /// <summary>Whether somebody waits for the answer's next token (<see cref="UrgentTokens"/>, <see cref="IsWaitedFor"/>).</summary>
+        internal bool IsUrgent => OutputTokens.Count < UrgentTokens || IsWaitedFor?.Invoke() == true;
 
         /// <summary>The sequence's logical→physical block mapping.</summary>
         public BlockTable BlockTable { get; }

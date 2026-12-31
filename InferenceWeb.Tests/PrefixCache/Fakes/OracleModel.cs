@@ -69,6 +69,8 @@ internal sealed record OracleTraits
     public bool CheckpointPromptTailWithMedia { get; init; }
     /// <summary>A clone shares the payload's K/V (<see cref="PrefixCacheCapabilities.ClonesShareKv"/>).</summary>
     public bool ClonesShareKv { get; init; }
+    /// <summary>What the lines of a live conversation go on from (<see cref="PrefixCacheCapabilities.LiveStates"/>).</summary>
+    public int LiveStates { get; init; }
 }
 
 /// <summary>
@@ -510,6 +512,7 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
         Persistable = Traits.Persistable,
         PagedEndStates = Traits.PagedEndStates,
         ClonesShareKv = Traits.ClonesShareKv,
+        LiveStates = Traits.LiveStates,
         MaxRetainedNativeSlots = 0,
     };
 

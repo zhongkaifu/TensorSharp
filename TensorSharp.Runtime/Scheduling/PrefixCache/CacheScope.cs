@@ -123,6 +123,7 @@ internal sealed class ScopeRecord
     public long LastUseTick; public int RunningRequests; public int WaitingRequests;
     public bool Retired;
     public bool Ended;                                            // its conversation is over: retired once no request of it is left
+    public bool IsSpoken;                                         // its requests are a live conversation's (SequenceState.IsLive)
     public bool Live;                                             // false once recycled into the free list
     public int NodeCount;
     public long LastUseMs;                                        // clock of the last request activity (idle rule)
@@ -131,7 +132,7 @@ internal sealed class ScopeRecord
     internal void ResetForReuse()
     {
         Id = default; Kind = ScopeKind.Public; FirstNode = null; Bytes = default; NewestLeaf = null;
-        LastUseTick = 0; RunningRequests = 0; WaitingRequests = 0; Retired = false; Ended = false; NodeCount = 0;
+        LastUseTick = 0; RunningRequests = 0; WaitingRequests = 0; Retired = false; Ended = false; IsSpoken = false; NodeCount = 0;
         LastUseMs = 0; Active = false;
     }
 }

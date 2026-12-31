@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using TensorSharp.Runtime.Paged;
 
 namespace TensorSharp.Runtime.Scheduling.PrefixCache;
@@ -314,9 +315,10 @@ internal sealed class PrefixTreeInvariantChecker
                 long cap = tree.EffectiveCap(c);
                 if (tree.Cached[c] > cap) Fail("I21", $"Cached[{c}] {tree.Cached[c]} > EffectiveCap {cap}");
             }
-            int beside = Math.Min(statesForOthers, tree.Options.StatesForOthersMax);
+            int beside = Math.Min(statesForOthers, tree.Options.StatesForOthersMax)
+                + 2 * Math.Min(tree.Scopes.LiveRecords().Count(scope => scope is { IsSpoken: true, Retired: false }), tree.Options.LiveStatesMax);
             if (tree.Options.ScopedEndStateLeavesMax > 0 && scopedEndStates - beside > tree.Options.ScopedEndStateLeavesMax)
-                Fail("I21", $"{scopedEndStates} scoped end states > sub-cap {tree.Options.ScopedEndStateLeavesMax} and {beside} for others");
+                Fail("I21", $"{scopedEndStates} scoped end states > sub-cap {tree.Options.ScopedEndStateLeavesMax} and {beside} for others and live conversations");
             if (publicEndStates > tree.Options.PublicMax)
                 Fail("I21", $"{publicEndStates} public end states > PublicMax {tree.Options.PublicMax}");
             if (tree.Caps.MaxRetainedNativeSlots > 0 && nativeSlots > tree.Caps.MaxRetainedNativeSlots)

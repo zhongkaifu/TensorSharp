@@ -69,11 +69,13 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             EngineSerial = Interlocked.Increment(ref s_engineSerial),
             BlockSize = pool.BlockSize,
             ContextLength = model.MaxContextLength > 0 ? model.MaxContextLength : int.MaxValue,
-            PublicMax = capabilities.CountCapsByBytes && options.PrefixCheckpointBudget > 0
-                ? Math.Max(options.PrefixCheckpointBudget, ByteBoundPublicMax) : options.PrefixCheckpointBudget,
+            PublicMax = options.PrefixCheckpointBudget == 0 ? 0
+                : (capabilities.CountCapsByBytes ? Math.Max(options.PrefixCheckpointBudget, ByteBoundPublicMax) : options.PrefixCheckpointBudget)
+                    + capabilities.LivePublicStates,
             ScopedEndStateLeavesMax = keptStates,
             // (None beside three or fewer, where none is made for others: KeepsMoreThanAConversationLeaves.)
             StatesForOthersMax = keptStates / 4,
+            LiveStatesMax = capabilities.LiveStates,
             PageHost = new PageHost(pool),
             PageHostBytes = InferenceEngine.ComputeBlockByteSize(model, pool.BlockSize),
             PoolPagesCap = pool.NumBlocks,
@@ -121,6 +123,10 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// reused something or nothing cached matched at all.</summary>
     internal string? LastDeclineReason { get; private set; }
 
+    /// <summary>For how many tokens the prompt last asked about (<see cref="ComputeReusablePrefix"/>) agrees with cached ones that it may continue. More
+    /// than it reuses where no state was kept, or is left, at their end.</summary>
+    internal int LastCommonTokens => _plan.Structural;
+
     /// <summary>The last <see cref="TryAdopt"/> found its prefix but the model could not clone it (no
     /// device memory for another sequence's state). Beside running requests admission waits for one to
     /// finish instead of prefilling the whole prompt again, which fits even less.</summary>
@@ -152,6 +158,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         _requests.Add(sequence, new RequestKey(key, scopeIx, spans));
         _tree.NoteRequests(scopeIx, 1, 0);
         _tree.Scopes[scopeIx].Ended = false;
+        _tree.Scopes[scopeIx].IsSpoken = sequence.IsLive;
         NoteInFlight(_requests.Count);
     }
 
@@ -230,6 +237,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         int limit = promptEnd ? sequence.PromptTokens.Count
             : sequence.PromptTokens.Count - Math.Max(1, _tree.Caps.MinTailPrefillTokens);
         if (sequence.CacheBreakpoints is not null) limit = Math.Min(limit, sequence.CacheBreakpointLimit);
+        // (Once: a state that goes further, of a conversation that began today, says nothing of where tomorrow's part from it.)
+        if (AwaitsItsFile(sequence)) limit = Math.Min(limit, sequence.SavedPrefixTokens);
         // Some vision encoders require the original prefill boundary to preserve positions.
         if (!_model.CanPrefillMediaAfterReusedPrefix(sequence.PromptTokens.Count) && sequence.MediaSpans.Count > 0)
             limit = Math.Min(limit, CheckpointsSupported ? sequence.SharedPrefixTokens : 0);
@@ -446,16 +455,30 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                     || length > sequence.SharedPrefixTokens || !producer.IsPublicCheckpointBoundary(length)) continue;
                 if (HaveInCommon(sequence, producer, length)) return true;
             }
-        // Two that one caller starts from the same place: the first computes the way there, and leaves its state for the other.
-        int kept = producer.KeptPrefixTokens;
-        if (producer.KeepsPrefix && kept > reusableLength && kept > producer.NumComputedTokens && kept < sequence.PromptTokens.Count && sequence.CacheScope is not null
-            && string.Equals(sequence.CacheScope, producer.CacheScope, StringComparison.Ordinal)
-            && producer.CacheBreakpoints?.Contains(kept) == true && HaveInCommon(sequence, producer, kept)) return true;
+        if (PendingKeptPrefix(sequence, producer, producer.NumComputedTokens, reusableLength) > 0) return true;
         if (MayReadPrivateStatesOf(sequence, producer))
             foreach (int length in PrivateCheckpointBoundaries(producer))
                 if (length > reusableLength && length > producer.NumComputedTokens && length < sequence.PromptTokens.Count
                     && HaveInCommon(sequence, producer, length)) return true;
         return false;
+    }
+
+    /// <summary>
+    /// Where the requests go together that one caller starts from the same place (<see cref="SequenceState.KeptPrefixTokens"/>), or that go on from what
+    /// it has had read ahead: <paramref name="producer"/> computes the way there, and leaves its state for <paramref name="sequence"/>. 0 where it does
+    /// not, or has not begun and is outranked by the second: that goes first then, and leaves its state for the other.
+    /// </summary>
+    /// <param name="start">How many leading tokens the producer has computed or finds in the cache.</param>
+    /// <param name="reusable">How many of the second's the cache serves.</param>
+    private int PendingKeptPrefix(SequenceState sequence, SequenceState producer, int start, int reusable)
+    {
+        int kept = producer.KeptPrefixTokens;
+        if (kept <= Math.Max(start, reusable) || kept >= sequence.PromptTokens.Count || sequence.CacheScope is null
+            || !string.Equals(sequence.CacheScope, producer.CacheScope, StringComparison.Ordinal)
+            || producer.CacheBreakpoints is { } breakpoints && !breakpoints.Contains(kept)
+            || (producer.FirstScheduledAt is null ? kept - start < producer.LeastKeptTokens : !producer.KeepsPrefix)) return 0;
+        bool goesFirst = sequence.Priority > producer.Priority && (producer.FirstScheduledAt is null || start < reusable);
+        return !goesFirst && HaveInCommon(sequence, producer, kept) ? kept : 0;
     }
 
     /// <summary>Whether <paramref name="sequence"/> could start from a state <paramref name="producer"/> keeps past its public prefix:
@@ -513,7 +536,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// <see cref="SequenceState.MinRelatedPrefixTokens"/> tokens more, a boundary there, which the producer has yet to learn
     /// (<see cref="SequenceState.LearnPublicBoundary"/>, <see cref="SequenceState.LearnPrivateBoundary"/>):
     /// <paramref name="sequence"/>'s whole public prefix, or a multiple of <see cref="SequenceState.RelatedPrefixStep"/>. Of their
-    /// public prefixes, or of the whole prompts where the second may read the first's own states.
+    /// public prefixes, or of the whole prompts where the second may read the first's own states. Or where one caller's requests go
+    /// together (<see cref="PendingKeptPrefix"/>).
     /// </summary>
     /// <param name="start">How many leading tokens the producer has computed or finds in the cache.</param>
     /// <param name="reusable">How many leading tokens of <paramref name="sequence"/> the cache serves.</param>
@@ -521,6 +545,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     {
         if (sequence.FirstScheduledAt is not null || sequence.NumComputedTokens != 0 || sequence.PrefixCacheReusedTokens != 0)
             return 0;
+        int from = start(producer), have = reusable(sequence);
+        if (PendingKeptPrefix(sequence, producer, from, have) is > 0 and var kept) return kept;
         bool whole = MayReadPrivateStatesOf(sequence, producer);
         int common = whole ? Math.Min(sequence.PromptTokens.Count, producer.PromptTokens.Count) - Math.Max(1, _tree.Caps.MinTailPrefillTokens)
             : Math.Min(sequence.SharedPrefixTokens, producer.SharedPrefixTokens);
@@ -539,7 +565,6 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             : common == sequence.SharedPrefixTokens ? common : common - common % SequenceState.RelatedPrefixStep;
         if (Math.Max(declared, further) <= producer.NumComputedTokens) return 0;
 
-        int from = start(producer), have = reusable(sequence);
         int pending = further - Math.Max(declared, have) >= SequenceState.MinRelatedPrefixTokens && have <= from ? further : declared;
         // (What the producer keeps as public serves a request of another conversation only as far as that one's own public prefix goes.)
         if (pending <= producer.SharedPrefixTokens && !ConversationsShare) pending = Math.Min(pending, sequence.SharedPrefixTokens);
@@ -955,7 +980,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         {
             _tree.Release(ref guard);
         }
-        if (published && publicBoundary && !sequence.IsRelatedPrefix(length))
+        if (published && (sequence.IsLive ? length == sequence.SavedPrefixTokens : publicBoundary && !sequence.IsRelatedPrefix(length)))
             SaveCheckpoint(sequence, key, length, footprint);
         Trim();
     }
@@ -1317,7 +1342,8 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     /// used conversations continue from and as many states that others start from (<see cref="PrefixTree.CollectForOthers"/>: the
     /// document people ask about); past that, what <paramref name="next"/> goes on with, or where it starts a new
     /// conversation, what the most recently used one does (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical
-    /// pressure keeps too). The memory is the machine's, so every byte class counts: host K/V first, then recurrent state, device
+    /// pressure keeps too). What a live conversation goes on from stays in either case (<see cref="PrefixTree.CollectLive"/>): its user hears the
+    /// difference. The memory is the machine's, so every byte class counts: host K/V first, then recurrent state, device
     /// K/V and native slots. True when the tree changed.</summary>
     /// <remarks>Such a state frees nothing for long: its conversation's next turn computes it again, into memory of the same
     /// size. The last one was evicted too, as soon as each turn kept it: Qwen4-35B-A3B on a 48 GB Mac (31 GB wired, the machine
@@ -1341,6 +1367,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             int live = LiveConversations();
             _tree.CollectConversations(live, _keep);
             _tree.CollectForOthers(live, _keep);
+            _tree.CollectLive(_keep);
         }
         // Where everything cached is about to be read again, idle scratch stays too: the next step would allocate it again.
         if (deficit > tolerated || _tree.HoldsBeyond(EvictionTier.ScopeNewest, _keep))
@@ -1361,6 +1388,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                 if (next is not null) PrefixTree.AddPlanned(next, _keep);
                 // (A new chat reads a public prefix, which stays in any case: that keeps no conversation.)
                 if (!_keep.Exists(n => n.ScopeIx != 0) && _tree.MostRecentScopeNewestLeaf() is { } last) PrefixTree.AddConversation(last, _keep);
+                if (!idle) _tree.CollectLive(_keep);
                 EvictForDeficit(deficit - tolerated, start);
             }
             Drain();
@@ -1452,6 +1480,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         _tree.Reset();
         _primaryKey = null;
         _storeMisses.Clear();
+        _noSavedPrefix.Clear();
         Drain();
     }
 
@@ -1479,11 +1508,16 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     {
         var store = CheckpointStore;
         if (store is null || !PublicCheckpointsEnabled || !CheckpointsSupported || !_tree.Caps.Persistable
-            || sequence.CacheBreakpoints is not null) return;
+            || (sequence.CacheBreakpoints is not null && !sequence.IsLive)) return;
         // Longest first: loading a shorter ancestor must not evict an already
         // usable descendant when the checkpoint budget is small.
         _tree.Plan(BuildRequest(sequence, PredictRoute()), _plan);
         int residentLength = _plan.Length;
+        if (sequence.IsLive)
+        {
+            TryRestoreSavedPrefix(sequence, store, residentLength);
+            return;
+        }
         for (int i = sequence.PublicCheckpointBoundaries.Count - 1; i >= 0; i--)
         {
             int boundary = sequence.PublicCheckpointBoundaries[i];
@@ -1497,6 +1531,45 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             if (boundary > residentLength && !sequence.IsRelatedPrefix(boundary) && !HasMediaBefore(sequence, boundary)
                 && TryRestoreCheckpoint(sequence, store, boundary)) return;
         }
+    }
+
+    /// <summary>A live conversation starts from what was saved of the ones before (<see cref="SequenceState.SavedPrefixTokens"/>). It does not know where that
+    /// ends: the instructions of each say something else at some place, when it began for one.</summary>
+    private void TryRestoreSavedPrefix(SequenceState sequence, IPrefixCheckpointStore store, int residentLength)
+    {
+        int saves = sequence.SavedPrefixTokens, most = sequence.SharedPrefixTokens;
+        foreach (PromptMediaSpan span in sequence.MediaSpans) most = Math.Min(most, span.Start);
+        if (saves > 0 && saves <= residentLength && saves <= most) SaveResident(sequence, store, saves);
+        // (A file for a few tokens more than are here already takes longer to read than those.)
+        if (most - residentLength < SequenceState.MinRelatedPrefixTokens) return;
+        int[] tokens = PrefixTokens(sequence, most);
+        long hash = PrefixStoreHash(tokens);
+        if (_noSavedPrefix.Contains(hash)) return;
+        int length = store.LongestPrefix(_tree.Caps.NamespaceFingerprint, tokens);
+        if (length == 0) _noSavedPrefix.Add(hash);
+        else if (length - residentLength >= SequenceState.MinRelatedPrefixTokens) TryRestoreCheckpoint(sequence, store, length);
+    }
+
+    // What live conversations began with of which no file has anything, until one is written.
+    private readonly HashSet<long> _noSavedPrefix = new();
+
+    /// <summary>What a request is to save (<see cref="SequenceState.SavedPrefixTokens"/>) has no file yet.</summary>
+    private bool AwaitsItsFile(SequenceState sequence)
+        => sequence.SavedPrefixTokens is > 0 and var length && length <= sequence.SharedPrefixTokens && CheckpointStore is { } store && _tree.Caps.Persistable
+            && store.LongestPrefix(_tree.Caps.NamespaceFingerprint, PrefixTokens(sequence, length)) != length;
+
+    /// <summary>The state that is to be saved is here already, from a conversation that nobody had prepared: it gets its file now.</summary>
+    private void SaveResident(SequenceState sequence, IPrefixCheckpointStore store, int length)
+    {
+        RadixNode node = _tree.Insert(GetKey(sequence), length, GetScope(sequence), length, NodeFlags.None, GetSpans(sequence));
+        if (node.EndState is not { } state) _tree.CollectIfEmpty(node);
+        else if (!state.Persisted)
+        {
+            // (Once: a request is planned again and again until it runs.)
+            state.Persisted = true;
+            if (store.LongestPrefix(_tree.Caps.NamespaceFingerprint, PrefixTokens(sequence, length)) != length) SaveCheckpoint(sequence, state.Key, length, state.Footprint);
+        }
+        Drain();
     }
 
     /// <summary>Whether a media span of <paramref name="sequence"/> starts before <paramref name="length"/>.</summary>
@@ -1674,7 +1747,13 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             {
                 if (!_cacheModel.TryExport(checkpoint.Key, stream)) throw new InvalidOperationException("The model declined prefix export.");
             }) == true)
-            _storeMisses.Remove(PrefixStoreHash(checkpoint.Tokens));
+            Saved(checkpoint);
+    }
+
+    private void Saved(UnsavedCheckpoint checkpoint)
+    {
+        _storeMisses.Remove(PrefixStoreHash(checkpoint.Tokens));
+        _noSavedPrefix.Clear();
     }
 
     private void WriteInBackground(UnsavedCheckpoint checkpoint, System.IO.MemoryStream payload)
@@ -1683,7 +1762,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         string fingerprint = _tree.Caps.NamespaceFingerprint;
         payload.SetLength(payload.Position);
         payload.Position = 0;
-        _storeMisses.Remove(PrefixStoreHash(checkpoint.Tokens));
+        Saved(checkpoint);
         _pendingSave = _pendingSave.ContinueWith(_ =>
         {
             using (payload)
