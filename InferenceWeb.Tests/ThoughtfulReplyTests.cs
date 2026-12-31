@@ -217,6 +217,33 @@ namespace InferenceWeb.Tests
             Assert.EndsWith(" So you do.", Speak(model, reply, voice));
         }
 
+        /// <summary>The talker says a word once it knows the next one. One that waits for more of what was said before the reply began to think is told that nothing
+        /// follows: it would stand still in the middle of a word until the thought is whole, and the reply would wait for the end of that word.</summary>
+        [Theory]
+        [InlineData("我来算一下。", "我还在想。请再等一下。还需要一点时间。")]
+        [InlineData("让我算一下具体时长，看看还剩多少。", "我还在想。请再等一下。还需要一点时间。")]
+        [InlineData("I'll work out where you end up after those moves.", " I'm still thinking. Bear with me. I need a little longer.")]
+        public void WhatWasSaidBeforeTheThoughtIsSaidToItsEnd(string said, string waits)
+        {
+            var model = new Model { Thought = Enumerable.Range(1, 1500).Select(i => (i * 0.03, " so")).ToArray(), WholeAfter = 46, Else = "" };
+            model.Rests.Enqueue(" 4.");
+            double inAll = s_policy.SecondsOf(said), first = 0.2;
+            bool isOver = false;
+            ReplyVoice voice = null;
+            voice = new ReplyVoice(() => true, () =>
+            {
+                if (!isOver) voice.Add(inAll - first);
+                isOver = true;
+            }, s_policy.SecondsOf, null, model.Clock);
+            var reply = new ThoughtfulReply(s_policy, model, voice, said, null, text => text.Any(c => c > 0x2E80) ? "zh" : "en", _ => Task.FromResult("en"), 1000, model.Clock, isSpeaking: true);
+            voice.Say(said);
+            voice.Add(first);
+            Assert.Equal(waits + " 4.", Speak(model, reply, voice));
+            Assert.True(isOver);
+            // After the silence that a listener is let wait, not after the thought.
+            Assert.InRange(model.Voiced[0].At, s_policy.SilenceSeconds, s_policy.SilenceSeconds + inAll + 2);
+        }
+
         /// <summary>A clause that says again what the reply has said is not said again, however often the model writes it: the reply waits for its thought, and
         /// says so.</summary>
         [Fact]

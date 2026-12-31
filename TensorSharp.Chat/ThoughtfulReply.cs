@@ -290,6 +290,8 @@ namespace TensorSharp.Server
             _clock = clock ?? new ReplyClock();
             Said = said ?? "";
             _passageFrom = Said.Length;
+            // (Whoever said that may not have ended it: then its last word waits for the next one, and who waits for its end waits for good.)
+            _passageIsOpen = isSpeaking;
         }
 
         /// <summary>All that the reply has said, <c>said</c> first.</summary>

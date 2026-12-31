@@ -13,7 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { openPage, options } from './browser.mjs';
 
-const { url = 'http://127.0.0.1:5000', script, output = 'artifacts/calls', browser = 'chrome', chrome, only, shots, sound, width = 1280, height = 900, times = 1, cookie, app, home, model } = options(process.argv.slice(2));
+const { url = 'http://127.0.0.1:5000', script, output = 'artifacts/calls', browser = 'chrome', chrome, only, shots, sound, width = 1280, height = 900, times = 1, silence = 15, cookie, app, home, model } = options(process.argv.slice(2));
 if (!script) throw new Error('--script: the calls to hold');
 mkdirSync(output, { recursive: true });
 
@@ -47,15 +47,17 @@ function watch() {
         if (type === 'response.output_audio.delta') {
           const at = performance.now() / 1000, { sound } = window.__call;
           sound.voice.push([at, event.item_id, event.delta]);
-          if (!heard.has(event.item_id)) { heard.set(event.item_id, { began: at, seconds: 0, still: 0 }); note('< first audio', event.item_id); }
+          if (!heard.has(event.item_id)) { heard.set(event.item_id, { began: at, seconds: 0, still: 0, longest: 0 }); note('< first audio', event.item_id); }
           const item = heard.get(event.item_id);
-          item.still += Math.max(0, at - item.began - item.seconds - item.still);
+          const silence = Math.max(0, at - item.began - item.seconds - item.still);
+          item.still += silence;
+          item.longest = Math.max(item.longest, silence);
           item.seconds += event.delta.length * 0.75 / 48000;
           return;
         }
         if (type === 'response.output_audio.done' && heard.has(event.item_id)) {
-          const { seconds, still } = heard.get(event.item_id);
-          note('< all audio', { seconds: +seconds.toFixed(2), still: +still.toFixed(2) });
+          const { seconds, still, longest } = heard.get(event.item_id);
+          note('< all audio', { seconds: +seconds.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2) });
           return;
         }
         if (type === 'response.function_call_arguments.done' && event.name === 'ask_agent' && /"request"\s*:\s*"\s*[^\s"]/.test(event.arguments)) tasks.push(now());
@@ -195,6 +197,8 @@ async function hold({ name, steps }, time) {
   const events = await log(), lost = await page.run(() => window.__call.lost()), messages = await page.run(`(${parts.history} || []).map(({ role, content, call }) => ({ role, content, call }))`);
   if (sound) writeFileSync(path.join(output, id + '.wav'), recording(await page.run(() => window.__call.sound)));
   if (lost) problems.push(`${lost} of the tasks that the voice gave the agent did not reach it`);
+  const spoken = events.filter(e => e[1] === '< all audio').map(e => e[2]), still = spoken.map(s => s.still), longest = Math.max(0, ...spoken.map(s => s.longest));
+  for (const answer of spoken) if (answer.longest > +silence) problems.push(`the voice said nothing for ${answer.longest.toFixed(1)} s in the middle of an answer`);
   await page.close();
   const noise = page.log.filter(line => !/^(log|info|debug):/.test(line));
   writeFileSync(path.join(output, id + '.json'), JSON.stringify({ events, messages, noise, problems }, null, 1));
@@ -203,7 +207,6 @@ async function hold({ name, steps }, time) {
     const next = events.find(e => e[0] > at && e[1] === 'user speaks'), first = events.find(e => e[0] > at && e[1] === 'state' && e[2] === 'speaking');
     return { clip, seconds: first && (!next || first[0] < next[0]) ? +(first[0] - at).toFixed(2) : null };
   });
-  const spoken = events.filter(e => e[1] === '< all audio').map(e => e[2]), still = spoken.map(s => s.still);
-  console.log(`${problems.length ? 'FAIL' : 'ok'} ${id}: ${answers.map(a => `${a.clip.replace('.wav', '')} ${a.seconds ?? '-'} s`).join(', ')}; stood still ${still.filter(s => s > 0.05).length} of ${still.length} times, ${still.reduce((a, b) => a + b, 0).toFixed(1)} s of ${spoken.reduce((a, s) => a + s.seconds, 0).toFixed(0)}${problems.length ? '\n  ' + problems.join('\n  ') : ''}${noise.length ? '\n  page: ' + noise.slice(0, 5).join('\n  page: ') : ''}`);
-  return { id, answers, still, problems, noise, messages };
+  console.log(`${problems.length ? 'FAIL' : 'ok'} ${id}: ${answers.map(a => `${a.clip.replace('.wav', '')} ${a.seconds ?? '-'} s`).join(', ')}; stood still ${still.filter(s => s > 0.05).length} of ${still.length} times, ${still.reduce((a, b) => a + b, 0).toFixed(1)} s of ${spoken.reduce((a, s) => a + s.seconds, 0).toFixed(0)}, at most ${longest.toFixed(1)} s at once${problems.length ? '\n  ' + problems.join('\n  ') : ''}${noise.length ? '\n  page: ' + noise.slice(0, 5).join('\n  page: ') : ''}`);
+  return { id, answers, still, longest, problems, noise, messages };
 }

@@ -467,6 +467,11 @@ public sealed class LiveReplyTests : IDisposable
     // It is thought about from there on.
     [InlineData("我们一步|一步来看|这个问题吧|。|如果最后一个人说的是真话，|那么前面那个人说的就是假话，|所以第一个人说的也是假话，因此答案就是，|是的。",
         "我们一步一步来看这个问题吧。|(thinks after '我们一步一步来看这个问题吧。')")]
+    // From what is no sentence by its length, or ends in a comma, as well.
+    [InlineData("I'll| work| that| out|.| So| the| answer| is| 4|.", "I'll work that out.|(thinks after 'I'll work that out.')")]
+    [InlineData("I'll| work| that| out|.", "I'll work that out.|(thinks after 'I'll work that out.')")]
+    [InlineData("让我|算一下|具体|时长|。|从现在|算起", "让我算一下具体时长。|(thinks after '让我算一下具体时长。')")]
+    [InlineData("我来|算一下|，|12|减|5", "我来算一下，|(thinks after '我来算一下，')")]
     public async Task ASentenceIsSaidToItsEndWhereTheNextOneWaits(string pieces, string expected)
     {
         async IAsyncEnumerable<ChatStreamUpdate> Told(IEnumerable<ChatStreamUpdate> updates)

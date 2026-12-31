@@ -162,6 +162,7 @@ namespace TensorSharp.Server
             var said = new StringBuilder();
             var answer = new UnthoughtAnswer(policy, request);
             bool called = false, thinks = answer.NeedsThought;
+            int toItsEnd = 0;       // so much of what it has said is said to its end
             if (!thinks)
                 await foreach (ChatStreamUpdate update in reply.WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
@@ -196,11 +197,17 @@ namespace TensorSharp.Server
                         yield return next;
                     }
                     // (Speech is made of a word once the next one is known: without that it would stand still in the middle of the last one.)
-                    if (!called && answer.EndsItsFirstSentence) pause?.Invoke();
+                    if (!called && answer.EndsItsFirstSentence)
+                    {
+                        pause?.Invoke();
+                        toItsEnd = said.Length;
+                    }
                     if (thinks |= answer.NeedsThought) break;
                     if (called) yield return told;
                 }
             if (!thinks) yield break;
+            // (Words that are no sentence, too: "I'll work that out".)
+            if (said.Length > toItsEnd) pause?.Invoke();
             await foreach (ChatStreamUpdate update in thinking(said.ToString()).WithCancellation(cancellationToken).ConfigureAwait(false)) yield return update;
         }
 
