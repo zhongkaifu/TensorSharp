@@ -461,20 +461,31 @@ namespace TensorSharp.Server
                     if (!_thinking.IsNeedless) Unsaid++;
                     if (_thinking.IsWhole) continue;
                     // (Time is not bought twice in a row.)
-                    clause = boughtTime ? null : await BuyTimeAsync(_thinking.Now, Said + clause, cancellationToken).ConfigureAwait(false);
+                    string shows = Said + clause;
+                    clause = boughtTime ? null : await BuyTimeAsync(_thinking.Now, shows, cancellationToken).ConfigureAwait(false);
+                    bool isSayable = clause != null && _policy.Conclusion(clause) < 0;
+                    if (clause != null && !isSayable) Unsaid++;
+                    if (!isSayable && !spoken)
+                    {
+                        // Nobody waits in silence for a reply to begin. (The answer to a sum is all there is to say, and "Let me add 20 to 16.50" holds it as well.)
+                        string notice = _policy.CallNotice(await LanguageOfAsync(shows, cancellationToken).ConfigureAwait(false) ?? "en");
+                        Fillers++;
+                        Clauses++;
+                        spoken = boughtTime = true;
+                        Say(notice);
+                        yield return notice;
+                        // (Heard at once: a talker that knows of nothing more to say waits for nothing.)
+                        EndPassage();
+                        continue;
+                    }
                     if (clause == null)
                     {
                         held = true;
                         await foreach (string words in OweAsync(cancellationToken).ConfigureAwait(false)) yield return words;
                         continue;
                     }
-                    (ended, concludes) = (false, _policy.Conclusion(clause) >= 0);
-                    if (concludes)
-                    {
-                        Unsaid++;
-                        continue;
-                    }
-                    (isFiller, said) = (true, 0);
+                    if (!isSayable) continue;
+                    (ended, concludes, isFiller, said) = (false, false, true, 0);
                 }
 
                 concluded |= concludes;

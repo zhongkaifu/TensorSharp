@@ -240,6 +240,28 @@ namespace InferenceWeb.Tests
             Assert.InRange(model.Voiced[0].At, 2, 3);
         }
 
+        /// <summary>The answer to a sum is all there is to say, and what the model makes of the words that gain time holds it too, or is nothing. A listener hears
+        /// at least that it takes a moment, and not silence until the thought is over.</summary>
+        [Theory]
+        [InlineData("$36.50.", " add 20 to 16.50 now.", "en", "One moment. So the answer is $36.50.", 2)]
+        [InlineData("$36.50.", "", "en", "One moment. So the answer is $36.50.", 1)]
+        [InlineData("36.5", "算出36.5。", "zh", "好的，稍等。答案是36.5。", 2)]
+        [InlineData("36.5", "36.5.", null, "One moment. The answer is 36.5.", 2)]
+        public void AReplyIsNotSilentWhereWhatGainsTimeHoldsTheAnswer(string answer, string goesOn, string likely, string said, int fillers)
+        {
+            var model = new Model { DecidedAfter = 0.2, Thought = new[] { (1.0, "20"), (3.0, " and 16.50") }, WholeAfter = 4.5, Else = answer };
+            model.Clauses.Enqueue((answer, true));
+            model.Clauses.Enqueue((goesOn, false));
+            if (goesOn.Length == 0) model.Clauses.Enqueue((goesOn, false));
+            model.Rests.Enqueue(said[(said.IndexOfAny(['.', '。']) + 1)..]);
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: likely);
+            Assert.Equal(said, Speak(model, reply, voice));
+            Assert.InRange(model.Voiced[0].At, model.ThoughtBegan!.Value + 0.2, model.ThoughtBegan!.Value + 0.2 + 2 * model.ClauseSeconds + 0.1);
+            Assert.Equal("|", model.Voiced[1].What);
+            Assert.Equal(fillers, reply.Fillers);
+            Assert.InRange(LongestSilence(model), 0, s_policy.SilenceSeconds);
+        }
+
         /// <summary>What a reply has told its listener while it waited, its model writes again of its own accord. That is no answer: the reply is not over before it has given
         /// one.</summary>
         [Fact]
