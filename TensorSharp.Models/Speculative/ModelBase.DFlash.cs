@@ -96,6 +96,7 @@ using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.MLX;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -933,6 +934,10 @@ namespace TensorSharp.Models
         /// </summary>
         private protected virtual int TryGraphDFlashDraftBlock(int anchorToken, int position, int b, int[] draftOut, float[] confOut) => -1;
 
+        /// <summary>That program with what its selector knows of the block's <paramref name="b"/> - 1 positions instead of the chain it
+        /// picks; null, with nothing drafted, where the block does not run as a graph program or has no selector.</summary>
+        private protected virtual DraftLattice TryGraphDFlashLattice(int anchorToken, int position, int b) => null;
+
         /// <summary>
         /// After a fused inject that ran and failed (device memory, typically): on a discrete GPU the bound request
         /// stops drafting and decodes plainly, with one warning per model naming the consequence, and this returns
@@ -1038,6 +1043,18 @@ namespace TensorSharp.Models
                 }
             }
             return drafted;
+        }
+
+        /// <summary><see cref="DFlashPropose"/> for proposals that branch: the block's lattice, of <paramref name="width"/> positions at
+        /// most. Null, with nothing drafted, where the drafter only makes chains or has stopped drafting for this request.</summary>
+        private protected DraftLattice DFlashProposeLattice(int lastToken, float[] hPrev, int position, int width)
+        {
+            RequireDFlash();
+            if (position <= 0 || width < 1 || DFlashDraftingDeclined) return null;
+            DFlashEncodeAndInject(hPrev, 0, 1, position - 1);
+            if (DFlashDraftingDeclined) return null;
+            FlushBoundDFlashRows();
+            return DFlashDraftingDeclined ? null : TryGraphDFlashLattice(lastToken, position, Math.Min(_dflash.BlockSize, width + 1));
         }
 
         // TS_DFLASH_TIMING=1: a draft's two halves (the ring inject of the last position, the block), averaged over 64.

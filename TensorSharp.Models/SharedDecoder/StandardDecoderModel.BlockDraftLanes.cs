@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -87,7 +88,7 @@ namespace TensorSharp.Models
         /// step finds no device memory for its compute buffer: the caller then drafts each request on its own (which writes
         /// the carried rows again).
         /// </summary>
-        public unsafe bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
+        public bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
             int[][] tokensOut, float[][] confOut)
         {
             int m = requestIds?.Count ?? 0;
@@ -106,7 +107,28 @@ namespace TensorSharp.Models
             for (int j = 0; j < m; j++)
                 if (tokensOut[j].Length < gamma || confOut[j].Length < gamma || (narrowed && tokensOut[j].Length != gamma))
                     throw new ArgumentException($"Lane {j} cannot take a {gamma}-token block.", nameof(tokensOut));
-            int b = gamma + 1, feat = cfg.FeatureSize;
+            return TryRunDFlashLanes(requestIds, anchors, carries, positions, gamma, tokensOut, confOut, null);
+        }
+
+        public bool TryDraftBatchLattices(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions, int width,
+            DraftLattice[] latticesOut)
+        {
+            int m = requestIds?.Count ?? 0;
+            if (m < 1 || !DraftsLattices || BatchedBlockDraftRefusal() != null) return false;
+            ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+            if (latticesOut.Length < m) throw new ArgumentException($"{m} requests' lattices do not fit.", nameof(latticesOut));
+            int gamma = DraftBlockFitsWindow ? Math.Min(DFlashSettings.MaxDraftTokens, width) : DFlashSettings.MaxDraftTokens;
+            return TryRunDFlashLanes(requestIds, anchors, carries, positions, gamma, null, null, latticesOut);
+        }
+
+        /// <summary>The program of <see cref="TryDraftBatch"/> over blocks of <paramref name="gamma"/> proposals: each lane's chain, or,
+        /// where <paramref name="latticesOut"/> is given, its lattice (<see cref="TryDraftBatchLattices"/>).</summary>
+        private unsafe bool TryRunDFlashLanes(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions, int gamma,
+            int[][] tokensOut, float[][] confOut, DraftLattice[] latticesOut)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            bool asLattice = latticesOut != null;
+            int m = requestIds.Count, b = gamma + 1, feat = cfg.FeatureSize;
             DFlashLaneRing[] lanes = PrepareDFlashLaneRings(requestIds, positions);
             if (lanes == null) return false;
             // The lanes whose rings do not hold their carried row yet (a batched verify writes its kept rows into the rings,
@@ -160,12 +182,15 @@ namespace TensorSharp.Models
             try
             {
                 graph = RunTraced(m * b, slots, first, counts, starts, replayable: b <= SmallChunkRows, snapshots: false, attentionFloor: 0,
-                    step => EmitDFlashBlockLanes(step, embedded, carried, carriedAt, part), out StepOutputs outputs, out owned,
-                    shape: DFlashLanesShape + m + DraftPartShape(part) + (mc == m ? "" : ":c" + key), advanceInputs: mc > 0 ? new[] { embedded, carried } : new[] { embedded });
+                    step => EmitDFlashBlockLanes(step, embedded, carried, carriedAt, part, asLattice), out StepOutputs outputs, out owned,
+                    shape: DFlashLanesShape + m + (asLattice ? DFlashLatticeShape : "") + DraftPartShape(part) + (mc == m ? "" : ":c" + key),
+                    advanceInputs: mc > 0 ? new[] { embedded, carried } : new[] { embedded });
                 if (graph == null) return false;   // a trace the lowering does not express: nothing ran
+                if (asLattice)
+                    for (int j = 0; j < m; j++) latticesOut[j] = ReadDFlashLattice(graph, outputs.Lattice, gamma, m, j);
                 // Each output is a run of every lane's values of one position or more, positions in order (row e * m + j is
                 // lane j's position e): the ids' outputs, then the confidences'.
-                int half = outputs.Draft.Length / 2, at = 0;
+                int half = asLattice ? 0 : outputs.Draft.Length / 2, at = 0;
                 for (int o = 0; o < half; o++)
                 {
                     float[] idValues = graph.Outputs[outputs.Draft[o]], confValues = graph.Outputs[outputs.Draft[half + o]];
@@ -196,6 +221,7 @@ namespace TensorSharp.Models
                 _dflashLanes = null;
             }
             BatchedBlockDrafts++;
+            if (asLattice) DraftLattices += m;
             if (part >= 0) DraftPartBlocks += m;
             return true;
         }
@@ -206,9 +232,10 @@ namespace TensorSharp.Models
         /// then the draft layers over [anchor, MASK x (b-1)] of every lane at its positions p .. p + b - 1 (each lane's K/V rows
         /// into its ring, its queries over its ring under its mask), then the head over each lane's rows 1 .. b - 1 in position
         /// order, scoring part <paramref name="part"/> of the vocabulary (-1: all of it). Its outputs
-        /// (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences.
+        /// (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences; with
+        /// <paramref name="asLattice"/> the selector's lattices (<see cref="StepOutputs.Lattice"/>).
         /// </summary>
-        private StepOutputs EmitDFlashBlockLanes(GraphStep step, Tensor embedded, Tensor carried, int[] carriedLanes, int part = -1)
+        private StepOutputs EmitDFlashBlockLanes(GraphStep step, Tensor embedded, Tensor carried, int[] carriedLanes, int part = -1, bool asLattice = false)
         {
             DFlashConfig cfg = DFlashSettings;
             string prefix = DFlashConfig.WeightPrefix;
@@ -353,6 +380,8 @@ namespace TensorSharp.Models
                     step.RewriteInput(anchorsAt, _dflashLaneAnchors);
                     return true;
                 });
+                if (asLattice)
+                    return new StepOutputs { Logits = -1, Final = -1, Hidden = -1, Lattice = EmitDFlashLattice(step, headRows, gamma, m, anchorsAt, part) };
                 draft = EmitDFlashSelector(step, headRows, gamma, m, anchorsAt, part: part);
             }
             else

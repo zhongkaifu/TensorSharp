@@ -11,7 +11,8 @@
 // Three forms: a row of each of several sequences, whose window and state move on in place; verify windows, which read the state once and
 // leave it as it was; a prompt's rows. A window's row r needs S_r q_r, and S_r is S_-1 behind the updates of the rows up to it. Going back
 // over them from x = q_r, c = b (k . x) is what an update adds of its value, x - c k what is left to read before it, and g x before the
-// token's decay; so S_r q_r = S_-1 x + sum c v, and all rows take one pass over the state. The commit makes the kept rows' updates.
+// token's decay; so S_r q_r = S_-1 x + sum c v, and all rows take one pass over the state. The commit makes the kept rows' updates. Where a
+// window's proposals branch (TREE), the rows up to r are those it follows.
 // (A prompt's scan with the state in registers, and the tokens of a head in order, follow DwarfStar's kernel_m5_gdp_scan_simd, MIT.)
 
 constexpr constant uint TSG_DP_K = 128;       // a head's query and keys
@@ -30,14 +31,16 @@ struct tsg_dp_args
 };
 
 // A sequence's memory (tsg_delta_product_sequence): the convolution's window [3, channels] and the state [128, 64, heads], and of a verify window the
-// planes of its saved operands and its history [3 + rows, channels]; its first row of the step, its rows, the rows each plane has room for
-// and, in a commit, the rows kept. Channels: the queries of every head, then each update's keys, then each update's values.
+// planes of its saved operands and its history [3 + rows, channels], and what its rows follow where they branch; its first row of the step,
+// its rows, the rows each plane has room for and, in a commit, the rows kept. Channels: the queries of every head, then each update's keys,
+// then each update's values.
 struct tsg_dp_sequence
 {
     device float* window;
     device float* state;
     device float* saved;
     device float* history;
+    device const int* follows;
     uint first, rows, saved_rows, kept;
 };
 
@@ -198,6 +201,10 @@ kernel void tsg_dp_step_rows(constant tsg_dp_args& a [[buffer(0)]], device const
 
 // ---- the verify windows of the step's sequences. Grid {heads, sequences}: eight simdgroups, a row each (two of a window of up to 16).
 
+// The column of its window's history where row `r` finds the input of tap `tap`, and the row that it follows (below 0: none of the window).
+template <bool TREE> inline uint tsg_dp_column(constant tsg_dp_sequence& of, uint r, uint tap) { return TREE ? uint(of.follows[tap * of.rows + r]) : r + tap; }
+template <bool TREE> inline int tsg_dp_before(constant tsg_dp_sequence& of, uint r) { return int(tsg_dp_column<TREE>(of, r, 2)) - 3; }
+
 template <ushort R>
 struct tsg_dp_window_shared
 {
@@ -217,7 +224,7 @@ inline void tsg_dp_keep(device float* h, uint pitch, float4 x)
     h[3 * pitch] = x.w;
 }
 
-template <ushort R>
+template <ushort R, bool TREE>
 kernel void tsg_dp_step_window(constant tsg_dp_args& a [[buffer(0)]], device const float* q [[buffer(1)]], device const float* k [[buffer(2)]],
                                device const float* v [[buffer(3)]], device const float* z [[buffer(4)]], device const float* alpha [[buffer(5)]],
                                device const float* betas [[buffer(6)]], device const float* taps [[buffer(7)]], device const float* dt [[buffer(8)]],
@@ -257,6 +264,7 @@ kernel void tsg_dp_step_window(constant tsg_dp_args& a [[buffer(0)]], device con
         // A simdgroup past the window's rows computes the last one again and keeps nothing of it.
         const uint own = sg + pass * G, r = min(own, rows - 1);
         const bool keep = own < rows;
+        const uint4 column = uint4(tsg_dp_column<TREE>(of, r, 0), tsg_dp_column<TREE>(of, r, 1), tsg_dp_column<TREE>(of, r, 2), r + 3);
 #pragma unroll
         for (ushort part = 0; part < TSG_DP_PARTS; ++part)
         {
@@ -268,7 +276,8 @@ kernel void tsg_dp_step_window(constant tsg_dp_args& a [[buffer(0)]], device con
                 const uint ld = a.ld[at.operand];
                 float4 x[4];
 #pragma unroll
-                for (ushort tap = 0; tap < 4; ++tap) x[tap] = r + tap >= 3 ? tsg_dp_load(input + ulong(r + tap - 3) * ld) : tsg_dp_window(window, at.channel, r + tap);
+                for (ushort tap = 0; tap < 4; ++tap)
+                    x[tap] = column[tap] >= 3 ? tsg_dp_load(input + ulong(column[tap] - 3) * ld) : tsg_dp_window(window, at.channel, column[tap]);
                 c = tsg_dp_conv(x, taps, at.channel);
                 if (keep)
                 {
@@ -301,13 +310,16 @@ kernel void tsg_dp_step_window(constant tsg_dp_args& a [[buffer(0)]], device con
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
     // Back over each row's updates: what of the state it reads, and what it adds of their values.
+    uint seen[passes];   // the rows it follows and its own, a bit each
 #pragma unroll
     for (ushort pass = 0; pass < passes; ++pass)
     {
         const uint r = sg + pass * G;
         float4 x = r < rows ? query[pass] : float4(0.0f);
-        for (int j = r < rows ? int(r) : -1; j >= 0; --j)
+        seen[pass] = 0;
+        for (int j = r < rows ? int(r) : -1; j >= 0; j = tsg_dp_before<TREE>(of, uint(j)))
         {
+            seen[pass] |= 1u << j;
             device const float* keys = saved + ulong(j) * channels + head * TSG_DP_K + 4 * lane;
 #pragma unroll
             for (short u = TSG_DP_U - 1; u >= 0; --u)
@@ -355,21 +367,27 @@ kernel void tsg_dp_step_window(constant tsg_dp_args& a [[buffer(0)]], device con
         {
             y = t.y[r * 16 + lane];
             for (uint j = 0; j <= r; ++j)
+            {
+                if (TREE && (seen[pass] >> j & 1u) == 0) continue;
 #pragma unroll
                 for (ushort u = 0; u < TSG_DP_U; ++u)
                     y = fma(tsg_dp_load(saved + ulong(j) * channels + (1 + TSG_DP_U) * K + u * a.heads * TSG_DP_V + column), float4(t.c[r][j * TSG_DP_U + u]), y);
+            }
             y *= (1.0f / sqrt(float(TSG_DP_K))) * tsg_dp_silu(tsg_dp_load(z + ulong(r) * a.ld[3] + column));
         }
         const float inverse = rsqrt(simd_sum(dot(y, y)) / float(TSG_DP_V) + a.out_eps);
         if (lane < 16) tsg_dp_store(out + ulong(r) * (a.heads * TSG_DP_V) + column, y * inverse * tsg_dp_load(norm + column));
     }
 }
-template [[host_name("tsg_dp_step_window_8")]] kernel decltype(tsg_dp_step_window<8>) tsg_dp_step_window<8>;
-template [[host_name("tsg_dp_step_window_16")]] kernel decltype(tsg_dp_step_window<16>) tsg_dp_step_window<16>;
+template [[host_name("tsg_dp_step_window_8")]] kernel decltype(tsg_dp_step_window<8, false>) tsg_dp_step_window<8, false>;
+template [[host_name("tsg_dp_step_window_16")]] kernel decltype(tsg_dp_step_window<16, false>) tsg_dp_step_window<16, false>;
+template [[host_name("tsg_dp_step_window_8_tree")]] kernel decltype(tsg_dp_step_window<8, true>) tsg_dp_step_window<8, true>;
+template [[host_name("tsg_dp_step_window_16_tree")]] kernel decltype(tsg_dp_step_window<16, true>) tsg_dp_step_window<16, true>;
 
 // ---- the commit of windows, of any sequences: the state over the kept rows of its saved operands, and the convolution's window after them.
-// Grid {heads, windows}, eight simdgroups.
+// The kept rows are the window's first ones or, of a window that branched, those `follows` names. Grid {heads, windows}, eight simdgroups.
 
+template <bool TREE>
 kernel void tsg_dp_step_fold(constant tsg_dp_args& a [[buffer(0)]], constant tsg_dp_sequence* sequences [[buffer(1)]],
                              uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]])
@@ -382,8 +400,9 @@ kernel void tsg_dp_step_fold(constant tsg_dp_args& a [[buffer(0)]], constant tsg
     device float* cells = of.state + ulong(cell) * TSG_DP_K + 32 * (lane % 4);
     tsg_dp_cells s;
     s.load(cells);
-    for (uint r = 0; r < of.kept; ++r)
+    for (uint n = 0; n < of.kept; ++n)
     {
+        const uint r = TREE ? uint(of.follows[n]) : n;
         device const float* row = saved + ulong(r) * channels;
         s.decay(exp(saved_g[ulong(r) * a.heads + head]));
 #pragma unroll
@@ -402,12 +421,19 @@ kernel void tsg_dp_step_fold(constant tsg_dp_args& a [[buffer(0)]], constant tsg
     if (sg >= TSG_DP_PARTS) return;
     const tsg_dp_place at = tsg_dp_at(sg, lane, head, a.heads);
     if (!at.live) return;
+    // The last three of the inputs before the window and the kept rows', by their columns of the history.
     const uint pitch = 3 + of.rows;
+    uint3 column = of.kept + uint3(0, 1, 2);
+#pragma unroll
+    for (uint e = 0; e < 3; ++e)
+        if (TREE && column[e] >= 3) column[e] = 3 + uint(of.follows[column[e] - 3]);
 #pragma unroll
     for (uint channel = at.channel; channel < at.channel + 4; ++channel)
 #pragma unroll
-        for (uint e = 0; e < 3; ++e) of.window[3 * channel + e] = of.history[ulong(channel) * pitch + of.kept + e];
+        for (uint e = 0; e < 3; ++e) of.window[3 * channel + e] = of.history[ulong(channel) * pitch + column[e]];
 }
+template [[host_name("tsg_dp_step_fold")]] kernel decltype(tsg_dp_step_fold<false>) tsg_dp_step_fold<false>;
+template [[host_name("tsg_dp_step_fold_tree")]] kernel decltype(tsg_dp_step_fold<true>) tsg_dp_step_fold<true>;
 
 // ---- a prompt's rows, of one sequence, in blocks of 16 tokens and passes of some blocks.
 //   keys    [block][head][48 steps' keys (token, then update), then 16 queries][128], normed

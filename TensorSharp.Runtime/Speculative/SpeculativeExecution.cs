@@ -140,6 +140,64 @@ namespace TensorSharp.Runtime.Speculative
         /// <see cref="Yield"/>; empty otherwise).</summary>
         public IReadOnlyList<float> LastDraftConfidences => _draftConf;
 
+        private readonly DraftTree _tree = new();
+        private bool _treeStep;
+
+        /// <summary>This step's proposals where they were grown as a tree (<see cref="DraftTree"/>), in the order of the drafts handed
+        /// out: proposal i is verified in row i + 1. Null where they are a chain.</summary>
+        public DraftTree? Tree => _treeStep ? _tree : null;
+
+        /// <summary>Forgets the proposals of the step before.</summary>
+        private void ClearProposals()
+        {
+            _draftConf.Clear();
+            _treeStep = false;
+        }
+
+        /// <summary>The proposals of a drafter pass as a tree of at most <paramref name="count"/>, the likeliest to be reached
+        /// first (<see cref="SpeculationYieldPolicy.NodeChance"/>), none deeper than <paramref name="depth"/>.</summary>
+        private void GrowTree(DraftLattice lattice, int count, int depth, List<int> draftsOut)
+        {
+            _tree.Grow(lattice, count, depth, _yield!.NodeChance);
+            _treeStep = true;
+            HandOutTree(draftsOut);
+        }
+
+        private void HandOutTree(List<int> drafts)
+        {
+            drafts.Clear();
+            _draftConf.Clear();
+            for (int i = 0; i < _tree.Count; i++)
+            {
+                drafts.Add(_tree.Token(i));
+                _draftConf.Add(_tree.Confidence(i));
+            }
+        }
+
+        /// <summary>Takes the proposals <paramref name="stays"/> refuses out of this step's tree, with what follows them.</summary>
+        public void PruneTree(List<int> drafts, Func<int, bool> stays)
+        {
+            if (!_treeStep) return;
+            _tree.Prune(stays);
+            HandOutTree(drafts);
+        }
+
+        /// <summary>
+        /// <see cref="PlanDraftTokens"/> where the proposals branch: how deep a drafter whose width changes its cost drafts, at most
+        /// <paramref name="kMax"/>.
+        /// </summary>
+        private int PlanTreeTokens(int kMax, int lanes)
+        {
+            if (kMax <= 1 || !(_speculator is BlockDraftSpeculator { DraftsToWindow: true }))
+                return kMax;
+            if (_plannedDraftTokens == 0 || ++_planAge >= PlanPeriod)
+            {
+                _plannedDraftTokens = _yield!.PlanTreeTokens(lanes, MaxDraftTokens);
+                _planAge = 0;
+            }
+            return Math.Min(kMax, _plannedDraftTokens);
+        }
+
         // The draft width asked of a drafter whose width changes its cost, planned again every PlanPeriod steps and after
         // a window that kept all of its drafts or none (the text changed): each width is its own drafter graph, and a
         // block that attends both ways proposes differently at each, so it does not follow every step's noise.
@@ -204,6 +262,13 @@ namespace TensorSharp.Runtime.Speculative
         public void ExpectedAccepted(int count, DraftSource source, Span<double> cumulativeOut, int matchClass = 0)
         {
             cumulativeOut[0] = 0;
+            if (_treeStep && source == DraftSource.Speculator)
+            {
+                // (Every proposal counts by its own chance to be reached: one of a row's proposals at most is accepted, and the
+                // reply's depth is as many accepted tokens.)
+                for (int j = 0; j < count; j++) cumulativeOut[j + 1] = cumulativeOut[j] + _tree.Reach(j);
+                return;
+            }
             if (_yield == null || count <= 0)
             {
                 for (int j = 1; j <= count; j++) cumulativeOut[j] = j;
@@ -243,7 +308,7 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>This step's proposal is a lookup's (no drafter pass ran): <paramref name="ticks"/> is the lookup's time.</summary>
         public void NoteLookupProposal(long ticks)
         {
-            _draftConf.Clear();
+            ClearProposals();
             _batchStepDrafted = true;
             _stepDraftTokens = 0;
             Stats.DraftTicks += ticks;
@@ -258,14 +323,22 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>Under <see cref="Yield"/>: this step's first proposal's chance of being accepted, one standard deviation
         /// of what is known above its estimate (<see cref="SpeculationYieldPolicy.OptimisticFirst"/>).</summary>
         public double OptimisticFirst(DraftSource source, int matchClass = 0)
-            => _yield?.OptimisticFirst(source, source == DraftSource.Speculator ? _draftConf : null, matchClass) ?? 1.0;
+            => _treeStep && source == DraftSource.Speculator && _tree.Count > 0
+                ? _yield!.OptimisticNode(_tree.Confidence(0), _tree.Depth(0), _tree.Rank(0))
+                : _yield?.OptimisticFirst(source, source == DraftSource.Speculator ? _draftConf : null, matchClass) ?? 1.0;
 
         /// <summary>Cut this step's proposals (and their confidences) to the first <paramref name="count"/>: the rows the
-        /// policy chose to verify.</summary>
+        /// policy chose to verify. A tree's are then put in their window's order (<see cref="DraftTree.Keep"/>).</summary>
         public void TrimDrafts(List<int> drafts, int count)
         {
             ArgumentNullException.ThrowIfNull(drafts);
             if (count < 0) count = 0;
+            if (_treeStep)
+            {
+                _tree.Keep(count);
+                HandOutTree(drafts);
+                return;
+            }
             if (drafts.Count > count)
                 drafts.RemoveRange(count, drafts.Count - count);
             if (_draftConf.Count > count)
@@ -953,21 +1026,40 @@ namespace TensorSharp.Runtime.Speculative
         /// consulted here: beside other sequences a window costs a few columns of a shared
         /// sweep, and the plain alternative is a step of the same sweep. A step that serves
         /// the sequence alone asks it first (<see cref="BeginSoloBatchStep"/>).
+        /// <paramref name="treeWindow"/>: the widest window whose proposals may branch (0: chains). Under <see cref="Yield"/> a
+        /// block drafter that hands over its lattice then proposes a <see cref="Tree"/> of up to that many rows, no deeper than
+        /// <paramref name="kMax"/>.
         /// </summary>
         public int ProposeForBatch(int lastToken, int position, int kMax, List<int> draftsOut,
-            Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null, int lanes = 1, Func<int, int>? windowOf = null)
+            Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null, int lanes = 1, Func<int, int>? windowOf = null, int treeWindow = 0)
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
-            _draftConf.Clear();
+            ClearProposals();
             _stepDraftTokens = 0;
             (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             kMax = Math.Min(kMax, MaxDraftTokens);
             kMax = Math.Min(kMax, _model.MaxContextLength - position - 2);
             if (kMax <= 0 || !EnsureCarry(position))
                 return 0;
-            kMax = PlanDraftTokens(kMax, lanes, windowOf);
             long t0 = Timestamp();
+            if (treeWindow > 1 && _yield != null && _speculator is BlockDraftSpeculator branching)
+            {
+                int depth = PlanTreeTokens(kMax, lanes);
+                DraftLattice? lattice = branching.ProposeLattice(new DraftContext
+                {
+                    LastToken = lastToken, Position = position, MaxTokens = depth, CarryHidden = _pendingH,
+                });
+                if (lattice != null)
+                {
+                    GrowTree(lattice, treeWindow - 1, depth, draftsOut);
+                    Stats.DraftTicks += Timestamp() - t0;
+                    _stepDraftTokens = depth;
+                    _batchStepDrafted = true;
+                    return draftsOut.Count;
+                }
+            }
+            kMax = PlanDraftTokens(kMax, lanes, windowOf);
             var draft = new DraftContext
             {
                 LastToken = lastToken,
@@ -1070,21 +1162,35 @@ namespace TensorSharp.Runtime.Speculative
         /// feature row and draft cap. The same gates as <see cref="ProposeForBatch"/>, the
         /// carry the drafter holds taken as it takes it (the first draft after a prompt the
         /// trunk kept the drafter in step with); the caller binds this sequence's drafter
-        /// state first.
+        /// state first. <paramref name="trees"/>: the pass will be asked for lattices.
         /// </summary>
         public bool TryPrepareBatchDraft(int position, int kMax, [NotNullWhen(true)] out float[]? carry, out int maxTokens,
-            int lanes = 2)
+            int lanes = 2, bool trees = false)
         {
             carry = null;
-            _draftConf.Clear();
+            ClearProposals();
             _stepDraftTokens = 0;
             (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             if (!SupportsBatchDraft || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
-            maxTokens = PlanDraftTokens(maxTokens, lanes, windowOf: null);
+            maxTokens = trees && _yield != null ? PlanTreeTokens(maxTokens, lanes) : PlanDraftTokens(maxTokens, lanes, windowOf: null);
             carry = _pendingH!;
             return true;
+        }
+
+        /// <summary>This sequence's <paramref name="lattice"/> of a pass over several sequences
+        /// (<see cref="IBatchedSpeculativeTarget.TryDraftBatchLattices"/>) as its proposals: a <see cref="Tree"/> of up to
+        /// <paramref name="treeWindow"/> rows, no deeper than <paramref name="maxTokens"/>.</summary>
+        public int AcceptBatchLattice(DraftLattice lattice, int maxTokens, int treeWindow, List<int> draftsOut, long draftTicks)
+        {
+            ArgumentNullException.ThrowIfNull(lattice);
+            ArgumentNullException.ThrowIfNull(draftsOut);
+            Stats.DraftTicks += draftTicks;
+            _stepDraftTokens = Math.Max(1, Math.Min(lattice.Positions, MaxDraftTokens));
+            _batchStepDrafted = true;
+            GrowTree(lattice, treeWindow - 1, maxTokens, draftsOut);
+            return draftsOut.Count;
         }
 
         /// <summary>This sequence's share of writing a batched step's catch-ups after the step (a model that writes every
@@ -1106,7 +1212,7 @@ namespace TensorSharp.Runtime.Speculative
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
-            _draftConf.Clear();
+            ClearProposals();
             Stats.DraftTicks += draftTicks;
             _stepDraftTokens = Math.Max(1, Math.Min(blockTokens.Length, MaxDraftTokens));
             _batchStepDrafted = true;
@@ -1129,7 +1235,8 @@ namespace TensorSharp.Runtime.Speculative
         public int AppendLookahead(List<int> drafts, int maxTokens)
         {
             ArgumentNullException.ThrowIfNull(drafts);
-            if (_speculator is not BlockDraftSpeculator block)
+            // (A tree was cut to its window's rows: it has what a wider one could take.)
+            if (_treeStep || _speculator is not BlockDraftSpeculator block)
                 return 0;
             return block.AppendLookahead(drafts, Math.Min(maxTokens, MaxDraftTokens));
         }
@@ -1152,7 +1259,7 @@ namespace TensorSharp.Runtime.Speculative
             hRows = null;
             start = position;
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
-            _draftConf.Clear();
+            ClearProposals();
             _stepDraftTokens = 0;
             if (!SupportsBatchChain || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
@@ -1168,7 +1275,7 @@ namespace TensorSharp.Runtime.Speculative
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
-            _draftConf.Clear();
+            ClearProposals();
             Stats.DraftTicks += draftTicks;
             _stepDraftTokens = Math.Max(1, steps);
             _batchStepDrafted = true;
@@ -1202,25 +1309,39 @@ namespace TensorSharp.Runtime.Speculative
         /// <paramref name="verifyTicks"/> is this sequence's share of the verify forward alone (its draft is counted
         /// where it ran), <paramref name="commitTicks"/> its share of the row draws and the trunk's commit; a step that
         /// drafted nothing is a plain step, charged both and its own catch-up, as the solo plain step is.
+        /// Of a <see cref="Tree"/>, <paramref name="path"/> holds the accepted proposals' rows in the order of their text (row
+        /// i + 1 is <paramref name="drafts"/>[i]).
         /// </summary>
         public void CommitBatch(int lastToken, int position, IReadOnlyList<int> drafts, int accepted,
             float[]? rowFeatures, long rowOffset, long verifyTicks, long commitTicks = 0,
-            DraftSource source = DraftSource.Speculator, bool cutShort = false, int matchClass = 0, int lanes = 1, int window = 0)
+            DraftSource source = DraftSource.Speculator, bool cutShort = false, int matchClass = 0, int lanes = 1, int window = 0,
+            IReadOnlyList<int>? path = null)
         {
             ArgumentNullException.ThrowIfNull(drafts);
-            if (accepted < 0 || accepted > drafts.Count)
+            if (accepted < 0 || accepted > drafts.Count || path != null && path.Count != accepted)
                 throw new ArgumentOutOfRangeException(nameof(accepted));
             int k = drafts.Count;
             // What the policy learns its acceptance from: this window's proposals, by confidence where the drafter gave one,
             // by its class of match length for a lookup; and what a drafter pass was worth.
-            _yield?.RecordWindow(source, source == DraftSource.Speculator ? _draftConf : null, k, accepted, cutShort, matchClass);
+            bool tree = _treeStep && source == DraftSource.Speculator && path != null;
+            if (tree)
+                _yield?.RecordTree(_tree, path!, cutShort, _stepDraftTokens, lanes);
+            else
+                _yield?.RecordWindow(source, source == DraftSource.Speculator ? _draftConf : null, k, accepted, cutShort, matchClass);
             if (_yield != null && source == DraftSource.Speculator && window > 0 && _stepDraftTokens > 0)
                 _yield.RecordDrafterWorth(lanes, accepted, window, _stepDraftTokens);
-            if (source == DraftSource.Speculator && k > 0 && (accepted == k || accepted == 0))
+            int deepest = k;
+            if (tree)
+            {
+                deepest = 0;
+                for (int i = 0; i < k; i++) deepest = Math.Max(deepest, _tree.Depth(i));
+            }
+            if (source == DraftSource.Speculator && k > 0 && (accepted == deepest || accepted == 0))
                 _planAge = PlanPeriod;
             if (k > 0)
             {
                 Stats.VerifySteps++;
+                if (tree && _tree.Branches) Stats.TreeSteps++;
                 Stats.TokensDrafted += k;
                 Stats.TokensAccepted += accepted;
                 if (_yield != null && source == DraftSource.Lookup)
@@ -1246,7 +1367,12 @@ namespace TensorSharp.Runtime.Speculative
             int[] keep = new int[accepted + 1];
             keep[0] = lastToken;
             for (int i = 0; i < accepted; i++)
-                keep[i + 1] = drafts[i];
+                keep[i + 1] = drafts[path == null ? i : path[i] - 1];
+            // The kept rows' features side by side, as a chain's are (a proposal never stands before its depth's row).
+            if (path != null && NeedsHidden && rowFeatures != null)
+                for (int i = 0; i < accepted; i++)
+                    if (path[i] != i + 1)
+                        Array.Copy(rowFeatures, rowOffset + (long)path[i] * _hidden, rowFeatures, rowOffset + (long)(i + 1) * _hidden, _hidden);
             long tCatch0 = Timestamp();
             if (!NeedsHidden || rowFeatures == null)
             {

@@ -145,6 +145,15 @@ namespace TensorSharp.Runtime.Speculative
             return TakeScored(tokens, conf, n, ctx.MaxTokens, draftOut, confidenceOut);
         }
 
+        /// <summary>
+        /// What the block's pass knows of its positions (<see cref="IDraftHead.DraftBlockLattice"/>), for a tree of proposals: as many
+        /// as <see cref="DraftContext.MaxTokens"/> where the head's block fits its window, else the whole block. Null, with nothing
+        /// drafted, where the head makes chains only.
+        /// </summary>
+        public DraftLattice? ProposeLattice(in DraftContext ctx)
+            => _head.DraftBlockLattice(ctx.LastToken, ctx.CarryHidden, ctx.Position,
+                _head.DraftBlockFitsWindow ? Math.Min(ctx.MaxTokens, BlockSize) : BlockSize);
+
         /// <summary>One drafted block's first <paramref name="maxTokens"/> proposals and their confidences, ungated: shared
         /// by <see cref="ProposeScored"/> and blocks drafted for several sequences at once.</summary>
         public int TakeScored(int[] blockTokens, float[] blockConf, int n, int maxTokens, List<int> draftOut, List<float> confidenceOut)

@@ -6783,8 +6783,19 @@ namespace
     void visit_delta_product(const tsg_delta_product& step, const Visit& visit)
     {
         for (const tsg_delta_product_sequence& q : step.sequences)
+        {
             for (const tsg_delta_product_cells& c : { q.window, q.state, q.saved, q.history })
                 if (c.leaf != nullptr) visit(c.leaf);
+            if (q.follows != nullptr) visit(q.follows);
+        }
+    }
+
+    // A step's input that a node reads through its object: contiguous, of this type and so many elements, and written before the run.
+    [[maybe_unused]] bool own_input_leaf(TsgGraph* g, const ggml_tensor* t, ggml_type type, std::int64_t elements)
+    {
+        if (t == nullptr || t->type != type || !ggml_is_contiguous(t) || ggml_nelements(t) != elements) return false;
+        const Leaf* leaf = leaf_of(g, t);
+        return leaf != nullptr && leaf->role == LEAF_INPUT && !leaf->host_only;
     }
 
     // Cells of a state leaf with bytes of its own (bound to its device copy, or to its host bytes, when the graph is built), which a
@@ -6810,7 +6821,8 @@ namespace
         if (kind != FUSED_DELTA_PRODUCT && !commit) return false;
         // Ip: dk, dv, heads, updates, the taps, then of a sequence its rows and saved rows (0: no verify window), of a committed window also
         // the kept rows. Inputs: q, k, v, the gate, alpha, beta (the step's rows), the taps, dt, a and the norm's weight, of a layer; then of
-        // each sequence its convolution window and state and, of a verify window, the saved planes and the history.
+        // each sequence its convolution window and state and, of a verify window, the saved planes and the history; and behind them, where the
+        // windows branch, what the rows of each follow (tsg_delta_product_sequence::follows).
         const int each = commit ? 3 : 2, operands = commit ? 0 : 10;
         if (nip < 5 + each || (nip - 5) % each != 0 || nfp < (commit ? 1 : 3) || !tsg::delta_product_takes(ip[0], ip[1], ip[3], ip[4], ip[2])) return false;
 #if defined(TSG_GGML_USE_METAL)
@@ -6854,7 +6866,16 @@ namespace
             rows += count;
             d.sequences.push_back(q);
         }
-        if (src != ns || rows > INT32_MAX) return false;
+        if (src != ns)
+        {
+            if (g_backend_type != BACKEND_TYPE_METAL || src + static_cast<int>(d.sequences.size()) != ns) return false;
+            for (tsg_delta_product_sequence& q : d.sequences)
+            {
+                q.follows = node_at(g, s[src++]);
+                if (!q.is_window() || !own_input_leaf(g, q.follows, GGML_TYPE_I32, commit ? q.kept : tsg::kDeltaProductTaps * q.rows)) return false;
+            }
+        }
+        if (rows > INT32_MAX) return false;
         std::vector<ggml_tensor*> args;
         const std::int64_t widths[6] = { K, updates * K, updates * V, V, heads, updates * heads }, elements[4] = { 4 * channels, heads, heads, V };
         for (int i = 0; i < operands; i++)
@@ -6874,6 +6895,8 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         if (!commit) more = tsg::metal_delta_product_rows(d);
 #endif
+        for (const tsg_delta_product_sequence& q : d.sequences)
+            if (q.follows != nullptr) keep_indirect_graph_leaf(g, q.follows);
         g->delta_products.push_back(std::move(d));
         ggml_tensor* node = commit ? owned_node(g, TSG_DELTA_PRODUCT_COMMIT, 1, 1, 1, 1, args, static_cast<int>(heads), "a verify window's delta-product commit")
                                    : owned_node(g, TSG_DELTA_PRODUCT, V, rows + more, 1, 1, args, static_cast<int>(heads), "a delta-product mixer");
@@ -7044,14 +7067,6 @@ namespace
         g->owned_descs.back().f0 = fp[0];
         results = { node };
         return true;
-    }
-
-    // A step's input that a node reads through its object: contiguous, of this type and so many elements, and written before the run.
-    bool own_input_leaf(TsgGraph* g, const ggml_tensor* t, ggml_type type, std::int64_t elements)
-    {
-        if (t == nullptr || t->type != type || !ggml_is_contiguous(t) || ggml_nelements(t) != elements) return false;
-        const Leaf* leaf = leaf_of(g, t);
-        return leaf != nullptr && leaf->role == LEAF_INPUT && !leaf->host_only;
     }
 
     // Whether two of a graph's state leaves are the same memory (a leaf may be made more than once).
@@ -8156,6 +8171,7 @@ namespace
                 visit(q.state.leaf, commit || !q.is_window());
                 if (q.is_window()) visit(q.saved.leaf, !commit);
                 if (q.is_window()) visit(q.history.leaf, !commit);
+                if (q.follows != nullptr) visit(q.follows, false);
             }
         }
         else if (kind == TSG_METAL_DECODE_ATTENTION)
@@ -9469,6 +9485,16 @@ TSG_EXPORT int TSGgml_MetalDeltaNetStepRuns(int whatever_the_parts)
     return (whatever_the_parts != 0 ? tsg::metal_gdn_step_runs(g_backend) : tsg::metal_gdn_step_available(g_backend)) ? 1 : 0;
 #else
     (void) whatever_the_parts;
+    return 0;
+#endif
+}
+
+/// Whether the kernels of a gated delta-product layer (tsg_delta_product.h) take a step on the initialized backend's GPU.
+TSG_EXPORT int TSGgml_MetalDeltaProductRuns()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return g_backend != nullptr && g_backend_type == BACKEND_TYPE_METAL && tsg::metal_delta_product_available(g_backend) ? 1 : 0;
+#else
     return 0;
 #endif
 }

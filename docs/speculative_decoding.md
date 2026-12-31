@@ -1275,7 +1275,7 @@ with `TENSORSHARP_SPEC_COSTS_DIR`, or a launcher that redirects `HOME` measures 
 
 A request's stats line says which of the two sized it (`sizing=cost-table` or `sizing=window-gate`) and how much of
 it prompt lookup carried (`lookupSteps`, `lookupAccepted`: the verify steps whose proposal was a lookup's and the
-tokens accepted from them).
+tokens accepted from them). `treeSteps` are the steps whose proposals branched ([below](#proposals-that-branch)).
 
 What keeps the constants: an explicit `--spec-pmin` (that gate, exactly, and the speculator's window),
 `TS_SPEC_ADAPTIVE=0`, a timing-free profile, a load without warm-up or a placement the calibration does not run on
@@ -1294,6 +1294,48 @@ starts, three replies a text in each). Before: at most 4 drafts behind 0.35, jud
 
 Another window can end in another token at a near-tie, so the two builds write different replies, and one text decodes up
 to 15% faster than the next: with three texts a row, a difference of a few percent is no difference.
+
+### Proposals that branch
+
+A verify window used to be one chain: the drafter's proposals, each after the one before, and everything behind the first
+refusal was computed for nothing. A DFlash2 drafter knows more than a chain. Its selector scores every pair of candidates of
+neighbouring positions, so a row spent on the second candidate of an early position is often likelier to be kept than one spent
+on the tenth position of the main chain. With a drafter that hands over that lattice (`DraftLattice`) the unified step verifies a
+**tree** (`DraftTree`) where the model and the backend can:
+
+- **Growing it.** Proposals are taken best first, by the chance that the reply gets to them: the product of each one's chance
+  given the one it follows. That chance is learned while the server runs, by a logistic fit over the drafter's own probability,
+  the candidate's rank among its siblings and its depth (`SpeculationYieldPolicy.NodeChance`), one step of the fit a window, over
+  evidence that decays. On recorded drafts of three drafters it chose windows as good as a fit over the whole reply made
+  beforehand. How many of the proposals are verified is the cost table's decision, as it is for a chain, up to 16 rows a request.
+- **How deep to draft.** A drafter whose pass takes longer for more positions is asked for as many as the last trees made use of:
+  what a tree verified at a depth, less what its rows cost, against what the drafter's next position costs.
+- **Verifying it.** Rows stand in the order they were taken in, so the K/V they write lies in the window's cells as a chain's
+  does. A row takes its position from its depth, and its attention mask lets it see the text before the window and the rows it
+  follows. A recurrent layer steps every row from the state after the row it follows; Mistral 5's delta products do that inside
+  one kernel, whose window holds the path of each row.
+- **Keeping it.** The accepted proposals are the path from the anchor to the last row whose token was drawn. Where that path is
+  not the window's first rows its K/V moves down to where the chain's would lie, in the trunk's caches and in the drafter's ring,
+  and the recurrent layers commit the path's rows. Each emitted token is still drawn from the row of the text before it, so a
+  sampled reply keeps its distribution.
+
+It runs on one device with f16 or f32 K/V for Muse Glimmer (`ggml_metal`, `ggml_cpu`) and Mistral 5 (`ggml_metal`), for one
+request and for several together. Every other model and backend verifies chains, and so do prompt lookup's copies, an explicit `--spec-pmin`, and runs with
+`TS_SPEC_TREE=0`. The stats line counts the steps whose window branched (`treeSteps`).
+
+What it brings depends on what a row costs. On Muse Glimmer 1.5 a verify of 16 rows takes little longer than one of four; on
+Mistral 5 each row reads experts of its own. Greedy requests to the server on an M5 Pro (20 GPU cores), tokens a second, chains
+and then trees (code: sixteen requests of up to 384 tokens; prose and Chinese: two each):
+
+| Model | Code | Prose | Chinese | Four requests at once |
+|---|---|---|---|---|
+| Muse Glimmer 1.5 30B INT4-Q4_K, DFlash2 | 126 → 131 | 25.6 → 30.7 | 25.7 → 28.5 | 204 → 211 |
+| Mistral 5 Nano UD-IQ2_XXS, DFlash2 | 94 → 95 | 70.8 → 72.8 | 93.8 → 96.8 | 157 → 158 |
+
+A tree's rows are the rows of the chains it holds: the tests compare them bit for bit where the kernels are the same ones, and
+the likelihood of a held-out text is the same through trees, chains and plain steps ([eng/TeacherForcedNll](../eng/TeacherForcedNll/README.md)).
+As with any change of the window, a greedy reply can part from plain decoding's at a near-tie
+([What greedy parity delivers](#what-greedy-parity-delivers)).
 
 ### What measuring them costs a start
 

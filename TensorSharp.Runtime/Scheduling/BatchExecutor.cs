@@ -4066,6 +4066,12 @@ namespace TensorSharp.Runtime.Scheduling
             // up to the widest window the trunk verifies, whatever the drafter's block.
             bool lookups = policy != null && s_specLookup && !Speculation.LookupDisabledForTests;
             int fullWindow = window;
+            // Proposals may branch (DraftTree) where the policy weighs each row by its chance to be reached and the trunk computes a
+            // window's row from the rows it follows alone: a window then takes the rows likeliest to be reached, not one
+            // continuation's, up to the widest window whatever the drafter's block.
+            int treeWindow = policy != null && !canonical && batched.BatchedSpecExactWindow && !Speculation.TreesDisabledForTests && s_specTree
+                && Array.TrueForAll(ctxs, ctx => ctx.Exec.Speculator is BlockDraftSpeculator)
+                ? Math.Min(window, batched.BatchedSpecTreeWindow(n)) : 0;
             // Drafts are proposed for the widest window; the verify then takes four rows
             // when every sequence's confidence-gated draft fits them, the whole window
             // otherwise. A row still costs its column of every projection and FFN, but
@@ -4081,6 +4087,7 @@ namespace TensorSharp.Runtime.Scheduling
                 || !batched.BatchedSpecVerifyKeepsDrafter || !ctxs[0].Exec.SupportsBatchDraft))
                 suffixWidth = 0;
             window = Math.Min(window, 1 + Math.Max(laneBudget, lookups ? fullWindow - 1 : suffixWidth));
+            window = Math.Max(window, treeWindow);
             // Every sequence's window, padding included, must fit its cache without growth.
             for (int i = 0; i < n; i++)
                 window = Math.Min(window, batched.FusedCacheFreeRows(decodeWork[i].Sequence.RequestId));
@@ -4304,8 +4311,9 @@ namespace TensorSharp.Runtime.Scheduling
                 ParkBatchOnPlainStep();
                 return false;
             }
+            treeWindow = Math.Min(treeWindow, window);
             if (!suffix && !anyLookup)
-                window = Math.Min(window, 1 + laneBudget);
+                window = Math.Min(window, Math.Max(1 + laneBudget, treeWindow));
 
             // The tokens a sequence ends with, its anchor the last, for a drafter that reads them (the one bound).
             void NoteDraftText(int i)
@@ -4339,7 +4347,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // Preparing may take the carry the drafter holds (the first draft after a followed prompt).
                     batched.BindDraftState(requestIds[i]);
                     NoteDraftText(i);
-                    if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap, n))
+                    if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap, n, trees: treeWindow > 1))
                     {
                         lanes.Add(i);
                         carries.Add(carry);
@@ -4375,10 +4383,16 @@ namespace TensorSharp.Runtime.Scheduling
                         blockConf[j] = new float[width];
                     }
                     long tDraft0 = Timestamp();
-                    draftedTogether = batched.TryDraftBatch(laneIds, laneAnchors, carries.ToArray(), lanePositions,
+                    var lattices = treeWindow > 1 ? new DraftLattice[m] : null;
+                    bool latticed = lattices != null
+                        && batched.TryDraftBatchLattices(laneIds, laneAnchors, carries.ToArray(), lanePositions, width, lattices);
+                    draftedTogether = latticed || batched.TryDraftBatch(laneIds, laneAnchors, carries.ToArray(), lanePositions,
                         blockTokens, blockConf);
                     long share = (Timestamp() - tDraft0) / m;
-                    if (draftedTogether)
+                    if (latticed)
+                        for (int j = 0; j < m; j++)
+                            ctxs[lanes[j]].Exec.AcceptBatchLattice(lattices![j], caps[j], treeWindow, drafts[lanes[j]], share);
+                    else if (draftedTogether)
                         for (int j = 0; j < m; j++)
                             ctxs[lanes[j]].Exec.AcceptBatchDraft(blockTokens[j], blockConf[j], caps[j], drafts[lanes[j]], share);
                 }
@@ -4402,7 +4416,7 @@ namespace TensorSharp.Runtime.Scheduling
                         continue;
                     batched.BindDraftState(requestIds[i]);
                     NoteDraftText(i);
-                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor);
+                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor, treeWindow);
                 }
             }
             // Under the yield policy the proposals came back ungated with their confidences: the step verifies the window
@@ -4506,15 +4520,26 @@ namespace TensorSharp.Runtime.Scheduling
                     if (drafts[i].Count > 0 && sources[i] == DraftSource.Speculator)
                         ctxs[i].Exec.AppendLookahead(drafts[i], Math.Min(window - 1, kMaxes[i]));
             var tokens = new int[n * window];
+            // Each sequence's proposals where they are a tree, and whether any of them branches.
+            var trees = new DraftTree?[n];
+            bool branches = false;
             for (int i = 0; i < n; i++)
             {
+                DraftTree? tree = trees[i] = sources[i] == DraftSource.Speculator ? ctxs[i].Exec.Tree : null;
                 // Rows picked on the device are drawn without a grammar: the window ends before a draft that would bring the
                 // request's in. Accepted, that token is the next step's anchor, whose rows come back as logits.
                 if (!sampledVerify && drafts[i].Count > 0 && decodeWork[i].Sequence.SamplingConfig?.Grammar != null)
                 {
-                    int free = decodeWork[i].Sequence.GetOrCreateSampler().GreedyTokens([anchors[i], .. drafts[i]]) - 1;
-                    if (free < drafts[i].Count) ctxs[i].Exec.TrimDrafts(drafts[i], free);
+                    TokenSampler sampler = decodeWork[i].Sequence.GetOrCreateSampler();
+                    if (tree != null)
+                        ctxs[i].Exec.PruneTree(drafts[i], node => sampler.GreedyTokens([anchors[i], .. tree.PathTo(node)]) > tree.Depth(node));
+                    else
+                    {
+                        int free = sampler.GreedyTokens([anchors[i], .. drafts[i]]) - 1;
+                        if (free < drafts[i].Count) ctxs[i].Exec.TrimDrafts(drafts[i], free);
+                    }
                 }
+                branches |= tree is { Branches: true };
                 // Pad short windows with the last real token; padded rows are never accepted.
                 int last = anchors[i];
                 for (int t = 0; t < window; t++)
@@ -4523,6 +4548,16 @@ namespace TensorSharp.Runtime.Scheduling
                     else if (t - 1 < drafts[i].Count) last = tokens[i * window + t] = drafts[i][t - 1];
                     else tokens[i * window + t] = last;
                 }
+            }
+
+            // The row each row follows, where some sequence's proposals branch: a chain's rows the one before, padding the anchor.
+            int[]? parents = null;
+            if (branches)
+            {
+                parents = new int[n * window];
+                for (int i = 0; i < n; i++)
+                    for (int t = 0; t < window; t++)
+                        parents[i * window + t] = t == 0 ? -1 : t > drafts[i].Count ? 0 : trees[i]?.Parent(t - 1) ?? t - 1;
             }
 
             int feat = spec.SpecFeatureSize;
@@ -4537,7 +4572,13 @@ namespace TensorSharp.Runtime.Scheduling
             int vocab = _model.Config.VocabSize;
             // The rows' logits, where the model holds them when it can (each row is drawn once, in place).
             float[]? rowLogits = null;
-            if (!canonical && sampledVerify)
+            if (parents != null)
+            {
+                if (!batched.TryBatchedSpecVerifyTree(requestIds, positions, window, tokens, parents, sampledVerify ? null : drawn, rowFeatures,
+                        ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits))
+                    return false;
+            }
+            else if (!canonical && sampledVerify)
             {
                 if (!batched.TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, rowFeatures!,
                         ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits, reservedRows))
@@ -4571,6 +4612,8 @@ namespace TensorSharp.Runtime.Scheduling
             var nexts = new int[n];
             // Whether a stop ended a sequence's acceptance before a mismatch did (the yield policy's acceptance counts).
             var cutShort = new bool[n];
+            // The rows of a tree's accepted proposals, in the order of the text.
+            var paths = new List<int>?[n];
             // The canonical path verifies only rows already accepted by the ordinary target. It uses the
             // same one-row geometry regardless of the number of proposals or concurrent requests.
             CanonicalVerifyRow? canonicalRow = null;
@@ -4618,24 +4661,32 @@ namespace TensorSharp.Runtime.Scheduling
                         return sampler.SampleRow(buf, seq.OutputTokens);
                     return RowDraw(seq, TokenSampler.FirstLargest(buf));
                 }
+                // Of proposals that branch the reply takes the one its draw is, and goes on from that proposal's row.
+                DraftTree? tree = trees[i];
+                List<int>? path = tree != null ? paths[i] = new List<int>() : null;
+                int at = 0;
+                int Next(int token)
+                    => tree != null ? tree.Follow(at, token) : m < drafts[i].Count && token == drafts[i][m] ? m + 1 : -1;
                 int draw = stopped ? -1 : Draw(0);
-                while (!stopped && m < drafts[i].Count && draw == drafts[i][m])
+                for (int next; !stopped && (next = Next(draw)) > 0;)
                 {
-                    int d = drafts[i][m];
+                    int d = drafts[i][next - 1];
                     seq.AppendOutputToken(d);
                     acc.Add(d);
+                    path?.Add(next);
+                    at = next;
                     m++;
                     if (IsStop(seq, d) || (seqStopRepetition
                             && RepetitionGuard.IsLooping(seq.OutputTokens, seq.OutputTokens.Count, out _, out _)))
                         stopped = true;
                     else
-                        draw = Draw(m);
+                        draw = Draw(at);
                 }
                 kept[i] = m + 1;
                 accepted[i] = acc;
                 cutShort[i] = stopped && m < drafts[i].Count;
                 // The row after the kept ones: its draw is the next token (drawn above unless a stop ended the run).
-                nexts[i] = stopped ? Draw(m) : draw;
+                nexts[i] = stopped ? Draw(at) : draw;
             }
             if (sampledVerify && n > 1)
             {
@@ -4656,9 +4707,18 @@ namespace TensorSharp.Runtime.Scheduling
 
             if (!canonical)
             {
-                batched.CommitBatchedSpecVerify(requestIds, positions, kept);
+                // Rows kept off the main chain stand behind rows that were not: the trunk moves them to their places.
+                int[]?[]? moved = null;
+                for (int i = 0; i < n; i++)
+                    if (paths[i] is { Count: > 0 } path && path[^1] != path.Count)
+                        (moved ??= new int[]?[n])[i] = path.ToArray();
+                if (moved != null)
+                    batched.CommitBatchedSpecVerifyTree(requestIds, positions, kept, moved);
+                else
+                    batched.CommitBatchedSpecVerify(requestIds, positions, kept);
                 SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
-                    (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
+                    (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab)
+                    { Parents = parents, Paths = moved });
             }
             if (suffix)
             {
@@ -4688,7 +4748,7 @@ namespace TensorSharp.Runtime.Scheduling
                 int m = kept[i] - 1;
                 batched.BindDraftState(seq.RequestId);
                 ctx.Exec.CommitBatch(anchors[i], positions[i], drafts[i], m,
-                    rowFeatures, (long)i * window * feat, verifyTicks / n, commitTicks / n, sources[i], cutShort[i], matchClasses[i], n, window);
+                    rowFeatures, (long)i * window * feat, verifyTicks / n, commitTicks / n, sources[i], cutShort[i], matchClasses[i], n, window, paths[i]);
                 // The solo step's sample: its draft, verify, draws, commit and the drafter's catch-up.
                 if (solo)
                     ctx.Exec.EndSoloBatchStep(kept[i], Timestamp() - started, window, verifyTicks + commitTicks);
@@ -4746,6 +4806,7 @@ namespace TensorSharp.Runtime.Scheduling
                     $"verify={Ms(verifyTicks):F1} commit={Ms(commitTicks):F1} drafter={Ms(done - committed):F1} ms" +
                     (canonical ? " canonical-row=1" : "") +
                     (suffix ? " suffix=1" : "") +
+                    (parents != null ? $" parents=[{string.Join(",", parents)}] paths=[{string.Join(" ", paths.Select(p => p == null ? "-" : string.Join(",", p)))}]" : "") +
                     (anyLookup ? $" lookup={string.Join(",", Array.ConvertAll(sources, src => src == DraftSource.Lookup ? 1 : 0))}" : "") +
                     (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
@@ -4835,6 +4896,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>TS_SPEC_LOOKUP=0: no prompt-lookup proposals beside the drafters (measuring, bisecting).</summary>
         private static readonly bool s_specLookup = Environment.GetEnvironmentVariable("TS_SPEC_LOOKUP") != "0";
+
+        /// <summary>TS_SPEC_TREE=0: a block drafter's proposals are its chain alone, never a tree (measuring, bisecting).</summary>
+        private static readonly bool s_specTree = Environment.GetEnvironmentVariable("TS_SPEC_TREE") != "0";
 
         private static readonly bool s_batchedSpecLog =
             Environment.GetEnvironmentVariable("TS_BATCHED_SPEC_LOG") == "1";
@@ -6432,5 +6496,12 @@ namespace TensorSharp.Runtime.Scheduling
     /// device's argmax of each row on a greedy verify, or every row's logits ([requests x window x vocab], valid only during
     /// the callback) on a sampled one.</summary>
     internal sealed record BatchedVerifyRecord(string[] Ids, int[] Positions, int Window, int[] Tokens, int[] Kept, int[]? Drawn,
-        float[]? Logits, int Vocab);
+        float[]? Logits, int Vocab)
+    {
+        /// <summary>The row each row of a window that branches follows, windows after one another (null: chains).</summary>
+        public int[]? Parents { get; init; }
+
+        /// <summary>The kept proposals' rows of each request that left its main chain (null: rows 1, 2, ..).</summary>
+        public int[]?[]? Paths { get; init; }
+    }
 }

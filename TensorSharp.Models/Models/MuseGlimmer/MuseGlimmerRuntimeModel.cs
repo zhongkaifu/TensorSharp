@@ -268,6 +268,9 @@ namespace TensorSharp.Models
         /// takes it too.</summary>
         public override bool BatchedSpecSuffixDraftsSampled => true;
 
+        /// <summary>Every layer is attention over the runtime's masks at the runtime's positions, plus rows computed alone.</summary>
+        protected override bool VerifiesBranches => true;
+
         protected override string FingerprintExtras =>
             string.Create(CultureInfo.InvariantCulture,
                 $"|muse-glimmer|swa={_window}:{LayerBits(_isSwa)}|rope={_rope.Dims}@{_rope.FreqBase:R}/norm|post={PostNormEpsilon:R}");

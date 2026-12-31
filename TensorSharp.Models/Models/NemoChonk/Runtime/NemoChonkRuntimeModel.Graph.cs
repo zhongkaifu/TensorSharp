@@ -148,6 +148,16 @@ namespace TensorSharp.Models
         /// <summary>A verify window's states after its accepted rows.</summary>
         protected override void CommitRecurrentPrefix(int kept, int rows) => _deltaProduct.Commit(kept, rows);
 
+        protected override void CommitRecurrentPath(int kept, int rows, ReadOnlySpan<int> path) => _deltaProduct.Commit(kept, rows, path);
+
+        /// <summary>A window's rows meet in its attention, whose masks and selections the runtime's masks bound, and in its delta products, which
+        /// go along the tree. As ops, these pass over a window's rows once for each of them: its proposals branch where a kernel serves them.
+        /// </summary>
+        protected override bool VerifiesBranches => GraphExecutor?.Capabilities.BranchingDeltaProducts == true || BranchesForTests;
+
+        /// <summary>Tests: windows branch on executors without that kernel too.</summary>
+        internal bool BranchesForTests { get; set; }
+
         protected override void OnGraphCacheCleared() => _deltaProduct?.Clear();
 
         // ---------------------------------------------------------------- multi-query attention over the indexer's cells

@@ -681,6 +681,9 @@ namespace TensorSharp.Models
             /// rows, as a narrower window's are, not a prompt chunk's (<see cref="DecodeRowsTakeQ8Fp4Activations"/>).</summary>
             public bool WideVerify { get; init; }
 
+            /// <summary>How the rows of a verify's windows follow one another where their proposals branch; null: each row the one before.</summary>
+            public WindowTree Tree { get; init; }
+
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
                 $"{LastRowLogits}{AllRowLogits}{CaptureFinal}{PositionTable != null}:{string.Join(".", CaptureLayers)}:{CaptureTail}"
@@ -690,7 +693,7 @@ namespace TensorSharp.Models
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
                 + (PromptChunks ? ":p" : "")
                 + (PackedEmbedding != null ? ":e" : "")
-                + (RowSteps ? ":r" : "") + (WideVerify ? ":w" : "");
+                + (RowSteps ? ":r" : "") + (WideVerify ? ":w" : "") + (Tree != null ? ":t" : "");
 
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
             public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => this with { FollowDFlash = plan };
@@ -1998,10 +2001,10 @@ namespace TensorSharp.Models
         private bool TryRunGraphStepCore(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
-            (bool outer, bool outerWide) = (_tracingRowSteps, _tracingWideVerify);
-            (_tracingRowSteps, _tracingWideVerify) = (request.RowSteps, request.WideVerify);
+            (bool outer, bool outerWide, WindowTree outerTree) = (_tracingRowSteps, _tracingWideVerify, _windowTree);
+            (_tracingRowSteps, _tracingWideVerify, _windowTree) = (request.RowSteps, request.WideVerify, request.Tree);
             try { return TryRunGraphStepTraced(hidden, slots, first, counts, starts, request, out result); }
-            finally { (_tracingRowSteps, _tracingWideVerify) = (outer, outerWide); }
+            finally { (_tracingRowSteps, _tracingWideVerify, _windowTree) = (outer, outerWide, outerTree); }
         }
 
         private bool TryRunGraphStepTraced(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
@@ -2952,6 +2955,7 @@ namespace TensorSharp.Models
             public (int Output, int Layer)[] Routes;   // resident MoE layers' top-K ids while device routes are recorded
             public (int Layer, int Ids, int Scores)[] RouteOutputs;   // tests: DeviceRoutesForTests's outputs
             public int[] Draft;   // a block draft's results: its ids' outputs, then its confidences' (see EmitDFlashBlock)
+            public int[] Lattice; // or its candidates, their own scores and what each scores after those before it (EmitDFlashLattice)
             public int[] Trace;   // tests: a block's head logits, then each slot's candidates and scores (DFlashTraceForTests)
         }
 
@@ -3090,9 +3094,15 @@ namespace TensorSharp.Models
                 TakeStageExtraOnDevice(step, from, step.HiddenInput(extraDevice, floats, 1), floats, extraLayout);
             }
             var positions = new int[rows];
-            for (int s = 0; s < n; s++)
-                for (int i = 0; i < step.Counts[s]; i++) positions[step.First[s] + i] = step.Starts[s] + i + step.Slots[s].RopeDelta;
+            void FillPositions()
+            {
+                for (int s = 0; s < n; s++)
+                    for (int i = 0; i < step.Counts[s]; i++) positions[step.First[s] + i] = step.Starts[s] + step.RowDepth(s, i) + step.Slots[s].RopeDelta;
+            }
+            FillPositions();
             step.SetPositions(positions);
+            // (The next window's proposals branch elsewhere.)
+            if (step.Branches) step.RefillOnAdvance(step.Positions, () => { FillPositions(); return true; });
             if (request.PositionTable != null)
             {
                 if (n != 1) throw new InvalidOperationException("A rotary position table drives one sequence's rows.");
@@ -4818,7 +4828,9 @@ namespace TensorSharp.Models
         private protected bool MayTakeStepAttention(int[] counts)
         {
             int most = GraphExecutor?.Capabilities.StepAttentionRows ?? 0;
-            return most > 0 && !StepAttentionRegionDisabledForTests && counts.Length <= 64 && Array.TrueForAll(counts, count => count <= most);
+            // (Its rows see every cell up to their own, which rows that branch do not.)
+            return most > 0 && !StepAttentionRegionDisabledForTests && _windowTree == null && counts.Length <= 64
+                && Array.TrueForAll(counts, count => count <= most);
         }
 
         /// <summary>Opens a <see cref="GraphFusion.StepAttention"/> region over the rest of <paramref name="layer"/>'s attention where the
@@ -5532,8 +5544,8 @@ namespace TensorSharp.Models
         /// mask is classified from its host values, and a recorded step then cannot replay the band's moving floor).</summary>
         private int DeviceBand(GraphStep step, int band, int headDim, int kvType)
             => band > 0 && GraphExecutor.Capabilities.BandMasksOnDevice && Array.TrueForAll(step.Counts, c => c <= MaxAdvancedWindowRows)
-               // (Not a step whose vision rows open cells of the band's masks: a band alone does not say them.)
-               && step.VisionRows == null && GraphExecutor.AttendsCapacityWindows(headDim, kvType) ? band : 0;
+               // (Not a step whose vision rows open cells of the band's masks, or whose rows branch: a band alone does not say them.)
+               && step.VisionRows == null && !step.Branches && GraphExecutor.AttendsCapacityWindows(headDim, kvType) ? band : 0;
 
         /// <summary>The first cache cell a sliding-window layer's rows continuing at <paramref name="start"/> read: the bucket of
         /// <paramref name="stepRows"/> cells below the first row's window (positions (start - window, start]), so every position
@@ -6311,7 +6323,7 @@ namespace TensorSharp.Models
         /// regions, plain inputs, runs) is the shared <see cref="GraphEmitter"/>'s; a step adds the
         /// model's weights, slots, caches, positions and masks, and advancing a decode step.
         /// </summary>
-        protected sealed class GraphStep : GraphEmitter
+        protected sealed partial class GraphStep : GraphEmitter
         {
             private readonly StandardDecoderModel _m;
             private readonly Dictionary<string, int> _weights = new(StringComparer.Ordinal);
@@ -6366,6 +6378,7 @@ namespace TensorSharp.Models
                 InjectedRows = model.InjectedRowsOfStep(rows, slots.Length);
                 CarriesMedia = VisionRows != null || InjectedRows != null;
                 BlockRows = model._blockRowsStep;
+                Branches = model._windowTree != null;
             }
 
             /// <summary>Each sequence's rows attend each other in both directions, on every layer (DiffusionGemma's canvas:
@@ -6884,7 +6897,7 @@ namespace TensorSharp.Models
                     int rows = table.Length / 4, r = First[s] + i;
                     return (table[r], table[rows + r], table[2 * rows + r]);
                 }
-                int p = Starts[s] + i + Slots[s].RopeDelta;
+                int p = Starts[s] + RowDepth(s, i) + Slots[s].RopeDelta;
                 return (p, p, p);
             }
 
@@ -6945,6 +6958,7 @@ namespace TensorSharp.Models
             /// opens a column on.</summary>
             internal int ChunkMask(int window, int start, int count, int sequence)
             {
+                if (Branches) return TreeMask(window, 0, start, count, sequence, 0, 0);
                 var key = (window, start, count, sequence);
                 if (_chunkMasks.TryGetValue(key, out int cached)) return cached;
                 var pattern = new CausalMaskInput(window, start, count, FloorOf(sequence));
@@ -6983,6 +6997,7 @@ namespace TensorSharp.Models
             internal int BandMask(int window, int offset, int start, int count, int sequence, int band)
             {
                 if (band <= 0) throw new ArgumentOutOfRangeException(nameof(band), band, "a sliding window needs a positive width");
+                if (Branches) return TreeMask(window, offset, start, count, sequence, band, 0);
                 var key = (window, offset, start, count, sequence, band);
                 if (_bandMasks != null && _bandMasks.TryGetValue(key, out int cached)) return cached;
                 var mask = GC.AllocateUninitializedArray<ushort>(checked(window * count));   // the fill writes every cell
@@ -7002,6 +7017,7 @@ namespace TensorSharp.Models
             {
                 if (band <= 0) throw new ArgumentOutOfRangeException(nameof(band), band, "a sliding window needs a positive width");
                 int kv = start + count - offset;
+                if (Branches) return TreeMask(kv, offset, start, count, sequence, band, 0);
                 var key = (kv, offset, start, count, sequence, -band);   // negative band: a chunk's mask, not a decode mask
                 if (_bandMasks != null && _bandMasks.TryGetValue(key, out int cached)) return cached;
                 var mask = GC.AllocateUninitializedArray<ushort>(checked(kv * count));
@@ -7028,6 +7044,7 @@ namespace TensorSharp.Models
             {
                 if (band <= 0 || ring < band - 1 + count)
                     throw new ArgumentOutOfRangeException(nameof(ring), ring, $"a ring of {ring} cells does not hold a {band}-key window and {count} rows");
+                if (Branches) return TreeMask(ring, 0, start, count, sequence, band, ring);
                 var key = (ring, start, count, sequence, band);
                 if (_ringMasks != null && _ringMasks.TryGetValue(key, out int cached)) return cached;
                 var mask = GC.AllocateUninitializedArray<ushort>(checked(ring * count));   // the fill writes every cell
@@ -7135,6 +7152,7 @@ namespace TensorSharp.Models
             /// continuing at <paramref name="start"/>.</summary>
             public int CausalMask(int start, int count, int sequence = -1)
             {
+                if (Branches) return TreeMask(start + count, 0, start, count, Math.Max(sequence, 0), 0, 0);
                 int floor = FloorOf(sequence);
                 var key = (start, count, floor);
                 if (_causalMasks.TryGetValue(key, out int cached)) return cached;

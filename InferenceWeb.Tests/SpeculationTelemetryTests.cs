@@ -94,7 +94,7 @@ public partial class SpeculativeExecutionTests
             + $"wins={stats.GovernorWins} losses={stats.GovernorLosses} parked={stats.GovernorParkedSteps} "
             + $"| speculator name={expected} window={stats.DraftWindow} "
             + $"sizing={(stats.SizedFromCostTable ? "cost-table" : "window-gate")} "
-            + $"lookupSteps={stats.LookupSteps} lookupAccepted={stats.LookupAccepted}", line);
+            + $"lookupSteps={stats.LookupSteps} lookupAccepted={stats.LookupAccepted} treeSteps={stats.TreeSteps}", line);
     }
 
     [Fact]

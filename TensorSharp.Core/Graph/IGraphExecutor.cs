@@ -45,6 +45,9 @@ namespace TensorSharp.Graph
         /// sequences; 0 where it has no such operation. A family emits the region, and the windows' in-projection as one packed
         /// product, only up to it.</summary>
         public int DeltaNetStepRows { get; init; }
+        /// <summary>It serves <see cref="GraphFusion.DeltaProduct"/> and <see cref="GraphFusion.DeltaProductCommit"/> for verify windows whose
+        /// proposals branch, at the cost of a chain's.</summary>
+        public bool BranchingDeltaProducts { get; init; }
         /// <summary>The most rows a sequence may have in a step for which it serves <see cref="GraphFusion.StepAttention"/>, a layer's
         /// attention over dense F16 caches as one operation for every sequence of the step, and <see cref="GraphFusion.BatchedQsaKeys"/>,
         /// <see cref="GraphFusion.RingStepAttention"/> and <see cref="GraphFusion.RingKeys"/> for as many rows; 0 where it has no such

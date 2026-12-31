@@ -37,6 +37,12 @@ public enum GgmlBackendType
 public readonly record struct SlotTensorCopy(IntPtr From, IntPtr To, long FromBytes, long ToBytes, long Heads, long HeadBytes, int Group,
     int Reserved = 0);
 
+/// <summary>A request cache some of whose rows move (<see cref="GgmlBasicOps.MoveCacheRows"/>): <paramref name="Heads"/> equal parts
+/// of rows of <paramref name="RowBytes"/>, position p in row p, or in row p % <paramref name="Ring"/> of a ring (0: no ring).</summary>
+/// <param name="Data">The cache tensor's host address, by which its device copy is known.</param>
+[StructLayout(LayoutKind.Sequential)]
+public readonly record struct MovedCache(IntPtr Data, long Bytes, long Heads, long RowBytes, long Ring);
+
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct GgmlTensorView2D
     {
@@ -2253,6 +2259,10 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_MoveCacheRows(MovedCache* caches, int count, long* from, long* to, int rows);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial long TSGgml_CachedBufferBytes(IntPtr key);
 
         [LibraryImport(DllName)]
@@ -3330,6 +3340,17 @@ internal enum GgmlIndexReductionOp
         {
             fixed (SlotTensorCopy* c = copies)
                 return TSGgml_CopySlotTensors(c, copies.Length, toHost ? 1 : 0, hostBytes) == 1;
+        }
+
+        /// <summary>Rows of request caches moved within them by this thread, position <paramref name="from"/>[i] to position
+        /// <paramref name="to"/>[i], where the caches' newest bytes are host memory. False: nothing was moved.</summary>
+        public static unsafe bool MoveCacheRows(ReadOnlySpan<MovedCache> caches, ReadOnlySpan<long> from, ReadOnlySpan<long> to)
+        {
+            if (from.Length != to.Length) throw new ArgumentException("every row that moves needs a place to go to.");
+            fixed (MovedCache* c = caches)
+            fixed (long* f = from)
+            fixed (long* t = to)
+                return TSGgml_MoveCacheRows(c, caches.Length, f, t, from.Length) == 1;
         }
 
         /// <summary>Upload all host bytes of <paramref name="key"/> into its device copy,

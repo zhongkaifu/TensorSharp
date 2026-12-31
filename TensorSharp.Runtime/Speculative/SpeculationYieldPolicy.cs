@@ -45,7 +45,9 @@ namespace TensorSharp.Runtime.Speculative
     /// Acceptance is the measured rate at which a proposal is accepted GIVEN that every proposal before it was: by the
     /// drafter's own confidence where it reports one (ten bins, each starting from the confidence itself, corrected by
     /// position), by position where it does not (each position starting from the rate of the one before it). Both
-    /// decay, so the estimates follow the text being written.
+    /// decay, so the estimates follow the text being written. The proposals of a <see cref="DraftTree"/> are judged by a
+    /// logistic fit of the same evidence (<see cref="NodeChance"/>): most of them are second and third candidates, whose
+    /// confidences a bin shares with later positions of another meaning.
     ///
     /// The policy changes which rows are computed, never what a row computes: every emitted token is still drawn from a
     /// trunk row. It is shared the way the cost governor is (one per executor and drafter profile) and lives on it
@@ -94,6 +96,9 @@ namespace TensorSharp.Runtime.Speculative
                     a.PositionScored[p] *= NewRequestKeep;
                 }
             }
+            _nodes.Age(NewRequestKeep);
+            _nodes.Solve();
+            foreach (DepthYield d in _depths.Values) d.Age(NewRequestKeep);
         }
 
         /// <summary>How many observations a prior counts as: a bin starts from the drafter's own confidence, a position from
@@ -114,6 +119,237 @@ namespace TensorSharp.Runtime.Speculative
             // Per position, over the proposals that came with a confidence: what their confidence bins predicted, and
             // what was accepted.
             public readonly double[] PositionPredicted = new double[MaxRows + 1], PositionScored = new double[MaxRows + 1];
+        }
+
+        /// <summary>
+        /// The chance that a tree's proposal is accepted once its parent was: a logistic function of the drafter's own chance for
+        /// it, its place among its siblings and its depth, starting from the drafter's word (slope 1, nothing else) and fitted to
+        /// what the last windows showed, one Newton step a window over evidence that decays. On recorded drafts of Muse-Glimmer 1.5,
+        /// Mistral 5 and Qwen4 it chose windows as good as a fit over the whole reply made beforehand (within 1%); the ten bins,
+        /// which hold second candidates and late positions together, gave up to 2% less.
+        /// </summary>
+        private sealed class NodeFit
+        {
+            public const int Terms = 4;
+
+            /// <summary>The weight of the starting point, a term: what some eight and four proposals in doubt weigh.</summary>
+            private static readonly double[] s_prior = { 8, 4, 4, 4 };
+            private static readonly double[] s_start = { 1, 0, 0, 0 };
+
+            private readonly double[] _theta = (double[])s_start.Clone();
+            private readonly double[] _curvature = new double[Terms * Terms], _pull = new double[Terms];
+
+            /// <summary>The proposal's terms: the drafter's chance on the logistic scale, one, the rank and the depth.</summary>
+            public static void Terms4(float confidence, int depth, int rank, Span<double> x)
+            {
+                double q = float.IsNaN(confidence) ? 0.5 : Math.Clamp((double)confidence, 1e-6, 1 - 1e-6);
+                x[0] = Math.Log(q / (1 - q));
+                x[1] = 1;
+                x[2] = Math.Min(rank, 2);
+                x[3] = Math.Min(depth - 1, 16) / 8.0;
+            }
+
+            public double Score(ReadOnlySpan<double> x) => _theta[0] * x[0] + _theta[1] * x[1] + _theta[2] * x[2] + _theta[3] * x[3];
+
+            public static double Logistic(double score) => 1 / (1 + Math.Exp(-Math.Clamp(score, -30, 30)));
+
+            public void Age(double keep)
+            {
+                for (int i = 0; i < _curvature.Length; i++) _curvature[i] *= keep;
+                for (int i = 0; i < _pull.Length; i++) _pull[i] *= keep;
+            }
+
+            /// <summary>One proposal that was tried: the loss near the current fit, as a quadratic.</summary>
+            public void See(ReadOnlySpan<double> x, bool accepted)
+            {
+                double score = Score(x), p = Logistic(score), weight = Math.Max(p * (1 - p), 1e-3);
+                double target = score + ((accepted ? 1 : 0) - p) / weight;
+                for (int i = 0; i < Terms; i++)
+                {
+                    _pull[i] += weight * x[i] * target;
+                    for (int j = 0; j < Terms; j++) _curvature[i * Terms + j] += weight * x[i] * x[j];
+                }
+            }
+
+            public void Solve()
+            {
+                Span<double> right = stackalloc double[Terms];
+                for (int i = 0; i < Terms; i++) right[i] = _pull[i] + s_prior[i] * s_start[i];
+                Against(right);
+                for (int i = 0; i < Terms; i++) _theta[i] = right[i];
+                _theta[0] = Math.Clamp(_theta[0], 0.2, 2.0);
+            }
+
+            /// <summary>What is not known of the proposal's score: its variance under the fit.</summary>
+            public double Variance(ReadOnlySpan<double> x)
+            {
+                Span<double> right = stackalloc double[Terms];
+                x[..Terms].CopyTo(right);
+                Against(right);
+                double sum = 0;
+                for (int i = 0; i < Terms; i++) sum += x[i] * right[i];
+                return Math.Max(0, sum);
+            }
+
+            /// <summary><paramref name="right"/> := (evidence + prior)^-1 right, by elimination (the matrix is positive definite).</summary>
+            private void Against(Span<double> right)
+            {
+                Span<double> m = stackalloc double[Terms * Terms];
+                for (int i = 0; i < m.Length; i++) m[i] = _curvature[i];
+                for (int i = 0; i < Terms; i++) m[i * Terms + i] += s_prior[i];
+                for (int i = 0; i < Terms; i++)
+                    for (int r = i + 1; r < Terms; r++)
+                    {
+                        double by = m[r * Terms + i] / m[i * Terms + i];
+                        for (int c = i; c < Terms; c++) m[r * Terms + c] -= by * m[i * Terms + c];
+                        right[r] -= by * right[i];
+                    }
+                for (int i = Terms - 1; i >= 0; i--)
+                {
+                    for (int c = i + 1; c < Terms; c++) right[i] -= m[i * Terms + c] * right[c];
+                    right[i] /= m[i * Terms + i];
+                }
+            }
+        }
+
+        private readonly NodeFit _nodes = new();
+
+        /// <summary>Decay of a tree's evidence per window (a half-life of ~34 windows): four terms take longer to tell apart than a
+        /// bin takes to fill.</summary>
+        private const double NodeDecay = 0.98;
+
+        /// <summary>The measured chance that a tree's proposal is accepted, given that the one it follows was: by the drafter's own
+        /// chance for it, its depth (1 follows the anchor) and its rank among its siblings (<see cref="NodeFit"/>).</summary>
+        public double NodeChance(float confidence, int depth, int rank)
+        {
+            Span<double> x = stackalloc double[NodeFit.Terms];
+            NodeFit.Terms4(confidence, depth, rank, x);
+            return NodeFit.Logistic(_nodes.Score(x));
+        }
+
+        /// <summary><see cref="NodeChance"/> one standard deviation of what is not known above the estimate: what a step that
+        /// would verify nothing weighs one row against (<see cref="OptimisticFirst"/>).</summary>
+        public double OptimisticNode(float confidence, int depth, int rank)
+        {
+            Span<double> x = stackalloc double[NodeFit.Terms];
+            NodeFit.Terms4(confidence, depth, rank, x);
+            return NodeFit.Logistic(_nodes.Score(x) + Math.Sqrt(_nodes.Variance(x)));
+        }
+
+        /// <summary>
+        /// A verified <paramref name="tree"/> whose rows <paramref name="path"/> (in order from the anchor's child) were accepted:
+        /// every proposal after a row of the path was tried, one of them accepted at most. <paramref name="cutShort"/>: the reply
+        /// ended there, so what follows the path's last row says nothing. The depths count for the block's plan
+        /// (<see cref="PlanTreeTokens"/>), a depth accepted when any of its proposals was, and the confidences for the bins a
+        /// chain of the same drafter is judged by. <paramref name="drafted"/>: how deep the drafter's pass went in this step of
+        /// <paramref name="lanes"/> sequences.
+        /// </summary>
+        public void RecordTree(DraftTree tree, IReadOnlyList<int> path, bool cutShort, int drafted = 0, int lanes = SoloStep)
+        {
+            ArgumentNullException.ThrowIfNull(tree);
+            ArgumentNullException.ThrowIfNull(path);
+            if (tree.Count == 0)
+                return;
+            RecordDepths(tree, drafted, lanes);
+            Acceptance a = Table(DraftSource.Speculator, 0);
+            Age(a);
+            _nodes.Age(NodeDecay);
+            Span<double> x = stackalloc double[NodeFit.Terms];
+            int row = 0;
+            for (int d = 1; d <= path.Count + 1; d++)
+            {
+                int next = d <= path.Count ? path[d - 1] : -1;
+                if (next < 0 && cutShort) break;
+                bool tried = false;
+                for (int i = row; i < tree.Count; i++)
+                {
+                    if (tree.Parent(i) != row) continue;
+                    tried = true;
+                    bool ok = i + 1 == next;
+                    float confidence = tree.Confidence(i);
+                    if (float.IsNaN(confidence)) continue;
+                    NodeFit.Terms4(confidence, d, tree.Rank(i), x);
+                    _nodes.See(x, ok);
+                    int bin = Bin(confidence);
+                    if (d <= MaxRows)
+                    {
+                        // (What its bin predicted before this window is counted.)
+                        a.PositionPredicted[d] += Calibrated(DraftSource.Speculator, confidence);
+                        if (ok) a.PositionScored[d] += 1;
+                    }
+                    a.BinTried[bin] += 1;
+                    if (ok) a.BinAccepted[bin] += 1;
+                }
+                if (tried && d <= MaxRows)
+                {
+                    a.PositionTried[d] += 1;
+                    if (next >= 0) a.PositionAccepted[d] += 1;
+                }
+                if (next < 0) break;
+                row = next;
+            }
+            _nodes.Solve();
+        }
+
+        /// <summary>What each depth of the drafter's passes brought the trees that were verified, over windows that decay.</summary>
+        private sealed class DepthYield
+        {
+            public readonly double[] Drafted = new double[MaxRows + 1], Worth = new double[MaxRows + 1];
+            public double RowPrice;   // what the last tree's rows cost, in tokens a row
+
+            public void Age(double keep)
+            {
+                for (int d = 1; d <= MaxRows; d++)
+                {
+                    Drafted[d] *= keep;
+                    Worth[d] *= keep;
+                }
+            }
+        }
+
+        private readonly Dictionary<int, DepthYield> _depths = new();   // by a step's cost key
+
+        /// <summary>Counts what each depth of a pass <paramref name="drafted"/> positions deep was worth to the verified
+        /// <paramref name="tree"/>: the chances of its proposals there, less the rows they took.</summary>
+        private void RecordDepths(DraftTree tree, int drafted, int lanes)
+        {
+            if (Costs == null || drafted <= 0) return;
+            if (!_depths.TryGetValue(lanes, out DepthYield? y)) _depths.Add(lanes, y = new DepthYield());
+            y.Age(AcceptanceDecay);
+            int rows = Math.Max(3, 1 + tree.Count), sequences = Sequences(lanes);
+            double more = StepCost(lanes, rows) - StepCost(lanes, 2);   // (the first proposal's row pays for the pass itself)
+            if (!double.IsFinite(more)) return;
+            y.RowPrice = Math.Max(0, more) * TokensPerTick(lanes) / (sequences * (rows - 2));
+            for (int d = 1; d <= Math.Min(drafted, MaxRows); d++) y.Drafted[d] += 1;
+            for (int i = 0; i < tree.Count; i++)
+                if (tree.Depth(i) <= MaxRows) y.Worth[tree.Depth(i)] += Math.Max(0, tree.Reach(i) - y.RowPrice);
+        }
+
+        /// <summary>
+        /// How many tokens to ask a block drafter for this step whose proposals branch, at most <paramref name="maxTokens"/>: as
+        /// deep as the last trees made use of for what the drafter's next position costs. A depth is worth the chances of the
+        /// proposals that a tree verified there beyond what their rows cost, not what the reply was accepted to: a tree spends its
+        /// rows on whichever depth is likeliest (<see cref="DraftTree.Grow"/>), and one of eight rows seldom reaches the tenth
+        /// position (Mistral 5 on an M5 Pro: a pass of 15 positions takes 6.3 ms, one of seven 4.9, and the trees verified 7 rows).
+        /// A depth not drafted of late is taken for what the reply was accepted to where it was tried, so it is tried again.
+        /// </summary>
+        public int PlanTreeTokens(int lanes, int maxTokens)
+        {
+            if (maxTokens <= 1) return Math.Max(1, maxTokens);
+            int sequences = Sequences(lanes);
+            double rate = TokensPerTick(lanes) / sequences, draftOne = DraftCost(sequences, 1);
+            double running = 1.0, expected = 0, bestWorth = double.NegativeInfinity;
+            _depths.TryGetValue(lanes, out DepthYield? seen);
+            int best = 1;
+            for (int k = 1; k <= maxTokens && k < MaxRows; k++)
+            {
+                running *= PositionRate(DraftSource.Speculator, k);
+                double prior = Math.Max(0, running - (seen?.RowPrice ?? 0));
+                expected += seen == null ? prior : (seen.Worth[k] + PriorWeight * prior) / (seen.Drafted[k] + PriorWeight);
+                double worth = expected - Math.Max(0, DraftCost(sequences, k) - draftOne) * rate;
+                if (worth >= bestWorth - 1e-9) (bestWorth, best) = (worth, k);
+            }
+            return best;
         }
 
         /// <summary>Classes of a lookup's match length, each with its own acceptance: the longer the match, the surer the copy.</summary>
@@ -274,7 +510,13 @@ namespace TensorSharp.Runtime.Speculative
         /// then not kept for good by never being tried again: it drifts back to where it started (the drafter's own
         /// confidence, a match's prior), and <see cref="OptimisticFirst"/> tries one row once it could pay.
         /// </summary>
-        public void RecordUnverified(DraftSource source, int matchClass = 0) => Age(Table(source, matchClass));
+        public void RecordUnverified(DraftSource source, int matchClass = 0)
+        {
+            Age(Table(source, matchClass));
+            if (source != DraftSource.Speculator) return;
+            _nodes.Age(NodeDecay);
+            _nodes.Solve();
+        }
 
         /// <summary>
         /// The first proposal's chance of being accepted, taken one standard deviation of what is known above its estimate

@@ -406,6 +406,7 @@ namespace TensorSharp.Models
                 InitialVerifySnapshotCapacity = capacity,
                 RowSteps = RowInvariantSteps,
                 WideVerify = window > SmallChunkRows,
+                Tree = _verifyParents != null ? new WindowTree(window, _verifyParents) : null,
                 FollowDraft = follow,
                 DraftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], flat, media: false) : null,
             };
@@ -559,7 +560,7 @@ namespace TensorSharp.Models
                 }
                 // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
                 CommitKeptVerify(requestIds, positions, kept);
-                bool committed = TryCommitRecurrentBatch(slots, kept);
+                bool committed = _keptPaths == null && TryCommitRecurrentBatch(slots, kept);
                 for (int i = 0; i < slots.Length; i++)
                 {
                     Slot slot = slots[i];
@@ -573,7 +574,8 @@ namespace TensorSharp.Models
                         continue;
                     }
                     BindSequenceCache(requestIds[i]);   // the commit sets the active request's states
-                    CommitRecurrentPrefix(kept[i], rows);
+                    if (_keptPaths?[i] is { } path) CommitRecurrentPath(kept[i], rows, path);
+                    else CommitRecurrentPrefix(kept[i], rows);
                 }
             }
             finally

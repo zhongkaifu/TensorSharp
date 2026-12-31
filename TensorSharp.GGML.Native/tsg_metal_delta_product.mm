@@ -33,14 +33,15 @@ namespace
     };
     struct Sequence
     {
-        std::uint64_t window, state, saved, history;
+        std::uint64_t window, state, saved, history, follows;
         std::uint32_t first, rows, saved_rows, kept;
     };
-    static_assert(sizeof(Args) == 52 && sizeof(Sequence) == 48 && kSequences * sizeof(Sequence) <= 4096, "tsg_delta_product.metal");
+    static_assert(sizeof(Args) == 52 && sizeof(Sequence) == 56 && kSequences * sizeof(Sequence) <= 4096, "tsg_delta_product.metal");
 
     enum Kernel
     {
-        ROWS, WINDOW_8, WINDOW_16, FOLD, INPUTS_F32, INPUTS_F16, HISTORY_F32, HISTORY_F16, SCAN, OUTPUTS_F32, OUTPUTS_F16, OUTPUTS_F32_HALVES, OUTPUTS_F16_HALVES
+        ROWS, WINDOW_8, WINDOW_16, FOLD, INPUTS_F32, INPUTS_F16, HISTORY_F32, HISTORY_F16, SCAN, OUTPUTS_F32, OUTPUTS_F16, OUTPUTS_F32_HALVES, OUTPUTS_F16_HALVES,
+        WINDOW_8_TREE, WINDOW_16_TREE, FOLD_TREE
     };
 
     struct State
@@ -50,7 +51,7 @@ namespace
                                          { "tsg_dp_step_rows", "tsg_dp_step_window_8", "tsg_dp_step_window_16", "tsg_dp_step_fold", "tsg_dp_prompt_inputs_f32",
                                            "tsg_dp_prompt_inputs_f16", "tsg_dp_prompt_window_f32", "tsg_dp_prompt_window_f16", "tsg_dp_prompt_scan",
                                            "tsg_dp_prompt_outputs_f32", "tsg_dp_prompt_outputs_f16", "tsg_dp_prompt_outputs_f32_halves",
-                                           "tsg_dp_prompt_outputs_f16_halves" },
+                                           "tsg_dp_prompt_outputs_f16_halves", "tsg_dp_step_window_8_tree", "tsg_dp_step_window_16_tree", "tsg_dp_step_fold_tree" },
                                          kGroups * kLanes, kLanes, "delta-product layers run as ggml's ops" };
         std::atomic<std::int64_t> nodes{0};
     };
@@ -102,7 +103,7 @@ namespace
     {
         const tsg_delta_product_sequence* layer;
         std::int64_t first;
-        ggml_metal_buffer_id window{}, state{}, saved{}, history{};
+        ggml_metal_buffer_id window{}, state{}, saved{}, history{}, follows{};
         Member(const tsg_delta_product_sequence& l, std::int64_t row) : layer(&l), first(row)
         {
             window = cells(l.window);
@@ -110,6 +111,7 @@ namespace
             if (!l.is_window()) return;
             saved = cells(l.saved);
             history = cells(l.history);
+            if (l.follows != nullptr) follows = tsg::metal::bytes_of(l.follows, kWho);
         }
         // Its window and state, and its planes.
         void live(std::int64_t heads, std::vector<tsg::metal::Range>& to) const
@@ -122,7 +124,20 @@ namespace
             to.push_back(tsg::metal::range_of(saved, floats((channels_of(heads) + (1 + kUpdates) * heads) * layer->saved_rows)));
             to.push_back(tsg::metal::range_of(history, floats((3 + layer->rows) * channels_of(heads))));
         }
+        // What its rows follow, where they branch.
+        void order(std::vector<tsg::metal::Range>& to) const
+        {
+            if (layer->follows != nullptr) to.push_back(tsg::metal::range_of(follows, ggml_nbytes(layer->follows)));
+        }
     };
+
+    // Whether the windows of a node branch: all of them, or none.
+    bool branches(const std::vector<Member>& windows)
+    {
+        const std::size_t n = static_cast<std::size_t>(std::count_if(windows.begin(), windows.end(), [](const Member& m) { return m.layer->follows != nullptr; }));
+        if (n != 0 && n != windows.size()) throw std::runtime_error("windows of which some branch");
+        return n != 0;
+    }
 
     API_AVAILABLE(macos(13.0), ios(16.0))
     void bind_table(id<MTLComputeCommandEncoder> enc, const std::vector<Member>& members, std::size_t from, std::size_t count, NSUInteger index)
@@ -133,7 +148,7 @@ namespace
         {
             const Member& m = members[from + i];
             table[i] = { address(m.window), address(m.state), m.saved.metal != nullptr ? address(m.saved) : 0, m.history.metal != nullptr ? address(m.history) : 0,
-                         static_cast<std::uint32_t>(m.first), static_cast<std::uint32_t>(m.layer->rows), static_cast<std::uint32_t>(m.layer->saved_rows),
+                         m.follows.metal != nullptr ? address(m.follows) : 0, static_cast<std::uint32_t>(m.first), static_cast<std::uint32_t>(m.layer->rows), static_cast<std::uint32_t>(m.layer->saved_rows),
                          static_cast<std::uint32_t>(m.layer->kept) };
         }
         [enc setBytes:table length:count * sizeof(Sequence) atIndex:index];
@@ -178,9 +193,10 @@ namespace
             ranges[i] = range_of(operands[i], ggml_nbytes(t));
         }
         const ggml_metal_buffer_id out = bytes_of(node, kWho);
-        const auto out_rows = [&](std::int64_t first, std::int64_t count) { return range_of(at(out, floats(first * V)), floats(count * V)); };
+        const auto out_rows = [&](std::int64_t first, std::int64_t count) { return range_from(out, floats(first * V), floats(count * V)); };
 
         // The rows of their own, and the verify windows.
+        const bool tree = branches(windows);
         for (const bool window : { false, true })
         {
             const std::vector<Member>& members = window ? windows : singles;
@@ -192,10 +208,11 @@ namespace
                 {
                     members[i].live(heads, window ? reads : writes);
                     if (window) members[i].planes(heads, writes);
+                    members[i].order(reads);
                     writes.push_back(out_rows(members[i].first, members[i].layer->rows));
                 }
                 id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-                [enc setComputePipelineState:s.pipelines[!window ? ROWS : widest <= 8 ? WINDOW_8 : WINDOW_16]];
+                [enc setComputePipelineState:s.pipelines[!window ? ROWS : widest <= 8 ? tree ? WINDOW_8_TREE : WINDOW_8 : tree ? WINDOW_16_TREE : WINDOW_16]];
                 [enc setBytes:&args length:sizeof(args) atIndex:0];
                 for (int i = 0; i < 10; i++) bind(enc, operands[i], 1 + i);
                 bind_table(enc, members, from, count, 11);
@@ -318,6 +335,7 @@ namespace
             if (!l.is_window() || l.kept < 1 || l.kept > l.rows || l.rows > l.saved_rows) throw std::runtime_error("a commit of other rows");
             members.emplace_back(l, 0);
         }
+        const bool tree = branches(members);
         Args args{};
         args.heads = static_cast<std::uint32_t>(d.heads);
         args.key_eps = desc.f1;
@@ -328,10 +346,11 @@ namespace
             for (std::size_t i = from; i < from + count; i++)
             {
                 members[i].planes(d.heads, reads);
+                members[i].order(reads);
                 members[i].live(d.heads, writes);
             }
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-            [enc setComputePipelineState:s.pipelines[FOLD]];
+            [enc setComputePipelineState:s.pipelines[tree ? FOLD_TREE : FOLD]];
             [enc setBytes:&args length:sizeof(args) atIndex:0];
             bind_table(enc, members, from, count, 1);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(d.heads), count, 1) threadsPerThreadgroup:MTLSizeMake(kLanes * kGroups, 1, 1)];

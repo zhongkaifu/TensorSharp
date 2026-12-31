@@ -145,6 +145,7 @@ namespace TensorSharp.GGML
                 WindowStateInPlace = deltaNetSteps,
                 WindowStateRows = 16,
                 DeltaNetStepRows = deltaNetSteps ? 16 : 0,
+                BranchingDeltaProducts = macMetal && MetalStepKernels(GgmlNative.TSGgml_MetalDeltaProductRuns),
                 // The same of the attention (tsg_metal_step_attn.h): a verify of 16 requests' 4-row windows of Qwen4-35B-A3B took 81 ms with
                 // the node and 89 ms with the ops, an 8-row window of one request about 0.8 ms less (M5 Pro).
                 StepAttentionRows = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalStepAttentionRuns(0)) ? 16 : 0,

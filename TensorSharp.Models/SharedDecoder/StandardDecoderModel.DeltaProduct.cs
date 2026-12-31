@@ -33,7 +33,8 @@ namespace TensorSharp.Models
         /// A verify window (<see cref="GraphStep.RecurrentSnapshots"/>, more than one row) leaves the live state and conv window as they were and
         /// saves the rule's operands of its rows (the convolution's outputs, the decays and the betas) and its conv inputs;
         /// <see cref="Commit"/> runs the kept rows through the same rule again, on the live state. One instance per model: it keeps the
-        /// commit programs.
+        /// commit programs. Where a window's proposals branch (<see cref="GraphStep.Branches"/>), a row's convolution reads the inputs of the
+        /// rows it follows and its state is the live one behind their updates; the commit keeps the rows of one path.
         /// </para>
         /// <para>
         /// Both are fused regions (<see cref="GraphFusion.DeltaProduct"/>, <see cref="GraphFusion.DeltaProductCommit"/>): an executor with
@@ -48,7 +49,11 @@ namespace TensorSharp.Models
             private const long F = sizeof(float);
             private readonly StandardDecoderModel _m;
             private readonly Geometry _layers;
-            private readonly Dictionary<(IntPtr Key, int Kept, int Rows, int Stage, int Rank), IGraphPlan> _commits = new();
+            private readonly Dictionary<(IntPtr Key, int Kept, int Rows, int Stage, int Rank, bool Path), CommitPlan> _commits = new();
+
+            /// <summary>A commit's program compiled, and its inputs where it keeps the rows of a path: those rows I32 [kept] and the columns of the
+            /// window's history that its last inputs then stand in I32 [taps - 1].</summary>
+            private readonly record struct CommitPlan(IGraphPlan Plan, int Rows, int Columns);
 
             /// <summary>The layers' shape. <paramref name="DecayMin"/>: the log decay is clamped to [DecayMin, 0] where it is negative.
             /// <paramref name="OutputNormEps"/>: the epsilon of the output's RMS norm.</summary>
@@ -104,7 +109,7 @@ namespace TensorSharp.Models
                 for (int s = 0; s < step.Sequences; s++)
                 {
                     int count = step.Counts[s];
-                    int y = EmitRule(step, memory[s], count, SequenceRows(step, s, qkv, channels), SequenceRows(step, s, decay, heads),
+                    int y = EmitRule(step, s, memory[s], count, SequenceRows(step, s, qkv, channels), SequenceRows(step, s, decay, heads),
                         SequenceRows(step, s, beta, betas), x.ConvKernel);                                                          // [value, heads, count]
                     int gated = step.Op(GraphOp.Mul, step.Reshape(y, inner, count), SequenceRows(step, s, gate, inner));
                     int normed = step.Op(GraphOp.RmsNorm, [step.Reshape(gated, Local.ValueDim, heads, count)], default,
@@ -154,6 +159,7 @@ namespace TensorSharp.Models
                     inputs.Add(memory[s].Saved);
                     inputs.Add(memory[s].History);
                 }
+                for (int s = 0; step.Branches && s < memory.Length; s++) inputs.Add(step.TreeColumns(s, Local.ConvKernel));
                 step.BeginFused(GraphFusion.DeltaProduct, CollectionsMarshal.AsSpan(inputs), CollectionsMarshal.AsSpan(ip),
                     [Local.OutputNormEps, KeyNormEps, Local.DecayMin]);
             }
@@ -167,11 +173,12 @@ namespace TensorSharp.Models
                 return width * F % 256 == 0 ? step.Cont(rows) : step.Op(GraphOp.Cont, rows);
             }
 
-            private int EmitRule(GraphStep step, in Memory of, int count, int qkv, int decay, int beta, int convKernel)
+            private int EmitRule(GraphStep step, int s, in Memory of, int count, int qkv, int decay, int beta, int convKernel)
             {
                 (int heads, long channels, int convRows) = (Local.Heads, Local.Channels, of.Of.ConvRows);
                 int convIn = step.Op(GraphOp.Concat, [of.Window, step.Transpose(qkv)], [0]);    // [convRows + count, channels]
-                int conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convKernel));                                    // [channels, count]
+                int conv = step.Op(GraphOp.Silu, step.Branches ? TreeConv(step, s, convIn, convKernel, count)
+                    : step.Op(GraphOp.SsmConv, convIn, convKernel));                                                                 // [channels, count]
 
                 // A verify window leaves the live state and conv window alone: the commit sets them from its buffers.
                 bool keep = of.Saved >= 0;
@@ -191,11 +198,45 @@ namespace TensorSharp.Models
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + count) * F, count * F), of.Window));
                 }
 
+                if (step.Branches) return TreeRule(step, s, conv, decay, beta, of.State, count);
                 int rule = Rule(step, conv, decay, beta, of.State, count);
                 if (!keep) step.Effect(step.Op(GraphOp.Cpy, NewState(step, rule, count), of.State));
                 // The outputs of each token's last update, their first ValueDim values (the rest are the padding's zeros).
                 long row = (long)Local.KeyDim * heads;
                 return step.Cont(step.View3(rule, Local.ValueDim, heads, count, Local.KeyDim * F, Local.Updates * row * F, (Local.Updates - 1) * row * F));
+            }
+
+            /// <summary>The convolution [channels, count] of a window whose rows branch, each row's inputs gathered from the rows it follows.</summary>
+            private int TreeConv(GraphStep step, int s, int convIn, int convKernel, int count)
+            {
+                long channels = Local.Channels;
+                int taps = Local.ConvKernel, sum = -1;
+                int inputs = step.Op(GraphOp.GetRows, step.Op(GraphOp.Cont, step.Transpose(convIn)), step.TreeColumns(s, taps));   // [channels, count * taps]
+                int kernel = step.Op(GraphOp.Cont, step.Transpose(convKernel));                                                    // [channels, taps]
+                for (int t = 0; t < taps; t++)
+                {
+                    int part = step.Op(GraphOp.Mul, step.View2(inputs, channels, count, channels * F, t * count * channels * F),
+                        step.View2(kernel, channels, 1, channels * F, t * channels * F));
+                    sum = sum < 0 ? part : step.Op(GraphOp.Add, sum, part);
+                }
+                return sum;
+            }
+
+            /// <summary>The rule's outputs [value, heads, count] for a window whose rows branch: each row's from a pass of its own over the rows up
+            /// to it, of which those it does not follow neither decay the state nor update it.</summary>
+            private int TreeRule(GraphStep step, int s, int conv, int decay, int beta, int live, int count)
+            {
+                long channels = Local.Channels, heads = Local.Heads, betas = Local.Betas, row = (long)Local.KeyDim * heads;
+                int follows = step.TreeFollows(s), all = -1;                                                                         // [count, count]
+                for (int r = 0; r < count; r++)
+                {
+                    int rows = r + 1, seen = step.View2(follows, 1, rows, F, (long)r * count * F);
+                    int Own(int x, long width) => step.Op(GraphOp.Mul, step.View2(x, width, rows, width * F, 0), seen);
+                    int rule = Rule(step, step.View2(conv, channels, rows, channels * F, 0), Own(decay, heads), Own(beta, betas), live, rows);
+                    int y = step.Op(GraphOp.Cont, step.View3(rule, Local.ValueDim, heads, 1, Local.KeyDim * F, row * F, ((long)Local.Updates * rows - 1) * row * F));
+                    all = all < 0 ? y : step.Op(GraphOp.Concat, [all, y], [2]);
+                }
+                return all;
             }
 
             /// <summary>The updates of <paramref name="count"/> tokens on the state <paramref name="live"/> [key, value, heads, 1], from their
@@ -239,10 +280,24 @@ namespace TensorSharp.Models
             }
 
             /// <summary>The active request's states after <paramref name="kept"/> rows of the last <paramref name="rows"/>-row verify window (0 rows:
-            /// they still are the states before it). One commit program per whole-layer stage and tensor-parallel rank, on that device.</summary>
-            public void Commit(int kept, int rows)
+            /// they still are the states before it): its first ones or, of a window that branched, its first and the rows
+            /// <paramref name="path"/>, each following the one before. One commit program per whole-layer stage and tensor-parallel rank, on
+            /// that device.</summary>
+            public unsafe void Commit(int kept, int rows, ReadOnlySpan<int> path = default)
             {
                 if (kept == 0) return;
+                bool along = false;
+                for (int i = 0; i < path.Length; i++) along |= path[i] != i + 1;
+                int[] order = null, columns = null;
+                if (along)
+                {
+                    if (path.Length != kept - 1) throw new ArgumentException($"{kept} rows are no path of {path.Length}.", nameof(path));
+                    order = new int[kept];
+                    path.CopyTo(order.AsSpan(1));
+                    int past = Local.ConvKernel - 1;
+                    columns = new int[past];
+                    for (int e = 0; e < past; e++) columns[e] = kept + e < past ? kept + e : past + order[kept + e - past];
+                }
                 int stages = _m.Mesh.Stages;
                 for (int stage = 0; stage < stages; stage++)
                 for (int rank = 0; rank < _m.Mesh.TensorParallel; rank++)
@@ -254,13 +309,18 @@ namespace TensorSharp.Models
                     if (stages > 1) _m.EnterGraphStage(stage);
                     try
                     {
-                        if (!_commits.TryGetValue((key, kept, rows, stage, rank), out IGraphPlan plan))
+                        if (!_commits.TryGetValue((key, kept, rows, stage, rank, along), out CommitPlan plan))
                         {
-                            plan = _m.CompileForDevice(CommitProgram(kept, rows, stage, rank), stage, rank);
-                            _commits[(key, kept, rows, stage, rank)] = plan;
+                            GraphProgram program = CommitProgram(kept, rows, stage, rank, along, out int orderNode, out int columnsNode);
+                            plan = new CommitPlan(_m.CompileForDevice(program, stage, rank), orderNode, columnsNode);
+                            _commits[(key, kept, rows, stage, rank, along)] = plan;
                         }
-                        if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
-                            throw new InvalidOperationException($"{_m.Config.Architecture} recurrent-state commit failed: {plan.LastError}");
+                        bool done;
+                        fixed (int* o = order, c = columns)
+                            done = along
+                                ? plan.Plan.Run([plan.Rows, plan.Columns], [(IntPtr)o, (IntPtr)c], [order.LongLength * sizeof(int), columns.LongLength * sizeof(int)])
+                                : plan.Plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty);
+                        if (!done) throw new InvalidOperationException($"{_m.Config.Architecture} recurrent-state commit failed: {plan.Plan.LastError}");
                     }
                     finally
                     {
@@ -277,15 +337,18 @@ namespace TensorSharp.Models
             /// <summary>Drop the commit programs (the model's graphs were cleared, or it is disposed).</summary>
             public void Clear()
             {
-                foreach (IGraphPlan plan in _commits.Values) plan.Dispose();
+                foreach (CommitPlan plan in _commits.Values) plan.Plan.Dispose();
                 _commits.Clear();
             }
 
             /// <summary>Per layer with a verify window: the kept rows' saved operands through the rule on the live state, and the conv window
-            /// after them from the window's history.</summary>
-            private GraphProgram CommitProgram(int kept, int rows, int stage, int rank)
+            /// after them from the window's history. With <paramref name="along"/> the rows are those of a path, which the program takes as
+            /// inputs (<see cref="CommitPlan"/>).</summary>
+            private GraphProgram CommitProgram(int kept, int rows, int stage, int rank, bool along, out int order, out int columns)
             {
                 var g = new GraphProgramBuilder(record: true);
+                order = along ? g.Leaf(GraphLeafRole.Input, GraphFormat.I32, [kept], IntPtr.Zero, 0) : -1;
+                columns = along ? g.Leaf(GraphLeafRole.Input, GraphFormat.I32, [Local.ConvKernel - 1], IntPtr.Zero, 0) : -1;
                 bool inPlace = InPlace;
                 long heads = Local.Heads, dk = Local.KeyDim, dv = Local.ValueDim, stateBytes = Local.StateFloats * F, pitch = Local.ConvKernel - 1 + rows;
                 var windows = new List<Memory>();
@@ -309,17 +372,19 @@ namespace TensorSharp.Models
                     inputs.AddRange(new[] { w.Window, w.State, w.Saved, w.History });
                     ip.AddRange(new long[] { rows, w.Of.SavedInputRows, kept });
                 }
+                for (int w = 0; along && w < windows.Count; w++) inputs.Add(order);
                 g.BeginFused(GraphFusion.DeltaProductCommit, CollectionsMarshal.AsSpan(inputs), CollectionsMarshal.AsSpan(ip), [KeyNormEps]);
                 foreach (Memory w in windows)
                 {
                     (long decayAt, long betaAt) = SavedOffsets(w.Of);
-                    int saved = w.Saved;
-                    int Saved(long width, long offset) => g.Op(GraphOp.View, [saved],
-                        [2, width, kept, 1, 1, width * F, 0, 0, offset * F]);
+                    (int saved, int keptRows) = (w.Saved, order);
+                    int Rows(long width, long offset, long count) => g.Op(GraphOp.View, [saved], [2, width, count, 1, 1, width * F, 0, 0, offset * F]);
+                    int Saved(long width, long offset) => along ? g.Op(GraphOp.GetRows, Rows(width, offset, rows), keptRows) : Rows(width, offset, kept);
                     int rule = Rule(g, Saved(Local.Channels, 0), Saved(heads, decayAt), Saved(Local.Betas, betaAt), w.State, kept);
                     g.Effect(g.Op(GraphOp.Cpy, NewState(g, rule, kept), w.State));
-                    int window = g.Op(GraphOp.View, [w.History],
-                        [2, w.Of.ConvRows, Local.Channels, 1, 1, pitch * F, 0, 0, kept * F]);
+                    int window = along
+                        ? g.Op(GraphOp.Transpose, g.Op(GraphOp.GetRows, g.Op(GraphOp.Cont, g.Op(GraphOp.Transpose, w.History)), columns))
+                        : g.Op(GraphOp.View, [w.History], [2, w.Of.ConvRows, Local.Channels, 1, 1, pitch * F, 0, 0, kept * F]);
                     g.Effect(g.Op(GraphOp.Cpy, window, w.Window));
                 }
                 g.EndFused(ReadOnlySpan<int>.Empty);

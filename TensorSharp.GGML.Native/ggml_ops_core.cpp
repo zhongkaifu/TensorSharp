@@ -5582,6 +5582,70 @@ TSG_EXPORT int TSGgml_CopySlotTensors(const TsgSlotTensorCopy* copies, int count
 #endif
 }
 
+// A request cache some of whose rows move (TSGgml_MoveCacheRows): `heads` equal parts of rows of `row_bytes`, position p in row
+// p, or in a ring in row p % `ring`.
+struct TsgMovedCache
+{
+    void* data;              // the cache tensor's host address, by which its device copy is known
+    std::int64_t bytes;
+    std::int64_t heads;
+    std::int64_t row_bytes;
+    std::int64_t ring;       // 0: no ring
+};
+
+// Rows of request caches moved within them, in every head: position from[i] to position to[i], in that order. A verify whose
+// proposals branch keeps a path of its rows, which are where a chain's would be but for those of a branch: a few rows of every
+// layer, written by this thread where the caches' newest bytes are host memory (ggml_cpu's own; ggml_metal's device copies too).
+//
+// 1: done. 0: nothing was moved (another backend, a cache whose newest bytes are the device's alone, rows past its end).
+TSG_EXPORT int TSGgml_MoveCacheRows(const TsgMovedCache* caches, int count, const std::int64_t* from, const std::int64_t* to, int rows)
+{
+    if (caches == nullptr || count <= 0 || from == nullptr || to == nullptr || rows <= 0 || g_backend == nullptr
+        || (g_backend_type != BACKEND_TYPE_METAL && g_backend_type != BACKEND_TYPE_CPU) || multi_device_live())
+        return 0;
+    // Queued work may still be writing the rows.
+    host_read_barrier();
+    std::vector<char*> data(static_cast<std::size_t>(count));
+    {
+        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+        for (int i = 0; i < count; ++i)
+        {
+            const TsgMovedCache& c = caches[i];
+            if (c.data == nullptr || c.heads <= 0 || c.row_bytes <= 0 || c.ring < 0 || c.bytes <= 0
+                || c.bytes % c.heads != 0 || (c.bytes / c.heads) % c.row_bytes != 0)
+                return 0;
+            const std::int64_t cells = c.bytes / c.heads / c.row_bytes;
+            if (c.ring > cells) return 0;
+            for (int r = 0; r < rows; ++r)
+                for (const std::int64_t p : { from[r], to[r] })
+                    if (p < 0 || (c.ring > 0 ? p % c.ring : p) >= cells) return 0;
+            data[static_cast<std::size_t>(i)] = static_cast<char*>(c.data);
+            const auto it = g_host_buffer_cache.find(c.data);
+            if (it == g_host_buffer_cache.end() || it->second.mode != CachedBufferMode::DeviceCopy) continue;
+            const char* name = ggml_backend_buft_name(ggml_backend_buffer_get_type(it->second.buffer));
+            if (it->second.bytes != static_cast<std::size_t>(c.bytes)
+                || !(ggml_backend_buffer_is_host(it->second.buffer)
+                     || (name != nullptr && std::strncmp(name, "MTL", 3) == 0 && std::strstr(name, "_Private") == nullptr)))
+                return 0;
+            data[static_cast<std::size_t>(i)] = static_cast<char*>(cached_buffer_addr(it->second));
+            if (data[static_cast<std::size_t>(i)] == nullptr) return 0;
+        }
+    }
+    for (int i = 0; i < count; ++i)
+    {
+        const TsgMovedCache& c = caches[i];
+        const std::int64_t part = c.bytes / c.heads;
+        const auto cell = [&c](std::int64_t p) { return (c.ring > 0 ? p % c.ring : p) * c.row_bytes; };
+        for (std::int64_t h = 0; h < c.heads; ++h)
+        {
+            char* head = data[static_cast<std::size_t>(i)] + h * part;
+            for (int r = 0; r < rows; ++r)
+                std::memmove(head + cell(to[r]), head + cell(from[r]), static_cast<std::size_t>(c.row_bytes));
+        }
+    }
+    return 1;
+}
+
 // Diagnostic: the host-byte size recorded for `key`'s cached buffer, negated for
 // a zero-copy HostPtr entry, or 0 when nothing is cached for it.
 TSG_EXPORT std::int64_t TSGgml_CachedBufferBytes(void* key)
