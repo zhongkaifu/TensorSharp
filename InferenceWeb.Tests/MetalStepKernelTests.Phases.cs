@@ -18,7 +18,8 @@ public sealed partial class MetalStepKernelTests
 {
     /// <summary>The router of a step of few rows whose experts are the device's (<see cref="GraphFusion.MoeSelect"/> with
     /// <see cref="GraphMoeRoutingParams.DeviceRoutes"/>; its own ops return NaN here): the picks by the exact logits, a tie to the lower expert, their weights
-    /// to F32's precision, and a row's bits the same beside other rows, for every gating, bias and shape of a router that the node takes.</summary>
+    /// to F32's precision, and a row's bits the same beside other rows, for every gating, bias and shape of a router that the node takes, and also where
+    /// the dense products of so many rows are the kernels' own.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(3072, 512, 10, GraphMoeGating.Sigmoid, 1, true, 1f)]        // Mistral 5's
     [InlineData(256, 512, 10, GraphMoeGating.Sigmoid, 2, true, 1.5f)]
@@ -61,12 +62,17 @@ public sealed partial class MetalStepKernelTests
             return ([.. Enumerable.Range(0, experts).Select(e => biased == 2 ? logits[e] + bias[e] : scores[e] + (biased == 1 ? bias[e] : 0))], scores);
         }
 
-        using var parts = new MetalStepParts(GgmlMetalStepKernels.Experts);
         (double[] Rank, double[] Scores)[] exact = [.. Enumerable.Range(0, pool).Select(Exact)];
         var rows = new (float[] Picks, float[] Weights)[pool];
         long undeclared = GgmlMetalStepKernels.Encoder.Undeclared;
-        foreach (int[] window in new int[][] { [0, 5], [6, 9], [3, 4, 5, 6, 7, 8, 9, 0], [.. Enumerable.Range(20, 9)], [.. Enumerable.Range(0, pool)] })
+        foreach ((int on, int[] window) in new (int, int[])[]
         {
+            (GgmlMetalStepKernels.Experts, [0, 5]), (GgmlMetalStepKernels.Experts, [6, 9]), (GgmlMetalStepKernels.Experts, [3, 4, 5, 6, 7, 8, 9, 0]),
+            (GgmlMetalStepKernels.Experts, [.. Enumerable.Range(20, 9)]), (GgmlMetalStepKernels.Experts, [.. Enumerable.Range(0, pool)]),
+            (GgmlMetalStepKernels.All, [2, 5, 6]), (GgmlMetalStepKernels.All, [.. Enumerable.Range(1, 17)]), (GgmlMetalStepKernels.All, [.. Enumerable.Range(0, pool)]),
+        })
+        {
+            using var parts = new MetalStepParts(on);
             long before = GgmlMetalStepKernels.Routers;
             float[][] o = Step([(GraphFormat.F32, [width, experts], router), (GraphFormat.F32, [experts], bias)], [([width, window.Length], [.. window.SelectMany(t => x[(t * width)..((t + 1) * width)])])],
                 (g, w, i) =>

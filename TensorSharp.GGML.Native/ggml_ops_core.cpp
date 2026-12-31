@@ -5603,6 +5603,7 @@ struct TsgMovedCache
 //
 // 1: done. 0: nothing was moved (another backend, a cache whose newest bytes are the device's alone, rows past its end).
 TSG_EXPORT int TSGgml_MoveCacheRows(const TsgMovedCache* caches, int count, const std::int64_t* from, const std::int64_t* to, int rows)
+try
 {
     if (caches == nullptr || count <= 0 || from == nullptr || to == nullptr || rows <= 0 || g_backend == nullptr
         || (g_backend_type != BACKEND_TYPE_METAL && g_backend_type != BACKEND_TYPE_CPU) || multi_device_live())
@@ -5648,6 +5649,11 @@ TSG_EXPORT int TSGgml_MoveCacheRows(const TsgMovedCache* caches, int count, cons
         }
     }
     return 1;
+}
+catch (const std::exception& ex)   // before the first row moved
+{
+    set_last_error(ex.what());
+    return 0;
 }
 
 // Diagnostic: the host-byte size recorded for `key`'s cached buffer, negated for

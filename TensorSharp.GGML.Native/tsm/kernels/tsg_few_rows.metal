@@ -54,6 +54,7 @@ constant constexpr float TSG_FE_REST = 2048.0f;
 // Lane l's elements of matmul2d's operands, as in tsg_step_tile.metal: four neighbours along the first axis, from .x on, in line .y of eight.
 static inline ushort2 tsg_fe_lane(ushort l) { return ushort2(((l >> 3) & 1) * 8 + (l & 1) * 4, ((l >> 4) & 1) * 4 + ((l >> 1) & 3)); }
 constexpr constant auto kTsgFeProduct = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr constant auto kTsgFeTwoSums = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);   // a Q6_K tile's
 
 #if TSG_FE_FMT == 0
 
@@ -72,6 +73,17 @@ kernel void tsg_fe_layout(device atomic_uint* wrong [[buffer(0)]], ushort lane [
     bool ok = width == 32 && l.get_capacity() == 16 && r.get_capacity() == 32 && v.get_capacity() == 16;
     for (ushort i = 0; ok && i < 16; ++i) ok = there(l, i, 2) && there(v, i, 2);
     for (ushort i = 0; ok && i < 32; ++i) ok = there(r, i, 4);
+    // The 32 rows of two sums: the second sixteen behind the first.
+    matmul2d<kTsgFeTwoSums, execution_simdgroup> two;
+    auto l2 = two.template get_left_input_cooperative_tensor<half, half, float>();
+    auto r2 = two.template get_right_input_cooperative_tensor<half, half, float>();
+    auto v2 = two.template get_destination_cooperative_tensor<decltype(l2), decltype(r2), float>();
+    const auto in_two = [&](thread const auto& t, ushort i) {
+        const auto e = t.get_multidimensional_index(i);
+        return t.is_valid_element(i) && uint(e[0]) == uint(i % 16 / 8 * 16 + at.x + i % 4) && uint(e[1]) == uint(at.y + i % 8 / 4 * 8 + i / 16 * 16);
+    };
+    ok = ok && l2.get_capacity() == 32 && r2.get_capacity() == 32 && v2.get_capacity() == 32;
+    for (ushort i = 0; ok && i < 32; ++i) ok = in_two(l2, i) && there(r2, i, 4) && in_two(v2, i);
     if (!ok) atomic_fetch_add_explicit(wrong, 1, memory_order_relaxed);
 }
 
@@ -636,9 +648,7 @@ kernel void tsg_fe_one(constant TsgFeArgs& a [[buffer(0)]], device const float* 
 #if TSG_FE_FMT == 14
 
 // The same of a dense Q6_K matrix. A weight takes thirteen bits with its scale, two more than a half holds: a product sums the codes of 32 inputs, those
-// of its first sixteen into one set of rows and of the other sixteen into a second, and each sum takes its scale afterwards.
-constexpr constant auto kTsgFeTwoSums = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-
+// of its first sixteen into one set of rows and of the other sixteen into a second (kTsgFeTwoSums), and each sum takes its scale afterwards.
 kernel void tsg_fe_tile(constant TsgFeArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
                         device float* out [[buffer(5)]], threadgroup float4* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])

@@ -271,9 +271,10 @@ namespace
         };
         const auto inputs = [&](const Unit& u) {
             const Args a = args_of(u);
-            const ggml_metal_buffer_id window = u.m->window;
+            // The first block alone reads the window. Later ones would wait for the kernel that writes it (history).
+            const ggml_metal_buffer_id window = u.block == 0 ? u.m->window : operand(u, 0);
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { ranges[0], ranges[1], ranges[2], ranges[4], ranges[5], ranges[6], ranges[7], ranges[8],
-                range_of(window, floats(3 * channels)) }, { slot_range(u, 0), slot_range(u, 1), slot_range(u, 2) });
+                u.block == 0 ? range_of(window, floats(3 * channels)) : ranges[0] }, { slot_range(u, 0), slot_range(u, 1), slot_range(u, 2) });
             [enc setComputePipelineState:s.pipelines[INPUTS_F32]];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             for (int i = 0; i < 3; i++) bind(enc, operand(u, i), 1 + i);

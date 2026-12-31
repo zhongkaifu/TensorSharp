@@ -505,6 +505,8 @@ namespace
         std::unordered_map<const ggml_tensor*, ggml_tensor*> squared_rows;
         // F32 rows as TSG_GRAPH_HALF_ROWS nodes, by the rows: one for every product that takes them (dense_rows).
         std::unordered_map<const ggml_tensor*, ggml_tensor*> half_rows;
+        // The F32 rows of such a product with an F32 matrix, by the product: a router's node multiplies them as they are (try_lower_picks).
+        std::unordered_map<const ggml_tensor*, ggml_tensor*> float_rows;
         // The best so many of an index's scores as TSG_GRAPH_PROMPT_PICKS nodes, by the scores: one for every layer that shares them.
         std::map<std::pair<const ggml_tensor*, std::int64_t>, ggml_tensor*> prompt_picks;
         std::deque<tsg::Int4Pair> int4_pairs;
@@ -1821,14 +1823,17 @@ namespace
             || ns != (biased != 0 ? 2 : 1))
             return false;
         ggml_tensor *logits = node_at(g, s[0]), *bias = biased != 0 ? node_at(g, s[1]) : nullptr;
-        if (logits->op != GGML_OP_MUL_MAT || logits->ne[2] != 1 || logits->ne[3] != 1 || !resident_weight(g, logits->src[0]) || logits->src[1]->type != GGML_TYPE_F32
-            || logits->src[1]->nb[0] != sizeof(float) || (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != logits->ne[0])))
+        const auto halves = g->float_rows.find(logits);   // (more than 16 rows: a product of half rows)
+        if (halves == g->float_rows.end() && logits->op != GGML_OP_MUL_MAT) return false;
+        ggml_tensor* x = halves != g->float_rows.end() ? halves->second : logits->src[1];
+        if (logits->ne[2] != 1 || logits->ne[3] != 1 || !resident_weight(g, logits->src[0]) || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)
+            || (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != logits->ne[0])))
             return false;
         const std::int64_t experts = logits->ne[0], rows = logits->ne[1];
         if (!tsg::metal_few_routes_takes(logits->src[0], rows, routes) || !tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_MOE)
             || !tsg::metal_few_rows_available(graph_backend(g)) || !tsg::metal_graph_ops_available(graph_backend(g)))
             return false;
-        ggml_tensor* node = owned_node(g, TSG_METAL_FEW_ROUTES, routes, 2 * rows + tsg::metal_few_routes_rows(experts, rows, routes), 1, 1, { logits->src[1], logits->src[0], bias },
+        ggml_tensor* node = owned_node(g, TSG_METAL_FEW_ROUTES, routes, 2 * rows + tsg::metal_few_routes_rows(experts, rows, routes), 1, 1, { x, logits->src[0], bias },
                                        static_cast<int>(routes), "a step's router", GGML_TYPE_I32);
         tsg_dsv4_fused_desc& d = g->owned_descs.back();
         d.i1 = static_cast<int>(gating);
@@ -2689,6 +2694,7 @@ namespace
         else in = matrix_rows(g, x);
         ggml_tensor* out = owned_node(g, unit > 0.0f ? TSG_METAL_FEW_DENSE : TSG_GRAPH_DENSE_ROWS, w->ne[1], rows, 1, 1, { w, in }, 0, "a dense product");
         if (unit > 0.0f) g->owned_descs.back().f0 = unit;
+        if (many && w->type == GGML_TYPE_F32) g->float_rows[out] = x;
         return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
 #else
         (void) g; (void) w; (void) x;
@@ -10452,6 +10458,8 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
             if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segments_backend,
                                                 owned_in_segments ? &offload : nullptr, &late))
             {
+                // What the failed slice had recorded names buffers that the next graph may not have.
+                if (offload.finish != nullptr) offload.finish(offload.ctx);
                 sync_backend(segments_backend);
                 return 0;
             }

@@ -319,7 +319,7 @@ kernel void tsg_dp_step_window(constant tsg_dp_args& a [[buffer(0)]], device con
         const uint r = sg + pass * G;
         float4 x = r < rows ? query[pass] : float4(0.0f);
         seen[pass] = 0;
-        for (int j = r < rows ? int(r) : -1; j >= 0; j = tsg_dp_before<TREE>(of, uint(j)))
+        for (int j = r < rows ? int(r) : -1; j >= 0; j = min(tsg_dp_before<TREE>(of, uint(j)), j - 1))   // (a row follows one before it)
         {
             seen[pass] |= 1u << j;
             device const float* keys = saved + ulong(j) * channels + head * TSG_DP_K + 4 * lane;
