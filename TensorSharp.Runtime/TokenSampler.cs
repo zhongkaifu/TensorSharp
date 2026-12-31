@@ -22,9 +22,10 @@ namespace TensorSharp.Runtime
     public sealed class TokenSampler
     {
         private readonly SamplingConfig _config;
-        // The reply's random numbers: a seed, and how many draws it has made (DrawNoise).
+        // The reply's random numbers: its seed, and those of the token being drawn, which its place in the reply gives (DrawNoise).
         private readonly ulong _seed;
-        private long _draws;
+        private DrawNoise _noise;
+        private long _unplaced;   // the draws made for a caller that keeps no history: their places
         private float[]? _scoreBuffer;
         private int[]? _indexBuffer;
         // Reused top-k heap. Sized k (typically 20-40), so this is only about
@@ -122,14 +123,14 @@ namespace TensorSharp.Runtime
         internal int SampleRow(Span<float> logits, IList<int>? generatedTokenIds)
             => CloseInsteadOfStop(generatedTokenIds, Draw(logits, generatedTokenIds));
 
-        /// <summary>The noise and the temperature of the draws after those made so far, for a drafter to propose under; none where the
-        /// request's draws are greedy.</summary>
-        internal NextDraws NextDraws => _config.Temperature > 0f ? new NextDraws(_seed, _draws, _config.Temperature) : default;
+        /// <summary>The noise and the temperature of the draws of the reply's tokens from <paramref name="place"/> on, for a drafter to
+        /// propose under; none where the request's draws are greedy.</summary>
+        internal NextDraws DrawsFrom(long place) => _config.Temperature > 0f ? new NextDraws(_seed, place, _config.Temperature) : default;
 
         private int Draw(Span<float> logits, IList<int>? generatedTokenIds)
         {
             int vocabSize = logits.Length;
-            _draws++;   // (every token of the reply is one draw, a forced one too: the noise belongs to its place)
+            _noise = new DrawNoise(_seed, generatedTokenIds?.Count ?? _unplaced++);
 
             if (TryGetForcedThinkingToken(generatedTokenIds, out int thinkingEnd))
             {
@@ -189,6 +190,7 @@ namespace TensorSharp.Runtime
                         return drawn;
                     }
                     GrammarSampledMasked++;
+                    _noise = _noise.Again;
                 }
                 grammar.ApplyMask(logits, allowEos);
             }
@@ -685,7 +687,7 @@ namespace TensorSharp.Runtime
             foreach (int id in best) own += Math.Exp(scores[id] - max);
             double rest = best.Length < scores.Length ? Math.Max(0d, sum - own) : 0d;
             int won = Winner(scores, best, max, rest);
-            return won >= 0 ? won : AtShare(scores, max, own + new DrawNoise(_seed, _draws - 1).PlaceInTheRest * rest);
+            return won >= 0 ? won : AtShare(scores, max, own + _noise.PlaceInTheRest * rest);
         }
 
         /// <summary>The first token, the largest score first, up to which exp(score - <paramref name="max"/>) sums to
@@ -988,7 +990,7 @@ namespace TensorSharp.Runtime
             int won = Winner(scores, candidates.AsSpan(0, Math.Min(FirstBest, candidates.Length)), max, rest);
             if (won >= 0) return won;
 
-            double share = new DrawNoise(_seed, _draws - 1).PlaceInTheRest * rest;
+            double share = _noise.PlaceInTheRest * rest;
             int at = candidates[0];
             for (int i = FirstBest; i < candidates.Length && share >= 0d; i++)
             {
@@ -1007,12 +1009,11 @@ namespace TensorSharp.Runtime
         /// </summary>
         private int Winner(float[] scores, ReadOnlySpan<int> best, float max, double rest)
         {
-            var noise = new DrawNoise(_seed, _draws - 1);
-            double largest = rest > 0d ? Math.Log(rest) + noise.OfTheRest : double.NegativeInfinity;
+            double largest = rest > 0d ? Math.Log(rest) + _noise.OfTheRest : double.NegativeInfinity;
             int won = rest > 0d ? -1 : best[0];
             foreach (int id in best)
             {
-                double value = (double)scores[id] - max + noise.Of(id);
+                double value = (double)scores[id] - max + _noise.Of(id);
                 if (value > largest) (largest, won) = (value, id);
             }
             return won;

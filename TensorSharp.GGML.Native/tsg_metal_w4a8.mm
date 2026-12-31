@@ -56,7 +56,8 @@ namespace
         id<MTLDevice> device = nil;
         id<MTLLibrary> library = nil;
         int library_state = 0;   // 0 untried, 1 ready, -1 not here
-        int tiles_state = 0;     // tsg_w4a8_tiles, the same
+        int tiles_state = 0;     // tsg_w4a8_tiles, the same: asked as a graph is built (metal_w4a8_available)
+        int test_room = 0;       // the state of tsg::metal::test_room() that tiles_state holds for
         std::atomic<long> tiled{0};
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
         Mem scratch;   // the tokens' codes [T, K] and heads [T, K / 256] (tsg_a8_groups)
@@ -126,10 +127,16 @@ namespace
     }
 
     // Whether tsg_w4a8_tiles finds the operands' elements where it looks for them: where a cooperative matrix keeps them is the device's
-    // choice. tsg_w4a8_wide asks for each one's place and runs everywhere. Under s.mu.
-    bool tiles_ready(State& s, ggml_metal_device_t dev)
+    // choice. tsg_w4a8_wide asks for each one's place and runs everywhere. Compiles kernels and waits for the device: not while a graph
+    // is encoded. Under s.mu.
+    void ask_for_tiles(State& s, ggml_metal_device_t dev)
     {
-        if (s.tiles_state != 0) return s.tiles_state > 0;
+        if (const int room = tsg::metal::test_room().changes.load(std::memory_order_acquire); room != s.test_room)
+        {
+            s.test_room = room;   // (another GPU, to a test)
+            s.tiles_state = 0;
+        }
+        if (s.tiles_state != 0) return;
         s.tiles_state = -1;
         try
         {
@@ -141,7 +148,6 @@ namespace
         {
             std::fprintf(stderr, "[int4 products] %s: prompts keep the kernel before.\n", e.what());
         }
-        return s.tiles_state > 0;
     }
 
     void grow(ggml_backend_t backend, Mem& m, std::size_t need, const char* what)
@@ -239,7 +245,9 @@ bool metal_w4a8_available(ggml_backend* backend)
     std::lock_guard<std::mutex> lock(s.mu);
     @autoreleasepool
     {
-        return library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev));
+        if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev))) return false;
+        ask_for_tiles(s, dev);
+        return true;
     }
 }
 
@@ -266,7 +274,7 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         {
             if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev)))
                 throw std::runtime_error("w4a8: the kernels are not available");
-            const bool tiles = M > kSplitRows && tiles_ready(s, dev), wide = !tiles && M > kSplitRows && N % 64 == 0;
+            const bool tiles = M > kSplitRows && s.tiles_state > 0, wide = !tiles && M > kSplitRows && N % 64 == 0;
             // A tile's rows at least, and a prompt's to the last tile's end: what lies behind the last token is read (and dropped).
             const std::int64_t held = tiles ? (M + 31) / 32 * 32 : std::max<std::int64_t>(M, 32);
             const std::size_t heads_at = aligned(static_cast<std::size_t>(held * K));

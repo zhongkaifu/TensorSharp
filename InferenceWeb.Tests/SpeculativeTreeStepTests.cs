@@ -294,7 +294,9 @@ public partial class SpeculativeExecutionTests
                 if (t > 0)
                 {
                     FakeBranchingModel.NextLogits(text, logits);
-                    token = drawn.Temperature > 0 || drawn.Grammar != null ? sampler.SampleRow(logits, plain.OutputTokens) : Argmax(logits);
+                    // (A token that the reasoning budget forces is not drawn, as in the engine's plain steps.)
+                    token = sampler.TryGetForcedThinkingToken(plain.OutputTokens, out int forced) ? forced
+                        : drawn.Temperature > 0 || drawn.Grammar != null ? sampler.SampleRow(logits, plain.OutputTokens) : Argmax(logits);
                 }
                 Assert.True(token == seq.OutputTokens[t], $"lane {lane}'s token {t} is {seq.OutputTokens[t]}, plain decoding's {token}");
                 plain.AppendOutputToken(token);
@@ -373,6 +375,31 @@ public partial class SpeculativeExecutionTests
         double Rate(TreeRun run) => (double)run.Tokens / run.Ticks;
         Assert.True(TokensAStep(under) > 1.04 * TokensAStep(likeliest), $"{TokensAStep(under):F2} tokens a step, {TokensAStep(likeliest):F2} without the noise");
         Assert.True(Rate(under) > 1.04 * Rate(likeliest), $"{Rate(under) / Rate(likeliest):F3} of the speed without the noise");
+    }
+
+    /// <summary>A reply that samples, whose reasoning runs out of its budget: the tokens that close it are written, not drawn, and what follows them is drawn as in plain
+    /// decoding (RunTreeSteps checks it), by chains and by trees.</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public void AReplyWhoseReasoningIsClosedIsPlainDecodings(int lanes, bool trees)
+    {
+        int[] closing = [11, 12, 13, 14];
+        SamplingConfig Budgeted(int lane)
+        {
+            SamplingConfig config = Sampled(lane);
+            config.ThinkingBudget = new ThinkingTokenBudget(20 + lane, endTokenId: 3, closingTokenIds: closing);
+            return config;
+        }
+        TreeRun run = RunTreeSteps(TreeOptions(trees), Budgeted, 60, lanes);
+        for (int lane = 0; lane < lanes; lane++)
+        {
+            List<int> reply = [.. run.Sequences[lane].OutputTokens];
+            int end = reply.IndexOf(3);
+            Assert.True(end >= 0 && reply.Count > end + 40, $"{reply.Count} tokens, the reasoning's end at {end}");
+            if (end == 20 + lane + closing.Length) Assert.Equal(closing, reply.Skip(20 + lane).Take(closing.Length));
+        }
     }
 
     /// <summary>A stop token ends a reply on a branch as on a chain, and what follows it is not drawn.</summary>

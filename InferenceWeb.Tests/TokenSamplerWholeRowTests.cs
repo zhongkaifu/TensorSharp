@@ -93,7 +93,7 @@ public sealed class TokenSamplerWholeRowTests
                 for (int draw = 0; draw < draws; draw++)
                 {
                     float[] row = Row(rng, vocab, shape), before = (float[])row.Clone();
-                    int expected = Oracle(row, config, sampler.NextDraws.After(0)), drawn = sampler.Sample(row);
+                    int expected = Oracle(row, config, sampler.DrawsFrom(draw).After(0)), drawn = sampler.Sample(row);
                     Assert.True(expected == drawn, $"{shape} row of {vocab}, draw {draw}: {drawn} drawn, {expected} by the ordered row");
                     Assert.Equal(before, row);
                 }

@@ -4,6 +4,7 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Speculative;
 
 namespace InferenceWeb.Tests;
@@ -110,7 +111,59 @@ public sealed class SamplingNoiseTests
         AssertDrawnAsWeighed(Enumerable.Range(0, 25).Select(i => chances[i / 5] * chances[i % 5]).ToArray(), pairs, "pairs");
     }
 
-    /// <summary>A token's noise is always a number, and the same one for the same seed, draw and token.</summary>
+    /// <summary>A draw that the reply's grammar refuses is made again from the tokens it allows, each as often as it weighs among them: that the refused token was the
+    /// largest tells about its noise, which many tokens share.</summary>
+    [Theory]
+    [InlineData(1f, 0, 1f)]
+    [InlineData(0.8f, 0, 0.95f)]
+    [InlineData(1f, 150, 1f)]
+    public void ADrawMadeAgainForAGrammarTakesTokensAsOftenAsTheyWeigh(float temperature, int topK, float topP)
+    {
+        const int vocab = 400, draws = 60_000;
+        float[] row = Row(vocab, 7);
+        var tokens = new SpeculativeRuntimeChecks.IdTokenizer(vocab);
+        // Every second token is refused.
+        var cache = new GrammarMaskCache(GbnfParser.Parse("root ::= (\"(\" [0-9]* [02468] \")\")*"), GrammarTokenVocabulary.ForTokenizer(tokens));
+        SamplingConfig config = Config(topK, topP, temperature: temperature);
+        config.Grammar = GrammarConstraint.OnDemand(Task.FromResult(cache), tokens, [tokens.Vocab[1]]);
+        config.Grammar.Accept(1);
+        // The first draw is made as without the grammar, the second as over the row without the refused tokens.
+        double[] free = Chances(row, Config(topK, topP, temperature: temperature)), legal = Chances([.. row.Select((v, id) => id % 2 == 0 ? v : float.NegativeInfinity)], Config(topK, topP, temperature: temperature));
+        double refused = free.Where((_, id) => id % 2 != 0).Sum();
+        double[] chances = [.. free.Select((p, id) => (id % 2 == 0 ? p : 0) + refused * legal[id])];
+        var counts = new int[vocab];
+        var sampler = new TokenSampler(config);
+        var reply = new List<int>();
+        for (int i = 0; i < draws; i++)
+        {
+            counts[sampler.Sample((float[])row.Clone(), reply)]++;
+            reply.Add(0);
+        }
+        Assert.InRange(sampler.GrammarSampledMasked, draws / 4, 3 * draws / 4);
+        AssertDrawnAsWeighed(chances, counts, "draws of which every second was refused");
+    }
+
+    /// <summary>What is drawn at a place of a reply depends on the row and the reply's seed alone: a token that was drawn and lost before it was written (its request made
+    /// room for another) is drawn again as it was, and one that was forced takes its place like any other.</summary>
+    [Fact]
+    public void ATokenIsDrawnAgainAsItWas()
+    {
+        const int vocab = 300;
+        SamplingConfig config = Config(topP: 0.95f);
+        TokenSampler once = new(config), again = new(config), forced = new(config);
+        var reply = new List<int>();
+        for (int i = 0; i < 200; i++)
+        {
+            float[] row = Row(vocab, 100 + i);
+            int token = once.Sample(row, reply);
+            for (int k = 0; k <= i % 3; k++) Assert.Equal(token, again.Sample(row, reply));
+            if (i % 4 != 0) Assert.Equal(token, forced.Sample(row, reply));    // (the others were not drawn by this one)
+            reply.Add(token);
+        }
+        Assert.True(reply.Distinct().Count() > 50);
+    }
+
+    /// <summary>A token's noise is always a number, and the same one for the same seed, place and token.</summary>
     [Fact]
     public void TheNoiseIsFiniteAndItsOwnEverywhere()
     {
@@ -118,14 +171,14 @@ public sealed class SamplingNoiseTests
         Assert.InRange(DrawNoise.Gumbel(0), -3.7, -3.6);
         var seen = new HashSet<double>();
         for (ulong seed = 0; seed < 4; seed++)
-            for (long draw = 0; draw < 8; draw++)
-            {
-                var noise = new DrawNoise(seed, draw);
-                Assert.True(seen.Add(noise.OfTheRest));
-                Assert.InRange(noise.PlaceInTheRest, 0, 1 - 1e-16);
-                for (int id = 0; id < 500; id++) Assert.True(seen.Add(noise.Of(id)));
-                Assert.Equal(new DrawNoise(seed, draw).Of(77), noise.Of(77));
-            }
+            for (long place = 0; place < 8; place++)
+                foreach (DrawNoise noise in new[] { new DrawNoise(seed, place), new DrawNoise(seed, place).Again })
+                {
+                    Assert.True(seen.Add(noise.OfTheRest));
+                    Assert.InRange(noise.PlaceInTheRest, 0, 1 - 1e-16);
+                    for (int id = 0; id < 500; id++) Assert.True(seen.Add(noise.Of(id)));
+                    Assert.Equal(noise.OfTheRest, (noise.Of(3) == new DrawNoise(seed, place).Of(3) ? new DrawNoise(seed, place) : new DrawNoise(seed, place).Again).OfTheRest);
+                }
         // Its mean and variance are the Gumbel distribution's: 0.5772 and pi^2 / 6.
         double mean = seen.Average();
         Assert.InRange(mean, 0.55, 0.60);
@@ -168,7 +221,7 @@ public sealed class SamplingNoiseTests
             (DraftLattice lattice, Func<int, int, float[]> row) = DrafterAndTarget(rng, transitions);
             var proposed = new int[Positions];
             var confidence = new float[Positions];
-            Assert.Equal(Positions, lattice.Under(sampler.NextDraws, 1f, 1f).Chain(proposed, confidence));
+            Assert.Equal(Positions, lattice.Under(sampler.DrawsFrom(block * Positions), 1f, 1f).Chain(proposed, confidence));
             for (int e = 0, previous = 0; e < Positions; e++)
             {
                 float[] logits = row(e, previous);
@@ -184,7 +237,7 @@ public sealed class SamplingNoiseTests
     public void GreedyDrawsLeaveTheLatticeAsItIs()
     {
         DraftLattice lattice = DrafterAndTarget(new Random(3), transitions: true).Lattice;
-        Assert.Same(lattice, lattice.Under(new TokenSampler(Config(temperature: 0f)).NextDraws));
+        Assert.Same(lattice, lattice.Under(new TokenSampler(Config(temperature: 0f)).DrawsFrom(0)));
         Assert.Same(lattice, lattice.Under(default));
     }
 
@@ -209,7 +262,7 @@ public sealed class SamplingNoiseTests
             var lattice = new DraftLattice(Positions, Width, candidates, target.Select(t => t + error * Normal()).ToArray(), null, null);
             int[] with = new int[Positions], without = new int[Positions];
             var confidence = new float[Positions];
-            lattice.Under(sampler.NextDraws).Chain(with, confidence);
+            lattice.Under(sampler.DrawsFrom(block * Positions)).Chain(with, confidence);
             lattice.Chain(without, confidence);
             for (int e = 0; e < Positions; e++)
             {

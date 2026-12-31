@@ -261,6 +261,19 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
         Assert.True(worst < 2e-3, $"{worst:E2}");
     }
 
+    /// <summary>Decode steps that give every row the bits it has alone verify chains: a branch's row sums the cells it attends in another order.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(Muse)]
+    [InlineData(Nemo)]
+    public void RowInvariantStepsVerifyChains(string family)
+    {
+        using StandardDecoderModel model = Create(family, BackendType.GgmlCuda, slidingWindow: 16);
+        IBatchedSpeculativeTarget target = model;
+        using (RowInvariantGgmlCuda.Off()) Assert.Equal(target.BatchedSpecWindow(1), target.BatchedSpecTreeWindow(1));
+        using (RowInvariantGgmlCuda.On()) Assert.Equal(0, target.BatchedSpecTreeWindow(1));
+        using (RowInvariantGgmlCuda.Off()) Assert.True(target.BatchedSpecTreeWindow(1) > 1);
+    }
+
     /// <summary>
     /// Through the engine, with a drafter that knows the reply but not always as its first candidate: the proposals branch, replies leave
     /// the main chain, and each is plain decoding's, over the sliding windows' rings and the drafter's. A request alone, and three together.

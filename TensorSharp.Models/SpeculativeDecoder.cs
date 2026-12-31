@@ -425,7 +425,7 @@ namespace TensorSharp.Models
                             history?.Add(d);
                             _acceptedScratch.Add(d);
                         },
-                        draws: sampler?.NextDraws ?? default);
+                        draws: sampler?.DrawsFrom(history.Count) ?? default);
 
                     if (!outcome.UsedSpeculation)
                     {

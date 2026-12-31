@@ -1218,6 +1218,39 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>A read of more rows than a few whose matrices are K-quants, for which it has no kernels, is ggml's ops, of which the dense
+    /// products take theirs.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(Q4K, Q8)]
+    [InlineData(Q5K, Q5K)]
+    [InlineData(Q6K, Q8)]
+    [InlineData(Q8, Q5K)]
+    public void AReadOverKQuantsIsGgmls(int downFormat, int upFormat)
+    {
+        const int n = 256, hc = 4, rank = 256, width = n * hc, rows = 20;
+        const float eps = 1e-6f;
+        var rng = new Random(9);
+        float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray(), streams = Normal(rng, width * rows);
+        (int, byte[]) down = (downFormat, Weights(downFormat, width, rank, 0.02, 51)), inject = (Q8, Weights(Q8, width, hc, 0.02, 52)), up = (upFormat, Weights(upFormat, rank, width, 0.1, 53));
+        float[][] y = null;
+        foreach (int parts in new[] { 0, GgmlMetalStepKernels.HyperConnections, GgmlMetalStepKernels.All })
+        {
+            using (new MetalStepParts(parts))
+            {
+                long taken = Taken(() => y = HyperConnections(n, hc, rank, eps, gamma, down, inject, up, streams, null, null));
+                Assert.Equal(parts == GgmlMetalStepKernels.All, taken > 0);
+            }
+            double mean = 0, weights = 0;
+            for (int t = 0; t < rows; t++)
+            {
+                (double[] m, double[] w) = ExactRead(n, hc, rank, eps, gamma, down, inject, up, streams[(t * width)..((t + 1) * width)].Select(v => (double)v).ToArray());
+                (mean, weights) = (Math.Max(mean, Distance(y[0][(t * n)..((t + 1) * n)], m)), Math.Max(weights, Distance(y[1][(t * hc)..((t + 1) * hc)], w)));
+            }
+            output.WriteLine($"parts {parts}: mean {mean:E2}, weights {weights:E2} off the exact ones");
+            Assert.True(mean < 1.5e-3 && weights < 5e-3, $"parts {parts}: mean {mean:E2}, weights {weights:E2} off the exact ones");
+        }
+    }
+
     /// <summary>Streams the kernels do not hold in whole tiles stay ggml's, and all when they are off.</summary>
     [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     public void OtherHyperConnectionsStayGgmls()
@@ -1263,7 +1296,7 @@ internal sealed class MetalStepParts : IDisposable
     public void Dispose() => GgmlMetalStepKernels.Parts = _before;
 }
 
-/// <summary>While it lives, a step's few-row and delta-net kernels whose names begin with <paramref name="kernels"/> have
+/// <summary>While it lives, a step's few-row and delta-net kernels and a prompt's INT4 tiles whose names begin with <paramref name="kernels"/> have
 /// <paramref name="threads"/> threads a threadgroup, as on another GPU.</summary>
 internal sealed class MetalThreads : IDisposable
 {

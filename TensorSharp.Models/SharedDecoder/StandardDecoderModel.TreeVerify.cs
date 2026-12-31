@@ -48,9 +48,10 @@ namespace TensorSharp.Models
         public int BatchedSpecTreeWindow(int sequences) => DraftsLattices ? TreeWindow(sequences) : 0;
 
         /// <summary>The widest window of branching rows this model verifies: a drafter's (<see cref="BatchedSpecWindow"/>), where its layers
-        /// follow the runtime's masks and positions and the caches' rows can be moved; else 0.</summary>
+        /// follow the runtime's masks and positions and the caches' rows can be moved; else 0. The row-invariant steps verify chains: a row of a
+        /// branch attends cells that lie elsewhere than its chain's, and sums them in another order.</summary>
         private int TreeWindow(int sequences)
-            => VerifiesBranches && !TreeVerifyDisabledForTests && MovesCacheRows ? Math.Min(BatchedSpecWindow(sequences), SmallChunkRows) : 0;
+            => VerifiesBranches && !TreeVerifyDisabledForTests && MovesCacheRows && !RowInvariantSteps ? Math.Min(BatchedSpecWindow(sequences), SmallChunkRows) : 0;
 
         /// <summary>How the rows of a verify's windows follow one another: each row's depth (the rows between it and its window's first,
         /// which is where it stands past it) and the rows it sees.</summary>

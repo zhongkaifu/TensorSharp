@@ -66,7 +66,7 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>
         /// What the reply's next draws read besides the target's logits, the first of them the one that follows <see cref="LastToken"/>
-        /// (<see cref="TokenSampler.NextDraws"/>): a drafter that knows its candidates proposes the ones that those draws would take from its
+        /// (<see cref="TokenSampler.DrawsFrom"/>): a drafter that knows its candidates proposes the ones that those draws would take from its
         /// own distribution (<see cref="DraftLattice.Under"/>). None for greedy draws, or where the caller knows none.
         /// </summary>
         public NextDraws Draws { get; init; }

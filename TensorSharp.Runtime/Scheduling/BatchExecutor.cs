@@ -3699,7 +3699,7 @@ namespace TensorSharp.Runtime.Scheduling
                     return forced;
                 } : null,
                 greedyDrafts: penaltySampler.GreedyTokens,
-                draws: DrawsOf(seq));
+                draws: DrawsOf(seq, seq.OutputTokens.Count));
             swDecode.Stop();
             accepted = acceptedTokens;
             elapsedTicks = swDecode.ElapsedTicks;
@@ -4241,6 +4241,9 @@ namespace TensorSharp.Runtime.Scheduling
                     ? rows <= 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(rows, windowCap, positions), Math.Min(rows, windowCap), windowCap)
                     : windowCap > NarrowBatchedWindow && rows <= NarrowBatchedWindow ? NarrowBatchedWindow : windowCap;
 
+            // The draws behind a sequence's anchor, which is the reply's next token and is written once the verify ran.
+            NextDraws DrawsPastAnchor(int i) => DrawsOf(decodeWork[i].Sequence, decodeWork[i].Sequence.OutputTokens.Count + 1);
+
             bool suffix = false;
             if (suffixWidth >= laneBudget && ctxs[0].BlockAccepted * 4 < suffixWidth * 3 && kMaxes[0] >= suffixWidth
                 && spec.MaxContextLength - positions[0] - 2 >= suffixWidth)
@@ -4389,7 +4392,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // A reply that samples proposes under the noise of its draws, which takes the lattice; for a greedy one its chain is the
                     // one that the drafter's own walk makes.
                     var draws = new NextDraws[m];
-                    for (int j = 0; j < m; j++) draws[j] = DrawsOf(decodeWork[lanes[j]].Sequence);
+                    for (int j = 0; j < m; j++) draws[j] = DrawsPastAnchor(lanes[j]);
                     var lattices = treeWindow > 1 || Array.Exists(draws, d => d.AreSampled) ? new DraftLattice[m] : null;
                     bool latticed = lattices != null
                         && batched.TryDraftBatchLattices(laneIds, laneAnchors, carries.ToArray(), lanePositions, width, lattices);
@@ -4424,7 +4427,7 @@ namespace TensorSharp.Runtime.Scheduling
                     batched.BindDraftState(requestIds[i]);
                     NoteDraftText(i);
                     ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor, treeWindow,
-                        DrawsOf(decodeWork[i].Sequence));
+                        DrawsPastAnchor(i));
                 }
             }
             // Under the yield policy the proposals came back ungated with their confidences: the step verifies the window
@@ -4651,7 +4654,6 @@ namespace TensorSharp.Runtime.Scheduling
                 bool stopped = IsStop(seq, anchors[i]);
                 var acc = new List<int>();
                 int m = 0;
-                // A row is drawn once: a sampled row advances the sequence's sampler.
                 int Draw(int row)
                 {
                     if (!sampledVerify)
@@ -4662,7 +4664,7 @@ namespace TensorSharp.Runtime.Scheduling
                                 rowFeatures, (long)index * feat, vocab, Timestamp, SpecVerifyObserverForTests);
                         return RowDraw(seq, drawn[index]);
                     }
-                    // The row in place: the draw may write it (a masked token), and nothing reads it after.
+                    // The row in place: the draw may write it (a masked token), so it is drawn once and nothing reads it after.
                     var buf = new Span<float>(rowLogits!, checked((int)(((long)i * window + row) * vocab)), vocab);
                     var sampler = seq.GetOrCreateSampler();
                     if (!sampler.IsPlainGreedyArgmax)
@@ -4912,9 +4914,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// draws read (measuring, bisecting: the texts are the same).</summary>
         private static readonly bool s_specNoise = Environment.GetEnvironmentVariable("TS_SPEC_NOISE") != "0";
 
-        /// <summary>The noise of the reply's next draws, for its drafter to propose under (<see cref="DraftContext.Draws"/>).</summary>
-        private NextDraws DrawsOf(SequenceState seq)
-            => s_specNoise && !Speculation.DrawNoiseDisabledForTests ? seq.GetOrCreateSampler().NextDraws : default;
+        /// <summary>The noise of the draws of the reply's tokens from <paramref name="place"/> on, for its drafter to propose under
+        /// (<see cref="DraftContext.Draws"/>).</summary>
+        private NextDraws DrawsOf(SequenceState seq, int place)
+            => s_specNoise && !Speculation.DrawNoiseDisabledForTests ? seq.GetOrCreateSampler().DrawsFrom(place) : default;
 
         private static readonly bool s_batchedSpecLog =
             Environment.GetEnvironmentVariable("TS_BATCHED_SPEC_LOG") == "1";

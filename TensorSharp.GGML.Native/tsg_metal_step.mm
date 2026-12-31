@@ -1105,7 +1105,7 @@ bool metal_step_takes_hc(const MetalStepHc& h)
 bool metal_step_takes_hc_weights(const MetalStepHc& h, int type, std::int64_t K, std::int64_t row_bytes)
 {
     return h.rows <= kDenseRows ? type == GGML_TYPE_Q8_0 && row_bytes == K / 32 * 34
-                                : type != GGML_TYPE_Q6_K && K % 32 == 0 && rows_type_bytes(type, K) != 0 && row_bytes == rows_type_bytes(type, K);
+                                : !k_quant(type) && K % 32 == 0 && rows_type_bytes(type, K) != 0 && row_bytes == rows_type_bytes(type, K);
 }
 
 std::int64_t metal_step_hc_read_rows(const MetalStepHc& h)
