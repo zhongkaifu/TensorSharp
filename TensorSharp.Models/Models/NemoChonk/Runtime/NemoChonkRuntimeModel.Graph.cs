@@ -164,9 +164,6 @@ namespace TensorSharp.Models
         /// </summary>
         protected override bool VerifiesBranches => GraphExecutor?.Capabilities.BranchingDeltaProducts == true || BranchesForTests;
 
-        /// <summary>Tests: windows branch on executors without that kernel too.</summary>
-        internal bool BranchesForTests { get; set; }
-
         protected override void OnGraphCacheCleared() => _deltaProduct?.Clear();
 
         // ---------------------------------------------------------------- multi-query attention over the indexer's cells

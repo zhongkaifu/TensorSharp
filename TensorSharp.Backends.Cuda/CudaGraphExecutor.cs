@@ -1360,13 +1360,15 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>ggml_get_rows of F32 or F16 rows (a strided view's read in place: a cache's half) by ids on the device (a
-        /// top-k's selection, a recorded step's varying rows): gathered there, not read back.</summary>
+        /// top-k's selection, a recorded step's varying rows): gathered there, not read back. An F16 source's rows by ids the host
+        /// knows too: the generic gather widens the whole source first (a cache of whose rows a few are moved).</summary>
         protected override Tensor GetRows(Tensor src, Value ids, RunState run)
         {
             CudaGraphKernels kernels = Kernels;
             Tensor idx = ids.Tensor;
-            if (kernels == null || ids.Ints != null || idx?.Storage is not CudaStorage || idx.ElementType != DType.Int32 || !idx.IsContiguous()
-                || src.Storage is not CudaStorage || src.ElementType is not (DType.Float32 or DType.Float16))
+            if (kernels == null || (ids.Ints != null && src.ElementType != DType.Float16) || idx?.Storage is not CudaStorage
+                || idx.ElementType != DType.Int32 || !idx.IsContiguous() || src.Storage is not CudaStorage
+                || src.ElementType is not (DType.Float32 or DType.Float16))
                 return base.GetRows(src, ids, run);
             long[] na = Ne(src), ni = Ne(idx);
             long n = ni[0], batches = ni[1] * ni[2];

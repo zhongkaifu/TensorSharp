@@ -50,7 +50,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
                     slidingWindow: slidingWindow, dflash2: true);
         }
         var model = (StandardDecoderModel)MuseGlimmerArchitecture.CreateRuntimeModel(target, backend, 1, null, 1, draft);
-        model.GraphBlockDraftOnMetalForTests = true;
+        model.GraphBlockDraftOnMetalForTests = model.BranchesForTests = true;
         return model;
     }
 
@@ -131,10 +131,25 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
     [InlineData(Muse, KvCacheDtype.F32, 1, 0, true)]
     [InlineData(Nemo, KvCacheDtype.F16, 2, 0, true)]
     public void ATreesRowsAreTheRowsOfTheChainsItHolds(string family, KvCacheDtype dtype, int sequences, int ringStep, bool byProgram = false)
+        => TreesRowsAreChains(TestGates.PinnedGgmlBackend, family, dtype, sequences, ringStep, byProgram);
+
+    [CudaTheory]
+    [InlineData(Muse, KvCacheDtype.F16, 1, 0)]
+    [InlineData(Muse, KvCacheDtype.F16, 3, 32)]
+    [InlineData(Muse, KvCacheDtype.F32, 2, 32)]
+    public void ATreesRowsAreTheRowsOfTheChainsItHoldsOnCuda(string family, KvCacheDtype dtype, int sequences, int ringStep)
+        => TreesRowsAreChains(BackendType.Cuda, family, dtype, sequences, ringStep, byProgram: false);
+
+    private void TreesRowsAreChains(BackendType backend, string family, KvCacheDtype dtype, int sequences, int ringStep, bool byProgram)
     {
+        // A branch's row sums the cells it attends in another order than its chain's: 1e-3 off, up to 3e-3 on ggml_cuda, where Glimmer rounds its
+        // activations to INT8 (an RTX PRO 6000), and up to 7e-3 in the halves of ggml_vulkan (Mesa's software driver). A row that sees another branch is
+        // 0.3 off and more. The small Mistral 5 that picks its experts makes a thousandfold of the products' rounding on the GPUs beside Metal's
+        // (NemoChonkSyntheticModelBuilder.EveryPick).
+        double bound = backend switch { BackendType.GgmlVulkan => 2e-2, BackendType.GgmlCuda => 6e-3, _ => 2e-3 };
+        if (family == Nemo && backend is not (BackendType.GgmlMetal or BackendType.GgmlCpu)) family = NemoEveryPick;
         KvCacheDtypeConfig.RestoreForTests(dtype, true);
         if (ringStep > 0) StandardDecoderModel.RingGeometryForTests.Value = (ringStep, 16);
-        BackendType backend = TestGates.PinnedGgmlBackend;
         using StandardDecoderModel branching = Create(family, backend).WithNarrowWindows(backend), chain = Create(family, backend).WithNarrowWindows(backend);
         branching.HostRowMovesRefusedForTests = byProgram;
         IBatchedSpeculativeTarget trees = branching, chains = chain;
@@ -179,7 +194,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
                 {
                     int row = s * window + (d == 0 ? 0 : paths[s][d - 1]);
                     double apart = Difference(expected.AsSpan((s * window + d) * vocab, vocab), logits.AsSpan(row * vocab, vocab));
-                    Assert.True(apart < 2e-3, $"round {round}, {window} rows at {at[s]}: row {row - s * window} at depth {d} is {apart:E2} from the chain's");
+                    Assert.True(apart < bound, $"round {round}, {window} rows at {at[s]}: row {row - s * window} at depth {d} is {apart:E2} from the chain's");
                     worst = Math.Max(worst, apart);
                 }
             if (paths.Any(path => path.Where((row, d) => row != d + 1).Any())) branched++;
@@ -191,11 +206,11 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
                 Assert.Equal(at[s], branching.SlotLengthForTests(ids[s]));
             }
         }
-        output.WriteLine($"{family} {dtype} on {TestGates.PinnedGgmlBackend}, {sequences} sequences to {string.Join(' ', at)} tokens: kept rows within {worst:E2} of the chains'; " +
+        output.WriteLine($"{family} {dtype} on {backend}, {sequences} sequences to {string.Join(' ', at)} tokens: kept rows within {worst:E2} of the chains'; " +
             $"{branched} of {rounds} commits moved rows, {branching.WindowAdvances} windows ran as a kept step, {chain.WindowAdvances} of the chains'");
         Assert.Equal(rounds, branching.TreeVerifySteps);
         Assert.True(branched > rounds / 3 && branching.TreeRowMoves >= branched, $"{branched} branches, {branching.TreeRowMoves} moves");
-        Assert.Equal(byProgram || backend is BackendType.GgmlCuda or BackendType.GgmlVulkan ? branching.TreeRowMoves : 0, branching.RowMovePrograms);
+        Assert.Equal(byProgram || backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.Cuda ? branching.TreeRowMoves : 0, branching.RowMovePrograms);
         // (A step moves on within its caches' window buckets, a tree's like a chain's.)
         Assert.True(branching.WindowAdvances >= chain.WindowAdvances - 1 && chain.WindowAdvances > 0, $"{branching.WindowAdvances} advances, {chain.WindowAdvances} of the chains'");
     }
@@ -261,6 +276,28 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
         Assert.True(worst < 2e-3, $"{worst:E2}");
     }
 
+    /// <summary>Requests propose branches where they were measured to gain: Glimmer's on ggml_metal, ggml_cpu and ggml_cuda, Mistral 5's where a kernel
+    /// passes its states along a tree. Elsewhere they propose chains.</summary>
+    [Theory]
+    [InlineData(Muse)]
+    [InlineData(Nemo)]
+    public void RequestsProposeBranchesWhereTheyGain(string family)
+        => ProposesBranches(TestGates.PinnedGgmlBackend, family, TestGates.PinnedGgmlBackend != BackendType.GgmlVulkan);
+
+    [CudaTheory]
+    [InlineData(Muse)]
+    public void RequestsProposeChainsOnCuda(string family) => ProposesBranches(BackendType.Cuda, family, measured: false);
+
+    private void ProposesBranches(BackendType backend, string family, bool measured)
+    {
+        using StandardDecoderModel model = Create(family, backend, slidingWindow: 16);
+        model.BranchesForTests = false;
+        bool branches = measured && (family == Muse || model.GraphExecutorForTests.Capabilities.BranchingDeltaProducts);
+        IBatchedSpeculativeTarget target = model;
+        Assert.True(target.BatchedSpecWindow(1) > 1);
+        Assert.Equal(branches ? target.BatchedSpecWindow(1) : 0, target.BatchedSpecTreeWindow(1));
+    }
+
     /// <summary>Decode steps that give every row the bits it has alone verify chains: a branch's row sums the cells it attends in another order.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData(Muse)]
@@ -277,22 +314,27 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
     /// <summary>
     /// Through the engine, with a drafter that knows the reply but not always as its first candidate: the proposals branch, replies leave
     /// the main chain, and each is plain decoding's, over the sliding windows' rings and the drafter's. A request alone, and three together.
+    /// (Of Mistral 5 the model that picks every expert: <see cref="NemoChonkSyntheticModelBuilder.EveryPick"/>.)
     /// </summary>
     [Theory]
     [InlineData(Muse, KvCacheDtype.F16)]
     [InlineData(Muse, KvCacheDtype.F32)]
-    [InlineData(Nemo, KvCacheDtype.F16)]
     [InlineData(NemoEveryPick, KvCacheDtype.F16)]
-    public async Task ARequestWhoseProposalsBranchDecodesAsPlainDecodingDoes(string family, KvCacheDtype dtype)
+    public Task ARequestWhoseProposalsBranchDecodesAsPlainDecodingDoes(string family, KvCacheDtype dtype)
+        => BranchingRequestsArePlainDecodings(TestGates.PinnedGgmlBackend, family, dtype);
+
+    [CudaTheory]
+    [InlineData(Muse, KvCacheDtype.F16)]
+    public Task ARequestWhoseProposalsBranchDecodesAsPlainDecodingDoesOnCuda(string family, KvCacheDtype dtype)
+        => BranchingRequestsArePlainDecodings(BackendType.Cuda, family, dtype);
+
+    private async Task BranchingRequestsArePlainDecodings(BackendType backend, string family, KvCacheDtype dtype)
     {
         KvCacheDtypeConfig.RestoreForTests(dtype, true);
         StandardDecoderModel.RingGeometryForTests.Value = (32, 16);
         const int maxNew = 150;
         float[] chances = [.55f, .25f, .15f, .05f];
-        BackendType backend = TestGates.PinnedGgmlBackend;
         int[][] prompts = [Text(40), Text(33, 1), Text(47, 2)];
-        // (Products of three requests' rows, more than 16 of them, round those to halves on Metal: NemoChonkSyntheticModelBuilder.EveryPick.)
-        if (family == Nemo && backend == BackendType.GgmlMetal) prompts = prompts[..2];
         var texts = new List<List<int>>();
         foreach (int[] prompt in prompts)
         {
@@ -325,7 +367,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
             List<BatchedVerifyRecord> steps = records.FindAll(r => r.Kept.Length == together);
             int branched = steps.Count(r => r.Parents != null), left = steps.Count(r => r.Paths != null);
             output.WriteLine($"{family} {dtype} on {backend}, {together} together: {branched} of {steps.Count} windows branched, {left} left the main chain; " +
-                $"{steps.Average(r => r.Kept.Average()):F2} tokens a request and step");
+                $"{steps.Average(r => r.Kept.Average()):F2} tokens a request and step, {steps.Max(r => r.Window * r.Ids.Length)} rows at most");
             Assert.True(branched > 20 && left > 8, $"{together} together: {branched} windows branched, {left} left the main chain");
         }
         Assert.All(served, seq => Assert.True(seq.SpecStats.TreeSteps > 10, $"{seq.SpecStats.TreeSteps} tree steps"));

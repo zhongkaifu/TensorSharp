@@ -39,13 +39,19 @@ namespace TensorSharp.Models
         /// <summary>Tests: every window is a chain.</summary>
         internal bool TreeVerifyDisabledForTests { get; set; }
 
+        /// <summary>Tests: windows branch where requests propose chains although a branch would be verified.</summary>
+        internal bool BranchesForTests { get; set; }
+
         /// <summary>Verifies of windows that branched, and those of them whose commit moved rows (tests check the route).</summary>
         internal int TreeVerifySteps { get; private set; }
         internal int TreeRowMoves { get; private set; }
 
         /// <summary>The widest window whose proposals may branch: as wide as a verify's (<see cref="TreeWindow"/>) where the drafter says
-        /// what else it would propose (<see cref="DraftsLattices"/>).</summary>
-        public int BatchedSpecTreeWindow(int sequences) => DraftsLattices ? TreeWindow(sequences) : 0;
+        /// what else it would propose (<see cref="DraftsLattices"/>). Two backends keep to chains, a row of Glimmer's INT4 products costing too much of
+        /// its own for trees to be faster: the direct CUDA one (12 ms on an RTX PRO 6000's slice of 46 SMs) and ggml_vulkan (3 to 20 ms up to the
+        /// ninth on an A40: 49.2 tok/s with trees, 49.0 with chains).</summary>
+        public int BatchedSpecTreeWindow(int sequences)
+            => DraftsLattices && (_backend is not (BackendType.Cuda or BackendType.GgmlVulkan) || BranchesForTests) ? TreeWindow(sequences) : 0;
 
         /// <summary>The widest window of branching rows this model verifies: a drafter's (<see cref="BatchedSpecWindow"/>), where its layers
         /// follow the runtime's masks and positions and the caches' rows can be moved; else 0. The row-invariant steps verify chains: a row of a

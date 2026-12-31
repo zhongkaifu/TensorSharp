@@ -46,7 +46,7 @@ public sealed class NemoChonkDFlashTests : IDisposable
     }
 
     private string Target(BackendType backend = BackendType.Cpu)
-        => new NemoChonkSyntheticModelBuilder { Vocab = Vocab, EveryPick = backend == BackendType.GgmlVulkan }.Write(Path.Combine(_dir, "target.gguf"));
+        => new NemoChonkSyntheticModelBuilder { Vocab = Vocab, EveryPick = backend is BackendType.GgmlVulkan or BackendType.GgmlCuda }.Write(Path.Combine(_dir, "target.gguf"));
 
     /// <summary>A two-layer drafter over the mixers of blocks 2 and 4 (the trainer's layers 3 and 7) and the output matrix's row (14).</summary>
     private string Draft(string name = "draft", int[] taps = null, uint trainerLayers = TrainerLayers, string tap = "attn_input", Action<List<Kv>, List<SyntheticGguf.Tensor>> edit = null)

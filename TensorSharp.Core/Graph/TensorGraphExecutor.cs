@@ -3685,6 +3685,8 @@ namespace TensorSharp.Graph
             // A ring's write past its last cell: one kernel where the backend has one. Its runs copied apart converted F32 rows
             // into an F16 ring through the generic copy, which direct CUDA has no strided converting kernel for.
             if (!run1 && ring && TryWriteRingRows(dst, s4, rows[0], count)) return dst;
+            // Rows that lie apart (a kept branch's, moved to the rows its chain would have): one kernel by the ids, which are on the device too.
+            if (!run1 && ids.Tensor != null && TrySetRowsOnDevice(dst, s4, ids.Tensor)) return dst;
             // Each run of consecutive rows in one copy: a ring's write that wraps (a block drafter's prompt inject, 1,569 rows
             // into a 2,080-row ring) is two, where a copy a row took 6 ms a layer on CUDA.
             for (int i = 0; i < count;)

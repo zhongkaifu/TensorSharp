@@ -14,6 +14,7 @@ namespace InferenceWeb.Tests;
 /// <summary>
 /// ggml_metal and ggml_cpu: rows of request caches moved within them (<see cref="GgmlBasicOps.MoveCacheRows"/>), checked byte for byte:
 /// linear caches and rings, of one head and of many, in the tensors' own memory and in their device copies, which are host memory too.
+/// The backends whose device copies are not refuse the call and leave every byte alone (their rows are moved by a program of the device).
 /// </summary>
 public sealed unsafe class CacheRowMoveTests : IDisposable
 {
@@ -21,8 +22,10 @@ public sealed unsafe class CacheRowMoveTests : IDisposable
     private readonly List<(IntPtr Base, IntPtr Data)> _blocks = new();
     private readonly Random _random = new(20261229);
 
-    public CacheRowMoveTests()
-        => _ = new GgmlContext(new[] { 0 }, TestGates.PinnedGgmlBackend == BackendType.GgmlMetal ? GgmlBackendType.Metal : GgmlBackendType.Cpu);
+    public CacheRowMoveTests() => _ = new GgmlContext(new[] { 0 }, TestGates.PinnedGgmlBackendType);
+
+    private static bool Moves => TestGates.PinnedGgmlBackend is BackendType.GgmlMetal or BackendType.GgmlCpu;
+    private static int SomeDeviceCopies => TestGates.PinnedGgmlBackend == BackendType.GgmlCpu ? 0 : 1;
 
     public void Dispose()
     {
@@ -85,7 +88,7 @@ public sealed unsafe class CacheRowMoveTests : IDisposable
     }
 
     [Fact]
-    public void ThePathsRowsGoToTheirPositions() => RowsGoWhereTheNewestBytesAre(resident: 0);
+    public void ThePathsRowsGoToTheirPositions() => RowsGoWhereTheNewestBytesAre(resident: Moves ? 0 : SomeDeviceCopies);
 
     /// <summary>Every other cache, or all, with a device copy: its rows move there, the host's stale bytes stay.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
@@ -96,6 +99,12 @@ public sealed unsafe class CacheRowMoveTests : IDisposable
     private void RowsGoWhereTheNewestBytesAre(int resident)
     {
         var (caches, host, device) = Caches(resident);
+        if (!Moves)
+        {
+            Assert.False(GgmlBasicOps.MoveCacheRows(caches, [43], [41]));
+            Check(host, device, "another backend");
+            return;
+        }
         // Paths of windows from position 40, and one whose window lies across the rings' ends (48 and 96 cells).
         foreach (var (from, to) in new (long[] From, long[] To)[] { ([43], [41]), ([42, 45, 47], [41, 42, 43]), ([97, 99, 100, 104], [94, 95, 96, 97]), ([45, 46, 47], [44, 45, 46]) })
         {
@@ -119,7 +128,7 @@ public sealed unsafe class CacheRowMoveTests : IDisposable
     [Fact]
     public void WhatDoesNotFitIsRefusedWhole()
     {
-        var (caches, host, device) = Caches(TestGates.PinnedGgmlBackend == BackendType.GgmlMetal ? 1 : 0);
+        var (caches, host, device) = Caches(SomeDeviceCopies);
         MovedCache last = caches[^1];
         void Refused(MovedCache cache, long from, long to)
         {

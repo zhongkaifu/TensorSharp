@@ -402,8 +402,9 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>Windows whose proposals branch: a row's output is the rule's after the rows it follows, wherever they stand among the others, and
-    /// the commit of one path leaves what its rows leave. A window that holds a chain gives the bits of the chain's kernels.</summary>
-    [StepKernelsTheory(MetalKernels.DeltaNets)]
+    /// the commit of one path leaves what its rows leave. A window that holds a chain gives the bits of the chain's kernels. (ggml_cuda's kernels
+    /// take chains only, GraphCapabilities.BranchingDeltaProducts.)</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
     [InlineData(24, "8", 0f)]
     [InlineData(24, "7,16,3", 0f)]
     [InlineData(3, "16,9", -0.12f)]
