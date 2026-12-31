@@ -255,6 +255,19 @@ medians on the A40, from the user's last word.
 The project's server says nothing after some calls, such as one that switches a light. On the Mac 57 of the 60 calls were
 right and all results were answered; the call came after 2.59 s.
 
+### Voice calls
+
+[Calls with the agent](../voice_calls.md), held from a script with recorded voices in Chinese and English on 31 December
+2026: in the Web UI with the A40, and in TensorAgent on the M5 Pro.
+
+| | A40, Web UI | M5 Pro, TensorAgent |
+|---|---:|---:|
+| First sound of an answer, median and 90% | 0.70 s, 1.04 s | 0.75 s, 1.17 s |
+| Sums and dates, answered correctly | 40 of 40 | 20 of 20 |
+| How long it thinks about one, median and most | 6 s, 18 s | 15 s, 39 s |
+| Longest silence within an answer | 6.2 s | 12.8 s |
+| Orders in a test shop, placed through the browser | 2 of 2 | 2 of 2 |
+
 ### The end of a turn
 
 What has been said tells little about whether the user has finished: a pause between two sentences sounds much like the end.

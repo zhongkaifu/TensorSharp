@@ -53,8 +53,9 @@ The chat's choices hold for its calls: the skills and MCP servers that are switc
   remove that echo, but not perfectly in every room: use headphones or lower the volume.
 - **It breaks off when somebody else speaks.** It cannot tell voices apart. Switch the microphone off in the bar while you
   talk with others.
-- **It pauses in the middle of an answer.** It thinks before it states a number or a conclusion, and on a Mac that takes
-  a few seconds. It then says that it is still thinking.
+- **It pauses in the middle of an answer.** It thinks before it states a number or a conclusion, and says that it is still
+  thinking while that takes long. A sum or a date took [6 s on an A40 and 15 s on an M5 Pro](models/sophon-realtime-v2.md#voice-calls),
+  and up to 39 s there.
 - **The button is missing.** The loaded model cannot be called.
 - **The first answer in TensorAgent is slow.** Once a model is loaded, the app has it read what every call begins with. The
   first time that takes a Mac about ten seconds, and a call within them waits for it. The result is kept on the disk, so
