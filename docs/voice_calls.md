@@ -83,9 +83,10 @@ session and all that goes between the two, `POST /api/chat/add` says more to a r
 whether the model can be called. The page's part is [`voice.js`](../TensorSharp.Chat/WebUi/voice.js), the same in both programs.
 
 Requests of a live conversation go before all others: with an agent at work the voice waits for at most the step that is
-running, and while it has less than half a second of speech left the agent pauses. On a Mac that is most of the time that the
-voice speaks. The model reads its prompts ahead: those that every call begins with at the server's start, and what was said
-since the last answer while you are still speaking.
+running, and while it has less than half a second of speech left the agent pauses, except for
+[one step in 64](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md#which-prompt-a-step-computes). On a Mac that is most of the time
+that the voice speaks. The model reads its prompts ahead: those that every call begins with at the server's start, and what
+was said since the last answer while you are still speaking.
 
 [`eng/voice/call.mjs`](../eng/voice/README.md) holds calls from a script, in a browser that nobody sees or in the Mac app, and
 measures them.

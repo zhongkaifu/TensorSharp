@@ -192,6 +192,14 @@ began because a step ended early, they take turns with the prompts it left out.
 An answer has a third of the time this way, however many prompts are in flight. Several long prompts that arrive beside one
 end later than they would in steps that carry 256 tokens of each, and the answer goes on several times as fast.
 
+**A voice that somebody listens to goes first.** The replies of a
+[live conversation](models/sophon-realtime-v2.md#a-live-conversation), and so of a [voice call](voice_calls.md), have a
+higher priority than all other requests, and next come the prompts that are read ahead for them. While the listener has less
+than half a second of speech left to hear, the reply goes on alone and everything else waits. One step in 64 carries the
+others all the same, so that they still go on where the device hardly keeps up with speech, as on a laptop. On an A40 another
+request beside such a conversation (Sophon-Realtime v2, Q4_K_M) got 218 tokens a second of its prompt and 11.9 of its answer;
+without this rule it had 310 and 16.9.
+
 Setting `TS_SCHED_PREFILL_CHUNK` (`--prefill-chunk-size`) turns the turns off: every step beside answers runs all of them,
 with that many prompt tokens for each prompt in flight. None then pauses for longer than such a step, except answers that
 began early, which go along with whole prompt steps, and prompts take longer.

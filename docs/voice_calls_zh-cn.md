@@ -70,7 +70,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 `POST /api/chat/add` 向正在进行的一轮补充内容，`/api/models` 中的 `calls` 说明模型能否通话。页面部分的代码是
 [`voice.js`](../TensorSharp.Chat/WebUi/voice.js)，两个程序共用。
 
-实时对话的请求优先于其他所有请求：智能体工作时，语音最多等待正在运行的那一步；当语音剩下的内容不足半秒时，智能体会暂停。在 Mac 上，
-语音说话的大部分时间里都是如此。模型会提前读入提示：每次通话开头相同的部分在服务端启动时读入，上一次回答之后新说的内容在你还在说话时读入。
+实时对话的请求优先于其他所有请求：智能体工作时，语音最多等待正在运行的那一步；当语音剩下的内容不足半秒时，智能体会暂停，
+只有[每 64 步中的一步](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#一步计算哪些-prompt)除外。在 Mac 上，语音说话的大部分时间里
+都是如此。模型会提前读入提示：每次通话开头相同的部分在服务端启动时读入，上一次回答之后新说的内容在你还在说话时读入。
 
 [`eng/voice/call.mjs`](../eng/voice/README.md) 按脚本进行通话并测量，可以用不显示窗口的浏览器，也可以用 Mac 应用。
