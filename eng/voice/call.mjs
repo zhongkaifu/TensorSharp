@@ -42,6 +42,7 @@ function watch() {
       if (!/\/realtime/.test(given[0])) return; // (An app's microphone and loudspeaker.)
       this.logged = true;
       const heard = new Map(); // by item: when it began, how many seconds of it have come, how long a player has had nothing of it to play
+      const words = new Map();
       this.addEventListener('message', ({ data }) => {
         const event = JSON.parse(data), { type } = event;
         if (type === 'response.output_audio.delta') {
@@ -55,9 +56,11 @@ function watch() {
           item.seconds += event.delta.length * 0.75 / 48000;
           return;
         }
+        if (type === 'response.output_audio_transcript.delta') words.set(event.item_id, (words.get(event.item_id) ?? '') + event.delta);
         if (type === 'response.output_audio.done' && heard.has(event.item_id)) {
           const { seconds, still, longest } = heard.get(event.item_id);
-          note('< all audio', { seconds: +seconds.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2) });
+          const usual = [...words.get(event.item_id) ?? ''].reduce((sum, c) => sum + (c > '\u2e80' ? 0.22 : 0.065), 0);
+          note('< all audio', { seconds: +seconds.toFixed(2), usual: +usual.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2) });
           return;
         }
         if (type === 'response.function_call_arguments.done' && event.name === 'ask_agent' && /"request"\s*:\s*"\s*[^\s"]/.test(event.arguments)) tasks.push(now());
@@ -199,6 +202,7 @@ async function hold({ name, steps }, time) {
   if (lost) problems.push(`${lost} of the tasks that the voice gave the agent did not reach it`);
   const spoken = events.filter(e => e[1] === '< all audio').map(e => e[2]), still = spoken.map(s => s.still), longest = Math.max(0, ...spoken.map(s => s.longest));
   for (const answer of spoken) if (answer.longest > +silence) problems.push(`the voice said nothing for ${answer.longest.toFixed(1)} s in the middle of an answer`);
+  for (const answer of spoken) if (answer.seconds > 2 * answer.usual + 3) problems.push(`the voice took ${answer.seconds} s for words that take ${answer.usual} s`);
   await page.close();
   const noise = page.log.filter(line => !/^(log|info|debug):/.test(line));
   writeFileSync(path.join(output, id + '.json'), JSON.stringify({ events, messages, noise, problems }, null, 1));

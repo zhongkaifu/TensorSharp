@@ -38,7 +38,8 @@ node eng/voice/call.mjs --url http://127.0.0.1:5000 --script calls.json --output
 
 A line for each call says how long after each of the user's clips the voice was heard, and for how long a player would have stood still
 because speech came later than it was played, in all and at once. A voice that says nothing for more than 15 seconds in the middle of an
-answer fails the call (`--silence SECONDS`): one that thinks for long says so. `NAME.json` has everything with its time: what went over the call's connection, what the
+answer fails the call (`--silence SECONDS`): one that thinks for long says so. So does one that takes more than twice as long as its words
+usually do: a voice that draws them out. `NAME.json` has everything with its time: what went over the call's connection, what the
 bar showed, what the agent was asked and answered and which tools it used, the chat's messages, and errors of the page. With `--sound`
 `NAME.wav` is the call as the user hears it, themselves on the left and the voice on the right.
 
