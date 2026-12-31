@@ -29,7 +29,7 @@ namespace InferenceWeb.Tests;
 
 public class Gemma4ThoughtChannelPolicyTests
 {
-    private const int Eos = 0, Open = 1, Close = 2, Thought = 3, Answer = 4, Newline = 5, ToolResponseEnd = 6, User = 7;
+    private const int Eos = 0, Open = 1, Close = 2, Thought = 3, Answer = 4, Newline = 5, ToolResponseEnd = 6, User = 7, ImageEnd = 8;
 
     // ---- Sampler policy ---------------------------------------------------------------
 
@@ -101,13 +101,15 @@ public class Gemma4ThoughtChannelPolicyTests
 
     // ---- Host installation --------------------------------------------------------------
 
-    [Fact]
-    public void ThinkingOff_AfterAToolResult_InstallsTheCapAndTheStrayCloseMask()
+    [Theory]
+    [InlineData(ToolResponseEnd)]
+    [InlineData(ImageEnd)]   // of a picture that came with the result
+    public void ThinkingOff_AfterAToolResult_InstallsTheCapAndTheStrayCloseMask(int last)
     {
         var tokenizer = new GemmaLikeTokenizer();
         int budget = ChatGenerationPipeline.UnrequestedThinkingBudgetFor(256);
         var result = ChatGenerationPipeline.WithThinkingBudget(SamplingConfig.Greedy, tokenizer, "gemma4", budget,
-            out bool installed, enableThinking: false, promptTokens: new[] { User, ToolResponseEnd });
+            out bool installed, enableThinking: false, promptTokens: new[] { User, last });
         Assert.True(installed);
         var policy = result.ThinkingBudget!;
         Assert.Equal(64, policy.TokenLimit);
@@ -172,7 +174,7 @@ public class Gemma4ThoughtChannelPolicyTests
         var protocol = ChatProtocolRegistry.For("gemma4")!;
         Assert.Equal("<|channel>", protocol.ThinkingBudgetOpenToken);
         Assert.Equal("<channel|>", protocol.ThinkingBudgetEndToken);
-        Assert.Equal("<tool_response|>", protocol.SuppressUnopenedThinkingEndAfter);
+        Assert.Equal(["<tool_response|>", "<image|>"], protocol.SuppressUnopenedThinkingEndAfter);
         Assert.Equal("<channel|>", OutputParserFactory.GrammarActivationTrigger("gemma4", enableThinking: true));
         // Thinking off: the answer is the reply, so the grammar enforces from token 0.
         Assert.Null(OutputParserFactory.GrammarActivationTrigger("gemma4", enableThinking: false));
@@ -253,11 +255,11 @@ public class Gemma4ThoughtChannelPolicyTests
     private sealed class GemmaLikeTokenizer : ITokenizer, ISpecialTokenVocabulary
     {
         public string[] Vocab { get; } =
-            { "<turn|>", "<|channel>", "<channel|>", "thought", "{\"total\":68.75}", "\n", "<tool_response|>", "User" };
+            { "<turn|>", "<|channel>", "<channel|>", "thought", "{\"total\":68.75}", "\n", "<tool_response|>", "User", "<image|>" };
         public int BosTokenId => -1;
         public int[] EosTokenIds => new[] { Eos };
         public int VocabSize => Vocab.Length;
-        public IReadOnlyCollection<int> SpecialTokenIds => new[] { Eos, Open, Close, ToolResponseEnd };
+        public IReadOnlyCollection<int> SpecialTokenIds => new[] { Eos, Open, Close, ToolResponseEnd, ImageEnd };
         public List<int> Encode(string text, bool addSpecial = true) => new() { LookupToken(text) };
         public string Decode(List<int> ids) => string.Concat(ids.Select(i => Vocab[i]));
         public void AppendTokenBytes(int tokenId, List<byte> bytes) => bytes.AddRange(Encoding.UTF8.GetBytes(Vocab[tokenId]));

@@ -36,16 +36,18 @@ namespace TensorSharp.AgentHost.Mcp
 
     /// <summary>
     /// One server the host knows: whether it answered, how many tools it offers, and why it did not
-    /// (<paramref name="Error"/>) when it did not.
+    /// (<paramref name="Error"/>) when it did not. <paramref name="Notice"/> is what the person at this
+    /// machine still has to allow for a connected server to work.
     /// </summary>
     public sealed record McpServerStatus(string Name, bool Connected, int Tools, string? Error, string? ServerInfo,
-        McpTransportKind Transport);
+        McpTransportKind Transport, McpAccessNotice? Notice = null);
 
     /// <summary>
     /// The tools of every MCP server the operator configured (<c>--mcp-config</c>), offered to the model
     /// beside the host's own and answered by calling the server. This is how a browser (Playwright MCP),
-    /// a desktop (a computer-use server), an issue tracker or any other system an MCP server fronts
-    /// becomes reachable, as in Codex, without a tool of its own in this host.
+    /// an issue tracker or any other system an MCP server fronts becomes reachable, as in Codex, without a
+    /// tool of its own in this host; the desktop is reached by a server of this program itself
+    /// (<see cref="McpBuiltinServers"/>).
     ///
     /// <para>
     /// The servers are the operator's: they run with the host's own permissions, outside the code
@@ -141,7 +143,7 @@ namespace TensorSharp.AgentHost.Mcp
                         !failures.ContainsKey(client.Config.Name),
                         counts.TryGetValue(client.Config.Name, out int n) ? n : 0,
                         failures.TryGetValue(client.Config.Name, out string? error) ? error : null,
-                        client.ServerInfo, client.Config.Transport))
+                        client.ServerInfo, client.Config.Transport, client.BuiltinServer?.Notice))
                     .ToList();
             }
         }
@@ -191,13 +193,29 @@ namespace TensorSharp.AgentHost.Mcp
         /// A server that does not start is kept, with the reason, in <see cref="Servers"/> and offers no
         /// tools; the call fails only for the caller's own cancellation.
         /// </summary>
-        public async Task<McpServerStatus> AddAsync(McpServerConfig config, CancellationToken cancellationToken = default,
+        public Task<McpServerStatus> AddAsync(McpServerConfig config, CancellationToken cancellationToken = default,
             HttpMessageHandler? httpHandler = null)
         {
             ArgumentNullException.ThrowIfNull(config);
+            return AddAsync(new McpClient(config, _logger, httpHandler), cancellationToken);
+        }
+
+        /// <summary>
+        /// Have the system ask the person for the permission a built-in server's
+        /// <see cref="McpServerStatus.Notice"/> names. It may show the system's own dialog, so it is only
+        /// for a person's click on the server's switch, never for a start, a saved setting or a tool call.
+        /// </summary>
+        public void RequestAccess(string server)
+        {
+            if ((_parent ?? this)._clients.TryGetValue(server, out McpClient? client))
+                client.BuiltinServer?.RequestAccess();
+        }
+
+        internal async Task<McpServerStatus> AddAsync(McpClient client, CancellationToken cancellationToken)
+        {
             if (_parent != null)
                 throw new InvalidOperationException("Add a server to the host, not to a view of it.");
-            var client = new McpClient(config, _logger, httpHandler);
+            McpServerConfig config = client.Config;
             var (_, tools, error) = await ConnectAndListAsync(client, cancellationToken).ConfigureAwait(false);
             McpClient? replaced;
             lock (_publishGate)
@@ -254,6 +272,9 @@ namespace TensorSharp.AgentHost.Mcp
                 _logger?.LogInformation(LogEventIds.McpServerConnected,
                     "mcp.server-connected name={Server} server={ServerInfo} protocol={Protocol} tools={Tools}",
                     client.Config.Name, client.ServerInfo ?? "?", client.ProtocolVersion ?? "?", tools.Count);
+                if (client.BuiltinServer?.Notice is { } notice)
+                    _logger?.LogWarning(LogEventIds.McpServerUnavailable,
+                        "mcp.server-needs-access name={Server} reason={Reason}", client.Config.Name, notice.Text);
                 return (client, tools, null);
             }
             // Whatever goes wrong with one server costs only its tools; only the caller's own
@@ -409,32 +430,35 @@ namespace TensorSharp.AgentHost.Mcp
         /// result: the text it returned, an image saved into <paramref name="workspace"/> (when there is
         /// one) and named, and the server's error as a failed call the model can read.
         /// </summary>
+        /// <param name="keepPicture">For a model that sees: takes the result's first picture and gives the file to
+        /// show it from (<see cref="SkillToolContext.KeepPicture"/>).</param>
+        /// <param name="conversation">The conversation that calls (<see cref="SkillToolContext.Conversation"/>).</param>
         public SkillToolResult Execute(ToolCall call, SessionWorkspace? workspace, CancellationToken cancellationToken,
-            int maxChars = 0)
+            int maxChars = 0, Func<byte[], string?>? keepPicture = null, string conversation = "")
         {
             ArgumentNullException.ThrowIfNull(call);
             if (!Tools.TryGetValue(call.Name ?? string.Empty, out McpTool? tool))
                 return SkillToolResult.Failure($"'{call.Name}' is not a tool of any MCP server on this host.");
             if (_parent != null)
-                return _parent.Execute(call, workspace, cancellationToken, maxChars);
+                return _parent.Execute(call, workspace, cancellationToken, maxChars, keepPicture, conversation);
             if (!_clients.TryGetValue(tool.Server, out McpClient? client))
                 return SkillToolResult.Failure($"the '{tool.Server}' MCP server was turned off.");
             string arguments = JsonSerializer.Serialize(call.Arguments ?? new Dictionary<string, object?>());
             var clock = Stopwatch.StartNew();
             try
             {
-                JsonElement result = client.CallToolAsync(tool.Tool, arguments, cancellationToken)
+                JsonElement result = client.CallToolAsync(tool.Tool, arguments, cancellationToken, conversation)
                     .GetAwaiter().GetResult();
-                (bool ok, string text) = FormatResult(result, tool, workspace);
+                (bool ok, string text, string? picture) = FormatResult(result, tool, workspace, keepPicture);
                 int returned = text.Length;
                 // One call's share of the window, as Codex bounds every tool output: the head and the
                 // tail of a whole article or page, the middle marked as cut. What is left of the window
                 // after several such calls is the caller's to fit (ToolResultContextBudget).
                 text = SkillTextBudget.TruncateMiddle(text, maxChars);
                 _logger?.LogInformation(LogEventIds.McpToolCalled,
-                    "mcp.tool-called server={Server} tool={Tool} ok={Ok} ms={Elapsed} chars={Chars} kept={Kept}",
-                    tool.Server, tool.Tool, ok, clock.ElapsedMilliseconds, returned, text.Length);
-                return ok ? SkillToolResult.Success(text) : new SkillToolResult(false, "Error: " + text, null, null);
+                    "mcp.tool-called server={Server} tool={Tool} ok={Ok} ms={Elapsed} chars={Chars} kept={Kept} picture={Picture}",
+                    tool.Server, tool.Tool, ok, clock.ElapsedMilliseconds, returned, text.Length, picture != null);
+                return new SkillToolResult(ok, ok ? text : "Error: " + text, null, null) { Picture = picture };
             }
             catch (Exception ex) when (ex is McpException or TimeoutException or JsonException or ObjectDisposedException)
             {
@@ -448,10 +472,13 @@ namespace TensorSharp.AgentHost.Mcp
         /// <summary>
         /// The text a <c>CallToolResult</c> gives the model: its text items in order; an image or audio
         /// item as a note (with the file it was saved to); an embedded resource's text, or a note for a
-        /// binary one; the structured content when there is no text at all.
+        /// binary one; the structured content when there is no text at all. The first image that
+        /// <paramref name="keepPicture"/> takes is the picture to show beside the text.
         /// </summary>
-        internal (bool Ok, string Text) FormatResult(JsonElement result, McpTool tool, SessionWorkspace? workspace)
+        internal (bool Ok, string Text, string? Picture) FormatResult(JsonElement result, McpTool tool, SessionWorkspace? workspace,
+            Func<byte[], string?>? keepPicture = null)
         {
+            string? picture = null;
             bool isError = result.ValueKind == JsonValueKind.Object
                 && result.TryGetProperty("isError", out JsonElement error) && error.ValueKind == JsonValueKind.True;
             var parts = new List<string>();
@@ -468,7 +495,7 @@ namespace TensorSharp.AgentHost.Mcp
                             break;
                         case "image":
                         case "audio":
-                            parts.Add(SaveMedia(item, type, tool, workspace));
+                            parts.Add(SaveMedia(item, type, tool, workspace, keepPicture, ref picture));
                             break;
                         case "resource":
                             if (item.TryGetProperty("resource", out JsonElement resource) && resource.ValueKind == JsonValueKind.Object)
@@ -495,10 +522,11 @@ namespace TensorSharp.AgentHost.Mcp
             string text = string.Join("\n", parts);
             if (text.Length == 0)
                 text = isError ? "the tool reported an error with no message." : "(the tool returned no content)";
-            return (!isError, text);
+            return (!isError, text, picture);
         }
 
-        private string SaveMedia(JsonElement item, string type, McpTool tool, SessionWorkspace? workspace)
+        private string SaveMedia(JsonElement item, string type, McpTool tool, SessionWorkspace? workspace,
+            Func<byte[], string?>? keepPicture, ref string? picture)
         {
             string mime = Str(item, "mimeType") ?? (type == "image" ? "image/png" : "audio/wav");
             string? data = Str(item, "data");
@@ -514,6 +542,9 @@ namespace TensorSharp.AgentHost.Mcp
             string size = bytes.Length >= 1024
                 ? (bytes.Length / 1024.0).ToString("0.#", CultureInfo.InvariantCulture) + " KB"
                 : bytes.Length.ToString(CultureInfo.InvariantCulture) + " bytes";
+            bool shown = type == "image" && picture == null && bytes.Length > 0 && (picture = keepPicture?.Invoke(bytes)) != null;
+            if (shown && workspace == null)
+                return $"[{type} ({mime}, {size})]";
             if (workspace == null || bytes.Length == 0)
                 // Said as what happened: the call worked and made an image. A bare "[image ...; not shown]"
                 // read to Qwen4-35B-A3B (temperature 0, no system prompt) as if nothing had come back, and it

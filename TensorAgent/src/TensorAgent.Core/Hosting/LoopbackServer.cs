@@ -675,6 +675,10 @@ public sealed class LoopbackServer : IDisposable
         Interlocked.Increment(ref _inFlight);
         try
         {
+            // Inside another page, a click meant for that page could change the app's settings: a user's, or one of the
+            // model that operates the browser through the computer server.
+            response.Headers["Content-Security-Policy"] = "frame-ancestors 'none'";
+            response.Headers["X-Frame-Options"] = "DENY";
             string path = Uri.UnescapeDataString(ctx.Request.Url?.AbsolutePath ?? "/");
             string method = ctx.Request.HttpMethod.ToUpperInvariant();
 

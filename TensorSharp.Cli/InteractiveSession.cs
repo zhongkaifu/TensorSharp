@@ -56,6 +56,8 @@ namespace TensorSharp.Cli
         private readonly List<ChatMessage> _history = new List<ChatMessage>();
         private CliInferenceSession _inference;
         private readonly KVCachePromptRenderer _renderer;
+        // The pictures that the MCP servers' tools returned in this chat.
+        private readonly ToolPictures _toolPictures;
 
         // Mutable so /model, /backend, /mmproj can swap the loaded model
         // without recreating the entire session object. Always paired with
@@ -189,6 +191,7 @@ namespace TensorSharp.Cli
             _enableThinking = enableThinking;
             _maxTokens = maxTokens > 0 ? maxTokens : CliInferenceSession.UnboundedMaxTokens;
             _log = log;
+            _toolPictures = new ToolPictures(log);
             _specSettings = SpeculativeDecodingOptions.Resolve(specDraftMax, specDraftConfMin);
             RebuildSkillContext();
         }
@@ -243,6 +246,7 @@ namespace TensorSharp.Cli
                 _chatLoop = null;
                 _inference?.Dispose();
                 _inference = null;
+                _toolPictures.Dispose();
                 // If /model or /backend swapped in a fresh ModelBase, the
                 // caller's `using var model` only knows about the original
                 // and would leak the replacement. Dispose it here, but never
@@ -1276,7 +1280,7 @@ namespace TensorSharp.Cli
                 // and the cancellation token is re-checked between rounds so Ctrl+C
                 // stops the whole turn rather than just the round in flight.
                 int maxRounds = _skillToolContext != null
-                    ? Math.Max(1, _skillOptions.RoundsFor(_skillToolContext.CodeRunner is { CanRun: true }))
+                    ? Math.Max(1, _skillOptions.RoundsFor(_skillToolContext.CodeRunner is { CanRun: true }, _skillToolContext.Mcp is { HasTools: true }))
                     : 1;
                 for (int round = 1; round <= maxRounds; round++)
                 {
@@ -1301,13 +1305,13 @@ namespace TensorSharp.Cli
                     }
 
                     int firstResult = _history.Count;
-                    var roundResults = new List<(string Content, string Tool)>();
+                    var roundResults = new List<(string Content, string Tool, string Picture)>();
                     foreach (var call in unknownCalls)
                     {
                         Console.WriteLine($"[tool call] {call.Name} (no such tool)");
                         string unknown = SkillTools.DescribeUnknownTool(
                             call.Name, _tools, ReachableSkillIds(_skillToolContext));
-                        roundResults.Add((unknown, call.Name));
+                        roundResults.Add((unknown, call.Name, null));
                         _history.Add(BuildSkillResultMessage(unknown, call.Name));
                     }
 
@@ -1326,8 +1330,8 @@ namespace TensorSharp.Cli
                             // The resource path is the model's argument (a file it chose).
                             round, call.Name, result.SkillId ?? "-", LogContent.Of(result.ResourcePath ?? "-"),
                             result.Ok, result.Content?.Length ?? 0);
-                        roundResults.Add((result.Content, call.Name));
-                        _history.Add(BuildSkillResultMessage(result.Content, call.Name));
+                        roundResults.Add((result.Content, call.Name, result.Picture));
+                        _history.Add(BuildSkillResultMessage(result.Content, call.Name, result.Picture));
                     }
 
                     // Told IN THE CONVERSATION and then given one last generation, the
@@ -1585,17 +1589,7 @@ namespace TensorSharp.Cli
             _pendingIsVideo = false;
             _pendingVideoFile = null;
 
-            var rendered = new List<ChatMessage>();
-            // ONE leading system message carrying both, never two: several chat
-            // templates recognise a system turn only at index 0, GPT-OSS's Harmony
-            // format lifts messages[0] into its developer block and would emit a
-            // duplicate system turn for a second one, and Mistral 3 drops a non-first
-            // system message outright.
-            string leadingSystem = ComposeSystemPrompt();
-            if (!string.IsNullOrEmpty(leadingSystem))
-                rendered.Add(new ChatMessage { Role = "system", Content = leadingSystem });
-            rendered.AddRange(_history);
-            return rendered;
+            return BuildRenderHistoryForContinuation();
         }
 
         /// <summary>
@@ -1607,11 +1601,16 @@ namespace TensorSharp.Cli
         private List<ChatMessage> BuildRenderHistoryForContinuation()
         {
             var rendered = new List<ChatMessage>();
+            // ONE leading system message carrying both, never two: several chat
+            // templates recognise a system turn only at index 0, GPT-OSS's Harmony
+            // format lifts messages[0] into its developer block and would emit a
+            // duplicate system turn for a second one, and Mistral 3 drops a non-first
+            // system message outright.
             string leadingSystem = ComposeSystemPrompt();
             if (!string.IsNullOrEmpty(leadingSystem))
                 rendered.Add(new ChatMessage { Role = "system", Content = leadingSystem });
             rendered.AddRange(_history);
-            return rendered;
+            return ToolPictures.Hold(rendered, ToolPictures.MostIn(_model.MaxContextLength));
         }
 
         /// <summary>
@@ -1622,14 +1621,14 @@ namespace TensorSharp.Cli
         /// earlier turns included (<see cref="Program.SkillRoundPromptLimit"/>).
         /// <paramref name="trailing"/>, when set, follows the results and is counted with them.
         /// </summary>
-        private void FitSkillResultsToContext(int firstResult, List<(string Content, string Tool)> results, int round,
+        private void FitSkillResultsToContext(int firstResult, List<(string Content, string Tool, string Picture)> results, int round,
             ChatMessage trailing = null)
         {
             void Place(IReadOnlyList<string> contents)
             {
                 _history.RemoveRange(firstResult, _history.Count - firstResult);
                 for (int i = 0; i < results.Count; i++)
-                    _history.Add(BuildSkillResultMessage(contents[i], results[i].Tool));
+                    _history.Add(BuildSkillResultMessage(contents[i], results[i].Tool, results[i].Picture));
                 if (trailing != null)
                     _history.Add(trailing);
             }
@@ -1671,10 +1670,10 @@ namespace TensorSharp.Cli
         /// drops <c>role: "tool"</c> messages outright, so there it is fed back as a user
         /// turn rather than vanishing from the prompt.
         /// </summary>
-        private ChatMessage BuildSkillResultMessage(string content, string tool)
+        private ChatMessage BuildSkillResultMessage(string content, string tool, string picture = null)
         {
             if (SkillCapabilities.For(_model.Config.Architecture).ToolResultsRendered)
-                return new ChatMessage { Role = "tool", Content = content };
+                return new ChatMessage { Role = "tool", Content = content, ImagePaths = picture == null ? null : [picture] };
 
             return new ChatMessage
             {

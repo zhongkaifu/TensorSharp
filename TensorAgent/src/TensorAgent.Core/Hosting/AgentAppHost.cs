@@ -24,6 +24,7 @@ using TensorAgent.Core.Sandbox;
 using TensorAgent.Core.Shell;
 using TensorSharp.AgentHost.Agents;
 using TensorSharp.AgentHost.CodeExec;
+using TensorSharp.AgentHost.Computer;
 using TensorSharp.AgentHost.Mcp;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Chat;
@@ -310,7 +311,7 @@ public sealed class AgentAppHost : IDisposable
         // The servers the user added or edited in the MCP sheet, kept beside the app's settings.
         McpServers = McpUserServers.Load(Path.Combine(paths.DataRoot, McpUserServers.FileName));
         McpRegistry = new McpServerRegistry(Mcp, McpServers, paths.McpWorkspaceDirectory, useProcesses,
-            paths.McpStateDirectory, logger: _loggerFactory.CreateLogger("TensorAgent.Mcp"));
+            paths.McpStateDirectory, logger: _loggerFactory.CreateLogger("TensorAgent.Mcp"), ownFolders: true);
         Options.AttachMcp(McpRegistry);
         // The startup selection's card values, so the first message of a launch is
         // sampled the same way the tenth is (UseModel repoints these on every switch).
@@ -442,6 +443,10 @@ public sealed class AgentAppHost : IDisposable
         {
             StaticRoot = webRoot,
         };
+        // The computer server keeps away from the app's own page and files; what is in the workspace is the user's.
+        HostPlaces.Own.AddFolder(paths.DataRoot, paths.McpWorkspaceDirectory);
+        HostPlaces.Own.AddPage(Server.BaseUrl);
+        Server.Relisted += _ => HostPlaces.Own.AddPage(Server.BaseUrl);
         // Through the gate below rather than the chat service directly: a turn must
         // never run beside the prefix-cache warm-up, must not submit GPU work while the
         // app is away, and has to recognise and repair a poisoned engine. See
@@ -568,6 +573,9 @@ public sealed class AgentAppHost : IDisposable
         RememberMcp(McpRegistry.Find(id)?.Id ?? id, on && status is { Connected: true });
         HostLog.LogInformation("MCP server {Server} turned {State}: {Detail}", id, on ? "on" : "off",
             status is null ? "stopped" : status.Connected ? $"{status.Tools} tools" : $"did not start ({status.Error})");
+        // This is the user's own click on the switch, the only place that may bring up the system's question.
+        if (on && status is { Connected: true, Notice: not null })
+            Mcp.RequestAccess(status.Name);
         WarmThePrefixCache();
         return status;
     }

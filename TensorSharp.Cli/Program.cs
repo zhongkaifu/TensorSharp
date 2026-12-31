@@ -29,6 +29,7 @@ using TensorSharp.AgentHost.CodeExec;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
+using TensorSharp.Server;
 using TensorSharp.Telemetry;
 
 namespace TensorSharp.Cli
@@ -953,6 +954,8 @@ namespace TensorSharp.Cli
             {
                 mcpConfigFile = TensorSharp.AgentHost.Mcp.McpConfig.Resolve(mcpConfigFlag,
                     Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar));
+                if (mcpConfigFile?.FilePath is { } mcpFile)
+                    TensorSharp.AgentHost.Computer.HostPlaces.Own.AddFolder(mcpFile);
                 mcpConfig = TensorSharp.AgentHost.Mcp.McpCatalog.Combine(mcpConfigFile,
                     TensorSharp.AgentHost.Mcp.McpServerRegistry.ParseSelection(mcpCatalogFlags.Count > 0
                         ? string.Join(",", mcpCatalogFlags)
@@ -1987,6 +1990,7 @@ namespace TensorSharp.Cli
             }
 
             // The MCP servers' tools ride beside the host's own, answered by calling the server.
+            using var toolPictures = new ToolPictures(_log);
             if (mcpHost is { HasTools: true })
             {
                 tools = MergeMcpTools(tools, mcpHost, _log);
@@ -1997,6 +2001,7 @@ namespace TensorSharp.Cli
                     Workspace = codeWorkspace,
                 };
                 skillToolContext.Mcp = mcpHost;
+                skillToolContext.KeepPicture = picture => toolPictures.Keep(picture, model, model.MaxContextLength);
             }
 
             // The editing rules, after every path that may have declared the code tools —
@@ -2083,7 +2088,7 @@ namespace TensorSharp.Cli
                     model, rawText, imagePaths, generationMaxTokens, audioPaths, videoPath != null,
                     samplingConfig, enableThinking, tools, pdfPath != null,
                     specDraftMax, specDraftConfMin, systemPrompt,
-                    skillToolContext, skillOptions.RoundsFor(skillToolContext.CodeRunner is { CanRun: true }),
+                    skillToolContext, skillOptions.RoundsFor(skillToolContext.CodeRunner is { CanRun: true }, skillToolContext.Mcp is { HasTools: true }),
                     SkillCapabilities.For(model.Config.Architecture).ToolResultsRendered,
                     clientTools, inference, videoFilePaths);
             }
@@ -3147,7 +3152,7 @@ namespace TensorSharp.Cli
                     RawPromptTrailingWhitespace = rawTrailingWhitespace,
                 });
 
-                var roundResults = new List<(string Content, string Tool)>();
+                var roundResults = new List<(string Content, string Tool, string Picture)>();
                 foreach (var call in unknownCalls)
                 {
                     _log.LogWarning(LogEventIds.SkillToolInvoked,
@@ -3160,7 +3165,7 @@ namespace TensorSharp.Cli
                             call.Name,
                             tools,
                             skillContext?.Reachable.Select(skill => skill.Id).ToList()),
-                        call.Name));
+                        call.Name, null));
                 }
 
                 foreach (var call in builtInCalls)
@@ -3174,7 +3179,7 @@ namespace TensorSharp.Cli
                     Console.Error.WriteLine(
                         $"[skill] {call.Name} {toolResult.SkillId ?? "?"} {toolResult.ResourcePath ?? string.Empty}"
                         + (toolResult.Ok ? string.Empty : " (failed)"));
-                    roundResults.Add((toolResult.Content, call.Name));
+                    roundResults.Add((toolResult.Content, call.Name, toolResult.Picture));
                 }
 
                 // The last round's results are followed by the note that ends the loop, and
@@ -3216,7 +3221,7 @@ namespace TensorSharp.Cli
         /// </summary>
         internal static void AddSkillResultsWithinContext(
             ModelBase model, string rawText, List<string> imagePaths, List<string> audioPaths, bool isVideo,
-            string systemPrompt, List<ChatMessage> priorTurns, List<(string Content, string Tool)> results,
+            string systemPrompt, List<ChatMessage> priorTurns, List<(string Content, string Tool, string Picture)> results,
             List<ToolFunction> tools, bool enableThinking, int maxTokens, bool toolResultsRendered, int round,
             ChatMessage trailing = null, List<string> videoFilePaths = null)
         {
@@ -3225,18 +3230,17 @@ namespace TensorSharp.Cli
             {
                 priorTurns.RemoveRange(firstResult, priorTurns.Count - firstResult);
                 for (int i = 0; i < results.Count; i++)
-                    priorTurns.Add(BuildSkillResultMessage(toolResultsRendered, contents[i], results[i].Tool));
+                    priorTurns.Add(BuildSkillResultMessage(toolResultsRendered, contents[i], results[i].Tool, results[i].Picture));
                 if (trailing != null)
                     priorTurns.Add(trailing);
             }
 
             var contents = results.Select(r => r.Content ?? string.Empty).ToList();
+            // In place before the limit is measured: the rows of their pictures count.
+            Place(contents);
             int context = model.MaxContextLength;
             if (context <= 1 || results.Count == 0)
-            {
-                Place(contents);
                 return;
-            }
 
             var renderer = new KVCachePromptRenderer(PromptRenderer);
             List<int> Render(List<ChatMessage> messages) => renderer.RenderToTokens(
@@ -3244,7 +3248,7 @@ namespace TensorSharp.Cli
                 model.Config.Architecture, addGenerationPrompt: true,
                 tools: tools, enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
             List<ChatMessage> NextRound() =>
-                BuildInferenceMessages(systemPrompt, rawText, imagePaths, audioPaths, isVideo, priorTurns, videoFilePaths);
+                BuildInferenceMessages(model, systemPrompt, rawText, imagePaths, audioPaths, isVideo, priorTurns, videoFilePaths);
 
             int promptLimit = SkillRoundPromptLimit(model, maxTokens, NextRound(), Render);
             IReadOnlyList<string> fitted = TensorSharp.Server.Skills.ToolResultContextBudget.Fit(
@@ -3275,7 +3279,7 @@ namespace TensorSharp.Cli
         /// encoder's rows - hundreds for one Qwen-VL photo - so a limit on the rendered prompt
         /// alone let a round with an image fit its results to the window and still be refused.
         /// Measured once per round with a throwaway preparation: the rows do not depend on the
-        /// results, and the encodes come from the cache the round's own prefill filled.
+        /// results' text, and an encoded picture is kept for the round's own prefill.
         /// </summary>
         internal static int SkillRoundPromptLimit(ModelBase model, int maxTokens, List<ChatMessage> messages,
             Func<List<ChatMessage>, List<int>> render)
@@ -3320,7 +3324,7 @@ namespace TensorSharp.Cli
 
         /// <summary>The messages one single-shot round renders: the system turn, the user's
         /// request, and the assistant/tool exchanges earlier rounds produced.</summary>
-        static List<ChatMessage> BuildInferenceMessages(string systemPrompt, string rawText,
+        static List<ChatMessage> BuildInferenceMessages(ModelBase model, string systemPrompt, string rawText,
             List<string> imagePaths, List<string> audioPaths, bool isVideo, List<ChatMessage> priorTurns,
             List<string> videoFilePaths = null)
         {
@@ -3336,7 +3340,7 @@ namespace TensorSharp.Cli
             });
             if (priorTurns != null)
                 messages.AddRange(priorTurns);
-            return messages;
+            return ToolPictures.Hold(messages, ToolPictures.MostIn(model.MaxContextLength));
         }
 
         /// <summary>
@@ -3344,10 +3348,10 @@ namespace TensorSharp.Cli
         /// drops <c>role: "tool"</c> messages outright, so there the result is fed back
         /// as a user turn rather than vanishing from the prompt.
         /// </summary>
-        static ChatMessage BuildSkillResultMessage(bool toolResultsRendered, string content, string tool)
+        static ChatMessage BuildSkillResultMessage(bool toolResultsRendered, string content, string tool, string picture = null)
         {
             if (toolResultsRendered)
-                return new ChatMessage { Role = "tool", Content = content };
+                return new ChatMessage { Role = "tool", Content = content, ImagePaths = picture == null ? null : [picture] };
 
             string prefix = tool == null
                 ? "Result of the skill lookup you requested:"
@@ -3397,7 +3401,7 @@ namespace TensorSharp.Cli
             }
             if (speaker != null && speaker.SpeechReplyInstruction(speech.Options) is { Length: > 0 } instruction)
                 systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? instruction : systemPrompt.TrimEnd() + "\n" + instruction;
-            var messages = BuildInferenceMessages(systemPrompt, rawText, imagePaths, audioPaths, isVideo, priorTurns, videoFilePaths);
+            var messages = BuildInferenceMessages(model, systemPrompt, rawText, imagePaths, audioPaths, isVideo, priorTurns, videoFilePaths);
 
             var inputTokens = new KVCachePromptRenderer(PromptRenderer).RenderToTokens(
                 model.Tokenizer, model.Config.ChatTemplate, messages, model.Config.Architecture,

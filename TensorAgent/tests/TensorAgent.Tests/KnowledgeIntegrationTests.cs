@@ -215,7 +215,8 @@ public sealed class KnowledgeIntegrationTests : IDisposable
             using var mediaSource = await _client.GetAsync(mediaRoute + "/source?version=1&inline=1");
             Assert.Equal(item.Inline ? "inline" : "attachment", mediaSource.Content.Headers.ContentDisposition!.DispositionType);
             Assert.Equal(item.Inline ? item.Type : "application/octet-stream", mediaSource.Content.Headers.ContentType!.MediaType);
-            Assert.Equal("sandbox; default-src 'none'", mediaSource.Headers.GetValues("Content-Security-Policy").Single());
+            Assert.Equal("sandbox; default-src 'none'; frame-ancestors 'self'", mediaSource.Headers.GetValues("Content-Security-Policy").Single());
+            Assert.Equal("SAMEORIGIN", mediaSource.Headers.GetValues("X-Frame-Options").Single());
             Assert.Equal("nosniff", mediaSource.Headers.GetValues("X-Content-Type-Options").Single());
         }
     }

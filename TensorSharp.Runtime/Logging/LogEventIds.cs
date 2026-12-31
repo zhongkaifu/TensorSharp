@@ -139,6 +139,7 @@ namespace TensorSharp.Runtime.Logging
         public static readonly EventId McpServerConnected = new(1630, nameof(McpServerConnected));
         public static readonly EventId McpServerUnavailable = new(1631, nameof(McpServerUnavailable));
         public static readonly EventId McpToolCalled = new(1632, nameof(McpToolCalled));
+        public static readonly EventId ComputerTool = new(1633, nameof(ComputerTool));
 
         // Media generation: their own ids so a query (or an exported log) can tell a clip's
         // start, phase changes, completion and refusal apart.

@@ -73,9 +73,9 @@ public sealed class NemoChonkVisionTests : IDisposable
     // ---------------------------------------------------------------- fixtures
 
     /// <param name="streams">The backend whose greedy streams the test compares (<see cref="NemoChonkSyntheticModelBuilder.EveryPick"/>).</param>
-    private string Text(bool mtp = false, BackendType streams = BackendType.Cpu)
+    private string Text(bool mtp = false, BackendType streams = BackendType.Cpu, uint window = 8192)
     {
-        var builder = new NemoChonkSyntheticModelBuilder { Vocab = Vocab, Mtp = mtp, EveryPick = streams == BackendType.GgmlVulkan };
+        var builder = new NemoChonkSyntheticModelBuilder { Vocab = Vocab, Mtp = mtp, EveryPick = streams == BackendType.GgmlVulkan, ContextLength = window };
         List<SyntheticGguf.Kv> kv = builder.Metadata(mtp);
         var tokens = (SyntheticGguf.StrArr)kv.Single(k => k.Key == "tokenizer.ggml.tokens");
         var types = (SyntheticGguf.I32Arr)kv.Single(k => k.Key == "tokenizer.ggml.token_type");
@@ -666,5 +666,61 @@ public sealed class NemoChonkVisionTests : IDisposable
         // The rest of a cached prompt runs in steps of other widths than the whole one.
         AssertSameUpToATie(text, mmproj, backend, (next, one), coldFollowUp, followUp.Tokens);
         AssertSameUpToATie(text, mmproj, backend, (first, other), coldAnother, another.Tokens);
+    }
+
+    /// <summary>An agent whose tool answers with a picture, round after round, as the server runs it: each round finds the prompt of the one before
+    /// in the cache, its pictures included, and replies as without a cache. Past what the window shows, several of the oldest pictures leave the
+    /// prompt together; the rounds after that find theirs again.</summary>
+    [Fact]
+    public async Task TheRoundsOfAnAgentFindThePicturesOfItsToolInTheCache()
+    {
+        const int window = 32_768, rounds = 9;
+        string text = Text(window: window), mmproj = Mmproj();
+        using var pictures = new ToolPictures(NullLogger.Instance);
+        var cached = await Rounds(cache: true);
+        var cold = await Rounds(cache: false);
+        for (int round = 0; round < rounds; round++)
+        {
+            _output.WriteLine($"round {round}: {cached[round].Prompt} tokens, {cached[round].Reused} from the cache");
+            Assert.Equal((cold[round].Prompt, 0), (cached[round].Prompt, cold[round].Reused));
+            Assert.Equal(cold[round].Reply, cached[round].Reply);
+        }
+        int most = ToolPictures.MostIn(window);
+        Assert.InRange(most, 4, rounds - 3);
+        for (int round = 1; round < rounds; round++)
+        {
+            if (round == most + 1) Assert.InRange(cached[round].Reused, 0, cached[1].Prompt);
+            else Assert.InRange(cached[round].Reused, cached[round - 1].Prompt, cached[round].Prompt - 1);
+        }
+
+        async Task<List<(int[] Reply, int Prompt, int Reused)>> Rounds(bool cache)
+        {
+            NemoChonkRuntimeModel model = null;
+            using var service = new ModelService(NullLogger<ModelService>.Instance, (_, _, _, _) => model = Create(text, mmproj));
+            service.LoadModel(text, null, "cpu");
+            service.EngineHost.SchedulerConfigOverride = new SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 1, MaxPrefillChunkSize = 64, NumBlocks = window / 16, BlockSize = 16,
+                EnablePrefixCaching = cache, Speculation = new SpeculationOptions { Enabled = false },
+            };
+            using var session = new ChatSession("agent");
+            var history = new List<ChatMessage> { User("Look around.") };
+            var replies = new List<(int[], int, int)>();
+            for (int round = 0; round < rounds; round++)
+            {
+                ChatStreamUpdate end = default;
+                await foreach (ChatStreamUpdate update in service.ChatStreamWithMetricsAsync(session, history, 6, default, SamplingConfig.Greedy))
+                    if (update.Done) end = update;
+                replies.Add((end.RawOutputTokens.ToArray(), end.PromptTokens, end.KvCacheReusedTokens));
+                history.Add(new ChatMessage
+                {
+                    Role = "assistant", ToolCalls = new() { new() { Name = "look", Id = "1", Arguments = new() } }, RawOutputTokens = end.RawOutputTokens.ToList(),
+                    RawPromptTrailingWhitespace = end.RawPromptTrailingWhitespace, RawGenerationSuffix = end.RawGenerationSuffix,
+                });
+                string picture = pictures.Keep(Noise(4 + round % 3, 4, seed: 20 + round), model, window);
+                history.Add(new ChatMessage { Role = "tool", ToolCallId = "1", Content = "seen", ImagePaths = new() { picture } });
+            }
+            return replies;
+        }
     }
 }

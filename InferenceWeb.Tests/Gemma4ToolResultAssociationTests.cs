@@ -117,6 +117,21 @@ public class Gemma4ToolResultAssociationTests
         Assert.Equal("question" + Response("shell", "process stdout") + Response("read_file", "file contents"), Render(messages));
     }
 
+    /// <summary>The string this template writes a result as holds no picture: each goes behind the result it came with.</summary>
+    [Fact]
+    public void Pictures_StandBehindTheResultTheyCameWith()
+    {
+        const string json = "{\"title\": \"A window\", \"value\": 2}";
+        ChatMessage look = Result(json, "a"), text = Result("nothing", "b"), both = Result("two\nlines", "c");
+        look.ImagePaths = ["1.png"];
+        both.ImagePaths = ["2.png", "3.png"];
+        var messages = Conversation([Call("look", "a"), Call("shell", "b"), Call("compare", "c")], look, text, both);
+        messages[0].ImagePaths = ["mine.png"];
+
+        Assert.Equal("<|image>question" + Response("look", json) + "<|image>" + Response("shell", "nothing")
+            + Response("compare", "two\nlines") + "<|image><|image>", Render(messages));
+    }
+
     private static string Render(List<ChatMessage> messages)
         => ChatTemplate.RenderFromGgufTemplate(CanonicalResultLookup, messages, architecture: "gemma4");
 

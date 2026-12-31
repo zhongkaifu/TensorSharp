@@ -76,13 +76,13 @@ await Task.WhenAll(entries.Select(async entry =>
 results.Sort((a, b) => string.CompareOrdinal((string)a["id"]!, (string)b["id"]!));
 if (outPath != null)
     File.WriteAllText(outPath, JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
-int failed = results.Count(r => (string)r["verdict"]! is "FAIL" or "NO-SMOKE");
-Console.WriteLine($"{results.Count - failed} of {results.Count} passed");
-return failed == 0 ? 0 : 1;
+int passed = results.Count(r => (string)r["verdict"]! == "PASS"), unavailable = results.Count(r => (string)r["verdict"]! == "UNAVAILABLE");
+Console.WriteLine($"{passed} of {results.Count} passed" + (unavailable > 0 ? $", {unavailable} not available here" : ""));
+return passed + unavailable == results.Count ? 0 : 1;
 
 async Task<Dictionary<string, object?>> Probe(McpCatalogEntry entry)
 {
-    var row = new Dictionary<string, object?> { ["id"] = entry.Id, ["transport"] = entry.IsStdio ? "stdio" : "http" };
+    var row = new Dictionary<string, object?> { ["id"] = entry.Id, ["transport"] = entry.Transport };
     if (McpCatalog.Unavailable(entry) is { } unavailable)
     {
         row["verdict"] = "UNAVAILABLE";

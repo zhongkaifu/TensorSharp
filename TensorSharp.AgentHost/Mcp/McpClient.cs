@@ -24,7 +24,7 @@ namespace TensorSharp.AgentHost.Mcp
 
     /// <summary>
     /// A client of one MCP server: the <c>initialize</c> handshake, <c>tools/list</c> (every page) and
-    /// <c>tools/call</c>, over either transport. A server whose connection ended (a stdio process that
+    /// <c>tools/call</c>, over any transport. A server whose connection ended (a stdio process that
     /// exited, an HTTP session the server forgot) is connected again on the next call.
     /// </summary>
     public sealed class McpClient : IAsyncDisposable
@@ -34,6 +34,7 @@ namespace TensorSharp.AgentHost.Mcp
 
         private readonly ILogger? _logger;
         private readonly HttpMessageHandler? _httpHandler;
+        private readonly IMcpBuiltinServer? _builtin;
         private readonly SemaphoreSlim _connectGate = new(1, 1);
         private McpConnection? _connection;
         private bool _disposed;
@@ -45,6 +46,10 @@ namespace TensorSharp.AgentHost.Mcp
             _httpHandler = httpHandler;
         }
 
+        /// <summary>A client of <paramref name="server"/> itself rather than of the one <see cref="McpBuiltinServers"/> would create.</summary>
+        internal McpClient(McpServerConfig config, IMcpBuiltinServer server, ILogger? logger = null) : this(config, logger) =>
+            _builtin = server;
+
         public McpServerConfig Config { get; }
 
         /// <summary>The server's name and version from <c>initialize</c>, for the log.</summary>
@@ -52,6 +57,9 @@ namespace TensorSharp.AgentHost.Mcp
 
         /// <summary>The protocol revision agreed in <c>initialize</c>.</summary>
         public string? ProtocolVersion { get; private set; }
+
+        /// <summary>The built-in server this client is connected to; null for any other.</summary>
+        internal IMcpBuiltinServer? BuiltinServer => (_connection as McpBuiltinConnection)?.Server;
 
         /// <summary>Raised when the server says its tool list changed.</summary>
         public event Action? ToolsChanged;
@@ -97,9 +105,13 @@ namespace TensorSharp.AgentHost.Mcp
                 _connection = null;
             }
 
-            McpConnection connection = Config.Transport == McpTransportKind.Stdio
-                ? McpStdioConnection.Start(Config, _logger)
-                : new McpHttpConnection(Config, _logger, _httpHandler);
+            McpConnection connection = Config.Transport switch
+            {
+                McpTransportKind.Stdio => McpStdioConnection.Start(Config, _logger),
+                McpTransportKind.Builtin => new McpBuiltinConnection(Config.Name,
+                    _builtin ?? McpBuiltinServers.Create(Config.Builtin!, _logger), _logger),
+                _ => new McpHttpConnection(Config, _logger, _httpHandler),
+            };
             try
             {
                 using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -207,25 +219,28 @@ namespace TensorSharp.AgentHost.Mcp
         /// the <c>CallToolResult</c>. When the tool timeout passes first, the server is told to cancel
         /// the request and the call fails with <see cref="TimeoutException"/>.
         /// </summary>
-        public async Task<JsonElement> CallToolAsync(string tool, string argumentsJson, CancellationToken cancellationToken)
+        /// <param name="conversation">Which conversation calls. Only a server that is part of this program is told.</param>
+        public async Task<JsonElement> CallToolAsync(string tool, string argumentsJson, CancellationToken cancellationToken, string conversation = "")
         {
             try
             {
-                return await CallToolOnceAsync(tool, argumentsJson, cancellationToken).ConfigureAwait(false);
+                return await CallToolOnceAsync(tool, argumentsJson, conversation, cancellationToken).ConfigureAwait(false);
             }
             catch (McpException) when (_connection is McpHttpConnection { SessionExpired: true })
             {
                 // The server forgot the session (a restart, an idle expiry): the spec's answer is a
                 // new session, so connect again and send the call once more.
-                return await CallToolOnceAsync(tool, argumentsJson, cancellationToken).ConfigureAwait(false);
+                return await CallToolOnceAsync(tool, argumentsJson, conversation, cancellationToken).ConfigureAwait(false);
             }
         }
 
-        private async Task<JsonElement> CallToolOnceAsync(string tool, string argumentsJson, CancellationToken cancellationToken)
+        private async Task<JsonElement> CallToolOnceAsync(string tool, string argumentsJson, string conversation, CancellationToken cancellationToken)
         {
             JsonNode? arguments = JsonNode.Parse(string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson);
             var parameters = new JsonObject { ["name"] = tool, ["arguments"] = arguments };
             McpConnection connection = await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            if (connection is McpBuiltinConnection)
+                parameters["_meta"] = new JsonObject { [McpBuiltinConnection.Conversation] = conversation };
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             limit.CancelAfter(Config.ToolTimeout);
             long requestId = 0;

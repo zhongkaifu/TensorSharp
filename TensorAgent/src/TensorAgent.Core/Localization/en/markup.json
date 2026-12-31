@@ -64,6 +64,7 @@
   "markup.mcpEdit.kindLocal": "Local program",
   "markup.mcpEdit.kindRemote": "Remote URL",
   "markup.mcpEdit.phoneLocal": "This device cannot start local programs; only remote servers start here. A local program runs in TensorAgent on a computer.",
+  "markup.mcpEdit.builtin": "This server is part of the app: there is no program to start and no address to set.",
   "markup.mcpEdit.command": "Command",
   "markup.mcpEdit.args": "Arguments, one per line",
   "markup.mcpEdit.env": "Environment, one NAME=value per line",

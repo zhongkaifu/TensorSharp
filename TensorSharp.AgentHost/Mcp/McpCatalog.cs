@@ -56,7 +56,10 @@ namespace TensorSharp.AgentHost.Mcp
 
         public string Homepage { get; init; } = string.Empty;
 
-        /// <summary>What runs it on this machine: <c>node</c> (npx), <c>uv</c> (uvx), or <c>none</c> for a remote server.</summary>
+        /// <summary>
+        /// What runs it on this machine: <c>node</c> (npx), <c>uv</c> (uvx), <c>builtin</c> (this program itself,
+        /// <see cref="McpBuiltinServers"/>), or <c>none</c> for a remote server.
+        /// </summary>
         public string Runtime { get; init; } = "none";
 
         /// <summary>A server on someone else's machine: every call (and what it carries) leaves this one.</summary>
@@ -74,10 +77,16 @@ namespace TensorSharp.AgentHost.Mcp
         public string ServerJson { get; init; } = "{}";
 
         /// <summary>Whether it is a local process (stdio) rather than a remote server (Streamable HTTP).</summary>
-        public bool IsStdio => Runtime != "none";
+        public bool IsStdio => Runtime is not ("none" or "builtin");
 
-        /// <summary>The program a local server starts with (<c>npx</c>, <c>uvx</c>, ...); null for a remote one.</summary>
-        public string? Command => McpCatalog.CommandOf(ServerJson);
+        /// <summary>The program a local server starts with (<c>npx</c>, <c>uvx</c>, ...); null for any other.</summary>
+        public string? Command => McpCatalog.StringOf(ServerJson, "command");
+
+        /// <summary>The name in <see cref="McpBuiltinServers"/> of a server that is part of this program; null for any other.</summary>
+        public string? Builtin => McpCatalog.StringOf(ServerJson, "builtin");
+
+        /// <summary><c>stdio</c>, <c>http</c> or <c>builtin</c>, as <see cref="McpListedServer.Transport"/> names it.</summary>
+        public string Transport => Runtime switch { "none" => "http", "builtin" => "builtin", _ => "stdio" };
 
         /// <summary>Where it comes from: <c>catalog</c>, or <c>custom</c> for a server the user added.</summary>
         public string Source { get; init; } = "catalog";
@@ -100,12 +109,13 @@ namespace TensorSharp.AgentHost.Mcp
     /// <param name="Source"><c>catalog</c>, <c>custom</c> (added by the user) or <c>config</c> (a <c>--mcp-config</c> file's).</param>
     /// <param name="Customized">A catalog server the user edited.</param>
     /// <param name="Editable">Whether this host can edit and delete it (not a <c>--mcp-config</c> file's server).</param>
+    /// <param name="Notice">What the person at this machine still has to allow for a running server to work (<see cref="McpServerStatus.Notice"/>).</param>
     public sealed record McpListedServer(
         string Id, string Name, string Description, string Category, string Maintainer, string License,
         string Homepage, bool Catalog, bool Remote, bool UsesNetwork, bool UsesWorkspace, string Transport,
         bool Enabled, bool Connected, int Tools, string? Error, string? Unavailable,
         IReadOnlyList<McpCatalogRequirement> Requires, string Source = "catalog", bool Customized = false,
-        bool Editable = false);
+        bool Editable = false, McpAccessNotice? Notice = null);
 
     /// <summary>
     /// The MCP servers a user can turn on by name (<c>--mcp</c>, the Web UI's MCP list, TensorAgent's
@@ -160,10 +170,10 @@ namespace TensorSharp.AgentHost.Mcp
         }
 
         /// <summary>
-        /// Why <paramref name="entry"/> cannot start here, or null when it can: a local server on a
-        /// platform that cannot start processes, its launcher (npx, uvx, or a user server's own command) or a
-        /// program it needs (FFmpeg) found neither on PATH nor where installers put it
-        /// (<see cref="McpLaunchers"/>), or a required value missing from the environment.
+        /// Why <paramref name="entry"/> cannot start here, or null when it can: a built-in server that does not
+        /// support this machine, a local server on a platform that cannot start processes, its launcher (npx,
+        /// uvx, or a user server's own command) or a program it needs (FFmpeg) found neither on PATH nor where
+        /// installers put it (<see cref="McpLaunchers"/>), or a required value missing from the environment.
         /// </summary>
         /// <param name="onPath">Whether a program can be found; default <see cref="McpLaunchers.Locate"/>.</param>
         /// <param name="workspace">The directory file servers work in, when the caller knows it.</param>
@@ -173,6 +183,8 @@ namespace TensorSharp.AgentHost.Mcp
             ArgumentNullException.ThrowIfNull(entry);
             environment ??= Environment.GetEnvironmentVariable;
             onPath ??= name => McpLaunchers.Locate(name, environment) != null;
+            if (entry.Builtin is { } builtin && McpBuiltinServers.Unavailable(builtin) is { } unsupported)
+                return unsupported;
             if (entry.IsStdio && !canStartProcesses)
                 return "it runs as a local program, which this device cannot start";
             if (entry.IsStdio && entry.Command is { Length: > 0 } command && !onPath(command))
@@ -209,15 +221,15 @@ namespace TensorSharp.AgentHost.Mcp
             return Directory.Exists(git) || File.Exists(git);
         }
 
-        /// <summary>The <c>command</c> of a server object, or null for a remote server or JSON that has none.</summary>
-        internal static string? CommandOf(string serverJson)
+        /// <summary>The string <paramref name="key"/> (<c>command</c>, say) of a server object, or null when it has none.</summary>
+        internal static string? StringOf(string serverJson, string key)
         {
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(serverJson, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
                 return doc.RootElement.ValueKind == JsonValueKind.Object
-                    && doc.RootElement.TryGetProperty("command", out JsonElement command) && command.ValueKind == JsonValueKind.String
-                    ? command.GetString()
+                    && doc.RootElement.TryGetProperty(key, out JsonElement value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
                     : null;
             }
             catch (JsonException)
@@ -235,8 +247,10 @@ namespace TensorSharp.AgentHost.Mcp
         /// </summary>
         /// <exception cref="ArgumentException">A required value is missing or the result is not a valid server.</exception>
         /// <param name="runningAsRoot">Whether the host runs as root on Linux; default: asks the system.</param>
+        /// <param name="ownFolder">A local server that names no <c>cwd</c> runs in its own directory (<c>${state}</c>), not in the
+        /// host's: a host whose directory is no place for servers to write to (<see cref="McpServerRegistry"/>).</param>
         public static McpServerConfig ToServerConfig(McpCatalogEntry entry, string? workspace,
-            Func<string, string?>? environment = null, string? stateRoot = null, bool? runningAsRoot = null)
+            Func<string, string?>? environment = null, string? stateRoot = null, bool? runningAsRoot = null, bool ownFolder = false)
         {
             ArgumentNullException.ThrowIfNull(entry);
             environment ??= Environment.GetEnvironmentVariable;
@@ -247,27 +261,29 @@ namespace TensorSharp.AgentHost.Mcp
                     throw new ArgumentException($"MCP server '{entry.Id}' works on a directory, and none was given.");
                 json = Substitute(json, WorkspacePlaceholder, Path.GetFullPath(workspace));
             }
+            string StateFolder() =>
+                Directory.CreateDirectory(Path.Combine(Path.GetFullPath(stateRoot ?? DefaultStateRoot), entry.Id)).FullName;
             if (json.Contains(StatePlaceholder, StringComparison.Ordinal))
-            {
-                string state = Path.Combine(Path.GetFullPath(stateRoot ?? DefaultStateRoot), entry.Id);
-                Directory.CreateDirectory(state);
-                json = Substitute(json, StatePlaceholder, state);
-            }
+                json = Substitute(json, StatePlaceholder, StateFolder());
             json = DropUnsetOptional(json, entry, environment);
             McpConfig config = McpConfig.Parse("{\"mcpServers\":{" + JsonSerializer.Serialize(entry.Id) + ":" + json + "}}",
                 $"the MCP catalog's '{entry.Id}'", environment);
             McpServerConfig server = config.Servers.Single();
-            if (entry.ArgsWhenRoot.Count > 0 && server.Transport == McpTransportKind.Stdio
-                && (runningAsRoot ?? (OperatingSystem.IsLinux() && Environment.IsPrivilegedProcess)))
+            bool isLocal = server.Transport == McpTransportKind.Stdio;
+            string[] added = isLocal && entry.ArgsWhenRoot.Count > 0
+                && (runningAsRoot ?? (OperatingSystem.IsLinux() && Environment.IsPrivilegedProcess))
+                ? entry.ArgsWhenRoot.Where(arg => !server.Args.Contains(arg)).ToArray() : Array.Empty<string>();
+            ownFolder &= isLocal && server.Cwd == null;
+            if (added.Length > 0 || ownFolder)
                 server = new McpServerConfig
                 {
                     Name = server.Name,
                     Transport = server.Transport,
                     Command = server.Command,
-                    Args = server.Args.Concat(entry.ArgsWhenRoot.Where(arg => !server.Args.Contains(arg))).ToArray(),
+                    Args = server.Args.Concat(added).ToArray(),
                     Env = server.Env,
                     EnvVars = server.EnvVars,
-                    Cwd = server.Cwd,
+                    Cwd = ownFolder ? StateFolder() : server.Cwd,
                     Url = server.Url,
                     Headers = server.Headers,
                     EnabledTools = server.EnabledTools,
@@ -364,17 +380,26 @@ namespace TensorSharp.AgentHost.Mcp
                 status.Remove(entry.Id, out McpServerStatus? running);
                 rows.Add(new McpListedServer(entry.Id, entry.Name, entry.Description, entry.Category, entry.Maintainer,
                     entry.License, entry.Homepage, Catalog: true, entry.Remote, entry.UsesNetwork, entry.UsesWorkspace,
-                    entry.IsStdio ? "stdio" : "http", Enabled: running != null, Connected: running?.Connected == true,
-                    running?.Tools ?? 0, running?.Error, Unavailable(entry, environment, canStartProcesses), entry.Requires));
+                    entry.Transport, Enabled: running != null, Connected: running?.Connected == true,
+                    running?.Tools ?? 0, running?.Error, Unavailable(entry, environment, canStartProcesses), entry.Requires,
+                    Notice: running?.Notice));
             }
             foreach (McpServerStatus other in status.Values.OrderBy(server => server.Name, StringComparer.Ordinal))
                 rows.Add(new McpListedServer(other.Name, other.Name, other.ServerInfo ?? string.Empty, "custom",
                     string.Empty, string.Empty, string.Empty, Catalog: false,
                     Remote: other.Transport == McpTransportKind.Http, UsesNetwork: false, UsesWorkspace: false,
-                    other.Transport == McpTransportKind.Http ? "http" : "stdio", Enabled: true, other.Connected,
-                    other.Tools, other.Error, Unavailable: null, Array.Empty<McpCatalogRequirement>()));
+                    TransportName(other.Transport), Enabled: true, other.Connected,
+                    other.Tools, other.Error, Unavailable: null, Array.Empty<McpCatalogRequirement>(), Notice: other.Notice));
             return rows;
         }
+
+        /// <summary>A transport as <see cref="McpListedServer.Transport"/> names it.</summary>
+        internal static string TransportName(McpTransportKind transport) => transport switch
+        {
+            McpTransportKind.Http => "http",
+            McpTransportKind.Builtin => "builtin",
+            _ => "stdio",
+        };
 
         /// <summary>
         /// Turn catalog server <paramref name="id"/> on in <paramref name="host"/> (connecting it) or off

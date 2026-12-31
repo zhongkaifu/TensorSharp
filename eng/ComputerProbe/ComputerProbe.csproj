@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Drives the catalog's computer server through the MCP tool host, without a model:
+       eng/agent-harness/computer/computer_e2e.py. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../TensorSharp.AgentHost/TensorSharp.AgentHost.csproj" />
+  </ItemGroup>
+</Project>

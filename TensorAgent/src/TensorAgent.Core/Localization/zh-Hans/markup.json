@@ -64,6 +64,7 @@
   "markup.mcpEdit.kindLocal": "本地程序",
   "markup.mcpEdit.kindRemote": "远程 URL",
   "markup.mcpEdit.phoneLocal": "此设备无法启动本地程序，这里只能启动远程服务器。本地程序在电脑上的 TensorAgent 中运行。",
+  "markup.mcpEdit.builtin": "此服务器是应用的一部分：无需启动程序，也无需设置地址。",
   "markup.mcpEdit.command": "命令",
   "markup.mcpEdit.args": "参数，每行一个",
   "markup.mcpEdit.env": "环境变量，每行一个 NAME=值",

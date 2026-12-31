@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Server.Endpoints;
@@ -19,6 +20,33 @@ namespace InferenceWeb.Tests;
 
 public sealed class WebUiStaticFilesTests
 {
+    /// <summary>In a frame of another page the host's own could be clicked through it.</summary>
+    [Fact]
+    public async Task NothingOfTheHostIsShownInsideAnotherPage()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.UseApiExceptionHandling();
+        app.UseFrameRefusal();
+        app.MapGet("/page", () => Results.Content("<!doctype html><title>Chat</title>", "text/html"));
+        app.MapGet("/api/servers", () => Results.Json(new { servers = 1 }));
+        app.MapGet("/api/broken", IResult () => throw new InvalidOperationException("broken"));
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        foreach ((string path, HttpStatusCode status) in new[]
+        {
+            ("/page", HttpStatusCode.OK), ("/api/servers", HttpStatusCode.OK), ("/api/broken", HttpStatusCode.InternalServerError), ("/none", HttpStatusCode.NotFound),
+        })
+        {
+            using HttpResponseMessage answer = await client.GetAsync(path);
+            Assert.Equal(status, answer.StatusCode);
+            Assert.Equal("frame-ancestors 'none'", answer.Headers.GetValues("Content-Security-Policy").Single());
+            Assert.Equal("DENY", answer.Headers.GetValues("X-Frame-Options").Single());
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

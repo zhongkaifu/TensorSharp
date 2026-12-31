@@ -4,6 +4,7 @@
 // Python server written for MCP SDK 1.x on it: SDK 2.0 (2026-07) renamed what such servers import.
 // "enabledTools" offers the tools a task needs from a server that lists far more, so its declarations
 // fit a local model's window; edit the server in a UI (or mcp-servers.json) to offer others.
+// "runtime": "builtin" is a server that is part of this program (McpBuiltinServers), named by "builtin" in "server".
 // "server" is an mcpServers entry (docs/mcp.md); ${workspace} is the directory the host gives file servers,
 // ${state} a directory of the server's own (~/.tensorsharp/mcp/<id>), ${env:NAME} a variable named in "requires".
 {
@@ -45,6 +46,17 @@
       "server": { "command": "uvx", "args": ["mcp-server-fetch@2026.12.5"], "startupTimeoutSec": 180 }
     },
     {
+      "id": "computer",
+      "name": "Computer",
+      "description": "Use the programs on this computer: read their windows as text, click, type, press keys, scroll and take screenshots.",
+      "category": "desktop",
+      "maintainer": "TensorSharp",
+      "license": "BSD-3-Clause",
+      "homepage": "https://github.com/zhongkaifu/TensorSharp/blob/main/docs/computer_use.md",
+      "runtime": "builtin",
+      "server": { "builtin": "computer" }
+    },
+    {
       "id": "playwright",
       "name": "Playwright browser",
       "description": "Drive a headless Google Chrome: open pages, read them as text, click, type and fill forms.",
@@ -58,6 +70,7 @@
       "server": {
         "command": "npx",
         "args": ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"],
+        "cwd": "${state}",
         "disabledTools": ["browser_run_code_unsafe"],
         "startupTimeoutSec": 180
       }

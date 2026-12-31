@@ -15,6 +15,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace TensorSharp.Runtime
 {
@@ -927,18 +928,16 @@ namespace TensorSharp.Runtime
                     bool isLastTool = mi == messages.Count - 1 || messages[mi + 1].Role != "tool";
                     if (isFirstTool)
                         sb.Append("<|im_start|>user");
-                    sb.Append($"\n<tool_response>\n{(msg.Content ?? "").Trim()}\n</tool_response>");
+                    sb.Append("\n<tool_response>\n");
+                    AppendPictures(msg);
+                    sb.Append($"{(msg.Content ?? "").Trim()}\n</tool_response>");
                     if (isLastTool)
                         sb.Append("<|im_end|>\n");
                 }
                 else
                 {
                     sb.Append($"<|im_start|>{msg.Role}\n");
-                    if (msg.ImagePaths != null && msg.ImagePaths.Count > 0)
-                    {
-                        foreach (var _ in msg.ImagePaths)
-                            sb.Append("<|vision_start|><|image_pad|><|vision_end|>");
-                    }
+                    AppendPictures(msg);
                     AppendSophonAudioPlaceholders(msg, sb);
                     sb.Append($"{(msg.Content ?? "").Trim()}<|im_end|>\n");
                 }
@@ -953,6 +952,12 @@ namespace TensorSharp.Runtime
                 }
             }
             return sb.ToString();
+
+            void AppendPictures(ChatMessage message)
+            {
+                for (int i = 0; i < (message.ImagePaths?.Count ?? 0); i++)
+                    sb.Append("<|vision_start|><|image_pad|><|vision_end|>");
+            }
         }
 
         private static (string reasoningContent, string content) SplitQwen35AssistantContent(ChatMessage msg)
@@ -1129,6 +1134,8 @@ namespace TensorSharp.Runtime
                     var context = BuildJinja2Context(
                         preprocessed, addGenerationPrompt, tools, enableThinking, architecture, reasoningEffort);
                     string result = jinja.Render(context, out IReadOnlyList<string> raised);
+                    if (protocol?.PlaceToolResultMedia != null)
+                        result = protocol.PlaceToolResultMedia(result);
                     // A render with no user turn is this host's own instruction-only probe
                     // (the shared-prefix boundary, ChatGenerationPipeline.ComputeSharedPrefixTokens),
                     // which templates answer with "No user query found" and which wants exactly
@@ -1192,6 +1199,24 @@ namespace TensorSharp.Runtime
 
             Console.Error.WriteLine($"[ChatTemplate] Using hardcoded template for '{architecture}'");
             return RenderHardcoded(hardcodedMessages, addGenerationPrompt, architecture, tools, enableThinking, reasoningEffort, template);
+        }
+
+        /// <summary>
+        /// Whether a model's prompt shows a picture in a tool's result: whether its template, or the renderer used in its
+        /// place, writes a placeholder for one in a <c>tool</c> message. Found by rendering a small conversation with and
+        /// without a picture, so that it holds for every release's template and for an operator's own. A picture without a
+        /// placeholder would be encoded and thrown away.
+        /// </summary>
+        public static bool ShowsToolResultPictures(string? template, string? architecture)
+        {
+            return Render(["picture.png"]) != Render(null);
+
+            string Render(List<string>? pictures) => RenderFromGgufTemplate(template ?? string.Empty,
+            [
+                new() { Role = "user", Content = "Look at the window." },
+                new() { Role = "assistant", ToolCalls = [new() { Id = "call_1", Name = "look", Arguments = new() }] },
+                new() { Role = "tool", Content = "Done.", ToolCallId = "call_1", ImagePaths = pictures },
+            ], architecture: architecture, tools: [new() { Name = "look", Description = "Looks.", Parameters = new() }]);
         }
 
         // Parsing depends on the exact effective template, including the optional
@@ -2507,10 +2532,6 @@ namespace TensorSharp.Runtime
                     if (!string.IsNullOrEmpty(msg.Content))
                         sb.Append(StripGemma4Thinking(msg.Content));
                 }
-                else if (msg.Role == "tool")
-                {
-                    sb.Append(msg.Content?.Trim() ?? "");
-                }
                 else if (msg.Role == "assistant")
                 {
                     sb.Append(StripGemma4Thinking(msg.Content ?? "").Trim());
@@ -2528,6 +2549,15 @@ namespace TensorSharp.Runtime
             }
             return sb.ToString();
         }
+
+        /// <summary>
+        /// Gemma 4 has a tool's pictures and clips behind the result. Its templates write the result as one string,
+        /// <c>response:NAME{value:&lt;|"|&gt;TEXT&lt;|"|&gt;}&lt;tool_response|&gt;</c>, and put the media there themselves only
+        /// in later releases and for a list of content parts, so the placeholders are taken out of the string.
+        /// </summary>
+        internal static string PlaceGemma4ToolResultMedia(string rendered) => Regex.Replace(rendered,
+            @"(response:[^{}\n]*\{value:<\|""\|>)((?:<\|(?:image|audio)>)+)(.*?<tool_response\|>)", "$1$3$2",
+            RegexOptions.Singleline | RegexOptions.CultureInvariant);
 
         internal static void AppendGemma4MediaPlaceholders(ChatMessage message, StringBuilder text)
         {

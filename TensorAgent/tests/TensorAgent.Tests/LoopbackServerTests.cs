@@ -63,6 +63,30 @@ public sealed class LoopbackServerTests : IDisposable
         Assert.Equal("data: {\"token\":\"Hel\"}\n\ndata: {\"token\":\"lo\"}\n\ndata: {\"done\":true,\"error\":null}\n\n", body);
     }
 
+    /// <summary>In a frame of another page the app's own could be clicked through it.</summary>
+    [Fact]
+    public async Task NothingOfTheAppIsShownInsideAnotherPage()
+    {
+        File.WriteAllText(Path.Combine(_dir, "index.html"), "<html>ui</html>");
+        using var server = new LoopbackServer { StaticRoot = _dir };
+        server.MapGet("/api/models", (_, _) => Task.FromResult<LoopbackResponse?>(LoopbackResponse.Json(new { models = Array.Empty<string>() })));
+        server.MapGet("/api/rejected", (_, _) => throw new LoopbackHttpException(409, new { error = "Busy." }));
+        server.MapGet("/api/boom", (_, _) => throw new InvalidOperationException("bad"));
+        server.Start();
+        using HttpClient http = Client();
+        foreach ((string url, HttpStatusCode status) in new[]
+        {
+            (server.BaseUrl + "/", HttpStatusCode.Forbidden), (server.EntryUrl, HttpStatusCode.OK), (server.BaseUrl + "/api/models", HttpStatusCode.OK),
+            (server.BaseUrl + "/nope", HttpStatusCode.NotFound), (server.BaseUrl + "/api/rejected", HttpStatusCode.Conflict), (server.BaseUrl + "/api/boom", HttpStatusCode.InternalServerError),
+        })
+        {
+            using HttpResponseMessage answer = await http.GetAsync(url);
+            Assert.Equal(status, answer.StatusCode);
+            Assert.Equal("frame-ancestors 'none'", answer.Headers.GetValues("Content-Security-Policy").Single());
+            Assert.Equal("DENY", answer.Headers.GetValues("X-Frame-Options").Single());
+        }
+    }
+
     private static async IAsyncEnumerable<object> Frames()
     {
         yield return new { token = "Hel" };

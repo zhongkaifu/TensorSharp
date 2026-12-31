@@ -7,6 +7,7 @@
 
 using System.Text.Json;
 using TensorAgent.Core.Hosting;
+using TensorSharp.AgentHost.Computer;
 using TensorSharp.AgentHost.Mcp;
 
 namespace TensorAgent.Tests;
@@ -36,5 +37,32 @@ public sealed class McpRouteJsonTests
         JsonElement ffmpeg = doc.RootElement.GetProperty("servers").EnumerateArray()
             .Single(row => row.GetProperty("id").GetString() == "ffmpeg");
         Assert.Equal("ffmpeg", ffmpeg.GetProperty("requires")[0].GetProperty("program").GetString());
+
+        McpListedServer computer = registry.List().Single(row => row.Id == "computer") with
+        {
+            Notice = new McpAccessNotice("Allow it.", "accessibility", "TensorAgent"),
+        };
+        Assert.Equal("""{"text":"Allow it.","page":"accessibility","program":"TensorAgent"}""",
+            WebUiRoutes.McpRows(new[] { computer })[0].GetProperty("notice").GetRawText());
+    }
+
+    /// <summary>Of what is on this machine the computer server leaves the app's own page and files alone, and not the folder the servers work in.</summary>
+    [Fact]
+    public void TheComputerServerIsToldWhatBelongsToTheApp()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "tensoragent-places-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var host = new AgentAppHost(new AgentPaths(Path.Combine(root, "data"), Path.Combine(root, "cache")));
+            Assert.True(HostPlaces.Own.IsPage(host.EntryUrl));
+            Assert.True(HostPlaces.Own.IsPage($"http://localhost:{host.Server.Port}/api/agent/mcp"));
+            Assert.True(HostPlaces.Own.Holds(host.Paths.SettingsFile));
+            Assert.True(HostPlaces.Own.Holds(Path.Combine(host.Paths.DataRoot, McpUserServers.FileName)));
+            Assert.False(HostPlaces.Own.Holds(Path.Combine(host.McpWorkspace, "letter.txt")));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 }
