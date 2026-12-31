@@ -22,7 +22,9 @@ namespace
     constexpr const char* kWho = "delta product";
     constexpr std::int64_t kKeys = tsg::kDeltaProductKeys, kValues = tsg::kDeltaProductValues, kUpdates = tsg::kDeltaProductUpdates, kTaps = tsg::kDeltaProductTaps;
     constexpr std::int64_t kBlock = 16;               // a prompt's tokens a block (tsg_delta_product.metal)
-    constexpr std::int64_t kPass = 32;                // the blocks of a prompt's pass; two passes are in flight
+    // The blocks of a prompt's pass; two passes are in flight. Few, as each kernel then finds what the one before it made in the GPU's caches:
+    // 4,096 rows of 24 heads take 3.75 ms on an M5 Pro at 3 to 8 blocks, 5 ms at 32.
+    constexpr std::int64_t kPass = 4;
     constexpr std::size_t kSequences = 64;            // of a dispatch
     constexpr NSUInteger kGroups = 8, kLanes = 32;
 
@@ -291,7 +293,7 @@ namespace
             for (int part = 0; part < 3; part++) bind(enc, slot(u, part), 1 + part);
             bind(enc, u.m->state, 4);
             bind(enc, slot(u, 3), 5);
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(8 * heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(kLanes, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(8 * heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(2 * kLanes, 1, 1)];
         };
         const auto history = [&](const Unit& u) {
             const Args a = args_of(u);

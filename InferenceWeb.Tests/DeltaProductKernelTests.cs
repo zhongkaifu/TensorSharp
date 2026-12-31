@@ -587,11 +587,12 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
         SameBits(ran.State.Values, state, "the state");
     }
 
-    /// <summary>A prompt's rows, of one sequence or of several of different lengths, on both sides of a block of 16 rows and of a pass of 32 blocks.</summary>
+    /// <summary>A prompt's rows, of one sequence or of several of different lengths, on both sides of a block of 16 rows and of a pass of 4 blocks.</summary>
     [StepKernelsTheory(MetalKernels.DeltaNets)]
     [InlineData(24, "2")]
     [InlineData(24, "17")]
     [InlineData(2, "16,1,40")]
+    [InlineData(3, "64,1,70,30")]
     [InlineData(1, "530")]
     public void APromptsRowsAreTheRules(int heads, string rowCounts)
     {

@@ -96,33 +96,35 @@ inline tsg_dp_place tsg_dp_at(uint part, uint lane, uint head, uint heads)
     return { (1 + TSG_DP_U) * K + of, 2, of, u < TSG_DP_U };
 }
 
-// Eight values' rows of a head's state, four lanes a row, with 32 of its columns each: a product's sum takes two shuffles for the eight of
-// them, where a sum over a simdgroup's lanes takes some twenty cycles of the core for one (tsg_gdn_step.metal).
+// R values' rows of a head's state, 32 / R lanes a row, with 4 R of its columns each: a product's sum takes two or three shuffles for all
+// of them, where a sum over a simdgroup's lanes takes some twenty cycles of the core for one (tsg_gdn_step.metal).
+template <ushort R>
 struct tsg_dp_cells
 {
-    float4 s[8];
+    float4 s[R];
     inline void load(device const float* cells) thread
     {
 #pragma unroll
-        for (ushort i = 0; i < 8; ++i) s[i] = tsg_dp_load(cells + 4 * i);
+        for (ushort i = 0; i < R; ++i) s[i] = tsg_dp_load(cells + 4 * i);
     }
     inline void store(device float* cells) const thread
     {
 #pragma unroll
-        for (ushort i = 0; i < 8; ++i) tsg_dp_store(cells + 4 * i, s[i]);
+        for (ushort i = 0; i < R; ++i) tsg_dp_store(cells + 4 * i, s[i]);
     }
     template <typename P> inline float product(P x) const thread
     {
         float p = 0.0f;
 #pragma unroll
-        for (ushort i = 0; i < 8; ++i) p += dot(s[i], float4(x[i]));
+        for (ushort i = 0; i < R; ++i) p += dot(s[i], float4(x[i]));
         p += simd_shuffle_xor(p, 1);
-        return p + simd_shuffle_xor(p, 2);
+        p += simd_shuffle_xor(p, 2);
+        return R == 8 ? p : p + simd_shuffle_xor(p, 4);
     }
     inline void decay(float g) thread
     {
 #pragma unroll
-        for (ushort i = 0; i < 8; ++i) s[i] *= g;
+        for (ushort i = 0; i < R; ++i) s[i] *= g;
     }
     // One update, with the key x * unit: s = s + b (v - s . k) k.
     template <typename P> inline void update(P x, float unit, float value, float beta) thread
@@ -130,7 +132,7 @@ struct tsg_dp_cells
 #pragma clang fp reassociate(off)
         const float d = (value - product(x) * unit) * beta * unit;
 #pragma unroll
-        for (ushort i = 0; i < 8; ++i) s[i] = fma(float4(x[i]), float4(d), s[i]);
+        for (ushort i = 0; i < R; ++i) s[i] = fma(float4(x[i]), float4(d), s[i]);
     }
 };
 
@@ -182,7 +184,7 @@ kernel void tsg_dp_step_rows(constant tsg_dp_args& a [[buffer(0)]], device const
     {
         const uint cell = 8 * sg + lane / 4, column = lane % 4;
         device float* cells = of.state + ulong(head * TSG_DP_V + cell) * TSG_DP_K + 32 * column;
-        tsg_dp_cells s;
+        tsg_dp_cells<8> s;
         s.load(cells);
         s.decay(t.decay);
 #pragma unroll
@@ -398,7 +400,7 @@ kernel void tsg_dp_step_fold(constant tsg_dp_args& a [[buffer(0)]], constant tsg
     device const float* saved_g = saved + ulong(of.saved_rows) * channels;
     device const float* saved_b = saved_g + ulong(of.saved_rows) * a.heads;
     device float* cells = of.state + ulong(cell) * TSG_DP_K + 32 * (lane % 4);
-    tsg_dp_cells s;
+    tsg_dp_cells<8> s;
     s.load(cells);
     for (uint n = 0; n < of.kept; ++n)
     {
@@ -539,15 +541,20 @@ kernel void tsg_dp_prompt_window(constant tsg_dp_args& a [[buffer(0)]], device c
 template [[host_name("tsg_dp_prompt_window_f32")]] kernel decltype(tsg_dp_prompt_window<float>) tsg_dp_prompt_window<float>;
 template [[host_name("tsg_dp_prompt_window_f16")]] kernel decltype(tsg_dp_prompt_window<half>) tsg_dp_prompt_window<half>;
 
-// The state over a pass, eight of a head's values a simdgroup, which works alone and keeps their rows in its registers. Grid (8 heads), 32
-// threads.
+// (#pragma unroll is a hint, which the compiler does not take for the scan's two loops: they stay loops, their arrays go to memory, and the scan
+// takes 5.4 ms instead of 3.2. The other kernels here gain nothing by it.)
+#define TSG_DP_UNROLL _Pragma("clang loop unroll(full)")
+
+// The state over a pass, four of a head's values a simdgroup, which works alone and keeps their rows in its registers. Grid (8 heads), two
+// simdgroups. (4,096 rows of 24 heads on an M5 Pro: 3.2 ms; eight values a simdgroup 3.4 to 3.6, two 3.7.)
 kernel void tsg_dp_prompt_scan(constant tsg_dp_args& a [[buffer(0)]], device const half* keys [[buffer(1)]], device const half* values [[buffer(2)]],
                                device const float* gates [[buffer(3)]], device float* state [[buffer(4)]], device half* outputs [[buffer(5)]],
-                               uint tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]])
+                               uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]])
 {
-    const uint head = tg / 8, cell = 8 * (tg % 8) + lane / 4, column = 32 * (lane % 4);
+    const uint part = 2 * tg + sg, head = part / 16, cell = 4 * (part % 16) + lane / 8, column = 16 * (lane % 8);
     device float* cells = state + ulong(head * TSG_DP_V + cell) * TSG_DP_K + column;
-    tsg_dp_cells s;
+    tsg_dp_cells<4> s;
     s.load(cells);
     for (uint b = 0; b < a.blocks; ++b)
     {
@@ -560,14 +567,16 @@ kernel void tsg_dp_prompt_scan(constant tsg_dp_args& a [[buffer(0)]], device con
         for (uint t = 0; t < TSG_DP_BLOCK; ++t)
         {
             s.decay(gate[t]);
-#pragma unroll
-            for (ushort u = 0; u < TSG_DP_U; ++u)
+            TSG_DP_UNROLL for (ushort u = 0; u < TSG_DP_U; ++u)
             {
                 const uint n = t * TSG_DP_U + u;
-                s.update((device const packed_half4*) (key + n * TSG_DP_K), 1.0f, float(value[n]), gate[TSG_DP_BLOCK + n]);
+                device const packed_half4* from = (device const packed_half4*) (key + n * TSG_DP_K);
+                half4 k[4];   // (read once: an update uses it twice, and the scan waits for its keys as much as for its sums)
+                TSG_DP_UNROLL for (ushort i = 0; i < 4; ++i) k[i] = half4(from[i]);
+                s.update(k, 1.0f, float(value[n]), gate[TSG_DP_BLOCK + n]);
             }
             const float y = s.product((device const packed_half4*) (query + t * TSG_DP_K));
-            if (lane % 4 == 0) out[t] = half(clamp(y, -65504.0f, 65504.0f));
+            if (lane % 8 == 0) out[t] = half(clamp(y, -65504.0f, 65504.0f));
         }
     }
     s.store(cells);
